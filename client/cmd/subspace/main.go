@@ -30,6 +30,11 @@ func usage() {
   status [--json]                                node, tranche, datapath, map, errors
   peers                                          peers with handshake and PQ PSK state
   logout                                         leave the mesh and discard keys
+  cert issue <name> [--out DIR]                  service cert for <name>.<node>.<tranche>.<mesh>
+  trust install|uninstall                        (root) trust the mesh root CA system-wide
+  doctor                                         check the platform, datapath, DNS, firewalls, clock
+  ssh [user@]node [ssh args]                     log in with a 5-minute certificate (no TOFU)
+  ssh setup-host [--mesh-only]                   (root) host certificate + trust the tranche user CA
   daemon                                         run the daemon in the foreground
   install / uninstall                            (root) install the system service
   version
@@ -58,6 +63,14 @@ func main() {
 		err = cmdStatus(args, false)
 	case "peers":
 		err = cmdStatus(args, true)
+	case "cert":
+		err = cmdCert(args)
+	case "trust":
+		err = cmdTrust(args)
+	case "doctor":
+		err = cmdDoctor(args)
+	case "ssh":
+		err = cmdSSH(args)
 	case "install":
 		err = cmdInstall(args)
 	case "uninstall":

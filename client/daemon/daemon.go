@@ -8,9 +8,12 @@ package daemon
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -27,6 +30,8 @@ import (
 
 	"github.com/team-mirae/subspace/client/control"
 	"github.com/team-mirae/subspace/client/datapath"
+	"github.com/team-mirae/subspace/client/meshdns"
+	"github.com/team-mirae/subspace/client/oshook"
 	"github.com/team-mirae/subspace/client/pq"
 	"github.com/team-mirae/subspace/client/state"
 	"github.com/team-mirae/subspace/core"
@@ -134,6 +139,10 @@ type session struct {
 	static *pqpsk.Static
 	key    []byte // pinned coordinator Ed25519 key
 
+	dns     *meshdns.Server
+	dnsHook oshook.DNSHook
+	dnsKey  string // domain + search domains last installed
+
 	mu     sync.Mutex
 	client *control.Client
 	netmap *api.NetMap
@@ -161,6 +170,12 @@ func (d *Daemon) stopLocked() {
 	}
 	d.sess.cancel()
 	d.sess.pq.Close()
+	if d.sess.dns != nil {
+		if err := d.sess.dnsHook.Remove(); err != nil {
+			d.log.Warn("removing the DNS hook", "err", err)
+		}
+		d.sess.dns.Close()
+	}
 	d.sess.dp.Close()
 	d.sess = nil
 }
@@ -187,6 +202,13 @@ func (d *Daemon) newSession() (*session, error) {
 		s.pq.Close()
 		dp.Close()
 		return nil, err
+	}
+	// Mesh DNS is best effort: the tunnel works without it.
+	s.dnsHook = oshook.NewDNSHook(d.cfg.StateDir)
+	if srv, err := meshdns.Listen(s.dnsHook.Listen(), d.log); err != nil {
+		d.log.Warn("mesh DNS unavailable", "listen", s.dnsHook.Listen(), "err", err)
+	} else {
+		s.dns = srv
 	}
 	// Apply the cached map at once (if its lease is still valid), so a
 	// restart doesn't wait for the coordinator.
@@ -345,6 +367,18 @@ func (s *session) apply(m *api.NetMap) {
 		s.d.log.Error("configure filter", "err", err)
 	}
 	s.pq.SetPeers(pqPeers)
+	if s.dns != nil && m.MeshDomain != "" {
+		s.dns.Update(m)
+		key := m.MeshDomain + " " + strings.Join(m.SearchDomains, " ")
+		if key != s.dnsKey {
+			if err := s.dnsHook.Install(s.dp.Interface(), m.MeshDomain, m.SearchDomains); err != nil {
+				s.d.log.Warn("installing the DNS hook", "method", s.dnsHook.Name(), "err", err)
+			} else {
+				s.dnsKey = key
+				s.dns.SetUpstreams(s.dnsHook.Upstreams())
+			}
+		}
+	}
 }
 
 // pickEndpoint prefers a public address (the coordinator's observed one),
@@ -595,6 +629,7 @@ type Status struct {
 	Quarantined bool        `json:"quarantined,omitempty"`
 	CertExpires time.Time   `json:"cert_expires,omitzero"`
 	KeyExpires  time.Time   `json:"key_expires,omitzero"`
+	DNS         string      `json:"dns,omitempty"`
 	Peers       []PeerInfo  `json:"peers,omitempty"`
 	Enroll      *EnrollInfo `json:"enroll,omitempty"`
 	Error       string      `json:"error,omitempty"`
@@ -633,6 +668,9 @@ func (d *Daemon) statusLocked() Status {
 		return st
 	}
 	st.Running, st.Datapath, st.Interface, st.Port = true, s.dp.Kind(), s.dp.Interface(), s.dp.Port()
+	if s.dns != nil {
+		st.DNS = s.dnsHook.Name() + " -> " + s.dns.Addr().String()
+	}
 	stats := s.dp.Stats()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -671,4 +709,84 @@ func formatPorts(p api.Peer) string {
 		}
 	}
 	return strings.Join(out, ",")
+}
+
+// RootPEM returns the mesh root CA (for subspace trust install).
+func (d *Daemon) RootPEM() ([]byte, string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.st.RootCA) == 0 {
+		return nil, "", errors.New("not enrolled")
+	}
+	c, err := x509.ParseCertificate(d.st.RootCA)
+	if err != nil {
+		return nil, "", err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: d.st.RootCA}), c.Subject.CommonName, nil
+}
+
+// ServiceCert issues <name>.<node fqdn> with a fresh key and returns the
+// chain and key as PEM.
+func (d *Daemon) ServiceCert(name string) (certPEM, keyPEM []byte, fqdn string, err error) {
+	d.mu.Lock()
+	s := d.sess
+	d.mu.Unlock()
+	if s == nil {
+		return nil, nil, "", errors.New("the tunnel is down (subspace up)")
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	pub, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	s.mu.Lock()
+	c := s.client
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cr, err := c.ServiceCert(ctx, name, pub)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	for _, der := range cr.CertChain {
+		certPEM = append(certPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+	}
+	kd, _ := x509.MarshalPKCS8PrivateKey(key)
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kd})
+	leaf, _ := x509.ParseCertificate(cr.CertChain[0])
+	return certPEM, keyPEM, leaf.DNSNames[0], nil
+}
+
+func (d *Daemon) client() (*control.Client, error) {
+	d.mu.Lock()
+	s := d.sess
+	d.mu.Unlock()
+	if s == nil {
+		return nil, errors.New("the tunnel is down (subspace up)")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.client, nil
+}
+
+// SSHCert asks the coordinator for an SSH user certificate.
+func (d *Daemon) SSHCert(req api.SSHCertRequest) (*api.SSHCertResponse, error) {
+	c, err := d.client()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return c.SSHCert(ctx, req)
+}
+
+// SSHHostCert asks the coordinator for a host certificate.
+func (d *Daemon) SSHHostCert(pub string) (*api.SSHHostResponse, error) {
+	c, err := d.client()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return c.SSHHostCert(ctx, pub)
 }

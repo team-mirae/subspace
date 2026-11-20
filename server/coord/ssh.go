@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package coord
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/sshcert"
+	"github.com/team-mirae/subspace/server/auth"
+	"github.com/team-mirae/subspace/server/db"
+	"github.com/team-mirae/subspace/server/store"
+)
+
+// SSH certificate lifetimes (spec §7).
+const (
+	SSHUserCertLifetime = 5 * time.Minute
+	SSHHostCertLifetime = 30 * 24 * time.Hour
+	sshTouchTTL         = 3 * time.Minute
+)
+
+// Wire types live in core/api.
+type (
+	SSHCertRequest  = api.SSHCertRequest
+	SSHCertResponse = api.SSHCertResponse
+	SSHHostRequest  = api.SSHHostRequest
+	SSHHostResponse = api.SSHHostResponse
+)
+
+type sshTouch struct {
+	srcNode, dstNode, principal, owner string
+	expires                            time.Time
+	approved                           bool
+	approvedBy                         store.Actor
+}
+
+type sshTouches struct {
+	mu sync.Mutex
+	m  map[string]*sshTouch
+}
+
+func randID() string {
+	b := make([]byte, 12)
+	rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func randSerial() uint64 {
+	var b [8]byte
+	rand.Read(b[:])
+	return binary.BigEndian.Uint64(b[:])
+}
+
+func (c *Coordinator) findTarget(r store.Reader, target string) (model.Node, bool) {
+	target = strings.TrimSuffix(strings.ToLower(target), ".")
+	ip, ipErr := netip.ParseAddr(target)
+	for _, n := range store.List(r, db.Nodes) {
+		t, _ := store.Get(r, db.Tranches, n.TrancheID)
+		if n.Name == target || c.FQDN(n, t) == target || (ipErr == nil && n.MeshIP4 == ip) {
+			return n, true
+		}
+	}
+	return model.Node{}, false
+}
+
+// handleSSHCert issues a short-lived user certificate (spec §7), signed by
+// the target tranche's user CA, if the tranche ceiling and policy let the
+// caller's owner log in as the principal. require_touch rules (default for
+// exposed tranches) first need the owner to approve with their key.
+func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
+	an := callerNode(r)
+	if !an.strict {
+		apiErr(w, http.StatusConflict, errors.New("node identity changed; renew first"))
+		return
+	}
+	var req SSHCertRequest
+	if err := readJSON(r, &req); err != nil {
+		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
+		return
+	}
+	pub, _, err := sshcert.ParseAuthorizedKey([]byte(req.PublicKey))
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, errors.New("bad SSH public key"))
+		return
+	}
+	var src, dst model.Node
+	var dstT model.Tranche
+	var principals []string
+	var touch bool
+	var owner model.User
+	err = c.Store.View(func(v *store.View) error {
+		var ok bool
+		if src, ok = store.Get(v, db.Nodes, an.id.NodeID); !ok {
+			return errors.New("node not found")
+		}
+		if dst, ok = c.findTarget(v, req.Target); !ok {
+			return fmt.Errorf("no node %q (or you may not see it)", req.Target)
+		}
+		dstT, _ = store.Get(v, db.Tranches, dst.TrancheID)
+		owner, _ = store.Get(v, db.Users, src.OwnerUserID)
+		var perr error
+		principals, touch, perr = Snapshot(v, c.Now()).SSHPrincipals(&src, &dst)
+		return perr
+	})
+	if err != nil {
+		apiErr(w, http.StatusForbidden, err)
+		return
+	}
+	if !slices.Contains(principals, req.Principal) {
+		apiErr(w, http.StatusForbidden, fmt.Errorf("you may log in to %s as %s only", dst.Name, strings.Join(principals, ", ")))
+		return
+	}
+	var approver store.Actor
+	if touch {
+		c.ssh.mu.Lock()
+		if c.ssh.m == nil {
+			c.ssh.m = map[string]*sshTouch{}
+		}
+		t, ok := c.ssh.m[req.Approval]
+		valid := ok && t.srcNode == src.ID && t.dstNode == dst.ID && t.principal == req.Principal && c.Now().Before(t.expires)
+		if valid && t.approved {
+			delete(c.ssh.m, req.Approval)
+			approver = t.approvedBy
+			c.ssh.mu.Unlock()
+		} else {
+			id := req.Approval
+			if !valid {
+				for k, x := range c.ssh.m {
+					if c.Now().After(x.expires) {
+						delete(c.ssh.m, k)
+					}
+				}
+				id = randID()
+				c.ssh.m[id] = &sshTouch{srcNode: src.ID, dstNode: dst.ID, principal: req.Principal, owner: src.OwnerUserID, expires: c.Now().Add(sshTouchTTL)}
+			}
+			c.ssh.mu.Unlock()
+			writeJSON(w, http.StatusPreconditionRequired, SSHCertResponse{ApproveURL: c.Origin + "/ssh-approve?id=" + id, Approval: id})
+			return
+		}
+	}
+	ca, ok := c.CA.SSHCA("user", dst.TrancheID)
+	if !ok {
+		apiErr(w, http.StatusInternalServerError, errors.New("no SSH user CA for the target tranche"))
+		return
+	}
+	now := c.Now()
+	reqID := randID()
+	cert := &sshcert.Certificate{
+		Key: pub, Serial: randSerial(), Type: sshcert.UserCert,
+		KeyID:           fmt.Sprintf("user=%s node=%s tranche=%s target=%s req=%s", owner.Username, src.Name, dstT.Name, dst.Name, reqID),
+		ValidPrincipals: []string{req.Principal},
+		ValidAfter:      uint64(now.Add(-time.Minute).Unix()),
+		ValidBefore:     uint64(now.Add(SSHUserCertLifetime).Unix()),
+		Extensions:      sshcert.DefaultUserExtensions(),
+	}
+	if err := sshcert.Sign(cert, ca); err != nil {
+		apiErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	line, _ := cert.Marshal()
+	hostCA, _ := c.CA.SSHCA("host", dst.TrancheID)
+	zone := dstT.Name + "." + c.Deploy.MeshDomain
+	kh, _ := sshcert.KnownHostsCALine("*."+zone+","+dst.MeshIP4.String(), hostCA.Public().(ed25519.PublicKey))
+	actor := nodeActor(an)
+	if touch {
+		actor = approver
+	}
+	c.Store.Update(actor, "ssh.cert", func(tx *store.Tx) error {
+		return store.Insert(tx, db.SSHLogs, db.SSHLogRow{ID: reqID, Kind: "user", NodeID: src.ID, TargetID: dst.ID,
+			Principals: []string{req.Principal}, KeyID: cert.KeyID, Touch: touch, Issued: now, Expires: now.Add(SSHUserCertLifetime)})
+	})
+	writeJSON(w, http.StatusOK, SSHCertResponse{Certificate: strings.TrimSpace(string(line)), KnownHosts: kh,
+		FQDN: c.FQDN(dst, dstT), Address: dst.MeshIP4.String(), ValidBefore: now.Add(SSHUserCertLifetime)})
+}
+
+// handleSSHHostCert issues a host certificate for the caller's own sshd key
+// (principals: its FQDN and mesh address) and returns its tranche's user CA.
+func (c *Coordinator) handleSSHHostCert(w http.ResponseWriter, r *http.Request) {
+	an := callerNode(r)
+	if !an.strict {
+		apiErr(w, http.StatusConflict, errors.New("node identity changed; renew first"))
+		return
+	}
+	var req SSHHostRequest
+	if err := readJSON(r, &req); err != nil {
+		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
+		return
+	}
+	pub, _, err := sshcert.ParseAuthorizedKey([]byte(req.PublicKey))
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, errors.New("bad SSH host key"))
+		return
+	}
+	var n model.Node
+	var t model.Tranche
+	var active bool
+	c.Store.View(func(v *store.View) error {
+		var ok bool
+		n, t, ok = nodeAndTranche(v, an.id.NodeID)
+		active = ok && Snapshot(v, c.Now()).Active(&n)
+		return nil
+	})
+	if !active {
+		apiErr(w, http.StatusForbidden, errors.New("node is not active"))
+		return
+	}
+	hostCA, ok1 := c.CA.SSHCA("host", n.TrancheID)
+	userCA, ok2 := c.CA.SSHCA("user", n.TrancheID)
+	if !ok1 || !ok2 {
+		apiErr(w, http.StatusInternalServerError, errors.New("tranche SSH CAs missing"))
+		return
+	}
+	now := c.Now()
+	fqdn := c.FQDN(n, t)
+	cert := &sshcert.Certificate{Key: pub, Serial: randSerial(), Type: sshcert.HostCert,
+		KeyID:           "host=" + fqdn,
+		ValidPrincipals: []string{fqdn, n.MeshIP4.String()},
+		ValidAfter:      uint64(now.Add(-time.Minute).Unix()),
+		ValidBefore:     uint64(now.Add(SSHHostCertLifetime).Unix())}
+	if err := sshcert.Sign(cert, hostCA); err != nil {
+		apiErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	line, _ := cert.Marshal()
+	ua, _ := sshcert.TrustedUserCAKeysLine(userCA.Public().(ed25519.PublicKey), "subspace "+t.Name+" user CA")
+	c.Store.Update(nodeActor(an), "ssh.host-cert", func(tx *store.Tx) error {
+		return store.Insert(tx, db.SSHLogs, db.SSHLogRow{ID: randID(), Kind: "host", NodeID: n.ID, Principals: cert.ValidPrincipals,
+			KeyID: cert.KeyID, Issued: now, Expires: now.Add(SSHHostCertLifetime)})
+	})
+	writeJSON(w, http.StatusOK, SSHHostResponse{Certificate: strings.TrimSpace(string(line)), UserCA: ua, ValidBefore: now.Add(SSHHostCertLifetime)})
+}
+
+// SSHApprovalInfo is shown on the touch-approval page.
+type SSHApprovalInfo struct {
+	ID, Source, Target, Principal string
+	Expires                       time.Time
+}
+
+// LookupSSHApproval returns a pending touch request owned by user.
+func (c *Coordinator) LookupSSHApproval(id string, user model.User) (SSHApprovalInfo, bool) {
+	c.ssh.mu.Lock()
+	t, ok := c.ssh.m[id]
+	c.ssh.mu.Unlock()
+	if !ok || t.owner != user.ID || c.Now().After(t.expires) || t.approved {
+		return SSHApprovalInfo{}, false
+	}
+	var src, dst model.Node
+	c.Store.View(func(v *store.View) error {
+		src, _ = store.Get(v, db.Nodes, t.srcNode)
+		dst, _ = store.Get(v, db.Nodes, t.dstNode)
+		return nil
+	})
+	return SSHApprovalInfo{ID: id, Source: src.Name, Target: dst.Name, Principal: t.principal, Expires: t.expires}, true
+}
+
+// ApproveSSH approves a touch request with a fresh key ceremony by the
+// source node's owner.
+func (c *Coordinator) ApproveSSH(sess model.Session, user model.User, id string) error {
+	if !c.Auth.Fresh(sess) {
+		return auth.ErrNotFresh
+	}
+	c.ssh.mu.Lock()
+	defer c.ssh.mu.Unlock()
+	t, ok := c.ssh.m[id]
+	if !ok || t.owner != user.ID || c.Now().After(t.expires) {
+		return errors.New("unknown or expired SSH approval")
+	}
+	t.approved = true
+	t.approvedBy = store.Actor{UserID: user.ID, CredentialID: sess.CredentialID, AuthClass: sess.AuthClass}
+	return nil
+}

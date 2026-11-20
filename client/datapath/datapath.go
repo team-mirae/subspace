@@ -43,7 +43,8 @@ type Datapath interface {
 	Interface() string
 	// Port is the WireGuard UDP port.
 	Port() uint16
-	// SetAddress assigns the node's mesh address.
+	// SetAddress assigns the node's mesh address. Inbound mesh traffic is
+	// admitted only to this address.
 	SetAddress(ip netip.Addr) error
 	// SetPeers replaces the peer set and the routes to it.
 	SetPeers(peers []Peer) error
@@ -54,7 +55,8 @@ type Datapath interface {
 	// SetPSK rotates one peer's pre-shared key; rekey asks for an
 	// immediate handshake where the datapath supports it.
 	SetPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) error
-	// SetInbound replaces the inbound filter rules.
+	// SetInbound replaces the inbound filter rules. Connections peers
+	// opened that the new rules no longer allow are cut.
 	SetInbound(rules []api.InboundRule) error
 	// Stats reports per-peer state.
 	Stats() map[wireguard.PublicKey]Stats

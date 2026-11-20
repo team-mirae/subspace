@@ -566,6 +566,7 @@ func nftJSON(t *testing.T, table string) []map[string]json.RawMessage {
 func testSpec(dev string) TableSpec {
 	return TableSpec{
 		Interface: dev,
+		Local:     []netip.Addr{netip.MustParseAddr("10.253.0.1"), netip.MustParseAddr("fd00:253::1")},
 		Sets: []Set{
 			{Name: "trusted4", Family: IPv4, Prefixes: []netip.Prefix{netip.MustParsePrefix("10.253.0.2/32"), netip.MustParsePrefix("10.96.0.0/16"), netip.MustParsePrefix("10.97.0.0/16"), netip.MustParsePrefix("10.96.4.0/24")}},
 			{Name: "trusted6", Family: IPv6, Prefixes: []netip.Prefix{netip.MustParsePrefix("fd00:253::2/128")}},
@@ -598,7 +599,9 @@ func TestIntegrationNFTables(t *testing.T) {
 		"set trusted4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { 10.96.0.0/15, 10.253.0.2 }",
 		"set trusted6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\telements = { fd00:253::2 }",
 		"chain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tiifname \"nltest0\" jump mesh\n\t}",
-		"chain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n\t\tiifname \"nltest0\" jump mesh\n\t}",
+		"chain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n\t\tiifname \"nltest0\" ct state established,related accept\n\t\tiifname \"nltest0\" counter packets 0 bytes 0 drop\n\t}",
+		"ip daddr 10.253.0.1 jump allow\n",
+		"ip6 daddr fd00:253::1 jump allow\n",
 		"ct state established,related accept\n",
 		"ct state invalid drop\n",
 		"ip saddr @trusted4 tcp dport { 7001, 8000-8010 } accept\n",
@@ -619,7 +622,7 @@ func TestIntegrationNFTables(t *testing.T) {
 			kinds[k]++
 		}
 	}
-	if kinds["table"] != 1 || kinds["chain"] != 3 || kinds["set"] != 2 || kinds["rule"] != 9 {
+	if kinds["table"] != 1 || kinds["chain"] != 4 || kinds["set"] != 2 || kinds["rule"] != 12 {
 		t.Fatalf("nft -j inventory %v", kinds)
 	}
 	tables, err := c.Tables()
@@ -711,6 +714,8 @@ func TestIntegrationNFTablesFunctional(t *testing.T) {
 	sh(t, "ip", "link", "add", "nlveth0", "type", "veth", "peer", "name", "nlveth1", "netns", "nlcli")
 	sh(t, "ip", "addr", "add", "10.253.0.1/24", "dev", "nlveth0")
 	sh(t, "ip", "addr", "add", "fd00:253::1/64", "dev", "nlveth0", "nodad")
+	// Another address of this host, not the mesh address: never reachable.
+	sh(t, "ip", "addr", "add", "10.253.0.9/24", "dev", "nlveth0")
 	sh(t, "ip", "link", "set", "nlveth0", "up")
 	for _, a := range []string{"10.253.0.2/24", "10.253.0.3/24"} {
 		sh(t, "ip", "-n", "nlcli", "addr", "add", a, "dev", "nlveth1")
@@ -751,6 +756,7 @@ func TestIntegrationNFTablesFunctional(t *testing.T) {
 		{"10.253.0.2", "10.253.0.1:8005", true},  // allowed source, port in range
 		{"10.253.0.2", "10.253.0.1:7002", false}, // allowed source, other port
 		{"10.253.0.3", "10.253.0.1:7001", false}, // other source
+		{"10.253.0.2", "10.253.0.9:7001", false}, // allowed source and port, not the mesh address
 		{"fd00:253::2", "[fd00:253::1]:7001", true},
 		{"fd00:253::2", "[fd00:253::1]:8005", false}, // range only allowed for v4
 		{"fd00:253::3", "[fd00:253::1]:7001", false},
@@ -796,6 +802,22 @@ func TestIntegrationNFTablesFunctional(t *testing.T) {
 		helper.Process.Kill()
 		helper.Wait()
 	}
+	// Conntrack: the allowed connections above left entries (TIME_WAIT);
+	// DeleteConntrack finds and removes exactly the matching ones.
+	src := netip.MustParseAddr("10.253.0.2")
+	match := func(f Flow) bool { return f.Proto == ProtoTCP && f.Src.Addr() == src && f.Dst.Port() == 7001 }
+	n, err := c.DeleteConntrack(match)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		t.Error("DeleteConntrack found no entry for the allowed connection")
+	}
+	if n2, err := c.DeleteConntrack(match); err != nil || n2 != 0 {
+		t.Errorf("second DeleteConntrack: %d, %v (want 0: already deleted)", n2, err)
+	}
+	t.Logf("deleted %d conntrack entries", n)
+
 	counters := sh(t, "nft", "list", "chain", "inet", testTable, "mesh")
 	t.Logf("mesh chain after traffic:\n%s", counters)
 	if strings.Contains(counters, "counter packets 0 ") {

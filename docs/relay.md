@@ -47,7 +47,9 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
 - Sync: `SyncRequest.Observed` (where a node sees each peer) are merged into that peer's
   candidates; `Mapped`/`NAT` stored in dyn state and shown in `node list`. **Candidates keep
   their order** (no sorting): node-reported order (default-route address first), then
-  peer-observed mappings, then the coordinator-observed public IP with the WireGuard port.
+  peer-observed mappings, then the node's own `Mapped` addresses if its `NAT` is
+  `endpoint-independent` (such NATs need not keep the WireGuard port), then the
+  coordinator-observed public IP with the WireGuard port.
 
 ## Relay binary (`relay/`, imports `core` only)
 - `relay enroll --server URL --name aws [--state DIR]`: device-code enrollment into the relay

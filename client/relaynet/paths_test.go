@@ -57,10 +57,32 @@ func TestPathsFallBackToRelayAndBack(t *testing.T) {
 	if info := p.Info(peer, live[peer], t0.Add(time.Minute)); info.Mode != ModeRelay || info.Relay != "aws" {
 		t.Fatalf("info %+v", info)
 	}
+	if got := p.DeliverFrom(peer); got != virt {
+		t.Fatalf("relayed packets come from %v, want the virtual address", got)
+	}
 	// A confirmed punch moves it back to direct.
 	p.Confirmed(peer, pub)
-	if ch := p.Evaluate(live, t0.Add(61*time.Second)); ch[peer] != pub {
+	if ch := p.Evaluate(live, time.Now()); ch[peer] != pub {
 		t.Fatalf("punch upgrade: %v", ch)
+	}
+	// Until the peer moves too, its packets still arrive through the relay;
+	// they must not make WireGuard roam back there.
+	if got := p.DeliverFrom(peer); got != pub {
+		t.Fatalf("relayed packets after the switch come from %v, want %v", got, pub)
+	}
+	direct := map[Key]PeerStats{peer: {Endpoint: pub, LastHandshake: time.Now()}}
+	if ch := p.Evaluate(direct, time.Now()); len(ch) != 0 {
+		t.Fatalf("punched peer changed: %v", ch)
+	}
+	if info := p.Info(peer, direct[peer], time.Now()); info.Mode != ModePunched {
+		t.Fatalf("info %+v", info)
+	}
+	// Later the hold ends: a relayed packet may move it back (direct broke).
+	p.mu.Lock()
+	p.peers[peer].since = time.Now().Add(-punchHold - time.Second)
+	p.mu.Unlock()
+	if got := p.DeliverFrom(peer); got != virt {
+		t.Fatalf("after the hold relayed packets come from %v", got)
 	}
 }
 

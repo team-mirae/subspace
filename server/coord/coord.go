@@ -78,6 +78,17 @@ type nodeState struct {
 	SSHHostLegacy bool
 }
 
+// mappedCandidates returns the relay-observed mappings peers can use: behind
+// an endpoint-independent NAT the mapping is the same for every
+// destination (it need not keep the WireGuard port, so the coordinator's
+// public-address guess can miss it); behind a symmetric one it is useless.
+func (s *nodeState) mappedCandidates() []netip.AddrPort {
+	if s.NAT != "endpoint-independent" {
+		return nil
+	}
+	return s.Mapped
+}
+
 // New builds a coordinator. The authority must already be unsealed.
 func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, d validate.Deployment, origin string, log *slog.Logger) *Coordinator {
 	return &Coordinator{Store: s, Auth: a, CA: authority, KEK: kek, Deploy: d, Origin: origin, Log: log, Now: time.Now, LongPoll: api.DefaultLongPoll,
@@ -298,9 +309,10 @@ func (c *Coordinator) updateState(nodeID string, st nodeState) {
 	c.dynMu.Lock()
 	defer c.dynMu.Unlock()
 	old := c.dyn[nodeID]
-	// Mapped and NAT are diagnostics only (not in any map): no new version.
+	// Mapped and NAT reach maps only as candidates behind an
+	// endpoint-independent NAT; otherwise they are diagnostics.
 	changed := old == nil || old.Version != st.Version || !slices.Equal(old.Endpoints, st.Endpoints) || old.Public != st.Public || old.WGPort != st.WGPort || old.PQPort != st.PQPort || old.SSHPort != st.SSHPort ||
-		!slices.Equal(old.Observed, st.Observed)
+		!slices.Equal(old.Observed, st.Observed) || !slices.Equal(old.mappedCandidates(), st.mappedCandidates())
 	c.dyn[nodeID] = &st
 	if changed {
 		c.dynVersion++

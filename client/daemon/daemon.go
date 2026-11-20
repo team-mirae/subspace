@@ -690,6 +690,7 @@ func (d *Daemon) SetSSHServer(on bool) (Status, error) {
 
 // maintain renews the node certificate and enforces the map lease.
 func (s *session) maintain(ctx context.Context) {
+	go s.watchDNS(ctx)
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
 	for {
@@ -700,7 +701,6 @@ func (s *session) maintain(ctx context.Context) {
 			s.d.log.Warn("network map lease expired; removing all peers until the coordinator answers")
 			s.apply(&api.NetMap{Self: m.Self, LeaseExpires: m.LeaseExpires})
 		}
-		s.checkDNS()
 		if leaf, err := s.d.st.Leaf(); err == nil && time.Until(leaf.NotAfter) < 3*24*time.Hour {
 			if err := s.renew(ctx); err != nil {
 				s.setErr("certificate renewal: " + err.Error())
@@ -1274,16 +1274,39 @@ func defaultSource() netip.Addr {
 	return c.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
 }
 
+// watchDNS checks the DNS hook every 2 s (Intact is a small file read, or
+// nothing): systemd-resolved in uplink mode regenerates its resolv.conf as
+// soon as the mesh interface appears, right after the first install.
+func (s *session) watchDNS(ctx context.Context) {
+	start := time.Now()
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		s.checkDNS(time.Since(start) < time.Minute)
+	}
+}
+
 // checkDNS re-applies the DNS hook if another program overwrote it (e.g.
-// NetworkManager rewriting resolv.conf).
-func (s *session) checkDNS() {
+// NetworkManager rewriting resolv.conf). Overwrites while the tunnel is
+// coming up (settling) are expected (resolved reacting to the new
+// interface) and not counted as a problem.
+func (s *session) checkDNS(settling bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dns == nil || s.dnsKey == "" || s.dnsHook.Intact() {
 		return
 	}
-	s.dnsRedo++
-	s.d.log.Warn("mesh DNS configuration was overwritten by another program; re-applying", "method", s.dnsHook.Name(), "times", s.dnsRedo)
+	if settling {
+		s.d.log.Info("mesh DNS configuration rewritten while the tunnel came up; re-applying", "method", s.dnsHook.Name())
+	} else {
+		s.dnsRedo++
+		s.d.log.Warn("mesh DNS configuration was overwritten by another program; re-applying", "method", s.dnsHook.Name(), "times", s.dnsRedo)
+	}
 	s.dnsKey = "" // the next apply installs again
 	if m := s.netmap; m != nil && m.MeshDomain != "" {
 		if err := s.dnsHook.Install(s.dp.Interface(), m.MeshDomain, m.SearchDomains); err != nil {

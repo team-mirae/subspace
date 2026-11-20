@@ -189,17 +189,45 @@ func checkDomains(domain string, search []string) error {
 	return nil
 }
 
-// resolvedActive reports whether systemd-resolved is what the system
-// resolves through: resolv.conf points at its stub, or is its file.
+// resolvedActive reports whether lookups go through systemd-resolved, so
+// per-link DNS set with resolvectl takes effect: resolv.conf names its stub
+// (127.0.0.53/54), or nsswitch asks it (nss-resolve). Running resolved is
+// not enough: in "uplink" mode (Amazon Linux 2023's default) resolv.conf is
+// a symlink to /run/systemd/resolve/resolv.conf listing the upstream
+// servers, and glibc queries those directly, bypassing resolved.
 func resolvedActive() bool {
 	if _, err := exec.LookPath("resolvectl"); err != nil {
 		return false
 	}
-	if t, err := os.Readlink("/etc/resolv.conf"); err == nil && strings.Contains(t, "/run/systemd/resolve/") {
-		return true
+	rc, _ := os.ReadFile("/etc/resolv.conf")
+	ns, _ := os.ReadFile("/etc/nsswitch.conf")
+	return resolvedInPath(rc, ns)
+}
+
+func resolvedInPath(resolvConf, nsswitch []byte) bool {
+	sc := bufio.NewScanner(bytes.NewReader(resolvConf))
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) > 1 && f[0] == "nameserver" && (f[1] == "127.0.0.53" || f[1] == "127.0.0.54") {
+			return true
+		}
 	}
-	b, err := os.ReadFile("/etc/resolv.conf")
-	return err == nil && bytes.Contains(b, []byte("127.0.0.53"))
+	sc = bufio.NewScanner(bytes.NewReader(nsswitch))
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) == 0 || f[0] != "hosts:" {
+			continue
+		}
+		for _, src := range f[1:] {
+			switch {
+			case src == "resolve":
+				return true // nss-resolve answers before any "dns" entry
+			case src == "dns":
+				return false
+			}
+		}
+	}
+	return false
 }
 
 // ResolvedAvailable reports whether systemd-resolved is installed (even if
@@ -269,8 +297,12 @@ func (r *resolved) Remove() error {
 
 // Linux without resolved: a managed /etc/resolv.conf whose first nameserver
 // is the stub, which forwards everything else to the original servers.
+// The file is written in place, through a symlink if it is one (the service
+// sandbox makes only that path writable, so it can't be replaced): with
+// systemd-resolved in uplink mode that is resolved's file under /run, which
+// resolved may regenerate; Intact notices and the daemon re-applies.
 type resolvConf struct {
-	backup    string
+	backup    string // the original contents
 	upstreams []netip.AddrPort
 }
 

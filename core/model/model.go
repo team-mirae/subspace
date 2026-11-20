@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+// Package model defines the control-plane records of docs/spec.md §3 and
+// their single-row validation. Cross-row rules (uniqueness, foreign keys,
+// tranche ceilings) are enforced by the coordinator's store schema
+// (server/db); clients use these types as wire formats.
+package model
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"time"
+
+	"github.com/team-mirae/subspace/core/validate"
+)
+
+// UserStatus values.
+const (
+	UserActive    = "active"
+	UserSuspended = "suspended"
+)
+
+// Roles.
+const (
+	RoleAdmin  = "admin"
+	RoleMember = "member"
+)
+
+// User is a person or service account. Every node has exactly one owner.
+type User struct {
+	ID          string   `json:"id"`
+	Username    string   `json:"username"` // unique, immutable
+	DisplayName string   `json:"display_name,omitempty"`
+	Status      string   `json:"status"`
+	Roles       []string `json:"roles"`
+	// EnrollTranches are tranche ids this user may enroll nodes into.
+	EnrollTranches []string  `json:"enroll_tranches,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+// Validate checks the user on its own.
+func (u *User) Validate() error {
+	if err := username(u.Username); err != nil {
+		return err
+	}
+	if u.Status != UserActive && u.Status != UserSuspended {
+		return fmt.Errorf("status %q: want active or suspended", u.Status)
+	}
+	if len(u.Roles) == 0 {
+		return errors.New("a user needs at least one role")
+	}
+	for _, r := range u.Roles {
+		if r != RoleAdmin && r != RoleMember {
+			return fmt.Errorf("role %q: want admin or member", r)
+		}
+	}
+	return noDuplicates("enroll_tranches", u.EnrollTranches)
+}
+
+// HasRole reports whether u has role r.
+func (u *User) HasRole(r string) bool {
+	for _, x := range u.Roles {
+		if x == r {
+			return true
+		}
+	}
+	return false
+}
+
+// username: 1-32 chars, lowercase letters, digits, '-', '.', '_', starting
+// with a letter. Also a valid SSH principal.
+func username(s string) error {
+	if len(s) == 0 || len(s) > 32 {
+		return fmt.Errorf("username %q: must be 1-32 characters", s)
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := c >= 'a' && c <= 'z' || i > 0 && (c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_')
+		if !ok {
+			return fmt.Errorf("username %q: lowercase letters, digits, '-', '.', '_', starting with a letter", s)
+		}
+	}
+	return nil
+}
+
+// COSE algorithm identifiers for the classical signatures accepted today
+// (spec §3a). PQ algorithms are added in milestone 13.
+const (
+	COSEAlgES256 = -7
+	COSEAlgEdDSA = -8
+)
+
+// IsPQAlg reports whether a COSE algorithm is a post-quantum signature
+// algorithm. None are accepted yet, so every credential is classical until
+// milestone 13 adds them; the sunset rule (§3b) is keyed on this.
+func IsPQAlg(alg int) bool { return false }
+
+// Credential status values.
+const (
+	CredentialActive  = "active"
+	CredentialRetired = "retired" // e.g. classical credentials after the sunset
+)
+
+// Credential is a registered WebAuthn hardware key.
+type Credential struct {
+	ID           string    `json:"id"`
+	UserID       string    `json:"user_id"`
+	RPID         string    `json:"rp_id"`
+	CredentialID []byte    `json:"credential_id"`
+	COSEAlg      int       `json:"cose_alg"`
+	PublicKey    []byte    `json:"public_key"` // COSE_Key
+	AAGUID       []byte    `json:"aaguid,omitempty"`
+	SignCount    uint32    `json:"sign_count"`
+	Nickname     string    `json:"nickname,omitempty"`
+	Status       string    `json:"status"`
+	CreatedAt    time.Time `json:"created_at"`
+	LastUsedAt   time.Time `json:"last_used_at,omitzero"`
+}
+
+// PQ reports whether the credential uses a post-quantum algorithm. It is
+// derived from COSEAlg, never stored separately, so it can't drift.
+func (c *Credential) PQ() bool { return IsPQAlg(c.COSEAlg) }
+
+// Validate checks the credential on its own.
+func (c *Credential) Validate() error {
+	switch {
+	case c.UserID == "":
+		return errors.New("credential needs a user")
+	case len(c.CredentialID) == 0 || len(c.CredentialID) > 1023:
+		return errors.New("credential id must be 1-1023 bytes")
+	case len(c.PublicKey) == 0:
+		return errors.New("credential needs a public key")
+	case len(c.AAGUID) != 0 && len(c.AAGUID) != 16:
+		return errors.New("aaguid must be 16 bytes")
+	case c.Status != CredentialActive && c.Status != CredentialRetired:
+		return fmt.Errorf("status %q: want active or retired", c.Status)
+	}
+	if !IsPQAlg(c.COSEAlg) && c.COSEAlg != COSEAlgES256 && c.COSEAlg != COSEAlgEdDSA {
+		return fmt.Errorf("cose_alg %d is not accepted", c.COSEAlg)
+	}
+	return validate.Domain(c.RPID)
+}
+
+// Session auth classes.
+const (
+	AuthClassical = "classical"
+	AuthPQ        = "pq"
+)
+
+// Session is a signed-in browser or CLI session.
+type Session struct {
+	ID           string    `json:"id"`
+	UserID       string    `json:"user_id"`
+	CredentialID string    `json:"credential_id"`
+	AuthClass    string    `json:"auth_class"`
+	IssuedAt     time.Time `json:"issued_at"`
+	ExpiresAt    time.Time `json:"expires_at"`
+}
+
+// Validate checks the session on its own.
+func (s *Session) Validate() error {
+	if s.AuthClass != AuthClassical && s.AuthClass != AuthPQ {
+		return fmt.Errorf("auth_class %q: want classical or pq", s.AuthClass)
+	}
+	if !s.ExpiresAt.After(s.IssuedAt) {
+		return errors.New("session must expire after it is issued")
+	}
+	return nil
+}
+
+// Group is a named set of users, used in policy and route access lists.
+type Group struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Members []string `json:"members"` // user ids
+}
+
+// Validate checks the group on its own.
+func (g *Group) Validate() error {
+	if err := validate.Label(g.Name); err != nil {
+		return fmt.Errorf("group %w", err)
+	}
+	return noDuplicates("members", g.Members)
+}
+
+// Tranche is a trust zone (spec §3c). Level 0 is the most trusted.
+type Tranche struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"` // DNS label, the <tranche> in names
+	Level    int    `json:"level"`
+	Exposed  bool   `json:"exposed"`
+	Routable bool   `json:"routable"`
+	// Gate marks a zeropoint tranche (spec §3e): exposed, never routable,
+	// relays nothing, and its nodes don't talk to each other.
+	Gate        bool         `json:"gate,omitempty"`
+	Description string       `json:"description,omitempty"`
+	Subnet4     netip.Prefix `json:"subnet4"`
+	Subnet6     netip.Prefix `json:"subnet6,omitzero"`
+	// MayRelayFor lists tranche ids whose traffic nodes in this tranche may
+	// relay. It always includes the tranche itself, except for gate tranches.
+	MayRelayFor []string  `json:"may_relay_for,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// Validate checks the tranche on its own.
+func (t *Tranche) Validate() error {
+	if err := validate.Label(t.Name); err != nil {
+		return fmt.Errorf("tranche %w", err)
+	}
+	if t.Level < 0 || t.Level > 1000 {
+		return fmt.Errorf("level %d out of range 0-1000", t.Level)
+	}
+	if t.Level == 0 && t.Routable {
+		return errors.New("level-0 tranches are never routable (spec §3e)")
+	}
+	if t.Gate && (!t.Exposed || t.Routable || len(t.MayRelayFor) > 0) {
+		return errors.New("a gate tranche must be exposed, not routable, and relay nothing")
+	}
+	if !t.Subnet4.IsValid() || !t.Subnet4.Addr().Is4() || t.Subnet4 != t.Subnet4.Masked() {
+		return fmt.Errorf("subnet4 %v: need a canonical IPv4 prefix", t.Subnet4)
+	}
+	if t.Subnet6.IsValid() && (!t.Subnet6.Addr().Is6() || t.Subnet6 != t.Subnet6.Masked()) {
+		return fmt.Errorf("subnet6 %v: need a canonical IPv6 prefix", t.Subnet6)
+	}
+	return noDuplicates("may_relay_for", t.MayRelayFor)
+}
+
+// Node status and datapath values.
+const (
+	NodeActive      = "active"
+	NodeDisabled    = "disabled"
+	NodeQuarantined = "quarantined"
+
+	DatapathKernel    = "kernel"
+	DatapathUserspace = "userspace"
+)
+
+// Node is an enrolled machine.
+type Node struct {
+	ID            string     `json:"id"`
+	OwnerUserID   string     `json:"owner_user_id"`
+	TrancheID     string     `json:"tranche_id"`
+	Name          string     `json:"name"` // unique mesh-wide
+	MeshIP4       netip.Addr `json:"mesh_ip4"`
+	MeshIP6       netip.Addr `json:"mesh_ip6,omitzero"`
+	OS            string     `json:"os,omitempty"`
+	Arch          string     `json:"arch,omitempty"`
+	Datapath      string     `json:"datapath,omitempty"`
+	ClientVersion string     `json:"client_version,omitempty"`
+	WGPublicKey   []byte     `json:"wg_pubkey"`           // 32 bytes
+	MLKEMStatic   []byte     `json:"mlkem_static_pubkey"` // ML-KEM-768 encapsulation key
+	CertSerial    string     `json:"node_cert_serial,omitempty"`
+	// RestrictScope optionally narrows what the node may reach; it can
+	// never widen the owner's scope. Its format is defined with policy
+	// (milestone 7); an empty value means no extra restriction.
+	RestrictScope string    `json:"restrict_scope,omitempty"`
+	KeyExpiresAt  time.Time `json:"key_expires_at"`
+	LastSeen      time.Time `json:"last_seen,omitzero"`
+	Status        string    `json:"status"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// MLKEM768PublicKeySize is the size of an ML-KEM-768 encapsulation key.
+const MLKEM768PublicKeySize = 1184
+
+// Validate checks the node on its own.
+func (n *Node) Validate() error {
+	if err := validate.Label(n.Name); err != nil {
+		return fmt.Errorf("node %w", err)
+	}
+	switch {
+	case n.OwnerUserID == "":
+		return errors.New("every node needs an owner")
+	case n.TrancheID == "":
+		return errors.New("every node needs a tranche")
+	case !n.MeshIP4.Is4():
+		return fmt.Errorf("mesh_ip4 %v is not IPv4", n.MeshIP4)
+	case n.MeshIP6.IsValid() && !n.MeshIP6.Is6():
+		return fmt.Errorf("mesh_ip6 %v is not IPv6", n.MeshIP6)
+	case len(n.WGPublicKey) != 32:
+		return errors.New("wg_pubkey must be 32 bytes")
+	case len(n.MLKEMStatic) != MLKEM768PublicKeySize:
+		return fmt.Errorf("mlkem_static_pubkey must be %d bytes", MLKEM768PublicKeySize)
+	case n.KeyExpiresAt.IsZero():
+		return errors.New("key_expires_at is required")
+	}
+	switch n.Status {
+	case NodeActive, NodeDisabled, NodeQuarantined:
+	default:
+		return fmt.Errorf("status %q: want active, disabled or quarantined", n.Status)
+	}
+	switch n.Datapath {
+	case "", DatapathKernel, DatapathUserspace:
+	default:
+		return fmt.Errorf("datapath %q: want kernel or userspace", n.Datapath)
+	}
+	return nil
+}
+
+// PortRange is an inclusive range of ports for one protocol.
+type PortRange struct {
+	Proto string `json:"proto"` // tcp | udp
+	From  uint16 `json:"from"`
+	To    uint16 `json:"to"`
+}
+
+// Validate checks the range.
+func (p PortRange) Validate() error {
+	if p.Proto != "tcp" && p.Proto != "udp" {
+		return fmt.Errorf("proto %q: want tcp or udp", p.Proto)
+	}
+	if p.From == 0 || p.To < p.From {
+		return fmt.Errorf("port range %d-%d is invalid", p.From, p.To)
+	}
+	return nil
+}
+
+// Limits on standing exceptions to the tranche ceiling (spec §3c, §3e).
+const (
+	MaxPinholeLifetime = 90 * 24 * time.Hour
+	MaxRouteReview     = 180 * 24 * time.Hour
+)
+
+// Pinhole lets a less-trusted source open connections to one node, for a
+// limited time, with a written reason.
+type Pinhole struct {
+	ID            string      `json:"id"`
+	FromNodeID    string      `json:"from_node_id,omitempty"`    // exactly one of
+	FromTrancheID string      `json:"from_tranche_id,omitempty"` // these two
+	ToNodeID      string      `json:"to_node_id"`
+	Ports         []PortRange `json:"ports"`
+	Reason        string      `json:"reason"`
+	CreatedBy     string      `json:"created_by"` // user id
+	CreatedAt     time.Time   `json:"created_at"`
+	// RenewedAt is set by each renewal (a fresh step-up action); the 90-day
+	// limit counts from the later of CreatedAt and RenewedAt.
+	RenewedAt time.Time `json:"renewed_at,omitzero"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// Validate checks the pinhole on its own.
+func (p *Pinhole) Validate() error {
+	if (p.FromNodeID == "") == (p.FromTrancheID == "") {
+		return errors.New("a pinhole needs exactly one source: a node or a tranche")
+	}
+	if p.ToNodeID == "" || p.CreatedBy == "" {
+		return errors.New("a pinhole needs a destination node and a creator")
+	}
+	if len(p.Reason) < 3 {
+		return errors.New("a pinhole needs a written reason")
+	}
+	if len(p.Ports) == 0 {
+		return errors.New("a pinhole needs at least one port range")
+	}
+	for _, r := range p.Ports {
+		if err := r.Validate(); err != nil {
+			return err
+		}
+	}
+	life := p.ExpiresAt.Sub(later(p.CreatedAt, p.RenewedAt))
+	if life <= 0 || life > MaxPinholeLifetime {
+		return fmt.Errorf("pinhole lifetime %v: must be positive and at most 90 days", life)
+	}
+	return nil
+}
+
+// Route access modes.
+const (
+	AccessPublic = "public"
+	AccessUser   = "user"
+	AccessMesh   = "mesh"
+)
+
+// Route status values.
+const (
+	RouteActive   = "active"
+	RouteDisabled = "disabled"
+)
+
+// Route publishes one mesh service through zeropoint (spec §3e).
+type Route struct {
+	ID             string    `json:"id"`
+	Host           string    `json:"host"`                      // label under gate_domain
+	GateNodeID     string    `json:"gate_node_id,omitempty"`    // exactly one of
+	GateTrancheID  string    `json:"gate_tranche_id,omitempty"` // these two
+	TargetNodeID   string    `json:"target_node_id"`
+	TargetPort     uint16    `json:"target_port"`
+	UpstreamScheme string    `json:"upstream_scheme"` // http | https
+	Access         string    `json:"access"`
+	AllowedUsers   []string  `json:"allowed_users,omitempty"`
+	AllowedGroups  []string  `json:"allowed_groups,omitempty"`
+	Paths          []string  `json:"paths"`
+	Methods        []string  `json:"methods,omitempty"`
+	BodyLimit      int64     `json:"body_limit,omitempty"`
+	Rate           string    `json:"rate,omitempty"`
+	Jail           string    `json:"jail,omitempty"`
+	Geo            string    `json:"geo,omitempty"`
+	DenyAnonymizer bool      `json:"deny_anonymizers,omitempty"`
+	ReviewAt       time.Time `json:"review_at"`
+	CreatedBy      string    `json:"created_by"`
+	CreatedAt      time.Time `json:"created_at"`
+	// RenewedAt is set by each renewal; the 180-day limit counts from the
+	// later of CreatedAt and RenewedAt.
+	RenewedAt time.Time `json:"renewed_at,omitzero"`
+	Status    string    `json:"status"`
+}
+
+// Validate checks the route on its own.
+func (r *Route) Validate() error {
+	if err := validate.Label(r.Host); err != nil {
+		return fmt.Errorf("route %w", err)
+	}
+	if (r.GateNodeID == "") == (r.GateTrancheID == "") {
+		return errors.New("a route needs exactly one gate: a zeropoint node or the gate tranche")
+	}
+	if r.TargetNodeID == "" || r.TargetPort == 0 || r.CreatedBy == "" {
+		return errors.New("a route needs a target node, a target port and a creator")
+	}
+	if r.UpstreamScheme != "http" && r.UpstreamScheme != "https" {
+		return fmt.Errorf("upstream_scheme %q: want http or https", r.UpstreamScheme)
+	}
+	switch r.Access {
+	case AccessPublic:
+		if len(r.AllowedUsers)+len(r.AllowedGroups) > 0 {
+			return errors.New("public routes take no user or group list")
+		}
+	case AccessUser, AccessMesh:
+		if len(r.AllowedUsers)+len(r.AllowedGroups) == 0 {
+			return fmt.Errorf("%s routes need at least one allowed user or group", r.Access)
+		}
+	default:
+		return fmt.Errorf("access %q: want public, user or mesh", r.Access)
+	}
+	if len(r.Paths) == 0 {
+		return errors.New("a route with no paths serves nothing; list at least one path prefix")
+	}
+	for _, p := range r.Paths {
+		if len(p) == 0 || p[0] != '/' {
+			return fmt.Errorf("path %q must start with /", p)
+		}
+	}
+	if r.BodyLimit < 0 {
+		return errors.New("body_limit must not be negative")
+	}
+	if r.Status != RouteActive && r.Status != RouteDisabled {
+		return fmt.Errorf("status %q: want active or disabled", r.Status)
+	}
+	review := r.ReviewAt.Sub(later(r.CreatedAt, r.RenewedAt))
+	if review <= 0 || review > MaxRouteReview {
+		return fmt.Errorf("route review date %v after creation or renewal: must be positive and at most 180 days", review)
+	}
+	return noDuplicates("allowed_users", r.AllowedUsers)
+}
+
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+func noDuplicates(field string, l []string) error {
+	seen := map[string]bool{}
+	for _, v := range l {
+		if v == "" {
+			return fmt.Errorf("%s contains an empty id", field)
+		}
+		if seen[v] {
+			return fmt.Errorf("%s lists %q twice", field, v)
+		}
+		seen[v] = true
+	}
+	return nil
+}

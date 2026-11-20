@@ -6,7 +6,8 @@
 #   scripts/test.sh quick    policy checks, vet, unit tests (root + core/xref)
 #   scripts/test.sh full     quick + race detector, short fuzzing of every
 #                            target, kernel WireGuard interop (Docker), OpenSSH
-#                            certificate interop (Docker), browser e2e
+#                            certificate interop (Docker), mesh and NAT/relay
+#                            end to end (Docker), browser e2e
 #   scripts/test.sh remote   cross-compiled test binaries on the other hosts:
 #                            mini-companion (Amazon Linux 2023 arm64: unit tests
 #                            + native kernel WireGuard interop) and public
@@ -111,6 +112,9 @@ full() {
 	log "mesh: coordinator + 3 nodes (kernel and userspace) in Docker"
 	filtered '^(ok |FAIL|mesh:)' test/mesh/run.sh
 	note "mesh end to end: enrollment, PQ PSKs, tranche ceiling, quarantine"
+	log "NAT traversal + relays: routers with real NATs, two relays, 7 nodes in Docker"
+	filtered '^(ok |FAIL|nat:)' test/nat/run.sh
+	note "NAT/relay end to end: direct, relayed (UDP and TLS), cap failover, tickets, denylist, relay -> direct upgrade"
 	log "browser e2e (headless Chromium, virtual authenticator)"
 	server/web/e2e/run.sh
 	note "browser e2e"

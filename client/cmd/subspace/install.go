@@ -32,7 +32,10 @@ AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 LimitCORE=0
 ProtectHome=true
 ProtectSystem=full
-ReadWritePaths=/var/lib/subspace /run /var/run
+# systemd creates /var/lib/subspace (0700) before start.
+StateDirectory=subspace
+StateDirectoryMode=0700
+ReadWritePaths=/run /var/run
 
 [Install]
 WantedBy=multi-user.target

@@ -34,6 +34,7 @@ type Response struct {
 	Name    string               `json:"name,omitempty"`
 	SSH     *api.SSHCertResponse `json:"ssh,omitempty"`
 	SSHHost *api.SSHHostResponse `json:"ssh_host,omitempty"`
+	Gate    *api.GateConfig      `json:"gate,omitempty"`
 }
 
 func (d *Daemon) serve(l net.Listener) {
@@ -82,6 +83,12 @@ func (d *Daemon) serve(l net.Listener) {
 				} else {
 					resp.SSH, err = d.SSHCert(*req.SSH)
 				}
+				if err != nil {
+					resp.Error = err.Error()
+				}
+			case "gate":
+				var err error
+				resp.Gate, err = d.GateConfig()
 				if err != nil {
 					resp.Error = err.Error()
 				}

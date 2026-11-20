@@ -213,6 +213,7 @@ type Authority struct {
 	rootCert *x509.Certificate
 	rootPool *x509.CertPool
 	identity ed25519.PrivateKey
+	route    ed25519.PrivateKey // signs zeropoint user assertions
 
 	mu    sync.RWMutex
 	inter map[string][]*intermediate // tranche id -> newest first
@@ -249,6 +250,12 @@ func NewAuthority(k *KEK, keys []Key) (*Authority, error) {
 			if err := a.addIntermediate(key); err != nil {
 				return nil, err
 			}
+		case PurposeRouteAssert:
+			s, err := unsealSigner(k, key)
+			if err != nil {
+				return nil, err
+			}
+			a.route = s.(ed25519.PrivateKey)
 		case PurposeSSHUserCA, PurposeSSHHostCA:
 			s, err := unsealSigner(k, key)
 			if err != nil {
@@ -280,9 +287,17 @@ func (a *Authority) addIntermediate(key *Key) error {
 	return nil
 }
 
-// AddKey makes a newly stored key (intermediate, SSH CA) usable.
+// AddKey makes a newly stored key (intermediate, SSH CA, route key) usable.
 func (a *Authority) AddKey(key *Key) error {
 	switch key.Purpose {
+	case PurposeRouteAssert:
+		s, err := unsealSigner(a.kek, key)
+		if err != nil {
+			return err
+		}
+		a.mu.Lock()
+		a.route = s.(ed25519.PrivateKey)
+		a.mu.Unlock()
 	case PurposeIntermediate:
 		return a.addIntermediate(key)
 	case PurposeSSHUserCA, PurposeSSHHostCA:
@@ -439,4 +454,11 @@ func (a *Authority) VerifyNode(chain []*x509.Certificate, now time.Time) (api.No
 	}
 	id, err := api.ParseIdentity(chain[0])
 	return id, chain[0], err
+}
+
+// RouteKey returns the zeropoint assertion key (nil if not created yet).
+func (a *Authority) RouteKey() ed25519.PrivateKey {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.route
 }

@@ -1,0 +1,746 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package netlink
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strconv"
+)
+
+// nf_tables netlink API (linux/netfilter/nf_tables.h). Integer attribute
+// payloads are big endian unless noted.
+const (
+	nftMsgNewTable   = 0
+	nftMsgGetTable   = 1
+	nftMsgDelTable   = 2
+	nftMsgNewChain   = 3
+	nftMsgNewRule    = 6
+	nftMsgNewSet     = 9
+	nftMsgNewSetElem = 12
+	nftMsgDelSetElem = 14
+
+	nftaTableName = 1
+
+	nftaChainTable  = 1
+	nftaChainName   = 3
+	nftaChainHook   = 4
+	nftaChainPolicy = 5
+	nftaChainType   = 7
+	nftaHookHooknum = 1
+	nftaHookPrio    = 2
+
+	nftaRuleTable = 1
+	nftaRuleChain = 2
+	nftaRuleExprs = 4
+	nftaListElem  = 1
+	nftaExprName  = 1
+	nftaExprData  = 2
+
+	nftaSetTable   = 1
+	nftaSetName    = 2
+	nftaSetFlags   = 3
+	nftaSetKeyType = 4
+	nftaSetKeyLen  = 5
+	nftaSetID      = 10
+
+	nftSetAnonymous = 0x1
+	nftSetConstant  = 0x2
+	nftSetInterval  = 0x4
+
+	nftaSetElemListTable  = 1
+	nftaSetElemListSet    = 2
+	nftaSetElemListElems  = 3
+	nftaSetElemListSetID  = 4
+	nftaSetElemKey        = 1
+	nftaSetElemFlags      = 3
+	nftSetElemIntervalEnd = 1
+
+	nftaDataValue    = 1
+	nftaDataVerdict  = 2
+	nftaVerdictCode  = 1
+	nftaVerdictChain = 2
+
+	nftaMetaDreg   = 1
+	nftaMetaKey    = 2
+	nftMetaNFProto = 15
+	nftMetaL4Proto = 16
+	nftMetaIifname = 6
+
+	nftaCmpSreg = 1
+	nftaCmpOp   = 2
+	nftaCmpData = 3
+	nftCmpEq    = 0
+	nftCmpNeq   = 1
+
+	nftaPayloadDreg     = 1
+	nftaPayloadBase     = 2
+	nftaPayloadOffset   = 3
+	nftaPayloadLen      = 4
+	nftPayloadNetwork   = 1
+	nftPayloadTransport = 2
+
+	nftaCtDreg = 1
+	nftaCtKey  = 2
+	nftCtState = 0
+
+	nftaBitwiseSreg = 1
+	nftaBitwiseDreg = 2
+	nftaBitwiseLen  = 3
+	nftaBitwiseMask = 4
+	nftaBitwiseXor  = 5
+
+	nftaLookupSet   = 1
+	nftaLookupSreg  = 2
+	nftaLookupSetID = 4
+
+	nftaImmediateDreg = 1
+	nftaImmediateData = 2
+
+	nftRegVerdict = 0
+	nftReg1       = 1
+
+	nfDrop   = 0
+	nfAccept = 1
+	nftJump  = 0xfffffffd // NFT_JUMP (-3)
+
+	nfInetLocalIn = 1
+	nfInetForward = 2
+
+	ctStateInvalid     = 1
+	ctStateEstablished = 2
+	ctStateRelated     = 4
+
+	// nft(8) data types, recorded in the set so nft can print elements.
+	nftTypeIPAddr      = 7
+	nftTypeIP6Addr     = 8
+	nftTypeInetService = 13
+
+	ifnamsiz       = 16
+	maxNameLen     = 64
+	setElemsPerMsg = 512
+
+	chainInput   = "input"
+	chainForward = "forward"
+	chainMesh    = "mesh"
+)
+
+// Family selects the address family of a source set.
+type Family uint8
+
+const (
+	IPv4 Family = 4
+	IPv6 Family = 6
+)
+
+// IP protocol numbers for Allow.Proto.
+const (
+	ProtoICMP   uint8 = 1
+	ProtoTCP    uint8 = 6
+	ProtoUDP    uint8 = 17
+	ProtoICMPv6 uint8 = 58
+	ProtoSCTP   uint8 = 132
+)
+
+// PortRange is an inclusive destination port range; a single port has
+// From == To.
+type PortRange struct{ From, To uint16 }
+
+// Set is a named set of source prefixes (an nftables interval set of type
+// ipv4_addr or ipv6_addr). Overlapping and adjacent prefixes are merged.
+type Set struct {
+	Name     string
+	Family   Family
+	Prefixes []netip.Prefix
+}
+
+// Allow permits new connections. Every non-empty field must match.
+type Allow struct {
+	// Source names a Set in the same TableSpec; empty means any source.
+	Source string
+	// Proto is the layer 4 protocol (ProtoTCP, ...); 0 means any, in
+	// which case Ports must be empty.
+	Proto uint8
+	// Ports restricts destination ports (TCP, UDP and SCTP only); empty
+	// means every port.
+	Ports []PortRange
+}
+
+// TableSpec is the complete destination-side policy for traffic that
+// arrives on one interface (docs/spec.md §3c, §4). ApplyTable compiles it
+// to an inet table with:
+//
+//	chain input   { type filter hook input priority P; policy accept; iifname IF jump mesh }
+//	chain forward { type filter hook forward priority P; policy accept; iifname IF jump mesh }
+//	chain mesh {
+//		ct state established,related accept
+//		ct state invalid drop
+//		<one rule per Allow> accept
+//		counter drop
+//	}
+//
+// Traffic on other interfaces is never affected (base chain policy is
+// accept). Note that a drop in any other table still wins over an accept
+// here.
+type TableSpec struct {
+	Interface string // the subspace interface, e.g. "subspace0"
+	Priority  int32  // base chain priority; 0 is nft's "filter"
+	Sets      []Set
+	Allow     []Allow
+}
+
+func validName(kind, s string) error {
+	if s == "" || len(s) > maxNameLen {
+		return fmt.Errorf("netlink: invalid %s name %q", kind, s)
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || i > 0 && c >= '0' && c <= '9'
+		if !ok {
+			return fmt.Errorf("netlink: invalid %s name %q (letters, digits, underscore)", kind, s)
+		}
+	}
+	return nil
+}
+
+func (s *Set) keyLen() int {
+	if s.Family == IPv6 {
+		return 16
+	}
+	return 4
+}
+
+func validateSpec(name string, spec *TableSpec) error {
+	if err := validName("table", name); err != nil {
+		return err
+	}
+	if err := validIfname(spec.Interface); err != nil {
+		return err
+	}
+	sets := map[string]*Set{}
+	for i := range spec.Sets {
+		s := &spec.Sets[i]
+		if err := validName("set", s.Name); err != nil {
+			return err
+		}
+		if len(s.Name) >= 2 && s.Name[:2] == "__" {
+			return fmt.Errorf("netlink: set name %q is reserved", s.Name)
+		}
+		if sets[s.Name] != nil {
+			return fmt.Errorf("netlink: duplicate set %q", s.Name)
+		}
+		if s.Family != IPv4 && s.Family != IPv6 {
+			return fmt.Errorf("netlink: set %q: family must be IPv4 or IPv6", s.Name)
+		}
+		if err := checkPrefixes(s.Family, s.Prefixes); err != nil {
+			return fmt.Errorf("netlink: set %q: %w", s.Name, err)
+		}
+		sets[s.Name] = s
+	}
+	for i, a := range spec.Allow {
+		if a.Source != "" && sets[a.Source] == nil {
+			return fmt.Errorf("netlink: allow rule %d: unknown set %q", i, a.Source)
+		}
+		if len(a.Ports) > 0 && a.Proto != ProtoTCP && a.Proto != ProtoUDP && a.Proto != ProtoSCTP {
+			return fmt.Errorf("netlink: allow rule %d: ports need protocol TCP, UDP or SCTP", i)
+		}
+		for _, p := range a.Ports {
+			if p.From > p.To {
+				return fmt.Errorf("netlink: allow rule %d: bad port range %d-%d", i, p.From, p.To)
+			}
+		}
+	}
+	return nil
+}
+
+func checkPrefixes(f Family, ps []netip.Prefix) error {
+	for _, p := range ps {
+		if _, err := validPrefix(p); err != nil {
+			return err
+		}
+		if (f == IPv4) != p.Addr().Is4() {
+			return fmt.Errorf("prefix %v does not match the set family", p)
+		}
+	}
+	return nil
+}
+
+// interval is an inclusive range of big-endian keys of equal length.
+type interval struct{ lo, hi []byte }
+
+func prefixInterval(p netip.Prefix) interval {
+	p = p.Masked()
+	lo := p.Addr().AsSlice()
+	hi := slices.Clone(lo)
+	for i := p.Bits(); i < len(hi)*8; i++ {
+		hi[i/8] |= 0x80 >> (i % 8)
+	}
+	return interval{lo, hi}
+}
+
+func portInterval(r PortRange) interval {
+	return interval{
+		binary.BigEndian.AppendUint16(nil, r.From),
+		binary.BigEndian.AppendUint16(nil, r.To),
+	}
+}
+
+// inc returns b+1 and whether it overflowed.
+func inc(b []byte) ([]byte, bool) {
+	out := slices.Clone(b)
+	for i := len(out) - 1; i >= 0; i-- {
+		out[i]++
+		if out[i] != 0 {
+			return out, false
+		}
+	}
+	return out, true
+}
+
+// mergeIntervals sorts and merges overlapping and adjacent intervals.
+func mergeIntervals(iv []interval) []interval {
+	iv = slices.Clone(iv)
+	slices.SortFunc(iv, func(a, b interval) int { return bytes.Compare(a.lo, b.lo) })
+	var out []interval
+	for _, x := range iv {
+		if n := len(out); n > 0 {
+			last := &out[n-1]
+			next, ovf := inc(last.hi)
+			if ovf || bytes.Compare(x.lo, next) <= 0 {
+				if bytes.Compare(x.hi, last.hi) > 0 {
+					last.hi = x.hi
+				}
+				continue
+			}
+		}
+		out = append(out, interval{x.lo, x.hi})
+	}
+	return out
+}
+
+// setElem is one element of an interval set as the kernel stores it: the
+// start of a range, or the first key after it (flagged INTERVAL_END).
+type setElem struct {
+	key []byte
+	end bool
+}
+
+// intervalElems encodes merged intervals as start/end elements. A range
+// that reaches the top of the key space has no end element, as in nft(8).
+func intervalElems(iv []interval) []setElem {
+	var out []setElem
+	for _, x := range iv {
+		out = append(out, setElem{key: x.lo})
+		if next, ovf := inc(x.hi); !ovf {
+			out = append(out, setElem{key: next, end: true})
+		}
+	}
+	return out
+}
+
+// nftBuilder accumulates the messages of one batch.
+type nftBuilder struct {
+	table string
+	rs    []request
+	setID uint32
+}
+
+func (b *nftBuilder) msg(typ uint16, flags uint16, op string, fill func(e *encoder)) {
+	e := encoder{b: nfgenHeader(nfprotoInet, 0)}
+	fill(&e)
+	b.rs = append(b.rs, request{typ: nfnlSubsysNFTables<<8 | typ, flags: flags, data: e.b, op: op})
+}
+
+func (b *nftBuilder) addTable() {
+	b.msg(nftMsgNewTable, flagCreate, "add table inet "+b.table, func(e *encoder) {
+		e.str(nftaTableName, b.table)
+	})
+}
+
+func (b *nftBuilder) delTable() {
+	b.msg(nftMsgDelTable, 0, "delete table inet "+b.table, func(e *encoder) {
+		e.str(nftaTableName, b.table)
+	})
+}
+
+func (b *nftBuilder) baseChain(name string, hook uint32, prio int32) {
+	b.msg(nftMsgNewChain, flagCreate, "add chain "+name, func(e *encoder) {
+		e.str(nftaChainTable, b.table)
+		e.str(nftaChainName, name)
+		h := e.nest(nftaChainHook)
+		e.be32(nftaHookHooknum, hook)
+		e.be32(nftaHookPrio, uint32(prio))
+		e.end(h)
+		e.be32(nftaChainPolicy, nfAccept)
+		e.str(nftaChainType, "filter")
+	})
+}
+
+func (b *nftBuilder) regularChain(name string) {
+	b.msg(nftMsgNewChain, flagCreate, "add chain "+name, func(e *encoder) {
+		e.str(nftaChainTable, b.table)
+		e.str(nftaChainName, name)
+	})
+}
+
+// newSet creates a set and returns its batch-local id.
+func (b *nftBuilder) newSet(name string, flags, keyType uint32, keyLen int) uint32 {
+	b.setID++
+	id := b.setID
+	b.msg(nftMsgNewSet, flagCreate, "add set "+name, func(e *encoder) {
+		e.str(nftaSetTable, b.table)
+		e.str(nftaSetName, name)
+		e.be32(nftaSetFlags, flags)
+		e.be32(nftaSetKeyType, keyType)
+		e.be32(nftaSetKeyLen, uint32(keyLen))
+		e.be32(nftaSetID, id)
+	})
+	return id
+}
+
+// setElems adds (or deletes) elements, split into messages so each
+// element list stays well below the 64 KiB attribute limit.
+func (b *nftBuilder) setElems(typ uint16, set string, id uint32, elems []setElem) {
+	op := "add elements to set " + set
+	flags := uint16(flagCreate)
+	if typ == nftMsgDelSetElem {
+		op, flags = "delete elements from set "+set, 0
+	}
+	for len(elems) > 0 {
+		chunk := elems[:min(len(elems), setElemsPerMsg)]
+		elems = elems[len(chunk):]
+		b.msg(typ, flags, op, func(e *encoder) {
+			e.str(nftaSetElemListTable, b.table)
+			e.str(nftaSetElemListSet, set)
+			if id != 0 {
+				e.be32(nftaSetElemListSetID, id)
+			}
+			l := e.nest(nftaSetElemListElems)
+			for _, el := range chunk {
+				n := e.nest(nftaListElem)
+				k := e.nest(nftaSetElemKey)
+				e.attr(nftaDataValue, el.key)
+				e.end(k)
+				if el.end {
+					e.be32(nftaSetElemFlags, nftSetElemIntervalEnd)
+				}
+				e.end(n)
+			}
+			e.end(l)
+		})
+	}
+}
+
+func (b *nftBuilder) rule(chain, op string, exprs func(x *exprList)) {
+	b.msg(nftMsgNewRule, flagCreate|0x800 /* NLM_F_APPEND */, op, func(e *encoder) {
+		e.str(nftaRuleTable, b.table)
+		e.str(nftaRuleChain, chain)
+		l := e.nest(nftaRuleExprs)
+		exprs(&exprList{e})
+		e.end(l)
+	})
+}
+
+// exprList writes rule expressions (NFTA_LIST_ELEM entries).
+type exprList struct{ e *encoder }
+
+func (x *exprList) expr(name string, data func(e *encoder)) {
+	e := x.e
+	l := e.nest(nftaListElem)
+	e.str(nftaExprName, name)
+	if data != nil {
+		d := e.nest(nftaExprData)
+		data(e)
+		e.end(d)
+	}
+	e.end(l)
+}
+
+func (x *exprList) meta(key uint32) {
+	x.expr("meta", func(e *encoder) {
+		e.be32(nftaMetaDreg, nftReg1)
+		e.be32(nftaMetaKey, key)
+	})
+}
+
+func (x *exprList) cmp(op uint32, data []byte) {
+	x.expr("cmp", func(e *encoder) {
+		e.be32(nftaCmpSreg, nftReg1)
+		e.be32(nftaCmpOp, op)
+		d := e.nest(nftaCmpData)
+		e.attr(nftaDataValue, data)
+		e.end(d)
+	})
+}
+
+func (x *exprList) payload(base, offset, length uint32) {
+	x.expr("payload", func(e *encoder) {
+		e.be32(nftaPayloadDreg, nftReg1)
+		e.be32(nftaPayloadBase, base)
+		e.be32(nftaPayloadOffset, offset)
+		e.be32(nftaPayloadLen, length)
+	})
+}
+
+// ctState matches when any of the given conntrack state bits is set.
+func (x *exprList) ctState(bits uint32) {
+	x.expr("ct", func(e *encoder) {
+		e.be32(nftaCtDreg, nftReg1)
+		e.be32(nftaCtKey, nftCtState)
+	})
+	x.expr("bitwise", func(e *encoder) {
+		e.be32(nftaBitwiseSreg, nftReg1)
+		e.be32(nftaBitwiseDreg, nftReg1)
+		e.be32(nftaBitwiseLen, 4)
+		m := e.nest(nftaBitwiseMask)
+		e.attr(nftaDataValue, ne.AppendUint32(nil, bits)) // ct state is host order
+		e.end(m)
+		z := e.nest(nftaBitwiseXor)
+		e.attr(nftaDataValue, make([]byte, 4))
+		e.end(z)
+	})
+	x.cmp(nftCmpNeq, make([]byte, 4))
+}
+
+func (x *exprList) lookup(set string, id uint32) {
+	x.expr("lookup", func(e *encoder) {
+		e.str(nftaLookupSet, set)
+		e.be32(nftaLookupSreg, nftReg1)
+		e.be32(nftaLookupSetID, id)
+	})
+}
+
+func (x *exprList) verdict(code uint32, chain string) {
+	x.expr("immediate", func(e *encoder) {
+		e.be32(nftaImmediateDreg, nftRegVerdict)
+		d := e.nest(nftaImmediateData)
+		v := e.nest(nftaDataVerdict)
+		e.be32(nftaVerdictCode, code)
+		if chain != "" {
+			e.str(nftaVerdictChain, chain)
+		}
+		e.end(v)
+		e.end(d)
+	})
+}
+
+func (x *exprList) counter() { x.expr("counter", nil) }
+
+func ifnameBytes(name string) []byte {
+	b := make([]byte, ifnamsiz)
+	copy(b, name)
+	return b
+}
+
+// applyTableRequests compiles spec into one batch: create-if-missing,
+// delete, recreate, so the kernel replaces the table atomically.
+func applyTableRequests(name string, spec *TableSpec) []request {
+	b := &nftBuilder{table: name}
+	b.addTable()
+	b.delTable()
+	b.addTable()
+
+	type setInfo struct {
+		id     uint32
+		family Family
+	}
+	sets := map[string]setInfo{}
+	for i := range spec.Sets {
+		s := &spec.Sets[i]
+		keyType := uint32(nftTypeIPAddr)
+		if s.Family == IPv6 {
+			keyType = nftTypeIP6Addr
+		}
+		id := b.newSet(s.Name, nftSetInterval, keyType, s.keyLen())
+		sets[s.Name] = setInfo{id, s.Family}
+		var iv []interval
+		for _, p := range s.Prefixes {
+			iv = append(iv, prefixInterval(p))
+		}
+		b.setElems(nftMsgNewSetElem, s.Name, id, intervalElems(mergeIntervals(iv)))
+	}
+
+	b.regularChain(chainMesh)
+	b.baseChain(chainInput, nfInetLocalIn, spec.Priority)
+	b.baseChain(chainForward, nfInetForward, spec.Priority)
+
+	b.rule(chainMesh, "add rule: ct state established,related accept", func(x *exprList) {
+		x.ctState(ctStateEstablished | ctStateRelated)
+		x.verdict(nfAccept, "")
+	})
+	b.rule(chainMesh, "add rule: ct state invalid drop", func(x *exprList) {
+		x.ctState(ctStateInvalid)
+		x.verdict(nfDrop, "")
+	})
+	for i, a := range spec.Allow {
+		// Ports: one port is a plain comparison, anything else an
+		// anonymous interval set (nft's "dport { 22, 80-90 }"); the full
+		// range needs no match at all.
+		var portSet uint32
+		var onePort []byte
+		if len(a.Ports) > 0 {
+			var iv []interval
+			for _, p := range a.Ports {
+				iv = append(iv, portInterval(p))
+			}
+			iv = mergeIntervals(iv)
+			switch {
+			case len(iv) == 1 && bytes.Equal(iv[0].lo, iv[0].hi):
+				onePort = iv[0].lo
+			case len(iv) == 1 && bytes.Equal(iv[0].lo, []byte{0, 0}) && bytes.Equal(iv[0].hi, []byte{0xff, 0xff}):
+			default:
+				portSet = b.newSet("__set%d", nftSetAnonymous|nftSetConstant|nftSetInterval, nftTypeInetService, 2)
+				b.setElems(nftMsgNewSetElem, "__set%d", portSet, intervalElems(iv))
+			}
+		}
+		b.rule(chainMesh, "add rule: allow "+strconv.Itoa(i), func(x *exprList) {
+			if a.Source != "" {
+				si := sets[a.Source]
+				if si.family == IPv4 {
+					x.meta(nftMetaNFProto)
+					x.cmp(nftCmpEq, []byte{nfprotoIPv4})
+					x.payload(nftPayloadNetwork, 12, 4)
+				} else {
+					x.meta(nftMetaNFProto)
+					x.cmp(nftCmpEq, []byte{nfprotoIPv6})
+					x.payload(nftPayloadNetwork, 8, 16)
+				}
+				x.lookup(a.Source, si.id)
+			}
+			if a.Proto != 0 {
+				x.meta(nftMetaL4Proto)
+				x.cmp(nftCmpEq, []byte{a.Proto})
+			}
+			if portSet != 0 || onePort != nil {
+				x.payload(nftPayloadTransport, 2, 2)
+			}
+			if portSet != 0 {
+				x.lookup("__set%d", portSet)
+			} else if onePort != nil {
+				x.cmp(nftCmpEq, onePort)
+			}
+			x.verdict(nfAccept, "")
+		})
+	}
+	b.rule(chainMesh, "add rule: counter drop", func(x *exprList) {
+		x.counter()
+		x.verdict(nfDrop, "")
+	})
+	for _, ch := range []string{chainInput, chainForward} {
+		b.rule(ch, "add rule: iifname "+spec.Interface+" jump "+chainMesh, func(x *exprList) {
+			x.meta(nftMetaIifname)
+			x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
+			x.verdict(nftJump, chainMesh)
+		})
+	}
+	return b.rs
+}
+
+func batchEnds() (begin, end request) {
+	h := nfgenHeader(familyUnspec, nfnlSubsysNFTables)
+	return request{typ: nfnlMsgBatchBegin, flags: flagRequest, data: h, op: "nftables batch"},
+		request{typ: nfnlMsgBatchEnd, flags: flagRequest, data: h, op: "nftables batch end"}
+}
+
+func (c *Client) nftBatch(rs []request) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.sock(protoNetfilter)
+	if err != nil {
+		return err
+	}
+	begin, end := batchEnds()
+	return s.batch(begin, end, rs)
+}
+
+// ApplyTable atomically replaces the inet table called name with the
+// policy in spec: one nftables transaction deletes the table if it exists
+// and creates it again, so packets see either the old or the new policy,
+// never a mix, and a failure leaves the old table in place. No other table
+// is touched.
+func (c *Client) ApplyTable(name string, spec TableSpec) error {
+	if err := validateSpec(name, &spec); err != nil {
+		return err
+	}
+	return c.nftBatch(applyTableRequests(name, &spec))
+}
+
+// DeleteTable deletes the inet table called name if it exists.
+func (c *Client) DeleteTable(name string) error {
+	if err := validName("table", name); err != nil {
+		return err
+	}
+	b := &nftBuilder{table: name}
+	b.addTable()
+	b.delTable()
+	return c.nftBatch(b.rs)
+}
+
+// Tables lists the names of the inet tables.
+func (c *Client) Tables() ([]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.sock(protoNetfilter)
+	if err != nil {
+		return nil, err
+	}
+	ms, err := s.dump(request{typ: nfnlSubsysNFTables<<8 | nftMsgGetTable, data: nfgenHeader(nfprotoInet, 0), op: "list tables"})
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, m := range ms {
+		if len(m.data) < nfgenHdrLen || m.data[0] != nfprotoInet {
+			continue
+		}
+		am, err := attrMap(m.data[nfgenHdrLen:])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, getStr(am, nftaTableName))
+	}
+	return out, nil
+}
+
+// AddSetElements adds prefixes to a source set of a table made by
+// ApplyTable. The prefixes are merged among themselves but must not
+// overlap or touch ranges already in the set (the kernel refuses with
+// EEXIST); ApplyTable is the general way to change policy.
+func (c *Client) AddSetElements(table, set string, prefixes []netip.Prefix) error {
+	return c.setElemOp(nftMsgNewSetElem, table, set, prefixes)
+}
+
+// DeleteSetElements removes prefixes from a source set. Each prefix (after
+// merging the list) must be exactly a range present in the set.
+func (c *Client) DeleteSetElements(table, set string, prefixes []netip.Prefix) error {
+	return c.setElemOp(nftMsgDelSetElem, table, set, prefixes)
+}
+
+func (c *Client) setElemOp(typ uint16, table, set string, prefixes []netip.Prefix) error {
+	if err := validName("table", table); err != nil {
+		return err
+	}
+	if err := validName("set", set); err != nil {
+		return err
+	}
+	if len(prefixes) == 0 {
+		return nil
+	}
+	f := IPv4
+	if !prefixes[0].Addr().Is4() {
+		f = IPv6
+	}
+	if err := checkPrefixes(f, prefixes); err != nil {
+		return fmt.Errorf("netlink: %w", err)
+	}
+	var iv []interval
+	for _, p := range prefixes {
+		iv = append(iv, prefixInterval(p))
+	}
+	b := &nftBuilder{table: table}
+	b.setElems(typ, set, 0, intervalElems(mergeIntervals(iv)))
+	return c.nftBatch(b.rs)
+}

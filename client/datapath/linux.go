@@ -7,11 +7,14 @@ package datapath
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
+	"reflect"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/team-mirae/subspace/client/filter"
 	"github.com/team-mirae/subspace/client/netlink"
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/wireguard"
@@ -78,9 +81,18 @@ type kernel struct {
 	net  *linuxNet
 	name string
 	port uint16
+	log  *slog.Logger
 
 	mu     sync.Mutex
 	routes map[netip.Prefix]bool
+
+	// The inbound policy's inputs (fmu): rules, the node's own address,
+	// and every source prefix ever configured for a peer in this session
+	// (conntrack entries from those are re-judged on policy changes).
+	fmu     sync.Mutex
+	rules   []api.InboundRule
+	local   netip.Addr
+	sources map[netip.Prefix]bool
 }
 
 func newKernel(nl *netlink.Client, o Options) (*kernel, error) {
@@ -100,7 +112,8 @@ func newKernel(nl *netlink.Client, o Options) (*kernel, error) {
 		nl.DeleteLink(o.Interface)
 		return nil, err
 	}
-	k := &kernel{nl: nl, net: &linuxNet{nl: nl}, name: o.Interface, port: o.Port, routes: map[netip.Prefix]bool{}}
+	k := &kernel{nl: nl, net: &linuxNet{nl: nl}, name: o.Interface, port: o.Port, log: o.Log, routes: map[netip.Prefix]bool{},
+		sources: map[netip.Prefix]bool{}}
 	if err := k.net.up(o.Interface); err != nil {
 		k.Close()
 		return nil, err
@@ -117,7 +130,24 @@ func (k *kernel) Kind() string      { return "kernel" }
 func (k *kernel) Interface() string { return k.name }
 func (k *kernel) Port() uint16      { return k.port }
 
-func (k *kernel) SetAddress(ip netip.Addr) error { return k.net.setAddress(k.name, ip) }
+// SetAddress assigns the mesh address and re-applies the inbound policy,
+// which admits new connections only to it.
+func (k *kernel) SetAddress(ip netip.Addr) error {
+	if err := k.net.setAddress(k.name, ip); err != nil {
+		return err
+	}
+	k.fmu.Lock()
+	defer k.fmu.Unlock()
+	old := k.local
+	k.local = ip
+	if err := k.applyLocked(); err != nil {
+		return err
+	}
+	if old.IsValid() && old != ip {
+		k.flushLocked(func(f netlink.Flow) bool { return f.Dst.Addr() == old })
+	}
+	return nil
+}
 
 func (k *kernel) SetEndpoint(peer wireguard.PublicKey, ep netip.AddrPort) error {
 	return k.nl.ConfigureDevice(k.name, netlink.DeviceConfig{Peers: []netlink.PeerConfig{
@@ -164,6 +194,11 @@ func (k *kernel) SetPeers(peers []Peer) error {
 			return err
 		}
 	}
+	k.fmu.Lock()
+	for p := range want {
+		k.sources[p] = true
+	}
+	k.fmu.Unlock()
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	for p := range want {
@@ -189,9 +224,57 @@ func (k *kernel) SetPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, _ 
 	return k.nl.SetPresharedKey(k.name, netlink.Key(peer), netlink.Key(psk))
 }
 
+// SetInbound replaces the nftables policy and, if the rules changed, cuts
+// the connections peers opened that the new rules no longer allow:
+// otherwise conntrack's "established" would keep them passing.
 func (k *kernel) SetInbound(rules []api.InboundRule) error {
+	k.fmu.Lock()
+	defer k.fmu.Unlock()
+	changed := !reflect.DeepEqual(k.rules, rules)
+	k.rules = rules
+	if err := k.applyLocked(); err != nil {
+		return err
+	}
+	if changed && k.local.IsValid() {
+		return k.flushLocked(func(f netlink.Flow) bool {
+			return f.Dst.Addr() == k.local && !filter.Allows(rules, f.Proto, f.Src.Addr(), f.Dst.Port())
+		})
+	}
+	return nil
+}
+
+// flushLocked deletes conntrack entries opened from a mesh source (a
+// prefix some peer has had) that match. k.fmu is held.
+func (k *kernel) flushLocked(match func(netlink.Flow) bool) error {
+	n, err := k.nl.DeleteConntrack(func(f netlink.Flow) bool {
+		src := f.Src.Addr()
+		if src == k.local {
+			return false
+		}
+		for p := range k.sources {
+			if p.Contains(src) {
+				return match(f)
+			}
+		}
+		return false
+	})
+	if n > 0 && k.log != nil {
+		k.log.Info("cut connections the inbound policy no longer allows", "count", n)
+	}
+	if err != nil {
+		return fmt.Errorf("conntrack: %w", err)
+	}
+	return nil
+}
+
+// applyLocked installs the nftables policy for k.rules and k.local. k.fmu
+// is held.
+func (k *kernel) applyLocked() error {
 	spec := netlink.TableSpec{Interface: k.name}
-	for i, r := range rules {
+	if k.local.IsValid() {
+		spec.Local = []netip.Addr{k.local}
+	}
+	for i, r := range k.rules {
 		v4 := netlink.Set{Name: fmt.Sprintf("r%d4", i), Family: netlink.IPv4}
 		v6 := netlink.Set{Name: fmt.Sprintf("r%d6", i), Family: netlink.IPv6}
 		for _, s := range r.Sources {

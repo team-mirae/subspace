@@ -129,6 +129,14 @@ func cmdDoctor(args []string) error {
 		} else {
 			warn("mesh DNS not running")
 		}
+		switch in := st.SSHServer; {
+		case in.State == "running" && time.Until(in.CertUntil) < 3*24*time.Hour:
+			warn("%s; host certificate renewal is overdue", sshServerLine(in))
+		case in.State == "running", in.State == "off":
+			ok("%s", sshServerLine(in))
+		default:
+			bad("%s", sshServerLine(in))
+		}
 	}
 
 	fmt.Println("\nplatform")

@@ -55,6 +55,7 @@ type nodeState struct {
 	Public    netip.Addr // the address the node's last sync came from
 	WGPort    uint16
 	PQPort    uint16
+	SSHPort   uint16
 	LastSeen  time.Time
 	Version   string
 	Datapath  string
@@ -272,7 +273,7 @@ func (c *Coordinator) updateState(nodeID string, st nodeState) {
 	c.dynMu.Lock()
 	defer c.dynMu.Unlock()
 	old := c.dyn[nodeID]
-	changed := old == nil || !slices.Equal(old.Endpoints, st.Endpoints) || old.Public != st.Public || old.WGPort != st.WGPort || old.PQPort != st.PQPort
+	changed := old == nil || !slices.Equal(old.Endpoints, st.Endpoints) || old.Public != st.Public || old.WGPort != st.WGPort || old.PQPort != st.PQPort || old.SSHPort != st.SSHPort
 	c.dyn[nodeID] = &st
 	if changed {
 		c.dynVersion++

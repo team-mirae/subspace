@@ -92,6 +92,19 @@ func (d *Daemon) serve(l net.Listener) {
 				if err != nil {
 					resp.Error = err.Error()
 				}
+			case "sshserver":
+				var err error
+				switch req.Name {
+				case "on", "off":
+					resp.Status, err = d.SetSSHServer(req.Name == "on")
+				case "", "status":
+					resp.Status = d.Status()
+				default:
+					err = errors.New("ssh server: want on, off or status")
+				}
+				if err != nil {
+					resp.Error = err.Error()
+				}
 			case "sshhost":
 				var err error
 				resp.SSHHost, err = d.SSHHostCert(req.Key)

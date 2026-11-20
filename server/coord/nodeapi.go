@@ -150,7 +150,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
-	st := nodeState{WGPort: req.WGPort, PQPort: req.PQPort, LastSeen: c.Now(), Version: req.ClientVersion, Datapath: req.Datapath}
+	st := nodeState{WGPort: req.WGPort, PQPort: req.PQPort, SSHPort: req.SSHPort, LastSeen: c.Now(), Version: req.ClientVersion, Datapath: req.Datapath}
 	// Candidates: what the node reports, plus the public address we see
 	// (with its WireGuard port; correct behind 1:1 NAT such as EC2 public IPs).
 	seen := map[netip.AddrPort]bool{}

@@ -96,14 +96,18 @@ type EnrollResult struct {
 
 // SyncRequest is a node's long-poll for its network map.
 type SyncRequest struct {
-	KnownVersion  uint64           `json:"known_version"`
-	Endpoints     []netip.AddrPort `json:"endpoints,omitempty"` // local candidates
-	WGPort        uint16           `json:"wg_port"`
-	PQPort        uint16           `json:"pq_port"`
-	ClientVersion string           `json:"client_version"`
-	Datapath      string           `json:"datapath"`
-	OS            string           `json:"os"`
-	Arch          string           `json:"arch"`
+	KnownVersion uint64           `json:"known_version"`
+	Endpoints    []netip.AddrPort `json:"endpoints,omitempty"` // local candidates
+	WGPort       uint16           `json:"wg_port"`
+	PQPort       uint16           `json:"pq_port"`
+	// SSHPort is the port of the daemon's managed sshd on the mesh address
+	// (0: not running). SSH is authorized as tcp/22; the coordinator maps
+	// grants of tcp/22 onto this port.
+	SSHPort       uint16 `json:"ssh_port,omitempty"`
+	ClientVersion string `json:"client_version"`
+	Datapath      string `json:"datapath"`
+	OS            string `json:"os"`
+	Arch          string `json:"arch"`
 }
 
 // SignedNetMap carries a NetMap and the coordinator's signature over it.
@@ -193,6 +197,7 @@ type Peer struct {
 	MeshIP6     netip.Addr       `json:"mesh_ip6,omitzero"`
 	Endpoints   []netip.AddrPort `json:"endpoints,omitempty"`
 	PQPort      uint16           `json:"pq_port"`
+	SSHPort     uint16           `json:"ssh_port,omitempty"` // managed sshd, if running
 	// MayOpen is true when this node may open connections to the peer;
 	// false means the peer is configured only so replies can flow.
 	MayOpen bool `json:"may_open"`
@@ -289,6 +294,7 @@ type SSHCertResponse struct {
 	KnownHosts  string    `json:"known_hosts,omitempty"` // @cert-authority line for the target tranche
 	FQDN        string    `json:"fqdn,omitempty"`
 	Address     string    `json:"address,omitempty"`
+	Port        uint16    `json:"port,omitempty"` // target's managed sshd; 0 means the system sshd on 22
 	ValidBefore time.Time `json:"valid_before,omitzero"`
 	ApproveURL  string    `json:"approve_url,omitempty"`
 	Approval    string    `json:"approval,omitempty"`

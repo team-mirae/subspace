@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/client/daemon"
+	"github.com/team-mirae/subspace/client/sshd"
 	"github.com/team-mirae/subspace/client/state"
 	"github.com/team-mirae/subspace/core"
 )
@@ -34,7 +35,8 @@ func usage() {
   trust install|uninstall                        (root) trust the mesh root CA system-wide
   doctor                                         check the platform, datapath, DNS, firewalls, clock
   ssh [user@]node [ssh args]                     log in with a 5-minute certificate (no TOFU)
-  ssh setup-host [--mesh-only]                   (root) host certificate + trust the tranche user CA
+  ssh server on|off|status                       the built-in mesh sshd (on by default)
+  ssh setup-host [--mesh-only]                   (root) use the system sshd instead (edits its config)
   daemon                                         run the daemon in the foreground
   install / uninstall                            (root) install the system service
   version
@@ -213,6 +215,7 @@ func printStatus(st daemon.Status) {
 			}
 		}
 		fmt.Printf("%d peers, %d with a live session\n", len(st.Peers), up)
+		fmt.Println(sshServerLine(st.SSHServer))
 		if st.Quarantined {
 			fmt.Println("QUARANTINED: only the coordinator is reachable")
 		}
@@ -234,4 +237,17 @@ func printPeers(st daemon.Status) {
 			ago(p.LastHandshake), ago(p.PQEstablished), p.RxBytes, p.TxBytes)
 	}
 	tw.Flush()
+}
+
+func sshServerLine(in sshd.Info) string {
+	switch in.State {
+	case "running":
+		return fmt.Sprintf("ssh server on %s port %d (host certificate until %s)", in.Binary, in.Port, in.CertUntil.Local().Format(time.DateOnly))
+	case "off":
+		return "ssh server off (subspace ssh server on)"
+	}
+	if in.Error != "" {
+		return fmt.Sprintf("ssh server %s: %s", in.State, in.Error)
+	}
+	return "ssh server " + in.State
 }

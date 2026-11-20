@@ -39,7 +39,7 @@ const (
 	udpFresh       = 60 * time.Second // UDP path counts as working this long after an echo reply
 	dialTimeout    = 10 * time.Second
 	maxBackoff     = 60 * time.Second
-	unreachableFor = 30 * time.Second // after NotRegistered/Denied for a destination
+	unreachableFor = 5 * time.Second // after NotRegistered/Denied for a destination
 	// maxExhausted bounds how long a LimitReached keeps a relay unused,
 	// whatever resume time it names (cap days are 24 h, plus slack).
 	maxExhausted = 25 * time.Hour

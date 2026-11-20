@@ -26,6 +26,10 @@ relkeys=$(cd "$root" && go run ./scripts/releasetool testkeys "$work/relkeys.jso
 relflag="-X github.com/team-mirae/subspace/core/release.testKeys=$relkeys"
 (cd "$root" && for c in server/cmd/hyperspace client/cmd/subspace zeropoint/cmd/zeropoint test/mesh/meshtool; do
 	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "$relflag" -o "$work/$(basename $c)" ./$c; done)
+# An old client (v0.1.4, before PQ exchange v2) for the mixed-version checks.
+git -C "$root" worktree add -q --detach "$work/old-src" v0.1.4 2>/dev/null || fail "no v0.1.4 tag to build the old client from"
+(cd "$work/old-src" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "-X github.com/team-mirae/subspace/core.Version=v0.1.4" -o "$work/subspace-old" ./client/cmd/subspace)
+git -C "$root" worktree remove --force "$work/old-src"
 docker build -q -t subspace-mesh "$here" >/dev/null
 docker network create $net >/dev/null
 
@@ -59,9 +63,10 @@ enroll() { # name tranche [daemon flags]
 	n=$1; t=$2; shift 2
 	docker run -d --name ss-$n --network $net --privileged -v "$work:/w" subspace-mesh sleep infinity >/dev/null
 	# Supervised like launchd/systemd would: restarted when it exits.
-	docker exec -d ss-$n sh -c "while :; do /w/subspace daemon -socket /tmp/ss.sock -state /var/lib/ss -v $* >>/tmp/daemon.log 2>&1; sleep 0.5; done"
+	bin=${SSBIN:-/w/subspace}
+	docker exec -d ss-$n sh -c "while :; do $bin daemon -socket /tmp/ss.sock -state /var/lib/ss -v $* >>/tmp/daemon.log 2>&1; sleep 0.5; done"
 	sleep 0.5
-	docker exec ss-$n /w/subspace up -socket /tmp/ss.sock --server https://hyperspace.test --tranche $t --name $n --ca /w/ca.pem > "$work/$n.up" 2>&1 &
+	docker exec ss-$n $bin up -socket /tmp/ss.sock --server https://hyperspace.test --tranche $t --name $n --ca /w/ca.pem > "$work/$n.up" 2>&1 &
 	for _ in $(seq 50); do code=$(grep -oE '[B-Z]{4}-[B-Z]{4}' "$work/$n.up" 2>/dev/null | head -1); [ -n "$code" ] && break; sleep 0.1; done
 	[ -n "$code" ] || fail "$n printed no user code: $(cat $work/$n.up)"
 	echo "$code" >&3
@@ -215,6 +220,22 @@ hs route disable web >/dev/null
 for _ in $(seq 20); do [ "$(zcurl /allowed)" != 200 ] && break; sleep 0.5; done
 [ "$(zcurl /allowed)" = 200 ] && fail "disabled route still served"
 echo "ok  disabled route stops serving ($(zcurl /allowed))"
+
+log "mixed versions: an old (v0.1.4) client next to new ones"
+SSBIN=/w/subspace-old enroll n5 core
+for _ in $(seq 40); do [ -n "$(ip n5)" ] && break; sleep 0.25; done
+ip5=$(ip n5)
+wait_ping n1 $ip5 || fail "new n1 can't reach old n5: $(docker exec ss-n1 /w/subspace peers -socket /tmp/ss.sock)"
+wait_ping n5 $ip1 || fail "old n5 can't reach new n1"
+echo "ok  new n1 <-> old n5 (v1 PQ exchange with a pre-v0.2.0 peer)"
+
+log "a coordinator restart doesn't stall the maps"
+docker exec hs sh -c 'pkill -f "[h]yperspace serve"; for i in $(seq 50); do pgrep -f "[h]yperspace serve" >/dev/null || exit 0; sleep 0.1; done; exit 1' || fail "coordinator didn't stop"
+docker exec -d hs sh -c '/w/hyperspace serve -data /var/lib/hs -env /w/hs.env -listen :443 -http-listen "" -tls-cert /w/ca.pem -tls-key /w/key.pem >>/tmp/hs.log 2>&1'
+for _ in $(seq 50); do docker exec hs curl -fsS --max-time 1 --cacert /w/ca.pem https://hyperspace.test/healthz >/dev/null 2>&1 && break; sleep 0.2; done
+docker exec hs curl -fsS --max-time 2 --cacert /w/ca.pem https://hyperspace.test/healthz >/dev/null || fail "coordinator didn't come back: $(docker exec hs tail -5 /tmp/hs.log)"
+echo "ok  coordinator restarted"
+echo "  (the quarantine check below needs fresh maps after the restart)"
 
 log "quarantine cuts the node off within seconds"
 hs node quarantine n2 >/dev/null

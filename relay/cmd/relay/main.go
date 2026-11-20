@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+// Command relay is a subspace relay (docs/relay.md): it forwards WireGuard
+// ciphertext and PQ exchange messages between nodes that can't reach each
+// other directly, under coordinator-signed tickets and a daily egress cap,
+// and answers endpoint-discovery echoes. It holds no key that decrypts
+// traffic.
+package main
+
+import (
+	"context"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/mlkem"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/team-mirae/subspace/core"
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/validate"
+	"github.com/team-mirae/subspace/relay/coordclient"
+	"github.com/team-mirae/subspace/relay/engine"
+	"github.com/team-mirae/subspace/relay/state"
+)
+
+func usage() {
+	fmt.Fprint(os.Stderr, `usage: relay <command> [flags]
+
+  enroll   --server URL --name NAME [--state DIR] [--ca FILE]
+           enroll this relay into the mesh's relay tranche (device code)
+  serve    [--state DIR] [--udp :41900] [--tls :443]
+           run the relay (env RELAY_DAILY_CAP, RELAY_DAY_UTC_OFFSET,
+           RELAY_UDP, RELAY_TLS, RELAY_STATE)
+  status   [--state DIR] [--json]
+           cap usage, registrations, ticket key, last coordinator sync
+  install  [--bin /usr/local/bin/relay] (Linux, root)
+           install the systemd unit running "relay serve" as user relay
+  version
+`)
+	os.Exit(2)
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+	}
+	var err error
+	switch os.Args[1] {
+	case "version", "--version":
+		fmt.Println("relay", core.Version)
+	case "enroll":
+		err = enroll(os.Args[2:])
+	case "serve":
+		err = serve(os.Args[2:])
+	case "status":
+		err = status(os.Args[2:])
+	case "install":
+		err = install(os.Args[2:])
+	default:
+		usage()
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "relay:", err)
+		os.Exit(1)
+	}
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+// ---- enroll ----
+
+func enroll(args []string) error {
+	fs := flag.NewFlagSet("enroll", flag.ExitOnError)
+	server := fs.String("server", "", "coordinator URL (https://control_host)")
+	name := fs.String("name", "", "relay name (e.g. aws)")
+	dir := fs.String("state", envOr("RELAY_STATE", state.DefaultDir), "state directory")
+	ca := fs.String("ca", "", "extra CA file (PEM) for the control host's TLS certificate")
+	fs.Parse(args)
+	if *server == "" || *name == "" {
+		return errors.New("enroll needs --server and --name")
+	}
+	if err := validate.Label(*name); err != nil {
+		return err
+	}
+	if err := state.EnsureDir(*dir); err != nil {
+		return err
+	}
+	var existing state.Identity
+	if err := state.Load(*dir, state.IdentityFile, &existing); err == nil {
+		return fmt.Errorf("already enrolled as %s (remove %s/%s to enroll again)", existing.FQDN, *dir, state.IdentityFile)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	c, err := coordclient.New(*server, *ca, nil)
+	if err != nil {
+		return err
+	}
+	idKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	// EnrollStart requires a WireGuard and an ML-KEM-768 public key for
+	// every node. A relay is not a mesh peer and never uses them, so it
+	// sends valid throwaway keys and keeps no private halves.
+	wg, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	kem, err := mlkem.GenerateKey768()
+	if err != nil {
+		return err
+	}
+	req := api.EnrollStart{Name: *name, Tranche: state.Tranche, OS: runtime.GOOS, Arch: runtime.GOARCH,
+		ClientVersion: core.Version, Datapath: "relay", WGPublicKey: wg.PublicKey().Bytes(),
+		MLKEMStatic: kem.EncapsulationKey().Bytes()}
+	if err := coordclient.SignEnroll(&req, idKey); err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	resp, err := c.StartEnroll(sctx, req)
+	cancel()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("To approve relay %q, open\n\n    %s\n\nand enter the code  %s  (expires %s).\nWaiting for approval...\n",
+		*name, resp.VerificationURL, resp.UserCode, resp.ExpiresAt.Local().Format(time.Kitchen))
+	pctx, cancel := context.WithDeadline(ctx, resp.ExpiresAt)
+	defer cancel()
+	res, err := c.PollEnroll(pctx, resp.DeviceCode, time.Duration(max(resp.Interval, 1))*time.Second)
+	if err != nil {
+		return fmt.Errorf("enrollment: %w", err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(idKey)
+	if err != nil {
+		return err
+	}
+	id := state.Identity{Server: *server, CAFile: *ca, Name: *name, NodeID: res.NodeID, FQDN: res.FQDN,
+		IdentityKey: pkcs8, CertChain: res.CertChain, RootCA: res.RootCA, CoordinatorKey: res.CoordinatorKey,
+		EnrolledAt: time.Now().UTC()}
+	if _, err := id.Certificate(); err != nil {
+		return fmt.Errorf("coordinator returned an unusable certificate: %w", err)
+	}
+	if _, err := id.Roots(); err != nil {
+		return err
+	}
+	if err := state.Save(*dir, state.IdentityFile, id); err != nil {
+		return err
+	}
+	fmt.Printf("Enrolled as %s (node %s). State in %s.\n", res.FQDN, res.NodeID, *dir)
+	fmt.Println("Next: give it endpoints and a priority on the coordinator (hyperspace relay set), then run relay serve.")
+	return nil
+}
+
+// ---- serve ----
+
+func serve(args []string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runServe(ctx, args)
+}
+
+// runServe runs the relay until ctx ends (or a listener fails).
+func runServe(parent context.Context, args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	dir := fs.String("state", envOr("RELAY_STATE", state.DefaultDir), "state directory")
+	udpAddr := fs.String("udp", envOr("RELAY_UDP", ":41900"), "UDP listen address")
+	tlsAddr := fs.String("tls", envOr("RELAY_TLS", ":443"), "TLS listen address")
+	fs.Parse(args)
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	capBytes, err := engine.ParseCap(envOr("RELAY_DAILY_CAP", "1GB"))
+	if err != nil {
+		return fmt.Errorf("RELAY_DAILY_CAP: %w", err)
+	}
+	offStr := envOr("RELAY_DAY_UTC_OFFSET", "+09:00")
+	offset, err := engine.ParseOffset(offStr)
+	if err != nil {
+		return fmt.Errorf("RELAY_DAY_UTC_OFFSET: %w", err)
+	}
+	var id state.Identity
+	if err := state.Load(*dir, state.IdentityFile, &id); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("not enrolled: run relay enroll --state %s first", *dir)
+		}
+		return err
+	}
+	cert, err := id.Certificate()
+	if err != nil {
+		return err
+	}
+	roots, err := id.Roots()
+	if err != nil {
+		return err
+	}
+	var usage state.Usage
+	if err := state.Load(*dir, state.UsageFile, &usage); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	var cfg state.Config
+	if err := state.Load(*dir, state.ConfigFile, &cfg); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	var current atomic.Pointer[tls.Certificate]
+	current.Store(cert)
+	r := engine.New(engine.Options{Cert: cert, Roots: roots, Cap: capBytes, DayOffset: offset, Usage: usage, Config: cfg,
+		SaveUsage: func(u state.Usage) error { return state.Save(*dir, state.UsageFile, u) }, Log: log})
+	client, err := coordclient.New(id.Server, id.CAFile, current.Load)
+	if err != nil {
+		return err
+	}
+
+	ua, err := net.ResolveUDPAddr("udp", *udpAddr)
+	if err != nil {
+		return err
+	}
+	uc, err := net.ListenUDP("udp", ua)
+	if err != nil {
+		return err
+	}
+	tl, err := net.Listen("tcp", *tlsAddr)
+	if err != nil {
+		uc.Close()
+		return err
+	}
+	log.Info("relay serving", "relay", id.FQDN, "version", core.Version, "udp", uc.LocalAddr().String(),
+		"tls", tl.Addr().String(), "cap_bytes", capBytes, "day_offset", offStr,
+		"ticket_key_cached", len(cfg.TicketKey) > 0, "enabled", cfg.Enabled)
+
+	ctx, stop := context.WithCancel(parent)
+	defer stop()
+	var wg sync.WaitGroup
+	go func() {
+		if err := r.ServeUDP(uc); err != nil && ctx.Err() == nil {
+			log.Error("udp listener", "err", err)
+			stop()
+		}
+	}()
+	go func() {
+		if err := r.ServeTLS(tl); err != nil && ctx.Err() == nil {
+			log.Error("tls listener", "err", err)
+			stop()
+		}
+	}()
+	wg.Add(1)
+	go func() { defer wg.Done(); r.Maintain(ctx) }()
+
+	var smu sync.Mutex
+	st := state.Status{Version: core.Version, Name: id.Name, FQDN: id.FQDN, UDP: uc.LocalAddr().String(), TLS: tl.Addr().String()}
+	renew := func(ctx context.Context) error {
+		cr, err := client.Renew(ctx)
+		if err != nil {
+			return err
+		}
+		nid := id
+		nid.CertChain = cr.CertChain
+		c, err := nid.Certificate()
+		if err != nil {
+			return err
+		}
+		if len(c.Leaf.DNSNames) > 0 {
+			nid.FQDN = c.Leaf.DNSNames[0]
+		}
+		if err := state.Save(*dir, state.IdentityFile, nid); err != nil {
+			return err
+		}
+		id = nid
+		current.Store(c)
+		r.SetCertificate(c)
+		log.Info("relay certificate renewed", "not_after", c.Leaf.NotAfter)
+		return nil
+	}
+	var renewMu sync.Mutex
+	doRenew := func(ctx context.Context) error {
+		renewMu.Lock()
+		defer renewMu.Unlock()
+		return renew(ctx)
+	}
+	fetch := func(ctx context.Context, req api.RelaySyncRequest) (*api.RelaySyncResponse, error) {
+		smu.Lock()
+		st.LastSyncAttempt = time.Now()
+		smu.Unlock()
+		resp, err := client.RelaySync(ctx, req)
+		var he *coordclient.HTTPError
+		if errors.As(err, &he) && he.Status == 409 { // identity changed: renew into it
+			if rerr := doRenew(ctx); rerr != nil {
+				return nil, fmt.Errorf("%v; renewal: %v", err, rerr)
+			}
+			resp, err = client.RelaySync(ctx, req)
+		}
+		return resp, err
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r.RunSync(ctx, core.Version, fetch, func(c *state.Config, err error) {
+			smu.Lock()
+			defer smu.Unlock()
+			if err != nil {
+				if st.LastSyncError == "" {
+					log.Warn("coordinator sync failed; serving on cached configuration", "err", err)
+				}
+				st.LastSyncError = err.Error()
+				return
+			}
+			if st.LastSyncError != "" || st.LastSyncOK.IsZero() {
+				log.Info("coordinator sync ok", "enabled", c.Enabled, "denylisted", len(c.Denylist))
+			}
+			st.LastSyncOK, st.LastSyncError = time.Now(), ""
+			if err := state.Save(*dir, state.ConfigFile, c); err != nil {
+				log.Error("saving configuration cache", "err", err)
+			}
+		})
+	}()
+	// Certificate renewal: node certificates live a week; renew with three
+	// days left, like the node daemon.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for {
+			if c := current.Load(); time.Until(c.Leaf.NotAfter) < 3*24*time.Hour {
+				if err := doRenew(ctx); err != nil && ctx.Err() == nil {
+					log.Error("certificate renewal failed", "not_after", c.Leaf.NotAfter, "err", err)
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
+	writeStatus := func() {
+		smu.Lock()
+		s := st
+		smu.Unlock()
+		r.Snapshot(&s)
+		s.Written = time.Now()
+		s.CertNotAfter = current.Load().Leaf.NotAfter
+		if err := state.Save(*dir, state.StatusFile, s); err != nil {
+			log.Error("writing status file", "err", err)
+		}
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		t := time.NewTicker(5 * time.Second)
+		defer t.Stop()
+		for {
+			writeStatus()
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
+
+	<-ctx.Done()
+	log.Info("shutting down")
+	uc.Close()
+	tl.Close()
+	wg.Wait()
+	writeStatus()
+	return nil
+}
+
+// ---- status ----
+
+func status(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	dir := fs.String("state", envOr("RELAY_STATE", state.DefaultDir), "state directory")
+	asJSON := fs.Bool("json", false, "print the raw status")
+	fs.Parse(args)
+	var s state.Status
+	if err := state.Load(*dir, state.StatusFile, &s); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("no status in %s (relay serve has not run)", *dir)
+		}
+		return err
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(s, "", "  ")
+		fmt.Println(string(b))
+		return nil
+	}
+	now := time.Now()
+	ago := func(t time.Time) string {
+		if t.IsZero() {
+			return "never"
+		}
+		return now.Sub(t).Round(time.Second).String() + " ago"
+	}
+	fmt.Printf("relay %s (%s), version %s\n", s.Name, s.FQDN, s.Version)
+	run := "running"
+	if now.Sub(s.Written) > 30*time.Second {
+		run = "NOT RUNNING? status is stale"
+	}
+	fmt.Printf("status:        written %s (%s)\n", ago(s.Written), run)
+	fmt.Printf("listening:     udp %s, tls %s\n", s.UDP, s.TLS)
+	pct := 0.0
+	if s.CapBytes > 0 {
+		pct = 100 * float64(s.EgressBytes) / float64(s.CapBytes)
+	}
+	fmt.Printf("egress today:  %s of %s (%.1f%%), day %s; cap reached %d times in total\n",
+		human(s.EgressBytes), human(s.CapBytes), pct, s.Day, s.CapReachedTotal)
+	en := "enabled"
+	if !s.Enabled {
+		en = "DISABLED (data refused, echo still answered)"
+	}
+	fmt.Printf("relaying:      %s; %d denylisted keys\n", en, s.Denylisted)
+	if s.TicketKeyKnown {
+		fmt.Printf("ticket key:    known, since %s (%s)\n", s.TicketKeySince.Local().Format(time.DateTime), ago(s.TicketKeySince))
+	} else {
+		fmt.Printf("ticket key:    unknown (no successful coordinator sync yet): registrations refused\n")
+	}
+	sync := "ok " + ago(s.LastSyncOK)
+	if s.LastSyncError != "" {
+		sync = fmt.Sprintf("FAILING (last ok %s): %s", ago(s.LastSyncOK), s.LastSyncError)
+	}
+	fmt.Printf("coordinator:   %s\n", sync)
+	fmt.Printf("certificate:   valid until %s\n", s.CertNotAfter.Local().Format(time.DateTime))
+	fmt.Printf("registrations: %d\n", len(s.Registrations))
+	for _, g := range s.Registrations {
+		udp := "tls only"
+		if g.UDP != "" {
+			udp = "udp " + g.UDP + ", seen " + ago(g.LastSeen)
+		}
+		fmt.Printf("  %-28s %s  %s, expires %s\n", g.NodeID, g.Key[:8], udp, g.Expires.Local().Format(time.DateTime))
+	}
+	fmt.Println()
+	fmt.Printf("relay_egress_bytes_today %d\nrelay_egress_cap_bytes %d\nrelay_cap_reached_total %d\nrelay_registrations %d\n",
+		s.EgressBytes, s.CapBytes, s.CapReachedTotal, len(s.Registrations))
+	return nil
+}
+
+func human(b uint64) string {
+	switch {
+	case b >= 1e9:
+		return fmt.Sprintf("%.2f GB", float64(b)/1e9)
+	case b >= 1e6:
+		return fmt.Sprintf("%.2f MB", float64(b)/1e6)
+	case b >= 1e3:
+		return fmt.Sprintf("%.1f kB", float64(b)/1e3)
+	}
+	return fmt.Sprintf("%d B", b)
+}

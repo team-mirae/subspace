@@ -1,0 +1,494 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  hyperspace coordinator for the subspace mesh (docs/spec.md 3d). One dedicated Graviton
+  instance (AL2023, IMDSv2, encrypted EBS) serving only 443/80, no public SSH (EC2 Instance
+  Connect Endpoint, MFA-gated operator role), KEK generated and escrowed in Secrets Manager
+  (readable only by an MFA-gated restore role), encrypted backups in S3 (instance can only
+  write), and CloudTrail + EventBridge alerts to email on every sensitive access.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    why: >-
+      Access to this AWS account is the root of trust for the whole mesh (spec 3d): whoever can
+      open a shell on the coordinator controls every tranche. The template therefore makes
+      every path to the instance, the KEK and the backups MFA-gated and alerting.
+    must:
+      - The instance must not be enrolled as a mesh node or host other workloads.
+      - Only 443 and 80 may be open to the internet; SSH only from the Instance Connect Endpoint.
+      - The instance role must stay write-only to the backup prefix (no read of backups or the KEK).
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Network }
+        Parameters: [VpcId, SubnetId]
+      - Label: { default: Instance }
+        Parameters: [InstanceType, ImageId]
+      - Label: { default: Access and alerts }
+        Parameters: [OperatorPrincipalArn, AlertEmail]
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the coordinator.
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public subnet (route to an internet gateway) in VpcId.
+  InstanceType:
+    Type: String
+    Default: t4g.small
+    AllowedValues: [t4g.small, t4g.medium, t4g.large]
+    Description: Graviton instance type (a t4g is enough; spec 3d).
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Description: Amazon Linux 2023 arm64 AMI (SSM public parameter).
+  OperatorPrincipalArn:
+    Type: String
+    AllowedPattern: "^arn:aws:iam::[0-9]{12}:(user|role)/.+$"
+    Description: IAM user or role allowed to assume the operator and restore roles (with MFA).
+  AlertEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Address that receives security alerts (confirm the SNS subscription email).
+
+Resources:
+  # ---------------------------------------------------------------- storage
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Encrypted hyperspace backups (KEK-sealed snapshots); the KEK is never stored here.
+        must:
+          - Never public; versioned so an overwrite or delete can be undone.
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration: { Status: Enabled }
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration: { NoncurrentDays: 90 }
+
+  BackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BackupBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt BackupBucket.Arn, !Sub "${BackupBucket.Arn}/*"]
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  KekSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          The key-encryption key for every CA key (spec 3d). Generated here as 64 hex
+          characters (the KEK file format) so escrow exists from the start; the restore role
+          copies it to the instance once, before hyperspace init.
+        must:
+          - Only RestoreRole may read it (resource policy below).
+    Properties:
+      Description: hyperspace KEK (64 hex chars). Read only through the MFA-gated restore role.
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludeUppercase: true
+        ExcludePunctuation: true
+        IncludeSpace: false
+        RequireEachIncludedType: false
+        ExcludeCharacters: ghijklmnopqrstuvwxyz
+
+  KekSecretPolicy:
+    Type: AWS::SecretsManager::ResourcePolicy
+    Properties:
+      SecretId: !Ref KekSecret
+      BlockPublicPolicy: true
+      ResourcePolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OnlyRestoreRoleReadsTheKEK
+            Effect: Deny
+            Principal: "*"
+            Action: secretsmanager:GetSecretValue
+            Resource: "*"
+            Condition:
+              ArnNotEquals: { "aws:PrincipalArn": !GetAtt RestoreRole.Arn }
+
+  # ---------------------------------------------------------------- network
+  InstanceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          The control host is public by design (sign-in page, node API, ACME): 443 and 80 open
+          to the internet, nothing else. SSH only from the Instance Connect Endpoint.
+        must:
+          - No other internet ingress, ever.
+    Properties:
+      GroupDescription: hyperspace - HTTPS/HTTP public, SSH from the Instance Connect Endpoint only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: sign-in page and node API }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIpv6: "::/0", Description: sign-in page and node API }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: ACME HTTP-01 and redirect }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIpv6: "::/0", Description: ACME HTTP-01 and redirect }
+
+  EndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: hyperspace Instance Connect Endpoint (egress to the coordinator's SSH only)
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, DestinationSecurityGroupId: !Ref InstanceSecurityGroup, Description: SSH to the coordinator }
+
+  InstanceSshFromEndpoint:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref InstanceSecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      SourceSecurityGroupId: !Ref EndpointSecurityGroup
+      Description: SSH only through the EC2 Instance Connect Endpoint
+
+  InstanceConnectEndpoint:
+    Type: AWS::EC2::InstanceConnectEndpoint
+    Properties:
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+      PreserveClientIp: false
+
+  # ---------------------------------------------------------------- instance
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: The coordinator can upload backups and nothing else (spec 3d "Instance role").
+        must:
+          - Write-only to the backups/ prefix; no read, no Secrets Manager, no SSM.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: backup-upload-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "${BackupBucket.Arn}/backups/*"
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: { VolumeSize: 20, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+        UserData:
+          Fn::Base64: |
+            #!/bin/sh
+            # Core dumps off (spec 3d); everything else is done by the operator (docs/deploy-aws.md).
+            echo '* hard core 0' > /etc/security/limits.d/90-nocore.conf
+            echo 'kernel.core_pattern=|/bin/false' > /etc/sysctl.d/90-nocore.conf
+            sysctl --system >/dev/null
+            dnf install -y -q ec2-instance-connect >/dev/null 2>&1 || true
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: The dedicated coordinator (spec 3d). Never a mesh node, edge box or zeropoint host.
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!Ref InstanceSecurityGroup]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-hyperspace" }
+
+  PublicAddress:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref Instance
+
+  # ---------------------------------------------------------------- operator access
+  OperatorRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: The only way to a shell on the coordinator (spec 3d "Instance Connect").
+        must:
+          - Assumable only with MFA by OperatorPrincipalArn.
+    Properties:
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Ref OperatorPrincipalArn }
+            Action: sts:AssumeRole
+            Condition: { Bool: { "aws:MultiFactorAuthPresent": "true" } }
+      Policies:
+        - PolicyName: instance-connect-to-coordinator
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ec2-instance-connect:SendSSHPublicKey
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Instance}"
+                Condition: { StringEquals: { "ec2:osuser": ec2-user } }
+              - Effect: Allow
+                Action: ec2-instance-connect:OpenTunnel
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance-connect-endpoint/${InstanceConnectEndpoint}"
+                Condition: { NumericEquals: { "ec2-instance-connect:remotePort": 22 } }
+              - Effect: Allow
+                Action: [ec2:DescribeInstances, ec2:DescribeInstanceConnectEndpoints]
+                Resource: "*"
+
+  RestoreRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Provisioning and disaster recovery - the only reader of the KEK and the backups.
+        must:
+          - Assumable only with MFA; the instance role must never get these permissions.
+    Properties:
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Ref OperatorPrincipalArn }
+            Action: sts:AssumeRole
+            Condition: { Bool: { "aws:MultiFactorAuthPresent": "true" } }
+      Policies:
+        - PolicyName: kek-and-backups
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [secretsmanager:GetSecretValue, secretsmanager:DescribeSecret]
+                Resource: !Ref KekSecret
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub "${BackupBucket.Arn}/backups/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt BackupBucket.Arn
+
+  # ---------------------------------------------------------------- audit and alerts
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration: { Status: Enabled }
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref TrailBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CloudTrailAclCheck
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt TrailBucket.Arn
+            Condition:
+              StringEquals: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-hyperspace" }
+          - Sid: CloudTrailWrite
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub "${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*"
+            Condition:
+              StringEquals:
+                "s3:x-amz-acl": bucket-owner-full-control
+                "aws:SourceArn": !Sub "arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-hyperspace"
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt TrailBucket.Arn, !Sub "${TrailBucket.Arn}/*"]
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: TrailBucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          Feeds the EventBridge alerts. Data events on the backup bucket are needed to see
+          GetObject (spec 3d: alert on every backup read).
+    Properties:
+      TrailName: !Sub "${AWS::StackName}-hyperspace"
+      S3BucketName: !Ref TrailBucket
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      EventSelectors:
+        - ReadWriteType: All
+          IncludeManagementEvents: true
+          DataResources:
+            - Type: AWS::S3::Object
+              Values: [!Sub "${BackupBucket.Arn}/"]
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      KmsMasterKeyId: alias/aws/sns
+      DisplayName: hyperspace security alerts
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EventBridgePublish
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+
+  AlertInstanceConnect:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: hyperspace - someone pushed an SSH key to or opened a tunnel toward the coordinator
+      State: ENABLED
+      EventPattern:
+        source: [aws.ec2-instance-connect]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName: [SendSSHPublicKey, OpenTunnel]
+      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+
+  AlertKekRead:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: hyperspace - the KEK was read from Secrets Manager
+      State: ENABLED
+      EventPattern:
+        source: [aws.secretsmanager]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName: [GetSecretValue, PutSecretValue, DeleteSecret, UpdateSecret]
+          requestParameters:
+            secretId: [!Ref KekSecret]
+      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+
+  AlertBackupRead:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: hyperspace - a backup object was read
+      State: ENABLED
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName: [GetObject]
+          requestParameters:
+            bucketName: [!Ref BackupBucket]
+      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+
+  AlertIamChange:
+    Type: AWS::Events::Rule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          IAM is a global service: its CloudTrail events reach EventBridge only in us-east-1.
+          In other regions this rule never fires; deploy a copy of it in us-east-1.
+    Properties:
+      Description: hyperspace - an IAM change happened in this account
+      State: ENABLED
+      EventPattern:
+        source: [aws.iam]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [iam.amazonaws.com]
+          readOnly: [false]
+      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+
+Outputs:
+  PublicIp:
+    Description: Point control_host (e.g. hyperspace.teammirae.dev) A record here.
+    Value: !Ref PublicAddress
+  InstanceId:
+    Description: The coordinator instance.
+    Value: !Ref Instance
+  InstanceConnectEndpointId:
+    Description: For aws ec2-instance-connect ssh --connection-type eice.
+    Value: !Ref InstanceConnectEndpoint
+  BackupBucketName:
+    Description: Encrypted backups go to s3://<bucket>/backups/.
+    Value: !Ref BackupBucket
+  KekSecretArn:
+    Description: The KEK (read only through RestoreRole).
+    Value: !Ref KekSecret
+  OperatorRoleArn:
+    Description: Assume (with MFA) to open a shell on the coordinator.
+    Value: !GetAtt OperatorRole.Arn
+  RestoreRoleArn:
+    Description: Assume (with MFA) to read the KEK and backups.
+    Value: !GetAtt RestoreRole.Arn

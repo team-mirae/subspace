@@ -76,11 +76,15 @@ func InitPKI(s *store.Store, actor store.Actor, kek *ca.KEK, d validate.Deployme
 	if err != nil {
 		return err
 	}
+	routeKey, err := ca.NewEd25519(kek, db.NewID(), ca.PurposeRouteAssert, "", now)
+	if err != nil {
+		return err
+	}
 	return s.Update(actor, "init.pki", func(tx *store.Tx) error {
 		if len(store.Filter(tx, db.Keys, func(k *ca.Key) bool { return k.Purpose == ca.PurposeRoot })) > 0 {
 			return errors.New("PKI already initialized")
 		}
-		for _, k := range []*ca.Key{root, ident} {
+		for _, k := range []*ca.Key{root, ident, routeKey} {
 			if err := store.Insert(tx, db.Keys, *k); err != nil {
 				return err
 			}

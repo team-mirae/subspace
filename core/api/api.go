@@ -17,6 +17,7 @@ import (
 	"crypto/ed25519"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/netip"
@@ -299,3 +300,100 @@ type SSHHostResponse struct {
 	UserCA      string    `json:"user_ca"` // TrustedUserCAKeys line
 	ValidBefore time.Time `json:"valid_before"`
 }
+
+// ---- zeropoint (spec §3e) ----
+
+// PathGateConfig is where a gate node fetches its route table.
+const PathGateConfig = "/api/v1/node/gate"
+
+// GateRoute is one published route as zeropoint needs it.
+type GateRoute struct {
+	ID             string            `json:"id"`
+	Host           string            `json:"host"` // full public name: <label>.<gate_domain>
+	TargetFQDN     string            `json:"target_fqdn"`
+	TargetIP       netip.Addr        `json:"target_ip"`
+	TargetPort     uint16            `json:"target_port"`
+	UpstreamScheme string            `json:"upstream_scheme"`
+	Access         string            `json:"access"` // public | user | mesh
+	Paths          []string          `json:"paths"`
+	Methods        []string          `json:"methods,omitempty"`
+	BodyLimit      int64             `json:"body_limit,omitempty"`
+	Rate           string            `json:"rate,omitempty"`
+	Jail           string            `json:"jail,omitempty"`
+	Geo            string            `json:"geo,omitempty"`
+	DenyAnonymizer bool              `json:"deny_anonymizers,omitempty"`
+	ReviewAt       time.Time         `json:"review_at"`
+	Extra          map[string]string `json:"extra,omitempty"`
+}
+
+// GateConfig is a gate node's view: its routes, the key that signs user
+// assertions, and the mesh root for verifying upstream service certs.
+type GateConfig struct {
+	Version      uint64      `json:"version"`
+	Issued       time.Time   `json:"issued"`
+	LeaseExpires time.Time   `json:"lease_expires"` // refuse everything after this
+	GateDomain   string      `json:"gate_domain"`
+	SignInURL    string      `json:"sign_in_url"`   // https://control_host/zp/authorize
+	AssertionKey []byte      `json:"assertion_key"` // Ed25519 public key
+	MeshRoot     []byte      `json:"mesh_root"`     // DER
+	Routes       []GateRoute `json:"routes"`
+}
+
+// Assertion is what the coordinator signs after a user signs in for a
+// route (spec §3e "user" access): audience-bound, single use, short-lived.
+type Assertion struct {
+	Aud   string    `json:"aud"`  // route host
+	Sub   string    `json:"sub"`  // user id
+	Name  string    `json:"name"` // username
+	Nonce string    `json:"nonce"`
+	JTI   string    `json:"jti"`
+	IAT   time.Time `json:"iat"`
+	EXP   time.Time `json:"exp"`
+	Auth  string    `json:"auth"` // classical | pq
+	// SessionMax is the latest a zeropoint session from this assertion may
+	// last: 15 minutes, and never past the classical-auth cutoff (spec §3b).
+	SessionMax time.Time `json:"session_max"`
+}
+
+const assertionContext = "subspace-zeropoint-assertion-v1\x00"
+
+// MaxAssertionLifetime bounds exp - iat.
+const MaxAssertionLifetime = 60 * time.Second
+
+// SignAssertion encodes and signs an assertion as payload.signature
+// (both base64url).
+func SignAssertion(key ed25519.PrivateKey, a Assertion) string {
+	b, _ := json.Marshal(a)
+	sig := ed25519.Sign(key, append([]byte(assertionContext), b...))
+	return b64(b) + "." + b64(sig)
+}
+
+// VerifyAssertion checks the signature, audience and lifetime.
+func VerifyAssertion(key ed25519.PublicKey, token, aud string, now time.Time) (Assertion, error) {
+	var a Assertion
+	p, s, ok := strings.Cut(token, ".")
+	if !ok || len(key) != ed25519.PublicKeySize {
+		return a, errors.New("api: malformed assertion")
+	}
+	payload, err1 := unb64(p)
+	sig, err2 := unb64(s)
+	if err1 != nil || err2 != nil || !ed25519.Verify(key, append([]byte(assertionContext), payload...), sig) {
+		return a, errors.New("api: assertion signature invalid")
+	}
+	if err := json.Unmarshal(payload, &a); err != nil {
+		return a, errors.New("api: malformed assertion")
+	}
+	switch {
+	case a.Aud != aud:
+		return a, errors.New("api: assertion is for another route")
+	case a.EXP.Sub(a.IAT) > MaxAssertionLifetime || !now.Before(a.EXP) || now.Before(a.IAT.Add(-time.Minute)):
+		return a, errors.New("api: assertion expired or not yet valid")
+	case a.JTI == "" || a.Nonce == "" || a.Sub == "":
+		return a, errors.New("api: incomplete assertion")
+	}
+	return a, nil
+}
+
+func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+
+func unb64(s string) ([]byte, error) { return base64.RawURLEncoding.DecodeString(s) }

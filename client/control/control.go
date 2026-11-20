@@ -205,3 +205,12 @@ func (c *Client) SSHHostCert(ctx context.Context, pubLine string) (*api.SSHHostR
 	}
 	return &out, nil
 }
+
+// GateConfig fetches the route table for a gate node (zeropoint host).
+func (c *Client) GateConfig(ctx context.Context) (*api.GateConfig, error) {
+	var out api.GateConfig
+	if _, err := c.post(ctx, api.PathGateConfig, struct{}{}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}

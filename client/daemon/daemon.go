@@ -806,3 +806,14 @@ func (d *Daemon) SSHHostCert(pub string) (*api.SSHHostResponse, error) {
 	defer cancel()
 	return c.SSHHostCert(ctx, pub)
 }
+
+// GateConfig fetches this gate node's routes for the local zeropoint.
+func (d *Daemon) GateConfig() (*api.GateConfig, error) {
+	c, err := d.client()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return c.GateConfig(ctx)
+}

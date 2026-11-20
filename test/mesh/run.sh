@@ -16,11 +16,11 @@ net=subspace-mesh-$$
 arch=$(docker info --format '{{.Architecture}}'); case $arch in aarch64|arm64) goarch=arm64;; *) goarch=amd64;; esac
 log() { printf '\n== %s\n' "$*"; }
 fail() { echo "FAIL: $*"; echo "--- hyperspace log"; docker logs hs 2>&1 | tail -30; for n in n1 n2 n3; do echo "--- $n daemon"; docker exec ss-$n tail -20 /tmp/daemon.log 2>/dev/null; done; exit 1; }
-cleanup() { docker rm -f hs ss-n1 ss-n2 ss-n3 >/dev/null 2>&1 || true; docker network rm $net >/dev/null 2>&1 || true; rm -rf "$work"; }
+cleanup() { docker rm -f hs ss-n1 ss-n2 ss-n3 ss-n4 >/dev/null 2>&1 || true; docker network rm $net >/dev/null 2>&1 || true; rm -rf "$work"; }
 trap cleanup EXIT
 
 log "build (linux/$goarch)"
-(cd "$root" && for c in server/cmd/hyperspace client/cmd/subspace test/mesh/meshtool; do
+(cd "$root" && for c in server/cmd/hyperspace client/cmd/subspace zeropoint/cmd/zeropoint test/mesh/meshtool; do
 	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/$(basename $c)" ./$c; done)
 docker build -q -t subspace-mesh "$here" >/dev/null
 docker network create $net >/dev/null
@@ -96,6 +96,16 @@ k21=$(docker exec ss-n2 wg show subspace0 preshared-keys | grep "$(docker exec s
 [ -n "$k12" ] && [ "$k12" = "$k21" ] || fail "n1 and n2 don't share a PSK"
 echo "ok  n1 and n2 hold the same non-zero PSK for each other (from ML-KEM, never via the coordinator)"
 
+log "map updates keep live sessions"
+pk2=$(docker exec ss-n2 wg show subspace0 public-key)
+hs1=$(docker exec ss-n1 wg show subspace0 latest-handshakes | grep "$pk2" | awk '{print $2}')
+hs tranche add lab -level 5 >/dev/null   # bumps every node's map version
+sleep 2
+hs2=$(docker exec ss-n1 wg show subspace0 latest-handshakes | grep "$pk2" | awk '{print $2}')
+[ -n "$hs1" ] && [ "$hs1" != 0 ] && [ "$hs1" = "$hs2" ] || fail "kernel session reset by a map update ($hs1 -> $hs2)"
+ping_ok n1 $ip2 || fail "traffic after a map update"
+echo "ok  n1's session with n2 survived a map update (handshake $hs1 unchanged)"
+
 log "domain names and policy test on the coordinator"
 hs policy test n2 n1 tcp/22 || true
 hs node list
@@ -149,6 +159,34 @@ wait $sshpid || fail "touched ssh failed: $(cat $work/ssh3.out)"
 grep -q touched-ok "$work/ssh3.out" || fail "touched ssh output: $(cat $work/ssh3.out)"
 echo "ok  n1 -> n3 (edge) ssh after approval"
 hs audit -n 4
+
+log "zeropoint: publish web on n2 through a gate node"
+hs tranche add gate -level 3 -gate >/dev/null
+hs user tranches admin +gate >/dev/null
+enroll n4 gate
+ip4=$(ip n4)
+hs route add web -to n2:8443 -https -access public -paths /allowed -methods GET >/dev/null
+hs route list | sed 's/^/  /'
+docker exec ss-n4 /w/meshtool gencert web.zeropoint.test /tmp/zp.pem /tmp/zp.key
+docker cp ss-n4:/tmp/zp.pem "$work/zp.pem"
+docker exec -d ss-n4 sh -c '/w/zeropoint serve -socket /tmp/ss.sock -listen :443 -http-listen "" -tls-cert /tmp/zp.pem -tls-key /tmp/zp.key -refresh 2s >/tmp/zp.log 2>&1'
+n4docker=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ss-n4)
+zcurl() { docker exec hs curl -sS -o /dev/null -w '%{http_code}' --max-time 5 --cacert /w/zp.pem --resolve "web.zeropoint.test:443:$n4docker" "https://web.zeropoint.test$1"; }
+for _ in $(seq 30); do [ "$(zcurl /allowed)" = 200 ] && break; sleep 0.5; done
+[ "$(zcurl /allowed)" = 200 ] || { docker exec ss-n4 tail -20 /tmp/zp.log; fail "route not served: $(zcurl /allowed)"; }
+echo "ok  internet -> zeropoint -> mesh -> n2:8443 (upstream mesh service cert verified): 200"
+[ "$(zcurl /secret)" = 404 ] || fail "path outside the allowlist served"
+echo "ok  path outside the allowlist: 404"
+docker exec ss-n4 sh -c "echo hi | timeout 3 nc -N -w 2 $ip2 7777" && fail "gate node reached a non-routed port"
+echo "ok  gate node can't reach n2 beyond the routed port (tcp/7777 refused)"
+docker exec ss-n4 sh -c "timeout 3 openssl s_client -connect $ip2:8443 </dev/null >/dev/null 2>&1" || fail "positive control: gate node can't reach the routed port"
+echo "ok  gate node reaches n2:8443 (positive control)"
+ping_ok n4 $ip1 && fail "gate node reached core"
+echo "ok  gate node can't reach core"
+hs route disable web >/dev/null
+for _ in $(seq 20); do [ "$(zcurl /allowed)" != 200 ] && break; sleep 0.5; done
+[ "$(zcurl /allowed)" = 200 ] && fail "disabled route still served"
+echo "ok  disabled route stops serving ($(zcurl /allowed))"
 
 log "quarantine cuts the node off within seconds"
 hs node quarantine n2 >/dev/null

@@ -91,6 +91,7 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 		s.mux.HandleFunc("POST /api/device/approve", s.api(s.deviceApprove))
 		s.mux.HandleFunc("POST /api/device/deny", s.api(s.deviceDeny))
 		s.mux.HandleFunc("GET /ssh-approve", s.sshPage)
+		s.mux.HandleFunc("GET /zp/authorize", s.zpAuthorize)
 		s.mux.HandleFunc("POST /api/ssh/approve", s.api(s.sshApprove))
 		s.Coord.Register(s.mux)
 	}
@@ -129,18 +130,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // ---- pages ----
 
 type pageData struct {
-	Title    string
-	User     *model.User
-	Keys     []model.Credential
-	Sunset   auth.SunsetStatus
-	WarnPQ   int // 90/30/7/1 or 0
-	Token    string
-	Username string
-	Error    string
-	Fresh    bool
-	Next     string
-	Enroll   *coord.PendingInfo
-	SSH      *coord.SSHApprovalInfo
+	Title      string
+	User       *model.User
+	Keys       []model.Credential
+	Sunset     auth.SunsetStatus
+	WarnPQ     int // 90/30/7/1 or 0
+	Token      string
+	Username   string
+	Error      string
+	Fresh      bool
+	Next       string
+	Enroll     *coord.PendingInfo
+	SSH        *coord.SSHApprovalInfo
+	PostURL    string
+	PostTok    string
+	PostState  string
+	PostReturn string
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, d pageData, code int) {
@@ -489,4 +494,28 @@ func (s *Server) sshApprove(_ http.ResponseWriter, r *http.Request, body []byte)
 		return nil, bad(err.Error())
 	}
 	return map[string]any{"ok": true}, nil
+}
+
+// zpAuthorize is where zeropoint sends browsers for user-access routes
+// (spec §3e): after sign-in, it returns a signed assertion to the route by
+// an auto-submitting form POST (never in a URL).
+func (s *Server) zpAuthorize(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	host, state, ret := q.Get("host"), q.Get("state"), q.Get("return")
+	sess, u, ok := s.session(r)
+	if !ok {
+		http.Redirect(w, r, "/?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+		return
+	}
+	if !strings.HasPrefix(ret, "/") || strings.HasPrefix(ret, "//") {
+		ret = "/"
+	}
+	cb, tok, err := s.Coord.RouteAuthorization(sess, u, host, state)
+	if err != nil {
+		s.render(w, "error.html", pageData{Title: "Access denied", Error: err.Error()}, http.StatusForbidden)
+		return
+	}
+	// The form posts to the route's own origin; allow exactly that target.
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; form-action https://"+host+"; frame-ancestors 'none'; base-uri 'none'")
+	s.render(w, "zp_post.html", pageData{Title: "Signing you in", PostURL: cb, PostTok: tok, PostState: state, PostReturn: ret}, http.StatusOK)
 }

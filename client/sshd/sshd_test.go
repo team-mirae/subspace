@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -212,4 +213,58 @@ func TestUnavailableWithoutSSHD(t *testing.T) {
 	if in := m.Info(); in.State != "unavailable" || in.Port != 0 {
 		t.Fatalf("%+v", in)
 	}
+}
+
+// Under systemd, sshd runs as a transient unit: started with systemd-run,
+// checked and stopped with systemctl (fakes here, keyed by a pid file).
+func TestManagerSystemdUnit(t *testing.T) {
+	fakeSSHD(t)
+	bin := t.TempDir()
+	pid := filepath.Join(bin, "unit.pid")
+	calls := filepath.Join(bin, "calls")
+	write := func(name, body string) {
+		os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\necho \""+name+" $*\" >> "+calls+"\n"+body), 0o755)
+	}
+	// systemd-run --unit=... [flags] <sshd> -D -e -f <cfg>: run the command in the background.
+	write("systemd-run", `while [ $# -gt 0 ]; do case "$1" in --*) shift;; *) break;; esac; done
+"$@" >/dev/null 2>&1 &
+echo $! > `+pid+"\n")
+	write("systemctl", `case "$1" in
+is-active) [ -f `+pid+` ] && kill -0 $(cat `+pid+`) 2>/dev/null;;
+stop) [ -f `+pid+` ] && kill $(cat `+pid+`) 2>/dev/null; rm -f `+pid+`; exit 0;;
+*) exit 0;;
+esac
+`)
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	m := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Systemd: true,
+		HostCert: func(_ context.Context, pub string) (*api.SSHHostResponse, error) {
+			return hostCert(t, pub, time.Now().Add(30*24*time.Hour)), nil
+		}}
+	want := Want{On: true, Addr: loopback, Tranche: "core"}
+	m.Reconcile(context.Background(), want)
+	if in := m.Info(); in.State != "running" || in.Port == 0 {
+		t.Fatalf("unit start: %+v", in)
+	}
+	b, _ := os.ReadFile(calls)
+	if !strings.Contains(string(b), "systemd-run --unit=subspace-sshd") || !strings.Contains(string(b), "--property=KillMode=process") || !strings.Contains(string(b), " -D -e -f ") {
+		t.Fatalf("systemd-run call:\n%s", b)
+	}
+	// A unit that dies is noticed and restarted after the backoff.
+	exec.Command(filepath.Join(bin, "systemctl"), "stop").Run()
+	if m.Port() != 0 {
+		t.Fatal("dead unit still reported running")
+	}
+	m.Reconcile(context.Background(), Want{On: false})
+	if unitActive() {
+		t.Fatal("unit left running after off")
+	}
+	// A daemon restart finds a unit left behind and replaces it.
+	m.Reconcile(context.Background(), want)
+	m2 := &Manager{Dir: m.Dir, Log: m.Log, Systemd: true, HostCert: m.HostCert}
+	m2.Reconcile(context.Background(), want)
+	if in := m2.Info(); in.State != "running" {
+		t.Fatalf("restart over a leftover unit: %+v", in)
+	}
+	m2.Stop()
 }

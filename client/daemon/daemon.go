@@ -199,7 +199,10 @@ func (d *Daemon) newSession() (*session, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &session{d: d, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
 		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1)}
-	s.ssh = &sshd.Manager{Dir: filepath.Join(d.cfg.StateDir, "sshd"), Log: d.log, HostCert: func(ctx context.Context, pub string) (*api.SSHHostResponse, error) {
+	// Under systemd (INVOCATION_ID is set for services), sshd runs as its
+	// own unit, outside this service's sandbox.
+	underSystemd := runtime.GOOS == "linux" && os.Getenv("INVOCATION_ID") != ""
+	s.ssh = &sshd.Manager{Dir: filepath.Join(d.cfg.StateDir, "sshd"), Log: d.log, Systemd: underSystemd, HostCert: func(ctx context.Context, pub string) (*api.SSHHostResponse, error) {
 		s.mu.Lock()
 		c := s.client
 		s.mu.Unlock()

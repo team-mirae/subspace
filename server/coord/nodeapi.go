@@ -160,9 +160,9 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 			st.Endpoints = append(st.Endpoints, e)
 		}
 	}
-	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil && req.WGPort != 0 {
-		pub := netip.AddrPortFrom(ap.Addr().Unmap(), req.WGPort)
-		if !seen[pub] {
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		st.Public = ap.Addr().Unmap()
+		if pub := netip.AddrPortFrom(st.Public, req.WGPort); req.WGPort != 0 && !seen[pub] {
 			st.Endpoints = append([]netip.AddrPort{pub}, st.Endpoints...)
 		}
 	}

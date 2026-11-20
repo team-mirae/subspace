@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -301,6 +302,16 @@ func TestEnrollAndNetMaps(t *testing.T) {
 	for _, p := range mm.Peers {
 		if len(p.Endpoints) < 2 || p.PQPort != 51821 {
 			t.Fatalf("peer %s endpoints %v", p.Name, p.Endpoints)
+		}
+	}
+	// The map tells each node the public address it's seen from, and that
+	// address is among its peers' candidates for it (same-NAT detection).
+	if !mm.Self.PublicAddr.IsValid() {
+		t.Fatal("netmap has no self public address")
+	}
+	for _, p := range vm.Peers {
+		if p.Name == "mac" && !slices.ContainsFunc(p.Endpoints, func(e netip.AddrPort) bool { return e.Addr() == mm.Self.PublicAddr }) {
+			t.Fatalf("mac's public address %v missing from its candidates %v", mm.Self.PublicAddr, p.Endpoints)
 		}
 	}
 

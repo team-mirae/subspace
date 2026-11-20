@@ -1,0 +1,756 @@
+# subspace
+
+A clean-room mesh VPN with a post-quantum layer on top of WireGuard, built-in internal PKI, a user directory where every node belongs to a user, **trust tranches that replace separate tailnets**, sign-in with hardware security keys, SSH that relies on identity, and **a built-in inbound gate for publishing mesh services to the internet**.
+
+| Component | Binary | Role |
+|---|---|---|
+| Client daemon + CLI | `subspace` | Runs on every node: tunnel, PQ key rotation, policy enforcement, cert renewal, `subspace ssh` |
+| Coordinator CLI + control server | `hyperspace` | Control plane: user directory + hardware-key sign-in, tranches, node registry, policy, routes, internal CAs, key distribution |
+| Inbound gate | `zeropoint` | Public entry point at `zeropoint.teammirae.dev`: TLS, per-route rules, access checks, proxying to mesh services over the mesh (§3e) |
+
+**Root of trust:** the AWS account that hosts the coordinator, with access to it gated by EC2 Instance Connect (§3d). Whoever controls that account controls the mesh.
+
+**Day-1 client platforms (§1a):** macOS on Apple silicon, Arch Linux (amd64), Amazon Linux 2023 and Debian. macOS is a deployment-day-1 requirement, not a later port.
+
+---
+
+## 0. Deployment variables
+
+Nothing below is hard-coded. Each value is set in `hyperspace.conf` (or by a flag), written into the store at `hyperspace init`, and handed to clients during enrollment.
+
+| Variable | Flag | Current value | Notes |
+|---|---|---|---|
+| `control_host` | `--control-host` | `hyperspace.teammirae.dev` | Public hostname of the control server: sign-in page, enrollment, node API. Needs a publicly trusted cert. Must sit **outside** `mesh_domain` and `gate_domain`. |
+| `webauthn_rp_id` | `--rp-id` | `hyperspace.teammirae.dev` *(= `control_host`)* | WebAuthn relying-party ID. **Kept as its own variable on purpose**: see "Changing these later". |
+| `mesh_domain` | `--mesh-domain` | `subspace.teammirae.dev` → names are `*.<tranche>.subspace.teammirae.dev` | Internal DNS suffix. Each tranche gets its own sub-zone (§3c). |
+| `mesh_cidr` | `--mesh-cidr` | *(TBD, e.g. `10.96.0.0/12` plus a ULA /48)* | Addresses handed out to nodes, split into one block per tranche (§3c). **Must not overlap `100.64.0.0/10`** (see below). |
+| `gate_domain` | `--gate-domain` | `zeropoint.teammirae.dev` → routes are `<route>.zeropoint.teammirae.dev` | Public zone for routes published through zeropoint (§3e). Publicly trusted certs. Must sit **outside** `mesh_domain` and must not contain `control_host`. |
+
+**Why `mesh_cidr` stays out of `100.64.0.0/10`:** both current tailnets (mtc-hs and the magic-gate gateway Headscale) live in that range, and every node will run Tailscale and subspace side by side during migration (§8). Tailscale on Linux drops packets from `100.64.0.0/10` that arrive on any interface other than `tailscale0`, and it routes the range itself on macOS. A subspace address inside that range would be silently dropped or misrouted on every dual-stack node. `hyperspace init` refuses a `mesh_cidr` that overlaps `100.64.0.0/10`. The block chosen from `10.0.0.0/8` must also avoid the LANs the nodes actually sit on; `subspace up` warns if a local interface overlaps the node's tranche block.
+
+### Host environment (`.env` on the coordinator host)
+
+| Variable | Default | Notes |
+|---|---|---|
+| `HYPERSPACE_CLASSICAL_AUTH_SUNSET` | `2027-06-30` | **Last UTC day** on which classical (ECDSA / Ed25519) hardware-key sign-in is accepted. Format `YYYY-MM-DD`. See §3b. |
+| `HYPERSPACE_KEK_FILE` | `/etc/hyperspace/kek` | Path to the key-encryption key for all CA private keys at rest, including the root (§3d). The file must be mode `0400`, owned by the service user. |
+
+- **Why `.env` rather than the store:** these are host-level security settings. Keeping them in a host file means only someone with root on the coordinator, i.e. someone with AWS Instance Connect access, can change them. A signed-in admin can't change them through `hyperspace config set`.
+- `.env` is parsed by our own small parser: `KEY=VALUE` lines, `#` comments, no shell expansion. It is read at startup and on `SIGHUP`.
+
+### Namespace layout
+```
+teammirae.dev
+├── hyperspace.teammirae.dev               public DNS, publicly trusted cert (ACME / operator)
+│                                          → control server, sign-in page, WebAuthn RP ID
+├── zeropoint.teammirae.dev                public DNS, publicly trusted certs (ACME TLS-ALPN-01)
+│   └── <route>.zeropoint.teammirae.dev    ← one name per published route (§3e); wildcard A/AAAA → zeropoint
+└── subspace.teammirae.dev                 mesh-only zone, internal CAs only, no public records
+    ├── core.subspace.teammirae.dev        ← one sub-zone per tranche (§3c)
+    │   ├── <node>.core.subspace.teammirae.dev
+    │   └── <service>.<node>.core.subspace.teammirae.dev
+    ├── cloud.subspace.teammirae.dev
+    ├── edge.subspace.teammirae.dev
+    └── gate.subspace.teammirae.dev        ← zeropoint hosts' mesh names
+```
+- No internal intermediate's permitted subtree contains `hyperspace.teammirae.dev` or `zeropoint.teammirae.dev`. So even a misbehaving internal intermediate cannot impersonate the sign-in page or a published route. This is enforced by `NameConstraints`, not by a policy rule.
+- `hyperspace init` and `hyperspace config set` refuse any configuration where `control_host` or `webauthn_rp_id` falls inside `mesh_domain` or `gate_domain`, or where `gate_domain` overlaps `mesh_domain`. There is no override flag.
+- The apexes `subspace.teammirae.dev` and `<tranche>.subspace.teammirae.dev` have no records (public or mesh) and are never issued certificates.
+
+### Mesh naming
+- Node: `<node>.<tranche>.subspace.teammirae.dev`
+- Service: `<service>.<node>.<tranche>.subspace.teammirae.dev` (e.g. `grafana.companion.cloud.subspace.teammirae.dev`)
+- Short names still work: the resolver adds every tranche the node can see as a search domain, so `ssh companion` resolves as long as names are unique mesh-wide. Uniqueness is enforced at enrollment.
+- Reserved labels that can't be used as node, tranche or route names: `www`, `api`, `relay`, `_acme-challenge`, `_zp`, and anything else the coordinator needs.
+- **Split-horizon DNS:**
+  - On a mesh node, the `subspace` resolver answers `*.subspace.teammirae.dev` itself, and **only for nodes that node is allowed to reach** (§3c). Nodes in a low-trust tranche can't even look up the names of nodes in a higher one.
+  - Public DNS for `teammirae.dev` publishes **no** records under `subspace.teammirae.dev`.
+
+### Changing these later
+- **Changing `control_host`:** the server's network endpoint can move cheaply, because clients pin the coordinator's identity key, not its hostname. **However**, WebAuthn requires the origin to be the RP ID or a subdomain of it, so moving the sign-in page to a new name also means an RP ID migration (below). Treat `hyperspace.teammirae.dev` as long-lived.
+- **Changing `webauthn_rp_id` is expensive:** every registered hardware-key credential is cryptographically bound to the RP ID. Changing it invalidates all of them, so every user has to re-register their keys.
+  - Choice: RP ID = `hyperspace.teammirae.dev` (the control host itself, i.e. the narrowest scope).
+  - An alternative is RP ID = `teammirae.dev`, which would let the control host move between subdomains without re-registration. The cost is that *any* site on `*.teammirae.dev`, including every zeropoint route, could ask for assertions against these credentials, so a compromise of any other teammirae.dev service becomes a phishing surface. Rejected.
+  - If we ever need to rename, run a dual-RP window: `hyperspace` accepts credentials for both the old and new RP ID, users register a key under the new ID at their next sign-in, and the old ID is dropped after a deadline.
+- **Changing `mesh_domain`** means new intermediates for every tranche, reissuing every service cert, and renaming every node. It's doable but disruptive, so settle it before rollout.
+- **Changing `gate_domain`** means new public certs and new public URLs for every route. Cheap for the system, but every external caller (e.g. MCP connectors) has to be repointed.
+
+---
+
+## 0a. Repository
+
+- **GitHub:** `team-mirae/subspace`. **Private** for now; making it public is a separate, later decision.
+- **License:** BSD 2-Clause (`LICENSE`, SPDX `BSD-2-Clause`). Every source file starts with `// SPDX-License-Identifier: BSD-2-Clause`.
+- **One Go module at the repo root:** `module github.com/team-mirae/subspace`, a single `go.mod` with zero `require` lines (§1). One module rather than one per folder, because separate modules sharing code would need `require` / `replace` lines between them.
+
+### Layout
+```
+./core        shared logic imported by every binary; no main packages
+./client      subspace   — client daemon + CLI       (entry point: client/cmd/subspace)
+./server      hyperspace — coordinator CLI + server  (entry point: server/cmd/hyperspace)
+./zeropoint   zeropoint  — inbound gate              (entry point: zeropoint/cmd/zeropoint)
+./docs        this spec, threat model, ops runbooks
+./README.md
+./LICENSE     BSD 2-Clause
+```
+
+| Folder | Holds |
+|---|---|
+| `core/` | Self-written crypto primitives (ChaCha20-Poly1305, BLAKE2s), the Noise_IKpsk2 handshake and WireGuard transport (userspace path), and the PQ PSK exchange (§2); control-plane API types and wire formats; OpenSSH certificate serialization; **policy evaluation** (tranche ceiling / pinhole / route → owner scope → node restriction), so `hyperspace policy test` and the node-side filter run the same code; name, label and CIDR validation (§0 reserved labels, domain checks, the `100.64.0.0/10` rule); the `.env` parser; DNS wire format; the **ACME client** (used by both `hyperspace` and `zeropoint`); signed-assertion format and verification (§3e access modes) |
+| `client/` | Per-OS code behind build tags (§1a): kernel WireGuard over netlink and a TUN fallback (Linux), utun (macOS); userspace conntrack + packet filter; nftables install (Linux); DNS hooks; trust-store install; launchd / systemd install; daemon ↔ CLI Unix socket; cert renewal; `subspace ssh` wrapper; local presence-assertion endpoint (§3e `mesh` access) |
+| `server/` | Embedded store, WebAuthn relying party + sign-in page, CAs behind the `signer` interface, enrollment, policy and route distribution, `user`-access assertion issuer (§3e), audit log, backup / restore / recover |
+| `zeropoint/` | Public TLS listener, route table, per-route rules (paths, methods, body limit, rate, jail, geo, anonymizers), access-mode sessions, header hygiene, reverse proxy to mesh targets |
+| `docs/` | The spec (this note moves to `docs/spec.md` when the repo is created), threat model, runbooks for AWS setup (§3d), zeropoint host setup (§3e), the macOS release / signing process (§1a) and the disaster-recovery drill |
+
+- **Dependency direction:** `client → core`, `server → core` and `zeropoint → core` only. `core` imports none of them, and `client`, `server` and `zeropoint` never import each other. A CI check over `go list -deps` enforces this, not convention.
+- **zeropoint doesn't embed the datapath.** It runs next to a normal `subspace` daemon on its host and reaches mesh targets through ordinary sockets over the mesh interface. That keeps it out of `client/` and keeps the layering rule above intact.
+- **CI-only reference implementations** (§1 fuzzing) need imports the root module may not have. They go in a nested module with its own `go.mod` (proposed: `core/xref/`), which Go automatically excludes from the root module, so the shipped binaries stay dependency-free.
+- **No secrets in the repo:** the release signing key, the Apple Developer ID certificate and its private key, notarization credentials, AWS role ARNs and any deploy config stay out of git.
+
+---
+
+## 1. Language: Go
+
+**Choice: Go.** The deciding constraint is "no dependencies other than OS hooks."
+
+- **Go's standard library already has most of what we need:** `crypto/tls` (TLS 1.3, hybrid `X25519MLKEM768` by default since 1.24), `crypto/x509` (CA and leaf issuance), `crypto/mlkem` (ML-KEM-768/1024), `crypto/ecdh` (X25519), `crypto/ecdsa` + `crypto/ed25519` (hardware key signatures), `crypto/hkdf`, `crypto/sha3`, `encoding/json`, `net/http`, `net/http/httputil` (zeropoint's reverse proxy), `net/netip`, and raw `syscall` access for netlink, TUN and utun.
+- **Zero-dependency Rust means writing everything ourselves.** `std` has no crypto, no TLS, no X.509 and no async runtime, so it would mean hand-rolling TLS 1.3, ASN.1/X.509 and ML-KEM. That is a much larger audit surface for a clean-room project.
+- **Go's costs are acceptable here:** GC pauses on the datapath, plus a userspace WireGuard that is slower than Rust's. Both are mitigated by using kernel WireGuard wherever the OS provides it.
+- **Builds are always `CGO_ENABLED=0`.** Every binary is static, so there are no glibc or shared-library version issues across distros, and macOS needs no Xcode toolchain to build (only to sign, §1a).
+
+**Gaps we still implement ourselves (small, spec-driven, test-vector verified):**
+- ChaCha20-Poly1305 (RFC 8439). Go has it internally, but it is not exported from stdlib.
+- BLAKE2s (RFC 7693) for the WireGuard Noise construction.
+- The Noise_IKpsk2 handshake and WireGuard transport, used for the userspace path (macOS always; Linux when kernel WireGuard is unavailable).
+- OpenSSH certificate wire format (`ssh-ed25519-cert-v01@openssh.com`), which is serialization only.
+- The embedded datastore (§3). There's no SQLite because it would need cgo or a third-party module.
+- The userspace packet filter (§4), **including connection tracking** (needed for one-way flows between tranches, §3c).
+- nftables netlink messages (Linux), so there's no dependency on the `nft` binary, which Amazon Linux 2023 doesn't install by default.
+- WebAuthn relying-party verification (§3a): a minimal CBOR decoder, COSE key parsing, and authenticator-data parsing. The signatures themselves are checked with stdlib.
+- An ACME client (§3a, §3e), which is JSON + JWS over `net/http`, with HTTP-01 and TLS-ALPN-01.
+- A DNS stub resolver for the mesh zone (§8), handling wire-format parsing for A/AAAA plus forwarding.
+- A `.env` parser (§0): about 50 lines.
+- Loaders for zeropoint's geo / anonymizer CIDR data files (§3e), in a simple documented text format.
+
+**OS tools we call rather than reimplement (the "OS hooks"):** `ssh` (§7); on Linux `resolvectl`, `update-ca-certificates` / `update-ca-trust` / `trust`; on macOS `/usr/bin/security`, `launchctl`, `scutil`. Each is invoked with a fixed argument list (no shell), and its absence is reported by `subspace doctor` (§5), not worked around. There is **no D-Bus client**: talking to systemd-resolved goes through `resolvectl`.
+
+> Policy: no `golang.org/x/*`, no third-party modules. The root `go.mod` (§0a) has zero `require` lines. Each self-written primitive must pass the official test vectors and be fuzzed against a reference implementation in CI, which is the only place a reference implementation is allowed (nested CI-only module, §0a).
+>
+> The `hyperspace` binary does **not** call AWS APIs. AWS-side pieces (Instance Connect, KEK escrow in Secrets Manager, S3 backup upload) are handled by host tooling outside the binary (§3d), so the binary stays free of SigV4 and AWS SDKs. The same goes for zeropoint's geo / anonymizer data: fetching it is host tooling, parsing it is ours.
+
+---
+
+## 1a. Platforms
+
+**Deployment day 1 = the first real rollout of the mesh** (milestone gate in §9). Every platform below must pass the day-1 acceptance checks before that date. macOS is not a later port.
+
+### Day-1 client matrix (`subspace`)
+
+| | macOS (Apple silicon) | Arch Linux | Amazon Linux 2023 | Debian 12 / 13 |
+|---|---|---|---|---|
+| Arch | `darwin/arm64` only (no Intel Macs) | `linux/amd64` | `linux/arm64` (Graviton) and `linux/amd64` | `linux/amd64` and `linux/arm64` |
+| WireGuard | userspace on `utun` | kernel (netlink); TUN fallback | kernel (netlink); TUN fallback | kernel (netlink); TUN fallback |
+| Packet filter | userspace conntrack in the WireGuard path | nftables + conntrack over netlink (userspace filter on TUN fallback) | same as Arch | same as Arch |
+| Mesh DNS hook | `/etc/resolver/subspace.teammirae.dev` | `resolvectl` if systemd-resolved is active, otherwise our own managed block in `resolv.conf` (NetworkManager / resolvconf aware) | `resolvectl` (systemd-resolved is active by default) | same as Arch (resolved is usually off) |
+| Trust install | `/usr/bin/security add-trusted-cert` into the System keychain | `trust anchor --store` (p11-kit) | copy to `/etc/pki/ca-trust/source/anchors/` + `update-ca-trust` | copy to `/usr/local/share/ca-certificates/` + `update-ca-certificates` |
+| Service | launchd daemon (`/Library/LaunchDaemons/dev.teammirae.subspace.plist`) | systemd unit | systemd unit | systemd unit |
+| SSH | system OpenSSH | system OpenSSH | system OpenSSH (9.9 verified) | system OpenSSH |
+| Verified | — | — | 2026-11-17 on mini-companion (6.18 kernel, arm64): `wireguard`, `nf_tables`, `nf_conntrack` modules present; systemd-resolved active; `resolvectl`, `update-ca-trust`, OpenSSH 9.9 present; no `nft` binary; SELinux permissive | — |
+
+- **Distro detection:** `subspace` picks the trust-store and DNS method from `/etc/os-release` (`ID` / `ID_LIKE`) plus what's actually present. Unknown distros fail with a clear message rather than guessing.
+- **Linux TUN fallback:** when the `wireguard` module can't be loaded (containers, stripped kernels), the daemon runs the same userspace WireGuard and filter as macOS on `/dev/net/tun`. It's the macOS code with a different device, so it costs little, and `subspace status` shows which path is active.
+- **Privileges:** the daemon runs as root (launchd / systemd); on Linux the unit drops to `CAP_NET_ADMIN` + `CAP_NET_RAW` once the interface and rules are set up. The CLI runs as the normal user and talks to the daemon over its Unix socket (group-restricted). Only `install`, `trust install` and the DNS hook need root.
+- **Firewall coexistence (Linux):** in nftables a drop in any table wins over an accept in ours, so an active ufw, firewalld or hand-written ruleset can silently block mesh traffic. subspace uses its own table and never edits others. `subspace doctor` detects other active rulesets and tells the user which port / interface to allow. Amazon Linux 2023 has no host firewall by default; Arch and Debian often do.
+- **Tailscale coexistence:** supported during migration, provided `mesh_cidr` stays out of `100.64.0.0/10` (§0). `subspace doctor` warns if Tailscale is installed and the ranges or DNS hooks would collide (both claim `/etc/resolver` entries and resolved per-link domains, but for different domains).
+
+### macOS specifics (day 1)
+- **utun as root:** the launchd daemon opens a `utun` control socket directly. This needs root but no Network Extension entitlement, so the client ships as a plain signed binary, not an app bundle.
+- **Sleep / wake and network changes:** the daemon watches route-socket (`PF_ROUTE`) events and rebinds its UDP socket, refreshes endpoints and re-runs the PQ exchange as needed. Wake-from-sleep must recover the tunnel without a restart; this is a day-1 acceptance check.
+- **DNS:** the `/etc/resolver` file points the mesh domain at the daemon's stub on a loopback address. `scutil --dns` is used by `subspace doctor` to confirm macOS picked it up.
+- **Keychain:** `subspace trust install` adds the root to the System keychain via `/usr/bin/security`, which shows the standard macOS admin prompt. No cgo and no Security.framework bindings.
+- **Minimum version:** current and previous major macOS releases. Older versions are not tested.
+
+### macOS release signing (Apple Developer ID)
+macOS binaries are signed with **the project owner's Apple Developer account** and notarized, so Gatekeeper accepts them on first launch without any user override.
+- **Certificates:**
+  - **Developer ID Application**: signs the `subspace` binary (Mach-O), with the hardened runtime (`codesign --options runtime --timestamp`). No entitlements are needed: utun-as-root and `/etc/resolver` don't require any, and Go needs no JIT exceptions.
+  - **Developer ID Installer**: signs the `.pkg` that installs the binary and the launchd plist. A flat package can be notarized **and stapled**, which a bare Mach-O can't, so first install works offline.
+- **Notarization:** `xcrun notarytool submit --wait` using a keychain profile (`notarytool store-credentials`, app-specific password or App Store Connect API key), then `xcrun stapler staple` on the `.pkg`.
+- **Where signing happens:** on the owner's Mac (Apple M6), from a release script in the repo (`scripts/release-macos.sh`). The Developer ID private keys stay in that Mac's login keychain and are **never** exported to CI or any server. CI cross-compiles the unsigned `darwin/arm64` binary (no cgo, so Linux CI can build it) and checks it reproducibly; the owner's Mac rebuilds, compares the hash, then signs and notarizes.
+- **Two independent signatures on every release:** the Apple signature (Gatekeeper / OS trust) and the project's own release key (verified by `subspace` self-update, §8). Self-update on macOS checks **both**, plus that the Developer ID Team ID matches the pinned one, so a stolen Apple cert alone can't push an update, and neither can a stolen release key alone.
+- **Team ID** is pinned in the client at build time (value recorded in the release runbook, not in this spec).
+- **Linux packages** carry only the project release-key signature (detached signature + checksums). Distro packaging (AUR, `.deb`, `.rpm`) is after day 1.
+
+### Server-side platforms
+- `hyperspace`: Amazon Linux 2023 on Graviton (§3d). Nothing else is supported for the coordinator.
+- `zeropoint`: Linux only (Amazon Linux 2023 or Debian), on a dedicated host (§3e).
+
+### Day-1 acceptance checks (each platform)
+1. Install from the signed artifact; macOS installs with no Gatekeeper override.
+2. `subspace up` enrolls via device code and hardware key; node appears in the right tranche.
+3. Tunnel up with PQ PSK rotating; traffic flows both ways to a peer on each of the other platforms.
+4. Tranche ceiling holds: a lower-tranche peer can't open a connection to this node.
+5. Mesh DNS resolves short names and FQDNs; public DNS unaffected.
+6. `subspace trust install` makes `curl` / the system browser trust a mesh service cert.
+7. `subspace ssh` to a peer with no TOFU prompt.
+8. Survives reboot; macOS also survives sleep / wake and a Wi-Fi ↔ wired switch.
+9. Runs alongside the existing Tailscale client without breaking either.
+10. `subspace down` and uninstall leave no routes, DNS entries, nftables tables or keychain items behind (except the trusted root, which `trust uninstall` removes).
+
+---
+
+## 2. Datapath: WireGuard + quantum-resistant traffic guard
+
+**Base layer: standard WireGuard.**
+- Linux: kernel WireGuard, configured over generic netlink (OS hook, no `wg` binary). Falls back to userspace WireGuard on `/dev/net/tun` when the kernel module is unavailable (§1a).
+- macOS: userspace WireGuard on `utun` (via `PF_SYSTEM`/`SYSPROTO_CONTROL` sockets). **Day-1 platform** (§1a).
+- Windows (later): Wintun is a dependency. Either defer Windows or use the OS's native support if it exists by then.
+
+**PQ guard (Rosenpass-style PSK injection).** There is no master secret anywhere in this design.
+
+WireGuard's `psk` slot is mixed into the Noise handshake. The overall result is hybrid: WireGuard's ephemeral X25519 gives classical security, and the PSK gives post-quantum security. Both would have to be broken to read traffic, so the PSK exchange itself can be pure ML-KEM.
+
+**Keys per node**
+- **Static ML-KEM-768 key pair**: used *only for authentication*. The private key never leaves the node, and the public key is published through `hyperspace`.
+- **Ephemeral ML-KEM-768 key pair**: generated fresh for *every* exchange. Its private key is wiped as soon as the PSK is derived.
+
+**Exchange (initiator I, responder R), run every rotation:**
+1. I → R: `epk_I`, `ct_R = Encaps(spk_R)`
+2. R → I: `ct_e = Encaps(epk_I)`, `ct_I = Encaps(spk_I)`
+3. Both: `psk = HKDF(ss_e ‖ ss_R ‖ ss_I ‖ transcript_hash)`, then I wipes `esk_I`
+
+- `ss_e` (ephemeral) gives **forward secrecy**: a later theft of a node's static ML-KEM key does not expose past PSKs.
+- `ss_R` and `ss_I` (static) give **mutual authentication**: only the real holder of each static key can derive the PSK.
+- The transcript hash binds both WireGuard public keys and both static ML-KEM public keys, which prevents mixing keys across sessions.
+- **The traffic keys never pass through the coordinator.** Even someone who fully controls the coordinator (or the AWS account) cannot decrypt traffic recorded in the past. They can only insert themselves into new sessions from then on, by distributing forged public keys.
+
+**Operation**
+- Rotation is aligned to WireGuard's rekey (120 s). The PSK swaps atomically, and the old PSK stays valid during the overlap window.
+- **Fail-closed:** if the exchange fails, the tunnel keeps the last good PSK until it expires, then tears down. It never falls back to a zero PSK.
+- **Zeroization caveat:** Go cannot guarantee that GC-managed memory gets wiped. Mitigations are explicit overwrite of `[]byte` key material, `mlock` on key buffers (syscall), and core dumps disabled in the daemon. Revisit if Go ships a supported secret-erasure API.
+
+**What the trust chain still relies on**
+- **The coordinator's signing key** vouches for each node's static public keys. This protects against impersonation, not decryption.
+- That signature is Ed25519 (classical) for now. Breaking it later does **not** decrypt recorded traffic. It only enables a live man-in-the-middle, which needs a quantum computer that works in real time. Move to ML-DSA-65 when it's available, or self-implement it.
+
+**Open questions**
+- Should PQ handshake messages ride inside the existing tunnel (simpler) or go out-of-band over UDP (survives tunnel loss)? Leaning toward out-of-band on the same port, with its own message type.
+- Rosenpass uses Classic McEliece for static keys (smaller ciphertexts, huge public keys). We use ML-KEM for both, because it's in stdlib, at the cost of slightly larger handshake messages. That's acceptable.
+
+---
+
+## 3. Users, ownership and access scope
+
+**Rule: every node is owned by exactly one user and sits in exactly one tranche. A node can never reach more than its owner's access scope allows, and never more than its tranche allows (§3c).**
+
+### Data model
+```
+user        id, username (unique, immutable), display_name,
+            status(active|suspended), roles[admin|member], groups[],
+            enroll_tranches[]          -- tranches this user may enroll nodes into
+            created_at
+credential  id, user_id (NOT NULL), rp_id, credential_id, cose_alg, pq (bool, derived from cose_alg),
+            public_key (COSE), aaguid, sign_count, nickname, created_at, last_used_at
+            -- rp_id stored per credential so a dual-RP migration window is possible (§0)
+            -- cose_alg stored per credential so PQ algorithms can be added without a schema change
+session     id, user_id, credential_id, auth_class(classical|pq), issued_at, expires_at
+group       id, name, members[]
+tranche     id, name (DNS label), level (int; 0 = most trusted), exposed (bool), routable (bool),
+            description, subnet (carved from mesh_cidr), intermediate_ca, ssh_host_ca, ssh_user_ca,
+            may_relay_for[] (tranche ids), created_at
+            -- routable: whether zeropoint routes may target nodes in this tranche (§3e); never true at level 0
+node        id, owner_user_id (NOT NULL), tranche_id (NOT NULL),
+            name (DNS label, unique mesh-wide, not reserved), mesh_ip (inside tranche subnet),
+            os, arch, datapath(kernel|userspace), client_version,
+            wg_pubkey, mlkem_static_pubkey, node_cert_serial,
+            restrict_scope (optional, may only narrow),
+            key_expires_at, last_seen, status(active|disabled|quarantined)
+policy      rules: { from: user|group, to: user:<x>/nodes | group:<x>/nodes | node:<id> | tranche:<t>,
+                     ports: [proto/port-range], ssh_as: [principals], require_touch: bool }
+pinhole     id, from: node|tranche, to: node, ports, reason, created_by, expires_at
+            -- ad-hoc way to let a lower-trust tranche open a connection to a higher one (§3c)
+route       id, host, gate (zeropoint node | gate tranche), target_node, target_port, upstream_scheme,
+            access(public|user|mesh), allowed_users[], allowed_groups[],
+            paths[], methods[], body_limit, rate, jail, geo, deny_anonymizers,
+            review_at, created_by, status(active|disabled)
+            -- a published service on zeropoint (§3e); also the only standing path out of the gate tranche
+audit       append-only: who, credential_id, auth_class, action, target, before/after, ts
+```
+
+### Effective access
+- **A connection from node A to node B is allowed only if every one of these holds:**
+  1. **Tranche ceiling (§3c):** A's tranche is allowed to open connections to B's tranche, or a live pinhole or active route covers this exact A → B on this port.
+  2. **Owner scope:** A's owner (or one of the owner's groups) has a policy rule granting B on this port. *(Routes are their own grant: a route from zeropoint to B counts as owner scope for that port, because creating it already required an admin step-up.)*
+  3. **Node restriction:** A's `restrict_scope` doesn't exclude it.
+- **The tranche ceiling always wins.** No user policy, group membership or admin role can override it; only an explicit pinhole or route can, and both are scoped to one destination node and port.
+- **Servers are owned by a user too.** For shared infrastructure, create a service user (e.g. `svc-infra`) and give it a narrow scope, rather than having ownerless nodes. zeropoint hosts are owned by a service user too (e.g. `svc-gate`).
+
+### Lifecycle
+- **Suspend a user:** all of their nodes are removed from every peer's config immediately, their node and service certs are denylisted, and SSH cert issuance stops. Routes targeting their nodes stop serving (fail closed, 503).
+- **Delete a user:** blocked while they own nodes. Their nodes must be transferred (`hyperspace node transfer`) or deleted first, which the foreign key enforces.
+- **Policy and route changes** are pushed to clients and zeropoint in real time, with a version number. A client or zeropoint instance that misses an update fails closed once its lease expires.
+
+### Storage (clean-room)
+- Single-writer embedded store inside `hyperspace`:
+  - an append-only log of checksummed JSON records, `fsync`ed on every commit
+  - periodic snapshots, and the log is replayed on startup
+- Foreign keys and uniqueness are enforced in the store layer, not by convention.
+- Backup = encrypted snapshot + log tail (`hyperspace backup`).
+
+---
+
+## 3a. Control server sign-in: username + hardware key
+
+**Decision (phase 1):** sign-in uses a username plus a FIDO2/WebAuthn hardware security key. Keys are classical (ECDSA P-256 / Ed25519) **until the sunset date** (§3b). There are **no passwords**: the username only says who you claim to be, and the key proves it.
+
+### Where the sign-in happens
+- `hyperspace serve` hosts a small web sign-in page at `https://hyperspace.teammirae.dev` (`{control_host}`; see §0). WebAuthn needs a browser origin the browser trusts, so `control_host` must have a **publicly trusted cert**. This sidesteps the problem of a new machine not yet trusting the internal root CA.
+  - The public cert comes either from the operator (`--tls-cert/--tls-key`) or from the built-in ACME client.
+  - The internal CAs (§6) are still used for everything inside the mesh.
+  - The sign-in page is **never** published through zeropoint (§3e). It keeps its own instance and name.
+- WebAuthn settings:
+  - RP ID = `hyperspace.teammirae.dev` (`{webauthn_rp_id}`)
+  - user verification **required** (key PIN or biometric)
+  - resident/discoverable credentials preferred, so the username can be autofilled
+
+### Flows
+- **Bootstrap:** `hyperspace init` creates the first admin user and prints a one-time registration link (short TTL). The admin registers their key in the browser.
+- **Adding users:** `hyperspace user add <username>` makes a one-time registration link. The user registers their key, and the account becomes active.
+- **Enrolling a node:** `subspace up --tranche <t>` shows a short device code and a URL. The user signs in with their key in any browser and confirms the code and the tranche. The node is enrolled **owned by that user, in that tranche**, but only if the tranche is in the user's `enroll_tranches`. `subspace` learns `control_host` from `--server` on first run, and the coordinator keeps it up to date after that.
+- **Step-up for admin actions:** `hyperspace` commands that change users, tranches, pinholes, routes, policy, the CAs or ownership need a fresh key assertion (≤ 5 minutes old), even from an already signed-in admin session.
+- **Optional `require_touch` on SSH policy:** issuing an SSH cert for a sensitive target needs a live key touch, not just the node's identity.
+- **Sign-in for zeropoint routes:** `user` and `mesh` routes (§3e) send the browser here, and the sign-in page returns a short-lived signed assertion to the route.
+
+### Key policy
+- **At least 2 registered keys per user** (primary + backup). The server warns until the second one is registered.
+- **Optional AAGUID allowlist** (e.g. only specific authenticator models), with attestation verified against vendor roots using `crypto/x509`.
+- `sign_count` regression is treated as a possible cloned key: the credential is flagged and an admin is alerted.
+- **Recovery:** if a user loses all keys, an admin issues a new registration link. If the last admin loses all keys, open a shell on the coordinator via AWS Instance Connect and run `hyperspace recover` (§3d). The AWS account is the final authority.
+
+---
+
+## 3b. Classical authentication sunset
+
+**Rule:** classical hardware-key authentication is accepted **through the end of `HYPERSPACE_CLASSICAL_AUTH_SUNSET` (UTC)**, and refused from the next UTC midnight onward.
+
+- Default: `HYPERSPACE_CLASSICAL_AUTH_SUNSET=2027-06-30` → the last classical sign-in is accepted at `2027-06-30T23:59:59Z`, and the cutoff is **`2027-07-01T00:00:00Z`**.
+- **Classical** = any credential whose `cose_alg` is not a PQ signature algorithm (today: ES256 / EdDSA).
+- Comparison is done in UTC on the server clock. The coordinator host must run NTP, and `hyperspace serve` warns at startup if the clock looks unsynchronized.
+
+### What the cutoff covers
+At and after the cutoff, a classical credential cannot be used for anything that needs a user's key:
+
+| Action | Effect after cutoff |
+|---|---|
+| Sign-in (web, `hyperspace login`) | refused |
+| Registering a new credential | classical algorithms rejected; only PQ `cose_alg` accepted |
+| Step-up for admin commands | refused |
+| Device-code node enrollment (`subspace up`) | refused |
+| `require_touch` SSH cert issuance | refused |
+| Node key re-authorization (key expiry) | refused |
+| Sign-in for `user` / `mesh` zeropoint routes (§3e) | refused |
+| Existing sessions with `auth_class=classical` | `expires_at` is capped at the cutoff, so every classical session ends exactly at `2027-07-01T00:00:00Z`. This includes zeropoint route sessions. |
+
+**Not affected:** already-enrolled nodes keep working. The datapath, PQ PSK rotation, node mTLS, cert renewal, non-touch SSH cert issuance and `public` zeropoint routes run on node identity or need no user at all, not on the user's hardware key.
+
+### Validation and fail-safe
+- **Variable missing:** the default `2027-06-30` applies, and startup logs this explicitly.
+- **Malformed value** (anything not a valid `YYYY-MM-DD` calendar date): `hyperspace serve` **refuses to start**. It never falls back silently to "classical allowed".
+- **Value changed between restarts:** an audit record is written (old → new, host user, timestamp). Moving the date *later* also logs a warning and posts a notice on the admin dashboard.
+- **No "disable" value.** Postponing means writing a later date, which leaves a trace in the audit log.
+
+### Countdown and readiness
+- `hyperspace status` and the admin dashboard show:
+  - days remaining until the cutoff
+  - the number of users with no PQ credential (listed by username)
+  - whether every admin has at least one PQ credential
+- The sign-in page warns users who have no PQ credential at **90 / 30 / 7 / 1** days before the cutoff, and prompts them to register a PQ key once the server supports PQ keys.
+- **Lockout guard:** from 30 days before the cutoff, `hyperspace serve` logs a critical warning daily if *any admin* lacks a PQ credential. At the cutoff that admin can no longer sign in, and only the console path below remains.
+
+### Break-glass after the cutoff
+- `hyperspace recover` through an AWS Instance Connect shell still works, because it relies on root on the host, not on a hardware key.
+- After the cutoff, `recover` can only register a **PQ** credential for the admin.
+- If no PQ authenticator is available at all, the only option is to edit `.env` to a later date and restart, which leaves a trace in the audit log (see above).
+
+### ⚠️ Risk: PQ hardware keys may not exist in time
+- The cutoff assumes FIDO2 authenticators with a PQ signature algorithm, plus WebAuthn/COSE support for it in browsers, are available and deployed before **2027-07-01**.
+- If they aren't, every user loses sign-in at the cutoff, though the datapath and `public` routes keep running.
+- **Review checkpoint (2027-03-31):** confirm PQ authenticator availability, browser support and our own PQ credential implementation. If the ecosystem isn't ready, decide deliberately whether to move the date or accept a sign-in freeze, rather than finding out on July 1.
+
+### Rollout toward the sunset
+1. **Now → PQ support ships:** classical only. The countdown is visible.
+2. **PQ support ships:** PQ credentials are accepted alongside classical ones. Users are prompted to add a PQ key.
+3. **All admins have a PQ key:** checked continuously, with critical alerts from 30 days before the cutoff.
+4. **Sunset (end of `2027-06-30` UTC):** classical credentials are refused everywhere, as in the table above. Classical credential rows stay in the store for audit, with `status=retired`.
+
+---
+
+## 3c. Network tranches (trust zones)
+
+**Purpose:** one coordinator, one mesh, but nodes are split into **tranches by how much we trust where they run** (the provider, its jurisdiction, how exposed the box is to the public internet). This replaces the current practice of running several separate tailnets. A compromise in a low-trust tranche must not give a path into a higher-trust one.
+
+### Example tranches (the names and the number of tranches are configurable)
+
+| Level | Tranche | Typical nodes | `exposed` | `routable` |
+|---|---|---|---|---|
+| 0 | `core` | personal Macs, home/on-prem machines, the coordinator's admin workstations | no | **never** |
+| 1 | `cloud` | VPS on major providers with tight security groups (e.g. AWS) | no | yes |
+| 2 | `edge` | public-facing servers, cheaper or less-trusted VPS providers, anything serving the internet directly | yes | yes |
+| 3 | `gate` | zeropoint hosts only (§3e) | yes | no |
+
+A lower `level` number means more trusted. `exposed` marks nodes that accept traffic from the public internet. It drives warnings and stricter defaults, such as `require_touch` for SSH into them. `routable` marks tranches whose nodes may be published through zeropoint.
+
+### Flow rule: trust flows downhill
+- **Same tranche:** allowed, subject to user policy (§3). Exception: nodes in `gate` don't talk to each other.
+- **More-trusted → less-trusted** (e.g. `core` → `edge`): **may open** connections, subject to user policy. Replies come back over the same connection (stateful).
+- **Less-trusted → more-trusted** (e.g. `edge` → `core`): **can never open** a connection, whatever the user policy says. There are two exceptions, both scoped to one destination node and port:
+  - a **pinhole**, which is:
+    - one source node or tranche → one destination node, on specific ports
+    - given a written reason
+    - **mandatory expiry** (max 90 days; renewal is a fresh step-up action)
+    - e.g. `edge/*` → `cloud/metrics:9090/tcp` for pushing monitoring data
+  - a **route** (§3e): zeropoint → one destination node, on one port, with a **mandatory review date** (max 180 days). Routes are the only standing path out of `gate`, and may only target `routable` tranches.
+- Enforcement is on the **destination node** with connection tracking (nftables conntrack on Linux, our own conntrack in the userspace path). A compromised low-trust node can't spoof its way upward, because the higher-trust receiver drops anything that isn't a reply to a connection it opened itself, or a new connection covered by a pinhole or route.
+
+### What isolation each tranche gets
+- **Peer visibility:** a node only receives WireGuard config, ML-KEM public keys and DNS records for nodes it is allowed to reach. An `edge` node never learns that `core` nodes exist, their keys, or their addresses (beyond reply traffic). A zeropoint node only learns its route targets.
+- **Separate address block:** each tranche has its own sub-range of `mesh_cidr` (e.g. `core` = `10.96.0.0/16`, `cloud` = `10.97.0.0/16`, `edge` = `10.98.0.0/16`, `gate` = `10.99.0.0/16`; never inside `100.64.0.0/10`, §0). A node's tranche is visible from its IP, and filter rules stay simple.
+- **Separate certificate authorities:**
+  - **one internal intermediate per tranche**, name-constrained to `<tranche>.subspace.teammirae.dev`. An `edge` service cert can never be valid for a `core` name, even if the coordinator has a mis-issuance bug.
+  - **one SSH host CA and one SSH user CA per tranche.** Hosts in `core` trust only the `core` user CA (`TrustedUserCAKeys`). An SSH cert that leaks from an `edge` box, e.g. through agent forwarding on a compromised host, is useless against `core` or `cloud` hosts.
+- **Relays:** a node only relays traffic for the tranches listed in its tranche's `may_relay_for`. The default is its own tranche only, and `gate` relays nothing. Relayed traffic is always WireGuard ciphertext, but this also stops a low-trust relay from learning metadata about high-trust traffic (who talks to whom, when and how much).
+- **Default SSH posture:** for `exposed` tranches, `require_touch` defaults to on.
+
+### Moving a node between tranches
+- **Demotion (toward less trusted, e.g. `cloud` → `edge`):** immediate and admin-only. Peers and filters are recomputed, and the node gets new certs from the new tranche's CAs plus a new name. Demotion into `gate` is not allowed: zeropoint hosts are enrolled there fresh.
+- **Promotion (toward more trusted, e.g. `edge` → `cloud`):** **not done in place.** The node must be **re-enrolled with fresh keys** (new WireGuard key, new static ML-KEM key, new certs), with an admin step-up. A box that lived in a lower-trust zone may be compromised, so none of its old key material is carried upward.
+- **Quarantine:** `hyperspace node quarantine <node>` keeps the node in its tranche but cuts all of its flows except to the coordinator. Use it on suspected compromise, before demoting or deleting. Quarantining a zeropoint node stops every route it serves.
+
+### What tranches do *not* give you (versus fully separate tailnets)
+- **There is one coordinator and one AWS account above every tranche.** If either is compromised, every tranche is exposed. Separate tailnets on separate control planes isolate that layer too; tranches don't.
+- Tranches protect tranches **from each other** (a compromised node or a leaked cert in `edge`), not from the control plane. Protecting the control plane is §3d's job.
+- **Later option:** run one `hyperspace` per tranche, each in its own AWS account, and federate them, if control-plane isolation is required for a specific tranche.
+
+---
+
+## 3d. Coordinator hosting and trust model
+
+**Decision:** `hyperspace` runs on a **plain, dedicated EC2 instance**, and **every CA key, including the root, lives on AWS**. The root of trust is **access to that AWS account**, gated by **EC2 Instance Connect**. There is no offline root and no hardware-key ceremony. No Nitro Enclaves, CloudHSM or KMS are used for signing.
+
+### Rationale
+- The control plane is already the single point of trust: whoever controls the coordinator already controls peer lists, policy, enrollment and every online intermediate. An offline root mainly helps you **recover after** a coordinator compromise without re-rooting, and that benefit is modest at this scale.
+- **Recovery becomes cheap.** If the instance is lost, restore the backup + KEK onto a new instance and get the **same root**. Nodes notice nothing.
+- **No physical ceremony and no root-loss scenario.** As long as the AWS account and the backups exist, the root exists.
+- Nitro Enclaves would require a non-burstable instance (≥ 2 vCPU Graviton; no `t4g`) plus vsock plumbing. CloudHSM costs about $1,152/month per HSM. Neither buys much against the realistic risks.
+
+### What the trust model means
+- **Anyone with Instance Connect (or equivalent) access to the coordinator instance controls the mesh.** They can issue certificates, add users, change policy and routes, and run `recover`.
+- **What they still can't do:** decrypt traffic recorded before they got in. Traffic keys are negotiated node-to-node and never pass through the coordinator (§2). They can only insert themselves into new sessions from then on.
+- **Protecting the AWS account is therefore protecting the mesh.** The hardening below is part of the design, not an optional extra.
+- **Separate from release signing:** the coordinator never holds the release key or the Apple Developer ID keys (§1a). Compromising the coordinator does not let anyone push a client update.
+
+### Key storage
+- **Root CA:** generated on the instance at `hyperspace init`. It's long-lived (e.g. 10 years) and **encrypted at rest** with the KEK.
+  - It is decrypted **only while signing** tranche intermediates, by the automatic rotation job, and is wiped from memory afterwards. It is never held in memory by the long-running server.
+- **Tranche intermediates, SSH CAs, the coordinator identity key and the route-assertion signing key (§3e):** online, encrypted at rest with the same KEK, and decrypted at startup.
+- **Intermediate lifetime:** 90 days, **rotated automatically** by the coordinator about 30 days before expiry. There's no manual step.
+- **KEK:**
+  - on the instance at `HYPERSPACE_KEK_FILE` (mode `0400`)
+  - **escrowed in AWS Secrets Manager** for disaster recovery. That copy is written and read by host tooling (`aws` CLI at provisioning and restore), not by the `hyperspace` binary.
+- **Backups:** `hyperspace backup` writes an encrypted snapshot locally, and a host timer uploads it to S3. **The KEK is never in the backup.** An attacker would need both S3 and Secrets Manager access.
+- **One signing interface:** all signing goes through a single internal `signer` interface, so the keys can later move into an enclave or HSM without touching the rest of the code.
+
+### AWS account hardening (required)
+- **Account root user:** hardware-key MFA. Not used day-to-day.
+- **Instance Connect:** only one dedicated IAM role may call `ec2-instance-connect:SendSSHPublicKey` on the coordinator instance, and that role requires MFA. If SSM Session Manager is used, `ssm:StartSession` gets the same restriction.
+- **Secrets Manager:** the KEK secret can be read only by the provisioning/restore role, not by the instance role.
+- **Instance role:** write-only to one S3 backup prefix, nothing else.
+- **No long-lived IAM access keys** anywhere.
+- **CloudTrail alerts** (e.g. EventBridge → email/push) on:
+  - `SendSSHPublicKey` / `StartSession` against the coordinator
+  - `GetSecretValue` on the KEK
+  - `GetObject` on the backup prefix
+  - any IAM change
+- **Instance:**
+  - only TCP 443 open publicly (sign-in page + node API), and no public SSH port, since Instance Connect works through the EC2 Instance Connect Endpoint or the AWS console path
+  - IMDSv2 required
+  - EBS encryption on
+  - core dumps disabled
+- **The instance is dedicated:** a small Graviton instance (a `t4g` is fine) that never doubles as a mesh workload, an `edge`-class box or a zeropoint host, and is **not** enrolled as a mesh node.
+
+### Disaster recovery
+1. Launch a fresh instance from the same template.
+2. The restore role pulls the KEK from Secrets Manager and the latest backup from S3.
+3. Run `hyperspace restore <backup>`, then `hyperspace serve`.
+4. The root, intermediates and coordinator identity are unchanged, so nodes and zeropoint reconnect without re-enrollment.
+
+### Revisit if
+- the mesh grows beyond a small team, or tranches with genuinely hostile operators are added
+- then consider: an offline root (e.g. derived 2-of-3 from FIDO2 `hmac-secret`), signing keys in a Nitro Enclave behind the `signer` interface, or per-tranche coordinators in separate AWS accounts.
+
+---
+
+## 3e. Inbound gate: `zeropoint`
+
+**Purpose:** one dedicated, built-in way to publish a mesh service to the public internet. A service never opens its own public port, holds its own public cert or DNS API token, or runs its own gateway sidecar. It gets a **route** on zeropoint, and zeropoint reaches it over the mesh.
+
+The model is the magic-gate setup behind `*.firewall.themrsung.com`: a public edge, gatekeeper rules, a firewall with per-host path allowlists, and a separate gateway tailnet with a sidecar and egress lock on each service. zeropoint keeps that shape but builds it into subspace, so there is **no second control plane, no per-service sidecars and no Docker hairpin**.
+
+| magic-gate today | zeropoint |
+|---|---|
+| edge (Caddy) terminates TLS | zeropoint terminates TLS itself (stdlib `crypto/tls`, ACME TLS-ALPN-01) |
+| gatekeeper: geo, VPN, rate and jail rules | per-route rules in zeropoint |
+| fw: per-host path allowlist | per-route path and method allowlist, default deny |
+| separate gateway tailnet (own Headscale; `tag:gate` → `tag:svc-*` ACL with tests) | the `gate` tranche plus routes on the one mesh (§3c) |
+| per-service `gate-ts` + `gate-fwd` + egress lock | nothing on the service side: the destination node's filter admits only zeropoint, only on routed ports |
+| routes in repo files plus host files; a server-only route was erased by a deploy (2026-10-31) | routes are records in the coordinator store: versioned, audited, pushed |
+| `GK_EXEMPT` private ranges; the userland-proxy hairpin is a latent fail-open | no source-IP exemptions at all; the client IP comes from zeropoint's own TCP accept |
+| tailnet-presence gate for dart / calendar (tailauthd + gatekeeper, separate design) | built in as the `mesh` access mode (below) |
+
+### Naming
+- `gate_domain` = `zeropoint.teammirae.dev` (§0). Routes are published at `<route>.zeropoint.teammirae.dev` (e.g. `calendar.zeropoint.teammirae.dev`).
+- Public DNS: a wildcard `*.zeropoint.teammirae.dev` → zeropoint's public address(es). The apex `zeropoint.teammirae.dev` serves only a static landing / health response, never a route.
+- Route labels follow the same rules as node labels (§0): DNS label, unique, not reserved.
+- **Custom hostnames** (e.g. `calendar.sjun.me`) are a later option: a CNAME to the route name, with the cert issued for the custom name when the route is created.
+- zeropoint **never fronts `hyperspace`**. The sign-in page stays on its own instance and name (§3a, §3d).
+
+### Placement and trust
+- zeropoint is its own binary (§0a `./zeropoint`). It runs on a **dedicated Linux host** (§1a) next to a `subspace` daemon enrolled in the **`gate` tranche**, which is the lowest-trust, `exposed` tranche and owned by a service user (e.g. `svc-gate`). It never runs on the coordinator instance, and its host runs no other workloads.
+- It talks to the coordinator over mTLS with its host's node identity cert, to receive routes and check sessions. It holds **no CA key and no user credential**.
+- It reaches route targets as an ordinary mesh peer, over WireGuard + the PQ PSK (§2). Traffic from the internet is decrypted only on the zeropoint host and is re-encrypted onto the mesh immediately.
+- **Routes are the only way out of `gate`.** `gate` → anything is upward, so per §3c it can't open connections. A route is a standing, typed grant: one zeropoint node (or the whole `gate` tranche) → one target node, one port. The destination enforces it with conntrack, exactly like a pinhole.
+- Routes may target only tranches marked `routable` (default `cloud` and `edge`). **`core` is never routable**, and there is no override.
+- Routes carry a **review date** (max 180 days). Renewal is a step-up action. The coordinator warns 30 / 7 / 1 days ahead, and at the date the route stops (fail closed). It is never extended silently.
+- **Blast radius of a compromised zeropoint:** the routed ports on the routed nodes, as an HTTP client, and nothing else. It can't see other peers (peer visibility, §3c), can't mint mesh certs, and its SSH certs come from the `gate` CA, which no other tranche trusts.
+
+### Per-route rules
+```
+route  host                 <label>.zeropoint.teammirae.dev (or custom, later)
+       target               <node>:<port>, upstream http | https
+                            (https verifies the target's mesh service cert, §6)
+       access               public | user | mesh, plus allowed users / groups for user and mesh
+       paths[]              prefix allowlist; a route with no paths serves nothing
+       methods[]            allowlist
+       body_limit           per route
+       rate                 per client IP and per route
+       jail                 strike threshold and duration
+       geo                  country allow or deny list
+       deny_anonymizers     known VPN / hosting / Tor ranges
+       review_at            mandatory, ≤ 180 days
+```
+- **Header hygiene:**
+  - Strip client-sent `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, any `Zeropoint-*` header and any `__Host-zp_*` cookie before proxying.
+  - Set `Forwarded` and `Zeropoint-Client-IP` from the accepted TCP connection.
+  - Keep `Host` as the public route name, so apps that derive their origin from Host (like dart's CSRF check) keep working.
+- **What upstream can trust:** a service may trust `Zeropoint-Client-IP` **only** when the connection's mesh source is a zeropoint node. The destination filter guarantees that nothing else in `gate` can reach it, so services check the mesh source address, not a header or a private-range rule.
+- **Geo and anonymizer data** are CIDR list files parsed by our own code. Fetching them is host tooling (§1). Missing or stale data makes the rule **fail closed** for every route that uses it.
+- Jail and rate state is local to each zeropoint instance. Multiple instances don't share it in v1.
+
+### Access modes
+- **`public`:** anyone, subject to the route's rules. For MCP and OAuth endpoints called by third parties such as claude.ai.
+- **`user`:** the browser needs a zeropoint session for a user allowed on that route.
+  1. No session on a top-level navigation → 302 to the sign-in page on `hyperspace.teammirae.dev` (hardware key, §3a; PQ only after the sunset, §3b). Non-navigation requests get 401.
+  2. After sign-in, hyperspace returns an **auto-submitting form POST** (not a query string) to `https://<route>/_zp/callback`, carrying an assertion signed with the coordinator's route-assertion key: `aud` = route host, `sub`, `nonce`, `jti`, `exp` ≤ 60 s after `iat`.
+  3. zeropoint verifies it against the **pinned** key, checks `aud`, `nonce` / `state` from a pre-login cookie, and that `jti` is unused. It then sets `__Host-zp_session` (HMAC, `HttpOnly`, `Secure`, `SameSite=Lax`, TTL default 15 min) and redirects with 303 to the saved same-origin relative path only.
+- **`mesh`:** everything in `user`, plus the browser's own device must be a **live, active mesh node** owned by an allowed user. This replaces the dart / calendar tailnet-presence gate.
+  - The assertion comes from the device's local `subspace` daemon (a loopback endpoint), signed with its node identity key and bound to `nonce` and `aud`.
+  - zeropoint verifies the signature against the node's cert chain, then confirms **live** with the coordinator that the node is active and not quarantined, disabled or key-expired.
+  - Off-mesh, quarantined, disabled or expired devices fail at the first step. Re-verification happens at every session renewal, so lost access takes effect within one TTL.
+- **For every mode:** no IP allowlists anywhere, a persisted `jti` replay cache, same-origin relative redirects only, and refuse-all if the coordinator's pinned keys or the route config are missing or past their lease.
+
+### Certificates
+- Public certs for route names come from the shared ACME client (§0a) via **TLS-ALPN-01** on zeropoint's own 443, as mtc-hs does today, so **no DNS API token lives on the gate**.
+- A cert is issued **when its route is created**, never on demand for arbitrary SNI. That stops issuance abuse and rate-limit exhaustion.
+- Route names appear in Certificate Transparency logs. Don't publish a route under a name that should stay private. Mesh-internal names never pass through zeropoint.
+
+### Host
+- Public ports: 443/tcp (TLS and ACME TLS-ALPN-01) and 80/tcp (redirect to HTTPS only). Nothing else, and no public SSH: admin access is `subspace ssh` from a more-trusted tranche (§7).
+- zeropoint runs as an unprivileged user with `CAP_NET_BIND_SERVICE` only, with core dumps disabled.
+- **No Docker on the request path.** zeropoint binds the public ports itself, so there is no userland proxy or hairpin to fail open (lesson from 2026-10-31).
+
+### Failure behaviour (fail closed)
+- **Coordinator down:** zeropoint keeps serving `public` routes from cached config until the config lease expires, then refuses everything. `user` and `mesh` routes keep existing sessions until their TTL, but issue no new ones.
+- **Target unreachable:** 502. No retry against other targets.
+- **zeropoint down:** its routes are down. Running two instances behind DNS is a later option (§8).
+
+### Open questions
+- Raw TCP / UDP routes (non-HTTP, e.g. SMTP, game servers)? Leaning toward HTTP(S) only in v1.
+- For `mesh` access: the local-daemon assertion above needs no extra service, but adds a loopback HTTP endpoint on every client. The alternative is a mesh-only issuer, as in the tailauthd plan. Decide before milestone 11.
+- Migrating `*.firewall.themrsung.com` and the dart / calendar plan onto zeropoint, and retiring the gateway Headscale (§8).
+
+---
+
+## 4. Policy enforcement on the datapath
+
+- WireGuard `AllowedIPs` only says which IPs a peer may claim. It has no idea about ports or connection direction.
+- **Rules are enforced at the destination node.** The receiving `subspace` daemon drops packets that are outside policy, so a compromised source node can't bypass its own filter.
+  - Linux (kernel WireGuard): nftables rules with conntrack on the subspace interface, set over netlink (OS hook), in subspace's own table.
+  - macOS, and Linux on the TUN fallback: a stateful filter inside the userspace WireGuard path, before packets are written to utun / TUN. Same `core` policy code, same conntrack semantics.
+- Evaluation order for a new connection: **tranche ceiling / pinhole / route → owner scope → node restriction**. A packet that isn't part of an established connection and fails any step is dropped.
+- Peers outside a node's policy and tranche ceiling aren't configured as WireGuard peers at all, so they get no handshake and nothing to scan.
+- Nodes that may only send replies to a peer (e.g. an `edge` node replying to `core`) do get that peer configured, but their filter allows only established return traffic toward it.
+- A route target gets its zeropoint node(s) configured as peers, with new connections allowed **only** on the routed port.
+- A cross-platform test suite runs the same policy vectors against both filter implementations (nftables and userspace), so macOS and Linux nodes enforce identical rules.
+
+---
+
+## 5. CLIs
+
+### `hyperspace` (coordinator)
+```
+hyperspace init [--control-host H] [--rp-id R] [--mesh-domain D] [--mesh-cidr C] [--gate-domain G]
+                                    # coordinator identity, root CA, tranche CAs, store, first admin + registration link
+hyperspace serve                    # control server (public TLS on control_host; mTLS for nodes and zeropoint); reads .env
+hyperspace status                   # incl. tranche summary, CA expiry, route review dates, classical-auth sunset countdown, PQ readiness
+hyperspace config get|set <key> [<value>]         # rp_id changes trigger the dual-RP window; .env settings are NOT settable here
+hyperspace login                    # admin session via hardware key (browser)
+hyperspace user add|list|show|suspend|resume|delete
+hyperspace user tranches <username> [+t|-t ...]   # which tranches a user may enroll into
+hyperspace user list --no-pq        # users who will lose sign-in at the sunset
+hyperspace user key list|revoke <username> [<credential>]
+hyperspace user register-link <username>          # (re)issue a one-time key registration link
+hyperspace group add|members
+hyperspace tranche add <name> --level N [--exposed] [--routable] [--subnet CIDR]
+hyperspace tranche list|show|edit|delete          # delete only when empty; --routable refused at level 0
+hyperspace pinhole add <from> <to-node> <ports> --reason "..." --expires 30d
+hyperspace pinhole list|revoke
+hyperspace route add <label> --to <node>:<port> [--https] --access public|user|mesh
+                     [--users u,..] [--groups g,..] --paths /p,.. [--methods ..] [--body-limit 1M]
+                     [--rate ..] [--jail ..] [--geo allow:KR,..] [--deny-anonymizers] --review 180d
+hyperspace route list|show|edit|disable|enable|renew|delete
+hyperspace route test <label> <method> <path> [--from <ip>]   # shows which rule allowed/denied
+hyperspace node list [--tranche t] [--os o]|show|rename|disable|delete|transfer <node> <user>
+hyperspace node demote <node> <tranche>           # toward less trusted, immediate; never into gate
+hyperspace node quarantine|release <node>
+hyperspace policy edit|check|test <from> <to> <port>   # test shows which step allowed/denied
+hyperspace ca status [--tranche t]
+hyperspace ca rotate [--tranche t]  # force an early intermediate rotation (normally automatic)
+hyperspace audit [--user ...] [--since ...]
+hyperspace backup|restore
+hyperspace recover                  # host shell only (via Instance Connect): break-glass admin re-registration
+```
+- Mutating commands require step-up (a fresh key touch). `recover`, `restore` and `init` run only on the host itself.
+- `init` and `config set` reject any `control_host` or `rp_id` that falls inside `mesh_domain` or `gate_domain`, any `gate_domain` that overlaps `mesh_domain`, and any `mesh_cidr` that overlaps `100.64.0.0/10` (§0).
+- `route add` refuses targets in non-`routable` tranches and routes with no paths.
+- There is no `node promote`. Promotion = delete the node + `subspace up --tranche <higher>` with fresh keys (§3c).
+
+### `subspace` (client daemon + CLI)
+```
+subspace install                    # (root) install the launchd daemon / systemd unit and the CLI socket group; the macOS .pkg runs this
+subspace uninstall                  # (root) remove daemon, routes, DNS hook, nftables table; leaves the trusted root unless --trust
+subspace up --tranche <t> [--server hyperspace.teammirae.dev]
+                                    # device-code enrollment → sign in with your key → node owned by you, in tranche t
+subspace down
+subspace whoami                     # owner, roles, tranche, effective scope, node FQDN
+subspace status                     # control_host, tranche, datapath (kernel|userspace), peers, PQ PSK age, policy version, cert expiry
+subspace peers                      # grouped by tranche; one-way peers and zeropoint route peers marked
+subspace doctor                     # platform checks: OS / distro, WireGuard path, OS tools present, DNS hook active,
+                                    #   other firewalls, Tailscale overlap, clock skew, macOS signature + Team ID
+subspace cert issue <name>          # → <name>.<node>.<tranche>.subspace.teammirae.dev, tranche CA
+subspace trust install|uninstall    # root CA (covers every tranche intermediate); per-OS method in §1a
+subspace ssh [user@]node
+subspace daemon                     # foreground mode (launchd/systemd entrypoint)
+```
+- The daemon and CLI talk over a Unix socket. The CLI is a thin client and runs unprivileged.
+- Node ↔ coordinator traffic uses mTLS with the node identity cert. Hardware keys are only used for user actions, not for routine node traffic.
+- Clients pin the coordinator's identity key, not its hostname, so a `control_host` change doesn't need re-enrollment.
+- The node reports `os`, `arch`, `datapath` and `client_version` to the coordinator at enrollment and on each check-in (§3 data model).
+
+### `zeropoint` (inbound gate)
+```
+zeropoint serve                     # public listener; needs a local subspace daemon enrolled in the gate tranche
+zeropoint status                    # routes served, cert expiry per route, config lease, coordinator reachability
+zeropoint routes                    # cached route table and its version
+zeropoint jail list|release <ip>    # local jail state
+zeropoint data status               # age of geo / anonymizer data files
+```
+- zeropoint has no commands that change routes. Routes are created and changed only through `hyperspace route` with step-up, so the gate itself can't widen its own access.
+- Enrollment is the normal `subspace up --tranche gate` on the host, by an admin, into a service user.
+
+---
+
+## 6. Internal HTTPS certificates (required)
+
+- The **root CA lives on the coordinator instance**, encrypted at rest and used only to sign tranche intermediates (§3d). For every tranche, the coordinator holds an **intermediate** name-constrained to `<tranche>.subspace.teammirae.dev`, with a 90-day lifetime and automatic rotation.
+- Every node gets:
+  - a **node identity cert** for `<node>.<tranche>.subspace.teammirae.dev` (mTLS to the coordinator), issued by its tranche's intermediate. Its subject encodes the node ID, and extensions encode the owner's user ID and the tranche.
+  - **service certs** on request: `subspace cert issue grafana`, giving `grafana.<node>.<tranche>.subspace.teammirae.dev`. A node can only get certs for its own names. zeropoint routes with `upstream https` verify these.
+- Short lifetimes (≤ 7 days) with automatic renewal by the daemon. Revocation means letting the cert expire, plus a coordinator-pushed denylist.
+- Name constraints keep each tranche's certs inside its own namespace: the `edge` intermediate can't mint a cert valid for any `core` or `cloud` name, or for `hyperspace.teammirae.dev` or `zeropoint.teammirae.dev`.
+- These certs are **not** publicly trusted and never appear in Certificate Transparency logs, so mesh hostnames stay private. Public ACME is deliberately not used for mesh names.
+- Root trust install is an explicit `subspace trust install` step, never silent. The method is per OS (§1a): System keychain via `/usr/bin/security` on macOS; p11-kit `trust` on Arch; `update-ca-trust` on Amazon Linux; `update-ca-certificates` on Debian. Apps with their own trust stores (Firefox, Node, Java) are listed by `subspace doctor` but not modified.
+- Required means the control plane refuses plaintext HTTP, and `subspace` refuses coordinators with untrusted chains.
+- The only publicly trusted certs are the one for `hyperspace.teammirae.dev` (§3a) and the per-route certs under `zeropoint.teammirae.dev` (§3e).
+
+---
+
+## 7. Safe SSH (`subspace ssh`)
+
+Goal: no long-lived SSH keys, no TOFU prompts, every session tied to a user, their scope, the tranche boundary and policy.
+
+- `subspace ssh user@node`:
+  1. resolves `node` (short name or FQDN) to its mesh IP
+  2. asks `hyperspace` for a **short-lived OpenSSH user certificate** (e.g. 5 minutes), **signed by the target's tranche user CA**. It is issued only if the tranche flow rule allows the calling node to open a connection to the target, and the policy grants the *calling node's owner* `ssh_as` that principal on the target. If the rule has `require_touch` (the default for `exposed` tranches, including `gate`), the user also confirms with their hardware key, which must be PQ after the sunset (§3b). The cert's key ID records user, node, tranche, credential and request ID.
+  3. runs the **system `ssh`** binary (OS hook) with an ephemeral key, `CertificateFile`, and the target tranche's pinned host CA (`@cert-authority *.<tranche>.subspace.teammirae.dev`) in a temp `known_hosts`
+- Target hosts trust **only their own tranche's** SSH user CA via `TrustedUserCAKeys`, and present **host certs** signed by their tranche's host CA, so there are no TOFU prompts. A cert for one tranche is useless in another.
+- sshd binds only to the subspace interface (optional enforcement via `subspace ssh harden`).
+- Audit: the coordinator logs every cert issuance (user, node, tranche, target, principal, TTL).
+- Not in scope: reimplementing SSH transport. OpenSSH is the OS-provided hook, present on all day-1 platforms (§1a).
+- The coordinator itself is reached via AWS Instance Connect, **not** via `subspace ssh` (§3d). zeropoint hosts **are** reached via `subspace ssh`, from a more-trusted tranche.
+
+---
+
+## 8. Candidate features (not in the original spec — decide)
+
+**Likely required for a working mesh**
+- **NAT traversal**: STUN-style endpoint discovery and UDP hole punching. Without it, nodes behind NAT can't connect directly. Day-1 requirement in practice, since Macs are usually behind NAT.
+- **Relay fallback**: an encrypted relay (DERP-like) for when hole punching fails. It forwards WireGuard ciphertext only and can never decrypt it, and it is tranche-scoped (§3c).
+- **Mesh DNS**: a resolver in the daemon that answers `*.subspace.teammirae.dev`, but only with names that node may reach, hooked into the OS per §1a (macOS `/etc/resolver`; `resolvectl` where systemd-resolved runs; a managed `resolv.conf` block otherwise). Everything else, including `hyperspace.teammirae.dev` and `*.zeropoint.teammirae.dev`, is forwarded to normal DNS unchanged.
+- **Behaviour when the coordinator is down**: the datapath and PQ rotation keep running on cached peer, policy and cert state. Only enrollment, sign-in, policy and route changes, new zeropoint sessions and SSH cert issuance stop.
+
+**Recommended**
+- **Node key expiry**: WireGuard and static ML-KEM keys expire (e.g. 180 days, shorter for `exposed` tranches) and must be re-authorized by the owner with a key touch.
+- **Ephemeral nodes**: CI runners and containers that auto-delete when they go offline. They're owned by a service user, placed in a fixed tranche, and enrolled with a pre-authorized, short-lived, single-use enrollment key, because CI can't touch a hardware key. Containers will usually run the Linux TUN fallback (§1a).
+- **Subnet routers / exit nodes**: advertised routes need admin approval and are scope-checked by owner. A routed subnet inherits the router's tranche.
+- **Clock-skew handling**: 5-minute SSH certs, 60-second zeropoint assertions and short leases need a sane time source. Warn or refuse when skew exceeds a threshold. The coordinator's own clock also matters, because it decides the sunset cutoff, pinhole expiry, route review dates and CA rotation.
+- **Signed releases and self-update**: binaries signed by the project release key and verified by `subspace` (and `zeropoint`) before updating, with reproducible builds. On macOS the update must also carry a valid Developer ID signature with the pinned Team ID (§1a).
+- **Metrics**: a Prometheus-format text endpoint, which is easy to emit with stdlib only. Include a `hyperspace_classical_auth_sunset_seconds_remaining` gauge, intermediate expiry per tranche, per-tranche counts of flows dropped at the tranche ceiling, node counts by OS and datapath, and per-route zeropoint counters (requests, denials by rule, jailed IPs, upstream errors, cert expiry).
+- **Migration from current tailnets**: an import that reads the existing tailnets' device lists and proposes one tranche per tailnet, with nodes pre-assigned. Every node still re-enrolls with fresh keys, and runs Tailscale and subspace side by side until cut over (§1a).
+- **Migration from magic-gate**: an import that reads magic-gate's route, path-allowlist and gatekeeper config (`*.firewall.themrsung.com`) and proposes equivalent zeropoint routes for review. Once cut over, the gateway Headscale and every per-service `gate-ts` / `gate-fwd` can be retired.
+- **Distro packages**: AUR, `.deb` and `.rpm`, signed with the project release key. After day 1; day 1 ships a signed tarball plus `subspace install` on Linux.
+
+**Later**
+- Coordinator HA (leader + warm standby replaying the log)
+- zeropoint HA: two or more instances behind DNS, with shared jail state
+- Custom hostnames on routes (e.g. `calendar.sjun.me` CNAMEd to a route)
+- Raw TCP / UDP routes on zeropoint
+- Federation: one `hyperspace` per tranche in separate AWS accounts, for control-plane isolation (§3c)
+- An offline root and/or enclave/HSM signing behind the existing `signer` interface, if the threat model changes (§3d)
+- Intel Macs (`darwin/amd64`), only if one needs to join
+- iOS and Android (NetworkExtension and VpnService are platform hooks)
+- Windows
+
+---
+
+## 9. Rough milestones
+
+From milestone 5 on, every client-side milestone is done **on macOS and Linux together**, with the §1a acceptance checks run on all four day-1 platforms. There is no separate "port to macOS" milestone.
+
+0. Repo scaffold in private `team-mirae/subspace` per §0a: `core/ client/ server/ zeropoint/ docs/`, root `go.mod`, `LICENSE` (BSD 2-Clause), README, CI with the dependency-direction check and `linux/amd64`, `linux/arm64`, `darwin/arm64` builds; spec moved into `docs/`
+1. Crypto primitives (ChaCha20-Poly1305, BLAKE2s) in `core/`, with test vectors and fuzzing; Noise_IKpsk2 + WireGuard transport against the WireGuard test vectors
+2. Embedded store + config variables + `.env` loader (§0) + user/credential/session/group/**tranche**/node/pinhole/**route** model + audit log
+3. WebAuthn relying party (CBOR/COSE, P-256 + Ed25519), sign-in page on `hyperspace.teammirae.dev`, bootstrap + registration links, **sunset enforcement and countdown from day one**
+4. AWS setup per §3d (dedicated instance, Instance Connect role, KEK escrow, backups, CloudTrail alerts), then `hyperspace init/serve`: on-instance root + **per-tranche intermediates** (KEK-encrypted, auto-rotating), device-code enrollment into a tranche, owned by a user, mTLS
+5. Datapath on both OS families: **macOS userspace WireGuard on utun** (incl. sleep / wake and network-change handling) and **Linux kernel WireGuard via netlink** with the TUN fallback; peer sync filtered by **tranche ceiling** + policy; `subspace install` / launchd / systemd
+6. PQ PSK exchange (static + ephemeral ML-KEM) + rotation, on both datapaths
+7. Destination-side **stateful** packet filtering: nftables conntrack (Linux kernel path) and userspace conntrack (macOS + TUN fallback), pinholes and route grants; shared policy test vectors across both
+8. NAT traversal + tranche-scoped relay
+9. Mesh DNS (visibility-filtered; `/etc/resolver`, `resolvectl`, managed `resolv.conf`), per-tranche service certs, `trust install` per §1a; `subspace doctor`
+10. `subspace ssh` (per-tranche user/host CAs, owner-scoped policy, `require_touch`); macOS release pipeline (Developer ID Application + Installer, notarization, stapled `.pkg`, release-key signature, Team ID pin)
+
+**→ Deployment day 1:** milestones 0–10 done, all §1a acceptance checks passing on macOS (Apple silicon), Arch (amd64), Amazon Linux 2023 and Debian; macOS installed from the notarized `.pkg`; Tailscale coexistence verified on at least one Mac and one Linux node.
+
+11. **zeropoint** (§3e): `gate` tranche, dedicated host on `zeropoint.teammirae.dev`, ACME TLS-ALPN-01 per route, route push + leases, path/method/body/rate/jail rules, header hygiene; `public` access first, then `user`, then `mesh`; geo/anonymizer data; magic-gate route import
+12. Key expiry, ephemeral nodes, subnet routes, quarantine, tailnet import, self-update (dual-signature on macOS), distro packages, disaster-recovery drill
+13. PQ hardware-key credentials (must ship well before **2027-06-30**; review checkpoint **2027-03-31**)
+

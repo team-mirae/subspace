@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: BSD-2-Clause
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CGO_ENABLED: "0"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Policy checks (zero deps, layering, SPDX, gofmt)
+        run: ./scripts/check.sh
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race ./...
+        env:
+          CGO_ENABLED: "1"
+
+  build:
+    runs-on: ubuntu-latest
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - linux/amd64
+          - linux/arm64
+          - darwin/arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build ${{ matrix.target }}
+        run: |
+          export GOOS="${TARGET%/*}" GOARCH="${TARGET#*/}"
+          for cmd in client/cmd/subspace server/cmd/hyperspace zeropoint/cmd/zeropoint; do
+            go build -trimpath -ldflags "-s -w -X github.com/team-mirae/subspace/core.Version=${GITHUB_SHA::12}" \
+              -o "bin/${GOOS}_${GOARCH}/$(basename "$cmd")" "./$cmd"
+          done
+          ls -l "bin/${GOOS}_${GOARCH}"
+        env:
+          TARGET: ${{ matrix.target }}

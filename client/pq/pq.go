@@ -18,7 +18,12 @@ package pq
 
 import (
 	"bytes"
+	"crypto/ecdh"
+	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -52,6 +57,12 @@ type Peer struct {
 	WG        wireguard.PublicKey
 	SPK       []byte           // static ML-KEM public key, from the signed map
 	Endpoints []netip.AddrPort // candidate PQ addresses (IP + peer's PQ port)
+	// AuthInit: the peer authenticates its Init2 with a MAC keyed from the
+	// X25519 secret of both WireGuard keys (and a timestamp), and we
+	// require that from it; responders check it before any ML-KEM work, so
+	// junk, replayed or forged Inits cost nothing and can't throttle the
+	// real initiator (findings #25). Only off for peers on older clients.
+	AuthInit bool
 	// Legacy marks a peer running a client older than the v2 exchange: we
 	// use (and accept from it) the v1 exchange, whose responder installs
 	// without key confirmation. Only for the rollout; the map says which.
@@ -79,7 +90,8 @@ type Manager struct {
 	// random PSK for them (SetPeers runs under the daemon's lock, where
 	// installing would deadlock).
 	failClose map[wireguard.PublicKey]bool
-	installMu sync.Mutex // serializes check-and-install (see installIfCurrent)
+	wgPriv    *ecdh.PrivateKey // our WireGuard key, for Init authentication
+	installMu sync.Mutex       // serializes check-and-install (see installIfCurrent)
 	closed    chan struct{}
 	wg        sync.WaitGroup
 }
@@ -104,6 +116,8 @@ type peerState struct {
 	awaiting map[[8]byte]*awaitConf
 	acked    map[[8]byte]ackedConf
 	lastInit time.Time
+	authKey  []byte // MAC key for authenticated Inits (from the X25519 static-static secret)
+	lastTS   int64  // newest authenticated Init timestamp seen from this peer (replay guard)
 	// seq numbers PSK decisions; an install happens only if no newer
 	// decision was made meanwhile (a fresh PSK is never overwritten by a
 	// stale fail-closed one).
@@ -185,7 +199,7 @@ func (m *Manager) SetPeers(peers []Peer) {
 			st.Peer = p
 			continue
 		}
-		m.peers[p.WG] = &peerState{Peer: p}
+		m.peers[p.WG] = &peerState{Peer: p, authKey: m.initKey(p.WG)}
 	}
 	for k, st := range m.peers {
 		if !keep[k] {
@@ -228,11 +242,12 @@ func (m *Manager) loop() {
 func (m *Manager) tick() {
 	now := m.now()
 	type job struct {
-		st     *peerState
-		wg     wireguard.PublicKey
-		spk    []byte
-		legacy bool
-		eps    []netip.AddrPort
+		st      *peerState
+		wg      wireguard.PublicKey
+		spk     []byte
+		legacy  bool
+		authKey []byte
+		eps     []netip.AddrPort
 	}
 	var jobs []job
 	type resend struct {
@@ -290,7 +305,11 @@ func (m *Manager) tick() {
 			continue
 		}
 		st.lastAttempt = now
-		jobs = append(jobs, job{st: st, wg: st.WG, spk: st.SPK, legacy: st.Legacy, eps: eps})
+		j := job{st: st, wg: st.WG, spk: st.SPK, legacy: st.Legacy, eps: eps}
+		if st.AuthInit {
+			j.authKey = st.authKey
+		}
+		jobs = append(jobs, j)
 	}
 	m.mu.Unlock()
 	for _, in := range installs {
@@ -307,6 +326,9 @@ func (m *Manager) tick() {
 		msg, pend, err := initiate(j.wg, j.spk)
 		if err != nil {
 			continue
+		}
+		if !j.legacy && j.authKey != nil {
+			msg = m.sealInit(j.authKey, msg)
 		}
 		m.mu.Lock()
 		if j.st.pending != nil {
@@ -467,12 +489,15 @@ func expectedCount(t byte) int {
 		return fragCount(pqpsk.RespSize)
 	case pqpsk.TypeInitConf, pqpsk.TypeAck:
 		return fragCount(pqpsk.ConfSize)
+	case TypeInitAuth:
+		return fragCount(pqpsk.InitSize + initAuthExtra)
 	}
 	return -1
 }
 
 func validCount(n int) bool {
-	return n == fragCount(pqpsk.InitSize) || n == fragCount(pqpsk.RespSize) || n == fragCount(pqpsk.ConfSize)
+	return n == fragCount(pqpsk.InitSize) || n == fragCount(pqpsk.RespSize) || n == fragCount(pqpsk.ConfSize) ||
+		n == fragCount(pqpsk.InitSize+initAuthExtra)
 }
 
 func (m *Manager) handle(msg []byte, from netip.AddrPort) {
@@ -484,13 +509,25 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 		}
 		return nil, false
 	}
+	authed := false
+	var authedPeer wireguard.PublicKey
+	if len(msg) > 0 && msg[0] == TypeInitAuth {
+		// Authenticated before any ML-KEM work; no global budget needed.
+		ast, inner, ok := m.openInit(msg)
+		if !ok || len(inner) == 0 || inner[0] != pqpsk.TypeInit2 {
+			return
+		}
+		authed, authedPeer, msg = true, ast.WG, inner
+	}
 	switch msg[0] {
 	case pqpsk.TypeInit, pqpsk.TypeInit2:
-		if !m.allowInit() {
+		if !authed && !m.allowInit() {
 			return
 		}
 		if msg[0] == pqpsk.TypeInit {
-			m.handleLegacyInit(msg, from, lookup)
+			if !authed {
+				m.handleLegacyInit(msg, from, lookup)
+			}
 			return
 		}
 		resp, c, err := m.static.Respond2(msg, lookup)
@@ -500,12 +537,32 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 		}
 		m.mu.Lock()
 		st, ok := m.peers[c.Peer]
-		if !ok || m.now().Sub(st.lastInit) < minInitInterval {
+		switch {
+		case !ok:
 			m.mu.Unlock()
 			c.Wipe()
 			return
+		case authed:
+			// openInit identified the sender by its MAC; the encrypted
+			// identity inside must be the same peer.
+			if c.Peer != authedPeer {
+				m.mu.Unlock()
+				c.Wipe()
+				return
+			}
+		case st.AuthInit:
+			// This peer authenticates its Inits: an unauthenticated one is
+			// a replay or a forgery.
+			m.mu.Unlock()
+			c.Wipe()
+			return
+		case m.now().Sub(st.lastInit) < minInitInterval:
+			m.mu.Unlock()
+			c.Wipe()
+			return
+		default:
+			st.lastInit = m.now()
 		}
-		st.lastInit = m.now()
 		// Both sides initiated at once: the lower key's exchange wins.
 		if st.pending != nil && m.designated(c.Peer) {
 			m.mu.Unlock()
@@ -737,4 +794,100 @@ func randomPSK() wireguard.PresharedKey {
 	var r wireguard.PresharedKey
 	rand.Read(r[:])
 	return r
+}
+
+// Authenticated Init framing: TypeInitAuth | timestamp (8, unix ns) |
+// MAC (16) | a v2 Init. MAC = HMAC-SHA256(K, sender WG key | timestamp |
+// Init)[:16], K = HKDF(X25519(our WG key, peer WG key), both keys sorted).
+const (
+	TypeInitAuth  = 7
+	initAuthExtra = 1 + 8 + 16
+	maxInitSkew   = 2 * time.Minute
+)
+
+// SetIdentity gives the manager this node's WireGuard private key, used
+// to authenticate Inits (findings #25). Call before SetPeers.
+func (m *Manager) SetIdentity(priv wireguard.PrivateKey) error {
+	k, err := ecdh.X25519().NewPrivateKey(priv[:])
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.wgPriv = k
+	for wg, st := range m.peers {
+		st.authKey = m.initKey(wg)
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+// initKey derives the Init MAC key for a peer (m.mu held or during setup).
+func (m *Manager) initKey(peer wireguard.PublicKey) []byte {
+	if m.wgPriv == nil {
+		return nil
+	}
+	pub, err := ecdh.X25519().NewPublicKey(peer[:])
+	if err != nil {
+		return nil
+	}
+	ss, err := m.wgPriv.ECDH(pub)
+	if err != nil {
+		return nil
+	}
+	a, b := m.static.WG[:], peer[:]
+	if bytes.Compare(a, b) > 0 {
+		a, b = b, a
+	}
+	k, err := hkdf.Key(sha256.New, ss, append(append([]byte{}, a...), b...), "subspace-pq-init-auth", 32)
+	clear(ss)
+	if err != nil {
+		return nil
+	}
+	return k
+}
+
+func initMAC(key []byte, sender wireguard.PublicKey, ts []byte, init []byte) []byte {
+	h := hmac.New(sha256.New, key)
+	h.Write(sender[:])
+	h.Write(ts)
+	h.Write(init)
+	return h.Sum(nil)[:16]
+}
+
+// sealInit wraps a v2 Init for peer.
+func (m *Manager) sealInit(key []byte, init []byte) []byte {
+	ts := binary.BigEndian.AppendUint64(nil, uint64(m.now().UnixNano()))
+	out := make([]byte, 0, initAuthExtra+len(init))
+	out = append(out, TypeInitAuth)
+	out = append(out, ts...)
+	out = append(out, initMAC(key, m.static.WG, ts, init)...)
+	return append(out, init...)
+}
+
+// openInit finds which peer sent an authenticated Init (a cheap MAC per
+// peer, before any ML-KEM work), checks the timestamp against replays, and
+// returns the inner v2 Init.
+func (m *Manager) openInit(msg []byte) (*peerState, []byte, bool) {
+	if len(msg) <= initAuthExtra || msg[0] != TypeInitAuth {
+		return nil, nil, false
+	}
+	ts, mac, init := msg[1:9], msg[9:25], msg[25:]
+	t := int64(binary.BigEndian.Uint64(ts))
+	now := m.now()
+	if d := now.Sub(time.Unix(0, t)); d > maxInitSkew || d < -maxInitSkew {
+		return nil, nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for wg, st := range m.peers {
+		if st.authKey == nil || !hmac.Equal(initMAC(st.authKey, wg, ts, init), mac) {
+			continue
+		}
+		if t <= st.lastTS || now.Sub(st.lastInit) < minInitInterval {
+			return nil, nil, false // replay, or more than one per second
+		}
+		st.lastTS, st.lastInit = t, now
+		return st, init, true
+	}
+	return nil, nil, false
 }

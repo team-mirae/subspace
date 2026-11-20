@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+// Package db is hyperspace's schema: the tables of docs/spec.md §3 on top of
+// server/store, with every cross-row rule the spec states enforced at commit
+// time rather than by convention in command handlers.
+package db
+
+import (
+	"crypto/rand"
+	"encoding/base32"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+
+	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/validate"
+	"github.com/team-mirae/subspace/server/store"
+)
+
+// Table handles, valid after package initialization.
+var (
+	Schema      *store.Schema
+	Config      *store.Table[ConfigRow]
+	HostState   *store.Table[HostStateRow]
+	Users       *store.Table[model.User]
+	Credentials *store.Table[model.Credential]
+	Sessions    *store.Table[model.Session]
+	Groups      *store.Table[model.Group]
+	Tranches    *store.Table[model.Tranche]
+	Nodes       *store.Table[model.Node]
+	Pinholes    *store.Table[model.Pinhole]
+	Routes      *store.Table[model.Route]
+)
+
+// ConfigRow holds the deployment variables written at init (spec §0).
+type ConfigRow struct {
+	ID string `json:"id"` // always "deployment"
+	validate.Deployment
+}
+
+// ConfigID is the id of the single config row.
+const ConfigID = "deployment"
+
+// HostStateRow records host-level settings last seen at startup, so changes
+// to .env between restarts leave an audit trail (spec §3b).
+type HostStateRow struct {
+	ID                  string `json:"id"` // always "host"
+	ClassicalAuthSunset string `json:"classical_auth_sunset"`
+}
+
+// HostStateID is the id of the single host-state row.
+const HostStateID = "host"
+
+// NewID returns a random 128-bit identifier as 26 lowercase base32 chars.
+func NewID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b[:]))
+}
+
+func one(id string) []string { return []string{id} }
+
+func init() {
+	s := store.NewSchema()
+	Schema = s
+
+	Config = store.Define(s, &store.Table[ConfigRow]{
+		Name: "config",
+		ID:   func(c *ConfigRow) string { return c.ID },
+		Validate: func(c *ConfigRow) error {
+			if c.ID != ConfigID {
+				return fmt.Errorf("config id must be %q", ConfigID)
+			}
+			return c.Deployment.Check()
+		},
+		Check: func(_ store.Reader, old, _ *ConfigRow) error {
+			// Changing deployment variables (config set, the dual-RP window)
+			// arrives with milestone 4; until then they are fixed at init.
+			if old != nil {
+				return errors.New("deployment variables can't be changed yet")
+			}
+			return nil
+		},
+	})
+
+	HostState = store.Define(s, &store.Table[HostStateRow]{
+		Name: "hoststate",
+		ID:   func(h *HostStateRow) string { return h.ID },
+	})
+
+	Tranches = store.Define(s, &store.Table[model.Tranche]{
+		Name:     "tranche",
+		ID:       func(t *model.Tranche) string { return t.ID },
+		Validate: (*model.Tranche).Validate,
+		Unique: []store.Unique[model.Tranche]{
+			{Name: "name", Key: func(t *model.Tranche) (string, bool) { return t.Name, true }},
+		},
+		Refs: []store.Ref[model.Tranche]{
+			{Name: "may_relay_for", Table: "tranche", IDs: func(t *model.Tranche) []string { return t.MayRelayFor }},
+		},
+		Check: checkTranche,
+	})
+
+	Users = store.Define(s, &store.Table[model.User]{
+		Name:     "user",
+		ID:       func(u *model.User) string { return u.ID },
+		Validate: (*model.User).Validate,
+		Unique: []store.Unique[model.User]{
+			{Name: "username", Key: func(u *model.User) (string, bool) { return u.Username, true }},
+		},
+		Refs: []store.Ref[model.User]{
+			{Name: "enroll_tranches", Table: "tranche", IDs: func(u *model.User) []string { return u.EnrollTranches }},
+		},
+		Check: func(_ store.Reader, old, new *model.User) error {
+			if old != nil && old.Username != new.Username {
+				return errors.New("username is immutable")
+			}
+			return nil
+		},
+	})
+
+	Credentials = store.Define(s, &store.Table[model.Credential]{
+		Name:     "credential",
+		ID:       func(c *model.Credential) string { return c.ID },
+		Validate: (*model.Credential).Validate,
+		Unique: []store.Unique[model.Credential]{{
+			Name: "rp_id+credential_id",
+			Key: func(c *model.Credential) (string, bool) {
+				return c.RPID + " " + base64.RawURLEncoding.EncodeToString(c.CredentialID), true
+			},
+		}},
+		Refs: []store.Ref[model.Credential]{
+			{Name: "user", Table: "user", IDs: func(c *model.Credential) []string { return one(c.UserID) }},
+		},
+		Check: func(_ store.Reader, old, new *model.Credential) error {
+			if old != nil && (old.UserID != new.UserID || old.COSEAlg != new.COSEAlg ||
+				string(old.CredentialID) != string(new.CredentialID) || string(old.PublicKey) != string(new.PublicKey) || old.RPID != new.RPID) {
+				return errors.New("a credential's user, rp_id, id, algorithm and key are immutable")
+			}
+			return nil
+		},
+	})
+
+	Sessions = store.Define(s, &store.Table[model.Session]{
+		Name:     "session",
+		ID:       func(x *model.Session) string { return x.ID },
+		Validate: (*model.Session).Validate,
+		Refs: []store.Ref[model.Session]{
+			{Name: "user", Table: "user", IDs: func(x *model.Session) []string { return one(x.UserID) }},
+			{Name: "credential", Table: "credential", IDs: func(x *model.Session) []string { return one(x.CredentialID) }},
+		},
+		Check: func(r store.Reader, _, new *model.Session) error {
+			c, ok := store.Get(r, Credentials, new.CredentialID)
+			if !ok {
+				return nil // reported as a foreign-key error
+			}
+			if c.UserID != new.UserID {
+				return errors.New("session credential belongs to another user")
+			}
+			if want := authClass(&c); new.AuthClass != want {
+				return fmt.Errorf("auth_class %q doesn't match the credential (%s)", new.AuthClass, want)
+			}
+			return nil
+		},
+	})
+
+	Groups = store.Define(s, &store.Table[model.Group]{
+		Name:     "group",
+		ID:       func(g *model.Group) string { return g.ID },
+		Validate: (*model.Group).Validate,
+		Unique: []store.Unique[model.Group]{
+			{Name: "name", Key: func(g *model.Group) (string, bool) { return g.Name, true }},
+		},
+		Refs: []store.Ref[model.Group]{
+			{Name: "members", Table: "user", IDs: func(g *model.Group) []string { return g.Members }},
+		},
+	})
+
+	Nodes = store.Define(s, &store.Table[model.Node]{
+		Name:     "node",
+		ID:       func(n *model.Node) string { return n.ID },
+		Validate: (*model.Node).Validate,
+		Unique: []store.Unique[model.Node]{
+			{Name: "name", Key: func(n *model.Node) (string, bool) { return n.Name, true }},
+			{Name: "mesh_ip4", Key: func(n *model.Node) (string, bool) { return n.MeshIP4.String(), true }},
+			{Name: "mesh_ip6", Key: func(n *model.Node) (string, bool) { return n.MeshIP6.String(), n.MeshIP6.IsValid() }},
+			{Name: "wg_pubkey", Key: func(n *model.Node) (string, bool) { return string(n.WGPublicKey), true }},
+		},
+		Refs: []store.Ref[model.Node]{
+			{Name: "owner", Table: "user", IDs: func(n *model.Node) []string { return one(n.OwnerUserID) }},
+			{Name: "tranche", Table: "tranche", IDs: func(n *model.Node) []string { return one(n.TrancheID) }},
+		},
+		Check: checkNode,
+	})
+
+	Pinholes = store.Define(s, &store.Table[model.Pinhole]{
+		Name:     "pinhole",
+		ID:       func(p *model.Pinhole) string { return p.ID },
+		Validate: (*model.Pinhole).Validate,
+		Refs: []store.Ref[model.Pinhole]{
+			{Name: "from_node", Table: "node", IDs: func(p *model.Pinhole) []string { return one(p.FromNodeID) }},
+			{Name: "from_tranche", Table: "tranche", IDs: func(p *model.Pinhole) []string { return one(p.FromTrancheID) }},
+			{Name: "to_node", Table: "node", IDs: func(p *model.Pinhole) []string { return one(p.ToNodeID) }},
+			{Name: "created_by", Table: "user", IDs: func(p *model.Pinhole) []string { return one(p.CreatedBy) }},
+		},
+		Check: checkPinhole,
+	})
+
+	Routes = store.Define(s, &store.Table[model.Route]{
+		Name:     "route",
+		ID:       func(r *model.Route) string { return r.ID },
+		Validate: (*model.Route).Validate,
+		Unique: []store.Unique[model.Route]{
+			{Name: "host", Key: func(r *model.Route) (string, bool) { return r.Host, true }},
+		},
+		Refs: []store.Ref[model.Route]{
+			{Name: "gate_node", Table: "node", IDs: func(r *model.Route) []string { return one(r.GateNodeID) }},
+			{Name: "gate_tranche", Table: "tranche", IDs: func(r *model.Route) []string { return one(r.GateTrancheID) }},
+			{Name: "target_node", Table: "node", IDs: func(r *model.Route) []string { return one(r.TargetNodeID) }},
+			{Name: "created_by", Table: "user", IDs: func(r *model.Route) []string { return one(r.CreatedBy) }},
+			{Name: "allowed_users", Table: "user", IDs: func(r *model.Route) []string { return r.AllowedUsers }},
+			{Name: "allowed_groups", Table: "group", IDs: func(r *model.Route) []string { return r.AllowedGroups }},
+		},
+		Check: checkRoute,
+	})
+}
+
+func authClass(c *model.Credential) string {
+	if c.PQ() {
+		return model.AuthPQ
+	}
+	return model.AuthClassical
+}
+
+// deployment returns the config row; tranche and node checks need it.
+func deployment(r store.Reader) (validate.Deployment, error) {
+	c, ok := store.Get(r, Config, ConfigID)
+	if !ok {
+		return validate.Deployment{}, errors.New("the coordinator is not initialized (no deployment config)")
+	}
+	return c.Deployment, nil
+}
+
+func checkTranche(r store.Reader, old, new *model.Tranche) error {
+	if old != nil && (old.Name != new.Name || old.Level != new.Level || old.Gate != new.Gate ||
+		old.Subnet4 != new.Subnet4 || old.Subnet6 != new.Subnet6) {
+		// Renaming would re-root every name and cert under it; changing the
+		// level would promote or demote every node at once (spec §3c).
+		return errors.New("a tranche's name, level, gate flag and subnets are immutable")
+	}
+	d, err := deployment(r)
+	if err != nil {
+		return err
+	}
+	if !validate.InMesh(d.MeshCIDR, new.Subnet4) {
+		return fmt.Errorf("subnet4 %v is outside mesh_cidr", new.Subnet4)
+	}
+	if new.Subnet6.IsValid() && !validate.InMesh(d.MeshCIDR, new.Subnet6) {
+		return fmt.Errorf("subnet6 %v is outside mesh_cidr", new.Subnet6)
+	}
+	for _, o := range store.List(r, Tranches) {
+		if o.ID == new.ID {
+			continue
+		}
+		if o.Subnet4.Overlaps(new.Subnet4) || (new.Subnet6.IsValid() && o.Subnet6.IsValid() && o.Subnet6.Overlaps(new.Subnet6)) {
+			return fmt.Errorf("subnet overlaps tranche %q", o.Name)
+		}
+	}
+	return nil
+}
+
+func checkNode(r store.Reader, old, new *model.Node) error {
+	t, ok := store.Get(r, Tranches, new.TrancheID)
+	if !ok {
+		return nil // reported as a foreign-key error
+	}
+	if !t.Subnet4.Contains(new.MeshIP4) || new.MeshIP4 == t.Subnet4.Addr() {
+		return fmt.Errorf("mesh_ip4 %v is not a host address in tranche %q (%v)", new.MeshIP4, t.Name, t.Subnet4)
+	}
+	if new.MeshIP6.IsValid() && (!t.Subnet6.IsValid() || !t.Subnet6.Contains(new.MeshIP6)) {
+		return fmt.Errorf("mesh_ip6 %v is not inside tranche %q", new.MeshIP6, t.Name)
+	}
+	owner, ok := store.Get(r, Users, new.OwnerUserID)
+	if !ok {
+		return nil
+	}
+	ownerChanged := old == nil || old.OwnerUserID != new.OwnerUserID
+	if ownerChanged && !slices.Contains(owner.EnrollTranches, new.TrancheID) {
+		return fmt.Errorf("user %q may not own nodes in tranche %q", owner.Username, t.Name)
+	}
+	if old == nil {
+		return nil
+	}
+	if string(old.WGPublicKey) != string(new.WGPublicKey) || string(old.MLKEMStatic) != string(new.MLKEMStatic) {
+		// Fresh keys mean a fresh enrollment, which creates a new node.
+		return errors.New("a node's keys are immutable; re-enroll for new keys")
+	}
+	if old.TrancheID != new.TrancheID {
+		ot, ok := store.Get(r, Tranches, old.TrancheID)
+		if !ok {
+			return errors.New("previous tranche is missing")
+		}
+		switch {
+		case t.Gate:
+			return errors.New("nodes can't be moved into a gate tranche; enroll zeropoint hosts there fresh")
+		case t.Level <= ot.Level:
+			// Promotion is never done in place: old keys may be compromised.
+			return fmt.Errorf("moving %q from %q to %q is not a demotion; re-enroll with fresh keys instead",
+				new.Name, ot.Name, t.Name)
+		}
+	}
+	return nil
+}
+
+func checkPinhole(r store.Reader, old, new *model.Pinhole) error {
+	if old == nil || !old.ExpiresAt.Equal(new.ExpiresAt) {
+		if !new.ExpiresAt.After(r.Now()) {
+			return errors.New("expires_at must be in the future")
+		}
+	}
+	to, ok := store.Get(r, Nodes, new.ToNodeID)
+	if !ok {
+		return nil
+	}
+	toT, ok := store.Get(r, Tranches, to.TrancheID)
+	if !ok {
+		return nil
+	}
+	var fromT model.Tranche
+	if new.FromNodeID != "" {
+		from, ok := store.Get(r, Nodes, new.FromNodeID)
+		if !ok {
+			return nil
+		}
+		if fromT, ok = store.Get(r, Tranches, from.TrancheID); !ok {
+			return nil
+		}
+	} else if fromT, ok = store.Get(r, Tranches, new.FromTrancheID); !ok {
+		return nil
+	}
+	if fromT.Gate {
+		return errors.New("routes are the only way out of a gate tranche; pinholes can't start there")
+	}
+	if fromT.Level <= toT.Level {
+		return fmt.Errorf("not needed: %q can already open connections to %q (trust flows downhill)", fromT.Name, toT.Name)
+	}
+	return nil
+}
+
+func checkRoute(r store.Reader, old, new *model.Route) error {
+	if new.Status == model.RouteActive && (old == nil || !old.ReviewAt.Equal(new.ReviewAt) || old.Status != new.Status) {
+		if !new.ReviewAt.After(r.Now()) {
+			return errors.New("review_at must be in the future for an active route")
+		}
+	}
+	if new.GateNodeID != "" {
+		g, ok := store.Get(r, Nodes, new.GateNodeID)
+		if !ok {
+			return nil
+		}
+		if gt, ok := store.Get(r, Tranches, g.TrancheID); ok && !gt.Gate {
+			return fmt.Errorf("gate node %q is not in a gate tranche", g.Name)
+		}
+	} else if gt, ok := store.Get(r, Tranches, new.GateTrancheID); ok && !gt.Gate {
+		return fmt.Errorf("tranche %q is not a gate tranche", gt.Name)
+	}
+	target, ok := store.Get(r, Nodes, new.TargetNodeID)
+	if !ok {
+		return nil
+	}
+	tt, ok := store.Get(r, Tranches, target.TrancheID)
+	if !ok {
+		return nil
+	}
+	if !tt.Routable || tt.Level == 0 || tt.Gate {
+		return fmt.Errorf("route target %q is in tranche %q, which is not routable", target.Name, tt.Name)
+	}
+	return nil
+}
+
+// FreeSubnet4 returns the first prefix of the given size inside the mesh's
+// IPv4 range that no existing tranche overlaps.
+func FreeSubnet4(r store.Reader, bits int) (netip.Prefix, error) {
+	d, err := deployment(r)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	var mesh netip.Prefix
+	for _, p := range d.MeshCIDR {
+		if p.Addr().Is4() {
+			mesh = p
+		}
+	}
+	if bits < mesh.Bits() || bits > 30 {
+		return netip.Prefix{}, fmt.Errorf("a /%d doesn't fit in mesh range %v", bits, mesh)
+	}
+	used := store.List(r, Tranches)
+	step := uint32(1) << (32 - bits)
+	base := mesh.Addr().As4()
+	start := uint32(base[0])<<24 | uint32(base[1])<<16 | uint32(base[2])<<8 | uint32(base[3])
+	count := uint32(1) << (bits - mesh.Bits())
+	for i := uint32(0); i < count; i++ {
+		v := start + i*step
+		cand := netip.PrefixFrom(netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}), bits)
+		free := true
+		for _, t := range used {
+			if t.Subnet4.Overlaps(cand) {
+				free = false
+				break
+			}
+		}
+		if free {
+			return cand, nil
+		}
+	}
+	return netip.Prefix{}, fmt.Errorf("no free /%d left in %v", bits, mesh)
+}

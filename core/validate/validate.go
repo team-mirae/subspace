@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+// Package validate holds the naming, domain and address rules of
+// docs/spec.md §0 and §3c, shared by hyperspace (enforcement at write time)
+// and the clients (defensive checks on what they receive).
+package validate
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+)
+
+// Reserved labels can't be used as node, tranche, route or service names
+// (spec §0).
+var reserved = []string{"www", "api", "relay", "_acme-challenge", "_zp", "hyperspace", "subspace", "zeropoint", "localhost"}
+
+// IsReserved reports whether label is reserved.
+func IsReserved(label string) bool { return slices.Contains(reserved, strings.ToLower(label)) }
+
+// Label checks a single DNS label used as a node, tranche, route or service
+// name: 1-63 characters of lowercase a-z, 0-9 and '-', not starting or ending
+// with '-', and not reserved.
+func Label(s string) error {
+	if len(s) == 0 || len(s) > 63 {
+		return fmt.Errorf("name %q: must be 1-63 characters", s)
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' && i > 0 && i < len(s)-1
+		if !ok {
+			return fmt.Errorf("name %q: only lowercase letters, digits and inner hyphens are allowed", s)
+		}
+	}
+	if IsReserved(s) {
+		return fmt.Errorf("name %q is reserved", s)
+	}
+	return nil
+}
+
+// Domain checks a fully qualified domain name (without trailing dot): at
+// least two labels, each a valid hostname label, 253 characters at most.
+// Reserved labels are allowed here (e.g. "subspace.teammirae.dev").
+func Domain(s string) error {
+	if len(s) == 0 || len(s) > 253 {
+		return fmt.Errorf("domain %q: must be 1-253 characters", s)
+	}
+	labels := strings.Split(s, ".")
+	if len(labels) < 2 {
+		return fmt.Errorf("domain %q: must have at least two labels", s)
+	}
+	for _, l := range labels {
+		if err := Label(l); err != nil && !IsReserved(l) {
+			return fmt.Errorf("domain %q: %w", s, err)
+		}
+	}
+	return nil
+}
+
+// Within reports whether name equals domain or is a subdomain of it.
+func Within(name, domain string) bool {
+	name, domain = strings.ToLower(name), strings.ToLower(domain)
+	return name == domain || strings.HasSuffix(name, "."+domain)
+}
+
+// cgnat is 100.64.0.0/10, used by Tailscale; subspace addresses must never
+// overlap it (spec §0).
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+// Deployment holds the deployment variables of spec §0.
+type Deployment struct {
+	ControlHost string         `json:"control_host"`
+	RPID        string         `json:"webauthn_rp_id"`
+	MeshDomain  string         `json:"mesh_domain"`
+	MeshCIDR    []netip.Prefix `json:"mesh_cidr"`
+	GateDomain  string         `json:"gate_domain"`
+}
+
+// Check validates a deployment. There is no override for any rule.
+func (d Deployment) Check() error {
+	var errs []error
+	for _, f := range []struct{ name, v string }{
+		{"control_host", d.ControlHost}, {"webauthn_rp_id", d.RPID},
+		{"mesh_domain", d.MeshDomain}, {"gate_domain", d.GateDomain},
+	} {
+		if err := Domain(f.v); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", f.name, err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	// WebAuthn: the sign-in origin must be the RP ID or a subdomain of it.
+	if !Within(d.ControlHost, d.RPID) {
+		errs = append(errs, fmt.Errorf("control_host %q is not within webauthn_rp_id %q", d.ControlHost, d.RPID))
+	}
+	for _, h := range []struct{ name, v string }{{"control_host", d.ControlHost}, {"webauthn_rp_id", d.RPID}} {
+		if Within(h.v, d.MeshDomain) {
+			errs = append(errs, fmt.Errorf("%s %q must be outside mesh_domain %q", h.name, h.v, d.MeshDomain))
+		}
+		if Within(h.v, d.GateDomain) {
+			errs = append(errs, fmt.Errorf("%s %q must be outside gate_domain %q", h.name, h.v, d.GateDomain))
+		}
+	}
+	// The RP ID must not cover either zone, or any route could request
+	// assertions against users' credentials (spec §0, rejected alternative).
+	if Within(d.MeshDomain, d.RPID) || Within(d.GateDomain, d.RPID) {
+		errs = append(errs, fmt.Errorf("webauthn_rp_id %q must not contain mesh_domain or gate_domain", d.RPID))
+	}
+	if Within(d.GateDomain, d.MeshDomain) || Within(d.MeshDomain, d.GateDomain) {
+		errs = append(errs, fmt.Errorf("gate_domain %q and mesh_domain %q must not overlap", d.GateDomain, d.MeshDomain))
+	}
+	if err := MeshCIDR(d.MeshCIDR); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// MeshCIDR checks the mesh address space: at least one IPv4 prefix and at
+// most one IPv6 prefix, all private (RFC 1918 / ULA), none overlapping
+// 100.64.0.0/10 or each other.
+func MeshCIDR(ps []netip.Prefix) error {
+	var v4, v6 int
+	for i, p := range ps {
+		if !p.IsValid() || p != p.Masked() {
+			return fmt.Errorf("mesh_cidr %v: not a canonical prefix", p)
+		}
+		if !p.Addr().IsPrivate() {
+			return fmt.Errorf("mesh_cidr %v: must be private (RFC 1918 or ULA)", p)
+		}
+		if p.Overlaps(cgnat) {
+			return fmt.Errorf("mesh_cidr %v overlaps 100.64.0.0/10 (Tailscale range)", p)
+		}
+		for _, q := range ps[:i] {
+			if p.Overlaps(q) {
+				return fmt.Errorf("mesh_cidr %v overlaps %v", p, q)
+			}
+		}
+		if p.Addr().Is4() {
+			v4++
+		} else {
+			v6++
+		}
+	}
+	if v4 == 0 || v4 > 1 || v6 > 1 {
+		return errors.New("mesh_cidr: need exactly one IPv4 prefix and at most one IPv6 prefix")
+	}
+	return nil
+}
+
+// InMesh reports whether p lies entirely inside one of the mesh prefixes.
+func InMesh(mesh []netip.Prefix, p netip.Prefix) bool {
+	for _, m := range mesh {
+		if m.Bits() <= p.Bits() && m.Contains(p.Addr()) {
+			return true
+		}
+	}
+	return false
+}

@@ -21,10 +21,11 @@ upriv=$(wg genkey); upub=$("$WGPEER" -mode pubkey -private "$upriv")
 setup() { # $1 = psk or empty
 	ip link del wg0 2>/dev/null || true
 	ip link add wg0 type wireguard
-	echo "$kpriv" > /tmp/k.key
-	wg set wg0 private-key /tmp/k.key listen-port $KPORT \
+	# Keys go through stdin: no key files on disk (and no /tmp permission
+	# surprises on hardened hosts).
+	echo "$kpriv" | wg set wg0 private-key /dev/stdin listen-port $KPORT \
 		peer "$upub" allowed-ips 10.77.0.2/32 endpoint 127.0.0.1:$UPORT
-	if [ -n "$1" ]; then echo "$1" > /tmp/k.psk; wg set wg0 peer "$upub" preshared-key /tmp/k.psk; fi
+	if [ -n "$1" ]; then echo "$1" | wg set wg0 peer "$upub" preshared-key /dev/stdin; fi
 	ip addr add 10.77.0.1/24 dev wg0
 	ip link set wg0 up
 }

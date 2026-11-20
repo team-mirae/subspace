@@ -27,6 +27,9 @@ Metadata:
       - Label: { default: Access and alerts }
         Parameters: [OperatorPrincipalArn, AlertEmail, EipAllocationId]
 
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
 Parameters:
   VpcId:
     Type: AWS::EC2::VPC::Id
@@ -55,8 +58,9 @@ Parameters:
       (and its DNS record) survives stack replacement and disaster-recovery rebuilds.
   AlertEmail:
     Type: String
-    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
-    Description: Address that receives security alerts (confirm the SNS subscription email).
+    Default: ""
+    AllowedPattern: "^$|^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Address that receives security alerts (confirm the SNS subscription email). Empty = no email subscription yet; alerts still publish to the SNS topic.
 
 Resources:
   # ---------------------------------------------------------------- storage
@@ -161,7 +165,7 @@ Resources:
   EndpointSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: hyperspace Instance Connect Endpoint (egress to the coordinator's SSH only)
+      GroupDescription: hyperspace Instance Connect Endpoint (egress to the coordinator SSH port only)
       VpcId: !Ref VpcId
       SecurityGroupEgress:
         - { IpProtocol: tcp, FromPort: 22, ToPort: 22, DestinationSecurityGroupId: !Ref InstanceSecurityGroup, Description: SSH to the coordinator }
@@ -401,6 +405,7 @@ Resources:
 
   AlertSubscription:
     Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
     Properties:
       TopicArn: !Ref AlertTopic
       Protocol: email

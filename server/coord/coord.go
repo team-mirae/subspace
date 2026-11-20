@@ -78,7 +78,11 @@ type nodeState struct {
 func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, d validate.Deployment, origin string, log *slog.Logger) *Coordinator {
 	return &Coordinator{Store: s, Auth: a, CA: authority, KEK: kek, Deploy: d, Origin: origin, Log: log, Now: time.Now, LongPoll: api.DefaultLongPoll,
 		dyn: map[string]*nodeState{}, dynChanged: make(chan struct{}), enroll: enrollments{pending: map[string]*pending{}},
-		relays: map[string]*relayState{}, relayCfg: map[string]relayCfgVersion{}}
+		// Map versions are store seq + dynVersion, and dynVersion lives in
+		// memory: start it at the clock (ms) so versions keep growing across
+		// restarts (nodes ask for "newer than what I have").
+		dynVersion: uint64(time.Now().UnixMilli()),
+		relays:     map[string]*relayState{}, relayCfg: map[string]relayCfgVersion{}}
 }
 
 // InitPKI creates the root CA, the coordinator identity key and the default

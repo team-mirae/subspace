@@ -195,7 +195,9 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	defer deadline.Stop()
 	for {
 		ver, storeCh, dynCh := c.version()
-		if ver > req.KnownVersion {
+		// Any difference, not just newer: a node holding a version from
+		// before a restart must still get the current map.
+		if ver != req.KnownVersion {
 			var sm api.SignedNetMap
 			var err error
 			c.Store.View(func(v *store.View) error {

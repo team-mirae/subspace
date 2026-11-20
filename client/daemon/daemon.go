@@ -429,9 +429,10 @@ func (s *session) apply(m *api.NetMap) {
 					eps = append(eps, netip.AddrPortFrom(e.Addr(), p.PQPort))
 				}
 			}
-			// v1 PQ exchange only for peers on a release older than v2 (dev
-			// builds and unknown versions get v2).
-			legacy := release.Compare(p.ClientVersion, "v0.2.0") < 0 && func() bool { _, err := release.ParseVersion(p.ClientVersion); return err == nil }()
+			// v2 PQ exchange only with peers the map positively shows on
+			// v0.2.0+ (or a dev build); unknown and older get v1, which every
+			// client speaks (it's what a pre-v0.2.0 peer understands).
+			legacy := !(p.ClientVersion == "dev" || release.Compare(p.ClientVersion, "v0.2.0") >= 0)
 			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, Endpoints: eps, Legacy: legacy})
 		}
 	}

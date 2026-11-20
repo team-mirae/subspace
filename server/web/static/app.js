@@ -194,7 +194,9 @@ document.addEventListener("DOMContentLoaded", () => {
         await api("/api/login/finish", { ceremony: begin.ceremony, credential: encodeAssertion(cred) });
         const res = await api("/api/device/approve", { code: device.dataset.code });
         device.querySelectorAll("button").forEach((b) => b.remove());
-        status(`Approved: ${res.node} is enrolled with address ${res.ip}. You can close this page.`);
+        status(res.ip
+          ? `Approved: ${res.node} is enrolled with address ${res.ip}. You can close this page.`
+          : `Approved: relay ${res.node} is enrolled (disabled until configured with hyperspace relay set). You can close this page.`);
         device.dataset.done = "1";
       });
     });

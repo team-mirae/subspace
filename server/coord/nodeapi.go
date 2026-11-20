@@ -33,6 +33,7 @@ func (c *Coordinator) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+api.PathSSHHostCert, c.nodeAuth(c.handleSSHHostCert))
 	mux.HandleFunc("POST "+api.PathGateConfig, c.nodeAuth(c.handleGateConfig))
 	mux.HandleFunc("POST "+api.PathRelease, c.nodeAuth(c.handleRelease))
+	mux.HandleFunc("POST "+api.PathRelaySync, c.nodeAuth(c.handleRelaySync))
 	mux.HandleFunc("GET "+api.PathReleaseFiles+"{version}/{platform}/{name}", c.nodeAuth(c.handleReleaseFile))
 }
 
@@ -152,23 +153,42 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
-	st := nodeState{WGPort: req.WGPort, PQPort: req.PQPort, SSHPort: req.SSHPort, LastSeen: c.Now(), Version: req.ClientVersion, Datapath: req.Datapath}
-	// Candidates: what the node reports, plus the public address we see
-	// (with its WireGuard port; correct behind 1:1 NAT such as EC2 public IPs).
-	seen := map[netip.AddrPort]bool{}
+	var isRelay bool
+	c.Store.View(func(v *store.View) error {
+		_, t, ok := nodeAndTranche(v, an.id.NodeID)
+		isRelay = ok && t.Relay
+		return nil
+	})
+	if isRelay {
+		apiErr(w, http.StatusForbidden, errors.New("relays are not mesh peers; use "+api.PathRelaySync))
+		return
+	}
+	st := nodeState{WGPort: req.WGPort, PQPort: req.PQPort, SSHPort: req.SSHPort, LastSeen: c.Now(), Version: req.ClientVersion,
+		Datapath: req.Datapath, NAT: cleanNAT(req.NAT)}
+	// Candidates are kept in the node's order (default-route address
+	// first); BuildNetMap appends peer observations and the public address
+	// we see (with its WireGuard port; correct behind 1:1 NAT such as EC2
+	// public IPs). No sorting: the order is the node's preference.
 	for _, e := range req.Endpoints {
-		if e.IsValid() && !seen[e] && len(st.Endpoints) < 16 {
-			seen[e] = true
+		if e.IsValid() && !slices.Contains(st.Endpoints, e) && len(st.Endpoints) < maxReportedEndpoints {
 			st.Endpoints = append(st.Endpoints, e)
+		}
+	}
+	for _, o := range req.Observed {
+		o.Addr = netip.AddrPortFrom(o.Addr.Addr().Unmap(), o.Addr.Port())
+		if o.Peer == "" || o.Peer == an.id.NodeID || !usableAddr(o.Addr) || slices.Contains(st.Observed, o) || len(st.Observed) >= maxObservedReport {
+			continue
+		}
+		st.Observed = append(st.Observed, o)
+	}
+	for _, e := range req.Mapped {
+		if usableAddr(e) && !slices.Contains(st.Mapped, e) && len(st.Mapped) < 8 {
+			st.Mapped = append(st.Mapped, e)
 		}
 	}
 	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
 		st.Public = ap.Addr().Unmap()
-		if pub := netip.AddrPortFrom(st.Public, req.WGPort); req.WGPort != 0 && !seen[pub] {
-			st.Endpoints = append([]netip.AddrPort{pub}, st.Endpoints...)
-		}
 	}
-	slices.SortFunc(st.Endpoints, func(a, b netip.AddrPort) int { return a.Compare(b) })
 	c.updateState(an.id.NodeID, st)
 
 	deadline := time.NewTimer(c.LongPoll)
@@ -202,6 +222,22 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// usableAddr reports whether an address can be a WireGuard endpoint
+// someone else dials.
+func usableAddr(a netip.AddrPort) bool {
+	ip := a.Addr()
+	return a.IsValid() && a.Port() != 0 && !ip.IsUnspecified() && !ip.IsMulticast() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast()
+}
+
+// cleanNAT keeps only the NAT classifications api.SyncRequest defines.
+func cleanNAT(s string) string {
+	switch s {
+	case "none", "endpoint-independent", "symmetric", "unknown":
+		return s
+	}
+	return ""
 }
 
 // handleRenew issues a fresh node certificate for the same identity key,
@@ -262,6 +298,10 @@ func (c *Coordinator) handleServiceCert(w http.ResponseWriter, r *http.Request) 
 		n, t, ok := nodeAndTranche(v, an.id.NodeID)
 		if !ok || !Snapshot(v, c.Now()).Active(&n) {
 			err = errors.New("node is not active")
+			return nil
+		}
+		if t.Relay {
+			err = errors.New("relays get no service certificates")
 			return nil
 		}
 		var leaf *x509.Certificate

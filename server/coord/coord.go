@@ -51,25 +51,34 @@ type Coordinator struct {
 	dyn        map[string]*nodeState // node id -> live state
 	dynVersion uint64
 	dynChanged chan struct{}
+
+	relayMu  sync.Mutex
+	relays   map[string]*relayState     // relay node id -> live state
+	relayCfg map[string]relayCfgVersion // relay node id -> config version
 }
 
 // nodeState is what a node reports on each sync; kept in memory, not in the
 // store, so frequent endpoint updates don't flood the audit log.
 type nodeState struct {
-	Endpoints []netip.AddrPort
-	Public    netip.Addr // the address the node's last sync came from
+	Endpoints []netip.AddrPort // as reported, in the node's order
+	Public    netip.Addr       // the address the node's last sync came from
 	WGPort    uint16
 	PQPort    uint16
 	SSHPort   uint16
-	LastSeen  time.Time
-	Version   string
-	Datapath  string
+	// Observed is where this node sees its peers (api.SyncRequest.Observed).
+	Observed []api.ObservedEndpoint
+	Mapped   []netip.AddrPort // its own public mappings (relay echoes)
+	NAT      string
+	LastSeen time.Time
+	Version  string
+	Datapath string
 }
 
 // New builds a coordinator. The authority must already be unsealed.
 func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, d validate.Deployment, origin string, log *slog.Logger) *Coordinator {
 	return &Coordinator{Store: s, Auth: a, CA: authority, KEK: kek, Deploy: d, Origin: origin, Log: log, Now: time.Now, LongPoll: api.DefaultLongPoll,
-		dyn: map[string]*nodeState{}, dynChanged: make(chan struct{}), enroll: enrollments{pending: map[string]*pending{}}}
+		dyn: map[string]*nodeState{}, dynChanged: make(chan struct{}), enroll: enrollments{pending: map[string]*pending{}},
+		relays: map[string]*relayState{}, relayCfg: map[string]relayCfgVersion{}}
 }
 
 // InitPKI creates the root CA, the coordinator identity key and the default
@@ -149,9 +158,6 @@ func (c *Coordinator) AddTranche(actor store.Actor, spec TrancheSpec) (model.Tra
 		}
 		t = model.Tranche{ID: tid, Name: spec.Name, Level: spec.Level, Exposed: spec.Exposed || spec.Gate,
 			Routable: spec.Routable, Gate: spec.Gate, Description: spec.Description, Subnet4: sub, CreatedAt: now}
-		if !spec.Gate {
-			t.MayRelayFor = []string{tid}
-		}
 		if err := store.Insert(tx, db.Tranches, t); err != nil {
 			return err
 		}
@@ -253,6 +259,9 @@ func Snapshot(r store.Reader, now time.Time) *policy.Snapshot {
 
 // FreeIP4 returns the first unused host address in a tranche's subnet.
 func FreeIP4(r store.Reader, t model.Tranche) (netip.Addr, error) {
+	if t.Relay || !t.Subnet4.IsValid() {
+		return netip.Addr{}, fmt.Errorf("tranche %q has no mesh addresses", t.Name)
+	}
 	used := map[netip.Addr]bool{}
 	for _, n := range store.List(r, db.Nodes) {
 		used[n.MeshIP4] = true
@@ -278,7 +287,9 @@ func (c *Coordinator) updateState(nodeID string, st nodeState) {
 	c.dynMu.Lock()
 	defer c.dynMu.Unlock()
 	old := c.dyn[nodeID]
-	changed := old == nil || !slices.Equal(old.Endpoints, st.Endpoints) || old.Public != st.Public || old.WGPort != st.WGPort || old.PQPort != st.PQPort || old.SSHPort != st.SSHPort
+	// Mapped and NAT are diagnostics only (not in any map): no new version.
+	changed := old == nil || !slices.Equal(old.Endpoints, st.Endpoints) || old.Public != st.Public || old.WGPort != st.WGPort || old.PQPort != st.PQPort || old.SSHPort != st.SSHPort ||
+		!slices.Equal(old.Observed, st.Observed)
 	c.dyn[nodeID] = &st
 	if changed {
 		c.dynVersion++
@@ -306,6 +317,17 @@ func (c *Coordinator) version() (uint64, <-chan struct{}, <-chan struct{}) {
 	return seq + c.dynVersion, storeCh, c.dynChanged
 }
 
+// dynSnapshot copies the live state of every node.
+func (c *Coordinator) dynSnapshot() map[string]nodeState {
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	m := make(map[string]nodeState, len(c.dyn))
+	for id, s := range c.dyn {
+		m[id] = *s
+	}
+	return m
+}
+
 // LastSeen returns when each node last synced.
 func (c *Coordinator) LastSeen() map[string]time.Time {
 	c.dynMu.Lock()
@@ -313,6 +335,23 @@ func (c *Coordinator) LastSeen() map[string]time.Time {
 	m := map[string]time.Time{}
 	for id, s := range c.dyn {
 		m[id] = s.LastSeen
+	}
+	return m
+}
+
+// NATInfo is what a node last reported about its own NAT.
+type NATInfo struct {
+	NAT    string
+	Mapped []netip.AddrPort
+}
+
+// NAT returns each node's last reported NAT type and public mappings.
+func (c *Coordinator) NAT() map[string]NATInfo {
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	m := map[string]NATInfo{}
+	for id, s := range c.dyn {
+		m[id] = NATInfo{NAT: s.NAT, Mapped: slices.Clone(s.Mapped)}
 	}
 	return m
 }

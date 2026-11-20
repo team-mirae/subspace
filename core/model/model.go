@@ -122,6 +122,22 @@ type Credential struct {
 	LastUsedAt time.Time `json:"last_used_at,omitzero"`
 }
 
+// Label names the credential for people: its nickname, or a short form
+// of its id when it has none.
+func (c *Credential) Label() string { return CredentialLabel(c.ID, c.Nickname) }
+
+// CredentialLabel is Label for a credential that may no longer exist
+// (nickname ""): "key-" and the first 6 characters of its id.
+func CredentialLabel(id, nickname string) string {
+	if nickname != "" {
+		return nickname
+	}
+	if id == "" {
+		return ""
+	}
+	return "key-" + id[:min(6, len(id))]
+}
+
 // PQ reports whether the credential uses a post-quantum algorithm. It is
 // derived from COSEAlg, never stored separately, so it can't drift.
 func (c *Credential) PQ() bool { return IsPQAlg(c.COSEAlg) }
@@ -266,6 +282,14 @@ type Node struct {
 	LastSeen      time.Time `json:"last_seen,omitzero"`
 	Status        string    `json:"status"`
 	CreatedAt     time.Time `json:"created_at"`
+	// EnrollCredentialID is the security key (Credential.ID) that approved
+	// the node's enrollment; it never changes. LastCredentialID and
+	// LastCredentialAt record the most recent key approval for the node
+	// (enrollment, then each touch-approved SSH certificate it requests).
+	// They are plain ids, not references, so removing a key keeps history.
+	EnrollCredentialID string    `json:"enroll_credential_id,omitempty"`
+	LastCredentialID   string    `json:"last_credential_id,omitempty"`
+	LastCredentialAt   time.Time `json:"last_credential_at,omitzero"`
 }
 
 // MLKEM768PublicKeySize is the size of an ML-KEM-768 encapsulation key.

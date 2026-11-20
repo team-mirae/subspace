@@ -10,7 +10,7 @@
     <thead><tr><th>Name</th><th>Type</th><th>Added</th><th>Last used</th><th>Status</th></tr></thead>
     <tbody>
     {{range .Keys}}
-    <tr><td>{{if .Nickname}}{{.Nickname}}{{else}}(unnamed){{end}}</td><td>{{algName .COSEAlg}}{{if .PQ}} · PQ{{else}} · classical{{end}}</td><td>{{date .CreatedAt}}</td><td>{{date .LastUsedAt}}</td><td>{{if .Flagged}}<span class="danger">flagged</span>{{else}}{{.Status}}{{end}}</td></tr>
+    <tr><td>{{.Label}}</td><td>{{algName .COSEAlg}}{{if .PQ}} · PQ{{else}} · classical{{end}}</td><td>{{date .CreatedAt}}</td><td>{{date .LastUsedAt}}</td><td>{{if .Flagged}}<span class="danger">flagged</span>{{else}}{{.Status}}{{end}}</td></tr>
     {{end}}
     </tbody>
   </table>
@@ -19,6 +19,28 @@
     <button type="submit" id="addkey-button" {{if not .Fresh}}data-stale="1"{{end}}>Add another key</button>
   </form>
   <p class="status" id="status" role="status" aria-live="polite"></p>
+</section>
+<section class="card">
+  <h2>Recent sign-ins</h2>
+  <table data-testid="signins">
+    <thead><tr><th>Time</th><th>Key</th></tr></thead>
+    <tbody>
+    {{range .SignIns}}<tr><td>{{date .Time}}</td><td>{{.Key}}</td></tr>
+    {{else}}<tr><td colspan="2">none recorded</td></tr>
+    {{end}}
+    </tbody>
+  </table>
+</section>
+<section class="card">
+  <h2>Devices</h2>
+  <table data-testid="devices">
+    <thead><tr><th>Name</th><th>Tranche</th><th>Enrolled with</th><th>Most recent key</th></tr></thead>
+    <tbody>
+    {{range .Devices}}<tr><td>{{.Name}}</td><td>{{.Tranche}}</td><td>{{or .EnrollKey "unknown"}}</td><td>{{if .LastKey}}{{.LastKey}} · {{date .LastKeyAt}}{{else}}unknown{{end}}</td></tr>
+    {{else}}<tr><td colspan="4">no devices enrolled</td></tr>
+    {{end}}
+    </tbody>
+  </table>
 </section>
 <button id="logout" class="secondary">Sign out</button>
 {{template "foot" .}}

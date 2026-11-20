@@ -229,6 +229,43 @@ func TestEnrollAndNetMaps(t *testing.T) {
 	if mac.result.FQDN != "mac.core.subspace.teammirae.dev" {
 		t.Fatal(mac.result.FQDN)
 	}
+	// The approving key is recorded as both the enrollment key and the
+	// most recent key, and the enrollment key can't be rewritten.
+	var cred model.Credential
+	w.c.Store.View(func(v *store.View) error {
+		cs := store.List(v, db.Credentials)
+		if len(cs) == 1 {
+			cred = cs[0]
+		}
+		n, _ := store.Get(v, db.Nodes, mac.result.NodeID)
+		if cred.ID == "" || n.EnrollCredentialID != cred.ID || n.LastCredentialID != cred.ID || n.LastCredentialAt.IsZero() {
+			t.Fatalf("node key record: enroll %q last %q at %v, want %q", n.EnrollCredentialID, n.LastCredentialID, n.LastCredentialAt, cred.ID)
+		}
+		return nil
+	})
+	if err := w.c.Store.Update(host, "node.tamper", func(tx *store.Tx) error {
+		n, _ := store.Get(tx, db.Nodes, mac.result.NodeID)
+		n.EnrollCredentialID = "someotherkey"
+		return store.Put(tx, db.Nodes, n)
+	}); err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("enrollment key rewritten: %v", err)
+	}
+	// Every sign-in's audit entry names the key used.
+	w.c.Store.View(func(v *store.View) error {
+		logins := 0
+		for _, a := range store.List(v, store.Audit) {
+			if a.Action == "auth.login" {
+				logins++
+				if a.Actor.CredentialID != cred.ID {
+					t.Fatalf("sign-in audit names key %q, want %q", a.Actor.CredentialID, cred.ID)
+				}
+			}
+		}
+		if logins == 0 {
+			t.Fatal("no sign-ins audited")
+		}
+		return nil
+	})
 
 	w.sync(mac, 0)
 	vm, _ := w.sync(vps, 0)

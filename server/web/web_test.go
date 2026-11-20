@@ -176,6 +176,10 @@ func TestFullFlowOverHTTP(t *testing.T) {
 		!strings.Contains(body, `data-testid="backup-warning"`) || !strings.Contains(body, "2027-06-30") {
 		t.Fatalf("home page (%d) missing content", resp.StatusCode)
 	}
+	// The sign-in just made is listed with the key that made it.
+	if i := strings.Index(body, `data-testid="signins"`); i < 0 || !strings.Contains(body[i:], "<td>primary</td>") {
+		t.Fatal("home page doesn't list the sign-in with its key")
+	}
 	if resp, _ := h.get("/"); resp.StatusCode != http.StatusSeeOther {
 		t.Fatal("signed-in user should be redirected from / to /home")
 	}

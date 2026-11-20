@@ -213,6 +213,7 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 			OS: req.OS, Arch: req.Arch, Datapath: req.Datapath, ClientVersion: req.ClientVersion,
 			WGPublicKey: req.WGPublicKey, MLKEMStatic: req.MLKEMStatic,
 			KeyExpiresAt: now.Add(keyLifetime(t)), Status: model.NodeActive, CreatedAt: now,
+			EnrollCredentialID: sess.CredentialID, LastCredentialID: sess.CredentialID, LastCredentialAt: now,
 		}
 		fqdn := c.FQDN(node, t)
 		chain, leaf, err := c.CA.IssueNode(api.NodeIdentity{NodeID: node.ID, OwnerID: user.ID, TrancheID: t.ID}, fqdn, pub, now)

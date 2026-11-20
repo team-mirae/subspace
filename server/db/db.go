@@ -431,6 +431,9 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 	if old == nil {
 		return nil
 	}
+	if old.EnrollCredentialID != "" && old.EnrollCredentialID != new.EnrollCredentialID {
+		return errors.New("the key that approved a node's enrollment is immutable")
+	}
 	if string(old.WGPublicKey) != string(new.WGPublicKey) || string(old.MLKEMStatic) != string(new.MLKEMStatic) {
 		// Fresh keys mean a fresh enrollment, which creates a new node.
 		return errors.New("a node's keys are immutable; re-enroll for new keys")

@@ -133,6 +133,8 @@ type pageData struct {
 	Title      string
 	User       *model.User
 	Keys       []model.Credential
+	SignIns    []signIn
+	Devices    []device
 	Sunset     auth.SunsetStatus
 	WarnPQ     int // 90/30/7/1 or 0
 	Token      string
@@ -147,6 +149,22 @@ type pageData struct {
 	PostState  string
 	PostReturn string
 }
+
+// signIn is one sign-in on the account page: when, and with which key.
+type signIn struct {
+	Time time.Time
+	Key  string
+}
+
+// device is one of the user's nodes on the account page, with the key that
+// approved its enrollment and the key that approved it most recently.
+type device struct {
+	Name, Tranche, EnrollKey, LastKey string
+	LastKeyAt                         time.Time
+}
+
+// maxSignIns is how many recent sign-ins the account page lists.
+const maxSignIns = 10
 
 func (s *Server) render(w http.ResponseWriter, name string, d pageData, code int) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -202,12 +220,35 @@ func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
 	d := pageData{Title: "Account", User: &u, Sunset: s.Auth.SunsetStatus(), Fresh: s.Auth.Fresh(sess)}
 	s.Auth.Store.View(func(v *store.View) error {
 		d.Keys = store.Filter(v, db.Credentials, func(c *model.Credential) bool { return c.UserID == u.ID })
+		label := func(id string) string {
+			if id == "" {
+				return ""
+			}
+			for _, k := range d.Keys {
+				if k.ID == id {
+					return k.Label()
+				}
+			}
+			return model.CredentialLabel(id, "") + " (removed)"
+		}
+		all := store.List(v, store.Audit)
+		for i := len(all) - 1; i >= 0 && len(d.SignIns) < maxSignIns; i-- {
+			if a := all[i]; a.Action == "auth.login" && a.Actor.UserID == u.ID {
+				d.SignIns = append(d.SignIns, signIn{Time: a.Time, Key: label(a.Actor.CredentialID)})
+			}
+		}
+		for _, n := range store.Filter(v, db.Nodes, func(n *model.Node) bool { return n.OwnerUserID == u.ID }) {
+			t, _ := store.Get(v, db.Tranches, n.TrancheID)
+			d.Devices = append(d.Devices, device{Name: n.Name, Tranche: t.Name, EnrollKey: label(n.EnrollCredentialID),
+				LastKey: label(n.LastCredentialID), LastKeyAt: n.LastCredentialAt})
+		}
 		if !auth.HasPQ(v, u.ID) {
 			d.WarnPQ = auth.WarnLevel(d.Sunset.DaysLeft)
 		}
 		return nil
 	})
 	sort.Slice(d.Keys, func(i, j int) bool { return d.Keys[i].CreatedAt.Before(d.Keys[j].CreatedAt) })
+	sort.Slice(d.Devices, func(i, j int) bool { return d.Devices[i].Name < d.Devices[j].Name })
 	s.render(w, "home.html", d, http.StatusOK)
 }
 

@@ -159,6 +159,9 @@ wait $sshpid || fail "touched ssh failed: $(cat $work/ssh3.out)"
 grep -q touched-ok "$work/ssh3.out" || fail "touched ssh output: $(cat $work/ssh3.out)"
 echo "ok  n1 -> n3 (edge) ssh after approval"
 hs audit -n 4
+hs node list | grep -E '^(NODE|n1) ' | sed 's/^/  /'
+hs node list | grep '^n1 ' | grep -q ' ago' || fail "n1 has no most-recent key after a touched ssh"
+echo "ok  n1 records its enrollment key and most recent key"
 
 log "zeropoint: publish web on n2 through a gate node"
 hs tranche add gate -level 3 -gate >/dev/null

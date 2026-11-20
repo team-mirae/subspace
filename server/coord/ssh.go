@@ -178,6 +178,14 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		actor = approver
 	}
 	c.Store.Update(actor, "ssh.cert", func(tx *store.Tx) error {
+		if touch && approver.CredentialID != "" {
+			if n, ok := store.Get(tx, db.Nodes, src.ID); ok {
+				n.LastCredentialID, n.LastCredentialAt = approver.CredentialID, tx.Now()
+				if err := store.Put(tx, db.Nodes, n); err != nil {
+					return err
+				}
+			}
+		}
 		return store.Insert(tx, db.SSHLogs, db.SSHLogRow{ID: reqID, Kind: "user", NodeID: src.ID, TargetID: dst.ID,
 			Principals: []string{req.Principal}, KeyID: cert.KeyID, Touch: touch, Issued: now, Expires: now.Add(SSHUserCertLifetime)})
 	})

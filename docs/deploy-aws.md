@@ -168,7 +168,7 @@ subspace ssh ec2-user@<node>
 
 Certificates are bound to their target (`ec2-user@<node fqdn>`) and to the requesting node's
 mesh address, and carry no agent, X11 or port forwarding unless the rule also has
-`"ssh_forwarding": true`. After updating clients to v0.2.1 or later, re-run
+`"ssh_forwarding": true`. After updating clients to v0.3.0 or later, re-run
 `sudo subspace ssh setup-host` on hosts that use the system sshd: it adds the
 `AuthorizedPrincipalsCommand` that enforces the binding. Until then the coordinator keeps
 adding the plain login to their certificates.

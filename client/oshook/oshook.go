@@ -144,6 +144,9 @@ type DNSHook interface {
 	Upstreams() []netip.AddrPort
 	// Remove undoes Install.
 	Remove() error
+	// Intact reports whether what Install set is still in place (another
+	// program, e.g. NetworkManager or dhcpcd, may rewrite resolv.conf).
+	Intact() bool
 }
 
 // NewDNSHook picks the method for this host. stateDir keeps backups.
@@ -158,12 +161,26 @@ func NewDNSHook(stateDir string) DNSHook {
 	}
 }
 
+// resolvedActive reports whether systemd-resolved is what the system
+// resolves through: resolv.conf points at its stub, or is its file.
 func resolvedActive() bool {
 	if _, err := exec.LookPath("resolvectl"); err != nil {
 		return false
 	}
+	if t, err := os.Readlink("/etc/resolv.conf"); err == nil && strings.Contains(t, "/run/systemd/resolve/") {
+		return true
+	}
 	b, err := os.ReadFile("/etc/resolv.conf")
 	return err == nil && bytes.Contains(b, []byte("127.0.0.53"))
+}
+
+// ResolvedAvailable reports whether systemd-resolved is installed (even if
+// resolv.conf doesn't use it): doctor recommends switching to it, the
+// sturdiest method (per-link DNS and a routing domain, nothing for other
+// programs to overwrite).
+func ResolvedAvailable() bool {
+	_, err := exec.LookPath("resolvectl")
+	return err == nil && runtime.GOOS == "linux"
 }
 
 // macOS: /etc/resolver/<domain>.
@@ -183,6 +200,8 @@ func (r *resolverDir) Install(_ string, domain string, _ []string) error {
 	body := "# Managed by subspace. Removed when the tunnel goes down.\nnameserver 127.0.0.1\nport 53530\ntimeout 2\n"
 	return os.WriteFile("/etc/resolver/"+domain, []byte(body), 0o644)
 }
+
+func (r *resolverDir) Intact() bool { return true }
 
 func (r *resolverDir) Remove() error {
 	if r.domain == "" {
@@ -210,6 +229,8 @@ func (r *resolved) Install(iface, domain string, search []string) error {
 	}
 	return run("resolvectl", "default-route", iface, "false")
 }
+
+func (r *resolved) Intact() bool { return true }
 
 func (r *resolved) Remove() error {
 	if r.iface == "" {
@@ -272,6 +293,11 @@ func (r *resolvConf) Install(_ string, _ string, search []string) error {
 		out.WriteString("search " + strings.Join(searchLine, " ") + "\n")
 	}
 	return os.WriteFile("/etc/resolv.conf", out.Bytes(), 0o644)
+}
+
+func (r *resolvConf) Intact() bool {
+	b, err := os.ReadFile("/etc/resolv.conf")
+	return err == nil && bytes.HasPrefix(b, []byte(resolvMarker))
 }
 
 func (r *resolvConf) Remove() error {

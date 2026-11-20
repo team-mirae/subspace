@@ -268,6 +268,9 @@ func cmdServe(args []string) error {
 		log.Warn("discarded an incomplete final log record (a commit that never finished)", "bytes", rep.TornBytes)
 	}
 	hostActor := store.Actor{Host: "host:" + caller()}
+	if err := c.EnsureRouteKey(hostActor); err != nil {
+		return err
+	}
 	if ch, err := db.RecordHostSettings(s, hostActor, env); err != nil {
 		return err
 	} else if ch.Changed && !ch.FirstRecord {

@@ -5,6 +5,7 @@ package coord_test
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
@@ -25,6 +26,7 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/policy"
+	"github.com/team-mirae/subspace/core/sshcert"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/ca"
@@ -201,9 +203,13 @@ func post(t *testing.T, c *http.Client, url string, body, out any) int {
 }
 
 func (w *world) sync(n *node, known uint64) (*api.NetMap, int) {
+	return w.syncWith(n, api.SyncRequest{KnownVersion: known, WGPort: 51820, PQPort: 51821,
+		Endpoints: []netip.AddrPort{netip.MustParseAddrPort("192.168.1.10:51820")}})
+}
+
+func (w *world) syncWith(n *node, req api.SyncRequest) (*api.NetMap, int) {
 	var sm api.SignedNetMap
-	code := post(w.t, n.client, w.srv.URL+api.PathSync, api.SyncRequest{KnownVersion: known, WGPort: 51820, PQPort: 51821,
-		Endpoints: []netip.AddrPort{netip.MustParseAddrPort("192.168.1.10:51820")}}, &sm)
+	code := post(w.t, n.client, w.srv.URL+api.PathSync, req, &sm)
 	if code != 200 {
 		return nil, code
 	}
@@ -466,5 +472,69 @@ func TestRotation(t *testing.T) {
 	}
 	if r, _ := w.c.RotateIntermediates(host); len(r) != 0 {
 		t.Fatal("rotated twice")
+	}
+}
+
+// A node's managed sshd port is reported, published to peers, opened in the
+// filter wherever tcp/22 is granted (and only there), and returned with SSH
+// certificates so subspace ssh connects to it.
+func TestManagedSSHPort(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	vps := w.enroll("vps", "cloud")
+	web := w.enroll("web", "edge")
+	w.c.Store.Update(host, "policy.set", func(tx *store.Tx) error {
+		return store.Put(tx, db.Policies, db.PolicyRow{ID: db.PolicyID, Policy: policy.Policy{Rules: []policy.Rule{
+			{From: "user:" + w.alice.ID, To: "tranche:" + w.cloud.ID, Ports: []model.PortRange{{Proto: "tcp", From: 22, To: 22}}, SSHAs: []string{"alice"}},
+			{From: "user:" + w.alice.ID, To: "tranche:" + w.edge.ID, Ports: []model.PortRange{{Proto: "tcp", From: 443, To: 443}}},
+		}}})
+	})
+	report := func(n *node, port uint16) {
+		w.syncWith(n, api.SyncRequest{WGPort: 51820, PQPort: 51821, SSHPort: port,
+			Endpoints: []netip.AddrPort{netip.MustParseAddrPort("192.168.1.10:51820")}})
+	}
+	report(vps, 41822)
+	report(web, 41822)
+	mm, _ := w.sync(mac, 0)
+	for _, p := range mm.Peers {
+		has := func(port uint16) bool {
+			return slices.ContainsFunc(p.Ports, func(r model.PortRange) bool { return r.Proto == "tcp" && r.From <= port && port <= r.To })
+		}
+		switch p.Name {
+		case "vps":
+			if p.SSHPort != 41822 || !has(22) || !has(41822) {
+				t.Fatalf("vps: ssh port %d, ports %+v", p.SSHPort, p.Ports)
+			}
+		case "web": // tcp/22 isn't granted, so the sshd port isn't either
+			if has(41822) || has(22) {
+				t.Fatalf("web: ports %+v", p.Ports)
+			}
+		}
+	}
+	vm, _ := w.syncWith(vps, api.SyncRequest{WGPort: 51820, PQPort: 51821, SSHPort: 41822})
+	var inbound bool
+	for _, r := range vm.Inbound {
+		if r.Peer == mac.result.NodeID {
+			inbound = slices.ContainsFunc(r.Ports, func(pr model.PortRange) bool { return pr.Proto == "tcp" && pr.From <= 41822 && 41822 <= pr.To })
+		}
+	}
+	if !inbound {
+		t.Fatalf("vps inbound doesn't open its sshd port to mac: %+v", vm.Inbound)
+	}
+
+	sshCert := func() (api.SSHCertResponse, int) {
+		pub, _, _ := ed25519.GenerateKey(rand.Reader)
+		line, _ := sshcert.MarshalAuthorizedKey(pub, "test")
+		var r api.SSHCertResponse
+		code := post(t, mac.client, w.srv.URL+api.PathSSHCert, api.SSHCertRequest{Target: "vps", Principal: "alice", PublicKey: line}, &r)
+		return r, code
+	}
+	if r, code := sshCert(); code != 200 || r.Port != 41822 || r.Certificate == "" {
+		t.Fatalf("ssh cert: %d port %d", code, r.Port)
+	}
+	// sshd stopped: no port, so subspace ssh falls back to 22.
+	report(vps, 0)
+	if r, code := sshCert(); code != 200 || r.Port != 0 {
+		t.Fatalf("ssh cert after sshd stopped: %d port %d", code, r.Port)
 	}
 }

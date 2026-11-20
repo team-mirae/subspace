@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"os"
 	"os/user"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -33,6 +34,7 @@ import (
 	"github.com/team-mirae/subspace/client/meshdns"
 	"github.com/team-mirae/subspace/client/oshook"
 	"github.com/team-mirae/subspace/client/pq"
+	"github.com/team-mirae/subspace/client/sshd"
 	"github.com/team-mirae/subspace/client/state"
 	"github.com/team-mirae/subspace/core"
 	"github.com/team-mirae/subspace/core/api"
@@ -143,6 +145,10 @@ type session struct {
 	dnsHook oshook.DNSHook
 	dnsKey  string // domain + search domains last installed
 
+	ssh     *sshd.Manager
+	sshPoke chan struct{} // reconcile the managed sshd now
+	resync  chan struct{} // cut the current long-poll short (e.g. the SSH port changed)
+
 	mu     sync.Mutex
 	client *control.Client
 	netmap *api.NetMap
@@ -170,6 +176,7 @@ func (d *Daemon) stopLocked() {
 	}
 	d.sess.cancel()
 	d.sess.pq.Close()
+	d.sess.ssh.Stop()
 	if d.sess.dns != nil {
 		if err := d.sess.dnsHook.Remove(); err != nil {
 			d.log.Warn("removing the DNS hook", "err", err)
@@ -190,7 +197,14 @@ func (d *Daemon) newSession() (*session, error) {
 		return nil, fmt.Errorf("datapath: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &session{d: d, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{}}
+	s := &session{d: d, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
+		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1)}
+	s.ssh = &sshd.Manager{Dir: filepath.Join(d.cfg.StateDir, "sshd"), Log: d.log, HostCert: func(ctx context.Context, pub string) (*api.SSHHostResponse, error) {
+		s.mu.Lock()
+		c := s.client
+		s.mu.Unlock()
+		return c.SSHHostCert(ctx, pub)
+	}}
 	s.pq, err = pq.New(static, netip.AddrPortFrom(netip.IPv6Unspecified(), dp.Port()+1), s.installPSK, d.log)
 	if err != nil {
 		cancel()
@@ -220,6 +234,7 @@ func (d *Daemon) newSession() (*session, error) {
 	d.log.Info("tunnel up", "datapath", dp.Kind(), "interface", dp.Interface(), "port", dp.Port())
 	go s.syncLoop(ctx)
 	go s.maintain(ctx)
+	go s.sshLoop(ctx)
 	return s, nil
 }
 
@@ -270,9 +285,21 @@ func (s *session) syncLoop(ctx context.Context) {
 		c := s.client
 		s.mu.Unlock()
 		req := api.SyncRequest{KnownVersion: known, Endpoints: localEndpoints(s.dp.Port()), WGPort: s.dp.Port(), PQPort: s.dp.Port() + 1,
-			ClientVersion: core.Version, Datapath: s.dp.Kind(), OS: runtime.GOOS, Arch: runtime.GOARCH}
-		sm, err := c.Sync(ctx, req)
+			SSHPort: s.ssh.Port(), ClientVersion: core.Version, Datapath: s.dp.Kind(), OS: runtime.GOOS, Arch: runtime.GOARCH}
+		rctx, rcancel := context.WithCancel(ctx)
+		go func() {
+			select {
+			case <-s.resync:
+				rcancel()
+			case <-rctx.Done():
+			}
+		}()
+		sm, err := c.Sync(rctx, req)
+		cut := rctx.Err() != nil && ctx.Err() == nil
+		rcancel()
 		switch {
+		case err != nil && cut: // resync requested: report the new state now
+			continue
 		case err == nil:
 			backoff = time.Second
 			m, verr := sm.Verify(s.key)
@@ -326,6 +353,7 @@ func (s *session) apply(m *api.NetMap) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.netmap, s.err = m, ""
+	poke(s.sshPoke)
 	if m.Self.MeshIP4.IsValid() && m.Self.MeshIP4 != s.addr {
 		if err := s.dp.SetAddress(m.Self.MeshIP4); err != nil {
 			s.d.log.Error("set mesh address", "err", err)
@@ -468,6 +496,59 @@ func localPrefixes() []netip.Prefix {
 		}
 	}
 	return out
+}
+
+func poke(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// sshLoop keeps the managed sshd in the wanted state: on (the node
+// setting), with a valid, non-quarantined map and a mesh address.
+func (s *session) sshLoop(ctx context.Context) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		s.d.mu.Lock()
+		on := !s.d.st.SSHServerOff
+		s.d.mu.Unlock()
+		s.mu.Lock()
+		m, addr := s.netmap, s.addr
+		s.mu.Unlock()
+		w := sshd.Want{Addr: addr}
+		if m != nil {
+			w.On = on && !m.Quarantined && time.Now().Before(m.LeaseExpires)
+			w.Tranche = m.Self.Tranche
+		}
+		before := s.ssh.Port()
+		s.ssh.Reconcile(ctx, w)
+		if s.ssh.Port() != before {
+			poke(s.resync)
+		}
+		select {
+		case <-ctx.Done():
+			s.ssh.Stop()
+			return
+		case <-t.C:
+		case <-s.sshPoke:
+		}
+	}
+}
+
+// SetSSHServer turns the managed sshd on or off and persists the choice.
+func (d *Daemon) SetSSHServer(on bool) (Status, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.st.SSHServerOff = !on
+	if err := d.st.Save(); err != nil {
+		return d.statusLocked(), err
+	}
+	if d.sess != nil {
+		poke(d.sess.sshPoke)
+	}
+	return d.statusLocked(), nil
 }
 
 // maintain renews the node certificate and enforces the map lease.
@@ -675,6 +756,7 @@ type Status struct {
 	CertExpires time.Time   `json:"cert_expires,omitzero"`
 	KeyExpires  time.Time   `json:"key_expires,omitzero"`
 	DNS         string      `json:"dns,omitempty"`
+	SSHServer   sshd.Info   `json:"ssh_server"`
 	Peers       []PeerInfo  `json:"peers,omitempty"`
 	Enroll      *EnrollInfo `json:"enroll,omitempty"`
 	Error       string      `json:"error,omitempty"`
@@ -708,9 +790,14 @@ func (d *Daemon) statusLocked() Status {
 	if leaf, err := d.st.Leaf(); err == nil {
 		st.CertExpires = leaf.NotAfter
 	}
+	st.SSHServer.State = "off"
 	s := d.sess
 	if s == nil {
 		return st
+	}
+	st.SSHServer = s.ssh.Info()
+	if d.st.SSHServerOff && st.SSHServer.Port == 0 {
+		st.SSHServer.State = "off"
 	}
 	st.Running, st.Datapath, st.Interface, st.Port = true, s.dp.Kind(), s.dp.Interface(), s.dp.Port()
 	if s.dns != nil {

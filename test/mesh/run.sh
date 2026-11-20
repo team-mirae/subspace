@@ -25,12 +25,16 @@ log "build (linux/$goarch)"
 docker build -q -t subspace-mesh "$here" >/dev/null
 docker network create $net >/dev/null
 
+# The test mesh deliberately avoids 10.96.0.0/12, the live deployment's range:
+# when this machine is itself on the live mesh, Docker forwards stray test
+# packets out through the host, and live nodes would answer for test nodes
+# (a quarantined n2 at 10.97.0.1 "replied" via the real companion).
 log "coordinator"
 docker run -d --name hs --network $net --network-alias hyperspace.test -v "$work:/w" subspace-mesh sleep infinity >/dev/null
 hs() { docker exec hs /w/hyperspace "$@" -data /var/lib/hs -env /w/hs.env; }
 printf 'HYPERSPACE_KEK_FILE=/var/lib/hs-kek\n' > "$work/hs.env"
 docker exec hs /w/meshtool gencert hyperspace.test /w/ca.pem /w/key.pem
-hs init -control-host hyperspace.test -mesh-domain subspace.test -gate-domain zeropoint.test -mesh-cidr 10.96.0.0/12 -admin admin >/dev/null
+hs init -control-host hyperspace.test -mesh-domain subspace.test -gate-domain zeropoint.test -mesh-cidr 10.192.0.0/12 -admin admin >/dev/null
 hs tranche add core -level 0 >/dev/null
 hs tranche add cloud -level 1 -routable >/dev/null
 hs tranche add edge -level 2 -exposed -routable >/dev/null
@@ -137,13 +141,29 @@ cat > "$work/policy.json" <<'POL'
 {"rules":[{"from":"*","to":"self","ports":["*"]},{"from":"user:admin","to":"self","ports":["tcp/22"],"ssh_as":["tester"]}]}
 POL
 hs policy set /w/policy.json
-for n in n2 n3; do
-	docker exec ss-$n sh -c 'ssh-keygen -A >/dev/null 2>&1; id tester >/dev/null 2>&1 || useradd -m -s /bin/sh tester'
-	docker exec ss-$n /w/subspace ssh setup-host -socket /tmp/ss.sock | head -1 | sed "s/^/  $n: /"
-	docker exec ss-$n sh -c '/usr/sbin/sshd'
-done
+# n2: the daemon's built-in mesh sshd, no setup at all (the system sshd isn't
+# even running). n3: the legacy path, system sshd configured by setup-host.
+etc_ssh() { docker exec ss-n2 sh -c 'find /etc/ssh -type f | sort | xargs sha256sum'; }
+etc_before=$(etc_ssh)
+docker exec ss-n2 sh -c 'id tester >/dev/null 2>&1 || useradd -m -s /bin/sh tester'
+for _ in $(seq 50); do docker exec ss-n2 /w/subspace status -socket /tmp/ss.sock | grep -q '^ssh server on' && break; sleep 0.2; done
+docker exec ss-n2 /w/subspace status -socket /tmp/ss.sock | grep '^ssh server' | sed 's/^/  n2: /'
+docker exec ss-n2 /w/subspace status -socket /tmp/ss.sock | grep -q '^ssh server on' || fail "n2 built-in sshd not running: $(docker exec ss-n2 /w/subspace status -socket /tmp/ss.sock)"
+docker exec ss-n3 sh -c 'ssh-keygen -A >/dev/null 2>&1; id tester >/dev/null 2>&1 || useradd -m -s /bin/sh tester'
+docker exec ss-n3 /w/subspace ssh setup-host -socket /tmp/ss.sock | head -1 | sed "s/^/  n3: /"
+docker exec ss-n3 sh -c '/usr/sbin/sshd'
 out=$(docker exec ss-n1 /w/subspace ssh --socket /tmp/ss.sock tester@n2 -o BatchMode=yes -- 'echo "logged in as $(whoami) on $(hostname)"' 2>&1) || fail "ssh n1 -> n2: $out"
-echo "ok  $out (cert principal tester, host cert verified, no known_hosts prompt)"
+echo "ok  $out (built-in sshd: cert principal tester, host cert verified, no known_hosts prompt, no setup)"
+[ "$(etc_ssh)" = "$etc_before" ] || fail "/etc/ssh changed on n2"
+echo "ok  n2 /etc/ssh untouched"
+sshport=$(docker exec ss-n2 /w/subspace status -socket /tmp/ss.sock | sed -n 's/^ssh server on .* port \([0-9]*\) .*/\1/p')
+docker exec ss-n1 nc -z -w 3 $ip2 $sshport || fail "positive control: n1 can't reach n2's sshd port $sshport"
+docker exec ss-n2 /w/subspace ssh server off -socket /tmp/ss.sock | sed 's/^/  n2: /'
+docker exec ss-n1 nc -z -w 3 $ip2 $sshport && fail "ssh server off left port $sshport open"
+echo "ok  ssh server off closes port $sshport"
+docker exec ss-n2 /w/subspace ssh server on -socket /tmp/ss.sock | sed 's/^/  n2: /'
+out=$(docker exec ss-n1 /w/subspace ssh --socket /tmp/ss.sock tester@n2 -o BatchMode=yes -- 'echo back' 2>&1) || fail "ssh after server on: $out"
+echo "ok  ssh server on: logins work again"
 docker exec ss-n2 sh -c "grep -h 'Accepted publickey for tester' /var/log/auth.log 2>/dev/null | tail -1" || true
 out=$(docker exec ss-n2 /w/subspace ssh --socket /tmp/ss.sock tester@n1 -o BatchMode=yes -- true 2>&1) && fail "uphill ssh allowed"
 echo "ok  n2 -> n1 ssh refused: $(echo "$out" | tail -1)"
@@ -194,9 +214,14 @@ echo "ok  disabled route stops serving ($(zcurl /allowed))"
 log "quarantine cuts the node off within seconds"
 hs node quarantine n2 >/dev/null
 for _ in $(seq 20); do ping_ok n1 $ip2 || break; sleep 0.5; done
-ping_ok n1 $ip2 && fail "quarantined node still reachable"; echo "ok  n2 quarantined: unreachable"
+ping_ok n1 $ip2 && fail "quarantined node still reachable: n1 peers: $(docker exec ss-n1 /w/subspace peers -socket /tmp/ss.sock) / n2: $(docker exec ss-n2 /w/subspace status -socket /tmp/ss.sock) / n1 wg: $(docker exec ss-n1 wg show subspace0 allowed-ips) / route: $(docker exec ss-n1 ip route get $ip2) / ping: $(docker exec ss-n1 ping -c1 -W2 $ip2 | head -2) / n2 ss: $(docker exec ss-n2 ss -tlnp | grep 418)"; echo "ok  n2 quarantined: unreachable"
+docker exec ss-n2 /w/subspace status -socket /tmp/ss.sock | grep -q '^ssh server off' || fail "quarantined node kept its sshd running"
+echo "ok  n2 quarantined: built-in sshd stopped"
 hs node release n2 >/dev/null
 wait_ping n1 $ip2 || fail "released node not reachable again"; echo "ok  n2 released: reachable again"
+for _ in $(seq 50); do docker exec ss-n2 /w/subspace status -socket /tmp/ss.sock | grep -q '^ssh server on' && break; sleep 0.2; done
+out=$(docker exec ss-n1 /w/subspace ssh --socket /tmp/ss.sock tester@n2 -o BatchMode=yes -- 'echo back' 2>&1) || fail "ssh after release: $out"
+echo "ok  n2 released: built-in sshd back"
 
 echo
 echo "mesh: PASS"

@@ -189,8 +189,12 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		return store.Insert(tx, db.SSHLogs, db.SSHLogRow{ID: reqID, Kind: "user", NodeID: src.ID, TargetID: dst.ID,
 			Principals: []string{req.Principal}, KeyID: cert.KeyID, Touch: touch, Issued: now, Expires: now.Add(SSHUserCertLifetime)})
 	})
-	writeJSON(w, http.StatusOK, SSHCertResponse{Certificate: strings.TrimSpace(string(line)), KnownHosts: kh,
-		FQDN: c.FQDN(dst, dstT), Address: dst.MeshIP4.String(), ValidBefore: now.Add(SSHUserCertLifetime)})
+	resp := SSHCertResponse{Certificate: strings.TrimSpace(string(line)), KnownHosts: kh,
+		FQDN: c.FQDN(dst, dstT), Address: dst.MeshIP4.String(), ValidBefore: now.Add(SSHUserCertLifetime)}
+	if ds, ok := c.state(dst.ID); ok {
+		resp.Port = ds.SSHPort
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleSSHHostCert issues a host certificate for the caller's own sshd key

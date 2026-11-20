@@ -10,6 +10,7 @@ import (
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/policy"
 	"github.com/team-mirae/subspace/server/db"
 	"github.com/team-mirae/subspace/server/store"
 )
@@ -69,6 +70,14 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 		}
 		out := snap.Grants(&self, &other)
 		in := snap.Grants(&other, &self)
+		var selfSSH, otherSSH uint16
+		if ds, ok := c.state(self.ID); ok {
+			selfSSH = ds.SSHPort
+		}
+		if ds, ok := c.state(other.ID); ok {
+			otherSSH = ds.SSHPort
+		}
+		out, in = withSSHPort(out, otherSSH), withSSHPort(in, selfSSH)
 		if out.Empty() && in.Empty() {
 			continue // not visible at all: no keys, no address, no name
 		}
@@ -79,7 +88,7 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 			MeshIP4: other.MeshIP4, MeshIP6: other.MeshIP6, MayOpen: !out.Empty(), Ports: out.Ranges(),
 		}
 		if ds, ok := c.state(other.ID); ok {
-			p.Endpoints, p.PQPort = ds.Endpoints, ds.PQPort
+			p.Endpoints, p.PQPort, p.SSHPort = ds.Endpoints, ds.PQPort, ds.SSHPort
 		}
 		m.Peers = append(m.Peers, p)
 		if !in.Empty() {
@@ -120,4 +129,15 @@ func keyLifetime(t model.Tranche) time.Duration {
 		return 90 * 24 * time.Hour
 	}
 	return 180 * 24 * time.Hour
+}
+
+// withSSHPort adds a node's managed sshd port to a grant that includes
+// tcp/22: SSH is authorized as tcp/22 (spec §7), wherever sshd listens.
+func withSSHPort(g policy.PortSet, port uint16) policy.PortSet {
+	if port == 0 || port == 22 || !g.Contains("tcp", 22) {
+		return g
+	}
+	var p policy.PortSet
+	p.Add(model.PortRange{Proto: "tcp", From: port, To: port})
+	return g.Union(p)
 }

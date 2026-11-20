@@ -27,6 +27,9 @@ func cmdSSH(args []string) error {
 	if len(args) > 0 && args[0] == "setup-host" {
 		return cmdSSHSetupHost(args[1:])
 	}
+	if len(args) > 0 && args[0] == "server" {
+		return cmdSSHServer(args[1:])
+	}
 	socket := daemon.DefaultSocket
 	var rest []string
 	for i := 0; i < len(args); i++ {
@@ -117,6 +120,9 @@ func cmdSSH(args []string) error {
 		"-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=" + resp.FQDN,
 		"-o", "UpdateHostKeys=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
 		"-l", login}
+	if resp.Port != 0 {
+		argv = append(argv, "-p", fmt.Sprint(resp.Port)) // the target's built-in mesh sshd
+	}
 	// Leading "-" arguments are ssh options; the rest is the remote command.
 	i := 0
 	for i < len(sshArgs) && strings.HasPrefix(sshArgs[i], "-") && sshArgs[i] != "--" {
@@ -203,5 +209,45 @@ func cmdSSHSetupHost(args []string) error {
 		}
 	}
 	fmt.Printf("sshd now presents a host certificate (valid until %s) and trusts this tranche's user CA.\nRe-run before then to renew.\n", r.SSHHost.ValidBefore.Local().Format(time.DateOnly))
+	return nil
+}
+
+// cmdSSHServer turns the built-in mesh sshd on or off, or shows it.
+func cmdSSHServer(args []string) error {
+	sock, op := daemon.DefaultSocket, ""
+	for i := 0; i < len(args); i++ { // --socket may come before or after on|off
+		switch a := args[i]; {
+		case (a == "-socket" || a == "--socket") && i+1 < len(args):
+			sock, i = args[i+1], i+1
+		case op == "" && !strings.HasPrefix(a, "-"):
+			op = a
+		default:
+			return errors.New("usage: subspace ssh server on|off|status [--socket PATH]")
+		}
+	}
+	socket := &sock
+	st, err := call(*socket, daemon.Request{Cmd: "sshserver", Name: op})
+	if err != nil {
+		return err
+	}
+	// The daemon applies the change within a moment; show the settled state.
+	settled := func() bool {
+		switch op {
+		case "on":
+			return !st.Running || st.SSHServer.State == "running" || st.SSHServer.Error != ""
+		case "off":
+			return st.SSHServer.Port == 0
+		}
+		return true
+	}
+	if !settled() {
+		for i := 0; i < 40 && !settled(); i++ {
+			time.Sleep(250 * time.Millisecond)
+			if st, err = call(*socket, daemon.Request{Cmd: "status"}); err != nil {
+				return err
+			}
+		}
+	}
+	fmt.Println(sshServerLine(st.SSHServer))
 	return nil
 }

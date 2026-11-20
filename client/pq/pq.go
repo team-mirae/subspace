@@ -113,11 +113,15 @@ type peerState struct {
 
 	// v2 responder: Init2 answered, waiting for InitConf (by session id);
 	// acked keeps recent Acks to answer InitConf retransmissions.
-	awaiting map[[8]byte]*awaitConf
-	acked    map[[8]byte]ackedConf
-	lastInit time.Time
-	authKey  []byte // MAC key for authenticated Inits (from the X25519 static-static secret)
-	lastTS   int64  // newest authenticated Init timestamp seen from this peer (replay guard)
+	awaiting   map[[8]byte]*awaitConf
+	acked      map[[8]byte]ackedConf
+	lastInit   time.Time
+	authKey    []byte // MAC key for authenticated Inits (from the X25519 static-static secret)
+	lastTS     int64  // newest authenticated Init timestamp seen from this peer (replay guard)
+	lastMAC    []byte // that Init's MAC: other copies of it (other paths) get lastResp again
+	lastResp   []byte // our Resp2 to it
+	lastRespAt time.Time
+	dupFrom    []netip.AddrPort // copies that arrived before lastResp existed
 	// seq numbers PSK decisions; an install happens only if no newer
 	// decision was made meanwhile (a fresh PSK is never overwritten by a
 	// stale fail-closed one).
@@ -513,7 +517,20 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 	var authedPeer wireguard.PublicKey
 	if len(msg) > 0 && msg[0] == TypeInitAuth {
 		// Authenticated before any ML-KEM work; no global budget needed.
-		ast, inner, ok := m.openInit(msg)
+		ast, inner, ok, dup := m.openInitDup(msg)
+		if dup {
+			m.mu.Lock()
+			resp := ast.lastResp
+			fresh := m.now().Sub(ast.lastRespAt) < confirmTTL
+			if resp == nil && len(ast.dupFrom) < 8 {
+				ast.dupFrom = append(ast.dupFrom, from) // answered once the response exists
+			}
+			m.mu.Unlock()
+			if resp != nil && fresh {
+				m.send(resp, from)
+			}
+			return
+		}
 		if !ok || len(inner) == 0 || inner[0] != pqpsk.TypeInit2 {
 			return
 		}
@@ -580,7 +597,17 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 			}
 		}
 		st.awaiting[c.SessionID] = &awaitConf{c: c, at: m.now()}
+		var also []netip.AddrPort
+		if authed {
+			st.lastResp, st.lastRespAt = resp, m.now()
+			also, st.dupFrom = st.dupFrom, nil
+		}
 		m.mu.Unlock()
+		for _, a := range also {
+			if a != from {
+				m.send(resp, a)
+			}
+		}
 		// Nothing changes until the initiator proves the key (InitConf).
 		m.send(resp, from)
 	case pqpsk.TypeInitConf:
@@ -868,26 +895,40 @@ func (m *Manager) sealInit(key []byte, init []byte) []byte {
 // peer, before any ML-KEM work), checks the timestamp against replays, and
 // returns the inner v2 Init.
 func (m *Manager) openInit(msg []byte) (*peerState, []byte, bool) {
+	st, init, ok, _ := m.openInitDup(msg)
+	return st, init, ok
+}
+
+// openInitDup is openInit that also recognises another copy of the Init it
+// last accepted from a peer (the initiator sends one per candidate path:
+// relay and direct addresses): dup is true, ok false, and the caller
+// answers that copy on its own path with the cached response, so the
+// exchange completes over whichever path works both ways.
+func (m *Manager) openInitDup(msg []byte) (st *peerState, init []byte, ok, dup bool) {
 	if len(msg) <= initAuthExtra || msg[0] != TypeInitAuth {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
-	ts, mac, init := msg[1:9], msg[9:25], msg[25:]
+	ts, mac, inner := msg[1:9], msg[9:25], msg[25:]
 	t := int64(binary.BigEndian.Uint64(ts))
 	now := m.now()
 	if d := now.Sub(time.Unix(0, t)); d > maxInitSkew || d < -maxInitSkew {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for wg, st := range m.peers {
-		if st.authKey == nil || !hmac.Equal(initMAC(st.authKey, wg, ts, init), mac) {
+	for wg, p := range m.peers {
+		if p.authKey == nil || !hmac.Equal(initMAC(p.authKey, wg, ts, inner), mac) {
 			continue
 		}
-		if t <= st.lastTS || now.Sub(st.lastInit) < minInitInterval {
-			return nil, nil, false // replay, or more than one per second
+		if t == p.lastTS && hmac.Equal(mac, p.lastMAC) {
+			return p, nil, false, true // another copy of the Init we answered
 		}
-		st.lastTS, st.lastInit = t, now
-		return st, init, true
+		if t <= p.lastTS || now.Sub(p.lastInit) < minInitInterval {
+			return nil, nil, false, false // replay, or more than one per second
+		}
+		p.lastTS, p.lastInit, p.lastMAC = t, now, append([]byte(nil), mac...)
+		p.lastResp, p.dupFrom = nil, nil
+		return p, inner, true, false
 	}
-	return nil, nil, false
+	return nil, nil, false, false
 }

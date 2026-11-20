@@ -17,8 +17,12 @@
 package relayproto
 
 import (
+	"bytes"
+	"crypto/ecdh"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"net/netip"
@@ -40,7 +44,7 @@ const (
 	TypeData      byte = 0x20 // node → relay: forward payload to dst
 	TypeDeliver   byte = 0x21 // relay → node: payload from src
 	TypeStatus    byte = 0x22 // relay → node: why a Data frame wasn't forwarded
-	TypePunch     byte = 0x30 // node → node: hole-punch probe
+	TypePunch     byte = 0x30 // node → node: hole-punch probe (peer-authenticated)
 	TypePunchAck  byte = 0x31 // node → node: probe answer (echoes txid, reports observed source)
 )
 
@@ -387,31 +391,80 @@ func ParseStatus(b, key []byte) (ctr uint64, code byte, dst [KeyLen]byte, resume
 }
 
 // ---- node ↔ node hole punching ----
+//
+// Probes are authenticated with a key only the two peers can compute
+// (PunchKey: from the X25519 static-static secret of their WireGuard keys),
+// so a node answers only its peers and a scanner learns nothing, not even
+// the node's WireGuard key:
+//
+//	Punch:    magic | type | sender WG key (32) | txid (12) | MAC (16)
+//	PunchAck: magic | type | txid (12) | observed address | MAC (16)
+//
+// The answer names no key (the prober knows whom it probed by txid) and is
+// never larger than the probe.
 
-// Punch is a probe from the node with WireGuard key from.
-func Punch(from [KeyLen]byte, txid [TxIDLen]byte) []byte {
-	b := append(start(TypePunch, KeyLen+TxIDLen), from[:]...)
-	return append(b, txid[:]...)
+// PunchKey derives the punch MAC key between our WireGuard key pair and a
+// peer's public key; both sides get the same key.
+func PunchKey(priv [KeyLen]byte, self, peer [KeyLen]byte) ([]byte, error) {
+	k, err := ecdh.X25519().NewPrivateKey(priv[:])
+	if err != nil {
+		return nil, err
+	}
+	pub, err := ecdh.X25519().NewPublicKey(peer[:])
+	if err != nil {
+		return nil, err
+	}
+	ss, err := k.ECDH(pub)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(ss)
+	if subtle.ConstantTimeCompare(ss, make([]byte, len(ss))) == 1 {
+		return nil, errors.New("relayproto: low-order peer key")
+	}
+	a, b := self[:], peer[:]
+	if bytes.Compare(a, b) > 0 {
+		a, b = b, a
+	}
+	return hkdf.Key(sha256.New, ss, append(append([]byte{}, a...), b...), "subspace-punch", 32)
+}
+
+// Punch is a probe from the node with WireGuard key from, MAC'd with the
+// pair's PunchKey.
+func Punch(key []byte, from [KeyLen]byte, txid [TxIDLen]byte) []byte {
+	b := append(start(TypePunch, KeyLen+TxIDLen+MACLen), from[:]...)
+	return sealed(key, append(b, txid[:]...))
 }
 
 // PunchAck answers a probe, reporting the source address it came from.
-func PunchAck(from [KeyLen]byte, txid [TxIDLen]byte, observed netip.AddrPort) []byte {
-	b := append(start(TypePunchAck, KeyLen+TxIDLen+19), from[:]...)
-	b = append(b, txid[:]...)
-	return appendAddrPort(b, observed)
+func PunchAck(key []byte, txid [TxIDLen]byte, observed netip.AddrPort) []byte {
+	b := append(start(TypePunchAck, TxIDLen+19+MACLen), txid[:]...)
+	return sealed(key, appendAddrPort(b, observed))
 }
 
-// ParsePunch parses a Punch or PunchAck frame.
-func ParsePunch(b []byte) (from [KeyLen]byte, txid [TxIDLen]byte, observed netip.AddrPort, err error) {
-	if !IsFrame(b) || (Type(b) != TypePunch && Type(b) != TypePunchAck) || len(b) < header+KeyLen+TxIDLen {
-		return from, txid, observed, ErrMalformed
+// ParsePunch parses a Punch (check its MAC with CheckMAC and the sender's
+// PunchKey).
+func ParsePunch(b []byte) (from [KeyLen]byte, txid [TxIDLen]byte, err error) {
+	if !IsFrame(b) || Type(b) != TypePunch || len(b) != header+KeyLen+TxIDLen+MACLen {
+		return from, txid, ErrMalformed
 	}
 	copy(from[:], b[header:])
 	copy(txid[:], b[header+KeyLen:])
-	if Type(b) == TypePunchAck {
-		observed, _, err = readAddrPort(b[header+KeyLen+TxIDLen:])
+	return from, txid, nil
+}
+
+// ParsePunchAck parses a PunchAck (check its MAC with CheckMAC and the
+// PunchKey of the peer probed with txid).
+func ParsePunchAck(b []byte) (txid [TxIDLen]byte, observed netip.AddrPort, err error) {
+	if !IsFrame(b) || Type(b) != TypePunchAck || len(b) < header+TxIDLen+MACLen {
+		return txid, observed, ErrMalformed
 	}
-	return from, txid, observed, err
+	copy(txid[:], b[header:])
+	observed, rest, err := readAddrPort(b[header+TxIDLen : len(b)-MACLen])
+	if err == nil && len(rest) != 0 {
+		err = ErrMalformed
+	}
+	return txid, observed, err
 }
 
 // ---- TLS stream framing: 2-byte big-endian length + frame ----

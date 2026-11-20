@@ -35,6 +35,7 @@ type Response struct {
 	SSH     *api.SSHCertResponse `json:"ssh,omitempty"`
 	SSHHost *api.SSHHostResponse `json:"ssh_host,omitempty"`
 	Gate    *api.GateConfig      `json:"gate,omitempty"`
+	Release *ReleaseInfo         `json:"release,omitempty"`
 }
 
 func (d *Daemon) serve(l net.Listener) {
@@ -49,6 +50,9 @@ func (d *Daemon) serve(l net.Listener) {
 			var req Request
 			if err := json.NewDecoder(bufio.NewReader(c)).Decode(&req); err != nil {
 				return
+			}
+			if req.Cmd == "release" {
+				c.SetDeadline(time.Now().Add(LongCallTimeout))
 			}
 			var resp Response
 			switch req.Cmd {
@@ -92,6 +96,16 @@ func (d *Daemon) serve(l net.Listener) {
 				if err != nil {
 					resp.Error = err.Error()
 				}
+			case "release": // Name "check": manifest only; otherwise also stage the binary
+				var err error
+				resp.Release, err = d.FetchRelease(req.Name == "check")
+				if err != nil {
+					resp.Error = err.Error()
+				}
+			case "reexec":
+				if err := d.Reexec(); err != nil {
+					resp.Error = err.Error()
+				}
 			case "sshserver":
 				var err error
 				switch req.Name {
@@ -123,14 +137,22 @@ func (d *Daemon) serve(l net.Listener) {
 // accessible).
 var ErrNoDaemon = errors.New("cannot reach the subspace daemon (is it running? are you in the subspace group?)")
 
+// LongCallTimeout bounds commands that download (release).
+const LongCallTimeout = 6 * time.Minute
+
 // Call sends a request to the daemon.
 func Call(socket string, req Request) (Response, error) {
+	return CallTimeout(socket, req, 30*time.Second)
+}
+
+// CallTimeout is Call with a different deadline.
+func CallTimeout(socket string, req Request, timeout time.Duration) (Response, error) {
 	c, err := net.DialTimeout("unix", socket, 2*time.Second)
 	if err != nil {
 		return Response{}, ErrNoDaemon
 	}
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(30 * time.Second))
+	c.SetDeadline(time.Now().Add(timeout))
 	if err := json.NewEncoder(c).Encode(req); err != nil {
 		return Response{}, err
 	}

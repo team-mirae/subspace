@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/release"
 )
 
 // Client talks to one coordinator.
@@ -213,4 +214,32 @@ func (c *Client) GateConfig(ctx context.Context) (*api.GateConfig, error) {
 		return nil, err
 	}
 	return &out, nil
+}
+
+// Release returns the coordinator's current signed release (unverified:
+// the caller verifies it with the compiled-in keys).
+func (c *Client) Release(ctx context.Context) (*release.Signed, error) {
+	var out api.ReleaseResponse
+	if _, err := c.post(ctx, api.PathRelease, struct{}{}, &out); err != nil {
+		return nil, err
+	}
+	return &out.Signed, nil
+}
+
+// DownloadRelease writes one release binary to w, at most max bytes.
+func (c *Client) DownloadRelease(ctx context.Context, version, platform, name string, w io.Writer, max int64) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", c.Server+api.PathReleaseFiles+version+"/"+platform+"/"+name, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return &HTTPError{Status: resp.StatusCode, Msg: http.StatusText(resp.StatusCode)}
+	}
+	_, err = io.Copy(w, io.LimitReader(resp.Body, max))
+	return err
 }

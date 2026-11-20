@@ -37,6 +37,7 @@ func usage() {
   ssh [user@]node [ssh args]                     log in with a 5-minute certificate (no TOFU)
   ssh server on|off|status                       the built-in mesh sshd (on by default)
   ssh setup-host [--mesh-only]                   (root) use the system sshd instead (edits its config)
+  update [--check] [--force]                     (root) install the coordinator's signed release and reconnect
   daemon                                         run the daemon in the foreground
   install / uninstall                            (root) install the system service
   version
@@ -73,6 +74,8 @@ func main() {
 		err = cmdDoctor(args)
 	case "ssh":
 		err = cmdSSH(args)
+	case "update":
+		err = cmdUpdate(args)
 	case "install":
 		err = cmdInstall(args)
 	case "uninstall":

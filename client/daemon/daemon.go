@@ -757,6 +757,7 @@ type Status struct {
 	KeyExpires  time.Time   `json:"key_expires,omitzero"`
 	DNS         string      `json:"dns,omitempty"`
 	SSHServer   sshd.Info   `json:"ssh_server"`
+	Executable  string      `json:"executable,omitempty"` // the daemon's binary (subspace update replaces it)
 	Peers       []PeerInfo  `json:"peers,omitempty"`
 	Enroll      *EnrollInfo `json:"enroll,omitempty"`
 	Error       string      `json:"error,omitempty"`
@@ -787,6 +788,7 @@ func (d *Daemon) Status() Status {
 func (d *Daemon) statusLocked() Status {
 	st := Status{Version: core.Version, Enrolled: d.st.Enrolled, Up: d.st.Up, Server: d.st.Server, FQDN: d.st.FQDN,
 		Enroll: d.enroll, Error: d.lastErr}
+	st.Executable, _ = Executable()
 	if leaf, err := d.st.Leaf(); err == nil {
 		st.CertExpires = leaf.NotAfter
 	}

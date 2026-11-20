@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/release"
 )
 
 // API paths.
@@ -36,6 +37,8 @@ const (
 	PathServiceCert  = "/api/v1/node/service-cert"
 	PathSSHCert      = "/api/v1/node/ssh-cert"
 	PathSSHHostCert  = "/api/v1/node/ssh-host-cert"
+	PathRelease      = "/api/v1/node/release"  // POST: current signed manifest
+	PathReleaseFiles = "/api/v1/node/release/" // GET <version>/<os>-<arch>/<name>
 	PathRoot         = "/api/v1/root.pem"
 	PathDevicePage   = "/device"
 	ProtocolVersion  = 1
@@ -408,3 +411,9 @@ func VerifyAssertion(key ed25519.PublicKey, token, aud string, now time.Time) (A
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
 func unb64(s string) ([]byte, error) { return base64.RawURLEncoding.DecodeString(s) }
+
+// ReleaseResponse carries the current signed release manifest
+// (verified by the node with its compiled-in keys, core/release).
+type ReleaseResponse struct {
+	Signed release.Signed `json:"signed"`
+}

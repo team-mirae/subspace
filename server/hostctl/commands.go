@@ -603,6 +603,44 @@ var commands = map[string]command{
 	"route enable":  {usage: "<label>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "enable") }},
 	"route renew":   {usage: "<label>   push the review date 180 days out (a fresh decision)", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "renew") }},
 	"route delete":  {usage: "<label>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "delete") }},
+	"release list": {usage: "   published client releases (the one nodes are offered is marked)", run: func(e *env, _ *flag.FlagSet, _ []string) error {
+		versions, current := e.c.Releases()
+		var rows [][]string
+		for _, v := range versions {
+			mark := ""
+			if v == current {
+				mark = "current"
+			}
+			rows = append(rows, []string{v, mark})
+		}
+		e.table("VERSION\tOFFERED", rows)
+		return nil
+	}},
+	"release publish": {usage: "<dir>   verify a signed release (both signatures, every hash) and offer it to nodes", run: func(e *env, _ *flag.FlagSet, a []string) error {
+		if err := need(a, 1, "release publish <dir>"); err != nil {
+			return err
+		}
+		m, err := e.c.PublishRelease(a[0])
+		if err != nil {
+			return err
+		}
+		var plats []string
+		for _, f := range m.Files {
+			plats = append(plats, f.OS+"/"+f.Arch)
+		}
+		e.printf("published %s (%s); nodes are now offered it\n", m.Version, strings.Join(plats, ", "))
+		return nil
+	}},
+	"release offer": {usage: "<version>   offer an already published release (nodes never install a lower version)", run: func(e *env, _ *flag.FlagSet, a []string) error {
+		if err := need(a, 1, "release offer <version>"); err != nil {
+			return err
+		}
+		if err := e.c.SetCurrentRelease(a[0]); err != nil {
+			return err
+		}
+		e.printf("nodes are now offered %s\n", a[0])
+		return nil
+	}},
 	"backup": {
 		usage: "[-dir DIR]   encrypted snapshot (KEK-sealed; the KEK itself is never included)",
 		flags: func(fs *flag.FlagSet) { fs.String("dir", "", "") },

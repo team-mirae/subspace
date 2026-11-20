@@ -111,7 +111,6 @@ func TestCompare(t *testing.T) {
 	}
 }
 
-
 // Signatures made by the real KMS keys verify against the compiled-in keys
 // with the standard library (KMS RAW Ed25519 = pure Ed25519; KMS RAW
 // ML-DSA = pure ML-DSA with an empty context).

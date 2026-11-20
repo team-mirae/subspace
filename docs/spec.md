@@ -258,11 +258,12 @@ credential  id, user_id (NOT NULL), rp_id, credential_id, cose_alg, pq (bool, de
 session     id, user_id, credential_id, auth_class(classical|pq), issued_at, expires_at
 group       id, name, members[]
 tranche     id, name (DNS label), level (int; 0 = most trusted), exposed (bool), routable (bool),
-            description, subnet (carved from mesh_cidr), intermediate_ca, ssh_host_ca, ssh_user_ca,
-            may_relay_for[] (tranche ids), created_at
+            gate (bool), relay (bool), description, subnet (carved from mesh_cidr), intermediate_ca,
+            ssh_host_ca, ssh_user_ca, created_at
             -- routable: whether zeropoint routes may target nodes in this tranche (§3e); never true at level 0
+            -- relay: the one built-in relay tranche (docs/relay.md): no subnet, no SSH CAs
 node        id, owner_user_id (NOT NULL), tranche_id (NOT NULL),
-            name (DNS label, unique mesh-wide, not reserved), mesh_ip (inside tranche subnet),
+            name (DNS label, unique mesh-wide, not reserved), mesh_ip (inside tranche subnet; none for relays),
             os, arch, datapath(kernel|userspace), client_version,
             wg_pubkey, mlkem_static_pubkey, node_cert_serial,
             restrict_scope (optional, may only narrow),
@@ -276,6 +277,9 @@ route       id, host, gate (zeropoint node | gate tranche), target_node, target_
             paths[], methods[], body_limit, rate, jail, geo, deny_anonymizers,
             review_at, created_by, status(active|disabled)
             -- a published service on zeropoint (§3e); also the only standing path out of the gate tranche
+relay       node_id (a node in the relay tranche, owned by svc-relay), priority, endpoints[] (udp|tls host:port,
+            host under relay_domain or an IP literal), serves[] (tranche ids; empty = all), status(active|disabled)
+            -- docs/relay.md; relay usage reports are kept in relayusage (last report per relay)
 audit       append-only: who, credential_id, auth_class, action, target, before/after, ts
 ```
 
@@ -421,7 +425,7 @@ A lower `level` number means more trusted. `exposed` marks nodes that accept tra
 - **Separate certificate authorities:**
   - **one internal intermediate per tranche**, name-constrained to `<tranche>.subspace.teammirae.dev`. An `edge` service cert can never be valid for a `core` name, even if the coordinator has a mis-issuance bug.
   - **one SSH host CA and one SSH user CA per tranche.** Hosts in `core` trust only the `core` user CA (`TrustedUserCAKeys`). An SSH cert that leaks from an `edge` box, e.g. through agent forwarding on a compromised host, is useless against `core` or `cloud` hosts.
-- **Relays:** a node only relays traffic for the tranches listed in its tranche's `may_relay_for`. The default is its own tranche only, and `gate` relays nothing. Relayed traffic is always WireGuard ciphertext, but this also stops a low-trust relay from learning metadata about high-trust traffic (who talks to whom, when and how much).
+- **Relays:** mesh nodes never relay for each other. Relays are dedicated nodes in the built-in `relay` tranche (docs/relay.md), and a node only uses relays whose `serves` list is empty or contains its tranche. Relayed traffic is always WireGuard ciphertext, but `serves` also stops a relay from learning metadata about traffic it shouldn't see (who talks to whom, when and how much).
 - **Default SSH posture:** for `exposed` tranches, `require_touch` defaults to on.
 
 ### Moving a node between tranches

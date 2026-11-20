@@ -35,9 +35,15 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
   relay record until `relay set` gives it endpoints and a priority.
 - `BuildNetMap`: `Relays` = active relays serving the node's tranche (none if quarantined);
   `Tickets` signed per node. Relay-tranche nodes never appear as peers.
-- `POST /api/v1/relay/sync` (node mTLS, relay tranche only): stores the usage report (in memory +
-  last report persisted), answers `RelaySyncResponse{TicketKey, Denylist, Enabled}`. Long-poll like
-  node sync so quarantine/disable reach relays within seconds.
+- `POST /api/v1/relay/sync` (node mTLS, active relay-tranche node only; others get 403): stores the
+  usage report (in memory; persisted at most hourly, or at once on a new day / new cap hit),
+  answers `RelaySyncResponse{TicketKey, Denylist, Enabled, Version}`. Long-poll like node sync:
+  answers at once when `RelaySyncRequest.KnownVersion` isn't the current `Version` (0 never is),
+  else when the config changes, else 204 at the deadline, so quarantine/disable reach relays within
+  seconds. `Version` grows whenever ticket key, denylist or enabled change. Relays renew their
+  certificate with `POST /api/v1/node/renew` like any node (409 from relay sync = renew first).
+- `hyperspace config set relay_domain <d>` (validated by `Deployment.Check`; refused if a
+  configured relay name would fall outside it); `config show`.
 - Sync: `SyncRequest.Observed` (where a node sees each peer) are merged into that peer's
   candidates; `Mapped`/`NAT` stored in dyn state and shown in `node list`. **Candidates keep
   their order** (no sorting): node-reported order (default-route address first), then

@@ -164,6 +164,14 @@ func cmdInit(args []string) error {
 	if err := coord.InitPKI(s, actor, kek, d, time.Now()); err != nil {
 		return err
 	}
+	// The built-in relay tranche and the relay ticket key (docs/relay.md).
+	authority, err := coord.LoadAuthority(s, kek)
+	if err != nil {
+		return err
+	}
+	if err := coord.New(s, nil, authority, kek, d, "", slog.New(slog.NewTextHandler(os.Stderr, nil))).EnsureRelay(actor); err != nil {
+		return err
+	}
 	if _, err := db.RecordHostSettings(s, actor, env); err != nil {
 		return err
 	}
@@ -189,7 +197,7 @@ func cmdInit(args []string) error {
 			return err
 		}
 	}
-	fmt.Printf("Initialized %s: deployment config, root CA (constrained to %s), coordinator identity, default policy.\n", *data, d.MeshDomain)
+	fmt.Printf("Initialized %s: deployment config, root CA (constrained to %s), coordinator identity, default policy, relay tranche and ticket key.\n", *data, d.MeshDomain)
 	if createdKEK {
 		fmt.Printf("\nCreated the key-encryption key at %s (mode 0400).\nEscrow it now (spec §3d), e.g.:\n  aws secretsmanager create-secret --name hyperspace/kek --secret-string file://%s\nWithout it, the CA keys in backups can't be recovered.\n", env.KEKFile, env.KEKFile)
 	}
@@ -270,6 +278,11 @@ func cmdServe(args []string) error {
 	}
 	hostActor := store.Actor{Host: "host:" + caller()}
 	if err := c.EnsureRouteKey(hostActor); err != nil {
+		return err
+	}
+	// Migration for stores that predate relays: relay tranche, relay
+	// intermediate, ticket key (idempotent).
+	if err := c.EnsureRelay(hostActor); err != nil {
 		return err
 	}
 	if ch, err := db.RecordHostSettings(s, hostActor, env); err != nil {

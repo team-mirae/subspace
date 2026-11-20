@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package policy
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/team-mirae/subspace/core/model"
+)
+
+var now = time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+
+func tcp(p uint16) model.PortRange { return model.PortRange{Proto: "tcp", From: p, To: p} }
+
+func world() (*Snapshot, map[string]*model.Node) {
+	tr := map[string]model.Tranche{
+		"core":  {ID: "core", Name: "core", Level: 0},
+		"cloud": {ID: "cloud", Name: "cloud", Level: 1, Routable: true},
+		"edge":  {ID: "edge", Name: "edge", Level: 2, Exposed: true, Routable: true},
+		"gate":  {ID: "gate", Name: "gate", Level: 3, Exposed: true, Gate: true},
+	}
+	us := map[string]model.User{
+		"alice": {ID: "alice", Status: model.UserActive},
+		"bob":   {ID: "bob", Status: model.UserActive},
+		"svc":   {ID: "svc", Status: model.UserActive},
+	}
+	n := func(id, owner, tranche string) model.Node {
+		return model.Node{ID: id, Name: id, OwnerUserID: owner, TrancheID: tranche, Status: model.NodeActive, KeyExpiresAt: now.Add(time.Hour)}
+	}
+	nodes := map[string]model.Node{
+		"mac": n("mac", "alice", "core"), "vps": n("vps", "alice", "cloud"), "web": n("web", "alice", "edge"),
+		"bobvps": n("bobvps", "bob", "cloud"), "zp": n("zp", "svc", "gate"), "zp2": n("zp2", "svc", "gate"),
+		"web2": n("web2", "alice", "edge"),
+	}
+	s := &Snapshot{Tranches: tr, Users: us, Nodes: nodes, Policy: Default(), Now: now,
+		Groups: []model.Group{{ID: "ops", Name: "ops", Members: []string{"alice", "bob"}}}}
+	ptr := map[string]*model.Node{}
+	for id := range nodes {
+		x := nodes[id]
+		ptr[id] = &x
+	}
+	return s, ptr
+}
+
+func TestCeiling(t *testing.T) {
+	s, n := world()
+	cases := []struct {
+		src, dst string
+		allow    bool
+		step     string
+	}{
+		{"mac", "vps", true, "allowed"},         // downhill, own node
+		{"mac", "web", true, "allowed"},         // downhill two levels
+		{"vps", "mac", false, "ceiling"},        // uphill: never, even for the owner
+		{"web", "vps", false, "ceiling"},        // uphill
+		{"web", "web2", true, "allowed"},        // same tranche
+		{"zp", "zp2", false, "ceiling"},         // gate nodes don't talk to each other
+		{"zp", "web", false, "ceiling"},         // out of gate needs a route
+		{"vps", "bobvps", false, "owner-scope"}, // ceiling open, no rule for bob's nodes
+	}
+	for _, c := range cases {
+		d := s.Check(n[c.src], n[c.dst], "tcp", 443)
+		if d.Allow != c.allow || d.Step != c.step {
+			t.Errorf("%s -> %s: %+v", c.src, c.dst, d)
+		}
+	}
+}
+
+func TestPinhole(t *testing.T) {
+	s, n := world()
+	s.Pinholes = []model.Pinhole{{ID: "p", FromTrancheID: "edge", ToNodeID: "vps", Ports: []model.PortRange{tcp(9090)}, ExpiresAt: now.Add(time.Hour)}}
+	if d := s.Check(n["web"], n["vps"], "tcp", 9090); !d.Allow {
+		t.Fatalf("pinhole port: %+v", d)
+	}
+	if d := s.Check(n["web"], n["vps"], "tcp", 9091); d.Allow || d.Step != "ceiling" {
+		t.Fatalf("other port through pinhole: %+v", d)
+	}
+	// A pinhole only lifts the ceiling; owner scope still applies.
+	s.Pinholes[0].ToNodeID = "bobvps"
+	if d := s.Check(n["web"], n["bobvps"], "tcp", 9090); d.Allow || d.Step != "owner-scope" {
+		t.Fatalf("pinhole without owner grant: %+v", d)
+	}
+	// Expired pinholes do nothing.
+	s.Pinholes[0].ToNodeID, s.Pinholes[0].ExpiresAt = "vps", now
+	if d := s.Check(n["web"], n["vps"], "tcp", 9090); d.Allow {
+		t.Fatal("expired pinhole honored")
+	}
+}
+
+func TestRoute(t *testing.T) {
+	s, n := world()
+	s.Routes = []model.Route{{ID: "r", GateTrancheID: "gate", TargetNodeID: "web", TargetPort: 8080, Status: model.RouteActive, ReviewAt: now.Add(time.Hour)}}
+	// svc has no policy rule for alice's node: the route is its own grant.
+	if d := s.Check(n["zp"], n["web"], "tcp", 8080); !d.Allow {
+		t.Fatalf("route: %+v", d)
+	}
+	if d := s.Check(n["zp"], n["web"], "tcp", 8081); d.Allow {
+		t.Fatal("route opened another port")
+	}
+	if g := s.Grants(n["zp"], n["web"]).Ranges(); len(g) != 1 || g[0] != tcp(8080) {
+		t.Fatalf("grants: %v", g)
+	}
+	s.Routes[0].Status = model.RouteDisabled
+	if s.Check(n["zp"], n["web"], "tcp", 8080).Allow {
+		t.Fatal("disabled route honored")
+	}
+}
+
+func TestOwnerScopeRules(t *testing.T) {
+	s, n := world()
+	s.Policy.Rules = append(s.Policy.Rules, Rule{From: "group:ops", To: "user:bob", Ports: []model.PortRange{tcp(22), {Proto: "tcp", From: 8000, To: 8100}}})
+	if !s.Check(n["vps"], n["bobvps"], "tcp", 8050).Allow || s.Check(n["vps"], n["bobvps"], "tcp", 8101).Allow {
+		t.Fatal("group rule ranges wrong")
+	}
+	g := s.Grants(n["vps"], n["bobvps"]).Ranges()
+	if len(g) != 2 || g[0] != tcp(22) {
+		t.Fatalf("grants %v", g)
+	}
+}
+
+func TestInactiveAndRestriction(t *testing.T) {
+	s, n := world()
+	n["vps"].Status = model.NodeQuarantined
+	if d := s.Check(n["mac"], n["vps"], "tcp", 22); d.Allow || d.Step != "inactive" {
+		t.Fatalf("quarantined: %+v", d)
+	}
+	n["vps"].Status = model.NodeActive
+	n["mac"].KeyExpiresAt = now
+	if s.Check(n["mac"], n["vps"], "tcp", 22).Allow {
+		t.Fatal("expired keys allowed")
+	}
+	n["mac"].KeyExpiresAt = now.Add(time.Hour)
+	n["mac"].RestrictScope = "tranche:edge"
+	if d := s.Check(n["mac"], n["vps"], "tcp", 22); d.Allow || d.Step != "restriction" {
+		t.Fatalf("restriction: %+v", d)
+	}
+	if !s.Check(n["mac"], n["web"], "tcp", 22).Allow {
+		t.Fatal("restriction should allow its own target")
+	}
+	s.Users["alice"] = model.User{ID: "alice", Status: model.UserSuspended}
+	if s.Check(n["mac"], n["web"], "tcp", 22).Allow {
+		t.Fatal("suspended owner's node allowed")
+	}
+}
+
+func TestSSHPrincipals(t *testing.T) {
+	s, n := world()
+	s.Policy.Rules = append(s.Policy.Rules, Rule{From: "user:alice", To: "self", Ports: []model.PortRange{tcp(22)}, SSHAs: []string{"ec2-user", "root"}})
+	p, touch, err := s.SSHPrincipals(n["mac"], n["vps"])
+	if err != nil || strings.Join(p, ",") != "ec2-user,root" || touch {
+		t.Fatalf("%v %v %v", p, touch, err)
+	}
+	if _, touch, _ := s.SSHPrincipals(n["mac"], n["web"]); !touch {
+		t.Fatal("exposed tranche must require touch by default")
+	}
+	if _, _, err := s.SSHPrincipals(n["vps"], n["mac"]); err == nil {
+		t.Fatal("ssh uphill allowed")
+	}
+}
+
+func TestPortSet(t *testing.T) {
+	var a PortSet
+	a.Add(tcp(10), tcp(11), model.PortRange{Proto: "tcp", From: 5, To: 9}, model.PortRange{Proto: "udp", From: 53, To: 53})
+	if r := a.Ranges(); len(r) != 2 || r[0] != (model.PortRange{Proto: "tcp", From: 5, To: 11}) {
+		t.Fatalf("merge: %v", r)
+	}
+	var b PortSet
+	b.Add(model.PortRange{Proto: "tcp", From: 8, To: 100})
+	if r := a.Intersect(b).Ranges(); len(r) != 1 || r[0] != (model.PortRange{Proto: "tcp", From: 8, To: 11}) {
+		t.Fatalf("intersect: %v", r)
+	}
+	var c PortSet
+	c.Add(model.PortRange{Proto: "tcp", From: 65535, To: 65535}, model.PortRange{Proto: "tcp", From: 1, To: 65534})
+	if r := c.Ranges(); len(r) != 1 || r[0].To != 65535 {
+		t.Fatalf("full range merge: %v", r)
+	}
+}
+
+func TestValidate(t *testing.T) {
+	if Default().Validate() != nil {
+		t.Fatal("default invalid")
+	}
+	for _, bad := range []Rule{
+		{From: "self", To: "*", Ports: AllPorts},
+		{From: "*", To: "bogus:x", Ports: AllPorts},
+		{From: "*", To: "*"},
+		{From: "user:", To: "*", Ports: AllPorts},
+	} {
+		if (Policy{Rules: []Rule{bad}}).Validate() == nil {
+			t.Errorf("accepted %+v", bad)
+		}
+	}
+}

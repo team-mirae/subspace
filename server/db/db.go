@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/policy"
 	"github.com/team-mirae/subspace/core/validate"
+	"github.com/team-mirae/subspace/server/ca"
 	"github.com/team-mirae/subspace/server/store"
 )
 
@@ -35,7 +37,18 @@ var (
 	Pinholes    *store.Table[model.Pinhole]
 	Routes      *store.Table[model.Route]
 	RegLinks    *store.Table[RegistrationLink]
+	Keys        *store.Table[ca.Key]
+	Policies    *store.Table[PolicyRow]
 )
+
+// PolicyRow holds the access policy (spec §3 "policy"). There is one row.
+type PolicyRow struct {
+	ID     string        `json:"id"` // always "policy"
+	Policy policy.Policy `json:"policy"`
+}
+
+// PolicyID is the id of the single policy row.
+const PolicyID = "policy"
 
 // RegistrationLink is a one-time link for registering a hardware key
 // (spec §3a). Only a hash of the token is stored, so a copy of the store
@@ -248,6 +261,58 @@ func init() {
 		},
 	})
 
+	Keys = store.Define(s, &store.Table[ca.Key]{
+		Name: "key",
+		ID:   func(k *ca.Key) string { return k.ID },
+		Validate: func(k *ca.Key) error {
+			switch k.Purpose {
+			case ca.PurposeRoot, ca.PurposeIdentity:
+			case ca.PurposeIntermediate, ca.PurposeSSHUserCA, ca.PurposeSSHHostCA:
+				if k.TrancheID == "" {
+					return errors.New("tranche keys need a tranche")
+				}
+			case ca.PurposeRouteAssert:
+			default:
+				return fmt.Errorf("unknown key purpose %q", k.Purpose)
+			}
+			if len(k.Sealed) == 0 || len(k.PublicKey) == 0 {
+				return errors.New("key needs a public key and a sealed private key")
+			}
+			return nil
+		},
+		Refs: []store.Ref[ca.Key]{
+			{Name: "tranche", Table: "tranche", IDs: func(k *ca.Key) []string { return one(k.TrancheID) }},
+		},
+		// Keys are never modified, only added (and old intermediates kept
+		// until they expire).
+		Check: func(_ store.Reader, old, _ *ca.Key) error {
+			if old != nil {
+				return errors.New("keys are immutable")
+			}
+			return nil
+		},
+		Redact: func(k *ca.Key) any {
+			return map[string]any{"purpose": k.Purpose, "tranche_id": k.TrancheID, "not_after": k.NotAfter}
+		},
+	})
+
+	Policies = store.Define(s, &store.Table[PolicyRow]{
+		Name: "policy",
+		ID:   func(p *PolicyRow) string { return p.ID },
+		Validate: func(p *PolicyRow) error {
+			if p.ID != PolicyID {
+				return fmt.Errorf("policy id must be %q", PolicyID)
+			}
+			return p.Policy.Validate()
+		},
+		Refs: []store.Ref[PolicyRow]{
+			{Name: "users", Table: "user", IDs: func(p *PolicyRow) []string { return policyRefs(p, "user") }},
+			{Name: "groups", Table: "group", IDs: func(p *PolicyRow) []string { return policyRefs(p, "group") }},
+			{Name: "nodes", Table: "node", IDs: func(p *PolicyRow) []string { return policyRefs(p, "node") }},
+			{Name: "tranches", Table: "tranche", IDs: func(p *PolicyRow) []string { return policyRefs(p, "tranche") }},
+		},
+	})
+
 	Routes = store.Define(s, &store.Table[model.Route]{
 		Name:     "route",
 		ID:       func(r *model.Route) string { return r.ID },
@@ -265,6 +330,18 @@ func init() {
 		},
 		Check: checkRoute,
 	})
+}
+
+// policyRefs returns the ids of one kind that a policy refers to, so they
+// are enforced as foreign keys.
+func policyRefs(p *PolicyRow, kind string) []string {
+	var out []string
+	for _, ref := range p.Policy.Refs() {
+		if k, id, _ := strings.Cut(ref, ":"); k == kind {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 func authClass(c *model.Credential) string {

@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+// Package coord is the hyperspace coordinator: PKI bootstrap, tranches,
+// device-code enrollment, network maps and the node API (docs/spec.md §3,
+// §3a, §3c, §5, §6).
+package coord
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/policy"
+	"github.com/team-mirae/subspace/core/validate"
+	"github.com/team-mirae/subspace/server/auth"
+	"github.com/team-mirae/subspace/server/ca"
+	"github.com/team-mirae/subspace/server/db"
+	"github.com/team-mirae/subspace/server/store"
+)
+
+// Coordinator ties the store, sign-in service and CA together.
+type Coordinator struct {
+	Store  *store.Store
+	Auth   *auth.Service
+	CA     *ca.Authority
+	KEK    *ca.KEK
+	Deploy validate.Deployment
+	Origin string // public base URL, for verification links
+	Log    *slog.Logger
+	Now    func() time.Time
+	// LongPoll bounds how long a sync request waits for a change.
+	LongPoll time.Duration
+
+	enroll enrollments
+
+	dynMu      sync.Mutex
+	dyn        map[string]*nodeState // node id -> live state
+	dynVersion uint64
+	dynChanged chan struct{}
+}
+
+// nodeState is what a node reports on each sync; kept in memory, not in the
+// store, so frequent endpoint updates don't flood the audit log.
+type nodeState struct {
+	Endpoints []netip.AddrPort
+	WGPort    uint16
+	PQPort    uint16
+	LastSeen  time.Time
+	Version   string
+	Datapath  string
+}
+
+// New builds a coordinator. The authority must already be unsealed.
+func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, d validate.Deployment, origin string, log *slog.Logger) *Coordinator {
+	return &Coordinator{Store: s, Auth: a, CA: authority, KEK: kek, Deploy: d, Origin: origin, Log: log, Now: time.Now, LongPoll: api.DefaultLongPoll,
+		dyn: map[string]*nodeState{}, dynChanged: make(chan struct{}), enroll: enrollments{pending: map[string]*pending{}}}
+}
+
+// InitPKI creates the root CA, the coordinator identity key and the default
+// policy, in one commit, from a host shell (part of hyperspace init).
+func InitPKI(s *store.Store, actor store.Actor, kek *ca.KEK, d validate.Deployment, now time.Time) error {
+	root, err := ca.NewRoot(kek, db.NewID(), d.MeshDomain, []string{d.ControlHost, d.GateDomain}, now)
+	if err != nil {
+		return err
+	}
+	ident, err := ca.NewEd25519(kek, db.NewID(), ca.PurposeIdentity, "", now)
+	if err != nil {
+		return err
+	}
+	return s.Update(actor, "init.pki", func(tx *store.Tx) error {
+		if len(store.Filter(tx, db.Keys, func(k *ca.Key) bool { return k.Purpose == ca.PurposeRoot })) > 0 {
+			return errors.New("PKI already initialized")
+		}
+		for _, k := range []*ca.Key{root, ident} {
+			if err := store.Insert(tx, db.Keys, *k); err != nil {
+				return err
+			}
+		}
+		return store.Insert(tx, db.Policies, db.PolicyRow{ID: db.PolicyID, Policy: policy.Default()})
+	})
+}
+
+// LoadAuthority unseals the online keys from the store.
+func LoadAuthority(s *store.Store, kek *ca.KEK) (*ca.Authority, error) {
+	var keys []ca.Key
+	s.View(func(v *store.View) error {
+		keys = store.List(v, db.Keys)
+		return nil
+	})
+	return ca.NewAuthority(kek, keys)
+}
+
+// TrancheSpec describes a new tranche.
+type TrancheSpec struct {
+	Name        string
+	Level       int
+	Exposed     bool
+	Routable    bool
+	Gate        bool
+	Description string
+	Subnet4     netip.Prefix // zero = next free /16
+}
+
+// AddTranche creates a tranche with its intermediate CA and SSH CAs in one
+// commit (spec §3c "Separate certificate authorities").
+func (c *Coordinator) AddTranche(actor store.Actor, spec TrancheSpec) (model.Tranche, error) {
+	var t model.Tranche
+	now := c.Now().UTC()
+	tid := db.NewID()
+	inter, err := ca.NewIntermediate(c.KEK, c.rootKey(), db.NewID(), tid, spec.Name+"."+c.Deploy.MeshDomain, now)
+	if err != nil {
+		return t, err
+	}
+	su, err := ca.NewEd25519(c.KEK, db.NewID(), ca.PurposeSSHUserCA, tid, now)
+	if err != nil {
+		return t, err
+	}
+	sh, err := ca.NewEd25519(c.KEK, db.NewID(), ca.PurposeSSHHostCA, tid, now)
+	if err != nil {
+		return t, err
+	}
+	err = c.Store.Update(actor, "tranche.add", func(tx *store.Tx) error {
+		sub := spec.Subnet4
+		if !sub.IsValid() {
+			var err error
+			if sub, err = db.FreeSubnet4(tx, 16); err != nil {
+				return err
+			}
+		}
+		t = model.Tranche{ID: tid, Name: spec.Name, Level: spec.Level, Exposed: spec.Exposed || spec.Gate,
+			Routable: spec.Routable, Gate: spec.Gate, Description: spec.Description, Subnet4: sub, CreatedAt: now}
+		if !spec.Gate {
+			t.MayRelayFor = []string{tid}
+		}
+		if err := store.Insert(tx, db.Tranches, t); err != nil {
+			return err
+		}
+		for _, k := range []*ca.Key{inter, su, sh} {
+			if err := store.Insert(tx, db.Keys, *k); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return t, err
+	}
+	for _, k := range []*ca.Key{inter, su, sh} {
+		if err := c.CA.AddKey(k); err != nil {
+			return t, err
+		}
+	}
+	return t, nil
+}
+
+func (c *Coordinator) rootKey() *ca.Key {
+	_, k := c.CA.Root()
+	return k
+}
+
+// RotateIntermediates creates new intermediates for tranches whose current
+// one expires within ca.RotateBefore. It runs automatically (spec §3d).
+func (c *Coordinator) RotateIntermediates(actor store.Actor) ([]string, error) {
+	var tranches []model.Tranche
+	c.Store.View(func(v *store.View) error {
+		tranches = store.List(v, db.Tranches)
+		return nil
+	})
+	ids := make([]string, len(tranches))
+	byID := map[string]model.Tranche{}
+	for i, t := range tranches {
+		ids[i], byID[t.ID] = t.ID, t
+	}
+	now := c.Now().UTC()
+	var rotated []string
+	for _, tid := range c.CA.NeedsRotation(ids, now) {
+		t := byID[tid]
+		k, err := ca.NewIntermediate(c.KEK, c.rootKey(), db.NewID(), tid, t.Name+"."+c.Deploy.MeshDomain, now)
+		if err != nil {
+			return rotated, err
+		}
+		if err := c.Store.Update(actor, "ca.rotate", func(tx *store.Tx) error { return store.Insert(tx, db.Keys, *k) }); err != nil {
+			return rotated, err
+		}
+		if err := c.CA.AddKey(k); err != nil {
+			return rotated, err
+		}
+		rotated = append(rotated, t.Name)
+	}
+	return rotated, nil
+}
+
+// RunMaintenance rotates intermediates now and then hourly until stop is
+// closed.
+func (c *Coordinator) RunMaintenance(stop <-chan struct{}) {
+	actor := store.Actor{Host: "hyperspace:maintenance"}
+	tick := time.NewTicker(time.Hour)
+	defer tick.Stop()
+	for {
+		if r, err := c.RotateIntermediates(actor); err != nil {
+			c.Log.Error("intermediate rotation failed", "err", err)
+		} else if len(r) > 0 {
+			c.Log.Info("rotated intermediates", "tranches", r)
+		}
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// Snapshot builds the policy evaluation input from a consistent view.
+func Snapshot(r store.Reader, now time.Time) *policy.Snapshot {
+	s := &policy.Snapshot{Tranches: map[string]model.Tranche{}, Users: map[string]model.User{}, Nodes: map[string]model.Node{}, Now: now}
+	for _, t := range store.List(r, db.Tranches) {
+		s.Tranches[t.ID] = t
+	}
+	for _, u := range store.List(r, db.Users) {
+		s.Users[u.ID] = u
+	}
+	for _, n := range store.List(r, db.Nodes) {
+		s.Nodes[n.ID] = n
+	}
+	s.Groups = store.List(r, db.Groups)
+	s.Pinholes = store.List(r, db.Pinholes)
+	s.Routes = store.List(r, db.Routes)
+	if p, ok := store.Get(r, db.Policies, db.PolicyID); ok {
+		s.Policy = p.Policy
+	}
+	return s
+}
+
+// FreeIP4 returns the first unused host address in a tranche's subnet.
+func FreeIP4(r store.Reader, t model.Tranche) (netip.Addr, error) {
+	used := map[netip.Addr]bool{}
+	for _, n := range store.List(r, db.Nodes) {
+		used[n.MeshIP4] = true
+	}
+	p := t.Subnet4.Masked()
+	a := p.Addr().Next() // skip the network address
+	for p.Contains(a) {
+		next := a.Next()
+		if !p.Contains(next) {
+			break // a is the broadcast address
+		}
+		if !used[a] {
+			return a, nil
+		}
+		a = next
+	}
+	return netip.Addr{}, fmt.Errorf("tranche %q has no free addresses", t.Name)
+}
+
+// ---- live node state ----
+
+func (c *Coordinator) updateState(nodeID string, st nodeState) {
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	old := c.dyn[nodeID]
+	changed := old == nil || !slices.Equal(old.Endpoints, st.Endpoints) || old.WGPort != st.WGPort || old.PQPort != st.PQPort
+	c.dyn[nodeID] = &st
+	if changed {
+		c.dynVersion++
+		close(c.dynChanged)
+		c.dynChanged = make(chan struct{})
+	}
+}
+
+func (c *Coordinator) state(nodeID string) (nodeState, bool) {
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	s, ok := c.dyn[nodeID]
+	if !ok {
+		return nodeState{}, false
+	}
+	return *s, true
+}
+
+// version combines the store sequence and the live-state counter; both
+// only grow, so their sum does too.
+func (c *Coordinator) version() (uint64, <-chan struct{}, <-chan struct{}) {
+	seq, storeCh := c.Store.Watch()
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	return seq + c.dynVersion, storeCh, c.dynChanged
+}
+
+// LastSeen returns when each node last synced.
+func (c *Coordinator) LastSeen() map[string]time.Time {
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	m := map[string]time.Time{}
+	for id, s := range c.dyn {
+		m[id] = s.LastSeen
+	}
+	return m
+}

@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+// Package api defines the control-plane wire formats between subspace
+// nodes (and zeropoint) and hyperspace (docs/spec.md §3a "Enrolling a node",
+// §3c peer visibility, §5).
+//
+// Transport: HTTPS to control_host (publicly trusted certificate). Nodes
+// authenticate with their node identity certificate (mTLS, issued by their
+// tranche's intermediate CA). Every network map is signed with the
+// coordinator's Ed25519 identity key, which nodes pin at enrollment; nodes
+// trust the map because of that signature, not because of the TLS
+// certificate, so the control host's name and certificate can change
+// without re-enrollment.
+package api
+
+import (
+	"crypto/ed25519"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"strings"
+	"time"
+
+	"github.com/team-mirae/subspace/core/model"
+)
+
+// API paths.
+const (
+	PathEnrollStart  = "/api/v1/enroll/start"
+	PathEnrollPoll   = "/api/v1/enroll/poll"
+	PathSync         = "/api/v1/node/sync"
+	PathRenew        = "/api/v1/node/renew"
+	PathServiceCert  = "/api/v1/node/service-cert"
+	PathSSHCert      = "/api/v1/node/ssh-cert"
+	PathSSHHostCert  = "/api/v1/node/ssh-host-cert"
+	PathRoot         = "/api/v1/root.pem"
+	PathDevicePage   = "/device"
+	ProtocolVersion  = 1
+	MaxRequestBody   = 1 << 20
+	DefaultLongPoll  = 55 * time.Second
+	NetMapLeaseValid = 24 * time.Hour
+)
+
+// EnrollStart begins device-code enrollment. The node generates its keys
+// first and proves possession of the identity key with Sig.
+type EnrollStart struct {
+	Name          string `json:"name"`
+	Tranche       string `json:"tranche"` // tranche name
+	OS            string `json:"os"`
+	Arch          string `json:"arch"`
+	ClientVersion string `json:"client_version"`
+	Datapath      string `json:"datapath"`
+	WGPublicKey   []byte `json:"wg_pubkey"`
+	MLKEMStatic   []byte `json:"mlkem_static_pubkey"`
+	// IdentityKey is the PKIX DER of the node's ECDSA P-256 identity key,
+	// used for its node certificate (mTLS) and mesh-access assertions.
+	IdentityKey []byte `json:"identity_key"`
+	// Sig is an ASN.1 ECDSA signature by the identity key over
+	// SHA-256(SigningBytes()).
+	Sig []byte `json:"sig"`
+}
+
+// SigningBytes is the canonical encoding Sig covers (the request without Sig).
+func (e EnrollStart) SigningBytes() []byte {
+	e.Sig = nil
+	b, _ := json.Marshal(e)
+	return append([]byte("subspace-enroll-v1\x00"), b...)
+}
+
+// EnrollStartResponse tells the node what to show its user.
+type EnrollStartResponse struct {
+	DeviceCode      string    `json:"device_code"` // secret, for polling
+	UserCode        string    `json:"user_code"`   // shown to the user, e.g. "WDJB-MJHT"
+	VerificationURL string    `json:"verification_url"`
+	ExpiresAt       time.Time `json:"expires_at"`
+	Interval        int       `json:"interval"` // seconds between polls
+}
+
+// EnrollPoll asks whether the user has approved.
+type EnrollPoll struct {
+	DeviceCode string `json:"device_code"`
+}
+
+// EnrollResult is returned once approved. Pending polls get HTTP 202.
+type EnrollResult struct {
+	NodeID         string    `json:"node_id"`
+	FQDN           string    `json:"fqdn"`
+	CertChain      [][]byte  `json:"cert_chain"` // DER: node cert, intermediate
+	RootCA         []byte    `json:"root_ca"`    // DER
+	CoordinatorKey []byte    `json:"coordinator_key"`
+	KeyExpiresAt   time.Time `json:"key_expires_at"`
+}
+
+// SyncRequest is a node's long-poll for its network map.
+type SyncRequest struct {
+	KnownVersion  uint64           `json:"known_version"`
+	Endpoints     []netip.AddrPort `json:"endpoints,omitempty"` // local candidates
+	WGPort        uint16           `json:"wg_port"`
+	PQPort        uint16           `json:"pq_port"`
+	ClientVersion string           `json:"client_version"`
+	Datapath      string           `json:"datapath"`
+	OS            string           `json:"os"`
+	Arch          string           `json:"arch"`
+}
+
+// SignedNetMap carries a NetMap and the coordinator's signature over it.
+type SignedNetMap struct {
+	Payload []byte `json:"payload"` // JSON NetMap
+	Sig     []byte `json:"sig"`     // Ed25519 over netMapContext || Payload
+}
+
+const netMapContext = "subspace-netmap-v1\x00"
+
+// SignNetMap signs a map with the coordinator identity key.
+func SignNetMap(key ed25519.PrivateKey, m *NetMap) (SignedNetMap, error) {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return SignedNetMap{}, err
+	}
+	return SignedNetMap{Payload: b, Sig: ed25519.Sign(key, append([]byte(netMapContext), b...))}, nil
+}
+
+// ErrBadSignature means a map was not signed by the pinned coordinator key.
+var ErrBadSignature = errors.New("api: network map signature invalid")
+
+// Verify checks the signature against the pinned key and decodes the map.
+func (s SignedNetMap) Verify(pinned ed25519.PublicKey) (*NetMap, error) {
+	if len(pinned) != ed25519.PublicKeySize || !ed25519.Verify(pinned, append([]byte(netMapContext), s.Payload...), s.Sig) {
+		return nil, ErrBadSignature
+	}
+	var m NetMap
+	if err := json.Unmarshal(s.Payload, &m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// NetMap is everything a node needs to configure its datapath. It only
+// contains peers the node may exchange traffic with (spec §3c peer
+// visibility).
+type NetMap struct {
+	Version      uint64    `json:"version"`
+	Issued       time.Time `json:"issued"`
+	LeaseExpires time.Time `json:"lease_expires"` // fail closed after this
+	MeshDomain   string    `json:"mesh_domain"`
+	Self         Self      `json:"self"`
+	Peers        []Peer    `json:"peers"`
+	// Inbound lists the new connections this node accepts; everything
+	// else arriving on the mesh interface that isn't a reply is dropped.
+	Inbound []InboundRule `json:"inbound"`
+	// DNS maps names this node may resolve to mesh addresses.
+	DNS []DNSRecord `json:"dns"`
+	// SearchDomains are the tranche zones this node can see.
+	SearchDomains []string `json:"search_domains"`
+	// RevokedSerials are node/service certificate serials (hex) to reject.
+	RevokedSerials []string `json:"revoked_serials,omitempty"`
+	// Quarantined is set when the node may talk only to the coordinator.
+	Quarantined bool `json:"quarantined,omitempty"`
+}
+
+// Self describes the receiving node.
+type Self struct {
+	NodeID       string       `json:"node_id"`
+	Name         string       `json:"name"`
+	FQDN         string       `json:"fqdn"`
+	Tranche      string       `json:"tranche"`
+	TrancheLevel int          `json:"tranche_level"`
+	Exposed      bool         `json:"exposed"`
+	Owner        string       `json:"owner"` // username
+	MeshIP4      netip.Addr   `json:"mesh_ip4"`
+	MeshIP6      netip.Addr   `json:"mesh_ip6,omitzero"`
+	Prefix4      netip.Prefix `json:"prefix4"` // the tranche subnet
+	KeyExpiresAt time.Time    `json:"key_expires_at"`
+}
+
+// Peer is a node this node exchanges traffic with.
+type Peer struct {
+	NodeID      string           `json:"node_id"`
+	Name        string           `json:"name"`
+	FQDN        string           `json:"fqdn"`
+	Tranche     string           `json:"tranche"`
+	WGPublicKey []byte           `json:"wg_pubkey"`
+	MLKEMStatic []byte           `json:"mlkem_static_pubkey"`
+	MeshIP4     netip.Addr       `json:"mesh_ip4"`
+	MeshIP6     netip.Addr       `json:"mesh_ip6,omitzero"`
+	Endpoints   []netip.AddrPort `json:"endpoints,omitempty"`
+	PQPort      uint16           `json:"pq_port"`
+	// MayOpen is true when this node may open connections to the peer;
+	// false means the peer is configured only so replies can flow.
+	MayOpen bool `json:"may_open"`
+	// Ports this node may open on the peer (informational; the peer
+	// enforces).
+	Ports []model.PortRange `json:"ports,omitempty"`
+	// Relay is set when this peer is a relay for this node's tranche.
+	Relay bool `json:"relay,omitempty"`
+}
+
+// InboundRule admits new connections from Sources to Ports.
+type InboundRule struct {
+	Peer    string            `json:"peer"` // node id, for diagnostics
+	Sources []netip.Prefix    `json:"sources"`
+	Ports   []model.PortRange `json:"ports"`
+}
+
+// DNSRecord is an A/AAAA record in the mesh zone.
+type DNSRecord struct {
+	Name string     `json:"name"` // FQDN without trailing dot
+	Addr netip.Addr `json:"addr"`
+}
+
+// ServiceCertRequest asks for a service certificate for <name>.<node fqdn>.
+type ServiceCertRequest struct {
+	Name      string `json:"name"`
+	PublicKey []byte `json:"public_key"` // PKIX DER
+}
+
+// CertResponse returns a certificate chain.
+type CertResponse struct {
+	CertChain [][]byte  `json:"cert_chain"`
+	NotAfter  time.Time `json:"not_after"`
+}
+
+// RenewRequest renews the node certificate for the same identity key.
+type RenewRequest struct{}
+
+// Error is the JSON error body.
+type Error struct {
+	Error string `json:"error"`
+}
+
+// Node identity certificates carry the identity in their subject: the
+// serialNumber attribute is the node id, and two OU attributes are
+// "owner=<user id>" and "tranche=<tranche id>". (The DNS SAN carries the
+// node's FQDN; name constraints don't apply to these subject attributes.)
+
+// NodeIdentity is what a node certificate asserts.
+type NodeIdentity struct {
+	NodeID, OwnerID, TrancheID string
+}
+
+// Subject returns the certificate subject for a node identity.
+func (id NodeIdentity) Subject(fqdn string) pkix.Name {
+	return pkix.Name{
+		CommonName:         fqdn,
+		SerialNumber:       id.NodeID,
+		OrganizationalUnit: []string{"owner=" + id.OwnerID, "tranche=" + id.TrancheID},
+		Organization:       []string{"subspace node"},
+	}
+}
+
+// ParseIdentity extracts the node identity from a verified certificate.
+func ParseIdentity(c *x509.Certificate) (NodeIdentity, error) {
+	id := NodeIdentity{NodeID: c.Subject.SerialNumber}
+	if len(c.Subject.Organization) != 1 || c.Subject.Organization[0] != "subspace node" {
+		return NodeIdentity{}, errors.New("api: not a node identity certificate")
+	}
+	for _, ou := range c.Subject.OrganizationalUnit {
+		if v, ok := strings.CutPrefix(ou, "owner="); ok {
+			id.OwnerID = v
+		} else if v, ok := strings.CutPrefix(ou, "tranche="); ok {
+			id.TrancheID = v
+		}
+	}
+	if id.NodeID == "" || id.OwnerID == "" || id.TrancheID == "" {
+		return NodeIdentity{}, errors.New("api: certificate carries no node identity")
+	}
+	return id, nil
+}

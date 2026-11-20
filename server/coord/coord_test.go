@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package coord_test
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/policy"
+	"github.com/team-mirae/subspace/core/validate"
+	"github.com/team-mirae/subspace/server/auth"
+	"github.com/team-mirae/subspace/server/ca"
+	"github.com/team-mirae/subspace/server/coord"
+	"github.com/team-mirae/subspace/server/db"
+	"github.com/team-mirae/subspace/server/hostenv"
+	"github.com/team-mirae/subspace/server/store"
+	"github.com/team-mirae/subspace/server/webauthn"
+	"github.com/team-mirae/subspace/server/webauthn/webauthntest"
+)
+
+const rp = "hyperspace.teammirae.dev"
+
+var host = store.Actor{Host: "host:test"}
+
+type world struct {
+	t                 *testing.T
+	c                 *coord.Coordinator
+	srv               *httptest.Server
+	alice             model.User
+	key               *webauthntest.Key
+	core, cloud, edge model.Tranche
+}
+
+func setup(t *testing.T) *world {
+	t.Helper()
+	s, _, err := store.Open(t.TempDir(), db.Schema, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	d := validate.Deployment{ControlHost: rp, RPID: rp, MeshDomain: "subspace.teammirae.dev", GateDomain: "zeropoint.teammirae.dev",
+		MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
+	if _, err := db.Init(s, host, d, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	kek, _ := ca.NewKEK(make([]byte, 32))
+	if err := coord.InitPKI(s, host, kek, d, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	authority, err := coord.LoadAuthority(s, kek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	he, _ := hostenv.FromVars(nil)
+	a := auth.New(s, &webauthn.Config{RPID: rp, Origin: "https://" + rp, RequireUV: true}, he, "https://"+rp)
+	c := coord.New(s, a, authority, kek, d, "https://"+rp, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	w := &world{t: t, c: c}
+	for _, spec := range []coord.TrancheSpec{{Name: "core", Level: 0}, {Name: "cloud", Level: 1, Routable: true}, {Name: "edge", Level: 2, Exposed: true, Routable: true}} {
+		tr, err := c.AddTranche(host, spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch tr.Name {
+		case "core":
+			w.core = tr
+		case "cloud":
+			w.cloud = tr
+		case "edge":
+			w.edge = tr
+		}
+	}
+	w.alice = model.User{ID: db.NewID(), Username: "alice", Status: model.UserActive, Roles: []string{model.RoleMember},
+		EnrollTranches: []string{w.core.ID, w.cloud.ID, w.edge.ID}, CreatedAt: time.Now()}
+	s.Update(host, "user.add", func(tx *store.Tx) error { return store.Insert(tx, db.Users, w.alice) })
+
+	// Alice registers a security key.
+	w.key = webauthntest.New(rp, "https://"+rp, false)
+	link, _, _ := a.NewRegistrationLink(host, "alice", 0)
+	tok := link[strings.LastIndex(link, "/")+1:]
+	id, opts, _ := a.BeginRegistration(tok)
+	cd, ao := w.key.Create(unb64(opts.Challenge), unb64(opts.User.ID))
+	var rr auth.RegistrationResponse
+	rr.RawID, rr.Type = b64(w.key.CredentialID), "public-key"
+	rr.Response.ClientDataJSON, rr.Response.AttestationObject = b64(cd), b64(ao)
+	if _, err := a.FinishRegistration(tok, id, rr, "k"); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	c.Register(mux)
+	w.srv = httptest.NewUnstartedServer(mux)
+	w.srv.TLS = &tls.Config{}
+	c.TLSClientAuth(w.srv.TLS)
+	w.srv.StartTLS()
+	t.Cleanup(w.srv.Close)
+	return w
+}
+
+func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+func unb64(s string) []byte {
+	b, _ := base64.RawURLEncoding.DecodeString(s)
+	return b
+}
+
+// session signs alice in (a fresh session, as on the approval page).
+func (w *world) session() (model.Session, model.User) {
+	id, opts, _ := w.c.Auth.BeginLogin("alice")
+	cd, ad, sig := w.key.Get(unb64(opts.Challenge))
+	var r auth.AssertionResponse
+	r.RawID, r.Type = b64(w.key.CredentialID), "public-key"
+	r.Response.ClientDataJSON, r.Response.AuthenticatorData, r.Response.Signature = b64(cd), b64(ad), b64(sig)
+	_, sess, u, err := w.c.Auth.FinishLogin(id, r)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return sess, u
+}
+
+type node struct {
+	name   string
+	key    *ecdsa.PrivateKey
+	result *api.EnrollResult
+	client *http.Client
+}
+
+// enroll runs the whole device flow for a node and returns an mTLS client.
+func (w *world) enroll(name, tranche string) *node {
+	w.t.Helper()
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	wg := make([]byte, 32)
+	rand.Read(wg)
+	req := api.EnrollStart{Name: name, Tranche: tranche, OS: "linux", Arch: "arm64", WGPublicKey: wg,
+		MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}
+	h := sha256.Sum256(req.SigningBytes())
+	req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
+
+	plain := w.srv.Client()
+	var start api.EnrollStartResponse
+	if code := post(w.t, plain, w.srv.URL+api.PathEnrollStart, req, &start); code != 200 {
+		w.t.Fatalf("enroll start: %d", code)
+	}
+	if code := post(w.t, plain, w.srv.URL+api.PathEnrollPoll, api.EnrollPoll{DeviceCode: start.DeviceCode}, nil); code != http.StatusAccepted {
+		w.t.Fatalf("poll before approval: %d", code)
+	}
+	if info, ok := w.c.LookupEnrollment(strings.ToLower(strings.ReplaceAll(start.UserCode, "-", ""))); !ok || info.Name != name {
+		w.t.Fatal("lookup by user code failed")
+	}
+	sess, u := w.session()
+	if _, err := w.c.ApproveEnrollment(sess, u, start.UserCode); err != nil {
+		w.t.Fatal(err)
+	}
+	var res api.EnrollResult
+	if code := post(w.t, plain, w.srv.URL+api.PathEnrollPoll, api.EnrollPoll{DeviceCode: start.DeviceCode}, &res); code != 200 {
+		w.t.Fatalf("poll after approval: %d", code)
+	}
+	if code := post(w.t, plain, w.srv.URL+api.PathEnrollPoll, api.EnrollPoll{DeviceCode: start.DeviceCode}, nil); code != http.StatusGone {
+		w.t.Fatal("enrollment result delivered twice")
+	}
+	return &node{name: name, key: k, result: &res, client: w.mtls(res.CertChain, k)}
+}
+
+func (w *world) mtls(chain [][]byte, k *ecdsa.PrivateKey) *http.Client {
+	tr := w.srv.Client().Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig.Certificates = []tls.Certificate{{Certificate: chain, PrivateKey: k}}
+	return &http.Client{Transport: tr, Timeout: 70 * time.Second}
+}
+
+func post(t *testing.T, c *http.Client, url string, body, out any) int {
+	t.Helper()
+	b, _ := json.Marshal(body)
+	resp, err := c.Post(url, "application/json", bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if out != nil && resp.StatusCode == 200 {
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return resp.StatusCode
+}
+
+func (w *world) sync(n *node, known uint64) (*api.NetMap, int) {
+	var sm api.SignedNetMap
+	code := post(w.t, n.client, w.srv.URL+api.PathSync, api.SyncRequest{KnownVersion: known, WGPort: 51820, PQPort: 51821,
+		Endpoints: []netip.AddrPort{netip.MustParseAddrPort("192.168.1.10:51820")}}, &sm)
+	if code != 200 {
+		return nil, code
+	}
+	m, err := sm.Verify(n.result.CoordinatorKey)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return m, code
+}
+
+func peerNames(m *api.NetMap) string {
+	var out []string
+	for _, p := range m.Peers {
+		out = append(out, p.Name+map[bool]string{true: "", false: "(reply-only)"}[p.MayOpen])
+	}
+	return strings.Join(out, ",")
+}
+
+func TestEnrollAndNetMaps(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	vps := w.enroll("vps", "cloud")
+	web := w.enroll("web", "edge")
+	if mac.result.FQDN != "mac.core.subspace.teammirae.dev" {
+		t.Fatal(mac.result.FQDN)
+	}
+
+	w.sync(mac, 0)
+	vm, _ := w.sync(vps, 0)
+	wm, _ := w.sync(web, 0)
+	mm, _ := w.sync(mac, 0) // after every node has reported its endpoints
+	// Default policy: alice reaches all her nodes, but trust flows downhill.
+	if got := peerNames(mm); got != "vps,web" && got != "web,vps" {
+		t.Fatalf("mac peers: %s", got)
+	}
+	for _, m := range []*api.NetMap{vm, wm} {
+		for _, p := range m.Peers {
+			if p.Name == "mac" && p.MayOpen {
+				t.Fatalf("%s may open connections to core", m.Self.Name)
+			}
+		}
+	}
+	// web (edge) sees mac only as reply-only, and can't resolve its name.
+	for _, r := range wm.DNS {
+		if strings.HasPrefix(r.Name, "mac.") {
+			t.Fatal("edge node can resolve a core name")
+		}
+	}
+	// vps accepts new connections from mac (inbound rule), not from web.
+	var fromMac, fromWeb bool
+	for _, in := range vm.Inbound {
+		fromMac = fromMac || in.Peer == mac.result.NodeID
+		fromWeb = fromWeb || in.Peer == web.result.NodeID
+	}
+	if !fromMac || fromWeb {
+		t.Fatalf("vps inbound: mac=%v web=%v", fromMac, fromWeb)
+	}
+	// Endpoints: reported candidates plus the observed address.
+	for _, p := range mm.Peers {
+		if len(p.Endpoints) < 2 || p.PQPort != 51821 {
+			t.Fatalf("peer %s endpoints %v", p.Name, p.Endpoints)
+		}
+	}
+
+	// Long-poll: nothing new returns 204 at the deadline...
+	w.c.LongPoll = 300 * time.Millisecond
+	if _, code := w.sync(mac, mm.Version); code != http.StatusNoContent {
+		t.Fatalf("idle long-poll: %d", code)
+	}
+	// ...and a change wakes a waiting poll right away.
+	w.c.LongPoll = 30 * time.Second
+	type res struct {
+		m    *api.NetMap
+		took time.Duration
+	}
+	done := make(chan res)
+	go func() {
+		start := time.Now()
+		m, _ := w.sync(mac, mm.Version)
+		done <- res{m, time.Since(start)}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	w.c.Store.Update(host, "node.quarantine", func(tx *store.Tx) error {
+		n, _ := store.Get(tx, db.Nodes, vps.result.NodeID)
+		n.Status = model.NodeQuarantined
+		return store.Put(tx, db.Nodes, n)
+	})
+	r := <-done
+	if r.m == nil || r.took > 5*time.Second || strings.Contains(peerNames(r.m), "vps") {
+		t.Fatalf("woken poll: took %v, peers %v", r.took, r.m)
+	}
+	qm, _ := w.sync(vps, 0)
+	if !qm.Quarantined || len(qm.Peers) != 0 {
+		t.Fatal("quarantined node got peers")
+	}
+}
+
+func TestNodeAuthAndRenew(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	// No client certificate.
+	if code := post(t, w.srv.Client(), w.srv.URL+api.PathSync, api.SyncRequest{}, nil); code != http.StatusUnauthorized {
+		t.Fatalf("no cert: %d", code)
+	}
+	// Renew: new serial, the old cert stops working.
+	var cr api.CertResponse
+	if code := post(t, mac.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, &cr); code != 200 {
+		t.Fatalf("renew: %d", code)
+	}
+	if code := post(t, mac.client, w.srv.URL+api.PathSync, api.SyncRequest{}, nil); code != http.StatusUnauthorized {
+		t.Fatalf("old cert after renew: %d", code)
+	}
+	mac.client = w.mtls(cr.CertChain, mac.key)
+	if _, code := w.sync(mac, 0); code != 200 {
+		t.Fatalf("new cert: %d", code)
+	}
+	// Service certificate for its own name only.
+	sk, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, _ := x509.MarshalPKIXPublicKey(&sk.PublicKey)
+	var sc api.CertResponse
+	if code := post(t, mac.client, w.srv.URL+api.PathServiceCert, api.ServiceCertRequest{Name: "grafana", PublicKey: der}, &sc); code != 200 {
+		t.Fatalf("service cert: %d", code)
+	}
+	leaf, _ := x509.ParseCertificate(sc.CertChain[0])
+	if leaf.DNSNames[0] != "grafana.mac.core.subspace.teammirae.dev" {
+		t.Fatal(leaf.DNSNames)
+	}
+	// Deleting the node revokes access.
+	w.c.Store.Update(host, "node.delete", func(tx *store.Tx) error {
+		return store.Delete(tx, db.Nodes, mac.result.NodeID)
+	})
+	if code := post(t, mac.client, w.srv.URL+api.PathSync, api.SyncRequest{}, nil); code != http.StatusUnauthorized {
+		t.Fatalf("deleted node: %d", code)
+	}
+}
+
+func TestEnrollmentRules(t *testing.T) {
+	w := setup(t)
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	base := api.EnrollStart{Name: "box", Tranche: "core", WGPublicKey: make([]byte, 32), MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}
+	sign := func(r api.EnrollStart) api.EnrollStart {
+		h := sha256.Sum256(r.SigningBytes())
+		r.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
+		return r
+	}
+	if _, err := w.c.StartEnrollment(base, "x"); err == nil {
+		t.Fatal("unsigned request accepted")
+	}
+	forged := sign(base)
+	forged.Name = "other" // signature no longer covers the request
+	if _, err := w.c.StartEnrollment(forged, "x"); err == nil {
+		t.Fatal("tampered request accepted")
+	}
+	bad := base
+	bad.Tranche = "nope"
+	if _, err := w.c.StartEnrollment(sign(bad), "x"); err == nil {
+		t.Fatal("unknown tranche accepted")
+	}
+	// A stale session can't approve.
+	resp, err := w.c.StartEnrollment(sign(base), "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, u := w.session()
+	sess.IssuedAt = sess.IssuedAt.Add(-auth.StepUpWindow - time.Second)
+	if _, err := w.c.ApproveEnrollment(sess, u, resp.UserCode); err == nil {
+		t.Fatal("stale session approved an enrollment")
+	}
+	// Tranche outside the user's enroll_tranches.
+	w.c.Store.Update(host, "user.tranches", func(tx *store.Tx) error {
+		u, _ := store.Get(tx, db.Users, w.alice.ID)
+		u.EnrollTranches = []string{w.cloud.ID}
+		return store.Put(tx, db.Users, u)
+	})
+	sess, u = w.session()
+	if _, err := w.c.ApproveEnrollment(sess, u, resp.UserCode); err == nil || !strings.Contains(err.Error(), "may not enroll") {
+		t.Fatalf("enroll outside allowed tranches: %v", err)
+	}
+	// Denied requests report denial to the node.
+	w.c.DenyEnrollment(resp.UserCode)
+	if _, err := w.c.PollEnrollment(resp.DeviceCode); err != coord.ErrEnrollDenied {
+		t.Fatalf("denied: %v", err)
+	}
+}
+
+func TestPolicyDrivesVisibility(t *testing.T) {
+	w := setup(t)
+	vps := w.enroll("vps", "cloud")
+	web := w.enroll("web", "edge")
+	// Replace the default with a rule granting only tcp/443 on edge nodes.
+	w.c.Store.Update(host, "policy.set", func(tx *store.Tx) error {
+		return store.Put(tx, db.Policies, db.PolicyRow{ID: db.PolicyID, Policy: policy.Policy{Rules: []policy.Rule{
+			{From: "user:" + w.alice.ID, To: "tranche:" + w.edge.ID, Ports: []model.PortRange{{Proto: "tcp", From: 443, To: 443}}},
+		}}})
+	})
+	vm, _ := w.sync(vps, 0)
+	if len(vm.Peers) != 1 || vm.Peers[0].Name != "web" || len(vm.Peers[0].Ports) != 1 || vm.Peers[0].Ports[0].From != 443 {
+		t.Fatalf("vps peers: %+v", vm.Peers)
+	}
+	wm, _ := w.sync(web, 0)
+	if len(wm.Inbound) != 1 || wm.Inbound[0].Ports[0].From != 443 {
+		t.Fatalf("web inbound: %+v", wm.Inbound)
+	}
+}
+
+func TestRotation(t *testing.T) {
+	w := setup(t)
+	w.c.Now = func() time.Time { return time.Now().Add(ca.IntermediateLifetime - ca.RotateBefore + time.Hour) }
+	r, err := w.c.RotateIntermediates(host)
+	if err != nil || len(r) != 3 {
+		t.Fatalf("rotated %v: %v", r, err)
+	}
+	if r, _ := w.c.RotateIntermediates(host); len(r) != 0 {
+		t.Fatal("rotated twice")
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/server/auth"
+	"github.com/team-mirae/subspace/server/coord"
 	"github.com/team-mirae/subspace/server/db"
 	"github.com/team-mirae/subspace/server/store"
 )
@@ -36,7 +38,8 @@ const maxBody = 64 << 10
 // Server is the HTTP handler.
 type Server struct {
 	Auth   *auth.Service
-	Origin string // exact expected Origin header, e.g. https://hyperspace.teammirae.dev
+	Coord  *coord.Coordinator // optional: enrollment approval and node API
+	Origin string             // exact expected Origin header, e.g. https://hyperspace.teammirae.dev
 	Log    *slog.Logger
 
 	tmpl *template.Template
@@ -44,7 +47,7 @@ type Server struct {
 }
 
 // New builds the handler.
-func New(a *auth.Service, origin string, log *slog.Logger) (*Server, error) {
+func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Server, error) {
 	funcs := template.FuncMap{
 		"date": func(t time.Time) string {
 			if t.IsZero() {
@@ -67,6 +70,9 @@ func New(a *auth.Service, origin string, log *slog.Logger) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{Auth: a, Origin: origin, Log: log, tmpl: t, mux: http.NewServeMux()}
+	for _, o := range opts {
+		o(s)
+	}
 	static, _ := fs.Sub(assets, "static")
 	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
 	s.mux.HandleFunc("GET /{$}", s.signInPage)
@@ -80,7 +86,27 @@ func New(a *auth.Service, origin string, log *slog.Logger) (*Server, error) {
 	s.mux.HandleFunc("POST /api/keys/begin", s.api(s.addKeyBegin))
 	s.mux.HandleFunc("POST /api/keys/finish", s.api(s.addKeyFinish))
 	s.mux.HandleFunc("POST /api/logout", s.api(s.logout))
+	if s.Coord != nil {
+		s.mux.HandleFunc("GET /device", s.devicePage)
+		s.mux.HandleFunc("POST /api/device/approve", s.api(s.deviceApprove))
+		s.mux.HandleFunc("POST /api/device/deny", s.api(s.deviceDeny))
+		s.Coord.Register(s.mux)
+	}
 	return s, nil
+}
+
+// Option configures a Server.
+type Option func(*Server)
+
+// WithCoordinator enables enrollment approval and the node API.
+func WithCoordinator(c *coord.Coordinator) Option { return func(s *Server) { s.Coord = c } }
+
+// safeNext returns a same-origin relative path, or "".
+func safeNext(next string) string {
+	if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.ContainsAny(next, "\\\r\n") {
+		return ""
+	}
+	return next
 }
 
 // ServeHTTP adds security headers to every response.
@@ -110,6 +136,8 @@ type pageData struct {
 	Username string
 	Error    string
 	Fresh    bool
+	Next     string
+	Enroll   *coord.PendingInfo
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, d pageData, code int) {
@@ -131,11 +159,15 @@ func (s *Server) session(r *http.Request) (model.Session, model.User, bool) {
 
 func (s *Server) signInPage(w http.ResponseWriter, r *http.Request) {
 	if _, _, ok := s.session(r); ok {
-		http.Redirect(w, r, "/home", http.StatusSeeOther)
+		dest := safeNext(r.URL.Query().Get("next"))
+		if dest == "" {
+			dest = "/home"
+		}
+		http.Redirect(w, r, dest, http.StatusSeeOther)
 		return
 	}
 	st := s.Auth.SunsetStatus()
-	s.render(w, "signin.html", pageData{Title: "Sign in", Sunset: st}, http.StatusOK)
+	s.render(w, "signin.html", pageData{Title: "Sign in", Sunset: st, Next: safeNext(r.URL.Query().Get("next"))}, http.StatusOK)
 }
 
 func (s *Server) registerPage(w http.ResponseWriter, r *http.Request) {
@@ -219,6 +251,9 @@ func (s *Server) api(fn func(w http.ResponseWriter, r *http.Request, body []byte
 // internals) out of responses.
 func userMessage(err error) string {
 	var ae *apiError
+	if errors.Is(err, coord.ErrUnknownCode) {
+		return "this enrollment code is unknown or has expired"
+	}
 	for _, e := range []error{auth.ErrLinkInvalid, auth.ErrSignInFailed, auth.ErrClassicalSunset, auth.ErrFlagged, auth.ErrNotFresh, auth.ErrNoSession, auth.ErrBadRequest} {
 		if errors.Is(err, e) {
 			return e.Error()
@@ -361,5 +396,57 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request, _ []byte) (any, 
 		s.Auth.Logout(c.Value)
 	}
 	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: "", Path: "/", MaxAge: -1, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	return map[string]any{"ok": true}, nil
+}
+
+// ---- enrollment approval (spec §3a "Enrolling a node") ----
+
+func (s *Server) devicePage(w http.ResponseWriter, r *http.Request) {
+	code := r.URL.Query().Get("code")
+	_, u, ok := s.session(r)
+	if !ok {
+		http.Redirect(w, r, "/?next="+url.QueryEscape("/device?code="+code), http.StatusSeeOther)
+		return
+	}
+	info, found := s.Coord.LookupEnrollment(code)
+	if !found {
+		s.render(w, "error.html", pageData{Title: "Enroll a device", Error: "This code is unknown or has expired. Run subspace up again on the device."}, http.StatusNotFound)
+		return
+	}
+	s.render(w, "device.html", pageData{Title: "Enroll a device", User: &u, Enroll: &info, Sunset: s.Auth.SunsetStatus()}, http.StatusOK)
+}
+
+func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, u, err := s.requireSession(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		Code string `json:"code"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	n, err := s.Coord.ApproveEnrollment(sess, u, in.Code)
+	if err != nil {
+		if errors.Is(err, auth.ErrNotFresh) || errors.Is(err, coord.ErrUnknownCode) {
+			return nil, err
+		}
+		return nil, bad(err.Error())
+	}
+	return map[string]any{"ok": true, "node": n.Name, "ip": n.MeshIP4.String()}, nil
+}
+
+func (s *Server) deviceDeny(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	if _, _, err := s.requireSession(r); err != nil {
+		return nil, err
+	}
+	var in struct {
+		Code string `json:"code"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	s.Coord.DenyEnrollment(in.Code)
 	return map[string]any{"ok": true}, nil
 }

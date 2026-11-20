@@ -5,6 +5,10 @@ HostKey /etc/ssh/subspace/host_ed25519
 HostCertificate /etc/ssh/subspace/host_ed25519-cert.pub
 TrustedUserCAKeys /etc/ssh/subspace/user_ca.pub
 AuthorizedKeysFile none
+# Target binding, as the subspace sshds do it (client/sshd): the only
+# principal accepted for a login is <login>@<this host's FQDN>.
+AuthorizedPrincipalsCommand /bin/echo %u@web1.core.subspace.test
+AuthorizedPrincipalsCommandUser nobody
 PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no

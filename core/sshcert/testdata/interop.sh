@@ -7,7 +7,9 @@
 #   2. a login test against sshd in Docker (debian:13-slim): our user CA in
 #      TrustedUserCAKeys, our host cert, the local ssh client with our user
 #      cert and an @cert-authority known_hosts line, StrictHostKeyChecking=yes.
-#      Expired, not-yet-valid, wrong-principal and other-CA user certs, a host
+#      Principals are bound to the target (login@fqdn, AuthorizedPrincipalsCommand).
+#      Expired, not-yet-valid, wrong-principal, other-host, plain-login,
+#      wrong-source-address and other-CA user certs, a host
 #      cert from another CA and a host-name mismatch must all fail.
 #
 # Needs Docker and the ssh / ssh-keygen client on this machine. The container

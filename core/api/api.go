@@ -117,9 +117,14 @@ type SyncRequest struct {
 	Mapped        []netip.AddrPort `json:"mapped,omitempty"`
 	NAT           string           `json:"nat,omitempty"` // "", "none", "endpoint-independent", "symmetric", "unknown"
 	ClientVersion string           `json:"client_version"`
-	Datapath      string           `json:"datapath"`
-	OS            string           `json:"os"`
-	Arch          string           `json:"arch"`
+	// SSHHostLegacy reports that the system sshd was set up by an older
+	// `subspace ssh setup-host` that accepts the plain login principal
+	// only. While it is (and no managed sshd runs), the coordinator adds
+	// the plain login to certificates for this node.
+	SSHHostLegacy bool   `json:"ssh_host_legacy,omitempty"`
+	Datapath      string `json:"datapath"`
+	OS            string `json:"os"`
+	Arch          string `json:"arch"`
 }
 
 // SignedNetMap carries a NetMap and the coordinator's signature over it.
@@ -427,6 +432,12 @@ type SSHHostResponse struct {
 	Certificate string    `json:"certificate"`
 	UserCA      string    `json:"user_ca"` // TrustedUserCAKeys line
 	ValidBefore time.Time `json:"valid_before"`
+	// FQDN is the host name user certificates for this node are bound to:
+	// their principal for login L is "L@FQDN" (sshcert.TargetPrincipal),
+	// so the node's sshd must accept exactly that (AuthorizedPrincipals
+	// Command printing %u@FQDN). Empty from coordinators before v0.2.1,
+	// whose certificates carry the plain login.
+	FQDN string `json:"fqdn,omitempty"`
 }
 
 // ---- zeropoint (spec §3e) ----

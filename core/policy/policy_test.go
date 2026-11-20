@@ -158,6 +158,15 @@ func TestSSHPrincipals(t *testing.T) {
 	if _, _, err := s.SSHPrincipals(n["vps"], n["mac"]); err == nil {
 		t.Fatal("ssh uphill allowed")
 	}
+	// Forwarding only where a rule grants it, and only for its principals.
+	if g, _ := s.SSHAccess(n["mac"], n["vps"]); len(g.Forwarding) != 0 {
+		t.Fatalf("forwarding without ssh_forwarding: %+v", g)
+	}
+	s.Policy.Rules = append(s.Policy.Rules, Rule{From: "user:alice", To: "self", Ports: []model.PortRange{tcp(22)}, SSHAs: []string{"dev"}, SSHForwarding: true})
+	g, err := s.SSHAccess(n["mac"], n["vps"])
+	if err != nil || strings.Join(g.Principals, ",") != "dev,ec2-user,root" || strings.Join(g.Forwarding, ",") != "dev" {
+		t.Fatalf("%+v %v", g, err)
+	}
 }
 
 func TestPortSet(t *testing.T) {
@@ -187,6 +196,7 @@ func TestValidate(t *testing.T) {
 		{From: "*", To: "bogus:x", Ports: AllPorts},
 		{From: "*", To: "*"},
 		{From: "user:", To: "*", Ports: AllPorts},
+		{From: "*", To: "*", Ports: AllPorts, SSHForwarding: true},
 	} {
 		if (Policy{Rules: []Rule{bad}}).Validate() == nil {
 			t.Errorf("accepted %+v", bad)

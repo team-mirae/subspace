@@ -17,7 +17,7 @@ net=subspace-mesh-$rid
 arch=$(docker info --format '{{.Architecture}}'); case $arch in aarch64|arm64) goarch=arm64;; *) goarch=amd64;; esac
 log() { printf '\n== %s\n' "$*"; }
 fail() { echo "FAIL: $*"; echo "--- hyperspace log"; docker logs hs$rid 2>&1 | tail -30; for n in n1 n2 n3; do echo "--- $n daemon"; docker exec ss$rid-$n tail -20 /tmp/daemon.log 2>/dev/null; done; exit 1; }
-cleanup() { docker rm -f hs$rid ss$rid-n1 ss$rid-n2 ss$rid-n3 ss$rid-n4 ss$rid-n5 >/dev/null 2>&1 || true; docker network rm $net >/dev/null 2>&1 || true; rm -rf "$work"; }
+cleanup() { docker rm -f hs$rid ss$rid-n1 ss$rid-n2 ss$rid-n3 ss$rid-n4 ss$rid-n5 ss$rid-n6 >/dev/null 2>&1 || true; docker network rm $net >/dev/null 2>&1 || true; rm -rf "$work"; }
 trap cleanup EXIT
 
 log "build (linux/$goarch)"
@@ -179,7 +179,39 @@ docker exec ss$rid-n2 sh -c "grep -h 'Accepted publickey for tester' /var/log/au
 out=$(docker exec ss$rid-n2 /w/subspace ssh --socket /tmp/ss.sock tester@n1 -o BatchMode=yes -- true 2>&1) && fail "uphill ssh allowed"
 echo "ok  n2 -> n1 ssh refused: $(echo "$out" | tail -1)"
 
+log "ssh certificates are bound to their target"
+docker exec ss$rid-n2 grep -q "^AuthorizedPrincipalsCommand /.*/echo %u@n2.cloud.subspace.test$" /var/lib/ss/sshd/sshd_config || fail "n2 managed sshd has no principal binding: $(docker exec ss$rid-n2 cat /var/lib/ss/sshd/sshd_config)"
+docker exec ss$rid-n3 grep -q "^AuthorizedPrincipalsCommand /.*/echo %u@n3.edge.subspace.test$" /etc/ssh/sshd_config.d/50-subspace.conf || fail "setup-host wrote no principal binding: $(docker exec ss$rid-n3 cat /etc/ssh/sshd_config.d/50-subspace.conf)"
+echo "ok  managed sshd (n2) and setup-host (n3) accept only <login>@<own fqdn>"
+# n6: a second node in n2's tranche (same user CA). A certificate n1 got for
+# n2, copied out while the login runs, must not open n6.
+enroll n6 cloud
+docker exec ss$rid-n6 sh -c 'id tester >/dev/null 2>&1 || useradd -m -s /bin/sh tester'
+for _ in $(seq 50); do docker exec ss$rid-n6 /w/subspace status -socket /tmp/ss.sock | grep -q '^ssh server on' && break; sleep 0.2; done
+ip6=$(ip n6)
+port6=$(docker exec ss$rid-n6 /w/subspace status -socket /tmp/ss.sock | sed -n 's/^ssh server on .* port \([0-9]*\) .*/\1/p')
+[ -n "$port6" ] || fail "n6 built-in sshd not running"
+wait_ping n1 $ip6 || fail "n1 can't reach n6"
+docker exec ss$rid-n1 rm -rf /tmp/stolen
+out=$(docker exec ss$rid-n1 /w/subspace ssh --socket /tmp/ss.sock tester@n2 -o BatchMode=yes -o PermitLocalCommand=yes -o 'LocalCommand=cp -r /tmp/subspace-ssh-* /tmp/stolen' -- 'echo n2-ok' 2>&1) || fail "ssh n1 -> n2 (copying the cert): $out"
+docker exec ss$rid-n1 test -f /tmp/stolen/id-cert.pub || fail "cert not copied: $out"
+docker exec ss$rid-n1 ssh-keygen -L -f /tmp/stolen/id-cert.pub | grep -A2 -E 'Principals|Critical' | sed 's/^/  /'
+rawssh() { # node addr port: the copied cert, plain ssh, no host checking
+	docker exec ss$rid-n1 ssh -F /dev/null -i /tmp/stolen/id -o CertificateFile=/tmp/stolen/id-cert.pub -o IdentitiesOnly=yes \
+		-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=5 -o LogLevel=ERROR \
+		-p "$3" tester@"$2" 'echo raw-ok' 2>&1
+}
+port2=$(docker exec ss$rid-n2 /w/subspace status -socket /tmp/ss.sock | sed -n 's/^ssh server on .* port \([0-9]*\) .*/\1/p')
+out=$(rawssh n2 $ip2 $port2) || fail "positive control: copied cert refused by n2 itself: $out"
+echo "ok  copied cert opens n2 (its target): $out"
+out=$(rawssh n6 $ip6 $port6) && fail "cert for n2 opened n6: $out"
+echo "ok  cert for n2 refused by n6 (same tranche, same user CA): $(echo "$out" | tail -1)"
+
 log "ssh into an exposed tranche needs a key touch"
+# n3's built-in sshd off: the login goes to its system sshd on port 22,
+# configured by setup-host (target-bound too).
+docker exec ss$rid-n3 /w/subspace ssh server off -socket /tmp/ss.sock | sed 's/^/  n3: /'
+sleep 1
 docker exec ss$rid-n1 /w/subspace ssh --socket /tmp/ss.sock tester@n3 -o BatchMode=yes -- 'echo touched-ok' > "$work/ssh3.out" 2>&1 &
 sshpid=$!
 for _ in $(seq 50); do id=$(grep -o 'ssh-approve?id=[A-Za-z0-9_-]*' "$work/ssh3.out" | cut -d= -f2); [ -n "$id" ] && break; sleep 0.1; done
@@ -188,7 +220,7 @@ echo "  touch required: approving through the web page (meshtool)"
 echo "ssh:$id" >&3
 wait $sshpid || fail "touched ssh failed: $(cat $work/ssh3.out)"
 grep -q touched-ok "$work/ssh3.out" || fail "touched ssh output: $(cat $work/ssh3.out)"
-echo "ok  n1 -> n3 (edge) ssh after approval"
+echo "ok  n1 -> n3 (edge) ssh after approval (system sshd from setup-host, port 22)"
 hs audit -n 4
 hs node list | grep -E '^(NODE|n1) ' | sed 's/^/  /'
 hs node list | grep '^n1 ' | grep -q ' ago' || fail "n1 has no most-recent key after a touched ssh"
@@ -229,6 +261,12 @@ ip5=$(ip n5)
 wait_ping n1 $ip5 || fail "new n1 can't reach old n5: $(docker exec ss$rid-n1 /w/subspace peers -socket /tmp/ss.sock)"
 wait_ping n5 $ip1 || fail "old n5 can't reach new n1"
 echo "ok  new n1 <-> old n5 (v1 PQ exchange with a pre-v0.2.0 peer)"
+# Its managed sshd predates target binding: certificates for it also carry
+# the plain login (compatibility).
+docker exec ss$rid-n5 sh -c 'id tester >/dev/null 2>&1 || useradd -m -s /bin/sh tester'
+for _ in $(seq 50); do docker exec ss$rid-n5 /w/subspace-old status -socket /tmp/ss.sock | grep -q '^ssh server on' && break; sleep 0.2; done
+out=$(docker exec ss$rid-n1 /w/subspace ssh --socket /tmp/ss.sock tester@n5 -o BatchMode=yes -- 'echo old-ok' 2>&1) || fail "ssh n1 -> old n5: $out"
+echo "ok  n1 -> old n5 ssh (plain-login compatibility principal): $out"
 
 log "a coordinator restart doesn't stall the maps"
 docker exec hs$rid sh -c 'pkill -f "[h]yperspace serve"; for i in $(seq 50); do pgrep -f "[h]yperspace serve" >/dev/null || exit 0; sleep 0.1; done; pkill -9 -f "[h]yperspace serve"; sleep 0.5; ! pgrep -f "[h]yperspace serve" >/dev/null' || fail "coordinator didn't stop"

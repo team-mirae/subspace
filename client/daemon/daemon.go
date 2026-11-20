@@ -351,7 +351,7 @@ func (s *session) apply(m *api.NetMap) {
 			if p.MeshIP6.IsValid() {
 				allowed = append(allowed, netip.PrefixFrom(p.MeshIP6, 128))
 			}
-			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), Endpoint: pickEndpoint(p.Endpoints), AllowedIPs: allowed, Keepalive: keepalive})
+			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), Endpoint: pickEndpoint(p.Endpoints, m.Self.PublicAddr, localPrefixes()), AllowedIPs: allowed, Keepalive: keepalive})
 			var eps []netip.AddrPort
 			for _, e := range p.Endpoints {
 				if p.PQPort != 0 {
@@ -389,7 +389,27 @@ func (s *session) apply(m *api.NetMap) {
 
 // pickEndpoint prefers a public address (the coordinator's observed one),
 // then any other.
-func pickEndpoint(eps []netip.AddrPort) netip.AddrPort {
+func pickEndpoint(eps []netip.AddrPort, selfPublic netip.Addr, local []netip.Prefix) netip.AddrPort {
+	// Same NAT as us (the peer's candidates include our own public
+	// address): its public address needs the router to hairpin, which most
+	// don't. Use its LAN address, preferring one on a subnet we're on.
+	if selfPublic.IsValid() && slices.ContainsFunc(eps, func(e netip.AddrPort) bool { return e.Addr() == selfPublic }) {
+		var lan netip.AddrPort
+		for _, e := range eps {
+			if !e.Addr().IsPrivate() {
+				continue
+			}
+			if slices.ContainsFunc(local, func(p netip.Prefix) bool { return p.Contains(e.Addr()) }) {
+				return e
+			}
+			if !lan.IsValid() {
+				lan = e
+			}
+		}
+		if lan.IsValid() {
+			return lan
+		}
+	}
 	for _, e := range eps {
 		if !e.Addr().IsPrivate() && !e.Addr().IsLoopback() {
 			return e
@@ -416,6 +436,19 @@ func behindNAT(eps []netip.AddrPort) bool {
 // localEndpoints lists this host's addresses as candidate endpoints.
 func localEndpoints(port uint16) []netip.AddrPort {
 	var out []netip.AddrPort
+	for _, p := range localPrefixes() {
+		out = append(out, netip.AddrPortFrom(p.Addr(), port))
+	}
+	slices.SortFunc(out, func(a, b netip.AddrPort) int { return a.Compare(b) })
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	return out
+}
+
+// localPrefixes lists this host's LAN-usable addresses with their subnets.
+func localPrefixes() []netip.Prefix {
+	var out []netip.Prefix
 	ifs, _ := net.Interfaces()
 	for _, ifc := range ifs {
 		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
@@ -431,12 +464,8 @@ func localEndpoints(port uint16) []netip.AddrPort {
 			if ip.IsLinkLocalUnicast() || ip.IsLoopback() || cgnat.Contains(ip) || (ip.Is4() && pfx.Bits() == 32) {
 				continue // skip link-local, Tailscale, and point-to-point tunnel addresses
 			}
-			out = append(out, netip.AddrPortFrom(ip, port))
+			out = append(out, netip.PrefixFrom(ip, pfx.Bits()))
 		}
-	}
-	slices.SortFunc(out, func(a, b netip.AddrPort) int { return a.Compare(b) })
-	if len(out) > 8 {
-		out = out[:8]
 	}
 	return out
 }

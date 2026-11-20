@@ -174,6 +174,11 @@ type Self struct {
 	MeshIP6      netip.Addr   `json:"mesh_ip6,omitzero"`
 	Prefix4      netip.Prefix `json:"prefix4"` // the tranche subnet
 	KeyExpiresAt time.Time    `json:"key_expires_at"`
+	// PublicAddr is the address the coordinator sees this node's requests
+	// come from (its NAT's public address, when behind one). A peer with
+	// the same public address is behind the same NAT, and is reached on its
+	// LAN address instead (most home routers don't hairpin).
+	PublicAddr netip.Addr `json:"public_addr,omitzero"`
 }
 
 // Peer is a node this node exchanges traffic with.

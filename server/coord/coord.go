@@ -52,6 +52,7 @@ type Coordinator struct {
 // store, so frequent endpoint updates don't flood the audit log.
 type nodeState struct {
 	Endpoints []netip.AddrPort
+	Public    netip.Addr // the address the node's last sync came from
 	WGPort    uint16
 	PQPort    uint16
 	LastSeen  time.Time
@@ -271,7 +272,7 @@ func (c *Coordinator) updateState(nodeID string, st nodeState) {
 	c.dynMu.Lock()
 	defer c.dynMu.Unlock()
 	old := c.dyn[nodeID]
-	changed := old == nil || !slices.Equal(old.Endpoints, st.Endpoints) || old.WGPort != st.WGPort || old.PQPort != st.PQPort
+	changed := old == nil || !slices.Equal(old.Endpoints, st.Endpoints) || old.Public != st.Public || old.WGPort != st.WGPort || old.PQPort != st.PQPort
 	c.dyn[nodeID] = &st
 	if changed {
 		c.dynVersion++

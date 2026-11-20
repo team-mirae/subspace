@@ -40,6 +40,9 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 		},
 		Peers: []api.Peer{}, Inbound: []api.InboundRule{}, DNS: []api.DNSRecord{}, SearchDomains: []string{},
 	}
+	if ds, ok := c.state(self.ID); ok {
+		m.Self.PublicAddr = ds.Public
+	}
 	m.DNS = append(m.DNS, api.DNSRecord{Name: m.Self.FQDN, Addr: self.MeshIP4})
 	zones := map[string]bool{st.Name + "." + c.Deploy.MeshDomain: true}
 

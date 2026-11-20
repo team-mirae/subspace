@@ -185,7 +185,7 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	p := &pending{req: req, userCode: newUserCode(), remote: remote, created: now, expires: now.Add(EnrollTTL)}
 	c.enroll.pending[device] = p
 	return api.EnrollStartResponse{
-		DeviceCode: device, UserCode: p.userCode, VerificationURL: c.Origin + api.PathDevicePage + "?code=" + p.userCode,
+		DeviceCode: device, UserCode: p.userCode, VerificationURL: c.Origin + api.PathDevicePage, // the user types the code (#20)
 		ExpiresAt: p.expires, Interval: enrollPollEvery,
 	}, nil
 }

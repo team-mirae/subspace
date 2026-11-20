@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -114,6 +115,7 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 	s.mux.HandleFunc("POST /api/logout", s.api(s.logout))
 	if s.Coord != nil {
 		s.mux.HandleFunc("GET /device", s.devicePage)
+		s.mux.HandleFunc("POST /api/device/lookup", s.api(s.deviceLookup))
 		s.mux.HandleFunc("POST /api/device/approve", s.api(s.deviceApprove))
 		s.mux.HandleFunc("POST /api/device/deny", s.api(s.deviceDeny))
 		s.mux.HandleFunc("GET /ssh-approve", s.sshPage)
@@ -193,7 +195,6 @@ type pageData struct {
 	Error      string
 	Fresh      bool
 	Next       string
-	Enroll     *coord.PendingInfo
 	SSH        *coord.SSHApprovalInfo
 	PostURL    string
 	PostTok    string
@@ -585,19 +586,49 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request, _ []byte) (any, 
 
 // ---- enrollment approval (spec §3a "Enrolling a node") ----
 
+// devicePage asks the user to type the code shown on the device. A code
+// in the link (older clients print /device?code=...) is ignored on
+// purpose: anyone can send a genuine approval link for their own request,
+// so the code must come from the screen of the device being set up
+// (finding #20).
 func (s *Server) devicePage(w http.ResponseWriter, r *http.Request) {
-	code := r.URL.Query().Get("code")
 	_, u, ok := s.session(r)
 	if !ok {
-		http.Redirect(w, r, "/?next="+url.QueryEscape("/device?code="+code), http.StatusSeeOther)
+		http.Redirect(w, r, "/?next="+url.QueryEscape("/device"), http.StatusSeeOther)
 		return
 	}
-	info, found := s.Coord.LookupEnrollment(code)
-	if !found {
-		s.render(w, "error.html", pageData{Title: "Enroll a device", Error: "This code is unknown or has expired. Run subspace up again on the device."}, http.StatusNotFound)
-		return
+	s.render(w, "device.html", pageData{Title: "Enroll a device", User: &u, Sunset: s.Auth.SunsetStatus()}, http.StatusOK)
+}
+
+// deviceLookup shows what a typed code would enroll, and whether the
+// request came from the browser's network.
+func (s *Server) deviceLookup(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	if _, _, err := s.requireSession(r); err != nil {
+		return nil, err
 	}
-	s.render(w, "device.html", pageData{Title: "Enroll a device", User: &u, Enroll: &info, Sunset: s.Auth.SunsetStatus()}, http.StatusOK)
+	if err := s.limitBegin(r); err != nil { // no guessing codes
+		return nil, err
+	}
+	var in struct {
+		Code string `json:"code"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	info, ok := s.Coord.LookupEnrollment(in.Code)
+	if !ok {
+		return nil, &apiError{http.StatusNotFound, userMessage(coord.ErrUnknownCode)}
+	}
+	browser, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		browser = r.RemoteAddr
+	}
+	return map[string]any{
+		"code": info.UserCode, "name": info.Name, "tranche": info.Tranche, "system": info.OS + "/" + info.Arch,
+		"remote": info.Remote, "created": info.Created, "browser": browser,
+		// Same address, or the same /64 for IPv6.
+		"sameNetwork": ratelimit.ClientKey(info.Remote) == ratelimit.ClientKey(r.RemoteAddr),
+	}, nil
 }
 
 func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {

@@ -192,7 +192,31 @@ document.addEventListener("DOMContentLoaded", () => {
   if (keys) setUpKeys(keys);
 
   const device = document.getElementById("device");
-  if (device) {
+  const codeForm = document.getElementById("device-code");
+  if (device && codeForm) {
+    // The user types the code shown on the device (never taken from the
+    // link), then sees what it would enroll before approving.
+    codeForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      withButton(document.getElementById("lookup-button"), async () => {
+        status("");
+        const info = await api("/api/device/lookup", { code: document.getElementById("user-code").value });
+        device.dataset.code = info.code;
+        document.getElementById("enroll-code").textContent = info.code;
+        document.getElementById("enroll-name").textContent = info.name;
+        document.getElementById("enroll-tranche").textContent = info.tranche;
+        document.getElementById("enroll-system").textContent = info.system;
+        document.getElementById("enroll-remote").textContent = `${info.remote} at ${new Date(info.created).toLocaleString()}`;
+        const warn = document.getElementById("ip-warning");
+        warn.hidden = info.sameNetwork;
+        warn.textContent = info.sameNetwork ? "" :
+          `This request came from ${info.remote}, but your browser is connecting from ${info.browser}. ` +
+          "That is expected only if the device is on another network (a cloud server, for example). " +
+          "If you didn't just run subspace up on a device yourself, deny it.";
+        codeForm.hidden = true;
+        device.hidden = false;
+      });
+    });
     // Approving re-runs the sign-in ceremony first: the user touches their
     // key for this approval specifically (step-up).
     device.addEventListener("submit", (e) => {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/user"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/client/daemon"
+	"github.com/team-mirae/subspace/client/sshd"
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/sshcert"
 )
@@ -78,6 +80,16 @@ func cmdSSH(args []string) error {
 		time.Sleep(2 * time.Second)
 	}
 
+	// The coordinator's answer goes into ssh's command line: accept only a
+	// mesh peer's address and a plain host name.
+	st, err := call(socket, daemon.Request{Cmd: "status"})
+	if err != nil {
+		return err
+	}
+	if err := checkSSHTarget(resp, st.Peers); err != nil {
+		return err
+	}
+
 	dir, err := os.MkdirTemp("", "subspace-ssh-")
 	if err != nil {
 		return err
@@ -102,18 +114,7 @@ func cmdSSH(args []string) error {
 	if err != nil {
 		return errors.New("ssh not found (subspace uses the system OpenSSH client)")
 	}
-	argv := []string{"ssh",
-		"-i", keyFile, "-o", "CertificateFile=" + keyFile + "-cert.pub", "-o", "IdentitiesOnly=yes",
-		"-o", "UserKnownHostsFile=" + kh, "-o", "GlobalKnownHostsFile=/dev/null",
-		"-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=" + resp.FQDN,
-		"-o", "UpdateHostKeys=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
-		"-l", login}
-	if resp.Port != 0 {
-		argv = append(argv, "-p", fmt.Sprint(resp.Port)) // the target's built-in mesh sshd
-	}
-	argv = append(argv, inv.sshOpts...)
-	argv = append(argv, resp.Address)
-	argv = append(argv, inv.command...)
+	argv := sshArgv(keyFile, kh, login, resp, inv)
 	// Run ssh as a child (not exec) so the temporary key is removed after.
 	cmd := exec.Command(sshPath, argv[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -129,10 +130,50 @@ func cmdSSH(args []string) error {
 	return err
 }
 
-const sshdDropIn = "/etc/ssh/sshd_config.d/50-subspace.conf"
+// checkSSHTarget checks the coordinator-supplied parts of the ssh command
+// line: the address must be an IP literal that is the mesh address of a
+// peer in the current map (so it can't be an option, a host name, or a
+// host outside the mesh), and the FQDN a plain DNS name.
+func checkSSHTarget(resp *api.SSHCertResponse, peers []daemon.PeerInfo) error {
+	ip, err := netip.ParseAddr(resp.Address)
+	if err != nil || ip.Zone() != "" || ip.String() != resp.Address {
+		return fmt.Errorf("coordinator returned a bad target address %q", resp.Address)
+	}
+	if !sshd.ValidFQDN(resp.FQDN) {
+		return fmt.Errorf("coordinator returned a bad target name %q", resp.FQDN)
+	}
+	for _, p := range peers {
+		if p.MeshIP == resp.Address {
+			return nil
+		}
+	}
+	return fmt.Errorf("target address %s is not a mesh peer of this node (try again once the network map has the target)", resp.Address)
+}
+
+// sshArgv builds the ssh command line. The destination comes after "--",
+// so nothing the coordinator returns can be read as an option.
+func sshArgv(keyFile, kh, login string, resp *api.SSHCertResponse, inv sshInvocation) []string {
+	argv := []string{"ssh",
+		"-i", keyFile, "-o", "CertificateFile=" + keyFile + "-cert.pub", "-o", "IdentitiesOnly=yes",
+		"-o", "UserKnownHostsFile=" + kh, "-o", "GlobalKnownHostsFile=/dev/null",
+		"-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=" + resp.FQDN,
+		"-o", "UpdateHostKeys=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
+		"-l", login}
+	if resp.Port != 0 {
+		argv = append(argv, "-p", fmt.Sprint(resp.Port)) // the target's built-in mesh sshd
+	}
+	argv = append(argv, inv.sshOpts...)
+	argv = append(argv, "--", resp.Address)
+	return append(argv, inv.command...)
+}
+
+const sshdDropIn = sshd.SystemDropIn
 
 // cmdSSHSetupHost gets a host certificate for this machine's sshd and makes
-// sshd trust only this tranche's user CA for certificate logins.
+// sshd trust only this tranche's user CA for certificate logins, and only
+// certificates issued for this host (principal <login>@<fqdn>). Hosts set up
+// by an older version accept plain-login certificates until it is re-run
+// (the daemon reports them, and the coordinator adds the plain login).
 func cmdSSHSetupHost(args []string) error {
 	fs := flag.NewFlagSet("ssh setup-host", flag.ExitOnError)
 	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
@@ -162,6 +203,17 @@ func cmdSSHSetupHost(args []string) error {
 		return err
 	}
 	conf := fmt.Sprintf("# Managed by subspace (subspace ssh setup-host)\nHostCertificate %s\nTrustedUserCAKeys %s\n", certFile, caFile)
+	// Target binding: accept only certificates issued for this host
+	// (principal <login>@<fqdn>). Older coordinators send no FQDN and
+	// issue plain-login certificates; re-run setup-host after upgrading it.
+	if fqdn := r.SSHHost.FQDN; fqdn != "" {
+		if !sshd.ValidFQDN(fqdn) {
+			return fmt.Errorf("coordinator returned a bad host name %q", fqdn)
+		}
+		conf += strings.Join(sshd.PrincipalsDirectives(fqdn), "\n") + "\n"
+	} else {
+		fmt.Fprintln(os.Stderr, "warning: the coordinator predates target-bound SSH certificates; re-run setup-host after it is upgraded")
+	}
 	if *meshOnly {
 		st, err := call(*socket, daemon.Request{Cmd: "status"})
 		if err != nil || st.MeshIP == "" {

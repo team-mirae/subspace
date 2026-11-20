@@ -73,6 +73,9 @@ type nodeState struct {
 	LastSeen time.Time
 	Version  string
 	Datapath string
+	// SSHHostLegacy: the system sshd still expects plain login principals
+	// (api.SyncRequest.SSHHostLegacy).
+	SSHHostLegacy bool
 }
 
 // New builds a coordinator. The authority must already be unsealed.

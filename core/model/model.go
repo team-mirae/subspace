@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -273,6 +274,10 @@ type Tranche struct {
 	Subnet4     netip.Prefix `json:"subnet4"`
 	Subnet6     netip.Prefix `json:"subnet6,omitzero"`
 	CreatedAt   time.Time    `json:"created_at"`
+	// LastIP4 is the address handed out last; the next node gets the next
+	// free one after it (round robin), so a deleted node's address isn't
+	// reused until the subnet wraps around.
+	LastIP4 netip.Addr `json:"last_ip4,omitzero"`
 	// (Rows written before milestone 8 may still carry may_relay_for; it is
 	// obsolete, relays are configured per relay with Relay.Serves, and the
 	// field is ignored on load and dropped on the next write.)
@@ -339,6 +344,14 @@ type Node struct {
 	WGPublicKey   []byte     `json:"wg_pubkey"`           // 32 bytes
 	MLKEMStatic   []byte     `json:"mlkem_static_pubkey"` // ML-KEM-768 encapsulation key
 	CertSerial    string     `json:"node_cert_serial,omitempty"`
+	// CertNotAfter is when the certificate CertSerial expires.
+	CertNotAfter time.Time `json:"node_cert_not_after,omitzero"`
+	// ServiceCerts are the unexpired service certificates issued to the
+	// node, so they can be revoked with it. RevokedCerts are certificates
+	// of this node retired before they expire (issued for an owner or
+	// tranche it no longer has). Both are pruned once expired.
+	ServiceCerts []IssuedCert `json:"service_certs,omitempty"`
+	RevokedCerts []IssuedCert `json:"revoked_certs,omitempty"`
 	// RestrictScope optionally narrows what the node may reach; it can
 	// never widen the owner's scope. Its format is defined with policy
 	// (milestone 7); an empty value means no extra restriction.
@@ -355,6 +368,41 @@ type Node struct {
 	EnrollCredentialID string    `json:"enroll_credential_id,omitempty"`
 	LastCredentialID   string    `json:"last_credential_id,omitempty"`
 	LastCredentialAt   time.Time `json:"last_credential_at,omitzero"`
+}
+
+// IssuedCert identifies an X.509 certificate issued to a node.
+type IssuedCert struct {
+	Serial   string    `json:"serial"` // hex, as in NetMap.RevokedSerials
+	NotAfter time.Time `json:"not_after"`
+}
+
+// PruneCerts drops expired entries from ServiceCerts and RevokedCerts.
+func (n *Node) PruneCerts(now time.Time) {
+	keep := func(c IssuedCert) bool { return now.After(c.NotAfter) }
+	n.ServiceCerts = slices.DeleteFunc(n.ServiceCerts, keep)
+	n.RevokedCerts = slices.DeleteFunc(n.RevokedCerts, keep)
+	if len(n.ServiceCerts) == 0 {
+		n.ServiceCerts = nil
+	}
+	if len(n.RevokedCerts) == 0 {
+		n.RevokedCerts = nil
+	}
+}
+
+// RetireCerts revokes the node's current certificate and its service
+// certificates (its owner or tranche is changing; the node renews into the
+// new identity). certNotAfter is used when CertNotAfter is unknown.
+func (n *Node) RetireCerts(now, certNotAfter time.Time) {
+	n.PruneCerts(now)
+	if n.CertSerial != "" && !slices.ContainsFunc(n.RevokedCerts, func(c IssuedCert) bool { return c.Serial == n.CertSerial }) {
+		na := n.CertNotAfter
+		if na.IsZero() {
+			na = certNotAfter
+		}
+		n.RevokedCerts = append(n.RevokedCerts, IssuedCert{Serial: n.CertSerial, NotAfter: na})
+	}
+	n.RevokedCerts = append(n.RevokedCerts, n.ServiceCerts...)
+	n.ServiceCerts = nil
 }
 
 // MLKEM768PublicKeySize is the size of an ML-KEM-768 encapsulation key.

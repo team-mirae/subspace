@@ -34,9 +34,11 @@ type Client struct {
 // ErrNoChange means a long-poll ended without a new map.
 var ErrNoChange = errors.New("control: no change")
 
-// New returns a client. caFile optionally adds a CA for the control host's
-// TLS certificate (tests and private deployments); cert, if non-nil, is
-// the node identity for mTLS.
+// New returns a client for first contact (enrollment), before anything is
+// pinned: the coordinator is authenticated by the public web PKI for
+// control_host. caFile optionally adds a CA for that certificate (tests and
+// private deployments); cert, if non-nil, is the node identity for mTLS.
+// Enrolled nodes use NewPinned.
 func New(server, caFile string, cert *tls.Certificate) (*Client, error) {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if caFile != "" {
@@ -53,13 +55,30 @@ func New(server, caFile string, cert *tls.Certificate) (*Client, error) {
 		}
 		cfg.RootCAs = pool
 	}
+	return newClient(server, cfg, cert), nil
+}
+
+// NewPinned returns a client for an enrolled node: it dials server
+// (https://control_host) but authenticates the coordinator only by the mesh
+// root pinned at enrollment (rootDER), under the coordinator's mesh name,
+// never by the system roots (core/api coordtls.go). cert is the node
+// identity for mTLS.
+func NewPinned(server string, rootDER []byte, cert *tls.Certificate) (*Client, error) {
+	cfg, err := api.PinnedCoordinatorTLS(rootDER)
+	if err != nil {
+		return nil, fmt.Errorf("control: %w", err)
+	}
+	return newClient(server, cfg, cert), nil
+}
+
+func newClient(server string, cfg *tls.Config, cert *tls.Certificate) *Client {
 	if cert != nil {
 		c := *cert
 		cfg.Certificates = []tls.Certificate{c}
 	}
 	tr := &http.Transport{TLSClientConfig: cfg, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second,
 		ResponseHeaderTimeout: api.DefaultLongPoll + 15*time.Second}
-	return &Client{Server: server, http: &http.Client{Transport: tr, Timeout: api.DefaultLongPoll + 20*time.Second}}, nil
+	return &Client{Server: server, http: &http.Client{Transport: tr, Timeout: api.DefaultLongPoll + 20*time.Second}}
 }
 
 // HTTPError is a non-success response.

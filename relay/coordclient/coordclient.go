@@ -30,9 +30,12 @@ type Client struct {
 	http   *http.Client
 }
 
-// New returns a client for server (https://control_host). caFile optionally
-// adds a CA for the control host's certificate; cert, if non-nil, returns the
-// relay identity for mTLS (called per handshake, so renewals take effect).
+// New returns a client for first contact (relay enroll), before anything is
+// pinned: the coordinator is authenticated by the public web PKI for
+// control_host (server, https://control_host). caFile optionally adds a CA
+// for that certificate; cert, if non-nil, returns the relay identity for
+// mTLS (called per handshake, so renewals take effect). Enrolled relays use
+// NewPinned.
 func New(server, caFile string, cert func() *tls.Certificate) (*Client, error) {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if caFile != "" {
@@ -49,6 +52,23 @@ func New(server, caFile string, cert func() *tls.Certificate) (*Client, error) {
 		}
 		cfg.RootCAs = pool
 	}
+	return newClient(server, cfg, cert), nil
+}
+
+// NewPinned returns a client for an enrolled relay: it dials server but
+// authenticates the coordinator only by the mesh root pinned at enrollment
+// (rootDER), under the coordinator's mesh name, never by the system roots
+// (core/api coordtls.go). The ticket key, denylist and renewed certificates
+// all arrive over this channel.
+func NewPinned(server string, rootDER []byte, cert func() *tls.Certificate) (*Client, error) {
+	cfg, err := api.PinnedCoordinatorTLS(rootDER)
+	if err != nil {
+		return nil, err
+	}
+	return newClient(server, cfg, cert), nil
+}
+
+func newClient(server string, cfg *tls.Config, cert func() *tls.Certificate) *Client {
 	if cert != nil {
 		cfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			if c := cert(); c != nil {
@@ -59,7 +79,7 @@ func New(server, caFile string, cert func() *tls.Certificate) (*Client, error) {
 	}
 	tr := &http.Transport{TLSClientConfig: cfg, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second,
 		ResponseHeaderTimeout: api.DefaultLongPoll + 15*time.Second}
-	return &Client{Server: server, http: &http.Client{Transport: tr, Timeout: api.DefaultLongPoll + 20*time.Second}}, nil
+	return &Client{Server: server, http: &http.Client{Transport: tr, Timeout: api.DefaultLongPoll + 20*time.Second}}
 }
 
 // HTTPError is a non-success response.

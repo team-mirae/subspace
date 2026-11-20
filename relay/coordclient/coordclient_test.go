@@ -103,3 +103,61 @@ func TestAgainstFakeCoordinator(t *testing.T) {
 		t.Fatalf("sync: %+v %v", sr, err)
 	}
 }
+
+// Finding #11: an enrolled relay (NewPinned) accepts only the coordinator's
+// mesh certificate (hyperspace.<mesh> from the pinned root), never a
+// certificate from another CA, even one naming the mesh name; the ticket key
+// and denylist come over this channel.
+func TestPinnedRelayTrustsOnlyMeshRoot(t *testing.T) {
+	now := time.Now()
+	mkCA := func(cn string, permitted []string) (*x509.Certificate, *ecdsa.PrivateKey) {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(now.UnixNano()), Subject: pkix.Name{CommonName: cn}, IsCA: true,
+			BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+			PermittedDNSDomains: permitted}
+		der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+		c, _ := x509.ParseCertificate(der)
+		return c, k
+	}
+	leaf := func(parent *x509.Certificate, pk *ecdsa.PrivateKey, name string) tls.Certificate {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		der, _ := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()),
+			DNSNames: []string{name}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, parent, &k.PublicKey, pk)
+		return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: k}
+	}
+	meshRoot, mk := mkCA("subspace root CA (mesh.test)", []string{"mesh.test"})
+	other, ok := mkCA("public web CA", nil)
+	meshName := api.CoordinatorServerName("mesh.test")
+
+	serve := func(cert tls.Certificate) string {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(api.RelaySyncResponse{TicketKey: make([]byte, 32), Enabled: true})
+		}))
+		srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		cert tls.Certificate
+		ok   bool
+	}{
+		"other CA, mesh name":     {leaf(other, ok, meshName), false},
+		"mesh root, another name": {leaf(meshRoot, mk, "aws.relay.mesh.test"), false},
+		"mesh certificate":        {leaf(meshRoot, mk, meshName), true},
+	} {
+		c, err := NewPinned(serve(tc.cert), meshRoot.Raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.RelaySync(ctx, api.RelaySyncRequest{})
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: err = %v, want ok=%v", name, err, tc.ok)
+		}
+	}
+	if _, err := NewPinned("https://x", nil, nil); err == nil {
+		t.Error("NewPinned without a pinned root succeeded")
+	}
+}

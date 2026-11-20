@@ -71,7 +71,12 @@ func (f *Forwarder) pump(peer Key, c *net.UDPConn) {
 }
 
 // Deliver hands the kernel a WireGuard datagram a relay forwarded from src.
+// Only current peers get a socket: a stream of unknown source keys (from a
+// misbehaving relay) must not open a socket and goroutine each.
 func (f *Forwarder) Deliver(src Key, payload []byte) {
+	if p := f.paths(); p == nil || !p.Has(src) {
+		return
+	}
 	f.Endpoint(src) // make sure the socket exists
 	f.mu.Lock()
 	c := f.socks[src]

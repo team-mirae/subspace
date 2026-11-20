@@ -282,47 +282,108 @@ func (w *Replay) Accept(ctr uint64) bool {
 func (w *Replay) Last() uint64 { return w.last }
 
 // ---- relay → node ----
+//
+// Over UDP, Deliver and Status are authenticated the same way, with the
+// receiving node's session key and the relay's own counter for that
+// session (the node knows the relay by its address and has one session
+// with it):
+//
+//	magic | type | counter (8) | body | MAC (16)
+//
+// so a spoofed Status or Deliver is dropped. Over the TLS stream
+// (key == nil) neither counter nor MAC is present.
 
-// Deliver carries a forwarded payload from src.
-func Deliver(src [KeyLen]byte, channel byte, payload []byte) []byte {
-	b := start(TypeDeliver, KeyLen+1+len(payload))
+// ErrBadMAC means a frame failed authentication.
+var ErrBadMAC = errors.New("relayproto: bad MAC")
+
+func downHeader(t byte, key []byte, ctr uint64, n int) []byte {
+	if key == nil {
+		return start(t, n)
+	}
+	return binary.BigEndian.AppendUint64(start(t, CounterLen+n+MACLen), ctr)
+}
+
+func seal(key, b []byte) []byte {
+	if key == nil {
+		return b
+	}
+	return sealed(key, b)
+}
+
+// openDown checks a relay → node frame's MAC (when key != nil) and returns
+// its counter and body.
+func openDown(b, key []byte) (ctr uint64, body []byte, err error) {
+	body = b[header:]
+	if key == nil {
+		return 0, body, nil
+	}
+	if len(body) < CounterLen+MACLen {
+		return 0, nil, ErrMalformed
+	}
+	if !CheckMAC(key, b) {
+		return 0, nil, ErrBadMAC
+	}
+	return binary.BigEndian.Uint64(body), body[CounterLen : len(body)-MACLen], nil
+}
+
+// Deliver carries a forwarded payload from src; key and ctr authenticate
+// it over UDP (key == nil on the TLS stream).
+func Deliver(key []byte, ctr uint64, src [KeyLen]byte, channel byte, payload []byte) []byte {
+	b := downHeader(TypeDeliver, key, ctr, KeyLen+1+len(payload))
 	b = append(b, src[:]...)
 	b = append(b, channel)
-	return append(b, payload...)
+	return seal(key, append(b, payload...))
 }
 
-// ParseDeliver parses a Deliver frame.
-func ParseDeliver(b []byte) (src [KeyLen]byte, channel byte, payload []byte, err error) {
-	if !IsFrame(b) || Type(b) != TypeDeliver || len(b) < header+KeyLen+1 || len(b)-header-KeyLen-1 > MaxPayload {
-		return src, 0, nil, ErrMalformed
+// ParseDeliver parses a Deliver frame, checking its MAC with key (nil on
+// the TLS stream). Check ctr against a Replay window.
+func ParseDeliver(b, key []byte) (ctr uint64, src [KeyLen]byte, channel byte, payload []byte, err error) {
+	if !IsFrame(b) || Type(b) != TypeDeliver {
+		return 0, src, 0, nil, ErrMalformed
 	}
-	copy(src[:], b[header:])
-	return src, b[header+KeyLen], b[header+KeyLen+1:], nil
+	ctr, body, err := openDown(b, key)
+	if err != nil {
+		return 0, src, 0, nil, err
+	}
+	if len(body) < KeyLen+1 || len(body)-KeyLen-1 > MaxPayload {
+		return 0, src, 0, nil, ErrMalformed
+	}
+	copy(src[:], body)
+	return ctr, src, body[KeyLen], body[KeyLen+1:], nil
 }
 
-// Status tells a node why its Data frame for dst wasn't forwarded.
-func Status(code byte, dst [KeyLen]byte, resumeAt time.Time) []byte {
-	b := start(TypeStatus, 1+KeyLen+8)
+// Status tells a node why its Data frame for dst wasn't forwarded; key
+// and ctr authenticate it over UDP (key == nil on the TLS stream).
+func Status(key []byte, ctr uint64, code byte, dst [KeyLen]byte, resumeAt time.Time) []byte {
+	b := downHeader(TypeStatus, key, ctr, 1+KeyLen+8)
 	b = append(b, code)
 	b = append(b, dst[:]...)
 	var t uint64
 	if !resumeAt.IsZero() {
 		t = uint64(resumeAt.Unix())
 	}
-	return binary.BigEndian.AppendUint64(b, t)
+	return seal(key, binary.BigEndian.AppendUint64(b, t))
 }
 
-// ParseStatus parses a Status frame.
-func ParseStatus(b []byte) (code byte, dst [KeyLen]byte, resumeAt time.Time, err error) {
-	if !IsFrame(b) || Type(b) != TypeStatus || len(b) != header+1+KeyLen+8 {
-		return 0, dst, resumeAt, ErrMalformed
+// ParseStatus parses a Status frame, checking its MAC with key (nil on the
+// TLS stream).
+func ParseStatus(b, key []byte) (ctr uint64, code byte, dst [KeyLen]byte, resumeAt time.Time, err error) {
+	if !IsFrame(b) || Type(b) != TypeStatus {
+		return 0, 0, dst, resumeAt, ErrMalformed
 	}
-	code = b[header]
-	copy(dst[:], b[header+1:])
-	if t := binary.BigEndian.Uint64(b[header+1+KeyLen:]); t != 0 {
+	ctr, body, err := openDown(b, key)
+	if err != nil {
+		return 0, 0, dst, resumeAt, err
+	}
+	if len(body) != 1+KeyLen+8 {
+		return 0, 0, dst, resumeAt, ErrMalformed
+	}
+	code = body[0]
+	copy(dst[:], body[1:])
+	if t := binary.BigEndian.Uint64(body[1+KeyLen:]); t != 0 && t < 1<<62 {
 		resumeAt = time.Unix(int64(t), 0)
 	}
-	return code, dst, resumeAt, nil
+	return ctr, code, dst, resumeAt, nil
 }
 
 // ---- node ↔ node hole punching ----

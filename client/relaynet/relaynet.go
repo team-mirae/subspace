@@ -40,6 +40,9 @@ const (
 	dialTimeout    = 10 * time.Second
 	maxBackoff     = 60 * time.Second
 	unreachableFor = 30 * time.Second // after NotRegistered/Denied for a destination
+	// maxExhausted bounds how long a LimitReached keeps a relay unused,
+	// whatever resume time it names (cap days are 24 h, plus slack).
+	maxExhausted = 25 * time.Hour
 )
 
 // Config wires a Manager into the daemon.
@@ -55,6 +58,9 @@ type Config struct {
 	SendUDP func(b []byte, to netip.AddrPort) error
 	// Deliver receives a payload a relay forwarded from src.
 	Deliver func(src [relayproto.KeyLen]byte, channel byte, payload []byte)
+	// IsPeer reports whether src is a current WireGuard peer; deliveries
+	// from any other key are dropped before Deliver (nil: all dropped).
+	IsPeer func(src [relayproto.KeyLen]byte) bool
 	// Resolve looks up a relay host (tests override it).
 	Resolve func(ctx context.Context, host string) ([]netip.Addr, error)
 }
@@ -89,7 +95,8 @@ type relay struct {
 	writeMu        sync.Mutex
 	session        [relayproto.SessionLen]byte
 	key            []byte
-	tx             uint64 // counter of the last UDP frame sent on this session
+	tx             uint64            // counter of the last UDP frame sent on this session
+	rx             relayproto.Replay // counters of UDP frames from the relay
 	registered     time.Time
 	udpAddr        netip.AddrPort
 	udpOK          time.Time
@@ -340,7 +347,7 @@ func (r *relay) install(conn *tls.Conn, rr api.RelayRegistered) {
 	r.conn = conn
 	copy(r.session[:], rr.Session)
 	r.key = rr.Key
-	r.tx = 0
+	r.tx, r.rx = 0, relayproto.Replay{}
 	r.registered = time.Now()
 	r.lastErr = ""
 	r.mu.Unlock()
@@ -358,7 +365,7 @@ func (r *relay) readLoop(br *bufio.Reader) <-chan error {
 				done <- err
 				return
 			}
-			r.m.handleFrame(r, f)
+			r.m.handleFrame(r, f, false)
 		}
 	}()
 	return done
@@ -512,9 +519,8 @@ func (m *Manager) HandleUDP(b []byte, from netip.AddrPort) bool {
 		}
 		return true
 	case relayproto.TypeDeliver, relayproto.TypeStatus:
-		r := m.relayAt(from)
-		if r != nil {
-			m.handleFrame(r, b)
+		if r := m.relayAt(from); r != nil {
+			m.handleFrame(r, b, true)
 		}
 		return true
 	}
@@ -535,35 +541,71 @@ func (m *Manager) relayAt(from netip.AddrPort) *relay {
 	return nil
 }
 
-func (m *Manager) handleFrame(r *relay, f []byte) {
+// handleFrame handles a Deliver or Status from r. Over UDP (udp) the frame
+// must carry a valid MAC with r's current session key and a fresh counter,
+// else it is dropped: anyone can send us datagrams from the relay's
+// address. On the TLS stream the connection authenticates it.
+func (m *Manager) handleFrame(r *relay, f []byte, udp bool) {
 	if !relayproto.IsFrame(f) {
 		return
 	}
+	var key []byte
+	if udp {
+		r.mu.Lock()
+		key = r.key
+		r.mu.Unlock()
+		if key == nil {
+			return
+		}
+	}
 	switch relayproto.Type(f) {
 	case relayproto.TypeDeliver:
-		src, ch, payload, err := relayproto.ParseDeliver(f)
-		if err == nil && m.cfg.Deliver != nil {
+		ctr, src, ch, payload, err := relayproto.ParseDeliver(f, key)
+		if err != nil || (udp && !r.accept(key, ctr)) {
+			return
+		}
+		if m.cfg.Deliver != nil && m.cfg.IsPeer != nil && m.cfg.IsPeer(src) {
 			m.cfg.Deliver(src, ch, payload)
 		}
 	case relayproto.TypeStatus:
-		code, dst, resume, err := relayproto.ParseStatus(f)
-		if err != nil {
+		ctr, code, dst, resume, err := relayproto.ParseStatus(f, key)
+		if err != nil || (udp && !r.accept(key, ctr)) {
 			return
 		}
-		r.mu.Lock()
-		switch code {
-		case relayproto.StatusLimitReached:
-			r.exhaustedUntil = resume
-			r.lastErr = "daily cap reached, resumes " + resume.Local().Format(time.DateTime)
-		case relayproto.StatusNotRegistered, relayproto.StatusDenied:
-			r.unreachable[dst] = time.Now().Add(unreachableFor)
-		case relayproto.StatusBadSession:
-			r.udpOK = time.Time{} // fall back to TLS until re-bound
-			if r.conn != nil {
-				r.conn.Close() // reconnect and re-register
-			}
+		r.status(code, dst, resume, time.Now())
+	}
+}
+
+// accept checks a UDP frame's counter against r's replay window; key is
+// the session key it was authenticated with (a re-registration in between
+// means a new window).
+func (r *relay) accept(key []byte, ctr uint64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if string(r.key) != string(key) {
+		return false
+	}
+	return r.rx.Accept(ctr)
+}
+
+// status applies a Status from the relay.
+func (r *relay) status(code byte, dst [relayproto.KeyLen]byte, resume, now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch code {
+	case relayproto.StatusLimitReached:
+		if limit := now.Add(maxExhausted); resume.After(limit) {
+			resume = limit
 		}
-		r.mu.Unlock()
+		r.exhaustedUntil = resume
+		r.lastErr = "daily cap reached, resumes " + resume.Local().Format(time.DateTime)
+	case relayproto.StatusNotRegistered, relayproto.StatusDenied:
+		r.unreachable[dst] = now.Add(unreachableFor)
+	case relayproto.StatusBadSession:
+		r.udpOK = time.Time{} // fall back to TLS until re-bound
+		if r.conn != nil {
+			r.conn.Close() // reconnect and re-register
+		}
 	}
 }
 

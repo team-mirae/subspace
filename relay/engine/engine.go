@@ -126,6 +126,7 @@ type reg struct {
 	session  [relayproto.SessionLen]byte
 	mac      []byte
 	rx       relayproto.Replay // counters of UDP frames from the node
+	tx       uint64            // counter of the last UDP frame to the node
 	bindCtr  uint64            // counter of the Bind/Keepalive that set udpAddr
 	udpAddr  netip.AddrPort
 	lastSeen time.Time
@@ -485,7 +486,7 @@ func (r *Relay) HandleConn(c *tls.Conn) {
 			continue
 		}
 		if code, resume := r.forward(g, d); code != 0 {
-			st.send(relayproto.Status(code, d.Dst, resume))
+			st.send(relayproto.Status(nil, 0, code, d.Dst, resume))
 		}
 	}
 }
@@ -648,10 +649,14 @@ func (r *Relay) handleUDP(b []byte, from netip.AddrPort) {
 		}
 		if code, resume := r.forward(g, d); code != 0 {
 			r.mu.Lock()
-			ok := r.statusLim.allow(g.nodeID, now, 1)
+			var st []byte
+			if r.statusLim.allow(g.nodeID, now, 1) {
+				g.tx++
+				st = relayproto.Status(g.mac, g.tx, code, d.Dst, resume)
+			}
 			r.mu.Unlock()
-			if ok {
-				r.writeUDP(relayproto.Status(code, d.Dst, resume), from)
+			if st != nil {
+				r.writeUDP(st, from)
 			}
 		}
 	}
@@ -688,7 +693,6 @@ func (r *Relay) authUDP(b []byte, size int) (*reg, uint64) {
 // forward delivers d from src, or returns the status code to answer with.
 func (r *Relay) forward(src *reg, d relayproto.DataFrame) (byte, time.Time) {
 	now := r.now()
-	frame := relayproto.Deliver(src.key, d.Channel, d.Payload)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	switch {
@@ -702,15 +706,19 @@ func (r *Relay) forward(src *reg, d relayproto.DataFrame) (byte, time.Time) {
 		return relayproto.StatusNotRegistered, time.Time{}
 	}
 	if dst.udpAddr.IsValid() && now.Sub(dst.lastSeen) < BindFresh {
+		// Over UDP, authenticated for dst with its session key.
+		frame := relayproto.Deliver(dst.mac, dst.tx+1, src.key, d.Channel, d.Payload)
 		if code, resume, ok := r.takeLocked(now, src, len(frame)); !ok {
 			return code, resume
 		}
+		dst.tx++
 		to := dst.udpAddr
 		r.mu.Unlock()
 		r.writeUDP(frame, to)
 		r.mu.Lock()
 		return 0, time.Time{}
 	}
+	frame := relayproto.Deliver(nil, 0, src.key, d.Channel, d.Payload)
 	size := 2 + len(frame)
 	if code, resume, ok := r.takeLocked(now, src, size); !ok {
 		return code, resume

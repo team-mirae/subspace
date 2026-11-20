@@ -5,7 +5,8 @@
 #
 #   scripts/test.sh quick    policy checks, vet, unit tests (root + core/xref)
 #   scripts/test.sh full     quick + race detector, short fuzzing of every
-#                            target, kernel WireGuard interop (Docker), browser e2e
+#                            target, kernel WireGuard interop (Docker), OpenSSH
+#                            certificate interop (Docker), browser e2e
 #   scripts/test.sh remote   cross-compiled test binaries on the other hosts:
 #                            mini-companion (Amazon Linux 2023 arm64: unit tests
 #                            + native kernel WireGuard interop) and public
@@ -60,6 +61,7 @@ fuzz() {
 	run . FuzzParse ./core/dotenv/
 	run . FuzzReplay ./server/store/
 	run . FuzzDecode ./core/cbor/
+	run . FuzzParse ./core/sshcert/
 	for p in $pids; do wait "$p" || true; done
 	failed=0
 	for f in "$tmp"/*.log; do
@@ -72,7 +74,7 @@ fuzz() {
 	done
 	rm -rf "$tmp"
 	[ $failed -eq 0 ] || exit 1
-	note "fuzz: 10 targets x $FUZZTIME"
+	note "fuzz: 11 targets x $FUZZTIME"
 }
 
 full() {
@@ -84,6 +86,12 @@ full() {
 	log "kernel WireGuard interop (Docker, $(docker info --format '{{.KernelVersion}}' 2>/dev/null))"
 	core/xref/interop/docker.sh 2>&1 | grep -E '^==|PASS|FAIL|kernel interop'
 	note "kernel WireGuard interop (Docker)"
+	log "OpenSSH certificate interop (ssh-keygen + sshd in Docker)"
+	core/sshcert/testdata/interop.sh 2>&1 | grep -E 'PASS|FAIL|interop'
+	note "OpenSSH certificate interop (Docker)"
+	log "ACME against Pebble (Docker)"
+	core/acme/testdata/pebble.sh 2>&1 | grep -E '^(--- |ok|FAIL)'
+	note "ACME issuance against Pebble (TLS-ALPN-01, HTTP-01)"
 	log "browser e2e (headless Chromium, virtual authenticator)"
 	server/web/e2e/run.sh
 	note "browser e2e"

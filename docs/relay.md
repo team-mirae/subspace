@@ -62,6 +62,10 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
     First message: JSON `RelayRegister` (length-prefixed via `relayproto.AppendStream` framing
     with a JSON payload); reply `RelayRegistered{Session, Key, Expires}`. After that, the stream
     carries relayproto frames (Data without session/MAC; Deliver; Status) both ways.
+    Connection budgets: until the TLS handshake completes (3 s at most) a connection holds a slot
+    of a small pre-handshake budget (256, at most 8 per source IPv4 address or IPv6 /64); with a
+    verified node certificate it moves to the main budget (4096, at most 4 per node) and has 5 s
+    to send its registration. Idle connects can't hold the slots registered nodes need.
   - UDP listener: Echo → EchoReply (anyone; the request is padded to the size of the largest
     reply, and answers are rate limited per source address); Bind/Keepalive attach the UDP source
     to the session; Data → forward. Bind, Keepalive and Data carry `session | counter | … | MAC`

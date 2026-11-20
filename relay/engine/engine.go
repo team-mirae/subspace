@@ -38,8 +38,10 @@ import (
 const (
 	// BindFresh is how long a UDP binding is used after its last keepalive.
 	BindFresh = 60 * time.Second
-	// handshakeTimeout bounds the TLS handshake plus registration.
-	handshakeTimeout = 10 * time.Second
+	// handshakeTimeout bounds the TLS handshake, and registerTimeout the
+	// registration message after it.
+	handshakeTimeout = 3 * time.Second
+	registerTimeout  = 5 * time.Second
 	// maxRegisterFrame bounds the registration message. It is larger than
 	// relayproto.MaxStreamFrame because the ticket bundle grows with the
 	// node's peer set (about 64 bytes per peer); the 2-byte length prefix
@@ -49,8 +51,16 @@ const (
 	// it are dropped like a full UDP socket would.
 	streamQueue  = 512
 	writeTimeout = 10 * time.Second
-	// maxConns bounds concurrent TLS connections.
-	maxConns = 4096
+	// maxConns bounds concurrent connections of authenticated nodes (TLS
+	// handshake done, client certificate verified), maxConnsPerNode those
+	// of one node (a re-registration briefly needs two).
+	maxConns        = 4096
+	maxConnsPerNode = 4
+	// Before the handshake completes, connections use a separate, small
+	// budget, maxPerSource of it per source address (IPv4 address or
+	// IPv6 /64), so idle connects can't lock nodes out.
+	maxPreHandshake = 256
+	maxPerSource    = 8
 
 	// DefaultNodeShare is the part of the daily cap one node may use.
 	DefaultNodeShare = 0.25
@@ -98,6 +108,11 @@ type Relay struct {
 	log        *slog.Logger
 	cert       atomic.Pointer[tls.Certificate]
 	conns      chan struct{}
+
+	connMu   sync.Mutex
+	pre      int                // connections before the handshake
+	preBySrc map[netip.Addr]int // ... per source address
+	byNode   map[string]int     // authenticated connections per node
 
 	mu        sync.Mutex
 	ticketKey ed25519.PublicKey
@@ -148,6 +163,7 @@ func New(opt Options) *Relay {
 		opt.NodeRate = DefaultNodeRate
 	}
 	r := &Relay{opt: opt, now: opt.Now, log: opt.Log, conns: make(chan struct{}, maxConns),
+		preBySrc: map[netip.Addr]int{}, byNode: map[string]int{},
 		byKey: map[[relayproto.KeyLen]byte]*reg{}, bySession: map[[relayproto.SessionLen]byte]*reg{},
 		nodeBytes: map[string]uint64{},
 		nodeRate:  newLimiter[string](opt.NodeRate, max(nodeBurst, opt.NodeRate/4), maxLimited),
@@ -402,7 +418,11 @@ func (r *Relay) register(id api.NodeIdentity, req api.RelayRegister, st *stream)
 }
 
 // ServeTLS accepts node connections on ln (a plain TCP listener; the TLS
-// layer is added here) until it is closed.
+// layer is added here) until it is closed. A connection first takes a slot
+// of the small pre-handshake budget (refused when that, or its source
+// address's part of it, is full) and has handshakeTimeout to complete the
+// handshake with a valid node certificate; only then does it move to the
+// main budget (findings #18).
 func (r *Relay) ServeTLS(ln net.Listener) error {
 	cfg := r.TLSConfig()
 	for {
@@ -414,25 +434,71 @@ func (r *Relay) ServeTLS(ln net.Listener) error {
 			}
 			return err
 		}
-		select {
-		case r.conns <- struct{}{}:
-		default:
+		src := netip.Addr{}
+		if ta, ok := c.RemoteAddr().(*net.TCPAddr); ok {
+			src = sourceKey(ta.AddrPort().Addr())
+		}
+		if !r.preAcquire(src) {
 			c.Close()
 			continue
 		}
-		go func() {
-			defer func() { <-r.conns }()
-			r.HandleConn(tls.Server(c, cfg))
-		}()
+		go r.handleConn(tls.Server(c, cfg), src)
 	}
 }
 
-// HandleConn runs one node connection: handshake, registration, then
-// relayproto frames until it closes.
-func (r *Relay) HandleConn(c *tls.Conn) {
+func (r *Relay) preAcquire(src netip.Addr) bool {
+	r.connMu.Lock()
+	defer r.connMu.Unlock()
+	if r.pre >= maxPreHandshake || r.preBySrc[src] >= maxPerSource {
+		return false
+	}
+	r.pre++
+	r.preBySrc[src]++
+	return true
+}
+
+func (r *Relay) preRelease(src netip.Addr) {
+	r.connMu.Lock()
+	defer r.connMu.Unlock()
+	r.pre--
+	if r.preBySrc[src]--; r.preBySrc[src] <= 0 {
+		delete(r.preBySrc, src)
+	}
+}
+
+// mainAcquire takes a slot of the main budget for an authenticated node.
+func (r *Relay) mainAcquire(node string) bool {
+	r.connMu.Lock()
+	defer r.connMu.Unlock()
+	if r.byNode[node] >= maxConnsPerNode {
+		return false
+	}
+	select {
+	case r.conns <- struct{}{}:
+	default:
+		return false
+	}
+	r.byNode[node]++
+	return true
+}
+
+func (r *Relay) mainRelease(node string) {
+	r.connMu.Lock()
+	defer r.connMu.Unlock()
+	<-r.conns
+	if r.byNode[node]--; r.byNode[node] <= 0 {
+		delete(r.byNode, node)
+	}
+}
+
+// handleConn runs one node connection: handshake (holding a pre-handshake
+// slot of src), registration, then relayproto frames until it closes.
+func (r *Relay) handleConn(c *tls.Conn, src netip.Addr) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(handshakeTimeout))
-	if err := c.Handshake(); err != nil {
+	err := c.Handshake()
+	r.preRelease(src)
+	if err != nil {
 		r.log.Debug("tls handshake failed", "remote", c.RemoteAddr(), "err", err)
 		return
 	}
@@ -445,6 +511,12 @@ func (r *Relay) HandleConn(c *tls.Conn) {
 		r.log.Info("rejected connection: no node identity", "remote", c.RemoteAddr())
 		return
 	}
+	if !r.mainAcquire(id.NodeID) {
+		r.log.Info("rejected connection: too many connections", "node", id.NodeID, "remote", c.RemoteAddr())
+		return
+	}
+	defer r.mainRelease(id.NodeID)
+	c.SetDeadline(time.Now().Add(registerTimeout))
 	msg, err := readFrame(c, maxRegisterFrame)
 	if err != nil {
 		return

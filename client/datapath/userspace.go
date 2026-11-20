@@ -77,7 +77,15 @@ func (u *userspace) Kind() string      { return "userspace" }
 func (u *userspace) Interface() string { return u.tun.Name() }
 func (u *userspace) Port() uint16      { return u.dev.Port() }
 
-func (u *userspace) SetAddress(ip netip.Addr) error { return u.os.setAddress(u.tun.Name(), ip) }
+// SetAddress assigns the mesh address; the filter then admits only packets
+// addressed to it.
+func (u *userspace) SetAddress(ip netip.Addr) error {
+	if err := u.os.setAddress(u.tun.Name(), ip); err != nil {
+		return err
+	}
+	u.filter.SetLocal(ip)
+	return nil
+}
 
 func (u *userspace) SetEndpoint(peer wireguard.PublicKey, ep netip.AddrPort) error {
 	u.dev.SetEndpoint(peer, ep)

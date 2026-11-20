@@ -104,6 +104,18 @@ async function stepUp(username) {
   await api("/api/login/finish", { ceremony: begin.ceremony, credential: encodeAssertion(cred) });
 }
 
+// safeNext mirrors the server's check (web.go safeNext): one of this
+// site's pages as an absolute path. Control bytes, DEL and backslashes are
+// refused outright, since URL parsing drops or rewrites them ("/\t/x" is
+// "//x").
+const nextPaths = ["/home", "/device", "/ssh-approve", "/zp/authorize"];
+function safeNext(next) {
+  if (!next || !next.startsWith("/") || next.startsWith("//") || /[\u0000-\u001f\u007f\\]/.test(next)) return "/home";
+  const u = new URL(next, window.location.origin);
+  if (u.origin !== window.location.origin || !nextPaths.includes(u.pathname)) return "/home";
+  return next;
+}
+
 function supported() {
   if (!window.PublicKeyCredential) {
     status("This browser does not support security keys (WebAuthn).", true);
@@ -125,8 +137,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const cred = await navigator.credentials.get({ publicKey: requestOptions(begin.publicKey) });
         await api("/api/login/finish", { ceremony: begin.ceremony, credential: encodeAssertion(cred) });
         status("Signed in.");
-        const next = signin.dataset.next;
-        window.location.assign(next && next.startsWith("/") && !next.startsWith("//") ? next : "/home");
+        window.location.assign(safeNext(signin.dataset.next));
       });
     });
   }

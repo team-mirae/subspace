@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package coord
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/validate"
+	"github.com/team-mirae/subspace/server/auth"
+	"github.com/team-mirae/subspace/server/db"
+	"github.com/team-mirae/subspace/server/store"
+)
+
+// Enrollment limits.
+const (
+	EnrollTTL        = 10 * time.Minute
+	enrollPollEvery  = 3
+	maxPendingEnroll = 1000
+)
+
+// Errors shown to the enrolling user or node.
+var (
+	ErrEnrollPending = errors.New("waiting for approval")
+	ErrEnrollExpired = errors.New("enrollment request expired; run subspace up again")
+	ErrEnrollDenied  = errors.New("enrollment was denied")
+	ErrUnknownCode   = errors.New("unknown or expired code")
+)
+
+type enrollments struct {
+	mu      sync.Mutex
+	pending map[string]*pending // device code -> request
+}
+
+type pending struct {
+	req      api.EnrollStart
+	userCode string
+	remote   string
+	created  time.Time
+	expires  time.Time
+	denied   bool
+	result   *api.EnrollResult
+}
+
+// PendingInfo is shown on the approval page.
+type PendingInfo struct {
+	UserCode, Name, Tranche, OS, Arch, Remote string
+	Created                                   time.Time
+}
+
+// User codes avoid vowels and look-alikes so they can't spell words and are
+// easy to read aloud.
+const userCodeAlphabet = "BCDFGHJKLMNPQRSTVWXZ"
+
+func newUserCode() string {
+	b := make([]byte, 8)
+	rand.Read(b)
+	var sb strings.Builder
+	for i, x := range b {
+		if i == 4 {
+			sb.WriteByte('-')
+		}
+		sb.WriteByte(userCodeAlphabet[int(x)%len(userCodeAlphabet)])
+	}
+	return sb.String()
+}
+
+func normalizeUserCode(s string) string {
+	s = strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(s), " ", ""))
+	if len(s) == 8 && !strings.Contains(s, "-") {
+		s = s[:4] + "-" + s[4:]
+	}
+	return s
+}
+
+// StartEnrollment validates a node's request and returns the codes.
+func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.EnrollStartResponse, error) {
+	if err := validate.Label(req.Name); err != nil {
+		return api.EnrollStartResponse{}, err
+	}
+	if len(req.WGPublicKey) != 32 || len(req.MLKEMStatic) != model.MLKEM768PublicKeySize {
+		return api.EnrollStartResponse{}, errors.New("bad WireGuard or ML-KEM public key")
+	}
+	pub, err := x509.ParsePKIXPublicKey(req.IdentityKey)
+	if err != nil {
+		return api.EnrollStartResponse{}, errors.New("bad identity key")
+	}
+	ek, ok := pub.(*ecdsa.PublicKey)
+	if !ok || ek.Curve != elliptic.P256() {
+		return api.EnrollStartResponse{}, errors.New("identity key must be ECDSA P-256")
+	}
+	h := sha256.Sum256(req.SigningBytes())
+	if !ecdsa.VerifyASN1(ek, h[:], req.Sig) {
+		return api.EnrollStartResponse{}, errors.New("identity key proof-of-possession failed")
+	}
+	var trancheOK bool
+	c.Store.View(func(v *store.View) error {
+		trancheOK = len(store.Filter(v, db.Tranches, func(t *model.Tranche) bool { return t.Name == req.Tranche })) == 1
+		return nil
+	})
+	if !trancheOK {
+		return api.EnrollStartResponse{}, fmt.Errorf("no tranche %q", req.Tranche)
+	}
+
+	now := c.Now()
+	c.enroll.mu.Lock()
+	defer c.enroll.mu.Unlock()
+	for code, p := range c.enroll.pending {
+		if now.After(p.expires.Add(EnrollTTL)) {
+			delete(c.enroll.pending, code)
+		}
+	}
+	if len(c.enroll.pending) >= maxPendingEnroll {
+		return api.EnrollStartResponse{}, errors.New("too many pending enrollments; try again later")
+	}
+	dc := make([]byte, 32)
+	rand.Read(dc)
+	device := base64.RawURLEncoding.EncodeToString(dc)
+	p := &pending{req: req, userCode: newUserCode(), remote: remote, created: now, expires: now.Add(EnrollTTL)}
+	c.enroll.pending[device] = p
+	return api.EnrollStartResponse{
+		DeviceCode: device, UserCode: p.userCode, VerificationURL: c.Origin + api.PathDevicePage + "?code=" + p.userCode,
+		ExpiresAt: p.expires, Interval: enrollPollEvery,
+	}, nil
+}
+
+func (c *Coordinator) byUserCode(code string) (*pending, bool) {
+	code = normalizeUserCode(code)
+	for _, p := range c.enroll.pending {
+		if p.userCode == code && c.Now().Before(p.expires) && !p.denied && p.result == nil {
+			return p, true
+		}
+	}
+	return nil, false
+}
+
+// LookupEnrollment returns what a user code would enroll, for the
+// approval page.
+func (c *Coordinator) LookupEnrollment(code string) (PendingInfo, bool) {
+	c.enroll.mu.Lock()
+	defer c.enroll.mu.Unlock()
+	p, ok := c.byUserCode(code)
+	if !ok {
+		return PendingInfo{}, false
+	}
+	return PendingInfo{UserCode: p.userCode, Name: p.req.Name, Tranche: p.req.Tranche, OS: p.req.OS, Arch: p.req.Arch,
+		Remote: p.remote, Created: p.created}, true
+}
+
+// DenyEnrollment rejects a pending request.
+func (c *Coordinator) DenyEnrollment(code string) {
+	c.enroll.mu.Lock()
+	defer c.enroll.mu.Unlock()
+	if p, ok := c.byUserCode(code); ok {
+		p.denied = true
+	}
+}
+
+// ApproveEnrollment enrolls the node owned by the signed-in user, in the
+// requested tranche (spec §3a). It needs a fresh session: the user touched
+// their key within the step-up window.
+func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, code string) (model.Node, error) {
+	if !c.Auth.Fresh(sess) {
+		return model.Node{}, auth.ErrNotFresh
+	}
+	c.enroll.mu.Lock()
+	p, ok := c.byUserCode(code)
+	var req api.EnrollStart
+	if ok {
+		req = p.req
+	}
+	c.enroll.mu.Unlock()
+	if !ok {
+		return model.Node{}, ErrUnknownCode
+	}
+	pub, _ := x509.ParsePKIXPublicKey(req.IdentityKey)
+
+	var node model.Node
+	var result api.EnrollResult
+	actor := store.Actor{UserID: user.ID, CredentialID: sess.CredentialID, AuthClass: sess.AuthClass}
+	err := c.Store.Update(actor, "node.enroll", func(tx *store.Tx) error {
+		ts := store.Filter(tx, db.Tranches, func(t *model.Tranche) bool { return t.Name == req.Tranche })
+		if len(ts) != 1 {
+			return fmt.Errorf("no tranche %q", req.Tranche)
+		}
+		t := ts[0]
+		u, _ := store.Get(tx, db.Users, user.ID)
+		if !slices.Contains(u.EnrollTranches, t.ID) {
+			return fmt.Errorf("you may not enroll nodes into tranche %q; ask an admin", t.Name)
+		}
+		if len(store.Filter(tx, db.Nodes, func(n *model.Node) bool { return n.Name == req.Name })) > 0 {
+			return fmt.Errorf("a node named %q already exists; pick another name (subspace up --name)", req.Name)
+		}
+		ip, err := FreeIP4(tx, t)
+		if err != nil {
+			return err
+		}
+		now := tx.Now()
+		node = model.Node{
+			ID: db.NewID(), OwnerUserID: user.ID, TrancheID: t.ID, Name: req.Name, MeshIP4: ip,
+			OS: req.OS, Arch: req.Arch, Datapath: req.Datapath, ClientVersion: req.ClientVersion,
+			WGPublicKey: req.WGPublicKey, MLKEMStatic: req.MLKEMStatic,
+			KeyExpiresAt: now.Add(keyLifetime(t)), Status: model.NodeActive, CreatedAt: now,
+		}
+		fqdn := c.FQDN(node, t)
+		chain, leaf, err := c.CA.IssueNode(api.NodeIdentity{NodeID: node.ID, OwnerID: user.ID, TrancheID: t.ID}, fqdn, pub, now)
+		if err != nil {
+			return err
+		}
+		node.CertSerial = leaf.SerialNumber.Text(16)
+		root, _ := c.CA.Root()
+		result = api.EnrollResult{NodeID: node.ID, FQDN: fqdn, CertChain: chain, RootCA: root.Raw,
+			CoordinatorKey: c.CA.IdentityPublic(), KeyExpiresAt: node.KeyExpiresAt}
+		return store.Insert(tx, db.Nodes, node)
+	})
+	if err != nil {
+		return model.Node{}, err
+	}
+	c.enroll.mu.Lock()
+	p.result = &result
+	c.enroll.mu.Unlock()
+	return node, nil
+}
+
+// PollEnrollment returns the result once approved (exactly once).
+func (c *Coordinator) PollEnrollment(device string) (*api.EnrollResult, error) {
+	c.enroll.mu.Lock()
+	defer c.enroll.mu.Unlock()
+	p, ok := c.enroll.pending[device]
+	switch {
+	case !ok:
+		return nil, ErrUnknownCode
+	case p.result != nil:
+		delete(c.enroll.pending, device)
+		return p.result, nil
+	case p.denied:
+		delete(c.enroll.pending, device)
+		return nil, ErrEnrollDenied
+	case c.Now().After(p.expires):
+		delete(c.enroll.pending, device)
+		return nil, ErrEnrollExpired
+	}
+	return nil, ErrEnrollPending
+}

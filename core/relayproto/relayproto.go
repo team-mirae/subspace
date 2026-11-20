@@ -6,10 +6,12 @@
 // Control: a node holds a mutually authenticated TLS connection to every
 // relay in its map (node cert ↔ relay cert, both from the mesh CA). Over it
 // the node registers (presenting its coordinator-signed ticket bundle) and
-// receives a session id and key. Data then flows over UDP, each node→relay
-// frame MAC'd with the session key, or over the TLS stream when UDP is
+// receives a session id and key. Data then flows over UDP, every frame in
+// either direction carrying a counter and a MAC with the session key (only
+// that node and the relay know it), or over the TLS stream when UDP is
 // blocked. Relays only ever carry WireGuard ciphertext and PQ exchange
-// messages, both authenticated end to end, so deliveries carry no MAC.
+// messages, both authenticated end to end; the session MAC authenticates
+// the hop, so spoofed relay frames (Status, Deliver) are dropped.
 //
 // Every UDP datagram of this protocol starts with Magic, which can't be
 // mistaken for a WireGuard message (whose first byte is 1..4) or a PQ

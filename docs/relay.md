@@ -37,7 +37,7 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
   `Tickets` signed per node. Relay-tranche nodes never appear as peers.
 - `POST /api/v1/relay/sync` (node mTLS, active relay-tranche node only; others get 403): stores the
   usage report (in memory; persisted at most hourly, or at once on a new day / new cap hit),
-  answers `RelaySyncResponse{TicketKey, Denylist, Enabled, Version}`. Long-poll like node sync:
+  answers `RelaySyncResponse{TicketKey, Denylist, RevokedSerials, Enabled, Version}`. Long-poll like node sync:
   answers at once when `RelaySyncRequest.KnownVersion` isn't the current `Version` (0 never is),
   else when the config changes, else 204 at the deadline, so quarantine/disable reach relays within
   seconds. `Version` grows whenever ticket key, denylist or enabled change. Relays renew their
@@ -87,7 +87,9 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
     configured offset; persisted (day + counter) and fsynced at least every 10 s and on exit;
     at the cap answer LimitReached with the next day boundary; control traffic exempt.
   - Coordinator connection: `relay/sync` every 30 s (long-poll), reporting usage; applies
-    denylist (drops registrations of denylisted keys) and enabled flag.
+    denylist (drops registrations of denylisted keys), revoked certificate serials (refuses
+    registrations with a revoked client certificate and drops live ones; cached with the config)
+    and enabled flag.
   - `relay status`: cap usage, registrations, ticket key age, coordinator reachability.
 - Deploy: AWS host `relay-aws` stack (`deploy/aws/relay.yaml`, systemd unit installed by
   `relay install`), Cafe24 box `deploy/relay-container/` (`--network host`, state volume).

@@ -118,6 +118,7 @@ type Relay struct {
 	ticketKey ed25519.PublicKey
 	keySince  time.Time
 	denylist  map[[relayproto.KeyLen]byte]bool
+	revoked   api.RevokedSet // revoked node certificate serials
 	enabled   bool
 	byKey     map[[relayproto.KeyLen]byte]*reg
 	bySession map[[relayproto.SessionLen]byte]*reg
@@ -135,6 +136,7 @@ type Relay struct {
 // reg is one node registration, bound to its TLS connection.
 type reg struct {
 	nodeID   string
+	serial   string // client certificate serial (hex, as api.RevokedSet)
 	key      [relayproto.KeyLen]byte
 	dsts     map[[relayproto.KeyLen]byte]bool
 	expires  time.Time
@@ -182,7 +184,7 @@ func New(opt Options) *Relay {
 		r.log.Info("new cap day", "day", day)
 	}
 	r.meter.roll(r.now())
-	r.applyLocked(opt.Config.TicketKey, opt.Config.Denylist, opt.Config.Enabled)
+	r.applyLocked(opt.Config.TicketKey, opt.Config.Denylist, opt.Config.RevokedSerials, opt.Config.Enabled)
 	if !opt.Config.TicketKeySince.IsZero() {
 		r.keySince = opt.Config.TicketKeySince
 	}
@@ -217,7 +219,7 @@ func (r *Relay) TLSConfig() *tls.Config {
 func (r *Relay) Apply(c api.RelaySyncResponse) (state.Config, bool) {
 	r.mu.Lock()
 	before := r.configLocked()
-	closed := r.applyLocked(c.TicketKey, c.Denylist, c.Enabled)
+	closed := r.applyLocked(c.TicketKey, c.Denylist, c.RevokedSerials, c.Enabled)
 	r.cfgVersion = c.Version
 	cfg := r.configLocked()
 	r.mu.Unlock()
@@ -229,7 +231,7 @@ func (r *Relay) Apply(c api.RelaySyncResponse) (state.Config, bool) {
 	return cfg, !bytes.Equal(b1, b2)
 }
 
-func (r *Relay) applyLocked(key []byte, deny [][]byte, enabled bool) []*stream {
+func (r *Relay) applyLocked(key []byte, deny [][]byte, revoked []string, enabled bool) []*stream {
 	if len(key) == ed25519.PublicKeySize && !bytes.Equal(key, r.ticketKey) {
 		if r.ticketKey != nil {
 			r.log.Info("ticket key changed")
@@ -247,10 +249,15 @@ func (r *Relay) applyLocked(key []byte, deny [][]byte, enabled bool) []*stream {
 			r.denylist[[relayproto.KeyLen]byte(k)] = true
 		}
 	}
+	r.revoked = api.NewRevokedSet(revoked)
 	var closed []*stream
 	for k, g := range r.byKey {
-		if r.denylist[k] {
+		switch {
+		case r.denylist[k]:
 			r.log.Info("dropping registration of denylisted key", "node", g.nodeID)
+			closed = append(closed, r.dropLocked(g))
+		case r.revoked[g.serial]:
+			r.log.Info("dropping registration with a revoked certificate", "node", g.nodeID, "serial", g.serial)
 			closed = append(closed, r.dropLocked(g))
 		}
 	}
@@ -263,6 +270,10 @@ func (r *Relay) configLocked() state.Config {
 		c.Denylist = append(c.Denylist, bytes.Clone(k[:]))
 	}
 	sort.Slice(c.Denylist, func(i, j int) bool { return bytes.Compare(c.Denylist[i], c.Denylist[j]) < 0 })
+	for x := range r.revoked {
+		c.RevokedSerials = append(c.RevokedSerials, x)
+	}
+	sort.Strings(c.RevokedSerials)
 	return c
 }
 
@@ -370,7 +381,7 @@ func (r *Relay) dropLocked(g *reg) *stream {
 
 // ---- registration (TLS) ----
 
-func (r *Relay) register(id api.NodeIdentity, req api.RelayRegister, st *stream) (*reg, api.RelayRegistered, error) {
+func (r *Relay) register(id api.NodeIdentity, leaf *x509.Certificate, req api.RelayRegister, st *stream) (*reg, api.RelayRegistered, error) {
 	now := r.now()
 	r.mu.Lock()
 	key := r.ticketKey
@@ -389,7 +400,7 @@ func (r *Relay) register(id api.NodeIdentity, req api.RelayRegister, st *stream)
 	case len(t.SrcKey) != relayproto.KeyLen:
 		return nil, api.RelayRegistered{}, errors.New("malformed tickets")
 	}
-	g := &reg{nodeID: id.NodeID, key: [relayproto.KeyLen]byte(t.SrcKey), expires: t.Expires, stream: st,
+	g := &reg{nodeID: id.NodeID, serial: leaf.SerialNumber.Text(16), key: [relayproto.KeyLen]byte(t.SrcKey), expires: t.Expires, stream: st,
 		dsts: make(map[[relayproto.KeyLen]byte]bool, len(t.Dsts)), mac: make([]byte, 32)}
 	for _, d := range t.Dsts {
 		if len(d) == relayproto.KeyLen {
@@ -403,6 +414,10 @@ func (r *Relay) register(id api.NodeIdentity, req api.RelayRegister, st *stream)
 	if r.denylist[g.key] {
 		r.mu.Unlock()
 		return nil, api.RelayRegistered{}, errors.New("denied")
+	}
+	if r.revoked.Has(leaf) {
+		r.mu.Unlock()
+		return nil, api.RelayRegistered{}, errors.New("certificate revoked")
 	}
 	var old *stream
 	if prev := r.byKey[g.key]; prev != nil {
@@ -528,7 +543,7 @@ func (r *Relay) handleConn(c *tls.Conn, src netip.Addr) {
 	if err = json.Unmarshal(msg, &req); err != nil {
 		err = errors.New("malformed registration")
 	} else {
-		g, resp, err = r.register(id, req, st)
+		g, resp, err = r.register(id, cs.PeerCertificates[0], req, st)
 	}
 	if err != nil {
 		r.log.Info("registration refused", "node", id.NodeID, "remote", c.RemoteAddr(), "err", err)

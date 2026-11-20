@@ -25,8 +25,11 @@ import (
 	"time"
 )
 
-// Magic starts every datagram and stream frame: "SR" + version 1.
-var Magic = [3]byte{'S', 'R', 1}
+// Magic starts every datagram and stream frame: "SR" + version 2.
+// Version 2 (counters and MACs on every UDP frame, authenticated punch
+// probes) doesn't interoperate with version 1, whose frames a version-2
+// node or relay doesn't recognise and drops.
+var Magic = [3]byte{'S', 'R', 2}
 
 // Frame types.
 const (
@@ -60,6 +63,7 @@ const (
 	SessionLen = 16
 	MACLen     = 16
 	TxIDLen    = 12
+	CounterLen = 8
 	header     = len(Magic) + 1
 	// MaxPayload bounds a forwarded payload (WireGuard MTU + overhead, or a
 	// PQ fragment).
@@ -84,8 +88,16 @@ func start(t byte, n int) []byte {
 
 // ---- echo (endpoint discovery) ----
 
+// echoPad pads an Echo to the size of the largest EchoReply, so the relay
+// never answers an unauthenticated (spoofable) source with more bytes than
+// it received.
+const echoPad = 19
+
 // Echo builds an echo request.
-func Echo(txid [TxIDLen]byte) []byte { return append(start(TypeEcho, TxIDLen), txid[:]...) }
+func Echo(txid [TxIDLen]byte) []byte {
+	b := append(start(TypeEcho, TxIDLen+echoPad), txid[:]...)
+	return append(b, make([]byte, echoPad)...)
+}
 
 // EchoReply builds the relay's answer: the source address it saw.
 func EchoReply(txid [TxIDLen]byte, observed netip.AddrPort) []byte {
@@ -95,7 +107,7 @@ func EchoReply(txid [TxIDLen]byte, observed netip.AddrPort) []byte {
 
 // ParseEcho returns the txid of an echo request.
 func ParseEcho(b []byte) (txid [TxIDLen]byte, err error) {
-	if !IsFrame(b) || Type(b) != TypeEcho || len(b) != header+TxIDLen {
+	if !IsFrame(b) || Type(b) != TypeEcho || len(b) != header+TxIDLen+echoPad {
 		return txid, ErrMalformed
 	}
 	copy(txid[:], b[header:])
@@ -113,6 +125,16 @@ func ParseEchoReply(b []byte) (txid [TxIDLen]byte, observed netip.AddrPort, err 
 }
 
 // ---- session-authenticated node → relay frames ----
+//
+// Over UDP, Bind, Keepalive and Data carry the session id, a counter and a
+// trailing MAC over everything before it:
+//
+//	magic | type | session (16) | counter (8) | body | MAC (16)
+//
+// The counter is per session and direction, starts at 1 and grows by one
+// per frame; the receiver checks the MAC first, then rejects counters it
+// has seen or that fell out of its Replay window, so a captured frame can't
+// be replayed (from any address).
 
 // MAC computes the frame MAC with the session key.
 func MAC(key, msg []byte) []byte {
@@ -123,22 +145,31 @@ func MAC(key, msg []byte) []byte {
 
 func sealed(key []byte, b []byte) []byte { return append(b, MAC(key, b)...) }
 
+func upHeader(t byte, session [SessionLen]byte, ctr uint64, n int) []byte {
+	b := start(t, SessionLen+CounterLen+n+MACLen)
+	b = append(b, session[:]...)
+	return binary.BigEndian.AppendUint64(b, ctr)
+}
+
 // Bind attaches the sender's UDP source address to a session.
-func Bind(session [SessionLen]byte, key []byte) []byte {
-	return sealed(key, append(start(TypeBind, SessionLen+MACLen), session[:]...))
+func Bind(session [SessionLen]byte, key []byte, ctr uint64) []byte {
+	return sealed(key, upHeader(TypeBind, session, ctr, 0))
 }
 
 // Keepalive refreshes the binding and the NAT mapping.
-func Keepalive(session [SessionLen]byte, key []byte) []byte {
-	return sealed(key, append(start(TypeKeepalive, SessionLen+MACLen), session[:]...))
+func Keepalive(session [SessionLen]byte, key []byte, ctr uint64) []byte {
+	return sealed(key, upHeader(TypeKeepalive, session, ctr, 0))
 }
 
 // Data asks the relay to forward payload to dst. Over UDP it carries the
-// session id and a MAC; over the TLS stream (key == nil) neither.
-func Data(session [SessionLen]byte, key []byte, dst [KeyLen]byte, channel byte, payload []byte) []byte {
-	b := start(TypeData, SessionLen+KeyLen+1+len(payload)+MACLen)
+// session id, counter and MAC; over the TLS stream (key == nil) none of
+// them.
+func Data(session [SessionLen]byte, key []byte, ctr uint64, dst [KeyLen]byte, channel byte, payload []byte) []byte {
+	var b []byte
 	if key != nil {
-		b = append(b, session[:]...)
+		b = upHeader(TypeData, session, ctr, KeyLen+1+len(payload))
+	} else {
+		b = start(TypeData, KeyLen+1+len(payload))
 	}
 	b = append(b, dst[:]...)
 	b = append(b, channel)
@@ -149,23 +180,24 @@ func Data(session [SessionLen]byte, key []byte, dst [KeyLen]byte, channel byte, 
 	return b
 }
 
-// SessionOf returns the session id of a UDP Bind, Keepalive or Data frame.
-func SessionOf(b []byte) (s [SessionLen]byte, ok bool) {
-	if !IsFrame(b) || len(b) < header+SessionLen+MACLen {
-		return s, false
+// SessionOf returns the session id and counter of a UDP Bind, Keepalive
+// or Data frame (not yet authenticated: check the MAC with CheckMAC).
+func SessionOf(b []byte) (s [SessionLen]byte, ctr uint64, ok bool) {
+	if !IsFrame(b) || len(b) < header+SessionLen+CounterLen+MACLen {
+		return s, 0, false
 	}
 	switch Type(b) {
 	case TypeBind, TypeKeepalive, TypeData:
 	default:
-		return s, false
+		return s, 0, false
 	}
 	copy(s[:], b[header:])
-	return s, true
+	return s, binary.BigEndian.Uint64(b[header+SessionLen:]), true
 }
 
 // CheckMAC verifies a UDP frame's trailing MAC.
 func CheckMAC(key, b []byte) bool {
-	if len(b) < header+MACLen {
+	if len(b) < header+MACLen || len(key) == 0 {
 		return false
 	}
 	n := len(b) - MACLen
@@ -179,8 +211,8 @@ type DataFrame struct {
 	Payload []byte
 }
 
-// ParseData parses a Data frame; udp says whether it carries a session id
-// and MAC (check the MAC first with CheckMAC).
+// ParseData parses a Data frame; udp says whether it carries a session id,
+// counter and MAC (check the MAC first with CheckMAC).
 func ParseData(b []byte, udp bool) (DataFrame, error) {
 	var f DataFrame
 	if !IsFrame(b) || Type(b) != TypeData {
@@ -188,10 +220,10 @@ func ParseData(b []byte, udp bool) (DataFrame, error) {
 	}
 	body := b[header:]
 	if udp {
-		if len(body) < SessionLen+MACLen {
+		if len(body) < SessionLen+CounterLen+MACLen {
 			return f, ErrMalformed
 		}
-		body = body[SessionLen : len(body)-MACLen]
+		body = body[SessionLen+CounterLen : len(body)-MACLen]
 	}
 	if len(body) < KeyLen+1 || len(body)-KeyLen-1 > MaxPayload {
 		return f, ErrMalformed
@@ -204,6 +236,50 @@ func ParseData(b []byte, udp bool) (DataFrame, error) {
 	}
 	return f, nil
 }
+
+// ---- replay protection ----
+
+// replayBits is the Replay window: counters this far behind the highest
+// one seen are still accepted once (UDP reorders).
+const replayBits = 1024
+
+// Replay is a sliding-window replay filter for frame counters (like
+// WireGuard's, RFC 6479). The zero value is ready; it is not safe for
+// concurrent use.
+type Replay struct {
+	last uint64
+	bits [replayBits / 64]uint64
+}
+
+// Accept reports whether ctr is new and marks it seen. Call it only for
+// authenticated frames, so forgeries can't move the window. Counter 0 is
+// never accepted.
+func (w *Replay) Accept(ctr uint64) bool {
+	if ctr == 0 {
+		return false
+	}
+	if ctr > w.last {
+		if ctr-w.last >= replayBits {
+			clear(w.bits[:])
+		} else {
+			for i := w.last + 1; i <= ctr; i++ {
+				w.bits[(i%replayBits)/64] &^= 1 << (i % 64)
+			}
+		}
+		w.last = ctr
+	} else if w.last-ctr >= replayBits {
+		return false
+	}
+	word, bit := (ctr%replayBits)/64, uint64(1)<<(ctr%64)
+	if w.bits[word]&bit != 0 {
+		return false
+	}
+	w.bits[word] |= bit
+	return true
+}
+
+// Last is the highest counter accepted so far.
+func (w *Replay) Last() uint64 { return w.last }
 
 // ---- relay → node ----
 

@@ -56,16 +56,27 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
   tranche (prints the approval link), keeps identity key + cert + pinned root/coordinator key in
   the state dir (0700/0600).
 - `relay serve --state DIR --udp :41900 --tls :443`: env `RELAY_DAILY_CAP` (e.g. `1GB`, `10GB`,
-  `0` = refuse all relaying; 1 GB = 10^9 B), `RELAY_DAY_UTC_OFFSET` (default `+09:00`).
+  `0` = refuse all relaying; 1 GB = 10^9 B), `RELAY_NODE_SHARE` (part of the cap one node may use
+  per day, default `25%`), `RELAY_DAY_UTC_OFFSET` (default `+09:00`).
   - TLS listener: mutual TLS, server cert = relay identity, client cert required = node cert.
     First message: JSON `RelayRegister` (length-prefixed via `relayproto.AppendStream` framing
     with a JSON payload); reply `RelayRegistered{Session, Key, Expires}`. After that, the stream
     carries relayproto frames (Data without session/MAC; Deliver; Status) both ways.
-  - UDP listener: Echo → EchoReply (anyone); Bind/Keepalive (MAC'd) attach the UDP source to the
-    session; Data (MAC'd) → forward. Deliveries go to the destination's bound UDP address if fresh
-    (< 60 s since its last keepalive), else over its TLS stream.
+  - UDP listener: Echo → EchoReply (anyone; the request is padded to the size of the largest
+    reply, and answers are rate limited per source address); Bind/Keepalive attach the UDP source
+    to the session; Data → forward. Bind, Keepalive and Data carry `session | counter | … | MAC`
+    (HMAC-SHA256/128 with the session key over the whole frame); the relay checks the MAC, then
+    the counter against a 1024-frame sliding window (like WireGuard's), so captured frames can't be
+    replayed from any address. Only a Bind/Keepalive with a counter above the one that set the
+    binding moves it. Deliveries go to the destination's bound UDP address if fresh (< 60 s since
+    its last keepalive), else over its TLS stream.
   - Responses: forward silently on success; `Status(LimitReached, resume_at)`,
-    `Status(NotRegistered)`, `Status(Denied)`, `Status(BadSession)` otherwise.
+    `Status(NotRegistered)`, `Status(Denied)` to an authenticated frame (rate limited per node,
+    never larger than the frame), `Status(BadSession)` on the TLS stream only. **Frames that fail
+    authentication (unknown session, bad MAC, replayed or too old counter, malformed) get no answer.**
+  - Limits: per source address (IPv4 address or IPv6 /64) a packet budget checked before any MAC;
+    per node a share of the daily cap (`RELAY_NODE_SHARE`, reset with the cap day, in memory) and
+    an egress rate (100 Mbit/s, 2 MB burst; frames beyond it are dropped silently).
   - Cap: counts bytes sent in Deliver frames (whole datagram / stream frame) per day in the
     configured offset; persisted (day + counter) and fsynced at least every 10 s and on exit;
     at the cap answer LimitReached with the next day boundary; control traffic exempt.

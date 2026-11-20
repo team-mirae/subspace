@@ -1,20 +1,224 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-// Command subspace is the client daemon and CLI (docs/spec.md).
+// Command subspace is the node daemon and CLI (docs/spec.md §5).
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
+	"log/slog"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
 
+	"github.com/team-mirae/subspace/client/daemon"
+	"github.com/team-mirae/subspace/client/state"
 	"github.com/team-mirae/subspace/core"
 )
 
-func main() {
-	if len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "--version") {
-		fmt.Println("subspace", core.Version)
-		return
-	}
-	fmt.Fprintln(os.Stderr, "subspace: client daemon and CLI: not implemented yet")
+func usage() {
+	fmt.Fprint(os.Stderr, `usage: subspace <command> [flags]
+
+  up --server URL --tranche NAME [--name NAME]   enroll (first time) and bring the tunnel up
+  down                                           take the tunnel down (stay enrolled)
+  status [--json]                                node, tranche, datapath, map, errors
+  peers                                          peers with handshake and PQ PSK state
+  logout                                         leave the mesh and discard keys
+  daemon                                         run the daemon in the foreground
+  install / uninstall                            (root) install the system service
+  version
+
+Common flag: --socket PATH (default /var/run/subspace.sock)
+`)
 	os.Exit(2)
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+	}
+	cmd, args := os.Args[1], os.Args[2:]
+	var err error
+	switch cmd {
+	case "version", "--version":
+		fmt.Println("subspace", core.Version)
+	case "daemon":
+		err = cmdDaemon(args)
+	case "up":
+		err = cmdUp(args)
+	case "down", "logout":
+		err = cmdSimple(cmd, args)
+	case "status":
+		err = cmdStatus(args, false)
+	case "peers":
+		err = cmdStatus(args, true)
+	case "install":
+		err = cmdInstall(args)
+	case "uninstall":
+		err = cmdUninstall(args)
+	default:
+		usage()
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "subspace:", err)
+		os.Exit(1)
+	}
+}
+
+func cmdDaemon(args []string) error {
+	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
+	dir := fs.String("state", state.DefaultDir(), "state directory")
+	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
+	port := fs.Uint("port", 0, "WireGuard UDP port (default 41820; PQ exchange on port+1)")
+	userspace := fs.Bool("userspace", false, "use the userspace datapath even if kernel WireGuard is available")
+	verbose := fs.Bool("v", false, "debug logging")
+	fs.Parse(args)
+	level := slog.LevelInfo
+	if *verbose {
+		level = slog.LevelDebug
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	d, err := daemon.New(daemon.Config{StateDir: *dir, Socket: *socket, Port: uint16(*port), ForceUserspace: *userspace, Log: log})
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	log.Info("subspace daemon", "version", core.Version, "state", *dir, "socket", *socket)
+	return d.Run(ctx)
+}
+
+func call(socket string, req daemon.Request) (daemon.Status, error) {
+	resp, err := daemon.Call(socket, req)
+	if err != nil {
+		return daemon.Status{}, err
+	}
+	if resp.Error != "" {
+		return resp.Status, errors.New(resp.Error)
+	}
+	return resp.Status, nil
+}
+
+func cmdUp(args []string) error {
+	fs := flag.NewFlagSet("up", flag.ExitOnError)
+	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
+	server := fs.String("server", "", "coordinator URL, e.g. https://hyperspace.teammirae.dev")
+	tranche := fs.String("tranche", "", "tranche to enroll into")
+	name := fs.String("name", "", "node name (default: hostname)")
+	ca := fs.String("ca", "", "extra CA file for the coordinator's TLS certificate (testing)")
+	fs.Parse(args)
+	if *server != "" && !strings.HasPrefix(*server, "https://") {
+		*server = "https://" + *server
+	}
+	st, err := call(*socket, daemon.Request{Cmd: "up", Server: *server, CAFile: *ca, Tranche: *tranche, Name: *name})
+	if err != nil {
+		return err
+	}
+	if st.Enroll != nil {
+		fmt.Printf("To enroll this device, open:\n\n  %s\n\nsign in with your security key, and check the code matches:\n\n  %s\n\nWaiting for approval (until %s)...\n",
+			st.Enroll.VerificationURL, st.Enroll.UserCode, st.Enroll.ExpiresAt.Local().Format("15:04"))
+		for st.Enroll != nil && !st.Enrolled {
+			time.Sleep(2 * time.Second)
+			if st, err = call(*socket, daemon.Request{Cmd: "status"}); err != nil {
+				return err
+			}
+		}
+		if !st.Enrolled {
+			return fmt.Errorf("not enrolled: %s", st.Error)
+		}
+		fmt.Printf("Enrolled as %s.\n", st.FQDN)
+	}
+	for i := 0; i < 20 && st.MeshIP == ""; i++ {
+		time.Sleep(500 * time.Millisecond)
+		st, _ = call(*socket, daemon.Request{Cmd: "status"})
+	}
+	printStatus(st)
+	return nil
+}
+
+func cmdSimple(cmd string, args []string) error {
+	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
+	fs.Parse(args)
+	st, err := call(*socket, daemon.Request{Cmd: cmd})
+	if err != nil {
+		return err
+	}
+	printStatus(st)
+	return nil
+}
+
+func cmdStatus(args []string, peers bool) error {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
+	asJSON := fs.Bool("json", false, "JSON output")
+	fs.Parse(args)
+	st, err := call(*socket, daemon.Request{Cmd: "status"})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(st, "", "  ")
+		fmt.Println(string(b))
+		return nil
+	}
+	if peers {
+		printPeers(st)
+	} else {
+		printStatus(st)
+	}
+	return nil
+}
+
+func ago(t time.Time) string {
+	if t.IsZero() {
+		return "never"
+	}
+	return time.Since(t).Round(time.Second).String() + " ago"
+}
+
+func printStatus(st daemon.Status) {
+	switch {
+	case !st.Enrolled:
+		fmt.Println("not enrolled (subspace up --server URL --tranche NAME)")
+	case !st.Running:
+		fmt.Printf("enrolled as %s, tunnel down (subspace up)\n", st.FQDN)
+	default:
+		fmt.Printf("%s  %s  (tranche %s, owner %s)\n", st.FQDN, st.MeshIP, st.Tranche, st.Owner)
+		fmt.Printf("datapath %s on %s, port %d; map v%d, lease until %s\n", st.Datapath, st.Interface, st.Port, st.MapVersion, st.MapLease.Local().Format(time.DateTime))
+		fmt.Printf("certificate until %s; node keys until %s\n", st.CertExpires.Local().Format(time.DateOnly), st.KeyExpires.Local().Format(time.DateOnly))
+		up := 0
+		for _, p := range st.Peers {
+			if !p.LastHandshake.IsZero() && time.Since(p.LastHandshake) < 3*time.Minute {
+				up++
+			}
+		}
+		fmt.Printf("%d peers, %d with a live session\n", len(st.Peers), up)
+		if st.Quarantined {
+			fmt.Println("QUARANTINED: only the coordinator is reachable")
+		}
+	}
+	if st.Error != "" {
+		fmt.Println("error:", st.Error)
+	}
+}
+
+func printPeers(st daemon.Status) {
+	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "PEER\tTRANCHE\tADDRESS\tYOU MAY OPEN\tENDPOINT\tHANDSHAKE\tPQ PSK\tRX/TX")
+	for _, p := range st.Peers {
+		mayOpen := "replies only"
+		if p.MayOpen {
+			mayOpen = p.Ports
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n", p.Name, p.Tranche, p.MeshIP, mayOpen, p.Endpoint,
+			ago(p.LastHandshake), ago(p.PQEstablished), p.RxBytes, p.TxBytes)
+	}
+	tw.Flush()
 }

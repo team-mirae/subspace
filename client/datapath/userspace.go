@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package datapath
+
+import (
+	"log/slog"
+	"net/netip"
+	"sync"
+
+	"github.com/team-mirae/subspace/client/filter"
+	"github.com/team-mirae/subspace/client/tun"
+	"github.com/team-mirae/subspace/client/wgdev"
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/wireguard"
+)
+
+// userspace is wgdev on a TUN device with the conntrack filter.
+type userspace struct {
+	dev    *wgdev.Device
+	tun    tun.Device
+	filter *filter.Filter
+	os     osNet
+	log    *slog.Logger
+
+	mu     sync.Mutex
+	routes map[netip.Prefix]bool
+}
+
+// osNet configures addresses and routes on an interface (netlink on Linux,
+// ifconfig/route on macOS).
+type osNet interface {
+	setAddress(ifname string, ip netip.Addr) error
+	addRoute(ifname string, p netip.Prefix) error
+	delRoute(ifname string, p netip.Prefix) error
+	up(ifname string) error
+	close(ifname string)
+}
+
+func newUserspace(o Options, osn osNet) (*userspace, error) {
+	t, err := tun.Open(o.Interface)
+	if err != nil {
+		return nil, err
+	}
+	f := filter.New()
+	hook := func(_ wireguard.PublicKey, pkt []byte, inbound bool) bool {
+		if inbound {
+			return f.Inbound(pkt)
+		}
+		f.Outbound(pkt)
+		return true
+	}
+	dev, err := wgdev.New(o.Private, netip.AddrPortFrom(netip.IPv6Unspecified(), o.Port), t, hook, o.Log)
+	if err != nil {
+		t.Close()
+		return nil, err
+	}
+	u := &userspace{dev: dev, tun: t, filter: f, os: osn, log: o.Log, routes: map[netip.Prefix]bool{}}
+	if err := osn.up(t.Name()); err != nil {
+		u.Close()
+		return nil, err
+	}
+	return u, nil
+}
+
+func (u *userspace) Kind() string      { return "userspace" }
+func (u *userspace) Interface() string { return u.tun.Name() }
+func (u *userspace) Port() uint16      { return u.dev.Port() }
+
+func (u *userspace) SetAddress(ip netip.Addr) error { return u.os.setAddress(u.tun.Name(), ip) }
+
+func (u *userspace) SetPeers(peers []Peer) error {
+	cfgs := make([]wgdev.PeerConfig, len(peers))
+	want := map[netip.Prefix]bool{}
+	for i, p := range peers {
+		cfgs[i] = wgdev.PeerConfig{PublicKey: p.PublicKey, PSK: p.PSK, Endpoint: p.Endpoint, AllowedIPs: p.AllowedIPs}
+		for _, a := range p.AllowedIPs {
+			want[a] = true
+		}
+	}
+	u.dev.SetPeers(cfgs)
+	return u.syncRoutes(want)
+}
+
+func (u *userspace) syncRoutes(want map[netip.Prefix]bool) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var firstErr error
+	for p := range want {
+		if !u.routes[p] {
+			if err := u.os.addRoute(u.tun.Name(), p); err != nil && firstErr == nil {
+				firstErr = err
+			} else {
+				u.routes[p] = true
+			}
+		}
+	}
+	for p := range u.routes {
+		if !want[p] {
+			u.os.delRoute(u.tun.Name(), p)
+			delete(u.routes, p)
+		}
+	}
+	return firstErr
+}
+
+func (u *userspace) SetPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) error {
+	u.dev.SetPSK(peer, psk, rekey)
+	return nil
+}
+
+func (u *userspace) SetInbound(rules []api.InboundRule) error {
+	u.filter.SetRules(rules)
+	return nil
+}
+
+func (u *userspace) Stats() map[wireguard.PublicKey]Stats {
+	out := map[wireguard.PublicKey]Stats{}
+	for _, s := range u.dev.Stats() {
+		out[s.PublicKey] = Stats{Endpoint: s.Endpoint, LastHandshake: s.LastHandshake, RxBytes: s.RxBytes, TxBytes: s.TxBytes}
+	}
+	return out
+}
+
+func (u *userspace) Close() error {
+	name := u.tun.Name()
+	u.dev.Close() // also closes the TUN
+	u.os.close(name)
+	return nil
+}

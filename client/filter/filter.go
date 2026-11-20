@@ -5,17 +5,28 @@
 // tracking. It has the same semantics as the nftables ruleset the kernel
 // datapath installs:
 //
+//   - only packets addressed to the node's own mesh address(es) pass: the
+//     mesh never reaches other addresses of the host or whatever the host
+//     forwards to (there are no subnet routes);
 //   - packets belonging to a connection this node opened (or already
 //     accepted) pass;
 //   - a new inbound connection passes only if its source address and
 //     protocol/port match an inbound rule from the network map;
 //   - ICMP echo requests pass from sources that have any inbound rule;
 //   - everything else is dropped.
+//
+// Flows the remote side opened are re-checked whenever the rules change and
+// dropped if they no longer match, a bare TCP SYN is always checked against
+// the rules, TCP entries end on RST (and soon after FIN), and only this
+// node's own packets extend an entry's lifetime, so a remote peer alone
+// can't keep a tuple open.
 package filter
 
 import (
+	"container/list"
 	"encoding/binary"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -29,10 +40,15 @@ const (
 	protoUDP    = 17
 	protoICMPv6 = 58
 
-	tcpTimeout  = 15 * time.Minute
-	udpTimeout  = 2 * time.Minute
-	icmpTimeout = 30 * time.Second
-	maxFlows    = 65536
+	tcpTimeout     = 15 * time.Minute
+	udpTimeout     = 2 * time.Minute
+	icmpTimeout    = 30 * time.Second
+	closingTimeout = 30 * time.Second // after a FIN: enough for the close handshake
+
+	maxFlows = 65536
+	// maxFlowsPerPeer caps one remote address's share of the table, so a
+	// peer with one allowed port can't push out everyone else's flows.
+	maxFlowsPerPeer = maxFlows / 16
 )
 
 type flowKey struct {
@@ -41,25 +57,64 @@ type flowKey struct {
 	local  netip.AddrPort
 }
 
+type flow struct {
+	key     flowKey
+	exp     time.Time
+	inbound bool // opened by the remote side: subject to the rules
+	closing bool // FIN seen: expires soon and is no longer extended
+	// revoked: an inbound flow the rules stopped allowing. It is kept as a
+	// tombstone that passes nothing, so this node's own packets on the
+	// tuple (a server still answering) can't re-open it as an outbound
+	// flow; it lives while this node keeps sending.
+	revoked bool
+	elem    *list.Element
+}
+
 // Filter is safe for concurrent use.
 type Filter struct {
-	mu      sync.Mutex
-	rules   []api.InboundRule
-	flows   map[flowKey]time.Time // expiry
+	mu    sync.Mutex
+	rules []api.InboundRule
+	local []netip.Addr
+	flows map[flowKey]*flow
+	// peers holds each remote address's flows, least recently used first
+	// (eviction order).
+	peers   map[netip.Addr]*list.List
 	now     func() time.Time
+	lastGC  time.Time
 	dropped uint64
 }
 
-// New returns a filter that admits nothing new until SetRules.
-func New() *Filter { return &Filter{flows: map[flowKey]time.Time{}, now: time.Now} }
+// New returns a filter that admits nothing until SetLocal and SetRules.
+func New() *Filter {
+	return &Filter{flows: map[flowKey]*flow{}, peers: map[netip.Addr]*list.List{}, now: time.Now}
+}
 
-// SetRules replaces the inbound rules. Established flows are kept, as with
-// conntrack; flows from sources no longer allowed die with their timeouts
-// (and the peer itself disappears from the datapath if fully revoked).
+// SetRules replaces the inbound rules. Flows the remote side opened that
+// the new rules no longer allow are dropped at once (revoking access cuts
+// established connections); flows this node opened are kept.
 func (f *Filter) SetRules(rules []api.InboundRule) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.rules = rules
-	f.mu.Unlock()
+	for _, fl := range f.flows {
+		if fl.inbound {
+			fl.revoked = !Allows(rules, fl.key.proto, fl.key.remote.Addr(), fl.key.local.Port())
+		}
+	}
+}
+
+// SetLocal sets the node's own mesh addresses: inbound packets addressed
+// anywhere else are dropped. Flows to addresses no longer local are
+// dropped.
+func (f *Filter) SetLocal(addrs ...netip.Addr) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.local = slices.Clone(addrs)
+	for _, fl := range f.flows {
+		if !slices.Contains(f.local, fl.key.local.Addr()) {
+			f.remove(fl)
+		}
+	}
 }
 
 // Dropped returns the number of packets dropped so far.
@@ -70,12 +125,14 @@ func (f *Filter) Dropped() uint64 {
 }
 
 type parsed struct {
-	proto    uint8
-	src, dst netip.AddrPort
-	syn, ack bool
-	icmpType uint8
-	icmpID   uint16
-	ok       bool
+	proto         uint8
+	src, dst      netip.AddrPort
+	syn, ack      bool
+	fin, rst      bool
+	icmpType      uint8
+	icmpID        uint16
+	ok            bool
+	isEchoRequest bool
 }
 
 func parse(p []byte) parsed {
@@ -109,7 +166,8 @@ func parse(p []byte) parsed {
 		}
 		r.src = netip.AddrPortFrom(r.src.Addr(), binary.BigEndian.Uint16(l4[0:2]))
 		r.dst = netip.AddrPortFrom(r.dst.Addr(), binary.BigEndian.Uint16(l4[2:4]))
-		r.syn, r.ack = l4[13]&0x02 != 0, l4[13]&0x10 != 0
+		fl := l4[13]
+		r.fin, r.syn, r.rst, r.ack = fl&0x01 != 0, fl&0x02 != 0, fl&0x04 != 0, fl&0x10 != 0
 	case protoUDP:
 		if len(l4) < 8 {
 			return r
@@ -121,6 +179,7 @@ func parse(p []byte) parsed {
 			return r
 		}
 		r.icmpType, r.icmpID = l4[0], binary.BigEndian.Uint16(l4[4:6])
+		r.isEchoRequest = r.proto == protoICMP && r.icmpType == 8 || r.proto == protoICMPv6 && r.icmpType == 128
 		// Track echo flows by identifier in the port slot.
 		r.src = netip.AddrPortFrom(r.src.Addr(), r.icmpID)
 		r.dst = netip.AddrPortFrom(r.dst.Addr(), r.icmpID)
@@ -129,10 +188,6 @@ func parse(p []byte) parsed {
 	}
 	r.ok = true
 	return r
-}
-
-func isEchoRequest(p parsed) bool {
-	return p.proto == protoICMP && p.icmpType == 8 || p.proto == protoICMPv6 && p.icmpType == 128
 }
 
 func timeout(proto uint8) time.Duration {
@@ -145,7 +200,8 @@ func timeout(proto uint8) time.Duration {
 	return icmpTimeout
 }
 
-// Outbound records a packet this node sends, so replies are admitted.
+// Outbound records a packet this node sends, so replies are admitted. Only
+// this node's packets extend a flow's lifetime.
 func (f *Filter) Outbound(pkt []byte) {
 	p := parse(pkt)
 	if !p.ok {
@@ -153,31 +209,29 @@ func (f *Filter) Outbound(pkt []byte) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.track(flowKey{p.proto, p.dst, p.src})
-}
-
-func (f *Filter) track(k flowKey) {
-	if len(f.flows) >= maxFlows {
-		f.gc()
+	k := flowKey{p.proto, p.dst, p.src}
+	fl := f.lookup(k)
+	if fl != nil && fl.revoked {
+		f.touch(fl, false) // keep the tombstone while we keep sending
+		return
 	}
-	f.flows[k] = f.now().Add(timeout(k.proto))
-}
-
-func (f *Filter) gc() {
-	now := f.now()
-	for k, exp := range f.flows {
-		if now.After(exp) {
-			delete(f.flows, k)
-		}
-	}
-	if len(f.flows) >= maxFlows { // still full: shed arbitrary entries
-		for k := range f.flows {
-			delete(f.flows, k)
-			if len(f.flows) < maxFlows*3/4 {
-				break
+	if p.proto == protoTCP {
+		switch {
+		case p.rst:
+			if fl != nil {
+				f.remove(fl)
 			}
+			return
+		case fl == nil && (p.fin || !p.syn || p.ack):
+			// Only an opening SYN starts tracking an outbound TCP flow.
+			// (A reply to a dropped inbound packet must not open a hole.)
+			return
 		}
 	}
+	if fl == nil {
+		fl = f.add(k, false)
+	}
+	f.touch(fl, p.fin)
 }
 
 // Inbound decides whether a decrypted packet may reach the OS.
@@ -185,17 +239,40 @@ func (f *Filter) Inbound(pkt []byte) bool {
 	p := parse(pkt)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !p.ok {
+	if !p.ok || !slices.Contains(f.local, p.dst.Addr()) {
 		f.dropped++
 		return false
 	}
 	k := flowKey{p.proto, p.src, p.dst}
-	if exp, ok := f.flows[k]; ok && f.now().Before(exp) {
-		f.flows[k] = f.now().Add(timeout(p.proto))
+	fl := f.lookup(k)
+	opening := p.proto == protoTCP && p.syn && !p.ack
+	switch {
+	case fl != nil && fl.inbound && (opening || fl.revoked):
+		// A new connection on a tracked tuple is still a new connection:
+		// it needs the rules, not the old entry. A revoked flow passes
+		// only a fresh, allowed opening.
+		if !f.newAllowed(p) {
+			if !fl.revoked {
+				f.remove(fl)
+			}
+			f.dropped++
+			return false
+		}
+		fl.closing, fl.revoked = false, false
+		fl.exp = time.Time{}
+		f.touch(fl, false)
 		return true
-	}
-	if f.newAllowed(p) {
-		f.track(k)
+	case fl != nil:
+		if p.proto == protoTCP && p.rst {
+			f.remove(fl)
+		} else if p.proto == protoTCP && p.fin && !fl.closing {
+			fl.closing = true
+			fl.exp = f.now().Add(closingTimeout)
+		}
+		// The remote side alone doesn't extend the entry.
+		return true
+	case f.newAllowed(p):
+		f.touch(f.add(k, true), false)
 		return true
 	}
 	f.dropped++
@@ -203,22 +280,121 @@ func (f *Filter) Inbound(pkt []byte) bool {
 }
 
 func (f *Filter) newAllowed(p parsed) bool {
-	if p.proto == protoTCP && (!p.syn || p.ack) {
+	if p.proto == protoTCP && (!p.syn || p.ack || p.rst || p.fin) {
 		return false // not a connection opening
 	}
-	proto := map[uint8]string{protoTCP: "tcp", protoUDP: "udp"}[p.proto]
-	for _, r := range f.rules {
-		if !containsAddr(r.Sources, p.src.Addr()) {
+	if (p.proto == protoICMP || p.proto == protoICMPv6) && !p.isEchoRequest {
+		return false
+	}
+	return Allows(f.rules, p.proto, p.src.Addr(), p.dst.Port())
+}
+
+// Allows reports whether rules admit a new inbound connection from src:
+// TCP or UDP to dstPort, or (for ICMP and ICMPv6) an echo request, which
+// any rule for the source allows. The kernel datapath uses it to judge
+// existing conntrack entries the same way.
+func Allows(rules []api.InboundRule, proto uint8, src netip.Addr, dstPort uint16) bool {
+	name := map[uint8]string{protoTCP: "tcp", protoUDP: "udp"}[proto]
+	for _, r := range rules {
+		if !containsAddr(r.Sources, src) {
 			continue
 		}
-		if isEchoRequest(p) {
+		if proto == protoICMP || proto == protoICMPv6 {
 			return true
 		}
-		if proto != "" && portAllowed(r.Ports, proto, p.dst.Port()) {
+		if name != "" && portAllowed(r.Ports, name, dstPort) {
 			return true
 		}
 	}
 	return false
+}
+
+// ---- flow table ----
+
+// lookup returns the live flow for k, removing it if it has expired.
+func (f *Filter) lookup(k flowKey) *flow {
+	fl := f.flows[k]
+	if fl != nil && !f.now().Before(fl.exp) {
+		f.remove(fl)
+		return nil
+	}
+	return fl
+}
+
+// add creates a flow, evicting if the peer or the table is full: first
+// the peer's own least recently used flow, else expired entries, else the
+// least recently used flow of the peer holding the most.
+func (f *Filter) add(k flowKey, inbound bool) *flow {
+	peer := k.remote.Addr()
+	l := f.peers[peer]
+	if l == nil {
+		l = list.New()
+		f.peers[peer] = l
+	}
+	if l.Len() >= maxFlowsPerPeer {
+		f.remove(l.Front().Value.(*flow))
+	}
+	if len(f.flows) >= maxFlows {
+		if now := f.now(); now.Sub(f.lastGC) > time.Second {
+			f.lastGC = now
+			f.gc()
+		}
+	}
+	if len(f.flows) >= maxFlows {
+		var big *list.List
+		for _, pl := range f.peers {
+			if big == nil || pl.Len() > big.Len() {
+				big = pl
+			}
+		}
+		f.remove(big.Front().Value.(*flow))
+	}
+	if f.peers[peer] == nil { // removed above as the peer's last flow
+		f.peers[peer] = l
+	}
+	fl := &flow{key: k, inbound: inbound}
+	fl.elem = l.PushBack(fl)
+	f.flows[k] = fl
+	return fl
+}
+
+// touch extends a flow after one of this node's packets (fin: it is
+// closing) and marks it most recently used.
+func (f *Filter) touch(fl *flow, fin bool) {
+	if fin {
+		fl.closing = true
+	}
+	d := timeout(fl.key.proto)
+	if fl.closing {
+		d = closingTimeout
+	}
+	if exp := f.now().Add(d); !fl.closing || exp.Before(fl.exp) || fl.exp.IsZero() {
+		fl.exp = exp
+	}
+	f.peers[fl.key.remote.Addr()].MoveToBack(fl.elem)
+}
+
+func (f *Filter) remove(fl *flow) {
+	if f.flows[fl.key] != fl {
+		return
+	}
+	delete(f.flows, fl.key)
+	peer := fl.key.remote.Addr()
+	if l := f.peers[peer]; l != nil {
+		l.Remove(fl.elem)
+		if l.Len() == 0 {
+			delete(f.peers, peer)
+		}
+	}
+}
+
+func (f *Filter) gc() {
+	now := f.now()
+	for _, fl := range f.flows {
+		if !now.Before(fl.exp) {
+			f.remove(fl)
+		}
+	}
 }
 
 func containsAddr(ps []netip.Prefix, a netip.Addr) bool {

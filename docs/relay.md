@@ -69,7 +69,9 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
     the counter against a 1024-frame sliding window (like WireGuard's), so captured frames can't be
     replayed from any address. Only a Bind/Keepalive with a counter above the one that set the
     binding moves it. Deliveries go to the destination's bound UDP address if fresh (< 60 s since
-    its last keepalive), else over its TLS stream.
+    its last keepalive), else over its TLS stream. Over UDP, Deliver and Status are authenticated
+    for the receiving node: `counter | … | MAC` with that node's session key (which only it and
+    the relay know) and the relay's per-session counter; on the TLS stream they carry neither.
   - Responses: forward silently on success; `Status(LimitReached, resume_at)`,
     `Status(NotRegistered)`, `Status(Denied)` to an authenticated frame (rate limited per node,
     never larger than the frame), `Status(BadSession)` on the TLS stream only. **Frames that fail
@@ -92,8 +94,14 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
   datapath) or the PQ socket (kernel datapath); two relays on different hosts classify the NAT
   (same mapping = endpoint-independent, different = symmetric). Reported in `SyncRequest.Mapped`
   and `NAT`.
+- Relay frames over UDP: Deliver and Status from a relay's address are accepted only with a valid
+  MAC under the current session key and a fresh counter (sliding window); anything else is
+  dropped. Deliveries whose source key isn't a current WireGuard peer are dropped too (the daemon
+  passes the predicate), so neither the userspace datapath nor the kernel forwarder creates
+  state (sockets, virtual addresses) for unknown keys.
 - Path per peer: direct (LAN → mapping → punched) if a handshake completes within ~5 s; else
-  relays by priority, then RTT, then name; LimitReached → mark exhausted until resume_at;
+  relays by priority, then RTT, then name; LimitReached → mark exhausted until resume_at (at most
+  25 h from now, whatever the relay says);
   NotRegistered/unreachable → next; re-check the lowest-priority relay every 60 s; keep probing
   direct and switch without resetting WireGuard sessions.
   - Userspace datapath: `client/magicsock` owns the WireGuard socket: WireGuard, relay frames,

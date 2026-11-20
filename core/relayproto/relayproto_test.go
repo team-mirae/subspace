@@ -65,16 +65,38 @@ func TestRoundTrips(t *testing.T) {
 		t.Fatal("echo reply larger than the request")
 	}
 
-	src, ch, p, err := ParseDeliver(Deliver(dst, ChannelWG, payload))
-	if err != nil || src != dst || ch != ChannelWG || !bytes.Equal(p, payload) {
-		t.Fatal("deliver")
+	for _, k := range [][]byte{nil, key} {
+		ctr, src, ch, p, err := ParseDeliver(Deliver(k, 9, dst, ChannelWG, payload), k)
+		if err != nil || src != dst || ch != ChannelWG || !bytes.Equal(p, payload) || (k != nil && ctr != 9) {
+			t.Fatal("deliver", k != nil, err)
+		}
 	}
 	at := time.Date(2026, 11, 21, 15, 0, 0, 0, time.UTC)
-	if c, d, r, err := ParseStatus(Status(StatusLimitReached, dst, at)); err != nil || c != StatusLimitReached || d != dst || !r.Equal(at) {
-		t.Fatal("status")
+	for _, k := range [][]byte{nil, key} {
+		ctr, c, d, r, err := ParseStatus(Status(k, 3, StatusLimitReached, dst, at), k)
+		if err != nil || c != StatusLimitReached || d != dst || !r.Equal(at) || (k != nil && ctr != 3) {
+			t.Fatal("status", k != nil, err)
+		}
 	}
-	if _, _, r, _ := ParseStatus(Status(StatusDenied, dst, time.Time{})); !r.IsZero() {
+	if _, _, _, r, _ := ParseStatus(Status(nil, 0, StatusDenied, dst, time.Time{}), nil); !r.IsZero() {
 		t.Fatal("status without resume time")
+	}
+	// Relay → node frames over UDP: a spoof (no MAC, wrong key, tampered)
+	// is rejected.
+	other := []byte("another key......................")
+	if _, _, _, _, err := ParseDeliver(Deliver(nil, 0, dst, ChannelWG, payload), key); err == nil {
+		t.Fatal("unauthenticated deliver accepted over UDP")
+	}
+	if _, _, _, _, err := ParseDeliver(Deliver(other, 1, dst, ChannelWG, payload), key); err != ErrBadMAC {
+		t.Fatal("deliver with another key accepted", err)
+	}
+	st := Status(key, 1, StatusLimitReached, dst, at)
+	st[len(st)-MACLen-1] ^= 0x80 // push resume_at out
+	if _, _, _, _, err := ParseStatus(st, key); err != ErrBadMAC {
+		t.Fatal("tampered status accepted", err)
+	}
+	if _, _, _, _, err := ParseStatus(Status(nil, 0, StatusLimitReached, dst, at), key); err == nil {
+		t.Fatal("unauthenticated status accepted over UDP")
 	}
 	if fr, tid, _, err := ParsePunch(Punch(dst, tx)); err != nil || fr != dst || tid != tx {
 		t.Fatal("punch")
@@ -108,7 +130,7 @@ func TestMalformedRejected(t *testing.T) {
 		t.Error("oversized payload accepted")
 	}
 	for _, b := range [][]byte{Magic[:], append(Magic[:], TypeDeliver), append(Magic[:], TypeStatus, 1)} {
-		if _, _, _, err := ParseDeliver(b); err == nil {
+		if _, _, _, _, err := ParseDeliver(b, nil); err == nil {
 			t.Errorf("short deliver %v accepted", b)
 		}
 	}

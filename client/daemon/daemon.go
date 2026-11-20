@@ -1162,7 +1162,10 @@ func (s *session) setupRelays(sock *relaynet.Sock, self relaynet.Key) error {
 			case relayproto.ChannelPQ:
 				s.pq.Inject(payload, s.paths.Virtual(src, relaynet.VirtualPQPort))
 			}
-		}}
+		},
+		// Only current peers (findings #19): the relay can't make us open
+		// sockets or virtual addresses for arbitrary keys.
+		IsPeer: func(src [relayproto.KeyLen]byte) bool { return s.paths.Has(src) }}
 	if sock != nil {
 		cfg.SendUDP = sock.SendUDP
 	}

@@ -31,6 +31,8 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
+	"net/netip"
 	"sort"
 	"sync"
 	"time"
@@ -113,8 +115,13 @@ func unsealSigner(k *KEK, key *Key) (crypto.Signer, error) {
 }
 
 // NewRoot creates the root CA for a mesh domain. excluded lists names the
-// root must never cover (control_host, gate_domain).
-func NewRoot(k *KEK, id, meshDomain string, excluded []string, now time.Time) (*Key, error) {
+// root must never cover (control_host, gate_domain). IP name constraints
+// limit IP SANs to permittedIPs (the mesh CIDR); with none given, the root
+// can't cover any IP address. (Roots made before IP constraints existed
+// keep their DNS-only constraints, since a root can't change without
+// re-enrolling every node; their intermediates refuse IP SANs instead,
+// see NewIntermediate.)
+func NewRoot(k *KEK, id, meshDomain string, excluded []string, now time.Time, permittedIPs ...netip.Prefix) (*Key, error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -132,11 +139,28 @@ func NewRoot(k *KEK, id, meshDomain string, excluded []string, now time.Time) (*
 		PermittedDNSDomains:         []string{meshDomain},
 		ExcludedDNSDomains:          excluded,
 	}
+	if len(permittedIPs) > 0 {
+		for _, p := range permittedIPs {
+			tmpl.PermittedIPRanges = append(tmpl.PermittedIPRanges, ipNet(p))
+		}
+	} else {
+		tmpl.ExcludedIPRanges = allIPs()
+	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
 		return nil, err
 	}
 	return newX509Key(k, id, PurposeRoot, "", der, priv, now)
+}
+
+func ipNet(p netip.Prefix) *net.IPNet {
+	p = p.Masked()
+	return &net.IPNet{IP: p.Addr().AsSlice(), Mask: net.CIDRMask(p.Bits(), p.Addr().BitLen())}
+}
+
+// allIPs is every IPv4 and IPv6 address, for excluding IP SANs entirely.
+func allIPs() []*net.IPNet {
+	return []*net.IPNet{ipNet(netip.MustParsePrefix("0.0.0.0/0")), ipNet(netip.MustParsePrefix("::/0"))}
 }
 
 func newX509Key(k *KEK, id, purpose, tranche string, der []byte, priv *ecdsa.PrivateKey, now time.Time) (*Key, error) {
@@ -183,6 +207,9 @@ func NewIntermediate(k *KEK, root *Key, id, trancheID, zone string, now time.Tim
 		MaxPathLenZero:              true,
 		PermittedDNSDomainsCritical: true,
 		PermittedDNSDomains:         []string{zone},
+		// Leaves never carry IP SANs. This also covers deployments whose
+		// root predates IP constraints: intermediates rotate every 90 days.
+		ExcludedIPRanges: allIPs(),
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, rootCert, &priv.PublicKey, rootSigner)
 	if err != nil {

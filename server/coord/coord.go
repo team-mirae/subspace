@@ -89,7 +89,7 @@ func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, 
 // InitPKI creates the root CA, the coordinator identity key and the default
 // policy, in one commit, from a host shell (part of hyperspace init).
 func InitPKI(s *store.Store, actor store.Actor, kek *ca.KEK, d validate.Deployment, now time.Time) error {
-	root, err := ca.NewRoot(kek, db.NewID(), d.MeshDomain, []string{d.ControlHost, d.GateDomain}, now)
+	root, err := ca.NewRoot(kek, db.NewID(), d.MeshDomain, []string{d.ControlHost, d.GateDomain}, now, d.MeshCIDR...)
 	if err != nil {
 		return err
 	}

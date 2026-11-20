@@ -516,6 +516,11 @@ var commands = map[string]command{
 	"ca status": {usage: "", run: func(e *env, _ *flag.FlagSet, _ []string) error {
 		root, _ := e.c.CA.Root()
 		e.printf("root CA: %s, expires %s, constrained to %v (excluded %v)\n", root.Subject.CommonName, root.NotAfter.Format("2006-01-02"), root.PermittedDNSDomains, root.ExcludedDNSDomains)
+		if len(root.PermittedIPRanges)+len(root.ExcludedIPRanges) > 0 {
+			e.printf("root CA IP constraints: permitted %v, excluded %v\n", root.PermittedIPRanges, root.ExcludedIPRanges)
+		} else {
+			e.printf("root CA IP constraints: none (made before they existed; intermediates refuse IP SANs)\n")
+		}
 		exp := e.c.CA.IntermediateExpiry()
 		var rows [][]string
 		e.c.Store.View(func(v *store.View) error {

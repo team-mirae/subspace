@@ -13,8 +13,9 @@ for target in linux/amd64 linux/arm64 darwin/arm64; do
 	os=${target%/*} arch=${target#*/}
 	out=dist/${os}_${arch}
 	mkdir -p "$out"
-	for cmd in client/cmd/subspace server/cmd/hyperspace; do
-		[ "$os" = darwin ] && [ "$cmd" = server/cmd/hyperspace ] && continue # coordinator is Linux-only
+	for cmd in client/cmd/subspace server/cmd/hyperspace relay/cmd/relay; do
+		# coordinator and relay are Linux-only
+		[ "$os" = darwin ] && [ "$cmd" != client/cmd/subspace ] && continue
 		CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -buildvcs=false \
 			-ldflags "-s -w -X github.com/team-mirae/subspace/core.Version=$version" \
 			-o "$out/$(basename $cmd)" "./$cmd"

@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/validate"
@@ -33,7 +34,19 @@ var (
 	Nodes       *store.Table[model.Node]
 	Pinholes    *store.Table[model.Pinhole]
 	Routes      *store.Table[model.Route]
+	RegLinks    *store.Table[RegistrationLink]
 )
+
+// RegistrationLink is a one-time link for registering a hardware key
+// (spec §3a). Only a hash of the token is stored, so a copy of the store
+// doesn't yield usable links.
+type RegistrationLink struct {
+	ID        string    `json:"id"` // hex SHA-256 of the token
+	UserID    string    `json:"user_id"`
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+	UsedAt    time.Time `json:"used_at,omitzero"`
+}
 
 // ConfigRow holds the deployment variables written at init (spec §0).
 type ConfigRow struct {
@@ -209,6 +222,30 @@ func init() {
 			{Name: "created_by", Table: "user", IDs: func(p *model.Pinhole) []string { return one(p.CreatedBy) }},
 		},
 		Check: checkPinhole,
+	})
+
+	RegLinks = store.Define(s, &store.Table[RegistrationLink]{
+		Name: "reglink",
+		ID:   func(l *RegistrationLink) string { return l.ID },
+		Validate: func(l *RegistrationLink) error {
+			if len(l.ID) != 64 || !l.ExpiresAt.After(l.CreatedAt) {
+				return errors.New("registration link needs a token hash and a future expiry")
+			}
+			return nil
+		},
+		Refs: []store.Ref[RegistrationLink]{
+			{Name: "user", Table: "user", IDs: func(l *RegistrationLink) []string { return one(l.UserID) }},
+		},
+		Check: func(_ store.Reader, old, new *RegistrationLink) error {
+			if old != nil && (!old.UsedAt.IsZero() || old.UserID != new.UserID || !old.ExpiresAt.Equal(new.ExpiresAt)) {
+				return errors.New("a registration link can only be marked used, once")
+			}
+			return nil
+		},
+		// The token hash is not secret, but keep audit rows minimal.
+		Redact: func(l *RegistrationLink) any {
+			return map[string]any{"user_id": l.UserID, "expires_at": l.ExpiresAt, "used": !l.UsedAt.IsZero()}
+		},
 	})
 
 	Routes = store.Define(s, &store.Table[model.Route]{

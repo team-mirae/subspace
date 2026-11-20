@@ -104,18 +104,22 @@ const (
 
 // Credential is a registered WebAuthn hardware key.
 type Credential struct {
-	ID           string    `json:"id"`
-	UserID       string    `json:"user_id"`
-	RPID         string    `json:"rp_id"`
-	CredentialID []byte    `json:"credential_id"`
-	COSEAlg      int       `json:"cose_alg"`
-	PublicKey    []byte    `json:"public_key"` // COSE_Key
-	AAGUID       []byte    `json:"aaguid,omitempty"`
-	SignCount    uint32    `json:"sign_count"`
-	Nickname     string    `json:"nickname,omitempty"`
-	Status       string    `json:"status"`
-	CreatedAt    time.Time `json:"created_at"`
-	LastUsedAt   time.Time `json:"last_used_at,omitzero"`
+	ID           string `json:"id"`
+	UserID       string `json:"user_id"`
+	RPID         string `json:"rp_id"`
+	CredentialID []byte `json:"credential_id"`
+	COSEAlg      int    `json:"cose_alg"`
+	PublicKey    []byte `json:"public_key"` // COSE_Key
+	AAGUID       []byte `json:"aaguid,omitempty"`
+	SignCount    uint32 `json:"sign_count"`
+	Nickname     string `json:"nickname,omitempty"`
+	Status       string `json:"status"`
+	// Flagged holds a reason when the credential is suspect (e.g. its
+	// signature counter went backwards, a possible clone). A flagged
+	// credential can't sign in until an admin clears or revokes it.
+	Flagged    string    `json:"flagged,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastUsedAt time.Time `json:"last_used_at,omitzero"`
 }
 
 // PQ reports whether the credential uses a post-quantum algorithm. It is
@@ -138,6 +142,9 @@ func (c *Credential) Validate() error {
 	}
 	if !IsPQAlg(c.COSEAlg) && c.COSEAlg != COSEAlgES256 && c.COSEAlg != COSEAlgEdDSA {
 		return fmt.Errorf("cose_alg %d is not accepted", c.COSEAlg)
+	}
+	if c.RPID == "localhost" { // hyperspace serve --dev
+		return nil
 	}
 	return validate.Domain(c.RPID)
 }

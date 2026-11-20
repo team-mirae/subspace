@@ -1,0 +1,28 @@
+{{define "head"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} · hyperspace</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<main>
+<header><span class="mark">hyperspace</span><span class="sub">subspace control plane</span></header>
+{{end}}
+
+{{define "sunset"}}
+{{if .Sunset.Passed}}
+<p class="banner danger" role="alert">The classical security-key sunset passed on {{.Sunset.Sunset}}. Only post-quantum keys are accepted.</p>
+{{else if .WarnPQ}}
+<p class="banner warn" role="alert" data-testid="pq-warning">Classical security keys stop working in {{.Sunset.DaysLeft}} day{{if ne .Sunset.DaysLeft 1}}s{{end}} (after {{.Sunset.Sunset}} UTC). Register a post-quantum key before then.</p>
+{{end}}
+{{end}}
+
+{{define "foot"}}
+<footer>Classical key sunset: <span data-testid="sunset-date">{{.Sunset.Sunset}}</span> UTC · <span data-testid="days-left">{{.Sunset.DaysLeft}}</span> days left</footer>
+</main>
+</body>
+</html>
+{{end}}

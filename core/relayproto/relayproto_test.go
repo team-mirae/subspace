@@ -4,6 +4,8 @@ package relayproto
 
 import (
 	"bytes"
+	"crypto/ecdh"
+	"crypto/rand"
 	"net/netip"
 	"testing"
 	"time"
@@ -98,11 +100,20 @@ func TestRoundTrips(t *testing.T) {
 	if _, _, _, _, err := ParseStatus(Status(nil, 0, StatusLimitReached, dst, at), key); err == nil {
 		t.Fatal("unauthenticated status accepted over UDP")
 	}
-	if fr, tid, _, err := ParsePunch(Punch(dst, tx)); err != nil || fr != dst || tid != tx {
+	if fr, tid, err := ParsePunch(Punch(key, dst, tx)); err != nil || fr != dst || tid != tx || !CheckMAC(key, Punch(key, dst, tx)) {
 		t.Fatal("punch")
 	}
-	if _, _, o, err := ParsePunch(PunchAck(dst, tx, obs)); err != nil || o != obs {
-		t.Fatal("punch ack")
+	for _, o := range []netip.AddrPort{obs, o6} {
+		ack := PunchAck(key, tx, o)
+		if tid, got, err := ParsePunchAck(ack); err != nil || got != o || tid != tx || !CheckMAC(key, ack) {
+			t.Fatal("punch ack", err)
+		}
+		if len(ack) > len(Punch(key, dst, tx)) {
+			t.Fatal("punch ack larger than the probe")
+		}
+		if bytes.Contains(ack, dst[:]) {
+			t.Fatal("punch ack carries a key")
+		}
 	}
 }
 
@@ -172,5 +183,35 @@ func TestReplay(t *testing.T) {
 	}
 	if w.Last() != 10_000+3*replayBits-1 {
 		t.Fatal("last", w.Last())
+	}
+}
+
+func x25519(t *testing.T) (priv, pub [KeyLen]byte) {
+	k, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(priv[:], k.Bytes())
+	copy(pub[:], k.PublicKey().Bytes())
+	return priv, pub
+}
+
+// Both peers derive the same punch key; a third party can't.
+func TestPunchKey(t *testing.T) {
+	aPriv, aPub := x25519(t)
+	bPriv, bPub := x25519(t)
+	_, cPub := x25519(t)
+	ka, err1 := PunchKey(aPriv, aPub, bPub)
+	kb, err2 := PunchKey(bPriv, bPub, aPub)
+	kc, err3 := PunchKey(aPriv, aPub, cPub)
+	if err1 != nil || err2 != nil || err3 != nil || !bytes.Equal(ka, kb) || len(ka) != 32 || bytes.Equal(ka, kc) {
+		t.Fatalf("punch keys: %v %v %v", err1, err2, err3)
+	}
+	var tx [TxIDLen]byte
+	if CheckMAC(kc, Punch(ka, aPub, tx)) {
+		t.Fatal("punch for another pair accepted")
+	}
+	if _, err := PunchKey(aPriv, aPub, [KeyLen]byte{}); err == nil {
+		t.Fatal("low-order peer key accepted")
 	}
 }

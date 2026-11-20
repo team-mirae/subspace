@@ -110,6 +110,13 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
   direct and switch without resetting WireGuard sessions.
   - Userspace datapath: `client/magicsock` owns the WireGuard socket: WireGuard, relay frames,
     echo and punch probes share it (demux on relayproto magic).
+  - Punch probes are authenticated: `Punch = sender key | txid | MAC`, `PunchAck = txid | observed
+    address | MAC`, MAC key = HKDF(X25519(our WG key, peer WG key), both keys sorted,
+    "subspace-punch"). A node answers only a Punch whose sender is a current peer and whose MAC
+    is valid; the answer names no key and is never larger than the probe, so scanners learn
+    nothing (not even the WireGuard key). A PunchAck counts only for our own txid, from the
+    address probed, with the probed peer's MAC. v0.2.1 nodes' unauthenticated probes (wire
+    version SR1) are ignored; punching is an optimisation, relays still work.
   - Kernel datapath: relayed peer → kernel endpoint `127.0.0.1:<forwarder port>`; the forwarder
     wraps/unwraps relay frames. Direct: candidates incl. peer-observed mappings; WireGuard's own
     handshake retries act as simultaneous-open probes.

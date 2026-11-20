@@ -245,7 +245,7 @@ func (d *Daemon) newSession() (*session, error) {
 	var sock *relaynet.Sock
 	dp, err := datapath.Open(datapath.Options{Port: d.cfg.Port, Private: d.st.WGKey(), ForceUserspace: d.cfg.ForceUserspace, Log: d.log,
 		WrapConn: func(u *net.UDPConn) wgdev.PacketConn {
-			sock = relaynet.NewSock(u, self)
+			sock = relaynet.NewSock(u, d.st.WGKey())
 			return sock
 		}})
 	if err != nil {

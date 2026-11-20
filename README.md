@@ -8,7 +8,7 @@ A clean-room mesh VPN: WireGuard with a post-quantum PSK layer, a built-in inter
 | `hyperspace` | `server/cmd/hyperspace` | Coordinator CLI + control server |
 | `zeropoint` | `zeropoint/cmd/zeropoint` | Inbound gate for published routes |
 
-Status: milestone 0 (scaffold). Nothing works yet.
+Status: milestones 0-3 done (crypto, WireGuard engine, store and data model, hardware-key sign-in).
 
 - Spec: [`docs/spec.md`](docs/spec.md)
 - Plan: [`docs/plan.md`](docs/plan.md)
@@ -19,7 +19,19 @@ Status: milestone 0 (scaffold). Nothing works yet.
 - `core/` is shared; `client/`, `server/` and `zeropoint/` import only `core/`, never each other.
 - Every `.go` file starts with `// SPDX-License-Identifier: BSD-2-Clause`.
 
-`./scripts/check.sh` enforces all three; CI runs it on every push.
+`./scripts/check.sh` enforces all three.
+
+## Tests
+
+Tests run locally (GitHub Actions is manual-only for now):
+
+```sh
+scripts/test.sh quick    # policy, vet, unit tests, wireguard-go interop        (~30s)
+scripts/test.sh full     # + race, fuzzing, kernel WireGuard (Docker), browser e2e  (~90s)
+scripts/test.sh remote   # cross-compiled tests on mini-companion (AL2023 arm64,
+                         #   incl. native kernel WireGuard) and public (Rocky x86_64)
+scripts/test.sh all      # full + remote
+```
 
 ## Build
 

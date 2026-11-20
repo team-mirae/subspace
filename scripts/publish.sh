@@ -39,7 +39,7 @@ go run ./scripts/releasetool verify "$out"
 
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 ssh-keygen -q -t ed25519 -N '' -f "$work/k"
-tar -C dist/release -czf "$work/release.tgz" "$version"
+COPYFILE_DISABLE=1 tar --no-xattrs -C dist/release -czf "$work/release.tgz" "$version"
 aws ec2-instance-connect send-ssh-public-key --region $region --instance-id "$instance" \
 	--instance-os-user ec2-user --ssh-public-key "file://$work/k.pub" --output text >/dev/null
 proxy="aws ec2-instance-connect open-tunnel --region $region --instance-id $instance"

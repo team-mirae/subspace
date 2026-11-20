@@ -206,15 +206,16 @@ hs route add web -to n2:8443 -https -access public -paths /allowed -methods GET 
 hs route list | sed 's/^/  /'
 docker exec ss$rid-n4 /w/meshtool gencert web.zeropoint.test /tmp/zp.pem /tmp/zp.key
 docker cp ss$rid-n4:/tmp/zp.pem "$work/zp.pem"
-asuser() { u=$1; n=$2; shift 2; docker exec ss$rid-$n setpriv --reuid "$u" --regid "$(docker exec ss$rid-$n id -g "$u")" --init-groups "$@"; }
-asuser zp n4 /w/zeropoint routes >/dev/null || fail "zeropoint's user can't fetch routes over the gate socket"
-asuser zp n4 /w/subspace status -socket /tmp/ss.sock >/dev/null 2>&1 && fail "zeropoint's user can use the CLI socket"
+# asuser USER NODE CMD...: run CMD as an unprivileged user (stdin passed through).
+asuser() { u=$1; n=$2; shift 2; docker exec -i ss$rid-$n setpriv --reuid "$u" --regid "$(docker exec ss$rid-$n id -g "$u" </dev/null)" --init-groups "$@"; }
+asuser zp n4 /w/zeropoint routes >/dev/null </dev/null || fail "zeropoint's user can't fetch routes over the gate socket"
+asuser zp n4 /w/subspace status -socket /tmp/ss.sock >/dev/null 2>&1 </dev/null && fail "zeropoint's user can use the CLI socket"
 echo '{"cmd":"status"}' | asuser zp n4 nc -NU /var/run/subspace-gate.sock | grep -q 'only answers gate' || fail "gate socket answered status"
 echo "ok  zeropoint's user: routes over the gate socket, nothing else"
-asuser member n4 /w/subspace status -socket /tmp/ss.sock >/dev/null || fail "subspace group member can't read status"
-out=$(asuser member n4 /w/subspace logout -socket /tmp/ss.sock 2>&1) && fail "group member could log out: $out"
+asuser member n4 /w/subspace status -socket /tmp/ss.sock >/dev/null </dev/null || fail "subspace group member can't read status"
+out=$(asuser member n4 /w/subspace logout -socket /tmp/ss.sock 2>&1 </dev/null) && fail "group member could log out: $out"
 echo "$out" | grep -q 'needs root' || fail "group member logout: $out"
-out=$(asuser member n4 /w/subspace up -socket /tmp/ss.sock --server https://evil.test --tranche gate 2>&1) && fail "group member could re-enroll: $out"
+out=$(asuser member n4 /w/subspace up -socket /tmp/ss.sock --server https://evil.test --tranche gate 2>&1 </dev/null) && fail "group member could re-enroll: $out"
 echo "ok  subspace group member: status yes; logout and up --server need root"
 docker exec -d ss$rid-n4 sh -c '/w/zeropoint serve -listen :443 -http-listen "" -tls-cert /tmp/zp.pem -tls-key /tmp/zp.key -refresh 2s >/tmp/zp.log 2>&1'
 n4docker=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ss$rid-n4)

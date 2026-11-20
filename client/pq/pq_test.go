@@ -323,3 +323,79 @@ func TestKeyChangeFailsClosed(t *testing.T) {
 		t.Fatal("old PSK kept after the static key changed")
 	}
 }
+
+// managerWithIdentity is manager() with Init authentication enabled.
+func managerWithIdentity(t *testing.T) (*Manager, *pqpsk.Static, *sink, wireguard.PrivateKey) {
+	k, _ := wireguard.GeneratePrivateKey(nil)
+	st, _ := pqpsk.GenerateStatic(k.Public())
+	s := &sink{psks: map[wireguard.PublicKey][]wireguard.PresharedKey{}}
+	m, err := newManager(st, netip.MustParseAddrPort("127.0.0.1:0"), s.install, nil, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	if err := m.SetIdentity(k); err != nil {
+		t.Fatal(err)
+	}
+	return m, st, s, k
+}
+
+// Findings #25: Inits are authenticated before any ML-KEM work.
+func TestAuthenticatedInits(t *testing.T) {
+	a, sa, ka, _ := managerWithIdentity(t)
+	b, sb, kb, _ := managerWithIdentity(t)
+	a.SetPeers([]Peer{{WG: sb.WG, SPK: sb.Public(), Endpoints: []netip.AddrPort{ep(b)}, AuthInit: true}})
+	b.SetPeers([]Peer{{WG: sa.WG, SPK: sa.Public(), Endpoints: []netip.AddrPort{ep(a)}, AuthInit: true}})
+	waitFor(t, func() bool {
+		pa, na := ka.last(sb.WG)
+		pb, nb := kb.last(sa.WG)
+		return na > 0 && nb > 0 && pa == pb
+	})
+
+	// A fresh responder r that requires authentication from i.
+	r, sr, kr, _ := managerWithIdentity(t)
+	i, si, _, _ := managerWithIdentity(t)
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), AuthInit: true}})
+	attacker := newCapture(t)
+	// An unauthenticated Init2 claiming to be i: refused (it would be a
+	// replay or a forgery by anyone holding r's ML-KEM key).
+	init, _, _ := si.Initiate2(sr.WG, sr.Public())
+	sendTo(t, attacker.conn, ep(r), init)
+	// A properly sealed Init from i, then the same bytes replayed.
+	i.mu.Lock()
+	key := i.initKey(sr.WG)
+	i.mu.Unlock()
+	sealed := i.sealInit(key, init)
+	r.mu.Lock()
+	before := r.peers[si.WG].lastTS
+	r.mu.Unlock()
+	sendTo(t, attacker.conn, ep(r), sealed)
+	waitFor(t, func() bool { r.mu.Lock(); defer r.mu.Unlock(); return r.peers[si.WG].lastTS != before })
+	r.mu.Lock()
+	first := r.peers[si.WG].lastTS
+	r.mu.Unlock()
+	time.Sleep(1100 * time.Millisecond)
+	sendTo(t, attacker.conn, ep(r), sealed) // replay
+	time.Sleep(300 * time.Millisecond)
+	r.mu.Lock()
+	awaiting := len(r.peers[si.WG].awaiting)
+	r.mu.Unlock()
+	if awaiting != 1 {
+		t.Fatalf("replayed sealed Init was processed again (%d pending)", awaiting)
+	}
+	// A sealed Init with a bad MAC never reaches ML-KEM and doesn't touch
+	// the peer's rate limit.
+	bad := append([]byte(nil), sealed...)
+	bad[10] ^= 1
+	sendTo(t, attacker.conn, ep(r), bad)
+	time.Sleep(200 * time.Millisecond)
+	r.mu.Lock()
+	ts := r.peers[si.WG].lastTS
+	r.mu.Unlock()
+	if ts != first {
+		t.Fatal("a forged sealed Init updated the peer's state")
+	}
+	if _, n := kr.last(si.WG); n != 0 {
+		t.Fatal("responder installed a PSK without InitConf")
+	}
+}

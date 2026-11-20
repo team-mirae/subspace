@@ -240,6 +240,12 @@ func (d *Daemon) newSession() (*session, error) {
 		dp.Close()
 		return nil, fmt.Errorf("PQ exchange port: %w", err)
 	}
+	if err := s.pq.SetIdentity(d.st.WGKey()); err != nil {
+		cancel()
+		s.pq.Close()
+		dp.Close()
+		return nil, fmt.Errorf("PQ identity: %w", err)
+	}
 	if err := s.setupRelays(sock, self); err != nil {
 		cancel()
 		s.pq.Close()
@@ -349,6 +355,15 @@ func (s *session) syncLoop(ctx context.Context) {
 				s.setErr("received a network map not signed by the pinned coordinator key; ignoring it")
 				continue
 			}
+			// Never go back: a correctly signed but older map (a replay
+			// within its lease) could undo a quarantine or revocation.
+			s.mu.Lock()
+			older := s.netmap != nil && m.Issued.Before(s.netmap.Issued)
+			s.mu.Unlock()
+			if older {
+				s.setErr("received a network map older than the current one; ignoring it")
+				continue
+			}
 			s.apply(m)
 			s.d.mu.Lock()
 			s.d.st.NetMap = sm
@@ -439,7 +454,9 @@ func (s *session) apply(m *api.NetMap) {
 			// v0.2.0+ (or a dev build); unknown and older get v1, which every
 			// client speaks (it's what a pre-v0.2.0 peer understands).
 			legacy := !(p.ClientVersion == "dev" || release.Compare(p.ClientVersion, "v0.2.0") >= 0)
-			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, Endpoints: eps, Legacy: legacy})
+			// Authenticated Inits (findings #25) with peers on v0.3.0+.
+			authInit := p.ClientVersion == "dev" || release.Compare(p.ClientVersion, "v0.3.0") >= 0
+			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, Endpoints: eps, Legacy: legacy, AuthInit: authInit})
 		}
 	}
 	for k := range s.psks {

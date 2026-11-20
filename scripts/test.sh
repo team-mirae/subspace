@@ -30,6 +30,18 @@ export CGO_ENABLED=0
 log() { printf '\n=== %s\n' "$*"; }
 pass=""
 note() { pass="$pass\n  ok  $*"; }
+# filtered PATTERN CMD...: run CMD, show only the lines matching PATTERN, and
+# fail the whole run if CMD fails (sh has no pipefail, so no plain pipes).
+filtered() {
+	pat=$1; shift
+	out_f=$(mktemp)
+	if "$@" >"$out_f" 2>&1; then
+		grep -E "$pat" "$out_f" || true; rm -f "$out_f"
+	else
+		grep -E "$pat" "$out_f" || true; echo "--- last 40 lines"; tail -40 "$out_f"; rm -f "$out_f"
+		echo "FAIL: $*"; exit 1
+	fi
+}
 
 quick() {
 	log "policy checks"
@@ -85,19 +97,19 @@ full() {
 	note "race detector"
 	fuzz
 	log "kernel WireGuard interop (Docker, $(docker info --format '{{.KernelVersion}}' 2>/dev/null))"
-	core/xref/interop/docker.sh 2>&1 | grep -E '^==|PASS|FAIL|kernel interop'
+	filtered '^==|PASS|FAIL|kernel interop' core/xref/interop/docker.sh
 	note "kernel WireGuard interop (Docker)"
 	log "OpenSSH certificate interop (ssh-keygen + sshd in Docker)"
-	core/sshcert/testdata/interop.sh 2>&1 | grep -E 'PASS|FAIL|interop'
+	filtered 'PASS|FAIL|interop' core/sshcert/testdata/interop.sh
 	note "OpenSSH certificate interop (Docker)"
 	log "ACME against Pebble (Docker)"
-	core/acme/testdata/pebble.sh 2>&1 | grep -E '^(--- |ok|FAIL)'
+	filtered '^(--- |ok|FAIL)' core/acme/testdata/pebble.sh
 	note "ACME issuance against Pebble (TLS-ALPN-01, HTTP-01)"
 	log "netlink + nftables (privileged Docker)"
-	client/netlink/testdata/docker.sh 2>&1 | grep -E '^(--- FAIL|FAIL|ok|PASS)' | tail -3
+	filtered '^(--- FAIL|FAIL|ok|PASS)' client/netlink/testdata/docker.sh
 	note "netlink/nftables integration"
 	log "mesh: coordinator + 3 nodes (kernel and userspace) in Docker"
-	test/mesh/run.sh 2>&1 | grep -E '^(ok |FAIL|mesh:)'
+	filtered '^(ok |FAIL|mesh:)' test/mesh/run.sh
 	note "mesh end to end: enrollment, PQ PSKs, tranche ceiling, quarantine"
 	log "browser e2e (headless Chromium, virtual authenticator)"
 	server/web/e2e/run.sh

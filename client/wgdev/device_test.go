@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"net"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -210,4 +211,46 @@ func TestPeerRemoval(t *testing.T) {
 	p.b.SetPeers(nil) // B forgets A: A's packets are no longer accepted
 	p.ta.in <- udpPacket(ipA, ipB, []byte("2"))
 	expectNone(t, p.tb.out, 500*time.Millisecond)
+}
+
+// Finding 8: a burst of initiations gets cookie replies instead of
+// handshake work, and the device keeps working for real peers afterwards.
+func TestCookieUnderLoad(t *testing.T) {
+	p := newPair(t, wireguard.PresharedKey{}, wireguard.PresharedKey{}, nil)
+	attackerKey, _ := wireguard.GeneratePrivateKey(nil)
+	local, _ := wireguard.NewLocal(attackerKey)
+	hp := local.NewPeer(p.kb.Public())
+	sock, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:0")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+	dst := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), p.b.Port())
+	for i := 0; i < loadThreshold+20; i++ {
+		msg, err := hp.CreateInitiation(uint32(i + 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sock.WriteToUDPAddrPort(msg, dst)
+	}
+	sock.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 256)
+	cookies := 0
+	for {
+		n, _, err := sock.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			break
+		}
+		if n == wireguard.MessageCookieReplySize && buf[0] == wireguard.MessageCookieReplyType {
+			cookies++
+		}
+	}
+	if cookies == 0 {
+		t.Fatal("no cookie replies under load")
+	}
+	// After the load window, real traffic still flows.
+	time.Sleep(loadWindow + 100*time.Millisecond)
+	pkt := udpPacket(ipA, ipB, []byte("after the flood"))
+	p.ta.in <- pkt
+	expect(t, p.tb.out, pkt, 5*time.Second)
 }

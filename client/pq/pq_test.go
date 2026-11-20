@@ -3,6 +3,7 @@
 package pq
 
 import (
+	"net"
 	"net/netip"
 	"sync"
 	"testing"
@@ -135,5 +136,190 @@ func TestUnknownPeerIgnored(t *testing.T) {
 	}
 	if _, n := ka.last(sb.WG); n != 0 {
 		t.Fatal("a completed an exchange b refused")
+	}
+}
+
+// capture records every datagram sent to it.
+type capture struct {
+	conn *net.UDPConn
+	mu   sync.Mutex
+	got  [][]byte
+}
+
+func newCapture(t *testing.T) *capture {
+	c, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:0")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := &capture{conn: c}
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, _, err := c.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			cp.mu.Lock()
+			cp.got = append(cp.got, append([]byte(nil), buf[:n]...))
+			cp.mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() { c.Close() })
+	return cp
+}
+
+func (c *capture) addr() netip.AddrPort { return c.conn.LocalAddr().(*net.UDPAddr).AddrPort() }
+
+// frames splits msg into PQ frames as Manager.send does.
+func frames(msg []byte) [][]byte {
+	id := []byte{9, 9, 9, 9}
+	count := (len(msg) + fragPayload - 1) / fragPayload
+	var out [][]byte
+	for i := 0; i < count; i++ {
+		f := append([]byte{'S', 'Q', 1}, id...)
+		f = append(f, byte(i), byte(count))
+		out = append(out, append(f, msg[i*fragPayload:min((i+1)*fragPayload, len(msg))]...))
+	}
+	return out
+}
+
+func sendTo(t *testing.T, from *net.UDPConn, to netip.AddrPort, msg []byte) {
+	for _, f := range frames(msg) {
+		if _, err := from.WriteToUDPAddrPort(f, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Finding 1: a replayed (or forged) Init must not change the responder's
+// PSK: v2 installs only after the initiator's InitConf.
+func TestReplayedInitChangesNothing(t *testing.T) {
+	r, sr, kr := manager(t)
+	i, si, _ := manager(t)
+	_ = i
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public()}}) // no endpoints: r won't initiate
+	init, _, err := si.Initiate2(sr.WG, sr.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	attacker := newCapture(t)
+	for n := 0; n < 3; n++ {
+		sendTo(t, attacker.conn, ep(r), init) // replay, from anywhere
+		time.Sleep(1100 * time.Millisecond)   // past the per-peer limit
+	}
+	if _, n := kr.last(si.WG); n != 0 {
+		t.Fatalf("responder installed %d PSKs from a replayed Init", n)
+	}
+	if !r.Established(si.WG).IsZero() {
+		t.Fatal("replayed Init marked the peer established")
+	}
+	// The v1 Init is refused for a peer the map doesn't mark legacy.
+	v1, _, _ := si.Initiate(sr.WG, sr.Public())
+	sendTo(t, attacker.conn, ep(r), v1)
+	time.Sleep(300 * time.Millisecond)
+	if _, n := kr.last(si.WG); n != 0 {
+		t.Fatal("v1 Init accepted from a non-legacy peer")
+	}
+}
+
+// Legacy peers (older clients, flagged by the map) still interoperate.
+func TestLegacyPeerInterop(t *testing.T) {
+	a, sa, ka := manager(t)
+	b, sb, kb := manager(t)
+	a.SetPeers([]Peer{{WG: sb.WG, SPK: sb.Public(), Endpoints: []netip.AddrPort{ep(b)}, Legacy: true}})
+	b.SetPeers([]Peer{{WG: sa.WG, SPK: sa.Public(), Endpoints: []netip.AddrPort{ep(a)}, Legacy: true}})
+	waitFor(t, func() bool {
+		pa, na := ka.last(sb.WG)
+		pb, nb := kb.last(sa.WG)
+		return na > 0 && nb > 0 && pa == pb
+	})
+}
+
+// Finding 2: a forged response with the right session id doesn't cancel
+// the initiator's exchange.
+func TestForgedResponseDoesNotCancel(t *testing.T) {
+	i, _, ki := manager(t)
+	responder := newCapture(t) // stands in for R: records the Init
+	_, sr, _ := manager(t)
+	i.SetPeers([]Peer{{WG: sr.WG, SPK: sr.Public(), Endpoints: []netip.AddrPort{responder.addr()}}})
+	waitFor(t, func() bool { responder.mu.Lock(); defer responder.mu.Unlock(); return len(responder.got) >= 3 })
+	i.mu.Lock()
+	pend := i.peers[sr.WG].pending
+	i.mu.Unlock()
+	if pend == nil {
+		t.Fatal("no pending exchange")
+	}
+	forged := make([]byte, pqpsk.RespSize)
+	forged[0] = pqpsk.TypeResp2
+	copy(forged[1:9], pend.SessionID[:])
+	sendTo(t, responder.conn, ep(i), forged)
+	time.Sleep(300 * time.Millisecond)
+	i.mu.Lock()
+	still := i.peers[sr.WG].pending == pend
+	i.mu.Unlock()
+	if !still {
+		t.Fatal("a forged response cancelled the pending exchange")
+	}
+	if _, n := ki.last(sr.WG); n != 0 {
+		t.Fatal("forged response installed a PSK")
+	}
+}
+
+// Finding 3: a flood of first fragments from one source can't block
+// reassembly for others.
+func TestFragmentFloodDoesNotBlockOthers(t *testing.T) {
+	m, _, _ := manager(t)
+	flood := netip.MustParseAddrPort("192.0.2.66:4000")
+	for n := 0; n < 1000; n++ {
+		f := frames(make([]byte, pqpsk.InitSize))[0]
+		f[3], f[4] = byte(n), byte(n>>8)
+		f[9] = pqpsk.TypeInit2
+		m.reassemble(f, flood)
+	}
+	m.mu.Lock()
+	perSrc := 0
+	for _, r := range m.frags {
+		if r.src == flood {
+			perSrc++
+		}
+	}
+	m.mu.Unlock()
+	if perSrc > maxFragsPerSrc {
+		t.Fatalf("one source holds %d reassemblies", perSrc)
+	}
+	msg := make([]byte, pqpsk.InitSize)
+	msg[0] = pqpsk.TypeInit2
+	honest := netip.MustParseAddrPort("192.0.2.7:4000")
+	var got []byte
+	for _, f := range frames(msg) {
+		if out := m.reassemble(f, honest); out != nil {
+			got = out
+		}
+	}
+	if len(got) != pqpsk.InitSize {
+		t.Fatal("an honest message didn't reassemble")
+	}
+	// A wrong fragment count for the type is refused.
+	bad := frames(make([]byte, pqpsk.InitSize))[0]
+	bad[8] = 2
+	bad[9] = pqpsk.TypeInit2
+	if m.reassemble(bad, honest) != nil {
+		t.Fatal("wrong fragment count accepted")
+	}
+}
+
+// Finding 5: a changed static key fails closed at once.
+func TestKeyChangeFailsClosed(t *testing.T) {
+	a, sa, ka := manager(t)
+	b, sb, _ := manager(t)
+	a.SetPeers([]Peer{{WG: sb.WG, SPK: sb.Public(), Endpoints: []netip.AddrPort{ep(b)}}})
+	b.SetPeers([]Peer{{WG: sa.WG, SPK: sa.Public(), Endpoints: []netip.AddrPort{ep(a)}}})
+	waitFor(t, func() bool { _, n := ka.last(sb.WG); return n > 0 })
+	good, n0 := ka.last(sb.WG)
+	other, _ := pqpsk.GenerateStatic(sb.WG)
+	a.SetPeers([]Peer{{WG: sb.WG, SPK: other.Public()}}) // no endpoints: no new exchange
+	waitFor(t, func() bool { _, n := ka.last(sb.WG); return n > n0 })
+	if p, _ := ka.last(sb.WG); p == good {
+		t.Fatal("old PSK kept after the static key changed")
 	}
 }

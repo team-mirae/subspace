@@ -309,6 +309,9 @@ func runServe(parent context.Context, args []string) error {
 			}
 			resp, err = client.RelaySync(ctx, req)
 		}
+		if errors.Is(err, coordclient.ErrUnchanged) {
+			return nil, engine.ErrUnchanged
+		}
 		return resp, err
 	}
 	wg.Add(1)
@@ -322,6 +325,10 @@ func runServe(parent context.Context, args []string) error {
 					log.Warn("coordinator sync failed; serving on cached configuration", "err", err)
 				}
 				st.LastSyncError = err.Error()
+				return
+			}
+			if c == nil { // long-poll ended unchanged: still in contact
+				st.LastSyncOK, st.LastSyncError = time.Now(), ""
 				return
 			}
 			if st.LastSyncError != "" || st.LastSyncOK.IsZero() {

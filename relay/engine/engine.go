@@ -69,11 +69,12 @@ type Options struct {
 
 // Relay is one relay instance.
 type Relay struct {
-	opt   Options
-	now   func() time.Time
-	log   *slog.Logger
-	cert  atomic.Pointer[tls.Certificate]
-	conns chan struct{}
+	cfgVersion uint64 // coordinator config version last applied (long-poll)
+	opt        Options
+	now        func() time.Time
+	log        *slog.Logger
+	cert       atomic.Pointer[tls.Certificate]
+	conns      chan struct{}
 
 	mu        sync.Mutex
 	ticketKey ed25519.PublicKey
@@ -156,6 +157,7 @@ func (r *Relay) Apply(c api.RelaySyncResponse) (state.Config, bool) {
 	r.mu.Lock()
 	before := r.configLocked()
 	closed := r.applyLocked(c.TicketKey, c.Denylist, c.Enabled)
+	r.cfgVersion = c.Version
 	cfg := r.configLocked()
 	r.mu.Unlock()
 	for _, s := range closed {
@@ -208,7 +210,7 @@ func (r *Relay) SyncRequest(version string) api.RelaySyncRequest {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.meter.roll(r.now())
-	return api.RelaySyncRequest{Day: r.meter.u.Day, EgressBytes: r.meter.u.Bytes, CapBytes: r.meter.cap,
+	return api.RelaySyncRequest{KnownVersion: r.cfgVersion, Day: r.meter.u.Day, EgressBytes: r.meter.u.Bytes, CapBytes: r.meter.cap,
 		CapReached: r.meter.u.CapReachedTotal, Registrations: len(r.byKey), Version: version}
 }
 

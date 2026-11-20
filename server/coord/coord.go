@@ -288,7 +288,7 @@ func (c *Coordinator) updateState(nodeID string, st nodeState) {
 	defer c.dynMu.Unlock()
 	old := c.dyn[nodeID]
 	// Mapped and NAT are diagnostics only (not in any map): no new version.
-	changed := old == nil || !slices.Equal(old.Endpoints, st.Endpoints) || old.Public != st.Public || old.WGPort != st.WGPort || old.PQPort != st.PQPort || old.SSHPort != st.SSHPort ||
+	changed := old == nil || old.Version != st.Version || !slices.Equal(old.Endpoints, st.Endpoints) || old.Public != st.Public || old.WGPort != st.WGPort || old.PQPort != st.PQPort || old.SSHPort != st.SSHPort ||
 		!slices.Equal(old.Observed, st.Observed)
 	c.dyn[nodeID] = &st
 	if changed {

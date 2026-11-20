@@ -214,10 +214,13 @@ WireGuard's `psk` slot is mixed into the Noise handshake. The overall result is 
 - **Static ML-KEM-768 key pair**: used *only for authentication*. The private key never leaves the node, and the public key is published through `hyperspace`.
 - **Ephemeral ML-KEM-768 key pair**: generated fresh for *every* exchange. Its private key is wiped as soon as the PSK is derived.
 
-**Exchange (initiator I, responder R), run every rotation:**
-1. I → R: `epk_I`, `ct_R = Encaps(spk_R)`
-2. R → I: `ct_e = Encaps(epk_I)`, `ct_I = Encaps(spk_I)`
-3. Both: `psk = HKDF(ss_e ‖ ss_R ‖ ss_I ‖ transcript_hash)`, then I wipes `esk_I`
+**Exchange (initiator I, responder R), run every rotation (v2, 2026-11):**
+1. I → R (**Init2**): session id, `epk_I`, `ct_R = Encaps(spk_R)`, I's WireGuard key encrypted under a key from `ss_R`
+2. R → I (**Resp2**): `ct_e = Encaps(epk_I)`, `ct_I = Encaps(spk_I)`, `confirm` (R proves it derived the key). R keeps the PSK **pending**; nothing changes yet.
+3. I → R (**InitConf**): a MAC from the derived key (I proves it derived the key too). I resends it every second until acknowledged (up to 5 times).
+4. R → I (**Ack**): R installs the PSK only on a valid InitConf, then acks; I installs on the Ack and starts a WireGuard handshake. Both: `psk = HKDF(ss_e ‖ ss_R ‖ ss_I ‖ transcript_hash)`; I wipes `esk_I`.
+
+Key confirmation in both directions means a replayed or forged Init costs the responder some CPU but changes nothing (it never installs without InitConf), and a forged response can't cancel an exchange (pending state is kept until success or timeout). Responders process at most one Init per peer per second and 20 per second in total; fragment reassembly is capped per source address (oldest evicted) and checks each message type's fragment count. The v1 exchange (steps 1–2 only, R installing on Init) is still spoken **only with peers whose last reported client version is a release older than v0.2.0**, so mixed-version pairs keep working during rollout; remove it once every node runs v0.2.0+.
 
 - `ss_e` (ephemeral) gives **forward secrecy**: a later theft of a node's static ML-KEM key does not expose past PSKs.
 - `ss_R` and `ss_I` (static) give **mutual authentication**: only the real holder of each static key can derive the PSK.
@@ -225,9 +228,9 @@ WireGuard's `psk` slot is mixed into the Noise handshake. The overall result is 
 - **The traffic keys never pass through the coordinator.** Even someone who fully controls the coordinator (or the AWS account) cannot decrypt traffic recorded in the past. They can only insert themselves into new sessions from then on, by distributing forged public keys.
 
 **Operation**
-- Rotation is aligned to WireGuard's rekey (120 s). The PSK swaps atomically, and the old PSK stays valid during the overlap window.
+- Rotation is aligned to WireGuard's rekey (120 s). WireGuard has a single PSK slot, so there is no literal overlap window: a new PSK applies to the next handshake, and established sessions keep running on keys from the previous one until they rekey. The userspace datapath starts that handshake at once when the initiator installs; **the kernel datapath can't be told to rekey** over netlink, so there the new PSK takes effect at the next natural handshake (at most ~2 minutes while traffic flows). A changed static key fails closed immediately (random PSK) rather than waiting for expiry.
 - **Fail-closed:** if the exchange fails, the tunnel keeps the last good PSK until it expires, then tears down. It never falls back to a zero PSK.
-- **Zeroization caveat:** Go cannot guarantee that GC-managed memory gets wiped. Mitigations are explicit overwrite of `[]byte` key material, `mlock` on key buffers (syscall), and core dumps disabled in the daemon. Revisit if Go ships a supported secret-erasure API.
+- **Zeroization caveat:** Go cannot guarantee that GC-managed memory gets wiped, and Go's `crypto/mlkem` and `cipher.AEAD` keep key material in unexported fields: "wiping" an ML-KEM private key or an old WireGuard session only drops the reference; the bytes are reclaimed by the GC, not overwritten. Mitigations are explicit overwrite of `[]byte` key material, `mlock` on key buffers (syscall), and core dumps disabled in the daemon. Revisit if Go ships a supported secret-erasure API.
 
 **What the trust chain still relies on**
 - **The coordinator's signing key** vouches for each node's static public keys. This protects against impersonation, not decryption.

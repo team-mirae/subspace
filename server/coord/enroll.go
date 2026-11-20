@@ -59,6 +59,16 @@ type pending struct {
 type PendingInfo struct {
 	UserCode, Name, Tranche, OS, Arch, Remote string
 	Created                                   time.Time
+	// Fingerprint identifies this coordinator (api.CoordinatorFingerprint);
+	// the device prints the same value.
+	Fingerprint string
+}
+
+// Fingerprint is api.CoordinatorFingerprint of this coordinator's root and
+// identity key: what a node pins at enrollment.
+func (c *Coordinator) Fingerprint() string {
+	root, _ := c.CA.Root()
+	return api.CoordinatorFingerprint(root.Raw, c.CA.IdentityPublic())
 }
 
 // User codes avoid vowels and look-alikes so they can't spell words and are
@@ -133,7 +143,7 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	c.enroll.pending[device] = p
 	return api.EnrollStartResponse{
 		DeviceCode: device, UserCode: p.userCode, VerificationURL: c.Origin + api.PathDevicePage + "?code=" + p.userCode,
-		ExpiresAt: p.expires, Interval: enrollPollEvery,
+		ExpiresAt: p.expires, Interval: enrollPollEvery, Fingerprint: c.Fingerprint(),
 	}, nil
 }
 
@@ -157,7 +167,7 @@ func (c *Coordinator) LookupEnrollment(code string) (PendingInfo, bool) {
 		return PendingInfo{}, false
 	}
 	return PendingInfo{UserCode: p.userCode, Name: p.req.Name, Tranche: p.req.Tranche, OS: p.req.OS, Arch: p.req.Arch,
-		Remote: p.remote, Created: p.created}, true
+		Remote: p.remote, Created: p.created, Fingerprint: c.Fingerprint()}, true
 }
 
 // DenyEnrollment rejects a pending request.

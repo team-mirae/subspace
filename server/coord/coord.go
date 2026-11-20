@@ -44,8 +44,9 @@ type Coordinator struct {
 	// ReleaseKeys overrides the compiled-in release keys (tests only).
 	ReleaseKeys *release.Keys
 
-	enroll enrollments
-	ssh    sshTouches
+	enroll  enrollments
+	ssh     sshTouches
+	meshTLS meshTLS
 
 	dynMu      sync.Mutex
 	dyn        map[string]*nodeState // node id -> live state
@@ -220,8 +221,8 @@ func (c *Coordinator) RotateIntermediates(actor store.Actor) ([]string, error) {
 	return rotated, nil
 }
 
-// RunMaintenance rotates intermediates now and then hourly until stop is
-// closed.
+// RunMaintenance rotates intermediates and renews the mesh TLS certificate
+// now and then hourly until stop is closed.
 func (c *Coordinator) RunMaintenance(stop <-chan struct{}) {
 	actor := store.Actor{Host: "hyperspace:maintenance"}
 	tick := time.NewTicker(time.Hour)
@@ -231,6 +232,9 @@ func (c *Coordinator) RunMaintenance(stop <-chan struct{}) {
 			c.Log.Error("intermediate rotation failed", "err", err)
 		} else if len(r) > 0 {
 			c.Log.Info("rotated intermediates", "tranches", r)
+		}
+		if err := c.EnsureMeshTLS(); err != nil {
+			c.Log.Error("mesh TLS certificate renewal failed", "err", err)
 		}
 		select {
 		case <-stop:

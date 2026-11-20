@@ -80,6 +80,10 @@ type EnrollStartResponse struct {
 	VerificationURL string    `json:"verification_url"`
 	ExpiresAt       time.Time `json:"expires_at"`
 	Interval        int       `json:"interval"` // seconds between polls
+	// Fingerprint is CoordinatorFingerprint of the root and coordinator key
+	// the node will pin; the client shows it and checks the EnrollResult
+	// against it. Empty from coordinators before the mesh-TLS change.
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
 // EnrollPoll asks whether the user has approved.

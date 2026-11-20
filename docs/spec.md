@@ -461,7 +461,7 @@ A lower `level` number means more trusted. `exposed` marks nodes that accept tra
 
 ### Key storage
 - **Root CA:** generated on the instance at `hyperspace init`. It's long-lived (e.g. 10 years) and **encrypted at rest** with the KEK.
-  - It is decrypted **only while signing** tranche intermediates, by the automatic rotation job, and is wiped from memory afterwards. It is never held in memory by the long-running server.
+  - It is decrypted **only while signing** tranche intermediates and the coordinator's own mesh TLS certificate (§5), by the automatic rotation job and at startup, and is wiped from memory afterwards. It is never held in memory by the long-running server.
 - **Tranche intermediates, SSH CAs, the coordinator identity key and the route-assertion signing key (§3e):** online, encrypted at rest with the same KEK, and decrypted at startup.
 - **Intermediate lifetime:** 90 days, **rotated automatically** by the coordinator about 30 days before expiry. There's no manual step.
 - **KEK:**
@@ -664,6 +664,9 @@ subspace daemon                     # foreground mode (launchd/systemd entrypoin
 - The daemon and CLI talk over a Unix socket. The CLI is a thin client and runs unprivileged.
 - Node ↔ coordinator traffic uses mTLS with the node identity cert. Hardware keys are only used for user actions, not for routine node traffic.
 - Clients pin the coordinator's identity key, not its hostname, so a `control_host` change doesn't need re-enrollment.
+- **Enrolled clients never trust the public web PKI for the coordinator.** The coordinator serves the node API on the same listener under two certificates, chosen by SNI: the public one for `control_host` (browsers, first contact) and one issued by the mesh root for `hyperspace.<mesh_domain>` (30 days, renewed automatically, key only in memory). Enrolled nodes and relays dial `control_host` but send the mesh name as SNI and verify only against the root pinned at enrollment, so everything the node API returns (SSH CAs, gate config, renewed and service certs, relay ticket key and denylist) is bound to the mesh root, and a publicly trusted certificate for `control_host` is not enough to impersonate the coordinator.
+- **First contact** (`subspace up`, `relay enroll`) can only use the public PKI. Both print a coordinator fingerprint (SHA-256 over the mesh root and coordinator identity key, 128 bits) next to the code; the approval page shows the same value, and the client refuses to pin a root and key that don't match what it printed.
+- Clients from before this change send `control_host` as SNI, so the coordinator still answers the node API under the public name. Once every node and relay is updated, start `hyperspace serve` with `-node-api-mesh-only` to refuse node and relay API requests (everything except enrollment) that don't use the mesh name.
 - The node reports `os`, `arch`, `datapath` and `client_version` to the coordinator at enrollment and on each check-in (§3 data model).
 
 ### `zeropoint` (inbound gate)

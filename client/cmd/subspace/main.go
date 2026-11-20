@@ -141,6 +141,9 @@ func cmdUp(args []string) error {
 	if st.Enroll != nil {
 		fmt.Printf("To enroll this device, open:\n\n  %s\n\nsign in with your security key, and check the code matches:\n\n  %s\n\nWaiting for approval (until %s)...\n",
 			st.Enroll.VerificationURL, st.Enroll.UserCode, st.Enroll.ExpiresAt.Local().Format("15:04"))
+		if st.Enroll.Fingerprint != "" {
+			fmt.Printf("The approval page must show the same coordinator fingerprint:\n\n  %s\n\n", st.Enroll.Fingerprint)
+		}
 		for st.Enroll != nil && !st.Enrolled {
 			time.Sleep(2 * time.Second)
 			if st, err = call(*socket, daemon.Request{Cmd: "status"}); err != nil {

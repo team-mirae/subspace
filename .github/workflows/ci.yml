@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: BSD-2-Clause
 name: ci
 
+# Tests run locally for now (scripts/test.sh, on the dev Mac plus the
+# mini-companion and public hosts). This workflow runs only when started by
+# hand from the Actions tab.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -1,0 +1,150 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Local test runner (replaces automatic CI for now).
+#
+#   scripts/test.sh quick    policy checks, vet, unit tests (root + core/xref)
+#   scripts/test.sh full     quick + race detector, short fuzzing of every
+#                            target, kernel WireGuard interop (Docker), browser e2e
+#   scripts/test.sh remote   cross-compiled test binaries on the other hosts:
+#                            mini-companion (Amazon Linux 2023 arm64: unit tests
+#                            + native kernel WireGuard interop) and public
+#                            (Rocky Linux x86_64: unit tests)
+#   scripts/test.sh all      full + remote
+#
+# Environment: FUZZTIME (default 20s per target), COMPANION (ssh host,
+# default mini-companion), PUBLIC (ssh host, default public).
+#
+# Everything is built on this machine; remote hosts only receive binaries
+# and test data in a temporary directory that is removed afterwards.
+set -eu
+cd "$(dirname "$0")/.."
+ROOT=$(pwd)
+MODE=${1:-quick}
+FUZZTIME=${FUZZTIME:-20s}
+COMPANION=${COMPANION:-mini-companion}
+PUBLIC=${PUBLIC:-public}
+export CGO_ENABLED=0
+
+log() { printf '\n=== %s\n' "$*"; }
+pass=""
+note() { pass="$pass\n  ok  $*"; }
+
+quick() {
+	log "policy checks"
+	./scripts/check.sh
+	log "vet"
+	go vet ./...
+	(cd core/xref && go vet ./...)
+	log "unit tests"
+	go test -count=1 ./...
+	log "core/xref (wireguard-go interop, fuzz seeds)"
+	(cd core/xref && go test -count=1 ./...)
+	note "quick: policy, vet, unit tests, wireguard-go interop"
+}
+
+fuzz() {
+	log "fuzzing every target for $FUZZTIME (in parallel)"
+	tmp=$(mktemp -d)
+	pids=""
+	run() { # dir target pkg
+		name=$(echo "$2$3" | tr '/.' '__')
+		(cd "$1" && go test -run '^$' -fuzz "^$2\$" -fuzztime "$FUZZTIME" -parallel 2 "$3" >"$tmp/$name.log" 2>&1 \
+			&& echo ok >"$tmp/$name.ok") &
+		pids="$pids $!"
+	}
+	for t in FuzzChaCha20 FuzzHChaCha20 FuzzPoly1305 FuzzChaCha20Poly1305 FuzzXChaCha20Poly1305 FuzzBLAKE2s; do
+		run core/xref "$t" .
+	done
+	run . FuzzParse ./core/wireguard/
+	run . FuzzParse ./core/dotenv/
+	run . FuzzReplay ./server/store/
+	run . FuzzDecode ./core/cbor/
+	for p in $pids; do wait "$p" || true; done
+	failed=0
+	for f in "$tmp"/*.log; do
+		n=$(basename "$f" .log)
+		if [ -f "$tmp/$n.ok" ]; then
+			printf '  %-45s %s\n' "$n" "$(grep -o 'execs: [0-9]*' "$f" | tail -1)"
+		else
+			echo "  FAIL $n"; tail -20 "$f"; failed=1
+		fi
+	done
+	rm -rf "$tmp"
+	[ $failed -eq 0 ] || exit 1
+	note "fuzz: 10 targets x $FUZZTIME"
+}
+
+full() {
+	quick
+	log "race detector"
+	CGO_ENABLED=1 go test -count=1 -race ./...
+	note "race detector"
+	fuzz
+	log "kernel WireGuard interop (Docker, $(docker info --format '{{.KernelVersion}}' 2>/dev/null))"
+	core/xref/interop/docker.sh 2>&1 | grep -E '^==|PASS|FAIL|kernel interop'
+	note "kernel WireGuard interop (Docker)"
+	log "browser e2e (headless Chromium, virtual authenticator)"
+	server/web/e2e/run.sh
+	note "browser e2e"
+}
+
+# build_tests GOARCH OUTDIR: test binaries for every root package with tests,
+# placed next to a copy of the sources they read (testdata), plus wgpeer.
+build_tests() {
+	arch=$1 out=$2
+	mkdir -p "$out/src"
+	git ls-files -z | grep -zv "^server/web/e2e/" | COPYFILE_DISABLE=1 xargs -0 tar --no-xattrs -cf - | tar -xf - -C "$out/src"
+	for pkg in $(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.Dir}}{{end}}' ./...); do
+		rel=${pkg#"$ROOT"/}
+		GOOS=linux GOARCH=$arch go test -c -o "$out/src/$rel/pkg.test" "./$rel"
+	done
+	(cd core/xref && GOOS=linux GOARCH=$arch go build -o "$out/wgpeer" ./cmd/wgpeer)
+	cp core/xref/interop/kernel.sh "$out/"
+}
+
+# run_remote HOST GOARCH EXTRA: copy, run every test binary, run EXTRA (where
+# @DIR@ is the remote work directory), clean up.
+run_remote() {
+	host=$1 arch=$2 extra=$3
+	log "remote: $host (linux/$arch)"
+	out=$(mktemp -d)
+	build_tests "$arch" "$out"
+	dir=/tmp/subspace-test-$$
+	extra=$(printf '%s' "$extra" | sed "s|@DIR@|$dir|g")
+	COPYFILE_DISABLE=1 tar --no-xattrs -C "$out" -czf - . | ssh -o BatchMode=yes "$host" "mkdir -p $dir && tar -xzf - -C $dir"
+	rm -rf "$out"
+	ssh -o BatchMode=yes "$host" "set -e; trap 'rm -rf $dir' EXIT; cd $dir/src; uname -srm
+		fail=0
+		for t in \$(find . -name pkg.test | sort); do
+			d=\$(dirname \$t)
+			if (cd \$d && ./pkg.test -test.count=1 >/tmp/subspace-test-$$.out 2>&1); then
+				echo \"  ok    \${d#./}\"
+			else
+				echo \"  FAIL  \${d#./}\"; tail -30 /tmp/subspace-test-$$.out; fail=1
+			fi
+		done
+		rm -f /tmp/subspace-test-$$.out
+		$extra
+		exit \$fail"
+	note "remote $host (linux/$arch): unit tests${extra:+ + extra}"
+}
+
+remote() {
+	# Native kernel WireGuard on Amazon Linux 2023 needs wg(8) for the kernel
+	# side of the test; it is installed once if missing (dnf, small package).
+	run_remote "$COMPANION" arm64 "
+		command -v wg >/dev/null || sudo dnf install -y -q wireguard-tools >/dev/null
+		echo '  kernel WireGuard interop (native):'
+		sudo @DIR@/kernel.sh @DIR@/wgpeer 2>&1 | grep -E '^==|PASS: |kernel interop' | sed 's/^/    /'"
+	run_remote "$PUBLIC" amd64 ""
+}
+
+case $MODE in
+quick) quick ;;
+full) full ;;
+remote) remote ;;
+all) full; remote ;;
+*) echo "usage: $0 quick|full|remote|all" >&2; exit 2 ;;
+esac
+printf "\nAll passed:$pass\n"

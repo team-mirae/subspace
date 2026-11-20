@@ -131,13 +131,14 @@ func (s *Sock) handleControl(b []byte, from netip.AddrPort) {
 }
 
 // Deliver injects a WireGuard datagram a relay forwarded from src; it
-// appears to WireGuard as coming from src's virtual address.
+// appears to WireGuard as coming from src's virtual address, or from its
+// punched direct address once we switched to it (see Paths.DeliverFrom).
 func (s *Sock) Deliver(src Key, payload []byte) {
 	_, paths := s.relays()
 	if paths == nil {
 		return
 	}
-	s.push(append([]byte(nil), payload...), paths.Virtual(src, VirtualWGPort))
+	s.push(append([]byte(nil), payload...), paths.DeliverFrom(src))
 }
 
 // Probe sends punch probes to a peer's direct candidates.

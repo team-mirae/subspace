@@ -148,7 +148,9 @@ func (d *Device) SetPeers(cfgs []PeerConfig) {
 		}
 		p.mu.Lock()
 		p.cfg = c
-		if c.Endpoint.IsValid() && !p.endpoint.IsValid() {
+		// Keep an endpoint learned by roaming while sessions are fresh; take
+		// the map's otherwise.
+		if c.Endpoint.IsValid() && (!p.endpoint.IsValid() || p.lastHandshake.IsZero() || time.Since(p.lastHandshake) > 3*time.Minute) {
 			p.endpoint = c.Endpoint
 		}
 		p.mu.Unlock()

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"os/exec"
 	"os/signal"
 	"os/user"
 	"path/filepath"
@@ -49,6 +50,8 @@ func usage() {
 Server:
   init                   create the store, PKI, KEK and first admin
   serve                  run the control server
+  restore <file>         restore a backup into an empty store directory (needs the KEK)
+  install                (root) systemd unit, service user, daily backup timer
   version
 
 Host commands (on the coordinator host; use the running server if any):
@@ -71,6 +74,10 @@ func main() {
 		err = cmdInit(os.Args[2:])
 	case "serve":
 		err = cmdServe(os.Args[2:])
+	case "restore":
+		err = cmdRestore(os.Args[2:])
+	case "install":
+		err = cmdInstall(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -80,6 +87,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, "hyperspace:", err)
 		os.Exit(1)
 	}
+}
+
+func atoi(s string) int {
+	n := 0
+	fmt.Sscan(s, &n)
+	return n
 }
 
 func caller() string {
@@ -102,6 +115,7 @@ func cmdInit(args []string) error {
 	gateDomain := fs.String("gate-domain", "zeropoint.teammirae.dev", "public zone for zeropoint routes")
 	admin := fs.String("admin", "", "username of the first admin (required)")
 	linkTTL := fs.Duration("link-ttl", 24*time.Hour, "lifetime of the admin's registration link")
+	chownTo := fs.String("chown", "", "when run as root: give the store and KEK to this service user (e.g. hyperspace)")
 	fs.Parse(args)
 	if *admin == "" || *meshCIDR == "" {
 		return errors.New("init: -admin and -mesh-cidr are required")
@@ -158,6 +172,23 @@ func cmdInit(args []string) error {
 	if err != nil {
 		return err
 	}
+	s.Close()
+	if *chownTo != "" {
+		u, err := user.Lookup(*chownTo)
+		if err != nil {
+			return err
+		}
+		uid, gid := atoi(u.Uid), atoi(u.Gid)
+		filepath.WalkDir(*data, func(p string, _ os.DirEntry, err error) error {
+			if err == nil {
+				os.Lchown(p, uid, gid)
+			}
+			return nil
+		})
+		if err := os.Chown(env.KEKFile, uid, gid); err != nil {
+			return err
+		}
+	}
 	fmt.Printf("Initialized %s: deployment config, root CA (constrained to %s), coordinator identity, default policy.\n", *data, d.MeshDomain)
 	if createdKEK {
 		fmt.Printf("\nCreated the key-encryption key at %s (mode 0400).\nEscrow it now (spec §3d), e.g.:\n  aws secretsmanager create-secret --name hyperspace/kek --secret-string file://%s\nWithout it, the CA keys in backups can't be recovered.\n", env.KEKFile, env.KEKFile)
@@ -199,7 +230,9 @@ func open(data, envPath string) (*coord.Coordinator, *store.Store, *hostenv.Env,
 	origin := "https://" + d.ControlHost
 	a := auth.New(s, &webauthn.Config{RPID: d.RPID, Origin: origin, RequireUV: true}, env, origin)
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	return coord.New(s, a, authority, kek, d, origin, log), s, env, rep, nil
+	c := coord.New(s, a, authority, kek, d, origin, log)
+	c.BackupDir = filepath.Join(data, "backups")
+	return c, s, env, rep, nil
 }
 
 func cmdServe(args []string) error {
@@ -398,5 +431,149 @@ func cmdHost(argv []string) error {
 	if resp.Error != "" {
 		return errors.New(resp.Error)
 	}
+	return nil
+}
+
+func cmdRestore(args []string) error {
+	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+	data := fs.String("data", defaultData, "store directory (must be empty or absent)")
+	envPath := fs.String("env", defaultEnv, "host .env file (for the KEK path)")
+	var file string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		file, args = args[0], args[1:]
+	}
+	fs.Parse(args)
+	if file == "" && fs.NArg() > 0 {
+		file = fs.Arg(0)
+	}
+	if file == "" {
+		return errors.New("usage: hyperspace restore <backup-file> [-data DIR]")
+	}
+	env, err := hostenv.Load(*envPath)
+	if err != nil {
+		return err
+	}
+	kek, err := ca.LoadKEK(env.KEKFile)
+	if err != nil {
+		return fmt.Errorf("KEK (restore it from Secrets Manager first): %w", err)
+	}
+	blob, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	plain, err := kek.OpenBackup(blob)
+	if err != nil {
+		return err
+	}
+	seq, err := store.RestoreSnapshot(*data, db.Schema, plain)
+	if err != nil {
+		return err
+	}
+	// Prove the keys unseal with this KEK before declaring success.
+	c, s, _, _, err := open(*data, *envPath)
+	if err != nil {
+		return fmt.Errorf("restored data does not open: %w", err)
+	}
+	root, _ := c.CA.Root()
+	s.Close()
+	fmt.Printf("Restored %s at store seq %d. Root CA %q (unchanged), coordinator identity unchanged: nodes reconnect without re-enrolling.\nStart the server: systemctl start hyperspace\n", *data, seq, root.Subject.CommonName)
+	return nil
+}
+
+const unitText = `[Unit]
+Description=hyperspace (subspace coordinator)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=hyperspace
+Group=hyperspace
+ExecStart=/usr/local/bin/hyperspace serve -data /var/lib/hyperspace -env /etc/hyperspace/.env
+Restart=always
+RestartSec=2
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+LimitCORE=0
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/hyperspace
+ReadOnlyPaths=/etc/hyperspace
+
+[Install]
+WantedBy=multi-user.target
+`
+
+const backupServiceText = `[Unit]
+Description=hyperspace encrypted backup (upload is configured in /etc/hyperspace/backup-upload)
+
+[Service]
+Type=oneshot
+User=hyperspace
+ExecStart=/bin/sh -c 'f=$(/usr/local/bin/hyperspace backup -data /var/lib/hyperspace -env /etc/hyperspace/.env) && echo "backup: $f" && if [ -x /etc/hyperspace/backup-upload ]; then /etc/hyperspace/backup-upload "$f"; fi'
+`
+
+const backupTimerText = `[Unit]
+Description=daily hyperspace backup
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+`
+
+func cmdInstall(args []string) error {
+	if os.Geteuid() != 0 {
+		return errors.New("install needs root")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if self != "/usr/local/bin/hyperspace" {
+		b, err := os.ReadFile(self)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile("/usr/local/bin/hyperspace.new", b, 0o755); err != nil {
+			return err
+		}
+		if err := os.Rename("/usr/local/bin/hyperspace.new", "/usr/local/bin/hyperspace"); err != nil {
+			return err
+		}
+	}
+	steps := [][]string{
+		{"sh", "-c", "id hyperspace >/dev/null 2>&1 || useradd --system --home-dir /var/lib/hyperspace --shell /sbin/nologin hyperspace"},
+		{"install", "-d", "-o", "hyperspace", "-g", "hyperspace", "-m", "0700", "/var/lib/hyperspace"},
+		{"install", "-d", "-o", "root", "-g", "hyperspace", "-m", "0750", "/etc/hyperspace"},
+	}
+	for _, st := range steps {
+		if out, err := exec.Command(st[0], st[1:]...).CombinedOutput(); err != nil {
+			return fmt.Errorf("%v: %v: %s", st, err, out)
+		}
+	}
+	for path, text := range map[string]string{
+		"/etc/systemd/system/hyperspace.service":        unitText,
+		"/etc/systemd/system/hyperspace-backup.service": backupServiceText,
+		"/etc/systemd/system/hyperspace-backup.timer":   backupTimerText,
+	} {
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			return err
+		}
+	}
+	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
+		return fmt.Errorf("daemon-reload: %s", out)
+	}
+	fmt.Print(`Installed /usr/local/bin/hyperspace, the hyperspace user, hyperspace.service and a daily backup timer.
+
+Next:
+  hyperspace init -chown hyperspace -data /var/lib/hyperspace -env /etc/hyperspace/.env -admin <you> -mesh-cidr <cidr>
+  systemctl enable --now hyperspace hyperspace-backup.timer
+See docs/deploy-aws.md for the full runbook (KEK escrow, backups to S3, DNS).
+`)
 	return nil
 }

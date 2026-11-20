@@ -21,6 +21,8 @@ type Peer struct {
 	PSK        wireguard.PresharedKey
 	Endpoint   netip.AddrPort
 	AllowedIPs []netip.Prefix
+	// Keepalive keeps NAT mappings open (0 = off).
+	Keepalive time.Duration
 }
 
 // Stats is a peer's live state.

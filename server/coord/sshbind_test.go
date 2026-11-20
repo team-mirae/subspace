@@ -64,7 +64,7 @@ func TestSSHCertBinding(t *testing.T) {
 	bound, both := "alice@"+fqdn, "alice@"+fqdn+",alice"
 
 	// A current client: login@fqdn only, from mac's mesh address, terminal only.
-	report("v0.2.1", 41822, false)
+	report("v0.3.0", 41822, false)
 	c := issue("alice")
 	if principals(c) != bound {
 		t.Fatalf("principals %v", c.ValidPrincipals)
@@ -88,7 +88,7 @@ func TestSSHCertBinding(t *testing.T) {
 	}
 
 	// Compatibility: an old client's managed sshd expects the plain login,
-	for _, v := range []string{"v0.2.0", "v0.1.4", ""} {
+	for _, v := range []string{"v0.2.1", "v0.2.0", "v0.1.4", ""} {
 		report(v, 41822, false)
 		if c := issue("alice"); principals(c) != both {
 			t.Fatalf("old target %q: principals %v", v, c.ValidPrincipals)
@@ -96,12 +96,12 @@ func TestSSHCertBinding(t *testing.T) {
 	}
 	// and so does a system sshd set up by an older setup-host (when no
 	// managed sshd runs),
-	report("v0.2.1", 0, true)
+	report("v0.3.0", 0, true)
 	if c := issue("alice"); principals(c) != both {
 		t.Fatalf("legacy system sshd: principals %v", c.ValidPrincipals)
 	}
 	// but not while the managed sshd serves the logins.
-	report("v0.2.1", 41822, true)
+	report("v0.3.0", 41822, true)
 	if c := issue("alice"); principals(c) != bound {
 		t.Fatalf("managed sshd over a legacy system sshd: principals %v", c.ValidPrincipals)
 	}

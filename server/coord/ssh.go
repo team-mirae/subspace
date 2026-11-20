@@ -213,7 +213,7 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 
 // SSHBoundSince is the first client release whose sshds accept only
 // target-bound principals (login@fqdn, see sshcert.TargetPrincipal).
-const SSHBoundSince = "v0.2.1"
+const SSHBoundSince = "v0.3.0"
 
 // sshPrincipalsFor returns the principals of a user certificate for login
 // on the node named fqdn: login@fqdn, which only that node's sshd accepts.

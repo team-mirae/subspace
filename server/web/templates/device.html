@@ -1,0 +1,19 @@
+{{template "head" .}}
+<h1>Enroll a device</h1>
+{{template "sunset" .}}
+<form id="device" class="card" data-code="{{.Enroll.UserCode}}" data-username="{{.User.Username}}">
+  <p>Check that this code matches the one shown on the device:</p>
+  <p class="code" data-testid="user-code">{{.Enroll.UserCode}}</p>
+  <table>
+    <tr><th>Device name</th><td data-testid="enroll-name">{{.Enroll.Name}}</td></tr>
+    <tr><th>Tranche</th><td data-testid="enroll-tranche">{{.Enroll.Tranche}}</td></tr>
+    <tr><th>System</th><td>{{.Enroll.OS}}/{{.Enroll.Arch}}</td></tr>
+    <tr><th>Requested from</th><td>{{.Enroll.Remote}} at {{date .Enroll.Created}}</td></tr>
+    <tr><th>Owner</th><td>{{.User.Username}} (you)</td></tr>
+  </table>
+  <button type="submit" id="approve-button">Approve with security key</button>
+  <button type="button" id="deny-button" class="secondary">Deny</button>
+  <p class="status" id="status" role="status" aria-live="polite"></p>
+</form>
+<p class="hint">Approving enrolls the device as yours, in this tranche. Only approve a device you are setting up right now.</p>
+{{template "foot" .}}

@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+// Package policy evaluates who may open connections to whom (docs/spec.md
+// §3 "Effective access", §3c, §4). The coordinator uses it to build each
+// node's peer list and inbound filter, and `hyperspace policy test` uses it
+// to explain decisions, so both always agree.
+//
+// A new connection from node A to node B on a port is allowed only if:
+//  1. tranche ceiling: A's tranche may open connections to B's (same tranche,
+//     except gate tranches, or A more trusted than B), or a live pinhole or
+//     active route covers exactly this A -> B port;
+//  2. owner scope: a rule grants A's owner (or one of their groups) B on
+//     this port; a route counts as its own grant;
+//  3. node restriction: A's restrict_scope, if set, includes B.
+package policy
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/team-mirae/subspace/core/model"
+)
+
+// Rule grants access. Subjects and targets name entities by id:
+//
+//	From: "*" | "user:<id>" | "group:<id>"
+//	To:   "*" | "self" | "user:<id>" | "group:<id>" | "node:<id>" | "tranche:<id>"
+//
+// "self" means nodes owned by the same user as the source node.
+type Rule struct {
+	From         string            `json:"from"`
+	To           string            `json:"to"`
+	Ports        []model.PortRange `json:"ports"`
+	SSHAs        []string          `json:"ssh_as,omitempty"`
+	RequireTouch bool              `json:"require_touch,omitempty"`
+}
+
+// Policy is the full rule set.
+type Policy struct {
+	Rules []Rule `json:"rules"`
+}
+
+// AllPorts is every TCP and UDP port.
+var AllPorts = []model.PortRange{{Proto: "tcp", From: 1, To: 65535}, {Proto: "udp", From: 1, To: 65535}}
+
+// Default lets every user reach their own nodes on every port.
+func Default() Policy {
+	return Policy{Rules: []Rule{{From: "*", To: "self", Ports: AllPorts}}}
+}
+
+// Validate checks rule syntax (references are checked by the coordinator).
+func (p Policy) Validate() error {
+	for i, r := range p.Rules {
+		if err := checkRef(r.From, []string{"user", "group"}, true, false); err != nil {
+			return fmt.Errorf("rule %d from: %w", i+1, err)
+		}
+		if err := checkRef(r.To, []string{"user", "group", "node", "tranche"}, true, true); err != nil {
+			return fmt.Errorf("rule %d to: %w", i+1, err)
+		}
+		if len(r.Ports) == 0 {
+			return fmt.Errorf("rule %d grants no ports", i+1)
+		}
+		for _, pr := range r.Ports {
+			if err := pr.Validate(); err != nil {
+				return fmt.Errorf("rule %d: %w", i+1, err)
+			}
+		}
+	}
+	return nil
+}
+
+func checkRef(ref string, kinds []string, star, self bool) error {
+	if ref == "*" && star || ref == "self" && self {
+		return nil
+	}
+	kind, id, ok := strings.Cut(ref, ":")
+	if !ok || id == "" || !slices.Contains(kinds, kind) {
+		return fmt.Errorf("%q: want one of * %s or kind:id with kind in %v", ref, map[bool]string{true: "self", false: ""}[self], kinds)
+	}
+	return nil
+}
+
+// Refs returns the "kind:id" references a policy makes, for checking that
+// they exist.
+func (p Policy) Refs() []string {
+	var out []string
+	for _, r := range p.Rules {
+		for _, x := range []string{r.From, r.To} {
+			if strings.Contains(x, ":") {
+				out = append(out, x)
+			}
+		}
+	}
+	return out
+}
+
+// Snapshot is the state policy is evaluated against.
+type Snapshot struct {
+	Tranches map[string]model.Tranche // by id
+	Users    map[string]model.User    // by id
+	Nodes    map[string]model.Node    // by id
+	Groups   []model.Group
+	Policy   Policy
+	Pinholes []model.Pinhole
+	Routes   []model.Route
+	Now      time.Time
+}
+
+// Decision explains one evaluation.
+type Decision struct {
+	Allow bool
+	// Step is where evaluation ended: "inactive", "ceiling", "owner-scope",
+	// "restriction" or "allowed".
+	Step   string
+	Reason string
+}
+
+// Active reports whether a node may take part in the mesh at all: it is
+// active, its owner is active, and its keys haven't expired. Quarantined
+// nodes keep only their coordinator connection (spec §3c).
+func (s *Snapshot) Active(n *model.Node) bool {
+	if n.Status != model.NodeActive || !s.Now.Before(n.KeyExpiresAt) {
+		return false
+	}
+	u, ok := s.Users[n.OwnerUserID]
+	return ok && u.Status == model.UserActive
+}
+
+func (s *Snapshot) inGroup(userID, groupID string) bool {
+	for _, g := range s.Groups {
+		if g.ID == groupID {
+			return slices.Contains(g.Members, userID)
+		}
+	}
+	return false
+}
+
+func (s *Snapshot) subjectMatches(ref, userID string) bool {
+	switch {
+	case ref == "*":
+		return true
+	case strings.HasPrefix(ref, "user:"):
+		return ref[5:] == userID
+	case strings.HasPrefix(ref, "group:"):
+		return s.inGroup(userID, ref[6:])
+	}
+	return false
+}
+
+func (s *Snapshot) targetMatches(ref string, src, dst *model.Node) bool {
+	switch {
+	case ref == "*":
+		return true
+	case ref == "self":
+		return dst.OwnerUserID == src.OwnerUserID
+	case strings.HasPrefix(ref, "user:"):
+		return dst.OwnerUserID == ref[5:]
+	case strings.HasPrefix(ref, "group:"):
+		return s.inGroup(dst.OwnerUserID, ref[6:])
+	case strings.HasPrefix(ref, "node:"):
+		return dst.ID == ref[5:]
+	case strings.HasPrefix(ref, "tranche:"):
+		return dst.TrancheID == ref[8:]
+	}
+	return false
+}
+
+// ceilingOpen reports whether the tranche ceiling lets src open
+// connections to dst on any port.
+func (s *Snapshot) ceilingOpen(src, dst *model.Node) (bool, string) {
+	st, ok1 := s.Tranches[src.TrancheID]
+	dt, ok2 := s.Tranches[dst.TrancheID]
+	switch {
+	case !ok1 || !ok2:
+		return false, "tranche missing"
+	case st.ID == dt.ID && st.Gate:
+		return false, fmt.Sprintf("nodes in gate tranche %q don't talk to each other", st.Name)
+	case st.ID == dt.ID:
+		return true, fmt.Sprintf("same tranche %q", st.Name)
+	case st.Level < dt.Level:
+		return true, fmt.Sprintf("%q (level %d) may open connections to less-trusted %q (level %d)", st.Name, st.Level, dt.Name, dt.Level)
+	}
+	return false, fmt.Sprintf("%q (level %d) can never open connections to more-trusted %q (level %d)", st.Name, st.Level, dt.Name, dt.Level)
+}
+
+// exceptions returns the ports live pinholes and active routes open from
+// src to dst (they lift the ceiling for exactly these ports), and
+// separately the route ports (which also count as owner scope).
+func (s *Snapshot) exceptions(src, dst *model.Node) (pinhole, route PortSet) {
+	for _, p := range s.Pinholes {
+		if p.ToNodeID != dst.ID || !s.Now.Before(p.ExpiresAt) {
+			continue
+		}
+		if p.FromNodeID == src.ID || p.FromTrancheID != "" && p.FromTrancheID == src.TrancheID {
+			pinhole.Add(p.Ports...)
+		}
+	}
+	for _, r := range s.Routes {
+		if r.TargetNodeID != dst.ID || r.Status != model.RouteActive || !s.Now.Before(r.ReviewAt) {
+			continue
+		}
+		if r.GateNodeID == src.ID || r.GateTrancheID != "" && r.GateTrancheID == src.TrancheID {
+			route.Add(model.PortRange{Proto: "tcp", From: r.TargetPort, To: r.TargetPort})
+		}
+	}
+	return
+}
+
+// ownerScope returns the ports policy rules grant src's owner on dst.
+func (s *Snapshot) ownerScope(src, dst *model.Node) PortSet {
+	var ps PortSet
+	for _, r := range s.Policy.Rules {
+		if s.subjectMatches(r.From, src.OwnerUserID) && s.targetMatches(r.To, src, dst) {
+			ps.Add(r.Ports...)
+		}
+	}
+	return ps
+}
+
+func (s *Snapshot) restricted(src, dst *model.Node) bool {
+	if src.RestrictScope == "" {
+		return false
+	}
+	for _, t := range strings.Split(src.RestrictScope, ",") {
+		if s.targetMatches(strings.TrimSpace(t), src, dst) {
+			return false
+		}
+	}
+	return true
+}
+
+// Grants returns every port src may open new connections to on dst.
+func (s *Snapshot) Grants(src, dst *model.Node) PortSet {
+	if src.ID == dst.ID || !s.Active(src) || !s.Active(dst) || s.restricted(src, dst) {
+		return PortSet{}
+	}
+	pin, route := s.exceptions(src, dst)
+	owner := s.ownerScope(src, dst)
+	owner = owner.Union(route)
+	if open, _ := s.ceilingOpen(src, dst); open {
+		return owner
+	}
+	return owner.Intersect(pin.Union(route))
+}
+
+// Check evaluates one connection and explains the result.
+func (s *Snapshot) Check(src, dst *model.Node, proto string, port uint16) Decision {
+	if src.ID == dst.ID {
+		return Decision{Step: "inactive", Reason: "source and destination are the same node"}
+	}
+	for _, n := range []*model.Node{src, dst} {
+		if !s.Active(n) {
+			return Decision{Step: "inactive", Reason: fmt.Sprintf("node %q is not active (status %s, owner suspended, or keys expired)", n.Name, n.Status)}
+		}
+	}
+	pin, route := s.exceptions(src, dst)
+	open, why := s.ceilingOpen(src, dst)
+	if !open {
+		if pin.Contains(proto, port) {
+			why = "pinhole lifts the tranche ceiling for this port"
+		} else if route.Contains(proto, port) {
+			why = "route lifts the tranche ceiling for this port"
+		} else {
+			return Decision{Step: "ceiling", Reason: why + "; no pinhole or route covers " + proto + "/" + fmt.Sprint(port)}
+		}
+	}
+	owner := s.ownerScope(src, dst)
+	if !owner.Contains(proto, port) && !route.Contains(proto, port) {
+		return Decision{Step: "owner-scope", Reason: why + "; but no policy rule grants the source's owner this port"}
+	}
+	if s.restricted(src, dst) {
+		return Decision{Step: "restriction", Reason: fmt.Sprintf("node %q's restrict_scope excludes %q", src.Name, dst.Name)}
+	}
+	return Decision{Allow: true, Step: "allowed", Reason: why}
+}
+
+// SSHPrincipals returns the principals the owner of src may log in as on
+// dst, and whether a hardware-key touch is required (spec §7). The tranche
+// ceiling and TCP 22 must also allow the connection.
+func (s *Snapshot) SSHPrincipals(src, dst *model.Node) ([]string, bool, error) {
+	if d := s.Check(src, dst, "tcp", 22); !d.Allow {
+		return nil, false, errors.New(d.Reason)
+	}
+	var principals []string
+	touch := false
+	for _, r := range s.Policy.Rules {
+		if len(r.SSHAs) == 0 || !s.subjectMatches(r.From, src.OwnerUserID) || !s.targetMatches(r.To, src, dst) {
+			continue
+		}
+		for _, p := range r.SSHAs {
+			if !slices.Contains(principals, p) {
+				principals = append(principals, p)
+			}
+		}
+		touch = touch || r.RequireTouch
+	}
+	if t, ok := s.Tranches[dst.TrancheID]; ok && t.Exposed {
+		touch = true // default for exposed tranches (spec §3c)
+	}
+	sort.Strings(principals)
+	if len(principals) == 0 {
+		return nil, false, errors.New("no policy rule grants an SSH principal on this node")
+	}
+	return principals, touch, nil
+}

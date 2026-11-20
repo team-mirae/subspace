@@ -117,7 +117,8 @@ document.addEventListener("DOMContentLoaded", () => {
         const cred = await navigator.credentials.get({ publicKey: requestOptions(begin.publicKey) });
         await api("/api/login/finish", { ceremony: begin.ceremony, credential: encodeAssertion(cred) });
         status("Signed in.");
-        window.location.assign("/home");
+        const next = signin.dataset.next;
+        window.location.assign(next && next.startsWith("/") && !next.startsWith("//") ? next : "/home");
       });
     });
   }
@@ -166,6 +167,33 @@ document.addEventListener("DOMContentLoaded", () => {
         window.location.reload();
       });
     });
+  }
+
+  const device = document.getElementById("device");
+  if (device) {
+    // Approving re-runs the sign-in ceremony first: the user touches their
+    // key for this approval specifically (step-up).
+    device.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!supported()) return;
+      withButton(document.getElementById("approve-button"), async () => {
+        status("Touch your security key to approve…");
+        const begin = await api("/api/login/begin", { username: device.dataset.username });
+        const cred = await navigator.credentials.get({ publicKey: requestOptions(begin.publicKey) });
+        await api("/api/login/finish", { ceremony: begin.ceremony, credential: encodeAssertion(cred) });
+        const res = await api("/api/device/approve", { code: device.dataset.code });
+        device.querySelectorAll("button").forEach((b) => b.remove());
+        status(`Approved: ${res.node} is enrolled with address ${res.ip}. You can close this page.`);
+        device.dataset.done = "1";
+      });
+    });
+    document.getElementById("deny-button").addEventListener("click", () =>
+      withButton(document.getElementById("deny-button"), async () => {
+        await api("/api/device/deny", { code: device.dataset.code });
+        device.querySelectorAll("button").forEach((b) => b.remove());
+        status("Denied. The device was not enrolled.");
+      })
+    );
   }
 
   const logout = document.getElementById("logout");

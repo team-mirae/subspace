@@ -1,108 +1,120 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-// Package hostctl implements the host-shell commands of hyperspace (spec §5:
-// init, user add, register-link, status) and the local control socket that
-// carries them to a running server, since only one process may hold the
-// store. The socket is mode 0600 in a 0700 directory, so only the service
-// user and root can use it: the same trust level as editing the store or
-// .env directly (spec §3d: host access is the root of trust).
+// Package hostctl implements hyperspace's host-shell commands (spec §5) and
+// the local control socket that carries them to a running server (only one
+// process may hold the store). The socket is mode 0600 inside the 0700 store
+// directory, so only the service user and root can use it: the same trust as
+// editing the store or .env directly (spec §3d: host access is the root of
+// trust). Commands are parsed the same way whichever path carries them.
 package hostctl
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"net"
 	"os"
+	"sort"
+	"strings"
+	"text/tabwriter"
 	"time"
 
-	"github.com/team-mirae/subspace/core/model"
-	"github.com/team-mirae/subspace/server/auth"
-	"github.com/team-mirae/subspace/server/db"
-	"github.com/team-mirae/subspace/server/store"
+	"github.com/team-mirae/subspace/server/coord"
 )
 
-// Request is one command.
+// Request is one command: its name, its arguments (as typed), and who ran it.
 type Request struct {
-	Cmd      string        `json:"cmd"`
-	Username string        `json:"username,omitempty"`
-	Admin    bool          `json:"admin,omitempty"`
-	Display  string        `json:"display,omitempty"`
-	TTL      time.Duration `json:"ttl,omitempty"`
-	Caller   string        `json:"caller"` // host user, for the audit actor
+	Cmd    string   `json:"cmd"` // e.g. "node quarantine"
+	Args   []string `json:"args"`
+	Caller string   `json:"caller"`
 }
 
-// Response is the result.
+// Response is the command's text output or error.
 type Response struct {
-	Error   string             `json:"error,omitempty"`
-	Link    string             `json:"link,omitempty"`
-	Expires time.Time          `json:"expires,omitzero"`
-	Status  *auth.SunsetStatus `json:"status,omitempty"`
-	Seq     uint64             `json:"seq,omitempty"`
-	Users   []UserSummary      `json:"users,omitempty"`
+	Output string `json:"output,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
-// UserSummary is a line in status output.
-type UserSummary struct {
-	Username string   `json:"username"`
-	Roles    []string `json:"roles"`
-	Status   string   `json:"status"`
-	Keys     int      `json:"keys"`
-	PQKeys   int      `json:"pq_keys"`
+type command struct {
+	usage string
+	run   func(e *env, fs *flag.FlagSet, args []string) error
+	flags func(fs *flag.FlagSet)
 }
 
-// Execute runs a command against the sign-in service.
-func Execute(a *auth.Service, req Request) Response {
-	actor := store.Actor{Host: "host:" + req.Caller}
-	switch req.Cmd {
-	case "user.add":
-		roles := []string{model.RoleMember}
-		if req.Admin {
-			roles = []string{model.RoleAdmin}
-		}
-		err := a.Store.Update(actor, "user.add", func(tx *store.Tx) error {
-			return store.Insert(tx, db.Users, model.User{
-				ID: db.NewID(), Username: req.Username, DisplayName: req.Display,
-				Status: model.UserActive, Roles: roles, CreatedAt: tx.Now(),
-			})
-		})
-		if err != nil {
-			return Response{Error: err.Error()}
-		}
-		fallthrough
-	case "user.register-link":
-		link, exp, err := a.NewRegistrationLink(actor, req.Username, req.TTL)
-		if err != nil {
-			return Response{Error: err.Error()}
-		}
-		return Response{Link: link, Expires: exp}
-	case "status":
-		st := a.SunsetStatus()
-		r := Response{Status: &st, Seq: a.Store.Seq()}
-		a.Store.View(func(v *store.View) error {
-			for _, u := range store.List(v, db.Users) {
-				us := UserSummary{Username: u.Username, Roles: u.Roles, Status: u.Status}
-				for _, c := range store.Filter(v, db.Credentials, func(c *model.Credential) bool {
-					return c.UserID == u.ID && c.Status == model.CredentialActive
-				}) {
-					us.Keys++
-					if c.PQ() {
-						us.PQKeys++
-					}
-				}
-				r.Users = append(r.Users, us)
-			}
-			return nil
-		})
-		return r
+type env struct {
+	c      *coord.Coordinator
+	caller string
+	out    *bytes.Buffer
+}
+
+func (e *env) printf(format string, a ...any) { fmt.Fprintf(e.out, format, a...) }
+
+func (e *env) table(header string, rows [][]string) {
+	tw := tabwriter.NewWriter(e.out, 2, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, header)
+	for _, r := range rows {
+		fmt.Fprintln(tw, strings.Join(r, "\t"))
 	}
-	return Response{Error: fmt.Sprintf("unknown command %q", req.Cmd)}
+	tw.Flush()
 }
 
-// Serve listens on the control socket at path and executes requests until
-// the listener is closed.
-func Serve(path string, a *auth.Service) (net.Listener, error) {
+// Commands lists every command with its usage line, for help output.
+func Commands() []string {
+	var out []string
+	for name, c := range commands {
+		out = append(out, fmt.Sprintf("  %-22s %s", name, c.usage))
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Known reports whether name is a command.
+func Known(name string) bool { _, ok := commands[name]; return ok }
+
+// Execute runs a command.
+func Execute(c *coord.Coordinator, req Request) Response {
+	cmd, ok := commands[req.Cmd]
+	if !ok {
+		return Response{Error: fmt.Sprintf("unknown command %q", req.Cmd)}
+	}
+	fs := flag.NewFlagSet(req.Cmd, flag.ContinueOnError)
+	var ferr bytes.Buffer
+	fs.SetOutput(&ferr)
+	if cmd.flags != nil {
+		cmd.flags(fs)
+	}
+	// Accept positional arguments before or after flags.
+	var pos []string
+	args := req.Args
+	for len(args) > 0 {
+		if err := fs.Parse(args); err != nil {
+			return Response{Error: fmt.Sprintf("%v\nusage: hyperspace %s %s", err, req.Cmd, cmd.usage)}
+		}
+		args = fs.Args()
+		if len(args) > 0 {
+			pos, args = append(pos, args[0]), args[1:]
+		}
+	}
+	e := &env{c: c, caller: req.Caller, out: &bytes.Buffer{}}
+	if err := cmd.run(e, fs, pos); err != nil {
+		return Response{Output: e.out.String(), Error: err.Error()}
+	}
+	return Response{Output: e.out.String()}
+}
+
+func need(args []string, n int, usage string) error {
+	if len(args) != n {
+		return fmt.Errorf("usage: %s", usage)
+	}
+	return nil
+}
+
+// Serve listens on the control socket and executes requests until the
+// listener is closed.
+func Serve(path string, c *coord.Coordinator) (net.Listener, error) {
 	os.Remove(path) // a stale socket from an unclean exit
 	l, err := net.Listen("unix", path)
 	if err != nil {
@@ -114,19 +126,19 @@ func Serve(path string, a *auth.Service) (net.Listener, error) {
 	}
 	go func() {
 		for {
-			c, err := l.Accept()
+			conn, err := l.Accept()
 			if err != nil {
 				return
 			}
 			go func() {
-				defer c.Close()
-				c.SetDeadline(time.Now().Add(30 * time.Second))
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(60 * time.Second))
 				var req Request
-				if err := json.NewDecoder(bufio.NewReader(c)).Decode(&req); err != nil {
-					json.NewEncoder(c).Encode(Response{Error: "bad request"})
+				if err := json.NewDecoder(bufio.NewReader(conn)).Decode(&req); err != nil {
+					json.NewEncoder(conn).Encode(Response{Error: "bad request"})
 					return
 				}
-				json.NewEncoder(c).Encode(Execute(a, req))
+				json.NewEncoder(conn).Encode(Execute(c, req))
 			}()
 		}
 	}()
@@ -138,17 +150,17 @@ var ErrNoServer = errors.New("hostctl: no running server")
 
 // Call sends a request to a running server.
 func Call(path string, req Request) (Response, error) {
-	c, err := net.DialTimeout("unix", path, 2*time.Second)
+	conn, err := net.DialTimeout("unix", path, 2*time.Second)
 	if err != nil {
 		return Response{}, ErrNoServer
 	}
-	defer c.Close()
-	c.SetDeadline(time.Now().Add(30 * time.Second))
-	if err := json.NewEncoder(c).Encode(req); err != nil {
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(60 * time.Second))
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
 		return Response{}, err
 	}
 	var resp Response
-	if err := json.NewDecoder(c).Decode(&resp); err != nil {
+	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
 		return Response{}, err
 	}
 	return resp, nil

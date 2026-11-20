@@ -4,8 +4,10 @@ package daemon
 
 import (
 	"bufio"
+
 	"encoding/json"
 	"errors"
+	"github.com/team-mirae/subspace/core/api"
 	"net"
 	"time"
 )
@@ -17,12 +19,21 @@ type Request struct {
 	CAFile  string `json:"ca_file,omitempty"`
 	Tranche string `json:"tranche,omitempty"`
 	Name    string `json:"name,omitempty"`
+	// For "sshcert" and "sshhost".
+	SSH *api.SSHCertRequest `json:"ssh,omitempty"`
+	Key string              `json:"key,omitempty"`
 }
 
 // Response carries the status after the command, or an error.
 type Response struct {
 	Status Status `json:"status"`
 	Error  string `json:"error,omitempty"`
+	// For "root" and "cert".
+	CertPEM []byte               `json:"cert_pem,omitempty"`
+	KeyPEM  []byte               `json:"key_pem,omitempty"`
+	Name    string               `json:"name,omitempty"`
+	SSH     *api.SSHCertResponse `json:"ssh,omitempty"`
+	SSHHost *api.SSHHostResponse `json:"ssh_host,omitempty"`
 }
 
 func (d *Daemon) serve(l net.Listener) {
@@ -52,6 +63,34 @@ func (d *Daemon) serve(l net.Listener) {
 				resp.Status = d.Logout()
 			case "status":
 				resp.Status = d.Status()
+			case "root":
+				var err error
+				resp.CertPEM, resp.Name, err = d.RootPEM()
+				if err != nil {
+					resp.Error = err.Error()
+				}
+			case "cert":
+				var err error
+				resp.CertPEM, resp.KeyPEM, resp.Name, err = d.ServiceCert(req.Name)
+				if err != nil {
+					resp.Error = err.Error()
+				}
+			case "sshcert":
+				var err error
+				if req.SSH == nil {
+					err = errors.New("missing request")
+				} else {
+					resp.SSH, err = d.SSHCert(*req.SSH)
+				}
+				if err != nil {
+					resp.Error = err.Error()
+				}
+			case "sshhost":
+				var err error
+				resp.SSHHost, err = d.SSHHostCert(req.Key)
+				if err != nil {
+					resp.Error = err.Error()
+				}
 			default:
 				resp.Error = "unknown command"
 			}

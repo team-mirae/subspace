@@ -172,3 +172,36 @@ func (c *Client) ServiceCert(ctx context.Context, name string, pub []byte) (*api
 	}
 	return &out, nil
 }
+
+// SSHCert requests a user certificate. A 428 response carries an approval
+// URL (the target requires a key touch); the call returns it with no error.
+func (c *Client) SSHCert(ctx context.Context, req api.SSHCertRequest) (*api.SSHCertResponse, error) {
+	var out api.SSHCertResponse
+	b, _ := json.Marshal(req)
+	hreq, err := http.NewRequestWithContext(ctx, "POST", c.Server+api.PathSSHCert, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	hreq.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(hreq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPreconditionRequired {
+		return &out, json.Unmarshal(body, &out)
+	}
+	var e api.Error
+	json.Unmarshal(body, &e)
+	return nil, &HTTPError{Status: resp.StatusCode, Msg: e.Error}
+}
+
+// SSHHostCert requests a host certificate for this node's sshd key.
+func (c *Client) SSHHostCert(ctx context.Context, pubLine string) (*api.SSHHostResponse, error) {
+	var out api.SSHHostResponse
+	if _, err := c.post(ctx, api.PathSSHHostCert, api.SSHHostRequest{PublicKey: pubLine}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}

@@ -196,6 +196,23 @@ document.addEventListener("DOMContentLoaded", () => {
     );
   }
 
+  const sshForm = document.getElementById("sshapprove");
+  if (sshForm) {
+    sshForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!supported()) return;
+      withButton(document.getElementById("ssh-approve-button"), async () => {
+        status("Touch your security key to approve…");
+        const begin = await api("/api/login/begin", { username: sshForm.dataset.username });
+        const cred = await navigator.credentials.get({ publicKey: requestOptions(begin.publicKey) });
+        await api("/api/login/finish", { ceremony: begin.ceremony, credential: encodeAssertion(cred) });
+        await api("/api/ssh/approve", { id: sshForm.dataset.id });
+        sshForm.querySelector("button").remove();
+        status("Approved. The login continues in your terminal.");
+      });
+    });
+  }
+
   const logout = document.getElementById("logout");
   if (logout) {
     logout.addEventListener("click", () =>

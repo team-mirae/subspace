@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package coord
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"slices"
+	"time"
+
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/validate"
+	"github.com/team-mirae/subspace/server/db"
+	"github.com/team-mirae/subspace/server/store"
+)
+
+// Register adds the node API to mux. Node endpoints need a TLS client
+// certificate (the server's tls.Config requests one; see TLSClientAuth).
+func (c *Coordinator) Register(mux *http.ServeMux) {
+	mux.HandleFunc("POST "+api.PathEnrollStart, c.handleEnrollStart)
+	mux.HandleFunc("POST "+api.PathEnrollPoll, c.handleEnrollPoll)
+	mux.HandleFunc("GET "+api.PathRoot, c.handleRoot)
+	mux.HandleFunc("POST "+api.PathSync, c.nodeAuth(c.handleSync))
+	mux.HandleFunc("POST "+api.PathRenew, c.nodeAuth(c.handleRenew))
+	mux.HandleFunc("POST "+api.PathServiceCert, c.nodeAuth(c.handleServiceCert))
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func apiErr(w http.ResponseWriter, code int, err error) {
+	writeJSON(w, code, api.Error{Error: err.Error()})
+}
+
+func readJSON(r *http.Request, v any) error {
+	b, err := io.ReadAll(io.LimitReader(r.Body, api.MaxRequestBody))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+
+func (c *Coordinator) handleRoot(w http.ResponseWriter, _ *http.Request) {
+	root, _ := c.CA.Root()
+	w.Header().Set("Content-Type", "application/x-pem-file")
+	w.Write(pemCert(root.Raw))
+}
+
+func (c *Coordinator) handleEnrollStart(w http.ResponseWriter, r *http.Request) {
+	var req api.EnrollStart
+	if err := readJSON(r, &req); err != nil {
+		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
+		return
+	}
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	resp, err := c.StartEnrollment(req, host)
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (c *Coordinator) handleEnrollPoll(w http.ResponseWriter, r *http.Request) {
+	var req api.EnrollPoll
+	if err := readJSON(r, &req); err != nil {
+		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
+		return
+	}
+	res, err := c.PollEnrollment(req.DeviceCode)
+	switch {
+	case errors.Is(err, ErrEnrollPending):
+		apiErr(w, http.StatusAccepted, err)
+	case errors.Is(err, ErrEnrollDenied):
+		apiErr(w, http.StatusForbidden, err)
+	case errors.Is(err, ErrEnrollExpired), errors.Is(err, ErrUnknownCode):
+		apiErr(w, http.StatusGone, err)
+	case err != nil:
+		apiErr(w, http.StatusInternalServerError, err)
+	default:
+		writeJSON(w, http.StatusOK, res)
+	}
+}
+
+type nodeCtxKey struct{}
+
+// authedNode is the verified caller of a node endpoint.
+type authedNode struct {
+	id     api.NodeIdentity
+	leaf   *x509.Certificate
+	strict bool // identity matches the store exactly
+}
+
+// nodeAuth verifies the client certificate chain against the root and the
+// identity against the store: the node must exist, and the certificate
+// serial must be the one issued last (re-enrollment or renewal retires
+// older ones).
+func (c *Coordinator) nodeAuth(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			apiErr(w, http.StatusUnauthorized, errors.New("node certificate required"))
+			return
+		}
+		id, leaf, err := c.CA.VerifyNode(r.TLS.PeerCertificates, c.Now())
+		if err != nil {
+			apiErr(w, http.StatusUnauthorized, errors.New("node certificate not valid"))
+			return
+		}
+		an := &authedNode{id: id, leaf: leaf}
+		var ok bool
+		c.Store.View(func(v *store.View) error {
+			n, found := store.Get(v, db.Nodes, id.NodeID)
+			ok = found && n.CertSerial == leaf.SerialNumber.Text(16)
+			an.strict = ok && n.OwnerUserID == id.OwnerID && n.TrancheID == id.TrancheID
+			return nil
+		})
+		if !ok {
+			apiErr(w, http.StatusUnauthorized, errors.New("node certificate revoked or node deleted"))
+			return
+		}
+		h(w, r.WithContext(context.WithValue(r.Context(), nodeCtxKey{}, an)))
+	}
+}
+
+func callerNode(r *http.Request) *authedNode { return r.Context().Value(nodeCtxKey{}).(*authedNode) }
+
+// handleSync long-polls for the node's network map.
+func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
+	an := callerNode(r)
+	if !an.strict {
+		// Owner or tranche changed (transfer, demotion): the node must
+		// renew into its new identity before it gets a map.
+		apiErr(w, http.StatusConflict, errors.New("node identity changed; renew the node certificate"))
+		return
+	}
+	var req api.SyncRequest
+	if err := readJSON(r, &req); err != nil {
+		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
+		return
+	}
+	st := nodeState{WGPort: req.WGPort, PQPort: req.PQPort, LastSeen: c.Now(), Version: req.ClientVersion, Datapath: req.Datapath}
+	// Candidates: what the node reports, plus the public address we see
+	// (with its WireGuard port; correct behind 1:1 NAT such as EC2 public IPs).
+	seen := map[netip.AddrPort]bool{}
+	for _, e := range req.Endpoints {
+		if e.IsValid() && !seen[e] && len(st.Endpoints) < 16 {
+			seen[e] = true
+			st.Endpoints = append(st.Endpoints, e)
+		}
+	}
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil && req.WGPort != 0 {
+		pub := netip.AddrPortFrom(ap.Addr().Unmap(), req.WGPort)
+		if !seen[pub] {
+			st.Endpoints = append([]netip.AddrPort{pub}, st.Endpoints...)
+		}
+	}
+	slices.SortFunc(st.Endpoints, func(a, b netip.AddrPort) int { return a.Compare(b) })
+	c.updateState(an.id.NodeID, st)
+
+	deadline := time.NewTimer(c.LongPoll)
+	defer deadline.Stop()
+	for {
+		ver, storeCh, dynCh := c.version()
+		if ver > req.KnownVersion {
+			var sm api.SignedNetMap
+			var err error
+			c.Store.View(func(v *store.View) error {
+				var m *api.NetMap
+				if m, err = c.BuildNetMap(v, an.id.NodeID, ver); err == nil {
+					sm, err = c.CA.SignNetMap(m)
+				}
+				return nil
+			})
+			if err != nil {
+				apiErr(w, http.StatusInternalServerError, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, sm)
+			return
+		}
+		select {
+		case <-storeCh:
+		case <-dynCh:
+		case <-deadline.C:
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case <-r.Context().Done():
+			return
+		}
+	}
+}
+
+// handleRenew issues a fresh node certificate for the same identity key,
+// with the node's current owner, tranche and name.
+func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
+	an := callerNode(r)
+	var resp api.CertResponse
+	err := c.Store.Update(nodeActor(an), "node.renew", func(tx *store.Tx) error {
+		n, t, ok := nodeAndTranche(tx, an.id.NodeID)
+		if !ok {
+			return errors.New("node not found")
+		}
+		if !Snapshot(tx, tx.Now()).Active(&n) {
+			return errors.New("node is not active")
+		}
+		chain, leaf, err := c.CA.IssueNode(api.NodeIdentity{NodeID: n.ID, OwnerID: n.OwnerUserID, TrancheID: n.TrancheID}, c.FQDN(n, t), an.leaf.PublicKey, tx.Now())
+		if err != nil {
+			return err
+		}
+		n.CertSerial = leaf.SerialNumber.Text(16)
+		resp = api.CertResponse{CertChain: chain, NotAfter: leaf.NotAfter}
+		return store.Put(tx, db.Nodes, n)
+	})
+	if err != nil {
+		apiErr(w, http.StatusForbidden, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func nodeActor(an *authedNode) store.Actor {
+	return store.Actor{UserID: an.id.OwnerID, Host: "node:" + an.id.NodeID}
+}
+
+// handleServiceCert issues <name>.<node fqdn> for the calling node only.
+func (c *Coordinator) handleServiceCert(w http.ResponseWriter, r *http.Request) {
+	an := callerNode(r)
+	if !an.strict {
+		apiErr(w, http.StatusConflict, errors.New("node identity changed; renew first"))
+		return
+	}
+	var req api.ServiceCertRequest
+	if err := readJSON(r, &req); err != nil {
+		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
+		return
+	}
+	if err := validate.Label(req.Name); err != nil {
+		apiErr(w, http.StatusBadRequest, err)
+		return
+	}
+	pub, err := x509.ParsePKIXPublicKey(req.PublicKey)
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, errors.New("bad public key"))
+		return
+	}
+	var resp api.CertResponse
+	c.Store.View(func(v *store.View) error {
+		n, t, ok := nodeAndTranche(v, an.id.NodeID)
+		if !ok || !Snapshot(v, c.Now()).Active(&n) {
+			err = errors.New("node is not active")
+			return nil
+		}
+		var leaf *x509.Certificate
+		var chain [][]byte
+		chain, leaf, err = c.CA.IssueService(n.TrancheID, req.Name+"."+c.FQDN(n, t), pub, c.Now())
+		if err == nil {
+			resp = api.CertResponse{CertChain: chain, NotAfter: leaf.NotAfter}
+		}
+		return nil
+	})
+	if err != nil {
+		apiErr(w, http.StatusForbidden, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}

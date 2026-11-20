@@ -1,7 +1,7 @@
 {{template "head" .}}
 <h1>Sign in</h1>
 {{template "sunset" .}}
-<form id="signin" class="card" autocomplete="on">
+<form id="signin" class="card" autocomplete="on" data-next="{{.Next}}">
   <label for="username">Username</label>
   <input id="username" name="username" autocomplete="username webauthn" autocapitalize="off" spellcheck="false" placeholder="optional if your key remembers you">
   <button type="submit" id="signin-button">Sign in with security key</button>

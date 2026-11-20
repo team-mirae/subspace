@@ -67,6 +67,9 @@ type Store struct {
 	since  int   // commits since the last snapshot
 	broken error // set after an I/O failure; all writes then fail
 	closed bool
+	// changed is closed and replaced on every commit, so long-polling
+	// readers can wait for the next change (Watch).
+	changed chan struct{}
 }
 
 // record is one commit in the log.
@@ -111,7 +114,7 @@ func Open(dir string, schema *Schema, opts Options) (*Store, *OpenReport, error)
 		lock.Close()
 		return nil, nil, fmt.Errorf("store: %s is in use by another process: %w", dir, err)
 	}
-	s := &Store{dir: dir, schema: schema, opts: opts, lock: lock, tables: map[string]map[string][]byte{}}
+	s := &Store{dir: dir, schema: schema, opts: opts, lock: lock, tables: map[string]map[string][]byte{}, changed: make(chan struct{})}
 	for name := range schema.tables {
 		s.tables[name] = map[string][]byte{}
 	}
@@ -231,6 +234,14 @@ func (s *Store) Seq() uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.seq
+}
+
+// Watch returns the current sequence number and a channel that is closed
+// at the next commit.
+func (s *Store) Watch() (uint64, <-chan struct{}) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.seq, s.changed
 }
 
 // Close takes a final snapshot and releases the store.
@@ -360,6 +371,8 @@ func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error 
 	}
 	s.seq = seq
 	s.since++
+	close(s.changed)
+	s.changed = make(chan struct{})
 	s.mu.Unlock()
 
 	if s.since >= s.opts.SnapshotEvery {

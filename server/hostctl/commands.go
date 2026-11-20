@@ -8,6 +8,8 @@ import (
 	"flag"
 	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -497,6 +499,29 @@ var commands = map[string]command{
 		e.table("TRANCHE\tINTERMEDIATE EXPIRES\tLEFT\tSTATE", rows)
 		return nil
 	}},
+	"backup": {
+		usage: "[-dir DIR]   encrypted snapshot (KEK-sealed; the KEK itself is never included)",
+		flags: func(fs *flag.FlagSet) { fs.String("dir", "", "") },
+		run: func(e *env, fs *flag.FlagSet, _ []string) error {
+			dir := fs.Lookup("dir").Value.String()
+			if dir == "" {
+				dir = e.c.BackupDir
+			}
+			data, seq, err := e.c.Store.Backup()
+			if err != nil {
+				return err
+			}
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return err
+			}
+			name := filepath.Join(dir, fmt.Sprintf("hyperspace-%s-seq%d.ssbk", e.c.Now().UTC().Format("20060102T150405Z"), seq))
+			if err := os.WriteFile(name, e.c.KEK.SealBackup(data), 0o600); err != nil {
+				return err
+			}
+			e.printf("%s\n", name)
+			return nil
+		},
+	},
 	"ca rotate": {usage: "   rotate intermediates that are due now (normally automatic)", run: func(e *env, _ *flag.FlagSet, _ []string) error {
 		r, err := e.c.RotateIntermediates(e.actor())
 		if err != nil {

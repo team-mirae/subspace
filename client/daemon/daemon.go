@@ -336,6 +336,12 @@ func (s *session) apply(m *api.NetMap) {
 	var peers []datapath.Peer
 	var pqPeers []pq.Peer
 	keep := map[wireguard.PublicKey]bool{}
+	// Behind NAT (no public address on this host), keep mappings open so
+	// peers can keep reaching us (spec §8 NAT traversal).
+	var keepalive time.Duration
+	if behindNAT(localEndpoints(s.dp.Port())) {
+		keepalive = 25 * time.Second
+	}
 	if time.Now().Before(m.LeaseExpires) && !m.Quarantined {
 		for _, p := range m.Peers {
 			var pk wireguard.PublicKey
@@ -345,7 +351,7 @@ func (s *session) apply(m *api.NetMap) {
 			if p.MeshIP6.IsValid() {
 				allowed = append(allowed, netip.PrefixFrom(p.MeshIP6, 128))
 			}
-			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), Endpoint: pickEndpoint(p.Endpoints), AllowedIPs: allowed})
+			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), Endpoint: pickEndpoint(p.Endpoints), AllowedIPs: allowed, Keepalive: keepalive})
 			var eps []netip.AddrPort
 			for _, e := range p.Endpoints {
 				if p.PQPort != 0 {
@@ -396,6 +402,16 @@ func pickEndpoint(eps []netip.AddrPort) netip.AddrPort {
 }
 
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+// behindNAT reports whether none of this host's addresses is public.
+func behindNAT(eps []netip.AddrPort) bool {
+	for _, e := range eps {
+		if !e.Addr().IsPrivate() && e.Addr().IsGlobalUnicast() {
+			return false
+		}
+	}
+	return true
+}
 
 // localEndpoints lists this host's addresses as candidate endpoints.
 func localEndpoints(port uint16) []netip.AddrPort {

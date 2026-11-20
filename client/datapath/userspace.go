@@ -72,7 +72,7 @@ func (u *userspace) SetPeers(peers []Peer) error {
 	cfgs := make([]wgdev.PeerConfig, len(peers))
 	want := map[netip.Prefix]bool{}
 	for i, p := range peers {
-		cfgs[i] = wgdev.PeerConfig{PublicKey: p.PublicKey, PSK: p.PSK, Endpoint: p.Endpoint, AllowedIPs: p.AllowedIPs}
+		cfgs[i] = wgdev.PeerConfig{PublicKey: p.PublicKey, PSK: p.PSK, Endpoint: p.Endpoint, AllowedIPs: p.AllowedIPs, Keepalive: p.Keepalive}
 		for _, a := range p.AllowedIPs {
 			want[a] = true
 		}

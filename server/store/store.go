@@ -452,3 +452,51 @@ func sortedIDs(m map[string][]byte) []string {
 	sort.Strings(ids)
 	return ids
 }
+
+// Backup returns a consistent copy of the whole store (a framed snapshot,
+// the same format as the snapshot file) without touching the log.
+func (s *Store) Backup() ([]byte, uint64, error) {
+	s.mu.RLock()
+	snap := snapshot{Format: 1, Seq: s.seq, Time: s.opts.Now().UTC(), Tables: map[string]map[string]json.RawMessage{}}
+	for name, rows := range s.tables {
+		m := make(map[string]json.RawMessage, len(rows))
+		for id, v := range rows {
+			m[id] = v
+		}
+		snap.Tables[name] = m
+	}
+	s.mu.RUnlock()
+	payload, err := json.Marshal(snap)
+	if err != nil {
+		return nil, 0, err
+	}
+	return appendFrame(nil, payload), snap.Seq, nil
+}
+
+// RestoreSnapshot writes a backup (from Backup) as the snapshot of a new,
+// empty store directory. The data is checked before anything is written.
+func RestoreSnapshot(dir string, schema *Schema, data []byte) (uint64, error) {
+	if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 {
+		return 0, fmt.Errorf("store: restore target %s is not empty", dir)
+	}
+	payload, n, res := readFrame(data)
+	if res != frameOK || n != len(data) {
+		return 0, fmt.Errorf("%w: backup fails its checksum", ErrCorrupt)
+	}
+	var snap snapshot
+	if err := json.Unmarshal(payload, &snap); err != nil || snap.Format != 1 {
+		return 0, fmt.Errorf("%w: backup is not readable", ErrCorrupt)
+	}
+	for name := range snap.Tables {
+		if _, ok := schema.tables[name]; !ok {
+			return 0, fmt.Errorf("%w: backup has unknown table %q", ErrCorrupt, name)
+		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return 0, err
+	}
+	if err := writeFileAtomic(filepath.Join(dir, snapshotName), data); err != nil {
+		return 0, err
+	}
+	return snap.Seq, nil
+}

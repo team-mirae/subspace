@@ -395,3 +395,32 @@ func crashChild() {
 		fmt.Println(s.Seq())
 	}
 }
+
+func TestBackupRestore(t *testing.T) {
+	s, _ := open(t, t.TempDir())
+	for i := 0; i < 5; i++ {
+		addParent(t, s, fmt.Sprint("p", i), fmt.Sprint("n", i))
+	}
+	data, seq, err := s.Backup()
+	if err != nil || seq != 5 {
+		t.Fatal(seq, err)
+	}
+	s.Close()
+	dst := filepath.Join(t.TempDir(), "restored")
+	if _, err := RestoreSnapshot(dst, testSchema, data); err != nil {
+		t.Fatal(err)
+	}
+	r, rep, err := Open(dst, testSchema, Options{})
+	if err != nil || rep.Seq != 5 || countParents(t, r) != 5 {
+		t.Fatalf("restored: %+v %v", rep, err)
+	}
+	addParent(t, r, "p9", "n9") // usable after restore
+	r.Close()
+	if _, err := RestoreSnapshot(dst, testSchema, data); err == nil {
+		t.Fatal("restored over a non-empty directory")
+	}
+	data[len(data)/2] ^= 1
+	if _, err := RestoreSnapshot(filepath.Join(t.TempDir(), "x"), testSchema, data); err == nil {
+		t.Fatal("corrupt backup restored")
+	}
+}

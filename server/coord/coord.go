@@ -36,6 +36,8 @@ type Coordinator struct {
 	Now    func() time.Time
 	// LongPoll bounds how long a sync request waits for a change.
 	LongPoll time.Duration
+	// BackupDir is where `hyperspace backup` writes by default.
+	BackupDir string
 
 	enroll enrollments
 	ssh    sshTouches

@@ -50,7 +50,9 @@ func TestServeSmoke(t *testing.T) {
 		return &x509.Certificate{SerialNumber: big.NewInt(n), Subject: pkix.Name{CommonName: cn}, IsCA: true,
 			BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}
 	}
-	root := mint(t, caT(1, "root"), caT(1, "root"), &rk.PublicKey, rk)
+	rootT := caT(1, "root")
+	rootT.PermittedDNSDomains = []string{"mesh"} // as a subspace root: its mesh domain
+	root := mint(t, rootT, rootT, &rk.PublicKey, rk)
 	inter := mint(t, caT(2, "inter"), root, &ik.PublicKey, rk)
 	leaf := func(id string) (*x509.Certificate, *ecdsa.PrivateKey) {
 		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -74,7 +76,14 @@ func TestServeSmoke(t *testing.T) {
 		syncs.Add(1)
 		json.NewEncoder(w).Encode(api.RelaySyncResponse{TicketKey: tpub, Enabled: true})
 	}))
-	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	// The coordinator's mesh certificate, issued by the root for
+	// hyperspace.<mesh>: the only thing the enrolled relay accepts.
+	ck, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	coordCert := mint(t, &x509.Certificate{SerialNumber: big.NewInt(9), DNSNames: []string{api.CoordinatorServerName("mesh")},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, root, &ck.PublicKey, rk)
+	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{coordCert.Raw}, PrivateKey: ck}}}
 	srv.StartTLS()
 	defer srv.Close()
 

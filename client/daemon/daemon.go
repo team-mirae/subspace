@@ -75,6 +75,9 @@ type EnrollInfo struct {
 	UserCode        string    `json:"user_code"`
 	VerificationURL string    `json:"verification_url"`
 	ExpiresAt       time.Time `json:"expires_at"`
+	// Fingerprint identifies the coordinator (api.CoordinatorFingerprint);
+	// the approval page shows the same value. Empty from old coordinators.
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
 // New loads state and returns a daemon.
@@ -276,7 +279,10 @@ func (s *session) newClient() error {
 	if err != nil {
 		return err
 	}
-	c, err := control.New(s.d.st.Server, s.d.st.CAFile, &tls.Certificate{Certificate: s.d.st.CertChain, PrivateKey: key})
+	// Enrolled: the coordinator is authenticated by the pinned mesh root
+	// only, never the public web PKI (finding #11; CAFile is first contact
+	// only).
+	c, err := control.NewPinned(s.d.st.Server, s.d.st.RootCA, &tls.Certificate{Certificate: s.d.st.CertChain, PrivateKey: key})
 	if err != nil {
 		return err
 	}
@@ -733,7 +739,8 @@ func (d *Daemon) Up(server, caFile, tranche, name string) (Status, error) {
 	if err != nil {
 		return d.statusLocked(), err
 	}
-	d.enroll = &EnrollInfo{UserCode: resp.UserCode, VerificationURL: resp.VerificationURL, ExpiresAt: resp.ExpiresAt}
+	d.enroll = &EnrollInfo{UserCode: resp.UserCode, VerificationURL: resp.VerificationURL, ExpiresAt: resp.ExpiresAt,
+		Fingerprint: resp.Fingerprint}
 	d.lastErr = ""
 	go d.waitApproval(c, resp)
 	return d.statusLocked(), nil
@@ -777,6 +784,12 @@ func (d *Daemon) waitApproval(c *control.Client, resp *api.EnrollStartResponse) 
 	defer d.mu.Unlock()
 	d.enroll = nil
 	if err != nil {
+		d.lastErr = "enrollment: " + err.Error()
+		return
+	}
+	// The root and key pinned now must be the ones whose fingerprint was
+	// shown next to the approval code.
+	if err := api.CheckEnrollFingerprint(resp.Fingerprint, res); err != nil {
 		d.lastErr = "enrollment: " + err.Error()
 		return
 	}

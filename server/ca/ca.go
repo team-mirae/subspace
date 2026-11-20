@@ -5,7 +5,12 @@
 //
 //   - a root CA (ECDSA P-256, 10 years), itself name-constrained to the mesh
 //     domain, so even a user who trusts it in a browser can only be shown
-//     mesh names; its key is unsealed only while signing intermediates;
+//     mesh names; its key is unsealed only while signing intermediates and
+//     the coordinator's own mesh TLS certificate;
+//   - the coordinator's mesh TLS certificate (hyperspace.<mesh_domain>,
+//     30 days, signed by the root, key held only in memory): enrolled nodes
+//     and relays authenticate the node API with it instead of the public
+//     web PKI (core/api.PinnedCoordinatorTLS);
 //   - one intermediate per tranche (90 days, rotated ~30 days before
 //     expiry), name-constrained to <tranche>.<mesh_domain>;
 //   - node identity and service certificates (7 days);
@@ -417,6 +422,42 @@ func (a *Authority) IssueNode(id api.NodeIdentity, fqdn string, pub crypto.Publi
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
 	}
 	return a.issue(tmpl, in, pub)
+}
+
+// CoordinatorTLSLifetime is the lifetime of the coordinator's mesh TLS
+// certificate; the coordinator reissues it when a third of it is left.
+const CoordinatorTLSLifetime = 30 * 24 * time.Hour
+
+// IssueCoordinatorTLS issues the coordinator's mesh TLS server certificate
+// for name (api.CoordinatorServerName) directly from the root, unsealing the
+// root key only for this call. It returns the chain [leaf].
+func (a *Authority) IssueCoordinatorTLS(name string, pub crypto.PublicKey, now time.Time) ([][]byte, *x509.Certificate, error) {
+	if _, ok := pub.(*ecdsa.PublicKey); !ok {
+		return nil, nil, errors.New("ca: coordinator TLS key must be ECDSA")
+	}
+	signer, err := unsealSigner(a.kek, a.root)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer wipe(signer)
+	tmpl := &x509.Certificate{
+		SerialNumber: randSerial(),
+		Subject:      pkix.Name{CommonName: name, Organization: []string{"subspace"}},
+		DNSNames:     []string{name},
+		NotBefore:    now.Add(-backdate),
+		NotAfter:     minTime(now.Add(CoordinatorTLSLifetime), a.rootCert.NotAfter),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, a.rootCert, pub, signer)
+	if err != nil {
+		return nil, nil, err
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, nil, err
+	}
+	return [][]byte{der}, leaf, nil
 }
 
 // IssueService issues a TLS server certificate for a service name.

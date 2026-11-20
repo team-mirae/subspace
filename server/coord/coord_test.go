@@ -297,7 +297,7 @@ func TestEnrollAndNetMaps(t *testing.T) {
 	// Every sign-in's audit entry names the key used.
 	w.c.Store.View(func(v *store.View) error {
 		logins := 0
-		for _, a := range store.List(v, store.Audit) {
+		for _, a := range func() []store.AuditEntry { a, _ := store.ListJournal(w.c.Store, store.Audit); return a }() {
 			if a.Action == "auth.login" {
 				logins++
 				if a.Actor.CredentialID != cred.ID {

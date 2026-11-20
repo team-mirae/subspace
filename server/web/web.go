@@ -168,8 +168,12 @@ type device struct {
 	LastKeyAt                         time.Time
 }
 
-// maxSignIns is how many recent sign-ins the account page lists.
-const maxSignIns = 10
+// maxSignIns is how many recent sign-ins the account page lists, found
+// among the newest signInScan audit entries.
+const (
+	maxSignIns = 10
+	signInScan = 2000
+)
 
 func (s *Server) render(w http.ResponseWriter, name string, d pageData, code int) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -238,12 +242,13 @@ func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
 			}
 			return k.Label()
 		}
-		all := store.List(v, store.Audit)
-		for i := len(all) - 1; i >= 0 && len(d.SignIns) < maxSignIns; i-- {
-			if a := all[i]; a.Action == "auth.login" && a.Actor.UserID == u.ID {
+		// Recent journal entries only (served from memory).
+		store.ReadJournal(s.Auth.Store, store.Audit, signInScan, func(a store.AuditEntry) bool {
+			if a.Action == "auth.login" && a.Actor.UserID == u.ID {
 				d.SignIns = append(d.SignIns, signIn{Time: a.Time, Key: label(a.Actor.CredentialID)})
 			}
-		}
+			return len(d.SignIns) < maxSignIns
+		})
 		for _, n := range store.Filter(v, db.Nodes, func(n *model.Node) bool { return n.OwnerUserID == u.ID }) {
 			t, _ := store.Get(v, db.Tranches, n.TrancheID)
 			d.Devices = append(d.Devices, device{Name: n.Name, Tranche: t.Name, EnrollKey: label(n.EnrollCredentialID),

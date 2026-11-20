@@ -283,7 +283,7 @@ route       id, host, gate (zeropoint node | gate tranche), target_node, target_
 relay       node_id (a node in the relay tranche, owned by svc-relay), priority, endpoints[] (udp|tls host:port,
             host under relay_domain or an IP literal), serves[] (tranche ids; empty = all), status(active|disabled)
             -- docs/relay.md; relay usage reports are kept in relayusage (last report per relay)
-audit       append-only: who, credential_id, auth_class, action, target, before/after, ts
+audit       append-only journal (not in snapshots): who, credential_id, auth_class, action, target, before/after, ts
 ```
 
 ### Effective access
@@ -304,7 +304,9 @@ audit       append-only: who, credential_id, auth_class, action, target, before/
   - an append-only log of checksummed JSON records, `fsync`ed on every commit
   - periodic snapshots, and the log is replayed on startup
 - Foreign keys and uniqueness are enforced in the store layer, not by convention.
-- Backup = encrypted snapshot + log tail (`hyperspace backup`).
+- The audit log and the SSH issuance log are **journal tables**: they are not kept in memory or in snapshots but appended to `journal` in the store directory, rotated at 16 MiB into `journal.NNNNNN` (the newest 16 rotated files are kept). `hyperspace audit` reads them newest first. Older stores move their audit rows out of the snapshot on first open (`journal.000000`).
+- A commit, snapshot or backup that would exceed the 256 MiB frame limit is refused before anything is written.
+- Backup = encrypted snapshot + the newest 64 MiB of the journal (`hyperspace backup`). Archive older rotated `journal.*` files from the store directory if you need audit history beyond that.
 
 ---
 

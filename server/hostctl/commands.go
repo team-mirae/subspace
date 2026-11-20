@@ -464,33 +464,41 @@ var commands = map[string]command{
 			n := fs.Lookup("n").Value.(flag.Getter).Get().(int)
 			who := fs.Lookup("user").Value.String()
 			var rows [][]string
+			names := map[string]string{}
+			var keys keyLabelMap
 			e.c.Store.View(func(v *store.View) error {
-				names := map[string]string{}
 				for _, u := range store.List(v, db.Users) {
 					names[u.ID] = u.Username
 				}
-				keys := keyLabels(v)
-				all := store.List(v, store.Audit)
-				for i := len(all) - 1; i >= 0 && len(rows) < n; i-- {
-					a := all[i]
-					actor := a.Actor.Host
-					if a.Actor.UserID != "" {
-						actor = names[a.Actor.UserID] + "/" + a.Actor.AuthClass
-						if a.Actor.Host != "" {
-							actor += " via " + a.Actor.Host
-						}
-					}
-					if who != "" && !strings.HasPrefix(actor, who+"/") {
-						continue
-					}
-					var targets []string
-					for _, c := range a.Changes {
-						targets = append(targets, c.Table)
-					}
-					rows = append(rows, []string{a.Time.Format("2006-01-02 15:04:05"), actor, keys.of(a.Actor.CredentialID), a.Action, strings.Join(targets, ",")})
-				}
+				keys = keyLabels(v)
 				return nil
 			})
+			// Newest first, from the audit journal (older rotated
+			// segments are read only when -n reaches them).
+			err := store.ReadJournal(e.c.Store, store.Audit, 0, func(a store.AuditEntry) bool {
+				if len(rows) >= n {
+					return false
+				}
+				actor := a.Actor.Host
+				if a.Actor.UserID != "" {
+					actor = names[a.Actor.UserID] + "/" + a.Actor.AuthClass
+					if a.Actor.Host != "" {
+						actor += " via " + a.Actor.Host
+					}
+				}
+				if who != "" && !strings.HasPrefix(actor, who+"/") {
+					return true
+				}
+				var targets []string
+				for _, c := range a.Changes {
+					targets = append(targets, c.Table)
+				}
+				rows = append(rows, []string{a.Time.Format("2006-01-02 15:04:05"), actor, keys.of(a.Actor.CredentialID), a.Action, strings.Join(targets, ",")})
+				return true
+			})
+			if err != nil {
+				return err
+			}
 			e.table("TIME (UTC)\tACTOR\tKEY\tACTION\tCHANGED", rows)
 			return nil
 		},

@@ -227,7 +227,7 @@ func TestCloneDetection(t *testing.T) {
 	}
 	var flagged bool
 	e.a.Store.View(func(v *store.View) error {
-		for _, a := range store.List(v, store.Audit) {
+		for _, a := range func() []store.AuditEntry { a, _ := store.ListJournal(e.a.Store, store.Audit); return a }() {
 			flagged = flagged || a.Action == "credential.flag"
 		}
 		return nil

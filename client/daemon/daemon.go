@@ -147,6 +147,9 @@ type session struct {
 	dns     *meshdns.Server
 	dnsHook oshook.DNSHook
 	dnsKey  string // domain + search domains last installed
+	dnsErr  string // last install error ("" when installed)
+	dnsSaid string // last error logged at warn level (log each distinct error once)
+	dnsRedo int    // times the installed config was found overwritten and re-applied
 
 	rel   *relaynet.Manager
 	paths *relaynet.Paths
@@ -462,9 +465,15 @@ func (s *session) apply(m *api.NetMap) {
 		key := m.MeshDomain + " " + strings.Join(m.SearchDomains, " ")
 		if key != s.dnsKey {
 			if err := s.dnsHook.Install(s.dp.Interface(), m.MeshDomain, m.SearchDomains); err != nil {
-				s.d.log.Warn("installing the DNS hook", "method", s.dnsHook.Name(), "err", err)
+				if err.Error() != s.dnsSaid {
+					s.d.log.Warn("installing the DNS hook", "method", s.dnsHook.Name(), "err", err)
+					s.dnsSaid = err.Error()
+				} else {
+					s.d.log.Debug("installing the DNS hook", "method", s.dnsHook.Name(), "err", err)
+				}
+				s.dnsErr = err.Error()
 			} else {
-				s.dnsKey = key
+				s.dnsKey, s.dnsErr, s.dnsSaid = key, "", ""
 				s.dns.SetUpstreams(s.dnsHook.Upstreams())
 			}
 		}
@@ -626,6 +635,7 @@ func (s *session) maintain(ctx context.Context) {
 			s.d.log.Warn("network map lease expired; removing all peers until the coordinator answers")
 			s.apply(&api.NetMap{Self: m.Self, LeaseExpires: m.LeaseExpires})
 		}
+		s.checkDNS()
 		if leaf, err := s.d.st.Leaf(); err == nil && time.Until(leaf.NotAfter) < 3*24*time.Hour {
 			if err := s.renew(ctx); err != nil {
 				s.setErr("certificate renewal: " + err.Error())
@@ -819,6 +829,9 @@ type Status struct {
 	CertExpires time.Time `json:"cert_expires,omitzero"`
 	KeyExpires  time.Time `json:"key_expires,omitzero"`
 	DNS         string    `json:"dns,omitempty"`
+	DNSMethod   string    `json:"dns_method,omitempty"`
+	DNSError    string    `json:"dns_error,omitempty"`       // the hook isn't installed: why
+	DNSRedone   int       `json:"dns_overwritten,omitempty"` // times another program overwrote it
 	SSHServer   sshd.Info `json:"ssh_server"`
 	// Relays, this node's public mapping(s) as relays see them, and the NAT
 	// type from comparing two relays (userspace datapath only).
@@ -872,11 +885,14 @@ func (d *Daemon) statusLocked() Status {
 	st.SSHServer = s.ssh.Info()
 	if d.st.SSHServerOff && st.SSHServer.Port == 0 {
 		st.SSHServer.State = "off"
+	} else if !d.st.SSHServerOff && st.SSHServer.State == "off" {
+		st.SSHServer.State = "starting" // on, and the daemon is bringing it up
 	}
 	st.Running, st.Datapath, st.Interface, st.Port = true, s.dp.Kind(), s.dp.Interface(), s.dp.Port()
 	if s.dns != nil {
 		st.DNS = s.dnsHook.Name() + " -> " + s.dns.Addr().String()
 	}
+	st.DNSMethod = s.dnsHook.Name()
 	stats := s.dp.Stats()
 	st.Relays = s.rel.States()
 	if s.sock != nil {
@@ -892,6 +908,7 @@ func (d *Daemon) statusLocked() Status {
 	if s.err != "" {
 		st.Error = s.err
 	}
+	st.DNSError, st.DNSRedone = s.dnsErr, s.dnsRedo
 	if m := s.netmap; m != nil {
 		st.Node, st.Tranche, st.Owner, st.MeshIP = m.Self.Name, m.Self.Tranche, m.Self.Owner, m.Self.MeshIP4.String()
 		st.MapVersion, st.MapLease, st.Quarantined, st.KeyExpires = m.Version, m.LeaseExpires, m.Quarantined, m.Self.KeyExpiresAt
@@ -1144,4 +1161,25 @@ func defaultSource() netip.Addr {
 	}
 	defer c.Close()
 	return c.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
+}
+
+// checkDNS re-applies the DNS hook if another program overwrote it (e.g.
+// NetworkManager rewriting resolv.conf).
+func (s *session) checkDNS() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dns == nil || s.dnsKey == "" || s.dnsHook.Intact() {
+		return
+	}
+	s.dnsRedo++
+	s.d.log.Warn("mesh DNS configuration was overwritten by another program; re-applying", "method", s.dnsHook.Name(), "times", s.dnsRedo)
+	s.dnsKey = "" // the next apply installs again
+	if m := s.netmap; m != nil && m.MeshDomain != "" {
+		if err := s.dnsHook.Install(s.dp.Interface(), m.MeshDomain, m.SearchDomains); err != nil {
+			s.dnsErr = err.Error()
+		} else {
+			s.dnsKey, s.dnsErr = m.MeshDomain+" "+strings.Join(m.SearchDomains, " "), ""
+			s.dns.SetUpstreams(s.dnsHook.Upstreams())
+		}
+	}
 }

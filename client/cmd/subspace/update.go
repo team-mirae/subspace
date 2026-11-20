@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/team-mirae/subspace/client/daemon"
@@ -126,7 +128,14 @@ func cmdUpdate(args []string) error {
 	}
 	os.Remove(r.Release.Staged)
 
-	if err := reexecAndWait(*socket, m.Version, *timeout); err != nil {
+	// The new binary may bring a newer service unit (sandbox changes only
+	// apply on a real restart, not a re-exec).
+	restart := reexecAndWait
+	if out, err := exec.Command(target, "install", "--refresh-unit").Output(); err == nil && strings.Contains(string(out), "refreshed") {
+		fmt.Println("service unit refreshed; restarting the service")
+		restart = systemdRestartAndWait
+	}
+	if err := restart(*socket, m.Version, *timeout); err != nil {
 		fmt.Fprintf(os.Stderr, "the new version didn't come up (%v); rolling back to %s\n", err, running)
 		if rerr := os.Rename(prev, target); rerr != nil {
 			return fmt.Errorf("roll back failed (%v); the previous binary is at %s", rerr, prev)
@@ -187,6 +196,32 @@ func reexecAndWait(socket, want string, timeout time.Duration) error {
 			return nil
 		}
 		time.Sleep(500 * time.Millisecond)
+	}
+	return errors.New(last)
+}
+
+// systemdRestartAndWait restarts the unit (applying a refreshed unit) and
+// waits like reexecAndWait.
+func systemdRestartAndWait(socket, want string, timeout time.Duration) error {
+	before, _ := call(socket, daemon.Request{Cmd: "status"})
+	if err := exec.Command("systemctl", "restart", "subspace").Run(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(timeout)
+	var last string
+	for time.Now().Before(deadline) {
+		time.Sleep(500 * time.Millisecond)
+		st, err := call(socket, daemon.Request{Cmd: "status"})
+		switch {
+		case err != nil:
+			last = err.Error()
+		case st.Version != want:
+			last = "daemon reports " + st.Version
+		case before.Up && !st.Running:
+			last = "tunnel not up yet"
+		default:
+			return nil
+		}
 	}
 	return errors.New(last)
 }

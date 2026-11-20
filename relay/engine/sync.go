@@ -4,14 +4,19 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/relay/state"
 )
 
-// SyncFunc posts one RelaySyncRequest to the coordinator.
+// SyncFunc posts one RelaySyncRequest to the coordinator. It returns
+// ErrUnchanged when a long-poll ended without a new configuration.
 type SyncFunc func(ctx context.Context, req api.RelaySyncRequest) (*api.RelaySyncResponse, error)
+
+// ErrUnchanged: the coordinator had nothing new (long-poll deadline).
+var ErrUnchanged = errors.New("relay configuration unchanged")
 
 // SyncInterval is the pace of coordinator syncs when the coordinator
 // answers at once (no long-poll).
@@ -33,6 +38,11 @@ func (r *Relay) RunSync(ctx context.Context, version string, fetch SyncFunc, res
 			return
 		}
 		var wait time.Duration
+		if errors.Is(err, ErrUnchanged) {
+			backoff = 5 * time.Second
+			result(nil, nil)
+			continue // poll again at once: the coordinator holds the request
+		}
 		if err != nil {
 			result(nil, err)
 			wait = backoff

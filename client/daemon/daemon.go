@@ -42,6 +42,7 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/pqpsk"
 	"github.com/team-mirae/subspace/core/relayproto"
+	"github.com/team-mirae/subspace/core/release"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -428,7 +429,10 @@ func (s *session) apply(m *api.NetMap) {
 					eps = append(eps, netip.AddrPortFrom(e.Addr(), p.PQPort))
 				}
 			}
-			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, Endpoints: eps})
+			// v1 PQ exchange only for peers on a release older than v2 (dev
+			// builds and unknown versions get v2).
+			legacy := release.Compare(p.ClientVersion, "v0.2.0") < 0 && func() bool { _, err := release.ParseVersion(p.ClientVersion); return err == nil }()
+			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, Endpoints: eps, Legacy: legacy})
 		}
 	}
 	for k := range s.psks {

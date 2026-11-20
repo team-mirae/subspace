@@ -104,6 +104,7 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 		}
 		if ds, ok := dyn[other.ID]; ok {
 			p.Endpoints, p.PQPort, p.SSHPort = candidates(ds, observed[other.ID]), ds.PQPort, ds.SSHPort
+			p.ClientVersion = ds.Version
 		}
 		m.Peers = append(m.Peers, p)
 		if !in.Empty() {

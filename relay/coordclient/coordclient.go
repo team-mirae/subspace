@@ -86,6 +86,9 @@ func (c *Client) post(ctx context.Context, path string, in, out any) (int, error
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode == http.StatusNoContent {
+		return resp.StatusCode, nil
+	}
 	if resp.StatusCode == http.StatusOK {
 		if out != nil {
 			return resp.StatusCode, json.Unmarshal(body, out)
@@ -145,10 +148,19 @@ func (c *Client) PollEnroll(ctx context.Context, device string, every time.Durat
 	}
 }
 
-// RelaySync reports usage and fetches the relay configuration.
+// ErrUnchanged means a relay sync long-poll ended with no new config.
+var ErrUnchanged = errors.New("coordinator: relay configuration unchanged")
+
+// RelaySync reports usage and fetches the relay configuration. The
+// coordinator holds the request until the config differs from
+// req.KnownVersion (or a deadline: ErrUnchanged).
 func (c *Client) RelaySync(ctx context.Context, req api.RelaySyncRequest) (*api.RelaySyncResponse, error) {
 	var out api.RelaySyncResponse
-	if _, err := c.post(ctx, api.PathRelaySync, req, &out); err != nil {
+	status, err := c.post(ctx, api.PathRelaySync, req, &out)
+	if status == http.StatusNoContent {
+		return nil, ErrUnchanged
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &out, nil

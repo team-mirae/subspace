@@ -39,7 +39,21 @@ var (
 	RegLinks    *store.Table[RegistrationLink]
 	Keys        *store.Table[ca.Key]
 	Policies    *store.Table[PolicyRow]
+	SSHLogs     *store.Table[SSHLogRow]
 )
+
+// SSHLogRow records one SSH certificate issuance (spec §7 "Audit").
+type SSHLogRow struct {
+	ID         string    `json:"id"`
+	Kind       string    `json:"kind"` // user | host
+	NodeID     string    `json:"node_id"`
+	TargetID   string    `json:"target_id,omitempty"`
+	Principals []string  `json:"principals"`
+	KeyID      string    `json:"key_id"`
+	Touch      bool      `json:"touch,omitempty"`
+	Issued     time.Time `json:"issued"`
+	Expires    time.Time `json:"expires"`
+}
 
 // PolicyRow holds the access policy (spec §3 "policy"). There is one row.
 type PolicyRow struct {
@@ -311,6 +325,13 @@ func init() {
 			{Name: "nodes", Table: "node", IDs: func(p *PolicyRow) []string { return policyRefs(p, "node") }},
 			{Name: "tranches", Table: "tranche", IDs: func(p *PolicyRow) []string { return policyRefs(p, "tranche") }},
 		},
+	})
+
+	// Issuance records outlive the nodes they mention, so no foreign keys.
+	SSHLogs = store.Define(s, &store.Table[SSHLogRow]{
+		Name:       "sshlog",
+		ID:         func(l *SSHLogRow) string { return l.ID },
+		AppendOnly: true,
 	})
 
 	Routes = store.Define(s, &store.Table[model.Route]{

@@ -38,6 +38,7 @@ type Coordinator struct {
 	LongPoll time.Duration
 
 	enroll enrollments
+	ssh    sshTouches
 
 	dynMu      sync.Mutex
 	dyn        map[string]*nodeState // node id -> live state

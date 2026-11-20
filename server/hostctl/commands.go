@@ -293,6 +293,11 @@ var commands = map[string]command{
 			if err != nil {
 				return err
 			}
+			if n.OwnerUserID != u.ID {
+				// Its certificates name the old owner: revoke them; the
+				// node renews into the new identity.
+				n.RetireCerts(tx.Now(), tx.Now().Add(ca.LeafLifetime))
+			}
 			n.OwnerUserID = u.ID
 			return store.Put(tx, db.Nodes, n)
 		})
@@ -310,9 +315,14 @@ var commands = map[string]command{
 			if err != nil {
 				return err
 			}
-			ip, err := coord.FreeIP4(tx, t)
+			ip, err := coord.AllocIP4(tx, t)
 			if err != nil {
 				return err
+			}
+			if n.TrancheID != t.ID {
+				// Certificates from the old tranche are revoked at once,
+				// not left valid until they expire.
+				n.RetireCerts(tx.Now(), tx.Now().Add(ca.LeafLifetime))
 			}
 			n.TrancheID, n.MeshIP4, n.MeshIP6 = t.ID, ip, netip.Addr{}
 			e.printf("%s moved to %s with address %v; it renews its certificate automatically\n", n.Name, t.Name, ip)
@@ -464,33 +474,41 @@ var commands = map[string]command{
 			n := fs.Lookup("n").Value.(flag.Getter).Get().(int)
 			who := fs.Lookup("user").Value.String()
 			var rows [][]string
+			names := map[string]string{}
+			var keys keyLabelMap
 			e.c.Store.View(func(v *store.View) error {
-				names := map[string]string{}
 				for _, u := range store.List(v, db.Users) {
 					names[u.ID] = u.Username
 				}
-				keys := keyLabels(v)
-				all := store.List(v, store.Audit)
-				for i := len(all) - 1; i >= 0 && len(rows) < n; i-- {
-					a := all[i]
-					actor := a.Actor.Host
-					if a.Actor.UserID != "" {
-						actor = names[a.Actor.UserID] + "/" + a.Actor.AuthClass
-						if a.Actor.Host != "" {
-							actor += " via " + a.Actor.Host
-						}
-					}
-					if who != "" && !strings.HasPrefix(actor, who+"/") {
-						continue
-					}
-					var targets []string
-					for _, c := range a.Changes {
-						targets = append(targets, c.Table)
-					}
-					rows = append(rows, []string{a.Time.Format("2006-01-02 15:04:05"), actor, keys.of(a.Actor.CredentialID), a.Action, strings.Join(targets, ",")})
-				}
+				keys = keyLabels(v)
 				return nil
 			})
+			// Newest first, from the audit journal (older rotated
+			// segments are read only when -n reaches them).
+			err := store.ReadJournal(e.c.Store, store.Audit, 0, func(a store.AuditEntry) bool {
+				if len(rows) >= n {
+					return false
+				}
+				actor := a.Actor.Host
+				if a.Actor.UserID != "" {
+					actor = names[a.Actor.UserID] + "/" + a.Actor.AuthClass
+					if a.Actor.Host != "" {
+						actor += " via " + a.Actor.Host
+					}
+				}
+				if who != "" && !strings.HasPrefix(actor, who+"/") {
+					return true
+				}
+				var targets []string
+				for _, c := range a.Changes {
+					targets = append(targets, c.Table)
+				}
+				rows = append(rows, []string{a.Time.Format("2006-01-02 15:04:05"), actor, keys.of(a.Actor.CredentialID), a.Action, strings.Join(targets, ",")})
+				return true
+			})
+			if err != nil {
+				return err
+			}
 			e.table("TIME (UTC)\tACTOR\tKEY\tACTION\tCHANGED", rows)
 			return nil
 		},
@@ -498,6 +516,11 @@ var commands = map[string]command{
 	"ca status": {usage: "", run: func(e *env, _ *flag.FlagSet, _ []string) error {
 		root, _ := e.c.CA.Root()
 		e.printf("root CA: %s, expires %s, constrained to %v (excluded %v)\n", root.Subject.CommonName, root.NotAfter.Format("2006-01-02"), root.PermittedDNSDomains, root.ExcludedDNSDomains)
+		if len(root.PermittedIPRanges)+len(root.ExcludedIPRanges) > 0 {
+			e.printf("root CA IP constraints: permitted %v, excluded %v\n", root.PermittedIPRanges, root.ExcludedIPRanges)
+		} else {
+			e.printf("root CA IP constraints: none (made before they existed; intermediates refuse IP SANs)\n")
+		}
 		exp := e.c.CA.IntermediateExpiry()
 		var rows [][]string
 		e.c.Store.View(func(v *store.View) error {

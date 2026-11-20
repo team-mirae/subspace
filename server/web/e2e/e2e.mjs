@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 
 const base = process.env.HS_BASE;      // e.g. http://localhost:18443
 const link = process.env.HS_LINK;      // registration link for "admin"
-assert.ok(base && link, "HS_BASE and HS_LINK must be set");
+const code = process.env.HS_CODE;      // user code of a pending enrollment ("box" in core)
+assert.ok(base && link && code, "HS_BASE, HS_LINK and HS_CODE must be set");
 
 const step = (m) => console.log(`- ${m}`);
 const browser = await chromium.launch();
@@ -106,7 +107,27 @@ try {
   await page.waitForURL(base + "/home");
   step("signed out and back in with a discoverable credential (no username)");
 
+  // 4b. Enroll a device: the code must be typed, never taken from the link.
+  await page.goto(base + "/device?code=" + code);
+  assert.equal(await page.inputValue("#user-code"), "", "code field must not be prefilled from the link");
+  assert.ok(await page.locator("#device").isHidden(), "request details hidden until the code is typed");
+  assert.ok(!(await page.content()).includes(code), "the linked code is not shown");
+  await page.fill("#user-code", "BCDF-GHJK");
+  await page.click("#lookup-button");
+  await page.waitForFunction(() => document.getElementById("status").classList.contains("error"));
+  await page.fill("#user-code", code.toLowerCase().replace("-", ""));
+  await page.click("#lookup-button");
+  await page.waitForSelector("#device:not([hidden])");
+  assert.equal(await page.getByTestId("enroll-name").textContent(), "box");
+  assert.equal(await page.getByTestId("user-code").textContent(), code);
+  assert.ok(await page.getByTestId("ip-warning").isHidden(), "same-network request: no warning");
+  await page.click("#approve-button");
+  await page.waitForFunction(() => document.getElementById("device").dataset.done === "1");
+  assert.match(await page.textContent("#status"), /Approved: box is enrolled with address 10\./);
+  step("device approved after typing its code (link code ignored)");
+
   // 5. A key that can't verify the user (no PIN/biometric) is refused.
+  await page.goto(base + "/home");
   await page.click("#logout");
   await page.waitForURL(base + "/");
   await cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId: a2 });

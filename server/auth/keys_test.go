@@ -46,7 +46,7 @@ func (e *env) cred(id string) model.Credential {
 func (e *env) lastAudit() store.AuditEntry {
 	var a store.AuditEntry
 	e.a.Store.View(func(v *store.View) error {
-		all := store.List(v, store.Audit)
+		all := func() []store.AuditEntry { a, _ := store.ListJournal(e.a.Store, store.Audit); return a }()
 		a = all[len(all)-1]
 		return nil
 	})

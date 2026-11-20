@@ -284,7 +284,7 @@ route       id, host, gate (zeropoint node | gate tranche), target_node, target_
 relay       node_id (a node in the relay tranche, owned by svc-relay), priority, endpoints[] (udp|tls host:port,
             host under relay_domain or an IP literal), serves[] (tranche ids; empty = all), status(active|disabled)
             -- docs/relay.md; relay usage reports are kept in relayusage (last report per relay)
-audit       append-only: who, credential_id, auth_class, action, target, before/after, ts
+audit       append-only journal (not in snapshots): who, credential_id, auth_class, action, target, before/after, ts
 ```
 
 ### Effective access
@@ -305,7 +305,9 @@ audit       append-only: who, credential_id, auth_class, action, target, before/
   - an append-only log of checksummed JSON records, `fsync`ed on every commit
   - periodic snapshots, and the log is replayed on startup
 - Foreign keys and uniqueness are enforced in the store layer, not by convention.
-- Backup = encrypted snapshot + log tail (`hyperspace backup`).
+- The audit log and the SSH issuance log are **journal tables**: they are not kept in memory or in snapshots but appended to `journal` in the store directory, rotated at 16 MiB into `journal.NNNNNN` (the newest 16 rotated files are kept). `hyperspace audit` reads them newest first. Older stores move their audit rows out of the snapshot on first open (`journal.000000`).
+- A commit, snapshot or backup that would exceed the 256 MiB frame limit is refused before anything is written.
+- Backup = encrypted snapshot + the newest 64 MiB of the journal (`hyperspace backup`). Archive older rotated `journal.*` files from the store directory if you need audit history beyond that.
 
 ---
 
@@ -326,7 +328,7 @@ audit       append-only: who, credential_id, auth_class, action, target, before/
 ### Flows
 - **Bootstrap:** `hyperspace init` creates the first admin user and prints a one-time registration link (short TTL). The admin registers their key in the browser.
 - **Adding users:** `hyperspace user add <username>` makes a one-time registration link. The user registers their key, and the account becomes active.
-- **Enrolling a node:** `subspace up --tranche <t>` shows a short device code and a URL. The user signs in with their key in any browser and confirms the code and the tranche. The node is enrolled **owned by that user, in that tranche**, but only if the tranche is in the user's `enroll_tranches`. `subspace` learns `control_host` from `--server` on first run, and the coordinator keeps it up to date after that.
+- **Enrolling a node:** `subspace up --tranche <t>` shows a short device code and a URL. The user signs in with their key in any browser, **types the code shown on the device** (the link never carries it, so a forwarded link can't get a stranger's request approved), checks the name, tranche and source address (a warning shows when the request came from another network than the browser), and approves with a key touch. `enroll/start` is rate limited per client address; when the pending table is full the oldest request is dropped. The node is enrolled **owned by that user, in that tranche**, but only if the tranche is in the user's `enroll_tranches`. `subspace` learns `control_host` from `--server` on first run, and the coordinator keeps it up to date after that.
 - **Step-up for admin actions:** `hyperspace` commands that change users, tranches, pinholes, routes, policy, the CAs or ownership need a fresh key assertion (≤ 5 minutes old), even from an already signed-in admin session.
 - **Managing keys:** on the account page a user can add a key (fresh session), rename a key (nickname up to 64 characters, no control characters; empty clears it), reorder their keys, and remove a key (fresh session). Removing marks the key `removed` for good: it can't sign in, sessions it signed in end, and it is labelled "(removed)" wherever it appears. The last key that can still sign in can't be removed.
 - **Optional `require_touch` on SSH policy:** issuing an SSH cert for a sensitive target needs a live key touch, not just the node's identity.
@@ -690,7 +692,7 @@ zeropoint data status               # age of geo / anonymizer data files
   - a **node identity cert** for `<node>.<tranche>.subspace.teammirae.dev` (mTLS to the coordinator), issued by its tranche's intermediate. Its subject encodes the node ID, and extensions encode the owner's user ID and the tranche.
   - **service certs** on request: `subspace cert issue grafana`, giving `grafana.<node>.<tranche>.subspace.teammirae.dev`. A node can only get certs for its own names. zeropoint routes with `upstream https` verify these.
 - Short lifetimes (≤ 7 days) with automatic renewal by the daemon. Revocation means letting the cert expire, plus a coordinator-pushed denylist.
-- Name constraints keep each tranche's certs inside its own namespace: the `edge` intermediate can't mint a cert valid for any `core` or `cloud` name, or for `hyperspace.teammirae.dev` or `zeropoint.teammirae.dev`.
+- Name constraints keep each tranche's certs inside its own namespace: the `edge` intermediate can't mint a cert valid for any `core` or `cloud` name, or for `hyperspace.teammirae.dev` or `zeropoint.teammirae.dev`. IP name constraints too: the root permits IP SANs only inside `mesh_cidr` (roots created by `hyperspace init` from this version on; an existing root can't gain them without re-enrolling every node), and every intermediate excludes all IP addresses, so even an older root's mesh refuses IP certificates once its intermediates have rotated (90 days).
 - These certs are **not** publicly trusted and never appear in Certificate Transparency logs, so mesh hostnames stay private. Public ACME is deliberately not used for mesh names.
 - Root trust install is an explicit `subspace trust install` step, never silent. The method is per OS (§1a): System keychain via `/usr/bin/security` on macOS; p11-kit `trust` on Arch; `update-ca-trust` on Amazon Linux; `update-ca-certificates` on Debian. Apps with their own trust stores (Firefox, Node, Java) are listed by `subspace doctor` but not modified.
 - Required means the control plane refuses plaintext HTTP, and `subspace` refuses coordinators with untrusted chains.

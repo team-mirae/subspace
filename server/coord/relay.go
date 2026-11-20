@@ -230,6 +230,7 @@ func (c *Coordinator) handleRelaySync(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusForbidden, errors.New("only active relays may sync as relays"))
 		return
 	}
+	req.Version = cleanVersion(req.Version) // printed by hyperspace relay list
 	c.recordRelayUsage(an, req)
 
 	deadline := time.NewTimer(c.LongPoll)

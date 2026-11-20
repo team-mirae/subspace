@@ -31,6 +31,8 @@ const (
 	SSHUserCertLifetime = 5 * time.Minute
 	SSHHostCertLifetime = 30 * 24 * time.Hour
 	sshTouchTTL         = 3 * time.Minute
+	// maxSSHTouchesPerNode bounds a node's pending touch approvals.
+	maxSSHTouchesPerNode = 16
 )
 
 // Wire types live in core/api.
@@ -139,10 +141,21 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		} else {
 			id := req.Approval
 			if !valid {
+				// Bounded per node: its oldest pending request goes first.
+				var mine int
+				var oldest string
 				for k, x := range c.ssh.m {
 					if c.Now().After(x.expires) {
 						delete(c.ssh.m, k)
+					} else if x.srcNode == src.ID {
+						mine++
+						if oldest == "" || x.expires.Before(c.ssh.m[oldest].expires) {
+							oldest = k
+						}
 					}
+				}
+				if mine >= maxSSHTouchesPerNode {
+					delete(c.ssh.m, oldest)
 				}
 				id = randID()
 				c.ssh.m[id] = &sshTouch{srcNode: src.ID, dstNode: dst.ID, principal: req.Principal, owner: src.OwnerUserID, expires: c.Now().Add(sshTouchTTL)}

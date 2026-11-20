@@ -179,6 +179,7 @@ func TestRelayEnrollment(t *testing.T) {
 		t.Fatal("relay got a service certificate")
 	}
 	// Relays renew like other nodes, keeping their relay identity.
+	w.c.Now = func() time.Time { return time.Now().Add(4 * 24 * time.Hour) }
 	var cr api.CertResponse
 	if code := post(t, aws.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, &cr); code != 200 {
 		t.Fatalf("relay renew: %d", code)
@@ -350,7 +351,7 @@ func TestObservedEndpoints(t *testing.T) {
 	vps := w.enroll("vps", "cloud")
 	ap := netip.MustParseAddrPort
 	w.syncWith(mac, api.SyncRequest{WGPort: 51820, PQPort: 51821,
-		Endpoints: []netip.AddrPort{ap("192.168.1.10:51820"), ap("10.0.0.5:51820")},
+		Endpoints: []netip.AddrPort{ap("192.168.1.10:51820"), ap("127.0.0.1:9"), ap("0.0.0.0:51820"), ap("[fe80::1]:51820"), ap("10.0.0.5:51820")},
 		Mapped:    []netip.AddrPort{ap("203.0.113.9:51820")}, NAT: "endpoint-independent"})
 	vreq := api.SyncRequest{WGPort: 51820, PQPort: 51821, Observed: []api.ObservedEndpoint{
 		{Peer: mac.result.NodeID, Addr: ap("203.0.113.7:40000")},

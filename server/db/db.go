@@ -349,10 +349,11 @@ func init() {
 	})
 
 	// Issuance records outlive the nodes they mention, so no foreign keys.
+	// A journal table: kept on disk, not in memory or snapshots.
 	SSHLogs = store.Define(s, &store.Table[SSHLogRow]{
-		Name:       "sshlog",
-		ID:         func(l *SSHLogRow) string { return l.ID },
-		AppendOnly: true,
+		Name:    "sshlog",
+		ID:      func(l *SSHLogRow) string { return l.ID },
+		Journal: true,
 	})
 
 	Routes = store.Define(s, &store.Table[model.Route]{

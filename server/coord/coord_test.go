@@ -297,7 +297,7 @@ func TestEnrollAndNetMaps(t *testing.T) {
 	// Every sign-in's audit entry names the key used.
 	w.c.Store.View(func(v *store.View) error {
 		logins := 0
-		for _, a := range store.List(v, store.Audit) {
+		for _, a := range func() []store.AuditEntry { a, _ := store.ListJournal(w.c.Store, store.Audit); return a }() {
 			if a.Action == "auth.login" {
 				logins++
 				if a.Actor.CredentialID != cred.ID {
@@ -398,6 +398,11 @@ func TestNodeAuthAndRenew(t *testing.T) {
 	if code := post(t, w.srv.Client(), w.srv.URL+api.PathSync, api.SyncRequest{}, nil); code != http.StatusUnauthorized {
 		t.Fatalf("no cert: %d", code)
 	}
+	// A certificate with more than half its life left isn't renewed.
+	if code := post(t, mac.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, nil); code != http.StatusTooManyRequests {
+		t.Fatalf("early renew: %d", code)
+	}
+	w.c.Now = func() time.Time { return time.Now().Add(4 * 24 * time.Hour) }
 	// Renew: new serial, the old cert stops working.
 	var cr api.CertResponse
 	if code := post(t, mac.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, &cr); code != 200 {
@@ -434,7 +439,7 @@ func TestEnrollmentRules(t *testing.T) {
 	w := setup(t)
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
-	base := api.EnrollStart{Name: "box", Tranche: "core", WGPublicKey: make([]byte, 32), MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}
+	base := api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32), MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}
 	sign := func(r api.EnrollStart) api.EnrollStart {
 		h := sha256.Sum256(r.SigningBytes())
 		r.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
@@ -452,6 +457,21 @@ func TestEnrollmentRules(t *testing.T) {
 	bad.Tranche = "nope"
 	if _, err := w.c.StartEnrollment(sign(bad), "x"); err == nil {
 		t.Fatal("unknown tranche accepted")
+	}
+	// What the node says about itself is printed by node list: no
+	// terminal escapes or other junk.
+	for _, f := range []func(*api.EnrollStart){
+		func(r *api.EnrollStart) { r.OS = "linux\x1b[2J" },
+		func(r *api.EnrollStart) { r.Arch = "" },
+		func(r *api.EnrollStart) { r.Arch = "amd64 (trust me)" },
+		func(r *api.EnrollStart) { r.Datapath = "magic" },
+		func(r *api.EnrollStart) { r.ClientVersion = "1.0\n" },
+	} {
+		r := base
+		f(&r)
+		if _, err := w.c.StartEnrollment(sign(r), "x"); err == nil {
+			t.Fatalf("bad platform fields accepted: %+v", r)
+		}
 	}
 	// A stale session can't approve.
 	resp, err := w.c.StartEnrollment(sign(base), "x")

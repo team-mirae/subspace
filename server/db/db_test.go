@@ -386,7 +386,7 @@ func TestHostSettingsAudit(t *testing.T) {
 	}
 	var found bool
 	f.s.View(func(v *store.View) error {
-		for _, a := range store.List(v, store.Audit) {
+		for _, a := range func() []store.AuditEntry { a, _ := store.ListJournal(f.s, store.Audit); return a }() {
 			if a.Action == "host.env" && strings.Contains(string(a.Changes[0].After), "2027-12-31") &&
 				strings.Contains(string(a.Changes[0].Before), "2027-06-30") {
 				found = true

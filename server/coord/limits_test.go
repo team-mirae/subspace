@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package coord_test
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"errors"
+	"net/http"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/server/ca"
+	"github.com/team-mirae/subspace/server/coord"
+	"github.com/team-mirae/subspace/server/db"
+	"github.com/team-mirae/subspace/server/hostctl"
+	"github.com/team-mirae/subspace/server/store"
+)
+
+func (w *world) serviceCert(n *node, name string) (int, *x509.Certificate) {
+	sk, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, _ := x509.MarshalPKIXPublicKey(&sk.PublicKey)
+	var sc api.CertResponse
+	code := post(w.t, n.client, w.srv.URL+api.PathServiceCert, api.ServiceCertRequest{Name: name, PublicKey: der}, &sc)
+	if code != 200 {
+		return code, nil
+	}
+	leaf, _ := x509.ParseCertificate(sc.CertChain[0])
+	return code, leaf
+}
+
+// A node can't hammer the endpoints that sign and commit (finding #13).
+func TestNodeRateLimits(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	seq := w.c.Store.Seq()
+	ok := 0
+	var last int
+	for range 15 {
+		if last, _ = w.serviceCert(mac, "svc"); last == 200 {
+			ok++
+		}
+	}
+	if ok != 10 || last != http.StatusTooManyRequests {
+		t.Fatalf("service certs: %d issued, last status %d; want a burst of 10 then 429", ok, last)
+	}
+	if got := w.c.Store.Seq() - seq; got != 10 {
+		t.Fatalf("%d commits for 10 service certificates", got)
+	}
+	// Other nodes have their own budget.
+	vps := w.enroll("vps", "cloud")
+	if code, _ := w.serviceCert(vps, "svc"); code != 200 {
+		t.Fatalf("other node limited: %d", code)
+	}
+	// Renewals: refused while not due, however often asked.
+	for range 5 {
+		if code := post(t, vps.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, nil); code != http.StatusTooManyRequests {
+			t.Fatalf("early renew: %d", code)
+		}
+	}
+	if code := post(t, vps.client, w.srv.URL+api.PathSync, api.SyncRequest{}, nil); code == http.StatusTooManyRequests {
+		t.Fatal("sync is not rate limited")
+	}
+}
+
+// After a demotion or transfer, a node renews early into its new identity.
+func TestRenewAfterIdentityChange(t *testing.T) {
+	w := setup(t)
+	web := w.enroll("web", "core")
+	_, svc := w.serviceCert(web, "grafana")
+	out := hostctl.Execute(w.c, hostctl.Request{Cmd: "node demote", Args: []string{"web", "edge"}, Caller: "test"})
+	if out.Error != "" {
+		t.Fatal(out.Error)
+	}
+	var cr api.CertResponse
+	if code := post(t, web.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, &cr); code != 200 {
+		t.Fatalf("renew after demotion: %d", code)
+	}
+	web.client = w.mtls(cr.CertChain, web.key)
+	// Everything issued for the old tranche is revoked in every map.
+	other := w.enroll("other", "edge")
+	m, _ := w.sync(other, 0)
+	oldLeaf, _ := x509.ParseCertificate(web.result.CertChain[0])
+	for _, s := range []string{oldLeaf.SerialNumber.Text(16), svc.SerialNumber.Text(16)} {
+		if !slices.Contains(m.RevokedSerials, s) {
+			t.Fatalf("old-tranche certificate %s not revoked: %v", s, m.RevokedSerials)
+		}
+	}
+	newLeaf, _ := x509.ParseCertificate(cr.CertChain[0])
+	if slices.Contains(m.RevokedSerials, newLeaf.SerialNumber.Text(16)) {
+		t.Fatal("the new certificate is revoked")
+	}
+}
+
+// Service certificates are recorded, so they are revoked with their node.
+func TestServiceCertsRevokedWithNode(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	vps := w.enroll("vps", "cloud")
+	_, svc := w.serviceCert(mac, "grafana")
+	m, _ := w.sync(vps, 0)
+	if slices.Contains(m.RevokedSerials, svc.SerialNumber.Text(16)) {
+		t.Fatal("active node's service certificate revoked")
+	}
+	w.setNodeStatus(mac.result.NodeID, model.NodeDisabled)
+	m, _ = w.sync(vps, m.Version)
+	if !slices.Contains(m.RevokedSerials, svc.SerialNumber.Text(16)) {
+		t.Fatalf("disabled node's service certificate not revoked: %v", m.RevokedSerials)
+	}
+	// Expired entries are dropped from the node row.
+	w.c.Store.View(func(v *store.View) error {
+		n, _ := store.Get(v, db.Nodes, mac.result.NodeID)
+		n.PruneCerts(time.Now().Add(ca.LeafLifetime + time.Hour))
+		if len(n.ServiceCerts) != 0 {
+			t.Fatal("expired service certificate kept")
+		}
+		return nil
+	})
+}
+
+// The pending table can't be filled from one address, and when full the
+// oldest request goes, not the newest (finding #20).
+func TestEnrollStartFlood(t *testing.T) {
+	w := setup(t)
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	req := signed(k, api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
+		MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix})
+	var first, prev api.EnrollStartResponse
+	for i := range 11 {
+		resp, err := w.c.StartEnrollment(req, "198.51.100.7")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			first = resp
+		}
+		prev = resp
+	}
+	if _, err := w.c.PollEnrollment(first.DeviceCode); !errors.Is(err, coord.ErrUnknownCode) {
+		t.Fatalf("oldest request from a flooding address kept: %v", err)
+	}
+	if _, err := w.c.PollEnrollment(prev.DeviceCode); !errors.Is(err, coord.ErrEnrollPending) {
+		t.Fatalf("newest request dropped: %v", err)
+	}
+	// Another address is unaffected.
+	other, _ := w.c.StartEnrollment(req, "203.0.113.5")
+	if _, err := w.c.PollEnrollment(other.DeviceCode); !errors.Is(err, coord.ErrEnrollPending) {
+		t.Fatal(err)
+	}
+	// Over HTTP, starts are rate limited per client address.
+	codes := map[int]int{}
+	for range 12 {
+		codes[post(t, w.srv.Client(), w.srv.URL+api.PathEnrollStart, req, nil)]++
+	}
+	if codes[http.StatusTooManyRequests] == 0 {
+		t.Fatalf("enroll/start not rate limited: %v", codes)
+	}
+}
+
+// A deleted node's address isn't handed to the next node (finding #23).
+func TestAddressesNotReusedAtOnce(t *testing.T) {
+	w := setup(t)
+	a := w.enroll("a", "core")
+	b := w.enroll("b", "core")
+	w.c.Store.Update(host, "node.delete", func(tx *store.Tx) error { return store.Delete(tx, db.Nodes, b.result.NodeID) })
+	c := w.enroll("c", "core")
+	ip := func(n *node) string {
+		var s string
+		w.c.Store.View(func(v *store.View) error {
+			x, _ := store.Get(v, db.Nodes, n.result.NodeID)
+			s = x.MeshIP4.String()
+			return nil
+		})
+		return s
+	}
+	ipA, ipC := ip(a), ip(c)
+	w.c.Store.View(func(v *store.View) error {
+		tr, _ := store.Get(v, db.Tranches, w.core.ID)
+		if tr.LastIP4.String() != ipC {
+			t.Fatalf("tranche cursor %v, want %v", tr.LastIP4, ipC)
+		}
+		return nil
+	})
+	if ipC == ipA || ipC == w.core.Subnet4.Addr().Next().Next().String() {
+		t.Fatalf("c got %v (a has %v): the deleted node's address was reused", ipC, ipA)
+	}
+}
+
+func signed(k *ecdsa.PrivateKey, r api.EnrollStart) api.EnrollStart {
+	h := sha256.Sum256(r.SigningBytes())
+	r.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
+	return r
+}

@@ -11,6 +11,7 @@
     <tr><th>Requested from</th><td>{{.Enroll.Remote}} at {{date .Enroll.Created}}</td></tr>
     <tr><th>Owner</th><td>{{.User.Username}} (you)</td></tr>
   </table>
+  {{template "coordinator-fingerprint" .}}
   <button type="submit" id="approve-button">Approve with security key</button>
   <button type="button" id="deny-button" class="secondary">Deny</button>
   <p class="status" id="status" role="status" aria-live="polite"></p>

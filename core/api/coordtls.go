@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package api
+
+import (
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// The coordinator's mesh TLS identity (docs/spec.md §5).
+//
+// The node API is served under two certificates on the same listener,
+// chosen by SNI: the public web PKI certificate for control_host (browsers,
+// and first contact before a node has pinned anything) and a certificate
+// from the mesh root for CoordinatorServerName(mesh_domain). Enrolled nodes
+// and relays dial control_host as before but send the mesh name as SNI and
+// trust only the root they pinned at enrollment, never the system roots, so
+// a publicly trusted certificate for control_host is not enough to
+// impersonate the coordinator to them.
+
+// CoordinatorLabel is the label of the coordinator's mesh name. It is a
+// reserved label (core/validate), so no tranche, node or service can take it.
+const CoordinatorLabel = "hyperspace"
+
+// CoordinatorServerName is the name the coordinator's mesh TLS certificate
+// is issued for, and the SNI enrolled clients send.
+func CoordinatorServerName(meshDomain string) string {
+	return CoordinatorLabel + "." + strings.TrimSuffix(meshDomain, ".")
+}
+
+// MeshDomainOfRoot returns the mesh domain a subspace root CA is constrained
+// to (its single permitted DNS domain).
+func MeshDomainOfRoot(root *x509.Certificate) (string, error) {
+	if !root.IsCA || len(root.PermittedDNSDomains) != 1 || root.PermittedDNSDomains[0] == "" {
+		return "", errors.New("api: pinned root is not a subspace root CA (no single permitted mesh domain)")
+	}
+	return root.PermittedDNSDomains[0], nil
+}
+
+// PinnedCoordinatorTLS returns a client TLS config that authenticates the
+// coordinator by the pinned mesh root only: RootCAs holds just that root and
+// ServerName is the coordinator's mesh name. System roots are never used.
+func PinnedCoordinatorTLS(rootDER []byte) (*tls.Config, error) {
+	if len(rootDER) == 0 {
+		return nil, errors.New("no pinned mesh root in state; enroll again (subspace logout, then subspace up)")
+	}
+	root, err := x509.ParseCertificate(rootDER)
+	if err != nil {
+		return nil, fmt.Errorf("pinned mesh root: %w", err)
+	}
+	mesh, err := MeshDomainOfRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(root)
+	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool, ServerName: CoordinatorServerName(mesh)}, nil
+}
+
+// CheckEnrollFingerprint checks that the root and coordinator key a client
+// is about to pin match the fingerprint shown with the approval code (from
+// EnrollStartResponse). An empty shown fingerprint (a coordinator before
+// this check existed) passes.
+func CheckEnrollFingerprint(shown string, res *EnrollResult) error {
+	if shown == "" {
+		return nil
+	}
+	if got := CoordinatorFingerprint(res.RootCA, res.CoordinatorKey); got != shown {
+		return fmt.Errorf("coordinator fingerprint changed during enrollment (shown %s, got %s): not pinning", shown, got)
+	}
+	return nil
+}
+
+// CoordinatorFingerprint is what a person compares at first contact, before
+// anything is pinned: `subspace up` and `relay enroll` print it, the
+// approval page shows it. It covers the mesh root and the coordinator
+// identity key, the two things a node pins at enrollment. Formatted as eight
+// groups of four hex digits (128 bits of SHA-256).
+func CoordinatorFingerprint(rootDER, coordinatorKey []byte) string {
+	h := sha256.New()
+	h.Write([]byte("subspace coordinator fingerprint v1\x00"))
+	var n [4]byte
+	binary.BigEndian.PutUint32(n[:], uint32(len(rootDER)))
+	h.Write(n[:])
+	h.Write(rootDER)
+	binary.BigEndian.PutUint32(n[:], uint32(len(coordinatorKey)))
+	h.Write(n[:])
+	h.Write(coordinatorKey)
+	s := strings.ToUpper(hex.EncodeToString(h.Sum(nil)[:16]))
+	var b strings.Builder
+	for i := 0; i < len(s); i += 4 {
+		if i > 0 {
+			b.WriteByte('-')
+		}
+		b.WriteString(s[i : i+4])
+	}
+	return b.String()
+}

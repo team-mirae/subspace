@@ -146,10 +146,16 @@ func enroll(args []string) error {
 	}
 	fmt.Printf("To approve relay %q, open\n\n    %s\n\nand enter the code  %s  (expires %s).\nWaiting for approval...\n",
 		*name, resp.VerificationURL, resp.UserCode, resp.ExpiresAt.Local().Format(time.Kitchen))
+	if resp.Fingerprint != "" {
+		fmt.Printf("The approval page must show the same coordinator fingerprint:  %s\n", resp.Fingerprint)
+	}
 	pctx, cancel := context.WithDeadline(ctx, resp.ExpiresAt)
 	defer cancel()
 	res, err := c.PollEnroll(pctx, resp.DeviceCode, time.Duration(max(resp.Interval, 1))*time.Second)
 	if err != nil {
+		return fmt.Errorf("enrollment: %w", err)
+	}
+	if err := api.CheckEnrollFingerprint(resp.Fingerprint, res); err != nil {
 		return fmt.Errorf("enrollment: %w", err)
 	}
 	pkcs8, err := x509.MarshalPKCS8PrivateKey(idKey)
@@ -226,7 +232,9 @@ func runServe(parent context.Context, args []string) error {
 	current.Store(cert)
 	r := engine.New(engine.Options{Cert: cert, Roots: roots, Cap: capBytes, DayOffset: offset, Usage: usage, Config: cfg,
 		SaveUsage: func(u state.Usage) error { return state.Save(*dir, state.UsageFile, u) }, Log: log})
-	client, err := coordclient.New(id.Server, id.CAFile, current.Load)
+	// Enrolled: the coordinator is authenticated by the pinned mesh root
+	// only (finding #11); id.CAFile was for first contact.
+	client, err := coordclient.NewPinned(id.Server, id.RootCA, current.Load)
 	if err != nil {
 		return err
 	}

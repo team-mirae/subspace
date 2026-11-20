@@ -1,0 +1,5 @@
+{{define "coordinator-fingerprint"}}
+{{with .Enroll}}{{if .Fingerprint}}
+<p class="hint" data-testid="coordinator-fingerprint">The device also prints a coordinator fingerprint. It must be <code>{{.Fingerprint}}</code>; if it differs, the device is not talking to this coordinator: deny.</p>
+{{end}}{{end}}
+{{end}}

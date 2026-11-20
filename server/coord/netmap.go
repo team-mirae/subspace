@@ -18,10 +18,11 @@ import (
 
 // Candidate list limits (per peer, in a map).
 const (
-	maxReportedEndpoints = 16 // what a node reports for itself
-	maxObservedPerPeer   = 8  // added from other nodes' observations
-	maxCandidates        = 24 // the whole list
-	maxObservedReport    = 64 // observations accepted per sync
+	maxReportedEndpoints   = 16 // what a node reports for itself
+	maxObservedPerPeer     = 8  // added from other nodes' observations
+	maxObservedPerObserver = 2  // of those, from any one observing node
+	maxCandidates          = 24 // the whole list
+	maxObservedReport      = 64 // observations accepted per sync
 )
 
 // FQDN returns a node's mesh name: <node>.<tranche>.<mesh_domain>. For a
@@ -61,12 +62,29 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 	m.DNS = append(m.DNS, api.DNSRecord{Name: m.Self.FQDN, Addr: self.MeshIP4})
 	zones := map[string]bool{st.Name + "." + c.Deploy.MeshDomain: true}
 
+	// Revoked: every certificate of a node that isn't active (its node and
+	// service certificates), and certificates retired before expiry
+	// (issued for an owner or tranche a node no longer has).
 	for _, n := range snap.Nodes {
-		if !snap.Active(&n) && n.CertSerial != "" {
-			m.RevokedSerials = append(m.RevokedSerials, n.CertSerial)
+		live := func(c model.IssuedCert) bool { return now.Before(c.NotAfter) }
+		if !snap.Active(&n) {
+			if n.CertSerial != "" {
+				m.RevokedSerials = append(m.RevokedSerials, n.CertSerial)
+			}
+			for _, c := range n.ServiceCerts {
+				if live(c) {
+					m.RevokedSerials = append(m.RevokedSerials, c.Serial)
+				}
+			}
+		}
+		for _, c := range n.RevokedCerts {
+			if live(c) {
+				m.RevokedSerials = append(m.RevokedSerials, c.Serial)
+			}
 		}
 	}
 	sort.Strings(m.RevokedSerials)
+	m.RevokedSerials = slices.Compact(m.RevokedSerials)
 
 	if !snap.Active(&self) {
 		m.Quarantined = true
@@ -180,20 +198,41 @@ func observedIndex(snap *policy.Snapshot, dyn map[string]nodeState) map[string][
 		observers = append(observers, id)
 	}
 	sort.Strings(observers) // deterministic order across maps
+	// Each observer contributes at most maxObservedPerObserver addresses
+	// per peer, and the slots are filled round robin across observers, so
+	// one node can't fill a peer's slots with addresses of its choosing.
+	per := map[string][][]netip.AddrPort{} // peer -> one list per observer
 	for _, oid := range observers {
 		o, ok := snap.Nodes[oid]
 		if !ok || !snap.Active(&o) || snap.IsRelay(&o) {
 			continue
 		}
+		mine := map[string][]netip.AddrPort{}
+		var peers []string
 		for _, ob := range dyn[oid].Observed {
 			p, ok := snap.Nodes[ob.Peer]
-			if !ok || p.ID == o.ID || slices.Contains(idx[p.ID], ob.Addr) || len(idx[p.ID]) >= maxObservedPerPeer {
+			if !ok || p.ID == o.ID || slices.Contains(mine[p.ID], ob.Addr) || len(mine[p.ID]) >= maxObservedPerObserver {
 				continue
 			}
 			if snap.Grants(&o, &p).Empty() && snap.Grants(&p, &o).Empty() {
 				continue
 			}
-			idx[p.ID] = append(idx[p.ID], ob.Addr)
+			if mine[p.ID] == nil {
+				peers = append(peers, p.ID)
+			}
+			mine[p.ID] = append(mine[p.ID], ob.Addr)
+		}
+		for _, pid := range peers {
+			per[pid] = append(per[pid], mine[pid])
+		}
+	}
+	for pid, lists := range per {
+		for round := range maxObservedPerObserver {
+			for _, l := range lists {
+				if round < len(l) && !slices.Contains(idx[pid], l[round]) && len(idx[pid]) < maxObservedPerPeer {
+					idx[pid] = append(idx[pid], l[round])
+				}
+			}
 		}
 	}
 	return idx

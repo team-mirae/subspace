@@ -46,6 +46,7 @@ type Coordinator struct {
 
 	enroll enrollments
 	ssh    sshTouches
+	limits limits
 
 	dynMu      sync.Mutex
 	dyn        map[string]*nodeState // node id -> live state
@@ -261,26 +262,47 @@ func Snapshot(r store.Reader, now time.Time) *policy.Snapshot {
 	return s
 }
 
-// FreeIP4 returns the first unused host address in a tranche's subnet.
-func FreeIP4(r store.Reader, t model.Tranche) (netip.Addr, error) {
+// AllocIP4 hands out a tranche's next unused host address and records it
+// in the tranche. Addresses go round robin from the last one handed out
+// (on older tranches without one, from the highest in use), so a deleted
+// node's address, which peers may still hold flows or rules for, is not
+// given to the next node (finding #23).
+func AllocIP4(tx *store.Tx, t model.Tranche) (netip.Addr, error) {
 	if t.Relay || !t.Subnet4.IsValid() {
 		return netip.Addr{}, fmt.Errorf("tranche %q has no mesh addresses", t.Name)
 	}
-	used := map[netip.Addr]bool{}
-	for _, n := range store.List(r, db.Nodes) {
-		used[n.MeshIP4] = true
+	if cur, ok := store.Get(tx, db.Tranches, t.ID); ok {
+		t = cur
 	}
 	p := t.Subnet4.Masked()
-	a := p.Addr().Next() // skip the network address
-	for p.Contains(a) {
-		next := a.Next()
-		if !p.Contains(next) {
-			break // a is the broadcast address
+	if p.Bits() > 30 {
+		return netip.Addr{}, fmt.Errorf("tranche %q has no host addresses", t.Name)
+	}
+	// Host addresses: not the network or the broadcast address.
+	isHost := func(a netip.Addr) bool { return p.Contains(a) && a != p.Addr() && p.Contains(a.Next()) }
+	used := map[netip.Addr]bool{}
+	last := t.LastIP4
+	for _, n := range store.List(tx, db.Nodes) {
+		used[n.MeshIP4] = true
+		if !t.LastIP4.IsValid() && isHost(n.MeshIP4) && (!last.IsValid() || last.Less(n.MeshIP4)) {
+			last = n.MeshIP4
+		}
+	}
+	if !isHost(last) {
+		last = p.Addr() // the next one is the first host
+	}
+	a := last
+	for range 1<<(32-p.Bits()) - 2 { // every host address once
+		if a = a.Next(); !isHost(a) {
+			a = p.Addr().Next()
 		}
 		if !used[a] {
+			t.LastIP4 = a
+			if err := store.Put(tx, db.Tranches, t); err != nil {
+				return netip.Addr{}, err
+			}
 			return a, nil
 		}
-		a = next
 	}
 	return netip.Addr{}, fmt.Errorf("tranche %q has no free addresses", t.Name)
 }

@@ -293,6 +293,11 @@ var commands = map[string]command{
 			if err != nil {
 				return err
 			}
+			if n.OwnerUserID != u.ID {
+				// Its certificates name the old owner: revoke them; the
+				// node renews into the new identity.
+				n.RetireCerts(tx.Now(), tx.Now().Add(ca.LeafLifetime))
+			}
 			n.OwnerUserID = u.ID
 			return store.Put(tx, db.Nodes, n)
 		})
@@ -310,9 +315,14 @@ var commands = map[string]command{
 			if err != nil {
 				return err
 			}
-			ip, err := coord.FreeIP4(tx, t)
+			ip, err := coord.AllocIP4(tx, t)
 			if err != nil {
 				return err
+			}
+			if n.TrancheID != t.ID {
+				// Certificates from the old tranche are revoked at once,
+				// not left valid until they expire.
+				n.RetireCerts(tx.Now(), tx.Now().Add(ca.LeafLifetime))
 			}
 			n.TrancheID, n.MeshIP4, n.MeshIP6 = t.ID, ip, netip.Addr{}
 			e.printf("%s moved to %s with address %v; it renews its certificate automatically\n", n.Name, t.Name, ip)

@@ -147,7 +147,8 @@ relay() { # name ip cap
 	host $1 pub $2
 	dx $1 /w/relay enroll --server https://hyperspace.test --name $1 --state /var/lib/relay --ca /w/ca.pem > "$work/$1.enroll" 2>&1 &
 	approve "$work/$1.enroll" "relay $1"
-	docker exec -d -e RELAY_DAILY_CAP=$3 -e RELAY_UDP=:41900 -e RELAY_TLS=:8443 -e RELAY_STATE=/var/lib/relay $P-$1 \
+	# RELAY_NODE_SHARE=100%: step 6 runs r0 to its full cap from one node.
+	docker exec -d -e RELAY_DAILY_CAP=$3 -e RELAY_NODE_SHARE=100% -e RELAY_UDP=:41900 -e RELAY_TLS=:8443 -e RELAY_STATE=/var/lib/relay $P-$1 \
 		sh -c "while :; do /w/relay serve >>/tmp/relay.log 2>&1; sleep 0.5; done"
 }
 relay r0 $R0 4MB
@@ -324,8 +325,10 @@ sleep 3
 after=$(dx e1 sh -c 'wc -l < /tmp/stream')
 dx p1 pgrep -f "nc $ip_e1 9200" >/dev/null || fail "the TCP session p1 -> e1 died during the switch"
 [ "$after" -gt "$mid" ] || fail "stream stalled after the switch ($mid -> $after lines)"
-last=$(dx e1 tail -1 /tmp/stream)
-[ "$last" = "$after" ] || fail "stream lost or reordered lines (last $last, lines $after)"
+# Line i must be i (checked in one pass: the stream keeps growing, so a
+# separate line count and last line can disagree by one).
+bad=$(dx e1 awk 'NR != $1 { print NR ": " $1; exit }' /tmp/stream)
+[ -z "$bad" ] || fail "stream lost or reordered lines (line $bad)"
 echo "ok  same TCP session survived relay -> $(path p1 e1) ($before -> $after lines, none lost or reordered)"
 
 log "8. quarantine a relayed node: cut off within seconds, relays denylist it"

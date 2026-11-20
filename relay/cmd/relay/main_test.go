@@ -181,3 +181,16 @@ func TestServeSmoke(t *testing.T) {
 		t.Fatalf("status: %v\n%s", err, out)
 	}
 }
+
+func TestParseShare(t *testing.T) {
+	for s, want := range map[string]float64{"25%": 0.25, "100%": 1, "0.5": 0.5, " 10% ": 0.1} {
+		if got, err := parseShare(s); err != nil || got != want {
+			t.Errorf("parseShare(%q) = %v, %v", s, got, err)
+		}
+	}
+	for _, s := range []string{"", "0", "0%", "150%", "-1", "x"} {
+		if _, err := parseShare(s); err == nil {
+			t.Errorf("parseShare(%q) accepted", s)
+		}
+	}
+}

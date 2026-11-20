@@ -6,10 +6,12 @@
 // Control: a node holds a mutually authenticated TLS connection to every
 // relay in its map (node cert ↔ relay cert, both from the mesh CA). Over it
 // the node registers (presenting its coordinator-signed ticket bundle) and
-// receives a session id and key. Data then flows over UDP, each node→relay
-// frame MAC'd with the session key, or over the TLS stream when UDP is
+// receives a session id and key. Data then flows over UDP, every frame in
+// either direction carrying a counter and a MAC with the session key (only
+// that node and the relay know it), or over the TLS stream when UDP is
 // blocked. Relays only ever carry WireGuard ciphertext and PQ exchange
-// messages, both authenticated end to end, so deliveries carry no MAC.
+// messages, both authenticated end to end; the session MAC authenticates
+// the hop, so spoofed relay frames (Status, Deliver) are dropped.
 //
 // Every UDP datagram of this protocol starts with Magic, which can't be
 // mistaken for a WireGuard message (whose first byte is 1..4) or a PQ
@@ -17,16 +19,23 @@
 package relayproto
 
 import (
+	"bytes"
+	"crypto/ecdh"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"net/netip"
 	"time"
 )
 
-// Magic starts every datagram and stream frame: "SR" + version 1.
-var Magic = [3]byte{'S', 'R', 1}
+// Magic starts every datagram and stream frame: "SR" + version 2.
+// Version 2 (counters and MACs on every UDP frame, authenticated punch
+// probes) doesn't interoperate with version 1, whose frames a version-2
+// node or relay doesn't recognise and drops.
+var Magic = [3]byte{'S', 'R', 2}
 
 // Frame types.
 const (
@@ -37,7 +46,7 @@ const (
 	TypeData      byte = 0x20 // node → relay: forward payload to dst
 	TypeDeliver   byte = 0x21 // relay → node: payload from src
 	TypeStatus    byte = 0x22 // relay → node: why a Data frame wasn't forwarded
-	TypePunch     byte = 0x30 // node → node: hole-punch probe
+	TypePunch     byte = 0x30 // node → node: hole-punch probe (peer-authenticated)
 	TypePunchAck  byte = 0x31 // node → node: probe answer (echoes txid, reports observed source)
 )
 
@@ -60,6 +69,7 @@ const (
 	SessionLen = 16
 	MACLen     = 16
 	TxIDLen    = 12
+	CounterLen = 8
 	header     = len(Magic) + 1
 	// MaxPayload bounds a forwarded payload (WireGuard MTU + overhead, or a
 	// PQ fragment).
@@ -84,8 +94,16 @@ func start(t byte, n int) []byte {
 
 // ---- echo (endpoint discovery) ----
 
+// echoPad pads an Echo to the size of the largest EchoReply, so the relay
+// never answers an unauthenticated (spoofable) source with more bytes than
+// it received.
+const echoPad = 19
+
 // Echo builds an echo request.
-func Echo(txid [TxIDLen]byte) []byte { return append(start(TypeEcho, TxIDLen), txid[:]...) }
+func Echo(txid [TxIDLen]byte) []byte {
+	b := append(start(TypeEcho, TxIDLen+echoPad), txid[:]...)
+	return append(b, make([]byte, echoPad)...)
+}
 
 // EchoReply builds the relay's answer: the source address it saw.
 func EchoReply(txid [TxIDLen]byte, observed netip.AddrPort) []byte {
@@ -95,7 +113,7 @@ func EchoReply(txid [TxIDLen]byte, observed netip.AddrPort) []byte {
 
 // ParseEcho returns the txid of an echo request.
 func ParseEcho(b []byte) (txid [TxIDLen]byte, err error) {
-	if !IsFrame(b) || Type(b) != TypeEcho || len(b) != header+TxIDLen {
+	if !IsFrame(b) || Type(b) != TypeEcho || len(b) != header+TxIDLen+echoPad {
 		return txid, ErrMalformed
 	}
 	copy(txid[:], b[header:])
@@ -113,6 +131,16 @@ func ParseEchoReply(b []byte) (txid [TxIDLen]byte, observed netip.AddrPort, err 
 }
 
 // ---- session-authenticated node → relay frames ----
+//
+// Over UDP, Bind, Keepalive and Data carry the session id, a counter and a
+// trailing MAC over everything before it:
+//
+//	magic | type | session (16) | counter (8) | body | MAC (16)
+//
+// The counter is per session and direction, starts at 1 and grows by one
+// per frame; the receiver checks the MAC first, then rejects counters it
+// has seen or that fell out of its Replay window, so a captured frame can't
+// be replayed (from any address).
 
 // MAC computes the frame MAC with the session key.
 func MAC(key, msg []byte) []byte {
@@ -123,22 +151,31 @@ func MAC(key, msg []byte) []byte {
 
 func sealed(key []byte, b []byte) []byte { return append(b, MAC(key, b)...) }
 
+func upHeader(t byte, session [SessionLen]byte, ctr uint64, n int) []byte {
+	b := start(t, SessionLen+CounterLen+n+MACLen)
+	b = append(b, session[:]...)
+	return binary.BigEndian.AppendUint64(b, ctr)
+}
+
 // Bind attaches the sender's UDP source address to a session.
-func Bind(session [SessionLen]byte, key []byte) []byte {
-	return sealed(key, append(start(TypeBind, SessionLen+MACLen), session[:]...))
+func Bind(session [SessionLen]byte, key []byte, ctr uint64) []byte {
+	return sealed(key, upHeader(TypeBind, session, ctr, 0))
 }
 
 // Keepalive refreshes the binding and the NAT mapping.
-func Keepalive(session [SessionLen]byte, key []byte) []byte {
-	return sealed(key, append(start(TypeKeepalive, SessionLen+MACLen), session[:]...))
+func Keepalive(session [SessionLen]byte, key []byte, ctr uint64) []byte {
+	return sealed(key, upHeader(TypeKeepalive, session, ctr, 0))
 }
 
 // Data asks the relay to forward payload to dst. Over UDP it carries the
-// session id and a MAC; over the TLS stream (key == nil) neither.
-func Data(session [SessionLen]byte, key []byte, dst [KeyLen]byte, channel byte, payload []byte) []byte {
-	b := start(TypeData, SessionLen+KeyLen+1+len(payload)+MACLen)
+// session id, counter and MAC; over the TLS stream (key == nil) none of
+// them.
+func Data(session [SessionLen]byte, key []byte, ctr uint64, dst [KeyLen]byte, channel byte, payload []byte) []byte {
+	var b []byte
 	if key != nil {
-		b = append(b, session[:]...)
+		b = upHeader(TypeData, session, ctr, KeyLen+1+len(payload))
+	} else {
+		b = start(TypeData, KeyLen+1+len(payload))
 	}
 	b = append(b, dst[:]...)
 	b = append(b, channel)
@@ -149,23 +186,24 @@ func Data(session [SessionLen]byte, key []byte, dst [KeyLen]byte, channel byte, 
 	return b
 }
 
-// SessionOf returns the session id of a UDP Bind, Keepalive or Data frame.
-func SessionOf(b []byte) (s [SessionLen]byte, ok bool) {
-	if !IsFrame(b) || len(b) < header+SessionLen+MACLen {
-		return s, false
+// SessionOf returns the session id and counter of a UDP Bind, Keepalive
+// or Data frame (not yet authenticated: check the MAC with CheckMAC).
+func SessionOf(b []byte) (s [SessionLen]byte, ctr uint64, ok bool) {
+	if !IsFrame(b) || len(b) < header+SessionLen+CounterLen+MACLen {
+		return s, 0, false
 	}
 	switch Type(b) {
 	case TypeBind, TypeKeepalive, TypeData:
 	default:
-		return s, false
+		return s, 0, false
 	}
 	copy(s[:], b[header:])
-	return s, true
+	return s, binary.BigEndian.Uint64(b[header+SessionLen:]), true
 }
 
 // CheckMAC verifies a UDP frame's trailing MAC.
 func CheckMAC(key, b []byte) bool {
-	if len(b) < header+MACLen {
+	if len(b) < header+MACLen || len(key) == 0 {
 		return false
 	}
 	n := len(b) - MACLen
@@ -179,8 +217,8 @@ type DataFrame struct {
 	Payload []byte
 }
 
-// ParseData parses a Data frame; udp says whether it carries a session id
-// and MAC (check the MAC first with CheckMAC).
+// ParseData parses a Data frame; udp says whether it carries a session id,
+// counter and MAC (check the MAC first with CheckMAC).
 func ParseData(b []byte, udp bool) (DataFrame, error) {
 	var f DataFrame
 	if !IsFrame(b) || Type(b) != TypeData {
@@ -188,10 +226,10 @@ func ParseData(b []byte, udp bool) (DataFrame, error) {
 	}
 	body := b[header:]
 	if udp {
-		if len(body) < SessionLen+MACLen {
+		if len(body) < SessionLen+CounterLen+MACLen {
 			return f, ErrMalformed
 		}
-		body = body[SessionLen : len(body)-MACLen]
+		body = body[SessionLen+CounterLen : len(body)-MACLen]
 	}
 	if len(body) < KeyLen+1 || len(body)-KeyLen-1 > MaxPayload {
 		return f, ErrMalformed
@@ -205,76 +243,230 @@ func ParseData(b []byte, udp bool) (DataFrame, error) {
 	return f, nil
 }
 
-// ---- relay → node ----
+// ---- replay protection ----
 
-// Deliver carries a forwarded payload from src.
-func Deliver(src [KeyLen]byte, channel byte, payload []byte) []byte {
-	b := start(TypeDeliver, KeyLen+1+len(payload))
+// replayBits is the Replay window: counters this far behind the highest
+// one seen are still accepted once (UDP reorders).
+const replayBits = 1024
+
+// Replay is a sliding-window replay filter for frame counters (like
+// WireGuard's, RFC 6479). The zero value is ready; it is not safe for
+// concurrent use.
+type Replay struct {
+	last uint64
+	bits [replayBits / 64]uint64
+}
+
+// Accept reports whether ctr is new and marks it seen. Call it only for
+// authenticated frames, so forgeries can't move the window. Counter 0 is
+// never accepted.
+func (w *Replay) Accept(ctr uint64) bool {
+	if ctr == 0 {
+		return false
+	}
+	if ctr > w.last {
+		if ctr-w.last >= replayBits {
+			clear(w.bits[:])
+		} else {
+			for i := w.last + 1; i <= ctr; i++ {
+				w.bits[(i%replayBits)/64] &^= 1 << (i % 64)
+			}
+		}
+		w.last = ctr
+	} else if w.last-ctr >= replayBits {
+		return false
+	}
+	word, bit := (ctr%replayBits)/64, uint64(1)<<(ctr%64)
+	if w.bits[word]&bit != 0 {
+		return false
+	}
+	w.bits[word] |= bit
+	return true
+}
+
+// Last is the highest counter accepted so far.
+func (w *Replay) Last() uint64 { return w.last }
+
+// ---- relay → node ----
+//
+// Over UDP, Deliver and Status are authenticated the same way, with the
+// receiving node's session key and the relay's own counter for that
+// session (the node knows the relay by its address and has one session
+// with it):
+//
+//	magic | type | counter (8) | body | MAC (16)
+//
+// so a spoofed Status or Deliver is dropped. Over the TLS stream
+// (key == nil) neither counter nor MAC is present.
+
+// ErrBadMAC means a frame failed authentication.
+var ErrBadMAC = errors.New("relayproto: bad MAC")
+
+func downHeader(t byte, key []byte, ctr uint64, n int) []byte {
+	if key == nil {
+		return start(t, n)
+	}
+	return binary.BigEndian.AppendUint64(start(t, CounterLen+n+MACLen), ctr)
+}
+
+func seal(key, b []byte) []byte {
+	if key == nil {
+		return b
+	}
+	return sealed(key, b)
+}
+
+// openDown checks a relay → node frame's MAC (when key != nil) and returns
+// its counter and body.
+func openDown(b, key []byte) (ctr uint64, body []byte, err error) {
+	body = b[header:]
+	if key == nil {
+		return 0, body, nil
+	}
+	if len(body) < CounterLen+MACLen {
+		return 0, nil, ErrMalformed
+	}
+	if !CheckMAC(key, b) {
+		return 0, nil, ErrBadMAC
+	}
+	return binary.BigEndian.Uint64(body), body[CounterLen : len(body)-MACLen], nil
+}
+
+// Deliver carries a forwarded payload from src; key and ctr authenticate
+// it over UDP (key == nil on the TLS stream).
+func Deliver(key []byte, ctr uint64, src [KeyLen]byte, channel byte, payload []byte) []byte {
+	b := downHeader(TypeDeliver, key, ctr, KeyLen+1+len(payload))
 	b = append(b, src[:]...)
 	b = append(b, channel)
-	return append(b, payload...)
+	return seal(key, append(b, payload...))
 }
 
-// ParseDeliver parses a Deliver frame.
-func ParseDeliver(b []byte) (src [KeyLen]byte, channel byte, payload []byte, err error) {
-	if !IsFrame(b) || Type(b) != TypeDeliver || len(b) < header+KeyLen+1 || len(b)-header-KeyLen-1 > MaxPayload {
-		return src, 0, nil, ErrMalformed
+// ParseDeliver parses a Deliver frame, checking its MAC with key (nil on
+// the TLS stream). Check ctr against a Replay window.
+func ParseDeliver(b, key []byte) (ctr uint64, src [KeyLen]byte, channel byte, payload []byte, err error) {
+	if !IsFrame(b) || Type(b) != TypeDeliver {
+		return 0, src, 0, nil, ErrMalformed
 	}
-	copy(src[:], b[header:])
-	return src, b[header+KeyLen], b[header+KeyLen+1:], nil
+	ctr, body, err := openDown(b, key)
+	if err != nil {
+		return 0, src, 0, nil, err
+	}
+	if len(body) < KeyLen+1 || len(body)-KeyLen-1 > MaxPayload {
+		return 0, src, 0, nil, ErrMalformed
+	}
+	copy(src[:], body)
+	return ctr, src, body[KeyLen], body[KeyLen+1:], nil
 }
 
-// Status tells a node why its Data frame for dst wasn't forwarded.
-func Status(code byte, dst [KeyLen]byte, resumeAt time.Time) []byte {
-	b := start(TypeStatus, 1+KeyLen+8)
+// Status tells a node why its Data frame for dst wasn't forwarded; key
+// and ctr authenticate it over UDP (key == nil on the TLS stream).
+func Status(key []byte, ctr uint64, code byte, dst [KeyLen]byte, resumeAt time.Time) []byte {
+	b := downHeader(TypeStatus, key, ctr, 1+KeyLen+8)
 	b = append(b, code)
 	b = append(b, dst[:]...)
 	var t uint64
 	if !resumeAt.IsZero() {
 		t = uint64(resumeAt.Unix())
 	}
-	return binary.BigEndian.AppendUint64(b, t)
+	return seal(key, binary.BigEndian.AppendUint64(b, t))
 }
 
-// ParseStatus parses a Status frame.
-func ParseStatus(b []byte) (code byte, dst [KeyLen]byte, resumeAt time.Time, err error) {
-	if !IsFrame(b) || Type(b) != TypeStatus || len(b) != header+1+KeyLen+8 {
-		return 0, dst, resumeAt, ErrMalformed
+// ParseStatus parses a Status frame, checking its MAC with key (nil on the
+// TLS stream).
+func ParseStatus(b, key []byte) (ctr uint64, code byte, dst [KeyLen]byte, resumeAt time.Time, err error) {
+	if !IsFrame(b) || Type(b) != TypeStatus {
+		return 0, 0, dst, resumeAt, ErrMalformed
 	}
-	code = b[header]
-	copy(dst[:], b[header+1:])
-	if t := binary.BigEndian.Uint64(b[header+1+KeyLen:]); t != 0 {
+	ctr, body, err := openDown(b, key)
+	if err != nil {
+		return 0, 0, dst, resumeAt, err
+	}
+	if len(body) != 1+KeyLen+8 {
+		return 0, 0, dst, resumeAt, ErrMalformed
+	}
+	code = body[0]
+	copy(dst[:], body[1:])
+	if t := binary.BigEndian.Uint64(body[1+KeyLen:]); t != 0 && t < 1<<62 {
 		resumeAt = time.Unix(int64(t), 0)
 	}
-	return code, dst, resumeAt, nil
+	return ctr, code, dst, resumeAt, nil
 }
 
 // ---- node ↔ node hole punching ----
+//
+// Probes are authenticated with a key only the two peers can compute
+// (PunchKey: from the X25519 static-static secret of their WireGuard keys),
+// so a node answers only its peers and a scanner learns nothing, not even
+// the node's WireGuard key:
+//
+//	Punch:    magic | type | sender WG key (32) | txid (12) | MAC (16)
+//	PunchAck: magic | type | txid (12) | observed address | MAC (16)
+//
+// The answer names no key (the prober knows whom it probed by txid) and is
+// never larger than the probe.
 
-// Punch is a probe from the node with WireGuard key from.
-func Punch(from [KeyLen]byte, txid [TxIDLen]byte) []byte {
-	b := append(start(TypePunch, KeyLen+TxIDLen), from[:]...)
-	return append(b, txid[:]...)
+// PunchKey derives the punch MAC key between our WireGuard key pair and a
+// peer's public key; both sides get the same key.
+func PunchKey(priv [KeyLen]byte, self, peer [KeyLen]byte) ([]byte, error) {
+	k, err := ecdh.X25519().NewPrivateKey(priv[:])
+	if err != nil {
+		return nil, err
+	}
+	pub, err := ecdh.X25519().NewPublicKey(peer[:])
+	if err != nil {
+		return nil, err
+	}
+	ss, err := k.ECDH(pub)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(ss)
+	if subtle.ConstantTimeCompare(ss, make([]byte, len(ss))) == 1 {
+		return nil, errors.New("relayproto: low-order peer key")
+	}
+	a, b := self[:], peer[:]
+	if bytes.Compare(a, b) > 0 {
+		a, b = b, a
+	}
+	return hkdf.Key(sha256.New, ss, append(append([]byte{}, a...), b...), "subspace-punch", 32)
+}
+
+// Punch is a probe from the node with WireGuard key from, MAC'd with the
+// pair's PunchKey.
+func Punch(key []byte, from [KeyLen]byte, txid [TxIDLen]byte) []byte {
+	b := append(start(TypePunch, KeyLen+TxIDLen+MACLen), from[:]...)
+	return sealed(key, append(b, txid[:]...))
 }
 
 // PunchAck answers a probe, reporting the source address it came from.
-func PunchAck(from [KeyLen]byte, txid [TxIDLen]byte, observed netip.AddrPort) []byte {
-	b := append(start(TypePunchAck, KeyLen+TxIDLen+19), from[:]...)
-	b = append(b, txid[:]...)
-	return appendAddrPort(b, observed)
+func PunchAck(key []byte, txid [TxIDLen]byte, observed netip.AddrPort) []byte {
+	b := append(start(TypePunchAck, TxIDLen+19+MACLen), txid[:]...)
+	return sealed(key, appendAddrPort(b, observed))
 }
 
-// ParsePunch parses a Punch or PunchAck frame.
-func ParsePunch(b []byte) (from [KeyLen]byte, txid [TxIDLen]byte, observed netip.AddrPort, err error) {
-	if !IsFrame(b) || (Type(b) != TypePunch && Type(b) != TypePunchAck) || len(b) < header+KeyLen+TxIDLen {
-		return from, txid, observed, ErrMalformed
+// ParsePunch parses a Punch (check its MAC with CheckMAC and the sender's
+// PunchKey).
+func ParsePunch(b []byte) (from [KeyLen]byte, txid [TxIDLen]byte, err error) {
+	if !IsFrame(b) || Type(b) != TypePunch || len(b) != header+KeyLen+TxIDLen+MACLen {
+		return from, txid, ErrMalformed
 	}
 	copy(from[:], b[header:])
 	copy(txid[:], b[header+KeyLen:])
-	if Type(b) == TypePunchAck {
-		observed, _, err = readAddrPort(b[header+KeyLen+TxIDLen:])
+	return from, txid, nil
+}
+
+// ParsePunchAck parses a PunchAck (check its MAC with CheckMAC and the
+// PunchKey of the peer probed with txid).
+func ParsePunchAck(b []byte) (txid [TxIDLen]byte, observed netip.AddrPort, err error) {
+	if !IsFrame(b) || Type(b) != TypePunchAck || len(b) < header+TxIDLen+MACLen {
+		return txid, observed, ErrMalformed
 	}
-	return from, txid, observed, err
+	copy(txid[:], b[header:])
+	observed, rest, err := readAddrPort(b[header+TxIDLen : len(b)-MACLen])
+	if err == nil && len(rest) != 0 {
+		err = ErrMalformed
+	}
+	return txid, observed, err
 }
 
 // ---- TLS stream framing: 2-byte big-endian length + frame ----

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 // Command hyperspace is the subspace coordinator CLI and control server
-// (docs/spec.md §5). Implemented so far: init, serve, user add,
-// user register-link, status, version.
+// (docs/spec.md §5).
 package main
 
 import (
@@ -24,8 +23,11 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core"
+	"github.com/team-mirae/subspace/core/acme"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/auth"
+	"github.com/team-mirae/subspace/server/ca"
+	"github.com/team-mirae/subspace/server/coord"
 	"github.com/team-mirae/subspace/server/db"
 	"github.com/team-mirae/subspace/server/hostctl"
 	"github.com/team-mirae/subspace/server/hostenv"
@@ -38,20 +40,22 @@ const (
 	defaultData = "/var/lib/hyperspace"
 	defaultEnv  = "/etc/hyperspace/.env"
 	socketName  = "control.sock"
+	letsEncrypt = "https://acme-v02.api.letsencrypt.org/directory"
 )
 
 func usage() {
-	fmt.Fprint(os.Stderr, `usage: hyperspace <command> [flags]
+	fmt.Fprintf(os.Stderr, `usage: hyperspace <command> [args] [flags]
 
-  init                     create the store, deployment config and first admin
-  serve                    run the control server
-  user add <name>          add a user and print a one-time key registration link
-  user register-link <name>  issue a new registration link
-  status                   classical-auth sunset countdown, PQ readiness, users
+Server:
+  init                   create the store, PKI, KEK and first admin
+  serve                  run the control server
   version
 
-Run "hyperspace <command> -h" for flags.
-`)
+Host commands (on the coordinator host; use the running server if any):
+%s
+
+Common flags for host commands: -data DIR (default %s), -env FILE (default %s)
+`, strings.Join(hostctl.Commands(), "\n"), defaultData, defaultEnv)
 	os.Exit(2)
 }
 
@@ -67,22 +71,10 @@ func main() {
 		err = cmdInit(os.Args[2:])
 	case "serve":
 		err = cmdServe(os.Args[2:])
-	case "status":
-		err = cmdHost("status", os.Args[2:])
-	case "user":
-		if len(os.Args) < 3 {
-			usage()
-		}
-		switch os.Args[2] {
-		case "add":
-			err = cmdHost("user.add", os.Args[3:])
-		case "register-link":
-			err = cmdHost("user.register-link", os.Args[3:])
-		default:
-			usage()
-		}
-	default:
+	case "-h", "--help", "help":
 		usage()
+	default:
+		err = cmdHost(os.Args[1:])
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "hyperspace:", err)
@@ -106,7 +98,7 @@ func cmdInit(args []string) error {
 	controlHost := fs.String("control-host", "hyperspace.teammirae.dev", "public hostname of the control server")
 	rpID := fs.String("rp-id", "", "WebAuthn RP ID (default: control host)")
 	meshDomain := fs.String("mesh-domain", "subspace.teammirae.dev", "internal DNS suffix")
-	meshCIDR := fs.String("mesh-cidr", "", "mesh address space: one IPv4 prefix and optionally one IPv6 ULA prefix, comma-separated (required)")
+	meshCIDR := fs.String("mesh-cidr", "", "mesh address space: one IPv4 prefix (and optionally one IPv6 ULA prefix), comma-separated (required)")
 	gateDomain := fs.String("gate-domain", "zeropoint.teammirae.dev", "public zone for zeropoint routes")
 	admin := fs.String("admin", "", "username of the first admin (required)")
 	linkTTL := fs.Duration("link-ttl", 24*time.Hour, "lifetime of the admin's registration link")
@@ -132,6 +124,20 @@ func cmdInit(args []string) error {
 	if err != nil {
 		return err
 	}
+	createdKEK := false
+	if _, err := os.Stat(env.KEKFile); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(filepath.Dir(env.KEKFile), 0o700); err != nil {
+			return err
+		}
+		if err := ca.GenerateKEKFile(env.KEKFile); err != nil {
+			return err
+		}
+		createdKEK = true
+	}
+	kek, err := ca.LoadKEK(env.KEKFile)
+	if err != nil {
+		return err
+	}
 	s, _, err := store.Open(*data, db.Schema, store.Options{})
 	if err != nil {
 		return err
@@ -139,6 +145,9 @@ func cmdInit(args []string) error {
 	defer s.Close()
 	actor := store.Actor{Host: "host:" + caller()}
 	if _, err := db.Init(s, actor, d, *admin); err != nil {
+		return err
+	}
+	if err := coord.InitPKI(s, actor, kek, d, time.Now()); err != nil {
 		return err
 	}
 	if _, err := db.RecordHostSettings(s, actor, env); err != nil {
@@ -149,43 +158,29 @@ func cmdInit(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Initialized %s.\n\nRegister %s's security key (valid until %s, works once, needs `hyperspace serve` running):\n\n  %s\n\n",
-		*data, *admin, exp.Format(time.RFC3339), link)
+	fmt.Printf("Initialized %s: deployment config, root CA (constrained to %s), coordinator identity, default policy.\n", *data, d.MeshDomain)
+	if createdKEK {
+		fmt.Printf("\nCreated the key-encryption key at %s (mode 0400).\nEscrow it now (spec §3d), e.g.:\n  aws secretsmanager create-secret --name hyperspace/kek --secret-string file://%s\nWithout it, the CA keys in backups can't be recovered.\n", env.KEKFile, env.KEKFile)
+	}
+	fmt.Printf("\nNext: create tranches, e.g.\n  hyperspace tranche add core -level 0\n  hyperspace tranche add cloud -level 1 -routable\n  hyperspace tranche add edge -level 2 -exposed -routable\n  hyperspace tranche add gate -level 3 -gate\n")
+	fmt.Printf("\nRegister %s's security key (valid until %s, works once, needs `hyperspace serve` running):\n\n  %s\n\n", *admin, exp.Format(time.RFC3339), link)
 	return nil
 }
 
-func cmdServe(args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	data := fs.String("data", defaultData, "store directory")
-	envPath := fs.String("env", defaultEnv, "host .env file")
-	listen := fs.String("listen", ":443", "HTTPS listen address")
-	cert := fs.String("tls-cert", "", "TLS certificate (PEM) for control_host")
-	key := fs.String("tls-key", "", "TLS private key (PEM)")
-	dev := fs.String("dev", "", "development mode: plain HTTP on this loopback address (e.g. 127.0.0.1:8080), RP ID localhost")
-	fs.Parse(args)
-
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	env, err := hostenv.Load(*envPath)
+// open loads everything a coordinator needs from the store directory.
+func open(data, envPath string) (*coord.Coordinator, *store.Store, *hostenv.Env, *store.OpenReport, error) {
+	env, err := hostenv.Load(envPath)
 	if err != nil {
-		return err // malformed sunset: refuse to start (spec §3b)
+		return nil, nil, nil, nil, err
 	}
-	if env.SunsetDefaulted {
-		log.Warn("classical-auth sunset not set in .env; using the default", "var", hostenv.VarSunset, "sunset", env.Sunset)
-	}
-	for _, k := range env.Unknown {
-		log.Warn("unknown variable in .env", "var", k)
-	}
-
-	s, rep, err := store.Open(*data, db.Schema, store.Options{})
+	kek, err := ca.LoadKEK(env.KEKFile)
 	if err != nil {
-		return err
+		return nil, nil, nil, nil, fmt.Errorf("KEK: %w", err)
 	}
-	defer s.Close()
-	log.Info("store opened", "seq", rep.Seq, "snapshot", rep.SnapshotSeq, "replayed", rep.Replayed)
-	if rep.TornTail {
-		log.Warn("discarded an incomplete final log record (a commit that never finished)", "bytes", rep.TornBytes)
+	s, rep, err := store.Open(data, db.Schema, store.Options{})
+	if err != nil {
+		return nil, nil, nil, nil, err
 	}
-
 	var d validate.Deployment
 	s.View(func(v *store.View) error {
 		c, _ := store.Get(v, db.Config, db.ConfigID)
@@ -193,68 +188,149 @@ func cmdServe(args []string) error {
 		return nil
 	})
 	if d.ControlHost == "" {
-		return errors.New("store is not initialized; run hyperspace init")
+		s.Close()
+		return nil, nil, nil, nil, errors.New("store is not initialized; run hyperspace init")
 	}
-	hostActor := store.Actor{Host: "host:" + caller()}
-	ch, err := db.RecordHostSettings(s, hostActor, env)
+	authority, err := coord.LoadAuthority(s, kek)
+	if err != nil {
+		s.Close()
+		return nil, nil, nil, nil, err
+	}
+	origin := "https://" + d.ControlHost
+	a := auth.New(s, &webauthn.Config{RPID: d.RPID, Origin: origin, RequireUV: true}, env, origin)
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	return coord.New(s, a, authority, kek, d, origin, log), s, env, rep, nil
+}
+
+func cmdServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	data := fs.String("data", defaultData, "store directory")
+	envPath := fs.String("env", defaultEnv, "host .env file")
+	listen := fs.String("listen", ":443", "HTTPS listen address")
+	httpListen := fs.String("http-listen", ":80", "HTTP listen address for ACME HTTP-01 and the HTTPS redirect (empty to disable)")
+	cert := fs.String("tls-cert", "", "TLS certificate (PEM) for control_host; default: obtain one with ACME")
+	key := fs.String("tls-key", "", "TLS private key (PEM)")
+	acmeDir := fs.String("acme-directory", letsEncrypt, "ACME directory URL")
+	acmeEmail := fs.String("acme-email", "", "contact email for the ACME account (optional)")
+	dev := fs.String("dev", "", "development mode: plain HTTP on this loopback address (e.g. 127.0.0.1:8080), RP ID localhost")
+	fs.Parse(args)
+
+	c, s, env, rep, err := open(*data, *envPath)
 	if err != nil {
 		return err
 	}
-	if ch.Changed && !ch.FirstRecord {
+	defer s.Close()
+	log := c.Log
+	if env.SunsetDefaulted {
+		log.Warn("classical-auth sunset not set in .env; using the default", "var", hostenv.VarSunset, "sunset", env.Sunset)
+	}
+	for _, k := range env.Unknown {
+		log.Warn("unknown variable in .env", "var", k)
+	}
+	if err := env.CheckKEKFile(); err != nil {
+		log.Warn("KEK file permissions", "err", err)
+	}
+	log.Info("store opened", "seq", rep.Seq, "snapshot", rep.SnapshotSeq, "replayed", rep.Replayed)
+	if rep.TornTail {
+		log.Warn("discarded an incomplete final log record (a commit that never finished)", "bytes", rep.TornBytes)
+	}
+	hostActor := store.Actor{Host: "host:" + caller()}
+	if ch, err := db.RecordHostSettings(s, hostActor, env); err != nil {
+		return err
+	} else if ch.Changed && !ch.FirstRecord {
 		log.Warn("classical-auth sunset changed since last start", "old", ch.Old, "new", ch.New, "postponed", ch.MovedLater)
 	}
 
-	rpID, origin := d.RPID, "https://"+d.ControlHost
 	if *dev != "" {
 		ap, err := netip.ParseAddrPort(*dev)
 		if err != nil || !ap.Addr().IsLoopback() {
 			return errors.New("-dev needs a loopback address:port")
 		}
-		rpID, origin = "localhost", fmt.Sprintf("http://localhost:%d", ap.Port())
-		log.Warn("DEVELOPMENT MODE: plain HTTP, RP ID localhost; credentials registered here don't work in production", "origin", origin)
+		origin := fmt.Sprintf("http://localhost:%d", ap.Port())
+		c.Origin = origin
+		c.Auth.WA = &webauthn.Config{RPID: "localhost", Origin: origin, RequireUV: true}
+		c.Auth.Origin = origin
+		log.Warn("DEVELOPMENT MODE: plain HTTP, RP ID localhost; no node API (needs TLS)", "origin", origin)
 	}
-	a := auth.New(s, &webauthn.Config{RPID: rpID, Origin: origin, RequireUV: true}, env, origin)
-	st := a.SunsetStatus()
+	st := c.Auth.SunsetStatus()
 	log.Info("classical-auth sunset", "last_day", st.Sunset, "cutoff", st.Cutoff, "days_left", st.DaysLeft, "users_without_pq", len(st.UsersWithoutPQ))
 	if st.LockoutRisk {
 		log.Error("CRITICAL: admins without a post-quantum credential will be locked out at the cutoff", "admins", st.AdminsWithoutPQ, "days_left", st.DaysLeft)
 	}
 
-	h, err := web.New(a, origin, log)
+	h, err := web.New(c.Auth, c.Origin, log, web.WithCoordinator(c))
 	if err != nil {
 		return err
 	}
-	ctl, err := hostctl.Serve(filepath.Join(*data, socketName), a)
+	ctl, err := hostctl.Serve(filepath.Join(*data, socketName), c)
 	if err != nil {
 		return fmt.Errorf("control socket: %w", err)
 	}
 	defer ctl.Close()
 
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
-	var ln net.Listener
-	if *dev != "" {
-		ln, err = net.Listen("tcp", *dev)
-	} else {
-		if *cert == "" || *key == "" {
-			return errors.New("serve needs -tls-cert and -tls-key (a publicly trusted certificate for control_host; built-in ACME arrives with milestone 4)")
-		}
-		pair, err := tls.LoadX509KeyPair(*cert, *key)
-		if err != nil {
-			return err
-		}
-		srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS13}
-		ln, err = tls.Listen("tcp", *listen, srv.TLSConfig)
-		if err != nil {
-			return err
-		}
-	}
-	if err != nil {
-		return err
-	}
-	log.Info("serving", "addr", ln.Addr().String(), "origin", origin)
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go c.RunMaintenance(ctx.Done())
+
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	var ln net.Listener
+	var plain *http.Server
+	if *dev != "" {
+		if ln, err = net.Listen("tcp", *dev); err != nil {
+			return err
+		}
+	} else {
+		cfg := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}}
+		c.TLSClientAuth(cfg)
+		if *cert != "" || *key != "" {
+			pair, err := tls.LoadX509KeyPair(*cert, *key)
+			if err != nil {
+				return err
+			}
+			cfg.Certificates = []tls.Certificate{pair}
+		} else {
+			// ACME for control_host: TLS-ALPN-01 on this listener, HTTP-01
+			// on port 80 as a fallback.
+			alpn, http01 := &acme.TLSALPN01Solver{}, &acme.HTTP01Solver{}
+			m := &acme.Manager{DirectoryURL: *acmeDir, Names: []string{c.Deploy.ControlHost},
+				Storage: acme.DirStorage(filepath.Join(*data, "acme")), TLSALPN: alpn, HTTP01: http01,
+				Logf: func(f string, a ...any) { log.Info("acme: " + fmt.Sprintf(f, a...)) }}
+			if *acmeEmail != "" {
+				m.Contact = []string{"mailto:" + *acmeEmail}
+			}
+			cfg.NextProtos = append(cfg.NextProtos, acme.ALPNProto)
+			cfg.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+				if acme.IsALPNChallenge(hello) {
+					return alpn.GetCertificate(hello)
+				}
+				return m.GetCertificate(hello)
+			}
+			go func() {
+				if err := m.Run(ctx); err != nil && ctx.Err() == nil {
+					log.Error("acme manager stopped", "err", err)
+				}
+			}()
+			if *httpListen != "" {
+				mux := http.NewServeMux()
+				mux.Handle(acme.HTTP01Path, http01)
+				mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, "https://"+c.Deploy.ControlHost+r.URL.RequestURI(), http.StatusMovedPermanently)
+				})
+				plain = &http.Server{Addr: *httpListen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+				go func() {
+					if err := plain.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+						log.Error("http listener", "err", err)
+					}
+				}()
+			}
+		}
+		srv.TLSConfig = cfg
+		if ln, err = tls.Listen("tcp", *listen, cfg); err != nil {
+			return err
+		}
+	}
+	log.Info("serving", "addr", ln.Addr().String(), "origin", c.Origin, "version", core.Version)
+
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 	select {
@@ -262,6 +338,9 @@ func cmdServe(args []string) error {
 		log.Info("shutting down")
 		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		if plain != nil {
+			plain.Shutdown(sctx)
+		}
 		return srv.Shutdown(sctx)
 	case err := <-errc:
 		return err
@@ -270,77 +349,54 @@ func cmdServe(args []string) error {
 
 // cmdHost runs a host command through the running server's control socket,
 // or directly against the store when no server is running.
-func cmdHost(cmd string, args []string) error {
-	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
-	data := fs.String("data", defaultData, "store directory")
-	envPath := fs.String("env", defaultEnv, "host .env file")
-	admin := fs.Bool("admin", false, "user add: make the user an admin")
-	display := fs.String("display", "", "user add: display name")
-	ttl := fs.Duration("ttl", auth.DefaultLinkTTL, "registration link lifetime")
-	// Accept the username before or after the flags.
-	var names []string
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		names, args = append(names, args[0]), args[1:]
+func cmdHost(argv []string) error {
+	// Commands are one or two words ("status", "node list").
+	name, rest := argv[0], argv[1:]
+	if len(argv) > 1 && hostctl.Known(argv[0]+" "+argv[1]) {
+		name, rest = argv[0]+" "+argv[1], argv[2:]
 	}
-	fs.Parse(args)
-	names = append(names, fs.Args()...)
-	req := hostctl.Request{Cmd: cmd, Admin: *admin, Display: *display, TTL: *ttl, Caller: caller()}
-	if cmd != "status" {
-		if len(names) != 1 {
-			return fmt.Errorf("%s needs exactly one username", cmd)
+	if !hostctl.Known(name) {
+		usage()
+	}
+	data, envPath := defaultData, defaultEnv
+	var args []string
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
+		switch {
+		case (a == "-data" || a == "--data") && i+1 < len(rest):
+			data, i = rest[i+1], i+1
+		case strings.HasPrefix(a, "-data=") || strings.HasPrefix(a, "--data="):
+			data = a[strings.Index(a, "=")+1:]
+		case (a == "-env" || a == "--env") && i+1 < len(rest):
+			envPath, i = rest[i+1], i+1
+		case strings.HasPrefix(a, "-env=") || strings.HasPrefix(a, "--env="):
+			envPath = a[strings.Index(a, "=")+1:]
+		default:
+			args = append(args, a)
 		}
-		req.Username = names[0]
 	}
-
-	resp, err := hostctl.Call(filepath.Join(*data, socketName), req)
-	if errors.Is(err, hostctl.ErrNoServer) {
-		env, err := hostenv.Load(*envPath)
+	if name == "policy set" && len(args) == 1 {
+		b, err := os.ReadFile(args[0]) // send the content: the server may not read our files
 		if err != nil {
 			return err
 		}
-		s, _, err := store.Open(*data, db.Schema, store.Options{})
+		args[0] = string(b)
+	}
+	req := hostctl.Request{Cmd: name, Args: args, Caller: caller()}
+	resp, err := hostctl.Call(filepath.Join(data, socketName), req)
+	if errors.Is(err, hostctl.ErrNoServer) {
+		c, s, _, _, err := open(data, envPath)
 		if err != nil {
 			return err
 		}
 		defer s.Close()
-		var d validate.Deployment
-		s.View(func(v *store.View) error {
-			c, _ := store.Get(v, db.Config, db.ConfigID)
-			d = c.Deployment
-			return nil
-		})
-		origin := "https://" + d.ControlHost
-		a := auth.New(s, &webauthn.Config{RPID: d.RPID, Origin: origin, RequireUV: true}, env, origin)
-		resp = hostctl.Execute(a, req)
+		resp = hostctl.Execute(c, req)
 	} else if err != nil {
 		return err
 	}
+	fmt.Print(resp.Output)
 	if resp.Error != "" {
 		return errors.New(resp.Error)
-	}
-	switch cmd {
-	case "status":
-		st := resp.Status
-		fmt.Printf("store seq %d\n\nClassical-auth sunset: last day %s UTC (cutoff %s)%s\n", resp.Seq, st.Sunset, st.Cutoff.Format(time.RFC3339), map[bool]string{true: " [default]", false: ""}[st.Defaulted])
-		if st.Passed {
-			fmt.Println("  PASSED: only post-quantum credentials are accepted")
-		} else {
-			fmt.Printf("  %d days left\n", st.DaysLeft)
-		}
-		fmt.Printf("  users without a PQ credential: %d %v\n  every admin has a PQ credential: %v\n", len(st.UsersWithoutPQ), st.UsersWithoutPQ, st.AllAdminsReady)
-		if st.LockoutRisk {
-			fmt.Println("  CRITICAL: admins without PQ credentials will be locked out at the cutoff")
-		}
-		fmt.Println("\nUsers:")
-		for _, u := range resp.Users {
-			warn := ""
-			if u.Keys < 2 {
-				warn = "  (needs a backup key)"
-			}
-			fmt.Printf("  %-20s %-8s %-9s keys %d (pq %d)%s\n", u.Username, strings.Join(u.Roles, ","), u.Status, u.Keys, u.PQKeys, warn)
-		}
-	default:
-		fmt.Printf("Registration link for %s (valid until %s, works once):\n\n  %s\n", req.Username, resp.Expires.Format(time.RFC3339), resp.Link)
 	}
 	return nil
 }

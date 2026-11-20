@@ -1,0 +1,634 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package hostctl
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/server/auth"
+	"github.com/team-mirae/subspace/server/ca"
+	"github.com/team-mirae/subspace/server/coord"
+	"github.com/team-mirae/subspace/server/db"
+	"github.com/team-mirae/subspace/server/store"
+)
+
+func (e *env) actor() store.Actor { return store.Actor{Host: "host:" + e.caller} }
+
+func (e *env) update(action string, fn func(tx *store.Tx) error) error {
+	return e.c.Store.Update(e.actor(), action, fn)
+}
+
+func userByName(r store.Reader, name string) (model.User, error) {
+	for _, u := range store.List(r, db.Users) {
+		if u.Username == name {
+			return u, nil
+		}
+	}
+	return model.User{}, fmt.Errorf("no user %q", name)
+}
+
+func nodeByName(r store.Reader, name string) (model.Node, error) {
+	for _, n := range store.List(r, db.Nodes) {
+		if n.Name == name {
+			return n, nil
+		}
+	}
+	return model.Node{}, fmt.Errorf("no node %q", name)
+}
+
+func trancheByName(r store.Reader, name string) (model.Tranche, error) {
+	for _, t := range store.List(r, db.Tranches) {
+		if t.Name == name {
+			return t, nil
+		}
+	}
+	return model.Tranche{}, fmt.Errorf("no tranche %q", name)
+}
+
+func ago(t time.Time, now time.Time) string {
+	if t.IsZero() {
+		return "never"
+	}
+	return now.Sub(t).Round(time.Second).String() + " ago"
+}
+
+var commands = map[string]command{
+	"status": {usage: "", run: cmdStatus},
+
+	"user add": {
+		usage: "<username> [-admin] [-display NAME] [-ttl 1h]",
+		flags: func(fs *flag.FlagSet) {
+			fs.Bool("admin", false, "")
+			fs.String("display", "", "")
+			fs.Duration("ttl", auth.DefaultLinkTTL, "")
+		},
+		run: func(e *env, fs *flag.FlagSet, a []string) error {
+			if err := need(a, 1, "user add <username>"); err != nil {
+				return err
+			}
+			roles := []string{model.RoleMember}
+			if fs.Lookup("admin").Value.(flag.Getter).Get().(bool) {
+				roles = []string{model.RoleAdmin}
+			}
+			err := e.update("user.add", func(tx *store.Tx) error {
+				return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: a[0], DisplayName: fs.Lookup("display").Value.String(),
+					Status: model.UserActive, Roles: roles, CreatedAt: tx.Now()})
+			})
+			if err != nil {
+				return err
+			}
+			return registerLink(e, a[0], fs.Lookup("ttl").Value.(flag.Getter).Get().(time.Duration), false)
+		},
+	},
+	"user register-link": {
+		usage: "<username> [-ttl 1h]",
+		flags: func(fs *flag.FlagSet) { fs.Duration("ttl", auth.DefaultLinkTTL, "") },
+		run: func(e *env, fs *flag.FlagSet, a []string) error {
+			if err := need(a, 1, "user register-link <username>"); err != nil {
+				return err
+			}
+			return registerLink(e, a[0], fs.Lookup("ttl").Value.(flag.Getter).Get().(time.Duration), false)
+		},
+	},
+	"recover": {
+		usage: "<admin-username> [-ttl 1h]   break-glass: new key registration link for an admin",
+		flags: func(fs *flag.FlagSet) { fs.Duration("ttl", auth.DefaultLinkTTL, "") },
+		run: func(e *env, fs *flag.FlagSet, a []string) error {
+			if err := need(a, 1, "recover <admin-username>"); err != nil {
+				return err
+			}
+			return registerLink(e, a[0], fs.Lookup("ttl").Value.(flag.Getter).Get().(time.Duration), true)
+		},
+	},
+	"user list": {usage: "", run: func(e *env, _ *flag.FlagSet, _ []string) error {
+		var rows [][]string
+		e.c.Store.View(func(v *store.View) error {
+			tr := map[string]string{}
+			for _, t := range store.List(v, db.Tranches) {
+				tr[t.ID] = t.Name
+			}
+			for _, u := range store.List(v, db.Users) {
+				keys, pq := 0, 0
+				for _, c := range store.Filter(v, db.Credentials, func(c *model.Credential) bool { return c.UserID == u.ID && c.Status == model.CredentialActive }) {
+					keys++
+					if c.PQ() {
+						pq++
+					}
+				}
+				var ts []string
+				for _, id := range u.EnrollTranches {
+					ts = append(ts, tr[id])
+				}
+				rows = append(rows, []string{u.Username, strings.Join(u.Roles, ","), u.Status, fmt.Sprintf("%d (pq %d)", keys, pq), strings.Join(ts, ",")})
+			}
+			return nil
+		})
+		e.table("USER\tROLES\tSTATUS\tKEYS\tMAY ENROLL INTO", rows)
+		return nil
+	}},
+	"user tranches": {
+		usage: "<username> [+tranche|-tranche ...]",
+		run: func(e *env, _ *flag.FlagSet, a []string) error {
+			if len(a) < 1 {
+				return errors.New("usage: user tranches <username> [+tranche|-tranche ...]")
+			}
+			return e.update("user.tranches", func(tx *store.Tx) error {
+				u, err := userByName(tx, a[0])
+				if err != nil {
+					return err
+				}
+				for _, op := range a[1:] {
+					if len(op) < 2 || (op[0] != '+' && op[0] != '-') {
+						return fmt.Errorf("%q: use +tranche or -tranche", op)
+					}
+					t, err := trancheByName(tx, op[1:])
+					if err != nil {
+						return err
+					}
+					if op[0] == '+' && !slices.Contains(u.EnrollTranches, t.ID) {
+						u.EnrollTranches = append(u.EnrollTranches, t.ID)
+					} else if op[0] == '-' {
+						u.EnrollTranches = slices.DeleteFunc(u.EnrollTranches, func(id string) bool { return id == t.ID })
+					}
+				}
+				if err := store.Put(tx, db.Users, u); err != nil {
+					return err
+				}
+				var names []string
+				for _, id := range u.EnrollTranches {
+					t, _ := store.Get(tx, db.Tranches, id)
+					names = append(names, t.Name)
+				}
+				e.printf("%s may enroll into: %s\n", u.Username, strings.Join(names, ", "))
+				return nil
+			})
+		},
+	},
+	"user suspend": {usage: "<username>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setUserStatus(e, a, model.UserSuspended) }},
+	"user resume":  {usage: "<username>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setUserStatus(e, a, model.UserActive) }},
+
+	"tranche add": {
+		usage: "<name> -level N [-exposed] [-routable] [-gate] [-desc TEXT] [-subnet CIDR]",
+		flags: func(fs *flag.FlagSet) {
+			fs.Int("level", -1, "")
+			fs.Bool("exposed", false, "")
+			fs.Bool("routable", false, "")
+			fs.Bool("gate", false, "")
+			fs.String("desc", "", "")
+			fs.String("subnet", "", "")
+		},
+		run: func(e *env, fs *flag.FlagSet, a []string) error {
+			if err := need(a, 1, "tranche add <name> -level N"); err != nil {
+				return err
+			}
+			get := func(n string) any { return fs.Lookup(n).Value.(flag.Getter).Get() }
+			spec := coord.TrancheSpec{Name: a[0], Level: get("level").(int), Exposed: get("exposed").(bool),
+				Routable: get("routable").(bool), Gate: get("gate").(bool), Description: get("desc").(string)}
+			if spec.Level < 0 {
+				return errors.New("-level is required (0 = most trusted)")
+			}
+			if s := get("subnet").(string); s != "" {
+				p, err := netip.ParsePrefix(s)
+				if err != nil {
+					return err
+				}
+				spec.Subnet4 = p
+			}
+			t, err := e.c.AddTranche(e.actor(), spec)
+			if err != nil {
+				return err
+			}
+			e.printf("tranche %s: level %d, subnet %v, zone %s.%s (intermediate CA and SSH CAs created)\n", t.Name, t.Level, t.Subnet4, t.Name, e.c.Deploy.MeshDomain)
+			return nil
+		},
+	},
+	"tranche list": {usage: "", run: func(e *env, _ *flag.FlagSet, _ []string) error {
+		exp := e.c.CA.IntermediateExpiry()
+		var rows [][]string
+		e.c.Store.View(func(v *store.View) error {
+			ts := store.List(v, db.Tranches)
+			slices.SortFunc(ts, func(x, y model.Tranche) int { return x.Level - y.Level })
+			for _, t := range ts {
+				n := len(store.Filter(v, db.Nodes, func(n *model.Node) bool { return n.TrancheID == t.ID }))
+				var flags []string
+				for f, on := range map[string]bool{"exposed": t.Exposed, "routable": t.Routable, "gate": t.Gate} {
+					if on {
+						flags = append(flags, f)
+					}
+				}
+				slices.Sort(flags)
+				rows = append(rows, []string{t.Name, fmt.Sprint(t.Level), t.Subnet4.String(), strings.Join(flags, ","), fmt.Sprint(n), exp[t.ID].Format("2006-01-02")})
+			}
+			return nil
+		})
+		e.table("TRANCHE\tLEVEL\tSUBNET\tFLAGS\tNODES\tCA EXPIRES", rows)
+		return nil
+	}},
+
+	"node list":       {usage: "", run: cmdNodeList},
+	"node quarantine": {usage: "<node>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setNodeStatus(e, a, model.NodeQuarantined) }},
+	"node release":    {usage: "<node>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setNodeStatus(e, a, model.NodeActive) }},
+	"node disable":    {usage: "<node>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setNodeStatus(e, a, model.NodeDisabled) }},
+	"node enable":     {usage: "<node>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setNodeStatus(e, a, model.NodeActive) }},
+	"node delete": {usage: "<node>", run: func(e *env, _ *flag.FlagSet, a []string) error {
+		if err := need(a, 1, "node delete <node>"); err != nil {
+			return err
+		}
+		return e.update("node.delete", func(tx *store.Tx) error {
+			n, err := nodeByName(tx, a[0])
+			if err != nil {
+				return err
+			}
+			e.printf("deleted %s\n", n.Name)
+			return store.Delete(tx, db.Nodes, n.ID)
+		})
+	}},
+	"node rename": {usage: "<node> <new-name>", run: func(e *env, _ *flag.FlagSet, a []string) error {
+		if err := need(a, 2, "node rename <node> <new-name>"); err != nil {
+			return err
+		}
+		return e.update("node.rename", func(tx *store.Tx) error {
+			n, err := nodeByName(tx, a[0])
+			if err != nil {
+				return err
+			}
+			n.Name = a[1]
+			return store.Put(tx, db.Nodes, n)
+		})
+	}},
+	"node transfer": {usage: "<node> <username>", run: func(e *env, _ *flag.FlagSet, a []string) error {
+		if err := need(a, 2, "node transfer <node> <username>"); err != nil {
+			return err
+		}
+		return e.update("node.transfer", func(tx *store.Tx) error {
+			n, err := nodeByName(tx, a[0])
+			if err != nil {
+				return err
+			}
+			u, err := userByName(tx, a[1])
+			if err != nil {
+				return err
+			}
+			n.OwnerUserID = u.ID
+			return store.Put(tx, db.Nodes, n)
+		})
+	}},
+	"node demote": {usage: "<node> <tranche>   move toward less trusted (immediate)", run: func(e *env, _ *flag.FlagSet, a []string) error {
+		if err := need(a, 2, "node demote <node> <tranche>"); err != nil {
+			return err
+		}
+		return e.update("node.demote", func(tx *store.Tx) error {
+			n, err := nodeByName(tx, a[0])
+			if err != nil {
+				return err
+			}
+			t, err := trancheByName(tx, a[1])
+			if err != nil {
+				return err
+			}
+			ip, err := coord.FreeIP4(tx, t)
+			if err != nil {
+				return err
+			}
+			n.TrancheID, n.MeshIP4, n.MeshIP6 = t.ID, ip, netip.Addr{}
+			e.printf("%s moved to %s with address %v; it renews its certificate automatically\n", n.Name, t.Name, ip)
+			return store.Put(tx, db.Nodes, n)
+		})
+	}},
+
+	"pinhole add": {
+		usage: "<from-node|tranche:NAME> <to-node> <ports> -reason TEXT [-expires 30d]",
+		flags: func(fs *flag.FlagSet) {
+			fs.String("reason", "", "")
+			fs.String("expires", "30d", "")
+		},
+		run: func(e *env, fs *flag.FlagSet, a []string) error {
+			if err := need(a, 3, "pinhole add <from> <to-node> <ports> -reason TEXT"); err != nil {
+				return err
+			}
+			life, err := parseDays(fs.Lookup("expires").Value.String())
+			if err != nil {
+				return err
+			}
+			ports, err := coord.ParsePorts([]string{a[2]})
+			if err != nil {
+				return err
+			}
+			return e.update("pinhole.add", func(tx *store.Tx) error {
+				p := model.Pinhole{ID: db.NewID(), Ports: ports, Reason: fs.Lookup("reason").Value.String(),
+					CreatedAt: tx.Now(), ExpiresAt: tx.Now().Add(life)}
+				if t, ok := strings.CutPrefix(a[0], "tranche:"); ok {
+					tr, err := trancheByName(tx, t)
+					if err != nil {
+						return err
+					}
+					p.FromTrancheID = tr.ID
+				} else {
+					n, err := nodeByName(tx, a[0])
+					if err != nil {
+						return err
+					}
+					p.FromNodeID = n.ID
+				}
+				to, err := nodeByName(tx, a[1])
+				if err != nil {
+					return err
+				}
+				p.ToNodeID = to.ID
+				p.CreatedBy, err = hostUserID(tx)
+				if err != nil {
+					return err
+				}
+				e.printf("pinhole %s: %s -> %s %s until %s\n", p.ID[:8], a[0], a[1], coord.FormatPorts(ports), p.ExpiresAt.Format(time.RFC3339))
+				return store.Insert(tx, db.Pinholes, p)
+			})
+		},
+	},
+	"pinhole list": {usage: "", run: func(e *env, _ *flag.FlagSet, _ []string) error {
+		var rows [][]string
+		e.c.Store.View(func(v *store.View) error {
+			for _, p := range store.List(v, db.Pinholes) {
+				from := p.FromNodeID
+				if n, ok := store.Get(v, db.Nodes, p.FromNodeID); ok {
+					from = n.Name
+				} else if t, ok := store.Get(v, db.Tranches, p.FromTrancheID); ok {
+					from = "tranche:" + t.Name
+				}
+				to, _ := store.Get(v, db.Nodes, p.ToNodeID)
+				rows = append(rows, []string{p.ID[:8], from, to.Name, coord.FormatPorts(p.Ports), p.ExpiresAt.Format("2006-01-02"), p.Reason})
+			}
+			return nil
+		})
+		e.table("ID\tFROM\tTO\tPORTS\tEXPIRES\tREASON", rows)
+		return nil
+	}},
+	"pinhole revoke": {usage: "<id-prefix>", run: func(e *env, _ *flag.FlagSet, a []string) error {
+		if err := need(a, 1, "pinhole revoke <id-prefix>"); err != nil {
+			return err
+		}
+		return e.update("pinhole.revoke", func(tx *store.Tx) error {
+			ps := store.Filter(tx, db.Pinholes, func(p *model.Pinhole) bool { return strings.HasPrefix(p.ID, a[0]) })
+			if len(ps) != 1 {
+				return fmt.Errorf("%q matches %d pinholes", a[0], len(ps))
+			}
+			return store.Delete(tx, db.Pinholes, ps[0].ID)
+		})
+	}},
+
+	"policy show": {usage: "", run: func(e *env, _ *flag.FlagSet, _ []string) error {
+		var np coord.NamedPolicy
+		e.c.Store.View(func(v *store.View) error {
+			p, _ := store.Get(v, db.Policies, db.PolicyID)
+			np = coord.PolicyToNamed(v, p.Policy)
+			return nil
+		})
+		b, _ := json.MarshalIndent(np, "", "  ")
+		e.printf("%s\n", b)
+		return nil
+	}},
+	"policy set": {usage: "<file.json>   (names, e.g. {\"rules\":[{\"from\":\"*\",\"to\":\"self\",\"ports\":[\"*\"]}]})", run: func(e *env, _ *flag.FlagSet, a []string) error {
+		if err := need(a, 1, "policy set <file.json>"); err != nil {
+			return err
+		}
+		np, err := coord.ParseNamedPolicy([]byte(a[0]))
+		if err != nil {
+			return err
+		}
+		return e.update("policy.set", func(tx *store.Tx) error {
+			p, err := coord.PolicyFromNamed(tx, np)
+			if err != nil {
+				return err
+			}
+			e.printf("policy updated: %d rules\n", len(p.Rules))
+			return store.Put(tx, db.Policies, db.PolicyRow{ID: db.PolicyID, Policy: p})
+		})
+	}},
+	"policy test": {usage: "<from-node> <to-node> <tcp/PORT|udp/PORT>", run: func(e *env, _ *flag.FlagSet, a []string) error {
+		if err := need(a, 3, "policy test <from-node> <to-node> tcp/22"); err != nil {
+			return err
+		}
+		ports, err := coord.ParsePorts([]string{a[2]})
+		if err != nil || len(ports) != 1 || ports[0].From != ports[0].To {
+			return errors.New("give one port, e.g. tcp/22")
+		}
+		return e.c.Store.View(func(v *store.View) error {
+			src, err := nodeByName(v, a[0])
+			if err != nil {
+				return err
+			}
+			dst, err := nodeByName(v, a[1])
+			if err != nil {
+				return err
+			}
+			d := coord.Snapshot(v, e.c.Now()).Check(&src, &dst, ports[0].Proto, ports[0].From)
+			verdict := "DENY"
+			if d.Allow {
+				verdict = "ALLOW"
+			}
+			e.printf("%s %s -> %s %s (step: %s)\n  %s\n", verdict, a[0], a[1], a[2], d.Step, d.Reason)
+			return nil
+		})
+	}},
+
+	"audit": {
+		usage: "[-n 30] [-user NAME]",
+		flags: func(fs *flag.FlagSet) {
+			fs.Int("n", 30, "")
+			fs.String("user", "", "")
+		},
+		run: func(e *env, fs *flag.FlagSet, _ []string) error {
+			n := fs.Lookup("n").Value.(flag.Getter).Get().(int)
+			who := fs.Lookup("user").Value.String()
+			var rows [][]string
+			e.c.Store.View(func(v *store.View) error {
+				names := map[string]string{}
+				for _, u := range store.List(v, db.Users) {
+					names[u.ID] = u.Username
+				}
+				all := store.List(v, store.Audit)
+				for i := len(all) - 1; i >= 0 && len(rows) < n; i-- {
+					a := all[i]
+					actor := a.Actor.Host
+					if a.Actor.UserID != "" {
+						actor = names[a.Actor.UserID] + "/" + a.Actor.AuthClass
+						if a.Actor.Host != "" {
+							actor += " via " + a.Actor.Host
+						}
+					}
+					if who != "" && !strings.HasPrefix(actor, who+"/") {
+						continue
+					}
+					var targets []string
+					for _, c := range a.Changes {
+						targets = append(targets, c.Table)
+					}
+					rows = append(rows, []string{a.Time.Format("2006-01-02 15:04:05"), actor, a.Action, strings.Join(targets, ",")})
+				}
+				return nil
+			})
+			e.table("TIME (UTC)\tACTOR\tACTION\tCHANGED", rows)
+			return nil
+		},
+	},
+	"ca status": {usage: "", run: func(e *env, _ *flag.FlagSet, _ []string) error {
+		root, _ := e.c.CA.Root()
+		e.printf("root CA: %s, expires %s, constrained to %v (excluded %v)\n", root.Subject.CommonName, root.NotAfter.Format("2006-01-02"), root.PermittedDNSDomains, root.ExcludedDNSDomains)
+		exp := e.c.CA.IntermediateExpiry()
+		var rows [][]string
+		e.c.Store.View(func(v *store.View) error {
+			for _, t := range store.List(v, db.Tranches) {
+				left := time.Until(exp[t.ID]).Round(time.Hour)
+				state := "ok"
+				if left < ca.RotateBefore {
+					state = "rotation due"
+				}
+				rows = append(rows, []string{t.Name, exp[t.ID].Format("2006-01-02 15:04"), left.String(), state})
+			}
+			return nil
+		})
+		e.table("TRANCHE\tINTERMEDIATE EXPIRES\tLEFT\tSTATE", rows)
+		return nil
+	}},
+	"ca rotate": {usage: "   rotate intermediates that are due now (normally automatic)", run: func(e *env, _ *flag.FlagSet, _ []string) error {
+		r, err := e.c.RotateIntermediates(e.actor())
+		if err != nil {
+			return err
+		}
+		e.printf("rotated: %v\n", r)
+		return nil
+	}},
+}
+
+func registerLink(e *env, username string, ttl time.Duration, adminOnly bool) error {
+	if adminOnly {
+		var ok bool
+		e.c.Store.View(func(v *store.View) error {
+			u, err := userByName(v, username)
+			ok = err == nil && u.HasRole(model.RoleAdmin)
+			return nil
+		})
+		if !ok {
+			return fmt.Errorf("%q is not an admin", username)
+		}
+	}
+	link, exp, err := e.c.Auth.NewRegistrationLink(e.actor(), username, ttl)
+	if err != nil {
+		return err
+	}
+	e.printf("Registration link for %s (valid until %s, works once):\n\n  %s\n", username, exp.Format(time.RFC3339), link)
+	return nil
+}
+
+func setUserStatus(e *env, a []string, status string) error {
+	if err := need(a, 1, "user suspend|resume <username>"); err != nil {
+		return err
+	}
+	return e.update("user."+status, func(tx *store.Tx) error {
+		u, err := userByName(tx, a[0])
+		if err != nil {
+			return err
+		}
+		u.Status = status
+		return store.Put(tx, db.Users, u)
+	})
+}
+
+func setNodeStatus(e *env, a []string, status string) error {
+	if err := need(a, 1, "node <action> <node>"); err != nil {
+		return err
+	}
+	return e.update("node.status."+status, func(tx *store.Tx) error {
+		n, err := nodeByName(tx, a[0])
+		if err != nil {
+			return err
+		}
+		n.Status = status
+		e.printf("%s is now %s\n", n.Name, status)
+		return store.Put(tx, db.Nodes, n)
+	})
+}
+
+// hostUserID picks the record creator for host-shell changes: the first
+// admin (records need a user; the audit row names the host actor).
+func hostUserID(r store.Reader) (string, error) {
+	for _, u := range store.List(r, db.Users) {
+		if u.HasRole(model.RoleAdmin) {
+			return u.ID, nil
+		}
+	}
+	return "", errors.New("no admin user")
+}
+
+func parseDays(s string) (time.Duration, error) {
+	if d, ok := strings.CutSuffix(s, "d"); ok {
+		var n int
+		if _, err := fmt.Sscan(d, &n); err != nil || n <= 0 {
+			return 0, fmt.Errorf("bad duration %q", s)
+		}
+		return time.Duration(n) * 24 * time.Hour, nil
+	}
+	return time.ParseDuration(s)
+}
+
+func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {
+	st := e.c.Auth.SunsetStatus()
+	e.printf("store seq %d\n", e.c.Store.Seq())
+	e.printf("classical-auth sunset: last day %s UTC (cutoff %s)", st.Sunset, st.Cutoff.Format(time.RFC3339))
+	if st.Defaulted {
+		e.printf(" [default]")
+	}
+	if st.Passed {
+		e.printf("\n  PASSED: only post-quantum credentials are accepted\n")
+	} else {
+		e.printf("\n  %d days left\n", st.DaysLeft)
+	}
+	e.printf("  users without a PQ credential: %d %v\n  every admin has a PQ credential: %v\n", len(st.UsersWithoutPQ), st.UsersWithoutPQ, st.AllAdminsReady)
+	if st.LockoutRisk {
+		e.printf("  CRITICAL: admins without PQ credentials will be locked out at the cutoff\n")
+	}
+	exp := e.c.CA.IntermediateExpiry()
+	soonest := time.Time{}
+	for _, t := range exp {
+		if soonest.IsZero() || t.Before(soonest) {
+			soonest = t
+		}
+	}
+	if !soonest.IsZero() {
+		e.printf("next intermediate expiry: %s\n", soonest.Format("2006-01-02"))
+	}
+	e.c.Store.View(func(v *store.View) error {
+		now := e.c.Now()
+		for _, r := range store.List(v, db.Routes) {
+			if r.Status == model.RouteActive && r.ReviewAt.Sub(now) < 30*24*time.Hour {
+				e.printf("route %s review due %s\n", r.Host, r.ReviewAt.Format("2006-01-02"))
+			}
+		}
+		e.printf("%d users, %d tranches, %d nodes\n", len(store.List(v, db.Users)), len(store.List(v, db.Tranches)), len(store.List(v, db.Nodes)))
+		return nil
+	})
+	return nil
+}
+
+func cmdNodeList(e *env, _ *flag.FlagSet, _ []string) error {
+	seen := e.c.LastSeen()
+	now := e.c.Now()
+	var rows [][]string
+	e.c.Store.View(func(v *store.View) error {
+		for _, n := range store.List(v, db.Nodes) {
+			t, _ := store.Get(v, db.Tranches, n.TrancheID)
+			u, _ := store.Get(v, db.Users, n.OwnerUserID)
+			rows = append(rows, []string{n.Name, t.Name, n.MeshIP4.String(), u.Username, n.Status, n.OS + "/" + n.Arch, ago(seen[n.ID], now), n.KeyExpiresAt.Format("2006-01-02")})
+		}
+		return nil
+	})
+	e.table("NODE\tTRANCHE\tADDRESS\tOWNER\tSTATUS\tOS\tLAST SEEN\tKEYS EXPIRE", rows)
+	return nil
+}

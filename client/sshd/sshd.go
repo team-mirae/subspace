@@ -4,7 +4,9 @@
 // §7), so `subspace ssh` works on any enrolled node without setup. It is a
 // separate sshd instance with its own config, host key, certificate and
 // port; the system sshd and its configuration are never touched. Logins are
-// certificate-only: the tranche's SSH user CA, principal = login name.
+// certificate-only: the tranche's SSH user CA, and the only principal
+// accepted for a login is login@<this node's FQDN> (sshcert.TargetPrincipal),
+// so a certificate issued for another node is refused.
 package sshd
 
 import (
@@ -64,6 +66,7 @@ type Want struct {
 	On      bool       // the node setting, and the map allows it (not quarantined, lease valid)
 	Addr    netip.Addr // mesh address to bind
 	Tranche string     // a change means a different user CA: fetch a new cert
+	FQDN    string     // this node's name; a change means a new cert and principal binding
 }
 
 // Info describes the managed sshd for status and doctor.
@@ -94,6 +97,8 @@ type Manager struct {
 	addr      netip.Addr
 	port      uint16
 	tranche   string
+	certFQDN  string // Want.FQDN when the current cert was fetched
+	bindFQDN  string // principals are bound to this name ("": plain login, older coordinator)
 	certUntil time.Time
 	bin       string
 	state     string
@@ -172,7 +177,7 @@ func (m *Manager) Reconcile(ctx context.Context, w Want) {
 	}
 	m.bin = bin
 	running := m.runningLocked()
-	if running && m.addr == w.Addr && m.tranche == w.Tranche && time.Until(m.certUntil) > renewBefore {
+	if running && m.addr == w.Addr && m.tranche == w.Tranche && m.certFQDN == w.FQDN && time.Until(m.certUntil) > renewBefore {
 		return
 	}
 	if !running && m.started {
@@ -249,10 +254,13 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 	}
 	// A new certificate unless the current one is for this tranche and not
 	// yet due. A failed fetch can still start with a valid cached one.
-	if m.tranche != w.Tranche || time.Until(m.certUntil) <= renewBefore || !fileExists(m.path("ssh_host_ed25519_key-cert.pub")) {
+	if m.tranche != w.Tranche || m.certFQDN != w.FQDN || time.Until(m.certUntil) <= renewBefore || !fileExists(m.path("ssh_host_ed25519_key-cert.pub")) {
 		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		r, err := m.HostCert(cctx, pubLine)
 		cancel()
+		if err == nil && r.FQDN != "" && !validFQDN(r.FQDN) {
+			err = fmt.Errorf("coordinator sent a bad host name %q", r.FQDN)
+		}
 		switch {
 		case err == nil:
 			if err := writeFile(m.path("ssh_host_ed25519_key-cert.pub"), r.Certificate+"\n", 0o644); err != nil {
@@ -261,10 +269,13 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 			if err := writeFile(m.path("user_ca.pub"), r.UserCA+"\n", 0o644); err != nil {
 				return err
 			}
+			if err := writeFile(m.path("fqdn"), r.FQDN+"\n", 0o644); err != nil {
+				return err
+			}
 			if err := writeFile(m.path("tranche"), w.Tranche+"\n", 0o644); err != nil {
 				return err
 			}
-			m.certUntil, m.tranche = r.ValidBefore, w.Tranche
+			m.certUntil, m.tranche, m.certFQDN, m.bindFQDN = r.ValidBefore, w.Tranche, w.FQDN, r.FQDN
 		case m.tranche == w.Tranche && time.Now().Before(m.certUntil) && m.runningLocked() && m.addr == w.Addr:
 			// Keep serving with the current certificate; retry with backoff.
 			return fmt.Errorf("host certificate renewal (still serving the current one): %w", err)
@@ -279,7 +290,7 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 	if err != nil {
 		return err
 	}
-	cfg := Config(ConfigOptions{Dir: m.Dir, Addr: w.Addr, Port: port})
+	cfg := Config(ConfigOptions{Dir: m.Dir, Addr: w.Addr, Port: port, FQDN: m.bindFQDN})
 	if err := writeFile(m.path("sshd_config"), cfg, 0o600); err != nil {
 		return err
 	}
@@ -366,6 +377,7 @@ func (m *Manager) startUnitLocked(w Want, port uint16) error {
 // loadCachedCert restores the certificate's tranche and expiry from disk.
 func (m *Manager) loadCachedCert() {
 	tr, err1 := os.ReadFile(m.path("tranche"))
+	fqdn, _ := os.ReadFile(m.path("fqdn")) // absent: a cert from an older coordinator
 	line, err2 := os.ReadFile(m.path("ssh_host_ed25519_key-cert.pub"))
 	if err1 != nil || err2 != nil || !fileExists(m.path("user_ca.pub")) {
 		return
@@ -375,6 +387,9 @@ func (m *Manager) loadCachedCert() {
 		return
 	}
 	m.tranche, m.certUntil = strings.TrimSpace(string(tr)), time.Unix(int64(c.ValidBefore), 0)
+	if f := strings.TrimSpace(string(fqdn)); validFQDN(f) {
+		m.certFQDN, m.bindFQDN = f, f
+	}
 }
 
 // hostKey loads or creates the Ed25519 host key and returns its public
@@ -430,10 +445,15 @@ type ConfigOptions struct {
 	Dir  string
 	Addr netip.Addr
 	Port uint16
+	// FQDN binds principals: a login as L needs a certificate for L@FQDN.
+	// Empty only with a host certificate from a coordinator before v0.2.1,
+	// whose user certificates carry the plain login.
+	FQDN string
 }
 
 // Config renders the sshd_config. Certificate logins only: no
-// authorized_keys, no passwords, and only this tranche's user CA.
+// authorized_keys, no passwords, only this tranche's user CA, and only
+// certificates issued for this node.
 func Config(o ConfigOptions) string {
 	p := func(name string) string { return filepath.Join(o.Dir, name) }
 	lines := []string{
@@ -445,17 +465,81 @@ func Config(o ConfigOptions) string {
 		"TrustedUserCAKeys " + p("user_ca.pub"),
 		"AuthorizedKeysFile none",
 		"AuthorizedPrincipalsFile none",
+	}
+	if o.FQDN != "" {
+		lines = append(lines, PrincipalsDirectives(o.FQDN)...)
+	}
+	lines = append(lines,
 		"PubkeyAuthentication yes",
 		"PasswordAuthentication no",
 		"KbdInteractiveAuthentication no",
 		"PermitRootLogin prohibit-password",
 		"UsePAM yes",
-		"PidFile " + p("sshd.pid"),
+		"PidFile "+p("sshd.pid"),
 		"LoginGraceTime 30",
 		"MaxAuthTries 3",
 		"Subsystem sftp internal-sftp",
-	}
+	)
 	return strings.Join(lines, "\n") + "\n"
+}
+
+// echoBins are the candidate echo programs for AuthorizedPrincipalsCommand.
+var echoBins = []string{"/bin/echo", "/usr/bin/echo"}
+
+// echoBin returns the echo binary sshd runs as AuthorizedPrincipalsCommand.
+// sshd insists that it and every directory above it are owned by root and
+// writable by no one else.
+func echoBin() string {
+	for _, b := range echoBins {
+		if fi, err := os.Stat(b); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o022 == 0 {
+			return b
+		}
+	}
+	return echoBins[0]
+}
+
+// PrincipalsDirectives returns the sshd_config lines that make sshd accept
+// a user certificate for login L only if it lists the principal L@fqdn
+// (sshcert.TargetPrincipal): the command's output is the list of accepted
+// principals, %u is the login. sshd runs it without a shell, as nobody;
+// echo is root-owned and needs no state, so nothing here can be tampered
+// with. fqdn must pass validFQDN.
+func PrincipalsDirectives(fqdn string) []string {
+	return []string{
+		"AuthorizedPrincipalsCommand " + echoBin() + " " + sshcert.TargetPrincipal("%u", fqdn),
+		"AuthorizedPrincipalsCommandUser nobody",
+	}
+}
+
+// validFQDN reports whether s is a lowercase DNS name, safe in sshd_config.
+func validFQDN(s string) bool {
+	if s == "" || len(s) > 253 || strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidFQDN is validFQDN for setup-host.
+func ValidFQDN(s string) bool { return validFQDN(s) }
+
+// SystemDropIn is the system sshd configuration `subspace ssh setup-host`
+// writes (the legacy path; the managed sshd never touches /etc/ssh).
+const SystemDropIn = "/etc/ssh/sshd_config.d/50-subspace.conf"
+
+// SystemDropInLegacy reports whether SystemDropIn exists but was written
+// by a setup-host before target-bound principals, so the system sshd
+// accepts only plain-login certificates. The daemon reports it on sync
+// (api.SyncRequest.SSHHostLegacy); re-running setup-host clears it.
+func SystemDropInLegacy() bool { return dropInLegacy(SystemDropIn) }
+
+func dropInLegacy(path string) bool {
+	b, err := os.ReadFile(path)
+	return err == nil && !strings.Contains(string(b), "AuthorizedPrincipalsCommand ")
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }

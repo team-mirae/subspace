@@ -105,11 +105,12 @@ func TestDockerLogin(t *testing.T) {
 	keyPEM, _ := MarshalPrivateKey(userKey, "ephemeral")
 	keyPath := filepath.Join(cli, "id")
 	writeFile(t, keyPath, keyPEM)
+	var critical map[string]string // critical options of the next userCert
 	userCert := func(ca ed25519.PrivateKey, principal string, after, before time.Time) string {
 		c := &Certificate{Key: userKey.Public(), Serial: 7, Type: UserCert,
 			KeyID:           "user=alice node=mac tranche=core req=test",
 			ValidPrincipals: []string{principal}, ValidAfter: uint64(after.Unix()), ValidBefore: uint64(before.Unix()),
-			Extensions: DefaultUserExtensions()}
+			CriticalOptions: critical, Extensions: DefaultUserExtensions()}
 		if err := Sign(c, ca); err != nil {
 			t.Fatal(err)
 		}
@@ -144,11 +145,17 @@ func TestDockerLogin(t *testing.T) {
 		return userCert(ca, principal, now.Add(-time.Minute), now.Add(5*time.Minute))
 	}
 
-	out, err := ssh(fiveMin(coreUserCA, "alice"), knownHosts(coreHostCA), hostName)
+	alice := TargetPrincipal("alice", hostName) // the only principal sshd accepts for alice
+	out, err := ssh(fiveMin(coreUserCA, alice), knownHosts(coreHostCA), hostName)
 	if err != nil || out != "ok alice" {
 		t.Fatalf("login failed: %v: %s", err, out)
 	}
-	t.Logf("PASS login with 5-minute user cert + @cert-authority host cert: %q", out)
+	t.Logf("PASS login with 5-minute user cert (principal %s) + @cert-authority host cert: %q", alice, out)
+	critical = map[string]string{OptionSourceAddress: "0.0.0.0/0,::/0"}
+	if out, err := ssh(fiveMin(coreUserCA, alice), knownHosts(coreHostCA), hostName); err != nil || out != "ok alice" {
+		t.Fatalf("login with a matching source-address failed: %v: %s", err, out)
+	}
+	critical = nil
 
 	fail := func(what, certPath, khPath, alias, wantErr string) {
 		t.Helper()
@@ -163,14 +170,19 @@ func TestDockerLogin(t *testing.T) {
 		}
 		t.Logf("PASS %s rejected: %s", what, lastLine(out))
 	}
-	fail("expired user cert", userCert(coreUserCA, "alice", now.Add(-20*time.Minute), now.Add(-10*time.Minute)),
+	fail("expired user cert", userCert(coreUserCA, alice, now.Add(-20*time.Minute), now.Add(-10*time.Minute)),
 		knownHosts(coreHostCA), hostName, "Permission denied")
-	fail("not-yet-valid user cert", userCert(coreUserCA, "alice", now.Add(10*time.Minute), now.Add(20*time.Minute)),
+	fail("not-yet-valid user cert", userCert(coreUserCA, alice, now.Add(10*time.Minute), now.Add(20*time.Minute)),
 		knownHosts(coreHostCA), hostName, "Permission denied")
-	fail("wrong principal", fiveMin(coreUserCA, "bob"), knownHosts(coreHostCA), hostName, "Permission denied")
-	fail("user cert from another tranche's CA", fiveMin(edgeUserCA, "alice"), knownHosts(coreHostCA), hostName, "Permission denied")
-	fail("host cert not from the pinned host CA", fiveMin(coreUserCA, "alice"), knownHosts(edgeHostCA), hostName, "Host key verification failed")
-	fail("host cert for a different host name", fiveMin(coreUserCA, "alice"), knownHosts(coreHostCA), "web2.core.subspace.test", "Host key verification failed")
+	fail("wrong principal", fiveMin(coreUserCA, TargetPrincipal("bob", hostName)), knownHosts(coreHostCA), hostName, "Permission denied")
+	fail("principal for another host (target binding)", fiveMin(coreUserCA, TargetPrincipal("alice", "web2.core.subspace.test")), knownHosts(coreHostCA), hostName, "Permission denied")
+	fail("plain login principal (target binding)", fiveMin(coreUserCA, "alice"), knownHosts(coreHostCA), hostName, "Permission denied")
+	critical = map[string]string{OptionSourceAddress: "192.0.2.1/32"}
+	fail("source-address excluding the client", fiveMin(coreUserCA, alice), knownHosts(coreHostCA), hostName, "Permission denied")
+	critical = nil
+	fail("user cert from another tranche's CA", fiveMin(edgeUserCA, alice), knownHosts(coreHostCA), hostName, "Permission denied")
+	fail("host cert not from the pinned host CA", fiveMin(coreUserCA, alice), knownHosts(edgeHostCA), hostName, "Host key verification failed")
+	fail("host cert for a different host name", fiveMin(coreUserCA, alice), knownHosts(coreHostCA), "web2.core.subspace.test", "Host key verification failed")
 
 	logs, _ := exec.Command("docker", "logs", name).CombinedOutput()
 	for _, l := range strings.Split(string(logs), "\n") {

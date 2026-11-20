@@ -330,7 +330,7 @@ func (s *session) syncLoop(ctx context.Context) {
 		c := s.client
 		s.mu.Unlock()
 		req := api.SyncRequest{KnownVersion: known, Endpoints: localEndpoints(s.dp.Port()), WGPort: s.dp.Port(), PQPort: s.dp.Port() + 1,
-			SSHPort: s.ssh.Port(), Observed: s.observed(), ClientVersion: core.Version, Datapath: s.dp.Kind(), OS: runtime.GOOS, Arch: runtime.GOARCH}
+			SSHPort: s.ssh.Port(), Observed: s.observed(), ClientVersion: core.Version, SSHHostLegacy: sshd.SystemDropInLegacy(), Datapath: s.dp.Kind(), OS: runtime.GOOS, Arch: runtime.GOARCH}
 		if s.sock != nil {
 			req.Mapped, req.NAT = s.rel.Mapped()
 		}
@@ -620,7 +620,7 @@ func (s *session) sshLoop(ctx context.Context) {
 		w := sshd.Want{Addr: addr}
 		if m != nil {
 			w.On = on && !m.Quarantined && time.Now().Before(m.LeaseExpires)
-			w.Tranche = m.Self.Tranche
+			w.Tranche, w.FQDN = m.Self.Tranche, m.Self.FQDN
 		}
 		before := s.ssh.Port()
 		s.ssh.Reconcile(ctx, w)

@@ -101,16 +101,31 @@ type Certificate struct {
 	Signature       []byte            // raw 64-byte Ed25519 signature; set by Sign
 }
 
-// DefaultUserExtensions returns the extensions ssh-keygen grants by default
-// to a user certificate.
+// DefaultUserExtensions returns the extensions subspace grants a user
+// certificate unless policy says otherwise: an interactive terminal only.
+// Unlike ssh-keygen's defaults there is no agent, X11 or port forwarding and
+// no ~/.ssh/rc (spec §7); ForwardingExtensions adds the forwarding ones.
 func DefaultUserExtensions() map[string]string {
-	return map[string]string{
-		ExtPermitX11Forwarding:   "",
-		ExtPermitAgentForwarding: "",
-		ExtPermitPortForwarding:  "",
-		ExtPermitPTY:             "",
-		ExtPermitUserRC:          "",
-	}
+	return map[string]string{ExtPermitPTY: ""}
+}
+
+// ForwardingExtensions returns DefaultUserExtensions plus agent, X11 and
+// port forwarding, for certificates whose policy grants forwarding.
+func ForwardingExtensions() map[string]string {
+	m := DefaultUserExtensions()
+	m[ExtPermitAgentForwarding] = ""
+	m[ExtPermitPortForwarding] = ""
+	m[ExtPermitX11Forwarding] = ""
+	return m
+}
+
+// TargetPrincipal is the principal that lets login log in to the host
+// named fqdn and no other: "login@fqdn". Subspace sshds accept exactly this
+// principal for a login (an AuthorizedPrincipalsCommand printing
+// %u@<fqdn>), so a certificate issued for one host is refused by every
+// other host that trusts the same tranche user CA.
+func TargetPrincipal(login, fqdn string) string {
+	return login + "@" + fqdn
 }
 
 // certTypeName returns the certificate key type for the subject key.

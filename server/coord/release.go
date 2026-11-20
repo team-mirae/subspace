@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package coord
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/release"
+)
+
+// Release files: <ReleaseDir>/<version>/ holds manifest.json, its two
+// signatures and <os>-<arch>/<name> binaries; <ReleaseDir>/current names
+// the version nodes are offered. The coordinator only stores and serves
+// them: it can't sign, and nodes verify everything themselves (spec §8).
+const (
+	manifestFile = "manifest.json"
+	sigEdFile    = "manifest.sig.ed25519"
+	sigMLFile    = "manifest.sig.mldsa65"
+	currentFile  = "current"
+)
+
+var platformRE = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
+
+// releaseKeys returns the keys releases are checked against (tests may
+// override them).
+func (c *Coordinator) releaseKeys() (release.Keys, error) {
+	if c.ReleaseKeys != nil {
+		return *c.ReleaseKeys, nil
+	}
+	return release.Trusted()
+}
+
+func readSigned(dir string) (release.Signed, error) {
+	var s release.Signed
+	var err error
+	if s.Manifest, err = os.ReadFile(filepath.Join(dir, manifestFile)); err != nil {
+		return s, err
+	}
+	if s.Ed25519, err = os.ReadFile(filepath.Join(dir, sigEdFile)); err != nil {
+		return s, err
+	}
+	s.MLDSA, err = os.ReadFile(filepath.Join(dir, sigMLFile))
+	return s, err
+}
+
+// PublishRelease verifies a release directory (manifest, both signatures,
+// every binary's size and hash) and, only if all of it checks out, copies
+// it into ReleaseDir and makes it current.
+func (c *Coordinator) PublishRelease(src string) (*release.Manifest, error) {
+	if c.ReleaseDir == "" {
+		return nil, errors.New("no release directory configured")
+	}
+	keys, err := c.releaseKeys()
+	if err != nil {
+		return nil, err
+	}
+	signed, err := readSigned(src)
+	if err != nil {
+		return nil, fmt.Errorf("read release: %w", err)
+	}
+	m, err := release.Verify(signed, keys)
+	if err != nil {
+		return nil, err
+	}
+	if len(m.Files) == 0 {
+		return nil, errors.New("release lists no files")
+	}
+	for _, f := range m.Files {
+		fh, err := os.Open(filepath.Join(src, f.OS+"-"+f.Arch, f.Name))
+		if err != nil {
+			return nil, err
+		}
+		err = f.Check(fh)
+		fh.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	dst := filepath.Join(c.ReleaseDir, m.Version)
+	tmp := dst + ".tmp"
+	os.RemoveAll(tmp)
+	copyFile := func(rel string) error {
+		in, err := os.Open(filepath.Join(src, rel))
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(tmp, rel)), 0o755); err != nil {
+			return err
+		}
+		out, err := os.OpenFile(filepath.Join(tmp, rel), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			out.Close()
+			return err
+		}
+		return out.Close()
+	}
+	rels := []string{manifestFile, sigEdFile, sigMLFile}
+	for _, f := range m.Files {
+		rels = append(rels, filepath.Join(f.OS+"-"+f.Arch, f.Name))
+	}
+	for _, rel := range rels {
+		if err := copyFile(rel); err != nil {
+			os.RemoveAll(tmp)
+			return nil, err
+		}
+	}
+	// Re-verify the copy (what nodes will actually be served).
+	for _, f := range m.Files {
+		fh, err := os.Open(filepath.Join(tmp, f.OS+"-"+f.Arch, f.Name))
+		if err == nil {
+			err = f.Check(fh)
+			fh.Close()
+		}
+		if err != nil {
+			os.RemoveAll(tmp)
+			return nil, err
+		}
+	}
+	os.RemoveAll(dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return nil, err
+	}
+	if err := c.setCurrentRelease(m.Version); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (c *Coordinator) setCurrentRelease(v string) error {
+	if _, err := release.ParseVersion(v); err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(c.ReleaseDir, v, manifestFile)); err != nil {
+		return fmt.Errorf("no published release %s", v)
+	}
+	tmp := filepath.Join(c.ReleaseDir, currentFile+".tmp")
+	if err := os.WriteFile(tmp, []byte(v+"\n"), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(c.ReleaseDir, currentFile))
+}
+
+// CurrentRelease returns the release nodes are offered.
+func (c *Coordinator) CurrentRelease() (release.Signed, *release.Manifest, error) {
+	b, err := os.ReadFile(filepath.Join(c.ReleaseDir, currentFile))
+	if err != nil {
+		return release.Signed{}, nil, errNoRelease
+	}
+	v := strings.TrimSpace(string(b))
+	if _, err := release.ParseVersion(v); err != nil {
+		return release.Signed{}, nil, err
+	}
+	signed, err := readSigned(filepath.Join(c.ReleaseDir, v))
+	if err != nil {
+		return signed, nil, err
+	}
+	keys, err := c.releaseKeys()
+	if err != nil {
+		return signed, nil, err
+	}
+	m, err := release.Verify(signed, keys)
+	return signed, m, err
+}
+
+// Releases lists published versions, newest first, and the current one.
+func (c *Coordinator) Releases() (versions []string, current string) {
+	ents, _ := os.ReadDir(c.ReleaseDir)
+	for _, e := range ents {
+		if _, err := release.ParseVersion(e.Name()); e.IsDir() && err == nil {
+			versions = append(versions, e.Name())
+		}
+	}
+	sort.Slice(versions, func(i, j int) bool { return release.Compare(versions[i], versions[j]) > 0 })
+	if b, err := os.ReadFile(filepath.Join(c.ReleaseDir, currentFile)); err == nil {
+		current = strings.TrimSpace(string(b))
+	}
+	return versions, current
+}
+
+// SetCurrentRelease points nodes at an already published version (e.g. to
+// roll the offer back; nodes still never install a lower version).
+func (c *Coordinator) SetCurrentRelease(v string) error {
+	signed, err := readSigned(filepath.Join(c.ReleaseDir, v))
+	if err != nil {
+		return fmt.Errorf("no published release %s", v)
+	}
+	keys, err := c.releaseKeys()
+	if err != nil {
+		return err
+	}
+	if _, err := release.Verify(signed, keys); err != nil {
+		return err
+	}
+	return c.setCurrentRelease(v)
+}
+
+var errNoRelease = errors.New("no release published")
+
+// handleRelease returns the current signed release manifest.
+func (c *Coordinator) handleRelease(w http.ResponseWriter, r *http.Request) {
+	signed, _, err := c.CurrentRelease()
+	if errors.Is(err, errNoRelease) {
+		apiErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err != nil {
+		c.Log.Error("current release", "err", err)
+		apiErr(w, http.StatusInternalServerError, errors.New("the published release doesn't verify"))
+		return
+	}
+	writeJSON(w, http.StatusOK, api.ReleaseResponse{Signed: signed})
+}
+
+// handleReleaseFile serves one binary of a published release.
+func (c *Coordinator) handleReleaseFile(w http.ResponseWriter, r *http.Request) {
+	v, platform, name := r.PathValue("version"), r.PathValue("platform"), r.PathValue("name")
+	if _, err := release.ParseVersion(v); err != nil || !platformRE.MatchString(platform) || name != "subspace" {
+		apiErr(w, http.StatusNotFound, errors.New("no such release file"))
+		return
+	}
+	p := filepath.Join(c.ReleaseDir, v, platform, name)
+	f, err := os.Open(p)
+	if err != nil {
+		apiErr(w, http.StatusNotFound, errors.New("no such release file"))
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		apiErr(w, http.StatusNotFound, errors.New("no such release file"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	http.ServeContent(w, r, name, st.ModTime(), f)
+}

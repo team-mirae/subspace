@@ -20,8 +20,12 @@ cleanup() { docker rm -f hs ss-n1 ss-n2 ss-n3 ss-n4 >/dev/null 2>&1 || true; doc
 trap cleanup EXIT
 
 log "build (linux/$goarch)"
+# Test release keys (subspace update): every binary trusts them instead of
+# the production KMS keys.
+relkeys=$(cd "$root" && go run ./scripts/releasetool testkeys "$work/relkeys.json")
+relflag="-X github.com/team-mirae/subspace/core/release.testKeys=$relkeys"
 (cd "$root" && for c in server/cmd/hyperspace client/cmd/subspace zeropoint/cmd/zeropoint test/mesh/meshtool; do
-	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/$(basename $c)" ./$c; done)
+	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "$relflag" -o "$work/$(basename $c)" ./$c; done)
 docker build -q -t subspace-mesh "$here" >/dev/null
 docker network create $net >/dev/null
 
@@ -54,7 +58,8 @@ log "nodes"
 enroll() { # name tranche [daemon flags]
 	n=$1; t=$2; shift 2
 	docker run -d --name ss-$n --network $net --privileged -v "$work:/w" subspace-mesh sleep infinity >/dev/null
-	docker exec -d ss-$n sh -c "/w/subspace daemon -socket /tmp/ss.sock -state /var/lib/ss -v $* >/tmp/daemon.log 2>&1"
+	# Supervised like launchd/systemd would: restarted when it exits.
+	docker exec -d ss-$n sh -c "while :; do /w/subspace daemon -socket /tmp/ss.sock -state /var/lib/ss -v $* >>/tmp/daemon.log 2>&1; sleep 0.5; done"
 	sleep 0.5
 	docker exec ss-$n /w/subspace up -socket /tmp/ss.sock --server https://hyperspace.test --tranche $t --name $n --ca /w/ca.pem > "$work/$n.up" 2>&1 &
 	for _ in $(seq 50); do code=$(grep -oE '[B-Z]{4}-[B-Z]{4}' "$work/$n.up" 2>/dev/null | head -1); [ -n "$code" ] && break; sleep 0.1; done
@@ -222,6 +227,49 @@ wait_ping n1 $ip2 || fail "released node not reachable again"; echo "ok  n2 rele
 for _ in $(seq 50); do docker exec ss-n2 /w/subspace status -socket /tmp/ss.sock | grep -q '^ssh server on' && break; sleep 0.2; done
 out=$(docker exec ss-n1 /w/subspace ssh --socket /tmp/ss.sock tester@n2 -o BatchMode=yes -- 'echo back' 2>&1) || fail "ssh after release: $out"
 echo "ok  n2 released: built-in sshd back"
+
+log "subspace update (signed release from the coordinator, re-exec, reconnect)"
+# n1 gets its own copy of the binary (the others share /w/subspace).
+publish() { # version binary-file
+	rel="$work/rel-$1"; rm -rf "$rel"; mkdir -p "$rel/linux-$goarch"
+	cp "$2" "$rel/linux-$goarch/subspace"
+	(cd "$root" && go run ./scripts/releasetool manifest "$1" "$rel" && go run ./scripts/releasetool testsign "$work/relkeys.json" "$rel")
+	hs release publish /w/rel-$1 | sed 's/^/  /'
+}
+(cd "$root" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "$relflag -X github.com/team-mirae/subspace/core.Version=v9.0.1" -o "$work/subspace-v9.0.1" ./client/cmd/subspace)
+publish v9.0.1 "$work/subspace-v9.0.1"
+docker exec ss-n1 sh -c 'cp /w/subspace /usr/local/bin/subspace-n1' >/dev/null
+docker exec ss-n1 /w/subspace update -socket /tmp/ss.sock --check | sed 's/^/  n1: /'
+# Restart n1's daemon from its own copy first, so the update replaces that.
+# ([/] keeps pkill from matching this shell's own command line.)
+docker exec ss-n1 sh -c 'pkill -f "while :; do [/]w/subspace daemon"; pkill -f "[/]w/subspace daemon"; sleep 1' || true
+docker exec -d ss-n1 sh -c "while :; do /usr/local/bin/subspace-n1 daemon -socket /tmp/ss.sock -state /var/lib/ss -v >>/tmp/daemon.log 2>&1; sleep 0.5; done"
+for _ in $(seq 40); do docker exec ss-n1 /w/subspace status -socket /tmp/ss.sock 2>/dev/null | grep -q 'live session' && break; sleep 0.25; done
+out=$(docker exec ss-n1 /usr/local/bin/subspace-n1 update -socket /tmp/ss.sock 2>&1) || fail "update: $out"
+echo "$out" | sed 's/^/  n1: /'
+docker exec ss-n1 /usr/local/bin/subspace-n1 version | grep -q v9.0.1 || fail "binary not replaced"
+docker exec ss-n1 test -f /usr/local/bin/subspace-n1.prev || fail "previous binary not kept"
+wait_ping n1 $ip2 || fail "n1 didn't reconnect after the update"
+echo "ok  n1 updated to v9.0.1, re-executed in place and reconnected (n1 -> n2 ping)"
+out=$(docker exec ss-n1 /usr/local/bin/subspace-n1 update -socket /tmp/ss.sock 2>&1)
+echo "$out" | grep -q 'already up to date' || fail "second update: $out"
+echo "ok  same version: nothing to do"
+
+# A release whose binary doesn't come up is rolled back.
+printf '#!/bin/sh\nexit 1\n' > "$work/broken"; chmod +x "$work/broken"
+publish v9.0.2 "$work/broken"
+out=$(docker exec ss-n1 /usr/local/bin/subspace-n1 update -socket /tmp/ss.sock --timeout 8s 2>&1) && fail "broken update reported success: $out"
+echo "$out" | tail -2 | sed 's/^/  n1: /'
+docker exec ss-n1 /usr/local/bin/subspace-n1 version | grep -q v9.0.1 || fail "not rolled back"
+for _ in $(seq 40); do docker exec ss-n1 /usr/local/bin/subspace-n1 status -socket /tmp/ss.sock 2>/dev/null | grep -q 'live session' && break; sleep 0.25; done
+wait_ping n1 $ip2 || fail "n1 not back after the rollback"
+echo "ok  broken release rolled back to v9.0.1; n1 reconnected"
+
+# A tampered release never reaches nodes.
+cp -r "$work/rel-v9.0.1" "$work/rel-v9.0.3"
+sed -i.bak 's/v9.0.1/v9.0.3/' "$work/rel-v9.0.3/manifest.json"
+hs release publish /w/rel-v9.0.3 >/dev/null 2>&1 && fail "coordinator published a manifest with broken signatures"
+echo "ok  coordinator refuses a tampered manifest"
 
 echo
 echo "mesh: PASS"

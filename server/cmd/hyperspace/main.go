@@ -232,6 +232,7 @@ func open(data, envPath string) (*coord.Coordinator, *store.Store, *hostenv.Env,
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	c := coord.New(s, a, authority, kek, d, origin, log)
 	c.BackupDir = filepath.Join(data, "backups")
+	c.ReleaseDir = filepath.Join(data, "releases")
 	return c, s, env, rep, nil
 }
 

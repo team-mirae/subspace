@@ -17,6 +17,7 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/policy"
+	"github.com/team-mirae/subspace/core/release"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/ca"
@@ -38,6 +39,10 @@ type Coordinator struct {
 	LongPoll time.Duration
 	// BackupDir is where `hyperspace backup` writes by default.
 	BackupDir string
+	// ReleaseDir holds published client releases (release.go).
+	ReleaseDir string
+	// ReleaseKeys overrides the compiled-in release keys (tests only).
+	ReleaseKeys *release.Keys
 
 	enroll enrollments
 	ssh    sshTouches

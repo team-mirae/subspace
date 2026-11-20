@@ -201,10 +201,12 @@ func observedIndex(snap *policy.Snapshot, dyn map[string]nodeState) map[string][
 
 // candidates orders a peer's endpoints (docs/relay.md, not sorted): what
 // the node reported, in its order (default-route address first); then
-// where other nodes observed it; then the public address the coordinator
-// sees, with its WireGuard port.
+// where other nodes observed it; then its own mappings as relays saw them,
+// if its NAT is endpoint-independent; then the public address the
+// coordinator sees, with its WireGuard port.
 func candidates(ds nodeState, observed []netip.AddrPort) []netip.AddrPort {
-	out := make([]netip.AddrPort, 0, len(ds.Endpoints)+len(observed)+1)
+	mapped := ds.mappedCandidates()
+	out := make([]netip.AddrPort, 0, len(ds.Endpoints)+len(observed)+len(mapped)+1)
 	add := func(e netip.AddrPort) {
 		if e.IsValid() && !slices.Contains(out, e) && len(out) < maxCandidates {
 			out = append(out, e)
@@ -214,6 +216,9 @@ func candidates(ds nodeState, observed []netip.AddrPort) []netip.AddrPort {
 		add(e)
 	}
 	for _, e := range observed {
+		add(e)
+	}
+	for _, e := range mapped {
 		add(e)
 	}
 	if ds.Public.IsValid() && ds.WGPort != 0 {

@@ -21,6 +21,7 @@ const (
 	tryDirectFor   = 5 * time.Second   // per direct candidate before the next one
 	tryRelayFor    = 15 * time.Second  // on a relay before trying direct again
 	maxDirectTries = 4                 // candidates tried per round
+	punchHold      = 15 * time.Second  // relayed packets keep a fresh punched endpoint
 )
 
 // virtualPrefix holds per-peer virtual addresses: a relayed peer's
@@ -249,6 +250,29 @@ func (p *Paths) RelayFor(peer Key) (string, bool) {
 	}
 	p.mu.Unlock()
 	return us[0], true
+}
+
+// DeliverFrom is the source address a datagram relayed from peer is given
+// in the userspace datapath: normally its virtual address, but its punched
+// address once we moved it there. WireGuard roams to the source of every
+// authenticated packet, and the peer keeps sending through the relay until
+// our direct packets reach it; if those relayed packets came from the
+// virtual address, WireGuard would roam back to the relay before any reply
+// went out directly, and the switch would never stick. Only for punchHold
+// after the switch: once the peer has moved too, nothing comes through the
+// relay, and if the direct path breaks, roaming back to the relay heals it.
+func (p *Paths) DeliverFrom(peer Key) netip.AddrPort {
+	p.mu.Lock()
+	pp := p.peers[peer]
+	var ep netip.AddrPort
+	if pp != nil && pp.mode == ModePunched && time.Since(pp.since) < punchHold && pp.endpoint.IsValid() && !IsVirtual(pp.endpoint) {
+		ep = pp.endpoint
+	}
+	p.mu.Unlock()
+	if ep.IsValid() {
+		return ep
+	}
+	return p.Virtual(peer, VirtualWGPort)
 }
 
 // Confirmed records a punch-confirmed direct address for peer.

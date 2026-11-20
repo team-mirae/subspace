@@ -365,11 +365,29 @@ func TestObservedEndpoints(t *testing.T) {
 			got = p.Endpoints
 		}
 	}
-	// Last: the coordinator-observed address (the test client's) + WG port.
-	want := []netip.AddrPort{ap("192.168.1.10:51820"), ap("10.0.0.5:51820"), ap("203.0.113.7:40000"), ap("127.0.0.1:51820")}
+	// Then its relay-observed mapping (endpoint-independent NAT); last the
+	// coordinator-observed address (the test client's) + WG port.
+	want := []netip.AddrPort{ap("192.168.1.10:51820"), ap("10.0.0.5:51820"), ap("203.0.113.7:40000"), ap("203.0.113.9:51820"), ap("127.0.0.1:51820")}
 	if !slices.Equal(got, want) {
 		t.Fatalf("mac candidates %v, want %v", got, want)
 	}
+	// Behind a symmetric NAT the mappings are per destination: not offered.
+	w.syncWith(mac, api.SyncRequest{WGPort: 51820, PQPort: 51821,
+		Endpoints: []netip.AddrPort{ap("192.168.1.10:51820"), ap("10.0.0.5:51820")},
+		Mapped:    []netip.AddrPort{ap("203.0.113.9:4000"), ap("203.0.113.9:4001")}, NAT: "symmetric"})
+	vm, _ = w.syncWith(vps, vreq)
+	for _, p := range vm.Peers {
+		if p.Name == "mac" {
+			got = p.Endpoints
+		}
+	}
+	want = []netip.AddrPort{ap("192.168.1.10:51820"), ap("10.0.0.5:51820"), ap("203.0.113.7:40000"), ap("127.0.0.1:51820")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("mac candidates behind a symmetric NAT %v, want %v", got, want)
+	}
+	w.syncWith(mac, api.SyncRequest{WGPort: 51820, PQPort: 51821,
+		Endpoints: []netip.AddrPort{ap("192.168.1.10:51820"), ap("10.0.0.5:51820")},
+		Mapped:    []netip.AddrPort{ap("203.0.113.9:51820")}, NAT: "endpoint-independent"})
 	// Mapped and NAT are kept for diagnostics and shown in node list.
 	if ni := w.c.NAT()[mac.result.NodeID]; ni.NAT != "endpoint-independent" || len(ni.Mapped) != 1 {
 		t.Fatalf("NAT state: %+v", ni)

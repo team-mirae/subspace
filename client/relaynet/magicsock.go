@@ -100,6 +100,9 @@ func (s *Sock) push(b []byte, from netip.AddrPort) {
 }
 
 func (s *Sock) handleControl(b []byte, from netip.AddrPort) {
+	// The datapath's socket is dual-stack: IPv4 senders show up as
+	// ::ffff:a.b.c.d, while candidates and relay addresses are plain IPv4.
+	from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
 	switch relayproto.Type(b) {
 	case relayproto.TypePunch:
 		_, tx, _, err := relayproto.ParsePunch(b)
@@ -128,13 +131,14 @@ func (s *Sock) handleControl(b []byte, from netip.AddrPort) {
 }
 
 // Deliver injects a WireGuard datagram a relay forwarded from src; it
-// appears to WireGuard as coming from src's virtual address.
+// appears to WireGuard as coming from src's virtual address, or from its
+// punched direct address once we switched to it (see Paths.DeliverFrom).
 func (s *Sock) Deliver(src Key, payload []byte) {
 	_, paths := s.relays()
 	if paths == nil {
 		return
 	}
-	s.push(append([]byte(nil), payload...), paths.Virtual(src, VirtualWGPort))
+	s.push(append([]byte(nil), payload...), paths.DeliverFrom(src))
 }
 
 // Probe sends punch probes to a peer's direct candidates.

@@ -81,8 +81,10 @@ type relay struct {
 	info api.Relay
 
 	cancel context.CancelFunc
+	rereg  chan struct{} // new tickets to register (cap 1)
 
 	mu             sync.Mutex
+	tickets        *api.SignedTickets
 	conn           *tls.Conn
 	writeMu        sync.Mutex
 	session        [relayproto.SessionLen]byte
@@ -154,7 +156,9 @@ func (m *Manager) Close() {
 }
 
 // Update applies the relays and tickets of a new map. Relays whose
-// configuration or the tickets changed reconnect (and re-register).
+// configuration changed reconnect. New tickets (every map carries freshly
+// signed ones) are registered over a second connection before the first
+// is closed, so relayed traffic keeps flowing across map updates.
 func (m *Manager) Update(relays []api.Relay, tickets *api.SignedTickets) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -169,9 +173,11 @@ func (m *Manager) Update(relays []api.Relay, tickets *api.SignedTickets) {
 	}
 	for name, r := range m.relays {
 		w, ok := want[name]
-		if !ok || !sameRelay(r.info, w) || ticketsChanged || tickets == nil {
+		if !ok || !sameRelay(r.info, w) || tickets == nil {
 			r.stop()
 			delete(m.relays, name)
+		} else if ticketsChanged {
+			r.setTickets(tickets)
 		}
 	}
 	if tickets == nil {
@@ -181,11 +187,12 @@ func (m *Manager) Update(relays []api.Relay, tickets *api.SignedTickets) {
 		if _, ok := m.relays[name]; ok {
 			continue
 		}
-		r := &relay{m: m, info: info, unreachable: map[[relayproto.KeyLen]byte]time.Time{}}
+		r := &relay{m: m, info: info, tickets: tickets, rereg: make(chan struct{}, 1),
+			unreachable: map[[relayproto.KeyLen]byte]time.Time{}}
 		ctx, cancel := context.WithCancel(context.Background())
 		r.cancel = cancel
 		m.relays[name] = r
-		go r.run(ctx, tickets)
+		go r.run(ctx)
 	}
 }
 
@@ -229,16 +236,30 @@ func (r *relay) setErr(err error) {
 	r.m.cfg.Log.Debug("relay", "relay", r.info.Name, "err", err)
 }
 
+// setTickets hands a running relay new tickets to register.
+func (r *relay) setTickets(t *api.SignedTickets) {
+	r.mu.Lock()
+	r.tickets = t
+	r.mu.Unlock()
+	select {
+	case r.rereg <- struct{}{}:
+	default:
+	}
+}
+
 // run keeps the TLS registration up until ctx ends.
-func (r *relay) run(ctx context.Context, tickets *api.SignedTickets) {
+func (r *relay) run(ctx context.Context) {
 	backoff := 2 * time.Second
 	for ctx.Err() == nil {
-		err := r.session1(ctx, tickets)
+		registered, err := r.session1(ctx)
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
 			r.setErr(err)
+		}
+		if registered {
+			backoff = 2 * time.Second
 		}
 		select {
 		case <-ctx.Done():
@@ -249,21 +270,25 @@ func (r *relay) run(ctx context.Context, tickets *api.SignedTickets) {
 	}
 }
 
-// session1 dials, registers and serves one TLS connection.
-func (r *relay) session1(ctx context.Context, tickets *api.SignedTickets) error {
+// register dials the relay and registers the current tickets.
+func (r *relay) register(ctx context.Context) (*tls.Conn, *bufio.Reader, api.RelayRegistered, error) {
+	var rr api.RelayRegistered
+	r.mu.Lock()
+	tickets := r.tickets
+	r.mu.Unlock()
 	ep, ok := r.endpoint("tls")
 	if !ok {
-		return errors.New("relay has no TLS endpoint")
+		return nil, nil, rr, errors.New("relay has no TLS endpoint")
 	}
 	cert, err := r.m.cfg.Cert()
 	if err != nil {
-		return err
+		return nil, nil, rr, err
 	}
 	dctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 	addrs, err := r.m.cfg.Resolve(dctx, ep.Host)
 	if err != nil || len(addrs) == 0 {
-		return fmt.Errorf("resolve %s: %v", ep.Host, err)
+		return nil, nil, rr, fmt.Errorf("resolve %s: %v", ep.Host, err)
 	}
 	if u, ok := r.endpoint("udp"); ok {
 		if ua, err := r.m.cfg.Resolve(dctx, u.Host); err == nil && len(ua) > 0 {
@@ -278,33 +303,38 @@ func (r *relay) session1(ctx context.Context, tickets *api.SignedTickets) error 
 	}}
 	c, err := d.DialContext(dctx, "tcp", net.JoinHostPort(addrs[0].String(), strconv.Itoa(int(ep.Port))))
 	if err != nil {
-		return fmt.Errorf("dial %s: %w", r.info.Name, err)
+		return nil, nil, rr, fmt.Errorf("dial %s: %w", r.info.Name, err)
 	}
 	conn := c.(*tls.Conn)
-	defer conn.Close()
-
-	// Register.
+	fail := func(err error) (*tls.Conn, *bufio.Reader, api.RelayRegistered, error) {
+		conn.Close()
+		return nil, nil, rr, err
+	}
 	reg, _ := json.Marshal(api.RelayRegister{Tickets: *tickets})
 	conn.SetDeadline(time.Now().Add(dialTimeout))
 	if _, err := conn.Write(relayproto.AppendStream(nil, reg)); err != nil {
-		return err
+		return fail(err)
 	}
 	br := bufio.NewReader(conn)
 	resp, err := readStream(br)
 	if err != nil {
-		return fmt.Errorf("register: %w", err)
+		return fail(fmt.Errorf("register: %w", err))
 	}
-	var rr api.RelayRegistered
 	if err := json.Unmarshal(resp, &rr); err != nil {
-		return fmt.Errorf("register: %w", err)
+		return fail(fmt.Errorf("register: %w", err))
 	}
 	if rr.Error != "" {
-		return fmt.Errorf("register refused: %s", rr.Error)
+		return fail(fmt.Errorf("register refused: %s", rr.Error))
 	}
 	if len(rr.Session) != relayproto.SessionLen || len(rr.Key) != 32 {
-		return errors.New("register: malformed answer")
+		return fail(errors.New("register: malformed answer"))
 	}
 	conn.SetDeadline(time.Time{})
+	return conn, br, rr, nil
+}
+
+// install makes conn the relay's registration.
+func (r *relay) install(conn *tls.Conn, rr api.RelayRegistered) {
 	r.mu.Lock()
 	r.conn = conn
 	copy(r.session[:], rr.Session)
@@ -312,36 +342,86 @@ func (r *relay) session1(ctx context.Context, tickets *api.SignedTickets) error 
 	r.registered = time.Now()
 	r.lastErr = ""
 	r.mu.Unlock()
+	r.m.cfg.Log.Debug("relay registered", "relay", r.info.Name, "until", rr.Expires)
+}
+
+// readLoop handles conn's frames until it fails; the error arrives on
+// the returned channel.
+func (r *relay) readLoop(br *bufio.Reader) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		for {
+			f, err := readStream(br)
+			if err != nil {
+				done <- err
+				return
+			}
+			r.m.handleFrame(r, f)
+		}
+	}()
+	return done
+}
+
+// session1 registers and serves one registration until its connection
+// fails or ctx ends. New tickets, and the registration nearing its expiry,
+// are registered over a fresh connection first; the relay then drops the
+// old one (the newest registration for a key wins), so nothing is lost
+// in between. registered reports whether the relay accepted us at all.
+func (r *relay) session1(ctx context.Context) (registered bool, err error) {
+	conn, br, rr, err := r.register(ctx)
+	if err != nil {
+		return false, err
+	}
+	r.install(conn, rr)
 	r.m.cfg.Log.Info("relay registered", "relay", r.info.Name, "until", rr.Expires)
 	r.udpTick() // bind + echo right away
-
-	// Serve frames until the connection or ctx ends; re-register before
-	// the registration expires.
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		t := time.NewTimer(time.Until(rr.Expires) - 30*time.Second)
-		defer t.Stop()
+	readErr := r.readLoop(br)
+	retry := time.Duration(0) // after a failed re-registration
+	for {
+		wait := time.Until(rr.Expires) - 30*time.Second
+		if retry > 0 {
+			wait = min(wait, retry)
+		}
+		t := time.NewTimer(max(wait, time.Second))
 		select {
 		case <-ctx.Done():
+			t.Stop()
+			conn.Close()
+			r.uninstall(conn)
+			return true, nil
+		case err := <-readErr:
+			t.Stop()
+			conn.Close()
+			r.uninstall(conn)
+			return true, fmt.Errorf("relay %s connection: %w", r.info.Name, err)
+		case <-r.rereg:
+			t.Stop()
 		case <-t.C:
-		case <-done:
 		}
-		conn.Close()
-	}()
-	for {
-		f, err := readStream(br)
+		nconn, nbr, nrr, err := r.register(ctx)
 		if err != nil {
-			r.mu.Lock()
-			r.conn, r.registered = nil, time.Time{}
-			r.mu.Unlock()
-			if ctx.Err() != nil {
-				return nil
-			}
-			return fmt.Errorf("relay %s connection: %w", r.info.Name, err)
+			// Keep serving on the current registration; try again soon.
+			r.setErr(err)
+			retry = 5 * time.Second
+			continue
 		}
-		r.m.handleFrame(r, f)
+		retry = 0
+		r.install(nconn, nrr)
+		conn.Close()
+		<-readErr
+		conn, br, rr = nconn, nbr, nrr
+		readErr = r.readLoop(br)
+		r.udpTick() // bind the new session
 	}
+}
+
+// uninstall clears the registration if conn is still the current one.
+func (r *relay) uninstall(conn *tls.Conn) {
+	r.mu.Lock()
+	if r.conn == conn {
+		r.conn, r.registered = nil, time.Time{}
+	}
+	r.mu.Unlock()
 }
 
 func readStream(br *bufio.Reader) ([]byte, error) {

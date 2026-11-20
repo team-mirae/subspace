@@ -12,7 +12,7 @@
 #     r10  relay, priority 10, endpoints under relay_domain (r10.relay.test)
 #     p1   node (core, userspace WireGuard) with a public address
 #   NAT A  router ra: plain masquerade (port-preserving)
-#     lanA 10.77.1.0/24: a1 (core, kernel), a2 (core, userspace)
+#     lanA 10.77.1.0/24: a1 (core, no flag: userspace because behind NAT), a2 (core, userspace)
 #   NAT B  router rb: masquerade fully-random (symmetric: a new port per
 #          destination)
 #     lanB 10.77.2.0/24: b1 (edge, userspace)
@@ -177,9 +177,15 @@ host a1 lanA 10.77.1.11 10.77.1.254;  enroll a1 core
 host a2 lanA 10.77.1.12 10.77.1.254;  enroll a2 core -userspace
 host b1 lanB 10.77.2.11 10.77.2.254;  enroll b1 edge -userspace
 host c1 lanC1 10.77.3.11 10.77.3.254; enroll c1 core -userspace
-host c2 lanC2 10.77.4.11 10.77.4.254; enroll c2 core
-host d1 lanD 10.77.5.11 10.77.5.254;  enroll d1 core
+host c2 lanC2 10.77.4.11 10.77.4.254; enroll c2 core -kernel
+host d1 lanD 10.77.5.11 10.77.5.254;  enroll d1 core -kernel
 host e1 lanE 10.77.6.11 10.77.6.254;  enroll e1 core -userspace
+# a1 has no datapath flag: a Linux node behind NAT picks userspace itself
+# (so it can hole-punch); c2 and d1 keep kernel WireGuard with -kernel.
+for _ in $(seq 20); do docker exec $P-a1 /w/subspace status -socket /tmp/ss.sock | grep -q '^datapath' && break; sleep 0.25; done
+docker exec $P-a1 /w/subspace status -socket /tmp/ss.sock | grep -q 'datapath userspace' || fail "NAT'd Linux node a1 didn't pick the userspace datapath: $(docker exec $P-a1 /w/subspace status -socket /tmp/ss.sock | sed -n 2p)"
+docker exec $P-c2 /w/subspace status -socket /tmp/ss.sock | grep -q 'datapath kernel' || fail "c2 -kernel isn't on kernel WireGuard"
+echo "ok  a1 (Linux, behind NAT, no flag) picked the userspace datapath; c2 -kernel stays on kernel WireGuard"
 
 st() { dx $1 /w/subspace status -socket /tmp/ss.sock --json 2>/dev/null; }
 meship() { st $1 | jq -r '.mesh_ip // empty'; }

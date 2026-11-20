@@ -202,7 +202,7 @@ macOS binaries are signed with **the project owner's Apple Developer account** a
 ## 2. Datapath: WireGuard + quantum-resistant traffic guard
 
 **Base layer: standard WireGuard.**
-- Linux: kernel WireGuard, configured over generic netlink (OS hook, no `wg` binary). Falls back to userspace WireGuard on `/dev/net/tun` when the kernel module is unavailable (§1a).
+- Linux: kernel WireGuard, configured over generic netlink (OS hook, no `wg` binary). Falls back to userspace WireGuard on `/dev/net/tun` when the kernel module is unavailable (§1a). **Behind NAT** (no public address on any interface) Linux nodes use the userspace datapath by default: kernel WireGuard owns its UDP port, so the daemon can't send or answer hole-punch probes from it, and a kernel node that falls back to a relay would stay relayed. `subspace daemon -kernel` keeps kernel WireGuard anyway (e.g. cloud hosts behind a 1:1 NAT that everyone reaches directly); `-userspace` forces userspace.
 - macOS: userspace WireGuard on `utun` (via `PF_SYSTEM`/`SYSPROTO_CONTROL` sockets). **Day-1 platform** (§1a).
 - Windows (later): Wintun is a dependency. Either defer Windows or use the OS's native support if it exists by then.
 

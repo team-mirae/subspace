@@ -25,7 +25,7 @@ Metadata:
       - Label: { default: Instance }
         Parameters: [InstanceType, ImageId]
       - Label: { default: Access and alerts }
-        Parameters: [OperatorPrincipalArn, AlertEmail]
+        Parameters: [OperatorPrincipalArn, AlertEmail, EipAllocationId]
 
 Parameters:
   VpcId:
@@ -47,6 +47,12 @@ Parameters:
     Type: String
     AllowedPattern: "^arn:aws:iam::[0-9]{12}:(user|role)/.+$"
     Description: IAM user or role allowed to assume the operator and restore roles (with MFA).
+  EipAllocationId:
+    Type: String
+    AllowedPattern: "^eipalloc-[0-9a-f]+$"
+    Description: >-
+      Pre-allocated Elastic IP for control_host. Allocated outside the stack so the address
+      (and its DNS record) survives stack replacement and disaster-recovery rebuilds.
   AlertEmail:
     Type: String
     AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
@@ -244,9 +250,12 @@ Resources:
         - { Key: Name, Value: !Sub "${AWS::StackName}-hyperspace" }
 
   PublicAddress:
-    Type: AWS::EC2::EIP
+    Type: AWS::EC2::EIPAssociation
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: control_host's A record points at this pre-allocated address; rebuilds re-associate it.
     Properties:
-      Domain: vpc
+      AllocationId: !Ref EipAllocationId
       InstanceId: !Ref Instance
 
   # ---------------------------------------------------------------- operator access
@@ -471,9 +480,9 @@ Resources:
       Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
 
 Outputs:
-  PublicIp:
-    Description: Point control_host (e.g. hyperspace.teammirae.dev) A record here.
-    Value: !Ref PublicAddress
+  EipAllocation:
+    Description: The Elastic IP control_host points at (allocated outside the stack).
+    Value: !Ref EipAllocationId
   InstanceId:
     Description: The coordinator instance.
     Value: !Ref Instance

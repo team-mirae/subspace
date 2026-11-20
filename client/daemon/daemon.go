@@ -8,6 +8,7 @@ package daemon
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -690,9 +691,17 @@ func (s *session) renew(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if len(cr.CertChain) == 0 {
+		return errors.New("renewal returned no certificate")
+	}
 	leaf, err := x509.ParseCertificate(cr.CertChain[0])
 	if err != nil {
 		return err
+	}
+	// The renewed certificate must be for this node's key: a wrong one
+	// would lock the node out of the coordinator at the next restart.
+	if old, err := s.d.st.Leaf(); err == nil && !samePublicKey(old.PublicKey, leaf.PublicKey) {
+		return errors.New("renewal returned a certificate for another key")
 	}
 	s.d.mu.Lock()
 	s.d.st.CertChain = cr.CertChain
@@ -1024,13 +1033,28 @@ func (d *Daemon) ServiceCert(name string) (certPEM, keyPEM []byte, fqdn string, 
 	if err != nil {
 		return nil, nil, "", err
 	}
+	if len(cr.CertChain) == 0 {
+		return nil, nil, "", errors.New("coordinator returned no certificate")
+	}
+	leaf, err := x509.ParseCertificate(cr.CertChain[0])
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("coordinator returned a bad certificate: %w", err)
+	}
+	if len(leaf.DNSNames) == 0 || !samePublicKey(leaf.PublicKey, &key.PublicKey) {
+		return nil, nil, "", errors.New("coordinator returned a certificate for another name or key")
+	}
 	for _, der := range cr.CertChain {
 		certPEM = append(certPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
 	}
 	kd, _ := x509.MarshalPKCS8PrivateKey(key)
 	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kd})
-	leaf, _ := x509.ParseCertificate(cr.CertChain[0])
 	return certPEM, keyPEM, leaf.DNSNames[0], nil
+}
+
+// samePublicKey compares two parsed public keys.
+func samePublicKey(a, b any) bool {
+	k, ok := a.(interface{ Equal(crypto.PublicKey) bool })
+	return ok && k.Equal(b)
 }
 
 func (d *Daemon) client() (*control.Client, error) {

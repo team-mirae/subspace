@@ -106,11 +106,20 @@ type SyncRequest struct {
 	// SSHPort is the port of the daemon's managed sshd on the mesh address
 	// (0: not running). SSH is authorized as tcp/22; the coordinator maps
 	// grants of tcp/22 onto this port.
-	SSHPort       uint16 `json:"ssh_port,omitempty"`
-	ClientVersion string `json:"client_version"`
-	Datapath      string `json:"datapath"`
-	OS            string `json:"os"`
-	Arch          string `json:"arch"`
+	SSHPort uint16 `json:"ssh_port,omitempty"`
+	// Observed are the source addresses this node currently sees its peers
+	// at (from completed WireGuard handshakes). With endpoint-independent
+	// NATs a peer's mapping seen by anyone works for everyone, so the
+	// coordinator adds them to that peer's candidates.
+	Observed []ObservedEndpoint `json:"observed,omitempty"`
+	// Mapped is this node's own public mapping as relay echoes reported it;
+	// NAT classifies it by comparing two relays.
+	Mapped        []netip.AddrPort `json:"mapped,omitempty"`
+	NAT           string           `json:"nat,omitempty"` // "", "none", "endpoint-independent", "symmetric", "unknown"
+	ClientVersion string           `json:"client_version"`
+	Datapath      string           `json:"datapath"`
+	OS            string           `json:"os"`
+	Arch          string           `json:"arch"`
 }
 
 // SignedNetMap carries a NetMap and the coordinator's signature over it.
@@ -166,6 +175,99 @@ type NetMap struct {
 	RevokedSerials []string `json:"revoked_serials,omitempty"`
 	// Quarantined is set when the node may talk only to the coordinator.
 	Quarantined bool `json:"quarantined,omitempty"`
+	// Relays this node registers with and may relay through (nodes sort by
+	// Priority, then measured RTT, then Name). Empty for quarantined nodes.
+	// (docs/relay.md)
+	Relays []Relay `json:"relays,omitempty"`
+	// Tickets authorize this node to send to its peers through relays:
+	// exactly its WireGuard peer set (reply-only peers included), signed by
+	// the coordinator's ticket key, valid until at most LeaseExpires.
+	Tickets *SignedTickets `json:"tickets,omitempty"`
+}
+
+// Relay is one relay in a node's map.
+type Relay struct {
+	Name      string          `json:"name"`     // "aws"
+	NodeID    string          `json:"node_id"`  // the relay's node identity
+	Identity  string          `json:"identity"` // its certificate's DNS name: <name>.relay.<mesh_domain>
+	Priority  uint32          `json:"priority"` // lower is tried first
+	Endpoints []RelayEndpoint `json:"endpoints"`
+}
+
+// RelayEndpoint is where a relay listens. Host is a name under the
+// deployment's relay_domain, or an IP literal; never anything else.
+type RelayEndpoint struct {
+	Transport string `json:"transport"` // "udp" | "tls"
+	Host      string `json:"host"`
+	Port      uint16 `json:"port"`
+}
+
+// Tickets is the payload of SignedTickets.
+type Tickets struct {
+	SrcNode string    `json:"src_node"`
+	SrcKey  []byte    `json:"src_key"` // the node's WireGuard public key
+	Dsts    [][]byte  `json:"dsts"`    // WireGuard public keys it may send to
+	Issued  time.Time `json:"issued"`
+	Expires time.Time `json:"expires"`
+}
+
+// SignedTickets is a ticket bundle signed (Ed25519) by the coordinator's
+// ticket key, which relays pin.
+type SignedTickets struct {
+	Payload []byte `json:"payload"`
+	Sig     []byte `json:"sig"`
+}
+
+// Verify checks the signature and decodes the bundle (expiry is the
+// caller's to check).
+func (s *SignedTickets) Verify(ticketKey ed25519.PublicKey) (*Tickets, error) {
+	if len(ticketKey) != ed25519.PublicKeySize || !ed25519.Verify(ticketKey, s.Payload, s.Sig) {
+		return nil, errors.New("tickets: bad signature")
+	}
+	var t Tickets
+	if err := json.Unmarshal(s.Payload, &t); err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// ---- node <-> relay control: JSON over the mutually authenticated TLS
+// stream, then binary relayproto frames on the same stream ----
+
+// RelayRegister is the node's first message after the TLS handshake.
+type RelayRegister struct {
+	Tickets SignedTickets `json:"tickets"`
+}
+
+// RelayRegistered answers it.
+type RelayRegistered struct {
+	Session []byte    `json:"session"` // relayproto.SessionLen bytes
+	Key     []byte    `json:"key"`     // 32-byte MAC key for UDP frames
+	Expires time.Time `json:"expires"` // re-register (new tickets) before this
+	Error   string    `json:"error,omitempty"`
+}
+
+// ---- relay <-> coordinator ----
+
+// PathRelaySync is where an enrolled relay reports usage and fetches its
+// configuration (node mTLS, relay tranche only).
+const PathRelaySync = "/api/v1/relay/sync"
+
+// RelaySyncRequest reports a relay's state.
+type RelaySyncRequest struct {
+	Day           string `json:"day"` // the cap day, YYYY-MM-DD in the relay's day zone
+	EgressBytes   uint64 `json:"egress_bytes"`
+	CapBytes      uint64 `json:"cap_bytes"`
+	CapReached    uint64 `json:"cap_reached_total"`
+	Registrations int    `json:"registrations"`
+	Version       string `json:"version"`
+}
+
+// RelaySyncResponse configures a relay.
+type RelaySyncResponse struct {
+	TicketKey []byte   `json:"ticket_key"` // Ed25519 public key tickets are signed with
+	Denylist  [][]byte `json:"denylist"`   // WireGuard keys of quarantined/disabled/suspended nodes
+	Enabled   bool     `json:"enabled"`
 }
 
 // Self describes the receiving node.
@@ -207,8 +309,6 @@ type Peer struct {
 	// Ports this node may open on the peer (informational; the peer
 	// enforces).
 	Ports []model.PortRange `json:"ports,omitempty"`
-	// Relay is set when this peer is a relay for this node's tranche.
-	Relay bool `json:"relay,omitempty"`
 }
 
 // InboundRule admits new connections from Sources to Ports.
@@ -416,4 +516,10 @@ func unb64(s string) ([]byte, error) { return base64.RawURLEncoding.DecodeString
 // (verified by the node with its compiled-in keys, core/release).
 type ReleaseResponse struct {
 	Signed release.Signed `json:"signed"`
+}
+
+// ObservedEndpoint is where a node sees one of its peers.
+type ObservedEndpoint struct {
+	Peer string         `json:"peer"` // node id
+	Addr netip.AddrPort `json:"addr"`
 }

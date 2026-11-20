@@ -1,0 +1,163 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  subspace relay "aws" (docs/spec.md 3f): one dedicated Graviton t4g.small that forwards
+  WireGuard ciphertext between nodes that can't reach each other directly. Public UDP and TLS
+  ports only, no public SSH (the coordinator's EC2 Instance Connect Endpoint), IMDSv2,
+  encrypted EBS, CPU credits unlimited with an alarm. Holds no keys that decrypt traffic.
+
+Metadata:
+  com.aws.cloudformation.Context:
+    why: >-
+      Nodes behind NAT (home routers, CGNAT, symmetric NAT) need an always-working fallback path.
+      Relays see ciphertext and metadata only; they authenticate nodes by identity certificate
+      and enforce coordinator-signed tickets, so the host is low-trust but still hardened like
+      the coordinator.
+    must:
+      - Only the relay UDP port and TLS port are open to the internet.
+      - SSH only from the coordinator stack's Instance Connect Endpoint.
+      - The instance role grants nothing.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+  InstanceType:
+    Type: String
+    Default: t4g.small
+    AllowedValues: [t4g.small, t4g.medium]
+    Description: t4g.small has about twice a micro's baseline network bandwidth.
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+  EipAllocationId:
+    Type: String
+    AllowedPattern: "^eipalloc-[0-9a-f]+$"
+    Description: Pre-allocated Elastic IP for aws.relay.teammirae.dev (outside the stack, survives rebuilds).
+  EndpointSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: The coordinator stack's Instance Connect Endpoint security group (one endpoint per VPC).
+  RelayUdpPort:
+    Type: Number
+    Default: 41900
+  RelayTlsPort:
+    Type: Number
+    Default: 443
+  AlarmTopicArn:
+    Type: String
+    Default: ""
+    Description: Optional SNS topic for the CPU alarm (e.g. the hyperspace AlertTopic).
+
+Conditions:
+  HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, ""]]
+
+Resources:
+  RelaySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: subspace relay - relay UDP and TLS public, SSH from the Instance Connect Endpoint only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: udp, FromPort: !Ref RelayUdpPort, ToPort: !Ref RelayUdpPort, CidrIp: 0.0.0.0/0, Description: relay and endpoint discovery (UDP) }
+        - { IpProtocol: tcp, FromPort: !Ref RelayTlsPort, ToPort: !Ref RelayTlsPort, CidrIp: 0.0.0.0/0, Description: relay over TLS (UDP-hostile networks) }
+
+  RelaySshFromEndpoint:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref RelaySecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      SourceSecurityGroupId: !Ref EndpointSecurityGroupId
+      Description: SSH only through the EC2 Instance Connect Endpoint
+
+  EndpointSshToRelay:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref EndpointSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      DestinationSecurityGroupId: !Ref RelaySecurityGroup
+      Description: SSH to the aws relay
+
+  RelayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+
+  RelayInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref RelayRole]
+
+  RelayLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+        CreditSpecification:
+          CpuCredits: unlimited
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: { VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -eu
+            # The relay binary and its unit are installed after launch (relay install); here
+            # only the account, state directory and hardening.
+            useradd --system --home-dir /var/lib/relay --shell /sbin/nologin relay || true
+            install -d -o relay -g relay -m 0700 /var/lib/relay
+            echo '* hard core 0' > /etc/security/limits.d/90-nocore.conf
+            echo 'kernel.core_pattern=|/bin/false' > /etc/sysctl.d/90-nocore.conf
+            sysctl --system >/dev/null
+            dnf -y -q update --security || true
+
+  RelayInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref RelayInstanceProfile
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!Ref RelaySecurityGroup]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref RelayLaunchTemplate
+        Version: !GetAtt RelayLaunchTemplate.LatestVersionNumber
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}" }
+
+  RelayAddress:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !Ref EipAllocationId
+      InstanceId: !Ref RelayInstance
+
+  CpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: subspace relay aws - sustained high CPU (unlimited credits cost money)
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{ Name: InstanceId, Value: !Ref RelayInstance }]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 60
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+
+Outputs:
+  InstanceId:
+    Value: !Ref RelayInstance
+  PublicIp:
+    Value: !GetAtt RelayInstance.PublicIp

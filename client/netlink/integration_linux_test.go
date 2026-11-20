@@ -1,0 +1,848 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+//go:build linux
+
+package netlink
+
+// Integration tests against the running kernel. They need root, the
+// wireguard and nf_tables modules, and ip(8), wg(8) and nft(8) for
+// cross-checking; run them with NETLINK_ROOT=1 (testdata/docker.sh does
+// this in a privileged container). Every object uses a dedicated name
+// (nltest*, nlveth*, nlcli, nlpeer, subspace_test) and is removed again.
+
+import (
+	"bufio"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+const (
+	testIf    = "nltest0"
+	testIf2   = "nltest1"
+	testTable = "subspace_test"
+)
+
+func needRoot(t *testing.T) *Client {
+	t.Helper()
+	if os.Getenv("NETLINK_ROOT") != "1" {
+		t.Skip("set NETLINK_ROOT=1 to run kernel integration tests (needs root)")
+	}
+	c, err := Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+func sh(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := exec.Command(args[0], args[1:]...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return string(out)
+}
+
+func shQuiet(args ...string) { _ = exec.Command(args[0], args[1:]...).Run() }
+
+func genKey(t *testing.T) (priv, pub Key) {
+	t.Helper()
+	k, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(priv[:], k.Bytes())
+	priv[0] &= 248 // the kernel stores the clamped scalar
+	priv[31] = priv[31]&127 | 64
+	copy(pub[:], k.PublicKey().Bytes())
+	return
+}
+
+func randKey(t *testing.T) Key {
+	var k Key
+	rand.Read(k[:])
+	return k
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func freshLink(t *testing.T, c *Client, name string) {
+	t.Helper()
+	shQuiet("ip", "link", "del", name)
+	if err := c.CreateWireGuard(name); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { shQuiet("ip", "link", "del", name) })
+}
+
+func TestIntegrationSupported(t *testing.T) {
+	needRoot(t)
+	s := Supported()
+	t.Logf("Supported: %+v", s)
+	if !s.OK() {
+		t.Fatalf("kernel datapath not supported: wg=%v nft=%v", s.WireGuardErr, s.NFTablesErr)
+	}
+}
+
+func TestIntegrationLink(t *testing.T) {
+	c := needRoot(t)
+	freshLink(t, c, testIf)
+	if err := c.CreateWireGuard(testIf); !errors.Is(err, syscall.EEXIST) {
+		t.Fatalf("second create: %v, want EEXIST", err)
+	}
+	if err := c.SetLinkMTU(testIf, 1380); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetLinkUp(testIf, true); err != nil {
+		t.Fatal(err)
+	}
+	addrs := []netip.Prefix{netip.MustParsePrefix("10.250.0.1/24"), netip.MustParsePrefix("fd00:250::1/64")}
+	for _, a := range addrs {
+		if err := c.AddAddress(testIf, a); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.AddAddress(testIf, a); err != nil { // idempotent
+			t.Fatal(err)
+		}
+	}
+	routes := []Route{
+		{Dst: netip.MustParsePrefix("10.251.0.0/16")},
+		{Dst: netip.MustParsePrefix("fd00:251::/48"), Metric: 100},
+		{Dst: netip.MustParsePrefix("10.252.0.0/16"), Table: 1000},
+	}
+	for _, r := range routes {
+		if err := c.AddRoute(testIf, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Cross-check with ip(8).
+	var links []struct {
+		Ifname   string   `json:"ifname"`
+		MTU      int      `json:"mtu"`
+		Flags    []string `json:"flags"`
+		LinkInfo struct {
+			InfoKind string `json:"info_kind"`
+		} `json:"linkinfo"`
+		AddrInfo []struct {
+			Local     string `json:"local"`
+			Prefixlen int    `json:"prefixlen"`
+		} `json:"addr_info"`
+	}
+	t.Log(sh(t, "ip", "-d", "link", "show", testIf))
+	if err := json.Unmarshal([]byte(sh(t, "ip", "-d", "-j", "addr", "show", testIf)), &links); err != nil || len(links) != 1 {
+		t.Fatalf("ip -j: %v %d", err, len(links))
+	}
+	l := links[0]
+	if l.MTU != 1380 || l.LinkInfo.InfoKind != "wireguard" || !slices.Contains(l.Flags, "UP") {
+		t.Fatalf("ip shows %+v", l)
+	}
+	var ipAddrs []string
+	for _, a := range l.AddrInfo {
+		if !strings.HasPrefix(a.Local, "fe80") {
+			ipAddrs = append(ipAddrs, fmt.Sprintf("%s/%d", a.Local, a.Prefixlen))
+		}
+	}
+	sort.Strings(ipAddrs)
+	if want := []string{"10.250.0.1/24", "fd00:250::1/64"}; !slices.Equal(ipAddrs, want) {
+		t.Fatalf("ip addr: %v, want %v", ipAddrs, want)
+	}
+	r4 := sh(t, "ip", "route", "show", "dev", testIf)
+	r6 := sh(t, "ip", "-6", "route", "show", "dev", testIf)
+	rt := sh(t, "ip", "route", "show", "table", "1000")
+	t.Logf("routes:\n%s%s%s", r4, r6, rt)
+	for _, want := range []string{"10.251.0.0/16 proto static scope link"} {
+		if !strings.Contains(r4, want) {
+			t.Fatalf("ip route lacks %q", want)
+		}
+	}
+	if !strings.Contains(r6, "fd00:251::/48 proto static metric 100") {
+		t.Fatalf("ip -6 route lacks fd00:251::/48 metric 100")
+	}
+	if !strings.Contains(rt, "10.252.0.0/16 dev nltest0 proto static scope link") {
+		t.Fatalf("table 1000 lacks route")
+	}
+
+	// Read back through our own API.
+	got, err := c.LinkByName(testIf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Kind != "wireguard" || got.MTU != 1380 || !got.Up || got.Name != testIf {
+		t.Fatalf("LinkByName: %+v", got)
+	}
+	all, err := c.Links()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(all, func(x Link) bool { return x == got }) {
+		t.Fatalf("Links lacks %+v", got)
+	}
+	ours, err := c.Addresses(testIf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ours = slices.DeleteFunc(ours, func(p netip.Prefix) bool { return p.Addr().IsLinkLocalUnicast() })
+	if !sameSet(ours, addrs) {
+		t.Fatalf("Addresses: %v, want %v", ours, addrs)
+	}
+	ourRoutes, err := c.Routes(testIf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range routes {
+		if !slices.Contains(ourRoutes, r) {
+			t.Fatalf("Routes: %v lacks %v", ourRoutes, r)
+		}
+	}
+
+	// Delete again.
+	for _, r := range routes {
+		if err := c.DeleteRoute(testIf, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.DeleteAddress(testIf, addrs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if out := sh(t, "ip", "route", "show", "dev", testIf) + sh(t, "ip", "route", "show", "table", "1000"); strings.Contains(out, "10.25") {
+		t.Fatalf("routes left: %s", out)
+	}
+	if out := sh(t, "ip", "addr", "show", testIf); strings.Contains(out, "10.250.0.1") || !strings.Contains(out, "fd00:250::1") {
+		t.Fatalf("addr delete: %s", out)
+	}
+	if err := c.SetLinkUp(testIf, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := c.LinkByName(testIf); got.Up {
+		t.Fatal("still up")
+	}
+	if err := c.DeleteLink(testIf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.LinkByName(testIf); !errors.Is(err, syscall.ENODEV) {
+		t.Fatalf("after delete: %v, want ENODEV", err)
+	}
+}
+
+func sameSet[T comparable](a, b []T) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, x := range a {
+		if !slices.Contains(b, x) {
+			return false
+		}
+	}
+	return true
+}
+
+// wgDump parses `wg show <dev> dump`.
+type wgDumpPeer struct {
+	pub, psk, endpoint string
+	allowed            []string
+	handshake          int64
+	rx, tx             uint64
+	keepalive          string
+}
+
+func wgDump(t *testing.T, dev string) (iface []string, peers map[string]wgDumpPeer) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(sh(t, "wg", "show", dev, "dump")), "\n")
+	iface = strings.Split(lines[0], "\t")
+	peers = map[string]wgDumpPeer{}
+	for _, ln := range lines[1:] {
+		f := strings.Split(ln, "\t")
+		if len(f) != 8 {
+			t.Fatalf("bad dump line %q", ln)
+		}
+		p := wgDumpPeer{pub: f[0], psk: f[1], endpoint: f[2], keepalive: f[7]}
+		if f[3] != "(none)" {
+			p.allowed = strings.Split(f[3], ",")
+			sort.Strings(p.allowed)
+		}
+		p.handshake, _ = strconv.ParseInt(f[4], 10, 64)
+		p.rx, _ = strconv.ParseUint(f[5], 10, 64)
+		p.tx, _ = strconv.ParseUint(f[6], 10, 64)
+		peers[p.pub] = p
+	}
+	return
+}
+
+func prefixStrings(ps []netip.Prefix) []string {
+	var s []string
+	for _, p := range ps {
+		s = append(s, p.String())
+	}
+	sort.Strings(s)
+	return s
+}
+
+func TestIntegrationWireGuard(t *testing.T) {
+	c := needRoot(t)
+	freshLink(t, c, testIf)
+	priv, pub := genKey(t)
+	_, p1 := genKey(t)
+	_, p2 := genKey(t)
+	psk1 := randKey(t)
+	cfg := DeviceConfig{
+		PrivateKey:   &priv,
+		ListenPort:   ptr(uint16(51900)),
+		FirewallMark: ptr(uint32(0x1234)),
+		ReplacePeers: true,
+		Peers: []PeerConfig{
+			{
+				PublicKey:           p1,
+				PresharedKey:        &psk1,
+				Endpoint:            netip.MustParseAddrPort("192.0.2.10:51820"),
+				PersistentKeepalive: ptr(25 * time.Second),
+				ReplaceAllowedIPs:   true,
+				AllowedIPs:          []netip.Prefix{netip.MustParsePrefix("10.96.0.2/32"), netip.MustParsePrefix("10.97.1.0/24")},
+			},
+			{
+				PublicKey:         p2,
+				Endpoint:          netip.MustParseAddrPort("[2001:db8::7]:4500"),
+				ReplaceAllowedIPs: true,
+				AllowedIPs:        []netip.Prefix{netip.MustParsePrefix("fd00:96::3/128"), netip.MustParsePrefix("10.96.0.3/32")},
+			},
+		},
+	}
+	if err := c.ConfigureDevice(testIf, cfg); err != nil {
+		t.Fatal(err)
+	}
+	iface, peers := wgDump(t, testIf)
+	if want := []string{priv.String(), pub.String(), "51900", "0x1234"}; !slices.Equal(iface, want) {
+		t.Fatalf("wg dump interface %v, want %v", iface, want)
+	}
+	if len(peers) != 2 {
+		t.Fatalf("wg dump has %d peers", len(peers))
+	}
+	check := func(k Key, psk, ep string, allowed []string, ka string) {
+		t.Helper()
+		p := peers[k.String()]
+		if p.psk != psk || p.endpoint != ep || !slices.Equal(p.allowed, allowed) || p.keepalive != ka {
+			t.Fatalf("wg dump peer %s = %+v; want psk %s ep %s allowed %v keepalive %s", k, p, psk, ep, allowed, ka)
+		}
+	}
+	check(p1, psk1.String(), "192.0.2.10:51820", []string{"10.96.0.2/32", "10.97.1.0/24"}, "25")
+	check(p2, "(none)", "[2001:db8::7]:4500", []string{"10.96.0.3/32", "fd00:96::3/128"}, "off")
+
+	// Rotate only peer 1's PSK; nothing else may change.
+	psk2 := randKey(t)
+	if err := c.SetPresharedKey(testIf, p1, psk2); err != nil {
+		t.Fatal(err)
+	}
+	_, peers = wgDump(t, testIf)
+	check(p1, psk2.String(), "192.0.2.10:51820", []string{"10.96.0.2/32", "10.97.1.0/24"}, "25")
+	check(p2, "(none)", "[2001:db8::7]:4500", []string{"10.96.0.3/32", "fd00:96::3/128"}, "off")
+	// Rotating the PSK of an unknown peer must not create it.
+	_, ghost := genKey(t)
+	if err := c.SetPresharedKey(testIf, ghost, psk2); err != nil {
+		t.Fatal(err)
+	}
+	if _, peers = wgDump(t, testIf); len(peers) != 2 {
+		t.Fatalf("SetPresharedKey created a peer")
+	}
+	// Adding allowed IPs without replace keeps the old ones.
+	if err := c.ConfigureDevice(testIf, DeviceConfig{Peers: []PeerConfig{{PublicKey: p2, AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.98.0.0/16")}}}}); err != nil {
+		t.Fatal(err)
+	}
+	_, peers = wgDump(t, testIf)
+	check(p2, "(none)", "[2001:db8::7]:4500", []string{"10.96.0.3/32", "10.98.0.0/16", "fd00:96::3/128"}, "off")
+
+	if err := c.RemovePeer(testIf, p2); err != nil {
+		t.Fatal(err)
+	}
+	if _, peers = wgDump(t, testIf); len(peers) != 1 || peers[p1.String()].pub == "" {
+		t.Fatalf("after RemovePeer: %v", peers)
+	}
+
+	// Configure a peer with wg(8) and read everything back with Device.
+	_, p3 := genKey(t)
+	psk3 := randKey(t)
+	pskFile := t.TempDir() + "/psk"
+	os.WriteFile(pskFile, []byte(psk3.String()+"\n"), 0o600)
+	sh(t, "wg", "set", testIf, "listen-port", "51901", "fwmark", "0x99", "peer", p3.String(),
+		"preshared-key", pskFile, "endpoint", "[2001:db8::9]:1234", "persistent-keepalive", "15",
+		"allowed-ips", "10.99.0.0/16,fd00:99::/64")
+	d, err := c.Device(testIf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Name != testIf || d.Index == 0 || d.PrivateKey != priv || d.PublicKey != pub || d.ListenPort != 51901 || d.FirewallMark != 0x99 || len(d.Peers) != 2 {
+		t.Fatalf("Device: %+v", d)
+	}
+	for _, p := range d.Peers {
+		switch p.PublicKey {
+		case p1:
+			if p.PresharedKey != psk2 || p.Endpoint.String() != "192.0.2.10:51820" || p.PersistentKeepalive != 25*time.Second ||
+				!slices.Equal(prefixStrings(p.AllowedIPs), []string{"10.96.0.2/32", "10.97.1.0/24"}) || !p.LastHandshake.IsZero() {
+				t.Fatalf("peer 1: %+v", p)
+			}
+		case p3:
+			if p.PresharedKey != psk3 || p.Endpoint.String() != "[2001:db8::9]:1234" || p.PersistentKeepalive != 15*time.Second ||
+				!slices.Equal(prefixStrings(p.AllowedIPs), []string{"10.99.0.0/16", "fd00:99::/64"}) || p.ProtocolVersion != 1 {
+				t.Fatalf("peer 3: %+v", p)
+			}
+		default:
+			t.Fatalf("unexpected peer %v", p.PublicKey)
+		}
+	}
+
+	// ReplacePeers with an empty list removes every peer; zero keys clear.
+	if err := c.ConfigureDevice(testIf, DeviceConfig{ReplacePeers: true, FirewallMark: ptr(uint32(0)), PrivateKey: &Key{}}); err != nil {
+		t.Fatal(err)
+	}
+	iface, peers = wgDump(t, testIf)
+	if len(peers) != 0 || iface[0] != "(none)" || iface[3] != "off" {
+		t.Fatalf("after replace with nothing: %v %v", iface, peers)
+	}
+}
+
+// TestIntegrationWireGuardLarge forces multi-message SET_DEVICE requests
+// and a multipart GET_DEVICE dump.
+func TestIntegrationWireGuardLarge(t *testing.T) {
+	c := needRoot(t)
+	freshLink(t, c, testIf)
+	const npeers, nips = 300, 40
+	var cfg DeviceConfig
+	cfg.ReplacePeers = true
+	want := map[Key][]string{}
+	for i := range npeers {
+		_, pk := genKey(t)
+		pc := PeerConfig{PublicKey: pk, ReplaceAllowedIPs: true, Endpoint: netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, byte(i)}), uint16(10000+i))}
+		for j := range nips {
+			p := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), byte(j)}), 32)
+			pc.AllowedIPs = append(pc.AllowedIPs, p)
+		}
+		want[pk] = prefixStrings(pc.AllowedIPs)
+		cfg.Peers = append(cfg.Peers, pc)
+	}
+	// One peer with more allowed IPs than fit in one message.
+	_, big := genKey(t)
+	bp := PeerConfig{PublicKey: big, ReplaceAllowedIPs: true}
+	for j := range 3000 {
+		bp.AllowedIPs = append(bp.AllowedIPs, netip.PrefixFrom(netip.AddrFrom16([16]byte{0: 0xfd, 2: 1, 14: byte(j >> 8), 15: byte(j)}), 128))
+	}
+	want[big] = prefixStrings(bp.AllowedIPs)
+	cfg.Peers = append(cfg.Peers, bp)
+	if n := len(setDeviceRequests(1, testIf, &cfg, defaultWireGuardMsgBudget)); n < 3 {
+		t.Fatalf("expected the config to need several messages, got %d", n)
+	} else {
+		t.Logf("SET_DEVICE split into %d messages", n)
+	}
+	if err := c.ConfigureDevice(testIf, cfg); err != nil {
+		t.Fatal(err)
+	}
+	_, peers := wgDump(t, testIf)
+	if len(peers) != len(want) {
+		t.Fatalf("wg dump: %d peers, want %d", len(peers), len(want))
+	}
+	for k, w := range want {
+		if !slices.Equal(peers[k.String()].allowed, w) {
+			t.Fatalf("wg dump: peer %v allowed IPs differ (%d vs %d)", k, len(peers[k.String()].allowed), len(w))
+		}
+	}
+	d, err := c.Device(testIf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.Peers) != len(want) {
+		t.Fatalf("Device: %d peers, want %d", len(d.Peers), len(want))
+	}
+	for _, p := range d.Peers {
+		if !slices.Equal(prefixStrings(p.AllowedIPs), want[p.PublicKey]) {
+			t.Fatalf("Device: peer %v allowed IPs differ (%d vs %d)", p.PublicKey, len(p.AllowedIPs), len(want[p.PublicKey]))
+		}
+		if dp := peers[p.PublicKey.String()]; dp.endpoint != endpointString(p.Endpoint) {
+			t.Fatalf("Device: endpoint %v vs wg %v", p.Endpoint, dp.endpoint)
+		}
+	}
+}
+
+func endpointString(ap netip.AddrPort) string {
+	if !ap.IsValid() {
+		return "(none)"
+	}
+	return ap.String()
+}
+
+// TestIntegrationWireGuardHandshake runs a real handshake between two
+// kernel interfaces (one moved into a namespace) and checks that Device
+// reports the handshake time and byte counters exactly as wg(8) does.
+func TestIntegrationWireGuardHandshake(t *testing.T) {
+	c := needRoot(t)
+	shQuiet("ip", "netns", "del", "nlpeer")
+	sh(t, "ip", "netns", "add", "nlpeer")
+	t.Cleanup(func() { shQuiet("ip", "netns", "del", "nlpeer") })
+	freshLink(t, c, testIf)
+	freshLink(t, c, testIf2)
+	priv0, pub0 := genKey(t)
+	priv1, pub1 := genKey(t)
+	psk := randKey(t)
+	// Both UDP sockets live in this namespace (created here).
+	if err := c.ConfigureDevice(testIf2, DeviceConfig{PrivateKey: &priv1, ListenPort: ptr(uint16(51911)), Peers: []PeerConfig{{
+		PublicKey: pub0, PresharedKey: &psk, AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.254.0.1/32")},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, "ip", "link", "set", testIf2, "netns", "nlpeer")
+	sh(t, "ip", "-n", "nlpeer", "addr", "add", "10.254.0.2/24", "dev", testIf2)
+	sh(t, "ip", "-n", "nlpeer", "link", "set", testIf2, "up")
+	if err := c.ConfigureDevice(testIf, DeviceConfig{PrivateKey: &priv0, ListenPort: ptr(uint16(51910)), Peers: []PeerConfig{{
+		PublicKey: pub1, PresharedKey: &psk, Endpoint: netip.MustParseAddrPort("127.0.0.1:51911"),
+		AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.254.0.2/32")},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.AddAddress(testIf, netip.MustParsePrefix("10.254.0.1/24")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetLinkUp(testIf, true); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, "ping", "-c", "3", "-i", "0.2", "-W", "2", "10.254.0.2")
+	d, err := c.Device(testIf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, peers := wgDump(t, testIf)
+	if len(d.Peers) != 1 {
+		t.Fatalf("Device: %d peers", len(d.Peers))
+	}
+	p := d.Peers[0]
+	w := peers[pub1.String()]
+	if p.LastHandshake.IsZero() || time.Since(p.LastHandshake) > time.Minute {
+		t.Fatalf("LastHandshake %v", p.LastHandshake)
+	}
+	if p.LastHandshake.Unix() != w.handshake || p.RxBytes != w.rx || p.TxBytes != w.tx || p.RxBytes == 0 || p.TxBytes == 0 {
+		t.Fatalf("Device peer %+v vs wg %+v", p, w)
+	}
+	t.Logf("handshake %v rx %d tx %d (wg: %d %d %d)", p.LastHandshake, p.RxBytes, p.TxBytes, w.handshake, w.rx, w.tx)
+	// PSK rotation on a live session keeps the tunnel working.
+	psk2 := randKey(t)
+	if err := c.SetPresharedKey(testIf, pub1, psk2); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, "ip", "netns", "exec", "nlpeer", "wg", "set", testIf2, "peer", pub0.String(), "preshared-key", writeKeyFile(t, psk2))
+	sh(t, "ping", "-c", "1", "-W", "2", "10.254.0.2")
+}
+
+func writeKeyFile(t *testing.T, k Key) string {
+	f := t.TempDir() + "/key"
+	if err := os.WriteFile(f, []byte(k.String()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func nftJSON(t *testing.T, table string) []map[string]json.RawMessage {
+	t.Helper()
+	var doc struct {
+		Nftables []map[string]json.RawMessage `json:"nftables"`
+	}
+	if err := json.Unmarshal([]byte(sh(t, "nft", "-j", "list", "table", "inet", table)), &doc); err != nil {
+		t.Fatal(err)
+	}
+	return doc.Nftables
+}
+
+func testSpec(dev string) TableSpec {
+	return TableSpec{
+		Interface: dev,
+		Sets: []Set{
+			{Name: "trusted4", Family: IPv4, Prefixes: []netip.Prefix{netip.MustParsePrefix("10.253.0.2/32"), netip.MustParsePrefix("10.96.0.0/16"), netip.MustParsePrefix("10.97.0.0/16"), netip.MustParsePrefix("10.96.4.0/24")}},
+			{Name: "trusted6", Family: IPv6, Prefixes: []netip.Prefix{netip.MustParsePrefix("fd00:253::2/128")}},
+		},
+		Allow: []Allow{
+			{Source: "trusted4", Proto: ProtoTCP, Ports: []PortRange{{7001, 7001}, {8000, 8010}}},
+			{Source: "trusted6", Proto: ProtoTCP, Ports: []PortRange{{7001, 7001}}},
+			{Source: "trusted4", Proto: ProtoUDP, Ports: []PortRange{{5353, 5353}}},
+			{Proto: ProtoICMPv6}, // neighbour discovery on the veth test link
+		},
+	}
+}
+
+func TestIntegrationNFTables(t *testing.T) {
+	c := needRoot(t)
+	shQuiet("nft", "delete", "table", "inet", testTable)
+	t.Cleanup(func() { shQuiet("nft", "delete", "table", "inet", testTable) })
+	// A foreign table that must survive everything we do.
+	shQuiet("nft", "delete", "table", "inet", "nl_other")
+	sh(t, "nft", "add table inet nl_other; add chain inet nl_other c { type filter hook input priority 10; policy accept; }; add rule inet nl_other c tcp dport 9 counter accept")
+	t.Cleanup(func() { shQuiet("nft", "delete", "table", "inet", "nl_other") })
+	otherBefore := sh(t, "nft", "list", "table", "inet", "nl_other")
+
+	if err := c.ApplyTable(testTable, testSpec(testIf)); err != nil {
+		t.Fatal(err)
+	}
+	text := sh(t, "nft", "list", "table", "inet", testTable)
+	t.Logf("nft list table:\n%s", text)
+	for _, want := range []string{
+		"set trusted4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { 10.96.0.0/15, 10.253.0.2 }",
+		"set trusted6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\telements = { fd00:253::2 }",
+		"chain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tiifname \"nltest0\" jump mesh\n\t}",
+		"chain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n\t\tiifname \"nltest0\" jump mesh\n\t}",
+		"ct state established,related accept\n",
+		"ct state invalid drop\n",
+		"ip saddr @trusted4 tcp dport { 7001, 8000-8010 } accept\n",
+		"ip6 saddr @trusted6 tcp dport 7001 accept\n",
+		"ip saddr @trusted4 udp dport 5353 accept\n",
+		"meta l4proto ipv6-icmp accept\n",
+		"counter packets 0 bytes 0 drop\n",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("nft list lacks %q", want)
+		}
+	}
+	// Structured check through nft -j: the exact object inventory.
+	objs := nftJSON(t, testTable)
+	kinds := map[string]int{}
+	for _, o := range objs {
+		for k := range o {
+			kinds[k]++
+		}
+	}
+	if kinds["table"] != 1 || kinds["chain"] != 3 || kinds["set"] != 2 || kinds["rule"] != 9 {
+		t.Fatalf("nft -j inventory %v", kinds)
+	}
+	tables, err := c.Tables()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(tables, testTable) || !slices.Contains(tables, "nl_other") {
+		t.Fatalf("Tables: %v", tables)
+	}
+
+	// Set element add/delete.
+	extra := []netip.Prefix{netip.MustParsePrefix("192.168.7.0/24")}
+	if err := c.AddSetElements(testTable, "trusted4", extra); err != nil {
+		t.Fatal(err)
+	}
+	if out := sh(t, "nft", "list", "set", "inet", testTable, "trusted4"); !strings.Contains(out, "192.168.7.0/24") {
+		t.Fatalf("element not added:\n%s", out)
+	}
+	if err := c.DeleteSetElements(testTable, "trusted4", extra); err != nil {
+		t.Fatal(err)
+	}
+	if out := sh(t, "nft", "list", "set", "inet", testTable, "trusted4"); strings.Contains(out, "192.168.7") {
+		t.Fatalf("element not deleted:\n%s", out)
+	}
+	v6 := []netip.Prefix{netip.MustParsePrefix("fd00:aa::/64"), netip.MustParsePrefix("fd00:bb::1/128")}
+	if err := c.AddSetElements(testTable, "trusted6", v6); err != nil {
+		t.Fatal(err)
+	}
+	if out := sh(t, "nft", "list", "set", "inet", testTable, "trusted6"); !strings.Contains(out, "fd00:aa::/64") || !strings.Contains(out, "fd00:bb::1") {
+		t.Fatalf("v6 elements not added:\n%s", out)
+	}
+
+	// Re-apply a different policy: the whole table is replaced.
+	spec2 := TableSpec{Interface: "nltest9", Priority: -5, Sets: []Set{{Name: "only", Family: IPv4, Prefixes: []netip.Prefix{netip.MustParsePrefix("10.1.2.3/32")}}},
+		Allow: []Allow{{Source: "only", Proto: ProtoTCP, Ports: []PortRange{{22, 22}}}}}
+	if err := c.ApplyTable(testTable, spec2); err != nil {
+		t.Fatal(err)
+	}
+	text = sh(t, "nft", "list", "table", "inet", testTable)
+	t.Logf("after re-apply:\n%s", text)
+	if strings.Contains(text, "trusted") || strings.Contains(text, "nltest0") || !strings.Contains(text, "iifname \"nltest9\" jump mesh") ||
+		!strings.Contains(text, "priority filter - 5") || !strings.Contains(text, "ip saddr @only tcp dport 22 accept") {
+		t.Fatalf("re-apply did not replace the table")
+	}
+
+	// A failing batch leaves the previous table untouched (atomicity).
+	bad := testSpec(testIf)
+	bad.Sets[0].Prefixes = nil
+	rs := applyTableRequests(testTable, &bad)
+	rs = append(rs[:len(rs)-1], request{typ: nfnlSubsysNFTables<<8 | nftMsgNewRule, flags: flagCreate, data: rs[len(rs)-1].data[:20], op: "broken rule"})
+	if err := c.nftBatch(rs); err == nil {
+		t.Fatal("broken batch accepted")
+	} else {
+		t.Logf("broken batch refused as expected: %v", err)
+	}
+	if after := sh(t, "nft", "list", "table", "inet", testTable); after != text {
+		t.Fatalf("failed batch changed the table:\n%s", after)
+	}
+
+	if err := c.DeleteTable(testTable); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DeleteTable(testTable); err != nil { // idempotent
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("nft", "list", "table", "inet", testTable).CombinedOutput(); err == nil {
+		t.Fatalf("table still exists:\n%s", out)
+	}
+	if otherAfter := sh(t, "nft", "list", "table", "inet", "nl_other"); otherAfter != otherBefore {
+		t.Fatalf("foreign table changed:\n%s\nvs\n%s", otherBefore, otherAfter)
+	}
+}
+
+// TestIntegrationNFTablesFunctional checks the policy with real traffic:
+// the test process (this namespace) is the destination node, its veth
+// nlveth0 plays the subspace interface, and namespace nlcli holds an
+// allowed (…::2) and a disallowed (…::3) source address.
+func TestIntegrationNFTablesFunctional(t *testing.T) {
+	c := needRoot(t)
+	shQuiet("ip", "netns", "del", "nlcli")
+	shQuiet("ip", "link", "del", "nlveth0")
+	shQuiet("nft", "delete", "table", "inet", testTable)
+	sh(t, "ip", "netns", "add", "nlcli")
+	t.Cleanup(func() {
+		shQuiet("nft", "delete", "table", "inet", testTable)
+		shQuiet("ip", "link", "del", "nlveth0")
+		shQuiet("ip", "netns", "del", "nlcli")
+	})
+	sh(t, "ip", "link", "add", "nlveth0", "type", "veth", "peer", "name", "nlveth1", "netns", "nlcli")
+	sh(t, "ip", "addr", "add", "10.253.0.1/24", "dev", "nlveth0")
+	sh(t, "ip", "addr", "add", "fd00:253::1/64", "dev", "nlveth0", "nodad")
+	sh(t, "ip", "link", "set", "nlveth0", "up")
+	for _, a := range []string{"10.253.0.2/24", "10.253.0.3/24"} {
+		sh(t, "ip", "-n", "nlcli", "addr", "add", a, "dev", "nlveth1")
+	}
+	for _, a := range []string{"fd00:253::2/64", "fd00:253::3/64"} {
+		sh(t, "ip", "-n", "nlcli", "addr", "add", a, "dev", "nlveth1", "nodad")
+	}
+	sh(t, "ip", "-n", "nlcli", "link", "set", "nlveth1", "up")
+	sh(t, "ip", "-n", "nlcli", "link", "set", "lo", "up")
+
+	for _, port := range []string{"7001", "7002", "8005"} {
+		ln, err := net.Listen("tcp", ":"+port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				conn.Write([]byte("ok"))
+				conn.Close()
+			}
+		}()
+	}
+	dial := func(src, dst string) bool {
+		cmd := exec.Command("ip", "netns", "exec", "nlcli", os.Args[0], "-test.run=^TestHelperProcess$")
+		cmd.Env = append(os.Environ(), "NETLINK_HELPER=dial", "NL_SRC="+src, "NL_DST="+dst)
+		return cmd.Run() == nil
+	}
+	cases := []struct {
+		src, dst string
+		allowed  bool
+	}{
+		{"10.253.0.2", "10.253.0.1:7001", true},  // allowed source, allowed port
+		{"10.253.0.2", "10.253.0.1:8005", true},  // allowed source, port in range
+		{"10.253.0.2", "10.253.0.1:7002", false}, // allowed source, other port
+		{"10.253.0.3", "10.253.0.1:7001", false}, // other source
+		{"fd00:253::2", "[fd00:253::1]:7001", true},
+		{"fd00:253::2", "[fd00:253::1]:8005", false}, // range only allowed for v4
+		{"fd00:253::3", "[fd00:253::1]:7001", false},
+	}
+	// Without our table everything connects, so failures below are ours.
+	for _, tc := range cases {
+		if !dial(tc.src, tc.dst) {
+			t.Fatalf("baseline: %s -> %s failed without any table", tc.src, tc.dst)
+		}
+	}
+	if err := c.ApplyTable(testTable, testSpec("nlveth0")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		if got := dial(tc.src, tc.dst); got != tc.allowed {
+			t.Errorf("%s -> %s: connected=%v, want %v", tc.src, tc.dst, got, tc.allowed)
+		}
+	}
+
+	// Established: a connection this node opens gets its replies back,
+	// although nothing allows new connections from that address/port.
+	for _, addr := range []string{"10.253.0.3:7003", "[fd00:253::3]:7003"} {
+		helper := exec.Command("ip", "netns", "exec", "nlcli", os.Args[0], "-test.run=^TestHelperProcess$")
+		helper.Env = append(os.Environ(), "NETLINK_HELPER=listen", "NL_ADDR="+addr)
+		out, _ := helper.StdoutPipe()
+		if err := helper.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if line, _ := bufio.NewReader(out).ReadString('\n'); line != "ready\n" {
+			t.Fatalf("helper: %q", line)
+		}
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Errorf("outbound connection to %s blocked: %v", addr, err)
+		} else {
+			conn.SetDeadline(time.Now().Add(2 * time.Second))
+			b, _ := io.ReadAll(conn)
+			conn.Close()
+			if string(b) != "hello" {
+				t.Errorf("outbound to %s: read %q", addr, b)
+			}
+		}
+		helper.Process.Kill()
+		helper.Wait()
+	}
+	counters := sh(t, "nft", "list", "chain", "inet", testTable, "mesh")
+	t.Logf("mesh chain after traffic:\n%s", counters)
+	if strings.Contains(counters, "counter packets 0 ") {
+		t.Error("drop counter did not count the blocked attempts")
+	}
+
+	if err := c.DeleteTable(testTable); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		if !dial(tc.src, tc.dst) {
+			t.Errorf("after DeleteTable: %s -> %s still blocked", tc.src, tc.dst)
+		}
+	}
+}
+
+// TestHelperProcess is run in another namespace by the functional test.
+func TestHelperProcess(t *testing.T) {
+	switch os.Getenv("NETLINK_HELPER") {
+	case "dial":
+		d := net.Dialer{Timeout: time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(os.Getenv("NL_SRC"))}}
+		conn, err := d.Dial("tcp", os.Getenv("NL_DST"))
+		if err != nil {
+			os.Exit(1)
+		}
+		conn.SetDeadline(time.Now().Add(time.Second))
+		b, _ := io.ReadAll(conn)
+		if string(b) != "ok" {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	case "listen":
+		ln, err := net.Listen("tcp", os.Getenv("NL_ADDR"))
+		if err != nil {
+			fmt.Println("listen:", err)
+			os.Exit(1)
+		}
+		fmt.Println("ready")
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				os.Exit(1)
+			}
+			conn.Write([]byte("hello"))
+			conn.Close()
+		}
+	default:
+		t.Skip("helper process only")
+	}
+}

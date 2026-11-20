@@ -30,23 +30,11 @@ func cmdSSH(args []string) error {
 	if len(args) > 0 && args[0] == "server" {
 		return cmdSSHServer(args[1:])
 	}
-	socket := daemon.DefaultSocket
-	var rest []string
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--socket" && i+1 < len(args) {
-			socket, i = args[i+1], i+1
-			continue
-		}
-		rest = append(rest, args[i])
+	inv, err := parseSSHArgs(args)
+	if err != nil {
+		return err
 	}
-	if len(rest) == 0 {
-		return errors.New("usage: subspace ssh [user@]node [ssh arguments...]")
-	}
-	target, sshArgs := rest[0], rest[1:]
-	login := ""
-	if u, h, ok := strings.Cut(target, "@"); ok {
-		login, target = u, h
-	}
+	socket, target, login := inv.socket, inv.target, inv.login
 	if login == "" {
 		if u, err := user.Current(); err == nil {
 			login = u.Username
@@ -123,21 +111,9 @@ func cmdSSH(args []string) error {
 	if resp.Port != 0 {
 		argv = append(argv, "-p", fmt.Sprint(resp.Port)) // the target's built-in mesh sshd
 	}
-	// Leading "-" arguments are ssh options; the rest is the remote command.
-	i := 0
-	for i < len(sshArgs) && strings.HasPrefix(sshArgs[i], "-") && sshArgs[i] != "--" {
-		argv = append(argv, sshArgs[i])
-		if len(sshArgs[i]) == 2 && strings.ContainsAny(sshArgs[i][1:], "oLRDJpFiEcmlbBeIQSWw") && i+1 < len(sshArgs) {
-			i++
-			argv = append(argv, sshArgs[i])
-		}
-		i++
-	}
-	if i < len(sshArgs) && sshArgs[i] == "--" {
-		i++
-	}
+	argv = append(argv, inv.sshOpts...)
 	argv = append(argv, resp.Address)
-	argv = append(argv, sshArgs[i:]...)
+	argv = append(argv, inv.command...)
 	// Run ssh as a child (not exec) so the temporary key is removed after.
 	cmd := exec.Command(sshPath, argv[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -250,4 +226,114 @@ func cmdSSHServer(args []string) error {
 	}
 	fmt.Println(sshServerLine(st.SSHServer))
 	return nil
+}
+
+// sshInvocation is a parsed `subspace ssh` command line.
+type sshInvocation struct {
+	socket  string
+	login   string // "" means the local username
+	target  string
+	sshOpts []string // passed to ssh before the address
+	command []string // the remote command
+}
+
+// sshValueOpts are ssh's options that take a value (ssh(1)).
+const sshValueOpts = "BbcDEeFIiJLlmOoPpQRSWw"
+
+// parseSSHArgs parses
+//
+//	subspace ssh [options] [user@]node [options] [--] [command...]
+//
+// The login comes from user@node, -l USER (-lUSER) or --user USER
+// (--user=USER), before or after the node; the certificate is issued for
+// it. Other ssh options pass through; --socket is ours.
+func parseSSHArgs(args []string) (sshInvocation, error) {
+	inv := sshInvocation{socket: daemon.DefaultSocket}
+	setLogin := func(u string) error {
+		if u == "" {
+			return errors.New("empty user name")
+		}
+		if inv.login != "" && inv.login != u {
+			return fmt.Errorf("two different users given (%s and %s)", inv.login, u)
+		}
+		inv.login = u
+		return nil
+	}
+	usage := errors.New("usage: subspace ssh [-l user] [user@]node [ssh options] [--] [command...]")
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		next := func() (string, error) {
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("%s needs a value", a)
+			}
+			i++
+			return args[i], nil
+		}
+		switch {
+		case a == "--":
+			i++
+			if inv.target == "" {
+				if i >= len(args) {
+					return inv, usage
+				}
+				inv.target = args[i]
+				i++
+			}
+			inv.command = args[i:]
+			i = len(args)
+			continue
+		case a == "--socket" || a == "-socket":
+			v, err := next()
+			if err != nil {
+				return inv, err
+			}
+			inv.socket = v
+		case a == "--user" || a == "-l":
+			v, err := next()
+			if err != nil {
+				return inv, err
+			}
+			if err := setLogin(v); err != nil {
+				return inv, err
+			}
+		case strings.HasPrefix(a, "--user="):
+			if err := setLogin(strings.TrimPrefix(a, "--user=")); err != nil {
+				return inv, err
+			}
+		case strings.HasPrefix(a, "-l") && len(a) > 2:
+			if err := setLogin(a[2:]); err != nil {
+				return inv, err
+			}
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			inv.sshOpts = append(inv.sshOpts, a)
+			if len(a) == 2 && strings.ContainsRune(sshValueOpts, rune(a[1])) {
+				v, err := next()
+				if err != nil {
+					return inv, err
+				}
+				inv.sshOpts = append(inv.sshOpts, v)
+			}
+		case inv.target == "":
+			inv.target = a
+		default: // first non-option after the node: the remote command
+			inv.command = args[i:]
+			i = len(args)
+			continue
+		}
+		i++
+	}
+	if inv.target == "" {
+		return inv, usage
+	}
+	if u, h, ok := strings.Cut(inv.target, "@"); ok {
+		if err := setLogin(u); err != nil {
+			return inv, err
+		}
+		inv.target = h
+	}
+	if inv.target == "" {
+		return inv, usage
+	}
+	return inv, nil
 }

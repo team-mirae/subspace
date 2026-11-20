@@ -80,8 +80,14 @@ type Manager struct {
 	Dir      string
 	Log      *slog.Logger
 	HostCert HostCertFunc
+	// Systemd runs sshd as its own transient unit (systemd-run) instead of
+	// as a child. Set when the daemon itself is a systemd service: the
+	// service's sandbox (capability bounding set, ProtectHome,
+	// ProtectSystem) would otherwise also confine sshd and every login.
+	Systemd bool
 
 	mu        sync.Mutex
+	started   bool // we started sshd and haven't stopped it
 	proc      *os.Process
 	exited    chan struct{}
 	stopping  atomic.Bool // read by the exit watcher without mu (stopLocked holds mu while waiting)
@@ -128,6 +134,12 @@ func (m *Manager) Info() Info {
 }
 
 func (m *Manager) runningLocked() bool {
+	if !m.started {
+		return false
+	}
+	if m.Systemd {
+		return unitActive()
+	}
 	if m.proc == nil {
 		return false
 	}
@@ -163,9 +175,9 @@ func (m *Manager) Reconcile(ctx context.Context, w Want) {
 	if running && m.addr == w.Addr && m.tranche == w.Tranche && time.Until(m.certUntil) > renewBefore {
 		return
 	}
-	if !running && m.proc != nil {
+	if !running && m.started {
 		// It exited by itself: count it as a failure for the backoff.
-		m.proc = nil
+		m.started, m.proc = false, nil
 		m.failures++
 		m.nextTry = time.Now().Add(backoff(m.failures))
 	}
@@ -196,6 +208,15 @@ func (m *Manager) Stop() {
 }
 
 func (m *Manager) stopLocked() {
+	if m.Systemd {
+		// Also a unit left running by a previous daemon process.
+		if m.started || unitActive() {
+			exec.Command(systemctlBin(), "stop", Unit).Run()
+		}
+		m.started = false
+		return
+	}
+	m.started = false
 	if m.proc == nil {
 		return
 	}
@@ -268,7 +289,12 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 	if out, err := exec.Command(m.bin, "-t", "-f", m.path("sshd_config")).CombinedOutput(); err != nil {
 		return fmt.Errorf("sshd -t: %s", strings.TrimSpace(string(out)))
 	}
-	cmd := exec.Command(m.bin, "-D", "-f", m.path("sshd_config"))
+	if m.Systemd {
+		return m.startUnitLocked(w, port)
+	}
+	// -e: sshd logs to stderr, which goes to the daemon's log (containers
+	// often have no syslog).
+	cmd := exec.Command(m.bin, "-D", "-e", "-f", m.path("sshd_config"))
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		return err
@@ -277,7 +303,7 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 		return err
 	}
 	exited := make(chan struct{})
-	m.proc, m.exited, m.addr, m.port = cmd.Process, exited, w.Addr, port
+	m.proc, m.exited, m.addr, m.port, m.started = cmd.Process, exited, w.Addr, port, true
 	go func() {
 		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
@@ -291,6 +317,49 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 	}()
 	m.failures = 0
 	m.Log.Info("managed sshd listening", "addr", netip.AddrPortFrom(w.Addr, port).String(), "cert_until", m.certUntil)
+	return nil
+}
+
+// Unit is the transient systemd unit sshd runs as when Systemd is set; its
+// log is `journalctl -u subspace-sshd`.
+const Unit = "subspace-sshd"
+
+func systemctlBin() string {
+	if p, err := exec.LookPath("systemctl"); err == nil {
+		return p
+	}
+	return "/usr/bin/systemctl"
+}
+
+func unitActive() bool {
+	return exec.Command(systemctlBin(), "is-active", "--quiet", Unit).Run() == nil
+}
+
+// startUnitLocked runs sshd as a transient unit, outside the daemon
+// service's sandbox. KillMode=process: stopping it (restart, update,
+// quarantine) stops new logins but leaves established sessions alone.
+func (m *Manager) startUnitLocked(w Want, port uint16) error {
+	run, err := exec.LookPath("systemd-run")
+	if err != nil {
+		return errors.New("systemd-run not found")
+	}
+	exec.Command(systemctlBin(), "reset-failed", Unit).Run()
+	out, err := exec.Command(run, "--unit="+Unit, "--description=subspace mesh sshd", "--collect", "--quiet",
+		"--property=KillMode=process", "--property=Restart=no",
+		m.bin, "-D", "-e", "-f", m.path("sshd_config")).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("systemd-run: %s", strings.TrimSpace(string(out)))
+	}
+	m.addr, m.port, m.started = w.Addr, port, true
+	for i := 0; i < 10 && !unitActive(); i++ {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !unitActive() {
+		m.started = false
+		return fmt.Errorf("sshd exited at once (journalctl -u %s)", Unit)
+	}
+	m.failures = 0
+	m.Log.Info("managed sshd listening", "addr", netip.AddrPortFrom(w.Addr, port).String(), "unit", Unit, "cert_until", m.certUntil)
 	return nil
 }
 

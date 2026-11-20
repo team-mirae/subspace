@@ -34,7 +34,7 @@ func usage() {
   cert issue <name> [--out DIR]                  service cert for <name>.<node>.<tranche>.<mesh>
   trust install|uninstall                        (root) trust the mesh root CA system-wide
   doctor                                         check the platform, datapath, DNS, firewalls, clock
-  ssh [user@]node [ssh args]                     log in with a 5-minute certificate (no TOFU)
+  ssh [-l user] [user@]node [ssh args]          log in with a 5-minute certificate (no TOFU)
   ssh server on|off|status                       the built-in mesh sshd (on by default)
   ssh setup-host [--mesh-only]                   (root) use the system sshd instead (edits its config)
   update [--check] [--force]                     (root) install the coordinator's signed release and reconnect

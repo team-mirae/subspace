@@ -5,7 +5,9 @@ package auth_test
 import (
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -202,8 +204,46 @@ func TestUserEnumerationDecoys(t *testing.T) {
 	_, o1, _ := e.a.BeginLogin("ghost")
 	_, o2, _ := e.a.BeginLogin("ghost")
 	_, o3, _ := e.a.BeginLogin("phantom")
-	if len(o1.AllowCredentials) != 1 || o1.AllowCredentials[0].ID != o2.AllowCredentials[0].ID || o1.AllowCredentials[0].ID == o3.AllowCredentials[0].ID {
+	if len(o1.AllowCredentials) < 2 || !slices.Equal(o1.AllowCredentials, o2.AllowCredentials) || o1.AllowCredentials[0].ID == o3.AllowCredentials[0].ID {
 		t.Fatal("unknown usernames should get stable, per-name decoy credentials")
+	}
+	// Like real users: two or three keys, ids of varying common lengths
+	// (not always one 32-byte id).
+	counts, lengths := map[int]bool{}, map[int]bool{}
+	for i := range 200 {
+		_, o, _ := e.a.BeginLogin(fmt.Sprint("nobody", i))
+		counts[len(o.AllowCredentials)] = true
+		for _, c := range o.AllowCredentials {
+			raw, _ := base64.RawURLEncoding.DecodeString(c.ID)
+			lengths[len(raw)] = true
+		}
+	}
+	if !counts[2] || !counts[3] || len(counts) != 2 || len(lengths) < 4 {
+		t.Fatalf("decoy shapes: counts %v, lengths %v", counts, lengths)
+	}
+}
+
+// A flood of begin calls evicts the oldest pending ceremonies, never a
+// random one (finding #21).
+func TestCeremonyEvictionOldestFirst(t *testing.T) {
+	e := setup(t)
+	first, _, _ := e.a.BeginLogin("")
+	var ids []string
+	for range 10000 {
+		id, _, _ := e.a.BeginLogin("")
+		ids = append(ids, id)
+	}
+	expired := func(id string) bool {
+		_, _, _, err := e.a.FinishLogin(id, auth.AssertionResponse{})
+		return err != nil && strings.Contains(err.Error(), "expired")
+	}
+	if !expired(first) {
+		t.Fatal("oldest ceremony survived a full table")
+	}
+	for _, id := range ids[len(ids)-100:] {
+		if expired(id) {
+			t.Fatal("a recent ceremony was evicted")
+		}
 	}
 }
 

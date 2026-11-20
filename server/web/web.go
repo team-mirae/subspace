@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/coord"
 	"github.com/team-mirae/subspace/server/db"
+	"github.com/team-mirae/subspace/server/ratelimit"
 	"github.com/team-mirae/subspace/server/store"
 )
 
@@ -44,6 +46,25 @@ type Server struct {
 
 	tmpl *template.Template
 	mux  *http.ServeMux
+	// begins limits unauthenticated ceremony starts (and device code
+	// lookups) per client address (finding #21).
+	begins *ratelimit.Limiter
+}
+
+// Per client address: a burst of beginBurst ceremony starts, then one per
+// beginEvery.
+const (
+	beginBurst = 30
+	beginEvery = 2 * time.Second
+)
+
+// limitBegin refuses a ceremony start from an address that is starting
+// too many.
+func (s *Server) limitBegin(r *http.Request) error {
+	if ok, _ := s.begins.Allow(ratelimit.ClientKey(r.RemoteAddr), time.Now()); !ok {
+		return &apiError{http.StatusTooManyRequests, "too many attempts; wait a moment and try again"}
+	}
+	return nil
 }
 
 // New builds the handler.
@@ -71,7 +92,7 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{Auth: a, Origin: origin, Log: log, tmpl: t, mux: http.NewServeMux()}
+	s := &Server{Auth: a, Origin: origin, Log: log, tmpl: t, mux: http.NewServeMux(), begins: ratelimit.New(beginEvery, beginBurst, 50000)}
 	for _, o := range opts {
 		o(s)
 	}
@@ -109,12 +130,37 @@ type Option func(*Server)
 // WithCoordinator enables enrollment approval and the node API.
 func WithCoordinator(c *coord.Coordinator) Option { return func(s *Server) { s.Coord = c } }
 
-// safeNext returns a same-origin relative path, or "".
+// nextPaths are the pages sign-in may return to (with any query).
+var nextPaths = []string{"/home", "/device", "/ssh-approve", "/zp/authorize"}
+
+// safeNext returns next if it is one of this site's pages as an absolute
+// path (with an optional query), else "". Control bytes are refused
+// outright: browsers drop tabs and newlines from URLs, so "/\t/evil.com"
+// would become "//evil.com" (finding #16).
 func safeNext(next string) string {
-	if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.ContainsAny(next, "\\\r\n") {
+	if !plainPath(next) {
+		return ""
+	}
+	u, err := url.Parse(next)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil || u.Opaque != "" || u.Fragment != "" || u.RawPath != "" {
+		return ""
+	}
+	if !slices.Contains(nextPaths, u.Path) {
 		return ""
 	}
 	return next
+}
+
+// plainPath reports whether p is an absolute path on this origin: it starts
+// with one "/" and holds no control bytes, DEL or backslashes (which
+// browsers drop or read as "/").
+func plainPath(p string) bool {
+	for i := 0; i < len(p); i++ {
+		if c := p[i]; c < 0x20 || c == 0x7f || c == '\\' {
+			return false
+		}
+	}
+	return strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//")
 }
 
 // ServeHTTP adds security headers to every response.
@@ -352,7 +398,10 @@ func decode(body []byte, v any) error {
 	return nil
 }
 
-func (s *Server) registerBegin(_ http.ResponseWriter, _ *http.Request, body []byte) (any, error) {
+func (s *Server) registerBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	if err := s.limitBegin(r); err != nil {
+		return nil, err
+	}
 	var in struct {
 		Token string `json:"token"`
 	}
@@ -383,7 +432,10 @@ func (s *Server) registerFinish(_ http.ResponseWriter, _ *http.Request, body []b
 	return map[string]any{"ok": true, "credential": c.ID}, nil
 }
 
-func (s *Server) loginBegin(_ http.ResponseWriter, _ *http.Request, body []byte) (any, error) {
+func (s *Server) loginBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	if err := s.limitBegin(r); err != nil {
+		return nil, err
+	}
 	var in struct {
 		Username string `json:"username"`
 	}
@@ -425,6 +477,9 @@ func (s *Server) requireSession(r *http.Request) (model.Session, model.User, err
 }
 
 func (s *Server) addKeyBegin(_ http.ResponseWriter, r *http.Request, _ []byte) (any, error) {
+	if err := s.limitBegin(r); err != nil {
+		return nil, err
+	}
 	sess, u, err := s.requireSession(r)
 	if err != nil {
 		return nil, err
@@ -632,7 +687,7 @@ func (s *Server) zpAuthorize(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 		return
 	}
-	if !strings.HasPrefix(ret, "/") || strings.HasPrefix(ret, "//") {
+	if !plainPath(ret) {
 		ret = "/"
 	}
 	cb, tok, err := s.Coord.RouteAuthorization(sess, u, host, state)

@@ -153,17 +153,14 @@ func TestAuditAndActor(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s.View(func(v *View) error {
-		a := List(v, Audit)
-		if len(a) != 1 {
-			t.Fatalf("want 1 audit row, got %d", len(a))
-		}
-		e := a[0]
-		if e.Actor != actor || e.Action != "parent.add" || len(e.Changes) != 1 || e.Changes[0].Before != nil || e.Changes[0].After == nil {
-			t.Fatalf("bad audit entry: %+v", e)
-		}
-		return nil
-	})
+	a, err := ListJournal(s, Audit)
+	if err != nil || len(a) != 1 {
+		t.Fatalf("want 1 audit row, got %d (%v)", len(a), err)
+	}
+	e := a[0]
+	if e.Actor != actor || e.Action != "parent.add" || len(e.Changes) != 1 || e.Changes[0].Before != nil || e.Changes[0].After == nil {
+		t.Fatalf("bad audit entry: %+v", e)
+	}
 }
 
 func TestReopenAndSnapshot(t *testing.T) {
@@ -365,9 +362,11 @@ func TestKill9(t *testing.T) {
 		if n := countParents(t, s); uint64(n) != rep.Seq {
 			t.Fatalf("round %d: %d rows for seq %d", round, n, rep.Seq)
 		}
-		var audits int
-		s.View(func(v *View) error { audits = len(List(v, Audit)); return nil })
-		if uint64(audits) != rep.Seq {
+		all, err := ListJournal(s, Audit)
+		if err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		if audits := len(all); uint64(audits) != rep.Seq {
 			t.Fatalf("round %d: %d audit rows for seq %d", round, audits, rep.Seq)
 		}
 		t.Logf("round %d: acked %d, recovered %d (snapshot %d, replayed %d, torn %v)",

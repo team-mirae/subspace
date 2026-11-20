@@ -273,7 +273,7 @@ func cmdServe(args []string) error {
 	if err := env.CheckKEKFile(); err != nil {
 		log.Warn("KEK file permissions", "err", err)
 	}
-	log.Info("store opened", "seq", rep.Seq, "snapshot", rep.SnapshotSeq, "replayed", rep.Replayed)
+	log.Info("store opened", "seq", rep.Seq, "snapshot", rep.SnapshotSeq, "replayed", rep.Replayed, "migrated_to_journal", rep.Migrated)
 	if rep.TornTail {
 		log.Warn("discarded an incomplete final log record (a commit that never finished)", "bytes", rep.TornBytes)
 	}

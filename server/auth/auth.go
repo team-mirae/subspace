@@ -60,6 +60,7 @@ type Service struct {
 
 	mu         sync.Mutex
 	ceremonies map[string]*ceremony
+	order      []string // ceremony ids, oldest first (may hold taken ones)
 }
 
 type ceremony struct {
@@ -112,15 +113,26 @@ func (s *Service) addCeremony(c *ceremony) string {
 			delete(s.ceremonies, id)
 		}
 	}
-	if len(s.ceremonies) >= maxPendingCeremony {
-		for id := range s.ceremonies { // shed an arbitrary entry
-			delete(s.ceremonies, id)
-			break
+	// Full: shed the oldest entries, never a random one, so a flood can
+	// only push out ceremonies older than the flood (the web layer also
+	// limits begin calls per client address).
+	for len(s.ceremonies) >= maxPendingCeremony && len(s.order) > 0 {
+		delete(s.ceremonies, s.order[0])
+		s.order = s.order[1:]
+	}
+	if len(s.order) > 2*maxPendingCeremony { // drop ids already taken
+		live := make([]string, 0, len(s.ceremonies))
+		for _, id := range s.order {
+			if _, ok := s.ceremonies[id]; ok {
+				live = append(live, id)
+			}
 		}
+		s.order = live
 	}
 	id := randToken(16)
 	c.expires = now.Add(ChallengeTTL)
 	s.ceremonies[id] = c
+	s.order = append(s.order, id)
 	return id
 }
 
@@ -395,12 +407,42 @@ func (s *Service) BeginLogin(username string) (string, RequestOptions, error) {
 			return nil
 		})
 		if len(o.AllowCredentials) == 0 {
-			m := hmac.New(sha256.New, s.secret)
-			m.Write([]byte(username))
-			o.AllowCredentials = append(o.AllowCredentials, CredDesc{"public-key", b64(m.Sum(nil))})
+			o.AllowCredentials = s.decoys(username)
 		}
 	}
 	return s.addCeremony(&ceremony{purpose: "login", challenge: ch}), o, nil
+}
+
+// decoyLengths are common credential id sizes (resident keys, platform
+// authenticators, U2F-style key handles, larger key-wrapped handles).
+var decoyLengths = []int{16, 20, 32, 48, 64, 64}
+
+// decoys returns stable, made-up credentials for an unknown username that
+// look like a real user's: two or three keys (users are asked to register
+// at least two) with ids of common lengths, all derived from the name.
+func (s *Service) decoys(username string) []CredDesc {
+	stream := func(label string, n int) []byte {
+		var out []byte
+		for i := byte(0); len(out) < n; i++ {
+			m := hmac.New(sha256.New, s.secret)
+			m.Write([]byte(label))
+			m.Write([]byte{0, i})
+			m.Write([]byte(username))
+			out = m.Sum(out)
+		}
+		return out[:n]
+	}
+	shape := stream("shape", 4)
+	count := 2
+	if shape[0]%4 == 0 {
+		count = 3
+	}
+	out := make([]CredDesc, 0, count)
+	for i := range count {
+		n := decoyLengths[int(shape[1+i])%len(decoyLengths)]
+		out = append(out, CredDesc{"public-key", b64(stream("id"+string(rune('0'+i)), n))})
+	}
+	return out
 }
 
 // AssertionResponse is what the browser posts back after get().

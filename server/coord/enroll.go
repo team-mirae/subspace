@@ -25,11 +25,13 @@ import (
 	"github.com/team-mirae/subspace/server/store"
 )
 
-// Enrollment limits.
+// Enrollment limits. Starts are also rate limited per client address
+// (limits.go); when the table is full the oldest request is dropped.
 const (
 	EnrollTTL        = 10 * time.Minute
 	enrollPollEvery  = 3
 	maxPendingEnroll = 1000
+	maxPendingPerIP  = 10
 )
 
 // Errors shown to the enrolling user or node.
@@ -88,6 +90,46 @@ func newUserCode() string {
 	return sb.String()
 }
 
+// token reports whether s is a short identifier such as an OS or
+// architecture name (GOOS, GOARCH): what the node reports is printed by
+// hyperspace node list and on the approval page.
+func token(s string, max int, extra string) bool {
+	if len(s) == 0 || len(s) > max {
+		return false
+	}
+	for _, c := range []byte(s) {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || strings.IndexByte(extra, c) >= 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// cleanVersion returns a node-reported version string if it looks like one
+// (core.Version: "0.2.0", "0.2.0-dev+abc"), else "".
+func cleanVersion(v string) string {
+	if !token(strings.ToLower(v), 64, ".-+_") {
+		return ""
+	}
+	return v
+}
+
+// checkPlatform validates what an enrolling node says about itself.
+func checkPlatform(req api.EnrollStart) error {
+	if !token(req.OS, 16, "_") || !token(req.Arch, 16, "_") {
+		return errors.New("bad os or arch")
+	}
+	switch req.Datapath {
+	case "", model.DatapathKernel, model.DatapathUserspace, "relay":
+	default:
+		return errors.New("bad datapath")
+	}
+	if req.ClientVersion != "" && cleanVersion(req.ClientVersion) == "" {
+		return errors.New("bad client version")
+	}
+	return nil
+}
+
 func normalizeUserCode(s string) string {
 	s = strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(s), " ", ""))
 	if len(s) == 8 && !strings.Contains(s, "-") {
@@ -99,6 +141,9 @@ func normalizeUserCode(s string) string {
 // StartEnrollment validates a node's request and returns the codes.
 func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.EnrollStartResponse, error) {
 	if err := validate.Label(req.Name); err != nil {
+		return api.EnrollStartResponse{}, err
+	}
+	if err := checkPlatform(req); err != nil {
 		return api.EnrollStartResponse{}, err
 	}
 	if len(req.WGPublicKey) != 32 || len(req.MLKEMStatic) != model.MLKEM768PublicKeySize {
@@ -128,13 +173,21 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	now := c.Now()
 	c.enroll.mu.Lock()
 	defer c.enroll.mu.Unlock()
+	fromHere := 0
 	for code, p := range c.enroll.pending {
 		if now.After(p.expires.Add(EnrollTTL)) {
 			delete(c.enroll.pending, code)
+		} else if p.remote == remote && p.result == nil {
+			fromHere++
 		}
 	}
+	// Full: drop the oldest request (from this address first), so a flood
+	// can't block enrollment, only push out what is oldest.
+	if fromHere >= maxPendingPerIP {
+		c.enroll.dropOldest(func(p *pending) bool { return p.remote == remote && p.result == nil })
+	}
 	if len(c.enroll.pending) >= maxPendingEnroll {
-		return api.EnrollStartResponse{}, errors.New("too many pending enrollments; try again later")
+		c.enroll.dropOldest(func(*pending) bool { return true })
 	}
 	dc := make([]byte, 32)
 	rand.Read(dc)
@@ -142,9 +195,21 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	p := &pending{req: req, userCode: newUserCode(), remote: remote, created: now, expires: now.Add(EnrollTTL)}
 	c.enroll.pending[device] = p
 	return api.EnrollStartResponse{
-		DeviceCode: device, UserCode: p.userCode, VerificationURL: c.Origin + api.PathDevicePage + "?code=" + p.userCode,
+		DeviceCode: device, UserCode: p.userCode, VerificationURL: c.Origin + api.PathDevicePage, // the user types the code (#20)
 		ExpiresAt: p.expires, Interval: enrollPollEvery, Fingerprint: c.Fingerprint(),
 	}, nil
+}
+
+// dropOldest removes the oldest pending request that match selects.
+// Caller holds mu.
+func (e *enrollments) dropOldest(match func(*pending) bool) {
+	var oldest string
+	for code, p := range e.pending {
+		if match(p) && (oldest == "" || p.created.Before(e.pending[oldest].created)) {
+			oldest = code
+		}
+	}
+	delete(e.pending, oldest)
 }
 
 func (c *Coordinator) byUserCode(code string) (*pending, bool) {
@@ -229,7 +294,7 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 		}
 		if !t.Relay {
 			var err error
-			if ip, err = FreeIP4(tx, t); err != nil {
+			if ip, err = AllocIP4(tx, t); err != nil {
 				return err
 			}
 		}
@@ -253,7 +318,7 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 		if err != nil {
 			return err
 		}
-		node.CertSerial = leaf.SerialNumber.Text(16)
+		node.CertSerial, node.CertNotAfter = leaf.SerialNumber.Text(16), leaf.NotAfter
 		root, _ := c.CA.Root()
 		result = api.EnrollResult{NodeID: node.ID, FQDN: fqdn, CertChain: chain, RootCA: root.Raw,
 			CoordinatorKey: c.CA.IdentityPublic(), KeyExpiresAt: node.KeyExpiresAt}

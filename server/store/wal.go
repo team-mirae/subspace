@@ -20,10 +20,13 @@ import (
 // a record that runs past the end of the file (a torn write), which would
 // otherwise silently discard every later record.
 const (
-	frameMagic      = "SSR1"
-	frameHeader     = 16
-	maxFramePayload = 256 << 20
+	frameMagic  = "SSR1"
+	frameHeader = 16
 )
+
+// maxFramePayload is the largest frame readFrame accepts; writers refuse
+// anything bigger (a variable only so tests can lower it).
+var maxFramePayload = 256 << 20
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
@@ -160,6 +163,9 @@ func openWAL(path string, truncateTo int64) (*walFile, error) {
 // append writes one framed record and fsyncs before returning. On a short
 // or failed write the file is truncated back so the log stays well formed.
 func (w *walFile) append(payload []byte) error {
+	if len(payload) > maxFramePayload {
+		return ErrTooLarge // readFrame would refuse it: never write one
+	}
 	off, err := w.f.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return err

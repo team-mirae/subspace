@@ -119,6 +119,11 @@ func (k *kernel) Port() uint16      { return k.port }
 
 func (k *kernel) SetAddress(ip netip.Addr) error { return k.net.setAddress(k.name, ip) }
 
+func (k *kernel) SetEndpoint(peer wireguard.PublicKey, ep netip.AddrPort) error {
+	return k.nl.ConfigureDevice(k.name, netlink.DeviceConfig{Peers: []netlink.PeerConfig{
+		{PublicKey: netlink.Key(peer), UpdateOnly: true, Endpoint: ep}}})
+}
+
 // SetPeers updates the kernel peer set by difference: peers that are gone
 // are removed, existing peers are updated in place (their live sessions
 // survive), and an existing peer's endpoint is only overwritten when it has

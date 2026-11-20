@@ -34,11 +34,14 @@ import (
 	"github.com/team-mirae/subspace/client/meshdns"
 	"github.com/team-mirae/subspace/client/oshook"
 	"github.com/team-mirae/subspace/client/pq"
+	"github.com/team-mirae/subspace/client/relaynet"
 	"github.com/team-mirae/subspace/client/sshd"
 	"github.com/team-mirae/subspace/client/state"
+	"github.com/team-mirae/subspace/client/wgdev"
 	"github.com/team-mirae/subspace/core"
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/relayproto"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -145,6 +148,12 @@ type session struct {
 	dnsHook oshook.DNSHook
 	dnsKey  string // domain + search domains last installed
 
+	rel   *relaynet.Manager
+	paths *relaynet.Paths
+	sock  *relaynet.Sock                 // userspace datapath: the shared WireGuard socket
+	fwd   *relaynet.Forwarder            // kernel datapath: loopback endpoints for relayed peers
+	byKey map[wireguard.PublicKey]string // peer WireGuard key -> node id (current map)
+
 	ssh     *sshd.Manager
 	sshPoke chan struct{} // reconcile the managed sshd now
 	resync  chan struct{} // cut the current long-poll short (e.g. the SSH port changed)
@@ -175,6 +184,10 @@ func (d *Daemon) stopLocked() {
 		return
 	}
 	d.sess.cancel()
+	d.sess.rel.Close()
+	if d.sess.fwd != nil {
+		d.sess.fwd.Close()
+	}
 	d.sess.pq.Close()
 	d.sess.ssh.Stop()
 	if d.sess.dns != nil {
@@ -192,7 +205,13 @@ func (d *Daemon) newSession() (*session, error) {
 	if err != nil {
 		return nil, err
 	}
-	dp, err := datapath.Open(datapath.Options{Port: d.cfg.Port, Private: d.st.WGKey(), ForceUserspace: d.cfg.ForceUserspace, Log: d.log})
+	self := relaynet.Key(d.st.WGKey().Public())
+	var sock *relaynet.Sock
+	dp, err := datapath.Open(datapath.Options{Port: d.cfg.Port, Private: d.st.WGKey(), ForceUserspace: d.cfg.ForceUserspace, Log: d.log,
+		WrapConn: func(u *net.UDPConn) wgdev.PacketConn {
+			sock = relaynet.NewSock(u, self)
+			return sock
+		}})
 	if err != nil {
 		return nil, fmt.Errorf("datapath: %w", err)
 	}
@@ -213,6 +232,12 @@ func (d *Daemon) newSession() (*session, error) {
 		cancel()
 		dp.Close()
 		return nil, fmt.Errorf("PQ exchange port: %w", err)
+	}
+	if err := s.setupRelays(sock, self); err != nil {
+		cancel()
+		s.pq.Close()
+		dp.Close()
+		return nil, fmt.Errorf("relays: %w", err)
 	}
 	if err := s.newClient(); err != nil {
 		cancel()
@@ -237,6 +262,7 @@ func (d *Daemon) newSession() (*session, error) {
 	d.log.Info("tunnel up", "datapath", dp.Kind(), "interface", dp.Interface(), "port", dp.Port())
 	go s.syncLoop(ctx)
 	go s.maintain(ctx)
+	go s.pathLoop(ctx)
 	go s.sshLoop(ctx)
 	return s, nil
 }
@@ -288,7 +314,10 @@ func (s *session) syncLoop(ctx context.Context) {
 		c := s.client
 		s.mu.Unlock()
 		req := api.SyncRequest{KnownVersion: known, Endpoints: localEndpoints(s.dp.Port()), WGPort: s.dp.Port(), PQPort: s.dp.Port() + 1,
-			SSHPort: s.ssh.Port(), ClientVersion: core.Version, Datapath: s.dp.Kind(), OS: runtime.GOOS, Arch: runtime.GOARCH}
+			SSHPort: s.ssh.Port(), Observed: s.observed(), ClientVersion: core.Version, Datapath: s.dp.Kind(), OS: runtime.GOOS, Arch: runtime.GOARCH}
+		if s.sock != nil {
+			req.Mapped, req.NAT = s.rel.Mapped()
+		}
 		rctx, rcancel := context.WithCancel(ctx)
 		go func() {
 			select {
@@ -367,6 +396,8 @@ func (s *session) apply(m *api.NetMap) {
 	var peers []datapath.Peer
 	var pqPeers []pq.Peer
 	keep := map[wireguard.PublicKey]bool{}
+	cands := map[relaynet.Key][]netip.AddrPort{}
+	byKey := map[wireguard.PublicKey]string{}
 	// Behind NAT (no public address on this host), keep mappings open so
 	// peers can keep reaching us (spec §8 NAT traversal).
 	var keepalive time.Duration
@@ -382,8 +413,13 @@ func (s *session) apply(m *api.NetMap) {
 			if p.MeshIP6.IsValid() {
 				allowed = append(allowed, netip.PrefixFrom(p.MeshIP6, 128))
 			}
-			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), Endpoint: pickEndpoint(p.Endpoints, m.Self.PublicAddr, localPrefixes()), AllowedIPs: allowed, Keepalive: keepalive})
-			var eps []netip.AddrPort
+			byKey[pk] = p.NodeID
+			best := pickEndpoint(p.Endpoints, m.Self.PublicAddr, localPrefixes())
+			cands[relaynet.Key(pk)] = append([]netip.AddrPort{best}, p.Endpoints...)
+			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), AllowedIPs: allowed, Keepalive: keepalive})
+			// The relay path for PQ messages first: it works whenever a relay
+			// does; direct addresses follow.
+			eps := []netip.AddrPort{s.paths.Virtual(relaynet.Key(pk), relaynet.VirtualPQPort)}
 			for _, e := range p.Endpoints {
 				if p.PQPort != 0 {
 					eps = append(eps, netip.AddrPortFrom(e.Addr(), p.PQPort))
@@ -396,6 +432,23 @@ func (s *session) apply(m *api.NetMap) {
 		if !keep[k] {
 			delete(s.psks, k)
 		}
+	}
+	s.byKey = byKey
+	s.paths.SetPeers(cands)
+	for i := range peers {
+		peers[i].Endpoint = s.paths.Initial(relaynet.Key(peers[i].PublicKey))
+	}
+	if time.Now().Before(m.LeaseExpires) && !m.Quarantined {
+		s.rel.Update(m.Relays, m.Tickets)
+	} else {
+		s.rel.Update(nil, nil)
+	}
+	if s.fwd != nil {
+		fk := map[relaynet.Key]bool{}
+		for k := range keep {
+			fk[relaynet.Key(k)] = true
+		}
+		s.fwd.Retain(fk)
 	}
 	if err := s.dp.SetPeers(peers); err != nil {
 		s.d.log.Error("configure peers", "err", err)
@@ -467,10 +520,17 @@ func behindNAT(eps []netip.AddrPort) bool {
 // localEndpoints lists this host's addresses as candidate endpoints.
 func localEndpoints(port uint16) []netip.AddrPort {
 	var out []netip.AddrPort
+	// Best first: the address the OS uses for the default route (e.g.
+	// Ethernet, not a power-saving Wi-Fi on the same subnet), then the rest
+	// in interface order. Peers try candidates in this order.
+	def := defaultSource()
 	for _, p := range localPrefixes() {
-		out = append(out, netip.AddrPortFrom(p.Addr(), port))
+		if p.Addr() == def {
+			out = append([]netip.AddrPort{netip.AddrPortFrom(p.Addr(), port)}, out...)
+		} else {
+			out = append(out, netip.AddrPortFrom(p.Addr(), port))
+		}
 	}
-	slices.SortFunc(out, func(a, b netip.AddrPort) int { return a.Compare(b) })
 	if len(out) > 8 {
 		out = out[:8]
 	}
@@ -740,30 +800,35 @@ func (d *Daemon) Logout() Status {
 
 // Status is the daemon's state for the CLI.
 type Status struct {
-	Version     string      `json:"version"`
-	Enrolled    bool        `json:"enrolled"`
-	Up          bool        `json:"up"`
-	Running     bool        `json:"running"`
-	Server      string      `json:"server,omitempty"`
-	Node        string      `json:"node,omitempty"`
-	FQDN        string      `json:"fqdn,omitempty"`
-	Tranche     string      `json:"tranche,omitempty"`
-	Owner       string      `json:"owner,omitempty"`
-	MeshIP      string      `json:"mesh_ip,omitempty"`
-	Datapath    string      `json:"datapath,omitempty"`
-	Interface   string      `json:"interface,omitempty"`
-	Port        uint16      `json:"port,omitempty"`
-	MapVersion  uint64      `json:"map_version,omitempty"`
-	MapLease    time.Time   `json:"map_lease,omitzero"`
-	Quarantined bool        `json:"quarantined,omitempty"`
-	CertExpires time.Time   `json:"cert_expires,omitzero"`
-	KeyExpires  time.Time   `json:"key_expires,omitzero"`
-	DNS         string      `json:"dns,omitempty"`
-	SSHServer   sshd.Info   `json:"ssh_server"`
-	Executable  string      `json:"executable,omitempty"` // the daemon's binary (subspace update replaces it)
-	Peers       []PeerInfo  `json:"peers,omitempty"`
-	Enroll      *EnrollInfo `json:"enroll,omitempty"`
-	Error       string      `json:"error,omitempty"`
+	Version     string    `json:"version"`
+	Enrolled    bool      `json:"enrolled"`
+	Up          bool      `json:"up"`
+	Running     bool      `json:"running"`
+	Server      string    `json:"server,omitempty"`
+	Node        string    `json:"node,omitempty"`
+	FQDN        string    `json:"fqdn,omitempty"`
+	Tranche     string    `json:"tranche,omitempty"`
+	Owner       string    `json:"owner,omitempty"`
+	MeshIP      string    `json:"mesh_ip,omitempty"`
+	Datapath    string    `json:"datapath,omitempty"`
+	Interface   string    `json:"interface,omitempty"`
+	Port        uint16    `json:"port,omitempty"`
+	MapVersion  uint64    `json:"map_version,omitempty"`
+	MapLease    time.Time `json:"map_lease,omitzero"`
+	Quarantined bool      `json:"quarantined,omitempty"`
+	CertExpires time.Time `json:"cert_expires,omitzero"`
+	KeyExpires  time.Time `json:"key_expires,omitzero"`
+	DNS         string    `json:"dns,omitempty"`
+	SSHServer   sshd.Info `json:"ssh_server"`
+	// Relays, this node's public mapping(s) as relays see them, and the NAT
+	// type from comparing two relays (userspace datapath only).
+	Relays     []relaynet.RelayState `json:"relays,omitempty"`
+	Mapped     []string              `json:"mapped,omitempty"`
+	NAT        string                `json:"nat,omitempty"`
+	Executable string                `json:"executable,omitempty"` // the daemon's binary (subspace update replaces it)
+	Peers      []PeerInfo            `json:"peers,omitempty"`
+	Enroll     *EnrollInfo           `json:"enroll,omitempty"`
+	Error      string                `json:"error,omitempty"`
 }
 
 // PeerInfo is one peer's state.
@@ -777,6 +842,10 @@ type PeerInfo struct {
 	Endpoint      string    `json:"endpoint,omitempty"`
 	LastHandshake time.Time `json:"last_handshake,omitzero"`
 	PQEstablished time.Time `json:"pq_established,omitzero"`
+	PQFailed      bool      `json:"pq_failed,omitempty"` // PSK expired without renewal: failed closed
+	Path          string    `json:"path"`                // direct | punched | relay | none
+	Relay         string    `json:"relay,omitempty"`
+	PathWhy       string    `json:"path_why,omitempty"`
 	RxBytes       uint64    `json:"rx_bytes"`
 	TxBytes       uint64    `json:"tx_bytes"`
 }
@@ -809,6 +878,15 @@ func (d *Daemon) statusLocked() Status {
 		st.DNS = s.dnsHook.Name() + " -> " + s.dns.Addr().String()
 	}
 	stats := s.dp.Stats()
+	st.Relays = s.rel.States()
+	if s.sock != nil {
+		mapped, nat := s.rel.Mapped()
+		for _, m := range mapped {
+			st.Mapped = append(st.Mapped, m.String())
+		}
+		st.NAT = nat
+	}
+	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.err != "" {
@@ -827,6 +905,12 @@ func (d *Daemon) statusLocked() Status {
 				pi.Endpoint = ps.Endpoint.String()
 			}
 			pi.Ports = formatPorts(p)
+			pi.PQFailed = s.pq.FailedClosed(pk)
+			info := s.paths.Info(relaynet.Key(pk), relaynet.PeerStats{Endpoint: ps.Endpoint, LastHandshake: ps.LastHandshake}, now)
+			pi.Path, pi.Relay, pi.PathWhy = string(info.Mode), info.Relay, info.Why
+			if relaynet.IsVirtual(ps.Endpoint) || ps.Endpoint.Addr().IsLoopback() {
+				pi.Endpoint = "relay"
+			}
 			st.Peers = append(st.Peers, pi)
 		}
 	}
@@ -937,4 +1021,127 @@ func (d *Daemon) GateConfig() (*api.GateConfig, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return c.GateConfig(ctx)
+}
+
+// setupRelays creates the relay manager, the path selector and, per
+// datapath kind, the socket adapter (userspace) or loopback forwarder
+// (kernel). Relays and tickets arrive with each map.
+func (s *session) setupRelays(sock *relaynet.Sock, self relaynet.Key) error {
+	d := s.d
+	roots := x509.NewCertPool()
+	if root, err := x509.ParseCertificate(d.st.RootCA); err == nil {
+		roots.AddCert(root)
+	}
+	cfg := relaynet.Config{Log: d.log, Self: self, Roots: roots,
+		Cert: func() (*tls.Certificate, error) {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			key, err := d.st.Identity()
+			if err != nil {
+				return nil, err
+			}
+			return &tls.Certificate{Certificate: d.st.CertChain, PrivateKey: key}, nil
+		},
+		Deliver: func(src [relayproto.KeyLen]byte, ch byte, payload []byte) {
+			switch ch {
+			case relayproto.ChannelWG:
+				if s.sock != nil {
+					s.sock.Deliver(src, payload)
+				} else if s.fwd != nil {
+					s.fwd.Deliver(src, payload)
+				}
+			case relayproto.ChannelPQ:
+				s.pq.Inject(payload, s.paths.Virtual(src, relaynet.VirtualPQPort))
+			}
+		}}
+	if sock != nil {
+		cfg.SendUDP = sock.SendUDP
+	}
+	rel, err := relaynet.New(cfg)
+	if err != nil {
+		return err
+	}
+	s.rel, s.sock = rel, sock
+	if sock != nil {
+		var paths *relaynet.Paths
+		paths = relaynet.NewPaths(rel, func(k relaynet.Key) netip.AddrPort { return paths.Virtual(k, relaynet.VirtualWGPort) })
+		s.paths = paths
+		sock.SetRelay(rel, paths)
+	} else {
+		s.fwd = relaynet.NewForwarder(s.dp.Port(), rel, func() *relaynet.Paths { return s.paths })
+		s.paths = relaynet.NewPaths(rel, s.fwd.Endpoint)
+	}
+	paths := s.paths
+	s.pq.SetVia(func(to netip.AddrPort, frame []byte) bool {
+		peer, ok := paths.PeerOf(to)
+		if !ok {
+			return false
+		}
+		if name, ok := paths.RelayFor(peer); ok {
+			rel.Send(name, peer, relayproto.ChannelPQ, frame)
+		}
+		return true
+	})
+	return nil
+}
+
+// pathLoop applies path selection: every second it checks handshakes and
+// moves peers between direct addresses and relays; every 30 s it sends
+// hole-punch probes to relayed peers (userspace datapath).
+func (s *session) pathLoop(ctx context.Context) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	var lastProbe time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		stats := map[relaynet.Key]relaynet.PeerStats{}
+		for k, st := range s.dp.Stats() {
+			stats[relaynet.Key(k)] = relaynet.PeerStats{Endpoint: st.Endpoint, LastHandshake: st.LastHandshake}
+		}
+		for k, ep := range s.paths.Evaluate(stats, time.Now()) {
+			if err := s.dp.SetEndpoint(wireguard.PublicKey(k), ep); err != nil {
+				s.d.log.Debug("set endpoint", "err", err)
+			}
+		}
+		if s.sock != nil && time.Since(lastProbe) > 30*time.Second {
+			lastProbe = time.Now()
+			for k, cs := range s.paths.ProbeTargets() {
+				s.sock.Probe(k, cs)
+			}
+		}
+	}
+}
+
+// observed lists where this node sees its peers (live direct paths only),
+// for the coordinator to offer as candidates to others.
+func (s *session) observed() []api.ObservedEndpoint {
+	s.mu.Lock()
+	byKey := s.byKey
+	s.mu.Unlock()
+	var out []api.ObservedEndpoint
+	for k, st := range s.dp.Stats() {
+		ep := st.Endpoint
+		if !ep.IsValid() || relaynet.IsVirtual(ep) || ep.Addr().IsLoopback() || time.Since(st.LastHandshake) > 150*time.Second {
+			continue
+		}
+		if id, ok := byKey[k]; ok {
+			out = append(out, api.ObservedEndpoint{Peer: id, Addr: ep})
+		}
+	}
+	return out
+}
+
+// defaultSource returns the source address the OS picks for the default
+// route (a UDP "connect" sends nothing).
+func defaultSource() netip.Addr {
+	c, err := net.Dial("udp4", "192.0.2.1:9")
+	if err != nil {
+		return netip.Addr{}
+	}
+	defer c.Close()
+	return c.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
 }

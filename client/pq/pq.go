@@ -58,6 +58,7 @@ type Manager struct {
 	now     func() time.Time
 
 	mu     sync.Mutex
+	via    func(to netip.AddrPort, frame []byte) bool
 	peers  map[wireguard.PublicKey]*peerState
 	frags  map[string]*reassembly
 	closed chan struct{}
@@ -70,6 +71,7 @@ type peerState struct {
 	pending     *pqpsk.Pending
 	lastAttempt time.Time
 	lastFrom    netip.AddrPort // where the peer last reached us
+	failedAt    time.Time      // the PSK expired without renewal (failed closed); zero once renewed
 }
 
 type reassembly struct {
@@ -179,7 +181,7 @@ func (m *Manager) tick() {
 	m.mu.Lock()
 	for k, st := range m.peers {
 		if !st.pskAt.IsZero() && now.Sub(st.pskAt) > MaxPSKAge {
-			st.pskAt = time.Time{}
+			st.pskAt, st.failedAt = time.Time{}, now
 			expired = append(expired, k)
 		}
 		due := st.pskAt.IsZero() || (m.designated(k) && now.Sub(st.pskAt) >= Rotate)
@@ -227,7 +229,35 @@ func (m *Manager) tick() {
 
 // ---- framing: "SQ" | version 1 | msg id (4) | index | count | payload ----
 
+// SetVia routes frames for some addresses (relayed peers' virtual
+// addresses) elsewhere: via returns true if it took the frame.
+func (m *Manager) SetVia(via func(to netip.AddrPort, frame []byte) bool) {
+	m.mu.Lock()
+	m.via = via
+	m.mu.Unlock()
+}
+
+// Inject handles a frame that arrived another way (through a relay), as if
+// it came from from.
+func (m *Manager) Inject(frame []byte, from netip.AddrPort) {
+	if msg := m.reassemble(frame, from); msg != nil {
+		m.handle(msg, from)
+	}
+}
+
+// FailedClosed reports whether the peer's PSK expired without renewal and
+// hasn't been renewed since (its tunnel is down until an exchange succeeds).
+func (m *Manager) FailedClosed(peer wireguard.PublicKey) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.peers[peer]
+	return ok && !st.failedAt.IsZero()
+}
+
 func (m *Manager) send(msg []byte, to netip.AddrPort) {
+	m.mu.Lock()
+	via := m.via
+	m.mu.Unlock()
 	var id [4]byte
 	rand.Read(id[:])
 	count := (len(msg) + fragPayload - 1) / fragPayload
@@ -236,6 +266,9 @@ func (m *Manager) send(msg []byte, to netip.AddrPort) {
 		frame := append([]byte{'S', 'Q', 1}, id[:]...)
 		frame = append(frame, byte(i), byte(count))
 		frame = append(frame, part...)
+		if via != nil && via(to, frame) {
+			continue
+		}
 		m.conn.WriteToUDPAddrPort(frame, to)
 	}
 }
@@ -330,7 +363,7 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 			st.pending.Wipe()
 			st.pending = nil
 		}
-		st.pskAt, st.lastFrom = m.now(), from
+		st.pskAt, st.lastFrom, st.failedAt = m.now(), from, time.Time{}
 		m.mu.Unlock()
 		m.send(resp, from)
 		m.install(who, psk, false)
@@ -360,7 +393,7 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 			return
 		}
 		m.mu.Lock()
-		st.pskAt, st.lastFrom = m.now(), from
+		st.pskAt, st.lastFrom, st.failedAt = m.now(), from, time.Time{}
 		m.mu.Unlock()
 		m.install(st.WG, psk, true)
 		m.log.Debug("PQ PSK established (initiator)", "peer", st.WG.String())

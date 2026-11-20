@@ -230,16 +230,46 @@ func printStatus(st daemon.Status) {
 
 func printPeers(st daemon.Status) {
 	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "PEER\tTRANCHE\tADDRESS\tYOU MAY OPEN\tENDPOINT\tHANDSHAKE\tPQ PSK\tRX/TX")
+	fmt.Fprintln(tw, "PEER\tTRANCHE\tADDRESS\tYOU MAY OPEN\tPATH\tENDPOINT\tHANDSHAKE\tPQ PSK\tRX/TX")
 	for _, p := range st.Peers {
 		mayOpen := "replies only"
 		if p.MayOpen {
 			mayOpen = p.Ports
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n", p.Name, p.Tranche, p.MeshIP, mayOpen, p.Endpoint,
-			ago(p.LastHandshake), ago(p.PQEstablished), p.RxBytes, p.TxBytes)
+		path := p.Path
+		if p.Relay != "" && p.Path == "relay" {
+			path = "relay:" + p.Relay
+		}
+		pq := ago(p.PQEstablished)
+		if p.PQFailed {
+			pq = "failed closed"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n", p.Name, p.Tranche, p.MeshIP, mayOpen, path, p.Endpoint,
+			ago(p.LastHandshake), pq, p.RxBytes, p.TxBytes)
 	}
 	tw.Flush()
+	for _, r := range st.Relays {
+		state := "registered"
+		switch {
+		case !r.Registered:
+			state = "not registered"
+		case !r.ExhaustedUntil.IsZero():
+			state = "daily cap reached, resumes " + r.ExhaustedUntil.Local().Format(time.DateTime)
+		case !r.UDP:
+			state += " (TLS only)"
+		}
+		line := fmt.Sprintf("relay %s (priority %d): %s", r.Name, r.Priority, state)
+		if r.RTT > 0 {
+			line += fmt.Sprintf(", rtt %v", r.RTT.Round(time.Millisecond))
+		}
+		if r.Error != "" && !r.Registered {
+			line += ": " + r.Error
+		}
+		fmt.Println(line)
+	}
+	if st.NAT != "" {
+		fmt.Printf("NAT: %s %v\n", st.NAT, st.Mapped)
+	}
 }
 
 func sshServerLine(in sshd.Info) string {

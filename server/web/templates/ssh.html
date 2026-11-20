@@ -1,0 +1,14 @@
+{{template "head" .}}
+<h1>Approve SSH login</h1>
+<form id="sshapprove" class="card" data-id="{{.SSH.ID}}" data-username="{{.User.Username}}">
+  <table>
+    <tr><th>From</th><td data-testid="ssh-source">{{.SSH.Source}}</td></tr>
+    <tr><th>To</th><td data-testid="ssh-target">{{.SSH.Target}}</td></tr>
+    <tr><th>As</th><td>{{.SSH.Principal}}</td></tr>
+    <tr><th>Expires</th><td>{{date .SSH.Expires}}</td></tr>
+  </table>
+  <button type="submit" id="ssh-approve-button">Approve with security key</button>
+  <p class="status" id="status" role="status" aria-live="polite"></p>
+</form>
+<p class="hint">This target requires a key touch for every login. Approve only a login you just started.</p>
+{{template "foot" .}}

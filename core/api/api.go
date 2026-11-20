@@ -268,3 +268,34 @@ func ParseIdentity(c *x509.Certificate) (NodeIdentity, error) {
 	}
 	return id, nil
 }
+
+// SSHCertRequest asks for a user certificate to log in to a node.
+type SSHCertRequest struct {
+	Target    string `json:"target"`     // node name, FQDN or mesh IP
+	Principal string `json:"principal"`  // login name
+	PublicKey string `json:"public_key"` // authorized_keys line of the ephemeral key
+	Approval  string `json:"approval,omitempty"`
+}
+
+// SSHCertResponse returns the certificate, or a touch URL (HTTP 428).
+type SSHCertResponse struct {
+	Certificate string    `json:"certificate,omitempty"` // OpenSSH cert line
+	KnownHosts  string    `json:"known_hosts,omitempty"` // @cert-authority line for the target tranche
+	FQDN        string    `json:"fqdn,omitempty"`
+	Address     string    `json:"address,omitempty"`
+	ValidBefore time.Time `json:"valid_before,omitzero"`
+	ApproveURL  string    `json:"approve_url,omitempty"`
+	Approval    string    `json:"approval,omitempty"`
+}
+
+// SSHHostRequest asks for a host certificate for the caller's sshd key.
+type SSHHostRequest struct {
+	PublicKey string `json:"public_key"`
+}
+
+// SSHHostResponse returns the host certificate and the tranche's user CA.
+type SSHHostResponse struct {
+	Certificate string    `json:"certificate"`
+	UserCA      string    `json:"user_ca"` // TrustedUserCAKeys line
+	ValidBefore time.Time `json:"valid_before"`
+}

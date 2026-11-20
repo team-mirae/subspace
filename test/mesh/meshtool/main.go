@@ -129,6 +129,11 @@ func approver(origin, caFile, username, link string) {
 		c.post("/api/login/finish", map[string]any{"ceremony": lb["ceremony"],
 			"credential": map[string]any{"id": b64(key.CredentialID), "rawId": b64(key.CredentialID), "type": "public-key",
 				"response": map[string]string{"clientDataJSON": b64(cd), "authenticatorData": b64(ad), "signature": b64(sig)}}})
+		if id, ok := strings.CutPrefix(code, "ssh:"); ok {
+			c.post("/api/ssh/approve", map[string]string{"id": id})
+			fmt.Printf("approved ssh %s\n", id)
+			continue
+		}
 		out := c.post("/api/device/approve", map[string]string{"code": code})
 		fmt.Printf("approved %s -> %v %v\n", code, out["node"], out["ip"])
 	}

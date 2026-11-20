@@ -90,6 +90,8 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 		s.mux.HandleFunc("GET /device", s.devicePage)
 		s.mux.HandleFunc("POST /api/device/approve", s.api(s.deviceApprove))
 		s.mux.HandleFunc("POST /api/device/deny", s.api(s.deviceDeny))
+		s.mux.HandleFunc("GET /ssh-approve", s.sshPage)
+		s.mux.HandleFunc("POST /api/ssh/approve", s.api(s.sshApprove))
 		s.Coord.Register(s.mux)
 	}
 	return s, nil
@@ -138,6 +140,7 @@ type pageData struct {
 	Fresh    bool
 	Next     string
 	Enroll   *coord.PendingInfo
+	SSH      *coord.SSHApprovalInfo
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, d pageData, code int) {
@@ -448,5 +451,42 @@ func (s *Server) deviceDeny(_ http.ResponseWriter, r *http.Request, body []byte)
 		return nil, err
 	}
 	s.Coord.DenyEnrollment(in.Code)
+	return map[string]any{"ok": true}, nil
+}
+
+// ---- SSH touch approval (spec §7 require_touch) ----
+
+func (s *Server) sshPage(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	_, u, ok := s.session(r)
+	if !ok {
+		http.Redirect(w, r, "/?next="+url.QueryEscape("/ssh-approve?id="+id), http.StatusSeeOther)
+		return
+	}
+	info, found := s.Coord.LookupSSHApproval(id, u)
+	if !found {
+		s.render(w, "error.html", pageData{Title: "Approve SSH login", Error: "This SSH approval is unknown, expired, or not yours."}, http.StatusNotFound)
+		return
+	}
+	s.render(w, "ssh.html", pageData{Title: "Approve SSH login", User: &u, SSH: &info, Sunset: s.Auth.SunsetStatus()}, http.StatusOK)
+}
+
+func (s *Server) sshApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, u, err := s.requireSession(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		ID string `json:"id"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	if err := s.Coord.ApproveSSH(sess, u, in.ID); err != nil {
+		if errors.Is(err, auth.ErrNotFresh) {
+			return nil, err
+		}
+		return nil, bad(err.Error())
+	}
 	return map[string]any{"ok": true}, nil
 }

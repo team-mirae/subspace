@@ -29,6 +29,8 @@ func (c *Coordinator) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+api.PathSync, c.nodeAuth(c.handleSync))
 	mux.HandleFunc("POST "+api.PathRenew, c.nodeAuth(c.handleRenew))
 	mux.HandleFunc("POST "+api.PathServiceCert, c.nodeAuth(c.handleServiceCert))
+	mux.HandleFunc("POST "+api.PathSSHCert, c.nodeAuth(c.handleSSHCert))
+	mux.HandleFunc("POST "+api.PathSSHHostCert, c.nodeAuth(c.handleSSHHostCert))
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

@@ -30,8 +30,8 @@ func TestRoundTrips(t *testing.T) {
 	var dst [KeyLen]byte
 	dst[0] = 7
 	payload := []byte{4, 0, 0, 0, 1, 2, 3}
-	udp := Data(s, key, dst, ChannelWG, payload)
-	if got, ok := SessionOf(udp); !ok || got != s || !CheckMAC(key, udp) {
+	udp := Data(s, key, 7, dst, ChannelWG, payload)
+	if got, ctr, ok := SessionOf(udp); !ok || got != s || ctr != 7 || !CheckMAC(key, udp) {
 		t.Fatal("udp data session/mac")
 	}
 	f, err := ParseData(udp, true)
@@ -42,15 +42,27 @@ func TestRoundTrips(t *testing.T) {
 	if CheckMAC(key, udp) {
 		t.Fatal("tampered frame passed the MAC")
 	}
-	if CheckMAC([]byte("another key......................"), Data(s, key, dst, ChannelWG, payload)) {
+	if CheckMAC([]byte("another key......................"), Data(s, key, 1, dst, ChannelWG, payload)) {
 		t.Fatal("wrong key passed the MAC")
 	}
-	stream := Data(s, nil, dst, ChannelPQ, payload)
+	stream := Data(s, nil, 0, dst, ChannelPQ, payload)
 	if f, err := ParseData(stream, false); err != nil || f.Channel != ChannelPQ || !bytes.Equal(f.Payload, payload) {
 		t.Fatal("stream data", err)
 	}
-	if !CheckMAC(key, Bind(s, key)) || !CheckMAC(key, Keepalive(s, key)) {
+	if !CheckMAC(key, Bind(s, key, 1)) || !CheckMAC(key, Keepalive(s, key, 2)) {
 		t.Fatal("bind/keepalive mac")
+	}
+	if _, ctr, _ := SessionOf(Keepalive(s, key, 1<<40)); ctr != 1<<40 {
+		t.Fatal("keepalive counter", ctr)
+	}
+	// The counter is under the MAC.
+	b := Bind(s, key, 5)
+	b[header+SessionLen+CounterLen-1] = 6
+	if CheckMAC(key, b) {
+		t.Fatal("changed counter passed the MAC")
+	}
+	if len(EchoReply(tx, o6)) > len(Echo(tx)) {
+		t.Fatal("echo reply larger than the request")
 	}
 
 	src, ch, p, err := ParseDeliver(Deliver(dst, ChannelWG, payload))
@@ -88,16 +100,55 @@ func TestDistinctFromOtherProtocols(t *testing.T) {
 func TestMalformedRejected(t *testing.T) {
 	var dst [KeyLen]byte
 	var s [SessionLen]byte
-	bad := append(Data(s, nil, dst, 9, []byte{1}), 0) // unknown channel
+	bad := append(Data(s, nil, 0, dst, 9, []byte{1}), 0) // unknown channel
 	if _, err := ParseData(bad, false); err == nil {
 		t.Error("unknown channel accepted")
 	}
-	if _, err := ParseData(Data(s, nil, dst, ChannelWG, make([]byte, MaxPayload+1)), false); err == nil {
+	if _, err := ParseData(Data(s, nil, 0, dst, ChannelWG, make([]byte, MaxPayload+1)), false); err == nil {
 		t.Error("oversized payload accepted")
 	}
 	for _, b := range [][]byte{Magic[:], append(Magic[:], TypeDeliver), append(Magic[:], TypeStatus, 1)} {
 		if _, _, _, err := ParseDeliver(b); err == nil {
 			t.Errorf("short deliver %v accepted", b)
 		}
+	}
+}
+
+func TestReplay(t *testing.T) {
+	var w Replay
+	if w.Accept(0) {
+		t.Fatal("counter 0 accepted")
+	}
+	for _, c := range []uint64{1, 2, 5, 3} {
+		if !w.Accept(c) {
+			t.Fatalf("fresh counter %d rejected", c)
+		}
+	}
+	for _, c := range []uint64{1, 2, 3, 5} {
+		if w.Accept(c) {
+			t.Fatalf("replayed counter %d accepted", c)
+		}
+	}
+	if !w.Accept(4) {
+		t.Fatal("reordered counter 4 rejected")
+	}
+	// Far ahead: everything at least replayBits behind is too old.
+	if !w.Accept(10_000) || w.Accept(10_000) {
+		t.Fatal("jump")
+	}
+	if w.Accept(10_000 - replayBits) {
+		t.Fatal("counter outside the window accepted")
+	}
+	if !w.Accept(10_000-replayBits+1) || w.Accept(10_000-replayBits+1) {
+		t.Fatal("oldest counter inside the window")
+	}
+	// Bits reused after the window slides are cleared.
+	for c := uint64(10_001); c < 10_000+3*replayBits; c++ {
+		if !w.Accept(c) {
+			t.Fatalf("sequential counter %d rejected", c)
+		}
+	}
+	if w.Last() != 10_000+3*replayBits-1 {
+		t.Fatal("last", w.Last())
 	}
 }

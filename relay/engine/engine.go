@@ -51,6 +51,23 @@ const (
 	writeTimeout = 10 * time.Second
 	// maxConns bounds concurrent TLS connections.
 	maxConns = 4096
+
+	// DefaultNodeShare is the part of the daily cap one node may use.
+	DefaultNodeShare = 0.25
+	// DefaultNodeRate is the egress rate (bytes per second) one node may
+	// cause, with nodeBurst of slack.
+	DefaultNodeRate = 12_500_000 // 100 Mbit/s
+	nodeBurst       = 2_000_000
+
+	// Per source address (IPv4 address or IPv6 /64): all datagrams, before
+	// any MAC is computed; and Echo, the only frame answered without
+	// authentication.
+	sourceRate, sourceBurst = 20_000, 20_000
+	echoRate, echoBurst     = 10, 20
+	// Status answers per node over UDP.
+	statusRate, statusBurst = 20, 20
+	// maxLimited bounds each limiter's table.
+	maxLimited = 1 << 16
 )
 
 // Options configures a Relay.
@@ -60,7 +77,13 @@ type Options struct {
 	Cap       uint64           // daily egress cap in bytes; 0 refuses all relaying
 	DayOffset time.Duration    // the cap day's fixed UTC offset
 	Usage     state.Usage      // persisted counter to resume from
-	Config    state.Config     // cached coordinator configuration
+	// NodeShare is the fraction of Cap one node may use per day (0:
+	// DefaultNodeShare; 1 or more: no per-node limit).
+	NodeShare float64
+	// NodeRate is the egress rate one node may cause, in bytes per second
+	// (0: DefaultNodeRate).
+	NodeRate float64
+	Config   state.Config // cached coordinator configuration
 	// SaveUsage persists the counter (Flush calls it when it changed).
 	SaveUsage func(state.Usage) error
 	Now       func() time.Time
@@ -84,6 +107,11 @@ type Relay struct {
 	byKey     map[[relayproto.KeyLen]byte]*reg
 	bySession map[[relayproto.SessionLen]byte]*reg
 	meter     *meter
+	nodeBytes map[string]uint64 // today's egress per source node
+	nodeRate  *limiter[string]
+	statusLim *limiter[string]
+	sourceLim *limiter[netip.Addr]
+	echoLim   *limiter[netip.Addr]
 
 	udpMu sync.Mutex
 	udp   *net.UDPConn
@@ -97,6 +125,8 @@ type reg struct {
 	expires  time.Time
 	session  [relayproto.SessionLen]byte
 	mac      []byte
+	rx       relayproto.Replay // counters of UDP frames from the node
+	bindCtr  uint64            // counter of the Bind/Keepalive that set udpAddr
 	udpAddr  netip.AddrPort
 	lastSeen time.Time
 	stream   *stream
@@ -110,8 +140,19 @@ func New(opt Options) *Relay {
 	if opt.Log == nil {
 		opt.Log = slog.New(slog.DiscardHandler)
 	}
+	if opt.NodeShare <= 0 {
+		opt.NodeShare = DefaultNodeShare
+	}
+	if opt.NodeRate <= 0 {
+		opt.NodeRate = DefaultNodeRate
+	}
 	r := &Relay{opt: opt, now: opt.Now, log: opt.Log, conns: make(chan struct{}, maxConns),
-		byKey: map[[relayproto.KeyLen]byte]*reg{}, bySession: map[[relayproto.SessionLen]byte]*reg{}}
+		byKey: map[[relayproto.KeyLen]byte]*reg{}, bySession: map[[relayproto.SessionLen]byte]*reg{},
+		nodeBytes: map[string]uint64{},
+		nodeRate:  newLimiter[string](opt.NodeRate, max(nodeBurst, opt.NodeRate/4), maxLimited),
+		statusLim: newLimiter[string](statusRate, statusBurst, maxLimited),
+		sourceLim: newLimiter[netip.Addr](sourceRate, sourceBurst, maxLimited),
+		echoLim:   newLimiter[netip.Addr](echoRate, echoBurst, maxLimited)}
 	if opt.Cert != nil {
 		r.cert.Store(opt.Cert)
 	}
@@ -119,7 +160,10 @@ func New(opt Options) *Relay {
 	r.meter.onWarn = func(day string, b, c uint64) {
 		r.log.Warn("egress at 80% of the daily cap", "day", day, "bytes", b, "cap", c)
 	}
-	r.meter.onReset = func(day string) { r.log.Info("new cap day", "day", day) }
+	r.meter.onReset = func(day string) {
+		clear(r.nodeBytes)
+		r.log.Info("new cap day", "day", day)
+	}
 	r.meter.roll(r.now())
 	r.applyLocked(opt.Config.TicketKey, opt.Config.Denylist, opt.Config.Enabled)
 	if !opt.Config.TicketKeySince.IsZero() {
@@ -264,6 +308,10 @@ func (r *Relay) Sweep() {
 			closed = append(closed, r.dropLocked(g))
 		}
 	}
+	r.nodeRate.prune(now)
+	r.statusLim.prune(now)
+	r.sourceLim.prune(now)
+	r.echoLim.prune(now)
 	r.mu.Unlock()
 	for _, s := range closed {
 		s.close()
@@ -549,35 +597,49 @@ func (r *Relay) writeUDP(b []byte, to netip.AddrPort) {
 	}
 }
 
-var zeroKey [relayproto.KeyLen]byte
-
+// handleUDP handles one datagram. Frames that fail authentication (unknown
+// session, bad MAC, replayed or stale counter) are dropped without an
+// answer, so spoofed sources draw nothing; the only frame answered without
+// authentication is Echo, whose request is padded to the reply's size.
 func (r *Relay) handleUDP(b []byte, from netip.AddrPort) {
 	if !relayproto.IsFrame(b) {
+		return
+	}
+	now := r.now()
+	src := sourceKey(from.Addr())
+	r.mu.Lock()
+	ok := r.sourceLim.allow(src, now, 1)
+	r.mu.Unlock()
+	if !ok {
 		return
 	}
 	switch relayproto.Type(b) {
 	case relayproto.TypeEcho:
 		txid, err := relayproto.ParseEcho(b)
-		if err == nil {
-			r.writeUDP(relayproto.EchoReply(txid, from), from)
-		}
-	case relayproto.TypeBind, relayproto.TypeKeepalive:
-		g := r.authUDP(b, relayproto.SessionLen+relayproto.MACLen)
-		if g == nil {
-			r.writeUDP(relayproto.Status(relayproto.StatusBadSession, zeroKey, time.Time{}), from)
+		if err != nil {
 			return
 		}
 		r.mu.Lock()
-		g.udpAddr, g.lastSeen = from, r.now()
+		ok := r.echoLim.allow(src, now, 1)
+		r.mu.Unlock()
+		if ok {
+			r.writeUDP(relayproto.EchoReply(txid, from), from)
+		}
+	case relayproto.TypeBind, relayproto.TypeKeepalive:
+		g, ctr := r.authUDP(b, relayproto.SessionLen+relayproto.CounterLen+relayproto.MACLen)
+		if g == nil {
+			return
+		}
+		r.mu.Lock()
+		// Only the newest Bind/Keepalive moves the binding: a delayed one
+		// from an old address doesn't take it back.
+		if ctr > g.bindCtr {
+			g.udpAddr, g.lastSeen, g.bindCtr = from, now, ctr
+		}
 		r.mu.Unlock()
 	case relayproto.TypeData:
-		g := r.authUDP(b, -1)
+		g, _ := r.authUDP(b, -1)
 		if g == nil {
-			dst := zeroKey
-			if d, err := relayproto.ParseData(b, true); err == nil {
-				dst = d.Dst
-			}
-			r.writeUDP(relayproto.Status(relayproto.StatusBadSession, dst, time.Time{}), from)
 			return
 		}
 		d, err := relayproto.ParseData(b, true)
@@ -585,28 +647,40 @@ func (r *Relay) handleUDP(b []byte, from netip.AddrPort) {
 			return
 		}
 		if code, resume := r.forward(g, d); code != 0 {
-			r.writeUDP(relayproto.Status(code, d.Dst, resume), from)
+			r.mu.Lock()
+			ok := r.statusLim.allow(g.nodeID, now, 1)
+			r.mu.Unlock()
+			if ok {
+				r.writeUDP(relayproto.Status(code, d.Dst, resume), from)
+			}
 		}
 	}
 }
 
-// authUDP finds the session of a UDP frame and checks its MAC; bodyLen,
-// if >= 0, is the exact body length required.
-func (r *Relay) authUDP(b []byte, bodyLen int) *reg {
-	if bodyLen >= 0 && len(b) != 4+bodyLen {
-		return nil
+// authUDP finds the session of a UDP frame, checks its MAC and counter,
+// and returns the registration and counter (nil if any check fails);
+// size, if >= 0, is the exact body length required.
+func (r *Relay) authUDP(b []byte, size int) (*reg, uint64) {
+	if size >= 0 && len(b) != 4+size {
+		return nil, 0
 	}
-	s, ok := relayproto.SessionOf(b)
+	s, ctr, ok := relayproto.SessionOf(b)
 	if !ok {
-		return nil
+		return nil, 0
 	}
 	r.mu.Lock()
 	g := r.bySession[s]
 	r.mu.Unlock()
-	if g == nil || !relayproto.CheckMAC(g.mac, b) || !r.now().Before(g.expires) {
-		return nil
+	if g == nil || !r.now().Before(g.expires) || !relayproto.CheckMAC(g.mac, b) {
+		return nil, 0
 	}
-	return g
+	r.mu.Lock()
+	ok = g.rx.Accept(ctr)
+	r.mu.Unlock()
+	if !ok {
+		return nil, 0
+	}
+	return g, ctr
 }
 
 // ---- forwarding ----
@@ -628,8 +702,8 @@ func (r *Relay) forward(src *reg, d relayproto.DataFrame) (byte, time.Time) {
 		return relayproto.StatusNotRegistered, time.Time{}
 	}
 	if dst.udpAddr.IsValid() && now.Sub(dst.lastSeen) < BindFresh {
-		if !r.meter.take(now, len(frame)) {
-			return relayproto.StatusLimitReached, r.meter.nextDay(now)
+		if code, resume, ok := r.takeLocked(now, src, len(frame)); !ok {
+			return code, resume
 		}
 		to := dst.udpAddr
 		r.mu.Unlock()
@@ -638,11 +712,41 @@ func (r *Relay) forward(src *reg, d relayproto.DataFrame) (byte, time.Time) {
 		return 0, time.Time{}
 	}
 	size := 2 + len(frame)
-	if !r.meter.take(now, size) {
-		return relayproto.StatusLimitReached, r.meter.nextDay(now)
+	if code, resume, ok := r.takeLocked(now, src, size); !ok {
+		return code, resume
 	}
 	if !dst.stream.send(frame) {
-		r.meter.refund(size) // backlog full: dropped, not sent
+		r.refundLocked(src, size) // backlog full: dropped, not sent
 	}
 	return 0, time.Time{}
+}
+
+// takeLocked reserves n bytes of egress for a frame from src: within its
+// rate (else the frame is dropped silently, like congestion would), its
+// share of the daily cap and the cap itself (else LimitReached).
+func (r *Relay) takeLocked(now time.Time, src *reg, n int) (byte, time.Time, bool) {
+	if !r.nodeRate.allow(src.nodeID, now, float64(n)) {
+		return 0, time.Time{}, false
+	}
+	r.meter.roll(now)
+	if r.opt.NodeShare < 1 {
+		share := uint64(float64(r.meter.cap) * r.opt.NodeShare)
+		if r.nodeBytes[src.nodeID]+uint64(n) > share {
+			r.meter.u.CapReachedTotal++
+			r.meter.dirty = true
+			return relayproto.StatusLimitReached, r.meter.nextDay(now), false
+		}
+	}
+	if !r.meter.take(now, n) {
+		return relayproto.StatusLimitReached, r.meter.nextDay(now), false
+	}
+	r.nodeBytes[src.nodeID] += uint64(n)
+	return 0, time.Time{}, true
+}
+
+func (r *Relay) refundLocked(src *reg, n int) {
+	r.meter.refund(n)
+	if b := r.nodeBytes[src.nodeID]; uint64(n) <= b {
+		r.nodeBytes[src.nodeID] = b - uint64(n)
+	}
 }

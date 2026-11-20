@@ -89,6 +89,7 @@ type relay struct {
 	writeMu        sync.Mutex
 	session        [relayproto.SessionLen]byte
 	key            []byte
+	tx             uint64 // counter of the last UDP frame sent on this session
 	registered     time.Time
 	udpAddr        netip.AddrPort
 	udpOK          time.Time
@@ -339,6 +340,7 @@ func (r *relay) install(conn *tls.Conn, rr api.RelayRegistered) {
 	r.conn = conn
 	copy(r.session[:], rr.Session)
 	r.key = rr.Key
+	r.tx = 0
 	r.registered = time.Now()
 	r.lastErr = ""
 	r.mu.Unlock()
@@ -442,12 +444,17 @@ func readStream(br *bufio.Reader) ([]byte, error) {
 func (r *relay) udpTick() {
 	r.mu.Lock()
 	addr, key, s, ok := r.udpAddr, r.key, r.session, !r.registered.IsZero()
+	var ctr uint64
+	if ok {
+		r.tx++
+		ctr = r.tx
+	}
 	r.mu.Unlock()
 	if !addr.IsValid() {
 		return
 	}
 	if ok {
-		r.m.cfg.SendUDP(relayproto.Bind(s, key), addr)
+		r.m.cfg.SendUDP(relayproto.Bind(s, key, ctr), addr)
 	}
 	var tx [relayproto.TxIDLen]byte
 	rand.Read(tx[:])
@@ -575,14 +582,19 @@ func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, p
 	r.mu.Lock()
 	conn, s, key, addr := r.conn, r.session, r.key, r.udpAddr
 	udp := time.Since(r.udpOK) < udpFresh && addr.IsValid() && !r.registered.IsZero()
+	var ctr uint64
+	if udp {
+		r.tx++
+		ctr = r.tx
+	}
 	r.mu.Unlock()
 	if udp {
-		return m.cfg.SendUDP(relayproto.Data(s, key, dst, channel, payload), addr)
+		return m.cfg.SendUDP(relayproto.Data(s, key, ctr, dst, channel, payload), addr)
 	}
 	if conn == nil {
 		return ErrNoRelay
 	}
-	frame := relayproto.AppendStream(nil, relayproto.Data(s, nil, dst, channel, payload))
+	frame := relayproto.AppendStream(nil, relayproto.Data(s, nil, 0, dst, channel, payload))
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
 	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))

@@ -123,6 +123,8 @@ type harness struct {
 type hopt struct {
 	cap   uint64
 	usage state.Usage
+	share float64 // per-node share of the cap (0: no per-node limit)
+	rate  float64 // per-node egress rate (0: the default)
 }
 
 func newHarness(t *testing.T, o hopt) *harness {
@@ -130,7 +132,10 @@ func newHarness(t *testing.T, o hopt) *harness {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	h := &harness{t: t, ca: ca, clk: &clock{t: t0}, ticketKey: priv, saved: make(chan state.Usage, 100)}
 	relayCert := ca.issue(t, "relay-node", nil, nil)
-	h.r = New(Options{Cert: &relayCert, Roots: ca.pool, Cap: o.cap, DayOffset: 9 * time.Hour, Usage: o.usage,
+	if o.share == 0 {
+		o.share = 1
+	}
+	h.r = New(Options{Cert: &relayCert, Roots: ca.pool, Cap: o.cap, NodeShare: o.share, NodeRate: o.rate, DayOffset: 9 * time.Hour, Usage: o.usage,
 		Config: state.Config{TicketKey: pub, Enabled: true}, Now: h.clk.Now,
 		SaveUsage: func(u state.Usage) error { h.saved <- u; return nil }})
 	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -157,7 +162,17 @@ type node struct {
 	udp     *net.UDPConn
 	session [relayproto.SessionLen]byte
 	mac     []byte
+	ctr     uint64 // last UDP counter sent
 }
+
+func (n *node) next() uint64 { n.ctr++; return n.ctr }
+
+func (n *node) data(dst [32]byte, ch byte, payload []byte) []byte {
+	return relayproto.Data(n.session, n.mac, n.next(), dst, ch, payload)
+}
+
+func (n *node) bindFrame() []byte { return relayproto.Bind(n.session, n.mac, n.next()) }
+func (n *node) keepalive() []byte { return relayproto.Keepalive(n.session, n.mac, n.next()) }
 
 func (h *harness) node(id string) *node {
 	n := &node{id: id, cert: h.ca.issue(h.t, id, nil, nil)}
@@ -220,7 +235,7 @@ func (h *harness) register(n *node, dsts ...[32]byte) {
 	if len(resp.Session) != relayproto.SessionLen || len(resp.Key) != 32 || !resp.Expires.Equal(t0.Add(48*time.Hour)) {
 		h.t.Fatalf("bad RelayRegistered %+v", resp)
 	}
-	n.conn, n.session, n.mac = c, [relayproto.SessionLen]byte(resp.Session), resp.Key
+	n.conn, n.session, n.mac, n.ctr = c, [relayproto.SessionLen]byte(resp.Session), resp.Key, 0
 }
 
 func (h *harness) sendUDP(n *node, b []byte) {
@@ -231,7 +246,7 @@ func (h *harness) sendUDP(n *node, b []byte) {
 
 func (h *harness) bind(n *node) {
 	h.t.Helper()
-	h.sendUDP(n, relayproto.Bind(n.session, n.mac))
+	h.sendUDP(n, n.bindFrame())
 	h.waitFor("udp binding of "+n.id, func(s *state.Status) bool {
 		for _, g := range s.Registrations {
 			if g.NodeID == n.id && g.UDP != "" {
@@ -296,6 +311,12 @@ func expectStatus(t *testing.T, b []byte, code byte, dst [32]byte) time.Time {
 		t.Fatalf("status code %d dst %x, want %d %x", got, d[:4], code, dst[:4])
 	}
 	return resume
+}
+
+func (h *harness) reg(n *node) *reg {
+	h.r.mu.Lock()
+	defer h.r.mu.Unlock()
+	return h.r.byKey[n.key]
 }
 
 func (h *harness) egress() uint64 {
@@ -384,7 +405,7 @@ func TestForwardUDPToUDP(t *testing.T) {
 	h.bind(b)
 	for _, ch := range []byte{relayproto.ChannelWG, relayproto.ChannelPQ} {
 		payload := []byte("ciphertext\x04" + string(rune('0'+ch)))
-		h.sendUDP(a, relayproto.Data(a.session, a.mac, b.key, ch, payload))
+		h.sendUDP(a, a.data(b.key, ch, payload))
 		got := readUDP(t, b.udp)
 		src, gch, p, err := relayproto.ParseDeliver(got)
 		if err != nil || src != a.key || gch != ch || !bytes.Equal(p, payload) {
@@ -397,7 +418,7 @@ func TestForwardUDPToUDP(t *testing.T) {
 		t.Fatalf("egress %d, want %d", e, want)
 	}
 	// And back, over B's UDP session to A's binding.
-	h.sendUDP(b, relayproto.Data(b.session, b.mac, a.key, relayproto.ChannelWG, []byte("reply")))
+	h.sendUDP(b, b.data(a.key, relayproto.ChannelWG, []byte("reply")))
 	if src, _, p, err := relayproto.ParseDeliver(readUDP(t, a.udp)); err != nil || src != b.key || string(p) != "reply" {
 		t.Fatalf("reply: %v %q", err, p)
 	}
@@ -411,7 +432,7 @@ func TestForwardFallsBackToTLS(t *testing.T) {
 	h.bind(a)
 
 	// B never bound UDP: delivery over its TLS stream.
-	h.sendUDP(a, relayproto.Data(a.session, a.mac, b.key, relayproto.ChannelWG, []byte("over tls")))
+	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, []byte("over tls")))
 	f := readStream(t, b.conn)
 	if src, ch, p, err := relayproto.ParseDeliver(f); err != nil || src != a.key || ch != relayproto.ChannelWG || string(p) != "over tls" {
 		t.Fatalf("stream deliver: %v %q", err, p)
@@ -422,21 +443,21 @@ func TestForwardFallsBackToTLS(t *testing.T) {
 
 	// B binds, then goes quiet for 60 s: the stale binding is not used.
 	h.bind(b)
-	h.sendUDP(a, relayproto.Data(a.session, a.mac, b.key, relayproto.ChannelWG, []byte("fresh")))
+	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, []byte("fresh")))
 	if _, _, p, _ := relayproto.ParseDeliver(readUDP(t, b.udp)); string(p) != "fresh" {
 		t.Fatalf("fresh binding not used: %q", p)
 	}
 	h.clk.Add(BindFresh)
-	h.sendUDP(a, relayproto.Data(a.session, a.mac, b.key, relayproto.ChannelWG, []byte("stale")))
+	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, []byte("stale")))
 	if _, _, p, _ := relayproto.ParseDeliver(readStream(t, b.conn)); string(p) != "stale" {
 		t.Fatalf("stale binding: want TLS delivery, got %q", p)
 	}
 	noUDP(t, b.udp)
 
 	// Data sent over the TLS stream (no session, no MAC) to a UDP-bound peer.
-	h.sendUDP(a, relayproto.Keepalive(a.session, a.mac))
+	h.sendUDP(a, a.keepalive())
 	h.clk.Add(time.Second)
-	h.sendUDP(b, relayproto.Keepalive(b.session, b.mac))
+	h.sendUDP(b, b.keepalive())
 	h.waitFor("keepalive", func(s *state.Status) bool {
 		for _, g := range s.Registrations {
 			if g.NodeID == "node-b" && g.LastSeen.Equal(h.clk.Now()) {
@@ -445,7 +466,7 @@ func TestForwardFallsBackToTLS(t *testing.T) {
 		}
 		return false
 	})
-	b.conn.Write(relayproto.AppendStream(nil, relayproto.Data([16]byte{}, nil, a.key, relayproto.ChannelPQ, []byte("pq"))))
+	b.conn.Write(relayproto.AppendStream(nil, relayproto.Data([16]byte{}, nil, 0, a.key, relayproto.ChannelPQ, []byte("pq"))))
 	if src, ch, p, _ := relayproto.ParseDeliver(readUDP(t, a.udp)); src != b.key || ch != relayproto.ChannelPQ || string(p) != "pq" {
 		t.Fatalf("stream→udp: %q", p)
 	}
@@ -461,19 +482,19 @@ func TestDeniedAndNotRegistered(t *testing.T) {
 	h.register(c, a.key)
 	h.bind(a)
 
-	h.sendUDP(a, relayproto.Data(a.session, a.mac, c.key, relayproto.ChannelWG, []byte("x")))
+	h.sendUDP(a, a.data(c.key, relayproto.ChannelWG, []byte("x")))
 	expectStatus(t, readUDP(t, a.udp), relayproto.StatusDenied, c.key)
 
-	h.sendUDP(a, relayproto.Data(a.session, a.mac, ghost, relayproto.ChannelWG, []byte("x")))
+	h.sendUDP(a, a.data(ghost, relayproto.ChannelWG, []byte("x")))
 	expectStatus(t, readUDP(t, a.udp), relayproto.StatusNotRegistered, ghost)
 
 	// Over the TLS stream the status comes back on the stream.
-	a.conn.Write(relayproto.AppendStream(nil, relayproto.Data([16]byte{}, nil, c.key, relayproto.ChannelWG, []byte("x"))))
+	a.conn.Write(relayproto.AppendStream(nil, relayproto.Data([16]byte{}, nil, 0, c.key, relayproto.ChannelWG, []byte("x"))))
 	expectStatus(t, readStream(t, a.conn), relayproto.StatusDenied, c.key)
 
 	// Disabled relay: data denied, echo still answered.
 	h.r.Apply(api.RelaySyncResponse{TicketKey: h.ticketKey.Public().(ed25519.PublicKey), Enabled: false})
-	h.sendUDP(a, relayproto.Data(a.session, a.mac, b.key, relayproto.ChannelWG, []byte("x")))
+	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, []byte("x")))
 	expectStatus(t, readUDP(t, a.udp), relayproto.StatusDenied, b.key)
 	h.sendUDP(a, relayproto.Echo([12]byte{1}))
 	if _, obs, err := relayproto.ParseEchoReply(readUDP(t, a.udp)); err != nil || obs != a.udp.LocalAddr().(*net.UDPAddr).AddrPort() {
@@ -482,7 +503,7 @@ func TestDeniedAndNotRegistered(t *testing.T) {
 
 	// Denylisted dst.
 	h.r.Apply(api.RelaySyncResponse{TicketKey: h.ticketKey.Public().(ed25519.PublicKey), Enabled: true, Denylist: [][]byte{ghost[:]}})
-	h.sendUDP(a, relayproto.Data(a.session, a.mac, ghost, relayproto.ChannelWG, []byte("x")))
+	h.sendUDP(a, a.data(ghost, relayproto.ChannelWG, []byte("x")))
 	expectStatus(t, readUDP(t, a.udp), relayproto.StatusDenied, ghost)
 	if h.egress() != 0 {
 		t.Fatal("refused frames counted as egress")
@@ -493,13 +514,38 @@ func TestEcho(t *testing.T) {
 	h := newHarness(t, hopt{cap: 0})
 	n := h.node("anyone")
 	txid := [12]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
-	h.sendUDP(n, relayproto.Echo(txid))
-	got, obs, err := relayproto.ParseEchoReply(readUDP(t, n.udp))
+	req := relayproto.Echo(txid)
+	h.sendUDP(n, req)
+	reply := readUDP(t, n.udp)
+	got, obs, err := relayproto.ParseEchoReply(reply)
 	if err != nil || got != txid || obs != n.udp.LocalAddr().(*net.UDPAddr).AddrPort() {
 		t.Fatalf("echo reply %v %v %v", got, obs, err)
 	}
+	// No amplification towards a spoofed source, even for an IPv6 answer.
+	if v6 := relayproto.EchoReply(txid, netip.MustParseAddrPort("[2001:db8::1]:1")); len(reply) > len(req) || len(v6) > len(req) {
+		t.Fatalf("echo reply %d/%d bytes for a %d-byte request", len(reply), len(v6), len(req))
+	}
+	h.sendUDP(n, req[:len(req)-1]) // unpadded: ignored
+	noUDP(t, n.udp)
 	if h.egress() != 0 {
 		t.Fatal("echo counted as egress")
+	}
+	// Per source address, echoes are rate limited (the clock stands
+	// still, so only the burst is answered).
+	for range echoBurst + 5 {
+		h.sendUDP(n, req)
+	}
+	answered := 0
+	buf := make([]byte, 2048)
+	for {
+		n.udp.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		if _, _, err := n.udp.ReadFromUDPAddrPort(buf); err != nil {
+			break
+		}
+		answered++
+	}
+	if answered != echoBurst-1 { // one went to the first echo
+		t.Fatalf("answered %d echoes, want %d", answered, echoBurst-1)
 	}
 }
 
@@ -510,13 +556,15 @@ func TestBadSession(t *testing.T) {
 	h.register(b, a.key)
 	h.bind(b)
 
+	// Frames that fail authentication draw no answer at all (finding #17):
+	// a spoofed source gets nothing back.
 	wrong := bytes.Repeat([]byte{1}, 32)
-	h.sendUDP(a, relayproto.Data(a.session, wrong, b.key, relayproto.ChannelWG, []byte("x")))
-	expectStatus(t, readUDP(t, a.udp), relayproto.StatusBadSession, b.key)
-	h.sendUDP(a, relayproto.Bind(a.session, wrong))
-	expectStatus(t, readUDP(t, a.udp), relayproto.StatusBadSession, [32]byte{})
-	h.sendUDP(a, relayproto.Keepalive([16]byte{9}, a.mac))
-	expectStatus(t, readUDP(t, a.udp), relayproto.StatusBadSession, [32]byte{})
+	h.sendUDP(a, relayproto.Data(a.session, wrong, a.next(), b.key, relayproto.ChannelWG, []byte("x")))
+	h.sendUDP(a, relayproto.Bind(a.session, wrong, a.next()))
+	h.sendUDP(a, relayproto.Keepalive([16]byte{9}, a.mac, a.next()))
+	h.sendUDP(a, []byte{'S', 'R', 2, relayproto.TypeData, 0}) // 5-byte junk
+	h.sendUDP(a, relayproto.Data(a.session, a.mac, a.next(), b.key, relayproto.ChannelWG, []byte("x"))[:60])
+	noUDP(t, a.udp)
 	noUDP(t, b.udp)
 
 	// Re-registration: the newest wins, the old connection and session die.
@@ -526,11 +574,137 @@ func TestBadSession(t *testing.T) {
 	if _, err := readFrame(old.conn, relayproto.MaxStreamFrame); err == nil {
 		t.Fatal("superseded connection still open")
 	}
-	h.sendUDP(a, relayproto.Data(old.session, old.mac, b.key, relayproto.ChannelWG, []byte("x")))
-	expectStatus(t, readUDP(t, a.udp), relayproto.StatusBadSession, b.key)
-	h.sendUDP(a, relayproto.Data(a.session, a.mac, b.key, relayproto.ChannelWG, []byte("new")))
+	h.sendUDP(a, old.data(b.key, relayproto.ChannelWG, []byte("x")))
+	noUDP(t, a.udp)
+	noUDP(t, b.udp)
+	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, []byte("new")))
 	if _, _, p, _ := relayproto.ParseDeliver(readUDP(t, b.udp)); string(p) != "new" {
 		t.Fatalf("new session: %q", p)
+	}
+}
+
+// A captured UDP frame can't be replayed, from the same or another
+// address; reordered frames within the window still pass (finding #17).
+func TestReplayRejected(t *testing.T) {
+	h := newHarness(t, hopt{cap: 1e9})
+	a, b := h.node("node-a"), h.node("node-b")
+	h.register(a, b.key)
+	h.register(b, a.key)
+	h.bind(a)
+	h.bind(b)
+
+	f1 := a.data(b.key, relayproto.ChannelWG, []byte("one"))
+	f2 := a.data(b.key, relayproto.ChannelWG, []byte("two"))
+	h.sendUDP(a, f2) // reordered: 2 before 1
+	h.sendUDP(a, f1)
+	got := map[string]bool{}
+	for range 2 {
+		_, _, p, _ := relayproto.ParseDeliver(readUDP(t, b.udp))
+		got[string(p)] = true
+	}
+	if !got["one"] || !got["two"] {
+		t.Fatalf("reordered frames: %v", got)
+	}
+	egress := h.egress()
+	h.sendUDP(a, f1)
+	h.sendUDP(a, f2)
+	eve := h.node("eve")
+	h.sendUDP(eve, f1)
+	noUDP(t, b.udp)
+	noUDP(t, eve.udp)
+	noUDP(t, a.udp)
+	if h.egress() != egress {
+		t.Fatal("replayed frames counted against the cap")
+	}
+
+	// A captured Bind replayed from eve's address doesn't move a's
+	// binding (it would redirect a's deliveries to eve).
+	bind := a.bindFrame()
+	h.sendUDP(a, bind)
+	h.sendUDP(eve, bind)
+	h.sendUDP(b, b.data(a.key, relayproto.ChannelWG, []byte("to a")))
+	if _, _, p, _ := relayproto.ParseDeliver(readUDP(t, a.udp)); string(p) != "to a" {
+		t.Fatalf("delivery after replayed bind: %q", p)
+	}
+	noUDP(t, eve.udp)
+
+	// An older (but unseen) Keepalive from another address doesn't take
+	// the binding back either.
+	stale := relayproto.Keepalive(a.session, a.mac, 1000)
+	h.sendUDP(a, relayproto.Keepalive(a.session, a.mac, 1001))
+	time.Sleep(20 * time.Millisecond)
+	h.sendUDP(eve, stale)
+	a.ctr = 1001
+	h.sendUDP(b, b.data(a.key, relayproto.ChannelWG, []byte("still a")))
+	if _, _, p, _ := relayproto.ParseDeliver(readUDP(t, a.udp)); string(p) != "still a" {
+		t.Fatalf("delivery after stale keepalive: %q", p)
+	}
+	noUDP(t, eve.udp)
+}
+
+// One node can use only its share of the daily cap; the others keep
+// theirs (finding #17).
+func TestNodeShare(t *testing.T) {
+	payload := []byte("0123456789")
+	frame := len(relayproto.Deliver([32]byte{}, 1, payload))
+	h := newHarness(t, hopt{cap: uint64(8 * frame), share: 0.25}) // 2 frames per node
+	a, b, c := h.node("node-a"), h.node("node-b"), h.node("node-c")
+	h.register(a, b.key)
+	h.register(b, a.key)
+	h.register(c, a.key)
+	for _, n := range []*node{a, b, c} {
+		h.bind(n)
+	}
+	for range 2 {
+		h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, payload))
+		readUDP(t, b.udp)
+	}
+	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, payload))
+	expectStatus(t, readUDP(t, a.udp), relayproto.StatusLimitReached, b.key)
+	noUDP(t, b.udp)
+	// b and c still have theirs.
+	for _, n := range []*node{b, c} {
+		h.sendUDP(n, n.data(a.key, relayproto.ChannelWG, payload))
+		readUDP(t, a.udp)
+	}
+	if e := h.egress(); e != uint64(4*frame) {
+		t.Fatalf("egress %d, want %d", e, 4*frame)
+	}
+	// A new day resets the shares.
+	h.clk.Set(time.Date(2026, 11, 20, 15, 0, 0, 0, time.UTC))
+	h.sendUDP(b, b.keepalive())
+	h.waitFor("keepalive", func(s *state.Status) bool {
+		for _, g := range s.Registrations {
+			if g.NodeID == "node-b" && g.LastSeen.Equal(h.clk.Now()) {
+				return true
+			}
+		}
+		return false
+	})
+	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, payload))
+	readUDP(t, b.udp)
+}
+
+// One node's egress rate is limited; beyond it frames are dropped
+// silently (finding #17). The test clock stands still, so only the burst
+// passes.
+func TestNodeRate(t *testing.T) {
+	payload := make([]byte, 1000)
+	h := newHarness(t, hopt{cap: 1e9, rate: 1}) // burst = nodeBurst
+	a, b := h.node("node-a"), h.node("node-b")
+	h.register(a, b.key)
+	h.register(b, a.key)
+	h.bind(a)
+	h.bind(b)
+	frame := len(relayproto.Deliver([32]byte{}, 1, payload))
+	n := nodeBurst / frame
+	for range n + 5 {
+		if code, _ := h.r.forward(h.reg(a), relayproto.DataFrame{Dst: b.key, Channel: relayproto.ChannelWG, Payload: payload}); code != 0 {
+			t.Fatalf("status %d", code)
+		}
+	}
+	if e := h.egress(); e != uint64(n*frame) {
+		t.Fatalf("egress %d, want the burst %d", e, n*frame)
 	}
 }
 
@@ -550,8 +724,8 @@ func TestDenylistDropsLiveRegistration(t *testing.T) {
 	if len(s.Registrations) != 1 || s.Registrations[0].NodeID != "node-b" {
 		t.Fatalf("registrations after denylist: %+v", s.Registrations)
 	}
-	h.sendUDP(a, relayproto.Data(a.session, a.mac, b.key, relayproto.ChannelWG, []byte("x")))
-	expectStatus(t, readUDP(t, a.udp), relayproto.StatusBadSession, b.key)
+	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, []byte("x")))
+	noUDP(t, a.udp) // the session is gone: silence
 }
 
 func TestTicketExpiry(t *testing.T) {
@@ -562,8 +736,9 @@ func TestTicketExpiry(t *testing.T) {
 	h.bind(a)
 	h.bind(b)
 	h.clk.Set(t0.Add(48 * time.Hour)) // tickets expire
-	h.sendUDP(a, relayproto.Data(a.session, a.mac, b.key, relayproto.ChannelWG, []byte("x")))
-	expectStatus(t, readUDP(t, a.udp), relayproto.StatusBadSession, b.key)
+	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, []byte("x")))
+	noUDP(t, a.udp) // expired session: silence
+	noUDP(t, b.udp)
 	h.r.Sweep()
 	var s state.Status
 	h.r.Snapshot(&s)
@@ -581,7 +756,7 @@ func TestCap(t *testing.T) {
 	h.register(b, a.key)
 	h.bind(a)
 	h.bind(b)
-	send := func() { h.sendUDP(a, relayproto.Data(a.session, a.mac, b.key, relayproto.ChannelWG, payload)) }
+	send := func() { h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, payload)) }
 	for range 3 {
 		send()
 		readUDP(t, b.udp)
@@ -607,7 +782,7 @@ func TestCap(t *testing.T) {
 	expectStatus(t, readUDP(t, a.udp), relayproto.StatusLimitReached, b.key)
 	h.clk.Set(time.Date(2026, 11, 20, 15, 0, 0, 0, time.UTC))
 	// b's binding went stale over the jump; refresh it so delivery is UDP
-	h.sendUDP(b, relayproto.Keepalive(b.session, b.mac))
+	h.sendUDP(b, b.keepalive())
 	h.waitFor("keepalive", func(s *state.Status) bool {
 		for _, g := range s.Registrations {
 			if g.NodeID == "node-b" && g.LastSeen.Equal(h.clk.Now()) {
@@ -630,9 +805,9 @@ func TestCapZeroRefusesEverything(t *testing.T) {
 	h.register(a, b.key)
 	h.register(b, a.key)
 	h.bind(a)
-	h.sendUDP(a, relayproto.Data(a.session, a.mac, b.key, relayproto.ChannelWG, []byte("x")))
+	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, []byte("x")))
 	expectStatus(t, readUDP(t, a.udp), relayproto.StatusLimitReached, b.key)
-	a.conn.Write(relayproto.AppendStream(nil, relayproto.Data([16]byte{}, nil, b.key, relayproto.ChannelWG, []byte("x"))))
+	a.conn.Write(relayproto.AppendStream(nil, relayproto.Data([16]byte{}, nil, 0, b.key, relayproto.ChannelWG, []byte("x"))))
 	expectStatus(t, readStream(t, a.conn), relayproto.StatusLimitReached, b.key)
 	if h.egress() != 0 {
 		t.Fatal("egress with cap 0")
@@ -649,7 +824,7 @@ func TestUsagePersistsAcrossRestart(t *testing.T) {
 	h.register(b, a.key)
 	h.bind(a)
 	h.bind(b)
-	h.sendUDP(a, relayproto.Data(a.session, a.mac, b.key, relayproto.ChannelWG, payload))
+	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, payload))
 	readUDP(t, b.udp)
 	if err := h.r.Flush(); err != nil {
 		t.Fatal(err)

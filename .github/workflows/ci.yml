@@ -103,6 +103,7 @@ jobs:
           - { target: FuzzParse, pkg: ./core/wireguard/ }
           - { target: FuzzParse, pkg: ./core/dotenv/ }
           - { target: FuzzReplay, pkg: ./server/store/ }
+          - { target: FuzzDecode, pkg: ./core/cbor/ }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -134,3 +135,25 @@ jobs:
           sudo modprobe wireguard
           CGO_ENABLED=0 go build -o /tmp/wgpeer ./cmd/wgpeer
           sudo ./interop/kernel.sh /tmp/wgpeer
+
+  # Sign-in pages in a real browser: headless Chromium with Chrome's virtual
+  # WebAuthn authenticator against `hyperspace serve --dev`.
+  e2e:
+    runs-on: ubuntu-latest
+    needs: check
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Playwright Chromium
+        working-directory: server/web/e2e
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Browser end-to-end test
+        run: server/web/e2e/run.sh

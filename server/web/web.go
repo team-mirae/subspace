@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+// Package web serves the hyperspace sign-in pages and their JSON API on
+// control_host (docs/spec.md §3a).
+package web
+
+import (
+	"embed"
+	"encoding/json"
+	"errors"
+	"html/template"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/server/auth"
+	"github.com/team-mirae/subspace/server/db"
+	"github.com/team-mirae/subspace/server/store"
+)
+
+//go:embed templates/*.html static/*
+var assets embed.FS
+
+// SessionCookie is the session cookie name. The __Host- prefix makes the
+// browser insist on Secure, Path=/ and no Domain attribute.
+const SessionCookie = "__Host-hs_session"
+
+const maxBody = 64 << 10
+
+// Server is the HTTP handler.
+type Server struct {
+	Auth   *auth.Service
+	Origin string // exact expected Origin header, e.g. https://hyperspace.teammirae.dev
+	Log    *slog.Logger
+
+	tmpl *template.Template
+	mux  *http.ServeMux
+}
+
+// New builds the handler.
+func New(a *auth.Service, origin string, log *slog.Logger) (*Server, error) {
+	funcs := template.FuncMap{
+		"date": func(t time.Time) string {
+			if t.IsZero() {
+				return "never"
+			}
+			return t.UTC().Format("2006-01-02 15:04 UTC")
+		},
+		"algName": func(alg int) string {
+			switch alg {
+			case -7:
+				return "ES256"
+			case -8:
+				return "Ed25519"
+			}
+			return "alg " + strconv.Itoa(alg)
+		},
+	}
+	t, err := template.New("").Funcs(funcs).ParseFS(assets, "templates/*.html")
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{Auth: a, Origin: origin, Log: log, tmpl: t, mux: http.NewServeMux()}
+	static, _ := fs.Sub(assets, "static")
+	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
+	s.mux.HandleFunc("GET /{$}", s.signInPage)
+	s.mux.HandleFunc("GET /register/{token}", s.registerPage)
+	s.mux.HandleFunc("GET /home", s.homePage)
+	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok\n") })
+	s.mux.HandleFunc("POST /api/register/begin", s.api(s.registerBegin))
+	s.mux.HandleFunc("POST /api/register/finish", s.api(s.registerFinish))
+	s.mux.HandleFunc("POST /api/login/begin", s.api(s.loginBegin))
+	s.mux.HandleFunc("POST /api/login/finish", s.api(s.loginFinish))
+	s.mux.HandleFunc("POST /api/keys/begin", s.api(s.addKeyBegin))
+	s.mux.HandleFunc("POST /api/keys/finish", s.api(s.addKeyFinish))
+	s.mux.HandleFunc("POST /api/logout", s.api(s.logout))
+	return s, nil
+}
+
+// ServeHTTP adds security headers to every response.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer") // registration tokens are in URLs
+	h.Set("Cache-Control", "no-store")
+	h.Set("Cross-Origin-Opener-Policy", "same-origin")
+	h.Set("Permissions-Policy", "publickey-credentials-get=(self), publickey-credentials-create=(self)")
+	if strings.HasPrefix(s.Origin, "https://") {
+		h.Set("Strict-Transport-Security", "max-age=63072000")
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+// ---- pages ----
+
+type pageData struct {
+	Title    string
+	User     *model.User
+	Keys     []model.Credential
+	Sunset   auth.SunsetStatus
+	WarnPQ   int // 90/30/7/1 or 0
+	Token    string
+	Username string
+	Error    string
+	Fresh    bool
+}
+
+func (s *Server) render(w http.ResponseWriter, name string, d pageData, code int) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(code)
+	if err := s.tmpl.ExecuteTemplate(w, name, d); err != nil {
+		s.Log.Error("render", "template", name, "err", err)
+	}
+}
+
+func (s *Server) session(r *http.Request) (model.Session, model.User, bool) {
+	c, err := r.Cookie(SessionCookie)
+	if err != nil {
+		return model.Session{}, model.User{}, false
+	}
+	sess, u, err := s.Auth.Session(c.Value)
+	return sess, u, err == nil
+}
+
+func (s *Server) signInPage(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.session(r); ok {
+		http.Redirect(w, r, "/home", http.StatusSeeOther)
+		return
+	}
+	st := s.Auth.SunsetStatus()
+	s.render(w, "signin.html", pageData{Title: "Sign in", Sunset: st}, http.StatusOK)
+}
+
+func (s *Server) registerPage(w http.ResponseWriter, r *http.Request) {
+	tok := r.PathValue("token")
+	var name string
+	err := s.Auth.Store.View(func(v *store.View) error {
+		u, err := s.Auth.LinkUser(v, tok)
+		name = u.Username
+		return err
+	})
+	if err != nil {
+		s.render(w, "error.html", pageData{Title: "Registration", Error: err.Error()}, http.StatusNotFound)
+		return
+	}
+	s.render(w, "register.html", pageData{Title: "Register a security key", Token: tok, Username: name, Sunset: s.Auth.SunsetStatus()}, http.StatusOK)
+}
+
+func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
+	sess, u, ok := s.session(r)
+	if !ok {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	d := pageData{Title: "Account", User: &u, Sunset: s.Auth.SunsetStatus(), Fresh: s.Auth.Fresh(sess)}
+	s.Auth.Store.View(func(v *store.View) error {
+		d.Keys = store.Filter(v, db.Credentials, func(c *model.Credential) bool { return c.UserID == u.ID })
+		if !auth.HasPQ(v, u.ID) {
+			d.WarnPQ = auth.WarnLevel(d.Sunset.DaysLeft)
+		}
+		return nil
+	})
+	sort.Slice(d.Keys, func(i, j int) bool { return d.Keys[i].CreatedAt.Before(d.Keys[j].CreatedAt) })
+	s.render(w, "home.html", d, http.StatusOK)
+}
+
+// ---- JSON API ----
+
+type apiError struct {
+	code int
+	msg  string
+}
+
+func (e *apiError) Error() string { return e.msg }
+
+func bad(msg string) error { return &apiError{http.StatusBadRequest, msg} }
+
+// api wraps a JSON endpoint: same-origin check (CSRF), JSON body limits,
+// JSON responses, and error mapping.
+func (s *Server) api(fn func(w http.ResponseWriter, r *http.Request, body []byte) (any, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Origin") != s.Origin || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin or non-JSON request refused"})
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+		if err != nil {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request too large"})
+			return
+		}
+		out, err := fn(w, r, body)
+		if err != nil {
+			code := http.StatusBadRequest
+			var ae *apiError
+			switch {
+			case errors.As(err, &ae):
+				code = ae.code
+			case errors.Is(err, auth.ErrNoSession), errors.Is(err, auth.ErrNotFresh):
+				code = http.StatusUnauthorized
+			case errors.Is(err, auth.ErrSignInFailed), errors.Is(err, auth.ErrFlagged), errors.Is(err, auth.ErrClassicalSunset):
+				code = http.StatusForbidden
+			}
+			s.Log.Info("api", "path", r.URL.Path, "status", code, "err", err)
+			writeJSON(w, code, map[string]string{"error": userMessage(err)})
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	}
+}
+
+// userMessage keeps internal detail (constraint text, verification
+// internals) out of responses.
+func userMessage(err error) string {
+	var ae *apiError
+	for _, e := range []error{auth.ErrLinkInvalid, auth.ErrSignInFailed, auth.ErrClassicalSunset, auth.ErrFlagged, auth.ErrNotFresh, auth.ErrNoSession, auth.ErrBadRequest} {
+		if errors.Is(err, e) {
+			return e.Error()
+		}
+	}
+	if errors.As(err, &ae) {
+		return ae.msg
+	}
+	if strings.Contains(err.Error(), "expired; please try again") {
+		return "the request expired; please try again"
+	}
+	if strings.HasPrefix(err.Error(), "webauthn: user verification") {
+		return "your security key must verify you (PIN or fingerprint)"
+	}
+	if strings.Contains(err.Error(), "rp_id+credential_id") {
+		return "this security key is already registered"
+	}
+	return "the security key response could not be verified"
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func decode(body []byte, v any) error {
+	if err := json.Unmarshal(body, v); err != nil {
+		return bad("malformed JSON")
+	}
+	return nil
+}
+
+func (s *Server) registerBegin(_ http.ResponseWriter, _ *http.Request, body []byte) (any, error) {
+	var in struct {
+		Token string `json:"token"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	id, opts, err := s.Auth.BeginRegistration(in.Token)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ceremony": id, "publicKey": opts}, nil
+}
+
+func (s *Server) registerFinish(_ http.ResponseWriter, _ *http.Request, body []byte) (any, error) {
+	var in struct {
+		Token      string                    `json:"token"`
+		Ceremony   string                    `json:"ceremony"`
+		Credential auth.RegistrationResponse `json:"credential"`
+		Nickname   string                    `json:"nickname"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	c, err := s.Auth.FinishRegistration(in.Token, in.Ceremony, in.Credential, in.Nickname)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "credential": c.ID}, nil
+}
+
+func (s *Server) loginBegin(_ http.ResponseWriter, _ *http.Request, body []byte) (any, error) {
+	var in struct {
+		Username string `json:"username"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	id, opts, err := s.Auth.BeginLogin(strings.TrimSpace(in.Username))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ceremony": id, "publicKey": opts}, nil
+}
+
+func (s *Server) loginFinish(w http.ResponseWriter, _ *http.Request, body []byte) (any, error) {
+	var in struct {
+		Ceremony   string                 `json:"ceremony"`
+		Credential auth.AssertionResponse `json:"credential"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	tok, sess, u, err := s.Auth.FinishLogin(in.Ceremony, in.Credential)
+	if err != nil {
+		return nil, err
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: SessionCookie, Value: tok, Path: "/", Expires: sess.ExpiresAt,
+		Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode,
+	})
+	return map[string]any{"ok": true, "username": u.Username, "expires": sess.ExpiresAt}, nil
+}
+
+func (s *Server) requireSession(r *http.Request) (model.Session, model.User, error) {
+	sess, u, ok := s.session(r)
+	if !ok {
+		return sess, u, auth.ErrNoSession
+	}
+	return sess, u, nil
+}
+
+func (s *Server) addKeyBegin(_ http.ResponseWriter, r *http.Request, _ []byte) (any, error) {
+	sess, u, err := s.requireSession(r)
+	if err != nil {
+		return nil, err
+	}
+	id, opts, err := s.Auth.BeginAddKey(sess, u)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ceremony": id, "publicKey": opts}, nil
+}
+
+func (s *Server) addKeyFinish(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, _, err := s.requireSession(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		Ceremony   string                    `json:"ceremony"`
+		Credential auth.RegistrationResponse `json:"credential"`
+		Nickname   string                    `json:"nickname"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	c, err := s.Auth.FinishAddKey(sess, in.Ceremony, in.Credential, in.Nickname)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "credential": c.ID}, nil
+}
+
+func (s *Server) logout(w http.ResponseWriter, r *http.Request, _ []byte) (any, error) {
+	if c, err := r.Cookie(SessionCookie); err == nil {
+		s.Auth.Logout(c.Value)
+	}
+	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: "", Path: "/", MaxAge: -1, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	return map[string]any{"ok": true}, nil
+}

@@ -4,6 +4,7 @@ package datapath
 
 import (
 	"log/slog"
+	"net"
 	"net/netip"
 	"sync"
 
@@ -49,8 +50,18 @@ func newUserspace(o Options, osn osNet) (*userspace, error) {
 		f.Outbound(pkt)
 		return true
 	}
-	dev, err := wgdev.New(o.Private, netip.AddrPortFrom(netip.IPv6Unspecified(), o.Port), t, hook, o.Log)
+	udp, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.IPv6Unspecified(), o.Port)))
 	if err != nil {
+		t.Close()
+		return nil, err
+	}
+	var conn wgdev.PacketConn = udp
+	if o.WrapConn != nil {
+		conn = o.WrapConn(udp)
+	}
+	dev, err := wgdev.NewWithConn(o.Private, conn, t, hook, o.Log)
+	if err != nil {
+		conn.Close()
 		t.Close()
 		return nil, err
 	}
@@ -67,6 +78,11 @@ func (u *userspace) Interface() string { return u.tun.Name() }
 func (u *userspace) Port() uint16      { return u.dev.Port() }
 
 func (u *userspace) SetAddress(ip netip.Addr) error { return u.os.setAddress(u.tun.Name(), ip) }
+
+func (u *userspace) SetEndpoint(peer wireguard.PublicKey, ep netip.AddrPort) error {
+	u.dev.SetEndpoint(peer, ep)
+	return nil
+}
 
 func (u *userspace) SetPeers(peers []Peer) error {
 	cfgs := make([]wgdev.PeerConfig, len(peers))

@@ -56,7 +56,7 @@ type PeerStats struct {
 // Device is a running userspace WireGuard interface.
 type Device struct {
 	local  *wireguard.Local
-	conn   *net.UDPConn
+	conn   PacketConn
 	tun    TUN
 	log    *slog.Logger
 	filter Filter
@@ -94,13 +94,33 @@ type peer struct {
 	rx, tx             uint64
 }
 
+// PacketConn is the device's datagram socket. A plain *net.UDPConn works;
+// client/magicsock wraps one to add relayed paths, which appear to the
+// device as ordinary endpoints (so WireGuard roaming moves a peer between
+// direct and relayed paths without touching sessions).
+type PacketConn interface {
+	ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error)
+	WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error)
+	LocalAddr() net.Addr
+	Close() error
+}
+
 // New starts a device bound to a UDP listen address, reading from tun.
 func New(priv wireguard.PrivateKey, listen netip.AddrPort, tun TUN, filter Filter, log *slog.Logger) (*Device, error) {
-	l, err := wireguard.NewLocal(priv)
+	conn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(listen))
 	if err != nil {
 		return nil, err
 	}
-	conn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(listen))
+	d, err := NewWithConn(priv, conn, tun, filter, log)
+	if err != nil {
+		conn.Close()
+	}
+	return d, err
+}
+
+// NewWithConn starts a device on an existing socket.
+func NewWithConn(priv wireguard.PrivateKey, conn PacketConn, tun TUN, filter Filter, log *slog.Logger) (*Device, error) {
+	l, err := wireguard.NewLocal(priv)
 	if err != nil {
 		return nil, err
 	}

@@ -8,9 +8,11 @@ package datapath
 
 import (
 	"log/slog"
+	"net"
 	"net/netip"
 	"time"
 
+	"github.com/team-mirae/subspace/client/wgdev"
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
@@ -45,6 +47,10 @@ type Datapath interface {
 	SetAddress(ip netip.Addr) error
 	// SetPeers replaces the peer set and the routes to it.
 	SetPeers(peers []Peer) error
+	// SetEndpoint points one peer at an endpoint (path selection: a direct
+	// address, or the relay path's virtual/loopback endpoint) without
+	// touching its sessions.
+	SetEndpoint(peer wireguard.PublicKey, ep netip.AddrPort) error
 	// SetPSK rotates one peer's pre-shared key; rekey asks for an
 	// immediate handshake where the datapath supports it.
 	SetPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) error
@@ -64,6 +70,9 @@ type Options struct {
 	// ForceUserspace skips kernel WireGuard even where available.
 	ForceUserspace bool
 	Log            *slog.Logger
+	// WrapConn, if set, wraps the userspace datapath's UDP socket (relay
+	// paths, endpoint discovery and hole punching share it; client/relaynet).
+	WrapConn func(*net.UDPConn) wgdev.PacketConn
 }
 
 // DefaultPort is the default WireGuard port; the PQ exchange uses Port+1.

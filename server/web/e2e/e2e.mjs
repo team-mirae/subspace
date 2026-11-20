@@ -66,6 +66,39 @@ try {
   assert.equal(await page.getByTestId("backup-warning").count(), 0, "warning gone with two keys");
   step("added a backup key; warning cleared");
 
+  // 3b. Manage keys: rename, reorder, remove (key 1 is no longer plugged in).
+  const labels = () => page.$$eval('[data-testid="keys"] tbody tr', (rs) => rs.map((r) => r.dataset.keyLabel));
+  const row2 = page.locator('tr[data-key-label="virtual key 2"]');
+  await row2.locator(".key-rename").click();
+  await row2.locator("form.rename input").fill("  backup key  ");
+  await row2.locator("form.rename button[type=submit]").click();
+  await page.waitForFunction(() => document.getElementById("status").textContent === "Renamed to backup key.");
+  await page.reload();
+  assert.deepEqual(await labels(), ["virtual key 1", "backup key"]);
+  step("renamed key 2 to \"backup key\"");
+
+  await page.locator('tr[data-key-label="virtual key 1"] .key-down').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="keys"] tbody tr').dataset.keyLabel === "backup key");
+  assert.deepEqual(await labels(), ["backup key", "virtual key 1"]);
+  assert.ok(await page.locator('tr[data-key-label="backup key"] .key-up').isDisabled(), "first row can't move up");
+  step("moved key 1 below the backup key");
+
+  // Removing confirms, then signs in again with a key that's present (step-up).
+  page.once("dialog", (d) => d.accept());
+  await page.locator('tr[data-key-label="virtual key 1"] .key-remove').click();
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="keys"] tbody tr').length === 1);
+  assert.deepEqual(await labels(), ["backup key"]);
+  assert.ok(await page.getByTestId("backup-warning").isVisible(), "backup warning is back with one key");
+  assert.match(await page.getByTestId("signins").textContent(), /virtual key 1 \(removed\)/);
+  step("removed key 1 after a step-up; its sign-in is labelled removed");
+
+  page.once("dialog", (d) => d.accept());
+  await page.locator('tr[data-key-label="backup key"] .key-remove').click();
+  await page.waitForFunction(() => document.getElementById("status").classList.contains("error"));
+  assert.match(await page.textContent("#status"), /only usable security key/);
+  assert.equal((await labels()).length, 1);
+  step(`last key not removable: "${await page.textContent("#status")}"`);
+
   // 4. Sign out, then sign in with no username (discoverable credential).
   await page.click("#logout");
   await page.waitForURL(base + "/");

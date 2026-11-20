@@ -55,6 +55,8 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 			}
 			return t.UTC().Format("2006-01-02 15:04 UTC")
 		},
+		// unnamed is how a key without a nickname is labelled.
+		"unnamed": func(id string) string { return model.CredentialLabel(id, "") },
 		"algName": func(alg int) string {
 			switch alg {
 			case -7:
@@ -85,6 +87,9 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 	s.mux.HandleFunc("POST /api/login/finish", s.api(s.loginFinish))
 	s.mux.HandleFunc("POST /api/keys/begin", s.api(s.addKeyBegin))
 	s.mux.HandleFunc("POST /api/keys/finish", s.api(s.addKeyFinish))
+	s.mux.HandleFunc("POST /api/keys/rename", s.api(s.renameKey))
+	s.mux.HandleFunc("POST /api/keys/reorder", s.api(s.reorderKeys))
+	s.mux.HandleFunc("POST /api/keys/remove", s.api(s.removeKey))
 	s.mux.HandleFunc("POST /api/logout", s.api(s.logout))
 	if s.Coord != nil {
 		s.mux.HandleFunc("GET /device", s.devicePage)
@@ -219,17 +224,19 @@ func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
 	}
 	d := pageData{Title: "Account", User: &u, Sunset: s.Auth.SunsetStatus(), Fresh: s.Auth.Fresh(sess)}
 	s.Auth.Store.View(func(v *store.View) error {
-		d.Keys = store.Filter(v, db.Credentials, func(c *model.Credential) bool { return c.UserID == u.ID })
+		d.Keys = auth.Keys(v, u.ID)
 		label := func(id string) string {
 			if id == "" {
 				return ""
 			}
-			for _, k := range d.Keys {
-				if k.ID == id {
-					return k.Label()
-				}
+			k, ok := store.Get(v, db.Credentials, id)
+			switch {
+			case !ok || k.UserID != u.ID:
+				return model.CredentialLabel(id, "") + " (removed)"
+			case k.Status == model.CredentialRemoved:
+				return k.Label() + " (removed)"
 			}
-			return model.CredentialLabel(id, "") + " (removed)"
+			return k.Label()
 		}
 		all := store.List(v, store.Audit)
 		for i := len(all) - 1; i >= 0 && len(d.SignIns) < maxSignIns; i-- {
@@ -247,7 +254,6 @@ func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
-	sort.Slice(d.Keys, func(i, j int) bool { return d.Keys[i].CreatedAt.Before(d.Keys[j].CreatedAt) })
 	sort.Slice(d.Devices, func(i, j int) bool { return d.Devices[i].Name < d.Devices[j].Name })
 	s.render(w, "home.html", d, http.StatusOK)
 }
@@ -285,6 +291,10 @@ func (s *Server) api(fn func(w http.ResponseWriter, r *http.Request, body []byte
 				code = ae.code
 			case errors.Is(err, auth.ErrNoSession), errors.Is(err, auth.ErrNotFresh):
 				code = http.StatusUnauthorized
+			case errors.Is(err, auth.ErrNoKey):
+				code = http.StatusNotFound
+			case errors.Is(err, auth.ErrLastKey), errors.Is(err, auth.ErrKeysChanged):
+				code = http.StatusConflict
 			case errors.Is(err, auth.ErrSignInFailed), errors.Is(err, auth.ErrFlagged), errors.Is(err, auth.ErrClassicalSunset):
 				code = http.StatusForbidden
 			}
@@ -303,7 +313,8 @@ func userMessage(err error) string {
 	if errors.Is(err, coord.ErrUnknownCode) {
 		return "this enrollment code is unknown or has expired"
 	}
-	for _, e := range []error{auth.ErrLinkInvalid, auth.ErrSignInFailed, auth.ErrClassicalSunset, auth.ErrFlagged, auth.ErrNotFresh, auth.ErrNoSession, auth.ErrBadRequest} {
+	for _, e := range []error{auth.ErrLinkInvalid, auth.ErrSignInFailed, auth.ErrClassicalSunset, auth.ErrFlagged, auth.ErrNotFresh, auth.ErrNoSession, auth.ErrBadRequest,
+		auth.ErrNoKey, auth.ErrBadNickname, auth.ErrLastKey, auth.ErrKeysChanged} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}
@@ -440,11 +451,75 @@ func (s *Server) addKeyFinish(_ http.ResponseWriter, r *http.Request, body []byt
 	return map[string]any{"ok": true, "credential": c.ID}, nil
 }
 
+func (s *Server) renameKey(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, _, err := s.requireSession(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		ID       string `json:"id"`
+		Nickname string `json:"nickname"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	c, err := s.Auth.RenameKey(sess, in.ID, in.Nickname)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "label": c.Label()}, nil
+}
+
+func (s *Server) reorderKeys(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, _, err := s.requireSession(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	if err := s.Auth.ReorderKeys(sess, in.IDs); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+// removeKey needs a fresh session; the page signs in again first. When the
+// key being removed is the one this session signed in with, the session
+// ends and so does the cookie.
+func (s *Server) removeKey(w http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, _, err := s.requireSession(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		ID string `json:"id"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	signedOut, err := s.Auth.RemoveKey(sess, in.ID)
+	if err != nil {
+		return nil, err
+	}
+	if signedOut {
+		clearSessionCookie(w)
+	}
+	return map[string]any{"ok": true, "signedOut": signedOut}, nil
+}
+
+func clearSessionCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: "", Path: "/", MaxAge: -1, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+}
+
 func (s *Server) logout(w http.ResponseWriter, r *http.Request, _ []byte) (any, error) {
 	if c, err := r.Cookie(SessionCookie); err == nil {
 		s.Auth.Logout(c.Value)
 	}
-	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: "", Path: "/", MaxAge: -1, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	clearSessionCookie(w)
 	return map[string]any{"ok": true}, nil
 }
 

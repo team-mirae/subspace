@@ -250,7 +250,9 @@ user        id, username (unique, immutable), display_name,
             enroll_tranches[]          -- tranches this user may enroll nodes into
             created_at
 credential  id, user_id (NOT NULL), rp_id, credential_id, cose_alg, pq (bool, derived from cose_alg),
-            public_key (COSE), aaguid, sign_count, nickname, created_at, last_used_at
+            public_key (COSE), aaguid, sign_count, nickname, status(active|retired|removed),
+            position (account-page order), created_at, last_used_at
+            -- removed keys keep their row so audit records and node key records still resolve
             -- rp_id stored per credential so a dual-RP migration window is possible (§0)
             -- cose_alg stored per credential so PQ algorithms can be added without a schema change
 session     id, user_id, credential_id, auth_class(classical|pq), issued_at, expires_at
@@ -318,6 +320,7 @@ audit       append-only: who, credential_id, auth_class, action, target, before/
 - **Adding users:** `hyperspace user add <username>` makes a one-time registration link. The user registers their key, and the account becomes active.
 - **Enrolling a node:** `subspace up --tranche <t>` shows a short device code and a URL. The user signs in with their key in any browser and confirms the code and the tranche. The node is enrolled **owned by that user, in that tranche**, but only if the tranche is in the user's `enroll_tranches`. `subspace` learns `control_host` from `--server` on first run, and the coordinator keeps it up to date after that.
 - **Step-up for admin actions:** `hyperspace` commands that change users, tranches, pinholes, routes, policy, the CAs or ownership need a fresh key assertion (≤ 5 minutes old), even from an already signed-in admin session.
+- **Managing keys:** on the account page a user can add a key (fresh session), rename a key (nickname up to 64 characters, no control characters; empty clears it), reorder their keys, and remove a key (fresh session). Removing marks the key `removed` for good: it can't sign in, sessions it signed in end, and it is labelled "(removed)" wherever it appears. The last key that can still sign in can't be removed.
 - **Optional `require_touch` on SSH policy:** issuing an SSH cert for a sensitive target needs a live key touch, not just the node's identity.
 - **Sign-in for zeropoint routes:** `user` and `mesh` routes (§3e) send the browser here, and the sign-in page returns a short-lived signed assertion to the route.
 

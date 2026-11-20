@@ -62,29 +62,7 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 	m.DNS = append(m.DNS, api.DNSRecord{Name: m.Self.FQDN, Addr: self.MeshIP4})
 	zones := map[string]bool{st.Name + "." + c.Deploy.MeshDomain: true}
 
-	// Revoked: every certificate of a node that isn't active (its node and
-	// service certificates), and certificates retired before expiry
-	// (issued for an owner or tranche a node no longer has).
-	for _, n := range snap.Nodes {
-		live := func(c model.IssuedCert) bool { return now.Before(c.NotAfter) }
-		if !snap.Active(&n) {
-			if n.CertSerial != "" {
-				m.RevokedSerials = append(m.RevokedSerials, n.CertSerial)
-			}
-			for _, c := range n.ServiceCerts {
-				if live(c) {
-					m.RevokedSerials = append(m.RevokedSerials, c.Serial)
-				}
-			}
-		}
-		for _, c := range n.RevokedCerts {
-			if live(c) {
-				m.RevokedSerials = append(m.RevokedSerials, c.Serial)
-			}
-		}
-	}
-	sort.Strings(m.RevokedSerials)
-	m.RevokedSerials = slices.Compact(m.RevokedSerials)
+	m.RevokedSerials = revokedSerials(snap, now)
 
 	if !snap.Active(&self) {
 		m.Quarantined = true
@@ -294,4 +272,33 @@ func withSSHPort(g policy.PortSet, port uint16) policy.PortSet {
 	var p policy.PortSet
 	p.Add(model.PortRange{Proto: "tcp", From: port, To: port})
 	return g.Union(p)
+}
+
+// revokedSerials lists every certificate to reject (hex serials): all
+// certificates of a node that isn't active (its node and service
+// certificates), and certificates retired before expiry (issued for an
+// owner or tranche a node no longer has). Nodes, zeropoint and relays all
+// get this list (network map, gate config, relay sync).
+func revokedSerials(snap *policy.Snapshot, now time.Time) []string {
+	var out []string
+	for _, n := range snap.Nodes {
+		live := func(c model.IssuedCert) bool { return now.Before(c.NotAfter) }
+		if !snap.Active(&n) {
+			if n.CertSerial != "" {
+				out = append(out, n.CertSerial)
+			}
+			for _, c := range n.ServiceCerts {
+				if live(c) {
+					out = append(out, c.Serial)
+				}
+			}
+		}
+		for _, c := range n.RevokedCerts {
+			if live(c) {
+				out = append(out, c.Serial)
+			}
+		}
+	}
+	sort.Strings(out)
+	return slices.Compact(out)
 }

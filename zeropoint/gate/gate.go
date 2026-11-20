@@ -60,6 +60,7 @@ type Gate struct {
 
 	mu      sync.RWMutex
 	cfg     *api.GateConfig
+	rev     api.RevokedSet    // revoked certificate serials, from cfg
 	routes  map[string]*route // by host
 	jtis    map[string]time.Time
 	limiter limiter
@@ -112,9 +113,16 @@ func (g *Gate) Refresh(ctx context.Context) error {
 		routes[strings.ToLower(r.Host)] = rt
 	}
 	g.mu.Lock()
-	g.cfg, g.routes = cfg, routes
+	g.cfg, g.routes, g.rev = cfg, routes, api.NewRevokedSet(cfg.RevokedSerials)
 	g.mu.Unlock()
 	return nil
+}
+
+// revoked returns the current revoked-certificate set.
+func (g *Gate) revoked() api.RevokedSet {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.rev
 }
 
 // Run refreshes every interval until ctx is done.
@@ -180,6 +188,9 @@ func (g *Gate) newProxy(rt *route, roots *x509.CertPool) *httputil.ReverseProxy 
 				}
 				if _, err := certs[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter}); err != nil {
 					return err
+				}
+				if g.revoked().Has(certs[0]) {
+					return errors.New("upstream certificate is revoked")
 				}
 				for _, n := range certs[0].DNSNames {
 					if n == rt.TargetFQDN || strings.HasSuffix(n, "."+rt.TargetFQDN) {

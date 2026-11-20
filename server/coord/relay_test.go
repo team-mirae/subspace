@@ -398,3 +398,25 @@ func TestObservedEndpoints(t *testing.T) {
 		t.Fatalf("node list: %s %s", out.Output, out.Error)
 	}
 }
+
+// Revoked certificates reach relays (relay sync) as they reach nodes (map):
+// quarantining a node revokes its certificate everywhere.
+func TestRevokedSerialsShared(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	vps := w.enroll("vps", "cloud")
+	aws := w.enrollRelay("aws")
+	serial := w.nodeRow(vps.result.NodeID).CertSerial
+	if serial == "" {
+		t.Fatal("no serial recorded")
+	}
+	w.setNodeStatus(vps.result.NodeID, model.NodeQuarantined)
+	resp, code := w.relaySync(aws, api.RelaySyncRequest{})
+	if code != 200 || !slices.Contains(resp.RevokedSerials, serial) {
+		t.Fatalf("relay sync revocations: %d %v", code, resp.RevokedSerials)
+	}
+	m, _ := w.sync(mac, 0)
+	if !slices.Contains(m.RevokedSerials, serial) {
+		t.Fatalf("map revocations: %v", m.RevokedSerials)
+	}
+}

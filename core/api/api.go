@@ -282,7 +282,10 @@ type RelaySyncRequest struct {
 type RelaySyncResponse struct {
 	TicketKey []byte   `json:"ticket_key"` // Ed25519 public key tickets are signed with
 	Denylist  [][]byte `json:"denylist"`   // WireGuard keys of quarantined/disabled/suspended nodes
-	Enabled   bool     `json:"enabled"`
+	// RevokedSerials: node certificates (hex serials) to refuse at TLS
+	// registration, as in the network map.
+	RevokedSerials []string `json:"revoked_serials,omitempty"`
+	Enabled        bool     `json:"enabled"`
 	// Version of this configuration (ticket key, denylist, enabled): it
 	// grows whenever any of them changes, never 0. Send it back as
 	// KnownVersion.
@@ -480,6 +483,26 @@ type GateConfig struct {
 	AssertionKey []byte      `json:"assertion_key"` // Ed25519 public key
 	MeshRoot     []byte      `json:"mesh_root"`     // DER
 	Routes       []GateRoute `json:"routes"`
+	// RevokedSerials are certificate serials (hex) upstreams must not
+	// present, as in the network map.
+	RevokedSerials []string `json:"revoked_serials,omitempty"`
+}
+
+// RevokedSet indexes revoked serials (hex, as the coordinator lists them).
+type RevokedSet map[string]bool
+
+// NewRevokedSet builds a set from a list of hex serials.
+func NewRevokedSet(serials []string) RevokedSet {
+	s := RevokedSet{}
+	for _, x := range serials {
+		s[strings.ToLower(x)] = true
+	}
+	return s
+}
+
+// Has reports whether the certificate is revoked.
+func (s RevokedSet) Has(c *x509.Certificate) bool {
+	return c != nil && c.SerialNumber != nil && s[c.SerialNumber.Text(16)]
 }
 
 // Assertion is what the coordinator signs after a user signs in for a

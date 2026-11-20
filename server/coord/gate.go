@@ -69,7 +69,8 @@ func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		ver, _, _ := c.version()
 		cfg = api.GateConfig{Version: ver, Issued: now, LeaseExpires: now.Add(GateLease), GateDomain: c.Deploy.GateDomain,
-			SignInURL: c.Origin + "/zp/authorize", AssertionKey: key.Public().(ed25519.PublicKey), MeshRoot: root.Raw, Routes: []api.GateRoute{}}
+			SignInURL: c.Origin + "/zp/authorize", AssertionKey: key.Public().(ed25519.PublicKey), MeshRoot: root.Raw, Routes: []api.GateRoute{},
+			RevokedSerials: revokedSerials(snap, now)}
 		for _, rt := range store.List(v, db.Routes) {
 			if rt.Status != model.RouteActive || !now.Before(rt.ReviewAt) {
 				continue

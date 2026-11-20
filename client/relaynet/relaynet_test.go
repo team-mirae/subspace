@@ -59,19 +59,21 @@ func (ca *testCA) leaf(t *testing.T, name string) *tls.Certificate {
 // registration wins and the previous connection is closed.
 type fakeRelay struct {
 	ln   net.Listener
+	cert *tls.Certificate
 	mu   sync.Mutex
 	cur  net.Conn
 	regs []string // ticket payloads, in order
 }
 
 func startFakeRelay(t *testing.T, ca *testCA) *fakeRelay {
-	cfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{*ca.leaf(t, "r.relay.test")},
+	leaf := ca.leaf(t, "r.relay.test")
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{*leaf},
 		ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: ca.pool}
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeRelay{ln: ln}
+	f := &fakeRelay{ln: ln, cert: leaf}
 	t.Cleanup(func() { ln.Close() })
 	go func() {
 		for {
@@ -165,5 +167,32 @@ func TestNewTicketsKeepRelayUsable(t *testing.T) {
 	}
 	if st := m.States(); len(st) != 1 || !st[0].Registered || st[0].Error != "" {
 		t.Fatalf("state %+v", st)
+	}
+}
+
+// A relay whose certificate the map lists as revoked is refused.
+func TestRevokedRelayRefused(t *testing.T) {
+	ca := newTestCA(t)
+	fr := startFakeRelay(t, ca)
+	node := ca.leaf(t, "n1.core.test")
+	var revoked api.RevokedSet
+	m, err := New(Config{Cert: func() (*tls.Certificate, error) { return node, nil }, Roots: ca.pool,
+		Revoked: func() api.RevokedSet { return revoked }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	relayCert, _ := x509.ParseCertificate(fr.cert.Certificate[0])
+	revoked = api.NewRevokedSet([]string{relayCert.SerialNumber.Text(16)})
+	port := uint16(fr.ln.Addr().(*net.TCPAddr).Port)
+	relays := []api.Relay{{Name: "r", Identity: "r.relay.test", Endpoints: []api.RelayEndpoint{{Transport: "tls", Host: "127.0.0.1", Port: port}}}}
+	m.Update(relays, &api.SignedTickets{Payload: []byte("map-1")})
+	time.Sleep(500 * time.Millisecond)
+	var dst Key
+	if len(m.Usable(dst)) != 0 || len(fr.registrations()) != 0 {
+		t.Fatal("registered with a revoked relay")
+	}
+	if st := m.States(); len(st) != 1 || st[0].Error == "" {
+		t.Fatalf("no error reported: %+v", st)
 	}
 }

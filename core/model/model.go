@@ -262,7 +262,13 @@ type Tranche struct {
 	Routable bool   `json:"routable"`
 	// Gate marks a zeropoint tranche (spec §3e): exposed, never routable,
 	// relays nothing, and its nodes don't talk to each other.
-	Gate        bool         `json:"gate,omitempty"`
+	Gate bool `json:"gate,omitempty"`
+	// Relay marks the built-in relay tranche (spec §3f, docs/relay.md):
+	// one per mesh, named "relay", lowest trust, exposed, never routable.
+	// Its nodes are relays, not mesh peers: no subnet, no mesh address, no
+	// WireGuard peers, no DNS records, no SSH CAs, and no flow, pinhole or
+	// route may involve them.
+	Relay       bool         `json:"relay,omitempty"`
 	Description string       `json:"description,omitempty"`
 	Subnet4     netip.Prefix `json:"subnet4"`
 	Subnet6     netip.Prefix `json:"subnet6,omitzero"`
@@ -274,6 +280,17 @@ type Tranche struct {
 
 // Validate checks the tranche on its own.
 func (t *Tranche) Validate() error {
+	if t.Relay {
+		switch {
+		case t.Name != RelayTrancheName:
+			return fmt.Errorf("the relay tranche must be named %q", RelayTrancheName)
+		case !t.Exposed || t.Routable || t.Gate:
+			return errors.New("the relay tranche is exposed, never routable, and not a gate")
+		case t.Subnet4.IsValid() || t.Subnet6.IsValid():
+			return errors.New("the relay tranche has no mesh subnet")
+		}
+		return nil
+	}
 	if err := validate.Label(t.Name); err != nil {
 		return fmt.Errorf("tranche %w", err)
 	}
@@ -549,4 +566,58 @@ func noDuplicates(field string, l []string) error {
 		seen[v] = true
 	}
 	return nil
+}
+
+// RelayTrancheName is the built-in relay tranche's name (a reserved label,
+// so no user tranche can take it).
+const RelayTrancheName = "relay"
+
+// Relay status values.
+const (
+	RelayActive   = "active"
+	RelayDisabled = "disabled"
+)
+
+// Relay is a relay node's configuration (docs/relay.md). The node itself
+// (identity, owner svc-relay) is a Node in the relay tranche.
+type Relay struct {
+	NodeID    string          `json:"node_id"`
+	Priority  uint32          `json:"priority"` // lower is tried first
+	Endpoints []RelayEndpoint `json:"endpoints"`
+	// Serves limits which tranches' nodes may use this relay (tranche ids);
+	// empty means all. A relay sees who talks to whom, so keep it away from
+	// tranches whose metadata it shouldn't learn.
+	Serves    []string  `json:"serves,omitempty"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// RelayEndpoint is a relay listener. Host must be a name under the
+// deployment's relay_domain or an IP literal (validate.RelayHost).
+type RelayEndpoint struct {
+	Transport string `json:"transport"` // udp | tls
+	Host      string `json:"host"`
+	Port      uint16 `json:"port"`
+}
+
+// Validate checks the relay record on its own (the host-name rule needs the
+// deployment and is checked with validate.RelayHost).
+func (r *Relay) Validate() error {
+	if r.NodeID == "" {
+		return errors.New("a relay needs its node")
+	}
+	switch r.Status {
+	case RelayActive, RelayDisabled:
+	default:
+		return fmt.Errorf("status %q: want active or disabled", r.Status)
+	}
+	if len(r.Endpoints) == 0 {
+		return errors.New("a relay needs at least one endpoint")
+	}
+	for _, e := range r.Endpoints {
+		if (e.Transport != "udp" && e.Transport != "tls") || e.Host == "" || e.Port == 0 {
+			return fmt.Errorf("endpoint %+v: want transport udp|tls, a host and a port", e)
+		}
+	}
+	return noDuplicates("serves", r.Serves)
 }

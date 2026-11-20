@@ -183,23 +183,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // ---- pages ----
 
 type pageData struct {
-	Title      string
-	User       *model.User
-	Keys       []model.Credential
-	SignIns    []signIn
-	Devices    []device
-	Sunset     auth.SunsetStatus
-	WarnPQ     int // 90/30/7/1 or 0
-	Token      string
-	Username   string
-	Error      string
-	Fresh      bool
-	Next       string
-	SSH        *coord.SSHApprovalInfo
-	PostURL    string
-	PostTok    string
-	PostState  string
-	PostReturn string
+	Fingerprint string // coordinator fingerprint (device approval page)
+	Title       string
+	User        *model.User
+	Keys        []model.Credential
+	SignIns     []signIn
+	Devices     []device
+	Sunset      auth.SunsetStatus
+	WarnPQ      int // 90/30/7/1 or 0
+	Token       string
+	Username    string
+	Error       string
+	Fresh       bool
+	Next        string
+	SSH         *coord.SSHApprovalInfo
+	PostURL     string
+	PostTok     string
+	PostState   string
+	PostReturn  string
 }
 
 // signIn is one sign-in on the account page: when, and with which key.
@@ -597,7 +598,7 @@ func (s *Server) devicePage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/?next="+url.QueryEscape("/device"), http.StatusSeeOther)
 		return
 	}
-	s.render(w, "device.html", pageData{Title: "Enroll a device", User: &u, Sunset: s.Auth.SunsetStatus()}, http.StatusOK)
+	s.render(w, "device.html", pageData{Title: "Enroll a device", User: &u, Sunset: s.Auth.SunsetStatus(), Fingerprint: s.Coord.Fingerprint()}, http.StatusOK)
 }
 
 // deviceLookup shows what a typed code would enroll, and whether the

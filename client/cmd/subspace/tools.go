@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/team-mirae/subspace/client/daemon"
@@ -153,6 +154,9 @@ func cmdDoctor(args []string) error {
 		}
 		if sup.NFTables {
 			ok("nf_tables available")
+		} else if sup.WireGuard && os.Geteuid() != 0 && errors.Is(sup.NFTablesErr, syscall.EPERM) {
+			// Reading nf_tables needs CAP_NET_ADMIN; not a fault of the host.
+			warn("nf_tables not checked: needs root (sudo subspace doctor)")
 		} else if sup.WireGuard {
 			bad("nf_tables unavailable (%v): the kernel datapath can't enforce policy", sup.NFTablesErr)
 		}

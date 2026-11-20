@@ -455,6 +455,7 @@ var commands = map[string]command{
 				for _, u := range store.List(v, db.Users) {
 					names[u.ID] = u.Username
 				}
+				keys := keyLabels(v)
 				all := store.List(v, store.Audit)
 				for i := len(all) - 1; i >= 0 && len(rows) < n; i-- {
 					a := all[i]
@@ -472,11 +473,11 @@ var commands = map[string]command{
 					for _, c := range a.Changes {
 						targets = append(targets, c.Table)
 					}
-					rows = append(rows, []string{a.Time.Format("2006-01-02 15:04:05"), actor, a.Action, strings.Join(targets, ",")})
+					rows = append(rows, []string{a.Time.Format("2006-01-02 15:04:05"), actor, keys.of(a.Actor.CredentialID), a.Action, strings.Join(targets, ",")})
 				}
 				return nil
 			})
-			e.table("TIME (UTC)\tACTOR\tACTION\tCHANGED", rows)
+			e.table("TIME (UTC)\tACTOR\tKEY\tACTION\tCHANGED", rows)
 			return nil
 		},
 	},
@@ -750,14 +751,20 @@ func cmdNodeList(e *env, _ *flag.FlagSet, _ []string) error {
 	now := e.c.Now()
 	var rows [][]string
 	e.c.Store.View(func(v *store.View) error {
+		keys := keyLabels(v)
 		for _, n := range store.List(v, db.Nodes) {
 			t, _ := store.Get(v, db.Tranches, n.TrancheID)
 			u, _ := store.Get(v, db.Users, n.OwnerUserID)
-			rows = append(rows, []string{n.Name, t.Name, n.MeshIP4.String(), u.Username, n.Status, n.OS + "/" + n.Arch, ago(seen[n.ID], now), n.KeyExpiresAt.Format("2006-01-02")})
+			last := keys.of(n.LastCredentialID)
+			if last != "-" {
+				last += " " + ago(n.LastCredentialAt, now)
+			}
+			rows = append(rows, []string{n.Name, t.Name, n.MeshIP4.String(), u.Username, n.Status, n.OS + "/" + n.Arch, ago(seen[n.ID], now), n.KeyExpiresAt.Format("2006-01-02"),
+				keys.of(n.EnrollCredentialID), last})
 		}
 		return nil
 	})
-	e.table("NODE\tTRANCHE\tADDRESS\tOWNER\tSTATUS\tOS\tLAST SEEN\tKEYS EXPIRE", rows)
+	e.table("NODE\tTRANCHE\tADDRESS\tOWNER\tSTATUS\tOS\tLAST SEEN\tKEYS EXPIRE\tENROLLED WITH\tLAST KEY", rows)
 	return nil
 }
 
@@ -789,4 +796,28 @@ func setRoute(e *env, a []string, op string) error {
 		e.printf("route %s: %s (review by %s)\n", rt.Host, rt.Status, rt.ReviewAt.Format(time.DateOnly))
 		return store.Put(tx, db.Routes, rt)
 	})
+}
+
+// keyLabelMap names security keys by Credential.ID for host output.
+type keyLabelMap map[string]string
+
+func keyLabels(r store.Reader) keyLabelMap {
+	m := keyLabelMap{}
+	for _, c := range store.List(r, db.Credentials) {
+		m[c.ID] = c.Label()
+	}
+	return m
+}
+
+// of labels a credential id: "-" for none, "(removed) key-xxxxxx" for one
+// that no longer exists.
+func (m keyLabelMap) of(id string) string {
+	switch l, ok := m[id]; {
+	case id == "":
+		return "-"
+	case ok:
+		return l
+	default:
+		return "(removed) " + model.CredentialLabel(id, "")
+	}
 }

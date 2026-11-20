@@ -25,6 +25,8 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -44,8 +46,8 @@ func usage() {
   enroll   --server URL --name NAME [--state DIR] [--ca FILE]
            enroll this relay into the mesh's relay tranche (device code)
   serve    [--state DIR] [--udp :41900] [--tls :443]
-           run the relay (env RELAY_DAILY_CAP, RELAY_DAY_UTC_OFFSET,
-           RELAY_UDP, RELAY_TLS, RELAY_STATE)
+           run the relay (env RELAY_DAILY_CAP, RELAY_NODE_SHARE,
+           RELAY_DAY_UTC_OFFSET, RELAY_UDP, RELAY_TLS, RELAY_STATE)
   status   [--state DIR] [--json]
            cap usage, registrations, ticket key, last coordinator sync
   install  [--bin /usr/local/bin/relay] (Linux, root)
@@ -200,6 +202,10 @@ func runServe(parent context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("RELAY_DAILY_CAP: %w", err)
 	}
+	share, err := parseShare(envOr("RELAY_NODE_SHARE", "25%"))
+	if err != nil {
+		return fmt.Errorf("RELAY_NODE_SHARE: %w", err)
+	}
 	offStr := envOr("RELAY_DAY_UTC_OFFSET", "+09:00")
 	offset, err := engine.ParseOffset(offStr)
 	if err != nil {
@@ -230,7 +236,7 @@ func runServe(parent context.Context, args []string) error {
 	}
 	var current atomic.Pointer[tls.Certificate]
 	current.Store(cert)
-	r := engine.New(engine.Options{Cert: cert, Roots: roots, Cap: capBytes, DayOffset: offset, Usage: usage, Config: cfg,
+	r := engine.New(engine.Options{Cert: cert, Roots: roots, Cap: capBytes, NodeShare: share, DayOffset: offset, Usage: usage, Config: cfg,
 		SaveUsage: func(u state.Usage) error { return state.Save(*dir, state.UsageFile, u) }, Log: log})
 	// Enrolled: the coordinator is authenticated by the pinned mesh root
 	// only (finding #11); id.CAFile was for first contact.
@@ -482,4 +488,19 @@ func human(b uint64) string {
 		return fmt.Sprintf("%.1f kB", float64(b)/1e3)
 	}
 	return fmt.Sprintf("%d B", b)
+}
+
+// parseShare parses RELAY_NODE_SHARE, the part of the daily cap one node
+// may use: a percentage ("25%", "100%") or a fraction ("0.25").
+func parseShare(s string) (float64, error) {
+	s = strings.TrimSpace(s)
+	pct := strings.HasSuffix(s, "%")
+	f, err := strconv.ParseFloat(strings.TrimSuffix(s, "%"), 64)
+	if pct {
+		f /= 100
+	}
+	if err != nil || f <= 0 || f > 1 {
+		return 0, fmt.Errorf("bad share %q (want e.g. 25%% or 0.25)", s)
+	}
+	return f, nil
 }

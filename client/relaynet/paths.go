@@ -252,6 +252,18 @@ func (p *Paths) RelayFor(peer Key) (string, bool) {
 	return us[0], true
 }
 
+// Has reports whether peer is a current peer (in the last SetPeers). Relay
+// deliveries and punch probes from other keys are dropped.
+func (p *Paths) Has(peer Key) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.peers[peer]
+	return ok
+}
+
 // DeliverFrom is the source address a datagram relayed from peer is given
 // in the userspace datapath: normally its virtual address, but its punched
 // address once we moved it there. WireGuard roams to the source of every

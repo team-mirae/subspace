@@ -99,6 +99,7 @@ type Config struct {
 	TicketKey      []byte    `json:"ticket_key,omitempty"`
 	TicketKeySince time.Time `json:"ticket_key_since,omitzero"` // when this key was first seen
 	Denylist       [][]byte  `json:"denylist,omitempty"`
+	RevokedSerials []string  `json:"revoked_serials,omitempty"` // node certificates refused
 	Enabled        bool      `json:"enabled"`
 	SyncedAt       time.Time `json:"synced_at,omitzero"`
 }

@@ -245,7 +245,7 @@ func (d *Daemon) newSession() (*session, error) {
 	var sock *relaynet.Sock
 	dp, err := datapath.Open(datapath.Options{Port: d.cfg.Port, Private: d.st.WGKey(), ForceUserspace: d.cfg.ForceUserspace, Log: d.log,
 		WrapConn: func(u *net.UDPConn) wgdev.PacketConn {
-			sock = relaynet.NewSock(u, self)
+			sock = relaynet.NewSock(u, d.st.WGKey())
 			return sock
 		}})
 	if err != nil {
@@ -1170,7 +1170,10 @@ func (s *session) setupRelays(sock *relaynet.Sock, self relaynet.Key) error {
 			case relayproto.ChannelPQ:
 				s.pq.Inject(payload, s.paths.Virtual(src, relaynet.VirtualPQPort))
 			}
-		}}
+		},
+		// Only current peers (findings #19): the relay can't make us open
+		// sockets or virtual addresses for arbitrary keys.
+		IsPeer: func(src [relayproto.KeyLen]byte) bool { return s.paths.Has(src) }}
 	if sock != nil {
 		cfg.SendUDP = sock.SendUDP
 	}

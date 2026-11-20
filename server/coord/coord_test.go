@@ -47,11 +47,16 @@ type world struct {
 	c                 *coord.Coordinator
 	srv               *httptest.Server
 	alice             model.User
-	key               *webauthntest.Key
+	key, adminKey     *webauthntest.Key
 	core, cloud, edge model.Tranche
 }
 
-func setup(t *testing.T) *world {
+func setup(t *testing.T) *world { t.Helper(); return setupWith(t, true) }
+
+// setupWith builds a coordinator as hyperspace init does; relay=false
+// leaves out the relay tranche and ticket key, as on a store from before
+// milestone 8.
+func setupWith(t *testing.T, relay bool) *world {
 	t.Helper()
 	s, _, err := store.Open(t.TempDir(), db.Schema, store.Options{})
 	if err != nil {
@@ -75,6 +80,11 @@ func setup(t *testing.T) *world {
 	a := auth.New(s, &webauthn.Config{RPID: rp, Origin: "https://" + rp, RequireUV: true}, he, "https://"+rp)
 	c := coord.New(s, a, authority, kek, d, "https://"+rp, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	w := &world{t: t, c: c}
+	if relay {
+		if err := c.EnsureRelay(host); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, spec := range []coord.TrancheSpec{{Name: "core", Level: 0}, {Name: "cloud", Level: 1, Routable: true}, {Name: "edge", Level: 2, Exposed: true, Routable: true}} {
 		tr, err := c.AddTranche(host, spec)
 		if err != nil {
@@ -94,17 +104,7 @@ func setup(t *testing.T) *world {
 	s.Update(host, "user.add", func(tx *store.Tx) error { return store.Insert(tx, db.Users, w.alice) })
 
 	// Alice registers a security key.
-	w.key = webauthntest.New(rp, "https://"+rp, false)
-	link, _, _ := a.NewRegistrationLink(host, "alice", 0)
-	tok := link[strings.LastIndex(link, "/")+1:]
-	id, opts, _ := a.BeginRegistration(tok)
-	cd, ao := w.key.Create(unb64(opts.Challenge), unb64(opts.User.ID))
-	var rr auth.RegistrationResponse
-	rr.RawID, rr.Type = b64(w.key.CredentialID), "public-key"
-	rr.Response.ClientDataJSON, rr.Response.AttestationObject = b64(cd), b64(ao)
-	if _, err := a.FinishRegistration(tok, id, rr, "k"); err != nil {
-		t.Fatal(err)
-	}
+	w.key = w.registerKey("alice")
 
 	mux := http.NewServeMux()
 	c.Register(mux)
@@ -122,12 +122,36 @@ func unb64(s string) []byte {
 	return b
 }
 
+// registerKey registers a new security key for a user.
+func (w *world) registerKey(username string) *webauthntest.Key {
+	w.t.Helper()
+	a := w.c.Auth
+	key := webauthntest.New(rp, "https://"+rp, false)
+	link, _, err := a.NewRegistrationLink(host, username, 0)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	tok := link[strings.LastIndex(link, "/")+1:]
+	id, opts, _ := a.BeginRegistration(tok)
+	cd, ao := key.Create(unb64(opts.Challenge), unb64(opts.User.ID))
+	var rr auth.RegistrationResponse
+	rr.RawID, rr.Type = b64(key.CredentialID), "public-key"
+	rr.Response.ClientDataJSON, rr.Response.AttestationObject = b64(cd), b64(ao)
+	if _, err := a.FinishRegistration(tok, id, rr, "k"); err != nil {
+		w.t.Fatal(err)
+	}
+	return key
+}
+
 // session signs alice in (a fresh session, as on the approval page).
-func (w *world) session() (model.Session, model.User) {
-	id, opts, _ := w.c.Auth.BeginLogin("alice")
-	cd, ad, sig := w.key.Get(unb64(opts.Challenge))
+func (w *world) session() (model.Session, model.User) { return w.sessionAs("alice", w.key) }
+
+func (w *world) sessionAs(username string, key *webauthntest.Key) (model.Session, model.User) {
+	w.t.Helper()
+	id, opts, _ := w.c.Auth.BeginLogin(username)
+	cd, ad, sig := key.Get(unb64(opts.Challenge))
 	var r auth.AssertionResponse
-	r.RawID, r.Type = b64(w.key.CredentialID), "public-key"
+	r.RawID, r.Type = b64(key.CredentialID), "public-key"
 	r.Response.ClientDataJSON, r.Response.AuthenticatorData, r.Response.Signature = b64(cd), b64(ad), b64(sig)
 	_, sess, u, err := w.c.Auth.FinishLogin(id, r)
 	if err != nil {
@@ -143,8 +167,19 @@ type node struct {
 	client *http.Client
 }
 
-// enroll runs the whole device flow for a node and returns an mTLS client.
+// enroll runs the whole device flow for a node (approved by alice) and
+// returns an mTLS client.
 func (w *world) enroll(name, tranche string) *node {
+	w.t.Helper()
+	return w.enrollWith(name, tranche, func(code string) error {
+		sess, u := w.session()
+		_, err := w.c.ApproveEnrollment(sess, u, code)
+		return err
+	})
+}
+
+// enrollWith is enroll with a custom approval step.
+func (w *world) enrollWith(name, tranche string, approve func(userCode string) error) *node {
 	w.t.Helper()
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
@@ -152,6 +187,9 @@ func (w *world) enroll(name, tranche string) *node {
 	rand.Read(wg)
 	req := api.EnrollStart{Name: name, Tranche: tranche, OS: "linux", Arch: "arm64", WGPublicKey: wg,
 		MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}
+	if tranche == model.RelayTrancheName {
+		req.Datapath = "relay" // as the relay binary sends it
+	}
 	h := sha256.Sum256(req.SigningBytes())
 	req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
 
@@ -166,8 +204,7 @@ func (w *world) enroll(name, tranche string) *node {
 	if info, ok := w.c.LookupEnrollment(strings.ToLower(strings.ReplaceAll(start.UserCode, "-", ""))); !ok || info.Name != name {
 		w.t.Fatal("lookup by user code failed")
 	}
-	sess, u := w.session()
-	if _, err := w.c.ApproveEnrollment(sess, u, start.UserCode); err != nil {
+	if err := approve(start.UserCode); err != nil {
 		w.t.Fatal(err)
 	}
 	var res api.EnrollResult
@@ -467,7 +504,7 @@ func TestRotation(t *testing.T) {
 	w := setup(t)
 	w.c.Now = func() time.Time { return time.Now().Add(ca.IntermediateLifetime - ca.RotateBefore + time.Hour) }
 	r, err := w.c.RotateIntermediates(host)
-	if err != nil || len(r) != 3 {
+	if err != nil || len(r) != 4 { // core, cloud, edge and relay
 		t.Fatalf("rotated %v: %v", r, err)
 	}
 	if r, _ := w.c.RotateIntermediates(host); len(r) != 0 {

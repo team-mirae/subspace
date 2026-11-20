@@ -261,6 +261,12 @@ type RelaySyncRequest struct {
 	CapReached    uint64 `json:"cap_reached_total"`
 	Registrations int    `json:"registrations"`
 	Version       string `json:"version"`
+	// KnownVersion is the RelaySyncResponse.Version the relay last applied
+	// (0: none yet). Like node sync, the coordinator answers at once when
+	// its configuration for this relay is at another version, and otherwise
+	// holds the request until it changes, answering 204 (unchanged) when the
+	// long-poll times out.
+	KnownVersion uint64 `json:"known_version"`
 }
 
 // RelaySyncResponse configures a relay.
@@ -268,6 +274,10 @@ type RelaySyncResponse struct {
 	TicketKey []byte   `json:"ticket_key"` // Ed25519 public key tickets are signed with
 	Denylist  [][]byte `json:"denylist"`   // WireGuard keys of quarantined/disabled/suspended nodes
 	Enabled   bool     `json:"enabled"`
+	// Version of this configuration (ticket key, denylist, enabled): it
+	// grows whenever any of them changes, never 0. Send it back as
+	// KnownVersion.
+	Version uint64 `json:"version"`
 }
 
 // Self describes the receiving node.

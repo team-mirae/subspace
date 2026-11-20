@@ -221,13 +221,17 @@ var commands = map[string]command{
 			for _, t := range ts {
 				n := len(store.Filter(v, db.Nodes, func(n *model.Node) bool { return n.TrancheID == t.ID }))
 				var flags []string
-				for f, on := range map[string]bool{"exposed": t.Exposed, "routable": t.Routable, "gate": t.Gate} {
+				for f, on := range map[string]bool{"exposed": t.Exposed, "routable": t.Routable, "gate": t.Gate, "relay": t.Relay} {
 					if on {
 						flags = append(flags, f)
 					}
 				}
 				slices.Sort(flags)
-				rows = append(rows, []string{t.Name, fmt.Sprint(t.Level), t.Subnet4.String(), strings.Join(flags, ","), fmt.Sprint(n), exp[t.ID].Format("2006-01-02")})
+				sub := "-" // the relay tranche has no subnet
+				if t.Subnet4.IsValid() {
+					sub = t.Subnet4.String()
+				}
+				rows = append(rows, []string{t.Name, fmt.Sprint(t.Level), sub, strings.Join(flags, ","), fmt.Sprint(n), exp[t.ID].Format("2006-01-02")})
 			}
 			return nil
 		})
@@ -250,6 +254,16 @@ var commands = map[string]command{
 				return err
 			}
 			e.printf("deleted %s\n", n.Name)
+			if _, ok := store.Get(tx, db.Relays, n.ID); ok {
+				if err := store.Delete(tx, db.Relays, n.ID); err != nil {
+					return err
+				}
+			}
+			if _, ok := store.Get(tx, db.RelayUsage, n.ID); ok {
+				if err := store.Delete(tx, db.RelayUsage, n.ID); err != nil {
+					return err
+				}
+			}
 			return store.Delete(tx, db.Nodes, n.ID)
 		})
 	}},
@@ -786,10 +800,12 @@ func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {
 
 func cmdNodeList(e *env, _ *flag.FlagSet, _ []string) error {
 	seen := e.c.LastSeen()
+	nat := e.c.NAT()
 	now := e.c.Now()
 	var rows [][]string
 	e.c.Store.View(func(v *store.View) error {
 		keys := keyLabels(v)
+		relaySeen := e.c.RelayUsages(v)
 		for _, n := range store.List(v, db.Nodes) {
 			t, _ := store.Get(v, db.Tranches, n.TrancheID)
 			u, _ := store.Get(v, db.Users, n.OwnerUserID)
@@ -797,12 +813,22 @@ func cmdNodeList(e *env, _ *flag.FlagSet, _ []string) error {
 			if last != "-" {
 				last += " " + ago(n.LastCredentialAt, now)
 			}
-			rows = append(rows, []string{n.Name, t.Name, n.MeshIP4.String(), u.Username, n.Status, n.OS + "/" + n.Arch, ago(seen[n.ID], now), n.KeyExpiresAt.Format("2006-01-02"),
+			addr, natType, lastSeen := "-", "-", seen[n.ID]
+			if n.MeshIP4.IsValid() {
+				addr = n.MeshIP4.String()
+			}
+			if ni := nat[n.ID]; ni.NAT != "" {
+				natType = ni.NAT
+			}
+			if t.Relay {
+				lastSeen = relaySeen[n.ID].LastSeen
+			}
+			rows = append(rows, []string{n.Name, t.Name, addr, u.Username, n.Status, n.OS + "/" + n.Arch, natType, ago(lastSeen, now), n.KeyExpiresAt.Format("2006-01-02"),
 				keys.of(n.EnrollCredentialID), last})
 		}
 		return nil
 	})
-	e.table("NODE\tTRANCHE\tADDRESS\tOWNER\tSTATUS\tOS\tLAST SEEN\tKEYS EXPIRE\tENROLLED WITH\tLAST KEY", rows)
+	e.table("NODE\tTRANCHE\tADDRESS\tOWNER\tSTATUS\tOS\tNAT\tLAST SEEN\tKEYS EXPIRE\tENROLLED WITH\tLAST KEY", rows)
 	return nil
 }
 

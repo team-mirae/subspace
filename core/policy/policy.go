@@ -113,8 +113,8 @@ type Snapshot struct {
 // Decision explains one evaluation.
 type Decision struct {
 	Allow bool
-	// Step is where evaluation ended: "inactive", "ceiling", "owner-scope",
-	// "restriction" or "allowed".
+	// Step is where evaluation ended: "inactive", "relay", "ceiling",
+	// "owner-scope", "restriction" or "allowed".
 	Step   string
 	Reason string
 }
@@ -128,6 +128,13 @@ func (s *Snapshot) Active(n *model.Node) bool {
 	}
 	u, ok := s.Users[n.OwnerUserID]
 	return ok && u.Status == model.UserActive
+}
+
+// IsRelay reports whether n is in the relay tranche. Relays are not mesh
+// peers (docs/relay.md): no flow, pinhole or route ever involves them.
+func (s *Snapshot) IsRelay(n *model.Node) bool {
+	t, ok := s.Tranches[n.TrancheID]
+	return ok && t.Relay
 }
 
 func (s *Snapshot) inGroup(userID, groupID string) bool {
@@ -235,7 +242,7 @@ func (s *Snapshot) restricted(src, dst *model.Node) bool {
 
 // Grants returns every port src may open new connections to on dst.
 func (s *Snapshot) Grants(src, dst *model.Node) PortSet {
-	if src.ID == dst.ID || !s.Active(src) || !s.Active(dst) || s.restricted(src, dst) {
+	if src.ID == dst.ID || !s.Active(src) || !s.Active(dst) || s.IsRelay(src) || s.IsRelay(dst) || s.restricted(src, dst) {
 		return PortSet{}
 	}
 	pin, route := s.exceptions(src, dst)
@@ -255,6 +262,11 @@ func (s *Snapshot) Check(src, dst *model.Node, proto string, port uint16) Decisi
 	for _, n := range []*model.Node{src, dst} {
 		if !s.Active(n) {
 			return Decision{Step: "inactive", Reason: fmt.Sprintf("node %q is not active (status %s, owner suspended, or keys expired)", n.Name, n.Status)}
+		}
+	}
+	for _, n := range []*model.Node{src, dst} {
+		if s.IsRelay(n) {
+			return Decision{Step: "relay", Reason: fmt.Sprintf("node %q is a relay; relays are not mesh peers", n.Name)}
 		}
 	}
 	pin, route := s.exceptions(src, dst)

@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -197,26 +198,48 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 		}
 		t := ts[0]
 		u, _ := store.Get(tx, db.Users, user.ID)
-		if !slices.Contains(u.EnrollTranches, t.ID) {
+		owner := user.ID
+		var ip netip.Addr
+		if t.Relay {
+			// Relays (docs/relay.md): only admins approve them; they are
+			// owned by svc-relay, have no mesh address, and start disabled.
+			if !u.HasRole(model.RoleAdmin) {
+				return errors.New("only admins may approve relay enrollments")
+			}
+			svc, err := ensureRelayServiceUser(tx, t.ID)
+			if err != nil {
+				return err
+			}
+			owner = svc.ID
+		} else if !slices.Contains(u.EnrollTranches, t.ID) {
 			return fmt.Errorf("you may not enroll nodes into tranche %q; ask an admin", t.Name)
 		}
 		if len(store.Filter(tx, db.Nodes, func(n *model.Node) bool { return n.Name == req.Name })) > 0 {
 			return fmt.Errorf("a node named %q already exists; pick another name (subspace up --name)", req.Name)
 		}
-		ip, err := FreeIP4(tx, t)
-		if err != nil {
-			return err
+		if !t.Relay {
+			var err error
+			if ip, err = FreeIP4(tx, t); err != nil {
+				return err
+			}
 		}
 		now := tx.Now()
 		node = model.Node{
-			ID: db.NewID(), OwnerUserID: user.ID, TrancheID: t.ID, Name: req.Name, MeshIP4: ip,
+			ID: db.NewID(), OwnerUserID: owner, TrancheID: t.ID, Name: req.Name, MeshIP4: ip,
 			OS: req.OS, Arch: req.Arch, Datapath: req.Datapath, ClientVersion: req.ClientVersion,
 			WGPublicKey: req.WGPublicKey, MLKEMStatic: req.MLKEMStatic,
 			KeyExpiresAt: now.Add(keyLifetime(t)), Status: model.NodeActive, CreatedAt: now,
 			EnrollCredentialID: sess.CredentialID, LastCredentialID: sess.CredentialID, LastCredentialAt: now,
 		}
+		if t.Relay {
+			// Relays report datapath "relay" and throwaway WireGuard/ML-KEM
+			// keys (their WG key is still unique, and denylisting it is moot).
+			node.Datapath = ""
+		}
 		fqdn := c.FQDN(node, t)
-		chain, leaf, err := c.CA.IssueNode(api.NodeIdentity{NodeID: node.ID, OwnerID: user.ID, TrancheID: t.ID}, fqdn, pub, now)
+		// For a relay, fqdn is its identity <name>.relay.<mesh_domain>, issued
+		// by the relay intermediate.
+		chain, leaf, err := c.CA.IssueNode(api.NodeIdentity{NodeID: node.ID, OwnerID: owner, TrancheID: t.ID}, fqdn, pub, now)
 		if err != nil {
 			return err
 		}
@@ -224,7 +247,13 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 		root, _ := c.CA.Root()
 		result = api.EnrollResult{NodeID: node.ID, FQDN: fqdn, CertChain: chain, RootCA: root.Raw,
 			CoordinatorKey: c.CA.IdentityPublic(), KeyExpiresAt: node.KeyExpiresAt}
-		return store.Insert(tx, db.Nodes, node)
+		if err := store.Insert(tx, db.Nodes, node); err != nil {
+			return err
+		}
+		if t.Relay {
+			return store.Insert(tx, db.Relays, model.Relay{NodeID: node.ID, Status: model.RelayDisabled, CreatedAt: now})
+		}
+		return nil
 	})
 	if err != nil {
 		return model.Node{}, err

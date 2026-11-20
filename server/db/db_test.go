@@ -96,9 +96,6 @@ func newFixture(t *testing.T) *fixture {
 				return err
 			}
 			tr = model.Tranche{ID: NewID(), Name: name, Level: level, Exposed: exposed, Routable: routable, Gate: gate, Subnet4: sub, CreatedAt: t0}
-			if !gate {
-				tr.MayRelayFor = []string{tr.ID}
-			}
 			return store.Insert(tx, Tranches, tr)
 		})
 		return tr
@@ -182,9 +179,9 @@ func TestTranches(t *testing.T) {
 		tr.Level, tr.Routable = 0, true
 		return store.Insert(tx, Tranches, tr)
 	})
-	f.mustFail(t, "gate that relays", "relay nothing", func(tx *store.Tx) error {
+	f.mustFail(t, "routable gate", "not routable", func(tx *store.Tx) error {
 		tr := base("gate2", "10.100.0.0/16")
-		tr.Gate, tr.Exposed, tr.MayRelayFor = true, true, []string{f.core.ID}
+		tr.Gate, tr.Exposed, tr.Routable = true, true, true
 		return store.Insert(tx, Tranches, tr)
 	})
 	f.mustFail(t, "level change", "immutable", func(tx *store.Tx) error {

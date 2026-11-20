@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+// Package pqpsk is the post-quantum pre-shared-key exchange of
+// docs/spec.md §2 (Rosenpass-style PSK injection into WireGuard).
+//
+// Each node has a static ML-KEM-768 key pair, used only for authentication,
+// whose public half the coordinator distributes. Each exchange adds a fresh
+// ephemeral key pair, discarded once the PSK is derived:
+//
+//	I -> R: epk_I, ct_R = Encaps(spk_R), AEAD_k0(I's WireGuard public key)
+//	R -> I: ct_e = Encaps(epk_I), ct_I = Encaps(spk_I), confirm
+//	psk = HKDF(ss_e || ss_R || ss_I, transcript_hash)
+//
+// ss_e gives forward secrecy; ss_R and ss_I give mutual authentication; the
+// transcript binds both WireGuard keys and both static ML-KEM keys. The
+// initiator's identity travels encrypted under a key from ss_R, so a passive
+// observer can't tell which node started the exchange. The confirm tag lets
+// the initiator check the responder derived the same PSK. The traffic keys
+// never pass through the coordinator. WireGuard's ephemeral X25519 keeps the
+// classical guarantee, so the combination is hybrid.
+package pqpsk
+
+import (
+	"bytes"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/mlkem"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
+	"errors"
+
+	"github.com/team-mirae/subspace/core/crypto/chacha20poly1305"
+	"github.com/team-mirae/subspace/core/wireguard"
+)
+
+// Message types and sizes.
+const (
+	TypeInit = 1
+	TypeResp = 2
+
+	sidSize  = 8
+	ekSize   = mlkem.EncapsulationKeySize768 // 1184
+	ctSize   = mlkem.CiphertextSize768       // 1088
+	idCTSize = 32 + chacha20poly1305.Overhead
+	tagSize  = 16
+
+	InitSize = 1 + sidSize + ekSize + ctSize + idCTSize // 2329
+	RespSize = 1 + sidSize + ctSize + ctSize + tagSize  // 2201
+)
+
+const label = "subspace-pq-psk-v1"
+
+// Errors.
+var (
+	ErrMalformed   = errors.New("pqpsk: malformed message")
+	ErrUnknownPeer = errors.New("pqpsk: unknown peer")
+	ErrDecrypt     = errors.New("pqpsk: authentication failed")
+	ErrSession     = errors.New("pqpsk: response does not match a pending exchange")
+)
+
+// Static is a node's long-term identity for the exchange.
+type Static struct {
+	WG wireguard.PublicKey
+	dk *mlkem.DecapsulationKey768
+}
+
+// GenerateStatic creates a new static ML-KEM-768 key pair.
+func GenerateStatic(wg wireguard.PublicKey) (*Static, error) {
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		return nil, err
+	}
+	return &Static{WG: wg, dk: dk}, nil
+}
+
+// LoadStatic restores a static key from its 64-byte seed.
+func LoadStatic(wg wireguard.PublicKey, seed []byte) (*Static, error) {
+	dk, err := mlkem.NewDecapsulationKey768(seed)
+	if err != nil {
+		return nil, err
+	}
+	return &Static{WG: wg, dk: dk}, nil
+}
+
+// Seed returns the 64-byte seed to persist (secret).
+func (s *Static) Seed() []byte { return s.dk.Bytes() }
+
+// Public returns the static encapsulation key the coordinator publishes.
+func (s *Static) Public() []byte { return s.dk.EncapsulationKey().Bytes() }
+
+// Pending is an initiator's in-flight exchange.
+type Pending struct {
+	SessionID [sidSize]byte
+	peerWG    wireguard.PublicKey
+	peerSPK   []byte
+	esk       *mlkem.DecapsulationKey768
+	ssR       []byte
+	init      []byte
+}
+
+// PeerWG returns the responder this exchange is with.
+func (p *Pending) PeerWG() wireguard.PublicKey { return p.peerWG }
+
+// Wipe drops secret state.
+func (p *Pending) Wipe() {
+	if p.ssR != nil {
+		clear(p.ssR)
+	}
+	p.esk = nil
+}
+
+func idKey(ssR []byte, sid []byte) []byte {
+	k, err := hkdf.Key(sha256.New, ssR, sid, label+" identity", 32)
+	if err != nil {
+		panic(err)
+	}
+	return k
+}
+
+// Initiate starts an exchange with a peer (its WireGuard key and static
+// ML-KEM public key, both from the signed network map).
+func (s *Static) Initiate(peerWG wireguard.PublicKey, peerSPK []byte) ([]byte, *Pending, error) {
+	ekR, err := mlkem.NewEncapsulationKey768(peerSPK)
+	if err != nil {
+		return nil, nil, ErrMalformed
+	}
+	esk, err := mlkem.GenerateKey768()
+	if err != nil {
+		return nil, nil, err
+	}
+	ssR, ctR := ekR.Encapsulate()
+	p := &Pending{peerWG: peerWG, peerSPK: bytes.Clone(peerSPK), esk: esk, ssR: ssR}
+	rand.Read(p.SessionID[:])
+
+	msg := make([]byte, 0, InitSize)
+	msg = append(msg, TypeInit)
+	msg = append(msg, p.SessionID[:]...)
+	msg = append(msg, esk.EncapsulationKey().Bytes()...)
+	msg = append(msg, ctR...)
+	a, _ := chacha20poly1305.New(idKey(ssR, p.SessionID[:]))
+	var nonce [chacha20poly1305.NonceSize]byte
+	msg = a.Seal(msg, nonce[:], s.WG[:], msg[:1+sidSize+ekSize+ctSize])
+	p.init = msg
+	return msg, p, nil
+}
+
+func transcript(wgI, wgR wireguard.PublicKey, spkI, spkR, init, ctE, ctI []byte) []byte {
+	h := sha256.New()
+	h.Write([]byte(label))
+	for _, b := range [][]byte{wgI[:], wgR[:], spkI, spkR, init, ctE, ctI} {
+		var l [4]byte
+		binary.BigEndian.PutUint32(l[:], uint32(len(b)))
+		h.Write(l[:])
+		h.Write(b)
+	}
+	return h.Sum(nil)
+}
+
+func derive(ssE, ssR, ssI, th []byte) (psk wireguard.PresharedKey, confirm []byte) {
+	ikm := append(append(append([]byte{}, ssE...), ssR...), ssI...)
+	defer clear(ikm)
+	out, err := hkdf.Key(sha256.New, ikm, th, label+" psk+confirm", 64)
+	if err != nil {
+		panic(err)
+	}
+	copy(psk[:], out[:32])
+	m := hmac.New(sha256.New, out[32:])
+	m.Write(th)
+	confirm = m.Sum(nil)[:tagSize]
+	clear(out)
+	return psk, confirm
+}
+
+// Respond answers an Init. lookup returns a known peer's static ML-KEM
+// public key by WireGuard key. It returns the response, the derived PSK and
+// the initiator's WireGuard key.
+func (s *Static) Respond(msg []byte, lookup func(wireguard.PublicKey) ([]byte, bool)) ([]byte, wireguard.PresharedKey, wireguard.PublicKey, error) {
+	var zero wireguard.PresharedKey
+	var who wireguard.PublicKey
+	if len(msg) != InitSize || msg[0] != TypeInit {
+		return nil, zero, who, ErrMalformed
+	}
+	sid := msg[1 : 1+sidSize]
+	epkI := msg[1+sidSize : 1+sidSize+ekSize]
+	ctR := msg[1+sidSize+ekSize : 1+sidSize+ekSize+ctSize]
+	ssR, err := s.dk.Decapsulate(ctR)
+	if err != nil {
+		return nil, zero, who, ErrMalformed
+	}
+	defer clear(ssR)
+	a, _ := chacha20poly1305.New(idKey(ssR, sid))
+	var nonce [chacha20poly1305.NonceSize]byte
+	id, err := a.Open(nil, nonce[:], msg[1+sidSize+ekSize+ctSize:], msg[:1+sidSize+ekSize+ctSize])
+	if err != nil {
+		return nil, zero, who, ErrDecrypt
+	}
+	copy(who[:], id)
+	spkI, ok := lookup(who)
+	if !ok {
+		return nil, zero, who, ErrUnknownPeer
+	}
+	ekI, err := mlkem.NewEncapsulationKey768(spkI)
+	if err != nil {
+		return nil, zero, who, ErrUnknownPeer
+	}
+	ekE, err := mlkem.NewEncapsulationKey768(epkI)
+	if err != nil {
+		return nil, zero, who, ErrMalformed
+	}
+	ssE, ctE := ekE.Encapsulate()
+	ssI, ctI := ekI.Encapsulate()
+	defer clear(ssE)
+	defer clear(ssI)
+	th := transcript(who, s.WG, spkI, s.Public(), msg, ctE, ctI)
+	psk, confirm := derive(ssE, ssR, ssI, th)
+
+	resp := make([]byte, 0, RespSize)
+	resp = append(resp, TypeResp)
+	resp = append(resp, sid...)
+	resp = append(resp, ctE...)
+	resp = append(resp, ctI...)
+	resp = append(resp, confirm...)
+	return resp, psk, who, nil
+}
+
+// SessionOf returns the session id a response refers to.
+func SessionOf(resp []byte) ([sidSize]byte, bool) {
+	var sid [sidSize]byte
+	if len(resp) != RespSize || resp[0] != TypeResp {
+		return sid, false
+	}
+	copy(sid[:], resp[1:1+sidSize])
+	return sid, true
+}
+
+// Finish completes an exchange from the responder's reply and returns the
+// PSK. The pending state is wiped either way.
+func (s *Static) Finish(p *Pending, resp []byte) (wireguard.PresharedKey, error) {
+	defer p.Wipe()
+	var zero wireguard.PresharedKey
+	sid, ok := SessionOf(resp)
+	if !ok {
+		return zero, ErrMalformed
+	}
+	if sid != p.SessionID || p.esk == nil {
+		return zero, ErrSession
+	}
+	ctE := resp[1+sidSize : 1+sidSize+ctSize]
+	ctI := resp[1+sidSize+ctSize : 1+sidSize+2*ctSize]
+	ssE, err := p.esk.Decapsulate(ctE)
+	if err != nil {
+		return zero, ErrMalformed
+	}
+	ssI, err := s.dk.Decapsulate(ctI)
+	if err != nil {
+		return zero, ErrMalformed
+	}
+	defer clear(ssE)
+	defer clear(ssI)
+	th := transcript(s.WG, p.peerWG, s.Public(), p.peerSPK, p.init, ctE, ctI)
+	psk, confirm := derive(ssE, p.ssR, ssI, th)
+	if subtle.ConstantTimeCompare(confirm, resp[1+sidSize+2*ctSize:]) != 1 {
+		clear(psk[:])
+		return zero, ErrDecrypt
+	}
+	return psk, nil
+}

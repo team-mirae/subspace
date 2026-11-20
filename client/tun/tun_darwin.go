@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+//go:build darwin
+
+package tun
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"syscall"
+	"unsafe"
+)
+
+// Darwin constants for utun control sockets (sys/kern_control.h,
+// net/if_utun.h).
+const (
+	afSystem        = 32
+	sysprotoControl = 2
+	afSysControl    = 2
+	ctliocginfo     = 0xc0644e03 // _IOWR('N', 3, struct ctl_info)
+	utunOptIfname   = 2
+	utunControlName = "com.apple.net.utun_control"
+)
+
+type ctlInfo struct {
+	id   uint32
+	name [96]byte
+}
+
+type sockaddrCtl struct {
+	len      uint8
+	family   uint8
+	sysaddr  uint16
+	id       uint32
+	unit     uint32
+	reserved [5]uint32
+}
+
+type darwinTUN struct {
+	f    *os.File
+	name string
+}
+
+// Open creates a utun interface. name may be "" (next free) or "utunN".
+func Open(name string) (Device, error) {
+	unit := uint32(0)
+	if name != "" {
+		var n uint32
+		if _, err := fmt.Sscanf(name, "utun%d", &n); err != nil {
+			return nil, fmt.Errorf("tun: macOS interface names must be utunN, got %q", name)
+		}
+		unit = n + 1
+	}
+	fd, err := syscall.Socket(afSystem, syscall.SOCK_DGRAM, sysprotoControl)
+	if err != nil {
+		return nil, fmt.Errorf("tun: utun socket (needs root): %w", err)
+	}
+	var info ctlInfo
+	copy(info.name[:], utunControlName)
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), ctliocginfo, uintptr(unsafe.Pointer(&info))); e != 0 {
+		syscall.Close(fd)
+		return nil, fmt.Errorf("tun: CTLIOCGINFO: %w", e)
+	}
+	sa := sockaddrCtl{len: uint8(unsafe.Sizeof(sockaddrCtl{})), family: afSystem, sysaddr: afSysControl, id: info.id, unit: unit}
+	if _, _, e := syscall.Syscall(syscall.SYS_CONNECT, uintptr(fd), uintptr(unsafe.Pointer(&sa)), unsafe.Sizeof(sa)); e != 0 {
+		syscall.Close(fd)
+		return nil, fmt.Errorf("tun: connect utun control (needs root): %w", e)
+	}
+	var buf [32]byte
+	l := uint32(len(buf))
+	if _, _, e := syscall.Syscall6(syscall.SYS_GETSOCKOPT, uintptr(fd), sysprotoControl, utunOptIfname,
+		uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&l)), 0); e != 0 {
+		syscall.Close(fd)
+		return nil, fmt.Errorf("tun: UTUN_OPT_IFNAME: %w", e)
+	}
+	n := 0
+	for n < int(l) && buf[n] != 0 {
+		n++
+	}
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		syscall.Close(fd)
+		return nil, err
+	}
+	return &darwinTUN{f: os.NewFile(uintptr(fd), "utun"), name: string(buf[:n])}, nil
+}
+
+// utun frames each packet with a 4-byte address family (network order).
+func (t *darwinTUN) Read(p []byte) (int, error) {
+	buf := make([]byte, len(p)+4)
+	n, err := t.f.Read(buf)
+	if err != nil {
+		return 0, err
+	}
+	if n < 4 {
+		return 0, errors.New("tun: short utun read")
+	}
+	return copy(p, buf[4:n]), nil
+}
+
+func (t *darwinTUN) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	buf := make([]byte, len(p)+4)
+	af := uint32(syscall.AF_INET)
+	if p[0]>>4 == 6 {
+		af = syscall.AF_INET6
+	}
+	binary.BigEndian.PutUint32(buf, af)
+	copy(buf[4:], p)
+	n, err := t.f.Write(buf)
+	if n >= 4 {
+		n -= 4
+	}
+	return n, err
+}
+
+func (t *darwinTUN) Close() error { return t.f.Close() }
+func (t *darwinTUN) Name() string { return t.name }

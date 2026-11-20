@@ -61,6 +61,7 @@ fuzz() {
 	run . FuzzParse ./core/dotenv/
 	run . FuzzReplay ./server/store/
 	run . FuzzDecode ./core/cbor/
+	run . FuzzRespond ./core/pqpsk/
 	run . FuzzParse ./core/sshcert/
 	for p in $pids; do wait "$p" || true; done
 	failed=0
@@ -92,6 +93,12 @@ full() {
 	log "ACME against Pebble (Docker)"
 	core/acme/testdata/pebble.sh 2>&1 | grep -E '^(--- |ok|FAIL)'
 	note "ACME issuance against Pebble (TLS-ALPN-01, HTTP-01)"
+	log "netlink + nftables (privileged Docker)"
+	client/netlink/testdata/docker.sh 2>&1 | grep -E '^(--- FAIL|FAIL|ok|PASS)' | tail -3
+	note "netlink/nftables integration"
+	log "mesh: coordinator + 3 nodes (kernel and userspace) in Docker"
+	test/mesh/run.sh 2>&1 | grep -E '^(ok |FAIL|mesh:)'
+	note "mesh end to end: enrollment, PQ PSKs, tranche ceiling, quarantine"
 	log "browser e2e (headless Chromium, virtual authenticator)"
 	server/web/e2e/run.sh
 	note "browser e2e"

@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+// Command meshtool is test tooling for the Docker mesh test (test/mesh):
+// it generates a self-signed coordinator certificate, and plays the admin's
+// security key against the real web API to register it and approve device
+// enrollments. Never shipped.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"net/http"
+	"net/http/cookiejar"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/team-mirae/subspace/server/webauthn/webauthntest"
+)
+
+func die(format string, a ...any) {
+	fmt.Fprintf(os.Stderr, "meshtool: "+format+"\n", a...)
+	os.Exit(1)
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		die("usage: meshtool gencert HOST CERT KEY | meshtool approver ORIGIN CAFILE USERNAME REGLINK")
+	}
+	switch os.Args[1] {
+	case "gencert":
+		gencert(os.Args[2], os.Args[3], os.Args[4])
+	case "approver":
+		approver(os.Args[2], os.Args[3], os.Args[4], os.Args[5])
+	default:
+		die("unknown command")
+	}
+}
+
+func gencert(host, certPath, keyPath string) {
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: host},
+		DNSNames: []string{host}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true, IsCA: true}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		die("%v", err)
+	}
+	kd, _ := x509.MarshalPKCS8PrivateKey(k)
+	os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644)
+	os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kd}), 0o600)
+}
+
+type client struct {
+	origin string
+	http   *http.Client
+}
+
+func (c *client) post(path string, in any) map[string]any {
+	b, _ := json.Marshal(in)
+	req, _ := http.NewRequest("POST", c.origin+path, bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", c.origin)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		die("%s: %v", path, err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != 200 {
+		die("%s: HTTP %d: %v", path, resp.StatusCode, out["error"])
+	}
+	return out
+}
+
+func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+func unb64(s string) []byte {
+	b, _ := base64.RawURLEncoding.DecodeString(s)
+	return b
+}
+
+// approver registers a software security key through link, then reads
+// enrollment user codes from stdin and approves each with a fresh
+// hardware-key sign-in, printing "approved CODE" or exiting on error.
+func approver(origin, caFile, username, link string) {
+	pemBytes, err := os.ReadFile(caFile)
+	if err != nil {
+		die("%v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(pemBytes)
+	jar, _ := cookiejar.New(nil)
+	c := &client{origin: origin, http: &http.Client{Jar: jar, Timeout: 30 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}}
+	host := strings.TrimPrefix(origin, "https://")
+	key := webauthntest.New(host, origin, false)
+
+	tok := link[strings.LastIndex(link, "/")+1:]
+	begin := c.post("/api/register/begin", map[string]string{"token": tok})
+	pk := begin["publicKey"].(map[string]any)
+	cd, ao := key.Create(unb64(pk["challenge"].(string)), unb64(pk["user"].(map[string]any)["id"].(string)))
+	c.post("/api/register/finish", map[string]any{"token": tok, "ceremony": begin["ceremony"], "nickname": "mesh test key",
+		"credential": map[string]any{"id": b64(key.CredentialID), "rawId": b64(key.CredentialID), "type": "public-key",
+			"response": map[string]string{"clientDataJSON": b64(cd), "attestationObject": b64(ao)}}})
+	fmt.Println("registered")
+
+	sc := bufio.NewScanner(os.Stdin)
+	for sc.Scan() {
+		code := strings.TrimSpace(sc.Text())
+		if code == "" {
+			continue
+		}
+		lb := c.post("/api/login/begin", map[string]string{"username": username})
+		lpk := lb["publicKey"].(map[string]any)
+		cd, ad, sig := key.Get(unb64(lpk["challenge"].(string)))
+		c.post("/api/login/finish", map[string]any{"ceremony": lb["ceremony"],
+			"credential": map[string]any{"id": b64(key.CredentialID), "rawId": b64(key.CredentialID), "type": "public-key",
+				"response": map[string]string{"clientDataJSON": b64(cd), "authenticatorData": b64(ad), "signature": b64(sig)}}})
+		out := c.post("/api/device/approve", map[string]string{"code": code})
+		fmt.Printf("approved %s -> %v %v\n", code, out["node"], out["ip"])
+	}
+}

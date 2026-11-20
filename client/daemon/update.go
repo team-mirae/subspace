@@ -125,8 +125,8 @@ func (d *Daemon) Reexec() error {
 		err := syscall.Exec(exe, os.Args, os.Environ())
 		// Only reached on failure: carry on with this binary.
 		d.log.Error("re-exec failed; continuing with the running binary", "err", err)
-		if l, lerr := listenSocket(d.cfg.Socket); lerr == nil {
-			go d.serve(l)
+		if l, lerr := listenSocket(d.cfg.Socket, cliGroup()); lerr == nil {
+			go d.serve(l, false)
 		}
 		if d.st.Enrolled && d.st.Up {
 			d.startLocked()

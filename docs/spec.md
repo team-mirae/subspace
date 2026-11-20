@@ -159,7 +159,7 @@ teammirae.dev
 
 - **Distro detection:** `subspace` picks the trust-store and DNS method from `/etc/os-release` (`ID` / `ID_LIKE`) plus what's actually present. Unknown distros fail with a clear message rather than guessing.
 - **Linux TUN fallback:** when the `wireguard` module can't be loaded (containers, stripped kernels), the daemon runs the same userspace WireGuard and filter as macOS on `/dev/net/tun`. It's the macOS code with a different device, so it costs little, and `subspace status` shows which path is active.
-- **Privileges:** the daemon runs as root (launchd / systemd); on Linux the unit drops to `CAP_NET_ADMIN` + `CAP_NET_RAW` once the interface and rules are set up. The CLI runs as the normal user and talks to the daemon over its Unix socket (group-restricted). Only `install`, `trust install` and the DNS hook need root.
+- **Privileges:** the daemon runs as root (launchd / systemd); on Linux the unit drops to `CAP_NET_ADMIN` + `CAP_NET_RAW` once the interface and rules are set up. The CLI runs as the normal user and talks to the daemon over its Unix socket (group-restricted: `subspace` on Linux, `admin` on macOS). The daemon checks each caller's peer credentials (`SO_PEERCRED` / `LOCAL_PEERCRED`): group members may run `status`, `peers`, `down`, `up` on an already-enrolled node (no flags), `trust` (reading the root), `ssh` and `update --check`; enrolling (`up` with any flag, or on an unenrolled node), `logout`, `cert issue`, `ssh server on|off`, `ssh setup-host`, `update`, `install` and `trust install` need root, because choosing the coordinator decides which user CA the managed sshd trusts. zeropoint fetches its routes over a second socket (`/var/run/subspace-gate.sock`, group `zeropoint` if it exists, else root only) that answers nothing else, so its user is not in the CLI group.
 - **Firewall coexistence (Linux):** in nftables a drop in any table wins over an accept in ours, so an active ufw, firewalld or hand-written ruleset can silently block mesh traffic. subspace uses its own table and never edits others. `subspace doctor` detects other active rulesets and tells the user which port / interface to allow. Amazon Linux 2023 has no host firewall by default; Arch and Debian often do.
 - **Tailscale coexistence:** supported during migration, provided `mesh_cidr` stays out of `100.64.0.0/10` (§0). `subspace doctor` warns if Tailscale is installed and the ranges or DNS hooks would collide (both claim `/etc/resolver` entries and resolved per-link domains, but for different domains).
 
@@ -661,7 +661,7 @@ subspace trust install|uninstall    # root CA (covers every tranche intermediate
 subspace ssh [user@]node
 subspace daemon                     # foreground mode (launchd/systemd entrypoint)
 ```
-- The daemon and CLI talk over a Unix socket. The CLI is a thin client and runs unprivileged.
+- The daemon and CLI talk over a Unix socket. The CLI is a thin client and runs unprivileged for day-to-day commands; the ones that change trust need root (§1a privileges).
 - Node ↔ coordinator traffic uses mTLS with the node identity cert. Hardware keys are only used for user actions, not for routine node traffic.
 - Clients pin the coordinator's identity key, not its hostname, so a `control_host` change doesn't need re-enrollment.
 - The node reports `os`, `arch`, `datapath` and `client_version` to the coordinator at enrollment and on each check-in (§3 data model).

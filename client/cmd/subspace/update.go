@@ -82,6 +82,12 @@ func cmdUpdate(args []string) error {
 	if err != nil {
 		return err
 	}
+	// The no-downgrade check above saw the first fetch's manifest; this is
+	// the one being installed, and it may differ.
+	if err := daemon.CheckUpgrade(running, m.Version, *force); err != nil {
+		os.Remove(r.Release.Staged)
+		return err
+	}
 	f, ok := m.Find("subspace", runtime.GOOS, runtime.GOARCH)
 	if !ok {
 		return fmt.Errorf("release %s has no build for %s/%s", m.Version, runtime.GOOS, runtime.GOARCH)

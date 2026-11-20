@@ -22,6 +22,8 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+
+	"github.com/team-mirae/subspace/core/validate"
 )
 
 // Distro describes the OS for choosing hooks.
@@ -153,12 +155,38 @@ type DNSHook interface {
 func NewDNSHook(stateDir string) DNSHook {
 	switch {
 	case runtime.GOOS == "darwin":
-		return &resolverDir{}
+		return checked{&resolverDir{}}
 	case resolvedActive():
-		return &resolved{}
+		return checked{&resolved{}}
 	default:
-		return &resolvConf{backup: stateDir + "/resolv.conf.orig"}
+		return checked{&resolvConf{backup: stateDir + "/resolv.conf.orig"}}
 	}
+}
+
+// checked validates what the coordinator supplied before a hook uses it:
+// the mesh domain becomes a file name under /etc/resolver, and the domains
+// end up in resolvectl's arguments and in /etc/resolv.conf, so a "domain"
+// such as "../../etc/sudoers.d/x", "-x" or one with a newline must never
+// reach them.
+type checked struct{ DNSHook }
+
+func (c checked) Install(iface, domain string, search []string) error {
+	if err := checkDomains(domain, search); err != nil {
+		return err
+	}
+	return c.DNSHook.Install(iface, domain, search)
+}
+
+func checkDomains(domain string, search []string) error {
+	if err := validate.Domain(domain); err != nil {
+		return fmt.Errorf("refusing mesh domain from the coordinator: %w", err)
+	}
+	for _, s := range search {
+		if err := validate.Domain(s); err != nil {
+			return fmt.Errorf("refusing search domain from the coordinator: %w", err)
+		}
+	}
+	return nil
 }
 
 // resolvedActive reports whether systemd-resolved is what the system

@@ -63,6 +63,9 @@ log "nodes"
 enroll() { # name tranche [daemon flags]
 	n=$1; t=$2; shift 2
 	docker run -d --name ss$rid-$n --network $net --privileged -v "$work:/w" subspace-mesh sleep infinity >/dev/null
+	# An unprivileged CLI user (subspace group) and zeropoint's user
+	# (zeropoint group, gate socket only), as an install would set them up.
+	docker exec ss$rid-$n sh -c 'groupadd subspace && groupadd zeropoint && useradd -M -g subspace member && useradd -M -g zeropoint zp'
 	# Supervised like launchd/systemd would: restarted when it exits.
 	bin=${SSBIN:-/w/subspace}
 	docker exec -d ss$rid-$n sh -c "while :; do $bin daemon -socket /tmp/ss.sock -state /var/lib/ss -v $* >>/tmp/daemon.log 2>&1; sleep 0.5; done"
@@ -235,7 +238,18 @@ hs route add web -to n2:8443 -https -access public -paths /allowed -methods GET 
 hs route list | sed 's/^/  /'
 docker exec ss$rid-n4 /w/meshtool gencert web.zeropoint.test /tmp/zp.pem /tmp/zp.key
 docker cp ss$rid-n4:/tmp/zp.pem "$work/zp.pem"
-docker exec -d ss$rid-n4 sh -c '/w/zeropoint serve -socket /tmp/ss.sock -listen :443 -http-listen "" -tls-cert /tmp/zp.pem -tls-key /tmp/zp.key -refresh 2s >/tmp/zp.log 2>&1'
+# asuser USER NODE CMD...: run CMD as an unprivileged user (stdin passed through).
+asuser() { u=$1; n=$2; shift 2; docker exec -i ss$rid-$n setpriv --reuid "$u" --regid "$(docker exec ss$rid-$n id -g "$u" </dev/null)" --init-groups "$@"; }
+asuser zp n4 /w/zeropoint routes >/dev/null </dev/null || fail "zeropoint's user can't fetch routes over the gate socket"
+asuser zp n4 /w/subspace status -socket /tmp/ss.sock >/dev/null 2>&1 </dev/null && fail "zeropoint's user can use the CLI socket"
+echo '{"cmd":"status"}' | asuser zp n4 nc -NU /var/run/subspace-gate.sock | grep -q 'only answers gate' || fail "gate socket answered status"
+echo "ok  zeropoint's user: routes over the gate socket, nothing else"
+asuser member n4 /w/subspace status -socket /tmp/ss.sock >/dev/null </dev/null || fail "subspace group member can't read status"
+out=$(asuser member n4 /w/subspace logout -socket /tmp/ss.sock 2>&1 </dev/null) && fail "group member could log out: $out"
+echo "$out" | grep -q 'needs root' || fail "group member logout: $out"
+out=$(asuser member n4 /w/subspace up -socket /tmp/ss.sock --server https://evil.test --tranche gate 2>&1 </dev/null) && fail "group member could re-enroll: $out"
+echo "ok  subspace group member: status yes; logout and up --server need root"
+docker exec -d ss$rid-n4 sh -c '/w/zeropoint serve -listen :443 -http-listen "" -tls-cert /tmp/zp.pem -tls-key /tmp/zp.key -refresh 2s >/tmp/zp.log 2>&1'
 n4docker=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ss$rid-n4)
 zcurl() { docker exec hs$rid curl -sS -o /dev/null -w '%{http_code}' --max-time 5 --cacert /w/zp.pem --resolve "web.zeropoint.test:443:$n4docker" "https://web.zeropoint.test$1"; }
 for _ in $(seq 30); do [ "$(zcurl /allowed)" = 200 ] && break; sleep 0.5; done
@@ -330,6 +344,13 @@ cp -r "$work/rel-v9.0.1" "$work/rel-v9.0.3"
 sed -i.bak 's/v9.0.1/v9.0.3/' "$work/rel-v9.0.3/manifest.json"
 hs release publish /w/rel-v9.0.3 >/dev/null 2>&1 && fail "coordinator published a manifest with broken signatures"
 echo "ok  coordinator refuses a tampered manifest"
+
+# An older signed release is refused where it is staged, not only by the
+# CLI's first check.
+publish v9.0.0 "$work/subspace-v9.0.1" >/dev/null
+out=$(echo '{"cmd":"release"}' | docker exec -i ss$rid-n1 nc -NU /tmp/ss.sock)
+echo "$out" | grep -q 'not downgrading' || fail "daemon staged an older release: $out"
+echo "ok  daemon refuses to stage an older signed release (v9.0.0 under v9.0.1)"
 
 echo
 echo "mesh: PASS"

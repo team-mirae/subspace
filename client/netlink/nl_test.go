@@ -489,6 +489,8 @@ func TestValidateSpec(t *testing.T) {
 		"duplicate set":    func(s *TableSpec) string { s.Sets = append(s.Sets, s.Sets[0]); return "t" },
 		"missing family":   func(s *TableSpec) string { s.Sets[0].Family = 0; return "t" },
 		"digit first name": func(s *TableSpec) string { return "1t" },
+		"invalid local":    func(s *TableSpec) string { s.Local = []netip.Addr{{}}; return "t" },
+		"4in6 local":       func(s *TableSpec) string { s.Local = []netip.Addr{netip.MustParseAddr("::ffff:10.0.0.1")}; return "t" },
 	}
 	for name, mutate := range bad {
 		s := good
@@ -506,6 +508,7 @@ func TestValidateSpec(t *testing.T) {
 func TestApplyTableBatch(t *testing.T) {
 	spec := TableSpec{
 		Interface: "subspace0",
+		Local:     []netip.Addr{netip.MustParseAddr("10.97.0.2"), netip.MustParseAddr("fd00::2")},
 		Sets:      []Set{{Name: "core", Family: IPv4, Prefixes: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/16")}}},
 		Allow:     []Allow{{Source: "core", Proto: ProtoTCP, Ports: []PortRange{{22, 22}, {80, 90}}}},
 	}
@@ -520,11 +523,14 @@ func TestApplyTableBatch(t *testing.T) {
 	want := []string{
 		"add table inet subspace", "delete table inet subspace", "add table inet subspace",
 		"add set core", "add elements to set core",
-		"add chain mesh", "add chain input", "add chain forward",
+		"add chain mesh", "add chain allow", "add chain input", "add chain forward",
 		"add rule: ct state established,related accept", "add rule: ct state invalid drop",
-		"add set __set%d", "add elements to set __set%d", "add rule: allow 0",
+		"add rule: daddr 10.97.0.2 jump allow", "add rule: daddr fd00::2 jump allow",
 		"add rule: counter drop",
-		"add rule: iifname subspace0 jump mesh", "add rule: iifname subspace0 jump mesh",
+		"add set __set%d", "add elements to set __set%d", "add rule: allow 0",
+		"add rule: iifname subspace0 jump mesh",
+		"add rule: iifname subspace0 ct state established,related accept",
+		"add rule: iifname subspace0 counter drop",
 	}
 	if strings.Join(ops, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("batch:\n%s", strings.Join(ops, "\n"))

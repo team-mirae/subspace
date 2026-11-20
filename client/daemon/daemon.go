@@ -8,6 +8,7 @@ package daemon
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -53,15 +54,29 @@ type Config struct {
 	Port           uint16 // WireGuard port; the PQ exchange uses Port+1
 	ForceUserspace bool
 	Log            *slog.Logger
+	// GateSocket answers only "gate" (zeropoint's route fetch), so that
+	// zeropoint's user needn't be in the CLI socket's group. It is owned by
+	// GateGroup (mode 0660) if that group exists, else root only. Empty
+	// disables it.
+	GateSocket string
+	GateGroup  string
 }
 
 // DefaultSocket is the CLI socket path.
 const DefaultSocket = "/var/run/subspace.sock"
 
+// DefaultGateSocket and DefaultGateGroup are the gate socket's defaults.
+const (
+	DefaultGateSocket = "/var/run/subspace-gate.sock"
+	DefaultGateGroup  = "zeropoint"
+)
+
 // Daemon is the running node agent.
 type Daemon struct {
 	cfg Config
 	log *slog.Logger
+	// peerUID reads a socket caller's uid (tests replace it).
+	peerUID func(net.Conn) (int, error)
 
 	mu      sync.Mutex
 	st      *state.State
@@ -98,12 +113,20 @@ func New(cfg Config) (*Daemon, error) {
 // Run serves the CLI socket and, if the node is enrolled and was up,
 // brings the tunnel up. It returns when ctx is done.
 func (d *Daemon) Run(ctx context.Context) error {
-	l, err := listenSocket(d.cfg.Socket)
+	l, err := listenSocket(d.cfg.Socket, cliGroup())
 	if err != nil {
 		return err
 	}
 	defer l.Close()
-	go d.serve(l)
+	go d.serve(l, false)
+	if d.cfg.GateSocket != "" {
+		if gl, err := listenSocket(d.cfg.GateSocket, d.cfg.GateGroup); err != nil {
+			d.log.Warn("gate socket unavailable", "socket", d.cfg.GateSocket, "err", err)
+		} else {
+			defer gl.Close()
+			go d.serve(gl, true)
+		}
+	}
 	d.mu.Lock()
 	if d.st.Enrolled && d.st.Up {
 		d.startLocked()
@@ -116,20 +139,26 @@ func (d *Daemon) Run(ctx context.Context) error {
 	return nil
 }
 
-func listenSocket(path string) (net.Listener, error) {
+// cliGroup is the group whose members may use the CLI socket.
+func cliGroup() string {
+	if runtime.GOOS == "darwin" {
+		return "admin"
+	}
+	return "subspace"
+}
+
+// listenSocket listens on a Unix socket open to root and, if it exists,
+// group (mode 0660); otherwise to root only. The socket's mode only decides
+// who may connect: what each caller may do is decided per command from its
+// peer credentials (authorize).
+func listenSocket(path, group string) (net.Listener, error) {
 	os.Remove(path)
 	l, err := net.Listen("unix", path)
 	if err != nil {
 		return nil, err
 	}
-	// Group-restricted: the CLI runs unprivileged for members of the
-	// subspace group (Linux) or admin (macOS); otherwise root only.
 	mode := os.FileMode(0o600)
-	group := "subspace"
-	if runtime.GOOS == "darwin" {
-		group = "admin"
-	}
-	if g, err := user.LookupGroup(group); err == nil {
+	if g, err := user.LookupGroup(group); group != "" && err == nil {
 		if gid, err := strconv.Atoi(g.Gid); err == nil && os.Chown(path, 0, gid) == nil {
 			mode = 0o660
 		}
@@ -685,9 +714,17 @@ func (s *session) renew(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if len(cr.CertChain) == 0 {
+		return errors.New("renewal returned no certificate")
+	}
 	leaf, err := x509.ParseCertificate(cr.CertChain[0])
 	if err != nil {
 		return err
+	}
+	// The renewed certificate must be for this node's key: a wrong one
+	// would lock the node out of the coordinator at the next restart.
+	if old, err := s.d.st.Leaf(); err == nil && !samePublicKey(old.PublicKey, leaf.PublicKey) {
+		return errors.New("renewal returned a certificate for another key")
 	}
 	s.d.mu.Lock()
 	s.d.st.CertChain = cr.CertChain
@@ -1026,13 +1063,28 @@ func (d *Daemon) ServiceCert(name string) (certPEM, keyPEM []byte, fqdn string, 
 	if err != nil {
 		return nil, nil, "", err
 	}
+	if len(cr.CertChain) == 0 {
+		return nil, nil, "", errors.New("coordinator returned no certificate")
+	}
+	leaf, err := x509.ParseCertificate(cr.CertChain[0])
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("coordinator returned a bad certificate: %w", err)
+	}
+	if len(leaf.DNSNames) == 0 || !samePublicKey(leaf.PublicKey, &key.PublicKey) {
+		return nil, nil, "", errors.New("coordinator returned a certificate for another name or key")
+	}
 	for _, der := range cr.CertChain {
 		certPEM = append(certPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
 	}
 	kd, _ := x509.MarshalPKCS8PrivateKey(key)
 	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kd})
-	leaf, _ := x509.ParseCertificate(cr.CertChain[0])
 	return certPEM, keyPEM, leaf.DNSNames[0], nil
+}
+
+// samePublicKey compares two parsed public keys.
+func samePublicKey(a, b any) bool {
+	k, ok := a.(interface{ Equal(crypto.PublicKey) bool })
+	return ok && k.Equal(b)
 }
 
 func (d *Daemon) client() (*control.Client, error) {

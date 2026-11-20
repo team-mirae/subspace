@@ -26,16 +26,17 @@ import (
 func usage() {
 	fmt.Fprint(os.Stderr, `usage: subspace <command> [flags]
 
-  up --server URL --tranche NAME [--name NAME]   enroll (first time) and bring the tunnel up
+  up --server URL --tranche NAME [--name NAME]   (root) enroll (first time) and bring the tunnel up
+  up                                             bring an enrolled node's tunnel back up
   down                                           take the tunnel down (stay enrolled)
   status [--json]                                node, tranche, datapath, map, errors
   peers                                          peers with handshake and PQ PSK state
-  logout                                         leave the mesh and discard keys
-  cert issue <name> [--out DIR]                  service cert for <name>.<node>.<tranche>.<mesh>
+  logout                                         (root) leave the mesh and discard keys
+  cert issue <name> [--out DIR]                  (root) service cert for <name>.<node>.<tranche>.<mesh>
   trust install|uninstall                        (root) trust the mesh root CA system-wide
   doctor                                         check the platform, datapath, DNS, firewalls, clock
   ssh [-l user] [user@]node [ssh args]          log in with a 5-minute certificate (no TOFU)
-  ssh server on|off|status                       the built-in mesh sshd (on by default)
+  ssh server on|off|status                       the built-in mesh sshd (on by default; on/off need root)
   ssh setup-host [--mesh-only]                   (root) use the system sshd instead (edits its config)
   update [--check] [--force]                     (root) install the coordinator's signed release and reconnect
   daemon                                         run the daemon in the foreground
@@ -95,6 +96,8 @@ func cmdDaemon(args []string) error {
 	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
 	port := fs.Uint("port", 0, "WireGuard UDP port (default 41820; PQ exchange on port+1)")
 	userspace := fs.Bool("userspace", false, "use the userspace datapath even if kernel WireGuard is available")
+	gateSocket := fs.String("gate-socket", daemon.DefaultGateSocket, "socket that answers only zeropoint's route fetch (empty: none)")
+	gateGroup := fs.String("gate-group", daemon.DefaultGateGroup, "group allowed on the gate socket (root only if it doesn't exist)")
 	verbose := fs.Bool("v", false, "debug logging")
 	fs.Parse(args)
 	level := slog.LevelInfo
@@ -102,7 +105,8 @@ func cmdDaemon(args []string) error {
 		level = slog.LevelDebug
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
-	d, err := daemon.New(daemon.Config{StateDir: *dir, Socket: *socket, Port: uint16(*port), ForceUserspace: *userspace, Log: log})
+	d, err := daemon.New(daemon.Config{StateDir: *dir, Socket: *socket, Port: uint16(*port), ForceUserspace: *userspace, Log: log,
+		GateSocket: *gateSocket, GateGroup: *gateGroup})
 	if err != nil {
 		return err
 	}

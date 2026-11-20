@@ -126,6 +126,7 @@ const (
 	chainInput   = "input"
 	chainForward = "forward"
 	chainMesh    = "mesh"
+	chainAllow   = "allow"
 )
 
 // Family selects the address family of a source set.
@@ -174,22 +175,33 @@ type Allow struct {
 // to an inet table with:
 //
 //	chain input   { type filter hook input priority P; policy accept; iifname IF jump mesh }
-//	chain forward { type filter hook forward priority P; policy accept; iifname IF jump mesh }
+//	chain forward {
+//		type filter hook forward priority P; policy accept;
+//		iifname IF ct state established,related accept
+//		iifname IF counter drop
+//	}
 //	chain mesh {
 //		ct state established,related accept
 //		ct state invalid drop
-//		<one rule per Allow> accept
+//		ip daddr L jump allow    (one rule per Local address; ip6 likewise)
 //		counter drop
 //	}
+//	chain allow { <one rule per Allow> accept }
 //
-// Traffic on other interfaces is never affected (base chain policy is
-// accept). Note that a drop in any other table still wins over an accept
-// here.
+// New connections are accepted only to the node's own addresses (Local);
+// nothing new is forwarded from the interface to elsewhere (there are no
+// subnet routes), while replies to connections the host opened through it
+// (e.g. from containers) still pass. Traffic on other interfaces is never
+// affected (base chain policy is accept). Note that a drop in any other
+// table still wins over an accept here.
 type TableSpec struct {
 	Interface string // the subspace interface, e.g. "subspace0"
 	Priority  int32  // base chain priority; 0 is nft's "filter"
-	Sets      []Set
-	Allow     []Allow
+	// Local are the node's own addresses on the interface; with none,
+	// nothing new is accepted.
+	Local []netip.Addr
+	Sets  []Set
+	Allow []Allow
 }
 
 func validName(kind, s string) error {
@@ -219,6 +231,11 @@ func validateSpec(name string, spec *TableSpec) error {
 	}
 	if err := validIfname(spec.Interface); err != nil {
 		return err
+	}
+	for _, l := range spec.Local {
+		if !l.IsValid() || l.Is4In6() || l.Zone() != "" {
+			return fmt.Errorf("netlink: invalid local address %v", l)
+		}
 	}
 	sets := map[string]*Set{}
 	for i := range spec.Sets {
@@ -564,6 +581,7 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 	}
 
 	b.regularChain(chainMesh)
+	b.regularChain(chainAllow)
 	b.baseChain(chainInput, nfInetLocalIn, spec.Priority)
 	b.baseChain(chainForward, nfInetForward, spec.Priority)
 
@@ -573,6 +591,24 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 	})
 	b.rule(chainMesh, "add rule: ct state invalid drop", func(x *exprList) {
 		x.ctState(ctStateInvalid)
+		x.verdict(nfDrop, "")
+	})
+	for _, l := range spec.Local {
+		b.rule(chainMesh, "add rule: daddr "+l.String()+" jump "+chainAllow, func(x *exprList) {
+			x.meta(nftMetaNFProto)
+			if l.Is4() {
+				x.cmp(nftCmpEq, []byte{nfprotoIPv4})
+				x.payload(nftPayloadNetwork, 16, 4)
+			} else {
+				x.cmp(nftCmpEq, []byte{nfprotoIPv6})
+				x.payload(nftPayloadNetwork, 24, 16)
+			}
+			x.cmp(nftCmpEq, l.AsSlice())
+			x.verdict(nftJump, chainAllow)
+		})
+	}
+	b.rule(chainMesh, "add rule: counter drop", func(x *exprList) {
+		x.counter()
 		x.verdict(nfDrop, "")
 	})
 	for i, a := range spec.Allow {
@@ -596,7 +632,7 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 				b.setElems(nftMsgNewSetElem, "__set%d", portSet, intervalElems(iv))
 			}
 		}
-		b.rule(chainMesh, "add rule: allow "+strconv.Itoa(i), func(x *exprList) {
+		b.rule(chainAllow, "add rule: allow "+strconv.Itoa(i), func(x *exprList) {
 			if a.Source != "" {
 				si := sets[a.Source]
 				if si.family == IPv4 {
@@ -625,17 +661,23 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 			x.verdict(nfAccept, "")
 		})
 	}
-	b.rule(chainMesh, "add rule: counter drop", func(x *exprList) {
+	b.rule(chainInput, "add rule: iifname "+spec.Interface+" jump "+chainMesh, func(x *exprList) {
+		x.meta(nftMetaIifname)
+		x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
+		x.verdict(nftJump, chainMesh)
+	})
+	b.rule(chainForward, "add rule: iifname "+spec.Interface+" ct state established,related accept", func(x *exprList) {
+		x.meta(nftMetaIifname)
+		x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
+		x.ctState(ctStateEstablished | ctStateRelated)
+		x.verdict(nfAccept, "")
+	})
+	b.rule(chainForward, "add rule: iifname "+spec.Interface+" counter drop", func(x *exprList) {
+		x.meta(nftMetaIifname)
+		x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
 		x.counter()
 		x.verdict(nfDrop, "")
 	})
-	for _, ch := range []string{chainInput, chainForward} {
-		b.rule(ch, "add rule: iifname "+spec.Interface+" jump "+chainMesh, func(x *exprList) {
-			x.meta(nftMetaIifname)
-			x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
-			x.verdict(nftJump, chainMesh)
-		})
-	}
 	return b.rs
 }
 

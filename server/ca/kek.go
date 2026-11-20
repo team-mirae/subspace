@@ -3,6 +3,7 @@
 package ca
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -92,4 +93,19 @@ func (k *KEK) Open(name string, blob []byte) ([]byte, error) {
 		return nil, fmt.Errorf("ca: cannot unseal %s (wrong KEK?)", name)
 	}
 	return pt, nil
+}
+
+// SealBackup encrypts a store backup. The KEK is never part of a backup, so
+// restoring needs both the backup (S3) and the KEK (Secrets Manager).
+func (k *KEK) SealBackup(data []byte) []byte {
+	return append([]byte("SSBK1\n"), k.Seal("backup", data)...)
+}
+
+// OpenBackup decrypts a backup.
+func (k *KEK) OpenBackup(blob []byte) ([]byte, error) {
+	rest, ok := bytes.CutPrefix(blob, []byte("SSBK1\n"))
+	if !ok {
+		return nil, errors.New("ca: not a hyperspace backup")
+	}
+	return k.Open("backup", rest)
 }

@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/team-mirae/subspace/client/netlink"
 	"github.com/team-mirae/subspace/core/api"
@@ -118,20 +119,45 @@ func (k *kernel) Port() uint16      { return k.port }
 
 func (k *kernel) SetAddress(ip netip.Addr) error { return k.net.setAddress(k.name, ip) }
 
+// SetPeers updates the kernel peer set by difference: peers that are gone
+// are removed, existing peers are updated in place (their live sessions
+// survive), and an existing peer's endpoint is only overwritten when it has
+// no recent handshake, so endpoints learned by roaming (e.g. behind NAT)
+// aren't clobbered by the map's guess.
 func (k *kernel) SetPeers(peers []Peer) error {
-	cfg := netlink.DeviceConfig{ReplacePeers: true}
+	cur := map[netlink.Key]netlink.Peer{}
+	if d, err := k.nl.Device(k.name); err == nil {
+		for _, p := range d.Peers {
+			cur[p.PublicKey] = p
+		}
+	}
+	cfg := netlink.DeviceConfig{}
 	want := map[netip.Prefix]bool{}
+	keep := map[netlink.Key]bool{}
 	for _, p := range peers {
+		key := netlink.Key(p.PublicKey)
+		keep[key] = true
 		psk := netlink.Key(p.PSK)
-		pc := netlink.PeerConfig{PublicKey: netlink.Key(p.PublicKey), PresharedKey: &psk, Endpoint: p.Endpoint,
+		ka := p.Keepalive
+		pc := netlink.PeerConfig{PublicKey: key, PresharedKey: &psk, PersistentKeepalive: &ka,
 			ReplaceAllowedIPs: true, AllowedIPs: p.AllowedIPs}
+		if old, exists := cur[key]; !exists || old.LastHandshake.IsZero() || time.Since(old.LastHandshake) > 3*time.Minute || !old.Endpoint.IsValid() {
+			pc.Endpoint = p.Endpoint
+		}
 		cfg.Peers = append(cfg.Peers, pc)
 		for _, a := range p.AllowedIPs {
 			want[a] = true
 		}
 	}
-	if err := k.nl.ConfigureDevice(k.name, cfg); err != nil {
-		return err
+	for key := range cur {
+		if !keep[key] {
+			cfg.Peers = append(cfg.Peers, netlink.PeerConfig{PublicKey: key, Remove: true})
+		}
+	}
+	if len(cfg.Peers) > 0 {
+		if err := k.nl.ConfigureDevice(k.name, cfg); err != nil {
+			return err
+		}
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()

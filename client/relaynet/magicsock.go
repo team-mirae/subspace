@@ -100,6 +100,9 @@ func (s *Sock) push(b []byte, from netip.AddrPort) {
 }
 
 func (s *Sock) handleControl(b []byte, from netip.AddrPort) {
+	// The datapath's socket is dual-stack: IPv4 senders show up as
+	// ::ffff:a.b.c.d, while candidates and relay addresses are plain IPv4.
+	from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
 	switch relayproto.Type(b) {
 	case relayproto.TypePunch:
 		_, tx, _, err := relayproto.ParsePunch(b)

@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package wireguard
+
+import (
+	"crypto/ecdh"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/binary"
+	"errors"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/team-mirae/subspace/core/crypto/chacha20poly1305"
+)
+
+// Message types and sizes (whitepaper §5.4).
+const (
+	MessageInitiationType  = 1
+	MessageResponseType    = 2
+	MessageCookieReplyType = 3
+	MessageTransportType   = 4
+
+	MessageInitiationSize      = 148
+	MessageResponseSize        = 92
+	MessageCookieReplySize     = 64
+	MessageTransportHeaderSize = 16
+	MessageTransportMinSize    = MessageTransportHeaderSize + chacha20poly1305.Overhead
+)
+
+// Field offsets.
+const (
+	initEphemeral = 8
+	initStatic    = initEphemeral + KeySize         // 40
+	initTimestamp = initStatic + KeySize + 16       // 88
+	initMAC1      = initTimestamp + tai64nSize + 16 // 116
+	initMAC2      = initMAC1 + 16                   // 132
+
+	respEphemeral = 12
+	respEmpty     = respEphemeral + KeySize // 44
+	respMAC1      = respEmpty + 16          // 60
+	respMAC2      = respMAC1 + 16           // 76
+)
+
+// Errors returned by handshake processing. Callers should drop the packet
+// silently on any of them; they exist for logging and tests.
+var (
+	ErrBadMessage       = errors.New("wireguard: malformed message")
+	ErrBadMAC1          = errors.New("wireguard: bad mac1")
+	ErrDecrypt          = errors.New("wireguard: decryption failed")
+	ErrUnknownPeer      = errors.New("wireguard: unknown peer")
+	ErrReplayedHS       = errors.New("wireguard: replayed or stale initiation timestamp")
+	ErrFlood            = errors.New("wireguard: initiation rate exceeded")
+	ErrUnexpectedState  = errors.New("wireguard: message does not match handshake state")
+	ErrWrongReceiver    = errors.New("wireguard: receiver index mismatch")
+	ErrNoCookieExpected = errors.New("wireguard: no mac1 sent to match cookie reply")
+)
+
+// Local is this node's static identity. It is safe for concurrent use.
+type Local struct {
+	private PrivateKey
+	public  PublicKey
+	static  *ecdh.PrivateKey
+
+	// Responder-side precomputation: H after mixing our static public key,
+	// and the mac1 / cookie-encryption keys others use towards us.
+	responderHash [32]byte
+	mac1Key       [32]byte
+	cookieKey     [32]byte
+
+	// Now and Rand may be replaced in tests; they default to time.Now and
+	// crypto/rand.
+	Now  func() time.Time
+	Rand io.Reader
+
+	cookieMu       sync.Mutex
+	cookieSecret   [32]byte
+	cookieSecretAt time.Time
+}
+
+// NewLocal creates the static identity for a private key.
+func NewLocal(priv PrivateKey) (*Local, error) {
+	if priv.IsZero() {
+		return nil, errors.New("wireguard: zero private key")
+	}
+	priv.clamp()
+	s, err := ecdh.X25519().NewPrivateKey(priv[:])
+	if err != nil {
+		return nil, err
+	}
+	l := &Local{private: priv, static: s, Now: time.Now, Rand: rand.Reader}
+	copy(l.public[:], s.PublicKey().Bytes())
+	l.responderHash = initialHash
+	mixHash(&l.responderHash, l.public[:])
+	l.mac1Key = hashOf([]byte(labelMAC1), l.public[:])
+	l.cookieKey = hashOf([]byte(labelCookie), l.public[:])
+	return l, nil
+}
+
+// Public returns the local static public key.
+func (l *Local) Public() PublicKey { return l.public }
+
+func (l *Local) ephemeral() (*ecdh.PrivateKey, error) {
+	// Draw the scalar from l.Rand ourselves: crypto/ecdh.GenerateKey ignores
+	// its reader in current Go, which would make tests non-deterministic.
+	k, err := GeneratePrivateKey(l.Rand)
+	if err != nil {
+		return nil, err
+	}
+	return ecdh.X25519().NewPrivateKey(k[:])
+}
+
+type hsState int
+
+const (
+	hsZeroed hsState = iota
+	hsInitiationCreated
+	hsInitiationConsumed
+)
+
+// Peer is the handshake state towards one remote static key. It is safe for
+// concurrent use.
+type Peer struct {
+	local  *Local
+	remote PublicKey
+
+	mu         sync.Mutex
+	psk        PresharedKey
+	ss         [KeySize]byte // DH(local static, remote static)
+	ssErr      error
+	state      hsState
+	hash       [32]byte
+	chainKey   [32]byte
+	ephemeral  *ecdh.PrivateKey
+	remoteEph  [KeySize]byte
+	localIndex uint32
+	remoteIdx  uint32
+
+	// Responder: replay and flood protection for initiations.
+	latestTimestamp [tai64nSize]byte
+	lastInitiation  time.Time
+
+	// Towards the remote: mac1/cookie keys derived from its public key, the
+	// latest cookie it sent us, and the mac1 of our last handshake message.
+	mac1Key    [32]byte
+	cookieKey  [32]byte
+	cookie     [16]byte
+	cookieAt   time.Time
+	lastMAC1   [16]byte
+	hasLastMAC bool
+}
+
+// NewPeer creates handshake state towards remote.
+func (l *Local) NewPeer(remote PublicKey) *Peer {
+	p := &Peer{local: l, remote: remote}
+	p.mac1Key = hashOf([]byte(labelMAC1), remote[:])
+	p.cookieKey = hashOf([]byte(labelCookie), remote[:])
+	p.ss, p.ssErr = dh(l.static, remote[:])
+	return p
+}
+
+// Remote returns the peer's static public key.
+func (p *Peer) Remote() PublicKey { return p.remote }
+
+// SetPresharedKey replaces the PSK used by the next handshake. Sessions
+// already established keep the keys they derived.
+func (p *Peer) SetPresharedKey(k PresharedKey) {
+	p.mu.Lock()
+	p.psk = k
+	p.mu.Unlock()
+}
+
+// aeadSeal and aeadOpen use key with the all-zero nonce, as every
+// handshake AEAD does (each key is used once).
+func aeadSeal(dst []byte, key *[32]byte, plaintext, ad []byte) {
+	a, _ := chacha20poly1305.New(key[:])
+	var nonce [chacha20poly1305.NonceSize]byte
+	a.Seal(dst[:0], nonce[:], plaintext, ad)
+}
+
+func aeadOpen(dst []byte, key *[32]byte, ciphertext, ad []byte) error {
+	a, _ := chacha20poly1305.New(key[:])
+	var nonce [chacha20poly1305.NonceSize]byte
+	if _, err := a.Open(dst[:0], nonce[:], ciphertext, ad); err != nil {
+		return ErrDecrypt
+	}
+	return nil
+}
+
+// CreateInitiation builds a handshake initiation using localIndex as the
+// sender index. It resets any handshake in progress with this peer.
+func (p *Peer) CreateInitiation(localIndex uint32) ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ssErr != nil {
+		return nil, p.ssErr
+	}
+	l := p.local
+	eph, err := l.ephemeral()
+	if err != nil {
+		return nil, err
+	}
+
+	msg := make([]byte, MessageInitiationSize)
+	msg[0] = MessageInitiationType
+	binary.LittleEndian.PutUint32(msg[4:8], localIndex)
+
+	c := initialChainKey
+	h := initialHash
+	mixHash(&h, p.remote[:])
+
+	epub := eph.PublicKey().Bytes()
+	copy(msg[initEphemeral:], epub)
+	c = kdf1(c[:], epub)
+	mixHash(&h, epub)
+
+	es, err := dh(eph, p.remote[:])
+	if err != nil {
+		return nil, err
+	}
+	var key [32]byte
+	c, key = kdf2(c[:], es[:])
+	aeadSeal(msg[initStatic:initTimestamp], &key, l.public[:], h[:])
+	mixHash(&h, msg[initStatic:initTimestamp])
+
+	c, key = kdf2(c[:], p.ss[:])
+	ts := tai64n(l.Now())
+	aeadSeal(msg[initTimestamp:initMAC1], &key, ts[:], h[:])
+	mixHash(&h, msg[initTimestamp:initMAC1])
+	clear(key[:])
+	clear(es[:])
+
+	p.addMACs(msg, initMAC1)
+
+	p.state = hsInitiationCreated
+	p.hash, p.chainKey = h, c
+	p.ephemeral = eph
+	p.localIndex = localIndex
+	return msg, nil
+}
+
+// ConsumeInitiation validates an initiation addressed to l, identifies the
+// sender through lookup, and records the handshake on that peer. The caller
+// checks mac1/mac2 (CheckMACs) before calling this when under load.
+func (l *Local) ConsumeInitiation(msg []byte, lookup func(PublicKey) *Peer) (*Peer, error) {
+	if len(msg) != MessageInitiationSize || msg[0] != MessageInitiationType || msg[1]|msg[2]|msg[3] != 0 {
+		return nil, ErrBadMessage
+	}
+	if !l.checkMAC1(msg, initMAC1) {
+		return nil, ErrBadMAC1
+	}
+
+	c := initialChainKey
+	h := l.responderHash
+
+	epub := msg[initEphemeral:initStatic]
+	c = kdf1(c[:], epub)
+	mixHash(&h, epub)
+
+	es, err := dh(l.static, epub)
+	if err != nil {
+		return nil, err
+	}
+	var key [32]byte
+	c, key = kdf2(c[:], es[:])
+	var remote PublicKey
+	if err := aeadOpen(remote[:], &key, msg[initStatic:initTimestamp], h[:]); err != nil {
+		return nil, err
+	}
+	mixHash(&h, msg[initStatic:initTimestamp])
+
+	p := lookup(remote)
+	if p == nil {
+		return nil, ErrUnknownPeer
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ssErr != nil {
+		return nil, p.ssErr
+	}
+	c, key = kdf2(c[:], p.ss[:])
+	var ts [tai64nSize]byte
+	if err := aeadOpen(ts[:], &key, msg[initTimestamp:initMAC1], h[:]); err != nil {
+		return nil, err
+	}
+	mixHash(&h, msg[initTimestamp:initMAC1])
+	clear(key[:])
+	clear(es[:])
+
+	// Only now, with the message fully authenticated, apply replay and flood
+	// checks and touch the peer's state.
+	if !tai64nAfter(ts, p.latestTimestamp) {
+		return nil, ErrReplayedHS
+	}
+	now := l.Now()
+	if !p.lastInitiation.IsZero() && now.Sub(p.lastInitiation) < HandshakeInitiationRate {
+		return nil, ErrFlood
+	}
+	p.latestTimestamp = ts
+	p.lastInitiation = now
+
+	p.state = hsInitiationConsumed
+	p.hash, p.chainKey = h, c
+	copy(p.remoteEph[:], epub)
+	p.remoteIdx = binary.LittleEndian.Uint32(msg[4:8])
+	p.ephemeral = nil
+	return p, nil
+}
+
+// CreateResponse answers a consumed initiation, using localIndex as the
+// sender index, and returns the response and the new session. The session
+// cannot send until it has received a packet from the initiator.
+func (p *Peer) CreateResponse(localIndex uint32) ([]byte, *Keypair, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state != hsInitiationConsumed {
+		return nil, nil, ErrUnexpectedState
+	}
+	l := p.local
+	eph, err := l.ephemeral()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	msg := make([]byte, MessageResponseSize)
+	msg[0] = MessageResponseType
+	binary.LittleEndian.PutUint32(msg[4:8], localIndex)
+	binary.LittleEndian.PutUint32(msg[8:12], p.remoteIdx)
+
+	c, h := p.chainKey, p.hash
+	epub := eph.PublicKey().Bytes()
+	copy(msg[respEphemeral:], epub)
+	c = kdf1(c[:], epub)
+	mixHash(&h, epub)
+
+	ee, err := dh(eph, p.remoteEph[:])
+	if err != nil {
+		return nil, nil, err
+	}
+	c = kdf1(c[:], ee[:])
+	se, err := dh(eph, p.remote[:])
+	if err != nil {
+		return nil, nil, err
+	}
+	c = kdf1(c[:], se[:])
+	clear(ee[:])
+	clear(se[:])
+
+	var tau, key [32]byte
+	c, tau, key = kdf3(c[:], p.psk[:])
+	mixHash(&h, tau[:])
+	aeadSeal(msg[respEmpty:respMAC1], &key, nil, h[:])
+	mixHash(&h, msg[respEmpty:respMAC1])
+	clear(tau[:])
+	clear(key[:])
+
+	p.addMACs(msg, respMAC1)
+
+	// Responder: receive with T_send_i, send with T_recv_i.
+	ti, tr := kdf2(c[:], nil)
+	kp := newKeypair(tr, ti, false, localIndex, p.remoteIdx, l.Now())
+	clear(c[:])
+	p.reset()
+	return msg, kp, nil
+}
+
+// ConsumeResponse completes a handshake this peer initiated and returns the
+// new session, which may send immediately.
+func (p *Peer) ConsumeResponse(msg []byte) (*Keypair, error) {
+	if len(msg) != MessageResponseSize || msg[0] != MessageResponseType || msg[1]|msg[2]|msg[3] != 0 {
+		return nil, ErrBadMessage
+	}
+	if !p.local.checkMAC1(msg, respMAC1) {
+		return nil, ErrBadMAC1
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state != hsInitiationCreated {
+		return nil, ErrUnexpectedState
+	}
+	if binary.LittleEndian.Uint32(msg[8:12]) != p.localIndex {
+		return nil, ErrWrongReceiver
+	}
+	l := p.local
+	c, h := p.chainKey, p.hash
+
+	epub := msg[respEphemeral:respEmpty]
+	c = kdf1(c[:], epub)
+	mixHash(&h, epub)
+
+	ee, err := dh(p.ephemeral, epub)
+	if err != nil {
+		return nil, err
+	}
+	c = kdf1(c[:], ee[:])
+	se, err := dh(l.static, epub)
+	if err != nil {
+		return nil, err
+	}
+	c = kdf1(c[:], se[:])
+	clear(ee[:])
+	clear(se[:])
+
+	var tau, key [32]byte
+	c, tau, key = kdf3(c[:], p.psk[:])
+	mixHash(&h, tau[:])
+	if err := aeadOpen(nil, &key, msg[respEmpty:respMAC1], h[:]); err != nil {
+		return nil, err
+	}
+	clear(tau[:])
+	clear(key[:])
+
+	ti, tr := kdf2(c[:], nil)
+	kp := newKeypair(ti, tr, true, p.localIndex, binary.LittleEndian.Uint32(msg[4:8]), l.Now())
+	clear(c[:])
+	p.reset()
+	return kp, nil
+}
+
+// reset wipes the in-progress handshake. Caller holds p.mu.
+func (p *Peer) reset() {
+	p.state = hsZeroed
+	clear(p.hash[:])
+	clear(p.chainKey[:])
+	clear(p.remoteEph[:])
+	p.ephemeral = nil
+}
+
+// addMACs fills mac1 (and mac2 if we hold a fresh cookie) at offset off.
+// Caller holds p.mu.
+func (p *Peer) addMACs(msg []byte, off int) {
+	m1 := macOf(p.mac1Key[:], msg[:off])
+	copy(msg[off:], m1[:])
+	p.lastMAC1, p.hasLastMAC = m1, true
+	if !p.cookieAt.IsZero() && p.local.Now().Sub(p.cookieAt) < CookieRefreshTime {
+		m2 := macOf(p.cookie[:], msg[:off+16])
+		copy(msg[off+16:], m2[:])
+	}
+}
+
+func (l *Local) checkMAC1(msg []byte, off int) bool {
+	want := macOf(l.mac1Key[:], msg[:off])
+	return subtle.ConstantTimeCompare(want[:], msg[off:off+16]) == 1
+}
+
+// macOffset returns the mac1 offset for a handshake message, or -1.
+func macOffset(msg []byte) int {
+	switch {
+	case len(msg) == MessageInitiationSize && msg[0] == MessageInitiationType:
+		return initMAC1
+	case len(msg) == MessageResponseSize && msg[0] == MessageResponseType:
+		return respMAC1
+	}
+	return -1
+}
+
+// CheckMACs verifies mac1 of a handshake message and, when underLoad, also
+// mac2 against a cookie bound to src (the sender's address bytes, e.g. IP
+// followed by port). If it returns needCookie, the caller should answer with
+// CreateCookieReply instead of processing the message.
+func (l *Local) CheckMACs(msg, src []byte, underLoad bool) (ok, needCookie bool) {
+	off := macOffset(msg)
+	if off < 0 || !l.checkMAC1(msg, off) {
+		return false, false
+	}
+	if !underLoad {
+		return true, false
+	}
+	tau := l.cookieFor(src)
+	want := macOf(tau[:], msg[:off+16])
+	if subtle.ConstantTimeCompare(want[:], msg[off+16:off+32]) == 1 {
+		return true, false
+	}
+	return false, true
+}
+
+// cookieFor returns MAC(R_secret, src), rotating the secret every
+// CookieRefreshTime.
+func (l *Local) cookieFor(src []byte) [16]byte {
+	l.cookieMu.Lock()
+	defer l.cookieMu.Unlock()
+	now := l.Now()
+	if l.cookieSecretAt.IsZero() || now.Sub(l.cookieSecretAt) >= CookieRefreshTime {
+		if _, err := io.ReadFull(l.Rand, l.cookieSecret[:]); err != nil {
+			panic(err)
+		}
+		l.cookieSecretAt = now
+	}
+	return macOf(l.cookieSecret[:], src)
+}
+
+// CreateCookieReply builds a cookie reply to a handshake message received
+// from src while under load.
+func (l *Local) CreateCookieReply(msg, src []byte) ([]byte, error) {
+	off := macOffset(msg)
+	if off < 0 {
+		return nil, ErrBadMessage
+	}
+	tau := l.cookieFor(src)
+	out := make([]byte, MessageCookieReplySize)
+	out[0] = MessageCookieReplyType
+	copy(out[4:8], msg[4:8]) // receiver = the sender index of msg
+	if _, err := io.ReadFull(l.Rand, out[8:32]); err != nil {
+		return nil, err
+	}
+	a, _ := chacha20poly1305.NewX(l.cookieKey[:])
+	a.Seal(out[32:32], out[8:32], tau[:], msg[off:off+16])
+	return out, nil
+}
+
+// ConsumeCookieReply stores the cookie from a reply to our last handshake
+// message, so the next one carries a valid mac2.
+func (p *Peer) ConsumeCookieReply(msg []byte) error {
+	if len(msg) != MessageCookieReplySize || msg[0] != MessageCookieReplyType {
+		return ErrBadMessage
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.hasLastMAC {
+		return ErrNoCookieExpected
+	}
+	a, _ := chacha20poly1305.NewX(p.cookieKey[:])
+	var cookie [16]byte
+	if _, err := a.Open(cookie[:0], msg[8:32], msg[32:], p.lastMAC1[:]); err != nil {
+		return ErrDecrypt
+	}
+	p.cookie = cookie
+	p.cookieAt = p.local.Now()
+	return nil
+}

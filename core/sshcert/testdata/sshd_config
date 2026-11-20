@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# sshd for the core/sshcert login interop test: certificate logins only.
+Port 22
+HostKey /etc/ssh/subspace/host_ed25519
+HostCertificate /etc/ssh/subspace/host_ed25519-cert.pub
+TrustedUserCAKeys /etc/ssh/subspace/user_ca.pub
+AuthorizedKeysFile none
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+UsePAM no
+LogLevel VERBOSE
+# The test fails logins on purpose; do not penalise the client for it.
+PerSourcePenalties no

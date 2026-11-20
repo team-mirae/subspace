@@ -127,6 +127,9 @@ func serve(args []string) error {
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	g := gate.New(daemonSource(*socket), log)
+	if _, port, err := net.SplitHostPort(*listen); err == nil && port != "" {
+		g.SetPort(port) // a Host header may carry the listener's own port, no other
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := g.Refresh(ctx); err != nil {
@@ -169,9 +172,14 @@ func serve(args []string) error {
 		return err
 	}
 	if *httpListen != "" {
-		go http.ListenAndServe(*httpListen, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusMovedPermanently)
-		}))
+		redir := &http.Server{Addr: *httpListen, Handler: g.RedirectHandler(), ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
+		go func() {
+			if err := redir.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Warn("http redirect listener failed", "err", err)
+			}
+		}()
+		defer redir.Close()
 	}
 	log.Info("zeropoint serving", "addr", ln.Addr().String(), "version", core.Version)
 	errc := make(chan error, 1)

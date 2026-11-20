@@ -10,7 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sort"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/team-mirae/subspace/core/validate"
 )
@@ -100,7 +104,29 @@ func IsPQAlg(alg int) bool { return false }
 const (
 	CredentialActive  = "active"
 	CredentialRetired = "retired" // e.g. classical credentials after the sunset
+	// CredentialRemoved marks a key its owner removed. The row is kept so
+	// audit records and nodes that name it still resolve; it can never sign
+	// in again, and the status is final.
+	CredentialRemoved = "removed"
 )
+
+// MaxNicknameLen is the longest key nickname, in characters.
+const MaxNicknameLen = 64
+
+// CleanNickname checks a key nickname a user typed and returns it trimmed.
+// The empty string (no nickname) is allowed.
+func CleanNickname(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if !utf8.ValidString(s) || utf8.RuneCountInString(s) > MaxNicknameLen {
+		return "", fmt.Errorf("a key name is at most %d characters", MaxNicknameLen)
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return "", errors.New("a key name can't contain control characters")
+		}
+	}
+	return s, nil
+}
 
 // Credential is a registered WebAuthn hardware key.
 type Credential struct {
@@ -114,6 +140,9 @@ type Credential struct {
 	SignCount    uint32 `json:"sign_count"`
 	Nickname     string `json:"nickname,omitempty"`
 	Status       string `json:"status"`
+	// Position orders the owner's keys on the account page (ascending;
+	// ties, such as keys from before ordering existed, by CreatedAt).
+	Position int `json:"position,omitempty"`
 	// Flagged holds a reason when the credential is suspect (e.g. its
 	// signature counter went backwards, a possible clone). A flagged
 	// credential can't sign in until an admin clears or revokes it.
@@ -138,6 +167,21 @@ func CredentialLabel(id, nickname string) string {
 	return "key-" + id[:min(6, len(id))]
 }
 
+// SortCredentials orders keys as their owner arranged them: by Position,
+// then by CreatedAt, then by ID.
+func SortCredentials(cs []Credential) {
+	sort.Slice(cs, func(i, j int) bool {
+		a, b := &cs[i], &cs[j]
+		if a.Position != b.Position {
+			return a.Position < b.Position
+		}
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.Before(b.CreatedAt)
+		}
+		return a.ID < b.ID
+	})
+}
+
 // PQ reports whether the credential uses a post-quantum algorithm. It is
 // derived from COSEAlg, never stored separately, so it can't drift.
 func (c *Credential) PQ() bool { return IsPQAlg(c.COSEAlg) }
@@ -153,8 +197,10 @@ func (c *Credential) Validate() error {
 		return errors.New("credential needs a public key")
 	case len(c.AAGUID) != 0 && len(c.AAGUID) != 16:
 		return errors.New("aaguid must be 16 bytes")
-	case c.Status != CredentialActive && c.Status != CredentialRetired:
-		return fmt.Errorf("status %q: want active or retired", c.Status)
+	case c.Status != CredentialActive && c.Status != CredentialRetired && c.Status != CredentialRemoved:
+		return fmt.Errorf("status %q: want active, retired or removed", c.Status)
+	case c.Position < 0:
+		return errors.New("position must not be negative")
 	}
 	if !IsPQAlg(c.COSEAlg) && c.COSEAlg != COSEAlgES256 && c.COSEAlg != COSEAlgEdDSA {
 		return fmt.Errorf("cose_alg %d is not accepted", c.COSEAlg)

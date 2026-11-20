@@ -182,6 +182,9 @@ func init() {
 				string(old.CredentialID) != string(new.CredentialID) || string(old.PublicKey) != string(new.PublicKey) || old.RPID != new.RPID) {
 				return errors.New("a credential's user, rp_id, id, algorithm and key are immutable")
 			}
+			if old != nil && old.Status == model.CredentialRemoved && new.Status != model.CredentialRemoved {
+				return errors.New("a removed credential can't be restored")
+			}
 			return nil
 		},
 	})

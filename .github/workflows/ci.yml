@@ -92,18 +92,25 @@ jobs:
           name: fuzz-${{ matrix.target }}
           path: core/xref/testdata/fuzz
 
-  # Fuzz the WireGuard message parsers in the root module.
+  # Fuzz targets in the root module (parsers of untrusted or crash-damaged input).
   fuzz-core:
     runs-on: ubuntu-latest
     needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: FuzzParse, pkg: ./core/wireguard/ }
+          - { target: FuzzParse, pkg: ./core/dotenv/ }
+          - { target: FuzzReplay, pkg: ./server/store/ }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: false
-      - name: Fuzz WireGuard parsers (60s)
-        run: go test -run '^$' -fuzz '^FuzzParse$' -fuzztime 60s ./core/wireguard/
+      - name: Fuzz ${{ matrix.target }} in ${{ matrix.pkg }} (60s)
+        run: go test -run '^$' -fuzz "^${{ matrix.target }}\$" -fuzztime 60s ${{ matrix.pkg }}
 
   # Interoperability of core/wireguard with reference implementations
   # (docs/spec.md milestone 1): wireguard-go in-process, Linux kernel module.

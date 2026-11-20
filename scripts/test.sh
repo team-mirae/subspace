@@ -89,6 +89,9 @@ full() {
 	log "OpenSSH certificate interop (ssh-keygen + sshd in Docker)"
 	core/sshcert/testdata/interop.sh 2>&1 | grep -E 'PASS|FAIL|interop'
 	note "OpenSSH certificate interop (Docker)"
+	log "ACME against Pebble (Docker)"
+	core/acme/testdata/pebble.sh 2>&1 | grep -E '^(--- |ok|FAIL)'
+	note "ACME issuance against Pebble (TLS-ALPN-01, HTTP-01)"
 	log "browser e2e (headless Chromium, virtual authenticator)"
 	server/web/e2e/run.sh
 	note "browser e2e"

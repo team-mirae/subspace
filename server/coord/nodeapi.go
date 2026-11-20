@@ -164,7 +164,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := nodeState{WGPort: req.WGPort, PQPort: req.PQPort, SSHPort: req.SSHPort, LastSeen: c.Now(), Version: req.ClientVersion,
-		Datapath: req.Datapath, NAT: cleanNAT(req.NAT)}
+		SSHHostLegacy: req.SSHHostLegacy, Datapath: req.Datapath, NAT: cleanNAT(req.NAT)}
 	// Candidates are kept in the node's order (default-route address
 	// first); BuildNetMap appends peer observations and the public address
 	// we see (with its WireGuard port; correct behind 1:1 NAT such as EC2

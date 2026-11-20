@@ -37,6 +37,10 @@ type Rule struct {
 	Ports        []model.PortRange `json:"ports"`
 	SSHAs        []string          `json:"ssh_as,omitempty"`
 	RequireTouch bool              `json:"require_touch,omitempty"`
+	// SSHForwarding lets certificates for this rule's ssh_as principals
+	// carry agent, X11 and port forwarding. Without it they get a
+	// terminal only.
+	SSHForwarding bool `json:"ssh_forwarding,omitempty"`
 }
 
 // Policy is the full rule set.
@@ -63,6 +67,9 @@ func (p Policy) Validate() error {
 		}
 		if len(r.Ports) == 0 {
 			return fmt.Errorf("rule %d grants no ports", i+1)
+		}
+		if r.SSHForwarding && len(r.SSHAs) == 0 {
+			return fmt.Errorf("rule %d: ssh_forwarding needs ssh_as", i+1)
 		}
 		for _, pr := range r.Ports {
 			if err := pr.Validate(); err != nil {
@@ -290,32 +297,50 @@ func (s *Snapshot) Check(src, dst *model.Node, proto string, port uint16) Decisi
 	return Decision{Allow: true, Step: "allowed", Reason: why}
 }
 
+// SSHGrant is what policy lets the owner of one node do over SSH on another.
+type SSHGrant struct {
+	Principals []string // sorted
+	Touch      bool     // a hardware-key touch is required
+	// Forwarding lists the principals for which a rule also grants agent,
+	// X11 and port forwarding (ssh_forwarding).
+	Forwarding []string
+}
+
 // SSHPrincipals returns the principals the owner of src may log in as on
 // dst, and whether a hardware-key touch is required (spec §7). The tranche
 // ceiling and TCP 22 must also allow the connection.
 func (s *Snapshot) SSHPrincipals(src, dst *model.Node) ([]string, bool, error) {
+	g, err := s.SSHAccess(src, dst)
+	return g.Principals, g.Touch, err
+}
+
+// SSHAccess is SSHPrincipals with the forwarding grants.
+func (s *Snapshot) SSHAccess(src, dst *model.Node) (SSHGrant, error) {
 	if d := s.Check(src, dst, "tcp", 22); !d.Allow {
-		return nil, false, errors.New(d.Reason)
+		return SSHGrant{}, errors.New(d.Reason)
 	}
-	var principals []string
-	touch := false
+	var g SSHGrant
 	for _, r := range s.Policy.Rules {
 		if len(r.SSHAs) == 0 || !s.subjectMatches(r.From, src.OwnerUserID) || !s.targetMatches(r.To, src, dst) {
 			continue
 		}
 		for _, p := range r.SSHAs {
-			if !slices.Contains(principals, p) {
-				principals = append(principals, p)
+			if !slices.Contains(g.Principals, p) {
+				g.Principals = append(g.Principals, p)
+			}
+			if r.SSHForwarding && !slices.Contains(g.Forwarding, p) {
+				g.Forwarding = append(g.Forwarding, p)
 			}
 		}
-		touch = touch || r.RequireTouch
+		g.Touch = g.Touch || r.RequireTouch
 	}
 	if t, ok := s.Tranches[dst.TrancheID]; ok && t.Exposed {
-		touch = true // default for exposed tranches (spec §3c)
+		g.Touch = true // default for exposed tranches (spec §3c)
 	}
-	sort.Strings(principals)
-	if len(principals) == 0 {
-		return nil, false, errors.New("no policy rule grants an SSH principal on this node")
+	sort.Strings(g.Principals)
+	sort.Strings(g.Forwarding)
+	if len(g.Principals) == 0 {
+		return SSHGrant{}, errors.New("no policy rule grants an SSH principal on this node")
 	}
-	return principals, touch, nil
+	return g, nil
 }

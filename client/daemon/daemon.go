@@ -1,0 +1,674 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+// Package daemon is the subspace node daemon (docs/spec.md §1a, §2, §5): it
+// enrolls the node, follows the coordinator's signed network maps, drives the
+// datapath and the post-quantum PSK exchange, renews certificates, and
+// answers the CLI over a Unix socket.
+package daemon
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"os/user"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/team-mirae/subspace/client/control"
+	"github.com/team-mirae/subspace/client/datapath"
+	"github.com/team-mirae/subspace/client/pq"
+	"github.com/team-mirae/subspace/client/state"
+	"github.com/team-mirae/subspace/core"
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/wireguard"
+)
+
+// Config configures the daemon.
+type Config struct {
+	StateDir       string
+	Socket         string
+	Port           uint16 // WireGuard port; the PQ exchange uses Port+1
+	ForceUserspace bool
+	Log            *slog.Logger
+}
+
+// DefaultSocket is the CLI socket path.
+const DefaultSocket = "/var/run/subspace.sock"
+
+// Daemon is the running node agent.
+type Daemon struct {
+	cfg Config
+	log *slog.Logger
+
+	mu      sync.Mutex
+	st      *state.State
+	sess    *session
+	enroll  *EnrollInfo
+	lastErr string
+}
+
+// EnrollInfo is shown while waiting for approval.
+type EnrollInfo struct {
+	UserCode        string    `json:"user_code"`
+	VerificationURL string    `json:"verification_url"`
+	ExpiresAt       time.Time `json:"expires_at"`
+}
+
+// New loads state and returns a daemon.
+func New(cfg Config) (*Daemon, error) {
+	if cfg.Log == nil {
+		cfg.Log = slog.New(slog.NewTextHandler(os.Stderr, nil))
+	}
+	if cfg.Port == 0 {
+		cfg.Port = datapath.DefaultPort
+	}
+	st, err := state.Load(cfg.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	return &Daemon{cfg: cfg, log: cfg.Log, st: st}, nil
+}
+
+// Run serves the CLI socket and, if the node is enrolled and was up,
+// brings the tunnel up. It returns when ctx is done.
+func (d *Daemon) Run(ctx context.Context) error {
+	l, err := listenSocket(d.cfg.Socket)
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	go d.serve(l)
+	d.mu.Lock()
+	if d.st.Enrolled && d.st.Up {
+		d.startLocked()
+	}
+	d.mu.Unlock()
+	<-ctx.Done()
+	d.mu.Lock()
+	d.stopLocked()
+	d.mu.Unlock()
+	return nil
+}
+
+func listenSocket(path string) (net.Listener, error) {
+	os.Remove(path)
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	// Group-restricted: the CLI runs unprivileged for members of the
+	// subspace group (Linux) or admin (macOS); otherwise root only.
+	mode := os.FileMode(0o600)
+	group := "subspace"
+	if runtime.GOOS == "darwin" {
+		group = "admin"
+	}
+	if g, err := user.LookupGroup(group); err == nil {
+		if gid, err := strconv.Atoi(g.Gid); err == nil && os.Chown(path, 0, gid) == nil {
+			mode = 0o660
+		}
+	}
+	os.Chmod(path, mode)
+	return l, nil
+}
+
+// ---- tunnel session ----
+
+type session struct {
+	d      *Daemon
+	cancel context.CancelFunc
+	dp     datapath.Datapath
+	pq     *pq.Manager
+	static *pqpsk.Static
+	key    []byte // pinned coordinator Ed25519 key
+
+	mu     sync.Mutex
+	client *control.Client
+	netmap *api.NetMap
+	psks   map[wireguard.PublicKey]wireguard.PresharedKey
+	addr   netip.Addr
+	err    string
+}
+
+func (d *Daemon) startLocked() {
+	if d.sess != nil {
+		return
+	}
+	s, err := d.newSession()
+	if err != nil {
+		d.lastErr = err.Error()
+		d.log.Error("cannot bring the tunnel up", "err", err)
+		return
+	}
+	d.sess, d.lastErr = s, ""
+}
+
+func (d *Daemon) stopLocked() {
+	if d.sess == nil {
+		return
+	}
+	d.sess.cancel()
+	d.sess.pq.Close()
+	d.sess.dp.Close()
+	d.sess = nil
+}
+
+func (d *Daemon) newSession() (*session, error) {
+	static, err := d.st.Static()
+	if err != nil {
+		return nil, err
+	}
+	dp, err := datapath.Open(datapath.Options{Port: d.cfg.Port, Private: d.st.WGKey(), ForceUserspace: d.cfg.ForceUserspace, Log: d.log})
+	if err != nil {
+		return nil, fmt.Errorf("datapath: %w", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &session{d: d, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{}}
+	s.pq, err = pq.New(static, netip.AddrPortFrom(netip.IPv6Unspecified(), dp.Port()+1), s.installPSK, d.log)
+	if err != nil {
+		cancel()
+		dp.Close()
+		return nil, fmt.Errorf("PQ exchange port: %w", err)
+	}
+	if err := s.newClient(); err != nil {
+		cancel()
+		s.pq.Close()
+		dp.Close()
+		return nil, err
+	}
+	// Apply the cached map at once (if its lease is still valid), so a
+	// restart doesn't wait for the coordinator.
+	if d.st.NetMap != nil {
+		if m, err := d.st.NetMap.Verify(s.key); err == nil && time.Now().Before(m.LeaseExpires) {
+			s.apply(m)
+		}
+	}
+	d.log.Info("tunnel up", "datapath", dp.Kind(), "interface", dp.Interface(), "port", dp.Port())
+	go s.syncLoop(ctx)
+	go s.maintain(ctx)
+	return s, nil
+}
+
+func (s *session) newClient() error {
+	key, err := s.d.st.Identity()
+	if err != nil {
+		return err
+	}
+	c, err := control.New(s.d.st.Server, s.d.st.CAFile, &tls.Certificate{Certificate: s.d.st.CertChain, PrivateKey: key})
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.client = c
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *session) installPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) {
+	s.mu.Lock()
+	s.psks[peer] = psk
+	s.mu.Unlock()
+	if err := s.dp.SetPSK(peer, psk, rekey); err != nil {
+		s.d.log.Warn("set PSK", "peer", peer.String(), "err", err)
+	}
+}
+
+// placeholderPSK gives a peer a random PSK until the PQ exchange completes:
+// WireGuard handshakes fail until then (never a zero PSK; spec §2).
+func (s *session) pskFor(peer wireguard.PublicKey) wireguard.PresharedKey {
+	if psk, ok := s.psks[peer]; ok {
+		return psk
+	}
+	var r wireguard.PresharedKey
+	rand.Read(r[:])
+	s.psks[peer] = r
+	return r
+}
+
+func (s *session) syncLoop(ctx context.Context) {
+	backoff := time.Second
+	for ctx.Err() == nil {
+		s.mu.Lock()
+		known := uint64(0)
+		if s.netmap != nil {
+			known = s.netmap.Version
+		}
+		c := s.client
+		s.mu.Unlock()
+		req := api.SyncRequest{KnownVersion: known, Endpoints: localEndpoints(s.dp.Port()), WGPort: s.dp.Port(), PQPort: s.dp.Port() + 1,
+			ClientVersion: core.Version, Datapath: s.dp.Kind(), OS: runtime.GOOS, Arch: runtime.GOARCH}
+		sm, err := c.Sync(ctx, req)
+		switch {
+		case err == nil:
+			backoff = time.Second
+			m, verr := sm.Verify(s.key)
+			if verr != nil || m.Self.NodeID != s.d.st.NodeID {
+				s.setErr("received a network map not signed by the pinned coordinator key; ignoring it")
+				continue
+			}
+			s.apply(m)
+			s.d.mu.Lock()
+			s.d.st.NetMap = sm
+			s.d.st.Save()
+			s.d.mu.Unlock()
+			continue
+		case errors.Is(err, control.ErrNoChange):
+			backoff = time.Second
+			continue
+		}
+		var he *control.HTTPError
+		if errors.As(err, &he) {
+			switch he.Status {
+			case 409: // identity changed (demotion/transfer): renew into it
+				if rerr := s.renew(ctx); rerr != nil {
+					s.setErr("renew after identity change: " + rerr.Error())
+				}
+				continue
+			case 401:
+				s.setErr("the coordinator rejected this node (revoked or deleted); run subspace up again to re-enroll")
+				s.apply(&api.NetMap{LeaseExpires: time.Now()})
+				return
+			}
+		}
+		s.setErr("sync: " + err.Error())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, time.Minute)
+	}
+}
+
+func (s *session) setErr(msg string) {
+	s.d.log.Warn(msg)
+	s.mu.Lock()
+	s.err = msg
+	s.mu.Unlock()
+}
+
+// apply configures the datapath from a verified map.
+func (s *session) apply(m *api.NetMap) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.netmap, s.err = m, ""
+	if m.Self.MeshIP4.IsValid() && m.Self.MeshIP4 != s.addr {
+		if err := s.dp.SetAddress(m.Self.MeshIP4); err != nil {
+			s.d.log.Error("set mesh address", "err", err)
+		} else {
+			s.addr = m.Self.MeshIP4
+		}
+	}
+	var peers []datapath.Peer
+	var pqPeers []pq.Peer
+	keep := map[wireguard.PublicKey]bool{}
+	if time.Now().Before(m.LeaseExpires) && !m.Quarantined {
+		for _, p := range m.Peers {
+			var pk wireguard.PublicKey
+			copy(pk[:], p.WGPublicKey)
+			keep[pk] = true
+			allowed := []netip.Prefix{netip.PrefixFrom(p.MeshIP4, 32)}
+			if p.MeshIP6.IsValid() {
+				allowed = append(allowed, netip.PrefixFrom(p.MeshIP6, 128))
+			}
+			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), Endpoint: pickEndpoint(p.Endpoints), AllowedIPs: allowed})
+			var eps []netip.AddrPort
+			for _, e := range p.Endpoints {
+				if p.PQPort != 0 {
+					eps = append(eps, netip.AddrPortFrom(e.Addr(), p.PQPort))
+				}
+			}
+			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, Endpoints: eps})
+		}
+	}
+	for k := range s.psks {
+		if !keep[k] {
+			delete(s.psks, k)
+		}
+	}
+	if err := s.dp.SetPeers(peers); err != nil {
+		s.d.log.Error("configure peers", "err", err)
+	}
+	if err := s.dp.SetInbound(m.Inbound); err != nil {
+		s.d.log.Error("configure filter", "err", err)
+	}
+	s.pq.SetPeers(pqPeers)
+}
+
+// pickEndpoint prefers a public address (the coordinator's observed one),
+// then any other.
+func pickEndpoint(eps []netip.AddrPort) netip.AddrPort {
+	for _, e := range eps {
+		if !e.Addr().IsPrivate() && !e.Addr().IsLoopback() {
+			return e
+		}
+	}
+	if len(eps) > 0 {
+		return eps[0]
+	}
+	return netip.AddrPort{}
+}
+
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+// localEndpoints lists this host's addresses as candidate endpoints.
+func localEndpoints(port uint16) []netip.AddrPort {
+	var out []netip.AddrPort
+	ifs, _ := net.Interfaces()
+	for _, ifc := range ifs {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, _ := ifc.Addrs()
+		for _, a := range addrs {
+			pfx, err := netip.ParsePrefix(a.String())
+			if err != nil {
+				continue
+			}
+			ip := pfx.Addr()
+			if ip.IsLinkLocalUnicast() || ip.IsLoopback() || cgnat.Contains(ip) || (ip.Is4() && pfx.Bits() == 32) {
+				continue // skip link-local, Tailscale, and point-to-point tunnel addresses
+			}
+			out = append(out, netip.AddrPortFrom(ip, port))
+		}
+	}
+	slices.SortFunc(out, func(a, b netip.AddrPort) int { return a.Compare(b) })
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	return out
+}
+
+// maintain renews the node certificate and enforces the map lease.
+func (s *session) maintain(ctx context.Context) {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		s.mu.Lock()
+		m := s.netmap
+		s.mu.Unlock()
+		if m != nil && time.Now().After(m.LeaseExpires) && len(m.Peers) > 0 {
+			s.d.log.Warn("network map lease expired; removing all peers until the coordinator answers")
+			s.apply(&api.NetMap{Self: m.Self, LeaseExpires: m.LeaseExpires})
+		}
+		if leaf, err := s.d.st.Leaf(); err == nil && time.Until(leaf.NotAfter) < 3*24*time.Hour {
+			if err := s.renew(ctx); err != nil {
+				s.setErr("certificate renewal: " + err.Error())
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func (s *session) renew(ctx context.Context) error {
+	s.mu.Lock()
+	c := s.client
+	s.mu.Unlock()
+	cr, err := c.Renew(ctx)
+	if err != nil {
+		return err
+	}
+	leaf, err := x509.ParseCertificate(cr.CertChain[0])
+	if err != nil {
+		return err
+	}
+	s.d.mu.Lock()
+	s.d.st.CertChain = cr.CertChain
+	if len(leaf.DNSNames) > 0 {
+		s.d.st.FQDN = leaf.DNSNames[0]
+	}
+	err = s.d.st.Save()
+	s.d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	s.d.log.Info("node certificate renewed", "not_after", cr.NotAfter)
+	return s.newClient()
+}
+
+// ---- enrollment ----
+
+// Up enrolls the node if needed and brings the tunnel up.
+func (d *Daemon) Up(server, caFile, tranche, name string) (Status, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.st.Enrolled {
+		if server != "" && server != d.st.Server {
+			return d.statusLocked(), fmt.Errorf("already enrolled with %s; run subspace logout first", d.st.Server)
+		}
+		d.st.Up = true
+		d.st.Save()
+		d.startLocked()
+		return d.statusLocked(), nil
+	}
+	if d.enroll != nil && time.Now().Before(d.enroll.ExpiresAt) {
+		return d.statusLocked(), nil // already waiting for approval
+	}
+	if server == "" || tranche == "" {
+		return d.statusLocked(), errors.New("not enrolled: give --server and --tranche")
+	}
+	if name == "" {
+		name = defaultName()
+	}
+	d.st.Server, d.st.CAFile, d.st.Tranche, d.st.Name = server, caFile, tranche, name
+	c, err := control.New(server, caFile, nil)
+	if err != nil {
+		return d.statusLocked(), err
+	}
+	idKey, err := d.st.Identity()
+	if err != nil {
+		return d.statusLocked(), err
+	}
+	static, err := d.st.Static()
+	if err != nil {
+		return d.statusLocked(), err
+	}
+	kind := "userspace"
+	if runtime.GOOS == "linux" && !d.cfg.ForceUserspace {
+		kind = "kernel"
+	}
+	wgPub := d.st.WGKey().Public()
+	req := api.EnrollStart{Name: name, Tranche: tranche, OS: runtime.GOOS, Arch: runtime.GOARCH, ClientVersion: core.Version,
+		Datapath: kind, WGPublicKey: wgPub[:], MLKEMStatic: static.Public()}
+	if err := control.SignEnroll(&req, idKey); err != nil {
+		return d.statusLocked(), err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	resp, err := c.StartEnroll(ctx, req)
+	cancel()
+	if err != nil {
+		return d.statusLocked(), err
+	}
+	d.enroll = &EnrollInfo{UserCode: resp.UserCode, VerificationURL: resp.VerificationURL, ExpiresAt: resp.ExpiresAt}
+	d.lastErr = ""
+	go d.waitApproval(c, resp)
+	return d.statusLocked(), nil
+}
+
+func defaultName() string {
+	h, _ := os.Hostname()
+	out := []byte{}
+	for _, r := range []byte(h) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			out = append(out, r)
+		case r >= 'A' && r <= 'Z':
+			out = append(out, r+32)
+		case r == '.':
+			goto done
+		default:
+			if len(out) > 0 && out[len(out)-1] != '-' {
+				out = append(out, '-')
+			}
+		}
+	}
+done:
+	for len(out) > 0 && out[len(out)-1] == '-' {
+		out = out[:len(out)-1]
+	}
+	if len(out) == 0 {
+		return "node"
+	}
+	if len(out) > 63 {
+		out = out[:63]
+	}
+	return string(out)
+}
+
+func (d *Daemon) waitApproval(c *control.Client, resp *api.EnrollStartResponse) {
+	ctx, cancel := context.WithDeadline(context.Background(), resp.ExpiresAt)
+	defer cancel()
+	res, err := c.PollEnroll(ctx, resp.DeviceCode, time.Duration(max(resp.Interval, 1))*time.Second)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.enroll = nil
+	if err != nil {
+		d.lastErr = "enrollment: " + err.Error()
+		return
+	}
+	d.st.NodeID, d.st.FQDN, d.st.CertChain = res.NodeID, res.FQDN, res.CertChain
+	d.st.RootCA, d.st.CoordinatorKey = res.RootCA, res.CoordinatorKey
+	d.st.Enrolled, d.st.Up = true, true
+	if err := d.st.Save(); err != nil {
+		d.lastErr = "save state: " + err.Error()
+		return
+	}
+	d.log.Info("enrolled", "node", res.FQDN)
+	d.startLocked()
+}
+
+// Down takes the tunnel down (the node stays enrolled).
+func (d *Daemon) Down() Status {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.stopLocked()
+	d.st.Up = false
+	d.st.Save()
+	return d.statusLocked()
+}
+
+// Logout takes the tunnel down and forgets the enrollment and keys.
+func (d *Daemon) Logout() Status {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.stopLocked()
+	d.st.Reset()
+	d.st.Save()
+	return d.statusLocked()
+}
+
+// ---- status ----
+
+// Status is the daemon's state for the CLI.
+type Status struct {
+	Version     string      `json:"version"`
+	Enrolled    bool        `json:"enrolled"`
+	Up          bool        `json:"up"`
+	Running     bool        `json:"running"`
+	Server      string      `json:"server,omitempty"`
+	Node        string      `json:"node,omitempty"`
+	FQDN        string      `json:"fqdn,omitempty"`
+	Tranche     string      `json:"tranche,omitempty"`
+	Owner       string      `json:"owner,omitempty"`
+	MeshIP      string      `json:"mesh_ip,omitempty"`
+	Datapath    string      `json:"datapath,omitempty"`
+	Interface   string      `json:"interface,omitempty"`
+	Port        uint16      `json:"port,omitempty"`
+	MapVersion  uint64      `json:"map_version,omitempty"`
+	MapLease    time.Time   `json:"map_lease,omitzero"`
+	Quarantined bool        `json:"quarantined,omitempty"`
+	CertExpires time.Time   `json:"cert_expires,omitzero"`
+	KeyExpires  time.Time   `json:"key_expires,omitzero"`
+	Peers       []PeerInfo  `json:"peers,omitempty"`
+	Enroll      *EnrollInfo `json:"enroll,omitempty"`
+	Error       string      `json:"error,omitempty"`
+}
+
+// PeerInfo is one peer's state.
+type PeerInfo struct {
+	Name          string    `json:"name"`
+	FQDN          string    `json:"fqdn"`
+	Tranche       string    `json:"tranche"`
+	MeshIP        string    `json:"mesh_ip"`
+	MayOpen       bool      `json:"may_open"`
+	Ports         string    `json:"ports,omitempty"`
+	Endpoint      string    `json:"endpoint,omitempty"`
+	LastHandshake time.Time `json:"last_handshake,omitzero"`
+	PQEstablished time.Time `json:"pq_established,omitzero"`
+	RxBytes       uint64    `json:"rx_bytes"`
+	TxBytes       uint64    `json:"tx_bytes"`
+}
+
+// Status returns the current state.
+func (d *Daemon) Status() Status {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.statusLocked()
+}
+
+func (d *Daemon) statusLocked() Status {
+	st := Status{Version: core.Version, Enrolled: d.st.Enrolled, Up: d.st.Up, Server: d.st.Server, FQDN: d.st.FQDN,
+		Enroll: d.enroll, Error: d.lastErr}
+	if leaf, err := d.st.Leaf(); err == nil {
+		st.CertExpires = leaf.NotAfter
+	}
+	s := d.sess
+	if s == nil {
+		return st
+	}
+	st.Running, st.Datapath, st.Interface, st.Port = true, s.dp.Kind(), s.dp.Interface(), s.dp.Port()
+	stats := s.dp.Stats()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != "" {
+		st.Error = s.err
+	}
+	if m := s.netmap; m != nil {
+		st.Node, st.Tranche, st.Owner, st.MeshIP = m.Self.Name, m.Self.Tranche, m.Self.Owner, m.Self.MeshIP4.String()
+		st.MapVersion, st.MapLease, st.Quarantined, st.KeyExpires = m.Version, m.LeaseExpires, m.Quarantined, m.Self.KeyExpiresAt
+		for _, p := range m.Peers {
+			var pk wireguard.PublicKey
+			copy(pk[:], p.WGPublicKey)
+			ps := stats[pk]
+			pi := PeerInfo{Name: p.Name, FQDN: p.FQDN, Tranche: p.Tranche, MeshIP: p.MeshIP4.String(), MayOpen: p.MayOpen,
+				LastHandshake: ps.LastHandshake, RxBytes: ps.RxBytes, TxBytes: ps.TxBytes, PQEstablished: s.pq.Established(pk)}
+			if ps.Endpoint.IsValid() {
+				pi.Endpoint = ps.Endpoint.String()
+			}
+			pi.Ports = formatPorts(p)
+			st.Peers = append(st.Peers, pi)
+		}
+	}
+	return st
+}
+
+func formatPorts(p api.Peer) string {
+	var out []string
+	for _, r := range p.Ports {
+		switch {
+		case r.From == 1 && r.To == 65535:
+			out = append(out, r.Proto+"/*")
+		case r.From == r.To:
+			out = append(out, fmt.Sprintf("%s/%d", r.Proto, r.From))
+		default:
+			out = append(out, fmt.Sprintf("%s/%d-%d", r.Proto, r.From, r.To))
+		}
+	}
+	return strings.Join(out, ",")
+}

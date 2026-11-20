@@ -169,12 +169,17 @@ func (c *Coordinator) relayConfig(r store.Reader, nodeID string) (api.RelaySyncR
 		}
 	}
 	slices.SortFunc(resp.Denylist, bytes.Compare)
+	resp.RevokedSerials = revokedSerials(snap, c.Now().UTC())
 	h := fnv.New64a()
 	h.Write(resp.TicketKey)
 	h.Write([]byte{map[bool]byte{false: 0, true: 1}[resp.Enabled]})
 	for _, k := range resp.Denylist {
 		binary.Write(h, binary.BigEndian, uint32(len(k)))
 		h.Write(k)
+	}
+	for _, s := range resp.RevokedSerials {
+		h.Write([]byte(s))
+		h.Write([]byte{0})
 	}
 	return resp, h.Sum64(), true // the caller sets Version (outside the view: relayConfigVersion reads the store)
 }

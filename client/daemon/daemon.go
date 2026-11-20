@@ -1142,6 +1142,14 @@ func (s *session) setupRelays(sock *relaynet.Sock, self relaynet.Key) error {
 		roots.AddCert(root)
 	}
 	cfg := relaynet.Config{Log: d.log, Self: self, Roots: roots,
+		Revoked: func() api.RevokedSet {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.netmap == nil {
+				return nil
+			}
+			return api.NewRevokedSet(s.netmap.RevokedSerials)
+		},
 		Cert: func() (*tls.Certificate, error) {
 			d.mu.Lock()
 			defer d.mu.Unlock()

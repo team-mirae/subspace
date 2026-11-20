@@ -55,6 +55,8 @@ type Config struct {
 	SendUDP func(b []byte, to netip.AddrPort) error
 	// Deliver receives a payload a relay forwarded from src.
 	Deliver func(src [relayproto.KeyLen]byte, channel byte, payload []byte)
+	// Revoked returns the certificates to refuse (from the current map).
+	Revoked func() api.RevokedSet
 	// Resolve looks up a relay host (tests override it).
 	Resolve func(ctx context.Context, host string) ([]netip.Addr, error)
 }
@@ -299,6 +301,14 @@ func (r *relay) register(ctx context.Context) (*tls.Conn, *bufio.Reader, api.Rel
 	}
 	d := tls.Dialer{Config: &tls.Config{
 		MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{*cert}, RootCAs: r.m.cfg.Roots,
+		// After the normal chain and name checks: refuse a revoked relay
+		// certificate (the map's RevokedSerials).
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) > 0 && r.m.cfg.Revoked != nil && r.m.cfg.Revoked().Has(cs.PeerCertificates[0]) {
+				return errors.New("relay certificate is revoked")
+			}
+			return nil
+		},
 		ServerName: r.info.Identity,
 	}}
 	c, err := d.DialContext(dctx, "tcp", net.JoinHostPort(addrs[0].String(), strconv.Itoa(int(ep.Port))))

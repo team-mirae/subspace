@@ -96,6 +96,7 @@ func cmdDaemon(args []string) error {
 	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
 	port := fs.Uint("port", 0, "WireGuard UDP port (default 41820; PQ exchange on port+1)")
 	userspace := fs.Bool("userspace", false, "use the userspace datapath even if kernel WireGuard is available")
+	kernel := fs.Bool("kernel", false, "Linux: keep kernel WireGuard even behind NAT (no hole punching once relayed)")
 	gateSocket := fs.String("gate-socket", daemon.DefaultGateSocket, "socket that answers only zeropoint's route fetch (empty: none)")
 	gateGroup := fs.String("gate-group", daemon.DefaultGateGroup, "group allowed on the gate socket (root only if it doesn't exist)")
 	verbose := fs.Bool("v", false, "debug logging")
@@ -105,7 +106,10 @@ func cmdDaemon(args []string) error {
 		level = slog.LevelDebug
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
-	d, err := daemon.New(daemon.Config{StateDir: *dir, Socket: *socket, Port: uint16(*port), ForceUserspace: *userspace, Log: log,
+	if *userspace && *kernel {
+		return errors.New("-userspace and -kernel exclude each other")
+	}
+	d, err := daemon.New(daemon.Config{StateDir: *dir, Socket: *socket, Port: uint16(*port), ForceUserspace: *userspace, ForceKernel: *kernel, Log: log,
 		GateSocket: *gateSocket, GateGroup: *gateGroup})
 	if err != nil {
 		return err

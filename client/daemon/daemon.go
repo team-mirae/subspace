@@ -53,7 +53,11 @@ type Config struct {
 	Socket         string
 	Port           uint16 // WireGuard port; the PQ exchange uses Port+1
 	ForceUserspace bool
-	Log            *slog.Logger
+	// ForceKernel keeps kernel WireGuard on Linux even behind NAT (by
+	// default a NAT'd Linux node uses the userspace datapath so it can
+	// hole-punch; see useUserspace).
+	ForceKernel bool
+	Log         *slog.Logger
 	// GateSocket answers only "gate" (zeropoint's route fetch), so that
 	// zeropoint's user needn't be in the CLI socket's group. It is owned by
 	// GateGroup (mode 0660) if that group exists, else root only. Empty
@@ -243,7 +247,11 @@ func (d *Daemon) newSession() (*session, error) {
 	}
 	self := relaynet.Key(d.st.WGKey().Public())
 	var sock *relaynet.Sock
-	dp, err := datapath.Open(datapath.Options{Port: d.cfg.Port, Private: d.st.WGKey(), ForceUserspace: d.cfg.ForceUserspace, Log: d.log,
+	userspace, why := d.useUserspace()
+	if userspace && runtime.GOOS == "linux" {
+		d.log.Info("using the userspace datapath", "reason", why)
+	}
+	dp, err := datapath.Open(datapath.Options{Port: d.cfg.Port, Private: d.st.WGKey(), ForceUserspace: userspace, Log: d.log,
 		WrapConn: func(u *net.UDPConn) wgdev.PacketConn {
 			sock = relaynet.NewSock(u, d.st.WGKey())
 			return sock
@@ -777,9 +785,9 @@ func (d *Daemon) Up(server, caFile, tranche, name string) (Status, error) {
 	if err != nil {
 		return d.statusLocked(), err
 	}
-	kind := "userspace"
-	if runtime.GOOS == "linux" && !d.cfg.ForceUserspace {
-		kind = "kernel"
+	kind := "kernel"
+	if u, _ := d.useUserspace(); u || runtime.GOOS != "linux" {
+		kind = "userspace"
 	}
 	wgPub := d.st.WGKey().Public()
 	req := api.EnrollStart{Name: name, Tranche: tranche, OS: runtime.GOOS, Arch: runtime.GOARCH, ClientVersion: core.Version,
@@ -1285,4 +1293,23 @@ func (s *session) checkDNS() {
 			s.dns.SetUpstreams(s.dnsHook.Upstreams())
 		}
 	}
+}
+
+// useUserspace decides the Linux datapath. Kernel WireGuard owns its UDP
+// port, so the daemon can't send or answer hole-punch probes from it: a
+// kernel node that falls back to a relay stays relayed. Behind NAT (no
+// public address on this host), where punching matters, Linux nodes use the
+// userspace datapath like macOS; -kernel / -userspace override.
+func (d *Daemon) useUserspace() (bool, string) {
+	switch {
+	case d.cfg.ForceUserspace:
+		return true, "-userspace"
+	case d.cfg.ForceKernel:
+		return false, "-kernel"
+	case runtime.GOOS != "linux":
+		return true, "platform"
+	case behindNAT(localEndpoints(0)):
+		return true, "behind NAT: hole punching needs the daemon to own the WireGuard port (-kernel to override)"
+	}
+	return false, ""
 }

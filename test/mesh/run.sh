@@ -78,8 +78,8 @@ enroll() { # name tranche [daemon flags]
 	grep -q "Enrolled as" "$work/$n.up" || fail "$n not enrolled: $(cat $work/$n.up) / $(cat $work/approver.log)"
 	echo "$n: $(grep 'Enrolled as' $work/$n.up)"
 }
-enroll n1 core
-enroll n2 cloud
+enroll n1 core -kernel
+enroll n2 cloud -kernel
 enroll n3 edge -userspace
 ip() { docker exec ss$rid-$1 /w/subspace status -socket /tmp/ss.sock --json | sed -n "s/.*\"mesh_ip\": \"\([^\"]*\)\".*/\1/p" | head -1; }
 for _ in $(seq 40); do [ -n "$(ip n1)" ] && [ -n "$(ip n2)" ] && [ -n "$(ip n3)" ] && break; sleep 0.25; done

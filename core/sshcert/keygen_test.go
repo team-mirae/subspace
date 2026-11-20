@@ -125,6 +125,9 @@ func TestKeygenDisplaysOurCert(t *testing.T) {
 // re-marshal byte-identically and verify against the CA's .pub file.
 func TestKeygenSignedCertVerifies(t *testing.T) {
 	bin := keygen(t)
+	// Older ssh-keygen (OpenSSH < 8.6) rejects the explicit "Z" suffix and
+	// reads -V times as local time; pin the zone so both read UTC.
+	t.Setenv("TZ", "UTC")
 	dir := t.TempDir()
 	ca := filepath.Join(dir, "ca")
 	runKeygen(t, bin, "-q", "-t", "ed25519", "-N", "", "-C", "test ca", "-f", ca)
@@ -132,7 +135,7 @@ func TestKeygenSignedCertVerifies(t *testing.T) {
 		user := filepath.Join(dir, "user-"+kt)
 		runKeygen(t, bin, "-q", "-t", kt, "-b", map[string]string{"ed25519": "256", "ecdsa": "256"}[kt], "-N", "", "-f", user)
 		runKeygen(t, bin, "-q", "-s", ca, "-I", "made by ssh-keygen", "-n", "alice,bob", "-z", "99",
-			"-V", "20260101000000Z:20270101000000Z", "-O", "force-command=/bin/echo hi",
+			"-V", "20260101000000:20270101000000", "-O", "force-command=/bin/echo hi",
 			"-O", "source-address=10.0.0.0/8", "-O", "no-x11-forwarding", user+".pub")
 		raw, err := os.ReadFile(user + "-cert.pub")
 		if err != nil {
@@ -205,7 +208,8 @@ func TestKeygenAcceptsOurPrivateKey(t *testing.T) {
 	writeFile(t, path, pemBytes)
 	out := strings.TrimSpace(runKeygen(t, bin, "-y", "-f", path))
 	want, _ := MarshalAuthorizedKey(k.Public(), "ephemeral subspace key")
-	if out != want {
+	// OpenSSH < 8.x prints no comment with -y; the key itself must match.
+	if f, w := strings.Fields(out), strings.Fields(want); len(f) < 2 || f[0] != w[0] || f[1] != w[1] {
 		t.Fatalf("ssh-keygen -y: %q, want %q", out, want)
 	}
 	// Use it as a CA in ssh-keygen and verify the result here.

@@ -499,6 +499,109 @@ var commands = map[string]command{
 		e.table("TRANCHE\tINTERMEDIATE EXPIRES\tLEFT\tSTATE", rows)
 		return nil
 	}},
+	"route add": {
+		usage: "<label> -to NODE:PORT [-https] -access public|user|mesh [-users a,b] [-groups g] -paths /p,/q [-methods GET,POST] [-body-limit 1048576] [-rate 10/s] [-jail 20/10m] [-review 180d] [-gate-node NODE]",
+		flags: func(fs *flag.FlagSet) {
+			for _, f := range []string{"to", "access", "users", "groups", "paths", "methods", "rate", "jail", "gate-node"} {
+				fs.String(f, "", "")
+			}
+			fs.Bool("https", false, "")
+			fs.Int64("body-limit", 1<<20, "")
+			fs.String("review", "180d", "")
+		},
+		run: func(e *env, fs *flag.FlagSet, a []string) error {
+			if err := need(a, 1, "route add <label> -to NODE:PORT -access ... -paths ..."); err != nil {
+				return err
+			}
+			get := func(n string) string { return fs.Lookup(n).Value.String() }
+			split := func(v string) []string {
+				if v == "" {
+					return nil
+				}
+				return strings.Split(v, ",")
+			}
+			review, err := parseDays(get("review"))
+			if err != nil {
+				return err
+			}
+			node, portStr, ok := strings.Cut(get("to"), ":")
+			var port int
+			if _, err := fmt.Sscan(portStr, &port); !ok || err != nil || port < 1 || port > 65535 {
+				return errors.New("-to must be NODE:PORT")
+			}
+			return e.update("route.add", func(tx *store.Tx) error {
+				target, err := nodeByName(tx, node)
+				if err != nil {
+					return err
+				}
+				creator, err := hostUserID(tx)
+				if err != nil {
+					return err
+				}
+				rt := model.Route{ID: db.NewID(), Host: a[0], TargetNodeID: target.ID, TargetPort: uint16(port), UpstreamScheme: "http",
+					Access: get("access"), Paths: split(get("paths")), Methods: split(get("methods")),
+					BodyLimit: fs.Lookup("body-limit").Value.(flag.Getter).Get().(int64), Rate: get("rate"), Jail: get("jail"),
+					ReviewAt: tx.Now().Add(review), CreatedBy: creator, CreatedAt: tx.Now(), Status: model.RouteActive}
+				if fs.Lookup("https").Value.(flag.Getter).Get().(bool) {
+					rt.UpstreamScheme = "https"
+				}
+				for _, un := range split(get("users")) {
+					u, err := userByName(tx, un)
+					if err != nil {
+						return err
+					}
+					rt.AllowedUsers = append(rt.AllowedUsers, u.ID)
+				}
+				for _, gn := range split(get("groups")) {
+					var found bool
+					for _, g := range store.List(tx, db.Groups) {
+						if g.Name == gn {
+							rt.AllowedGroups, found = append(rt.AllowedGroups, g.ID), true
+						}
+					}
+					if !found {
+						return fmt.Errorf("no group %q", gn)
+					}
+				}
+				if gn := get("gate-node"); gn != "" {
+					g, err := nodeByName(tx, gn)
+					if err != nil {
+						return err
+					}
+					rt.GateNodeID = g.ID
+				} else {
+					var gates []model.Tranche
+					for _, t := range store.List(tx, db.Tranches) {
+						if t.Gate {
+							gates = append(gates, t)
+						}
+					}
+					if len(gates) != 1 {
+						return fmt.Errorf("found %d gate tranches; pick one with -gate-node", len(gates))
+					}
+					rt.GateTrancheID = gates[0].ID
+				}
+				e.printf("route https://%s.%s -> %s:%d (%s), review by %s\n", rt.Host, e.c.Deploy.GateDomain, target.Name, port, rt.Access, rt.ReviewAt.Format(time.DateOnly))
+				return store.Insert(tx, db.Routes, rt)
+			})
+		},
+	},
+	"route list": {usage: "", run: func(e *env, _ *flag.FlagSet, _ []string) error {
+		var rows [][]string
+		e.c.Store.View(func(v *store.View) error {
+			for _, r := range store.List(v, db.Routes) {
+				t, _ := store.Get(v, db.Nodes, r.TargetNodeID)
+				rows = append(rows, []string{r.Host + "." + e.c.Deploy.GateDomain, fmt.Sprintf("%s:%d", t.Name, r.TargetPort), r.Access, strings.Join(r.Paths, ","), r.Status, r.ReviewAt.Format(time.DateOnly)})
+			}
+			return nil
+		})
+		e.table("ROUTE\tTARGET\tACCESS\tPATHS\tSTATUS\tREVIEW BY", rows)
+		return nil
+	}},
+	"route disable": {usage: "<label>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "disable") }},
+	"route enable":  {usage: "<label>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "enable") }},
+	"route renew":   {usage: "<label>   push the review date 180 days out (a fresh decision)", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "renew") }},
+	"route delete":  {usage: "<label>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "delete") }},
 	"backup": {
 		usage: "[-dir DIR]   encrypted snapshot (KEK-sealed; the KEK itself is never included)",
 		flags: func(fs *flag.FlagSet) { fs.String("dir", "", "") },
@@ -656,4 +759,34 @@ func cmdNodeList(e *env, _ *flag.FlagSet, _ []string) error {
 	})
 	e.table("NODE\tTRANCHE\tADDRESS\tOWNER\tSTATUS\tOS\tLAST SEEN\tKEYS EXPIRE", rows)
 	return nil
+}
+
+func setRoute(e *env, a []string, op string) error {
+	if err := need(a, 1, "route "+op+" <label>"); err != nil {
+		return err
+	}
+	return e.update("route."+op, func(tx *store.Tx) error {
+		var rt model.Route
+		var found bool
+		for _, r := range store.List(tx, db.Routes) {
+			if r.Host == a[0] {
+				rt, found = r, true
+			}
+		}
+		if !found {
+			return fmt.Errorf("no route %q", a[0])
+		}
+		switch op {
+		case "delete":
+			return store.Delete(tx, db.Routes, rt.ID)
+		case "disable":
+			rt.Status = model.RouteDisabled
+		case "enable":
+			rt.Status = model.RouteActive
+		case "renew":
+			rt.RenewedAt, rt.ReviewAt, rt.Status = tx.Now(), tx.Now().Add(model.MaxRouteReview), model.RouteActive
+		}
+		e.printf("route %s: %s (review by %s)\n", rt.Host, rt.Status, rt.ReviewAt.Format(time.DateOnly))
+		return store.Put(tx, db.Routes, rt)
+	})
 }

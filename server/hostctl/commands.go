@@ -805,12 +805,15 @@ func keyLabels(r store.Reader) keyLabelMap {
 	m := keyLabelMap{}
 	for _, c := range store.List(r, db.Credentials) {
 		m[c.ID] = c.Label()
+		if c.Status == model.CredentialRemoved {
+			m[c.ID] = "(removed) " + c.Label()
+		}
 	}
 	return m
 }
 
-// of labels a credential id: "-" for none, "(removed) key-xxxxxx" for one
-// that no longer exists.
+// of labels a credential id: "-" for none, "(removed) <label>" for a key
+// its owner removed, "(removed) key-xxxxxx" for one that no longer exists.
 func (m keyLabelMap) of(id string) string {
 	switch l, ok := m[id]; {
 	case id == "":

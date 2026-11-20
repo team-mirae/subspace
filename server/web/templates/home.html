@@ -6,14 +6,29 @@
 {{end}}
 <section class="card">
   <h2>Security keys</h2>
-  <table data-testid="keys">
-    <thead><tr><th>Name</th><th>Type</th><th>Added</th><th>Last used</th><th>Status</th></tr></thead>
+  <table data-testid="keys" id="keys" data-username="{{.User.Username}}">
+    <thead><tr><th>Name</th><th>Type</th><th>Added</th><th>Last used</th><th>Status</th><th class="key-actions" hidden><span class="visually-hidden">Actions</span></th></tr></thead>
     <tbody>
     {{range .Keys}}
-    <tr><td>{{.Label}}</td><td>{{algName .COSEAlg}}{{if .PQ}} · PQ{{else}} · classical{{end}}</td><td>{{date .CreatedAt}}</td><td>{{date .LastUsedAt}}</td><td>{{if .Flagged}}<span class="danger">flagged</span>{{else}}{{.Status}}{{end}}</td></tr>
+    <tr data-key-id="{{.ID}}" data-key-label="{{.Label}}">
+      <td><span class="key-name">{{.Label}}</span>
+        <form class="rename inline" hidden>
+          <input name="nickname" maxlength="64" value="{{.Nickname}}" placeholder="{{unnamed .ID}}" aria-label="New name for {{.Label}}">
+          <button type="submit" class="small">Save</button>
+          <button type="button" class="small secondary rename-cancel">Cancel</button>
+        </form></td>
+      <td>{{algName .COSEAlg}}{{if .PQ}} · PQ{{else}} · classical{{end}}</td><td>{{date .CreatedAt}}</td><td>{{date .LastUsedAt}}</td><td>{{if .Flagged}}<span class="danger">flagged</span>{{else}}{{.Status}}{{end}}</td>
+      <td class="key-actions" hidden>
+        <button type="button" class="small secondary key-rename" aria-label="Rename {{.Label}}">Rename</button>
+        <button type="button" class="small secondary key-up" aria-label="Move {{.Label}} up">&uarr;</button>
+        <button type="button" class="small secondary key-down" aria-label="Move {{.Label}} down">&darr;</button>
+        <button type="button" class="small danger key-remove" aria-label="Remove {{.Label}}">Remove</button>
+      </td>
+    </tr>
     {{end}}
     </tbody>
   </table>
+  <noscript><p class="hint">Renaming, reordering and removing keys need JavaScript.</p></noscript>
   <form id="addkey" class="inline">
     <input id="nickname" name="nickname" maxlength="64" placeholder="Name for the new key">
     <button type="submit" id="addkey-button" {{if not .Fresh}}data-stale="1"{{end}}>Add another key</button>

@@ -889,9 +889,14 @@ func (d *Daemon) statusLocked() Status {
 	st.SSHServer = s.ssh.Info()
 	if d.st.SSHServerOff && st.SSHServer.Port == 0 {
 		st.SSHServer.State = "off"
-	} else if !d.st.SSHServerOff && st.SSHServer.State == "off" {
-		st.SSHServer.State = "starting" // on, and the daemon is bringing it up
 	}
+	defer func() {
+		// On, but not up yet (right after up): say so, unless it's off
+		// because the node is quarantined.
+		if !d.st.SSHServerOff && st.SSHServer.State == "off" && !st.Quarantined {
+			st.SSHServer.State = "starting"
+		}
+	}()
 	st.Running, st.Datapath, st.Interface, st.Port = true, s.dp.Kind(), s.dp.Interface(), s.dp.Port()
 	if s.dns != nil {
 		st.DNS = s.dnsHook.Name() + " -> " + s.dns.Addr().String()

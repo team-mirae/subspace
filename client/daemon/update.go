@@ -55,6 +55,12 @@ func (d *Daemon) FetchRelease(checkOnly bool) (*ReleaseInfo, error) {
 	if checkOnly {
 		return info, nil
 	}
+	// Compare the manifest being staged, not the one an earlier check saw:
+	// the coordinator (or whoever answers for it) could offer a newer
+	// release to the check and an older signed one here.
+	if err := CheckUpgrade(core.Version, m.Version, true); err != nil {
+		return nil, err
+	}
 	f, ok := m.Find("subspace", runtime.GOOS, runtime.GOARCH)
 	if !ok {
 		return nil, fmt.Errorf("release %s has no build for %s/%s", m.Version, runtime.GOOS, runtime.GOARCH)
@@ -89,6 +95,19 @@ func (d *Daemon) FetchRelease(checkOnly bool) (*ReleaseInfo, error) {
 	}
 	info.Staged = dst
 	return info, nil
+}
+
+// CheckUpgrade refuses to install candidate over running if it is older
+// (never downgrade), or the same version unless allowSame (a forced
+// reinstall).
+func CheckUpgrade(running, candidate string, allowSame bool) error {
+	switch c := release.Compare(candidate, running); {
+	case c < 0:
+		return fmt.Errorf("release %s is older than the running %s; not downgrading", candidate, running)
+	case c == 0 && !allowSame:
+		return fmt.Errorf("release %s is the running version", candidate)
+	}
+	return nil
 }
 
 // Executable is the daemon's own binary path (what `subspace update`

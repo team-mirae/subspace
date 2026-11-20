@@ -306,5 +306,12 @@ sed -i.bak 's/v9.0.1/v9.0.3/' "$work/rel-v9.0.3/manifest.json"
 hs release publish /w/rel-v9.0.3 >/dev/null 2>&1 && fail "coordinator published a manifest with broken signatures"
 echo "ok  coordinator refuses a tampered manifest"
 
+# An older signed release is refused where it is staged, not only by the
+# CLI's first check.
+publish v9.0.0 "$work/subspace-v9.0.1" >/dev/null
+out=$(echo '{"cmd":"release"}' | docker exec -i ss$rid-n1 nc -NU /tmp/ss.sock)
+echo "$out" | grep -q 'not downgrading' || fail "daemon staged an older release: $out"
+echo "ok  daemon refuses to stage an older signed release (v9.0.0 under v9.0.1)"
+
 echo
 echo "mesh: PASS"

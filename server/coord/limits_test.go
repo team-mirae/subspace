@@ -173,7 +173,11 @@ func TestAddressesNotReusedAtOnce(t *testing.T) {
 	c := w.enroll("c", "core")
 	ip := func(n *node) string {
 		var s string
-		w.c.Store.View(func(v *store.View) error { x, _ := store.Get(v, db.Nodes, n.result.NodeID); s = x.MeshIP4.String(); return nil })
+		w.c.Store.View(func(v *store.View) error {
+			x, _ := store.Get(v, db.Nodes, n.result.NodeID)
+			s = x.MeshIP4.String()
+			return nil
+		})
 		return s
 	}
 	ipA, ipC := ip(a), ip(c)

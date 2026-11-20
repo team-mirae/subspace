@@ -43,3 +43,20 @@ func TestCheckedRejectsUnsafeDomains(t *testing.T) {
 		t.Fatalf("unsafe domain reached the hook (%d installs)", f.installs)
 	}
 }
+
+func TestResolvedInPath(t *testing.T) {
+	for _, c := range []struct {
+		name, rc, ns string
+		want         bool
+	}{
+		{"stub", "nameserver 127.0.0.53\noptions edns0\n", "hosts: files dns\n", true},
+		{"uplink (Amazon Linux 2023)", "nameserver 172.31.0.2\nsearch ap-northeast-2.compute.internal\n", "hosts:      files dns myhostname\n", false},
+		{"uplink with nss-resolve", "nameserver 172.31.0.2\n", "hosts: mymachines resolve [!UNAVAIL=return] files myhostname dns\n", true},
+		{"dns before resolve", "nameserver 10.0.0.1\n", "hosts: files dns resolve\n", false},
+		{"comment mentions the stub", "# not 127.0.0.53\nnameserver 1.1.1.1\n", "hosts: files dns\n", false},
+	} {
+		if got := resolvedInPath([]byte(c.rc), []byte(c.ns)); got != c.want {
+			t.Errorf("%s: resolvedInPath = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

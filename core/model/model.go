@@ -272,10 +272,10 @@ type Tranche struct {
 	Description string       `json:"description,omitempty"`
 	Subnet4     netip.Prefix `json:"subnet4"`
 	Subnet6     netip.Prefix `json:"subnet6,omitzero"`
-	// MayRelayFor lists tranche ids whose traffic nodes in this tranche may
-	// relay. It always includes the tranche itself, except for gate tranches.
-	MayRelayFor []string  `json:"may_relay_for,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	CreatedAt   time.Time    `json:"created_at"`
+	// (Rows written before milestone 8 may still carry may_relay_for; it is
+	// obsolete, relays are configured per relay with Relay.Serves, and the
+	// field is ignored on load and dropped on the next write.)
 }
 
 // Validate checks the tranche on its own.
@@ -300,8 +300,8 @@ func (t *Tranche) Validate() error {
 	if t.Level == 0 && t.Routable {
 		return errors.New("level-0 tranches are never routable (spec §3e)")
 	}
-	if t.Gate && (!t.Exposed || t.Routable || len(t.MayRelayFor) > 0) {
-		return errors.New("a gate tranche must be exposed, not routable, and relay nothing")
+	if t.Gate && (!t.Exposed || t.Routable) {
+		return errors.New("a gate tranche must be exposed and not routable")
 	}
 	if !t.Subnet4.IsValid() || !t.Subnet4.Addr().Is4() || t.Subnet4 != t.Subnet4.Masked() {
 		return fmt.Errorf("subnet4 %v: need a canonical IPv4 prefix", t.Subnet4)
@@ -309,7 +309,7 @@ func (t *Tranche) Validate() error {
 	if t.Subnet6.IsValid() && (!t.Subnet6.Addr().Is6() || t.Subnet6 != t.Subnet6.Masked()) {
 		return fmt.Errorf("subnet6 %v: need a canonical IPv6 prefix", t.Subnet6)
 	}
-	return noDuplicates("may_relay_for", t.MayRelayFor)
+	return nil
 }
 
 // Node status and datapath values.
@@ -324,11 +324,13 @@ const (
 
 // Node is an enrolled machine.
 type Node struct {
-	ID            string     `json:"id"`
-	OwnerUserID   string     `json:"owner_user_id"`
-	TrancheID     string     `json:"tranche_id"`
-	Name          string     `json:"name"` // unique mesh-wide
-	MeshIP4       netip.Addr `json:"mesh_ip4"`
+	ID          string `json:"id"`
+	OwnerUserID string `json:"owner_user_id"`
+	TrancheID   string `json:"tranche_id"`
+	Name        string `json:"name"` // unique mesh-wide
+	// MeshIP4 is required for every node except relays (relay-tranche
+	// nodes have no mesh address); the store enforces which.
+	MeshIP4       netip.Addr `json:"mesh_ip4,omitzero"`
 	MeshIP6       netip.Addr `json:"mesh_ip6,omitzero"`
 	OS            string     `json:"os,omitempty"`
 	Arch          string     `json:"arch,omitempty"`
@@ -368,7 +370,7 @@ func (n *Node) Validate() error {
 		return errors.New("every node needs an owner")
 	case n.TrancheID == "":
 		return errors.New("every node needs a tranche")
-	case !n.MeshIP4.Is4():
+	case n.MeshIP4.IsValid() && !n.MeshIP4.Is4():
 		return fmt.Errorf("mesh_ip4 %v is not IPv4", n.MeshIP4)
 	case n.MeshIP6.IsValid() && !n.MeshIP6.Is6():
 		return fmt.Errorf("mesh_ip6 %v is not IPv6", n.MeshIP6)
@@ -611,8 +613,10 @@ func (r *Relay) Validate() error {
 	default:
 		return fmt.Errorf("status %q: want active or disabled", r.Status)
 	}
-	if len(r.Endpoints) == 0 {
-		return errors.New("a relay needs at least one endpoint")
+	// A newly enrolled relay is disabled and has no endpoints until an admin
+	// configures it; only an active relay must be reachable somewhere.
+	if r.Status == RelayActive && len(r.Endpoints) == 0 {
+		return errors.New("an active relay needs at least one endpoint")
 	}
 	for _, e := range r.Endpoints {
 		if (e.Transport != "udp" && e.Transport != "tls") || e.Host == "" || e.Port == 0 {

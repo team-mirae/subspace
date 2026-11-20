@@ -558,7 +558,11 @@ func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []by
 		}
 		return nil, bad(err.Error())
 	}
-	return map[string]any{"ok": true, "node": n.Name, "ip": n.MeshIP4.String()}, nil
+	ip := "" // relays have no mesh address
+	if n.MeshIP4.IsValid() {
+		ip = n.MeshIP4.String()
+	}
+	return map[string]any{"ok": true, "node": n.Name, "ip": ip}, nil
 }
 
 func (s *Server) deviceDeny(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {

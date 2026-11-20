@@ -10,7 +10,10 @@
 //     expiry), name-constrained to <tranche>.<mesh_domain>;
 //   - node identity and service certificates (7 days);
 //   - per-tranche SSH user and host CA keys (Ed25519);
-//   - the coordinator identity key (Ed25519) that signs network maps.
+//   - the coordinator identity key (Ed25519) that signs network maps;
+//   - the relay ticket key (Ed25519) that signs relay tickets. The relay
+//     tranche's intermediate is constrained to relay.<mesh_domain> and
+//     issues relay identities (docs/relay.md); it has no SSH CAs.
 //
 // Every private key is sealed with the KEK at rest. All signing goes through
 // the Authority, the single place to move keys into an enclave or HSM later.
@@ -24,6 +27,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -42,6 +46,9 @@ const (
 	PurposeSSHHostCA    = "ssh-host-ca"
 	PurposeIdentity     = "coordinator-identity"
 	PurposeRouteAssert  = "route-assertion"
+	// PurposeRelayTicket signs relay tickets (docs/relay.md); relays pin
+	// its public key.
+	PurposeRelayTicket = "relay-ticket"
 )
 
 // Lifetimes.
@@ -88,7 +95,7 @@ func unsealSigner(k *KEK, key *Key) (crypto.Signer, error) {
 		return nil, err
 	}
 	defer clear(der)
-	if key.Purpose == PurposeSSHUserCA || key.Purpose == PurposeSSHHostCA || key.Purpose == PurposeIdentity || key.Purpose == PurposeRouteAssert {
+	if key.Purpose == PurposeSSHUserCA || key.Purpose == PurposeSSHHostCA || key.Purpose == PurposeIdentity || key.Purpose == PurposeRouteAssert || key.Purpose == PurposeRelayTicket {
 		if len(der) != ed25519.SeedSize {
 			return nil, errors.New("ca: bad sealed Ed25519 seed")
 		}
@@ -214,6 +221,7 @@ type Authority struct {
 	rootPool *x509.CertPool
 	identity ed25519.PrivateKey
 	route    ed25519.PrivateKey // signs zeropoint user assertions
+	ticket   ed25519.PrivateKey // signs relay tickets
 
 	mu    sync.RWMutex
 	inter map[string][]*intermediate // tranche id -> newest first
@@ -256,6 +264,12 @@ func NewAuthority(k *KEK, keys []Key) (*Authority, error) {
 				return nil, err
 			}
 			a.route = s.(ed25519.PrivateKey)
+		case PurposeRelayTicket:
+			s, err := unsealSigner(k, key)
+			if err != nil {
+				return nil, err
+			}
+			a.ticket = s.(ed25519.PrivateKey)
 		case PurposeSSHUserCA, PurposeSSHHostCA:
 			s, err := unsealSigner(k, key)
 			if err != nil {
@@ -287,9 +301,18 @@ func (a *Authority) addIntermediate(key *Key) error {
 	return nil
 }
 
-// AddKey makes a newly stored key (intermediate, SSH CA, route key) usable.
+// AddKey makes a newly stored key (intermediate, SSH CA, route or ticket
+// key) usable.
 func (a *Authority) AddKey(key *Key) error {
 	switch key.Purpose {
+	case PurposeRelayTicket:
+		s, err := unsealSigner(a.kek, key)
+		if err != nil {
+			return err
+		}
+		a.mu.Lock()
+		a.ticket = s.(ed25519.PrivateKey)
+		a.mu.Unlock()
 	case PurposeRouteAssert:
 		s, err := unsealSigner(a.kek, key)
 		if err != nil {
@@ -461,4 +484,24 @@ func (a *Authority) RouteKey() ed25519.PrivateKey {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.route
+}
+
+// TicketKey returns the relay ticket key (nil if not created yet).
+func (a *Authority) TicketKey() ed25519.PrivateKey {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.ticket
+}
+
+// SignTickets signs a relay ticket bundle with the ticket key.
+func (a *Authority) SignTickets(t *api.Tickets) (*api.SignedTickets, error) {
+	key := a.TicketKey()
+	if key == nil {
+		return nil, errors.New("ca: relay ticket key missing")
+	}
+	b, err := json.Marshal(t)
+	if err != nil {
+		return nil, err
+	}
+	return &api.SignedTickets{Payload: b, Sig: ed25519.Sign(key, b)}, nil
 }

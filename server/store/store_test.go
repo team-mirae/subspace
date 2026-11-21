@@ -423,3 +423,22 @@ func TestBackupRestore(t *testing.T) {
 		t.Fatal("corrupt backup restored")
 	}
 }
+
+// A schema that gained a table can still be opened by the older schema
+// (rollback) as long as the new table is empty: snapshots leave empty
+// tables out.
+func TestOlderSchemaOpensWhileNewTableEmpty(t *testing.T) {
+	older := NewSchema()
+	Define(older, &Table[parent]{Name: "parent", ID: func(p *parent) string { return p.ID }})
+	dir := t.TempDir()
+	s, _ := open(t, dir)
+	addParent(t, s, "p1", "n1")
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2, _, err := Open(dir, older, Options{SnapshotEvery: 1 << 30})
+	if err != nil {
+		t.Fatalf("older schema refused a store whose new table is empty: %v", err)
+	}
+	s2.Close()
+}

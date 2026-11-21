@@ -574,6 +574,12 @@ func (s *Store) snapshotLocked() error {
 	s.mu.RLock()
 	snap := snapshot{Format: 1, Seq: s.seq, Time: s.opts.Now().UTC(), Tables: map[string]map[string]json.RawMessage{}}
 	for name, rows := range s.tables {
+		// Empty tables are left out (Open creates every schema table), so
+		// adding a table doesn't stop an older binary opening the store
+		// until the table holds rows.
+		if len(rows) == 0 {
+			continue
+		}
 		m := make(map[string]json.RawMessage, len(rows))
 		for id, v := range rows {
 			m[id] = v

@@ -44,3 +44,14 @@ func TestSSHArgv(t *testing.T) {
 		}
 	}
 }
+
+// The keepalives come after the caller's options, so a caller's -o wins.
+func TestSSHArgvKeepalive(t *testing.T) {
+	resp := &api.SSHCertResponse{Address: "10.96.1.2", FQDN: "n.cloud.mesh.test"}
+	inv := sshInvocation{sshOpts: []string{"-o", "ServerAliveInterval=5"}}
+	argv := sshArgv("/tmp/k/id", "/tmp/k/kh", "root", resp, inv)
+	mine, ours := slices.Index(argv, "ServerAliveInterval=5"), slices.Index(argv, "ServerAliveInterval=20")
+	if mine < 0 || ours < 0 || mine > ours || ours > slices.Index(argv, "--") {
+		t.Fatalf("argv %q", argv)
+	}
+}

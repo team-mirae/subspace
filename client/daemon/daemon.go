@@ -900,6 +900,7 @@ type Status struct {
 	Tranche     string    `json:"tranche,omitempty"`
 	Owner       string    `json:"owner,omitempty"`
 	MeshIP      string    `json:"mesh_ip,omitempty"`
+	MeshIP6     string    `json:"mesh_ip6,omitempty"`
 	Datapath    string    `json:"datapath,omitempty"`
 	Interface   string    `json:"interface,omitempty"`
 	Port        uint16    `json:"port,omitempty"`
@@ -996,6 +997,9 @@ func (d *Daemon) statusLocked() Status {
 	st.DNSError, st.DNSRedone = s.dnsErr, s.dnsRedo
 	if m := s.netmap; m != nil {
 		st.Node, st.Tranche, st.Owner, st.MeshIP = m.Self.Name, m.Self.Tranche, m.Self.Owner, m.Self.MeshIP4.String()
+		if m.Self.MeshIP6.IsValid() {
+			st.MeshIP6 = m.Self.MeshIP6.String()
+		}
 		st.MapVersion, st.MapLease, st.Quarantined, st.KeyExpires = m.Version, m.LeaseExpires, m.Quarantined, m.Self.KeyExpiresAt
 		for _, p := range m.Peers {
 			var pk wireguard.PublicKey

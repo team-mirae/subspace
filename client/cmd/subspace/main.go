@@ -38,6 +38,8 @@ func usage() {
   ssh [-l user] [user@]node [ssh args]          log in with a 5-minute certificate (no TOFU)
   ssh server on|off|status                       the built-in mesh sshd (on by default; on/off need root)
   ssh setup-host [--mesh-only]                   (root) use the system sshd instead (edits its config)
+  evict-ssh [-n]                                 (root) end every ssh session that came in over the mesh (-n: list only)
+  ping [ping options] node                       show the path to a peer and ping its mesh address
   update [--check] [--force]                     (root) install the coordinator's signed release and reconnect
   daemon                                         run the daemon in the foreground
   install / uninstall                            (root) install the system service
@@ -75,6 +77,10 @@ func main() {
 		err = cmdDoctor(args)
 	case "ssh":
 		err = cmdSSH(args)
+	case "evict-ssh":
+		err = cmdEvictSSH(args)
+	case "ping":
+		err = cmdPing(args)
 	case "update":
 		err = cmdUpdate(args)
 	case "install":

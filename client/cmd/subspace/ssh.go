@@ -150,6 +150,13 @@ func checkSSHTarget(resp *api.SSHCertResponse, peers []daemon.PeerInfo) error {
 	return fmt.Errorf("target address %s is not a mesh peer of this node (try again once the network map has the target)", resp.Address)
 }
 
+// Client keepalive: a probe every 20 s, and the session is given up after
+// 30 minutes without an answer (a sleeping laptop resumes inside that).
+const (
+	sshAliveInterval = 20
+	sshAliveCount    = 90
+)
+
 // sshArgv builds the ssh command line. The destination comes after "--",
 // so nothing the coordinator returns can be read as an option.
 func sshArgv(keyFile, kh, login string, resp *api.SSHCertResponse, inv sshInvocation) []string {
@@ -163,6 +170,13 @@ func sshArgv(keyFile, kh, login string, resp *api.SSHCertResponse, inv sshInvoca
 		argv = append(argv, "-p", fmt.Sprint(resp.Port)) // the target's built-in mesh sshd
 	}
 	argv = append(argv, inv.sshOpts...)
+	// Keepalives keep the WireGuard session and any NAT or firewall state
+	// on the path warm while the session sits idle (a backgrounded terminal),
+	// and give a path that broke time to recover: ssh gives up only after
+	// sshAliveCount unanswered probes. ssh takes the first value it sees, so
+	// these come after the caller's options and the caller's -o wins.
+	argv = append(argv, "-o", fmt.Sprintf("ServerAliveInterval=%d", sshAliveInterval),
+		"-o", fmt.Sprintf("ServerAliveCountMax=%d", sshAliveCount))
 	argv = append(argv, "--", resp.Address)
 	return append(argv, inv.command...)
 }

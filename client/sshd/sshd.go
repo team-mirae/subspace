@@ -306,20 +306,31 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 	// -e: sshd logs to stderr, which goes to the daemon's log (containers
 	// often have no syslog).
 	cmd := exec.Command(m.bin, "-D", "-e", "-f", m.path("sshd_config"))
-	stderr, err := cmd.StderrPipe()
+	// A plain pipe, not StderrPipe: every session sshd forks inherits the
+	// write end and keeps it open while the session lives, so "the log
+	// reached EOF" must not stand for "sshd exited". Exit is awaited on
+	// its own; the log is read until the last session closes it.
+	r, wr, err := os.Pipe()
 	if err != nil {
 		return err
 	}
+	cmd.Stderr = wr
 	if err := cmd.Start(); err != nil {
+		r.Close()
+		wr.Close()
 		return err
 	}
+	wr.Close() // the children hold their own copies
 	exited := make(chan struct{})
 	m.proc, m.exited, m.addr, m.port, m.started = cmd.Process, exited, w.Addr, port, true
 	go func() {
-		sc := bufio.NewScanner(stderr)
+		defer r.Close()
+		sc := bufio.NewScanner(r)
 		for sc.Scan() {
 			m.Log.Info("sshd", "msg", sc.Text())
 		}
+	}()
+	go func() {
 		err := cmd.Wait()
 		if !m.stopping.Load() {
 			m.Log.Warn("managed sshd exited", "err", err)

@@ -141,6 +141,29 @@ rc=$(docker exec ss$rid-n3 dig +time=2 +tries=1 n1.core.subspace.test @127.77.0.
 echo "ok  n3 (edge) gets NXDOMAIN for n1.core.subspace.test"
 docker exec ss$rid-n1 getent hosts deb.debian.org >/dev/null || echo "  (no internet from containers: skipped forwarding check)"
 
+log "operator-defined DNS records and fallback resolvers"
+hs dns set db n2 -comment "e2e: the database lives on n2" | sed 's/^/  /'
+for _ in $(seq 40); do [ "$(docker exec ss$rid-n1 getent hosts db.subspace.test | awk '{print $1}')" = "$ip2" ] && break; sleep 0.25; done
+[ "$(docker exec ss$rid-n1 getent hosts db.subspace.test | awk '{print $1}')" = "$ip2" ] || fail "n1 can't resolve the custom record db.subspace.test"
+[ "$(docker exec ss$rid-n1 getent hosts db | awk '{print $1}')" = "$ip2" ] || fail "short custom name via the mesh search domain"
+echo "ok  n1 resolves db.subspace.test (and 'db') -> n2 $ip2"
+rc=$(docker exec ss$rid-n3 dig +time=2 +tries=1 db.subspace.test @127.77.0.53 | grep -o 'status: [A-Z]*')
+[ "$rc" = "status: NXDOMAIN" ] || fail "edge resolves a record pointing at a node it can't reach ($rc)"
+echo "ok  n3 (edge) gets NXDOMAIN for db.subspace.test (it may not reach n2)"
+hs dns list | sed 's/^/  /'
+docker exec ss$rid-n1 /w/subspace status -socket /tmp/ss.sock | grep '^dns:' | sed 's/^/  /' | grep -q '8.8.8.8:53' || fail "n1 status doesn't show the fallback resolvers"
+echo "ok  n1 sends other names to 8.8.8.8, 8.8.4.4, 1.1.1.1, 1.0.0.1, then its own"
+# Unreachable fallbacks: the node's own resolvers still answer.
+hs dns upstream set 192.0.2.1 -comment "e2e: a black hole" | sed 's/^/  /'
+sleep 1
+if docker exec ss$rid-n1 getent hosts deb.debian.org >/dev/null 2>&1; then
+	echo "ok  with an unreachable fallback, n1 still resolves deb.debian.org through its own resolvers"
+else
+	echo "  (no internet from containers: skipped the fallback-to-own check)"
+fi
+hs dns upstream default >/dev/null
+hs dns delete db >/dev/null
+
 log "service certificate + trust install"
 docker exec ss$rid-n2 sh -c 'cd /tmp && /w/subspace cert issue web -socket /tmp/ss.sock' | sed 's/^/  /'
 docker exec -d ss$rid-n2 sh -c 'cd /tmp && openssl s_server -quiet -cert web.crt -cert_chain web.crt -key web.key -accept 8443 -www >/dev/null 2>&1'

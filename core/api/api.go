@@ -180,6 +180,11 @@ type NetMap struct {
 	DNS []DNSRecord `json:"dns"`
 	// SearchDomains are the tranche zones this node can see.
 	SearchDomains []string `json:"search_domains"`
+	// DNSUpstreams are the resolvers the node sends non-mesh queries to, in
+	// order, before its own (v0.5.0). When set, the client routes all of
+	// the system's DNS through its stub. Empty: the node keeps its own
+	// resolvers and only the mesh domain goes to the stub.
+	DNSUpstreams []netip.AddrPort `json:"dns_upstreams,omitempty"`
 	// RevokedSerials are node/service certificate serials (hex) to reject.
 	RevokedSerials []string `json:"revoked_serials,omitempty"`
 	// Quarantined is set when the node may talk only to the coordinator.

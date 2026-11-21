@@ -4,22 +4,25 @@ package oshook
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 )
 
 type fakeHook struct{ installs int }
 
-func (f *fakeHook) Name() string                           { return "fake" }
-func (f *fakeHook) Listen() netip.AddrPort                 { return netip.AddrPort{} }
-func (f *fakeHook) Install(string, string, []string) error { f.installs++; return nil }
-func (f *fakeHook) Upstreams() []netip.AddrPort            { return nil }
-func (f *fakeHook) Remove() error                          { return nil }
-func (f *fakeHook) Intact() bool                           { return true }
+func (f *fakeHook) Name() string                                 { return "fake" }
+func (f *fakeHook) Listen() netip.AddrPort                       { return netip.AddrPort{} }
+func (f *fakeHook) Install(string, string, []string, bool) error { f.installs++; return nil }
+func (f *fakeHook) CaptureListen() netip.AddrPort                { return netip.AddrPort{} }
+func (f *fakeHook) Upstreams() []netip.AddrPort                  { return nil }
+func (f *fakeHook) Recover() error                               { return nil }
+func (f *fakeHook) Remove() error                                { return nil }
+func (f *fakeHook) Intact() bool                                 { return true }
 
 func TestCheckedRejectsUnsafeDomains(t *testing.T) {
 	f := &fakeHook{}
 	h := checked{f}
-	if err := h.Install("subspace0", "subspace.teammirae.dev", []string{"core.subspace.teammirae.dev"}); err != nil || f.installs != 1 {
+	if err := h.Install("subspace0", "subspace.teammirae.dev", []string{"core.subspace.teammirae.dev"}, false); err != nil || f.installs != 1 {
 		t.Fatalf("valid domain refused: %v", err)
 	}
 	for _, bad := range []struct {
@@ -35,7 +38,7 @@ func TestCheckedRejectsUnsafeDomains(t *testing.T) {
 		{"mesh.example", []string{"ok.example", "evil.example\noptions ndots:15"}},
 		{"mesh.example", []string{"--interface=x"}},
 	} {
-		if err := h.Install("subspace0", bad.domain, bad.search); err == nil {
+		if err := h.Install("subspace0", bad.domain, bad.search, true); err == nil {
 			t.Errorf("accepted %q %q", bad.domain, bad.search)
 		}
 	}
@@ -79,5 +82,27 @@ func TestCleanDomains(t *testing.T) {
 	}
 	if err := checkDomains("../../etc/sudoers.d/x", nil); err == nil {
 		t.Fatal("bad mesh domain accepted")
+	}
+}
+
+// Output of the macOS tools the DNS takeover reads.
+func TestMacParsers(t *testing.T) {
+	svcs := parseServices("An asterisk (*) denotes that a network service is disabled.\nEthernet\n*Bluetooth PAN\nUSB 10/100/1000 LAN\nWi-Fi\n")
+	if strings.Join(svcs, "|") != "Ethernet|USB 10/100/1000 LAN|Wi-Fi" {
+		t.Fatalf("services %q", svcs)
+	}
+	if got := parseDNSServers("There aren't any DNS Servers set on Wi-Fi.\n"); got != nil {
+		t.Fatalf("none set: %q", got)
+	}
+	if got := parseDNSServers("8.8.8.8\n2001:4860:4860::8888\n"); strings.Join(got, ",") != "8.8.8.8,2001:4860:4860::8888" {
+		t.Fatalf("servers %q", got)
+	}
+	scutil := "<dictionary> {\n  ServerAddresses : <array> {\n    0 : 168.126.63.1\n    1 : 168.126.63.2\n    2 : 127.0.0.1\n  }\n  SearchDomains : <array> {\n    0 : kt.com\n  }\n}\n"
+	if got := parseScutilServers(scutil); len(got) != 2 || got[0].String() != "168.126.63.1:53" || got[1].String() != "168.126.63.2:53" {
+		t.Fatalf("scutil %v", got)
+	}
+	rc := "# uplink\nnameserver 168.126.63.1\nnameserver 127.0.0.53\nnameserver fe80::1%eth0\nsearch lan\n"
+	if got := nameservers([]byte(rc)); len(got) != 2 || got[0].String() != "168.126.63.1:53" || got[1].String() != "[fe80::1%eth0]:53" {
+		t.Fatalf("resolv.conf %v", got)
 	}
 }

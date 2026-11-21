@@ -236,6 +236,13 @@ func printStatus(st daemon.Status) {
 		}
 		fmt.Printf("%d peers, %d with a live session\n", len(st.Peers), up)
 		fmt.Println(sshServerLine(st.SSHServer))
+		if st.DNSAll {
+			own := "none found"
+			if len(st.DNSOwn) > 0 {
+				own = strings.Join(st.DNSOwn, ", ")
+			}
+			fmt.Printf("dns: all queries via the mesh stub; other names to %s, then this system's own (%s)\n", strings.Join(st.DNSFallback, ", "), own)
+		}
 		if st.Quarantined {
 			fmt.Println("QUARANTINED: only the coordinator is reachable")
 		}

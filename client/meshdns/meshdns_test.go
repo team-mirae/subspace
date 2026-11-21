@@ -5,6 +5,7 @@ package meshdns
 import (
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,4 +103,210 @@ func FuzzParse(f *testing.F) {
 		}
 		dns.ParseAnswers(b)
 	})
+}
+
+// upstreamAnswering answers every query with rcode and addr, over UDP and
+// TCP on the same port, and counts the queries it got.
+func upstreamAnswering(t *testing.T, rcode int, addr string) (netip.AddrPort, *atomic.Int32) {
+	t.Helper()
+	var n atomic.Int32
+	u, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ap := u.LocalAddr().(*net.UDPAddr).AddrPort()
+	l, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(ap))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { u.Close(); l.Close() })
+	reply := func(pkt []byte) []byte {
+		n.Add(1)
+		q, err := dns.ParseQuery(pkt)
+		if err != nil {
+			return nil
+		}
+		var as []netip.Addr
+		if rcode == 0 {
+			as = []netip.Addr{netip.MustParseAddr(addr)}
+		}
+		return q.Reply(rcode, 60, as)
+	}
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			k, from, err := u.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			u.WriteToUDPAddrPort(reply(buf[:k]), from)
+		}
+	}()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			if pkt, err := readTCPMessage(c); err == nil {
+				writeTCPMessage(c, reply(pkt))
+			}
+			c.Close()
+		}
+	}()
+	return ap, &n
+}
+
+// deadUpstream is a port nothing answers on.
+func deadUpstream(t *testing.T) netip.AddrPort {
+	c, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	ap := c.LocalAddr().(*net.UDPAddr).AddrPort()
+	c.Close()
+	return ap
+}
+
+func firstAddr(t *testing.T, srv netip.AddrPort, name string) string {
+	t.Helper()
+	_, addrs := query(t, srv, name, dns.TypeA)
+	if len(addrs) == 0 {
+		return ""
+	}
+	return addrs[0].String()
+}
+
+// Non-mesh names go to the fallback resolvers in order, then to the
+// system's own; unreachable fallbacks are skipped for a while.
+func TestFallbackOrder(t *testing.T) {
+	s, err := Listen(netip.MustParseAddrPort("127.0.0.1:0"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	google, gq := upstreamAnswering(t, 0, "192.0.2.8")
+	cloudflare, _ := upstreamAnswering(t, 0, "192.0.2.1")
+	own, oq := upstreamAnswering(t, 0, "192.0.2.53")
+	s.SetUpstreams([]netip.AddrPort{own})
+
+	s.SetFallback([]netip.AddrPort{google, cloudflare})
+	if got := firstAddr(t, s.Addr(), "example.com"); got != "192.0.2.8" || oq.Load() != 0 {
+		t.Fatalf("first fallback: %s (own asked %d times)", got, oq.Load())
+	}
+	// The first is down: the second answers.
+	s.SetFallback([]netip.AddrPort{deadUpstream(t), cloudflare})
+	if got := firstAddr(t, s.Addr(), "example.com"); got != "192.0.2.1" {
+		t.Fatalf("second fallback: %s", got)
+	}
+	// SERVFAIL from a fallback: try the next, then the system's own.
+	broken, _ := upstreamAnswering(t, dns.RcodeServFail, "")
+	s.SetFallback([]netip.AddrPort{broken})
+	if got := firstAddr(t, s.Addr(), "example.com"); got != "192.0.2.53" {
+		t.Fatalf("after SERVFAIL: %s", got)
+	}
+	// It answered, so it is not skipped next time.
+	before := oq.Load()
+	s.SetFallback([]netip.AddrPort{google})
+	firstAddr(t, s.Addr(), "example.com")
+	if oq.Load() != before {
+		t.Fatal("own resolvers asked although the fallback answered")
+	}
+	// All fallbacks unreachable: the system's own answers, and the
+	// fallbacks are skipped until the pause ends.
+	dead := deadUpstream(t)
+	s.SetFallback([]netip.AddrPort{dead})
+	if got := firstAddr(t, s.Addr(), "example.com"); got != "192.0.2.53" {
+		t.Fatalf("all fallbacks down: %s", got)
+	}
+	start := time.Now()
+	if got := firstAddr(t, s.Addr(), "example.org"); got != "192.0.2.53" || time.Since(start) > fallbackTimeout {
+		t.Fatalf("not skipped: %s after %v", got, time.Since(start))
+	}
+	// A new fallback list starts fresh.
+	g := gq.Load()
+	s.SetFallback([]netip.AddrPort{google})
+	if got := firstAddr(t, s.Addr(), "example.com"); got != "192.0.2.8" || gq.Load() != g+1 {
+		t.Fatalf("new list: %s", got)
+	}
+	// No fallbacks: the system's own only (the pre-v0.5.0 behavior).
+	s.SetFallback(nil)
+	if got := firstAddr(t, s.Addr(), "example.com"); got != "192.0.2.53" {
+		t.Fatalf("no fallbacks: %s", got)
+	}
+}
+
+// The stub answers over TCP too, for mesh names and forwarded ones.
+func TestTCP(t *testing.T) {
+	s, err := Listen(netip.MustParseAddrPort("127.0.0.1:0"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	up, _ := upstreamAnswering(t, 0, "192.0.2.8")
+	s.SetFallback([]netip.AddrPort{up})
+	s.Update(&api.NetMap{MeshDomain: "mesh.test", DNS: []api.DNSRecord{{Name: "db.mesh.test", Addr: netip.MustParseAddr("10.96.0.7")}}})
+	ask := func(name string) string {
+		c, err := net.Dial("tcp", s.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(3 * time.Second))
+		if err := writeTCPMessage(c, dns.BuildQuery(9, name, dns.TypeA)); err != nil {
+			t.Fatal(err)
+		}
+		r, err := readTCPMessage(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, addrs, err := dns.ParseAnswers(r)
+		if err != nil || len(addrs) == 0 {
+			t.Fatalf("%s: %v %v", name, addrs, err)
+		}
+		return addrs[0].String()
+	}
+	if got := ask("db.mesh.test"); got != "10.96.0.7" {
+		t.Fatalf("mesh over TCP: %s", got)
+	}
+	if got := ask("example.com"); got != "192.0.2.8" {
+		t.Fatalf("forwarded over TCP: %s", got)
+	}
+}
+
+func TestLocalOnly(t *testing.T) {
+	for name, want := range map[string]bool{
+		"router": true, "hs123.": true, "printer.local": true, "nas.lan": true, "box.home.arpa": true,
+		"db.corp": true, "x.internal": true, "4.3.2.10.in-addr.arpa": true, "1.1.20.172.in-addr.arpa": true,
+		"1.1.32.172.in-addr.arpa": false, "8.8.8.8.in-addr.arpa": false, "example.com": false, "www.google.com.": false,
+	} {
+		if got := LocalOnly(name); got != want {
+			t.Errorf("LocalOnly(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+// Names the public resolvers don't know, and local names, still resolve
+// through the system's own resolvers.
+func TestLocalNames(t *testing.T) {
+	s, err := Listen(netip.MustParseAddrPort("127.0.0.1:0"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	public, pq := upstreamAnswering(t, dns.RcodeNXDomain, "")
+	own, _ := upstreamAnswering(t, 0, "192.168.1.10")
+	s.SetFallback([]netip.AddrPort{public})
+	s.SetUpstreams([]netip.AddrPort{own})
+	// A LAN name: straight to the system's own, the fallback never asked.
+	if got := firstAddr(t, s.Addr(), "nas.lan"); got != "192.168.1.10" || pq.Load() != 0 {
+		t.Fatalf("local name: %s (fallback asked %d times)", got, pq.Load())
+	}
+	// A company-internal name the public resolvers deny: the system's own answers.
+	if got := firstAddr(t, s.Addr(), "wiki.example.co.kr"); got != "192.168.1.10" || pq.Load() != 1 {
+		t.Fatalf("internal name: %s", got)
+	}
+	// Neither knows it: NXDOMAIN.
+	nx, _ := upstreamAnswering(t, dns.RcodeNXDomain, "")
+	s.SetUpstreams([]netip.AddrPort{nx})
+	if rc, _ := query(t, s.Addr(), "nope.example.com", dns.TypeA); rc != dns.RcodeNXDomain {
+		t.Fatalf("unknown name: rcode %d", rc)
+	}
 }

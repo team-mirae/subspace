@@ -13,6 +13,7 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/policy"
+	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/ca"
 	"github.com/team-mirae/subspace/server/db"
 	"github.com/team-mirae/subspace/server/store"
@@ -360,6 +361,10 @@ func RetireNodeCerts(tx *store.Tx, n model.Node) error {
 //   - a node target answers only for nodes that may reach it (the others
 //     get the record's remaining targets, or no record).
 //
+// Overrides of outside names (not under the mesh domain) follow the same
+// rules: they sit under no tranche zone or node, so only -tranches limits
+// them.
+//
 // It reports whether any record right under the mesh domain (outside every
 // tranche zone) was added.
 func (c *Coordinator) customDNS(snap *policy.Snapshot, self *model.Node, reach map[string]bool, zones map[string]bool, m *api.NetMap) bool {
@@ -414,7 +419,7 @@ func (c *Coordinator) customDNS(snap *policy.Snapshot, self *model.Node, reach m
 		for _, a := range answers {
 			m.DNS = append(m.DNS, api.DNSRecord{Name: r.Name, Addr: a})
 		}
-		if len(answers) > 0 && !inZone {
+		if len(answers) > 0 && !inZone && validate.Within(r.Name, c.Deploy.MeshDomain) {
 			apex = true
 		}
 	}

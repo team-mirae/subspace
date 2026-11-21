@@ -674,12 +674,17 @@ func (r *Relay) Validate() error {
 	return noDuplicates("serves", r.Serves)
 }
 
-// DNSRecord is an operator-defined mesh DNS name (hyperspace dns set). It
+// DNSRecord is an operator-defined DNS name (hyperspace dns set). It
 // answers A/AAAA queries on every node that receives it in its network map.
 // Targets are nodes (by id: the answer follows the node's current mesh
 // address) and/or literal addresses outside the mesh range.
+//
+// The name is either under mesh_domain (a mesh name) or any other name (an
+// override): an override answers for the name and every name under it,
+// ahead of any resolver, so 0.0.0.0 or :: as its only target blocks a
+// domain (e.g. an ad server) on every node that receives it.
 type DNSRecord struct {
-	Name     string       `json:"name"`            // FQDN under mesh_domain, lowercase, no trailing dot; the row id
+	Name     string       `json:"name"`            // FQDN, lowercase, no trailing dot; the row id
 	Nodes    []string     `json:"nodes,omitempty"` // node ids
 	Addrs    []netip.Addr `json:"addrs,omitempty"` // literal A/AAAA answers, outside mesh_cidr
 	Tranches []string     `json:"tranches,omitempty"`
@@ -716,7 +721,8 @@ func (r *DNSRecord) Validate() error {
 	}
 	seen := map[netip.Addr]bool{}
 	for _, a := range r.Addrs {
-		if !a.IsValid() || a.Zone() != "" || a.IsUnspecified() || a.IsMulticast() {
+		// 0.0.0.0 and :: are allowed: they block the name.
+		if !a.IsValid() || a.Zone() != "" || a.IsMulticast() {
 			return fmt.Errorf("dns address %v is not usable", a)
 		}
 		if a.Is4In6() {

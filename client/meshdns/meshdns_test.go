@@ -310,3 +310,51 @@ func TestLocalNames(t *testing.T) {
 		t.Fatalf("unknown name: rcode %d", rc)
 	}
 }
+
+// Overrides of outside names (hyperspace dns records outside the mesh
+// domain) answer for the name and every name under it, before any resolver.
+func TestOverride(t *testing.T) {
+	s, err := Listen(netip.MustParseAddrPort("127.0.0.1:0"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	up, uq := upstreamAnswering(t, 0, "192.0.2.1")
+	s.SetUpstreams([]netip.AddrPort{up})
+	s.SetFallback([]netip.AddrPort{up})
+	s.Update(&api.NetMap{MeshDomain: "subspace.teammirae.dev", DNS: []api.DNSRecord{
+		{Name: "vps.cloud.subspace.teammirae.dev", Addr: netip.MustParseAddr("10.97.0.2")},
+		{Name: "ad.daum.net", Addr: netip.MustParseAddr("0.0.0.0")},
+		{Name: "ad.daum.net", Addr: netip.MustParseAddr("::")},
+		{Name: "printer.example.com", Addr: netip.MustParseAddr("192.168.1.9")},
+	}})
+	addr := s.Addr()
+	for _, name := range []string{"ad.daum.net", "display.ad.daum.net", "a.b.ad.daum.net."} {
+		if rc, a := query(t, addr, name, dns.TypeA); rc != 0 || len(a) != 1 || a[0].String() != "0.0.0.0" {
+			t.Fatalf("%s A: %d %v", name, rc, a)
+		}
+		if rc, a := query(t, addr, name, dns.TypeAAAA); rc != 0 || len(a) != 1 || a[0].String() != "::" {
+			t.Fatalf("%s AAAA: %d %v", name, rc, a)
+		}
+	}
+	// A type it has no answer for: empty, not forwarded.
+	if rc, a := query(t, addr, "display.ad.daum.net", 65); rc != 0 || len(a) != 0 {
+		t.Fatalf("HTTPS: %d %v", rc, a)
+	}
+	if rc, a := query(t, addr, "printer.example.com", dns.TypeAAAA); rc != 0 || len(a) != 0 {
+		t.Fatalf("v4-only override AAAA: %d %v", rc, a)
+	}
+	if n := uq.Load(); n != 0 {
+		t.Fatalf("overridden names reached the resolvers %d times", n)
+	}
+	// Parents and siblings of an override are not covered.
+	for _, name := range []string{"daum.net", "bad.daum.net", "example.com"} {
+		if rc, a := query(t, addr, name, dns.TypeA); rc != 0 || len(a) != 1 || a[0].String() != "192.0.2.1" {
+			t.Fatalf("%s should be forwarded: %d %v", name, rc, a)
+		}
+	}
+	// Mesh names keep the mesh rules (two levels below a node: NXDOMAIN).
+	if rc, _ := query(t, addr, "a.b.vps.cloud.subspace.teammirae.dev", dns.TypeA); rc != dns.RcodeNXDomain {
+		t.Fatal("mesh rules changed")
+	}
+}

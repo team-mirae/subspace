@@ -4,9 +4,12 @@
 // DNS", §8 "Mesh DNS"). It answers names under the mesh domain itself, and
 // only with the records the node's network map contains (nodes it may
 // reach); any other mesh name is NXDOMAIN, so low-trust nodes can't even
-// look up higher-trust names. Everything else is forwarded unchanged: first
-// to the network-wide fallback resolvers from the map (in order), then to
-// the system's own resolvers.
+// look up higher-trust names. Outside names the map overrides (hyperspace
+// dns records outside the mesh domain, e.g. 0.0.0.0 to block an ad server)
+// are answered from the map too, for the name and every name under it.
+// Everything else is forwarded unchanged: first to the network-wide
+// fallback resolvers from the map (in order), then to the system's own
+// resolvers.
 package meshdns
 
 import (
@@ -251,6 +254,17 @@ func (s *Server) answer(pkt []byte, tcp bool) []byte {
 		}
 		return q.Reply(rcode, TTL, answer)
 	}
+	if addrs, ok := s.override(q.Name); ok {
+		var answer []netip.Addr
+		for _, a := range addrs {
+			if q.Type == dns.TypeA && a.Is4() || q.Type == dns.TypeAAAA && a.Is6() {
+				answer = append(answer, a)
+			}
+		}
+		// Other types (and the family it has no address for) get an empty
+		// answer, so nothing falls through to a real resolver.
+		return q.Reply(dns.RcodeSuccess, TTL, answer)
+	}
 	var ups []netip.AddrPort
 	if own != nil {
 		ups = own()
@@ -289,6 +303,21 @@ func (s *Server) answer(pkt []byte, tcp bool) []byte {
 		resp = q.Reply(dns.RcodeServFail, 0, nil)
 	}
 	return resp
+}
+
+// override finds the map's record for an outside name: the name itself or
+// its nearest enclosing name that has one. Mesh names never match (they
+// are answered above), so this only sees operator overrides.
+func (s *Server) override(name string) ([]netip.Addr, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for n := name; n != ""; {
+		if addrs, ok := s.records[n]; ok && !inDomain(n, s.domain) {
+			return addrs, true
+		}
+		_, n, _ = strings.Cut(n, ".")
+	}
+	return nil, false
 }
 
 func rcode(r []byte) int { return int(r[3] & 0x0f) }

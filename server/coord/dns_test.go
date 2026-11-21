@@ -74,6 +74,21 @@ func TestCustomDNSVisibility(t *testing.T) {
 			t.Errorf("%s: %s = %v, want %v", c.who, c.name, got, c.want)
 		}
 	}
+	// Overrides of outside names go to every node (or only the tranches
+	// given), and don't make the mesh domain a search domain.
+	put(model.DNSRecord{Name: "ad.daum.net", Addrs: []netip.Addr{netip.IPv4Unspecified()}})
+	put(model.DNSRecord{Name: "intranet.example.com", Addrs: []netip.Addr{netip.MustParseAddr("192.168.1.7")}, Tranches: []string{w.core.ID}})
+	mm, _ = w.sync(mac, 0)
+	vm, _ = w.sync(vps, 0)
+	wm, _ = w.sync(web, 0)
+	for _, m := range []*api.NetMap{mm, vm, wm} {
+		if got := answers(m, "ad.daum.net"); !slices.Equal(got, []string{"0.0.0.0"}) {
+			t.Errorf("ad.daum.net = %v", got)
+		}
+	}
+	if answers(mm, "intranet.example.com") == nil || answers(vm, "intranet.example.com") != nil {
+		t.Error("override not limited to its tranches")
+	}
 	// Records right under the mesh domain make it a search domain.
 	if !slices.Contains(mm.SearchDomains, md) {
 		t.Errorf("mac search domains %v lack %s", mm.SearchDomains, md)
@@ -115,7 +130,10 @@ func TestCustomDNSChecks(t *testing.T) {
 		"tranche zone":   {Name: "core." + md, Addrs: lan},
 		"mesh apex":      {Name: md, Addrs: lan},
 		"coordinator":    {Name: "hyperspace." + md, Addrs: lan},
-		"outside mesh":   {Name: "db.example.com", Addrs: lan},
+		"contains mesh":  {Name: "teammirae.dev", Addrs: lan},
+		"control host":   {Name: rp, Addrs: lan},
+		"gate domain":    {Name: "zeropoint.teammirae.dev", Addrs: lan},
+		"multicast":      {Name: "ad.example.com", Addrs: []netip.Addr{netip.MustParseAddr("224.0.0.1")}},
 		"mesh address":   {Name: "x." + md, Addrs: []netip.Addr{netip.MustParseAddr("10.96.0.9")}},
 		"no target":      {Name: "x." + md},
 		"upper case":     {Name: "X." + md, Addrs: lan},
@@ -130,6 +148,17 @@ func TestCustomDNSChecks(t *testing.T) {
 	if err := try(model.DNSRecord{Name: "studio.core." + md, Nodes: []string{mac.result.NodeID}, Comment: "old name, for scripts"}); err != nil {
 		t.Fatal(err)
 	}
+	// Outside names can be overridden, and 0.0.0.0/:: block them.
+	for _, r := range []model.DNSRecord{
+		{Name: "ad.daum.net", Addrs: []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()}},
+		{Name: "db.example.com", Addrs: lan},
+		{Name: "under.zeropoint.teammirae.dev", Addrs: lan}, // below the gate domain, not above it
+		{Name: "blocked." + md, Addrs: []netip.Addr{netip.IPv4Unspecified()}},
+	} {
+		if err := try(r); err != nil {
+			t.Errorf("%s: %v", r.Name, err)
+		}
+	}
 	// A node can't be renamed onto a record's name.
 	err := w.c.Store.Update(host, "node.rename", func(tx *store.Tx) error {
 		n, _ := store.Get(tx, db.Nodes, mac.result.NodeID)
@@ -143,5 +172,25 @@ func TestCustomDNSChecks(t *testing.T) {
 	err = w.c.Store.Update(host, "node.delete", func(tx *store.Tx) error { return store.Delete(tx, db.Nodes, mac.result.NodeID) })
 	if err == nil {
 		t.Fatal("deleted a node a dns record points at")
+	}
+}
+
+// An override of an outside name doesn't make the mesh domain a search
+// domain (only records right under the mesh domain do).
+func TestCustomDNSOverrideSearch(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	now := time.Now()
+	r := model.DNSRecord{Name: "ad.daum.net", Addrs: []netip.Addr{netip.IPv4Unspecified()},
+		CreatedBy: "host:test", CreatedAt: now, UpdatedBy: "host:test", UpdatedAt: now}
+	if err := w.c.Store.Update(host, "dns.set", func(tx *store.Tx) error { return store.Put(tx, db.DNSRecords, r) }); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := w.sync(mac, 0)
+	if !slices.Equal(answers(m, "ad.daum.net"), []string{"0.0.0.0"}) {
+		t.Fatalf("ad.daum.net = %v", answers(m, "ad.daum.net"))
+	}
+	if slices.Contains(m.SearchDomains, "subspace.teammirae.dev") {
+		t.Errorf("search domains %v", m.SearchDomains)
 	}
 }

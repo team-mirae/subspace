@@ -17,6 +17,7 @@ package policy
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -117,6 +118,10 @@ type Snapshot struct {
 	// RetiredCerts are certificates of deleted nodes, revoked until they
 	// expire.
 	RetiredCerts []model.IssuedCert
+	// DNSRecords are the operator-defined mesh DNS names, by name.
+	DNSRecords []model.DNSRecord
+	// DNSUpstreams is the network-wide fallback resolver list (nil: off).
+	DNSUpstreams []netip.AddrPort
 	Now          time.Time
 }
 

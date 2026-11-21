@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
@@ -64,6 +65,7 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 	zones := map[string]bool{st.Name + "." + c.Deploy.MeshDomain: true}
 
 	m.RevokedSerials = revokedSerials(snap, now)
+	m.DNSUpstreams = snap.DNSUpstreams
 
 	if !snap.Active(&self) {
 		m.Quarantined = true
@@ -75,6 +77,7 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 	}
 	sort.Strings(ids)
 	observed := observedIndex(snap, dyn)
+	reach := map[string]bool{self.ID: true} // nodes this node may open connections to
 	for _, id := range ids {
 		other := snap.Nodes[id]
 		if id == self.ID || snap.IsRelay(&other) {
@@ -114,9 +117,13 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 		// Names resolve only for nodes this node may reach (spec §0
 		// split-horizon DNS).
 		if p.MayOpen {
+			reach[other.ID] = true
 			m.DNS = append(m.DNS, api.DNSRecord{Name: p.FQDN, Addr: other.MeshIP4})
 			zones[ot.Name+"."+c.Deploy.MeshDomain] = true
 		}
+	}
+	if c.customDNS(snap, &self, reach, zones, m) {
+		zones[c.Deploy.MeshDomain] = true // short names for records right under the mesh domain
 	}
 	for z := range zones {
 		m.SearchDomains = append(m.SearchDomains, z)
@@ -342,4 +349,74 @@ func RetireNodeCerts(tx *store.Tx, n model.Node) error {
 		}
 	}
 	return nil
+}
+
+// customDNS adds the operator-defined records (hyperspace dns) that self
+// may see, keeping the split-horizon rule that a node learns nothing about
+// nodes it may not reach (spec §0):
+//   - a record limited to tranches reaches only nodes in them;
+//   - a name under a tranche zone only nodes that see that zone, and a
+//     name under a node's FQDN only nodes that may reach that node;
+//   - a node target answers only for nodes that may reach it (the others
+//     get the record's remaining targets, or no record).
+//
+// It reports whether any record right under the mesh domain (outside every
+// tranche zone) was added.
+func (c *Coordinator) customDNS(snap *policy.Snapshot, self *model.Node, reach map[string]bool, zones map[string]bool, m *api.NetMap) bool {
+	if len(snap.DNSRecords) == 0 {
+		return false
+	}
+	trancheZone := map[string]string{} // zone -> tranche id
+	for _, t := range snap.Tranches {
+		trancheZone[t.Name+"."+c.Deploy.MeshDomain] = t.ID
+	}
+	nodeFQDN := map[string]string{} // fqdn -> node id
+	for _, n := range snap.Nodes {
+		if t, ok := snap.Tranches[n.TrancheID]; ok {
+			nodeFQDN[c.FQDN(n, t)] = n.ID
+		}
+	}
+	// under finds the nearest enclosing name of name in set.
+	under := func(name string, set map[string]string) (id, parent string, ok bool) {
+		for rest := name; ; {
+			_, parent, ok = strings.Cut(rest, ".")
+			if !ok {
+				return "", "", false
+			}
+			if id, ok = set[parent]; ok {
+				return id, parent, true
+			}
+			rest = parent
+		}
+	}
+	apex := false
+	for _, r := range snap.DNSRecords {
+		if len(r.Tranches) > 0 && !slices.Contains(r.Tranches, self.TrancheID) {
+			continue
+		}
+		_, zone, inZone := under(r.Name, trancheZone)
+		if inZone && !zones[zone] {
+			continue
+		}
+		if owner, _, ok := under(r.Name, nodeFQDN); ok && !reach[owner] {
+			continue
+		}
+		var answers []netip.Addr
+		for _, id := range r.Nodes {
+			if n, ok := snap.Nodes[id]; ok && reach[id] && snap.Active(&n) {
+				answers = append(answers, n.MeshIP4)
+				if n.MeshIP6.IsValid() {
+					answers = append(answers, n.MeshIP6)
+				}
+			}
+		}
+		answers = append(answers, r.Addrs...)
+		for _, a := range answers {
+			m.DNS = append(m.DNS, api.DNSRecord{Name: r.Name, Addr: a})
+		}
+		if len(answers) > 0 && !inZone {
+			apex = true
+		}
+	}
+	return apex
 }

@@ -71,6 +71,25 @@ func TestDNSCommands(t *testing.T) {
 		t.Fatalf("preview: %q", out)
 	}
 
+	// Outside names are taken as given; 0.0.0.0 and :: block them. A name
+	// ending in a tranche name stays relative to the mesh domain.
+	if out := mustRun(t, c, "dns set", "AD.daum.net", "0.0.0.0,::", "-comment", "kakaotalk ads"); !strings.Contains(out, "created ad.daum.net -> 0.0.0.0, ::") {
+		t.Fatalf("override: %q", out)
+	}
+	if out := mustRun(t, c, "dns set", "nas.core", "192.168.1.9"); !strings.Contains(out, "created nas.core."+md) {
+		t.Fatalf("tranche-relative: %q", out)
+	}
+	if out := mustRun(t, c, "dns set", "nas.core.", "192.168.1.9"); !strings.Contains(out, "created nas.core ->") {
+		t.Fatalf("trailing dot: %q", out)
+	}
+	if out := mustRun(t, c, "dns preview", "mac"); !strings.Contains(out, "ad.daum.net") || !strings.Contains(out, "0.0.0.0, ::") {
+		t.Fatalf("preview override: %q", out)
+	}
+	mustRefuse(t, c, "contains the mesh domain", "dns set", "teammirae.dev", "0.0.0.0")
+	mustRun(t, c, "dns delete", "ad.daum.net")
+	mustRun(t, c, "dns delete", "nas.core")  // the mesh name
+	mustRun(t, c, "dns delete", "nas.core.") // the outside one
+
 	mustRefuse(t, c, "neither an IP address nor a node", "dns set", "x", "nosuchnode")
 	mustRefuse(t, c, "node mac's name", "dns set", "mac.core", "192.168.1.1")
 	mustRefuse(t, c, "inside the mesh range", "dns set", "x", "10.96.0.40")

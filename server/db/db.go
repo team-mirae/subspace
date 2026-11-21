@@ -43,6 +43,10 @@ var (
 	SSHLogs     *store.Table[SSHLogRow]
 	Relays      *store.Table[model.Relay]
 	RelayUsage  *store.Table[RelayUsageRow]
+	// RetiredCerts keeps the certificates of deleted nodes revoked until
+	// they expire (node delete removes the node record, and with it the
+	// only other record of them).
+	RetiredCerts *store.Table[RetiredCertRow]
 )
 
 // RelayServiceUser owns every relay node (docs/relay.md). It is created on
@@ -55,6 +59,16 @@ type RelayUsageRow struct {
 	NodeID string               `json:"node_id"`
 	Report api.RelaySyncRequest `json:"report"`
 	At     time.Time            `json:"at"`
+}
+
+// RetiredCertRow is an unexpired certificate of a deleted node. Rows are
+// pruned once the certificate expires.
+type RetiredCertRow struct {
+	Serial    string    `json:"serial"` // hex, as in NetMap.RevokedSerials
+	NotAfter  time.Time `json:"not_after"`
+	NodeID    string    `json:"node_id"`
+	NodeName  string    `json:"node_name"`
+	RetiredAt time.Time `json:"retired_at"`
 }
 
 // SSHLogRow records one SSH certificate issuance (spec §7 "Audit").
@@ -390,6 +404,10 @@ func init() {
 	RelayUsage = store.Define(s, &store.Table[RelayUsageRow]{
 		Name: "relayusage",
 		ID:   func(u *RelayUsageRow) string { return u.NodeID },
+	})
+	RetiredCerts = store.Define(s, &store.Table[RetiredCertRow]{
+		Name: "retiredcerts",
+		ID:   func(r *RetiredCertRow) string { return r.Serial },
 	})
 }
 

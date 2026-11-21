@@ -60,3 +60,24 @@ func TestResolvedInPath(t *testing.T) {
 		}
 	}
 }
+
+// Case is folded, and a bad search domain is dropped instead of costing
+// the mesh domain its routing.
+func TestCleanDomains(t *testing.T) {
+	d, s, dropped := CleanDomains("Subspace.TeamMirae.dev.", []string{"Corp.Example.com", "../../etc/x", "-x", "corp.example.com", "a b.com"})
+	if d != "subspace.teammirae.dev" {
+		t.Fatalf("domain %q", d)
+	}
+	if len(s) != 1 || s[0] != "corp.example.com" {
+		t.Fatalf("search %q", s)
+	}
+	if len(dropped) != 3 {
+		t.Fatalf("dropped %q", dropped)
+	}
+	if err := checkDomains(d, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDomains("../../etc/sudoers.d/x", nil); err == nil {
+		t.Fatal("bad mesh domain accepted")
+	}
+}

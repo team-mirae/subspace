@@ -12,6 +12,7 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/policy"
+	"github.com/team-mirae/subspace/server/ca"
 	"github.com/team-mirae/subspace/server/db"
 	"github.com/team-mirae/subspace/server/store"
 )
@@ -276,8 +277,9 @@ func withSSHPort(g policy.PortSet, port uint16) policy.PortSet {
 
 // revokedSerials lists every certificate to reject (hex serials): all
 // certificates of a node that isn't active (its node and service
-// certificates), and certificates retired before expiry (issued for an
-// owner or tranche a node no longer has). Nodes, zeropoint and relays all
+// certificates), certificates retired before expiry (issued for an
+// owner or tranche a node no longer has), and the certificates of deleted
+// nodes. Nodes, zeropoint and relays all
 // get this list (network map, gate config, relay sync).
 func revokedSerials(snap *policy.Snapshot, now time.Time) []string {
 	var out []string
@@ -299,6 +301,45 @@ func revokedSerials(snap *policy.Snapshot, now time.Time) []string {
 			}
 		}
 	}
+	for _, c := range snap.RetiredCerts {
+		if now.Before(c.NotAfter) {
+			out = append(out, c.Serial)
+		}
+	}
 	sort.Strings(out)
 	return slices.Compact(out)
+}
+
+// RetireNodeCerts records the unexpired certificates of a node about to be
+// deleted (its node certificate, service certificates and those already
+// retired), so revokedSerials keeps listing them until they expire, and
+// prunes rows whose certificates have expired. Node records from before
+// node_cert_not_after was kept get the longest node certificate lifetime.
+func RetireNodeCerts(tx *store.Tx, n model.Node) error {
+	now := tx.Now()
+	for _, r := range store.List(tx, db.RetiredCerts) {
+		if !now.Before(r.NotAfter) {
+			if err := store.Delete(tx, db.RetiredCerts, r.Serial); err != nil {
+				return err
+			}
+		}
+	}
+	certs := slices.Concat(n.ServiceCerts, n.RevokedCerts)
+	if n.CertSerial != "" {
+		na := n.CertNotAfter
+		if na.IsZero() {
+			na = now.Add(ca.LeafLifetime)
+		}
+		certs = append(certs, model.IssuedCert{Serial: n.CertSerial, NotAfter: na})
+	}
+	for _, c := range certs {
+		if c.Serial == "" || !now.Before(c.NotAfter) {
+			continue
+		}
+		row := db.RetiredCertRow{Serial: c.Serial, NotAfter: c.NotAfter, NodeID: n.ID, NodeName: n.Name, RetiredAt: now}
+		if err := store.Put(tx, db.RetiredCerts, row); err != nil {
+			return err
+		}
+	}
+	return nil
 }

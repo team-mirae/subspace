@@ -181,12 +181,13 @@ type session struct {
 	static *pqpsk.Static
 	key    []byte // pinned coordinator Ed25519 key
 
-	dns     *meshdns.Server
-	dnsHook oshook.DNSHook
-	dnsKey  string // domain + search domains last installed
-	dnsErr  string // last install error ("" when installed)
-	dnsSaid string // last error logged at warn level (log each distinct error once)
-	dnsRedo int    // times the installed config was found overwritten and re-applied
+	dns         *meshdns.Server
+	dnsHook     oshook.DNSHook
+	dnsKey      string // domain + search domains last installed
+	dnsErr      string // last install error ("" when installed)
+	dnsSaid     string // last error logged at warn level (log each distinct error once)
+	dnsDropSaid string // last set of dropped search domains logged
+	dnsRedo     int    // times the installed config was found overwritten and re-applied
 
 	rel   *relaynet.Manager
 	paths *relaynet.Paths
@@ -386,21 +387,32 @@ func (s *session) syncLoop(ctx context.Context) {
 		case err != nil && cut: // resync requested: report the new state now
 			continue
 		case err == nil:
-			backoff = time.Second
 			m, verr := sm.Verify(s.key)
+			var rejected string
 			if verr != nil || m.Self.NodeID != s.d.st.NodeID {
-				s.setErr("received a network map not signed by the pinned coordinator key; ignoring it")
+				rejected = "received a network map not signed by the pinned coordinator key; ignoring it"
+			} else {
+				s.mu.Lock()
+				held := s.netmap
+				s.mu.Unlock()
+				if !newerMap(held, m, time.Now()) {
+					rejected = fmt.Sprintf("received a network map issued %s, older than the current one (%s); ignoring it (is the coordinator's clock wrong?)",
+						m.Issued.UTC().Format(time.RFC3339), held.Issued.UTC().Format(time.RFC3339))
+				}
+			}
+			if rejected != "" {
+				// The coordinator answers at once while our version differs
+				// from its own, so retrying at once would spin: back off.
+				s.setErr(rejected)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				backoff = min(backoff*2, time.Minute)
 				continue
 			}
-			// Never go back: a correctly signed but older map (a replay
-			// within its lease) could undo a quarantine or revocation.
-			s.mu.Lock()
-			older := s.netmap != nil && m.Issued.Before(s.netmap.Issued)
-			s.mu.Unlock()
-			if older {
-				s.setErr("received a network map older than the current one; ignoring it")
-				continue
-			}
+			backoff = time.Second
 			s.apply(m)
 			s.d.mu.Lock()
 			s.d.st.NetMap = sm
@@ -433,6 +445,38 @@ func (s *session) syncLoop(ctx context.Context) {
 		}
 		backoff = min(backoff*2, time.Minute)
 	}
+}
+
+// dnsDomains returns the map's mesh and search domains, cleaned for the
+// DNS hook; search domains it had to drop are logged once per map.
+func (s *session) dnsDomains(m *api.NetMap) (string, []string) {
+	domain, search, dropped := oshook.CleanDomains(m.MeshDomain, m.SearchDomains)
+	if len(dropped) > 0 {
+		said := "dropped " + strings.Join(dropped, " ")
+		if said != s.dnsDropSaid {
+			s.d.log.Warn("ignoring invalid search domains from the coordinator", "domains", dropped)
+			s.dnsDropSaid = said
+		}
+	}
+	return domain, search
+}
+
+// mapClockSlack is how far a map's issue time may be from this node's
+// clock and still count as fresh.
+const mapClockSlack = 5 * time.Minute
+
+// newerMap decides whether a verified map m may replace the held one.
+// Never go back: a correctly signed but older map (a replay within its
+// lease) could undo a quarantine or revocation. One exception: a held map
+// issued in the future by this node's clock came from a coordinator whose
+// clock ran ahead; once it is corrected, a map that is fresh by this
+// node's clock replaces it (a replay can't be fresher than its original),
+// rather than every map being refused until the future time arrives.
+func newerMap(held, m *api.NetMap, now time.Time) bool {
+	if held == nil || !m.Issued.Before(held.Issued) {
+		return true
+	}
+	return held.Issued.After(now.Add(mapClockSlack)) && m.Issued.After(now.Add(-mapClockSlack)) && !m.Issued.After(now.Add(mapClockSlack))
 }
 
 func (s *session) setErr(msg string) {
@@ -527,9 +571,10 @@ func (s *session) apply(m *api.NetMap) {
 	s.pq.SetPeers(pqPeers)
 	if s.dns != nil && m.MeshDomain != "" {
 		s.dns.Update(m)
-		key := m.MeshDomain + " " + strings.Join(m.SearchDomains, " ")
+		domain, search := s.dnsDomains(m)
+		key := domain + " " + strings.Join(search, " ")
 		if key != s.dnsKey {
-			if err := s.dnsHook.Install(s.dp.Interface(), m.MeshDomain, m.SearchDomains); err != nil {
+			if err := s.dnsHook.Install(s.dp.Interface(), domain, search); err != nil {
 				if err.Error() != s.dnsSaid {
 					s.d.log.Warn("installing the DNS hook", "method", s.dnsHook.Name(), "err", err)
 					s.dnsSaid = err.Error()
@@ -1313,10 +1358,11 @@ func (s *session) checkDNS(settling bool) {
 	}
 	s.dnsKey = "" // the next apply installs again
 	if m := s.netmap; m != nil && m.MeshDomain != "" {
-		if err := s.dnsHook.Install(s.dp.Interface(), m.MeshDomain, m.SearchDomains); err != nil {
+		domain, search := s.dnsDomains(m)
+		if err := s.dnsHook.Install(s.dp.Interface(), domain, search); err != nil {
 			s.dnsErr = err.Error()
 		} else {
-			s.dnsKey, s.dnsErr = m.MeshDomain+" "+strings.Join(m.SearchDomains, " "), ""
+			s.dnsKey, s.dnsErr = domain+" "+strings.Join(search, " "), ""
 			s.dns.SetUpstreams(s.dnsHook.Upstreams())
 		}
 	}

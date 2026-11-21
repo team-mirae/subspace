@@ -198,3 +198,49 @@ func signed(k *ecdsa.PrivateKey, r api.EnrollStart) api.EnrollStart {
 	r.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
 	return r
 }
+
+// Deleting a node keeps its certificates revoked until they expire: the
+// node record goes, so the store keeps their serials separately.
+func TestDeletedNodeCertsStayRevoked(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	vps := w.enroll("vps", "cloud")
+	_, svc := w.serviceCert(mac, "grafana")
+	var nodeSerial string
+	w.c.Store.View(func(v *store.View) error {
+		n, _ := store.Get(v, db.Nodes, mac.result.NodeID)
+		nodeSerial = n.CertSerial
+		return nil
+	})
+	if nodeSerial == "" {
+		t.Fatal("no node certificate serial recorded")
+	}
+	m, _ := w.sync(vps, 0)
+	err := w.c.Store.Update(host, "node.delete", func(tx *store.Tx) error {
+		n, _ := store.Get(tx, db.Nodes, mac.result.NodeID)
+		if err := coord.RetireNodeCerts(tx, n); err != nil {
+			return err
+		}
+		return store.Delete(tx, db.Nodes, n.ID)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _ = w.sync(vps, m.Version)
+	for _, s := range []string{nodeSerial, svc.SerialNumber.Text(16)} {
+		if !slices.Contains(m.RevokedSerials, s) {
+			t.Fatalf("deleted node's certificate %s not revoked: %v", s, m.RevokedSerials)
+		}
+	}
+	// Once expired they leave the list, and the next delete prunes the rows.
+	w.c.Store.View(func(v *store.View) error {
+		snap := coord.Snapshot(v, time.Now())
+		later := time.Now().Add(ca.LeafLifetime + time.Hour)
+		for _, c := range snap.RetiredCerts {
+			if later.Before(c.NotAfter) {
+				t.Fatalf("retired certificate outlives a node certificate: %v", c)
+			}
+		}
+		return nil
+	})
+}

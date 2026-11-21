@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/team-mirae/subspace/core/validate"
@@ -175,6 +176,27 @@ func (c checked) Install(iface, domain string, search []string) error {
 		return err
 	}
 	return c.DNSHook.Install(iface, domain, search)
+}
+
+// CleanDomains prepares the coordinator's DNS settings for a hook. DNS
+// names are case-insensitive, so they are lowercased first. A search
+// domain that is still invalid is dropped (and returned in dropped) rather
+// than costing the mesh domain its routing; an invalid mesh domain is left
+// for Install to refuse.
+func CleanDomains(domain string, search []string) (string, []string, []string) {
+	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
+	var keep, dropped []string
+	for _, s := range search {
+		l := strings.ToLower(strings.TrimSuffix(s, "."))
+		if validate.Domain(l) != nil {
+			dropped = append(dropped, s)
+			continue
+		}
+		if !slices.Contains(keep, l) {
+			keep = append(keep, l)
+		}
+	}
+	return domain, keep, dropped
 }
 
 func checkDomains(domain string, search []string) error {

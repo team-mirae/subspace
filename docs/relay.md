@@ -99,7 +99,9 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
 - Endpoint discovery: Echo to each relay's UDP endpoint from the WireGuard socket (userspace
   datapath) or the PQ socket (kernel datapath); two relays on different hosts classify the NAT
   (same mapping = endpoint-independent, different = symmetric). Reported in `SyncRequest.Mapped`
-  and `NAT`.
+  and `NAT` only on the userspace datapath: on the kernel datapath the echoes leave from the PQ
+  socket, whose mapping is not WireGuard's, so offering it as a WireGuard candidate would send
+  peers to the wrong port (Linux nodes behind NAT default to the userspace datapath for this).
 - Relay frames over UDP: Deliver and Status from a relay's address are accepted only with a valid
   MAC under the current session key and a fresh counter (sliding window); anything else is
   dropped. Deliveries whose source key isn't a current WireGuard peer are dropped too (the daemon

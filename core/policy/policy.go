@@ -114,7 +114,10 @@ type Snapshot struct {
 	Policy   Policy
 	Pinholes []model.Pinhole
 	Routes   []model.Route
-	Now      time.Time
+	// RetiredCerts are certificates of deleted nodes, revoked until they
+	// expire.
+	RetiredCerts []model.IssuedCert
+	Now          time.Time
 }
 
 // Decision explains one evaluation.

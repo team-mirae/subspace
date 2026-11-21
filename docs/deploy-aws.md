@@ -22,6 +22,13 @@ only 443/80 public), an EC2 Instance Connect Endpoint (no public SSH), the backu
 KEK secret (generated as 64 hex characters), the MFA-gated operator and restore roles, a
 CloudTrail trail and EventBridge alerts to email.
 
+Allocate the Elastic IP first, outside the stack, so the address and its DNS record survive
+stack rebuilds, and point `CONTROL_HOST` at it now:
+
+```sh
+aws ec2 allocate-address --domain vpc --tag-specifications 'ResourceType=elastic-ip,Tags=[{Key=Name,Value=hyperspace}]'
+```
+
 Validate before deploying (needs `cfn-lint`, and `cfn-guard` for the security rules):
 
 ```sh
@@ -30,14 +37,14 @@ aws cloudformation create-stack --stack-name hyperspace --region REGION \
   --template-body file://deploy/aws/hyperspace.yaml --capabilities CAPABILITY_IAM \
   --parameters ParameterKey=VpcId,ParameterValue=vpc-... ParameterKey=SubnetId,ParameterValue=subnet-... \
                ParameterKey=OperatorPrincipalArn,ParameterValue=arn:aws:iam::ACCOUNT:user/you \
-               ParameterKey=AlertEmail,ParameterValue=you@example.com
+               ParameterKey=AlertEmail,ParameterValue=you@example.com \
+               ParameterKey=EipAllocationId,ParameterValue=eipalloc-...
 aws cloudformation describe-stacks --stack-name hyperspace --query 'Stacks[0].Outputs'
 ```
 
 Then:
 
 - Confirm the SNS subscription email (alerts don't arrive until you do).
-- Point `CONTROL_HOST` (A record) at the `PublicIp` output.
 - IAM events only reach EventBridge in `us-east-1`; if the stack is elsewhere, deploy the
   `AlertIamChange` rule there too.
 - Harden the account itself as spec §3d says: hardware-key MFA on the root user, no long-lived
@@ -158,6 +165,13 @@ EOF
 sudo hyperspace policy set policy.json
 subspace ssh ec2-user@<node>
 ```
+
+Certificates are bound to their target (`ec2-user@<node fqdn>`) and to the requesting node's
+mesh address, and carry no agent, X11 or port forwarding unless the rule also has
+`"ssh_forwarding": true`. After updating clients to v0.3.0 or later, re-run
+`sudo subspace ssh setup-host` on hosts that use the system sshd: it adds the
+`AuthorizedPrincipalsCommand` that enforces the binding. Until then the coordinator keeps
+adding the plain login to their certificates.
 
 ## 4. Disaster recovery drill (spec §3d)
 

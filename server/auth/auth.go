@@ -60,6 +60,7 @@ type Service struct {
 
 	mu         sync.Mutex
 	ceremonies map[string]*ceremony
+	order      []string // ceremony ids, oldest first (may hold taken ones)
 }
 
 type ceremony struct {
@@ -112,15 +113,26 @@ func (s *Service) addCeremony(c *ceremony) string {
 			delete(s.ceremonies, id)
 		}
 	}
-	if len(s.ceremonies) >= maxPendingCeremony {
-		for id := range s.ceremonies { // shed an arbitrary entry
-			delete(s.ceremonies, id)
-			break
+	// Full: shed the oldest entries, never a random one, so a flood can
+	// only push out ceremonies older than the flood (the web layer also
+	// limits begin calls per client address).
+	for len(s.ceremonies) >= maxPendingCeremony && len(s.order) > 0 {
+		delete(s.ceremonies, s.order[0])
+		s.order = s.order[1:]
+	}
+	if len(s.order) > 2*maxPendingCeremony { // drop ids already taken
+		live := make([]string, 0, len(s.ceremonies))
+		for _, id := range s.order {
+			if _, ok := s.ceremonies[id]; ok {
+				live = append(live, id)
+			}
 		}
+		s.order = live
 	}
 	id := randToken(16)
 	c.expires = now.Add(ChallengeTTL)
 	s.ceremonies[id] = c
+	s.order = append(s.order, id)
 	return id
 }
 
@@ -273,6 +285,13 @@ func credentialsOf(r store.Reader, userID string) []model.Credential {
 	})
 }
 
+// registeredKeys is every key the user ever registered, whatever its
+// status: registration excludes them all, since the store refuses a key
+// that is already on file (even a removed one).
+func registeredKeys(r store.Reader, userID string) []model.Credential {
+	return store.Filter(r, db.Credentials, func(c *model.Credential) bool { return c.UserID == userID })
+}
+
 // ---- Registration ceremony ----
 
 // BeginRegistration starts registering a key through a registration link.
@@ -289,7 +308,7 @@ func (s *Service) BeginRegistration(token string) (string, CreationOptions, erro
 		}
 		ch := make([]byte, 32)
 		rand.Read(ch)
-		opts = s.creationOptions(u, ch, credentialsOf(v, u.ID))
+		opts = s.creationOptions(u, ch, registeredKeys(v, u.ID))
 		id = s.addCeremony(&ceremony{purpose: "register", challenge: ch, userID: u.ID, linkID: l.ID})
 		return nil
 	})
@@ -311,6 +330,10 @@ func unb64(s string) ([]byte, error) { return base64.RawURLEncoding.DecodeString
 
 // FinishRegistration verifies the key and stores it, consuming the link.
 func (s *Service) FinishRegistration(token, ceremonyID string, resp RegistrationResponse, nickname string) (model.Credential, error) {
+	nickname, err := cleanNickname(nickname)
+	if err != nil {
+		return model.Credential{}, err
+	}
 	c, err := s.takeCeremony(ceremonyID, "register")
 	if err != nil {
 		return model.Credential{}, err
@@ -328,6 +351,7 @@ func (s *Service) FinishRegistration(token, ceremonyID string, resp Registration
 		if err := store.Put(tx, db.RegLinks, l); err != nil {
 			return err
 		}
+		cred.Position = nextPosition(tx, cred.UserID)
 		return store.Insert(tx, db.Credentials, cred)
 	})
 	return cred, err
@@ -347,9 +371,6 @@ func (s *Service) verifyNewCredential(c *ceremony, resp RegistrationResponse, ni
 	reg, err := wa.VerifyRegistration(c.challenge, cd, ao)
 	if err != nil {
 		return model.Credential{}, err
-	}
-	if len(nickname) > 64 {
-		nickname = nickname[:64]
 	}
 	return model.Credential{
 		ID: db.NewID(), UserID: c.userID, RPID: s.WA.RPID, CredentialID: reg.CredentialID,
@@ -386,12 +407,42 @@ func (s *Service) BeginLogin(username string) (string, RequestOptions, error) {
 			return nil
 		})
 		if len(o.AllowCredentials) == 0 {
-			m := hmac.New(sha256.New, s.secret)
-			m.Write([]byte(username))
-			o.AllowCredentials = append(o.AllowCredentials, CredDesc{"public-key", b64(m.Sum(nil))})
+			o.AllowCredentials = s.decoys(username)
 		}
 	}
 	return s.addCeremony(&ceremony{purpose: "login", challenge: ch}), o, nil
+}
+
+// decoyLengths are common credential id sizes (resident keys, platform
+// authenticators, U2F-style key handles, larger key-wrapped handles).
+var decoyLengths = []int{16, 20, 32, 48, 64, 64}
+
+// decoys returns stable, made-up credentials for an unknown username that
+// look like a real user's: two or three keys (users are asked to register
+// at least two) with ids of common lengths, all derived from the name.
+func (s *Service) decoys(username string) []CredDesc {
+	stream := func(label string, n int) []byte {
+		var out []byte
+		for i := byte(0); len(out) < n; i++ {
+			m := hmac.New(sha256.New, s.secret)
+			m.Write([]byte(label))
+			m.Write([]byte{0, i})
+			m.Write([]byte(username))
+			out = m.Sum(out)
+		}
+		return out[:n]
+	}
+	shape := stream("shape", 4)
+	count := 2
+	if shape[0]%4 == 0 {
+		count = 3
+	}
+	out := make([]CredDesc, 0, count)
+	for i := range count {
+		n := decoyLengths[int(shape[1+i])%len(decoyLengths)]
+		out = append(out, CredDesc{"public-key", b64(stream("id"+string(rune('0'+i)), n))})
+	}
+	return out
 }
 
 // AssertionResponse is what the browser posts back after get().
@@ -562,7 +613,7 @@ func (s *Service) BeginAddKey(sess model.Session, user model.User) (string, Crea
 	rand.Read(ch)
 	var opts CreationOptions
 	s.Store.View(func(v *store.View) error {
-		opts = s.creationOptions(user, ch, credentialsOf(v, user.ID))
+		opts = s.creationOptions(user, ch, registeredKeys(v, user.ID))
 		return nil
 	})
 	return s.addCeremony(&ceremony{purpose: "addkey", challenge: ch, userID: user.ID}), opts, nil
@@ -570,6 +621,10 @@ func (s *Service) BeginAddKey(sess model.Session, user model.User) (string, Crea
 
 // FinishAddKey stores the additional key.
 func (s *Service) FinishAddKey(sess model.Session, ceremonyID string, resp RegistrationResponse, nickname string) (model.Credential, error) {
+	nickname, err := cleanNickname(nickname)
+	if err != nil {
+		return model.Credential{}, err
+	}
 	c, err := s.takeCeremony(ceremonyID, "addkey")
 	if err != nil {
 		return model.Credential{}, err
@@ -581,7 +636,8 @@ func (s *Service) FinishAddKey(sess model.Session, ceremonyID string, resp Regis
 	if err != nil {
 		return model.Credential{}, err
 	}
-	err = s.Store.Update(store.Actor{UserID: sess.UserID, CredentialID: sess.CredentialID, AuthClass: sess.AuthClass}, "credential.add", func(tx *store.Tx) error {
+	err = s.Store.Update(sessionActor(sess), "credential.add", func(tx *store.Tx) error {
+		cred.Position = nextPosition(tx, cred.UserID)
 		return store.Insert(tx, db.Credentials, cred)
 	})
 	return cred, err

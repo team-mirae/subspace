@@ -12,8 +12,10 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +25,7 @@ import (
 	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/coord"
 	"github.com/team-mirae/subspace/server/db"
+	"github.com/team-mirae/subspace/server/ratelimit"
 	"github.com/team-mirae/subspace/server/store"
 )
 
@@ -44,6 +47,25 @@ type Server struct {
 
 	tmpl *template.Template
 	mux  *http.ServeMux
+	// begins limits unauthenticated ceremony starts (and device code
+	// lookups) per client address (finding #21).
+	begins *ratelimit.Limiter
+}
+
+// Per client address: a burst of beginBurst ceremony starts, then one per
+// beginEvery.
+const (
+	beginBurst = 30
+	beginEvery = 2 * time.Second
+)
+
+// limitBegin refuses a ceremony start from an address that is starting
+// too many.
+func (s *Server) limitBegin(r *http.Request) error {
+	if ok, _ := s.begins.Allow(ratelimit.ClientKey(r.RemoteAddr), time.Now()); !ok {
+		return &apiError{http.StatusTooManyRequests, "too many attempts; wait a moment and try again"}
+	}
+	return nil
 }
 
 // New builds the handler.
@@ -55,6 +77,8 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 			}
 			return t.UTC().Format("2006-01-02 15:04 UTC")
 		},
+		// unnamed is how a key without a nickname is labelled.
+		"unnamed": func(id string) string { return model.CredentialLabel(id, "") },
 		"algName": func(alg int) string {
 			switch alg {
 			case -7:
@@ -69,7 +93,7 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{Auth: a, Origin: origin, Log: log, tmpl: t, mux: http.NewServeMux()}
+	s := &Server{Auth: a, Origin: origin, Log: log, tmpl: t, mux: http.NewServeMux(), begins: ratelimit.New(beginEvery, beginBurst, 50000)}
 	for _, o := range opts {
 		o(s)
 	}
@@ -85,9 +109,13 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 	s.mux.HandleFunc("POST /api/login/finish", s.api(s.loginFinish))
 	s.mux.HandleFunc("POST /api/keys/begin", s.api(s.addKeyBegin))
 	s.mux.HandleFunc("POST /api/keys/finish", s.api(s.addKeyFinish))
+	s.mux.HandleFunc("POST /api/keys/rename", s.api(s.renameKey))
+	s.mux.HandleFunc("POST /api/keys/reorder", s.api(s.reorderKeys))
+	s.mux.HandleFunc("POST /api/keys/remove", s.api(s.removeKey))
 	s.mux.HandleFunc("POST /api/logout", s.api(s.logout))
 	if s.Coord != nil {
 		s.mux.HandleFunc("GET /device", s.devicePage)
+		s.mux.HandleFunc("POST /api/device/lookup", s.api(s.deviceLookup))
 		s.mux.HandleFunc("POST /api/device/approve", s.api(s.deviceApprove))
 		s.mux.HandleFunc("POST /api/device/deny", s.api(s.deviceDeny))
 		s.mux.HandleFunc("GET /ssh-approve", s.sshPage)
@@ -104,12 +132,37 @@ type Option func(*Server)
 // WithCoordinator enables enrollment approval and the node API.
 func WithCoordinator(c *coord.Coordinator) Option { return func(s *Server) { s.Coord = c } }
 
-// safeNext returns a same-origin relative path, or "".
+// nextPaths are the pages sign-in may return to (with any query).
+var nextPaths = []string{"/home", "/device", "/ssh-approve", "/zp/authorize"}
+
+// safeNext returns next if it is one of this site's pages as an absolute
+// path (with an optional query), else "". Control bytes are refused
+// outright: browsers drop tabs and newlines from URLs, so "/\t/evil.com"
+// would become "//evil.com" (finding #16).
 func safeNext(next string) string {
-	if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.ContainsAny(next, "\\\r\n") {
+	if !plainPath(next) {
+		return ""
+	}
+	u, err := url.Parse(next)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil || u.Opaque != "" || u.Fragment != "" || u.RawPath != "" {
+		return ""
+	}
+	if !slices.Contains(nextPaths, u.Path) {
 		return ""
 	}
 	return next
+}
+
+// plainPath reports whether p is an absolute path on this origin: it starts
+// with one "/" and holds no control bytes, DEL or backslashes (which
+// browsers drop or read as "/").
+func plainPath(p string) bool {
+	for i := 0; i < len(p); i++ {
+		if c := p[i]; c < 0x20 || c == 0x7f || c == '\\' {
+			return false
+		}
+	}
+	return strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//")
 }
 
 // ServeHTTP adds security headers to every response.
@@ -130,23 +183,45 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // ---- pages ----
 
 type pageData struct {
-	Title      string
-	User       *model.User
-	Keys       []model.Credential
-	Sunset     auth.SunsetStatus
-	WarnPQ     int // 90/30/7/1 or 0
-	Token      string
-	Username   string
-	Error      string
-	Fresh      bool
-	Next       string
-	Enroll     *coord.PendingInfo
-	SSH        *coord.SSHApprovalInfo
-	PostURL    string
-	PostTok    string
-	PostState  string
-	PostReturn string
+	Fingerprint string // coordinator fingerprint (device approval page)
+	Title       string
+	User        *model.User
+	Keys        []model.Credential
+	SignIns     []signIn
+	Devices     []device
+	Sunset      auth.SunsetStatus
+	WarnPQ      int // 90/30/7/1 or 0
+	Token       string
+	Username    string
+	Error       string
+	Fresh       bool
+	Next        string
+	SSH         *coord.SSHApprovalInfo
+	PostURL     string
+	PostTok     string
+	PostState   string
+	PostReturn  string
 }
+
+// signIn is one sign-in on the account page: when, and with which key.
+type signIn struct {
+	Time time.Time
+	Key  string
+}
+
+// device is one of the user's nodes on the account page, with the key that
+// approved its enrollment and the key that approved it most recently.
+type device struct {
+	Name, Tranche, EnrollKey, LastKey string
+	LastKeyAt                         time.Time
+}
+
+// maxSignIns is how many recent sign-ins the account page lists, found
+// among the newest signInScan audit entries.
+const (
+	maxSignIns = 10
+	signInScan = 2000
+)
 
 func (s *Server) render(w http.ResponseWriter, name string, d pageData, code int) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -201,13 +276,38 @@ func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
 	}
 	d := pageData{Title: "Account", User: &u, Sunset: s.Auth.SunsetStatus(), Fresh: s.Auth.Fresh(sess)}
 	s.Auth.Store.View(func(v *store.View) error {
-		d.Keys = store.Filter(v, db.Credentials, func(c *model.Credential) bool { return c.UserID == u.ID })
+		d.Keys = auth.Keys(v, u.ID)
+		label := func(id string) string {
+			if id == "" {
+				return ""
+			}
+			k, ok := store.Get(v, db.Credentials, id)
+			switch {
+			case !ok || k.UserID != u.ID:
+				return model.CredentialLabel(id, "") + " (removed)"
+			case k.Status == model.CredentialRemoved:
+				return k.Label() + " (removed)"
+			}
+			return k.Label()
+		}
+		// Recent journal entries only (served from memory).
+		store.ReadJournal(s.Auth.Store, store.Audit, signInScan, func(a store.AuditEntry) bool {
+			if a.Action == "auth.login" && a.Actor.UserID == u.ID {
+				d.SignIns = append(d.SignIns, signIn{Time: a.Time, Key: label(a.Actor.CredentialID)})
+			}
+			return len(d.SignIns) < maxSignIns
+		})
+		for _, n := range store.Filter(v, db.Nodes, func(n *model.Node) bool { return n.OwnerUserID == u.ID }) {
+			t, _ := store.Get(v, db.Tranches, n.TrancheID)
+			d.Devices = append(d.Devices, device{Name: n.Name, Tranche: t.Name, EnrollKey: label(n.EnrollCredentialID),
+				LastKey: label(n.LastCredentialID), LastKeyAt: n.LastCredentialAt})
+		}
 		if !auth.HasPQ(v, u.ID) {
 			d.WarnPQ = auth.WarnLevel(d.Sunset.DaysLeft)
 		}
 		return nil
 	})
-	sort.Slice(d.Keys, func(i, j int) bool { return d.Keys[i].CreatedAt.Before(d.Keys[j].CreatedAt) })
+	sort.Slice(d.Devices, func(i, j int) bool { return d.Devices[i].Name < d.Devices[j].Name })
 	s.render(w, "home.html", d, http.StatusOK)
 }
 
@@ -244,6 +344,10 @@ func (s *Server) api(fn func(w http.ResponseWriter, r *http.Request, body []byte
 				code = ae.code
 			case errors.Is(err, auth.ErrNoSession), errors.Is(err, auth.ErrNotFresh):
 				code = http.StatusUnauthorized
+			case errors.Is(err, auth.ErrNoKey):
+				code = http.StatusNotFound
+			case errors.Is(err, auth.ErrLastKey), errors.Is(err, auth.ErrKeysChanged):
+				code = http.StatusConflict
 			case errors.Is(err, auth.ErrSignInFailed), errors.Is(err, auth.ErrFlagged), errors.Is(err, auth.ErrClassicalSunset):
 				code = http.StatusForbidden
 			}
@@ -262,7 +366,8 @@ func userMessage(err error) string {
 	if errors.Is(err, coord.ErrUnknownCode) {
 		return "this enrollment code is unknown or has expired"
 	}
-	for _, e := range []error{auth.ErrLinkInvalid, auth.ErrSignInFailed, auth.ErrClassicalSunset, auth.ErrFlagged, auth.ErrNotFresh, auth.ErrNoSession, auth.ErrBadRequest} {
+	for _, e := range []error{auth.ErrLinkInvalid, auth.ErrSignInFailed, auth.ErrClassicalSunset, auth.ErrFlagged, auth.ErrNotFresh, auth.ErrNoSession, auth.ErrBadRequest,
+		auth.ErrNoKey, auth.ErrBadNickname, auth.ErrLastKey, auth.ErrKeysChanged} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}
@@ -295,7 +400,10 @@ func decode(body []byte, v any) error {
 	return nil
 }
 
-func (s *Server) registerBegin(_ http.ResponseWriter, _ *http.Request, body []byte) (any, error) {
+func (s *Server) registerBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	if err := s.limitBegin(r); err != nil {
+		return nil, err
+	}
 	var in struct {
 		Token string `json:"token"`
 	}
@@ -326,7 +434,10 @@ func (s *Server) registerFinish(_ http.ResponseWriter, _ *http.Request, body []b
 	return map[string]any{"ok": true, "credential": c.ID}, nil
 }
 
-func (s *Server) loginBegin(_ http.ResponseWriter, _ *http.Request, body []byte) (any, error) {
+func (s *Server) loginBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	if err := s.limitBegin(r); err != nil {
+		return nil, err
+	}
 	var in struct {
 		Username string `json:"username"`
 	}
@@ -368,6 +479,9 @@ func (s *Server) requireSession(r *http.Request) (model.Session, model.User, err
 }
 
 func (s *Server) addKeyBegin(_ http.ResponseWriter, r *http.Request, _ []byte) (any, error) {
+	if err := s.limitBegin(r); err != nil {
+		return nil, err
+	}
 	sess, u, err := s.requireSession(r)
 	if err != nil {
 		return nil, err
@@ -399,29 +513,123 @@ func (s *Server) addKeyFinish(_ http.ResponseWriter, r *http.Request, body []byt
 	return map[string]any{"ok": true, "credential": c.ID}, nil
 }
 
+func (s *Server) renameKey(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, _, err := s.requireSession(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		ID       string `json:"id"`
+		Nickname string `json:"nickname"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	c, err := s.Auth.RenameKey(sess, in.ID, in.Nickname)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "label": c.Label()}, nil
+}
+
+func (s *Server) reorderKeys(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, _, err := s.requireSession(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	if err := s.Auth.ReorderKeys(sess, in.IDs); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+// removeKey needs a fresh session; the page signs in again first. When the
+// key being removed is the one this session signed in with, the session
+// ends and so does the cookie.
+func (s *Server) removeKey(w http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, _, err := s.requireSession(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		ID string `json:"id"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	signedOut, err := s.Auth.RemoveKey(sess, in.ID)
+	if err != nil {
+		return nil, err
+	}
+	if signedOut {
+		clearSessionCookie(w)
+	}
+	return map[string]any{"ok": true, "signedOut": signedOut}, nil
+}
+
+func clearSessionCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: "", Path: "/", MaxAge: -1, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+}
+
 func (s *Server) logout(w http.ResponseWriter, r *http.Request, _ []byte) (any, error) {
 	if c, err := r.Cookie(SessionCookie); err == nil {
 		s.Auth.Logout(c.Value)
 	}
-	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: "", Path: "/", MaxAge: -1, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	clearSessionCookie(w)
 	return map[string]any{"ok": true}, nil
 }
 
 // ---- enrollment approval (spec §3a "Enrolling a node") ----
 
+// devicePage asks the user to type the code shown on the device. A code
+// in the link (older clients print /device?code=...) is ignored on
+// purpose: anyone can send a genuine approval link for their own request,
+// so the code must come from the screen of the device being set up
+// (finding #20).
 func (s *Server) devicePage(w http.ResponseWriter, r *http.Request) {
-	code := r.URL.Query().Get("code")
 	_, u, ok := s.session(r)
 	if !ok {
-		http.Redirect(w, r, "/?next="+url.QueryEscape("/device?code="+code), http.StatusSeeOther)
+		http.Redirect(w, r, "/?next="+url.QueryEscape("/device"), http.StatusSeeOther)
 		return
 	}
-	info, found := s.Coord.LookupEnrollment(code)
-	if !found {
-		s.render(w, "error.html", pageData{Title: "Enroll a device", Error: "This code is unknown or has expired. Run subspace up again on the device."}, http.StatusNotFound)
-		return
+	s.render(w, "device.html", pageData{Title: "Enroll a device", User: &u, Sunset: s.Auth.SunsetStatus(), Fingerprint: s.Coord.Fingerprint()}, http.StatusOK)
+}
+
+// deviceLookup shows what a typed code would enroll, and whether the
+// request came from the browser's network.
+func (s *Server) deviceLookup(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	if _, _, err := s.requireSession(r); err != nil {
+		return nil, err
 	}
-	s.render(w, "device.html", pageData{Title: "Enroll a device", User: &u, Enroll: &info, Sunset: s.Auth.SunsetStatus()}, http.StatusOK)
+	if err := s.limitBegin(r); err != nil { // no guessing codes
+		return nil, err
+	}
+	var in struct {
+		Code string `json:"code"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	info, ok := s.Coord.LookupEnrollment(in.Code)
+	if !ok {
+		return nil, &apiError{http.StatusNotFound, userMessage(coord.ErrUnknownCode)}
+	}
+	browser, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		browser = r.RemoteAddr
+	}
+	return map[string]any{
+		"code": info.UserCode, "name": info.Name, "tranche": info.Tranche, "system": info.OS + "/" + info.Arch,
+		"remote": info.Remote, "created": info.Created, "browser": browser,
+		// Same address, or the same /64 for IPv6.
+		"sameNetwork": ratelimit.ClientKey(info.Remote) == ratelimit.ClientKey(r.RemoteAddr),
+	}, nil
 }
 
 func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
@@ -442,7 +650,11 @@ func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []by
 		}
 		return nil, bad(err.Error())
 	}
-	return map[string]any{"ok": true, "node": n.Name, "ip": n.MeshIP4.String()}, nil
+	ip := "" // relays have no mesh address
+	if n.MeshIP4.IsValid() {
+		ip = n.MeshIP4.String()
+	}
+	return map[string]any{"ok": true, "node": n.Name, "ip": ip}, nil
 }
 
 func (s *Server) deviceDeny(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
@@ -507,7 +719,7 @@ func (s *Server) zpAuthorize(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 		return
 	}
-	if !strings.HasPrefix(ret, "/") || strings.HasPrefix(ret, "//") {
+	if !plainPath(ret) {
 		ret = "/"
 	}
 	cb, tok, err := s.Coord.RouteAuthorization(sess, u, host, state)

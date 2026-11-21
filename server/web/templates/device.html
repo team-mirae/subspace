@@ -1,19 +1,25 @@
 {{template "head" .}}
 <h1>Enroll a device</h1>
 {{template "sunset" .}}
-<form id="device" class="card" data-code="{{.Enroll.UserCode}}" data-username="{{.User.Username}}">
-  <p>Check that this code matches the one shown on the device:</p>
-  <p class="code" data-testid="user-code">{{.Enroll.UserCode}}</p>
+<form id="device-code" class="card" autocomplete="off">
+  <label for="user-code">Code shown on the device</label>
+  <input id="user-code" name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX" maxlength="12" required data-testid="code-input">
+  <button type="submit" id="lookup-button">Continue</button>
+</form>
+<form id="device" class="card" hidden data-username="{{.User.Username}}">
+  <p class="code" data-testid="user-code" id="enroll-code"></p>
+  <p class="banner warn" id="ip-warning" data-testid="ip-warning" hidden></p>
   <table>
-    <tr><th>Device name</th><td data-testid="enroll-name">{{.Enroll.Name}}</td></tr>
-    <tr><th>Tranche</th><td data-testid="enroll-tranche">{{.Enroll.Tranche}}</td></tr>
-    <tr><th>System</th><td>{{.Enroll.OS}}/{{.Enroll.Arch}}</td></tr>
-    <tr><th>Requested from</th><td>{{.Enroll.Remote}} at {{date .Enroll.Created}}</td></tr>
+    <tr><th>Device name</th><td data-testid="enroll-name" id="enroll-name"></td></tr>
+    <tr><th>Tranche</th><td data-testid="enroll-tranche" id="enroll-tranche"></td></tr>
+    <tr><th>System</th><td id="enroll-system"></td></tr>
+    <tr><th>Requested from</th><td id="enroll-remote"></td></tr>
     <tr><th>Owner</th><td>{{.User.Username}} (you)</td></tr>
   </table>
+  {{template "coordinator-fingerprint" .}}
   <button type="submit" id="approve-button">Approve with security key</button>
   <button type="button" id="deny-button" class="secondary">Deny</button>
-  <p class="status" id="status" role="status" aria-live="polite"></p>
 </form>
-<p class="hint">Approving enrolls the device as yours, in this tranche. Only approve a device you are setting up right now.</p>
+<p class="status" id="status" role="status" aria-live="polite"></p>
+<p class="hint">Type the code that <code>subspace up</code> printed on the device you are setting up right now. Approving enrolls that device as yours. If someone else sent you a link or a code, don't approve it.</p>
 {{template "foot" .}}

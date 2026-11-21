@@ -164,6 +164,14 @@ func cmdInit(args []string) error {
 	if err := coord.InitPKI(s, actor, kek, d, time.Now()); err != nil {
 		return err
 	}
+	// The built-in relay tranche and the relay ticket key (docs/relay.md).
+	authority, err := coord.LoadAuthority(s, kek)
+	if err != nil {
+		return err
+	}
+	if err := coord.New(s, nil, authority, kek, d, "", slog.New(slog.NewTextHandler(os.Stderr, nil))).EnsureRelay(actor); err != nil {
+		return err
+	}
 	if _, err := db.RecordHostSettings(s, actor, env); err != nil {
 		return err
 	}
@@ -189,7 +197,7 @@ func cmdInit(args []string) error {
 			return err
 		}
 	}
-	fmt.Printf("Initialized %s: deployment config, root CA (constrained to %s), coordinator identity, default policy.\n", *data, d.MeshDomain)
+	fmt.Printf("Initialized %s: deployment config, root CA (constrained to %s), coordinator identity, default policy, relay tranche and ticket key.\n", *data, d.MeshDomain)
 	if createdKEK {
 		fmt.Printf("\nCreated the key-encryption key at %s (mode 0400).\nEscrow it now (spec §3d), e.g.:\n  aws secretsmanager create-secret --name hyperspace/kek --secret-string file://%s\nWithout it, the CA keys in backups can't be recovered.\n", env.KEKFile, env.KEKFile)
 	}
@@ -232,6 +240,7 @@ func open(data, envPath string) (*coord.Coordinator, *store.Store, *hostenv.Env,
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	c := coord.New(s, a, authority, kek, d, origin, log)
 	c.BackupDir = filepath.Join(data, "backups")
+	c.ReleaseDir = filepath.Join(data, "releases")
 	return c, s, env, rep, nil
 }
 
@@ -246,6 +255,7 @@ func cmdServe(args []string) error {
 	acmeDir := fs.String("acme-directory", letsEncrypt, "ACME directory URL")
 	acmeEmail := fs.String("acme-email", "", "contact email for the ACME account (optional)")
 	dev := fs.String("dev", "", "development mode: plain HTTP on this loopback address (e.g. 127.0.0.1:8080), RP ID localhost")
+	meshOnly := fs.Bool("node-api-mesh-only", false, "refuse node and relay API requests that don't use the mesh TLS name (turn on once every node and relay pins the mesh root)")
 	fs.Parse(args)
 
 	c, s, env, rep, err := open(*data, *envPath)
@@ -263,12 +273,17 @@ func cmdServe(args []string) error {
 	if err := env.CheckKEKFile(); err != nil {
 		log.Warn("KEK file permissions", "err", err)
 	}
-	log.Info("store opened", "seq", rep.Seq, "snapshot", rep.SnapshotSeq, "replayed", rep.Replayed)
+	log.Info("store opened", "seq", rep.Seq, "snapshot", rep.SnapshotSeq, "replayed", rep.Replayed, "migrated_to_journal", rep.Migrated)
 	if rep.TornTail {
 		log.Warn("discarded an incomplete final log record (a commit that never finished)", "bytes", rep.TornBytes)
 	}
 	hostActor := store.Actor{Host: "host:" + caller()}
 	if err := c.EnsureRouteKey(hostActor); err != nil {
+		return err
+	}
+	// Migration for stores that predate relays: relay tranche, relay
+	// intermediate, ticket key (idempotent).
+	if err := c.EnsureRelay(hostActor); err != nil {
 		return err
 	}
 	if ch, err := db.RecordHostSettings(s, hostActor, env); err != nil {
@@ -316,6 +331,17 @@ func cmdServe(args []string) error {
 			return err
 		}
 	} else {
+		// The node API is served under two certificates, chosen by SNI: the
+		// public one for control_host (browsers, first contact) and one from
+		// the mesh root for hyperspace.<mesh_domain>, the only one enrolled
+		// nodes and relays accept (core/api coordtls.go).
+		if err := c.EnsureMeshTLS(); err != nil {
+			return fmt.Errorf("mesh TLS certificate: %w", err)
+		}
+		if *meshOnly {
+			srv.Handler = c.RequireMeshSNI(srv.Handler)
+			log.Info("node API: mesh TLS name only", "name", c.MeshServerName())
+		}
 		cfg := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}}
 		c.TLSClientAuth(cfg)
 		if *cert != "" || *key != "" {
@@ -324,6 +350,7 @@ func cmdServe(args []string) error {
 				return err
 			}
 			cfg.Certificates = []tls.Certificate{pair}
+			cfg.GetCertificate = c.WithMeshCertificate(nil)
 		} else {
 			// ACME for control_host: TLS-ALPN-01 on this listener, HTTP-01
 			// on port 80 as a fallback.
@@ -341,6 +368,7 @@ func cmdServe(args []string) error {
 				}
 				return m.GetCertificate(hello)
 			}
+			cfg.GetCertificate = c.WithMeshCertificate(cfg.GetCertificate)
 			go func() {
 				if err := m.Run(ctx); err != nil && ctx.Err() == nil {
 					log.Error("acme manager stopped", "err", err)

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/policy"
 	"github.com/team-mirae/subspace/core/validate"
@@ -40,7 +41,35 @@ var (
 	Keys        *store.Table[ca.Key]
 	Policies    *store.Table[PolicyRow]
 	SSHLogs     *store.Table[SSHLogRow]
+	Relays      *store.Table[model.Relay]
+	RelayUsage  *store.Table[RelayUsageRow]
+	// RetiredCerts keeps the certificates of deleted nodes revoked until
+	// they expire (node delete removes the node record, and with it the
+	// only other record of them).
+	RetiredCerts *store.Table[RetiredCertRow]
 )
+
+// RelayServiceUser owns every relay node (docs/relay.md). It is created on
+// demand, has no credentials, can never sign in and is never an admin.
+const RelayServiceUser = "svc-relay"
+
+// RelayUsageRow is the last usage report a relay sent (persisted now and
+// then, so `relay list` has something to show after a restart).
+type RelayUsageRow struct {
+	NodeID string               `json:"node_id"`
+	Report api.RelaySyncRequest `json:"report"`
+	At     time.Time            `json:"at"`
+}
+
+// RetiredCertRow is an unexpired certificate of a deleted node. Rows are
+// pruned once the certificate expires.
+type RetiredCertRow struct {
+	Serial    string    `json:"serial"` // hex, as in NetMap.RevokedSerials
+	NotAfter  time.Time `json:"not_after"`
+	NodeID    string    `json:"node_id"`
+	NodeName  string    `json:"node_name"`
+	RetiredAt time.Time `json:"retired_at"`
+}
 
 // SSHLogRow records one SSH certificate issuance (spec §7 "Audit").
 type SSHLogRow struct {
@@ -118,11 +147,16 @@ func init() {
 			}
 			return c.Deployment.Check()
 		},
-		Check: func(_ store.Reader, old, _ *ConfigRow) error {
-			// Changing deployment variables (config set, the dual-RP window)
-			// arrives with milestone 4; until then they are fixed at init.
+		Check: func(_ store.Reader, old, new *ConfigRow) error {
+			// Changing deployment variables (the dual-RP window) isn't
+			// supported yet; they are fixed at init. relay_domain is the
+			// exception: it is set when relays are set up (milestone 8).
 			if old != nil {
-				return errors.New("deployment variables can't be changed yet")
+				o, n := old.Deployment, new.Deployment
+				o.RelayDomain, n.RelayDomain = "", ""
+				if !slices.Equal(o.MeshCIDR, n.MeshCIDR) || (o.ControlHost != n.ControlHost || o.RPID != n.RPID || o.MeshDomain != n.MeshDomain || o.GateDomain != n.GateDomain) {
+					return errors.New("deployment variables other than relay_domain can't be changed yet")
+				}
 			}
 			return nil
 		},
@@ -140,9 +174,6 @@ func init() {
 		Unique: []store.Unique[model.Tranche]{
 			{Name: "name", Key: func(t *model.Tranche) (string, bool) { return t.Name, true }},
 		},
-		Refs: []store.Ref[model.Tranche]{
-			{Name: "may_relay_for", Table: "tranche", IDs: func(t *model.Tranche) []string { return t.MayRelayFor }},
-		},
 		Check: checkTranche,
 	})
 
@@ -156,12 +187,7 @@ func init() {
 		Refs: []store.Ref[model.User]{
 			{Name: "enroll_tranches", Table: "tranche", IDs: func(u *model.User) []string { return u.EnrollTranches }},
 		},
-		Check: func(_ store.Reader, old, new *model.User) error {
-			if old != nil && old.Username != new.Username {
-				return errors.New("username is immutable")
-			}
-			return nil
-		},
+		Check: checkUser,
 	})
 
 	Credentials = store.Define(s, &store.Table[model.Credential]{
@@ -177,10 +203,16 @@ func init() {
 		Refs: []store.Ref[model.Credential]{
 			{Name: "user", Table: "user", IDs: func(c *model.Credential) []string { return one(c.UserID) }},
 		},
-		Check: func(_ store.Reader, old, new *model.Credential) error {
+		Check: func(r store.Reader, old, new *model.Credential) error {
+			if isRelayServiceUser(r, new.UserID) {
+				return errors.New(RelayServiceUser + " can't have credentials")
+			}
 			if old != nil && (old.UserID != new.UserID || old.COSEAlg != new.COSEAlg ||
 				string(old.CredentialID) != string(new.CredentialID) || string(old.PublicKey) != string(new.PublicKey) || old.RPID != new.RPID) {
 				return errors.New("a credential's user, rp_id, id, algorithm and key are immutable")
+			}
+			if old != nil && old.Status == model.CredentialRemoved && new.Status != model.CredentialRemoved {
+				return errors.New("a removed credential can't be restored")
 			}
 			return nil
 		},
@@ -227,7 +259,7 @@ func init() {
 		Validate: (*model.Node).Validate,
 		Unique: []store.Unique[model.Node]{
 			{Name: "name", Key: func(n *model.Node) (string, bool) { return n.Name, true }},
-			{Name: "mesh_ip4", Key: func(n *model.Node) (string, bool) { return n.MeshIP4.String(), true }},
+			{Name: "mesh_ip4", Key: func(n *model.Node) (string, bool) { return n.MeshIP4.String(), n.MeshIP4.IsValid() }},
 			{Name: "mesh_ip6", Key: func(n *model.Node) (string, bool) { return n.MeshIP6.String(), n.MeshIP6.IsValid() }},
 			{Name: "wg_pubkey", Key: func(n *model.Node) (string, bool) { return string(n.WGPublicKey), true }},
 		},
@@ -263,7 +295,10 @@ func init() {
 		Refs: []store.Ref[RegistrationLink]{
 			{Name: "user", Table: "user", IDs: func(l *RegistrationLink) []string { return one(l.UserID) }},
 		},
-		Check: func(_ store.Reader, old, new *RegistrationLink) error {
+		Check: func(r store.Reader, old, new *RegistrationLink) error {
+			if isRelayServiceUser(r, new.UserID) {
+				return errors.New(RelayServiceUser + " can't register keys")
+			}
 			if old != nil && (!old.UsedAt.IsZero() || old.UserID != new.UserID || !old.ExpiresAt.Equal(new.ExpiresAt)) {
 				return errors.New("a registration link can only be marked used, once")
 			}
@@ -285,7 +320,7 @@ func init() {
 				if k.TrancheID == "" {
 					return errors.New("tranche keys need a tranche")
 				}
-			case ca.PurposeRouteAssert:
+			case ca.PurposeRouteAssert, ca.PurposeRelayTicket:
 			default:
 				return fmt.Errorf("unknown key purpose %q", k.Purpose)
 			}
@@ -328,10 +363,11 @@ func init() {
 	})
 
 	// Issuance records outlive the nodes they mention, so no foreign keys.
+	// A journal table: kept on disk, not in memory or snapshots.
 	SSHLogs = store.Define(s, &store.Table[SSHLogRow]{
-		Name:       "sshlog",
-		ID:         func(l *SSHLogRow) string { return l.ID },
-		AppendOnly: true,
+		Name:    "sshlog",
+		ID:      func(l *SSHLogRow) string { return l.ID },
+		Journal: true,
 	})
 
 	Routes = store.Define(s, &store.Table[model.Route]{
@@ -351,6 +387,91 @@ func init() {
 		},
 		Check: checkRoute,
 	})
+
+	Relays = store.Define(s, &store.Table[model.Relay]{
+		Name:     "relay",
+		ID:       func(x *model.Relay) string { return x.NodeID },
+		Validate: (*model.Relay).Validate,
+		Refs: []store.Ref[model.Relay]{
+			{Name: "node", Table: "node", IDs: func(x *model.Relay) []string { return one(x.NodeID) }},
+			{Name: "serves", Table: "tranche", IDs: func(x *model.Relay) []string { return x.Serves }},
+		},
+		Check: checkRelay,
+	})
+
+	// Usage reports outlive nothing important; no foreign keys, so deleting
+	// a relay's node never trips over them (node delete removes them too).
+	RelayUsage = store.Define(s, &store.Table[RelayUsageRow]{
+		Name: "relayusage",
+		ID:   func(u *RelayUsageRow) string { return u.NodeID },
+	})
+	RetiredCerts = store.Define(s, &store.Table[RetiredCertRow]{
+		Name: "retiredcerts",
+		ID:   func(r *RetiredCertRow) string { return r.Serial },
+	})
+}
+
+// isRelayServiceUser reports whether a user id is svc-relay.
+func isRelayServiceUser(r store.Reader, userID string) bool {
+	u, ok := store.Get(r, Users, userID)
+	return ok && u.Username == RelayServiceUser
+}
+
+// RelayTranche returns the built-in relay tranche, if it exists.
+func RelayTranche(r store.Reader) (model.Tranche, bool) {
+	ts := store.Filter(r, Tranches, func(t *model.Tranche) bool { return t.Relay })
+	if len(ts) != 1 {
+		return model.Tranche{}, false
+	}
+	return ts[0], true
+}
+
+func checkUser(r store.Reader, old, new *model.User) error {
+	if old != nil && old.Username != new.Username {
+		return errors.New("username is immutable")
+	}
+	svc := new.Username == RelayServiceUser
+	if svc && (len(new.Roles) != 1 || new.Roles[0] != model.RoleMember) {
+		return errors.New(RelayServiceUser + " is a service user: member only, never admin")
+	}
+	for _, id := range new.EnrollTranches {
+		t, ok := store.Get(r, Tranches, id)
+		if !ok {
+			continue // reported as a foreign-key error
+		}
+		if t.Relay != svc {
+			if svc {
+				return fmt.Errorf("%s owns relays only, not nodes in tranche %q", RelayServiceUser, t.Name)
+			}
+			return fmt.Errorf("only %s owns nodes in the relay tranche", RelayServiceUser)
+		}
+	}
+	return nil
+}
+
+func checkRelay(r store.Reader, _, new *model.Relay) error {
+	n, ok := store.Get(r, Nodes, new.NodeID)
+	if !ok {
+		return nil // reported as a foreign-key error
+	}
+	if t, ok := store.Get(r, Tranches, n.TrancheID); !ok || !t.Relay {
+		return fmt.Errorf("node %q is not in the relay tranche", n.Name)
+	}
+	for _, id := range new.Serves {
+		if t, ok := store.Get(r, Tranches, id); ok && t.Relay {
+			return errors.New("a relay can't serve the relay tranche")
+		}
+	}
+	d, err := deployment(r)
+	if err != nil {
+		return err
+	}
+	for _, e := range new.Endpoints {
+		if err := validate.RelayHost(e.Host, d.RelayDomain); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // policyRefs returns the ids of one kind that a policy refers to, so they
@@ -382,15 +503,18 @@ func deployment(r store.Reader) (validate.Deployment, error) {
 }
 
 func checkTranche(r store.Reader, old, new *model.Tranche) error {
-	if old != nil && (old.Name != new.Name || old.Level != new.Level || old.Gate != new.Gate ||
+	if old != nil && (old.Name != new.Name || old.Level != new.Level || old.Gate != new.Gate || old.Relay != new.Relay ||
 		old.Subnet4 != new.Subnet4 || old.Subnet6 != new.Subnet6) {
 		// Renaming would re-root every name and cert under it; changing the
 		// level would promote or demote every node at once (spec §3c).
-		return errors.New("a tranche's name, level, gate flag and subnets are immutable")
+		return errors.New("a tranche's name, level, gate and relay flags and subnets are immutable")
 	}
 	d, err := deployment(r)
 	if err != nil {
 		return err
+	}
+	if new.Relay {
+		return nil // no subnet (model.Tranche.Validate); one per mesh by its unique name
 	}
 	if !validate.InMesh(d.MeshCIDR, new.Subnet4) {
 		return fmt.Errorf("subnet4 %v is outside mesh_cidr", new.Subnet4)
@@ -414,15 +538,25 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 	if !ok {
 		return nil // reported as a foreign-key error
 	}
-	if !t.Subnet4.Contains(new.MeshIP4) || new.MeshIP4 == t.Subnet4.Addr() {
-		return fmt.Errorf("mesh_ip4 %v is not a host address in tranche %q (%v)", new.MeshIP4, t.Name, t.Subnet4)
-	}
-	if new.MeshIP6.IsValid() && (!t.Subnet6.IsValid() || !t.Subnet6.Contains(new.MeshIP6)) {
-		return fmt.Errorf("mesh_ip6 %v is not inside tranche %q", new.MeshIP6, t.Name)
+	if t.Relay {
+		// Relays are not mesh peers: no mesh address (docs/relay.md).
+		if new.MeshIP4.IsValid() || new.MeshIP6.IsValid() {
+			return errors.New("relay nodes have no mesh address")
+		}
+	} else {
+		if !t.Subnet4.Contains(new.MeshIP4) || new.MeshIP4 == t.Subnet4.Addr() {
+			return fmt.Errorf("mesh_ip4 %v is not a host address in tranche %q (%v)", new.MeshIP4, t.Name, t.Subnet4)
+		}
+		if new.MeshIP6.IsValid() && (!t.Subnet6.IsValid() || !t.Subnet6.Contains(new.MeshIP6)) {
+			return fmt.Errorf("mesh_ip6 %v is not inside tranche %q", new.MeshIP6, t.Name)
+		}
 	}
 	owner, ok := store.Get(r, Users, new.OwnerUserID)
 	if !ok {
 		return nil
+	}
+	if t.Relay != (owner.Username == RelayServiceUser) {
+		return fmt.Errorf("relay nodes, and only they, are owned by %s", RelayServiceUser)
 	}
 	ownerChanged := old == nil || old.OwnerUserID != new.OwnerUserID
 	if ownerChanged && !slices.Contains(owner.EnrollTranches, new.TrancheID) {
@@ -430,6 +564,9 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 	}
 	if old == nil {
 		return nil
+	}
+	if old.EnrollCredentialID != "" && old.EnrollCredentialID != new.EnrollCredentialID {
+		return errors.New("the key that approved a node's enrollment is immutable")
 	}
 	if string(old.WGPublicKey) != string(new.WGPublicKey) || string(old.MLKEMStatic) != string(new.MLKEMStatic) {
 		// Fresh keys mean a fresh enrollment, which creates a new node.
@@ -441,6 +578,8 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 			return errors.New("previous tranche is missing")
 		}
 		switch {
+		case t.Relay || ot.Relay:
+			return errors.New("nodes can't move into or out of the relay tranche; enroll relays there fresh")
 		case t.Gate:
 			return errors.New("nodes can't be moved into a gate tranche; enroll zeropoint hosts there fresh")
 		case t.Level <= ot.Level:
@@ -477,6 +616,9 @@ func checkPinhole(r store.Reader, old, new *model.Pinhole) error {
 		}
 	} else if fromT, ok = store.Get(r, Tranches, new.FromTrancheID); !ok {
 		return nil
+	}
+	if fromT.Relay || toT.Relay {
+		return errors.New("relays are not mesh peers; pinholes can't involve them")
 	}
 	if fromT.Gate {
 		return errors.New("routes are the only way out of a gate tranche; pinholes can't start there")

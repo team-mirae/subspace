@@ -7,16 +7,21 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/validate"
+	"github.com/team-mirae/subspace/server/ca"
 	"github.com/team-mirae/subspace/server/db"
+	"github.com/team-mirae/subspace/server/ratelimit"
 	"github.com/team-mirae/subspace/server/store"
 )
 
@@ -27,11 +32,15 @@ func (c *Coordinator) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+api.PathEnrollPoll, c.handleEnrollPoll)
 	mux.HandleFunc("GET "+api.PathRoot, c.handleRoot)
 	mux.HandleFunc("POST "+api.PathSync, c.nodeAuth(c.handleSync))
-	mux.HandleFunc("POST "+api.PathRenew, c.nodeAuth(c.handleRenew))
-	mux.HandleFunc("POST "+api.PathServiceCert, c.nodeAuth(c.handleServiceCert))
-	mux.HandleFunc("POST "+api.PathSSHCert, c.nodeAuth(c.handleSSHCert))
-	mux.HandleFunc("POST "+api.PathSSHHostCert, c.nodeAuth(c.handleSSHHostCert))
+	// Calls that sign or commit are rate limited per node (limits.go).
+	mux.HandleFunc("POST "+api.PathRenew, c.nodeAuth(c.limited(limitRenew, c.handleRenew)))
+	mux.HandleFunc("POST "+api.PathServiceCert, c.nodeAuth(c.limited(limitServiceCert, c.handleServiceCert)))
+	mux.HandleFunc("POST "+api.PathSSHCert, c.nodeAuth(c.limited(limitSSHCert, c.handleSSHCert)))
+	mux.HandleFunc("POST "+api.PathSSHHostCert, c.nodeAuth(c.limited(limitHostCert, c.handleSSHHostCert)))
 	mux.HandleFunc("POST "+api.PathGateConfig, c.nodeAuth(c.handleGateConfig))
+	mux.HandleFunc("POST "+api.PathRelease, c.nodeAuth(c.handleRelease))
+	mux.HandleFunc("POST "+api.PathRelaySync, c.nodeAuth(c.handleRelaySync))
+	mux.HandleFunc("GET "+api.PathReleaseFiles+"{version}/{platform}/{name}", c.nodeAuth(c.handleReleaseFile))
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -59,6 +68,9 @@ func (c *Coordinator) handleRoot(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (c *Coordinator) handleEnrollStart(w http.ResponseWriter, r *http.Request) {
+	if !c.allow(w, limitEnrollStart, ratelimit.ClientKey(r.RemoteAddr)) {
+		return
+	}
 	var req api.EnrollStart
 	if err := readJSON(r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
@@ -66,6 +78,11 @@ func (c *Coordinator) handleEnrollStart(w http.ResponseWriter, r *http.Request) 
 	}
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	resp, err := c.StartEnrollment(req, host)
+	if errors.Is(err, ErrEnrollBusy) {
+		w.Header().Set("Retry-After", strconv.Itoa(enrollPollEvery*10))
+		apiErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
 	if err != nil {
 		apiErr(w, http.StatusBadRequest, err)
 		return
@@ -136,6 +153,15 @@ func (c *Coordinator) nodeAuth(h http.HandlerFunc) http.HandlerFunc {
 
 func callerNode(r *http.Request) *authedNode { return r.Context().Value(nodeCtxKey{}).(*authedNode) }
 
+// limited rate limits h per calling node (after nodeAuth).
+func (c *Coordinator) limited(class limitClass, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if c.allow(w, class, callerNode(r).id.NodeID) {
+			h(w, r)
+		}
+	}
+}
+
 // handleSync long-polls for the node's network map.
 func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	an := callerNode(r)
@@ -150,30 +176,52 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
-	st := nodeState{WGPort: req.WGPort, PQPort: req.PQPort, LastSeen: c.Now(), Version: req.ClientVersion, Datapath: req.Datapath}
-	// Candidates: what the node reports, plus the public address we see
-	// (with its WireGuard port; correct behind 1:1 NAT such as EC2 public IPs).
-	seen := map[netip.AddrPort]bool{}
+	var isRelay bool
+	c.Store.View(func(v *store.View) error {
+		_, t, ok := nodeAndTranche(v, an.id.NodeID)
+		isRelay = ok && t.Relay
+		return nil
+	})
+	if isRelay {
+		apiErr(w, http.StatusForbidden, errors.New("relays are not mesh peers; use "+api.PathRelaySync))
+		return
+	}
+	st := nodeState{WGPort: req.WGPort, PQPort: req.PQPort, SSHPort: req.SSHPort, LastSeen: c.Now(), Version: cleanVersion(req.ClientVersion),
+		SSHHostLegacy: req.SSHHostLegacy, Datapath: cleanDatapath(req.Datapath), NAT: cleanNAT(req.NAT)}
+	// Candidates are kept in the node's order (default-route address
+	// first); BuildNetMap appends peer observations and the public address
+	// we see (with its WireGuard port; correct behind 1:1 NAT such as EC2
+	// public IPs). No sorting: the order is the node's preference.
 	for _, e := range req.Endpoints {
-		if e.IsValid() && !seen[e] && len(st.Endpoints) < 16 {
-			seen[e] = true
+		e = netip.AddrPortFrom(e.Addr().Unmap(), e.Port())
+		if usableAddr(e) && !slices.Contains(st.Endpoints, e) && len(st.Endpoints) < maxReportedEndpoints {
 			st.Endpoints = append(st.Endpoints, e)
 		}
 	}
-	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil && req.WGPort != 0 {
-		pub := netip.AddrPortFrom(ap.Addr().Unmap(), req.WGPort)
-		if !seen[pub] {
-			st.Endpoints = append([]netip.AddrPort{pub}, st.Endpoints...)
+	for _, o := range req.Observed {
+		o.Addr = netip.AddrPortFrom(o.Addr.Addr().Unmap(), o.Addr.Port())
+		if o.Peer == "" || o.Peer == an.id.NodeID || !usableAddr(o.Addr) || slices.Contains(st.Observed, o) || len(st.Observed) >= maxObservedReport {
+			continue
+		}
+		st.Observed = append(st.Observed, o)
+	}
+	for _, e := range req.Mapped {
+		if usableAddr(e) && !slices.Contains(st.Mapped, e) && len(st.Mapped) < 8 {
+			st.Mapped = append(st.Mapped, e)
 		}
 	}
-	slices.SortFunc(st.Endpoints, func(a, b netip.AddrPort) int { return a.Compare(b) })
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		st.Public = ap.Addr().Unmap()
+	}
 	c.updateState(an.id.NodeID, st)
 
 	deadline := time.NewTimer(c.LongPoll)
 	defer deadline.Stop()
 	for {
 		ver, storeCh, dynCh := c.version()
-		if ver > req.KnownVersion {
+		// Any difference, not just newer: a node holding a version from
+		// before a restart must still get the current map.
+		if ver != req.KnownVersion {
 			var sm api.SignedNetMap
 			var err error
 			c.Store.View(func(v *store.View) error {
@@ -202,10 +250,52 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// usableAddr reports whether an address can be a WireGuard endpoint
+// someone else dials.
+func usableAddr(a netip.AddrPort) bool {
+	ip := a.Addr()
+	return a.IsValid() && a.Port() != 0 && !ip.IsUnspecified() && !ip.IsMulticast() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast()
+}
+
+// cleanDatapath keeps only the datapath kinds a node can report.
+func cleanDatapath(s string) string {
+	switch s {
+	case model.DatapathKernel, model.DatapathUserspace:
+		return s
+	}
+	return ""
+}
+
+// cleanNAT keeps only the NAT classifications api.SyncRequest defines.
+func cleanNAT(s string) string {
+	switch s {
+	case "none", "endpoint-independent", "symmetric", "unknown":
+		return s
+	}
+	return ""
+}
+
 // handleRenew issues a fresh node certificate for the same identity key,
-// with the node's current owner, tranche and name.
+// with the node's current owner, tranche and name. A certificate with more
+// than half its lifetime left is not renewed (429) unless the node's
+// identity or name changed: every renewal is a commit and a new map for
+// every peer.
 func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 	an := callerNode(r)
+	var fqdn string
+	c.Store.View(func(v *store.View) error {
+		if n, t, ok := nodeAndTranche(v, an.id.NodeID); ok {
+			fqdn = c.FQDN(n, t)
+		}
+		return nil
+	})
+	sameName := len(an.leaf.DNSNames) == 1 && an.leaf.DNSNames[0] == fqdn
+	if due := an.leaf.NotAfter.Add(-ca.LeafLifetime / 2); an.strict && sameName && c.Now().Before(due) {
+		secs := int(due.Sub(c.Now()).Seconds()) + 1
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		apiErr(w, http.StatusTooManyRequests, fmt.Errorf("the node certificate is not due for renewal until %s", due.UTC().Format(time.RFC3339)))
+		return
+	}
 	var resp api.CertResponse
 	err := c.Store.Update(nodeActor(an), "node.renew", func(tx *store.Tx) error {
 		n, t, ok := nodeAndTranche(tx, an.id.NodeID)
@@ -215,11 +305,23 @@ func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 		if !Snapshot(tx, tx.Now()).Active(&n) {
 			return errors.New("node is not active")
 		}
+		if !an.strict || !sameName {
+			// Renewing into a new owner or tranche: what was issued for
+			// the old identity is revoked (hostctl already does this for
+			// demote and transfer; this covers any other path). After a
+			// rename, the node certificate and service certificates name
+			// the old FQDN, which another node may take: revoke them too.
+			// A plain renewal (same key, identity and name) revokes
+			// nothing: whoever could use the old certificate can use the
+			// new one.
+			n.RetireCerts(tx.Now(), an.leaf.NotAfter)
+		}
+		n.PruneCerts(tx.Now())
 		chain, leaf, err := c.CA.IssueNode(api.NodeIdentity{NodeID: n.ID, OwnerID: n.OwnerUserID, TrancheID: n.TrancheID}, c.FQDN(n, t), an.leaf.PublicKey, tx.Now())
 		if err != nil {
 			return err
 		}
-		n.CertSerial = leaf.SerialNumber.Text(16)
+		n.CertSerial, n.CertNotAfter = leaf.SerialNumber.Text(16), leaf.NotAfter
 		resp = api.CertResponse{CertChain: chain, NotAfter: leaf.NotAfter}
 		return store.Put(tx, db.Nodes, n)
 	})
@@ -233,6 +335,9 @@ func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 func nodeActor(an *authedNode) store.Actor {
 	return store.Actor{UserID: an.id.OwnerID, Host: "node:" + an.id.NodeID}
 }
+
+// maxServiceCerts bounds the unexpired service certificates per node.
+const maxServiceCerts = 64
 
 // handleServiceCert issues <name>.<node fqdn> for the calling node only.
 func (c *Coordinator) handleServiceCert(w http.ResponseWriter, r *http.Request) {
@@ -255,20 +360,28 @@ func (c *Coordinator) handleServiceCert(w http.ResponseWriter, r *http.Request) 
 		apiErr(w, http.StatusBadRequest, errors.New("bad public key"))
 		return
 	}
+	// Committed, so the serial is on record and revoked with the node
+	// (BuildNetMap's RevokedSerials).
 	var resp api.CertResponse
-	c.Store.View(func(v *store.View) error {
-		n, t, ok := nodeAndTranche(v, an.id.NodeID)
-		if !ok || !Snapshot(v, c.Now()).Active(&n) {
-			err = errors.New("node is not active")
-			return nil
+	err = c.Store.Update(nodeActor(an), "node.service-cert", func(tx *store.Tx) error {
+		n, t, ok := nodeAndTranche(tx, an.id.NodeID)
+		if !ok || !Snapshot(tx, tx.Now()).Active(&n) {
+			return errors.New("node is not active")
 		}
-		var leaf *x509.Certificate
-		var chain [][]byte
-		chain, leaf, err = c.CA.IssueService(n.TrancheID, req.Name+"."+c.FQDN(n, t), pub, c.Now())
-		if err == nil {
-			resp = api.CertResponse{CertChain: chain, NotAfter: leaf.NotAfter}
+		if t.Relay {
+			return errors.New("relays get no service certificates")
 		}
-		return nil
+		n.PruneCerts(tx.Now())
+		if len(n.ServiceCerts) >= maxServiceCerts {
+			return fmt.Errorf("the node already holds %d unexpired service certificates", len(n.ServiceCerts))
+		}
+		chain, leaf, err := c.CA.IssueService(n.TrancheID, req.Name+"."+c.FQDN(n, t), pub, tx.Now())
+		if err != nil {
+			return err
+		}
+		n.ServiceCerts = append(n.ServiceCerts, model.IssuedCert{Serial: leaf.SerialNumber.Text(16), NotAfter: leaf.NotAfter})
+		resp = api.CertResponse{CertChain: chain, NotAfter: leaf.NotAfter}
+		return store.Put(tx, db.Nodes, n)
 	})
 	if err != nil {
 		apiErr(w, http.StatusForbidden, err)

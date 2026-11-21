@@ -21,7 +21,10 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
+
+	"github.com/team-mirae/subspace/core/validate"
 )
 
 // Distro describes the OS for choosing hooks.
@@ -144,26 +147,118 @@ type DNSHook interface {
 	Upstreams() []netip.AddrPort
 	// Remove undoes Install.
 	Remove() error
+	// Intact reports whether what Install set is still in place (another
+	// program, e.g. NetworkManager or dhcpcd, may rewrite resolv.conf).
+	Intact() bool
 }
 
 // NewDNSHook picks the method for this host. stateDir keeps backups.
 func NewDNSHook(stateDir string) DNSHook {
 	switch {
 	case runtime.GOOS == "darwin":
-		return &resolverDir{}
+		return checked{&resolverDir{}}
 	case resolvedActive():
-		return &resolved{}
+		return checked{&resolved{}}
 	default:
-		return &resolvConf{backup: stateDir + "/resolv.conf.orig"}
+		return checked{&resolvConf{backup: stateDir + "/resolv.conf.orig"}}
 	}
 }
 
+// checked validates what the coordinator supplied before a hook uses it:
+// the mesh domain becomes a file name under /etc/resolver, and the domains
+// end up in resolvectl's arguments and in /etc/resolv.conf, so a "domain"
+// such as "../../etc/sudoers.d/x", "-x" or one with a newline must never
+// reach them.
+type checked struct{ DNSHook }
+
+func (c checked) Install(iface, domain string, search []string) error {
+	if err := checkDomains(domain, search); err != nil {
+		return err
+	}
+	return c.DNSHook.Install(iface, domain, search)
+}
+
+// CleanDomains prepares the coordinator's DNS settings for a hook. DNS
+// names are case-insensitive, so they are lowercased first. A search
+// domain that is still invalid is dropped (and returned in dropped) rather
+// than costing the mesh domain its routing; an invalid mesh domain is left
+// for Install to refuse.
+func CleanDomains(domain string, search []string) (string, []string, []string) {
+	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
+	var keep, dropped []string
+	for _, s := range search {
+		l := strings.ToLower(strings.TrimSuffix(s, "."))
+		if validate.Domain(l) != nil {
+			dropped = append(dropped, s)
+			continue
+		}
+		if !slices.Contains(keep, l) {
+			keep = append(keep, l)
+		}
+	}
+	return domain, keep, dropped
+}
+
+func checkDomains(domain string, search []string) error {
+	if err := validate.Domain(domain); err != nil {
+		return fmt.Errorf("refusing mesh domain from the coordinator: %w", err)
+	}
+	for _, s := range search {
+		if err := validate.Domain(s); err != nil {
+			return fmt.Errorf("refusing search domain from the coordinator: %w", err)
+		}
+	}
+	return nil
+}
+
+// resolvedActive reports whether lookups go through systemd-resolved, so
+// per-link DNS set with resolvectl takes effect: resolv.conf names its stub
+// (127.0.0.53/54), or nsswitch asks it (nss-resolve). Running resolved is
+// not enough: in "uplink" mode (Amazon Linux 2023's default) resolv.conf is
+// a symlink to /run/systemd/resolve/resolv.conf listing the upstream
+// servers, and glibc queries those directly, bypassing resolved.
 func resolvedActive() bool {
 	if _, err := exec.LookPath("resolvectl"); err != nil {
 		return false
 	}
-	b, err := os.ReadFile("/etc/resolv.conf")
-	return err == nil && bytes.Contains(b, []byte("127.0.0.53"))
+	rc, _ := os.ReadFile("/etc/resolv.conf")
+	ns, _ := os.ReadFile("/etc/nsswitch.conf")
+	return resolvedInPath(rc, ns)
+}
+
+func resolvedInPath(resolvConf, nsswitch []byte) bool {
+	sc := bufio.NewScanner(bytes.NewReader(resolvConf))
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) > 1 && f[0] == "nameserver" && (f[1] == "127.0.0.53" || f[1] == "127.0.0.54") {
+			return true
+		}
+	}
+	sc = bufio.NewScanner(bytes.NewReader(nsswitch))
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) == 0 || f[0] != "hosts:" {
+			continue
+		}
+		for _, src := range f[1:] {
+			switch {
+			case src == "resolve":
+				return true // nss-resolve answers before any "dns" entry
+			case src == "dns":
+				return false
+			}
+		}
+	}
+	return false
+}
+
+// ResolvedAvailable reports whether systemd-resolved is installed (even if
+// resolv.conf doesn't use it): doctor recommends switching to it, the
+// sturdiest method (per-link DNS and a routing domain, nothing for other
+// programs to overwrite).
+func ResolvedAvailable() bool {
+	_, err := exec.LookPath("resolvectl")
+	return err == nil && runtime.GOOS == "linux"
 }
 
 // macOS: /etc/resolver/<domain>.
@@ -183,6 +278,8 @@ func (r *resolverDir) Install(_ string, domain string, _ []string) error {
 	body := "# Managed by subspace. Removed when the tunnel goes down.\nnameserver 127.0.0.1\nport 53530\ntimeout 2\n"
 	return os.WriteFile("/etc/resolver/"+domain, []byte(body), 0o644)
 }
+
+func (r *resolverDir) Intact() bool { return true }
 
 func (r *resolverDir) Remove() error {
 	if r.domain == "" {
@@ -211,6 +308,8 @@ func (r *resolved) Install(iface, domain string, search []string) error {
 	return run("resolvectl", "default-route", iface, "false")
 }
 
+func (r *resolved) Intact() bool { return true }
+
 func (r *resolved) Remove() error {
 	if r.iface == "" {
 		return nil
@@ -220,8 +319,12 @@ func (r *resolved) Remove() error {
 
 // Linux without resolved: a managed /etc/resolv.conf whose first nameserver
 // is the stub, which forwards everything else to the original servers.
+// The file is written in place, through a symlink if it is one (the service
+// sandbox makes only that path writable, so it can't be replaced): with
+// systemd-resolved in uplink mode that is resolved's file under /run, which
+// resolved may regenerate; Intact notices and the daemon re-applies.
 type resolvConf struct {
-	backup    string
+	backup    string // the original contents
 	upstreams []netip.AddrPort
 }
 
@@ -272,6 +375,11 @@ func (r *resolvConf) Install(_ string, _ string, search []string) error {
 		out.WriteString("search " + strings.Join(searchLine, " ") + "\n")
 	}
 	return os.WriteFile("/etc/resolv.conf", out.Bytes(), 0o644)
+}
+
+func (r *resolvConf) Intact() bool {
+	b, err := os.ReadFile("/etc/resolv.conf")
+	return err == nil && bytes.HasPrefix(b, []byte(resolvMarker))
 }
 
 func (r *resolvConf) Remove() error {

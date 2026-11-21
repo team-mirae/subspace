@@ -4,12 +4,13 @@ package daemon
 
 import (
 	"bufio"
-
 	"encoding/json"
 	"errors"
-	"github.com/team-mirae/subspace/core/api"
 	"net"
+	"os"
 	"time"
+
+	"github.com/team-mirae/subspace/core/api"
 )
 
 // Request is a CLI command sent over the socket.
@@ -35,89 +36,188 @@ type Response struct {
 	SSH     *api.SSHCertResponse `json:"ssh,omitempty"`
 	SSHHost *api.SSHHostResponse `json:"ssh_host,omitempty"`
 	Gate    *api.GateConfig      `json:"gate,omitempty"`
+	Release *ReleaseInfo         `json:"release,omitempty"`
 }
 
-func (d *Daemon) serve(l net.Listener) {
+// Who may run what. The CLI socket is open to root and to the members of
+// one group (subspace on Linux, admin on macOS), and a group member must not
+// be able to turn that into root: enrolling with a coordinator of their
+// choice would make its user CA trusted by the managed sshd. So commands
+// that pick the coordinator, discard the identity, replace the daemon or
+// change what the host trusts or serves need a root caller, decided by the
+// peer's credentials (SO_PEERCRED / LOCAL_PEERCRED), not by the socket's
+// mode. Group members keep the day-to-day commands:
+//
+//	status, root, gate, sshcert  read-only, or a user certificate that the
+//	                             coordinator authorizes on its own (subspace ssh)
+//	up                           only to bring an enrolled node back up with
+//	                             its existing coordinator (no flags)
+//	down                         the tunnel's on/off switch: it changes no
+//	                             trust, the node stays enrolled, and whoever
+//	                             may re-up may also take it down
+//	release check                read the manifest (subspace update --check)
+//	sshserver status             read-only
+//
+// Root only: up that enrolls (node not enrolled, or any of server, CA file,
+// tranche or name given), logout, cert, sshhost, sshserver on/off, release
+// (staging a binary) and reexec.
+//
+// The gate socket answers gate and nothing else, for whoever can open it
+// (zeropoint's user, through the socket's group).
+
+// errNeedsRoot is returned to unprivileged callers of root-only commands.
+var errNeedsRoot = errors.New("this command needs root (run it with sudo)")
+
+// authorize decides whether a caller may run req. privileged means the
+// caller is root (or the daemon's own user); enrolled is the node's
+// enrollment state; gateOnly marks the gate socket.
+func authorize(req Request, privileged, enrolled, gateOnly bool) error {
+	if gateOnly {
+		if req.Cmd != "gate" {
+			return errors.New("this socket only answers gate")
+		}
+		return nil
+	}
+	switch req.Cmd {
+	case "status", "root", "gate", "sshcert", "down":
+		return nil
+	case "up":
+		if privileged || enrolled && req.Server == "" && req.CAFile == "" && req.Tranche == "" && req.Name == "" {
+			return nil
+		}
+	case "release":
+		if privileged || req.Name == "check" {
+			return nil
+		}
+	case "sshserver":
+		if privileged || req.Name == "" || req.Name == "status" {
+			return nil
+		}
+	case "logout", "cert", "sshhost", "reexec":
+		if privileged {
+			return nil
+		}
+	default:
+		return errors.New("unknown command")
+	}
+	return errNeedsRoot
+}
+
+// privileged reports whether the peer of c is root or the daemon's own
+// user. Failing to read the credentials counts as unprivileged.
+func (d *Daemon) privileged(c net.Conn) bool {
+	f := d.peerUID
+	if f == nil {
+		f = peerUID
+	}
+	uid, err := f(c)
+	return err == nil && uid >= 0 && (uid == 0 || uid == os.Geteuid())
+}
+
+func (d *Daemon) enrolled() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.st.Enrolled
+}
+
+func (d *Daemon) serve(l net.Listener, gateOnly bool) {
 	for {
 		c, err := l.Accept()
 		if err != nil {
 			return
 		}
-		go func() {
-			defer c.Close()
-			c.SetDeadline(time.Now().Add(30 * time.Second))
-			var req Request
-			if err := json.NewDecoder(bufio.NewReader(c)).Decode(&req); err != nil {
-				return
-			}
-			var resp Response
-			switch req.Cmd {
-			case "up":
-				st, err := d.Up(req.Server, req.CAFile, req.Tranche, req.Name)
-				resp.Status = st
-				if err != nil {
-					resp.Error = err.Error()
-				}
-			case "down":
-				resp.Status = d.Down()
-			case "logout":
-				resp.Status = d.Logout()
-			case "status":
-				resp.Status = d.Status()
-			case "root":
-				var err error
-				resp.CertPEM, resp.Name, err = d.RootPEM()
-				if err != nil {
-					resp.Error = err.Error()
-				}
-			case "cert":
-				var err error
-				resp.CertPEM, resp.KeyPEM, resp.Name, err = d.ServiceCert(req.Name)
-				if err != nil {
-					resp.Error = err.Error()
-				}
-			case "sshcert":
-				var err error
-				if req.SSH == nil {
-					err = errors.New("missing request")
-				} else {
-					resp.SSH, err = d.SSHCert(*req.SSH)
-				}
-				if err != nil {
-					resp.Error = err.Error()
-				}
-			case "gate":
-				var err error
-				resp.Gate, err = d.GateConfig()
-				if err != nil {
-					resp.Error = err.Error()
-				}
-			case "sshhost":
-				var err error
-				resp.SSHHost, err = d.SSHHostCert(req.Key)
-				if err != nil {
-					resp.Error = err.Error()
-				}
-			default:
-				resp.Error = "unknown command"
-			}
-			json.NewEncoder(c).Encode(resp)
-		}()
+		go d.serveConn(c, gateOnly)
 	}
+}
+
+func (d *Daemon) serveConn(c net.Conn, gateOnly bool) {
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(30 * time.Second))
+	var req Request
+	if err := json.NewDecoder(bufio.NewReader(c)).Decode(&req); err != nil {
+		return
+	}
+	var resp Response
+	if err := authorize(req, d.privileged(c), d.enrolled(), gateOnly); err != nil {
+		resp.Error = err.Error()
+	} else {
+		if req.Cmd == "release" {
+			c.SetDeadline(time.Now().Add(LongCallTimeout))
+		}
+		resp = d.handle(req)
+	}
+	json.NewEncoder(c).Encode(resp)
+}
+
+// handle runs an authorized request.
+func (d *Daemon) handle(req Request) Response {
+	var resp Response
+	var err error
+	switch req.Cmd {
+	case "up":
+		resp.Status, err = d.Up(req.Server, req.CAFile, req.Tranche, req.Name)
+	case "down":
+		resp.Status = d.Down()
+	case "logout":
+		resp.Status = d.Logout()
+	case "status":
+		resp.Status = d.Status()
+	case "root":
+		resp.CertPEM, resp.Name, err = d.RootPEM()
+	case "cert":
+		resp.CertPEM, resp.KeyPEM, resp.Name, err = d.ServiceCert(req.Name)
+	case "sshcert":
+		if req.SSH == nil {
+			err = errors.New("missing request")
+		} else {
+			resp.SSH, err = d.SSHCert(*req.SSH)
+		}
+	case "gate":
+		resp.Gate, err = d.GateConfig()
+	case "release": // Name "check": manifest only; otherwise also stage the binary
+		resp.Release, err = d.FetchRelease(req.Name == "check")
+	case "reexec":
+		err = d.Reexec()
+	case "sshserver":
+		switch req.Name {
+		case "on", "off":
+			resp.Status, err = d.SetSSHServer(req.Name == "on")
+		case "", "status":
+			resp.Status = d.Status()
+		default:
+			err = errors.New("ssh server: want on, off or status")
+		}
+	case "sshhost":
+		resp.SSHHost, err = d.SSHHostCert(req.Key)
+	default:
+		err = errors.New("unknown command")
+	}
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	return resp
 }
 
 // ErrNoDaemon means the daemon isn't running (or the socket isn't
 // accessible).
 var ErrNoDaemon = errors.New("cannot reach the subspace daemon (is it running? are you in the subspace group?)")
 
+// LongCallTimeout bounds commands that download (release).
+const LongCallTimeout = 6 * time.Minute
+
 // Call sends a request to the daemon.
 func Call(socket string, req Request) (Response, error) {
+	return CallTimeout(socket, req, 30*time.Second)
+}
+
+// CallTimeout is Call with a different deadline.
+func CallTimeout(socket string, req Request, timeout time.Duration) (Response, error) {
 	c, err := net.DialTimeout("unix", socket, 2*time.Second)
 	if err != nil {
 		return Response{}, ErrNoDaemon
 	}
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(30 * time.Second))
+	c.SetDeadline(time.Now().Add(timeout))
 	if err := json.NewEncoder(c).Encode(req); err != nil {
 		return Response{}, err
 	}

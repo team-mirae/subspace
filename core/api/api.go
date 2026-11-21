@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/release"
 )
 
 // API paths.
@@ -36,6 +37,8 @@ const (
 	PathServiceCert  = "/api/v1/node/service-cert"
 	PathSSHCert      = "/api/v1/node/ssh-cert"
 	PathSSHHostCert  = "/api/v1/node/ssh-host-cert"
+	PathRelease      = "/api/v1/node/release"  // POST: current signed manifest
+	PathReleaseFiles = "/api/v1/node/release/" // GET <version>/<os>-<arch>/<name>
 	PathRoot         = "/api/v1/root.pem"
 	PathDevicePage   = "/device"
 	ProtocolVersion  = 1
@@ -77,6 +80,10 @@ type EnrollStartResponse struct {
 	VerificationURL string    `json:"verification_url"`
 	ExpiresAt       time.Time `json:"expires_at"`
 	Interval        int       `json:"interval"` // seconds between polls
+	// Fingerprint is CoordinatorFingerprint of the root and coordinator key
+	// the node will pin; the client shows it and checks the EnrollResult
+	// against it. Empty from coordinators before the mesh-TLS change.
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
 // EnrollPoll asks whether the user has approved.
@@ -96,14 +103,32 @@ type EnrollResult struct {
 
 // SyncRequest is a node's long-poll for its network map.
 type SyncRequest struct {
-	KnownVersion  uint64           `json:"known_version"`
-	Endpoints     []netip.AddrPort `json:"endpoints,omitempty"` // local candidates
-	WGPort        uint16           `json:"wg_port"`
-	PQPort        uint16           `json:"pq_port"`
+	KnownVersion uint64           `json:"known_version"`
+	Endpoints    []netip.AddrPort `json:"endpoints,omitempty"` // local candidates
+	WGPort       uint16           `json:"wg_port"`
+	PQPort       uint16           `json:"pq_port"`
+	// SSHPort is the port of the daemon's managed sshd on the mesh address
+	// (0: not running). SSH is authorized as tcp/22; the coordinator maps
+	// grants of tcp/22 onto this port.
+	SSHPort uint16 `json:"ssh_port,omitempty"`
+	// Observed are the source addresses this node currently sees its peers
+	// at (from completed WireGuard handshakes). With endpoint-independent
+	// NATs a peer's mapping seen by anyone works for everyone, so the
+	// coordinator adds them to that peer's candidates.
+	Observed []ObservedEndpoint `json:"observed,omitempty"`
+	// Mapped is this node's own public mapping as relay echoes reported it;
+	// NAT classifies it by comparing two relays.
+	Mapped        []netip.AddrPort `json:"mapped,omitempty"`
+	NAT           string           `json:"nat,omitempty"` // "", "none", "endpoint-independent", "symmetric", "unknown"
 	ClientVersion string           `json:"client_version"`
-	Datapath      string           `json:"datapath"`
-	OS            string           `json:"os"`
-	Arch          string           `json:"arch"`
+	// SSHHostLegacy reports that the system sshd was set up by an older
+	// `subspace ssh setup-host` that accepts the plain login principal
+	// only. While it is (and no managed sshd runs), the coordinator adds
+	// the plain login to certificates for this node.
+	SSHHostLegacy bool   `json:"ssh_host_legacy,omitempty"`
+	Datapath      string `json:"datapath"`
+	OS            string `json:"os"`
+	Arch          string `json:"arch"`
 }
 
 // SignedNetMap carries a NetMap and the coordinator's signature over it.
@@ -159,6 +184,112 @@ type NetMap struct {
 	RevokedSerials []string `json:"revoked_serials,omitempty"`
 	// Quarantined is set when the node may talk only to the coordinator.
 	Quarantined bool `json:"quarantined,omitempty"`
+	// Relays this node registers with and may relay through (nodes sort by
+	// Priority, then measured RTT, then Name). Empty for quarantined nodes.
+	// (docs/relay.md)
+	Relays []Relay `json:"relays,omitempty"`
+	// Tickets authorize this node to send to its peers through relays:
+	// exactly its WireGuard peer set (reply-only peers included), signed by
+	// the coordinator's ticket key, valid until at most LeaseExpires.
+	Tickets *SignedTickets `json:"tickets,omitempty"`
+}
+
+// Relay is one relay in a node's map.
+type Relay struct {
+	Name      string          `json:"name"`     // "aws"
+	NodeID    string          `json:"node_id"`  // the relay's node identity
+	Identity  string          `json:"identity"` // its certificate's DNS name: <name>.relay.<mesh_domain>
+	Priority  uint32          `json:"priority"` // lower is tried first
+	Endpoints []RelayEndpoint `json:"endpoints"`
+}
+
+// RelayEndpoint is where a relay listens. Host is a name under the
+// deployment's relay_domain, or an IP literal; never anything else.
+type RelayEndpoint struct {
+	Transport string `json:"transport"` // "udp" | "tls"
+	Host      string `json:"host"`
+	Port      uint16 `json:"port"`
+}
+
+// Tickets is the payload of SignedTickets.
+type Tickets struct {
+	SrcNode string    `json:"src_node"`
+	SrcKey  []byte    `json:"src_key"` // the node's WireGuard public key
+	Dsts    [][]byte  `json:"dsts"`    // WireGuard public keys it may send to
+	Issued  time.Time `json:"issued"`
+	Expires time.Time `json:"expires"`
+}
+
+// SignedTickets is a ticket bundle signed (Ed25519) by the coordinator's
+// ticket key, which relays pin.
+type SignedTickets struct {
+	Payload []byte `json:"payload"`
+	Sig     []byte `json:"sig"`
+}
+
+// Verify checks the signature and decodes the bundle (expiry is the
+// caller's to check).
+func (s *SignedTickets) Verify(ticketKey ed25519.PublicKey) (*Tickets, error) {
+	if len(ticketKey) != ed25519.PublicKeySize || !ed25519.Verify(ticketKey, s.Payload, s.Sig) {
+		return nil, errors.New("tickets: bad signature")
+	}
+	var t Tickets
+	if err := json.Unmarshal(s.Payload, &t); err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// ---- node <-> relay control: JSON over the mutually authenticated TLS
+// stream, then binary relayproto frames on the same stream ----
+
+// RelayRegister is the node's first message after the TLS handshake.
+type RelayRegister struct {
+	Tickets SignedTickets `json:"tickets"`
+}
+
+// RelayRegistered answers it.
+type RelayRegistered struct {
+	Session []byte    `json:"session"` // relayproto.SessionLen bytes
+	Key     []byte    `json:"key"`     // 32-byte MAC key for UDP frames
+	Expires time.Time `json:"expires"` // re-register (new tickets) before this
+	Error   string    `json:"error,omitempty"`
+}
+
+// ---- relay <-> coordinator ----
+
+// PathRelaySync is where an enrolled relay reports usage and fetches its
+// configuration (node mTLS, relay tranche only).
+const PathRelaySync = "/api/v1/relay/sync"
+
+// RelaySyncRequest reports a relay's state.
+type RelaySyncRequest struct {
+	Day           string `json:"day"` // the cap day, YYYY-MM-DD in the relay's day zone
+	EgressBytes   uint64 `json:"egress_bytes"`
+	CapBytes      uint64 `json:"cap_bytes"`
+	CapReached    uint64 `json:"cap_reached_total"`
+	Registrations int    `json:"registrations"`
+	Version       string `json:"version"`
+	// KnownVersion is the RelaySyncResponse.Version the relay last applied
+	// (0: none yet). Like node sync, the coordinator answers at once when
+	// its configuration for this relay is at another version, and otherwise
+	// holds the request until it changes, answering 204 (unchanged) when the
+	// long-poll times out.
+	KnownVersion uint64 `json:"known_version"`
+}
+
+// RelaySyncResponse configures a relay.
+type RelaySyncResponse struct {
+	TicketKey []byte   `json:"ticket_key"` // Ed25519 public key tickets are signed with
+	Denylist  [][]byte `json:"denylist"`   // WireGuard keys of quarantined/disabled/suspended nodes
+	// RevokedSerials: node certificates (hex serials) to refuse at TLS
+	// registration, as in the network map.
+	RevokedSerials []string `json:"revoked_serials,omitempty"`
+	Enabled        bool     `json:"enabled"`
+	// Version of this configuration (ticket key, denylist, enabled): it
+	// grows whenever any of them changes, never 0. Send it back as
+	// KnownVersion.
+	Version uint64 `json:"version"`
 }
 
 // Self describes the receiving node.
@@ -174,6 +305,11 @@ type Self struct {
 	MeshIP6      netip.Addr   `json:"mesh_ip6,omitzero"`
 	Prefix4      netip.Prefix `json:"prefix4"` // the tranche subnet
 	KeyExpiresAt time.Time    `json:"key_expires_at"`
+	// PublicAddr is the address the coordinator sees this node's requests
+	// come from (its NAT's public address, when behind one). A peer with
+	// the same public address is behind the same NAT, and is reached on its
+	// LAN address instead (most home routers don't hairpin).
+	PublicAddr netip.Addr `json:"public_addr,omitzero"`
 }
 
 // Peer is a node this node exchanges traffic with.
@@ -188,14 +324,17 @@ type Peer struct {
 	MeshIP6     netip.Addr       `json:"mesh_ip6,omitzero"`
 	Endpoints   []netip.AddrPort `json:"endpoints,omitempty"`
 	PQPort      uint16           `json:"pq_port"`
+	SSHPort     uint16           `json:"ssh_port,omitempty"` // managed sshd, if running
+	// ClientVersion is the peer's last reported client version ("" if it
+	// hasn't synced since the coordinator started). Nodes use the v1 PQ
+	// exchange only with peers on a release older than v0.2.0.
+	ClientVersion string `json:"client_version,omitempty"`
 	// MayOpen is true when this node may open connections to the peer;
 	// false means the peer is configured only so replies can flow.
 	MayOpen bool `json:"may_open"`
 	// Ports this node may open on the peer (informational; the peer
 	// enforces).
 	Ports []model.PortRange `json:"ports,omitempty"`
-	// Relay is set when this peer is a relay for this node's tranche.
-	Relay bool `json:"relay,omitempty"`
 }
 
 // InboundRule admits new connections from Sources to Ports.
@@ -284,6 +423,7 @@ type SSHCertResponse struct {
 	KnownHosts  string    `json:"known_hosts,omitempty"` // @cert-authority line for the target tranche
 	FQDN        string    `json:"fqdn,omitempty"`
 	Address     string    `json:"address,omitempty"`
+	Port        uint16    `json:"port,omitempty"` // target's managed sshd; 0 means the system sshd on 22
 	ValidBefore time.Time `json:"valid_before,omitzero"`
 	ApproveURL  string    `json:"approve_url,omitempty"`
 	Approval    string    `json:"approval,omitempty"`
@@ -299,6 +439,12 @@ type SSHHostResponse struct {
 	Certificate string    `json:"certificate"`
 	UserCA      string    `json:"user_ca"` // TrustedUserCAKeys line
 	ValidBefore time.Time `json:"valid_before"`
+	// FQDN is the host name user certificates for this node are bound to:
+	// their principal for login L is "L@FQDN" (sshcert.TargetPrincipal),
+	// so the node's sshd must accept exactly that (AuthorizedPrincipals
+	// Command printing %u@FQDN). Empty from coordinators before v0.2.1,
+	// whose certificates carry the plain login.
+	FQDN string `json:"fqdn,omitempty"`
 }
 
 // ---- zeropoint (spec §3e) ----
@@ -337,6 +483,26 @@ type GateConfig struct {
 	AssertionKey []byte      `json:"assertion_key"` // Ed25519 public key
 	MeshRoot     []byte      `json:"mesh_root"`     // DER
 	Routes       []GateRoute `json:"routes"`
+	// RevokedSerials are certificate serials (hex) upstreams must not
+	// present, as in the network map.
+	RevokedSerials []string `json:"revoked_serials,omitempty"`
+}
+
+// RevokedSet indexes revoked serials (hex, as the coordinator lists them).
+type RevokedSet map[string]bool
+
+// NewRevokedSet builds a set from a list of hex serials.
+func NewRevokedSet(serials []string) RevokedSet {
+	s := RevokedSet{}
+	for _, x := range serials {
+		s[strings.ToLower(x)] = true
+	}
+	return s
+}
+
+// Has reports whether the certificate is revoked.
+func (s RevokedSet) Has(c *x509.Certificate) bool {
+	return c != nil && c.SerialNumber != nil && s[c.SerialNumber.Text(16)]
 }
 
 // Assertion is what the coordinator signs after a user signs in for a
@@ -397,3 +563,15 @@ func VerifyAssertion(key ed25519.PublicKey, token, aud string, now time.Time) (A
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
 func unb64(s string) ([]byte, error) { return base64.RawURLEncoding.DecodeString(s) }
+
+// ReleaseResponse carries the current signed release manifest
+// (verified by the node with its compiled-in keys, core/release).
+type ReleaseResponse struct {
+	Signed release.Signed `json:"signed"`
+}
+
+// ObservedEndpoint is where a node sees one of its peers.
+type ObservedEndpoint struct {
+	Peer string         `json:"peer"` // node id
+	Addr netip.AddrPort `json:"addr"`
+}

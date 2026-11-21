@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package release
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"testing"
+	"time"
+)
+
+type signer struct {
+	ed   ed25519.PrivateKey
+	ml   *mldsa.PrivateKey
+	keys Keys
+}
+
+func newSigner(t *testing.T) *signer {
+	_, ed, _ := ed25519.GenerateKey(rand.Reader)
+	ml, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	edDER, _ := x509.MarshalPKIXPublicKey(ed.Public())
+	mlDER, err := x509.MarshalPKIXPublicKey(ml.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &signer{ed: ed, ml: ml, keys: Keys{Ed25519: edDER, MLDSA: mlDER}}
+}
+
+func (s *signer) sign(t *testing.T, m []byte) Signed {
+	ms, err := s.ml.Sign(rand.Reader, m, &mldsa.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Signed{Manifest: m, Ed25519: ed25519.Sign(s.ed, m), MLDSA: ms}
+}
+
+func manifest(t *testing.T, version string, bin []byte) []byte {
+	sum := sha256.Sum256(bin)
+	b, _ := json.Marshal(Manifest{Version: version, Created: time.Now().UTC(),
+		Files: []File{{OS: "linux", Arch: "arm64", Name: "subspace", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(bin))}}})
+	return b
+}
+
+func TestVerify(t *testing.T) {
+	s, other := newSigner(t), newSigner(t)
+	bin := []byte("pretend binary")
+	m := manifest(t, "v0.1.5", bin)
+	good := s.sign(t, m)
+
+	got, err := Verify(good, s.keys)
+	if err != nil || got.Version != "v0.1.5" {
+		t.Fatalf("good release: %v %v", got, err)
+	}
+	f, ok := got.Find("subspace", "linux", "arm64")
+	if !ok || f.Check(bytes.NewReader(bin)) != nil {
+		t.Fatal("binary doesn't match its manifest entry")
+	}
+	if f.Check(bytes.NewReader([]byte("pretend binarY"))) == nil || f.Check(bytes.NewReader(append(bin, 'x'))) == nil {
+		t.Fatal("tampered binary accepted")
+	}
+	if _, ok := got.Find("subspace", "darwin", "arm64"); ok {
+		t.Fatal("found a file for another platform")
+	}
+
+	osig := other.sign(t, m)
+	for name, sg := range map[string]Signed{
+		"wrong Ed25519 key": {Manifest: m, Ed25519: osig.Ed25519, MLDSA: good.MLDSA},
+		"wrong ML-DSA key":  {Manifest: m, Ed25519: good.Ed25519, MLDSA: osig.MLDSA},
+		"no ML-DSA":         {Manifest: m, Ed25519: good.Ed25519},
+		"no Ed25519":        {Manifest: m, MLDSA: good.MLDSA},
+		"tampered manifest": {Manifest: bytes.Replace(m, []byte("v0.1.5"), []byte("v9.9.9"), 1), Ed25519: good.Ed25519, MLDSA: good.MLDSA},
+	} {
+		if _, err := Verify(sg, s.keys); !errors.Is(err, ErrBadSig) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := Verify(good, Keys{Ed25519: s.keys.MLDSA, MLDSA: s.keys.Ed25519}); err == nil {
+		t.Error("swapped keys accepted")
+	}
+	if _, err := Verify(s.sign(t, []byte(`{"version":"dev"}`)), s.keys); err == nil {
+		t.Error("non-release version accepted")
+	}
+	if _, err := Verify(s.sign(t, []byte(`{"version":"v1.0.0","files":[{"os":"../x","arch":"a","name":"n","sha256":"`+hex.EncodeToString(make([]byte, 32))+`","size":1}]}`)), s.keys); err == nil {
+		t.Error("path-like platform accepted")
+	}
+}
+
+func TestCompare(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want int
+	}{
+		{"v0.1.4", "v0.1.5", -1}, {"v0.1.10", "v0.1.9", 1}, {"v1.0.0", "v1.0.0", 0},
+		{"dev", "v0.0.1", -1}, {"v0.1.4-dirty", "v0.1.4", -1}, {"v2.0.0", "v10.0.0", -1},
+	} {
+		if got := Compare(c.a, c.b); got != c.want {
+			t.Errorf("Compare(%s, %s) = %d, want %d", c.a, c.b, got, c.want)
+		}
+	}
+}
+
+// Signatures made by the real KMS keys verify against the compiled-in keys
+// with the standard library (KMS RAW Ed25519 = pure Ed25519; KMS RAW
+// ML-DSA = pure ML-DSA with an empty context).
+func TestKMSInterop(t *testing.T) {
+	b, err := os.ReadFile("testdata/kms_interop.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct{ Msg, EdSig, MlSig []byte }
+	var raw struct {
+		Msg   string `json:"msg"`
+		EdSig string `json:"ed_sig"`
+		MlSig string `json:"ml_sig"`
+	}
+	json.Unmarshal(b, &raw)
+	v.Msg, _ = base64.StdEncoding.DecodeString(raw.Msg)
+	v.EdSig, _ = base64.StdEncoding.DecodeString(raw.EdSig)
+	v.MlSig, _ = base64.StdEncoding.DecodeString(raw.MlSig)
+	keys, err := Trusted()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The test message isn't a valid release manifest, so check the two
+	// signatures the same way Verify does, then confirm Verify gets past
+	// them (failing only on the manifest).
+	_, err = Verify(Signed{Manifest: v.Msg, Ed25519: v.EdSig, MLDSA: v.MlSig}, keys)
+	if errors.Is(err, ErrBadSig) {
+		t.Fatal("KMS signatures don't verify with the compiled-in keys")
+	}
+	tampered := append([]byte{}, v.Msg...)
+	tampered[2] ^= 1
+	if _, err := Verify(Signed{Manifest: tampered, Ed25519: v.EdSig, MLDSA: v.MlSig}, keys); !errors.Is(err, ErrBadSig) {
+		t.Fatalf("tampered message: %v", err)
+	}
+}

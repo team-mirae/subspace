@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -24,11 +25,13 @@ import (
 	"github.com/team-mirae/subspace/server/store"
 )
 
-// Enrollment limits.
+// Enrollment limits. Starts are also rate limited per client address
+// (limits.go); when the table is full the oldest request is dropped.
 const (
 	EnrollTTL        = 10 * time.Minute
 	enrollPollEvery  = 3
 	maxPendingEnroll = 1000
+	maxPendingPerIP  = 10
 )
 
 // Errors shown to the enrolling user or node.
@@ -58,6 +61,16 @@ type pending struct {
 type PendingInfo struct {
 	UserCode, Name, Tranche, OS, Arch, Remote string
 	Created                                   time.Time
+	// Fingerprint identifies this coordinator (api.CoordinatorFingerprint);
+	// the device prints the same value.
+	Fingerprint string
+}
+
+// Fingerprint is api.CoordinatorFingerprint of this coordinator's root and
+// identity key: what a node pins at enrollment.
+func (c *Coordinator) Fingerprint() string {
+	root, _ := c.CA.Root()
+	return api.CoordinatorFingerprint(root.Raw, c.CA.IdentityPublic())
 }
 
 // User codes avoid vowels and look-alikes so they can't spell words and are
@@ -77,6 +90,46 @@ func newUserCode() string {
 	return sb.String()
 }
 
+// token reports whether s is a short identifier such as an OS or
+// architecture name (GOOS, GOARCH): what the node reports is printed by
+// hyperspace node list and on the approval page.
+func token(s string, max int, extra string) bool {
+	if len(s) == 0 || len(s) > max {
+		return false
+	}
+	for _, c := range []byte(s) {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || strings.IndexByte(extra, c) >= 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// cleanVersion returns a node-reported version string if it looks like one
+// (core.Version: "0.2.0", "0.2.0-dev+abc"), else "".
+func cleanVersion(v string) string {
+	if !token(strings.ToLower(v), 64, ".-+_") {
+		return ""
+	}
+	return v
+}
+
+// checkPlatform validates what an enrolling node says about itself.
+func checkPlatform(req api.EnrollStart) error {
+	if !token(req.OS, 16, "_") || !token(req.Arch, 16, "_") {
+		return errors.New("bad os or arch")
+	}
+	switch req.Datapath {
+	case "", model.DatapathKernel, model.DatapathUserspace, "relay":
+	default:
+		return errors.New("bad datapath")
+	}
+	if req.ClientVersion != "" && cleanVersion(req.ClientVersion) == "" {
+		return errors.New("bad client version")
+	}
+	return nil
+}
+
 func normalizeUserCode(s string) string {
 	s = strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(s), " ", ""))
 	if len(s) == 8 && !strings.Contains(s, "-") {
@@ -88,6 +141,9 @@ func normalizeUserCode(s string) string {
 // StartEnrollment validates a node's request and returns the codes.
 func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.EnrollStartResponse, error) {
 	if err := validate.Label(req.Name); err != nil {
+		return api.EnrollStartResponse{}, err
+	}
+	if err := checkPlatform(req); err != nil {
 		return api.EnrollStartResponse{}, err
 	}
 	if len(req.WGPublicKey) != 32 || len(req.MLKEMStatic) != model.MLKEM768PublicKeySize {
@@ -117,13 +173,24 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	now := c.Now()
 	c.enroll.mu.Lock()
 	defer c.enroll.mu.Unlock()
+	fromHere := 0
 	for code, p := range c.enroll.pending {
 		if now.After(p.expires.Add(EnrollTTL)) {
 			delete(c.enroll.pending, code)
+		} else if p.remote == remote && p.result == nil {
+			fromHere++
 		}
 	}
-	if len(c.enroll.pending) >= maxPendingEnroll {
-		return api.EnrollStartResponse{}, errors.New("too many pending enrollments; try again later")
+	// Full: drop the oldest request (from this address first), so a flood
+	// can't block enrollment, only push out what is oldest.
+	if fromHere >= maxPendingPerIP {
+		c.enroll.dropOldest(func(p *pending) bool { return p.remote == remote && p.result == nil })
+	}
+	// Never drop an approved request whose device hasn't collected its
+	// result: the node exists by then and would be left orphaned. If only
+	// approved requests remain, refuse until devices collect them.
+	if len(c.enroll.pending) >= maxPendingEnroll && !c.enroll.dropOldest(func(p *pending) bool { return p.result == nil }) {
+		return api.EnrollStartResponse{}, ErrEnrollBusy
 	}
 	dc := make([]byte, 32)
 	rand.Read(dc)
@@ -131,9 +198,29 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	p := &pending{req: req, userCode: newUserCode(), remote: remote, created: now, expires: now.Add(EnrollTTL)}
 	c.enroll.pending[device] = p
 	return api.EnrollStartResponse{
-		DeviceCode: device, UserCode: p.userCode, VerificationURL: c.Origin + api.PathDevicePage + "?code=" + p.userCode,
-		ExpiresAt: p.expires, Interval: enrollPollEvery,
+		DeviceCode: device, UserCode: p.userCode, VerificationURL: c.Origin + api.PathDevicePage, // the user types the code (#20)
+		ExpiresAt: p.expires, Interval: enrollPollEvery, Fingerprint: c.Fingerprint(),
 	}, nil
+}
+
+// ErrEnrollBusy means the pending table holds only approved requests
+// waiting for their devices; a new request must wait.
+var ErrEnrollBusy = errors.New("too many approved enrollments waiting to be collected; try again shortly")
+
+// dropOldest removes the oldest pending request that match selects and
+// reports whether there was one. Caller holds mu.
+func (e *enrollments) dropOldest(match func(*pending) bool) bool {
+	var oldest string
+	for code, p := range e.pending {
+		if match(p) && (oldest == "" || p.created.Before(e.pending[oldest].created)) {
+			oldest = code
+		}
+	}
+	if oldest == "" {
+		return false
+	}
+	delete(e.pending, oldest)
+	return true
 }
 
 func (c *Coordinator) byUserCode(code string) (*pending, bool) {
@@ -156,7 +243,7 @@ func (c *Coordinator) LookupEnrollment(code string) (PendingInfo, bool) {
 		return PendingInfo{}, false
 	}
 	return PendingInfo{UserCode: p.userCode, Name: p.req.Name, Tranche: p.req.Tranche, OS: p.req.OS, Arch: p.req.Arch,
-		Remote: p.remote, Created: p.created}, true
+		Remote: p.remote, Created: p.created, Fingerprint: c.Fingerprint()}, true
 }
 
 // DenyEnrollment rejects a pending request.
@@ -197,33 +284,62 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 		}
 		t := ts[0]
 		u, _ := store.Get(tx, db.Users, user.ID)
-		if !slices.Contains(u.EnrollTranches, t.ID) {
+		owner := user.ID
+		var ip netip.Addr
+		if t.Relay {
+			// Relays (docs/relay.md): only admins approve them; they are
+			// owned by svc-relay, have no mesh address, and start disabled.
+			if !u.HasRole(model.RoleAdmin) {
+				return errors.New("only admins may approve relay enrollments")
+			}
+			svc, err := ensureRelayServiceUser(tx, t.ID)
+			if err != nil {
+				return err
+			}
+			owner = svc.ID
+		} else if !slices.Contains(u.EnrollTranches, t.ID) {
 			return fmt.Errorf("you may not enroll nodes into tranche %q; ask an admin", t.Name)
 		}
 		if len(store.Filter(tx, db.Nodes, func(n *model.Node) bool { return n.Name == req.Name })) > 0 {
 			return fmt.Errorf("a node named %q already exists; pick another name (subspace up --name)", req.Name)
 		}
-		ip, err := FreeIP4(tx, t)
-		if err != nil {
-			return err
+		if !t.Relay {
+			var err error
+			if ip, err = AllocIP4(tx, t); err != nil {
+				return err
+			}
 		}
 		now := tx.Now()
 		node = model.Node{
-			ID: db.NewID(), OwnerUserID: user.ID, TrancheID: t.ID, Name: req.Name, MeshIP4: ip,
+			ID: db.NewID(), OwnerUserID: owner, TrancheID: t.ID, Name: req.Name, MeshIP4: ip,
 			OS: req.OS, Arch: req.Arch, Datapath: req.Datapath, ClientVersion: req.ClientVersion,
 			WGPublicKey: req.WGPublicKey, MLKEMStatic: req.MLKEMStatic,
 			KeyExpiresAt: now.Add(keyLifetime(t)), Status: model.NodeActive, CreatedAt: now,
+			EnrollCredentialID: sess.CredentialID, LastCredentialID: sess.CredentialID, LastCredentialAt: now,
+		}
+		if t.Relay {
+			// Relays report datapath "relay" and throwaway WireGuard/ML-KEM
+			// keys (their WG key is still unique, and denylisting it is moot).
+			node.Datapath = ""
 		}
 		fqdn := c.FQDN(node, t)
-		chain, leaf, err := c.CA.IssueNode(api.NodeIdentity{NodeID: node.ID, OwnerID: user.ID, TrancheID: t.ID}, fqdn, pub, now)
+		// For a relay, fqdn is its identity <name>.relay.<mesh_domain>, issued
+		// by the relay intermediate.
+		chain, leaf, err := c.CA.IssueNode(api.NodeIdentity{NodeID: node.ID, OwnerID: owner, TrancheID: t.ID}, fqdn, pub, now)
 		if err != nil {
 			return err
 		}
-		node.CertSerial = leaf.SerialNumber.Text(16)
+		node.CertSerial, node.CertNotAfter = leaf.SerialNumber.Text(16), leaf.NotAfter
 		root, _ := c.CA.Root()
 		result = api.EnrollResult{NodeID: node.ID, FQDN: fqdn, CertChain: chain, RootCA: root.Raw,
 			CoordinatorKey: c.CA.IdentityPublic(), KeyExpiresAt: node.KeyExpiresAt}
-		return store.Insert(tx, db.Nodes, node)
+		if err := store.Insert(tx, db.Nodes, node); err != nil {
+			return err
+		}
+		if t.Relay {
+			return store.Insert(tx, db.Relays, model.Relay{NodeID: node.ID, Status: model.RelayDisabled, CreatedAt: now})
+		}
+		return nil
 	})
 	if err != nil {
 		return model.Node{}, err

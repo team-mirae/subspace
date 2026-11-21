@@ -5,16 +5,29 @@ package coord
 import (
 	"errors"
 	"net/netip"
+	"slices"
 	"sort"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/policy"
+	"github.com/team-mirae/subspace/server/ca"
 	"github.com/team-mirae/subspace/server/db"
 	"github.com/team-mirae/subspace/server/store"
 )
 
-// FQDN returns a node's mesh name: <node>.<tranche>.<mesh_domain>.
+// Candidate list limits (per peer, in a map).
+const (
+	maxReportedEndpoints   = 16 // what a node reports for itself
+	maxObservedPerPeer     = 8  // added from other nodes' observations
+	maxObservedPerObserver = 2  // of those, from any one observing node
+	maxCandidates          = 24 // the whole list
+	maxObservedReport      = 64 // observations accepted per sync
+)
+
+// FQDN returns a node's mesh name: <node>.<tranche>.<mesh_domain>. For a
+// relay this is its identity, <name>.relay.<mesh_domain>.
 func (c *Coordinator) FQDN(n model.Node, t model.Tranche) string {
 	return n.Name + "." + t.Name + "." + c.Deploy.MeshDomain
 }
@@ -30,6 +43,10 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 		return nil, errors.New("node not found")
 	}
 	st := snap.Tranches[self.TrancheID]
+	if st.Relay {
+		return nil, errors.New("relays are not mesh peers and get no network map")
+	}
+	dyn := c.dynSnapshot()
 	owner := snap.Users[self.OwnerUserID]
 	m := &api.NetMap{
 		Version: version, Issued: now, LeaseExpires: now.Add(api.NetMapLeaseValid), MeshDomain: c.Deploy.MeshDomain,
@@ -40,32 +57,39 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 		},
 		Peers: []api.Peer{}, Inbound: []api.InboundRule{}, DNS: []api.DNSRecord{}, SearchDomains: []string{},
 	}
+	if ds, ok := dyn[self.ID]; ok {
+		m.Self.PublicAddr = ds.Public
+	}
 	m.DNS = append(m.DNS, api.DNSRecord{Name: m.Self.FQDN, Addr: self.MeshIP4})
 	zones := map[string]bool{st.Name + "." + c.Deploy.MeshDomain: true}
 
-	for _, n := range snap.Nodes {
-		if !snap.Active(&n) && n.CertSerial != "" {
-			m.RevokedSerials = append(m.RevokedSerials, n.CertSerial)
-		}
-	}
-	sort.Strings(m.RevokedSerials)
+	m.RevokedSerials = revokedSerials(snap, now)
 
 	if !snap.Active(&self) {
 		m.Quarantined = true
-		return m, nil
+		return m, nil // no peers, no relays, no tickets
 	}
 	ids := make([]string, 0, len(snap.Nodes))
 	for id := range snap.Nodes {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	observed := observedIndex(snap, dyn)
 	for _, id := range ids {
 		other := snap.Nodes[id]
-		if id == self.ID {
-			continue
+		if id == self.ID || snap.IsRelay(&other) {
+			continue // relays are never peers (docs/relay.md)
 		}
 		out := snap.Grants(&self, &other)
 		in := snap.Grants(&other, &self)
+		var selfSSH, otherSSH uint16
+		if ds, ok := dyn[self.ID]; ok {
+			selfSSH = ds.SSHPort
+		}
+		if ds, ok := dyn[other.ID]; ok {
+			otherSSH = ds.SSHPort
+		}
+		out, in = withSSHPort(out, otherSSH), withSSHPort(in, selfSSH)
 		if out.Empty() && in.Empty() {
 			continue // not visible at all: no keys, no address, no name
 		}
@@ -75,8 +99,9 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 			WGPublicKey: other.WGPublicKey, MLKEMStatic: other.MLKEMStatic,
 			MeshIP4: other.MeshIP4, MeshIP6: other.MeshIP6, MayOpen: !out.Empty(), Ports: out.Ranges(),
 		}
-		if ds, ok := c.state(other.ID); ok {
-			p.Endpoints, p.PQPort = ds.Endpoints, ds.PQPort
+		if ds, ok := dyn[other.ID]; ok {
+			p.Endpoints, p.PQPort, p.SSHPort = candidates(ds, observed[other.ID]), ds.PQPort, ds.SSHPort
+			p.ClientVersion = ds.Version
 		}
 		m.Peers = append(m.Peers, p)
 		if !in.Empty() {
@@ -97,7 +122,127 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 		m.SearchDomains = append(m.SearchDomains, z)
 	}
 	sort.Strings(m.SearchDomains)
+
+	m.Relays = c.relaysFor(r, snap, &self)
+	// Tickets: exactly the WireGuard peer set above, reply-only peers
+	// included, valid no longer than the map.
+	t := api.Tickets{SrcNode: self.ID, SrcKey: self.WGPublicKey, Dsts: [][]byte{}, Issued: now, Expires: m.LeaseExpires}
+	for _, p := range m.Peers {
+		t.Dsts = append(t.Dsts, p.WGPublicKey)
+	}
+	if c.CA.TicketKey() != nil {
+		var err error
+		if m.Tickets, err = c.CA.SignTickets(&t); err != nil {
+			return nil, err
+		}
+	}
 	return m, nil
+}
+
+// relaysFor lists the active relays serving a node's tranche, by priority
+// then name.
+func (c *Coordinator) relaysFor(r store.Reader, snap *policy.Snapshot, self *model.Node) []api.Relay {
+	var out []api.Relay
+	for _, rl := range store.List(r, db.Relays) {
+		n, ok := snap.Nodes[rl.NodeID]
+		if !ok || rl.Status != model.RelayActive || !snap.Active(&n) {
+			continue
+		}
+		if len(rl.Serves) > 0 && !slices.Contains(rl.Serves, self.TrancheID) {
+			continue
+		}
+		ar := api.Relay{Name: n.Name, NodeID: n.ID, Identity: c.FQDN(n, snap.Tranches[n.TrancheID]), Priority: rl.Priority}
+		for _, e := range rl.Endpoints {
+			ar.Endpoints = append(ar.Endpoints, api.RelayEndpoint{Transport: e.Transport, Host: e.Host, Port: e.Port})
+		}
+		out = append(out, ar)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Priority != out[j].Priority {
+			return out[i].Priority < out[j].Priority
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+// observedIndex collects, per node, the addresses other nodes see it at.
+// An observation counts only if the observer is an active mesh node that
+// may exchange traffic with the observed one, so nodes can't plant
+// candidates for strangers.
+func observedIndex(snap *policy.Snapshot, dyn map[string]nodeState) map[string][]netip.AddrPort {
+	idx := map[string][]netip.AddrPort{}
+	observers := make([]string, 0, len(dyn))
+	for id := range dyn {
+		observers = append(observers, id)
+	}
+	sort.Strings(observers) // deterministic order across maps
+	// Each observer contributes at most maxObservedPerObserver addresses
+	// per peer, and the slots are filled round robin across observers, so
+	// one node can't fill a peer's slots with addresses of its choosing.
+	per := map[string][][]netip.AddrPort{} // peer -> one list per observer
+	for _, oid := range observers {
+		o, ok := snap.Nodes[oid]
+		if !ok || !snap.Active(&o) || snap.IsRelay(&o) {
+			continue
+		}
+		mine := map[string][]netip.AddrPort{}
+		var peers []string
+		for _, ob := range dyn[oid].Observed {
+			p, ok := snap.Nodes[ob.Peer]
+			if !ok || p.ID == o.ID || slices.Contains(mine[p.ID], ob.Addr) || len(mine[p.ID]) >= maxObservedPerObserver {
+				continue
+			}
+			if snap.Grants(&o, &p).Empty() && snap.Grants(&p, &o).Empty() {
+				continue
+			}
+			if mine[p.ID] == nil {
+				peers = append(peers, p.ID)
+			}
+			mine[p.ID] = append(mine[p.ID], ob.Addr)
+		}
+		for _, pid := range peers {
+			per[pid] = append(per[pid], mine[pid])
+		}
+	}
+	for pid, lists := range per {
+		for round := range maxObservedPerObserver {
+			for _, l := range lists {
+				if round < len(l) && !slices.Contains(idx[pid], l[round]) && len(idx[pid]) < maxObservedPerPeer {
+					idx[pid] = append(idx[pid], l[round])
+				}
+			}
+		}
+	}
+	return idx
+}
+
+// candidates orders a peer's endpoints (docs/relay.md, not sorted): what
+// the node reported, in its order (default-route address first); then
+// where other nodes observed it; then its own mappings as relays saw them,
+// if its NAT is endpoint-independent; then the public address the
+// coordinator sees, with its WireGuard port.
+func candidates(ds nodeState, observed []netip.AddrPort) []netip.AddrPort {
+	mapped := ds.mappedCandidates()
+	out := make([]netip.AddrPort, 0, len(ds.Endpoints)+len(observed)+len(mapped)+1)
+	add := func(e netip.AddrPort) {
+		if e.IsValid() && !slices.Contains(out, e) && len(out) < maxCandidates {
+			out = append(out, e)
+		}
+	}
+	for _, e := range ds.Endpoints {
+		add(e)
+	}
+	for _, e := range observed {
+		add(e)
+	}
+	for _, e := range mapped {
+		add(e)
+	}
+	if ds.Public.IsValid() && ds.WGPort != 0 {
+		add(netip.AddrPortFrom(ds.Public, ds.WGPort))
+	}
+	return out
 }
 
 // nodeAndTranche loads a node and its tranche.
@@ -117,4 +262,84 @@ func keyLifetime(t model.Tranche) time.Duration {
 		return 90 * 24 * time.Hour
 	}
 	return 180 * 24 * time.Hour
+}
+
+// withSSHPort adds a node's managed sshd port to a grant that includes
+// tcp/22: SSH is authorized as tcp/22 (spec §7), wherever sshd listens.
+func withSSHPort(g policy.PortSet, port uint16) policy.PortSet {
+	if port == 0 || port == 22 || !g.Contains("tcp", 22) {
+		return g
+	}
+	var p policy.PortSet
+	p.Add(model.PortRange{Proto: "tcp", From: port, To: port})
+	return g.Union(p)
+}
+
+// revokedSerials lists every certificate to reject (hex serials): all
+// certificates of a node that isn't active (its node and service
+// certificates), certificates retired before expiry (issued for an
+// owner or tranche a node no longer has), and the certificates of deleted
+// nodes. Nodes, zeropoint and relays all
+// get this list (network map, gate config, relay sync).
+func revokedSerials(snap *policy.Snapshot, now time.Time) []string {
+	var out []string
+	for _, n := range snap.Nodes {
+		live := func(c model.IssuedCert) bool { return now.Before(c.NotAfter) }
+		if !snap.Active(&n) {
+			if n.CertSerial != "" {
+				out = append(out, n.CertSerial)
+			}
+			for _, c := range n.ServiceCerts {
+				if live(c) {
+					out = append(out, c.Serial)
+				}
+			}
+		}
+		for _, c := range n.RevokedCerts {
+			if live(c) {
+				out = append(out, c.Serial)
+			}
+		}
+	}
+	for _, c := range snap.RetiredCerts {
+		if now.Before(c.NotAfter) {
+			out = append(out, c.Serial)
+		}
+	}
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+// RetireNodeCerts records the unexpired certificates of a node about to be
+// deleted (its node certificate, service certificates and those already
+// retired), so revokedSerials keeps listing them until they expire, and
+// prunes rows whose certificates have expired. Node records from before
+// node_cert_not_after was kept get the longest node certificate lifetime.
+func RetireNodeCerts(tx *store.Tx, n model.Node) error {
+	now := tx.Now()
+	for _, r := range store.List(tx, db.RetiredCerts) {
+		if !now.Before(r.NotAfter) {
+			if err := store.Delete(tx, db.RetiredCerts, r.Serial); err != nil {
+				return err
+			}
+		}
+	}
+	certs := slices.Concat(n.ServiceCerts, n.RevokedCerts)
+	if n.CertSerial != "" {
+		na := n.CertNotAfter
+		if na.IsZero() {
+			na = now.Add(ca.LeafLifetime)
+		}
+		certs = append(certs, model.IssuedCert{Serial: n.CertSerial, NotAfter: na})
+	}
+	for _, c := range certs {
+		if c.Serial == "" || !now.Before(c.NotAfter) {
+			continue
+		}
+		row := db.RetiredCertRow{Serial: c.Serial, NotAfter: c.NotAfter, NodeID: n.ID, NodeName: n.Name, RetiredAt: now}
+		if err := store.Put(tx, db.RetiredCerts, row); err != nil {
+			return err
+		}
+	}
+	return nil
 }

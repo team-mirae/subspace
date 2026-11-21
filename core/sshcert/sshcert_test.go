@@ -421,3 +421,31 @@ func TestKnownHostsLines(t *testing.T) {
 		t.Fatalf("got %q %v", tl, err)
 	}
 }
+
+// Finding: certificates used to carry ssh-keygen's defaults (agent, X11
+// and port forwarding, user rc) whatever the policy said.
+func TestUserExtensions(t *testing.T) {
+	d := DefaultUserExtensions()
+	if len(d) != 1 || !hasKey(d, ExtPermitPTY) {
+		t.Fatalf("default extensions %v, want permit-pty only", d)
+	}
+	f := ForwardingExtensions()
+	for _, e := range []string{ExtPermitPTY, ExtPermitAgentForwarding, ExtPermitPortForwarding, ExtPermitX11Forwarding} {
+		if !hasKey(f, e) {
+			t.Errorf("forwarding extensions lack %s: %v", e, f)
+		}
+	}
+	if hasKey(f, ExtPermitUserRC) || len(f) != 4 {
+		t.Errorf("forwarding extensions %v", f)
+	}
+	// Each call returns a fresh map: changing one must not change the next.
+	d[ExtPermitX11Forwarding] = ""
+	if hasKey(DefaultUserExtensions(), ExtPermitX11Forwarding) {
+		t.Fatal("DefaultUserExtensions shares its map")
+	}
+	if p := TargetPrincipal("root", "web1.core.subspace.test"); p != "root@web1.core.subspace.test" {
+		t.Fatalf("TargetPrincipal = %q", p)
+	}
+}
+
+func hasKey(m map[string]string, k string) bool { _, ok := m[k]; return ok }

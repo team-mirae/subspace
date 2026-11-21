@@ -3,7 +3,8 @@
 // Command meshtool is test tooling for the Docker mesh test (test/mesh):
 // it generates a self-signed coordinator certificate, and plays the admin's
 // security key against the real web API to register it and approve device
-// enrollments. Never shipped.
+// enrollments (typing the code shown on the device, as a user would), and
+// starts an enrollment for the browser e2e test. Never shipped.
 package main
 
 import (
@@ -12,6 +13,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -26,6 +28,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/server/webauthn/webauthntest"
 )
 
@@ -36,13 +40,15 @@ func die(format string, a ...any) {
 
 func main() {
 	if len(os.Args) < 2 {
-		die("usage: meshtool gencert HOST CERT KEY | meshtool approver ORIGIN CAFILE USERNAME REGLINK")
+		die("usage: meshtool gencert HOST CERT KEY | meshtool approver ORIGIN CAFILE USERNAME REGLINK | meshtool enroll-start ORIGIN NAME TRANCHE")
 	}
 	switch os.Args[1] {
 	case "gencert":
 		gencert(os.Args[2], os.Args[3], os.Args[4])
 	case "approver":
 		approver(os.Args[2], os.Args[3], os.Args[4], os.Args[5])
+	case "enroll-start":
+		enrollStart(os.Args[2], os.Args[3], os.Args[4])
 	default:
 		die("unknown command")
 	}
@@ -84,6 +90,29 @@ func (c *client) post(path string, in any) map[string]any {
 		die("%s: HTTP %d: %v", path, resp.StatusCode, out["error"])
 	}
 	return out
+}
+
+// enrollStart starts a device-code enrollment as a node would and prints
+// the user code (the browser e2e test approves it on the device page).
+func enrollStart(origin, name, tranche string) {
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pk, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	req := api.EnrollStart{Name: name, Tranche: tranche, OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
+		MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pk}
+	rand.Read(req.WGPublicKey)
+	h := sha256.Sum256(req.SigningBytes())
+	req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
+	b, _ := json.Marshal(req)
+	resp, err := http.Post(origin+api.PathEnrollStart, "application/json", bytes.NewReader(b))
+	if err != nil {
+		die("enroll start: %v", err)
+	}
+	defer resp.Body.Close()
+	var out api.EnrollStartResponse
+	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&out) != nil {
+		die("enroll start: HTTP %d", resp.StatusCode)
+	}
+	fmt.Println(out.UserCode)
 }
 
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
@@ -134,7 +163,13 @@ func approver(origin, caFile, username, link string) {
 			fmt.Printf("approved ssh %s\n", id)
 			continue
 		}
+		// The approval page has the user type the code from the device
+		// and shows what it would enroll before they approve.
+		info := c.post("/api/device/lookup", map[string]string{"code": code})
+		if info["code"] != code {
+			die("lookup of %s returned %v", code, info["code"])
+		}
 		out := c.post("/api/device/approve", map[string]string{"code": code})
-		fmt.Printf("approved %s -> %v %v\n", code, out["node"], out["ip"])
+		fmt.Printf("approved %s (%v from %v) -> %v %v\n", code, info["name"], info["remote"], out["node"], out["ip"])
 	}
 }

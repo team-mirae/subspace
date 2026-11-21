@@ -25,7 +25,10 @@ Metadata:
       - Label: { default: Instance }
         Parameters: [InstanceType, ImageId]
       - Label: { default: Access and alerts }
-        Parameters: [OperatorPrincipalArn, AlertEmail]
+        Parameters: [OperatorPrincipalArn, AlertEmail, EipAllocationId]
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
 
 Parameters:
   VpcId:
@@ -47,10 +50,17 @@ Parameters:
     Type: String
     AllowedPattern: "^arn:aws:iam::[0-9]{12}:(user|role)/.+$"
     Description: IAM user or role allowed to assume the operator and restore roles (with MFA).
+  EipAllocationId:
+    Type: String
+    AllowedPattern: "^eipalloc-[0-9a-f]+$"
+    Description: >-
+      Pre-allocated Elastic IP for control_host. Allocated outside the stack so the address
+      (and its DNS record) survives stack replacement and disaster-recovery rebuilds.
   AlertEmail:
     Type: String
-    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
-    Description: Address that receives security alerts (confirm the SNS subscription email).
+    Default: ""
+    AllowedPattern: "^$|^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Address that receives security alerts (confirm the SNS subscription email). Empty = no email subscription yet; alerts still publish to the SNS topic.
 
 Resources:
   # ---------------------------------------------------------------- storage
@@ -117,6 +127,86 @@ Resources:
         RequireEachIncludedType: false
         ExcludeCharacters: ghijklmnopqrstuvwxyz
 
+  # ------------------------------------------------------------ release signing
+  # Two KMS keys sign every client release manifest (spec 8: hybrid Ed25519 + ML-DSA-65;
+  # clients require both). They live in this stack so they're managed with the coordinator,
+  # but the coordinator can't use them (spec 3d: it never holds the release key).
+  ReleaseKeyEd25519:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          Release signing (Ed25519 half). Its public key is compiled into subspace; replacing
+          it means shipping a client that trusts the new key, so it is never replaced.
+        must:
+          - The instance role must never be able to sign (explicit deny below).
+    Properties:
+      Description: subspace release signing key (Ed25519). Signs release manifests only.
+      KeySpec: ECC_NIST_EDWARDS25519
+      KeyUsage: SIGN_VERIFY
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root" }
+            Action: "kms:*"
+            Resource: "*"
+          - Sid: OperatorSigns
+            Effect: Allow
+            Principal: { AWS: !Ref OperatorPrincipalArn }
+            Action: [kms:Sign, kms:GetPublicKey, kms:DescribeKey]
+            Resource: "*"
+          - Sid: CoordinatorNeverSigns
+            Effect: Deny
+            Principal: { AWS: !GetAtt InstanceRole.Arn }
+            Action: "kms:*"
+            Resource: "*"
+
+  ReleaseKeyMLDSA:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Release signing (ML-DSA-65 half, post-quantum). Same rules as ReleaseKeyEd25519.
+    Properties:
+      Description: subspace release signing key (ML-DSA-65). Signs release manifests only.
+      KeySpec: ML_DSA_65
+      KeyUsage: SIGN_VERIFY
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root" }
+            Action: "kms:*"
+            Resource: "*"
+          - Sid: OperatorSigns
+            Effect: Allow
+            Principal: { AWS: !Ref OperatorPrincipalArn }
+            Action: [kms:Sign, kms:GetPublicKey, kms:DescribeKey]
+            Resource: "*"
+          - Sid: CoordinatorNeverSigns
+            Effect: Deny
+            Principal: { AWS: !GetAtt InstanceRole.Arn }
+            Action: "kms:*"
+            Resource: "*"
+
+  ReleaseKeyEd25519Alias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: alias/subspace-release-ed25519
+      TargetKeyId: !Ref ReleaseKeyEd25519
+
+  ReleaseKeyMLDSAAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: alias/subspace-release-mldsa65
+      TargetKeyId: !Ref ReleaseKeyMLDSA
+
   KekSecretPolicy:
     Type: AWS::SecretsManager::ResourcePolicy
     Properties:
@@ -155,7 +245,7 @@ Resources:
   EndpointSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: hyperspace Instance Connect Endpoint (egress to the coordinator's SSH only)
+      GroupDescription: hyperspace Instance Connect Endpoint (egress to the coordinator SSH port only)
       VpcId: !Ref VpcId
       SecurityGroupEgress:
         - { IpProtocol: tcp, FromPort: 22, ToPort: 22, DestinationSecurityGroupId: !Ref InstanceSecurityGroup, Description: SSH to the coordinator }
@@ -244,9 +334,12 @@ Resources:
         - { Key: Name, Value: !Sub "${AWS::StackName}-hyperspace" }
 
   PublicAddress:
-    Type: AWS::EC2::EIP
+    Type: AWS::EC2::EIPAssociation
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: control_host's A record points at this pre-allocated address; rebuilds re-associate it.
     Properties:
-      Domain: vpc
+      AllocationId: !Ref EipAllocationId
       InstanceId: !Ref Instance
 
   # ---------------------------------------------------------------- operator access
@@ -392,6 +485,7 @@ Resources:
 
   AlertSubscription:
     Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
     Properties:
       TopicArn: !Ref AlertTopic
       Protocol: email
@@ -452,6 +546,20 @@ Resources:
             bucketName: [!Ref BackupBucket]
       Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
 
+  AlertReleaseSign:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: hyperspace - a client release was signed (or a release key changed)
+      State: ENABLED
+      EventPattern:
+        source: [aws.kms]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName: [Sign, DisableKey, ScheduleKeyDeletion, PutKeyPolicy]
+          resources:
+            ARN: [!GetAtt ReleaseKeyEd25519.Arn, !GetAtt ReleaseKeyMLDSA.Arn]
+      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+
   AlertIamChange:
     Type: AWS::Events::Rule
     Metadata:
@@ -471,9 +579,9 @@ Resources:
       Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
 
 Outputs:
-  PublicIp:
-    Description: Point control_host (e.g. hyperspace.teammirae.dev) A record here.
-    Value: !Ref PublicAddress
+  EipAllocation:
+    Description: The Elastic IP control_host points at (allocated outside the stack).
+    Value: !Ref EipAllocationId
   InstanceId:
     Description: The coordinator instance.
     Value: !Ref Instance
@@ -492,3 +600,9 @@ Outputs:
   RestoreRoleArn:
     Description: Assume (with MFA) to read the KEK and backups.
     Value: !GetAtt RestoreRole.Arn
+  ReleaseKeyEd25519Arn:
+    Description: Release signing key, Ed25519 half (scripts/publish.sh).
+    Value: !GetAtt ReleaseKeyEd25519.Arn
+  ReleaseKeyMLDSAArn:
+    Description: Release signing key, ML-DSA-65 half (scripts/publish.sh).
+    Value: !GetAtt ReleaseKeyMLDSA.Arn

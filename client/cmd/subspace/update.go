@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/team-mirae/subspace/client/daemon"
+	"github.com/team-mirae/subspace/core/release"
+)
+
+// subspace update [--check] [--force]: install the coordinator's current
+// signed release and reconnect (spec §8). The daemon fetches and stages
+// the binary; this command, as root, verifies it again, swaps it in next
+// to the daemon's binary (keeping the previous one), has the daemon
+// re-exec itself, and rolls back if the new version doesn't come up.
+func cmdUpdate(args []string) error {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
+	check := fs.Bool("check", false, "only report whether an update is available")
+	force := fs.Bool("force", false, "reinstall even if this version is already running (never downgrades)")
+	timeout := fs.Duration("timeout", 30*time.Second, "how long to wait for the new version to come up")
+	fs.Parse(args)
+
+	r, err := daemon.CallTimeout(*socket, daemon.Request{Cmd: "release", Name: "check"}, daemon.LongCallTimeout)
+	if err != nil {
+		return err
+	}
+	if r.Error != "" {
+		return errors.New(r.Error)
+	}
+	running, offered := r.Release.Running, r.Release.Offered
+	cmp := release.Compare(offered, running)
+	switch {
+	case *check && cmp > 0:
+		fmt.Printf("update available: %s -> %s (sudo subspace update)\n", running, offered)
+		return nil
+	case *check:
+		fmt.Printf("up to date: %s (coordinator offers %s)\n", running, offered)
+		return nil
+	case cmp < 0:
+		return fmt.Errorf("running %s is newer than the offered %s; not downgrading", running, offered)
+	case cmp == 0 && !*force:
+		fmt.Printf("already up to date: %s\n", running)
+		return nil
+	}
+	if os.Geteuid() != 0 {
+		return errors.New("installing needs root: sudo subspace update")
+	}
+	st, err := call(*socket, daemon.Request{Cmd: "status"})
+	if err != nil {
+		return err
+	}
+	target := st.Executable
+	if !filepath.IsAbs(target) {
+		return fmt.Errorf("the daemon didn't report its binary path (%q)", target)
+	}
+
+	fmt.Printf("downloading %s for %s/%s...\n", offered, runtime.GOOS, runtime.GOARCH)
+	r, err = daemon.CallTimeout(*socket, daemon.Request{Cmd: "release"}, daemon.LongCallTimeout)
+	if err != nil {
+		return err
+	}
+	if r.Error != "" {
+		return errors.New(r.Error)
+	}
+	// Verify again here: don't trust the daemon's word, or the staged file.
+	keys, err := release.Trusted()
+	if err != nil {
+		return err
+	}
+	m, err := release.Verify(*r.Release.Signed, keys)
+	if err != nil {
+		return err
+	}
+	// The no-downgrade check above saw the first fetch's manifest; this is
+	// the one being installed, and it may differ.
+	if err := daemon.CheckUpgrade(running, m.Version, *force); err != nil {
+		os.Remove(r.Release.Staged)
+		return err
+	}
+	f, ok := m.Find("subspace", runtime.GOOS, runtime.GOARCH)
+	if !ok {
+		return fmt.Errorf("release %s has no build for %s/%s", m.Version, runtime.GOOS, runtime.GOARCH)
+	}
+	staged, err := os.Open(r.Release.Staged)
+	if err != nil {
+		return err
+	}
+	defer staged.Close()
+	if err := f.Check(staged); err != nil {
+		return err
+	}
+	if _, err := staged.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+
+	// Install: new file next to the target, keep the old one as .prev,
+	// rename into place (atomic; the running daemon keeps its inode).
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".subspace-update-")
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(tmp, staged)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(tmp.Name(), 0o755)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	prev := target + ".prev"
+	os.Remove(prev)
+	if err := os.Link(target, prev); err != nil {
+		os.Remove(tmp.Name())
+		return fmt.Errorf("keep the previous binary: %w", err)
+	}
+	if err := os.Rename(tmp.Name(), target); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	os.Remove(r.Release.Staged)
+
+	// The new binary may bring a newer service unit (sandbox changes only
+	// apply on a real restart, not a re-exec).
+	restart := reexecAndWait
+	if out, err := exec.Command(target, "install", "--refresh-unit").Output(); err == nil && strings.Contains(string(out), "refreshed") {
+		fmt.Println("service unit refreshed; restarting the service")
+		restart = systemdRestartAndWait
+	}
+	if err := restart(*socket, m.Version, *timeout); err != nil {
+		fmt.Fprintf(os.Stderr, "the new version didn't come up (%v); rolling back to %s\n", err, running)
+		if rerr := os.Rename(prev, target); rerr != nil {
+			return fmt.Errorf("roll back failed (%v); the previous binary is at %s", rerr, prev)
+		}
+		if err2 := reexecAndWait(*socket, running, *timeout); err2 != nil {
+			return fmt.Errorf("rolled back the binary, but the daemon isn't answering: %v (it restarts with the restored binary under launchd/systemd)", err2)
+		}
+		return fmt.Errorf("update to %s failed; still running %s", m.Version, running)
+	}
+	// Give handshakes a moment so the summary means something.
+	live := 0
+	for i := 0; i < 20; i++ {
+		st, _ = call(*socket, daemon.Request{Cmd: "status"})
+		live = 0
+		for _, p := range st.Peers {
+			if !p.LastHandshake.IsZero() && time.Since(p.LastHandshake) < 3*time.Minute {
+				live++
+			}
+		}
+		if live > 0 || len(st.Peers) == 0 || !st.Running {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	state := "tunnel down"
+	if st.Running {
+		state = fmt.Sprintf("tunnel up, %d peers (%d live)", len(st.Peers), live)
+	}
+	fmt.Printf("updated %s -> %s; %s\n", running, m.Version, state)
+	return nil
+}
+
+// reexecAndWait asks the daemon to re-exec and waits until it answers with
+// version want (and, if the tunnel was up, is running again).
+func reexecAndWait(socket, want string, timeout time.Duration) error {
+	before, _ := call(socket, daemon.Request{Cmd: "status"})
+	resp, err := daemon.Call(socket, daemon.Request{Cmd: "reexec"})
+	if err == nil && resp.Error != "" {
+		return errors.New(resp.Error)
+	}
+	// A dead daemon is fine here: launchd/systemd restart it.
+	deadline := time.Now().Add(timeout)
+	time.Sleep(500 * time.Millisecond)
+	var last string
+	for time.Now().Before(deadline) {
+		st, err := call(socket, daemon.Request{Cmd: "status"})
+		switch {
+		case err != nil:
+			last = err.Error()
+		case st.Version != want:
+			last = "daemon reports " + st.Version
+		case before.Up && !st.Running:
+			last = "tunnel not up yet"
+			if st.Error != "" {
+				last += ": " + st.Error
+			}
+		default:
+			return nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return errors.New(last)
+}
+
+// systemdRestartAndWait restarts the unit (applying a refreshed unit) and
+// waits like reexecAndWait.
+func systemdRestartAndWait(socket, want string, timeout time.Duration) error {
+	before, _ := call(socket, daemon.Request{Cmd: "status"})
+	if err := exec.Command("systemctl", "restart", "subspace").Run(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(timeout)
+	var last string
+	for time.Now().Before(deadline) {
+		time.Sleep(500 * time.Millisecond)
+		st, err := call(socket, daemon.Request{Cmd: "status"})
+		switch {
+		case err != nil:
+			last = err.Error()
+		case st.Version != want:
+			last = "daemon reports " + st.Version
+		case before.Up && !st.Running:
+			last = "tunnel not up yet"
+		default:
+			return nil
+		}
+	}
+	return errors.New(last)
+}

@@ -142,3 +142,60 @@ func TestMalformed(t *testing.T) {
 		}
 	}
 }
+
+func TestV2Confirmation(t *testing.T) {
+	ki, _ := wireguard.GeneratePrivateKey(nil)
+	kr, _ := wireguard.GeneratePrivateKey(nil)
+	si, _ := GenerateStatic(ki.Public())
+	sr, _ := GenerateStatic(kr.Public())
+	lookup := func(k wireguard.PublicKey) ([]byte, bool) { return si.Public(), k == si.WG }
+
+	init, pend, err := si.Initiate2(sr.WG, sr.Public())
+	if err != nil || init[0] != TypeInit2 {
+		t.Fatal(err)
+	}
+	resp, rc, err := sr.Respond2(init, lookup)
+	if err != nil || resp[0] != TypeResp2 || rc.Peer != si.WG {
+		t.Fatal("respond2", err)
+	}
+	// A forged Resp2 is rejected and leaves the pending state usable.
+	bad := append([]byte(nil), resp...)
+	bad[len(bad)-1] ^= 1
+	if _, err := si.Finish2(pend, bad); err == nil {
+		t.Fatal("forged Resp2 accepted")
+	}
+	ic, err := si.Finish2(pend, resp)
+	if err != nil {
+		t.Fatal("finish2 after a forged attempt", err)
+	}
+	if ic.PSK != rc.PSK {
+		t.Fatal("PSKs differ")
+	}
+	if !rc.CheckInitConf(ic.InitConf()) || !ic.CheckAck(rc.Ack()) {
+		t.Fatal("confirmations don't verify")
+	}
+	if rc.CheckInitConf(rc.Ack()) || ic.CheckAck(ic.InitConf()) {
+		t.Fatal("InitConf and Ack are interchangeable")
+	}
+	// Another exchange's InitConf doesn't confirm this one.
+	init2, pend2, _ := si.Initiate2(sr.WG, sr.Public())
+	resp2, rc2, _ := sr.Respond2(init2, lookup)
+	ic2, _ := si.Finish2(pend2, resp2)
+	if rc.CheckInitConf(ic2.InitConf()) || rc2.CheckInitConf(ic.InitConf()) {
+		t.Fatal("cross-session InitConf accepted")
+	}
+	// v1 and v2 can't be mixed.
+	if _, _, err := sr.Respond2(must(si.Initiate(sr.WG, sr.Public())), lookup); err == nil {
+		t.Fatal("v1 Init accepted by Respond2")
+	}
+	if _, _, _, err := sr.Respond(init, lookup); err == nil {
+		t.Fatal("v2 Init accepted by Respond")
+	}
+}
+
+func must(b []byte, _ *Pending, err error) []byte {
+	if err != nil {
+		panic(err)
+	}
+	return b
+}

@@ -17,6 +17,7 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/policy"
+	"github.com/team-mirae/subspace/core/release"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/ca"
@@ -38,37 +39,72 @@ type Coordinator struct {
 	LongPoll time.Duration
 	// BackupDir is where `hyperspace backup` writes by default.
 	BackupDir string
+	// ReleaseDir holds published client releases (release.go).
+	ReleaseDir string
+	// ReleaseKeys overrides the compiled-in release keys (tests only).
+	ReleaseKeys *release.Keys
 
-	enroll enrollments
-	ssh    sshTouches
+	enroll  enrollments
+	ssh     sshTouches
+	meshTLS meshTLS
+	limits  limits
 
 	dynMu      sync.Mutex
 	dyn        map[string]*nodeState // node id -> live state
 	dynVersion uint64
 	dynChanged chan struct{}
+
+	relayMu  sync.Mutex
+	relays   map[string]*relayState     // relay node id -> live state
+	relayCfg map[string]relayCfgVersion // relay node id -> config version
 }
 
 // nodeState is what a node reports on each sync; kept in memory, not in the
 // store, so frequent endpoint updates don't flood the audit log.
 type nodeState struct {
-	Endpoints []netip.AddrPort
+	Endpoints []netip.AddrPort // as reported, in the node's order
+	Public    netip.Addr       // the address the node's last sync came from
 	WGPort    uint16
 	PQPort    uint16
-	LastSeen  time.Time
-	Version   string
-	Datapath  string
+	SSHPort   uint16
+	// Observed is where this node sees its peers (api.SyncRequest.Observed).
+	Observed []api.ObservedEndpoint
+	Mapped   []netip.AddrPort // its own public mappings (relay echoes)
+	NAT      string
+	LastSeen time.Time
+	Version  string
+	Datapath string
+	// SSHHostLegacy: the system sshd still expects plain login principals
+	// (api.SyncRequest.SSHHostLegacy).
+	SSHHostLegacy bool
+}
+
+// mappedCandidates returns the relay-observed mappings peers can use: behind
+// an endpoint-independent NAT the mapping is the same for every
+// destination (it need not keep the WireGuard port, so the coordinator's
+// public-address guess can miss it); behind a symmetric one it is useless.
+func (s *nodeState) mappedCandidates() []netip.AddrPort {
+	if s.NAT != "endpoint-independent" {
+		return nil
+	}
+	return s.Mapped
 }
 
 // New builds a coordinator. The authority must already be unsealed.
 func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, d validate.Deployment, origin string, log *slog.Logger) *Coordinator {
 	return &Coordinator{Store: s, Auth: a, CA: authority, KEK: kek, Deploy: d, Origin: origin, Log: log, Now: time.Now, LongPoll: api.DefaultLongPoll,
-		dyn: map[string]*nodeState{}, dynChanged: make(chan struct{}), enroll: enrollments{pending: map[string]*pending{}}}
+		dyn: map[string]*nodeState{}, dynChanged: make(chan struct{}), enroll: enrollments{pending: map[string]*pending{}},
+		// Map versions are store seq + dynVersion, and dynVersion lives in
+		// memory: start it at the clock (ms) so versions keep growing across
+		// restarts (nodes ask for "newer than what I have").
+		dynVersion: uint64(time.Now().UnixMilli()),
+		relays:     map[string]*relayState{}, relayCfg: map[string]relayCfgVersion{}}
 }
 
 // InitPKI creates the root CA, the coordinator identity key and the default
 // policy, in one commit, from a host shell (part of hyperspace init).
 func InitPKI(s *store.Store, actor store.Actor, kek *ca.KEK, d validate.Deployment, now time.Time) error {
-	root, err := ca.NewRoot(kek, db.NewID(), d.MeshDomain, []string{d.ControlHost, d.GateDomain}, now)
+	root, err := ca.NewRoot(kek, db.NewID(), d.MeshDomain, []string{d.ControlHost, d.GateDomain}, now, d.MeshCIDR...)
 	if err != nil {
 		return err
 	}
@@ -142,9 +178,6 @@ func (c *Coordinator) AddTranche(actor store.Actor, spec TrancheSpec) (model.Tra
 		}
 		t = model.Tranche{ID: tid, Name: spec.Name, Level: spec.Level, Exposed: spec.Exposed || spec.Gate,
 			Routable: spec.Routable, Gate: spec.Gate, Description: spec.Description, Subnet4: sub, CreatedAt: now}
-		if !spec.Gate {
-			t.MayRelayFor = []string{tid}
-		}
 		if err := store.Insert(tx, db.Tranches, t); err != nil {
 			return err
 		}
@@ -203,8 +236,8 @@ func (c *Coordinator) RotateIntermediates(actor store.Actor) ([]string, error) {
 	return rotated, nil
 }
 
-// RunMaintenance rotates intermediates now and then hourly until stop is
-// closed.
+// RunMaintenance rotates intermediates and renews the mesh TLS certificate
+// now and then hourly until stop is closed.
 func (c *Coordinator) RunMaintenance(stop <-chan struct{}) {
 	actor := store.Actor{Host: "hyperspace:maintenance"}
 	tick := time.NewTicker(time.Hour)
@@ -214,6 +247,9 @@ func (c *Coordinator) RunMaintenance(stop <-chan struct{}) {
 			c.Log.Error("intermediate rotation failed", "err", err)
 		} else if len(r) > 0 {
 			c.Log.Info("rotated intermediates", "tranches", r)
+		}
+		if err := c.EnsureMeshTLS(); err != nil {
+			c.Log.Error("mesh TLS certificate renewal failed", "err", err)
 		}
 		select {
 		case <-stop:
@@ -238,29 +274,56 @@ func Snapshot(r store.Reader, now time.Time) *policy.Snapshot {
 	s.Groups = store.List(r, db.Groups)
 	s.Pinholes = store.List(r, db.Pinholes)
 	s.Routes = store.List(r, db.Routes)
+	for _, c := range store.List(r, db.RetiredCerts) {
+		s.RetiredCerts = append(s.RetiredCerts, model.IssuedCert{Serial: c.Serial, NotAfter: c.NotAfter})
+	}
 	if p, ok := store.Get(r, db.Policies, db.PolicyID); ok {
 		s.Policy = p.Policy
 	}
 	return s
 }
 
-// FreeIP4 returns the first unused host address in a tranche's subnet.
-func FreeIP4(r store.Reader, t model.Tranche) (netip.Addr, error) {
-	used := map[netip.Addr]bool{}
-	for _, n := range store.List(r, db.Nodes) {
-		used[n.MeshIP4] = true
+// AllocIP4 hands out a tranche's next unused host address and records it
+// in the tranche. Addresses go round robin from the last one handed out
+// (on older tranches without one, from the highest in use), so a deleted
+// node's address, which peers may still hold flows or rules for, is not
+// given to the next node (finding #23).
+func AllocIP4(tx *store.Tx, t model.Tranche) (netip.Addr, error) {
+	if t.Relay || !t.Subnet4.IsValid() {
+		return netip.Addr{}, fmt.Errorf("tranche %q has no mesh addresses", t.Name)
+	}
+	if cur, ok := store.Get(tx, db.Tranches, t.ID); ok {
+		t = cur
 	}
 	p := t.Subnet4.Masked()
-	a := p.Addr().Next() // skip the network address
-	for p.Contains(a) {
-		next := a.Next()
-		if !p.Contains(next) {
-			break // a is the broadcast address
+	if p.Bits() > 30 {
+		return netip.Addr{}, fmt.Errorf("tranche %q has no host addresses", t.Name)
+	}
+	// Host addresses: not the network or the broadcast address.
+	isHost := func(a netip.Addr) bool { return p.Contains(a) && a != p.Addr() && p.Contains(a.Next()) }
+	used := map[netip.Addr]bool{}
+	last := t.LastIP4
+	for _, n := range store.List(tx, db.Nodes) {
+		used[n.MeshIP4] = true
+		if !t.LastIP4.IsValid() && isHost(n.MeshIP4) && (!last.IsValid() || last.Less(n.MeshIP4)) {
+			last = n.MeshIP4
+		}
+	}
+	if !isHost(last) {
+		last = p.Addr() // the next one is the first host
+	}
+	a := last
+	for range 1<<(32-p.Bits()) - 2 { // every host address once
+		if a = a.Next(); !isHost(a) {
+			a = p.Addr().Next()
 		}
 		if !used[a] {
+			t.LastIP4 = a
+			if err := store.Put(tx, db.Tranches, t); err != nil {
+				return netip.Addr{}, err
+			}
 			return a, nil
 		}
-		a = next
 	}
 	return netip.Addr{}, fmt.Errorf("tranche %q has no free addresses", t.Name)
 }
@@ -271,7 +334,10 @@ func (c *Coordinator) updateState(nodeID string, st nodeState) {
 	c.dynMu.Lock()
 	defer c.dynMu.Unlock()
 	old := c.dyn[nodeID]
-	changed := old == nil || !slices.Equal(old.Endpoints, st.Endpoints) || old.WGPort != st.WGPort || old.PQPort != st.PQPort
+	// Mapped and NAT reach maps only as candidates behind an
+	// endpoint-independent NAT; otherwise they are diagnostics.
+	changed := old == nil || old.Version != st.Version || !slices.Equal(old.Endpoints, st.Endpoints) || old.Public != st.Public || old.WGPort != st.WGPort || old.PQPort != st.PQPort || old.SSHPort != st.SSHPort ||
+		!slices.Equal(old.Observed, st.Observed) || !slices.Equal(old.mappedCandidates(), st.mappedCandidates())
 	c.dyn[nodeID] = &st
 	if changed {
 		c.dynVersion++
@@ -299,6 +365,17 @@ func (c *Coordinator) version() (uint64, <-chan struct{}, <-chan struct{}) {
 	return seq + c.dynVersion, storeCh, c.dynChanged
 }
 
+// dynSnapshot copies the live state of every node.
+func (c *Coordinator) dynSnapshot() map[string]nodeState {
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	m := make(map[string]nodeState, len(c.dyn))
+	for id, s := range c.dyn {
+		m[id] = *s
+	}
+	return m
+}
+
 // LastSeen returns when each node last synced.
 func (c *Coordinator) LastSeen() map[string]time.Time {
 	c.dynMu.Lock()
@@ -306,6 +383,23 @@ func (c *Coordinator) LastSeen() map[string]time.Time {
 	m := map[string]time.Time{}
 	for id, s := range c.dyn {
 		m[id] = s.LastSeen
+	}
+	return m
+}
+
+// NATInfo is what a node last reported about its own NAT.
+type NATInfo struct {
+	NAT    string
+	Mapped []netip.AddrPort
+}
+
+// NAT returns each node's last reported NAT type and public mappings.
+func (c *Coordinator) NAT() map[string]NATInfo {
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	m := map[string]NATInfo{}
+	for id, s := range c.dyn {
+		m[id] = NATInfo{NAT: s.NAT, Mapped: slices.Clone(s.Mapped)}
 	}
 	return m
 }

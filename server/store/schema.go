@@ -56,6 +56,13 @@ type Table[T any] struct {
 	Refs   []Ref[T]
 	// AppendOnly forbids updates and deletes.
 	AppendOnly bool
+	// Journal keeps the table's rows out of memory and out of snapshots:
+	// each committed row is appended to the store's rotated journal files
+	// (journal.go) and can only be read back with ReadJournal, newest
+	// first. Journal tables are append-only and have no indexes or foreign
+	// keys. The audit table is one; use it for logs that grow without
+	// bound.
+	Journal bool
 	// Redact, if set, returns the row as it should appear in audit records.
 	Redact func(*T) any
 }
@@ -68,6 +75,7 @@ type tableDef interface {
 	uniqueKeys([]byte) map[string]string      // index name -> key
 	refs([]byte) map[string][]string          // table -> ids
 	appendOnly() bool
+	journal() bool
 	redact([]byte) json.RawMessage
 }
 
@@ -75,6 +83,12 @@ type tableDef interface {
 func Define[T any](s *Schema, t *Table[T]) *Table[T] {
 	if _, dup := s.tables[t.Name]; dup {
 		panic("store: table defined twice: " + t.Name)
+	}
+	if t.Journal {
+		if len(t.Unique) > 0 || len(t.Refs) > 0 || t.Check != nil {
+			panic("store: journal table " + t.Name + " can't have indexes, references or checks")
+		}
+		t.AppendOnly = true
 	}
 	s.tables[t.Name] = t
 	for _, r := range t.Refs {
@@ -94,6 +108,7 @@ func appendOnce(l []string, v string) []string {
 
 func (t *Table[T]) tableName() string { return t.Name }
 func (t *Table[T]) appendOnly() bool  { return t.AppendOnly }
+func (t *Table[T]) journal() bool     { return t.Journal }
 
 func (t *Table[T]) decode(b []byte) (any, error) {
 	var v T
@@ -248,6 +263,7 @@ var (
 
 // Get returns the row with id, if present.
 func Get[T any](r Reader, t *Table[T], id string) (T, bool) {
+	mustNotJournal(t)
 	b, ok := r.get(t.Name, id)
 	if !ok {
 		var zero T
@@ -258,6 +274,7 @@ func Get[T any](r Reader, t *Table[T], id string) (T, bool) {
 
 // List returns every row of t, ordered by id.
 func List[T any](r Reader, t *Table[T]) []T {
+	mustNotJournal(t)
 	ids := r.ids(t.Name)
 	out := make([]T, 0, len(ids))
 	for _, id := range ids {
@@ -266,6 +283,14 @@ func List[T any](r Reader, t *Table[T]) []T {
 		}
 	}
 	return out
+}
+
+// mustNotJournal catches reads of a journal table through Get or List, which
+// would silently see nothing: journal rows are read with ReadJournal.
+func mustNotJournal[T any](t *Table[T]) {
+	if t.Journal {
+		panic("store: " + t.Name + " is a journal table; read it with ReadJournal")
+	}
 }
 
 // Filter returns the rows of t for which keep returns true, ordered by id.
@@ -409,11 +434,11 @@ type Change struct {
 func auditID(seq uint64) string { return fmt.Sprintf("%020d", seq) }
 
 var auditTable = &Table[AuditEntry]{
-	Name:       AuditTable,
-	ID:         func(a *AuditEntry) string { return auditID(a.Seq) },
-	AppendOnly: true,
+	Name:    AuditTable,
+	ID:      func(a *AuditEntry) string { return auditID(a.Seq) },
+	Journal: true,
 }
 
-// Audit is the audit table, for reading with Get, List and Filter. Only
-// Update writes to it.
+// Audit is the audit table, a journal table: read it with ReadJournal.
+// Only Update writes to it.
 var Audit = auditTable

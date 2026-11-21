@@ -96,6 +96,26 @@ async function withButton(button, fn) {
   }
 }
 
+// stepUp signs in again so the next request runs on a fresh session
+// (spec §3a "Step-up"): the user touches their key for this action.
+async function stepUp(username) {
+  const begin = await api("/api/login/begin", { username });
+  const cred = await navigator.credentials.get({ publicKey: requestOptions(begin.publicKey) });
+  await api("/api/login/finish", { ceremony: begin.ceremony, credential: encodeAssertion(cred) });
+}
+
+// safeNext mirrors the server's check (web.go safeNext): one of this
+// site's pages as an absolute path. Control bytes, DEL and backslashes are
+// refused outright, since URL parsing drops or rewrites them ("/\t/x" is
+// "//x").
+const nextPaths = ["/home", "/device", "/ssh-approve", "/zp/authorize"];
+function safeNext(next) {
+  if (!next || !next.startsWith("/") || next.startsWith("//") || /[\u0000-\u001f\u007f\\]/.test(next)) return "/home";
+  const u = new URL(next, window.location.origin);
+  if (u.origin !== window.location.origin || !nextPaths.includes(u.pathname)) return "/home";
+  return next;
+}
+
 function supported() {
   if (!window.PublicKeyCredential) {
     status("This browser does not support security keys (WebAuthn).", true);
@@ -117,8 +137,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const cred = await navigator.credentials.get({ publicKey: requestOptions(begin.publicKey) });
         await api("/api/login/finish", { ceremony: begin.ceremony, credential: encodeAssertion(cred) });
         status("Signed in.");
-        const next = signin.dataset.next;
-        window.location.assign(next && next.startsWith("/") && !next.startsWith("//") ? next : "/home");
+        window.location.assign(safeNext(signin.dataset.next));
       });
     });
   }
@@ -169,8 +188,35 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  const keys = document.getElementById("keys");
+  if (keys) setUpKeys(keys);
+
   const device = document.getElementById("device");
-  if (device) {
+  const codeForm = document.getElementById("device-code");
+  if (device && codeForm) {
+    // The user types the code shown on the device (never taken from the
+    // link), then sees what it would enroll before approving.
+    codeForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      withButton(document.getElementById("lookup-button"), async () => {
+        status("");
+        const info = await api("/api/device/lookup", { code: document.getElementById("user-code").value });
+        device.dataset.code = info.code;
+        document.getElementById("enroll-code").textContent = info.code;
+        document.getElementById("enroll-name").textContent = info.name;
+        document.getElementById("enroll-tranche").textContent = info.tranche;
+        document.getElementById("enroll-system").textContent = info.system;
+        document.getElementById("enroll-remote").textContent = `${info.remote} at ${new Date(info.created).toLocaleString()}`;
+        const warn = document.getElementById("ip-warning");
+        warn.hidden = info.sameNetwork;
+        warn.textContent = info.sameNetwork ? "" :
+          `This request came from ${info.remote}, but your browser is connecting from ${info.browser}. ` +
+          "That is expected only if the device is on another network (a cloud server, for example). " +
+          "If you didn't just run subspace up on a device yourself, deny it.";
+        codeForm.hidden = true;
+        device.hidden = false;
+      });
+    });
     // Approving re-runs the sign-in ceremony first: the user touches their
     // key for this approval specifically (step-up).
     device.addEventListener("submit", (e) => {
@@ -183,7 +229,9 @@ document.addEventListener("DOMContentLoaded", () => {
         await api("/api/login/finish", { ceremony: begin.ceremony, credential: encodeAssertion(cred) });
         const res = await api("/api/device/approve", { code: device.dataset.code });
         device.querySelectorAll("button").forEach((b) => b.remove());
-        status(`Approved: ${res.node} is enrolled with address ${res.ip}. You can close this page.`);
+        status(res.ip
+          ? `Approved: ${res.node} is enrolled with address ${res.ip}. You can close this page.`
+          : `Approved: relay ${res.node} is enrolled (disabled until configured with hyperspace relay set). You can close this page.`);
         device.dataset.done = "1";
       });
     });
@@ -223,3 +271,68 @@ document.addEventListener("DOMContentLoaded", () => {
     );
   }
 });
+
+// Rename, reorder and remove on the account page. The controls are hidden
+// in the HTML and shown here, so without JavaScript there are no dead
+// buttons.
+function setUpKeys(table) {
+  const rows = () => Array.from(table.querySelectorAll("tbody tr[data-key-id]"));
+  table.querySelectorAll(".key-actions").forEach((el) => { el.hidden = false; });
+  const all = rows();
+  all.forEach((row, i) => {
+    const id = row.dataset.keyId;
+    const name = row.querySelector(".key-name");
+    const form = row.querySelector("form.rename");
+    const input = form.querySelector("input");
+    const up = row.querySelector(".key-up");
+    const down = row.querySelector(".key-down");
+    up.disabled = i === 0;
+    down.disabled = i === all.length - 1;
+
+    const editing = (on) => {
+      form.hidden = !on;
+      name.hidden = on;
+      if (on) input.focus();
+    };
+    row.querySelector(".key-rename").addEventListener("click", () => editing(form.hidden));
+    form.querySelector(".rename-cancel").addEventListener("click", () => editing(false));
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      withButton(form.querySelector("button[type=submit]"), async () => {
+        const res = await api("/api/keys/rename", { id, nickname: input.value.trim() });
+        name.textContent = res.label;
+        row.dataset.keyLabel = res.label;
+        editing(false);
+        status(`Renamed to ${res.label}.`);
+      });
+    });
+
+    const move = (button, delta) =>
+      withButton(button, async () => {
+        const ids = rows().map((r) => r.dataset.keyId);
+        const at = ids.indexOf(id);
+        [ids[at], ids[at + delta]] = [ids[at + delta], ids[at]];
+        await api("/api/keys/reorder", { ids });
+        window.location.reload();
+      });
+    up.addEventListener("click", () => move(up, -1));
+    down.addEventListener("click", () => move(down, 1));
+
+    const remove = row.querySelector(".key-remove");
+    remove.addEventListener("click", () => {
+      const label = row.dataset.keyLabel;
+      if (!window.confirm(`Remove ${label}? It will no longer be able to sign in. You will touch a security key to confirm.`)) return;
+      if (!supported()) return;
+      withButton(remove, async () => {
+        status("Touch your security key to confirm…");
+        await stepUp(table.dataset.username);
+        const res = await api("/api/keys/remove", { id });
+        if (res.signedOut) {
+          window.location.assign("/");
+          return;
+        }
+        window.location.reload();
+      });
+    });
+  });
+}

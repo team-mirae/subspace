@@ -67,3 +67,33 @@ func TestWithin(t *testing.T) {
 		t.Fatal("Within is wrong")
 	}
 }
+
+func TestRelayDomainAndHosts(t *testing.T) {
+	base := Deployment{ControlHost: "hyperspace.teammirae.dev", RPID: "hyperspace.teammirae.dev", MeshDomain: "subspace.teammirae.dev",
+		GateDomain: "zeropoint.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
+	ok := base
+	ok.RelayDomain = "relay.teammirae.dev"
+	if err := ok.Check(); err != nil {
+		t.Fatalf("relay.teammirae.dev: %v", err)
+	}
+	for _, bad := range []string{"relay.subspace.teammirae.dev", "teammirae.dev", "zeropoint.teammirae.dev", "x.zeropoint.teammirae.dev"} {
+		d := base
+		d.RelayDomain = bad
+		if d.Check() == nil {
+			t.Errorf("relay_domain %q accepted", bad)
+		}
+	}
+	for _, h := range []string{"aws.relay.teammirae.dev", "cafe24.relay.teammirae.dev", "13.125.31.171", "2001:db8::1"} {
+		if err := RelayHost(h, "relay.teammirae.dev"); err != nil {
+			t.Errorf("%s: %v", h, err)
+		}
+	}
+	for _, h := range []string{"relay.sjun.me", "public.sjun.me", "relay.teammirae.dev", "aws.relay.teammirae.dev.evil.com", "hyperspace.teammirae.dev", ""} {
+		if RelayHost(h, "relay.teammirae.dev") == nil {
+			t.Errorf("%q accepted as a relay host", h)
+		}
+	}
+	if RelayHost("aws.relay.teammirae.dev", "") == nil {
+		t.Error("a relay name accepted without relay_domain")
+	}
+}

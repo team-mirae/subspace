@@ -5,17 +5,21 @@
 // access, and proxies to the mesh target over ordinary sockets (the local
 // subspace daemon's tunnel).
 //
-// Rules per route: path-prefix allowlist (no paths = nothing served),
-// method allowlist (default GET, HEAD), body limit, per-client rate, a jail
-// for repeat offenders, and header hygiene (client-sent forwarding headers
-// and zeropoint headers/cookies are stripped; Forwarded and
-// Zeropoint-Client-IP are set from the accepted TCP connection). Access
-// modes: public, and user (a coordinator-signed assertion turned into a
-// short session). The mesh mode (device presence) fails closed until its
-// design decision is made (spec §3e open question).
+// Rules per route: canonical paths only, path-prefix allowlist (no paths =
+// nothing served), method allowlist (default GET, HEAD), body limit,
+// per-client rate, a jail for repeat offenders (a client is an IPv4 address
+// or an IPv6 /64), and header hygiene: Host must name the route; client-sent
+// forwarding headers, zeropoint headers and cookies, and any header whose
+// name contains "_" are stripped; Forwarded, X-Forwarded-* and
+// Zeropoint-Client-IP are set from the accepted TCP connection and the
+// route; upstream cookies are made host-only. Access modes: public, and user
+// (a coordinator-signed assertion turned into a short session). The mesh
+// mode (device presence) fails closed until its design decision is made
+// (spec §3e open question).
 package gate
 
 import (
+	"container/list"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -52,9 +56,11 @@ type Gate struct {
 	log    *slog.Logger
 	now    func() time.Time
 	secret []byte // session HMAC key (sessions don't survive restarts)
+	port   string // the public listener's port, the only one accepted in Host
 
 	mu      sync.RWMutex
 	cfg     *api.GateConfig
+	rev     api.RevokedSet    // revoked certificate serials, from cfg
 	routes  map[string]*route // by host
 	jtis    map[string]time.Time
 	limiter limiter
@@ -68,6 +74,10 @@ type route struct {
 	jail  jailSpec
 }
 
+// maxTracked bounds each client table (rate buckets, strikes, jail); the
+// least recently used entry is evicted beyond it.
+const maxTracked = 100000
+
 // New returns a gate that refuses everything until the first config.
 func New(source ConfigSource, log *slog.Logger) *Gate {
 	if log == nil {
@@ -75,9 +85,14 @@ func New(source ConfigSource, log *slog.Logger) *Gate {
 	}
 	sec := make([]byte, 32)
 	rand.Read(sec)
-	return &Gate{source: source, log: log, now: time.Now, secret: sec, routes: map[string]*route{}, jtis: map[string]time.Time{},
-		limiter: limiter{buckets: map[string]*bucket{}}, jail: jail{strikes: map[string][]time.Time{}, until: map[string]time.Time{}}}
+	return &Gate{source: source, log: log, now: time.Now, secret: sec, port: "443", routes: map[string]*route{}, jtis: map[string]time.Time{},
+		limiter: limiter{buckets: newLRU[*bucket](maxTracked)},
+		jail:    jail{strikes: newLRU[[]time.Time](maxTracked), until: newLRU[time.Time](maxTracked)}}
 }
+
+// SetPort sets the public listener's port (default 443). Call it before
+// serving. A Host header may carry this port; any other port is refused.
+func (g *Gate) SetPort(port string) { g.port = port }
 
 // Refresh fetches the configuration once.
 func (g *Gate) Refresh(ctx context.Context) error {
@@ -98,9 +113,16 @@ func (g *Gate) Refresh(ctx context.Context) error {
 		routes[strings.ToLower(r.Host)] = rt
 	}
 	g.mu.Lock()
-	g.cfg, g.routes = cfg, routes
+	g.cfg, g.routes, g.rev = cfg, routes, api.NewRevokedSet(cfg.RevokedSerials)
 	g.mu.Unlock()
 	return nil
+}
+
+// revoked returns the current revoked-certificate set.
+func (g *Gate) revoked() api.RevokedSet {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.rev
 }
 
 // Run refreshes every interval until ctx is done.
@@ -167,6 +189,9 @@ func (g *Gate) newProxy(rt *route, roots *x509.CertPool) *httputil.ReverseProxy 
 				if _, err := certs[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter}); err != nil {
 					return err
 				}
+				if g.revoked().Has(certs[0]) {
+					return errors.New("upstream certificate is revoked")
+				}
 				for _, n := range certs[0].DNSNames {
 					if n == rt.TargetFQDN || strings.HasSuffix(n, "."+rt.TargetFQDN) {
 						return nil
@@ -180,10 +205,16 @@ func (g *Gate) newProxy(rt *route, roots *x509.CertPool) *httputil.ReverseProxy 
 		Transport: tr,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
-			pr.Out.Host = pr.In.Host // keep the public name (apps derive origin from Host)
-			// ReverseProxy strips Forwarded/X-Forwarded-* before Rewrite;
-			// set ours (built by sanitize from the TCP peer) again.
-			pr.Out.Header.Set("Forwarded", pr.In.Header.Get("Forwarded"))
+			pr.Out.Host = rt.Host // the public name (apps derive origin from Host), never the client's spelling
+			// ReverseProxy has already removed Forwarded, X-Forwarded-* and
+			// any header the client named in Connection, so the trusted
+			// headers are set here, where the client can't strip them.
+			fi, _ := pr.In.Context().Value(fwdKey{}).(fwdInfo)
+			setTrusted(pr.Out.Header, rt.Host, fi)
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			hostOnlyCookies(resp.Header)
+			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			g.log.Info("upstream error", "route", rt.Host, "err", err)
@@ -197,6 +228,7 @@ func (g *Gate) newProxy(rt *route, roots *x509.CertPool) *httputil.ReverseProxy 
 const (
 	sessionCookie = "__Host-zp_session"
 	stateCookie   = "__Host-zp_state"
+	cookiePrefix  = "__Host-zp_"
 	callbackPath  = "/_zp/callback"
 )
 
@@ -208,17 +240,73 @@ func clientIP(r *http.Request) string {
 	return ap.Addr().Unmap().String()
 }
 
+// clientKey is what rate limits and the jail count against: the address for
+// IPv4, the /64 for IPv6 (one subscriber usually holds a whole /64).
+func clientKey(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	a = a.Unmap()
+	if a.Is6() {
+		p, _ := a.Prefix(64)
+		return p.String()
+	}
+	return a.String()
+}
+
+// hostName validates a Host header and returns the lowercased name. The
+// only port accepted is the gate's own; anything else that isn't a plain DNS
+// name is refused.
+func (g *Gate) hostName(h string) (string, bool) {
+	h = strings.ToLower(h)
+	if name, port, err := net.SplitHostPort(h); err == nil {
+		if port != g.port {
+			return "", false
+		}
+		h = name
+	}
+	if h == "" || len(h) > 253 {
+		return "", false
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.') {
+			return "", false
+		}
+	}
+	return h, true
+}
+
+// canonicalPath reports whether the request path is the one form every
+// upstream reads the same way: absolute, already clean (a trailing slash is
+// allowed), sent without unnecessary escapes (no RawPath, so no %2f), and
+// free of ';', '\', '%' (double encoding) and control bytes once decoded.
+func canonicalPath(u *url.URL) bool {
+	p := u.Path
+	if u.RawPath != "" || u.Opaque != "" || !strings.HasPrefix(p, "/") || strings.ContainsAny(p, ";\\%") || hasCtl(p) {
+		return false
+	}
+	c := path.Clean(p)
+	return p == c || p == c+"/"
+}
+
+func hasCtl(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f })
+}
+
 // ServeHTTP is the public handler.
 func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	host := strings.ToLower(r.Host)
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
+	w.Header().Set("Strict-Transport-Security", "max-age=63072000")
+	host, ok := g.hostName(r.Host)
+	if !ok {
+		http.Error(w, "bad host", http.StatusBadRequest)
+		return
 	}
 	g.mu.RLock()
 	cfg := g.cfg
 	rt := g.routes[host]
 	g.mu.RUnlock()
-	w.Header().Set("Strict-Transport-Security", "max-age=63072000")
 	if cfg == nil || g.now().After(cfg.LeaseExpires) {
 		http.Error(w, "gate configuration unavailable", http.StatusServiceUnavailable) // fail closed
 		return
@@ -232,12 +320,13 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	if g.jail.jailed(ip, g.now()) {
+	key := clientKey(ip)
+	if g.jail.jailed(key, g.now()) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if !g.limiter.allow(rt.ID+"|"+ip, rt.rate, g.now()) {
-		g.strike(rt, ip)
+	if !g.limiter.allow(rt.ID+"|"+key, rt.rate, g.now()) {
+		g.strike(rt, key)
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}
@@ -247,12 +336,17 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "route rule data unavailable", http.StatusForbidden)
 		return
 	}
+	if !canonicalPath(r.URL) {
+		g.strike(rt, key)
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
 	if r.URL.Path == callbackPath && rt.Access == "user" {
 		g.callback(w, r, rt)
 		return
 	}
 	if !pathAllowed(rt.Paths, r.URL.Path) || !methodAllowed(rt.Methods, r.Method) {
-		g.strike(rt, ip)
+		g.strike(rt, key)
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -273,17 +367,37 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if rt.BodyLimit > 0 {
 		r.Body = http.MaxBytesReader(w, r.Body, rt.BodyLimit)
 	}
-	sanitize(r, ip, user)
+	sanitize(r)
+	r = r.WithContext(context.WithValue(r.Context(), fwdKey{}, fwdInfo{ip: ip, user: user}))
 	rt.proxy.ServeHTTP(w, r)
 }
 
+// RedirectHandler answers plain HTTP: a redirect to HTTPS for the gate
+// domain and route names, 400 or 404 for anything else (so the port-80
+// listener is not an open redirect for arbitrary Host values).
+func (g *Gate) RedirectHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, ok := g.hostName(r.Host)
+		if !ok || !canonicalPath(r.URL) {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		g.mu.RLock()
+		cfg, rt := g.cfg, g.routes[host]
+		g.mu.RUnlock()
+		if rt == nil && (cfg == nil || host != cfg.GateDomain) {
+			http.NotFound(w, r)
+			return
+		}
+		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusMovedPermanently)
+	})
+}
+
+// pathAllowed checks a canonical path (see canonicalPath) against the
+// route's prefixes.
 func pathAllowed(prefixes []string, p string) bool {
-	clean := path.Clean("/" + p)
-	if strings.HasSuffix(p, "/") && clean != "/" {
-		clean += "/"
-	}
 	for _, pre := range prefixes {
-		if clean == pre || strings.HasPrefix(clean, strings.TrimSuffix(pre, "/")+"/") || pre == "/" {
+		if p == pre || strings.HasPrefix(p, strings.TrimSuffix(pre, "/")+"/") || pre == "/" {
 			return true
 		}
 	}
@@ -297,32 +411,79 @@ func methodAllowed(methods []string, m string) bool {
 	return slices.ContainsFunc(methods, func(x string) bool { return strings.EqualFold(x, m) })
 }
 
+type fwdKey struct{}
+
+// fwdInfo is what the trusted headers are built from: the accepted TCP
+// peer and the signed-in user, never anything the client sent.
+type fwdInfo struct{ ip, user string }
+
 // sanitize removes client-controlled forwarding and zeropoint headers and
-// cookies, then sets what the upstream may trust (only from zeropoint's
-// mesh address, which the destination filter guarantees).
-func sanitize(r *http.Request, ip, user string) {
+// cookies, and every header whose name contains "_" (CGI, WSGI and PHP fold
+// "_" and "-" together, so Zeropoint_User would read as Zeropoint-User).
+func sanitize(r *http.Request) {
 	for k := range r.Header {
 		lk := strings.ToLower(k)
-		if lk == "forwarded" || lk == "x-real-ip" || strings.HasPrefix(lk, "x-forwarded-") || strings.HasPrefix(lk, "zeropoint-") {
+		if strings.Contains(lk, "_") || lk == "forwarded" || lk == "x-real-ip" || strings.HasPrefix(lk, "x-forwarded-") || strings.HasPrefix(lk, "zeropoint-") {
 			r.Header.Del(k)
 		}
 	}
 	if cs := r.Cookies(); len(cs) > 0 {
 		r.Header.Del("Cookie")
 		for _, c := range cs {
-			if !strings.HasPrefix(c.Name, "__Host-zp_") {
+			if !strings.HasPrefix(c.Name, cookiePrefix) {
 				r.AddCookie(c)
 			}
 		}
 	}
-	fwdFor := ip
-	if strings.Contains(ip, ":") {
-		fwdFor = `"[` + ip + `]"`
+}
+
+// setTrusted sets what the upstream may trust (only from zeropoint's mesh
+// address, which the destination filter guarantees).
+func setTrusted(h http.Header, host string, fi fwdInfo) {
+	fwdFor := fi.ip
+	if strings.Contains(fi.ip, ":") {
+		fwdFor = `"[` + fi.ip + `]"`
 	}
-	r.Header.Set("Forwarded", "for="+fwdFor+";proto=https;host="+r.Host)
-	r.Header.Set("Zeropoint-Client-IP", ip)
-	if user != "" {
-		r.Header.Set("Zeropoint-User", user)
+	h.Set("Forwarded", "for="+fwdFor+";proto=https;host="+host)
+	h.Set("X-Forwarded-For", fi.ip)
+	h.Set("X-Forwarded-Host", host)
+	h.Set("X-Forwarded-Proto", "https")
+	h.Set("Zeropoint-Client-IP", fi.ip)
+	h.Del("Zeropoint-User")
+	if fi.user != "" {
+		h.Set("Zeropoint-User", fi.user)
+	}
+}
+
+// hostOnlyCookies drops the Domain attribute from upstream cookies, so a
+// route can set cookies only for its own host and never for the gate domain
+// (which every other route shares), and drops cookies in zeropoint's own
+// namespace.
+func hostOnlyCookies(h http.Header) {
+	in := h.Values("Set-Cookie")
+	if len(in) == 0 {
+		return
+	}
+	var out []string
+	for _, sc := range in {
+		parts := strings.Split(sc, ";")
+		name, _, _ := strings.Cut(parts[0], "=")
+		if strings.HasPrefix(strings.TrimSpace(name), cookiePrefix) {
+			continue
+		}
+		kept := parts[:1]
+		for _, a := range parts[1:] {
+			an, _, _ := strings.Cut(a, "=")
+			if strings.EqualFold(strings.TrimSpace(an), "domain") {
+				continue
+			}
+			kept = append(kept, a)
+		}
+		out = append(out, strings.Join(kept, ";"))
+	}
+	h.Del("Set-Cookie")
+	for _, v := range out {
+		h.Add("Set-Cookie", v)
 	}
 }
 
@@ -386,6 +547,23 @@ func (g *Gate) startSignIn(w http.ResponseWriter, r *http.Request, rt *route, cf
 	http.Redirect(w, r, u, http.StatusFound)
 }
 
+// safeReturn reports whether ret is a same-origin path to redirect to after
+// sign-in: it starts with a single "/", has no control bytes or backslashes
+// (browsers drop tabs and newlines and read "\" as "/", so "/\t/evil.com"
+// and "/\evil.com" become "//evil.com"), not even percent-encoded ones, and
+// parses as a path with no scheme or host.
+func safeReturn(ret string) bool {
+	if !strings.HasPrefix(ret, "/") || strings.HasPrefix(ret, "//") || strings.ContainsRune(ret, '\\') || hasCtl(ret) {
+		return false
+	}
+	dec, err := url.PathUnescape(ret)
+	if err != nil || strings.ContainsRune(dec, '\\') || hasCtl(dec) || strings.HasPrefix(dec, "//") {
+		return false
+	}
+	u, err := url.Parse(ret)
+	return err == nil && u.Scheme == "" && u.Host == "" && u.User == nil && u.Opaque == "" && strings.HasPrefix(u.Path, "/")
+}
+
 func (g *Gate) callback(w http.ResponseWriter, r *http.Request, rt *route) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -431,13 +609,62 @@ func (g *Gate) callback(w http.ResponseWriter, r *http.Request, rt *route) {
 		Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode, Expires: exp})
 	http.SetCookie(w, &http.Cookie{Name: stateCookie, Value: "", Path: "/", MaxAge: -1, Secure: true, HttpOnly: true})
 	ret := r.PostForm.Get("return")
-	if !strings.HasPrefix(ret, "/") || strings.HasPrefix(ret, "//") || strings.ContainsAny(ret, "\\\r\n") {
+	if !safeReturn(ret) {
 		ret = "/"
 	}
 	http.Redirect(w, r, ret, http.StatusSeeOther)
 }
 
 // ---- rate limiting and jail ----
+
+// lru is a bounded map that evicts the least recently used entry. Not safe
+// for concurrent use.
+type lru[V any] struct {
+	max int
+	ll  *list.List // front = most recent; values are *lruEntry[V]
+	m   map[string]*list.Element
+}
+
+type lruEntry[V any] struct {
+	key string
+	val V
+}
+
+func newLRU[V any](max int) *lru[V] {
+	return &lru[V]{max: max, ll: list.New(), m: map[string]*list.Element{}}
+}
+
+func (c *lru[V]) get(k string) (V, bool) {
+	if e, ok := c.m[k]; ok {
+		c.ll.MoveToFront(e)
+		return e.Value.(*lruEntry[V]).val, true
+	}
+	var zero V
+	return zero, false
+}
+
+func (c *lru[V]) put(k string, v V) {
+	if e, ok := c.m[k]; ok {
+		e.Value.(*lruEntry[V]).val = v
+		c.ll.MoveToFront(e)
+		return
+	}
+	c.m[k] = c.ll.PushFront(&lruEntry[V]{k, v})
+	for c.ll.Len() > c.max {
+		old := c.ll.Back()
+		c.ll.Remove(old)
+		delete(c.m, old.Value.(*lruEntry[V]).key)
+	}
+}
+
+func (c *lru[V]) del(k string) {
+	if e, ok := c.m[k]; ok {
+		c.ll.Remove(e)
+		delete(c.m, k)
+	}
+}
+
+func (c *lru[V]) len() int { return c.ll.Len() }
 
 type rateSpec struct {
 	per   float64 // tokens per second
@@ -468,19 +695,16 @@ type bucket struct {
 
 type limiter struct {
 	mu      sync.Mutex
-	buckets map[string]*bucket
+	buckets *lru[*bucket]
 }
 
 func (l *limiter) allow(key string, r rateSpec, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.buckets) > 100000 {
-		l.buckets = map[string]*bucket{}
-	}
-	b, ok := l.buckets[key]
+	b, ok := l.buckets.get(key)
 	if !ok {
 		b = &bucket{tokens: r.burst, last: now}
-		l.buckets[key] = b
+		l.buckets.put(key, b)
 	}
 	b.tokens = min(r.burst, b.tokens+now.Sub(b.last).Seconds()*r.per)
 	b.last = now
@@ -513,48 +737,52 @@ func parseJail(s string) (jailSpec, error) {
 
 type jail struct {
 	mu      sync.Mutex
-	strikes map[string][]time.Time
-	until   map[string]time.Time
+	strikes *lru[[]time.Time]
+	until   *lru[time.Time]
 }
 
-func (g *Gate) strike(rt *route, ip string) {
+// strike counts a violation against a client key (see clientKey).
+func (g *Gate) strike(rt *route, key string) {
 	now := g.now()
 	j := &g.jail
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if len(j.strikes) > 100000 {
-		j.strikes = map[string][]time.Time{}
-	}
-	l := append(j.strikes[ip], now)
+	l, _ := j.strikes.get(key)
+	l = append(l, now)
 	for len(l) > 0 && now.Sub(l[0]) > rt.jail.window {
 		l = l[1:]
 	}
-	j.strikes[ip] = l
-	if len(l) >= rt.jail.strikes {
-		j.until[ip] = now.Add(rt.jail.window)
-		delete(j.strikes, ip)
-		g.log.Warn("client jailed", "ip", ip, "route", rt.Host, "for", rt.jail.window)
+	if len(l) > rt.jail.strikes {
+		l = l[len(l)-rt.jail.strikes:]
 	}
+	if len(l) >= rt.jail.strikes {
+		j.until.put(key, now.Add(rt.jail.window))
+		j.strikes.del(key)
+		g.log.Warn("client jailed", "client", key, "route", rt.Host, "for", rt.jail.window)
+		return
+	}
+	j.strikes.put(key, l)
 }
 
-func (j *jail) jailed(ip string, now time.Time) bool {
+func (j *jail) jailed(key string, now time.Time) bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	u, ok := j.until[ip]
+	u, ok := j.until.get(key)
 	if ok && now.After(u) {
-		delete(j.until, ip)
+		j.until.del(key)
 		return false
 	}
 	return ok
 }
 
-// Jailed lists jailed clients and until when.
+// Jailed lists jailed clients (addresses or IPv6 /64s) and until when.
 func (g *Gate) Jailed() map[string]time.Time {
 	g.jail.mu.Lock()
 	defer g.jail.mu.Unlock()
 	out := map[string]time.Time{}
-	for k, v := range g.jail.until {
-		out[k] = v
+	for e := g.jail.until.ll.Front(); e != nil; e = e.Next() {
+		ent := e.Value.(*lruEntry[time.Time])
+		out[ent.key] = ent.val
 	}
 	return out
 }

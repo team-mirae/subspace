@@ -76,6 +76,11 @@ type Deployment struct {
 	MeshDomain  string         `json:"mesh_domain"`
 	MeshCIDR    []netip.Prefix `json:"mesh_cidr"`
 	GateDomain  string         `json:"gate_domain"`
+	// RelayDomain holds relays' public endpoint names
+	// (<relay>.<relay_domain>, docs/relay.md). Optional until relays are
+	// set up; when set it must sit outside mesh_domain and gate_domain and
+	// must not contain control_host.
+	RelayDomain string `json:"relay_domain,omitempty"`
 }
 
 // Check validates a deployment. There is no override for any rule.
@@ -115,7 +120,39 @@ func (d Deployment) Check() error {
 	if err := MeshCIDR(d.MeshCIDR); err != nil {
 		errs = append(errs, err)
 	}
+	if d.RelayDomain != "" {
+		if err := Domain(d.RelayDomain); err != nil {
+			errs = append(errs, fmt.Errorf("relay_domain: %w", err))
+		}
+		for _, z := range []struct{ name, v string }{{"mesh_domain", d.MeshDomain}, {"gate_domain", d.GateDomain}} {
+			if Within(d.RelayDomain, z.v) || Within(z.v, d.RelayDomain) {
+				errs = append(errs, fmt.Errorf("relay_domain %q and %s %q must not overlap", d.RelayDomain, z.name, z.v))
+			}
+		}
+		if Within(d.ControlHost, d.RelayDomain) {
+			errs = append(errs, fmt.Errorf("relay_domain %q must not contain control_host %q", d.RelayDomain, d.ControlHost))
+		}
+	}
 	return errors.Join(errs...)
+}
+
+// RelayHost checks a relay endpoint host: an IP literal, or a name strictly
+// under relayDomain. Nothing else, and no override: a relay name in another
+// zone (another registrar or DNS account) is refused (docs/relay.md).
+func RelayHost(host, relayDomain string) error {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
+	}
+	if relayDomain == "" {
+		return errors.New("relay names need relay_domain to be configured; use an IP literal or set relay_domain")
+	}
+	if err := Domain(host); err != nil {
+		return fmt.Errorf("relay endpoint %w", err)
+	}
+	if !Within(host, relayDomain) || strings.EqualFold(strings.TrimSuffix(host, "."), strings.TrimSuffix(relayDomain, ".")) {
+		return fmt.Errorf("relay endpoint %q is not under relay_domain %q", host, relayDomain)
+	}
+	return nil
 }
 
 // MeshCIDR checks the mesh address space: at least one IPv4 prefix and at

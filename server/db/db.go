@@ -47,7 +47,82 @@ var (
 	// they expire (node delete removes the node record, and with it the
 	// only other record of them).
 	RetiredCerts *store.Table[RetiredCertRow]
+	// DNSRecords are operator-defined mesh DNS names (hyperspace dns).
+	DNSRecords *store.Table[model.DNSRecord]
+	// DNSSettings holds the network-wide DNS settings (one row).
+	DNSSettings *store.Table[DNSSettingsRow]
 )
+
+// DNSSettingsRow is the network-wide DNS configuration. Without a row the
+// defaults apply (DefaultDNSUpstreams).
+type DNSSettingsRow struct {
+	ID string `json:"id"` // always DNSSettingsID
+	// Upstreams are the resolvers every node sends non-mesh queries to, in
+	// order, before falling back to its own; empty with Off set means nodes
+	// keep using their own resolvers only (and nothing takes over the
+	// system's DNS).
+	Upstreams []netip.AddrPort `json:"upstreams,omitempty"`
+	Off       bool             `json:"off,omitempty"`
+	Comment   string           `json:"comment,omitempty"`
+	UpdatedBy string           `json:"updated_by"`
+	UpdatedAt time.Time        `json:"updated_at"`
+}
+
+// DNSSettingsID is the id of the single DNS settings row.
+const DNSSettingsID = "dns"
+
+// MaxDNSUpstreams bounds the fallback resolver list.
+const MaxDNSUpstreams = 8
+
+// DefaultDNSUpstreams: Google Public DNS, then Cloudflare.
+var DefaultDNSUpstreams = []netip.AddrPort{
+	netip.MustParseAddrPort("8.8.8.8:53"), netip.MustParseAddrPort("8.8.4.4:53"),
+	netip.MustParseAddrPort("1.1.1.1:53"), netip.MustParseAddrPort("1.0.0.1:53"),
+}
+
+// DNSUpstreams returns the resolvers nodes should use before their own:
+// the configured list, the defaults if none is configured, or nil if
+// turned off.
+func DNSUpstreams(r store.Reader) []netip.AddrPort {
+	row, ok := store.Get(r, DNSSettings, DNSSettingsID)
+	switch {
+	case !ok:
+		return slices.Clone(DefaultDNSUpstreams)
+	case row.Off:
+		return nil
+	}
+	return slices.Clone(row.Upstreams)
+}
+
+func (r *DNSSettingsRow) validate() error {
+	if r.ID != DNSSettingsID {
+		return fmt.Errorf("dns settings id must be %q", DNSSettingsID)
+	}
+	if r.Off && len(r.Upstreams) > 0 {
+		return errors.New("dns upstreams are either off or a list, not both")
+	}
+	if !r.Off && len(r.Upstreams) == 0 {
+		return errors.New("dns upstreams: give at least one resolver, or turn them off")
+	}
+	if len(r.Upstreams) > MaxDNSUpstreams {
+		return fmt.Errorf("at most %d dns upstreams", MaxDNSUpstreams)
+	}
+	seen := map[netip.AddrPort]bool{}
+	for _, u := range r.Upstreams {
+		a := u.Addr()
+		if !u.IsValid() || u.Port() == 0 || a.Zone() != "" || a.IsUnspecified() || a.IsLoopback() || a.IsMulticast() || a.Is4In6() {
+			return fmt.Errorf("dns upstream %v is not usable", u)
+		}
+		if seen[u] {
+			return fmt.Errorf("dns upstream %v listed twice", u)
+		}
+		seen[u] = true
+	}
+	if len(r.Comment) > model.MaxDNSCommentBytes {
+		return fmt.Errorf("comment is longer than %d bytes", model.MaxDNSCommentBytes)
+	}
+	return nil
+}
 
 // RelayServiceUser owns every relay node (docs/relay.md). It is created on
 // demand, has no credentials, can never sign in and is never an admin.
@@ -409,6 +484,70 @@ func init() {
 		Name: "retiredcerts",
 		ID:   func(r *RetiredCertRow) string { return r.Serial },
 	})
+
+	DNSRecords = store.Define(s, &store.Table[model.DNSRecord]{
+		Name:     "dnsrecord",
+		ID:       func(r *model.DNSRecord) string { return r.Name },
+		Validate: (*model.DNSRecord).Validate,
+		Refs: []store.Ref[model.DNSRecord]{
+			{Name: "nodes", Table: "node", IDs: func(r *model.DNSRecord) []string { return r.Nodes }},
+			{Name: "tranches", Table: "tranche", IDs: func(r *model.DNSRecord) []string { return r.Tranches }},
+		},
+		Check: checkDNSRecord,
+	})
+
+	DNSSettings = store.Define(s, &store.Table[DNSSettingsRow]{
+		Name:     "dnssettings",
+		ID:       func(r *DNSSettingsRow) string { return r.ID },
+		Validate: (*DNSSettingsRow).validate,
+	})
+}
+
+// checkDNSRecord places a record: strictly under mesh_domain, not a name the
+// mesh already uses (a node's FQDN, a tranche zone, the coordinator's mesh
+// TLS name), literal addresses outside mesh_cidr (mesh targets are nodes,
+// so the answer follows the node's address), and nodes that have a mesh
+// address (not relays).
+func checkDNSRecord(r store.Reader, _, new *model.DNSRecord) error {
+	d, err := deployment(r)
+	if err != nil {
+		return err
+	}
+	if new.Name == d.MeshDomain || !validate.Within(new.Name, d.MeshDomain) {
+		return fmt.Errorf("dns name %q must be under the mesh domain %s", new.Name, d.MeshDomain)
+	}
+	if new.Name == "hyperspace."+d.MeshDomain {
+		return fmt.Errorf("dns name %q is the coordinator's mesh TLS name", new.Name)
+	}
+	tranches := map[string]model.Tranche{}
+	for _, t := range store.List(r, Tranches) {
+		tranches[t.ID] = t
+		if new.Name == t.Name+"."+d.MeshDomain {
+			return fmt.Errorf("dns name %q is tranche %s's zone", new.Name, t.Name)
+		}
+	}
+	for _, n := range store.List(r, Nodes) {
+		if t, ok := tranches[n.TrancheID]; ok && new.Name == n.Name+"."+t.Name+"."+d.MeshDomain {
+			return fmt.Errorf("dns name %q is node %s's name", new.Name, n.Name)
+		}
+	}
+	for _, a := range new.Addrs {
+		for _, p := range d.MeshCIDR {
+			if p.Contains(a.Unmap()) {
+				return fmt.Errorf("dns address %v is inside the mesh range %v: name the node instead", a, p)
+			}
+		}
+	}
+	for _, id := range new.Nodes {
+		n, ok := store.Get(r, Nodes, id)
+		if !ok {
+			continue // reported as a foreign-key error
+		}
+		if !n.MeshIP4.IsValid() {
+			return fmt.Errorf("node %s has no mesh address (relays can't be dns targets)", n.Name)
+		}
+	}
+	return nil
 }
 
 // isRelayServiceUser reports whether a user id is svc-relay.
@@ -537,6 +676,13 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 	t, ok := store.Get(r, Tranches, new.TrancheID)
 	if !ok {
 		return nil // reported as a foreign-key error
+	}
+	if old == nil || old.Name != new.Name || old.TrancheID != new.TrancheID {
+		if d, err := deployment(r); err == nil {
+			if _, taken := store.Get(r, DNSRecords, new.Name+"."+t.Name+"."+d.MeshDomain); taken {
+				return fmt.Errorf("a dns record named %s.%s.%s exists; delete it or pick another node name", new.Name, t.Name, d.MeshDomain)
+			}
+		}
 	}
 	if t.Relay {
 		// Relays are not mesh peers: no mesh address (docs/relay.md).

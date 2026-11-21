@@ -181,13 +181,15 @@ type session struct {
 	static *pqpsk.Static
 	key    []byte // pinned coordinator Ed25519 key
 
-	dns         *meshdns.Server
-	dnsHook     oshook.DNSHook
-	dnsKey      string // domain + search domains last installed
-	dnsErr      string // last install error ("" when installed)
-	dnsSaid     string // last error logged at warn level (log each distinct error once)
-	dnsDropSaid string // last set of dropped search domains logged
-	dnsRedo     int    // times the installed config was found overwritten and re-applied
+	dns            *meshdns.Server
+	dnsHook        oshook.DNSHook
+	dnsKey         string // what the last installed map asked for (dnsWant)
+	dnsAll         bool   // the stub takes all of the system's queries
+	dnsCaptureSaid string // last capture-listener error logged
+	dnsErr         string // last install error ("" when installed)
+	dnsSaid        string // last error logged at warn level (log each distinct error once)
+	dnsDropSaid    string // last set of dropped search domains logged
+	dnsRedo        int    // times the installed config was found overwritten and re-applied
 
 	rel   *relaynet.Manager
 	paths *relaynet.Paths
@@ -298,6 +300,9 @@ func (d *Daemon) newSession() (*session, error) {
 	}
 	// Mesh DNS is best effort: the tunnel works without it.
 	s.dnsHook = oshook.NewDNSHook(d.cfg.StateDir)
+	if err := s.dnsHook.Recover(); err != nil {
+		d.log.Warn("restoring the system's DNS settings left by an earlier run", "err", err)
+	}
 	if srv, err := meshdns.Listen(s.dnsHook.Listen(), d.log); err != nil {
 		d.log.Warn("mesh DNS unavailable", "listen", s.dnsHook.Listen(), "err", err)
 	} else {
@@ -457,6 +462,40 @@ func (s *session) syncLoop(ctx context.Context) {
 	}
 }
 
+// dnsWant identifies the DNS installation a map asks for, so an unchanged
+// map doesn't reinstall.
+func (s *session) dnsWant(m *api.NetMap) string {
+	domain, search := s.dnsDomains(m)
+	return fmt.Sprint(domain, search, m.DNSUpstreams)
+}
+
+// installDNS installs the DNS hook for a map. With network-wide fallback
+// resolvers in the map the stub takes all of the system's queries: it
+// tries those resolvers in order, then the system's own. If the stub can't
+// listen where that needs (macOS: 127.0.0.1:53), the system's DNS is left
+// alone and only the mesh domain comes to the stub. Caller holds s.mu.
+func (s *session) installDNS(m *api.NetMap) error {
+	domain, search := s.dnsDomains(m)
+	all := len(m.DNSUpstreams) > 0
+	if a := s.dnsHook.CaptureListen(); all && a.IsValid() && !s.dns.Listening(a) {
+		if err := s.dns.AddListener(a); err != nil {
+			if msg := err.Error(); msg != s.dnsCaptureSaid {
+				s.d.log.Warn("mesh DNS can't take the system's DNS; leaving it as it is", "listen", a, "err", err)
+				s.dnsCaptureSaid = msg
+			}
+			all = false
+		}
+	}
+	if all {
+		s.dns.SetFallback(m.DNSUpstreams)
+	} else {
+		s.dns.SetFallback(nil)
+	}
+	s.dnsAll = all
+	s.dns.SetUpstreamSource(s.dnsHook.Upstreams)
+	return s.dnsHook.Install(s.dp.Interface(), domain, search, all)
+}
+
 // dnsDomains returns the map's mesh and search domains, cleaned for the
 // DNS hook; search domains it had to drop are logged once per map.
 func (s *session) dnsDomains(m *api.NetMap) (string, []string) {
@@ -581,10 +620,8 @@ func (s *session) apply(m *api.NetMap) {
 	s.pq.SetPeers(pqPeers)
 	if s.dns != nil && m.MeshDomain != "" {
 		s.dns.Update(m)
-		domain, search := s.dnsDomains(m)
-		key := domain + " " + strings.Join(search, " ")
-		if key != s.dnsKey {
-			if err := s.dnsHook.Install(s.dp.Interface(), domain, search); err != nil {
+		if key := s.dnsWant(m); key != s.dnsKey {
+			if err := s.installDNS(m); err != nil {
 				if err.Error() != s.dnsSaid {
 					s.d.log.Warn("installing the DNS hook", "method", s.dnsHook.Name(), "err", err)
 					s.dnsSaid = err.Error()
@@ -594,7 +631,6 @@ func (s *session) apply(m *api.NetMap) {
 				s.dnsErr = err.Error()
 			} else {
 				s.dnsKey, s.dnsErr, s.dnsSaid = key, "", ""
-				s.dns.SetUpstreams(s.dnsHook.Upstreams())
 			}
 		}
 	}
@@ -980,6 +1016,11 @@ type Status struct {
 	KeyExpires  time.Time `json:"key_expires,omitzero"`
 	DNS         string    `json:"dns,omitempty"`
 	DNSMethod   string    `json:"dns_method,omitempty"`
+	// DNSAll: the stub takes all of the system's queries, sending non-mesh
+	// ones to DNSFallback in order, then to DNSOwn (the system's own).
+	DNSAll      bool      `json:"dns_all,omitempty"`
+	DNSFallback []string  `json:"dns_fallback,omitempty"`
+	DNSOwn      []string  `json:"dns_own,omitempty"`
 	DNSError    string    `json:"dns_error,omitempty"`       // the hook isn't installed: why
 	DNSRedone   int       `json:"dns_overwritten,omitempty"` // times another program overwrote it
 	SSHServer   sshd.Info `json:"ssh_server"`
@@ -1048,6 +1089,15 @@ func (d *Daemon) statusLocked() Status {
 		st.DNS = s.dnsHook.Name() + " -> " + s.dns.Addr().String()
 	}
 	st.DNSMethod = s.dnsHook.Name()
+	if s.dns != nil && s.dnsAll && s.netmap != nil {
+		st.DNSAll = true
+		for _, u := range s.netmap.DNSUpstreams {
+			st.DNSFallback = append(st.DNSFallback, u.String())
+		}
+		for _, u := range s.dnsHook.Upstreams() {
+			st.DNSOwn = append(st.DNSOwn, u.String())
+		}
+	}
 	stats := s.dp.Stats()
 	st.Relays = s.rel.States()
 	if s.sock != nil {
@@ -1382,12 +1432,10 @@ func (s *session) checkDNS(settling bool) {
 	}
 	s.dnsKey = "" // the next apply installs again
 	if m := s.netmap; m != nil && m.MeshDomain != "" {
-		domain, search := s.dnsDomains(m)
-		if err := s.dnsHook.Install(s.dp.Interface(), domain, search); err != nil {
+		if err := s.installDNS(m); err != nil {
 			s.dnsErr = err.Error()
 		} else {
-			s.dnsKey, s.dnsErr = domain+" "+strings.Join(search, " "), ""
-			s.dns.SetUpstreams(s.dnsHook.Upstreams())
+			s.dnsKey, s.dnsErr = s.dnsWant(m), ""
 		}
 	}
 }

@@ -673,3 +673,73 @@ func (r *Relay) Validate() error {
 	}
 	return noDuplicates("serves", r.Serves)
 }
+
+// DNSRecord is an operator-defined mesh DNS name (hyperspace dns set). It
+// answers A/AAAA queries on every node that receives it in its network map.
+// Targets are nodes (by id: the answer follows the node's current mesh
+// address) and/or literal addresses outside the mesh range.
+type DNSRecord struct {
+	Name     string       `json:"name"`            // FQDN under mesh_domain, lowercase, no trailing dot; the row id
+	Nodes    []string     `json:"nodes,omitempty"` // node ids
+	Addrs    []netip.Addr `json:"addrs,omitempty"` // literal A/AAAA answers, outside mesh_cidr
+	Tranches []string     `json:"tranches,omitempty"`
+	// Tranches limits which nodes receive the record (tranche ids); empty
+	// means every node that may see it (see coord's map building).
+	Comment   string    `json:"comment,omitempty"` // why it exists
+	CreatedBy string    `json:"created_by"`        // store actor, e.g. "host:root"
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedBy string    `json:"updated_by"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// DNS record limits.
+const (
+	MaxDNSTargets      = 16
+	MaxDNSCommentBytes = 500
+)
+
+// Validate checks the record on its own; placement under mesh_domain and
+// collisions are checked with the store (db).
+func (r *DNSRecord) Validate() error {
+	if r.Name != strings.ToLower(r.Name) || strings.HasSuffix(r.Name, ".") {
+		return fmt.Errorf("dns name %q must be lowercase without a trailing dot", r.Name)
+	}
+	if err := validate.Domain(r.Name); err != nil {
+		return fmt.Errorf("dns %w", err)
+	}
+	n := len(r.Nodes) + len(r.Addrs)
+	if n == 0 {
+		return errors.New("a dns record needs at least one target (a node or an address)")
+	}
+	if n > MaxDNSTargets {
+		return fmt.Errorf("a dns record has at most %d targets", MaxDNSTargets)
+	}
+	seen := map[netip.Addr]bool{}
+	for _, a := range r.Addrs {
+		if !a.IsValid() || a.Zone() != "" || a.IsUnspecified() || a.IsMulticast() {
+			return fmt.Errorf("dns address %v is not usable", a)
+		}
+		if a.Is4In6() {
+			return fmt.Errorf("dns address %v: write IPv4 addresses as IPv4", a)
+		}
+		if seen[a] {
+			return fmt.Errorf("dns address %v listed twice", a)
+		}
+		seen[a] = true
+	}
+	if slices.Contains(r.Nodes, "") || len(slices.Compact(slices.Sorted(slices.Values(r.Nodes)))) != len(r.Nodes) {
+		return errors.New("dns record nodes must be distinct and non-empty")
+	}
+	if len(r.Comment) > MaxDNSCommentBytes {
+		return fmt.Errorf("dns comment is longer than %d bytes", MaxDNSCommentBytes)
+	}
+	for _, c := range r.Comment {
+		if unicode.IsControl(c) {
+			return errors.New("dns comment must not contain control characters")
+		}
+	}
+	if r.CreatedBy == "" || r.CreatedAt.IsZero() || r.UpdatedBy == "" || r.UpdatedAt.IsZero() {
+		return errors.New("a dns record needs created_by/at and updated_by/at")
+	}
+	return nil
+}

@@ -274,6 +274,8 @@ func Snapshot(r store.Reader, now time.Time) *policy.Snapshot {
 	s.Groups = store.List(r, db.Groups)
 	s.Pinholes = store.List(r, db.Pinholes)
 	s.Routes = store.List(r, db.Routes)
+	s.DNSRecords = store.List(r, db.DNSRecords)
+	s.DNSUpstreams = db.DNSUpstreams(r)
 	for _, c := range store.List(r, db.RetiredCerts) {
 		s.RetiredCerts = append(s.RetiredCerts, model.IssuedCert{Serial: c.Serial, NotAfter: c.NotAfter})
 	}

@@ -4,9 +4,11 @@
 // tools (docs/spec.md §1, §1a): mesh DNS routing and trust-store
 // installation. Each tool runs with a fixed argument list and no shell.
 //
-//	DNS    macOS: /etc/resolver/<mesh_domain>
-//	       Linux with systemd-resolved: resolvectl per-link DNS + routing domain
-//	       Linux otherwise: a managed block in /etc/resolv.conf
+//	DNS    macOS: /etc/resolver/<mesh_domain>; for all queries, the network
+//	       services' DNS servers (networksetup), saved and restored
+//	       Linux with systemd-resolved: resolvectl per-link DNS + routing
+//	       domain (~. for all queries)
+//	       Linux otherwise: a managed block in /etc/resolv.conf (always all)
 //	Trust  macOS: security add-trusted-cert (System keychain)
 //	       Debian: update-ca-certificates; Amazon Linux/RHEL: update-ca-trust;
 //	       Arch: trust anchor
@@ -23,6 +25,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/team-mirae/subspace/core/validate"
 )
@@ -141,12 +144,23 @@ type DNSHook interface {
 	Name() string
 	// Listen is where the stub must listen for this method.
 	Listen() netip.AddrPort
-	// Install points the mesh domain (and search domains) at the stub.
-	Install(iface, domain string, search []string) error
-	// Upstreams are the resolvers non-mesh queries should go to.
+	// Install points the mesh domain (and search domains) at the stub, and
+	// with all every other query too (the coordinator set network-wide
+	// fallback resolvers); without all it undoes an earlier all.
+	Install(iface, domain string, search []string, all bool) error
+	// CaptureListen is where the stub must also listen before Install with
+	// all (the zero value: Listen suffices).
+	CaptureListen() netip.AddrPort
+	// Upstreams are the system's own resolvers, for non-mesh queries the
+	// fallbacks didn't answer (nil when the stub only gets the mesh domain).
 	Upstreams() []netip.AddrPort
 	// Remove undoes Install.
 	Remove() error
+	// Recover undoes what a previous daemon process installed and didn't
+	// remove (it crashed): left in place, the system's DNS would point at
+	// a stub that isn't running, and the new process couldn't even look
+	// up the coordinator to get a map.
+	Recover() error
 	// Intact reports whether what Install set is still in place (another
 	// program, e.g. NetworkManager or dhcpcd, may rewrite resolv.conf).
 	Intact() bool
@@ -156,7 +170,7 @@ type DNSHook interface {
 func NewDNSHook(stateDir string) DNSHook {
 	switch {
 	case runtime.GOOS == "darwin":
-		return checked{&resolverDir{}}
+		return checked{&resolverDir{state: stateDir + "/macos-dns.json"}}
 	case resolvedActive():
 		return checked{&resolved{}}
 	default:
@@ -171,11 +185,11 @@ func NewDNSHook(stateDir string) DNSHook {
 // reach them.
 type checked struct{ DNSHook }
 
-func (c checked) Install(iface, domain string, search []string) error {
+func (c checked) Install(iface, domain string, search []string, all bool) error {
 	if err := checkDomains(domain, search); err != nil {
 		return err
 	}
-	return c.DNSHook.Install(iface, domain, search)
+	return c.DNSHook.Install(iface, domain, search, all)
 }
 
 // CleanDomains prepares the coordinator's DNS settings for a hook. DNS
@@ -261,54 +275,112 @@ func ResolvedAvailable() bool {
 	return err == nil && runtime.GOOS == "linux"
 }
 
-// macOS: /etc/resolver/<domain>.
-type resolverDir struct{ domain string }
+// macOS: /etc/resolver/<domain> for the mesh domain; for all queries also
+// the network services' DNS servers (darwin_dns.go).
+type resolverDir struct {
+	domain string
+	state  string // saved DNS settings while all queries are taken
+	cache  upstreamCache
+}
 
 func (r *resolverDir) Name() string { return "macOS /etc/resolver" }
 func (r *resolverDir) Listen() netip.AddrPort {
 	return netip.MustParseAddrPort("127.0.0.1:53530")
 }
-func (r *resolverDir) Upstreams() []netip.AddrPort { return nil } // only the mesh domain comes here
 
-func (r *resolverDir) Install(_ string, domain string, _ []string) error {
+// CaptureListen: network services' DNS servers take no port, so the stub
+// also answers on 127.0.0.1:53.
+func (r *resolverDir) CaptureListen() netip.AddrPort { return netip.MustParseAddrPort("127.0.0.1:53") }
+
+func (r *resolverDir) Upstreams() []netip.AddrPort {
+	if !fileExists(r.state) {
+		return nil // only the mesh domain comes here
+	}
+	return r.cache.get(func() []netip.AddrPort { return macOwnResolvers(r.state) })
+}
+
+func (r *resolverDir) Install(_ string, domain string, _ []string, all bool) error {
 	if err := os.MkdirAll("/etc/resolver", 0o755); err != nil {
 		return err
 	}
 	r.domain = domain
 	body := "# Managed by subspace. Removed when the tunnel goes down.\nnameserver 127.0.0.1\nport 53530\ntimeout 2\n"
-	return os.WriteFile("/etc/resolver/"+domain, []byte(body), 0o644)
+	if err := os.WriteFile("/etc/resolver/"+domain, []byte(body), 0o644); err != nil {
+		return err
+	}
+	if all {
+		return macTakeDNS(r.state)
+	}
+	return macRestoreDNS(r.state) // also cleans up after a crash while taken
 }
 
-func (r *resolverDir) Intact() bool { return true }
+func (r *resolverDir) Intact() bool {
+	return !fileExists(r.state) || r.cache.check(func() bool { return macDNSTaken(r.state) })
+}
+
+func (r *resolverDir) Recover() error { return macRestoreDNS(r.state) }
 
 func (r *resolverDir) Remove() error {
-	if r.domain == "" {
-		return nil
+	err := macRestoreDNS(r.state)
+	if r.domain != "" {
+		if rerr := os.Remove("/etc/resolver/" + r.domain); err == nil {
+			err = rerr
+		}
 	}
-	return os.Remove("/etc/resolver/" + r.domain)
+	return err
 }
 
-// Linux with systemd-resolved: per-link DNS on the mesh interface.
-type resolved struct{ iface string }
+func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
 
-func (r *resolved) Name() string                { return "systemd-resolved (resolvectl)" }
-func (r *resolved) Listen() netip.AddrPort      { return netip.MustParseAddrPort("127.0.0.1:53530") }
-func (r *resolved) Upstreams() []netip.AddrPort { return nil }
+// Linux with systemd-resolved: per-link DNS on the mesh interface. For all
+// queries the link also gets the routing domain "~." and the default route,
+// so resolved sends everything to the stub.
+type resolved struct {
+	iface string
+	all   bool
+	cache upstreamCache
+}
 
-func (r *resolved) Install(iface, domain string, search []string) error {
-	r.iface = iface
+func (r *resolved) Name() string                  { return "systemd-resolved (resolvectl)" }
+func (r *resolved) Listen() netip.AddrPort        { return netip.MustParseAddrPort("127.0.0.1:53530") }
+func (r *resolved) CaptureListen() netip.AddrPort { return netip.AddrPort{} }
+
+// Upstreams, for all queries: the servers resolved itself uses on the
+// other links (its uplink resolv.conf), not the stub.
+func (r *resolved) Upstreams() []netip.AddrPort {
+	if !r.all {
+		return nil
+	}
+	return r.cache.get(func() []netip.AddrPort {
+		b, err := os.ReadFile("/run/systemd/resolve/resolv.conf")
+		if err != nil {
+			return nil
+		}
+		return nameservers(b)
+	})
+}
+
+func (r *resolved) Install(iface, domain string, search []string, all bool) error {
+	r.iface, r.all = iface, all
 	if err := run("resolvectl", "dns", iface, "127.0.0.1:53530"); err != nil {
 		return err
 	}
-	args := []string{"domain", iface, "~" + domain}
+	args := []string{"domain", iface}
+	if all {
+		args = append(args, "~.")
+	}
+	args = append(args, "~"+domain)
 	args = append(args, search...)
 	if err := run("resolvectl", args...); err != nil {
 		return err
 	}
-	return run("resolvectl", "default-route", iface, "false")
+	return run("resolvectl", "default-route", iface, fmt.Sprint(all))
 }
 
 func (r *resolved) Intact() bool { return true }
+
+// Recover: per-link settings go away with the old interface.
+func (r *resolved) Recover() error { return nil }
 
 func (r *resolved) Remove() error {
 	if r.iface == "" {
@@ -325,16 +397,24 @@ func (r *resolved) Remove() error {
 // resolved may regenerate; Intact notices and the daemon re-applies.
 type resolvConf struct {
 	backup    string // the original contents
+	mu        sync.Mutex
 	upstreams []netip.AddrPort
 }
 
 const resolvMarker = "# Managed by subspace"
 
-func (r *resolvConf) Name() string                { return "/etc/resolv.conf (managed block)" }
-func (r *resolvConf) Listen() netip.AddrPort      { return netip.MustParseAddrPort("127.77.0.53:53") }
-func (r *resolvConf) Upstreams() []netip.AddrPort { return r.upstreams }
+func (r *resolvConf) Name() string           { return "/etc/resolv.conf (managed block)" }
+func (r *resolvConf) Listen() netip.AddrPort { return netip.MustParseAddrPort("127.77.0.53:53") }
+func (r *resolvConf) Upstreams() []netip.AddrPort {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.upstreams
+}
 
-func (r *resolvConf) Install(_ string, _ string, search []string) error {
+// CaptureListen: resolv.conf already sends every query to the stub.
+func (r *resolvConf) CaptureListen() netip.AddrPort { return netip.AddrPort{} }
+
+func (r *resolvConf) Install(_ string, _ string, search []string, _ bool) error {
 	cur, err := os.ReadFile("/etc/resolv.conf")
 	if err != nil {
 		return err
@@ -349,7 +429,7 @@ func (r *resolvConf) Install(_ string, _ string, search []string) error {
 	}
 	var out bytes.Buffer
 	fmt.Fprintf(&out, "%s (restored on subspace down; original in %s)\nnameserver 127.77.0.53\n", resolvMarker, r.backup)
-	r.upstreams = nil
+	var upstreams []netip.AddrPort
 	var searchLine []string
 	searchLine = append(searchLine, search...)
 	sc := bufio.NewScanner(bytes.NewReader(orig))
@@ -362,7 +442,7 @@ func (r *resolvConf) Install(_ string, _ string, search []string) error {
 		case "nameserver":
 			if len(f) > 1 {
 				if a, err := netip.ParseAddr(f[1]); err == nil && a.String() != "127.77.0.53" {
-					r.upstreams = append(r.upstreams, netip.AddrPortFrom(a, 53))
+					upstreams = append(upstreams, netip.AddrPortFrom(a, 53))
 				}
 			}
 		case "search", "domain":
@@ -374,8 +454,13 @@ func (r *resolvConf) Install(_ string, _ string, search []string) error {
 	if len(searchLine) > 0 {
 		out.WriteString("search " + strings.Join(searchLine, " ") + "\n")
 	}
+	r.mu.Lock()
+	r.upstreams = upstreams
+	r.mu.Unlock()
 	return os.WriteFile("/etc/resolv.conf", out.Bytes(), 0o644)
 }
+
+func (r *resolvConf) Recover() error { return r.Remove() }
 
 func (r *resolvConf) Intact() bool {
 	b, err := os.ReadFile("/etc/resolv.conf")

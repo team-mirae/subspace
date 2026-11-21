@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/client/daemon"
+	"github.com/team-mirae/subspace/client/sshd"
 	"github.com/team-mirae/subspace/client/state"
 	"github.com/team-mirae/subspace/core"
 )
@@ -25,16 +26,21 @@ import (
 func usage() {
 	fmt.Fprint(os.Stderr, `usage: subspace <command> [flags]
 
-  up --server URL --tranche NAME [--name NAME]   enroll (first time) and bring the tunnel up
+  up --server URL --tranche NAME [--name NAME]   (root) enroll (first time) and bring the tunnel up
+  up                                             bring an enrolled node's tunnel back up
   down                                           take the tunnel down (stay enrolled)
   status [--json]                                node, tranche, datapath, map, errors
   peers                                          peers with handshake and PQ PSK state
-  logout                                         leave the mesh and discard keys
-  cert issue <name> [--out DIR]                  service cert for <name>.<node>.<tranche>.<mesh>
+  logout                                         (root) leave the mesh and discard keys
+  cert issue <name> [--out DIR]                  (root) service cert for <name>.<node>.<tranche>.<mesh>
   trust install|uninstall                        (root) trust the mesh root CA system-wide
   doctor                                         check the platform, datapath, DNS, firewalls, clock
-  ssh [user@]node [ssh args]                     log in with a 5-minute certificate (no TOFU)
-  ssh setup-host [--mesh-only]                   (root) host certificate + trust the tranche user CA
+  ssh [-l user] [user@]node [ssh args]          log in with a 5-minute certificate (no TOFU)
+  ssh server on|off|status                       the built-in mesh sshd (on by default; on/off need root)
+  ssh setup-host [--mesh-only]                   (root) use the system sshd instead (edits its config)
+  evict-ssh [-n]                                 (root) end every ssh session that came in over the mesh (-n: list only)
+  ping [ping options] node                       show the path to a peer and ping its mesh address
+  update [--check] [--force]                     (root) install the coordinator's signed release and reconnect
   daemon                                         run the daemon in the foreground
   install / uninstall                            (root) install the system service
   version
@@ -71,6 +77,12 @@ func main() {
 		err = cmdDoctor(args)
 	case "ssh":
 		err = cmdSSH(args)
+	case "evict-ssh":
+		err = cmdEvictSSH(args)
+	case "ping":
+		err = cmdPing(args)
+	case "update":
+		err = cmdUpdate(args)
 	case "install":
 		err = cmdInstall(args)
 	case "uninstall":
@@ -90,6 +102,9 @@ func cmdDaemon(args []string) error {
 	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
 	port := fs.Uint("port", 0, "WireGuard UDP port (default 41820; PQ exchange on port+1)")
 	userspace := fs.Bool("userspace", false, "use the userspace datapath even if kernel WireGuard is available")
+	kernel := fs.Bool("kernel", false, "Linux: keep kernel WireGuard even behind NAT (no hole punching once relayed)")
+	gateSocket := fs.String("gate-socket", daemon.DefaultGateSocket, "socket that answers only zeropoint's route fetch (empty: none)")
+	gateGroup := fs.String("gate-group", daemon.DefaultGateGroup, "group allowed on the gate socket (root only if it doesn't exist)")
 	verbose := fs.Bool("v", false, "debug logging")
 	fs.Parse(args)
 	level := slog.LevelInfo
@@ -97,7 +112,11 @@ func cmdDaemon(args []string) error {
 		level = slog.LevelDebug
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
-	d, err := daemon.New(daemon.Config{StateDir: *dir, Socket: *socket, Port: uint16(*port), ForceUserspace: *userspace, Log: log})
+	if *userspace && *kernel {
+		return errors.New("-userspace and -kernel exclude each other")
+	}
+	d, err := daemon.New(daemon.Config{StateDir: *dir, Socket: *socket, Port: uint16(*port), ForceUserspace: *userspace, ForceKernel: *kernel, Log: log,
+		GateSocket: *gateSocket, GateGroup: *gateGroup})
 	if err != nil {
 		return err
 	}
@@ -136,6 +155,9 @@ func cmdUp(args []string) error {
 	if st.Enroll != nil {
 		fmt.Printf("To enroll this device, open:\n\n  %s\n\nsign in with your security key, and check the code matches:\n\n  %s\n\nWaiting for approval (until %s)...\n",
 			st.Enroll.VerificationURL, st.Enroll.UserCode, st.Enroll.ExpiresAt.Local().Format("15:04"))
+		if st.Enroll.Fingerprint != "" {
+			fmt.Printf("The approval page must show the same coordinator fingerprint:\n\n  %s\n\n", st.Enroll.Fingerprint)
+		}
 		for st.Enroll != nil && !st.Enrolled {
 			time.Sleep(2 * time.Second)
 			if st, err = call(*socket, daemon.Request{Cmd: "status"}); err != nil {
@@ -213,6 +235,7 @@ func printStatus(st daemon.Status) {
 			}
 		}
 		fmt.Printf("%d peers, %d with a live session\n", len(st.Peers), up)
+		fmt.Println(sshServerLine(st.SSHServer))
 		if st.Quarantined {
 			fmt.Println("QUARANTINED: only the coordinator is reachable")
 		}
@@ -224,14 +247,57 @@ func printStatus(st daemon.Status) {
 
 func printPeers(st daemon.Status) {
 	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "PEER\tTRANCHE\tADDRESS\tYOU MAY OPEN\tENDPOINT\tHANDSHAKE\tPQ PSK\tRX/TX")
+	fmt.Fprintln(tw, "PEER\tTRANCHE\tADDRESS\tYOU MAY OPEN\tPATH\tENDPOINT\tHANDSHAKE\tPQ PSK\tRX/TX")
 	for _, p := range st.Peers {
 		mayOpen := "replies only"
 		if p.MayOpen {
 			mayOpen = p.Ports
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n", p.Name, p.Tranche, p.MeshIP, mayOpen, p.Endpoint,
-			ago(p.LastHandshake), ago(p.PQEstablished), p.RxBytes, p.TxBytes)
+		path := p.Path
+		if p.Relay != "" && p.Path == "relay" {
+			path = "relay:" + p.Relay
+		}
+		pq := ago(p.PQEstablished)
+		if p.PQFailed {
+			pq = "failed closed"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n", p.Name, p.Tranche, p.MeshIP, mayOpen, path, p.Endpoint,
+			ago(p.LastHandshake), pq, p.RxBytes, p.TxBytes)
 	}
 	tw.Flush()
+	for _, r := range st.Relays {
+		state := "registered"
+		switch {
+		case !r.Registered:
+			state = "not registered"
+		case !r.ExhaustedUntil.IsZero():
+			state = "daily cap reached, resumes " + r.ExhaustedUntil.Local().Format(time.DateTime)
+		case !r.UDP:
+			state += " (TLS only)"
+		}
+		line := fmt.Sprintf("relay %s (priority %d): %s", r.Name, r.Priority, state)
+		if r.RTT > 0 {
+			line += fmt.Sprintf(", rtt %v", r.RTT.Round(time.Millisecond))
+		}
+		if r.Error != "" && !r.Registered {
+			line += ": " + r.Error
+		}
+		fmt.Println(line)
+	}
+	if st.NAT != "" {
+		fmt.Printf("NAT: %s %v\n", st.NAT, st.Mapped)
+	}
+}
+
+func sshServerLine(in sshd.Info) string {
+	switch in.State {
+	case "running":
+		return fmt.Sprintf("ssh server on %s port %d (host certificate until %s)", in.Binary, in.Port, in.CertUntil.Local().Format(time.DateOnly))
+	case "off":
+		return "ssh server off (subspace ssh server on)"
+	}
+	if in.Error != "" {
+		return fmt.Sprintf("ssh server %s: %s", in.State, in.Error)
+	}
+	return "ssh server " + in.State
 }

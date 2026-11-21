@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/team-mirae/subspace/client/daemon"
@@ -124,10 +125,45 @@ func cmdDoctor(args []string) error {
 		if time.Until(st.MapLease) < 0 {
 			bad("network map lease expired: no coordinator contact")
 		}
-		if st.DNS != "" {
+		switch {
+		case st.DNSError != "":
+			bad("mesh DNS not installed (%s): %s", st.DNSMethod, st.DNSError)
+		case st.DNS != "":
 			ok("mesh DNS: %s", st.DNS)
-		} else {
+		default:
 			warn("mesh DNS not running")
+		}
+		if st.DNSRedone > 0 {
+			warn("another program overwrote the mesh DNS configuration %d time(s); it was re-applied", st.DNSRedone)
+		}
+		if strings.HasPrefix(st.DNSMethod, "/etc/resolv.conf") && oshook.ResolvedAvailable() {
+			warn("systemd-resolved is installed but not in use; for mesh DNS nothing can overwrite: systemctl enable --now systemd-resolved && ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf")
+		}
+		if msg := unitOutdated(); msg != "" {
+			warn("%s", msg)
+		}
+		if st.NAT != "" {
+			ok("NAT: %s %v", st.NAT, st.Mapped)
+		}
+		for _, r := range st.Relays {
+			switch {
+			case !r.Registered:
+				bad("relay %s (priority %d): not registered: %s", r.Name, r.Priority, r.Error)
+			case !r.ExhaustedUntil.IsZero():
+				warn("relay %s (priority %d): daily cap reached, resumes %s", r.Name, r.Priority, r.ExhaustedUntil.Local().Format(time.DateTime))
+			case !r.UDP:
+				warn("relay %s (priority %d): registered, TLS only (UDP to the relay doesn't work from here)", r.Name, r.Priority)
+			default:
+				ok("relay %s (priority %d): registered, rtt %v", r.Name, r.Priority, r.RTT.Round(time.Millisecond))
+			}
+		}
+		switch in := st.SSHServer; {
+		case in.State == "running" && time.Until(in.CertUntil) < 3*24*time.Hour:
+			warn("%s; host certificate renewal is overdue", sshServerLine(in))
+		case in.State == "running", in.State == "off":
+			ok("%s", sshServerLine(in))
+		default:
+			bad("%s", sshServerLine(in))
 		}
 	}
 
@@ -145,6 +181,9 @@ func cmdDoctor(args []string) error {
 		}
 		if sup.NFTables {
 			ok("nf_tables available")
+		} else if sup.WireGuard && os.Geteuid() != 0 && errors.Is(sup.NFTablesErr, syscall.EPERM) {
+			// Reading nf_tables needs CAP_NET_ADMIN; not a fault of the host.
+			warn("nf_tables not checked: needs root (sudo subspace doctor)")
 		} else if sup.WireGuard {
 			bad("nf_tables unavailable (%v): the kernel datapath can't enforce policy", sup.NFTablesErr)
 		}

@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package netlink
+
+import (
+	"encoding/binary"
+	"errors"
+	"net/netip"
+	"syscall"
+)
+
+// ctnetlink (linux/netfilter/nfnetlink_conntrack.h).
+const (
+	nfnlSubsysCTNetlink = 1
+	ipctnlMsgCtGet      = 1
+	ipctnlMsgCtDelete   = 2
+
+	ctaTupleOrig = 1
+	ctaID        = 12
+	ctaZone      = 18
+
+	ctaTupleIP    = 1
+	ctaTupleProto = 2
+
+	ctaIPv4Src = 1
+	ctaIPv4Dst = 2
+	ctaIPv6Src = 3
+	ctaIPv6Dst = 4
+
+	ctaProtoNum        = 1
+	ctaProtoSrcPort    = 2
+	ctaProtoDstPort    = 3
+	ctaProtoICMPID     = 4
+	ctaProtoICMPType   = 5
+	ctaProtoICMPv6ID   = 7
+	ctaProtoICMPv6Type = 8
+)
+
+// Flow is a conntrack entry's original-direction tuple: Src opened the
+// connection to Dst. For ICMP the echo identifier stands in for both
+// ports.
+type Flow struct {
+	Proto    uint8
+	Src, Dst netip.AddrPort
+	ICMPType uint8
+}
+
+// ctEntry is one dumped entry with what a delete needs.
+type ctEntry struct {
+	family uint8
+	flow   Flow
+	orig   []byte // CTA_TUPLE_ORIG payload, echoed back on delete
+	id     []byte // CTA_ID
+	zone   []byte // CTA_ZONE, if any
+}
+
+// parseCtEntry decodes one IPCTNL_MSG_CT_NEW message from a dump.
+func parseCtEntry(data []byte) (ctEntry, bool) {
+	var e ctEntry
+	if len(data) < nfgenHdrLen {
+		return e, false
+	}
+	e.family = data[0]
+	am, err := attrMap(data[nfgenHdrLen:])
+	if err != nil {
+		return e, false
+	}
+	e.orig, e.id, e.zone = am[ctaTupleOrig], am[ctaID], am[ctaZone]
+	if e.orig == nil {
+		return e, false
+	}
+	tm, err := attrMap(e.orig)
+	if err != nil {
+		return e, false
+	}
+	im, err := attrMap(tm[ctaTupleIP])
+	if err != nil {
+		return e, false
+	}
+	pm, err := attrMap(tm[ctaTupleProto])
+	if err != nil {
+		return e, false
+	}
+	var src, dst netip.Addr
+	switch {
+	case len(im[ctaIPv4Src]) == 4 && len(im[ctaIPv4Dst]) == 4:
+		src, dst = netip.AddrFrom4([4]byte(im[ctaIPv4Src])), netip.AddrFrom4([4]byte(im[ctaIPv4Dst]))
+	case len(im[ctaIPv6Src]) == 16 && len(im[ctaIPv6Dst]) == 16:
+		src, dst = netip.AddrFrom16([16]byte(im[ctaIPv6Src])), netip.AddrFrom16([16]byte(im[ctaIPv6Dst]))
+	default:
+		return e, false
+	}
+	e.flow.Proto = getU8(pm, ctaProtoNum)
+	be16 := func(t uint16) uint16 {
+		if v := pm[t]; len(v) >= 2 {
+			return binary.BigEndian.Uint16(v)
+		}
+		return 0
+	}
+	var sport, dport uint16
+	switch e.flow.Proto {
+	case ProtoICMP:
+		sport, e.flow.ICMPType = be16(ctaProtoICMPID), getU8(pm, ctaProtoICMPType)
+		dport = sport
+	case ProtoICMPv6:
+		sport, e.flow.ICMPType = be16(ctaProtoICMPv6ID), getU8(pm, ctaProtoICMPv6Type)
+		dport = sport
+	default:
+		sport, dport = be16(ctaProtoSrcPort), be16(ctaProtoDstPort)
+	}
+	e.flow.Src, e.flow.Dst = netip.AddrPortFrom(src, sport), netip.AddrPortFrom(dst, dport)
+	return e, true
+}
+
+// ctDeleteRequest deletes exactly the dumped entry (tuple, zone and id).
+func ctDeleteRequest(e ctEntry) request {
+	enc := encoder{b: nfgenHeader(e.family, 0)}
+	n := enc.nest(ctaTupleOrig)
+	enc.raw(e.orig)
+	enc.end(n)
+	if e.zone != nil {
+		enc.attr(ctaZone, e.zone)
+	}
+	if e.id != nil {
+		enc.attr(ctaID, e.id)
+	}
+	return request{typ: nfnlSubsysCTNetlink<<8 | ipctnlMsgCtDelete, data: enc.b, op: "delete conntrack entry"}
+}
+
+// DeleteConntrack deletes the conntrack entries (all families, the
+// current network namespace) whose original tuple match selects, and
+// returns how many it deleted. Entries that vanish meanwhile are skipped.
+func (c *Client) DeleteConntrack(match func(Flow) bool) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.sock(protoNetfilter)
+	if err != nil {
+		return 0, err
+	}
+	ms, err := s.dump(request{typ: nfnlSubsysCTNetlink<<8 | ipctnlMsgCtGet, data: nfgenHeader(familyUnspec, 0), op: "dump conntrack"})
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, m := range ms {
+		e, ok := parseCtEntry(m.data)
+		if !ok || !match(e.flow) {
+			continue
+		}
+		if _, err := s.do(ctDeleteRequest(e)); err != nil {
+			if errors.Is(err, syscall.ENOENT) {
+				continue
+			}
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}

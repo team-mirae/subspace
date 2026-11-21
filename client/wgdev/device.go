@@ -56,10 +56,14 @@ type PeerStats struct {
 // Device is a running userspace WireGuard interface.
 type Device struct {
 	local  *wireguard.Local
-	conn   *net.UDPConn
+	conn   PacketConn
 	tun    TUN
 	log    *slog.Logger
 	filter Filter
+
+	loadMu    sync.Mutex
+	loadStart time.Time
+	loadCount int
 
 	mu      sync.RWMutex
 	peers   map[wireguard.PublicKey]*peer
@@ -94,13 +98,33 @@ type peer struct {
 	rx, tx             uint64
 }
 
+// PacketConn is the device's datagram socket. A plain *net.UDPConn works;
+// client/magicsock wraps one to add relayed paths, which appear to the
+// device as ordinary endpoints (so WireGuard roaming moves a peer between
+// direct and relayed paths without touching sessions).
+type PacketConn interface {
+	ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error)
+	WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error)
+	LocalAddr() net.Addr
+	Close() error
+}
+
 // New starts a device bound to a UDP listen address, reading from tun.
 func New(priv wireguard.PrivateKey, listen netip.AddrPort, tun TUN, filter Filter, log *slog.Logger) (*Device, error) {
-	l, err := wireguard.NewLocal(priv)
+	conn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(listen))
 	if err != nil {
 		return nil, err
 	}
-	conn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(listen))
+	d, err := NewWithConn(priv, conn, tun, filter, log)
+	if err != nil {
+		conn.Close()
+	}
+	return d, err
+}
+
+// NewWithConn starts a device on an existing socket.
+func NewWithConn(priv wireguard.PrivateKey, conn PacketConn, tun TUN, filter Filter, log *slog.Logger) (*Device, error) {
+	l, err := wireguard.NewLocal(priv)
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +182,10 @@ func (d *Device) SetPeers(cfgs []PeerConfig) {
 	}
 	for k, p := range d.peers {
 		if !keep[k] {
+			// Drop session state now rather than leaving it to the GC.
+			p.mu.Lock()
+			p.current, p.previous, p.next, p.queue = nil, nil, nil, nil
+			p.mu.Unlock()
 			delete(d.peers, k)
 			for idx, q := range d.byIndex {
 				if q == p {
@@ -404,7 +432,18 @@ func (d *Device) peerByIndex(idx uint32) *peer {
 }
 
 func (d *Device) handleInitiation(msg []byte, src netip.AddrPort) {
-	if ok, _ := d.local.CheckMACs(msg, nil, false); !ok {
+	// Under load (a burst of initiations, e.g. a flood from spoofed
+	// sources), demand a valid mac2: answer with a cookie reply bound to the
+	// source address instead of doing the handshake's DH work.
+	srcb := cookieSource(src)
+	ok, needCookie := d.local.CheckMACs(msg, srcb, d.underLoad())
+	if needCookie {
+		if reply, err := d.local.CreateCookieReply(msg, srcb); err == nil {
+			d.conn.WriteToUDPAddrPort(reply, src)
+		}
+		return
+	}
+	if !ok {
 		return
 	}
 	var found *peer
@@ -635,4 +674,28 @@ func trimPacket(p []byte) ([]byte, bool) {
 		return p[:n], true
 	}
 	return nil, false
+}
+
+// Load detection for cookie replies: more than loadThreshold initiations
+// within loadWindow means under load.
+const (
+	loadWindow    = time.Second
+	loadThreshold = 64
+)
+
+func (d *Device) underLoad() bool {
+	d.loadMu.Lock()
+	defer d.loadMu.Unlock()
+	now := time.Now()
+	if now.Sub(d.loadStart) > loadWindow {
+		d.loadStart, d.loadCount = now, 0
+	}
+	d.loadCount++
+	return d.loadCount > loadThreshold
+}
+
+// cookieSource is the address bytes a cookie is bound to (IP, then port).
+func cookieSource(src netip.AddrPort) []byte {
+	a := src.Addr().Unmap().As16()
+	return append(a[:], byte(src.Port()>>8), byte(src.Port()))
 }

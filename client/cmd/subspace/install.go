@@ -32,7 +32,12 @@ AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 LimitCORE=0
 ProtectHome=true
 ProtectSystem=full
-ReadWritePaths=/var/lib/subspace /run /var/run
+# systemd creates /var/lib/subspace (0700) before start.
+StateDirectory=subspace
+StateDirectoryMode=0700
+# /etc/resolv.conf: the direct DNS method (hosts without systemd-resolved);
+# "-" because it may not exist.
+ReadWritePaths=/run /var/run -/etc/resolv.conf
 
 [Install]
 WantedBy=multi-user.target
@@ -60,9 +65,16 @@ func run(name string, args ...string) error {
 	return nil
 }
 
-func cmdInstall([]string) error {
+func cmdInstall(args []string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("install needs root (sudo subspace install)")
+	}
+	if len(args) == 1 && args[0] == "--refresh-unit" { // used by subspace update
+		changed, err := refreshUnit()
+		if changed {
+			fmt.Println("refreshed")
+		}
+		return err
 	}
 	self, err := os.Executable()
 	if err != nil {
@@ -126,4 +138,37 @@ func cmdUninstall([]string) error {
 	os.Remove("/var/run/subspace.sock")
 	fmt.Println("Removed the service (interface, routes and filter go with the daemon). State and the binary are kept; delete /var/lib/subspace (Linux) or /var/db/subspace (macOS) to discard the node's keys.")
 	return nil
+}
+
+// refreshUnit rewrites the systemd unit if it differs from this binary's,
+// so an update also brings unit fixes. It reports whether it changed it
+// (the service then needs a real restart to apply the new sandbox).
+func refreshUnit() (bool, error) {
+	if runtime.GOOS != "linux" {
+		return false, nil
+	}
+	cur, err := os.ReadFile(systemdUnit)
+	if err != nil {
+		return false, nil // not installed as a unit (container, manual)
+	}
+	if string(cur) == unitText {
+		return false, nil
+	}
+	if err := os.WriteFile(systemdUnit, []byte(unitText), 0o644); err != nil {
+		return false, err
+	}
+	return true, run("systemctl", "daemon-reload")
+}
+
+// unitOutdated describes an installed unit that differs from this
+// binary's ("" if current or not installed).
+func unitOutdated() string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	cur, err := os.ReadFile(systemdUnit)
+	if err != nil || string(cur) == unitText {
+		return ""
+	}
+	return "the installed service unit is older than this version: sudo subspace install (or the next sudo subspace update) refreshes it"
 }

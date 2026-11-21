@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/user"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/client/daemon"
+	"github.com/team-mirae/subspace/client/sshd"
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/sshcert"
 )
@@ -27,23 +29,14 @@ func cmdSSH(args []string) error {
 	if len(args) > 0 && args[0] == "setup-host" {
 		return cmdSSHSetupHost(args[1:])
 	}
-	socket := daemon.DefaultSocket
-	var rest []string
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--socket" && i+1 < len(args) {
-			socket, i = args[i+1], i+1
-			continue
-		}
-		rest = append(rest, args[i])
+	if len(args) > 0 && args[0] == "server" {
+		return cmdSSHServer(args[1:])
 	}
-	if len(rest) == 0 {
-		return errors.New("usage: subspace ssh [user@]node [ssh arguments...]")
+	inv, err := parseSSHArgs(args)
+	if err != nil {
+		return err
 	}
-	target, sshArgs := rest[0], rest[1:]
-	login := ""
-	if u, h, ok := strings.Cut(target, "@"); ok {
-		login, target = u, h
-	}
+	socket, target, login := inv.socket, inv.target, inv.login
 	if login == "" {
 		if u, err := user.Current(); err == nil {
 			login = u.Username
@@ -87,6 +80,16 @@ func cmdSSH(args []string) error {
 		time.Sleep(2 * time.Second)
 	}
 
+	// The coordinator's answer goes into ssh's command line: accept only a
+	// mesh peer's address and a plain host name.
+	st, err := call(socket, daemon.Request{Cmd: "status"})
+	if err != nil {
+		return err
+	}
+	if err := checkSSHTarget(resp, st.Peers); err != nil {
+		return err
+	}
+
 	dir, err := os.MkdirTemp("", "subspace-ssh-")
 	if err != nil {
 		return err
@@ -111,27 +114,7 @@ func cmdSSH(args []string) error {
 	if err != nil {
 		return errors.New("ssh not found (subspace uses the system OpenSSH client)")
 	}
-	argv := []string{"ssh",
-		"-i", keyFile, "-o", "CertificateFile=" + keyFile + "-cert.pub", "-o", "IdentitiesOnly=yes",
-		"-o", "UserKnownHostsFile=" + kh, "-o", "GlobalKnownHostsFile=/dev/null",
-		"-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=" + resp.FQDN,
-		"-o", "UpdateHostKeys=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
-		"-l", login}
-	// Leading "-" arguments are ssh options; the rest is the remote command.
-	i := 0
-	for i < len(sshArgs) && strings.HasPrefix(sshArgs[i], "-") && sshArgs[i] != "--" {
-		argv = append(argv, sshArgs[i])
-		if len(sshArgs[i]) == 2 && strings.ContainsAny(sshArgs[i][1:], "oLRDJpFiEcmlbBeIQSWw") && i+1 < len(sshArgs) {
-			i++
-			argv = append(argv, sshArgs[i])
-		}
-		i++
-	}
-	if i < len(sshArgs) && sshArgs[i] == "--" {
-		i++
-	}
-	argv = append(argv, resp.Address)
-	argv = append(argv, sshArgs[i:]...)
+	argv := sshArgv(keyFile, kh, login, resp, inv)
 	// Run ssh as a child (not exec) so the temporary key is removed after.
 	cmd := exec.Command(sshPath, argv[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -147,10 +130,64 @@ func cmdSSH(args []string) error {
 	return err
 }
 
-const sshdDropIn = "/etc/ssh/sshd_config.d/50-subspace.conf"
+// checkSSHTarget checks the coordinator-supplied parts of the ssh command
+// line: the address must be an IP literal that is the mesh address of a
+// peer in the current map (so it can't be an option, a host name, or a
+// host outside the mesh), and the FQDN a plain DNS name.
+func checkSSHTarget(resp *api.SSHCertResponse, peers []daemon.PeerInfo) error {
+	ip, err := netip.ParseAddr(resp.Address)
+	if err != nil || ip.Zone() != "" || ip.String() != resp.Address {
+		return fmt.Errorf("coordinator returned a bad target address %q", resp.Address)
+	}
+	if !sshd.ValidFQDN(resp.FQDN) {
+		return fmt.Errorf("coordinator returned a bad target name %q", resp.FQDN)
+	}
+	for _, p := range peers {
+		if p.MeshIP == resp.Address {
+			return nil
+		}
+	}
+	return fmt.Errorf("target address %s is not a mesh peer of this node (try again once the network map has the target)", resp.Address)
+}
+
+// Client keepalive: a probe every 20 s, and the session is given up after
+// 30 minutes without an answer (a sleeping laptop resumes inside that).
+const (
+	sshAliveInterval = 20
+	sshAliveCount    = 90
+)
+
+// sshArgv builds the ssh command line. The destination comes after "--",
+// so nothing the coordinator returns can be read as an option.
+func sshArgv(keyFile, kh, login string, resp *api.SSHCertResponse, inv sshInvocation) []string {
+	argv := []string{"ssh",
+		"-i", keyFile, "-o", "CertificateFile=" + keyFile + "-cert.pub", "-o", "IdentitiesOnly=yes",
+		"-o", "UserKnownHostsFile=" + kh, "-o", "GlobalKnownHostsFile=/dev/null",
+		"-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=" + resp.FQDN,
+		"-o", "UpdateHostKeys=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
+		"-l", login}
+	if resp.Port != 0 {
+		argv = append(argv, "-p", fmt.Sprint(resp.Port)) // the target's built-in mesh sshd
+	}
+	argv = append(argv, inv.sshOpts...)
+	// Keepalives keep the WireGuard session and any NAT or firewall state
+	// on the path warm while the session sits idle (a backgrounded terminal),
+	// and give a path that broke time to recover: ssh gives up only after
+	// sshAliveCount unanswered probes. ssh takes the first value it sees, so
+	// these come after the caller's options and the caller's -o wins.
+	argv = append(argv, "-o", fmt.Sprintf("ServerAliveInterval=%d", sshAliveInterval),
+		"-o", fmt.Sprintf("ServerAliveCountMax=%d", sshAliveCount))
+	argv = append(argv, "--", resp.Address)
+	return append(argv, inv.command...)
+}
+
+const sshdDropIn = sshd.SystemDropIn
 
 // cmdSSHSetupHost gets a host certificate for this machine's sshd and makes
-// sshd trust only this tranche's user CA for certificate logins.
+// sshd trust only this tranche's user CA for certificate logins, and only
+// certificates issued for this host (principal <login>@<fqdn>). Hosts set up
+// by an older version accept plain-login certificates until it is re-run
+// (the daemon reports them, and the coordinator adds the plain login).
 func cmdSSHSetupHost(args []string) error {
 	fs := flag.NewFlagSet("ssh setup-host", flag.ExitOnError)
 	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
@@ -180,6 +217,17 @@ func cmdSSHSetupHost(args []string) error {
 		return err
 	}
 	conf := fmt.Sprintf("# Managed by subspace (subspace ssh setup-host)\nHostCertificate %s\nTrustedUserCAKeys %s\n", certFile, caFile)
+	// Target binding: accept only certificates issued for this host
+	// (principal <login>@<fqdn>). Older coordinators send no FQDN and
+	// issue plain-login certificates; re-run setup-host after upgrading it.
+	if fqdn := r.SSHHost.FQDN; fqdn != "" {
+		if !sshd.ValidFQDN(fqdn) {
+			return fmt.Errorf("coordinator returned a bad host name %q", fqdn)
+		}
+		conf += strings.Join(sshd.PrincipalsDirectives(fqdn), "\n") + "\n"
+	} else {
+		fmt.Fprintln(os.Stderr, "warning: the coordinator predates target-bound SSH certificates; re-run setup-host after it is upgraded")
+	}
 	if *meshOnly {
 		st, err := call(*socket, daemon.Request{Cmd: "status"})
 		if err != nil || st.MeshIP == "" {
@@ -204,4 +252,154 @@ func cmdSSHSetupHost(args []string) error {
 	}
 	fmt.Printf("sshd now presents a host certificate (valid until %s) and trusts this tranche's user CA.\nRe-run before then to renew.\n", r.SSHHost.ValidBefore.Local().Format(time.DateOnly))
 	return nil
+}
+
+// cmdSSHServer turns the built-in mesh sshd on or off, or shows it.
+func cmdSSHServer(args []string) error {
+	sock, op := daemon.DefaultSocket, ""
+	for i := 0; i < len(args); i++ { // --socket may come before or after on|off
+		switch a := args[i]; {
+		case (a == "-socket" || a == "--socket") && i+1 < len(args):
+			sock, i = args[i+1], i+1
+		case op == "" && !strings.HasPrefix(a, "-"):
+			op = a
+		default:
+			return errors.New("usage: subspace ssh server on|off|status [--socket PATH]")
+		}
+	}
+	socket := &sock
+	st, err := call(*socket, daemon.Request{Cmd: "sshserver", Name: op})
+	if err != nil {
+		return err
+	}
+	// The daemon applies the change within a moment; show the settled state.
+	settled := func() bool {
+		switch op {
+		case "on":
+			return !st.Running || st.SSHServer.State == "running" || st.SSHServer.Error != ""
+		case "off":
+			return st.SSHServer.Port == 0
+		}
+		return true
+	}
+	if !settled() {
+		for i := 0; i < 40 && !settled(); i++ {
+			time.Sleep(250 * time.Millisecond)
+			if st, err = call(*socket, daemon.Request{Cmd: "status"}); err != nil {
+				return err
+			}
+		}
+	}
+	fmt.Println(sshServerLine(st.SSHServer))
+	return nil
+}
+
+// sshInvocation is a parsed `subspace ssh` command line.
+type sshInvocation struct {
+	socket  string
+	login   string // "" means the local username
+	target  string
+	sshOpts []string // passed to ssh before the address
+	command []string // the remote command
+}
+
+// sshValueOpts are ssh's options that take a value (ssh(1)).
+const sshValueOpts = "BbcDEeFIiJLlmOoPpQRSWw"
+
+// parseSSHArgs parses
+//
+//	subspace ssh [options] [user@]node [options] [--] [command...]
+//
+// The login comes from user@node, -l USER (-lUSER) or --user USER
+// (--user=USER), before or after the node; the certificate is issued for
+// it. Other ssh options pass through; --socket is ours.
+func parseSSHArgs(args []string) (sshInvocation, error) {
+	inv := sshInvocation{socket: daemon.DefaultSocket}
+	setLogin := func(u string) error {
+		if u == "" {
+			return errors.New("empty user name")
+		}
+		if inv.login != "" && inv.login != u {
+			return fmt.Errorf("two different users given (%s and %s)", inv.login, u)
+		}
+		inv.login = u
+		return nil
+	}
+	usage := errors.New("usage: subspace ssh [-l user] [user@]node [ssh options] [--] [command...]")
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		next := func() (string, error) {
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("%s needs a value", a)
+			}
+			i++
+			return args[i], nil
+		}
+		switch {
+		case a == "--":
+			i++
+			if inv.target == "" {
+				if i >= len(args) {
+					return inv, usage
+				}
+				inv.target = args[i]
+				i++
+			}
+			inv.command = args[i:]
+			i = len(args)
+			continue
+		case a == "--socket" || a == "-socket":
+			v, err := next()
+			if err != nil {
+				return inv, err
+			}
+			inv.socket = v
+		case a == "--user" || a == "-l":
+			v, err := next()
+			if err != nil {
+				return inv, err
+			}
+			if err := setLogin(v); err != nil {
+				return inv, err
+			}
+		case strings.HasPrefix(a, "--user="):
+			if err := setLogin(strings.TrimPrefix(a, "--user=")); err != nil {
+				return inv, err
+			}
+		case strings.HasPrefix(a, "-l") && len(a) > 2:
+			if err := setLogin(a[2:]); err != nil {
+				return inv, err
+			}
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			inv.sshOpts = append(inv.sshOpts, a)
+			if len(a) == 2 && strings.ContainsRune(sshValueOpts, rune(a[1])) {
+				v, err := next()
+				if err != nil {
+					return inv, err
+				}
+				inv.sshOpts = append(inv.sshOpts, v)
+			}
+		case inv.target == "":
+			inv.target = a
+		default: // first non-option after the node: the remote command
+			inv.command = args[i:]
+			i = len(args)
+			continue
+		}
+		i++
+	}
+	if inv.target == "" {
+		return inv, usage
+	}
+	if u, h, ok := strings.Cut(inv.target, "@"); ok {
+		if err := setLogin(u); err != nil {
+			return inv, err
+		}
+		inv.target = h
+	}
+	if inv.target == "" {
+		return inv, usage
+	}
+	return inv, nil
 }

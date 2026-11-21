@@ -5,12 +5,20 @@
 //
 //   - a root CA (ECDSA P-256, 10 years), itself name-constrained to the mesh
 //     domain, so even a user who trusts it in a browser can only be shown
-//     mesh names; its key is unsealed only while signing intermediates;
+//     mesh names; its key is unsealed only while signing intermediates and
+//     the coordinator's own mesh TLS certificate;
+//   - the coordinator's mesh TLS certificate (hyperspace.<mesh_domain>,
+//     30 days, signed by the root, key held only in memory): enrolled nodes
+//     and relays authenticate the node API with it instead of the public
+//     web PKI (core/api.PinnedCoordinatorTLS);
 //   - one intermediate per tranche (90 days, rotated ~30 days before
 //     expiry), name-constrained to <tranche>.<mesh_domain>;
 //   - node identity and service certificates (7 days);
 //   - per-tranche SSH user and host CA keys (Ed25519);
-//   - the coordinator identity key (Ed25519) that signs network maps.
+//   - the coordinator identity key (Ed25519) that signs network maps;
+//   - the relay ticket key (Ed25519) that signs relay tickets. The relay
+//     tranche's intermediate is constrained to relay.<mesh_domain> and
+//     issues relay identities (docs/relay.md); it has no SSH CAs.
 //
 // Every private key is sealed with the KEK at rest. All signing goes through
 // the Authority, the single place to move keys into an enclave or HSM later.
@@ -24,9 +32,12 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
+	"net/netip"
 	"sort"
 	"sync"
 	"time"
@@ -42,6 +53,9 @@ const (
 	PurposeSSHHostCA    = "ssh-host-ca"
 	PurposeIdentity     = "coordinator-identity"
 	PurposeRouteAssert  = "route-assertion"
+	// PurposeRelayTicket signs relay tickets (docs/relay.md); relays pin
+	// its public key.
+	PurposeRelayTicket = "relay-ticket"
 )
 
 // Lifetimes.
@@ -88,7 +102,7 @@ func unsealSigner(k *KEK, key *Key) (crypto.Signer, error) {
 		return nil, err
 	}
 	defer clear(der)
-	if key.Purpose == PurposeSSHUserCA || key.Purpose == PurposeSSHHostCA || key.Purpose == PurposeIdentity || key.Purpose == PurposeRouteAssert {
+	if key.Purpose == PurposeSSHUserCA || key.Purpose == PurposeSSHHostCA || key.Purpose == PurposeIdentity || key.Purpose == PurposeRouteAssert || key.Purpose == PurposeRelayTicket {
 		if len(der) != ed25519.SeedSize {
 			return nil, errors.New("ca: bad sealed Ed25519 seed")
 		}
@@ -106,8 +120,13 @@ func unsealSigner(k *KEK, key *Key) (crypto.Signer, error) {
 }
 
 // NewRoot creates the root CA for a mesh domain. excluded lists names the
-// root must never cover (control_host, gate_domain).
-func NewRoot(k *KEK, id, meshDomain string, excluded []string, now time.Time) (*Key, error) {
+// root must never cover (control_host, gate_domain). IP name constraints
+// limit IP SANs to permittedIPs (the mesh CIDR); with none given, the root
+// can't cover any IP address. (Roots made before IP constraints existed
+// keep their DNS-only constraints, since a root can't change without
+// re-enrolling every node; their intermediates refuse IP SANs instead,
+// see NewIntermediate.)
+func NewRoot(k *KEK, id, meshDomain string, excluded []string, now time.Time, permittedIPs ...netip.Prefix) (*Key, error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -125,11 +144,28 @@ func NewRoot(k *KEK, id, meshDomain string, excluded []string, now time.Time) (*
 		PermittedDNSDomains:         []string{meshDomain},
 		ExcludedDNSDomains:          excluded,
 	}
+	if len(permittedIPs) > 0 {
+		for _, p := range permittedIPs {
+			tmpl.PermittedIPRanges = append(tmpl.PermittedIPRanges, ipNet(p))
+		}
+	} else {
+		tmpl.ExcludedIPRanges = allIPs()
+	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
 		return nil, err
 	}
 	return newX509Key(k, id, PurposeRoot, "", der, priv, now)
+}
+
+func ipNet(p netip.Prefix) *net.IPNet {
+	p = p.Masked()
+	return &net.IPNet{IP: p.Addr().AsSlice(), Mask: net.CIDRMask(p.Bits(), p.Addr().BitLen())}
+}
+
+// allIPs is every IPv4 and IPv6 address, for excluding IP SANs entirely.
+func allIPs() []*net.IPNet {
+	return []*net.IPNet{ipNet(netip.MustParsePrefix("0.0.0.0/0")), ipNet(netip.MustParsePrefix("::/0"))}
 }
 
 func newX509Key(k *KEK, id, purpose, tranche string, der []byte, priv *ecdsa.PrivateKey, now time.Time) (*Key, error) {
@@ -176,6 +212,9 @@ func NewIntermediate(k *KEK, root *Key, id, trancheID, zone string, now time.Tim
 		MaxPathLenZero:              true,
 		PermittedDNSDomainsCritical: true,
 		PermittedDNSDomains:         []string{zone},
+		// Leaves never carry IP SANs. This also covers deployments whose
+		// root predates IP constraints: intermediates rotate every 90 days.
+		ExcludedIPRanges: allIPs(),
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, rootCert, &priv.PublicKey, rootSigner)
 	if err != nil {
@@ -214,6 +253,7 @@ type Authority struct {
 	rootPool *x509.CertPool
 	identity ed25519.PrivateKey
 	route    ed25519.PrivateKey // signs zeropoint user assertions
+	ticket   ed25519.PrivateKey // signs relay tickets
 
 	mu    sync.RWMutex
 	inter map[string][]*intermediate // tranche id -> newest first
@@ -256,6 +296,12 @@ func NewAuthority(k *KEK, keys []Key) (*Authority, error) {
 				return nil, err
 			}
 			a.route = s.(ed25519.PrivateKey)
+		case PurposeRelayTicket:
+			s, err := unsealSigner(k, key)
+			if err != nil {
+				return nil, err
+			}
+			a.ticket = s.(ed25519.PrivateKey)
 		case PurposeSSHUserCA, PurposeSSHHostCA:
 			s, err := unsealSigner(k, key)
 			if err != nil {
@@ -287,9 +333,18 @@ func (a *Authority) addIntermediate(key *Key) error {
 	return nil
 }
 
-// AddKey makes a newly stored key (intermediate, SSH CA, route key) usable.
+// AddKey makes a newly stored key (intermediate, SSH CA, route or ticket
+// key) usable.
 func (a *Authority) AddKey(key *Key) error {
 	switch key.Purpose {
+	case PurposeRelayTicket:
+		s, err := unsealSigner(a.kek, key)
+		if err != nil {
+			return err
+		}
+		a.mu.Lock()
+		a.ticket = s.(ed25519.PrivateKey)
+		a.mu.Unlock()
 	case PurposeRouteAssert:
 		s, err := unsealSigner(a.kek, key)
 		if err != nil {
@@ -396,6 +451,42 @@ func (a *Authority) IssueNode(id api.NodeIdentity, fqdn string, pub crypto.Publi
 	return a.issue(tmpl, in, pub)
 }
 
+// CoordinatorTLSLifetime is the lifetime of the coordinator's mesh TLS
+// certificate; the coordinator reissues it when a third of it is left.
+const CoordinatorTLSLifetime = 30 * 24 * time.Hour
+
+// IssueCoordinatorTLS issues the coordinator's mesh TLS server certificate
+// for name (api.CoordinatorServerName) directly from the root, unsealing the
+// root key only for this call. It returns the chain [leaf].
+func (a *Authority) IssueCoordinatorTLS(name string, pub crypto.PublicKey, now time.Time) ([][]byte, *x509.Certificate, error) {
+	if _, ok := pub.(*ecdsa.PublicKey); !ok {
+		return nil, nil, errors.New("ca: coordinator TLS key must be ECDSA")
+	}
+	signer, err := unsealSigner(a.kek, a.root)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer wipe(signer)
+	tmpl := &x509.Certificate{
+		SerialNumber: randSerial(),
+		Subject:      pkix.Name{CommonName: name, Organization: []string{"subspace"}},
+		DNSNames:     []string{name},
+		NotBefore:    now.Add(-backdate),
+		NotAfter:     minTime(now.Add(CoordinatorTLSLifetime), a.rootCert.NotAfter),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, a.rootCert, pub, signer)
+	if err != nil {
+		return nil, nil, err
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, nil, err
+	}
+	return [][]byte{der}, leaf, nil
+}
+
 // IssueService issues a TLS server certificate for a service name.
 func (a *Authority) IssueService(trancheID, fqdn string, pub crypto.PublicKey, now time.Time) ([][]byte, *x509.Certificate, error) {
 	in, err := a.current(trancheID, now)
@@ -461,4 +552,24 @@ func (a *Authority) RouteKey() ed25519.PrivateKey {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.route
+}
+
+// TicketKey returns the relay ticket key (nil if not created yet).
+func (a *Authority) TicketKey() ed25519.PrivateKey {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.ticket
+}
+
+// SignTickets signs a relay ticket bundle with the ticket key.
+func (a *Authority) SignTickets(t *api.Tickets) (*api.SignedTickets, error) {
+	key := a.TicketKey()
+	if key == nil {
+		return nil, errors.New("ca: relay ticket key missing")
+	}
+	b, err := json.Marshal(t)
+	if err != nil {
+		return nil, err
+	}
+	return &api.SignedTickets{Payload: b, Sig: ed25519.Sign(key, b)}, nil
 }

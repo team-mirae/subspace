@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package coordclient
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/team-mirae/subspace/core/api"
+)
+
+// A fake coordinator: enrollment (pending once, then approved) and relay
+// sync behind client certificates.
+func TestAgainstFakeCoordinator(t *testing.T) {
+	var polls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+api.PathEnrollStart, func(w http.ResponseWriter, r *http.Request) {
+		var req api.EnrollStart
+		json.NewDecoder(r.Body).Decode(&req)
+		pub, err := x509.ParsePKIXPublicKey(req.IdentityKey)
+		h := sha256.Sum256(req.SigningBytes())
+		if err != nil || !ecdsa.VerifyASN1(pub.(*ecdsa.PublicKey), h[:], req.Sig) || req.Tranche != "relay" ||
+			len(req.WGPublicKey) != 32 || len(req.MLKEMStatic) != 1184 {
+			w.WriteHeader(400)
+			json.NewEncoder(w).Encode(api.Error{Error: "bad request"})
+			return
+		}
+		json.NewEncoder(w).Encode(api.EnrollStartResponse{DeviceCode: "dc", UserCode: "ABCD-EFGH",
+			VerificationURL: "https://c/device", ExpiresAt: time.Now().Add(time.Minute), Interval: 1})
+	})
+	mux.HandleFunc("POST "+api.PathEnrollPoll, func(w http.ResponseWriter, r *http.Request) {
+		if polls.Add(1) == 1 {
+			w.WriteHeader(http.StatusAccepted)
+			json.NewEncoder(w).Encode(api.Error{Error: "pending"})
+			return
+		}
+		json.NewEncoder(w).Encode(api.EnrollResult{NodeID: "n1", FQDN: "aws.relay.mesh"})
+	})
+	mux.HandleFunc("POST "+api.PathRelaySync, func(w http.ResponseWriter, r *http.Request) {
+		if len(r.TLS.PeerCertificates) == 0 {
+			w.WriteHeader(401)
+			json.NewEncoder(w).Encode(api.Error{Error: "node certificate required"})
+			return
+		}
+		var req api.RelaySyncRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		json.NewEncoder(w).Encode(api.RelaySyncResponse{TicketKey: make([]byte, 32), Enabled: req.Day == "2026-11-20"})
+	})
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	srv.StartTLS()
+	defer srv.Close()
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	c, err := New(srv.URL, caFile, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := api.EnrollStart{Name: "aws", Tranche: "relay", WGPublicKey: make([]byte, 32), MLKEMStatic: make([]byte, 1184)}
+	if err := SignEnroll(&req, key); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	resp, err := c.StartEnroll(ctx, req)
+	if err != nil || resp.UserCode != "ABCD-EFGH" {
+		t.Fatalf("start: %+v %v", resp, err)
+	}
+	res, err := c.PollEnroll(ctx, resp.DeviceCode, 10*time.Millisecond)
+	if err != nil || res.NodeID != "n1" || polls.Load() != 2 {
+		t.Fatalf("poll: %+v %v (polls %d)", res, err, polls.Load())
+	}
+
+	// Without a client certificate the sync is refused; with one it works.
+	if _, err := c.RelaySync(ctx, api.RelaySyncRequest{}); err == nil {
+		t.Fatal("sync without a certificate succeeded")
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "relay"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	cert := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	c2, _ := New(srv.URL, caFile, func() *tls.Certificate { return cert })
+	sr, err := c2.RelaySync(ctx, api.RelaySyncRequest{Day: "2026-11-20"})
+	if err != nil || !sr.Enabled || len(sr.TicketKey) != 32 {
+		t.Fatalf("sync: %+v %v", sr, err)
+	}
+}
+
+// Finding #11: an enrolled relay (NewPinned) accepts only the coordinator's
+// mesh certificate (hyperspace.<mesh> from the pinned root), never a
+// certificate from another CA, even one naming the mesh name; the ticket key
+// and denylist come over this channel.
+func TestPinnedRelayTrustsOnlyMeshRoot(t *testing.T) {
+	now := time.Now()
+	mkCA := func(cn string, permitted []string) (*x509.Certificate, *ecdsa.PrivateKey) {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(now.UnixNano()), Subject: pkix.Name{CommonName: cn}, IsCA: true,
+			BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+			PermittedDNSDomains: permitted}
+		der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+		c, _ := x509.ParseCertificate(der)
+		return c, k
+	}
+	leaf := func(parent *x509.Certificate, pk *ecdsa.PrivateKey, name string) tls.Certificate {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		der, _ := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()),
+			DNSNames: []string{name}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, parent, &k.PublicKey, pk)
+		return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: k}
+	}
+	meshRoot, mk := mkCA("subspace root CA (mesh.test)", []string{"mesh.test"})
+	other, ok := mkCA("public web CA", nil)
+	meshName := api.CoordinatorServerName("mesh.test")
+
+	serve := func(cert tls.Certificate) string {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(api.RelaySyncResponse{TicketKey: make([]byte, 32), Enabled: true})
+		}))
+		srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		cert tls.Certificate
+		ok   bool
+	}{
+		"other CA, mesh name":     {leaf(other, ok, meshName), false},
+		"mesh root, another name": {leaf(meshRoot, mk, "aws.relay.mesh.test"), false},
+		"mesh certificate":        {leaf(meshRoot, mk, meshName), true},
+	} {
+		c, err := NewPinned(serve(tc.cert), meshRoot.Raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.RelaySync(ctx, api.RelaySyncRequest{})
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: err = %v, want ok=%v", name, err, tc.ok)
+		}
+	}
+	if _, err := NewPinned("https://x", nil, nil); err == nil {
+		t.Error("NewPinned without a pinned root succeeded")
+	}
+}

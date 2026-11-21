@@ -18,6 +18,8 @@ import (
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/policy"
+	"github.com/team-mirae/subspace/core/release"
 	"github.com/team-mirae/subspace/core/sshcert"
 	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/db"
@@ -29,6 +31,8 @@ const (
 	SSHUserCertLifetime = 5 * time.Minute
 	SSHHostCertLifetime = 30 * 24 * time.Hour
 	sshTouchTTL         = 3 * time.Minute
+	// maxSSHTouchesPerNode bounds a node's pending touch approvals.
+	maxSSHTouchesPerNode = 16
 )
 
 // Wire types live in core/api.
@@ -97,8 +101,7 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 	}
 	var src, dst model.Node
 	var dstT model.Tranche
-	var principals []string
-	var touch bool
+	var grant policy.SSHGrant
 	var owner model.User
 	err = c.Store.View(func(v *store.View) error {
 		var ok bool
@@ -111,9 +114,10 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		dstT, _ = store.Get(v, db.Tranches, dst.TrancheID)
 		owner, _ = store.Get(v, db.Users, src.OwnerUserID)
 		var perr error
-		principals, touch, perr = Snapshot(v, c.Now()).SSHPrincipals(&src, &dst)
+		grant, perr = Snapshot(v, c.Now()).SSHAccess(&src, &dst)
 		return perr
 	})
+	principals, touch := grant.Principals, grant.Touch
 	if err != nil {
 		apiErr(w, http.StatusForbidden, err)
 		return
@@ -137,10 +141,21 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		} else {
 			id := req.Approval
 			if !valid {
+				// Bounded per node: its oldest pending request goes first.
+				var mine int
+				var oldest string
 				for k, x := range c.ssh.m {
 					if c.Now().After(x.expires) {
 						delete(c.ssh.m, k)
+					} else if x.srcNode == src.ID {
+						mine++
+						if oldest == "" || x.expires.Before(c.ssh.m[oldest].expires) {
+							oldest = k
+						}
 					}
+				}
+				if mine >= maxSSHTouchesPerNode {
+					delete(c.ssh.m, oldest)
 				}
 				id = randID()
 				c.ssh.m[id] = &sshTouch{srcNode: src.ID, dstNode: dst.ID, principal: req.Principal, owner: src.OwnerUserID, expires: c.Now().Add(sshTouchTTL)}
@@ -157,13 +172,25 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 	}
 	now := c.Now()
 	reqID := randID()
+	fqdn := c.FQDN(dst, dstT)
+	ds, haveState := c.state(dst.ID)
+	certPrincipals := sshPrincipalsFor(req.Principal, fqdn, ds, haveState)
+	ext := sshcert.DefaultUserExtensions()
+	if slices.Contains(grant.Forwarding, req.Principal) {
+		ext = sshcert.ForwardingExtensions()
+	}
 	cert := &sshcert.Certificate{
 		Key: pub, Serial: randSerial(), Type: sshcert.UserCert,
 		KeyID:           fmt.Sprintf("user=%s node=%s tranche=%s target=%s req=%s", owner.Username, src.Name, dstT.Name, dst.Name, reqID),
-		ValidPrincipals: []string{req.Principal},
+		ValidPrincipals: certPrincipals,
 		ValidAfter:      uint64(now.Add(-time.Minute).Unix()),
 		ValidBefore:     uint64(now.Add(SSHUserCertLifetime).Unix()),
-		Extensions:      sshcert.DefaultUserExtensions(),
+		CriticalOptions: map[string]string{sshcert.OptionSourceAddress: sourceAddress(src)},
+		Extensions:      ext,
+	}
+	if cert.CriticalOptions[sshcert.OptionSourceAddress] == "" {
+		apiErr(w, http.StatusConflict, errors.New("calling node has no mesh address"))
+		return
 	}
 	if err := sshcert.Sign(cert, ca); err != nil {
 		apiErr(w, http.StatusInternalServerError, err)
@@ -178,11 +205,58 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		actor = approver
 	}
 	c.Store.Update(actor, "ssh.cert", func(tx *store.Tx) error {
+		if touch && approver.CredentialID != "" {
+			if n, ok := store.Get(tx, db.Nodes, src.ID); ok {
+				n.LastCredentialID, n.LastCredentialAt = approver.CredentialID, tx.Now()
+				if err := store.Put(tx, db.Nodes, n); err != nil {
+					return err
+				}
+			}
+		}
 		return store.Insert(tx, db.SSHLogs, db.SSHLogRow{ID: reqID, Kind: "user", NodeID: src.ID, TargetID: dst.ID,
-			Principals: []string{req.Principal}, KeyID: cert.KeyID, Touch: touch, Issued: now, Expires: now.Add(SSHUserCertLifetime)})
+			Principals: certPrincipals, KeyID: cert.KeyID, Touch: touch, Issued: now, Expires: now.Add(SSHUserCertLifetime)})
 	})
-	writeJSON(w, http.StatusOK, SSHCertResponse{Certificate: strings.TrimSpace(string(line)), KnownHosts: kh,
-		FQDN: c.FQDN(dst, dstT), Address: dst.MeshIP4.String(), ValidBefore: now.Add(SSHUserCertLifetime)})
+	resp := SSHCertResponse{Certificate: strings.TrimSpace(string(line)), KnownHosts: kh,
+		FQDN: fqdn, Address: dst.MeshIP4.String(), ValidBefore: now.Add(SSHUserCertLifetime)}
+	if haveState {
+		resp.Port = ds.SSHPort
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// SSHBoundSince is the first client release whose sshds accept only
+// target-bound principals (login@fqdn, see sshcert.TargetPrincipal).
+const SSHBoundSince = "v0.3.0"
+
+// sshPrincipalsFor returns the principals of a user certificate for login
+// on the node named fqdn: login@fqdn, which only that node's sshd accepts.
+// Targets that may still expect the plain login also get it (compatibility,
+// to be removed once no such clients remain): a client release before
+// SSHBoundSince (its managed sshd matches the login name), a node whose
+// version the coordinator doesn't know yet (no sync since a restart), and a
+// node whose system sshd, used when no managed sshd runs, was set up by an
+// older `subspace ssh setup-host`. A plain-login certificate is accepted by
+// every such legacy host in the tranche; target-bound hosts refuse it.
+func sshPrincipalsFor(login, fqdn string, ds nodeState, known bool) []string {
+	p := []string{sshcert.TargetPrincipal(login, fqdn)}
+	newClient := ds.Version == "dev" || release.Compare(ds.Version, SSHBoundSince) >= 0
+	if !known || !newClient || ds.SSHPort == 0 && ds.SSHHostLegacy {
+		p = append(p, login)
+	}
+	return p
+}
+
+// sourceAddress is the source-address critical option for certificates
+// requested by n: its mesh addresses, the only ones its SSH connections to
+// other nodes come from.
+func sourceAddress(n model.Node) string {
+	var a []string
+	for _, ip := range []netip.Addr{n.MeshIP4, n.MeshIP6} {
+		if ip.IsValid() {
+			a = append(a, netip.PrefixFrom(ip, ip.BitLen()).String())
+		}
+	}
+	return strings.Join(a, ",")
 }
 
 // handleSSHHostCert issues a host certificate for the caller's own sshd key
@@ -239,7 +313,7 @@ func (c *Coordinator) handleSSHHostCert(w http.ResponseWriter, r *http.Request) 
 		return store.Insert(tx, db.SSHLogs, db.SSHLogRow{ID: randID(), Kind: "host", NodeID: n.ID, Principals: cert.ValidPrincipals,
 			KeyID: cert.KeyID, Issued: now, Expires: now.Add(SSHHostCertLifetime)})
 	})
-	writeJSON(w, http.StatusOK, SSHHostResponse{Certificate: strings.TrimSpace(string(line)), UserCA: ua, ValidBefore: now.Add(SSHHostCertLifetime)})
+	writeJSON(w, http.StatusOK, SSHHostResponse{Certificate: strings.TrimSpace(string(line)), UserCA: ua, ValidBefore: now.Add(SSHHostCertLifetime), FQDN: fqdn})
 }
 
 // SSHApprovalInfo is shown on the touch-approval page.

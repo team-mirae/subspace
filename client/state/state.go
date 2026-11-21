@@ -38,6 +38,8 @@ type State struct {
 	Name     string `json:"name,omitempty"`
 	Enrolled bool   `json:"enrolled"`
 	Up       bool   `json:"up"` // the user wants the tunnel up
+	// SSHServerOff turns off the managed mesh sshd (on by default).
+	SSHServerOff bool `json:"ssh_server_off,omitempty"`
 
 	WGPrivate   []byte `json:"wg_private"`
 	MLKEMSeed   []byte `json:"mlkem_seed"`
@@ -100,8 +102,8 @@ func (s *State) newKeys() error {
 // Reset discards the enrollment and generates fresh keys (re-enrollment
 // never reuses key material, spec §3c).
 func (s *State) Reset() error {
-	server, ca := s.Server, s.CAFile
-	*s = State{path: s.path, Server: server, CAFile: ca}
+	server, ca, sshOff := s.Server, s.CAFile, s.SSHServerOff
+	*s = State{path: s.path, Server: server, CAFile: ca, SSHServerOff: sshOff}
 	return s.newKeys()
 }
 

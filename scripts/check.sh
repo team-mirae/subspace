@@ -4,8 +4,8 @@
 # Repository policy checks (docs/spec.md §0a, §1):
 #   1. go.mod has no require / replace lines (zero dependencies)
 #   2. every non-stdlib import is inside this module
-#   3. dependency direction: core imports none of client/server/zeropoint,
-#      and client, server, zeropoint never import each other
+#   3. dependency direction: core imports none of client/server/zeropoint/relay,
+#      and client, server, zeropoint, relay never import each other
 #   4. every .go file starts with the SPDX header
 #   5. gofmt clean
 set -eu
@@ -35,10 +35,11 @@ check_layer() { # $1 = folder, $2.. = forbidden folders
 $hit"
 	done
 }
-check_layer core client server zeropoint
-check_layer client server zeropoint
-check_layer server client zeropoint
-check_layer zeropoint client server
+check_layer core client server zeropoint relay
+check_layer client server zeropoint relay
+check_layer server client zeropoint relay
+check_layer zeropoint client server relay
+check_layer relay client server zeropoint
 
 for f in $(git ls-files --cached --others --exclude-standard '*.go'); do
 	head -n 1 "$f" | grep -qx '// SPDX-License-Identifier: BSD-2-Clause' || err "missing SPDX header: $f"

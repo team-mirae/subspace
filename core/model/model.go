@@ -10,7 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
+	"sort"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/team-mirae/subspace/core/validate"
 )
@@ -100,7 +105,29 @@ func IsPQAlg(alg int) bool { return false }
 const (
 	CredentialActive  = "active"
 	CredentialRetired = "retired" // e.g. classical credentials after the sunset
+	// CredentialRemoved marks a key its owner removed. The row is kept so
+	// audit records and nodes that name it still resolve; it can never sign
+	// in again, and the status is final.
+	CredentialRemoved = "removed"
 )
+
+// MaxNicknameLen is the longest key nickname, in characters.
+const MaxNicknameLen = 64
+
+// CleanNickname checks a key nickname a user typed and returns it trimmed.
+// The empty string (no nickname) is allowed.
+func CleanNickname(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if !utf8.ValidString(s) || utf8.RuneCountInString(s) > MaxNicknameLen {
+		return "", fmt.Errorf("a key name is at most %d characters", MaxNicknameLen)
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return "", errors.New("a key name can't contain control characters")
+		}
+	}
+	return s, nil
+}
 
 // Credential is a registered WebAuthn hardware key.
 type Credential struct {
@@ -114,12 +141,46 @@ type Credential struct {
 	SignCount    uint32 `json:"sign_count"`
 	Nickname     string `json:"nickname,omitempty"`
 	Status       string `json:"status"`
+	// Position orders the owner's keys on the account page (ascending;
+	// ties, such as keys from before ordering existed, by CreatedAt).
+	Position int `json:"position,omitempty"`
 	// Flagged holds a reason when the credential is suspect (e.g. its
 	// signature counter went backwards, a possible clone). A flagged
 	// credential can't sign in until an admin clears or revokes it.
 	Flagged    string    `json:"flagged,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 	LastUsedAt time.Time `json:"last_used_at,omitzero"`
+}
+
+// Label names the credential for people: its nickname, or a short form
+// of its id when it has none.
+func (c *Credential) Label() string { return CredentialLabel(c.ID, c.Nickname) }
+
+// CredentialLabel is Label for a credential that may no longer exist
+// (nickname ""): "key-" and the first 6 characters of its id.
+func CredentialLabel(id, nickname string) string {
+	if nickname != "" {
+		return nickname
+	}
+	if id == "" {
+		return ""
+	}
+	return "key-" + id[:min(6, len(id))]
+}
+
+// SortCredentials orders keys as their owner arranged them: by Position,
+// then by CreatedAt, then by ID.
+func SortCredentials(cs []Credential) {
+	sort.Slice(cs, func(i, j int) bool {
+		a, b := &cs[i], &cs[j]
+		if a.Position != b.Position {
+			return a.Position < b.Position
+		}
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.Before(b.CreatedAt)
+		}
+		return a.ID < b.ID
+	})
 }
 
 // PQ reports whether the credential uses a post-quantum algorithm. It is
@@ -137,8 +198,10 @@ func (c *Credential) Validate() error {
 		return errors.New("credential needs a public key")
 	case len(c.AAGUID) != 0 && len(c.AAGUID) != 16:
 		return errors.New("aaguid must be 16 bytes")
-	case c.Status != CredentialActive && c.Status != CredentialRetired:
-		return fmt.Errorf("status %q: want active or retired", c.Status)
+	case c.Status != CredentialActive && c.Status != CredentialRetired && c.Status != CredentialRemoved:
+		return fmt.Errorf("status %q: want active, retired or removed", c.Status)
+	case c.Position < 0:
+		return errors.New("position must not be negative")
 	}
 	if !IsPQAlg(c.COSEAlg) && c.COSEAlg != COSEAlgES256 && c.COSEAlg != COSEAlgEdDSA {
 		return fmt.Errorf("cose_alg %d is not accepted", c.COSEAlg)
@@ -200,18 +263,39 @@ type Tranche struct {
 	Routable bool   `json:"routable"`
 	// Gate marks a zeropoint tranche (spec §3e): exposed, never routable,
 	// relays nothing, and its nodes don't talk to each other.
-	Gate        bool         `json:"gate,omitempty"`
+	Gate bool `json:"gate,omitempty"`
+	// Relay marks the built-in relay tranche (spec §3f, docs/relay.md):
+	// one per mesh, named "relay", lowest trust, exposed, never routable.
+	// Its nodes are relays, not mesh peers: no subnet, no mesh address, no
+	// WireGuard peers, no DNS records, no SSH CAs, and no flow, pinhole or
+	// route may involve them.
+	Relay       bool         `json:"relay,omitempty"`
 	Description string       `json:"description,omitempty"`
 	Subnet4     netip.Prefix `json:"subnet4"`
 	Subnet6     netip.Prefix `json:"subnet6,omitzero"`
-	// MayRelayFor lists tranche ids whose traffic nodes in this tranche may
-	// relay. It always includes the tranche itself, except for gate tranches.
-	MayRelayFor []string  `json:"may_relay_for,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	CreatedAt   time.Time    `json:"created_at"`
+	// LastIP4 is the address handed out last; the next node gets the next
+	// free one after it (round robin), so a deleted node's address isn't
+	// reused until the subnet wraps around.
+	LastIP4 netip.Addr `json:"last_ip4,omitzero"`
+	// (Rows written before milestone 8 may still carry may_relay_for; it is
+	// obsolete, relays are configured per relay with Relay.Serves, and the
+	// field is ignored on load and dropped on the next write.)
 }
 
 // Validate checks the tranche on its own.
 func (t *Tranche) Validate() error {
+	if t.Relay {
+		switch {
+		case t.Name != RelayTrancheName:
+			return fmt.Errorf("the relay tranche must be named %q", RelayTrancheName)
+		case !t.Exposed || t.Routable || t.Gate:
+			return errors.New("the relay tranche is exposed, never routable, and not a gate")
+		case t.Subnet4.IsValid() || t.Subnet6.IsValid():
+			return errors.New("the relay tranche has no mesh subnet")
+		}
+		return nil
+	}
 	if err := validate.Label(t.Name); err != nil {
 		return fmt.Errorf("tranche %w", err)
 	}
@@ -221,8 +305,8 @@ func (t *Tranche) Validate() error {
 	if t.Level == 0 && t.Routable {
 		return errors.New("level-0 tranches are never routable (spec §3e)")
 	}
-	if t.Gate && (!t.Exposed || t.Routable || len(t.MayRelayFor) > 0) {
-		return errors.New("a gate tranche must be exposed, not routable, and relay nothing")
+	if t.Gate && (!t.Exposed || t.Routable) {
+		return errors.New("a gate tranche must be exposed and not routable")
 	}
 	if !t.Subnet4.IsValid() || !t.Subnet4.Addr().Is4() || t.Subnet4 != t.Subnet4.Masked() {
 		return fmt.Errorf("subnet4 %v: need a canonical IPv4 prefix", t.Subnet4)
@@ -230,7 +314,7 @@ func (t *Tranche) Validate() error {
 	if t.Subnet6.IsValid() && (!t.Subnet6.Addr().Is6() || t.Subnet6 != t.Subnet6.Masked()) {
 		return fmt.Errorf("subnet6 %v: need a canonical IPv6 prefix", t.Subnet6)
 	}
-	return noDuplicates("may_relay_for", t.MayRelayFor)
+	return nil
 }
 
 // Node status and datapath values.
@@ -245,11 +329,13 @@ const (
 
 // Node is an enrolled machine.
 type Node struct {
-	ID            string     `json:"id"`
-	OwnerUserID   string     `json:"owner_user_id"`
-	TrancheID     string     `json:"tranche_id"`
-	Name          string     `json:"name"` // unique mesh-wide
-	MeshIP4       netip.Addr `json:"mesh_ip4"`
+	ID          string `json:"id"`
+	OwnerUserID string `json:"owner_user_id"`
+	TrancheID   string `json:"tranche_id"`
+	Name        string `json:"name"` // unique mesh-wide
+	// MeshIP4 is required for every node except relays (relay-tranche
+	// nodes have no mesh address); the store enforces which.
+	MeshIP4       netip.Addr `json:"mesh_ip4,omitzero"`
 	MeshIP6       netip.Addr `json:"mesh_ip6,omitzero"`
 	OS            string     `json:"os,omitempty"`
 	Arch          string     `json:"arch,omitempty"`
@@ -258,6 +344,14 @@ type Node struct {
 	WGPublicKey   []byte     `json:"wg_pubkey"`           // 32 bytes
 	MLKEMStatic   []byte     `json:"mlkem_static_pubkey"` // ML-KEM-768 encapsulation key
 	CertSerial    string     `json:"node_cert_serial,omitempty"`
+	// CertNotAfter is when the certificate CertSerial expires.
+	CertNotAfter time.Time `json:"node_cert_not_after,omitzero"`
+	// ServiceCerts are the unexpired service certificates issued to the
+	// node, so they can be revoked with it. RevokedCerts are certificates
+	// of this node retired before they expire (issued for an owner or
+	// tranche it no longer has). Both are pruned once expired.
+	ServiceCerts []IssuedCert `json:"service_certs,omitempty"`
+	RevokedCerts []IssuedCert `json:"revoked_certs,omitempty"`
 	// RestrictScope optionally narrows what the node may reach; it can
 	// never widen the owner's scope. Its format is defined with policy
 	// (milestone 7); an empty value means no extra restriction.
@@ -266,6 +360,49 @@ type Node struct {
 	LastSeen      time.Time `json:"last_seen,omitzero"`
 	Status        string    `json:"status"`
 	CreatedAt     time.Time `json:"created_at"`
+	// EnrollCredentialID is the security key (Credential.ID) that approved
+	// the node's enrollment; it never changes. LastCredentialID and
+	// LastCredentialAt record the most recent key approval for the node
+	// (enrollment, then each touch-approved SSH certificate it requests).
+	// They are plain ids, not references, so removing a key keeps history.
+	EnrollCredentialID string    `json:"enroll_credential_id,omitempty"`
+	LastCredentialID   string    `json:"last_credential_id,omitempty"`
+	LastCredentialAt   time.Time `json:"last_credential_at,omitzero"`
+}
+
+// IssuedCert identifies an X.509 certificate issued to a node.
+type IssuedCert struct {
+	Serial   string    `json:"serial"` // hex, as in NetMap.RevokedSerials
+	NotAfter time.Time `json:"not_after"`
+}
+
+// PruneCerts drops expired entries from ServiceCerts and RevokedCerts.
+func (n *Node) PruneCerts(now time.Time) {
+	keep := func(c IssuedCert) bool { return now.After(c.NotAfter) }
+	n.ServiceCerts = slices.DeleteFunc(n.ServiceCerts, keep)
+	n.RevokedCerts = slices.DeleteFunc(n.RevokedCerts, keep)
+	if len(n.ServiceCerts) == 0 {
+		n.ServiceCerts = nil
+	}
+	if len(n.RevokedCerts) == 0 {
+		n.RevokedCerts = nil
+	}
+}
+
+// RetireCerts revokes the node's current certificate and its service
+// certificates (its owner or tranche is changing; the node renews into the
+// new identity). certNotAfter is used when CertNotAfter is unknown.
+func (n *Node) RetireCerts(now, certNotAfter time.Time) {
+	n.PruneCerts(now)
+	if n.CertSerial != "" && !slices.ContainsFunc(n.RevokedCerts, func(c IssuedCert) bool { return c.Serial == n.CertSerial }) {
+		na := n.CertNotAfter
+		if na.IsZero() {
+			na = certNotAfter
+		}
+		n.RevokedCerts = append(n.RevokedCerts, IssuedCert{Serial: n.CertSerial, NotAfter: na})
+	}
+	n.RevokedCerts = append(n.RevokedCerts, n.ServiceCerts...)
+	n.ServiceCerts = nil
 }
 
 // MLKEM768PublicKeySize is the size of an ML-KEM-768 encapsulation key.
@@ -281,7 +418,7 @@ func (n *Node) Validate() error {
 		return errors.New("every node needs an owner")
 	case n.TrancheID == "":
 		return errors.New("every node needs a tranche")
-	case !n.MeshIP4.Is4():
+	case n.MeshIP4.IsValid() && !n.MeshIP4.Is4():
 		return fmt.Errorf("mesh_ip4 %v is not IPv4", n.MeshIP4)
 	case n.MeshIP6.IsValid() && !n.MeshIP6.Is6():
 		return fmt.Errorf("mesh_ip6 %v is not IPv6", n.MeshIP6)
@@ -479,4 +616,60 @@ func noDuplicates(field string, l []string) error {
 		seen[v] = true
 	}
 	return nil
+}
+
+// RelayTrancheName is the built-in relay tranche's name (a reserved label,
+// so no user tranche can take it).
+const RelayTrancheName = "relay"
+
+// Relay status values.
+const (
+	RelayActive   = "active"
+	RelayDisabled = "disabled"
+)
+
+// Relay is a relay node's configuration (docs/relay.md). The node itself
+// (identity, owner svc-relay) is a Node in the relay tranche.
+type Relay struct {
+	NodeID    string          `json:"node_id"`
+	Priority  uint32          `json:"priority"` // lower is tried first
+	Endpoints []RelayEndpoint `json:"endpoints"`
+	// Serves limits which tranches' nodes may use this relay (tranche ids);
+	// empty means all. A relay sees who talks to whom, so keep it away from
+	// tranches whose metadata it shouldn't learn.
+	Serves    []string  `json:"serves,omitempty"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// RelayEndpoint is a relay listener. Host must be a name under the
+// deployment's relay_domain or an IP literal (validate.RelayHost).
+type RelayEndpoint struct {
+	Transport string `json:"transport"` // udp | tls
+	Host      string `json:"host"`
+	Port      uint16 `json:"port"`
+}
+
+// Validate checks the relay record on its own (the host-name rule needs the
+// deployment and is checked with validate.RelayHost).
+func (r *Relay) Validate() error {
+	if r.NodeID == "" {
+		return errors.New("a relay needs its node")
+	}
+	switch r.Status {
+	case RelayActive, RelayDisabled:
+	default:
+		return fmt.Errorf("status %q: want active or disabled", r.Status)
+	}
+	// A newly enrolled relay is disabled and has no endpoints until an admin
+	// configures it; only an active relay must be reachable somewhere.
+	if r.Status == RelayActive && len(r.Endpoints) == 0 {
+		return errors.New("an active relay needs at least one endpoint")
+	}
+	for _, e := range r.Endpoints {
+		if (e.Transport != "udp" && e.Transport != "tls") || e.Host == "" || e.Port == 0 {
+			return fmt.Errorf("endpoint %+v: want transport udp|tls, a host and a port", e)
+		}
+	}
+	return noDuplicates("serves", r.Serves)
 }

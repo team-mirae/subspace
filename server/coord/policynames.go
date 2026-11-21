@@ -22,6 +22,9 @@ type NamedRule struct {
 	Ports        []string `json:"ports"`
 	SSHAs        []string `json:"ssh_as,omitempty"`
 	RequireTouch bool     `json:"require_touch,omitempty"`
+	// SSHForwarding grants agent, X11 and port forwarding on certificates
+	// for this rule's ssh_as principals (default: a terminal only).
+	SSHForwarding bool `json:"ssh_forwarding,omitempty"`
 }
 
 // NamedPolicy is the editable form of the policy.
@@ -140,7 +143,7 @@ func PolicyFromNamed(r store.Reader, np NamedPolicy) (policy.Policy, error) {
 		if err != nil {
 			return p, fmt.Errorf("rule %d: %w", i+1, err)
 		}
-		p.Rules = append(p.Rules, policy.Rule{From: from, To: to, Ports: ports, SSHAs: nr.SSHAs, RequireTouch: nr.RequireTouch})
+		p.Rules = append(p.Rules, policy.Rule{From: from, To: to, Ports: ports, SSHAs: nr.SSHAs, RequireTouch: nr.RequireTouch, SSHForwarding: nr.SSHForwarding})
 	}
 	return p, p.Validate()
 }
@@ -158,7 +161,7 @@ func PolicyToNamed(r store.Reader, p policy.Policy) NamedPolicy {
 			to = rule.To + " (missing)"
 		}
 		np.Rules = append(np.Rules, NamedRule{From: from, To: to, Ports: strings.Split(FormatPorts(rule.Ports), ","),
-			SSHAs: rule.SSHAs, RequireTouch: rule.RequireTouch})
+			SSHAs: rule.SSHAs, RequireTouch: rule.RequireTouch, SSHForwarding: rule.SSHForwarding})
 	}
 	return np
 }

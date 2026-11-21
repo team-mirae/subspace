@@ -159,7 +159,7 @@ teammirae.dev
 
 - **Distro detection:** `subspace` picks the trust-store and DNS method from `/etc/os-release` (`ID` / `ID_LIKE`) plus what's actually present. Unknown distros fail with a clear message rather than guessing.
 - **Linux TUN fallback:** when the `wireguard` module can't be loaded (containers, stripped kernels), the daemon runs the same userspace WireGuard and filter as macOS on `/dev/net/tun`. It's the macOS code with a different device, so it costs little, and `subspace status` shows which path is active.
-- **Privileges:** the daemon runs as root (launchd / systemd); on Linux the unit drops to `CAP_NET_ADMIN` + `CAP_NET_RAW` once the interface and rules are set up. The CLI runs as the normal user and talks to the daemon over its Unix socket (group-restricted). Only `install`, `trust install` and the DNS hook need root.
+- **Privileges:** the daemon runs as root (launchd / systemd); on Linux the unit drops to `CAP_NET_ADMIN` + `CAP_NET_RAW` once the interface and rules are set up. The CLI runs as the normal user and talks to the daemon over its Unix socket (group-restricted: `subspace` on Linux, `admin` on macOS). The daemon checks each caller's peer credentials (`SO_PEERCRED` / `LOCAL_PEERCRED`): group members may run `status`, `peers`, `down`, `up` on an already-enrolled node (no flags), `trust` (reading the root), `ssh` and `update --check`; enrolling (`up` with any flag, or on an unenrolled node), `logout`, `cert issue`, `ssh server on|off`, `ssh setup-host`, `update`, `install` and `trust install` need root, because choosing the coordinator decides which user CA the managed sshd trusts. zeropoint fetches its routes over a second socket (`/var/run/subspace-gate.sock`, group `zeropoint` if it exists, else root only) that answers nothing else, so its user is not in the CLI group.
 - **Firewall coexistence (Linux):** in nftables a drop in any table wins over an accept in ours, so an active ufw, firewalld or hand-written ruleset can silently block mesh traffic. subspace uses its own table and never edits others. `subspace doctor` detects other active rulesets and tells the user which port / interface to allow. Amazon Linux 2023 has no host firewall by default; Arch and Debian often do.
 - **Tailscale coexistence:** supported during migration, provided `mesh_cidr` stays out of `100.64.0.0/10` (§0). `subspace doctor` warns if Tailscale is installed and the ranges or DNS hooks would collide (both claim `/etc/resolver` entries and resolved per-link domains, but for different domains).
 
@@ -202,7 +202,7 @@ macOS binaries are signed with **the project owner's Apple Developer account** a
 ## 2. Datapath: WireGuard + quantum-resistant traffic guard
 
 **Base layer: standard WireGuard.**
-- Linux: kernel WireGuard, configured over generic netlink (OS hook, no `wg` binary). Falls back to userspace WireGuard on `/dev/net/tun` when the kernel module is unavailable (§1a).
+- Linux: kernel WireGuard, configured over generic netlink (OS hook, no `wg` binary). Falls back to userspace WireGuard on `/dev/net/tun` when the kernel module is unavailable (§1a). **Behind NAT** (no public address on any interface) Linux nodes use the userspace datapath by default: kernel WireGuard owns its UDP port, so the daemon can't send or answer hole-punch probes from it, and a kernel node that falls back to a relay would stay relayed. `subspace daemon -kernel` keeps kernel WireGuard anyway (e.g. cloud hosts behind a 1:1 NAT that everyone reaches directly); `-userspace` forces userspace.
 - macOS: userspace WireGuard on `utun` (via `PF_SYSTEM`/`SYSPROTO_CONTROL` sockets). **Day-1 platform** (§1a).
 - Windows (later): Wintun is a dependency. Either defer Windows or use the OS's native support if it exists by then.
 
@@ -214,10 +214,13 @@ WireGuard's `psk` slot is mixed into the Noise handshake. The overall result is 
 - **Static ML-KEM-768 key pair**: used *only for authentication*. The private key never leaves the node, and the public key is published through `hyperspace`.
 - **Ephemeral ML-KEM-768 key pair**: generated fresh for *every* exchange. Its private key is wiped as soon as the PSK is derived.
 
-**Exchange (initiator I, responder R), run every rotation:**
-1. I → R: `epk_I`, `ct_R = Encaps(spk_R)`
-2. R → I: `ct_e = Encaps(epk_I)`, `ct_I = Encaps(spk_I)`
-3. Both: `psk = HKDF(ss_e ‖ ss_R ‖ ss_I ‖ transcript_hash)`, then I wipes `esk_I`
+**Exchange (initiator I, responder R), run every rotation (v2, 2026-11):**
+1. I → R (**Init2**): session id, `epk_I`, `ct_R = Encaps(spk_R)`, I's WireGuard key encrypted under a key from `ss_R`
+2. R → I (**Resp2**): `ct_e = Encaps(epk_I)`, `ct_I = Encaps(spk_I)`, `confirm` (R proves it derived the key). R keeps the PSK **pending**; nothing changes yet.
+3. I → R (**InitConf**): a MAC from the derived key (I proves it derived the key too). I resends it every second until acknowledged (up to 5 times).
+4. R → I (**Ack**): R installs the PSK only on a valid InitConf, then acks; I installs on the Ack and starts a WireGuard handshake. Both: `psk = HKDF(ss_e ‖ ss_R ‖ ss_I ‖ transcript_hash)`; I wipes `esk_I`.
+
+Key confirmation in both directions means a replayed or forged Init costs the responder some CPU but changes nothing (it never installs without InitConf), and a forged response can't cancel an exchange (pending state is kept until success or timeout). From v0.3.0 the Init is also **authenticated before any ML-KEM work**: it carries a timestamp and a MAC keyed from the X25519 static-static secret of the two WireGuard keys; the responder finds the sender by checking that MAC per peer (cheap), rejects stale or replayed timestamps, and only then decapsulates, so junk or replayed Inits cost nothing and can't use up a peer's rate limit. Unauthenticated Init2 is accepted only from peers whose client predates v0.3.0. Responders process at most one Init per peer per second, and 20 unauthenticated ones per second in total; fragment reassembly is capped per source address (oldest evicted) and checks each message type's fragment count. The v1 exchange (steps 1–2 only, R installing on Init) is still spoken **only with peers whose last reported client version is a release older than v0.2.0**, so mixed-version pairs keep working during rollout; remove it once every node runs v0.2.0+.
 
 - `ss_e` (ephemeral) gives **forward secrecy**: a later theft of a node's static ML-KEM key does not expose past PSKs.
 - `ss_R` and `ss_I` (static) give **mutual authentication**: only the real holder of each static key can derive the PSK.
@@ -225,9 +228,9 @@ WireGuard's `psk` slot is mixed into the Noise handshake. The overall result is 
 - **The traffic keys never pass through the coordinator.** Even someone who fully controls the coordinator (or the AWS account) cannot decrypt traffic recorded in the past. They can only insert themselves into new sessions from then on, by distributing forged public keys.
 
 **Operation**
-- Rotation is aligned to WireGuard's rekey (120 s). The PSK swaps atomically, and the old PSK stays valid during the overlap window.
+- Rotation is aligned to WireGuard's rekey (120 s). WireGuard has a single PSK slot, so there is no literal overlap window: a new PSK applies to the next handshake, and established sessions keep running on keys from the previous one until they rekey. The userspace datapath starts that handshake at once when the initiator installs; **the kernel datapath can't be told to rekey** over netlink, so there the new PSK takes effect at the next natural handshake (at most ~2 minutes while traffic flows). A changed static key fails closed immediately (random PSK) rather than waiting for expiry.
 - **Fail-closed:** if the exchange fails, the tunnel keeps the last good PSK until it expires, then tears down. It never falls back to a zero PSK.
-- **Zeroization caveat:** Go cannot guarantee that GC-managed memory gets wiped. Mitigations are explicit overwrite of `[]byte` key material, `mlock` on key buffers (syscall), and core dumps disabled in the daemon. Revisit if Go ships a supported secret-erasure API.
+- **Zeroization caveat:** Go cannot guarantee that GC-managed memory gets wiped, and Go's `crypto/mlkem` and `cipher.AEAD` keep key material in unexported fields: "wiping" an ML-KEM private key or an old WireGuard session only drops the reference; the bytes are reclaimed by the GC, not overwritten. Mitigations are explicit overwrite of `[]byte` key material, `mlock` on key buffers (syscall), and core dumps disabled in the daemon. Revisit if Go ships a supported secret-erasure API.
 
 **What the trust chain still relies on**
 - **The coordinator's signing key** vouches for each node's static public keys. This protects against impersonation, not decryption.
@@ -250,23 +253,27 @@ user        id, username (unique, immutable), display_name,
             enroll_tranches[]          -- tranches this user may enroll nodes into
             created_at
 credential  id, user_id (NOT NULL), rp_id, credential_id, cose_alg, pq (bool, derived from cose_alg),
-            public_key (COSE), aaguid, sign_count, nickname, created_at, last_used_at
+            public_key (COSE), aaguid, sign_count, nickname, status(active|retired|removed),
+            position (account-page order), created_at, last_used_at
+            -- removed keys keep their row so audit records and node key records still resolve
             -- rp_id stored per credential so a dual-RP migration window is possible (§0)
             -- cose_alg stored per credential so PQ algorithms can be added without a schema change
 session     id, user_id, credential_id, auth_class(classical|pq), issued_at, expires_at
 group       id, name, members[]
 tranche     id, name (DNS label), level (int; 0 = most trusted), exposed (bool), routable (bool),
-            description, subnet (carved from mesh_cidr), intermediate_ca, ssh_host_ca, ssh_user_ca,
-            may_relay_for[] (tranche ids), created_at
+            gate (bool), relay (bool), description, subnet (carved from mesh_cidr), intermediate_ca,
+            ssh_host_ca, ssh_user_ca, created_at
             -- routable: whether zeropoint routes may target nodes in this tranche (§3e); never true at level 0
+            -- relay: the one built-in relay tranche (docs/relay.md): no subnet, no SSH CAs
 node        id, owner_user_id (NOT NULL), tranche_id (NOT NULL),
-            name (DNS label, unique mesh-wide, not reserved), mesh_ip (inside tranche subnet),
+            name (DNS label, unique mesh-wide, not reserved), mesh_ip (inside tranche subnet; none for relays),
             os, arch, datapath(kernel|userspace), client_version,
             wg_pubkey, mlkem_static_pubkey, node_cert_serial,
             restrict_scope (optional, may only narrow),
             key_expires_at, last_seen, status(active|disabled|quarantined)
 policy      rules: { from: user|group, to: user:<x>/nodes | group:<x>/nodes | node:<id> | tranche:<t>,
-                     ports: [proto/port-range], ssh_as: [principals], require_touch: bool }
+                     ports: [proto/port-range], ssh_as: [principals], require_touch: bool,
+                     ssh_forwarding: bool }
 pinhole     id, from: node|tranche, to: node, ports, reason, created_by, expires_at
             -- ad-hoc way to let a lower-trust tranche open a connection to a higher one (§3c)
 route       id, host, gate (zeropoint node | gate tranche), target_node, target_port, upstream_scheme,
@@ -274,7 +281,10 @@ route       id, host, gate (zeropoint node | gate tranche), target_node, target_
             paths[], methods[], body_limit, rate, jail, geo, deny_anonymizers,
             review_at, created_by, status(active|disabled)
             -- a published service on zeropoint (§3e); also the only standing path out of the gate tranche
-audit       append-only: who, credential_id, auth_class, action, target, before/after, ts
+relay       node_id (a node in the relay tranche, owned by svc-relay), priority, endpoints[] (udp|tls host:port,
+            host under relay_domain or an IP literal), serves[] (tranche ids; empty = all), status(active|disabled)
+            -- docs/relay.md; relay usage reports are kept in relayusage (last report per relay)
+audit       append-only journal (not in snapshots): who, credential_id, auth_class, action, target, before/after, ts
 ```
 
 ### Effective access
@@ -295,7 +305,9 @@ audit       append-only: who, credential_id, auth_class, action, target, before/
   - an append-only log of checksummed JSON records, `fsync`ed on every commit
   - periodic snapshots, and the log is replayed on startup
 - Foreign keys and uniqueness are enforced in the store layer, not by convention.
-- Backup = encrypted snapshot + log tail (`hyperspace backup`).
+- The audit log and the SSH issuance log are **journal tables**: they are not kept in memory or in snapshots but appended to `journal` in the store directory, rotated at 16 MiB into `journal.NNNNNN` (the newest 16 rotated files are kept). `hyperspace audit` reads them newest first. Older stores move their audit rows out of the snapshot on first open (`journal.000000`).
+- A commit, snapshot or backup that would exceed the 256 MiB frame limit is refused before anything is written.
+- Backup = encrypted snapshot + the newest 64 MiB of the journal (`hyperspace backup`). Archive older rotated `journal.*` files from the store directory if you need audit history beyond that.
 
 ---
 
@@ -316,8 +328,9 @@ audit       append-only: who, credential_id, auth_class, action, target, before/
 ### Flows
 - **Bootstrap:** `hyperspace init` creates the first admin user and prints a one-time registration link (short TTL). The admin registers their key in the browser.
 - **Adding users:** `hyperspace user add <username>` makes a one-time registration link. The user registers their key, and the account becomes active.
-- **Enrolling a node:** `subspace up --tranche <t>` shows a short device code and a URL. The user signs in with their key in any browser and confirms the code and the tranche. The node is enrolled **owned by that user, in that tranche**, but only if the tranche is in the user's `enroll_tranches`. `subspace` learns `control_host` from `--server` on first run, and the coordinator keeps it up to date after that.
+- **Enrolling a node:** `subspace up --tranche <t>` shows a short device code and a URL. The user signs in with their key in any browser, **types the code shown on the device** (the link never carries it, so a forwarded link can't get a stranger's request approved), checks the name, tranche and source address (a warning shows when the request came from another network than the browser), and approves with a key touch. `enroll/start` is rate limited per client address; when the pending table is full the oldest request is dropped. The node is enrolled **owned by that user, in that tranche**, but only if the tranche is in the user's `enroll_tranches`. `subspace` learns `control_host` from `--server` on first run, and the coordinator keeps it up to date after that.
 - **Step-up for admin actions:** `hyperspace` commands that change users, tranches, pinholes, routes, policy, the CAs or ownership need a fresh key assertion (≤ 5 minutes old), even from an already signed-in admin session.
+- **Managing keys:** on the account page a user can add a key (fresh session), rename a key (nickname up to 64 characters, no control characters; empty clears it), reorder their keys, and remove a key (fresh session). Removing marks the key `removed` for good: it can't sign in, sessions it signed in end, and it is labelled "(removed)" wherever it appears. The last key that can still sign in can't be removed.
 - **Optional `require_touch` on SSH policy:** issuing an SSH cert for a sensitive target needs a live key touch, not just the node's identity.
 - **Sign-in for zeropoint routes:** `user` and `mesh` routes (§3e) send the browser here, and the sign-in page returns a short-lived signed assertion to the route.
 
@@ -418,7 +431,7 @@ A lower `level` number means more trusted. `exposed` marks nodes that accept tra
 - **Separate certificate authorities:**
   - **one internal intermediate per tranche**, name-constrained to `<tranche>.subspace.teammirae.dev`. An `edge` service cert can never be valid for a `core` name, even if the coordinator has a mis-issuance bug.
   - **one SSH host CA and one SSH user CA per tranche.** Hosts in `core` trust only the `core` user CA (`TrustedUserCAKeys`). An SSH cert that leaks from an `edge` box, e.g. through agent forwarding on a compromised host, is useless against `core` or `cloud` hosts.
-- **Relays:** a node only relays traffic for the tranches listed in its tranche's `may_relay_for`. The default is its own tranche only, and `gate` relays nothing. Relayed traffic is always WireGuard ciphertext, but this also stops a low-trust relay from learning metadata about high-trust traffic (who talks to whom, when and how much).
+- **Relays:** mesh nodes never relay for each other. Relays are dedicated nodes in the built-in `relay` tranche (docs/relay.md), and a node only uses relays whose `serves` list is empty or contains its tranche. Relayed traffic is always WireGuard ciphertext, but `serves` also stops a relay from learning metadata about traffic it shouldn't see (who talks to whom, when and how much).
 - **Default SSH posture:** for `exposed` tranches, `require_touch` defaults to on.
 
 ### Moving a node between tranches
@@ -451,7 +464,7 @@ A lower `level` number means more trusted. `exposed` marks nodes that accept tra
 
 ### Key storage
 - **Root CA:** generated on the instance at `hyperspace init`. It's long-lived (e.g. 10 years) and **encrypted at rest** with the KEK.
-  - It is decrypted **only while signing** tranche intermediates, by the automatic rotation job, and is wiped from memory afterwards. It is never held in memory by the long-running server.
+  - It is decrypted **only while signing** tranche intermediates and the coordinator's own mesh TLS certificate (§5), by the automatic rotation job and at startup, and is wiped from memory afterwards. It is never held in memory by the long-running server.
 - **Tranche intermediates, SSH CAs, the coordinator identity key and the route-assertion signing key (§3e):** online, encrypted at rest with the same KEK, and decrypted at startup.
 - **Intermediate lifetime:** 90 days, **rotated automatically** by the coordinator about 30 days before expiry. There's no manual step.
 - **KEK:**
@@ -651,9 +664,12 @@ subspace trust install|uninstall    # root CA (covers every tranche intermediate
 subspace ssh [user@]node
 subspace daemon                     # foreground mode (launchd/systemd entrypoint)
 ```
-- The daemon and CLI talk over a Unix socket. The CLI is a thin client and runs unprivileged.
+- The daemon and CLI talk over a Unix socket. The CLI is a thin client and runs unprivileged for day-to-day commands; the ones that change trust need root (§1a privileges).
 - Node ↔ coordinator traffic uses mTLS with the node identity cert. Hardware keys are only used for user actions, not for routine node traffic.
 - Clients pin the coordinator's identity key, not its hostname, so a `control_host` change doesn't need re-enrollment.
+- **Enrolled clients never trust the public web PKI for the coordinator.** The coordinator serves the node API on the same listener under two certificates, chosen by SNI: the public one for `control_host` (browsers, first contact) and one issued by the mesh root for `hyperspace.<mesh_domain>` (30 days, renewed automatically, key only in memory). Enrolled nodes and relays dial `control_host` but send the mesh name as SNI and verify only against the root pinned at enrollment, so everything the node API returns (SSH CAs, gate config, renewed and service certs, relay ticket key and denylist) is bound to the mesh root, and a publicly trusted certificate for `control_host` is not enough to impersonate the coordinator.
+- **First contact** (`subspace up`, `relay enroll`) can only use the public PKI. Both print a coordinator fingerprint (SHA-256 over the mesh root and coordinator identity key, 128 bits) next to the code; the approval page shows the same value, and the client refuses to pin a root and key that don't match what it printed.
+- Clients from before this change send `control_host` as SNI, so the coordinator still answers the node API under the public name. Once every node and relay is updated, start `hyperspace serve` with `-node-api-mesh-only` to refuse node and relay API requests (everything except enrollment) that don't use the mesh name.
 - The node reports `os`, `arch`, `datapath` and `client_version` to the coordinator at enrollment and on each check-in (§3 data model).
 
 ### `zeropoint` (inbound gate)
@@ -676,7 +692,7 @@ zeropoint data status               # age of geo / anonymizer data files
   - a **node identity cert** for `<node>.<tranche>.subspace.teammirae.dev` (mTLS to the coordinator), issued by its tranche's intermediate. Its subject encodes the node ID, and extensions encode the owner's user ID and the tranche.
   - **service certs** on request: `subspace cert issue grafana`, giving `grafana.<node>.<tranche>.subspace.teammirae.dev`. A node can only get certs for its own names. zeropoint routes with `upstream https` verify these.
 - Short lifetimes (≤ 7 days) with automatic renewal by the daemon. Revocation means letting the cert expire, plus a coordinator-pushed denylist.
-- Name constraints keep each tranche's certs inside its own namespace: the `edge` intermediate can't mint a cert valid for any `core` or `cloud` name, or for `hyperspace.teammirae.dev` or `zeropoint.teammirae.dev`.
+- Name constraints keep each tranche's certs inside its own namespace: the `edge` intermediate can't mint a cert valid for any `core` or `cloud` name, or for `hyperspace.teammirae.dev` or `zeropoint.teammirae.dev`. IP name constraints too: the root permits IP SANs only inside `mesh_cidr` (roots created by `hyperspace init` from this version on; an existing root can't gain them without re-enrolling every node), and every intermediate excludes all IP addresses, so even an older root's mesh refuses IP certificates once its intermediates have rotated (90 days).
 - These certs are **not** publicly trusted and never appear in Certificate Transparency logs, so mesh hostnames stay private. Public ACME is deliberately not used for mesh names.
 - Root trust install is an explicit `subspace trust install` step, never silent. The method is per OS (§1a): System keychain via `/usr/bin/security` on macOS; p11-kit `trust` on Arch; `update-ca-trust` on Amazon Linux; `update-ca-certificates` on Debian. Apps with their own trust stores (Firefox, Node, Java) are listed by `subspace doctor` but not modified.
 - Required means the control plane refuses plaintext HTTP, and `subspace` refuses coordinators with untrusted chains.
@@ -693,7 +709,10 @@ Goal: no long-lived SSH keys, no TOFU prompts, every session tied to a user, the
   2. asks `hyperspace` for a **short-lived OpenSSH user certificate** (e.g. 5 minutes), **signed by the target's tranche user CA**. It is issued only if the tranche flow rule allows the calling node to open a connection to the target, and the policy grants the *calling node's owner* `ssh_as` that principal on the target. If the rule has `require_touch` (the default for `exposed` tranches, including `gate`), the user also confirms with their hardware key, which must be PQ after the sunset (§3b). The cert's key ID records user, node, tranche, credential and request ID.
   3. runs the **system `ssh`** binary (OS hook) with an ephemeral key, `CertificateFile`, and the target tranche's pinned host CA (`@cert-authority *.<tranche>.subspace.teammirae.dev`) in a temp `known_hosts`
 - Target hosts trust **only their own tranche's** SSH user CA via `TrustedUserCAKeys`, and present **host certs** signed by their tranche's host CA, so there are no TOFU prompts. A cert for one tranche is useless in another.
+- **Certificates are bound to one target and one source.** The principal for login `L` on node `N` is `L@<N's FQDN>`, and every subspace sshd (built-in, or the system sshd after `setup-host`) accepts only `<login>@<its own FQDN>` (`AuthorizedPrincipalsCommand /bin/echo %u@<fqdn>`, run as `nobody`; the FQDN comes with the host certificate). A cert for one host is refused by every other host in the tranche, so `require_touch` and per-node `ssh_as` grants can't be sidestepped through another host whose port is open. The `source-address` critical option holds the requesting node's mesh address(es). Extensions are `permit-pty` only; agent, X11 and port forwarding only where the matching rule sets `ssh_forwarding: true`, and never `permit-user-rc`.
+  - **Compatibility (temporary):** clients before v0.3.0 run a managed sshd that matches the plain login. Certificates for targets on such a version (or whose version the coordinator hasn't heard since a restart) also carry the plain login, as do certificates for a target whose system sshd (used when no built-in sshd runs) was set up by an older `setup-host`, which the daemon reports on sync. A plain-login cert opens any such legacy host in the tranche. This goes away once no pre-v0.3.0 client remains: update every node, and re-run `sudo subspace ssh setup-host` where the system sshd is used.
 - sshd binds only to the subspace interface (optional enforcement via `subspace ssh harden`).
+- **Built-in mesh sshd (default on):** the daemon runs its own OpenSSH `sshd` instance (the OS hook, not a reimplementation) on the mesh address, port 41822 or the next free one, with its own config, Ed25519 host key, host certificate and tranche user CA under the state directory. The system sshd and `/etc/ssh` are never touched, so `subspace ssh` works on any enrolled node without `setup-host`. Certificate logins only (`AuthorizedKeysFile none`, no passwords). The host certificate renews itself; a cached one serves while the coordinator is unreachable. It stops on `subspace down`, on quarantine and with `subspace ssh server off`. Nodes report the port on sync; the coordinator opens it wherever policy grants tcp/22 and returns it with each SSH certificate. `setup-host` remains for using the system sshd instead.
 - Audit: the coordinator logs every cert issuance (user, node, tranche, target, principal, TTL).
 - Not in scope: reimplementing SSH transport. OpenSSH is the OS-provided hook, present on all day-1 platforms (§1a).
 - The coordinator itself is reached via AWS Instance Connect, **not** via `subspace ssh` (§3d). zeropoint hosts **are** reached via `subspace ssh`, from a more-trusted tranche.
@@ -714,6 +733,7 @@ Goal: no long-lived SSH keys, no TOFU prompts, every session tied to a user, the
 - **Subnet routers / exit nodes**: advertised routes need admin approval and are scope-checked by owner. A routed subnet inherits the router's tranche.
 - **Clock-skew handling**: 5-minute SSH certs, 60-second zeropoint assertions and short leases need a sane time source. Warn or refuse when skew exceeds a threshold. The coordinator's own clock also matters, because it decides the sunset cutoff, pinhole expiry, route review dates and CA rotation.
 - **Signed releases and self-update**: binaries signed by the project release key and verified by `subspace` (and `zeropoint`) before updating, with reproducible builds. On macOS the update must also carry a valid Developer ID signature with the pinned Team ID (§1a).
+  - **As built (2026-11):** the release key is two AWS KMS keys in the coordinator's stack, Ed25519 and ML-DSA-65; a release manifest (version, per-platform SHA-256 and size) carries both signatures and clients require both. Only the operator principal may sign; the coordinator's instance role is explicitly denied, and every `Sign` alerts. `scripts/publish.sh` signs and uploads; `hyperspace release publish` re-verifies before offering a release, and serves files only to enrolled nodes. `sudo subspace update` verifies again, swaps the binary (keeping `.prev`), re-execs the daemon in place, waits for it to reconnect and rolls back otherwise; it never downgrades. **Deviation:** macOS updates are verified with the release key only until the Developer ID/notarization pipeline exists.
 - **Metrics**: a Prometheus-format text endpoint, which is easy to emit with stdlib only. Include a `hyperspace_classical_auth_sunset_seconds_remaining` gauge, intermediate expiry per tranche, per-tranche counts of flows dropped at the tranche ceiling, node counts by OS and datapath, and per-route zeropoint counters (requests, denials by rule, jailed IPs, upstream errors, cert expiry).
 - **Migration from current tailnets**: an import that reads the existing tailnets' device lists and proposes one tranche per tailnet, with nodes pre-assigned. Every node still re-enrolls with fresh keys, and runs Tailscale and subspace side by side until cut over (§1a).
 - **Migration from magic-gate**: an import that reads magic-gate's route, path-allowlist and gatekeeper config (`*.firewall.themrsung.com`) and proposes equivalent zeropoint routes for review. Once cut over, the gateway Headscale and every per-service `gate-ts` / `gate-fwd` can be retired.

@@ -63,6 +63,7 @@ const (
 
 func TestNewConnections(t *testing.T) {
 	f := New()
+	f.SetLocal(self)
 	f.SetRules(rules)
 	cases := []struct {
 		name string
@@ -94,6 +95,7 @@ func TestNewConnections(t *testing.T) {
 // replies come back even though edge can't open anything.
 func TestRepliesToOutbound(t *testing.T) {
 	f := New()
+	f.SetLocal(self)
 	f.SetRules(rules)
 	f.Outbound(tcp(self, edge, 50000, 443, syn))
 	if !f.Inbound(tcp(edge, self, 443, 50000, synack)) {
@@ -114,6 +116,7 @@ func TestRepliesToOutbound(t *testing.T) {
 
 func TestFlowExpiryAndRuleChange(t *testing.T) {
 	f := New()
+	f.SetLocal(self)
 	now := time.Unix(1000, 0)
 	f.now = func() time.Time { return now }
 	f.SetRules(rules)
@@ -122,21 +125,197 @@ func TestFlowExpiryAndRuleChange(t *testing.T) {
 	if f.Inbound(udp(edge, self, 53, 6000)) {
 		t.Fatal("expired flow accepted")
 	}
-	// Rules removed: new connections stop, existing flows continue.
-	if !f.Inbound(tcp(core, self, 41000, 22, syn)) {
+	// Rules removed: flows the peer opened are cut, new ones refused, and
+	// flows this node opened continue.
+	if !f.Inbound(tcp(core, self, 41000, 22, syn)) || !f.Inbound(udp(core, self, 5000, 53)) {
 		t.Fatal("setup")
 	}
+	f.Outbound(tcp(self, core, 42000, 443, syn))
 	f.SetRules(nil)
-	if !f.Inbound(tcp(core, self, 41000, 22, ack)) {
-		t.Fatal("established flow cut by rule change")
+	if f.Inbound(tcp(core, self, 41000, 22, ack)) {
+		t.Fatal("established inbound tcp flow survived the rule change")
+	}
+	if f.Inbound(udp(core, self, 5000, 53)) {
+		t.Fatal("established inbound udp flow survived the rule change")
 	}
 	if f.Inbound(tcp(core, self, 41001, 22, syn)) {
 		t.Fatal("new connection after rules removed")
+	}
+	if !f.Inbound(tcp(core, self, 443, 42000, synack)) {
+		t.Fatal("our own connection cut by the rule change")
+	}
+	// The local server still answering doesn't re-open the revoked flows.
+	f.Outbound(tcp(self, core, 22, 41000, ack))
+	f.Outbound(udp(self, core, 53, 5000))
+	if f.Inbound(tcp(core, self, 41000, 22, ack)) || f.Inbound(udp(core, self, 5000, 53)) {
+		t.Fatal("revoked flow re-opened by our replies")
+	}
+	// Access granted again: the tuple works again.
+	f.SetRules(rules)
+	if !f.Inbound(udp(core, self, 5000, 53)) {
+		t.Fatal("flow not restored when the rule came back")
+	}
+}
+
+func TestDestinationMustBeLocal(t *testing.T) {
+	f := New()
+	f.SetRules(rules)
+	if f.Inbound(tcp(core, self, 40000, 22, syn)) {
+		t.Fatal("accepted before the local address is known")
+	}
+	f.SetLocal(self)
+	other := netip.MustParseAddr("172.17.0.2") // e.g. a container the host forwards to
+	if f.Inbound(tcp(core, other, 40000, 22, syn)) || f.Inbound(udp(core, other, 5000, 53)) || f.Inbound(icmpEcho(core, other, 8, 1)) {
+		t.Fatal("packet to a non-local address accepted")
+	}
+	f.Outbound(udp(self, edge, 6000, 53))
+	if f.Inbound(udp(edge, other, 53, 6000)) {
+		t.Fatal("reply-shaped packet to a non-local address accepted")
+	}
+	if !f.Inbound(tcp(core, self, 40000, 22, syn)) {
+		t.Fatal("packet to the mesh address dropped")
+	}
+	// The address changes: flows to the old one go.
+	f.Outbound(tcp(self, edge, 50000, 443, syn))
+	newSelf := netip.MustParseAddr("10.97.0.9")
+	f.SetLocal(newSelf)
+	if f.Inbound(tcp(edge, self, 443, 50000, ack)) {
+		t.Fatal("flow to the old address survived")
+	}
+}
+
+func TestTCPLifecycle(t *testing.T) {
+	f := New()
+	f.SetLocal(self)
+	now := time.Unix(1000, 0)
+	f.now = func() time.Time { return now }
+	f.SetRules(rules)
+
+	// RST ends the flow at once.
+	f.Inbound(tcp(core, self, 40000, 22, syn))
+	f.Inbound(tcp(core, self, 40000, 22, 0x04|ack))
+	if f.Inbound(tcp(core, self, 40000, 22, ack)) {
+		t.Fatal("flow survived RST")
+	}
+	f.Outbound(tcp(self, edge, 50000, 443, syn))
+	f.Outbound(tcp(self, edge, 50000, 443, 0x04))
+	if f.Inbound(tcp(edge, self, 443, 50000, ack)) {
+		t.Fatal("outbound flow survived our RST")
+	}
+
+	// FIN: the close handshake passes, then the entry ends soon.
+	f.Inbound(tcp(core, self, 40001, 22, syn))
+	f.Inbound(tcp(core, self, 40001, 22, 0x01|ack))
+	f.Outbound(tcp(self, core, 22, 40001, ack))
+	f.Outbound(tcp(self, core, 22, 40001, 0x01|ack))
+	if !f.Inbound(tcp(core, self, 40001, 22, ack)) {
+		t.Fatal("final ACK dropped")
+	}
+	now = now.Add(closingTimeout + time.Second)
+	if f.Inbound(tcp(core, self, 40001, 22, ack)) {
+		t.Fatal("closed flow lived on")
+	}
+
+	// The remote side alone doesn't keep an entry alive.
+	f.Inbound(tcp(core, self, 40002, 22, syn))
+	for range 20 {
+		now = now.Add(tcpTimeout / 10)
+		f.Inbound(tcp(core, self, 40002, 22, ack))
+	}
+	if f.Inbound(tcp(core, self, 40002, 22, ack)) {
+		t.Fatal("remote packets alone kept the flow alive")
+	}
+	// ...but this node's packets do.
+	f.Inbound(tcp(core, self, 40003, 22, syn))
+	for range 20 {
+		now = now.Add(tcpTimeout / 10)
+		f.Outbound(tcp(self, core, 22, 40003, ack))
+	}
+	if !f.Inbound(tcp(core, self, 40003, 22, ack)) {
+		t.Fatal("flow with local traffic expired")
+	}
+
+	// A mid-stream packet from this node opens nothing.
+	f.Outbound(tcp(self, edge, 51000, 443, ack))
+	if f.Inbound(tcp(edge, self, 443, 51000, ack)) {
+		t.Fatal("mid-stream outbound packet opened a flow")
+	}
+}
+
+// A bare SYN on a tuple with an entry is checked against the rules.
+func TestSYNRechecked(t *testing.T) {
+	f := New()
+	f.SetLocal(self)
+	f.SetRules(rules)
+	if !f.Inbound(tcp(core, self, 40000, 22, syn)) {
+		t.Fatal("setup")
+	}
+	narrow := []api.InboundRule{{Peer: "core", Sources: rules[0].Sources, Ports: []model.PortRange{{Proto: "udp", From: 53, To: 53}}}}
+	f.SetRules(narrow)
+	if f.Inbound(tcp(core, self, 40000, 22, syn)) {
+		t.Fatal("SYN on a known tuple bypassed the rules")
+	}
+}
+
+// One peer filling the table only pushes out its own flows.
+func TestEvictionPerPeer(t *testing.T) {
+	f := New()
+	f.SetLocal(self)
+	f.SetRules(rules)
+	f.Outbound(tcp(self, edge, 50000, 443, syn)) // someone else's flow
+	if !f.Inbound(tcp(core, self, 1, 22, syn)) {
+		t.Fatal("setup")
+	}
+	for i := range maxFlows {
+		f.Inbound(udp(core, self, uint16(1000+i%60000), 53))
+		f.Inbound(tcp(core, self, uint16(2+i%60000), 22, syn))
+	}
+	if n := f.peers[core].Len(); n > maxFlowsPerPeer {
+		t.Fatalf("peer holds %d flows, cap %d", n, maxFlowsPerPeer)
+	}
+	if !f.Inbound(tcp(edge, self, 443, 50000, synack)) {
+		t.Fatal("another peer's flow was evicted")
+	}
+	if f.Inbound(tcp(core, self, 1, 22, ack)) {
+		t.Fatal("the flooding peer's oldest flow was not the one evicted")
+	}
+	if len(f.flows) != f.peers[core].Len()+f.peers[edge].Len() {
+		t.Fatalf("flow table (%d) and peer lists disagree", len(f.flows))
+	}
+}
+
+// When the table is full, the largest peer gives way.
+func TestEvictionGlobal(t *testing.T) {
+	f := New()
+	f.SetLocal(self)
+	var rs []api.InboundRule
+	n := maxFlows/maxFlowsPerPeer + 1
+	for i := range n {
+		a := netip.AddrFrom4([4]byte{10, 96, 1, byte(i)})
+		rs = append(rs, api.InboundRule{Sources: []netip.Prefix{netip.PrefixFrom(a, 32)}, Ports: []model.PortRange{{Proto: "udp", From: 1, To: 65535}}})
+	}
+	f.SetRules(rs)
+	for i := range n - 1 {
+		a := netip.AddrFrom4([4]byte{10, 96, 1, byte(i)})
+		for p := range maxFlowsPerPeer {
+			f.Inbound(udp(a, self, uint16(1+p), 53))
+		}
+	}
+	if len(f.flows) != maxFlows {
+		t.Fatalf("table holds %d, want %d", len(f.flows), maxFlows)
+	}
+	last := netip.AddrFrom4([4]byte{10, 96, 1, byte(n - 1)})
+	if !f.Inbound(udp(last, self, 7, 53)) {
+		t.Fatal("new peer refused on a full table")
+	}
+	if len(f.flows) > maxFlows {
+		t.Fatalf("table over its cap: %d", len(f.flows))
 	}
 }
 
 func TestFragmentsDropped(t *testing.T) {
 	f := New()
+	f.SetLocal(self)
 	f.SetRules(rules)
 	p := udp(core, self, 5353, 53)
 	binary.BigEndian.PutUint16(p[6:], 0x0010) // fragment offset != 0

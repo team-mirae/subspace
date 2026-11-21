@@ -33,6 +33,11 @@ import (
 
 const letsEncrypt = "https://acme-v02.api.letsencrypt.org/directory"
 
+// defaultSocket is the daemon's gate socket: it answers only the route
+// fetch, so zeropoint's user needs no access to the full CLI socket. It is
+// open to the zeropoint group (the daemon's -gate-group).
+const defaultSocket = "/var/run/subspace-gate.sock"
+
 func usage() {
 	fmt.Fprint(os.Stderr, `usage: zeropoint <command> [flags]
 
@@ -72,7 +77,7 @@ func daemonSource(socket string) gate.ConfigSource {
 		var d net.Dialer
 		c, err := d.DialContext(ctx, "unix", socket)
 		if err != nil {
-			return nil, fmt.Errorf("subspace daemon socket %s: %w (is zeropoint's user in the subspace group?)", socket, err)
+			return nil, fmt.Errorf("subspace daemon socket %s: %w (is zeropoint's user in the zeropoint group?)", socket, err)
 		}
 		defer c.Close()
 		c.SetDeadline(time.Now().Add(30 * time.Second))
@@ -98,7 +103,7 @@ func daemonSource(socket string) gate.ConfigSource {
 
 func routes(args []string) error {
 	fs := flag.NewFlagSet("routes", flag.ExitOnError)
-	socket := fs.String("socket", "/var/run/subspace.sock", "subspace daemon socket")
+	socket := fs.String("socket", defaultSocket, "subspace daemon gate socket")
 	fs.Parse(args)
 	cfg, err := daemonSource(*socket)(context.Background())
 	if err != nil {
@@ -115,7 +120,7 @@ func routes(args []string) error {
 
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	socket := fs.String("socket", "/var/run/subspace.sock", "subspace daemon socket")
+	socket := fs.String("socket", defaultSocket, "subspace daemon gate socket")
 	listen := fs.String("listen", ":443", "HTTPS listen address")
 	httpListen := fs.String("http-listen", ":80", "HTTP listen address (redirect only); empty to disable")
 	data := fs.String("data", "/var/lib/zeropoint", "state directory (ACME account and certificates)")
@@ -127,6 +132,9 @@ func serve(args []string) error {
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	g := gate.New(daemonSource(*socket), log)
+	if _, port, err := net.SplitHostPort(*listen); err == nil && port != "" {
+		g.SetPort(port) // a Host header may carry the listener's own port, no other
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := g.Refresh(ctx); err != nil {
@@ -169,9 +177,14 @@ func serve(args []string) error {
 		return err
 	}
 	if *httpListen != "" {
-		go http.ListenAndServe(*httpListen, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusMovedPermanently)
-		}))
+		redir := &http.Server{Addr: *httpListen, Handler: g.RedirectHandler(), ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
+		go func() {
+			if err := redir.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Warn("http redirect listener failed", "err", err)
+			}
+		}()
+		defer redir.Close()
 	}
 	log.Info("zeropoint serving", "addr", ln.Addr().String(), "version", core.Version)
 	errc := make(chan error, 1)

@@ -221,13 +221,17 @@ var commands = map[string]command{
 			for _, t := range ts {
 				n := len(store.Filter(v, db.Nodes, func(n *model.Node) bool { return n.TrancheID == t.ID }))
 				var flags []string
-				for f, on := range map[string]bool{"exposed": t.Exposed, "routable": t.Routable, "gate": t.Gate} {
+				for f, on := range map[string]bool{"exposed": t.Exposed, "routable": t.Routable, "gate": t.Gate, "relay": t.Relay} {
 					if on {
 						flags = append(flags, f)
 					}
 				}
 				slices.Sort(flags)
-				rows = append(rows, []string{t.Name, fmt.Sprint(t.Level), t.Subnet4.String(), strings.Join(flags, ","), fmt.Sprint(n), exp[t.ID].Format("2006-01-02")})
+				sub := "-" // the relay tranche has no subnet
+				if t.Subnet4.IsValid() {
+					sub = t.Subnet4.String()
+				}
+				rows = append(rows, []string{t.Name, fmt.Sprint(t.Level), sub, strings.Join(flags, ","), fmt.Sprint(n), exp[t.ID].Format("2006-01-02")})
 			}
 			return nil
 		})
@@ -250,6 +254,19 @@ var commands = map[string]command{
 				return err
 			}
 			e.printf("deleted %s\n", n.Name)
+			if err := coord.RetireNodeCerts(tx, n); err != nil {
+				return err
+			}
+			if _, ok := store.Get(tx, db.Relays, n.ID); ok {
+				if err := store.Delete(tx, db.Relays, n.ID); err != nil {
+					return err
+				}
+			}
+			if _, ok := store.Get(tx, db.RelayUsage, n.ID); ok {
+				if err := store.Delete(tx, db.RelayUsage, n.ID); err != nil {
+					return err
+				}
+			}
 			return store.Delete(tx, db.Nodes, n.ID)
 		})
 	}},
@@ -279,6 +296,11 @@ var commands = map[string]command{
 			if err != nil {
 				return err
 			}
+			if n.OwnerUserID != u.ID {
+				// Its certificates name the old owner: revoke them; the
+				// node renews into the new identity.
+				n.RetireCerts(tx.Now(), tx.Now().Add(ca.LeafLifetime))
+			}
 			n.OwnerUserID = u.ID
 			return store.Put(tx, db.Nodes, n)
 		})
@@ -296,9 +318,14 @@ var commands = map[string]command{
 			if err != nil {
 				return err
 			}
-			ip, err := coord.FreeIP4(tx, t)
+			ip, err := coord.AllocIP4(tx, t)
 			if err != nil {
 				return err
+			}
+			if n.TrancheID != t.ID {
+				// Certificates from the old tranche are revoked at once,
+				// not left valid until they expire.
+				n.RetireCerts(tx.Now(), tx.Now().Add(ca.LeafLifetime))
 			}
 			n.TrancheID, n.MeshIP4, n.MeshIP6 = t.ID, ip, netip.Addr{}
 			e.printf("%s moved to %s with address %v; it renews its certificate automatically\n", n.Name, t.Name, ip)
@@ -450,39 +477,53 @@ var commands = map[string]command{
 			n := fs.Lookup("n").Value.(flag.Getter).Get().(int)
 			who := fs.Lookup("user").Value.String()
 			var rows [][]string
+			names := map[string]string{}
+			var keys keyLabelMap
 			e.c.Store.View(func(v *store.View) error {
-				names := map[string]string{}
 				for _, u := range store.List(v, db.Users) {
 					names[u.ID] = u.Username
 				}
-				all := store.List(v, store.Audit)
-				for i := len(all) - 1; i >= 0 && len(rows) < n; i-- {
-					a := all[i]
-					actor := a.Actor.Host
-					if a.Actor.UserID != "" {
-						actor = names[a.Actor.UserID] + "/" + a.Actor.AuthClass
-						if a.Actor.Host != "" {
-							actor += " via " + a.Actor.Host
-						}
-					}
-					if who != "" && !strings.HasPrefix(actor, who+"/") {
-						continue
-					}
-					var targets []string
-					for _, c := range a.Changes {
-						targets = append(targets, c.Table)
-					}
-					rows = append(rows, []string{a.Time.Format("2006-01-02 15:04:05"), actor, a.Action, strings.Join(targets, ",")})
-				}
+				keys = keyLabels(v)
 				return nil
 			})
-			e.table("TIME (UTC)\tACTOR\tACTION\tCHANGED", rows)
+			// Newest first, from the audit journal (older rotated
+			// segments are read only when -n reaches them).
+			err := store.ReadJournal(e.c.Store, store.Audit, 0, func(a store.AuditEntry) bool {
+				if len(rows) >= n {
+					return false
+				}
+				actor := a.Actor.Host
+				if a.Actor.UserID != "" {
+					actor = names[a.Actor.UserID] + "/" + a.Actor.AuthClass
+					if a.Actor.Host != "" {
+						actor += " via " + a.Actor.Host
+					}
+				}
+				if who != "" && !strings.HasPrefix(actor, who+"/") {
+					return true
+				}
+				var targets []string
+				for _, c := range a.Changes {
+					targets = append(targets, c.Table)
+				}
+				rows = append(rows, []string{a.Time.Format("2006-01-02 15:04:05"), actor, keys.of(a.Actor.CredentialID), a.Action, strings.Join(targets, ",")})
+				return true
+			})
+			if err != nil {
+				return err
+			}
+			e.table("TIME (UTC)\tACTOR\tKEY\tACTION\tCHANGED", rows)
 			return nil
 		},
 	},
 	"ca status": {usage: "", run: func(e *env, _ *flag.FlagSet, _ []string) error {
 		root, _ := e.c.CA.Root()
 		e.printf("root CA: %s, expires %s, constrained to %v (excluded %v)\n", root.Subject.CommonName, root.NotAfter.Format("2006-01-02"), root.PermittedDNSDomains, root.ExcludedDNSDomains)
+		if len(root.PermittedIPRanges)+len(root.ExcludedIPRanges) > 0 {
+			e.printf("root CA IP constraints: permitted %v, excluded %v\n", root.PermittedIPRanges, root.ExcludedIPRanges)
+		} else {
+			e.printf("root CA IP constraints: none (made before they existed; intermediates refuse IP SANs)\n")
+		}
 		exp := e.c.CA.IntermediateExpiry()
 		var rows [][]string
 		e.c.Store.View(func(v *store.View) error {
@@ -602,6 +643,44 @@ var commands = map[string]command{
 	"route enable":  {usage: "<label>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "enable") }},
 	"route renew":   {usage: "<label>   push the review date 180 days out (a fresh decision)", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "renew") }},
 	"route delete":  {usage: "<label>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "delete") }},
+	"release list": {usage: "   published client releases (the one nodes are offered is marked)", run: func(e *env, _ *flag.FlagSet, _ []string) error {
+		versions, current := e.c.Releases()
+		var rows [][]string
+		for _, v := range versions {
+			mark := ""
+			if v == current {
+				mark = "current"
+			}
+			rows = append(rows, []string{v, mark})
+		}
+		e.table("VERSION\tOFFERED", rows)
+		return nil
+	}},
+	"release publish": {usage: "<dir>   verify a signed release (both signatures, every hash) and offer it to nodes", run: func(e *env, _ *flag.FlagSet, a []string) error {
+		if err := need(a, 1, "release publish <dir>"); err != nil {
+			return err
+		}
+		m, err := e.c.PublishRelease(a[0])
+		if err != nil {
+			return err
+		}
+		var plats []string
+		for _, f := range m.Files {
+			plats = append(plats, f.OS+"/"+f.Arch)
+		}
+		e.printf("published %s (%s); nodes are now offered it\n", m.Version, strings.Join(plats, ", "))
+		return nil
+	}},
+	"release offer": {usage: "<version>   offer an already published release (nodes never install a lower version)", run: func(e *env, _ *flag.FlagSet, a []string) error {
+		if err := need(a, 1, "release offer <version>"); err != nil {
+			return err
+		}
+		if err := e.c.SetCurrentRelease(a[0]); err != nil {
+			return err
+		}
+		e.printf("nodes are now offered %s\n", a[0])
+		return nil
+	}},
 	"backup": {
 		usage: "[-dir DIR]   encrypted snapshot (KEK-sealed; the KEK itself is never included)",
 		flags: func(fs *flag.FlagSet) { fs.String("dir", "", "") },
@@ -747,17 +826,35 @@ func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {
 
 func cmdNodeList(e *env, _ *flag.FlagSet, _ []string) error {
 	seen := e.c.LastSeen()
+	nat := e.c.NAT()
 	now := e.c.Now()
 	var rows [][]string
 	e.c.Store.View(func(v *store.View) error {
+		keys := keyLabels(v)
+		relaySeen := e.c.RelayUsages(v)
 		for _, n := range store.List(v, db.Nodes) {
 			t, _ := store.Get(v, db.Tranches, n.TrancheID)
 			u, _ := store.Get(v, db.Users, n.OwnerUserID)
-			rows = append(rows, []string{n.Name, t.Name, n.MeshIP4.String(), u.Username, n.Status, n.OS + "/" + n.Arch, ago(seen[n.ID], now), n.KeyExpiresAt.Format("2006-01-02")})
+			last := keys.of(n.LastCredentialID)
+			if last != "-" {
+				last += " " + ago(n.LastCredentialAt, now)
+			}
+			addr, natType, lastSeen := "-", "-", seen[n.ID]
+			if n.MeshIP4.IsValid() {
+				addr = n.MeshIP4.String()
+			}
+			if ni := nat[n.ID]; ni.NAT != "" {
+				natType = ni.NAT
+			}
+			if t.Relay {
+				lastSeen = relaySeen[n.ID].LastSeen
+			}
+			rows = append(rows, []string{n.Name, t.Name, addr, u.Username, n.Status, n.OS + "/" + n.Arch, natType, ago(lastSeen, now), n.KeyExpiresAt.Format("2006-01-02"),
+				keys.of(n.EnrollCredentialID), last})
 		}
 		return nil
 	})
-	e.table("NODE\tTRANCHE\tADDRESS\tOWNER\tSTATUS\tOS\tLAST SEEN\tKEYS EXPIRE", rows)
+	e.table("NODE\tTRANCHE\tADDRESS\tOWNER\tSTATUS\tOS\tNAT\tLAST SEEN\tKEYS EXPIRE\tENROLLED WITH\tLAST KEY", rows)
 	return nil
 }
 
@@ -789,4 +886,31 @@ func setRoute(e *env, a []string, op string) error {
 		e.printf("route %s: %s (review by %s)\n", rt.Host, rt.Status, rt.ReviewAt.Format(time.DateOnly))
 		return store.Put(tx, db.Routes, rt)
 	})
+}
+
+// keyLabelMap names security keys by Credential.ID for host output.
+type keyLabelMap map[string]string
+
+func keyLabels(r store.Reader) keyLabelMap {
+	m := keyLabelMap{}
+	for _, c := range store.List(r, db.Credentials) {
+		m[c.ID] = c.Label()
+		if c.Status == model.CredentialRemoved {
+			m[c.ID] = "(removed) " + c.Label()
+		}
+	}
+	return m
+}
+
+// of labels a credential id: "-" for none, "(removed) <label>" for a key
+// its owner removed, "(removed) key-xxxxxx" for one that no longer exists.
+func (m keyLabelMap) of(id string) string {
+	switch l, ok := m[id]; {
+	case id == "":
+		return "-"
+	case ok:
+		return l
+	default:
+		return "(removed) " + model.CredentialLabel(id, "")
+	}
 }

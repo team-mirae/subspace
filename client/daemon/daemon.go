@@ -427,9 +427,19 @@ func (s *session) syncLoop(ctx context.Context) {
 		if errors.As(err, &he) {
 			switch he.Status {
 			case 409: // identity changed (demotion/transfer): renew into it
-				if rerr := s.renew(ctx); rerr != nil {
-					s.setErr("renew after identity change: " + rerr.Error())
+				rerr := s.renew(ctx)
+				if rerr == nil {
+					continue
 				}
+				// Back off: the renewal is rate limited (429) or failing, and
+				// the next sync would get the same 409 at once.
+				s.setErr("renew after identity change: " + rerr.Error())
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				backoff = min(backoff*2, time.Minute)
 				continue
 			case 401:
 				s.setErr("the coordinator rejected this node (revoked or deleted); run subspace up again to re-enroll")
@@ -746,7 +756,10 @@ func (s *session) maintain(ctx context.Context) {
 			s.d.log.Warn("network map lease expired; removing all peers until the coordinator answers")
 			s.apply(&api.NetMap{Self: m.Self, LeaseExpires: m.LeaseExpires})
 		}
-		if leaf, err := s.d.st.Leaf(); err == nil && time.Until(leaf.NotAfter) < 3*24*time.Hour {
+		// Renew when due, or at once when the node was renamed: the
+		// coordinator then retires the certificates naming the old name.
+		if leaf, err := s.d.st.Leaf(); err == nil && (time.Until(leaf.NotAfter) < 3*24*time.Hour ||
+			m != nil && m.Self.FQDN != "" && !slices.Contains(leaf.DNSNames, m.Self.FQDN)) {
 			if err := s.renew(ctx); err != nil {
 				s.setErr("certificate renewal: " + err.Error())
 			}
@@ -790,7 +803,18 @@ func (s *session) renew(ctx context.Context) error {
 		return err
 	}
 	s.d.log.Info("node certificate renewed", "not_after", cr.NotAfter)
-	return s.newClient()
+	if err := s.newClient(); err != nil {
+		return err
+	}
+	// Relays drop registrations made with a certificate the coordinator
+	// retires (a rename or identity change): register with the new one now.
+	s.mu.Lock()
+	rel := s.rel
+	s.mu.Unlock()
+	if rel != nil {
+		rel.Reregister()
+	}
+	return nil
 }
 
 // ---- enrollment ----

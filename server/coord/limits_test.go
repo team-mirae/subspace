@@ -244,3 +244,42 @@ func TestDeletedNodeCertsStayRevoked(t *testing.T) {
 		return nil
 	})
 }
+
+// After a rename the node renews at once, and the certificates naming the
+// old FQDN (node and service) are revoked; a plain renewal revokes nothing.
+func TestRenameRevokesOldNameCerts(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	vps := w.enroll("vps", "cloud")
+	_, svc := w.serviceCert(mac, "grafana")
+	oldSerial := w.nodeRow(mac.result.NodeID).CertSerial
+	w.c.Store.Update(host, "node.rename", func(tx *store.Tx) error {
+		n, _ := store.Get(tx, db.Nodes, mac.result.NodeID)
+		n.Name = "studio"
+		return store.Put(tx, db.Nodes, n)
+	})
+	var cr api.CertResponse
+	if code := post(t, mac.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, &cr); code != 200 {
+		t.Fatalf("renew after rename: %d", code)
+	}
+	m, _ := w.sync(vps, 0)
+	for _, s := range []string{oldSerial, svc.SerialNumber.Text(16)} {
+		if !slices.Contains(m.RevokedSerials, s) {
+			t.Fatalf("certificate %s naming the old FQDN not revoked: %v", s, m.RevokedSerials)
+		}
+	}
+	newSerial := w.nodeRow(mac.result.NodeID).CertSerial
+	if slices.Contains(m.RevokedSerials, newSerial) {
+		t.Fatal("new certificate revoked")
+	}
+	// A plain renewal when due leaves the superseded certificate alone.
+	mac.client = w.mtls(cr.CertChain, mac.key)
+	w.c.Now = func() time.Time { return time.Now().Add(4 * 24 * time.Hour) }
+	if code := post(t, mac.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, nil); code != 200 {
+		t.Fatalf("plain renew: %d", code)
+	}
+	m, _ = w.sync(vps, 0)
+	if slices.Contains(m.RevokedSerials, newSerial) {
+		t.Fatal("plain renewal revoked the superseded certificate")
+	}
+}

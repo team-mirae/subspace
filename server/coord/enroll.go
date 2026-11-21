@@ -186,8 +186,11 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	if fromHere >= maxPendingPerIP {
 		c.enroll.dropOldest(func(p *pending) bool { return p.remote == remote && p.result == nil })
 	}
-	if len(c.enroll.pending) >= maxPendingEnroll {
-		c.enroll.dropOldest(func(*pending) bool { return true })
+	// Never drop an approved request whose device hasn't collected its
+	// result: the node exists by then and would be left orphaned. If only
+	// approved requests remain, refuse until devices collect them.
+	if len(c.enroll.pending) >= maxPendingEnroll && !c.enroll.dropOldest(func(p *pending) bool { return p.result == nil }) {
+		return api.EnrollStartResponse{}, ErrEnrollBusy
 	}
 	dc := make([]byte, 32)
 	rand.Read(dc)
@@ -200,16 +203,24 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	}, nil
 }
 
-// dropOldest removes the oldest pending request that match selects.
-// Caller holds mu.
-func (e *enrollments) dropOldest(match func(*pending) bool) {
+// ErrEnrollBusy means the pending table holds only approved requests
+// waiting for their devices; a new request must wait.
+var ErrEnrollBusy = errors.New("too many approved enrollments waiting to be collected; try again shortly")
+
+// dropOldest removes the oldest pending request that match selects and
+// reports whether there was one. Caller holds mu.
+func (e *enrollments) dropOldest(match func(*pending) bool) bool {
 	var oldest string
 	for code, p := range e.pending {
 		if match(p) && (oldest == "" || p.created.Before(e.pending[oldest].created)) {
 			oldest = code
 		}
 	}
+	if oldest == "" {
+		return false
+	}
 	delete(e.pending, oldest)
+	return true
 }
 
 func (c *Coordinator) byUserCode(code string) (*pending, bool) {

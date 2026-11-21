@@ -78,6 +78,11 @@ func (c *Coordinator) handleEnrollStart(w http.ResponseWriter, r *http.Request) 
 	}
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	resp, err := c.StartEnrollment(req, host)
+	if errors.Is(err, ErrEnrollBusy) {
+		w.Header().Set("Retry-After", strconv.Itoa(enrollPollEvery*10))
+		apiErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
 	if err != nil {
 		apiErr(w, http.StatusBadRequest, err)
 		return
@@ -300,10 +305,15 @@ func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 		if !Snapshot(tx, tx.Now()).Active(&n) {
 			return errors.New("node is not active")
 		}
-		if !an.strict {
+		if !an.strict || !sameName {
 			// Renewing into a new owner or tranche: what was issued for
 			// the old identity is revoked (hostctl already does this for
-			// demote and transfer; this covers any other path).
+			// demote and transfer; this covers any other path). After a
+			// rename, the node certificate and service certificates name
+			// the old FQDN, which another node may take: revoke them too.
+			// A plain renewal (same key, identity and name) revokes
+			// nothing: whoever could use the old certificate can use the
+			// new one.
 			n.RetireCerts(tx.Now(), an.leaf.NotAfter)
 		}
 		n.PruneCerts(tx.Now())

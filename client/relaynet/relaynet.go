@@ -246,6 +246,20 @@ func (r *relay) setErr(err error) {
 	r.m.cfg.Log.Debug("relay", "relay", r.info.Name, "err", err)
 }
 
+// Reregister makes every relay register again over a new connection
+// (before the current one closes), e.g. so a renewed node certificate is
+// in use before relays drop registrations made with the old one.
+func (m *Manager) Reregister() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range m.relays {
+		select {
+		case r.rereg <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // setTickets hands a running relay new tickets to register.
 func (r *relay) setTickets(t *api.SignedTickets) {
 	r.mu.Lock()

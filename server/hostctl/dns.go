@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/db"
 	"github.com/team-mirae/subspace/server/store"
 )
@@ -22,7 +23,7 @@ import (
 func init() {
 	targetsUsage := "<name> <node|address>[,<node|address>...] [-comment TEXT] [-tranches t1,t2|all]"
 	for name, c := range map[string]command{
-		"dns list": {usage: "[-json]   operator-defined mesh DNS records", flags: jsonFlag, run: cmdDNSList},
+		"dns list": {usage: "[-json]   operator-defined DNS records (mesh names and overridden outside names)", flags: jsonFlag, run: cmdDNSList},
 		"dns get":  {usage: "<name> [-json]", flags: jsonFlag, run: cmdDNSGet},
 		"dns set": {usage: targetsUsage + "   create, or replace the targets of, a record", flags: func(fs *flag.FlagSet) {
 			fs.String("comment", "", "why the record exists")
@@ -49,11 +50,28 @@ func flagSet(fs *flag.FlagSet, name string) bool {
 	return set
 }
 
-// dnsName turns user input into a record name: lowercase, no trailing dot,
-// and under the mesh domain (a relative name gets the mesh domain appended).
+// dnsName turns user input into a record name: lowercase, no trailing dot.
+// A name is taken as relative to the mesh domain (which is appended) when
+// it is a single label or ends in a tranche name ("nas", "nas.core");
+// anything else, and any name written with a trailing dot, is taken as
+// given, so outside names ("ad.daum.net") can be overridden too.
 func (e *env) dnsName(in string) string {
-	n := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(in), "."))
-	if md := e.c.Deploy.MeshDomain; n != md && !strings.HasSuffix(n, "."+md) {
+	in = strings.ToLower(strings.TrimSpace(in))
+	n := strings.TrimSuffix(in, ".")
+	md := e.c.Deploy.MeshDomain
+	if strings.HasSuffix(in, ".") || validate.Within(n, md) {
+		return n
+	}
+	relative := !strings.Contains(n, ".")
+	if !relative {
+		last := n[strings.LastIndexByte(n, '.')+1:]
+		_ = e.c.Store.View(func(v *store.View) error {
+			_, err := trancheByName(v, last)
+			relative = err == nil
+			return nil
+		})
+	}
+	if relative {
 		n += "." + md
 	}
 	return n

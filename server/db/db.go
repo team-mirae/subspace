@@ -47,7 +47,8 @@ var (
 	// they expire (node delete removes the node record, and with it the
 	// only other record of them).
 	RetiredCerts *store.Table[RetiredCertRow]
-	// DNSRecords are operator-defined mesh DNS names (hyperspace dns).
+	// DNSRecords are operator-defined DNS names (hyperspace dns): mesh
+	// names and overrides of outside names.
 	DNSRecords *store.Table[model.DNSRecord]
 	// DNSSettings holds the network-wide DNS settings (one row).
 	DNSSettings *store.Table[DNSSettingsRow]
@@ -503,18 +504,37 @@ func init() {
 	})
 }
 
-// checkDNSRecord places a record: strictly under mesh_domain, not a name the
-// mesh already uses (a node's FQDN, a tranche zone, the coordinator's mesh
-// TLS name), literal addresses outside mesh_cidr (mesh targets are nodes,
-// so the answer follows the node's address), and nodes that have a mesh
-// address (not relays).
+// checkDNSRecord places a record. A mesh name (under mesh_domain) must not
+// be a name the mesh already uses (the apex, a node's FQDN, a tranche zone,
+// the coordinator's mesh TLS name). Any other name is an override, which
+// also covers the names under it, so it must not be, or sit above, a name
+// the mesh itself depends on (control_host, webauthn_rp_id, gate_domain,
+// relay_domain): that would cut nodes off from the coordinator or relays.
+// Literal addresses must be outside mesh_cidr (mesh targets are nodes, so
+// the answer follows the node's address), and target nodes must have a
+// mesh address (not relays).
 func checkDNSRecord(r store.Reader, _, new *model.DNSRecord) error {
 	d, err := deployment(r)
 	if err != nil {
 		return err
 	}
-	if new.Name == d.MeshDomain || !validate.Within(new.Name, d.MeshDomain) {
-		return fmt.Errorf("dns name %q must be under the mesh domain %s", new.Name, d.MeshDomain)
+	if new.Name == d.MeshDomain {
+		return fmt.Errorf("dns name %q is the mesh domain itself", new.Name)
+	}
+	if !validate.Within(new.Name, d.MeshDomain) {
+		if validate.Within(d.MeshDomain, new.Name) {
+			return fmt.Errorf("dns name %q contains the mesh domain %s", new.Name, d.MeshDomain)
+		}
+		for _, f := range []struct{ what, name string }{
+			{"the coordinator's host (control_host)", d.ControlHost},
+			{"the sign-in domain (webauthn_rp_id)", d.RPID},
+			{"the gate domain", d.GateDomain},
+			{"the relay domain", d.RelayDomain},
+		} {
+			if f.name != "" && validate.Within(f.name, new.Name) {
+				return fmt.Errorf("dns name %q would override %s %s", new.Name, f.what, f.name)
+			}
+		}
 	}
 	if new.Name == "hyperspace."+d.MeshDomain {
 		return fmt.Errorf("dns name %q is the coordinator's mesh TLS name", new.Name)

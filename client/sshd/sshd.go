@@ -478,6 +478,12 @@ func Config(o ConfigOptions) string {
 		"PidFile "+p("sshd.pid"),
 		"LoginGraceTime 30",
 		"MaxAuthTries 3",
+		// Server keepalive: traffic from this end too keeps the path warm
+		// while the client idles; a client that stays silent for 4 hours
+		// (gone for good) has its session reaped.
+		"ClientAliveInterval 30",
+		"ClientAliveCountMax 480",
+		"TCPKeepAlive yes",
 		"Subsystem sftp internal-sftp",
 	)
 	return strings.Join(lines, "\n") + "\n"

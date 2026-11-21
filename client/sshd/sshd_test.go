@@ -268,3 +268,45 @@ esac
 	}
 	m2.Stop()
 }
+
+// Stopping sshd must not wait for its sessions: each session process
+// inherits sshd's stderr and keeps it open while the session lives. The
+// daemon used to treat "stderr reached EOF" as "sshd exited", so with a
+// session open, Stop (and with it down, quarantine and the re-exec of
+// subspace update) hung forever.
+func TestStopWithOpenSession(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "session.pid")
+	// The "session" outlives the listener and holds stderr open.
+	script := "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -t ] && exit 0; done\n" +
+		"(echo session >&2; sleep 30) & echo $! > " + pidFile + "\n" +
+		"trap 'exit 0' INT TERM\nwhile :; do sleep 0.05; done\n"
+	bin := filepath.Join(dir, "sshd")
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := binaries
+	binaries = []string{bin}
+	t.Cleanup(func() { binaries = old })
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(pidFile); err == nil {
+			exec.Command("kill", strings.TrimSpace(string(b))).Run()
+		}
+	})
+	m := &Manager{Dir: filepath.Join(dir, "state"), Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		HostCert: func(_ context.Context, pub string) (*api.SSHHostResponse, error) {
+			return hostCert(t, pub, time.Now().Add(30*24*time.Hour)), nil
+		}}
+	m.Reconcile(context.Background(), Want{On: true, Addr: loopback, Tranche: "core"})
+	if in := m.Info(); in.State != "running" {
+		t.Fatalf("not running: %+v", in)
+	}
+	waitFor(t, "the session to start", func() bool { _, err := os.Stat(pidFile); return err == nil })
+	done := make(chan struct{})
+	go func() { m.Stop(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(8 * time.Second):
+		t.Fatal("Stop hung while a session held sshd's stderr open")
+	}
+}

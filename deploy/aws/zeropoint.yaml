@@ -1,0 +1,158 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  subspace inbound gate zeropoint (docs/spec.md 3e): one dedicated Graviton host that terminates
+  public TLS for <route>.zeropoint.teammirae.dev and proxies to mesh targets over the gate tranche.
+  Public 80/443 only, no public SSH (the coordinator's EC2 Instance Connect Endpoint), IMDSv2,
+  encrypted EBS, an instance role that grants nothing.
+
+Metadata:
+  com.aws.cloudformation.Context:
+    why: >-
+      A service is published by a route on zeropoint instead of opening its own public port.
+      The host is the lowest-trust, exposed tranche: it holds no CA key and no user credential,
+      and a compromise reaches only the routed ports on the routed nodes.
+    must:
+      - Only 80/tcp (redirect) and 443/tcp (TLS and ACME TLS-ALPN-01) are open to the internet.
+      - SSH only from the coordinator stack's Instance Connect Endpoint.
+      - The instance role grants nothing.
+      - Never the coordinator, a relay or a workload host.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+  InstanceType:
+    Type: String
+    Default: t4g.micro
+    AllowedValues: [t4g.micro, t4g.small, t4g.medium]
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+  EipAllocationId:
+    Type: String
+    AllowedPattern: "^eipalloc-[0-9a-f]+$"
+    Description: Pre-allocated Elastic IP for zeropoint.teammirae.dev and *.zeropoint (outside the stack, survives rebuilds).
+  EndpointSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: The coordinator stack's Instance Connect Endpoint security group (one endpoint per VPC).
+  AlarmTopicArn:
+    Type: String
+    Default: ""
+    Description: Optional SNS topic for the CPU alarm (e.g. the hyperspace AlertTopic).
+
+Conditions:
+  HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, ""]]
+
+Resources:
+  GateSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: subspace zeropoint - HTTP and HTTPS public, SSH from the Instance Connect Endpoint only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: routes over TLS and ACME TLS-ALPN-01 }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIpv6: "::/0", Description: routes over TLS (IPv6) }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: redirect to HTTPS only }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIpv6: "::/0", Description: redirect to HTTPS only (IPv6) }
+
+  GateSshFromEndpoint:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref GateSecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      SourceSecurityGroupId: !Ref EndpointSecurityGroupId
+      Description: SSH only through the EC2 Instance Connect Endpoint
+
+  EndpointSshToGate:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref EndpointSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      DestinationSecurityGroupId: !Ref GateSecurityGroup
+      Description: SSH to the zeropoint host
+
+  GateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+
+  GateInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref GateRole]
+
+  GateLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+        CreditSpecification:
+          CpuCredits: unlimited
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: { VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -eu
+            # subspace, zeropoint and their units are installed after launch; here only the
+            # zeropoint account and hardening. No Docker on this host (spec 3e).
+            groupadd --system zeropoint || true
+            useradd --system -g zeropoint --home-dir /var/lib/zeropoint --no-create-home --shell /sbin/nologin zeropoint || true
+            echo '* hard core 0' > /etc/security/limits.d/90-nocore.conf
+            echo 'kernel.core_pattern=|/bin/false' > /etc/sysctl.d/90-nocore.conf
+            sysctl --system >/dev/null
+            dnf -y -q update --security || true
+
+  GateInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref GateInstanceProfile
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!Ref GateSecurityGroup]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref GateLaunchTemplate
+        Version: !GetAtt GateLaunchTemplate.LatestVersionNumber
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}" }
+
+  GateAddress:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !Ref EipAllocationId
+      InstanceId: !Ref GateInstance
+
+  CpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: subspace zeropoint - sustained high CPU (unlimited credits cost money)
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{ Name: InstanceId, Value: !Ref GateInstance }]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 60
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+
+Outputs:
+  InstanceId:
+    Value: !Ref GateInstance
+  PublicIp:
+    Value: !GetAtt GateInstance.PublicIp

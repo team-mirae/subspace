@@ -3,6 +3,7 @@
 package coord
 
 import (
+	"cmp"
 	"context"
 	"crypto/x509"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
@@ -205,6 +207,12 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		}
 		st.Observed = append(st.Observed, o)
 	}
+	// Canonical order: nodes up to v0.5.1 list observations in map order,
+	// which differs from one sync to the next. Unsorted, every such sync
+	// counted as a change and woke every node's long-poll (a map storm).
+	slices.SortFunc(st.Observed, func(a, b api.ObservedEndpoint) int {
+		return cmp.Or(strings.Compare(a.Peer, b.Peer), a.Addr.Compare(b.Addr))
+	})
 	for _, e := range req.Mapped {
 		if usableAddr(e) && !slices.Contains(st.Mapped, e) && len(st.Mapped) < 8 {
 			st.Mapped = append(st.Mapped, e)
@@ -217,11 +225,26 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 
 	deadline := time.NewTimer(c.LongPoll)
 	defer deadline.Stop()
+	paced := false
 	for {
 		ver, storeCh, dynCh := c.version()
 		// Any difference, not just newer: a node holding a version from
 		// before a restart must still get the current map.
 		if ver != req.KnownVersion {
+			// Pace the maps one node is sent: whatever makes live state
+			// churn, each node gets a bounded number of signed maps. After
+			// the wait the node gets the then-current map.
+			if ok, wait := c.take(limitSyncMap, an.id.NodeID); !ok && !paced {
+				paced = true // wait once: the delay is bounded whatever the clock does
+				pace := time.NewTimer(wait)
+				select {
+				case <-pace.C:
+					continue
+				case <-r.Context().Done():
+					pace.Stop()
+					return
+				}
+			}
 			var sm api.SignedNetMap
 			var err error
 			c.Store.View(func(v *store.View) error {

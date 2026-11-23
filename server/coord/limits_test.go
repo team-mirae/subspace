@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"net/http"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
@@ -281,5 +282,66 @@ func TestRenameRevokesOldNameCerts(t *testing.T) {
 	m, _ = w.sync(vps, 0)
 	if slices.Contains(m.RevokedSerials, newSerial) {
 		t.Fatal("plain renewal revoked the superseded certificate")
+	}
+}
+
+// The same observations in another order are not a change (nodes up to
+// v0.5.1 report them in map order): no new map for the node or its peers.
+// Counted as one, every such sync woke every long-poll in the mesh.
+func TestSyncObservedOrderIsNotAChange(t *testing.T) {
+	w := setup(t)
+	w.c.LongPoll = 150 * time.Millisecond
+	mac, vps, pi := w.enroll("mac", "core"), w.enroll("vps", "cloud"), w.enroll("pi", "core")
+	w.sync(vps, 0)
+	w.sync(pi, 0)
+	ap := netip.MustParseAddrPort
+	obs := []api.ObservedEndpoint{
+		{Peer: vps.result.NodeID, Addr: ap("203.0.113.7:40000")},
+		{Peer: pi.result.NodeID, Addr: ap("203.0.113.8:40001")},
+	}
+	req := api.SyncRequest{WGPort: 51820, PQPort: 51821, Observed: obs}
+	m, code := w.syncWith(mac, req)
+	if code != http.StatusOK {
+		t.Fatalf("first sync: %d", code)
+	}
+	vm, code := w.sync(vps, 0)
+	if code != http.StatusOK || vm.Version != m.Version {
+		t.Fatalf("vps sync: %d, version %d, want %d", code, vm.Version, m.Version)
+	}
+	req.KnownVersion = m.Version
+	req.Observed = []api.ObservedEndpoint{obs[1], obs[0]}
+	if _, code := w.syncWith(mac, req); code != http.StatusNoContent {
+		t.Fatalf("reordered observations: %d, want 204 (no new map)", code)
+	}
+	if _, code := w.sync(vps, vm.Version); code != http.StatusNoContent {
+		t.Fatalf("peer after reordered observations: %d, want 204", code)
+	}
+	// A different observation still is one.
+	req.Observed[0].Addr = ap("203.0.113.8:40002")
+	if m2, code := w.syncWith(mac, req); code != http.StatusOK || m2.Version == m.Version {
+		t.Fatalf("changed observation: %d", code)
+	}
+}
+
+// Maps to one node are paced: past the burst a map is held back, not
+// refused, and the node then gets the current one.
+func TestSyncMapPacing(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	for i := range 30 {
+		if _, code := w.sync(mac, 0); code != http.StatusOK {
+			t.Fatalf("sync %d: %d", i, code)
+		}
+	}
+	// 2.8 s on, the next token (one per 3 s) is 200 ms away.
+	base := time.Now()
+	w.c.Now = func() time.Time { return base.Add(2800 * time.Millisecond) }
+	start := time.Now()
+	m, code := w.sync(mac, 0)
+	if code != http.StatusOK || m == nil {
+		t.Fatalf("paced sync: %d", code)
+	}
+	if d := time.Since(start); d < 100*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("paced sync answered after %v, want about 200ms", d)
 	}
 }

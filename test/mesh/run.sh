@@ -107,6 +107,32 @@ sleep 0.3
 docker exec ss$rid-n1 sh -c "echo hi | timeout 3 nc -N -w 2 $ip2 7777" || fail "positive control: core could not reach tcp/7777 on cloud"; echo "ok  n1 -> n2 tcp/7777 (positive control)"
 docker exec ss$rid-n2 sh -c "echo hi | timeout 3 nc -N -w 2 $ip1 7777" && fail "cloud reached a TCP port on core"; echo "ok  n2 -/-> n1 tcp/7777"
 
+log "a daemon restart on a userspace node keeps the connections into it (the filter's flow table is carried over)"
+docker exec -d ss$rid-n3 sh -c "nc -l -p 7900 >/tmp/held 2>&1"
+sleep 0.3
+docker exec -d ss$rid-n1 sh -c "(echo before; sleep 6; echo after) | nc -N -w 30 $ip3 7900"
+for _ in $(seq 20); do docker exec ss$rid-n3 grep -q before /tmp/held 2>/dev/null && break; sleep 0.25; done
+docker exec ss$rid-n3 grep -q before /tmp/held || fail "n1 -> n3 tcp/7900 didn't connect"
+echo '{"cmd":"reexec"}' | docker exec -i ss$rid-n3 nc -NU /tmp/ss.sock >/dev/null
+for _ in $(seq 80); do docker exec ss$rid-n3 grep -q after /tmp/held 2>/dev/null && break; sleep 0.25; done
+docker exec ss$rid-n3 grep -q after /tmp/held || fail "the connection into n3 (userspace) was cut by its daemon's restart"
+echo "ok  n1 -> n3 tcp/7900 opened before n3's daemon re-executed still delivers after"
+wait_ping n1 $ip3 || fail "n3 not back after its restart"
+# The other direction, as `subspace update` over mesh ssh needs it: after the
+# restart n3 says something, waits, and closes; n1 must see the close (it
+# never did while n1's ACKs were dropped: the FIN stayed queued behind
+# unacknowledged data).
+docker exec -d ss$rid-n3 sh -c "(sleep 7; echo bye; sleep 1) | nc -l -N -p 7901 >/dev/null 2>&1"
+sleep 0.3
+docker exec -d ss$rid-n1 bash -c "exec 3<>/dev/tcp/$ip3/7901; cat <&3 >/tmp/got; echo closed >>/tmp/got"
+sleep 1
+echo '{"cmd":"reexec"}' | docker exec -i ss$rid-n3 nc -NU /tmp/ss.sock >/dev/null
+for _ in $(seq 100); do docker exec ss$rid-n1 grep -q closed /tmp/got 2>/dev/null && break; sleep 0.25; done
+docker exec ss$rid-n1 grep -q bye /tmp/got || fail "n3's data after its restart didn't reach n1"
+docker exec ss$rid-n1 grep -q closed /tmp/got || fail "n1 got n3's data after the restart but never its close"
+echo "ok  n3 closes a connection after its restart and n1 sees the close"
+wait_ping n1 $ip3 || fail "n3 not back after its second restart"
+
 log "post-quantum PSKs are in place"
 docker exec ss$rid-n1 /w/subspace peers -socket /tmp/ss.sock | sed 's/^/  n1: /'
 k12=$(docker exec ss$rid-n1 wg show subspace0 preshared-keys | grep "$(docker exec ss$rid-n2 wg show subspace0 public-key)" | awk '{print $2}')

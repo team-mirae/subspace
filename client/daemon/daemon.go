@@ -210,6 +210,10 @@ type session struct {
 	err    string
 }
 
+// flowFile is where the userspace filter's connections wait for the next
+// daemon process (datapath.Options.FlowFile).
+func (d *Daemon) flowFile() string { return filepath.Join(d.cfg.StateDir, "flows.json") }
+
 func (d *Daemon) startLocked() {
 	if d.sess != nil {
 		return
@@ -256,6 +260,7 @@ func (d *Daemon) newSession() (*session, error) {
 		d.log.Info("using the userspace datapath", "reason", why)
 	}
 	dp, err := datapath.Open(datapath.Options{Port: d.cfg.Port, Private: d.st.WGKey(), ForceUserspace: userspace, Log: d.log,
+		FlowFile: d.flowFile(),
 		WrapConn: func(u *net.UDPConn) wgdev.PacketConn {
 			sock = relaynet.NewSock(u, d.st.WGKey())
 			return sock
@@ -977,6 +982,7 @@ func (d *Daemon) Down() Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.stopLocked()
+	os.Remove(d.flowFile()) // taken down on purpose: nothing carries over
 	d.st.Up = false
 	d.st.Save()
 	return d.statusLocked()
@@ -987,6 +993,7 @@ func (d *Daemon) Logout() Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.stopLocked()
+	os.Remove(d.flowFile())
 	d.st.Reset()
 	d.st.Save()
 	return d.statusLocked()

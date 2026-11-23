@@ -323,3 +323,103 @@ func TestFragmentsDropped(t *testing.T) {
 		t.Fatal("non-first fragment accepted")
 	}
 }
+
+func TestSaveRestore(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	clock := func() time.Time { return now }
+	f := New()
+	f.now = clock
+	f.SetLocal(self)
+	f.SetRules(rules)
+	// core opened tcp/22 here; this node opened tcp/443 on edge.
+	if !f.Inbound(tcp(core, self, 40000, 22, syn)) {
+		t.Fatal("allowed SYN dropped")
+	}
+	f.Outbound(tcp(self, core, 22, 40000, synack))
+	f.Outbound(tcp(self, edge, 50000, 443, syn))
+	if !f.Inbound(tcp(edge, self, 443, 50000, synack)) {
+		t.Fatal("reply dropped")
+	}
+	b := f.Save()
+
+	// The next daemon: nothing passes on the saved table's word alone.
+	now = now.Add(2 * time.Second)
+	g := New()
+	g.now = clock
+	if n := g.Restore(b, time.Minute); n != 2 {
+		t.Fatalf("restored %d flows, want 2", n)
+	}
+	if g.Inbound(tcp(edge, self, 443, 50000, ack)) {
+		t.Fatal("passed before the local address is known")
+	}
+	g.SetLocal(self)
+	if !g.Inbound(tcp(edge, self, 443, 50000, ack)) {
+		t.Fatal("reply on a connection this node opened was cut by the restart")
+	}
+	if g.Inbound(tcp(core, self, 40000, 22, ack)) {
+		t.Fatal("a connection the remote side opened passed before the rules judged it")
+	}
+	g.SetRules(rules)
+	if !g.Inbound(tcp(core, self, 40000, 22, ack)) {
+		t.Fatal("allowed inbound connection was cut by the restart")
+	}
+	if g.Inbound(tcp(core, self, 40001, 22, ack)) {
+		t.Fatal("mid-stream packet of an unknown connection passed")
+	}
+
+	// Rules that no longer allow it: the restored flow stays shut, and
+	// this node's own packets don't re-open it.
+	h := New()
+	h.now = clock
+	h.Restore(b, time.Minute)
+	h.SetLocal(self)
+	h.SetRules(nil)
+	h.Outbound(tcp(self, core, 22, 40000, ack))
+	if h.Inbound(tcp(core, self, 40000, 22, ack)) {
+		t.Fatal("restored inbound flow passed without a rule")
+	}
+	if !h.Inbound(tcp(edge, self, 443, 50000, ack)) {
+		t.Fatal("outbound flow needs no rule")
+	}
+
+	// Refused: a stale table, a table into a filter in use, garbage.
+	old := New()
+	old.now = func() time.Time { return now.Add(time.Hour) }
+	if n := old.Restore(b, time.Minute); n != 0 {
+		t.Fatalf("restored %d flows from a stale table", n)
+	}
+	if n := g.Restore(b, time.Minute); n != 0 {
+		t.Fatalf("restored %d flows into a filter in use", n)
+	}
+	if n := New().Restore([]byte("{"), time.Minute); n != 0 {
+		t.Fatal("restored garbage")
+	}
+}
+
+func TestRestoreKeepsExpiry(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	clock := func() time.Time { return now }
+	f := New()
+	f.now = clock
+	f.SetLocal(self)
+	f.SetRules(rules)
+	f.Inbound(udp(core, self, 5353, 53))
+	f.Outbound(udp(self, core, 53, 5353))
+	now = now.Add(udpTimeout - 10*time.Second)
+	b := f.Save()
+	g := New()
+	g.now = clock
+	g.Restore(b, time.Minute)
+	g.SetLocal(self)
+	g.SetRules([]api.InboundRule{{Peer: "core", Sources: rules[0].Sources, Ports: []model.PortRange{{Proto: "udp", From: 53, To: 53}}}})
+	// A forged far-off expiry is not taken.
+	forged := []byte(`{"at":"` + now.Format(time.RFC3339) + `","flows":[{"proto":6,"remote":"10.98.0.2:1","local":"10.97.0.2:2","exp":"` + now.Add(24*time.Hour).Format(time.RFC3339) + `"}]}`)
+	if n := New().Restore(forged, time.Minute); n != 0 {
+		t.Fatalf("took %d flows with an impossible expiry", n)
+	}
+	now = now.Add(11 * time.Second)
+	g.SetRules(nil) // no rule would re-admit it as new
+	if g.Inbound(udp(core, self, 5353, 53)) {
+		t.Fatal("restored flow outlived its expiry")
+	}
+}

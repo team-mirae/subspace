@@ -12,6 +12,7 @@ package engine
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -58,7 +59,8 @@ const (
 	maxConnsPerNode = 4
 	// Before the handshake completes, connections use a separate, small
 	// budget, maxPerSource of it per source address (IPv4 address or
-	// IPv6 /64), so idle connects can't lock nodes out.
+	// IPv6 /64), so idle connects can't lock nodes out. When the budget
+	// is full, the oldest of them makes room for a new connection.
 	maxPreHandshake = 256
 	maxPerSource    = 8
 
@@ -112,6 +114,7 @@ type Relay struct {
 	connMu   sync.Mutex
 	pre      int                // connections before the handshake
 	preBySrc map[netip.Addr]int // ... per source address
+	preList  list.List          // ... oldest first (*preConn)
 	byNode   map[string]int     // authenticated connections per node
 
 	mu        sync.Mutex
@@ -453,31 +456,63 @@ func (r *Relay) ServeTLS(ln net.Listener) error {
 		if ta, ok := c.RemoteAddr().(*net.TCPAddr); ok {
 			src = sourceKey(ta.AddrPort().Addr())
 		}
-		if !r.preAcquire(src) {
+		pc := r.preAcquire(src, c)
+		if pc == nil {
 			c.Close()
 			continue
 		}
-		go r.handleConn(tls.Server(c, cfg), src)
+		go r.handleConn(tls.Server(c, cfg), pc)
 	}
 }
 
-func (r *Relay) preAcquire(src netip.Addr) bool {
+// preConn is a connection holding a pre-handshake slot.
+type preConn struct {
+	src  netip.Addr
+	c    net.Conn
+	elem *list.Element // nil once the slot is given back
+}
+
+// preAcquire takes a pre-handshake slot for a connection from src, or
+// returns nil if src already holds its share. With the whole budget in
+// use, the oldest connection still in its handshake is closed to make
+// room: refusing instead would let anyone who can keep 256 idle connects
+// open (a few dozen addresses) lock every node out of registering, while a
+// real handshake, done in milliseconds, is never the oldest for long.
+func (r *Relay) preAcquire(src netip.Addr, c net.Conn) *preConn {
 	r.connMu.Lock()
 	defer r.connMu.Unlock()
-	if r.pre >= maxPreHandshake || r.preBySrc[src] >= maxPerSource {
-		return false
+	if r.preBySrc[src] >= maxPerSource {
+		return nil
 	}
+	if r.pre >= maxPreHandshake {
+		old := r.preList.Front().Value.(*preConn)
+		r.preDropLocked(old)
+		if old.c != nil {
+			old.c.Close() // its handshake fails; its handler finds the slot gone
+		}
+	}
+	pc := &preConn{src: src, c: c}
+	pc.elem = r.preList.PushBack(pc)
 	r.pre++
 	r.preBySrc[src]++
-	return true
+	return pc
 }
 
-func (r *Relay) preRelease(src netip.Addr) {
+func (r *Relay) preRelease(pc *preConn) {
 	r.connMu.Lock()
 	defer r.connMu.Unlock()
+	r.preDropLocked(pc)
+}
+
+func (r *Relay) preDropLocked(pc *preConn) {
+	if pc.elem == nil {
+		return
+	}
+	r.preList.Remove(pc.elem)
+	pc.elem = nil
 	r.pre--
-	if r.preBySrc[src]--; r.preBySrc[src] <= 0 {
-		delete(r.preBySrc, src)
+	if r.preBySrc[pc.src]--; r.preBySrc[pc.src] <= 0 {
+		delete(r.preBySrc, pc.src)
 	}
 }
 
@@ -507,12 +542,12 @@ func (r *Relay) mainRelease(node string) {
 }
 
 // handleConn runs one node connection: handshake (holding a pre-handshake
-// slot of src), registration, then relayproto frames until it closes.
-func (r *Relay) handleConn(c *tls.Conn, src netip.Addr) {
+// slot), registration, then relayproto frames until it closes.
+func (r *Relay) handleConn(c *tls.Conn, pc *preConn) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(handshakeTimeout))
 	err := c.Handshake()
-	r.preRelease(src)
+	r.preRelease(pc)
 	if err != nil {
 		r.log.Debug("tls handshake failed", "remote", c.RemoteAddr(), "err", err)
 		return

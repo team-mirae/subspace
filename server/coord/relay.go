@@ -27,6 +27,11 @@ const RelayTrancheLevel = 1000
 // a new cap day or a newly reached cap is written at once.
 const relayUsagePersistEvery = time.Hour
 
+// relayUsagePersistMin spaces those at-once writes: a relay that keeps
+// reporting a different day or cap count gets one commit a minute, not one
+// per request.
+const relayUsagePersistMin = time.Minute
+
 // relayState is what a relay last reported (in memory).
 type relayState struct {
 	Report    api.RelaySyncRequest
@@ -132,8 +137,8 @@ func (c *Coordinator) recordRelayUsage(an *authedNode, req api.RelaySyncRequest)
 	c.relayMu.Lock()
 	old := c.relays[an.id.NodeID]
 	st := &relayState{Report: req, LastSeen: now}
-	persist := old == nil || old.Report.Day != req.Day || old.Report.CapReached != req.CapReached ||
-		now.Sub(old.Persisted) >= relayUsagePersistEvery
+	persist := old == nil || now.Sub(old.Persisted) >= relayUsagePersistEvery ||
+		(old.Report.Day != req.Day || old.Report.CapReached != req.CapReached) && now.Sub(old.Persisted) >= relayUsagePersistMin
 	if !persist {
 		st.Persisted = old.Persisted
 	} else {
@@ -236,6 +241,11 @@ func (c *Coordinator) handleRelaySync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Version = cleanVersion(req.Version) // printed by hyperspace relay list
+	// The report is stored and audited as sent: only a date is a day.
+	if _, err := time.Parse(time.DateOnly, req.Day); req.Day != "" && err != nil {
+		apiErr(w, http.StatusBadRequest, errors.New("day must be YYYY-MM-DD"))
+		return
+	}
 	c.recordRelayUsage(an, req)
 
 	deadline := time.NewTimer(c.LongPoll)

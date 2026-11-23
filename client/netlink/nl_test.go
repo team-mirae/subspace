@@ -523,12 +523,15 @@ func TestApplyTableBatch(t *testing.T) {
 	want := []string{
 		"add table inet subspace", "delete table inet subspace", "add table inet subspace",
 		"add set core", "add elements to set core",
-		"add chain mesh", "add chain allow", "add chain input", "add chain forward",
+		"add chain mesh", "add chain allow", "add chain input", "add chain output", "add chain forward",
+		"add rule: ct mark cut counter drop",
 		"add rule: ct state established,related accept", "add rule: ct state invalid drop",
 		"add rule: daddr 10.97.0.2 jump allow", "add rule: daddr fd00::2 jump allow",
 		"add rule: counter drop",
 		"add set __set%d", "add elements to set __set%d", "add rule: allow 0",
 		"add rule: iifname subspace0 jump mesh",
+		"add rule: daddr 10.97.0.2 not from subspace0 or lo: drop", "add rule: daddr fd00::2 not from subspace0 or lo: drop",
+		"add rule: oifname subspace0 ct mark cut counter drop",
 		"add rule: iifname subspace0 ct state established,related accept",
 		"add rule: iifname subspace0 counter drop",
 	}

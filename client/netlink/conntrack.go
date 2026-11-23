@@ -12,12 +12,15 @@ import (
 // ctnetlink (linux/netfilter/nfnetlink_conntrack.h).
 const (
 	nfnlSubsysCTNetlink = 1
+	ipctnlMsgCtNew      = 0
 	ipctnlMsgCtGet      = 1
 	ipctnlMsgCtDelete   = 2
 
 	ctaTupleOrig = 1
+	ctaMark      = 8
 	ctaID        = 12
 	ctaZone      = 18
+	ctaMarkMask  = 21
 
 	ctaTupleIP    = 1
 	ctaTupleProto = 2
@@ -148,6 +151,56 @@ func (c *Client) DeleteConntrack(match func(Flow) bool) (int, error) {
 			continue
 		}
 		if _, err := s.do(ctDeleteRequest(e)); err != nil {
+			if errors.Is(err, syscall.ENOENT) {
+				continue
+			}
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}
+
+// ctMarkRequest sets mark bits on the dumped entry (an update of an
+// existing entry: IPCTNL_MSG_CT_NEW without NLM_F_CREATE). With the mask
+// the kernel changes only those bits; kernels that ignore the mask set the
+// mark to bits.
+func ctMarkRequest(e ctEntry, bits uint32) request {
+	enc := encoder{b: nfgenHeader(e.family, 0)}
+	n := enc.nest(ctaTupleOrig)
+	enc.raw(e.orig)
+	enc.end(n)
+	if e.zone != nil {
+		enc.attr(ctaZone, e.zone)
+	}
+	enc.be32(ctaMark, bits)
+	enc.be32(ctaMarkMask, bits)
+	return request{typ: nfnlSubsysCTNetlink<<8 | ipctnlMsgCtNew, data: enc.b, op: "mark conntrack entry"}
+}
+
+// MarkConntrack sets the mark bits on the conntrack entries (all families,
+// the current network namespace) whose original tuple match selects, and
+// returns how many it marked. Entries that vanish meanwhile are skipped.
+// With a ruleset that drops the mark (TableSpec, CutMark) this cuts a
+// connection for good; see TableSpec for why not DeleteConntrack.
+func (c *Client) MarkConntrack(match func(Flow) bool, bits uint32) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.sock(protoNetfilter)
+	if err != nil {
+		return 0, err
+	}
+	ms, err := s.dump(request{typ: nfnlSubsysCTNetlink<<8 | ipctnlMsgCtGet, data: nfgenHeader(familyUnspec, 0), op: "dump conntrack"})
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, m := range ms {
+		e, ok := parseCtEntry(m.data)
+		if !ok || !match(e.flow) {
+			continue
+		}
+		if _, err := s.do(ctMarkRequest(e, bits)); err != nil {
 			if errors.Is(err, syscall.ENOENT) {
 				continue
 			}

@@ -73,14 +73,40 @@ func TestPreHandshakeBudget(t *testing.T) {
 
 func TestConnectionBudgets(t *testing.T) {
 	r := New(Options{})
+	var first *preConn
 	for i := range maxPreHandshake {
-		if !r.preAcquire(netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)})) {
+		pc := r.preAcquire(netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), nil)
+		if pc == nil {
 			t.Fatalf("pre-handshake slot %d refused", i)
 		}
+		if i == 0 {
+			first = pc
+		}
 	}
+	// A full budget doesn't lock a new source out: the oldest connection
+	// still in its handshake gives way, and the budget stays at its size.
+	theirs, ours := net.Pipe()
+	defer ours.Close()
+	second := r.preList.Front().Next().Value.(*preConn)
+	second.c = theirs
 	other := netip.MustParseAddr("192.0.2.1")
-	if r.preAcquire(other) {
-		t.Fatal("pre-handshake budget exceeded")
+	if r.preAcquire(other, nil) == nil {
+		t.Fatal("a full pre-handshake budget refused a new source")
+	}
+	if first.elem != nil || r.pre != maxPreHandshake || len(r.preBySrc) != maxPreHandshake {
+		t.Fatalf("after making room: oldest still held %v, %d slots, %d sources", first.elem != nil, r.pre, len(r.preBySrc))
+	}
+	r.preRelease(first) // its handler gives the slot back again: counted once
+	if r.pre != maxPreHandshake {
+		t.Fatalf("an evicted slot was released twice: %d slots", r.pre)
+	}
+	// The connection that gave way is closed.
+	if r.preAcquire(netip.MustParseAddr("192.0.2.2"), nil) == nil {
+		t.Fatal("second new source refused")
+	}
+	ours.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := ours.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the evicted connection was not closed: %v", err)
 	}
 	// A full pre-handshake budget doesn't keep authenticated nodes out.
 	for range maxConnsPerNode {
@@ -98,19 +124,16 @@ func TestConnectionBudgets(t *testing.T) {
 	if !r.mainAcquire("node-a") {
 		t.Fatal("released slot not reusable")
 	}
-	r.preRelease(netip.AddrFrom4([4]byte{10, 0, 0, 0}))
-	if !r.preAcquire(other) {
-		t.Fatal("released pre-handshake slot not reusable")
-	}
-	// IPv6 sources share a /64.
+	// One source still can't take more than its share (IPv6: per /64),
+	// full budget or not.
 	r2 := New(Options{})
 	for i := range maxPerSource {
 		a := netip.AddrFrom16([16]byte{0x20, 0x01, 0xd, 0xb8, 15: byte(i + 1)})
-		if !r2.preAcquire(sourceKey(a)) {
+		if r2.preAcquire(sourceKey(a), nil) == nil {
 			t.Fatal("v6 slot refused")
 		}
 	}
-	if r2.preAcquire(sourceKey(netip.MustParseAddr("2001:db8::ffff"))) {
+	if r2.preAcquire(sourceKey(netip.MustParseAddr("2001:db8::ffff")), nil) != nil {
 		t.Fatal("per-/64 limit exceeded")
 	}
 }

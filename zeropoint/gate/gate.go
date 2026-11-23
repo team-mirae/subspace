@@ -435,6 +435,34 @@ func sanitize(r *http.Request) {
 			}
 		}
 	}
+	plainUnlessWebSocket(r)
+}
+
+// plainUnlessWebSocket lets only a WebSocket upgrade through. The proxy
+// forwards whatever protocol switch the client asks for and, once the
+// upstream answers 101, copies bytes without looking: with "Upgrade: h2c"
+// an upstream that accepts it would take any request, to any path, with
+// forged Zeropoint-* headers, past everything checked here. Any other
+// upgrade is forwarded as the plain request it also is.
+func plainUnlessWebSocket(r *http.Request) {
+	up := r.Header.Values("Upgrade")
+	if len(up) == 0 || len(up) == 1 && strings.EqualFold(strings.TrimSpace(up[0]), "websocket") {
+		return
+	}
+	r.Header.Del("Upgrade")
+	r.Header.Del("HTTP2-Settings")
+	var keep []string
+	for _, v := range r.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if t := strings.TrimSpace(tok); t != "" && !strings.EqualFold(t, "upgrade") && !strings.EqualFold(t, "http2-settings") {
+				keep = append(keep, t)
+			}
+		}
+	}
+	r.Header.Del("Connection")
+	if len(keep) > 0 {
+		r.Header.Set("Connection", strings.Join(keep, ", "))
+	}
 }
 
 // setTrusted sets what the upstream may trust (only from zeropoint's mesh

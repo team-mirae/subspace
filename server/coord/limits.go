@@ -25,6 +25,8 @@ const (
 	limitSSHCert
 	limitEnrollStart
 	limitSyncMap
+	limitSyncChange
+	limitRelaySync
 	numLimits
 )
 
@@ -40,6 +42,11 @@ var limitSpecs = [numLimits]struct {
 	limitSSHCert:     {2 * time.Second, 30},  // interactive logins and scripts
 	limitEnrollStart: {time.Minute, 10},      // per client address
 	limitSyncMap:     {3 * time.Second, 30},  // network maps sent to one node; paced, never refused
+	// Changes to what a node reports about itself (endpoints, ports,
+	// observations): each one re-sends every node's map. Past the burst a
+	// change is held back until the node's next sync, never refused.
+	limitSyncChange: {30 * time.Second, 20},
+	limitRelaySync:  {2 * time.Second, 30}, // a relay long-polls about once a minute
 }
 
 const limitMaxKeys = 20000

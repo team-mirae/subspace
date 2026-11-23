@@ -3,6 +3,7 @@
 package pq
 
 import (
+	"bytes"
 	"net"
 	"net/netip"
 	"sync"
@@ -398,4 +399,141 @@ func TestAuthenticatedInits(t *testing.T) {
 	if _, n := kr.last(si.WG); n != 0 {
 		t.Fatal("responder installed a PSK without InitConf")
 	}
+}
+
+// outq captures what a manager sends (SetVia), so a test can deliver the
+// messages of two exchanges in a chosen order.
+type outq struct {
+	mu sync.Mutex
+	f  [][]byte
+}
+
+func (q *outq) via(_ netip.AddrPort, frame []byte) bool {
+	q.mu.Lock()
+	q.f = append(q.f, bytes.Clone(frame))
+	q.mu.Unlock()
+	return true
+}
+
+func (q *outq) n() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.f)
+}
+
+func (q *outq) drain() [][]byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	f := q.f
+	q.f = nil
+	return f
+}
+
+// crossing sets up two managers with a frozen clock and captured output.
+// lo holds the lower WireGuard key (the designated initiator).
+type crossing struct {
+	lo, hi         *Manager
+	sLo, sHi       *pqpsk.Static
+	kLo, kHi       *sink
+	qLo, qHi       *outq
+	aLo, aHi       netip.AddrPort
+	peerLo, peerHi Peer // each as the other side lists it, with its endpoint
+}
+
+func newCrossing(t *testing.T) *crossing {
+	frozen := time.Now()
+	clock := func() time.Time { return frozen }
+	a, sa, ka := manager(t, clock)
+	b, sb, kb := manager(t, clock)
+	c := &crossing{lo: a, sLo: sa, kLo: ka, hi: b, sHi: sb, kHi: kb, qLo: &outq{}, qHi: &outq{},
+		aLo: netip.MustParseAddrPort("192.0.2.1:1001"), aHi: netip.MustParseAddrPort("192.0.2.2:1001")}
+	if bytes.Compare(sa.WG[:], sb.WG[:]) > 0 {
+		c.lo, c.sLo, c.kLo, c.hi, c.sHi, c.kHi = b, sb, kb, a, sa, ka
+	}
+	c.lo.SetVia(c.qLo.via)
+	c.hi.SetVia(c.qHi.via)
+	c.peerLo = Peer{WG: c.sLo.WG, SPK: c.sLo.Public(), Endpoints: []netip.AddrPort{c.aLo}}
+	c.peerHi = Peer{WG: c.sHi.WG, SPK: c.sHi.Public(), Endpoints: []netip.AddrPort{c.aHi}}
+	return c
+}
+
+// toLo and toHi deliver frames and return what the receiver sent in answer.
+func (c *crossing) toLo(fr [][]byte) [][]byte {
+	for _, f := range fr {
+		c.lo.Inject(f, c.aHi)
+	}
+	return c.qLo.drain()
+}
+
+func (c *crossing) toHi(fr [][]byte) [][]byte {
+	for _, f := range fr {
+		c.hi.Inject(f, c.aLo)
+	}
+	return c.qHi.drain()
+}
+
+func (c *crossing) agree(t *testing.T) {
+	t.Helper()
+	pLo, nLo := c.kLo.last(c.sHi.WG)
+	pHi, nHi := c.kHi.last(c.sLo.WG)
+	if nLo == 0 || nHi == 0 || c.lo.Established(c.sHi.WG).IsZero() || c.hi.Established(c.sLo.WG).IsZero() {
+		t.Fatalf("no PSK established (installs: lower %d, higher %d)", nLo, nHi)
+	}
+	if pLo != pHi {
+		t.Fatalf("both ends are established with different PSKs (installs: lower %d, higher %d)", nLo, nHi)
+	}
+}
+
+// Both sides start at once and the lower side's InitConf is slow: the
+// higher side's Init reaches the lower side after it stopped being
+// "pending". Both exchanges used to complete, in a different order at each
+// end, leaving different PSKs until the next rotation.
+func TestCrossingExchangesAgree(t *testing.T) {
+	c := newCrossing(t)
+	c.lo.SetPeers([]Peer{c.peerHi})
+	c.hi.SetPeers([]Peer{c.peerLo})
+	waitFor(t, func() bool { return c.qLo.n() == 3 && c.qHi.n() == 3 })
+	initLo, initHi := c.qLo.drain(), c.qHi.drain()
+	respLo := c.toHi(initLo) // hi answers lo's Init
+	confLo := c.toLo(respLo) // lo: Resp2 checked, InitConf sent (slow in flight)
+	respHi := c.toLo(initHi) // hi's Init arrives at lo meanwhile
+	confHi := c.toHi(respHi) // (nothing, once lo declines)
+	ackLo := c.toHi(confLo)  // lo's InitConf arrives at hi
+	ackHi := c.toLo(confHi)
+	c.toLo(ackLo)
+	c.toHi(ackHi)
+	if len(respHi) != 0 {
+		t.Error("the lower side answered an Init while its own exchange was in flight")
+	}
+	c.agree(t)
+}
+
+// The lower side answers the higher side's Init, then starts its own
+// exchange before that one is confirmed: its own must win at both ends.
+func TestLateOwnExchangeWins(t *testing.T) {
+	c := newCrossing(t)
+	c.hi.SetPeers([]Peer{c.peerLo})
+	c.lo.SetPeers([]Peer{{WG: c.sHi.WG, SPK: c.sHi.Public()}}) // no endpoint yet: lo doesn't initiate
+	waitFor(t, func() bool { return c.qHi.n() == 3 })
+	respHi := c.toLo(c.qHi.drain()) // lo answers hi's Init
+	if len(respHi) == 0 {
+		t.Fatal("the lower side didn't answer with no exchange of its own")
+	}
+	c.lo.SetPeers([]Peer{c.peerHi}) // now lo starts its own
+	waitFor(t, func() bool { return c.qLo.n() == 3 })
+	respLo := c.toHi(c.qLo.drain())
+	confHi := c.toHi(respHi)
+	confLo := c.toLo(respLo)
+	ackHi := c.toLo(confHi) // hi's InitConf: lo's own exchange is in flight
+	ackLo := c.toHi(confLo)
+	c.toHi(ackHi)
+	c.toLo(ackLo)
+	c.agree(t)
+	// A late copy of hi's InitConf changes nothing after lo's exchange won.
+	_, before := c.kLo.last(c.sHi.WG)
+	c.toLo(confHi)
+	if _, after := c.kLo.last(c.sHi.WG); after != before {
+		t.Fatal("a late InitConf of the losing exchange installed a PSK")
+	}
+	c.agree(t)
 }

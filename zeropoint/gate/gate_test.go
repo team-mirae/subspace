@@ -631,3 +631,33 @@ func TestRevokedUpstreamCert(t *testing.T) {
 		t.Fatal("revoked upstream certificate accepted")
 	}
 }
+
+// Only a WebSocket upgrade reaches the upstream as an upgrade: anything
+// else (h2c above all) arrives as a plain request, so a protocol switch
+// can't carry requests the gate never checks.
+func TestOnlyWebSocketUpgrades(t *testing.T) {
+	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	srv := httptest.NewServer(w.g)
+	t.Cleanup(srv.Close)
+	send := func(hdrs string) string {
+		t.Helper()
+		got := rawSend(t, srv, "GET / HTTP/1.1\r\nHost: app.zeropoint.test\r\n"+hdrs+"\r\n")
+		if !strings.HasPrefix(got, "HTTP/1.1 200") {
+			t.Fatalf("%q: %s", hdrs, got)
+		}
+		return strings.ToLower(got)
+	}
+	for _, hdrs := range []string{
+		"Connection: Upgrade, HTTP2-Settings, close\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n",
+		"Connection: upgrade, close\r\nUpgrade: websocket, h2c\r\n",
+		"Connection: close\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nUpgrade: h2c\r\n",
+		"Connection: Upgrade, close\r\nUpgrade: TLS/1.3\r\n",
+	} {
+		if got := send(hdrs); strings.Contains(got, `"upgrade"`) || strings.Contains(got, "h2c") || strings.Contains(got, "http2-settings") {
+			t.Errorf("%q reached the upstream as an upgrade: %s", hdrs, got)
+		}
+	}
+	if got := send("Connection: Upgrade, close\r\nUpgrade: WebSocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"); !strings.Contains(got, `"upgrade":["websocket"]`) {
+		t.Errorf("a WebSocket upgrade didn't reach the upstream: %s", got)
+	}
+}

@@ -26,3 +26,24 @@ func TestCheckUpgrade(t *testing.T) {
 		}
 	}
 }
+
+func TestPQFlags(t *testing.T) {
+	for _, c := range []struct {
+		v                string
+		legacy, authInit bool
+	}{
+		{"v0.1.4", true, false},  // before the v2 exchange
+		{"v0.2.1", false, false}, // v2, before authenticated Inits
+		{"v0.3.0", false, true},
+		{"v0.5.3", false, true},
+		{"dev", false, true},
+		// Unknown or not a release: never the old forms.
+		{"", false, true},
+		{"v0.5.1-3-gabc123-dirty", false, true},
+		{"0.1.0", false, true},
+	} {
+		if l, a := pqFlags(c.v); l != c.legacy || a != c.authInit {
+			t.Errorf("pqFlags(%q) = legacy %v, authInit %v; want %v, %v", c.v, l, a, c.legacy, c.authInit)
+		}
+	}
+}

@@ -400,3 +400,51 @@ func TestSyncStateChangesLimited(t *testing.T) {
 		t.Fatalf("a quarantined node's sync changed the map version (%d -> %d)", vm.Version, again.Version)
 	}
 }
+
+// A pinhole that runs out is taken from the destination's rules when it
+// runs out: the coordinator sends new maps at that instant, not at the
+// next unrelated change.
+func TestExpirySendsNewMaps(t *testing.T) {
+	w := setup(t)
+	w.c.LongPoll = 5 * time.Second
+	mac, vps := w.enroll("mac", "core"), w.enroll("vps", "cloud")
+	w.sync(vps, 0)
+	stop := make(chan struct{})
+	defer close(stop)
+	go w.c.RunExpiries(stop)
+	now := time.Now()
+	err := w.c.Store.Update(host, "pinhole.add", func(tx *store.Tx) error {
+		return store.Insert(tx, db.Pinholes, model.Pinhole{ID: db.NewID(), FromNodeID: vps.result.NodeID, ToNodeID: mac.result.NodeID,
+			Ports: []model.PortRange{{Proto: "tcp", From: 5000, To: 5000}}, Reason: "test pinhole", CreatedBy: w.alice.ID,
+			CreatedAt: now, ExpiresAt: now.Add(1200 * time.Millisecond)})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opens := func(m *api.NetMap) bool {
+		for _, r := range m.Inbound {
+			for _, p := range r.Ports {
+				if p.Proto == "tcp" && p.From <= 5000 && p.To >= 5000 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	m, code := w.sync(mac, 0)
+	if code != http.StatusOK || !opens(m) {
+		t.Fatalf("the pinhole isn't in mac's rules (%d): %+v", code, m.Inbound)
+	}
+	// Nothing else changes: the next map comes because the pinhole ended.
+	start := time.Now()
+	m2, code := w.sync(mac, m.Version)
+	if code != http.StatusOK {
+		t.Fatalf("no new map when the pinhole expired (%d after %v)", code, time.Since(start))
+	}
+	if opens(m2) {
+		t.Fatalf("the map sent at expiry still opens the port: %+v", m2.Inbound)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("the new map came %v after the sync started, want about 1.2 s", d)
+	}
+}

@@ -259,6 +259,45 @@ func (c *Coordinator) RunMaintenance(stop <-chan struct{}) {
 	}
 }
 
+// RunExpiries re-sends every map at the instant something expires by the
+// clock alone (a pinhole, a route's review date, a node's keys), until
+// stop is closed. Maps are built for the moment they are sent and a node
+// gets a new one only when the version changes: without this, a
+// destination kept accepting on an expired pinhole or route until some
+// unrelated change, or its map's lease (a day), came along.
+func (c *Coordinator) RunExpiries(stop <-chan struct{}) {
+	for {
+		_, changed := c.Store.Watch()
+		var next time.Time
+		var ok bool
+		c.Store.View(func(v *store.View) error {
+			next, ok = Snapshot(v, c.Now()).NextExpiry()
+			return nil
+		})
+		wait := time.Hour // look again now and then, whatever the clock does
+		if ok {
+			wait = max(min(wait, next.Sub(c.Now())), 0)
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-stop:
+			t.Stop()
+			return
+		case <-changed: // the store changed: what expires next may have too
+			t.Stop()
+		case <-t.C:
+			if ok && !c.Now().Before(next) {
+				c.Log.Info("a pinhole, route review date or node key expired; sending new maps")
+				c.dynMu.Lock()
+				c.dynVersion++
+				close(c.dynChanged)
+				c.dynChanged = make(chan struct{})
+				c.dynMu.Unlock()
+			}
+		}
+	}
+}
+
 // Snapshot builds the policy evaluation input from a consistent view.
 func Snapshot(r store.Reader, now time.Time) *policy.Snapshot {
 	s := &policy.Snapshot{Tranches: map[string]model.Tranche{}, Users: map[string]model.User{}, Nodes: map[string]model.Node{}, Now: now}

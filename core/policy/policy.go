@@ -145,6 +145,34 @@ func (s *Snapshot) Active(n *model.Node) bool {
 	return ok && u.Status == model.UserActive
 }
 
+// NextExpiry returns the first instant after Now at which the passing of
+// time alone changes what this snapshot allows: a pinhole ends, an active
+// route reaches its review date, or an active node's keys expire. Maps
+// are built from a snapshot, so whoever serves them must build new ones
+// then; otherwise the destination keeps accepting on its last map.
+func (s *Snapshot) NextExpiry() (time.Time, bool) {
+	var next time.Time
+	consider := func(t time.Time) {
+		if t.After(s.Now) && (next.IsZero() || t.Before(next)) {
+			next = t
+		}
+	}
+	for _, p := range s.Pinholes {
+		consider(p.ExpiresAt)
+	}
+	for _, r := range s.Routes {
+		if r.Status == model.RouteActive {
+			consider(r.ReviewAt)
+		}
+	}
+	for _, n := range s.Nodes {
+		if n.Status == model.NodeActive {
+			consider(n.KeyExpiresAt)
+		}
+	}
+	return next, !next.IsZero()
+}
+
 // IsRelay reports whether n is in the relay tranche. Relays are not mesh
 // peers (docs/relay.md): no flow, pinhole or route ever involves them.
 func (s *Snapshot) IsRelay(n *model.Node) bool {

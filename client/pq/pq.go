@@ -229,6 +229,13 @@ func (m *Manager) designated(peer wireguard.PublicKey) bool {
 	return bytes.Compare(m.static.WG[:], peer[:]) < 0
 }
 
+// ownWins reports whether our own v2 exchange with st's peer is in flight
+// and takes precedence over the peer's (we hold the lower key). m.mu is
+// held.
+func (m *Manager) ownWins(st *peerState) bool {
+	return (st.pending != nil || st.confirming != nil) && m.designated(st.WG)
+}
+
 func (m *Manager) loop() {
 	defer m.wg.Done()
 	t := time.NewTicker(time.Second)
@@ -580,8 +587,11 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 		default:
 			st.lastInit = m.now()
 		}
-		// Both sides initiated at once: the lower key's exchange wins.
-		if st.pending != nil && m.designated(c.Peer) {
+		// Both sides initiated at once: the lower key's exchange wins, for
+		// as long as it is in flight (Init sent, or InitConf sent and not
+		// yet acked). Answering the other side's Init in the second half
+		// let both exchanges finish, in a different order at each end.
+		if m.ownWins(st) {
 			m.mu.Unlock()
 			c.Wipe()
 			return
@@ -636,9 +646,23 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 			return
 		}
 		delete(st.awaiting, sid)
-		if st.pending != nil { // our own attempt lost the race; drop it
+		if m.ownWins(st) {
+			// An Init we answered before starting our own exchange: ours
+			// wins, so this one must not install here either (the peer gets
+			// no Ack and takes ours).
+			a.c.Wipe()
+			m.mu.Unlock()
+			return
+		}
+		// Our own attempt lost the race; drop all of it, so a late Ack
+		// can't put our PSK back over the one both ends now hold.
+		if st.pending != nil {
 			st.pending.Wipe()
 			st.pending = nil
+		}
+		if st.confirming != nil {
+			st.confirming.Wipe()
+			st.confirming = nil
 		}
 		st.pskAt, st.lastFrom, st.failedAt = m.now(), from, time.Time{}
 		if st.acked == nil {
@@ -715,6 +739,12 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 		}
 		c := st.confirming
 		st.confirming = nil
+		// Our exchange is the one both ends hold now: an Init of the peer's
+		// that we answered meanwhile must not complete after it.
+		for sid, a := range st.awaiting {
+			a.c.Wipe()
+			delete(st.awaiting, sid)
+		}
 		st.pskAt, st.lastFrom, st.failedAt = m.now(), from, time.Time{}
 		in := m.decide(st, c.PSK, true)
 		c.Wipe()

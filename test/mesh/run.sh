@@ -27,9 +27,12 @@ relkeys=$(cd "$root" && go run ./scripts/releasetool testkeys "$work/relkeys.jso
 relflag="-X github.com/team-mirae/subspace/core/release.testKeys=$relkeys"
 (cd "$root" && for c in server/cmd/hyperspace client/cmd/subspace zeropoint/cmd/zeropoint test/mesh/meshtool; do
 	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "$relflag" -o "$work/$(basename $c)" ./$c; done)
-# An old client (v0.1.4, before PQ exchange v2) for the mixed-version checks.
-git -C "$root" worktree add -q --detach "$work/old-src" v0.1.4 2>/dev/null || fail "no v0.1.4 tag to build the old client from"
-(cd "$work/old-src" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "-X github.com/team-mirae/subspace/core.Version=v0.1.4" -o "$work/subspace-old" ./client/cmd/subspace)
+# An old client for the mixed-version checks: v0.2.0, the oldest that still
+# connects (commit dc6b6d4, the first with PQ exchange v2; its Inits are
+# unauthenticated and its sshd predates target-bound certificates). Clients
+# before it spoke only the v1 exchange, removed in v0.5.5.
+git -C "$root" worktree add -q --detach "$work/old-src" dc6b6d4 2>/dev/null || fail "commit dc6b6d4 (v0.2.0) not found to build the old client from"
+(cd "$work/old-src" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "-X github.com/team-mirae/subspace/core.Version=v0.2.0" -o "$work/subspace-old" ./client/cmd/subspace)
 git -C "$root" worktree remove --force "$work/old-src"
 docker build -q -t subspace-mesh "$here" >/dev/null
 docker network create $net >/dev/null
@@ -317,13 +320,13 @@ for _ in $(seq 20); do [ "$(zcurl /allowed)" != 200 ] && break; sleep 0.5; done
 [ "$(zcurl /allowed)" = 200 ] && fail "disabled route still served"
 echo "ok  disabled route stops serving ($(zcurl /allowed))"
 
-log "mixed versions: an old (v0.1.4) client next to new ones"
+log "mixed versions: an old (v0.2.0) client next to new ones"
 SSBIN=/w/subspace-old enroll n5 core
 for _ in $(seq 40); do [ -n "$(ip n5)" ] && break; sleep 0.25; done
 ip5=$(ip n5)
 wait_ping n1 $ip5 || fail "new n1 can't reach old n5: $(docker exec ss$rid-n1 /w/subspace peers -socket /tmp/ss.sock)"
 wait_ping n5 $ip1 || fail "old n5 can't reach new n1"
-echo "ok  new n1 <-> old n5 (v1 PQ exchange with a pre-v0.2.0 peer)"
+echo "ok  new n1 <-> old n5 (PQ exchange with a pre-v0.3.0 peer: unauthenticated Init)"
 # Its managed sshd predates target binding: certificates for it also carry
 # the plain login (compatibility).
 docker exec ss$rid-n5 sh -c 'id tester >/dev/null 2>&1 || useradd -m -s /bin/sh tester'

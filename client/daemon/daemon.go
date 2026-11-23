@@ -7,6 +7,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -1383,6 +1384,12 @@ func (s *session) observed() []api.ObservedEndpoint {
 			out = append(out, api.ObservedEndpoint{Peer: id, Addr: ep})
 		}
 	}
+	// Stats is a map: sort, so an unchanged set of observations is the same
+	// report on every sync (the coordinator pushes a new map to every node
+	// whenever a report changes).
+	slices.SortFunc(out, func(a, b api.ObservedEndpoint) int {
+		return cmp.Or(strings.Compare(a.Peer, b.Peer), a.Addr.Compare(b.Addr))
+	})
 	return out
 }
 

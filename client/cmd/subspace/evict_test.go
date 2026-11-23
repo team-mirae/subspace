@@ -37,3 +37,22 @@ func TestAncestors(t *testing.T) {
 		t.Fatal(a)
 	}
 }
+
+func TestOwnSessions(t *testing.T) {
+	ap := netip.MustParseAddrPort
+	sessions := []sockInfo{
+		{pid: 10, local: ap("10.96.1.2:41822"), remote: ap("10.96.1.3:5000")}, // someone else's
+		{pid: 11, local: ap("10.96.1.2:41822"), remote: ap("10.96.1.4:5001")}, // ours: monitor
+		{pid: 12, local: ap("10.96.1.2:41822"), remote: ap("10.96.1.4:5001")}, // ours: session child
+		{pid: 12, local: ap("10.96.1.2:41822"), remote: ap("10.96.1.4:5001")},
+	}
+	// 30: the shell, 40: sudo. Neither holds a session socket.
+	got := ownSessions(sessions, map[int]bool{11: true, 12: true, 30: true, 40: true})
+	if len(got) != 2 || got[0] != 11 || got[1] != 12 {
+		t.Fatalf("got %v", got)
+	}
+	// Run from the console or over another network: nothing to end.
+	if got := ownSessions(sessions, map[int]bool{30: true, 40: true}); len(got) != 0 {
+		t.Fatalf("got %v", got)
+	}
+}

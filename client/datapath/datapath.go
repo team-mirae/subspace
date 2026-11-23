@@ -75,6 +75,11 @@ type Options struct {
 	// WrapConn, if set, wraps the userspace datapath's UDP socket (relay
 	// paths, endpoint discovery and hole punching share it; client/relaynet).
 	WrapConn func(*net.UDPConn) wgdev.PacketConn
+	// FlowFile, if set, carries the userspace filter's flow table from one
+	// daemon process to the next (written on Close, read and removed on
+	// Open), so a restart doesn't cut established connections. The kernel
+	// datapath needs none: conntrack outlives the daemon.
+	FlowFile string
 }
 
 // DefaultPort is the default WireGuard port; the PQ exchange uses Port+1.

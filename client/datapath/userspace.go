@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
+	"time"
 
 	"github.com/team-mirae/subspace/client/filter"
 	"github.com/team-mirae/subspace/client/tun"
@@ -20,12 +22,17 @@ type userspace struct {
 	dev    *wgdev.Device
 	tun    tun.Device
 	filter *filter.Filter
+	flows  string // Options.FlowFile
 	os     osNet
 	log    *slog.Logger
 
 	mu     sync.Mutex
 	routes map[netip.Prefix]bool
 }
+
+// flowFileMaxAge is how old a saved flow table may be to be taken over: a
+// restart takes a second or two; anything older is another run's.
+const flowFileMaxAge = 2 * time.Minute
 
 // osNet configures addresses and routes on an interface (netlink on Linux,
 // ifconfig/route on macOS).
@@ -43,6 +50,14 @@ func newUserspace(o Options, osn osNet) (*userspace, error) {
 		return nil, err
 	}
 	f := filter.New()
+	if o.FlowFile != "" {
+		if b, err := os.ReadFile(o.FlowFile); err == nil {
+			os.Remove(o.FlowFile)
+			if n := f.Restore(b, flowFileMaxAge); n > 0 && o.Log != nil {
+				o.Log.Info("carried over the filter's connections from the previous run", "flows", n)
+			}
+		}
+	}
 	hook := func(_ wireguard.PublicKey, pkt []byte, inbound bool) bool {
 		if inbound {
 			return f.Inbound(pkt)
@@ -65,7 +80,7 @@ func newUserspace(o Options, osn osNet) (*userspace, error) {
 		t.Close()
 		return nil, err
 	}
-	u := &userspace{dev: dev, tun: t, filter: f, os: osn, log: o.Log, routes: map[netip.Prefix]bool{}}
+	u := &userspace{dev: dev, tun: t, filter: f, flows: o.FlowFile, os: osn, log: o.Log, routes: map[netip.Prefix]bool{}}
 	if err := osn.up(t.Name()); err != nil {
 		u.Close()
 		return nil, err
@@ -148,6 +163,11 @@ func (u *userspace) Stats() map[wireguard.PublicKey]Stats {
 func (u *userspace) Close() error {
 	name := u.tun.Name()
 	u.dev.Close() // also closes the TUN
+	if u.flows != "" {
+		if err := os.WriteFile(u.flows, u.filter.Save(), 0o600); err != nil && u.log != nil {
+			u.log.Warn("saving the filter's connections for the next run", "err", err)
+		}
+	}
 	u.os.close(name)
 	return nil
 }

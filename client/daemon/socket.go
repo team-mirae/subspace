@@ -198,9 +198,13 @@ func (d *Daemon) handle(req Request) Response {
 	return resp
 }
 
-// ErrNoDaemon means the daemon isn't running (or the socket isn't
-// accessible).
-var ErrNoDaemon = errors.New("cannot reach the subspace daemon (is it running? are you in the subspace group?)")
+// ErrNoDaemon means the daemon isn't running (nothing answers on the
+// socket).
+var ErrNoDaemon = errors.New("cannot reach the subspace daemon (is it running?)")
+
+// ErrNoAccess means the socket is there but this user may not open it:
+// the daemon may well be running.
+var ErrNoAccess = errors.New("no permission to talk to the subspace daemon: run this with sudo, or add your user to the " + cliGroup() + " group")
 
 // LongCallTimeout bounds commands that download (release).
 const LongCallTimeout = 6 * time.Minute
@@ -213,6 +217,9 @@ func Call(socket string, req Request) (Response, error) {
 // CallTimeout is Call with a different deadline.
 func CallTimeout(socket string, req Request, timeout time.Duration) (Response, error) {
 	c, err := net.DialTimeout("unix", socket, 2*time.Second)
+	if errors.Is(err, os.ErrPermission) {
+		return Response{}, ErrNoAccess
+	}
 	if err != nil {
 		return Response{}, ErrNoDaemon
 	}

@@ -24,6 +24,7 @@ const (
 	limitServiceCert
 	limitSSHCert
 	limitEnrollStart
+	limitSyncMap
 	numLimits
 )
 
@@ -38,6 +39,7 @@ var limitSpecs = [numLimits]struct {
 	limitServiceCert: {5 * time.Minute, 10},  // per service, weekly
 	limitSSHCert:     {2 * time.Second, 30},  // interactive logins and scripts
 	limitEnrollStart: {time.Minute, 10},      // per client address
+	limitSyncMap:     {3 * time.Second, 30},  // network maps sent to one node; paced, never refused
 }
 
 const limitMaxKeys = 20000
@@ -47,15 +49,21 @@ type limits struct {
 	l    [numLimits]*ratelimit.Limiter
 }
 
-// allow takes a token from class for key. When there is none it answers
-// 429 with Retry-After and returns false.
-func (c *Coordinator) allow(w http.ResponseWriter, class limitClass, key string) bool {
+// take takes a token from class for key. When there is none, wait is how
+// long until the next one.
+func (c *Coordinator) take(class limitClass, key string) (ok bool, wait time.Duration) {
 	c.limits.once.Do(func() {
 		for i, s := range limitSpecs {
 			c.limits.l[i] = ratelimit.New(s.every, s.burst, limitMaxKeys)
 		}
 	})
-	ok, wait := c.limits.l[class].Allow(key, c.Now())
+	return c.limits.l[class].Allow(key, c.Now())
+}
+
+// allow takes a token from class for key. When there is none it answers
+// 429 with Retry-After and returns false.
+func (c *Coordinator) allow(w http.ResponseWriter, class limitClass, key string) bool {
+	ok, wait := c.take(class, key)
 	if !ok {
 		secs := int(math.Ceil(wait.Seconds()))
 		w.Header().Set("Retry-After", strconv.Itoa(secs))

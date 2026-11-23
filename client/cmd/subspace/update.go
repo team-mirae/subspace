@@ -136,6 +136,12 @@ func cmdUpdate(args []string) error {
 
 	// The new binary may bring a newer service unit (sandbox changes only
 	// apply on a real restart, not a re-exec).
+	// Restarting the daemon cuts inbound mesh connections without closing
+	// them (the packet filter forgets them). If this command runs in an
+	// SSH session that came in over the mesh, that session would hang:
+	// find it now, end it once the outcome is printed.
+	own := ownMeshSSH(st)
+	const bye = "ending this ssh session: it came in over the mesh and doesn't survive the daemon restart"
 	restart := reexecAndWait
 	if out, err := exec.Command(target, "install", "--refresh-unit").Output(); err == nil && strings.Contains(string(out), "refreshed") {
 		fmt.Println("service unit refreshed; restarting the service")
@@ -143,13 +149,13 @@ func cmdUpdate(args []string) error {
 	}
 	if err := restart(*socket, m.Version, *timeout); err != nil {
 		fmt.Fprintf(os.Stderr, "the new version didn't come up (%v); rolling back to %s\n", err, running)
-		if rerr := os.Rename(prev, target); rerr != nil {
-			return fmt.Errorf("roll back failed (%v); the previous binary is at %s", rerr, prev)
+		err = rollback(*socket, prev, target, m.Version, running, *timeout)
+		if len(own) > 0 {
+			fmt.Fprintln(os.Stderr, "subspace:", err)
+			endOwnSSH(own, bye)
+			os.Exit(1)
 		}
-		if err2 := reexecAndWait(*socket, running, *timeout); err2 != nil {
-			return fmt.Errorf("rolled back the binary, but the daemon isn't answering: %v (it restarts with the restored binary under launchd/systemd)", err2)
-		}
-		return fmt.Errorf("update to %s failed; still running %s", m.Version, running)
+		return err
 	}
 	// Give handshakes a moment so the summary means something.
 	live := 0
@@ -171,7 +177,20 @@ func cmdUpdate(args []string) error {
 		state = fmt.Sprintf("tunnel up, %d peers (%d live)", len(st.Peers), live)
 	}
 	fmt.Printf("updated %s -> %s; %s\n", running, m.Version, state)
+	endOwnSSH(own, bye)
 	return nil
+}
+
+// rollback puts the previous binary back and restarts the daemon with it.
+// It returns the error to report: the update failed either way.
+func rollback(socket, prev, target, failed, running string, timeout time.Duration) error {
+	if rerr := os.Rename(prev, target); rerr != nil {
+		return fmt.Errorf("roll back failed (%v); the previous binary is at %s", rerr, prev)
+	}
+	if err := reexecAndWait(socket, running, timeout); err != nil {
+		return fmt.Errorf("rolled back the binary, but the daemon isn't answering: %v (it restarts with the restored binary under launchd/systemd)", err)
+	}
+	return fmt.Errorf("update to %s failed; still running %s", failed, running)
 }
 
 // reexecAndWait asks the daemon to re-exec and waits until it answers with

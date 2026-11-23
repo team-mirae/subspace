@@ -40,7 +40,7 @@ func usage() {
   ssh setup-host [--mesh-only]                   (root) use the system sshd instead (edits its config)
   evict-ssh [-n]                                 (root) end every ssh session that came in over the mesh (-n: list only)
   ping [ping options] node                       show the path to a peer and ping its mesh address
-  update [--check] [--force]                     (root) install the coordinator's signed release and reconnect
+  update [--check] [--force]                     (root) install the coordinator's signed release and reconnect (ends the mesh ssh session it runs in)
   daemon                                         run the daemon in the foreground
   install / uninstall                            (root) install the system service
   version

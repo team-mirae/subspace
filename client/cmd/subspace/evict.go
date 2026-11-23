@@ -41,12 +41,7 @@ func cmdEvictSSH(args []string) error {
 	if err != nil {
 		return err
 	}
-	var mesh []netip.Addr
-	for _, s := range []string{st.MeshIP, st.MeshIP6} {
-		if a, err := netip.ParseAddr(s); err == nil {
-			mesh = append(mesh, a)
-		}
-	}
+	mesh := meshAddrs(st)
 	if len(mesh) == 0 {
 		return errors.New("no mesh address (is the node enrolled and up?)")
 	}
@@ -115,6 +110,56 @@ func cmdEvictSSH(args []string) error {
 		}
 	}
 	return nil
+}
+
+// meshAddrs returns the node's own mesh addresses.
+func meshAddrs(st daemon.Status) []netip.Addr {
+	var mesh []netip.Addr
+	for _, s := range []string{st.MeshIP, st.MeshIP6} {
+		if a, err := netip.ParseAddr(s); err == nil {
+			mesh = append(mesh, a)
+		}
+	}
+	return mesh
+}
+
+// ownMeshSSH returns the sshd processes of the SSH session this command
+// runs in, if that session came in over the mesh (none otherwise, or when
+// it can't be told).
+func ownMeshSSH(st daemon.Status) []int {
+	mesh := meshAddrs(st)
+	if len(mesh) == 0 {
+		return nil
+	}
+	socks, err := sshdSockets()
+	if err != nil {
+		return nil
+	}
+	return ownSessions(meshSessions(socks, mesh, st.SSHServer.Port), ancestors(os.Getpid()))
+}
+
+// ownSessions picks the processes of sessions that are among mine.
+func ownSessions(sessions []sockInfo, mine map[int]bool) []int {
+	var out []int
+	for _, s := range sessions {
+		if mine[s.pid] && !slices.Contains(out, s.pid) {
+			out = append(out, s.pid)
+		}
+	}
+	return out
+}
+
+// endOwnSSH ends the SSH session this command runs in (pids from
+// ownMeshSSH), after giving sshd a moment to send what was printed.
+func endOwnSSH(pids []int, why string) {
+	if len(pids) == 0 {
+		return
+	}
+	fmt.Println(why)
+	time.Sleep(300 * time.Millisecond)
+	for _, pid := range pids {
+		signalPID(pid, syscall.SIGTERM)
+	}
 }
 
 // meshSessions picks the established connections to an sshd port on a

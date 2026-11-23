@@ -214,26 +214,14 @@ func TestReplayedInitChangesNothing(t *testing.T) {
 	if !r.Established(si.WG).IsZero() {
 		t.Fatal("replayed Init marked the peer established")
 	}
-	// The v1 Init is refused for a peer the map doesn't mark legacy.
-	v1, _, _ := si.Initiate(sr.WG, sr.Public())
+	// The removed v1 Init (type 1) is not an Init any more.
+	v1 := bytes.Clone(init)
+	v1[0] = 1
 	sendTo(t, attacker.conn, ep(r), v1)
 	time.Sleep(300 * time.Millisecond)
 	if _, n := kr.last(si.WG); n != 0 {
-		t.Fatal("v1 Init accepted from a non-legacy peer")
+		t.Fatal("a v1 Init installed a PSK")
 	}
-}
-
-// Legacy peers (older clients, flagged by the map) still interoperate.
-func TestLegacyPeerInterop(t *testing.T) {
-	a, sa, ka := manager(t)
-	b, sb, kb := manager(t)
-	a.SetPeers([]Peer{{WG: sb.WG, SPK: sb.Public(), Endpoints: []netip.AddrPort{ep(b)}, Legacy: true}})
-	b.SetPeers([]Peer{{WG: sa.WG, SPK: sa.Public(), Endpoints: []netip.AddrPort{ep(a)}, Legacy: true}})
-	waitFor(t, func() bool {
-		pa, na := ka.last(sb.WG)
-		pb, nb := kb.last(sa.WG)
-		return na > 0 && nb > 0 && pa == pb
-	})
 }
 
 // Finding 2: a forged response with the right session id doesn't cancel

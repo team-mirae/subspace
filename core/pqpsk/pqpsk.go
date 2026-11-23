@@ -15,9 +15,15 @@
 // transcript binds both WireGuard keys and both static ML-KEM keys. The
 // initiator's identity travels encrypted under a key from ss_R, so a passive
 // observer can't tell which node started the exchange. The confirm tag lets
-// the initiator check the responder derived the same PSK. The traffic keys
-// never pass through the coordinator. WireGuard's ephemeral X25519 keeps the
-// classical guarantee, so the combination is hybrid.
+// the initiator check the responder derived the same PSK. Two more messages
+// confirm the key in both directions before either side installs it:
+//
+//	I -> R: InitConf (I derived the same key: R installs, replies)
+//	R -> I: Ack (I installs)
+//
+// so a replayed or forged Init changes nothing. The traffic keys never pass
+// through the coordinator. WireGuard's ephemeral X25519 keeps the classical
+// guarantee, so the combination is hybrid.
 package pqpsk
 
 import (
@@ -35,14 +41,10 @@ import (
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
-// Message types and sizes. Types 1/2 are the v1 two-message exchange,
-// kept only for peers still running a client older than v2 (the responder
-// installs on Init, see the package comment). v2 (3..6) adds key
-// confirmation from the initiator: the responder installs only on a valid
-// InitConf, so replayed or forged Inits change nothing.
+// Message types and sizes. Types 1 and 2 were the v1 exchange (the first
+// two messages only, the responder installing on Init): removed in v0.5.5,
+// never to be reused.
 const (
-	TypeInit     = 1
-	TypeResp     = 2
 	TypeInit2    = 3
 	TypeResp2    = 4
 	TypeInitConf = 5
@@ -102,7 +104,6 @@ func (s *Static) Public() []byte { return s.dk.EncapsulationKey().Bytes() }
 // Pending is an initiator's in-flight exchange.
 type Pending struct {
 	SessionID [sidSize]byte
-	V2        bool
 	peerWG    wireguard.PublicKey
 	peerSPK   []byte
 	esk       *mlkem.DecapsulationKey768
@@ -110,7 +111,7 @@ type Pending struct {
 	init      []byte
 }
 
-// Confirmed is a v2 exchange after Resp2 (initiator) or Init2
+// Confirmed is an exchange after Resp2 (initiator) or Init2
 // (responder): the PSK both sides derived, not yet installed.
 type Confirmed struct {
 	SessionID [sidSize]byte
@@ -178,18 +179,9 @@ func idKey(ssR []byte, sid []byte) []byte {
 	return k
 }
 
-// Initiate starts an exchange with a peer (its WireGuard key and static
+// Initiate2 starts an exchange with a peer (its WireGuard key and static
 // ML-KEM public key, both from the signed network map).
-func (s *Static) Initiate(peerWG wireguard.PublicKey, peerSPK []byte) ([]byte, *Pending, error) {
-	return s.initiate(peerWG, peerSPK, false)
-}
-
-// Initiate2 starts a v2 exchange (with key confirmation; see TypeInit2).
 func (s *Static) Initiate2(peerWG wireguard.PublicKey, peerSPK []byte) ([]byte, *Pending, error) {
-	return s.initiate(peerWG, peerSPK, true)
-}
-
-func (s *Static) initiate(peerWG wireguard.PublicKey, peerSPK []byte, v2 bool) ([]byte, *Pending, error) {
 	ekR, err := mlkem.NewEncapsulationKey768(peerSPK)
 	if err != nil {
 		return nil, nil, ErrMalformed
@@ -199,15 +191,11 @@ func (s *Static) initiate(peerWG wireguard.PublicKey, peerSPK []byte, v2 bool) (
 		return nil, nil, err
 	}
 	ssR, ctR := ekR.Encapsulate()
-	p := &Pending{peerWG: peerWG, peerSPK: bytes.Clone(peerSPK), esk: esk, ssR: ssR, V2: v2}
+	p := &Pending{peerWG: peerWG, peerSPK: bytes.Clone(peerSPK), esk: esk, ssR: ssR}
 	rand.Read(p.SessionID[:])
 
 	msg := make([]byte, 0, InitSize)
-	if v2 {
-		msg = append(msg, TypeInit2)
-	} else {
-		msg = append(msg, TypeInit)
-	}
+	msg = append(msg, TypeInit2)
 	msg = append(msg, p.SessionID[:]...)
 	msg = append(msg, esk.EncapsulationKey().Bytes()...)
 	msg = append(msg, ctR...)
@@ -220,10 +208,7 @@ func (s *Static) initiate(peerWG wireguard.PublicKey, peerSPK []byte, v2 bool) (
 
 func transcript(wgI, wgR wireguard.PublicKey, spkI, spkR, init, ctE, ctI []byte) []byte {
 	h := sha256.New()
-	h.Write([]byte(label))
-	if init[0] == TypeInit2 {
-		h.Write([]byte(" v2"))
-	}
+	h.Write([]byte(label + " v2"))
 	for _, b := range [][]byte{wgI[:], wgR[:], spkI, spkR, init, ctE, ctI} {
 		var l [4]byte
 		binary.BigEndian.PutUint32(l[:], uint32(len(b)))
@@ -233,13 +218,9 @@ func transcript(wgI, wgR wireguard.PublicKey, spkI, spkR, init, ctE, ctI []byte)
 	return h.Sum(nil)
 }
 
-func derive(ssE, ssR, ssI, th []byte) (psk wireguard.PresharedKey, confirm []byte) {
-	psk, confirm, _, _ = derive2(ssE, ssR, ssI, th)
-	return psk, confirm
-}
-
-// derive2 also returns the v2 tags: initConf (I proves it derived the same
-// key) and ack (R acknowledges the InitConf). Each tag uses its own label.
+// derive2 returns the PSK and the tags: confirm (in the Resp2), initConf
+// (I proves it derived the same key) and ack (R acknowledges the InitConf).
+// Each tag uses its own label.
 func derive2(ssE, ssR, ssI, th []byte) (psk wireguard.PresharedKey, confirm, initConf, ack []byte) {
 	ikm := append(append(append([]byte{}, ssE...), ssR...), ssI...)
 	defer clear(ikm)
@@ -262,22 +243,8 @@ func derive2(ssE, ssR, ssI, th []byte) (psk wireguard.PresharedKey, confirm, ini
 	return psk, confirm, initConf, ack
 }
 
-// Respond answers an Init. lookup returns a known peer's static ML-KEM
-// public key by WireGuard key. It returns the response, the derived PSK and
-// the initiator's WireGuard key.
-func (s *Static) Respond(msg []byte, lookup func(wireguard.PublicKey) ([]byte, bool)) ([]byte, wireguard.PresharedKey, wireguard.PublicKey, error) {
-	var zero wireguard.PresharedKey
-	if len(msg) != InitSize || msg[0] != TypeInit {
-		return nil, zero, wireguard.PublicKey{}, ErrMalformed
-	}
-	resp, c, err := s.respond(msg, lookup)
-	if err != nil {
-		return nil, zero, c.Peer, err
-	}
-	return resp, c.PSK, c.Peer, nil
-}
-
-// Respond2 answers a v2 Init with a Resp2. The PSK is not to be installed
+// Respond2 answers an Init with a Resp2. lookup returns a known peer's
+// static ML-KEM public key by WireGuard key. The PSK is not to be installed
 // yet: only once Confirmed.CheckInitConf accepts the initiator's InitConf.
 func (s *Static) Respond2(msg []byte, lookup func(wireguard.PublicKey) ([]byte, bool)) ([]byte, *Confirmed, error) {
 	if len(msg) != InitSize || msg[0] != TypeInit2 {
@@ -327,11 +294,7 @@ func (s *Static) respond(msg []byte, lookup func(wireguard.PublicKey) ([]byte, b
 	copy(c.SessionID[:], sid)
 
 	resp := make([]byte, 0, RespSize)
-	if msg[0] == TypeInit2 {
-		resp = append(resp, TypeResp2)
-	} else {
-		resp = append(resp, TypeResp)
-	}
+	resp = append(resp, TypeResp2)
 	resp = append(resp, sid...)
 	resp = append(resp, ctE...)
 	resp = append(resp, ctI...)
@@ -342,36 +305,20 @@ func (s *Static) respond(msg []byte, lookup func(wireguard.PublicKey) ([]byte, b
 // SessionOf returns the session id a response refers to.
 func SessionOf(resp []byte) ([sidSize]byte, bool) {
 	var sid [sidSize]byte
-	if len(resp) != RespSize || (resp[0] != TypeResp && resp[0] != TypeResp2) {
+	if len(resp) != RespSize || resp[0] != TypeResp2 {
 		return sid, false
 	}
 	copy(sid[:], resp[1:1+sidSize])
 	return sid, true
 }
 
-// Finish completes a v1 exchange from the responder's reply and returns
-// the PSK. The pending state is wiped only on success: a forged response
-// (the session id travels in clear) must not cancel the exchange.
-func (s *Static) Finish(p *Pending, resp []byte) (wireguard.PresharedKey, error) {
-	c, err := s.finish(p, resp, TypeResp)
-	if err != nil {
-		return wireguard.PresharedKey{}, err
-	}
-	return c.PSK, nil
-}
-
-// Finish2 checks a v2 Resp2 and returns the confirmed exchange: send
+// Finish2 checks a Resp2 and returns the confirmed exchange: send
 // c.InitConf() (resend until c.CheckAck accepts an Ack) and install c.PSK
-// on the Ack. The pending state is wiped only on success.
+// on the Ack. The pending state is wiped only on success: a forged response
+// (the session id travels in clear) must not cancel the exchange.
 func (s *Static) Finish2(p *Pending, resp []byte) (*Confirmed, error) {
-	return s.finish(p, resp, TypeResp2)
-}
-
-func (s *Static) finish(p *Pending, resp []byte, want byte) (*Confirmed, error) {
-	var zero wireguard.PresharedKey
-	_ = zero
 	sid, ok := SessionOf(resp)
-	if !ok || resp[0] != want {
+	if !ok {
 		return nil, ErrMalformed
 	}
 	if sid != p.SessionID || p.esk == nil {

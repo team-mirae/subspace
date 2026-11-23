@@ -218,7 +218,13 @@ func ago(t time.Time) string {
 	return time.Since(t).Round(time.Second).String() + " ago"
 }
 
+// printStatus prints the status: styled on a terminal (pretty.go), plain when
+// piped, where scripts may be parsing it.
 func printStatus(st daemon.Status) {
+	if l, ok := terminalLook(os.Stdout, os.Getenv); ok {
+		writeStatus(os.Stdout, st, l, time.Now())
+		return
+	}
 	switch {
 	case !st.Enrolled:
 		fmt.Println("not enrolled (subspace up --server URL --tranche NAME)")
@@ -252,7 +258,12 @@ func printStatus(st daemon.Status) {
 	}
 }
 
+// printPeers prints the peer table, styled or plain as printStatus does.
 func printPeers(st daemon.Status) {
+	if l, ok := terminalLook(os.Stdout, os.Getenv); ok {
+		writePeers(os.Stdout, st, l, time.Now())
+		return
+	}
 	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "PEER\tTRANCHE\tADDRESS\tYOU MAY OPEN\tPATH\tENDPOINT\tHANDSHAKE\tPQ PSK\tRX/TX")
 	for _, p := range st.Peers {

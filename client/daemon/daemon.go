@@ -586,12 +586,7 @@ func (s *session) apply(m *api.NetMap) {
 					eps = append(eps, netip.AddrPortFrom(e.Addr(), p.PQPort))
 				}
 			}
-			// v2 PQ exchange only with peers the map positively shows on
-			// v0.2.0+ (or a dev build); unknown and older get v1, which every
-			// client speaks (it's what a pre-v0.2.0 peer understands).
-			legacy := !(p.ClientVersion == "dev" || release.Compare(p.ClientVersion, "v0.2.0") >= 0)
-			// Authenticated Inits (findings #25) with peers on v0.3.0+.
-			authInit := p.ClientVersion == "dev" || release.Compare(p.ClientVersion, "v0.3.0") >= 0
+			legacy, authInit := pqFlags(p.ClientVersion)
 			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, Endpoints: eps, Legacy: legacy, AuthInit: authInit})
 		}
 	}
@@ -640,6 +635,21 @@ func (s *session) apply(m *api.NetMap) {
 			}
 		}
 	}
+}
+
+// pqFlags says how to run the PQ exchange with a peer on client version v.
+// The old forms are only for peers the map positively shows on an old
+// release: the v1 exchange (no key confirmation: a forged Init makes the
+// responder install a PSK) below v0.2.0, unauthenticated Inits below
+// v0.3.0. A version that is unknown (not reported since the coordinator
+// started) or not a release (a dev or git-describe build) gets the current
+// exchange; with a peer that really is old, that only delays the exchange
+// until the map carries its version.
+func pqFlags(v string) (legacy, authInit bool) {
+	if _, err := release.ParseVersion(v); err != nil {
+		return false, true
+	}
+	return release.Compare(v, "v0.2.0") < 0, release.Compare(v, "v0.3.0") >= 0
 }
 
 // pickEndpoint prefers a public address (the coordinator's observed one),

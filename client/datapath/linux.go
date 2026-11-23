@@ -42,19 +42,37 @@ func Open(o Options) (Datapath, error) {
 		}
 		o.Log.Warn("kernel WireGuard unavailable; using the userspace datapath", "err", err)
 	}
-	return newUserspace(o, &linuxNet{nl: nl})
+	return newUserspace(o, &linuxNet{nl: nl, guard: true, log: o.Log})
 }
 
 // ---- address/route configuration via rtnetlink (both datapaths) ----
 
-type linuxNet struct{ nl *netlink.Client }
+type linuxNet struct {
+	nl *netlink.Client
+	// guard (userspace datapath): keep the mesh address unreachable from
+	// other interfaces with a small nftables table. The userspace filter
+	// only sees what comes through the TUN; Linux would answer for the
+	// address on any interface. (The kernel datapath's table has the same
+	// rule.) Best effort: without nf_tables there is only a warning.
+	guard bool
+	log   *slog.Logger
+}
 
 func (l *linuxNet) setAddress(ifname string, ip netip.Addr) error {
 	bits := 32
 	if ip.Is6() {
 		bits = 128
 	}
-	return l.nl.AddAddress(ifname, netip.PrefixFrom(ip, bits))
+	if err := l.nl.AddAddress(ifname, netip.PrefixFrom(ip, bits)); err != nil {
+		return err
+	}
+	if l.guard {
+		spec := netlink.TableSpec{Interface: ifname, Local: []netip.Addr{ip}, GuardOnly: true}
+		if err := l.nl.ApplyTable(TableName, spec); err != nil && l.log != nil {
+			l.log.Warn("could not shield the mesh address from other interfaces (nftables); hosts on the same link as another interface can reach it unfiltered", "err", err)
+		}
+	}
+	return nil
 }
 
 func (l *linuxNet) addRoute(ifname string, p netip.Prefix) error {
@@ -72,7 +90,12 @@ func (l *linuxNet) up(ifname string) error {
 	return l.nl.SetLinkUp(ifname, true)
 }
 
-func (l *linuxNet) close(string) { l.nl.Close() }
+func (l *linuxNet) close(string) {
+	if l.guard {
+		l.nl.DeleteTable(TableName)
+	}
+	l.nl.Close()
+}
 
 // ---- kernel WireGuard + nftables ----
 
@@ -243,10 +266,13 @@ func (k *kernel) SetInbound(rules []api.InboundRule) error {
 	return nil
 }
 
-// flushLocked deletes conntrack entries opened from a mesh source (a
-// prefix some peer has had) that match. k.fmu is held.
+// flushLocked cuts the connections opened from a mesh source (a prefix some
+// peer has had) that match: their conntrack entries are marked, and the
+// table drops marked entries in both directions (netlink.TableSpec). If the
+// kernel can't mark (no conntrack marks), they are deleted instead, which
+// cuts them only until this node's next packet on them. k.fmu is held.
 func (k *kernel) flushLocked(match func(netlink.Flow) bool) error {
-	n, err := k.nl.DeleteConntrack(func(f netlink.Flow) bool {
+	sel := func(f netlink.Flow) bool {
 		src := f.Src.Addr()
 		if src == k.local {
 			return false
@@ -257,7 +283,16 @@ func (k *kernel) flushLocked(match func(netlink.Flow) bool) error {
 			}
 		}
 		return false
-	})
+	}
+	n, err := k.nl.MarkConntrack(sel, netlink.CutMark)
+	if err != nil {
+		if k.log != nil {
+			k.log.Warn("marking cut connections failed; deleting their conntrack entries instead", "err", err)
+		}
+		var d int
+		d, err = k.nl.DeleteConntrack(sel)
+		n += d
+	}
 	if n > 0 && k.log != nil {
 		k.log.Info("cut connections the inbound policy no longer allows", "count", n)
 	}
@@ -327,8 +362,10 @@ func (k *kernel) Stats() map[wireguard.PublicKey]Stats {
 }
 
 func (k *kernel) Close() error {
-	k.nl.DeleteTable(TableName)
+	// The link first: with the table gone and the link still up, peers
+	// would have a moment with no policy at all.
 	k.nl.DeleteLink(k.name)
+	k.nl.DeleteTable(TableName)
 	k.nl.Close()
 	return nil
 }

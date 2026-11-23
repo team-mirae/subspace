@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -598,7 +599,11 @@ func TestIntegrationNFTables(t *testing.T) {
 	for _, want := range []string{
 		"set trusted4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { 10.96.0.0/15, 10.253.0.2 }",
 		"set trusted6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\telements = { fd00:253::2 }",
-		"chain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tiifname \"nltest0\" jump mesh\n\t}",
+		"chain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tiifname \"nltest0\" jump mesh\n" +
+			"\t\tiifname != \"nltest0\" iifname != \"lo\" ip daddr 10.253.0.1 counter packets 0 bytes 0 drop\n" +
+			"\t\tiifname != \"nltest0\" iifname != \"lo\" ip6 daddr fd00:253::1 counter packets 0 bytes 0 drop\n\t}",
+		"chain output {\n\t\ttype filter hook output priority filter; policy accept;\n\t\toifname \"nltest0\" ct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n\t}",
+		"chain mesh {\n\t\tct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n\t\tct state established,related accept\n",
 		"chain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n\t\tiifname \"nltest0\" ct state established,related accept\n\t\tiifname \"nltest0\" counter packets 0 bytes 0 drop\n\t}",
 		"ip daddr 10.253.0.1 jump allow\n",
 		"ip6 daddr fd00:253::1 jump allow\n",
@@ -622,7 +627,7 @@ func TestIntegrationNFTables(t *testing.T) {
 			kinds[k]++
 		}
 	}
-	if kinds["table"] != 1 || kinds["chain"] != 4 || kinds["set"] != 2 || kinds["rule"] != 12 {
+	if kinds["table"] != 1 || kinds["chain"] != 5 || kinds["set"] != 2 || kinds["rule"] != 16 {
 		t.Fatalf("nft -j inventory %v", kinds)
 	}
 	tables, err := c.Tables()
@@ -820,8 +825,10 @@ func TestIntegrationNFTablesFunctional(t *testing.T) {
 
 	counters := sh(t, "nft", "list", "chain", "inet", testTable, "mesh")
 	t.Logf("mesh chain after traffic:\n%s", counters)
-	if strings.Contains(counters, "counter packets 0 ") {
-		t.Error("drop counter did not count the blocked attempts")
+	// The chain's last rule is the drop for what nothing allowed.
+	lines := strings.Split(strings.TrimSpace(counters), "\n")
+	if last := lines[len(lines)-3]; !strings.Contains(last, "counter packets") || strings.Contains(last, "counter packets 0 ") {
+		t.Errorf("drop counter did not count the blocked attempts: %q", last)
 	}
 
 	if err := c.DeleteTable(testTable); err != nil {
@@ -849,6 +856,23 @@ func TestHelperProcess(t *testing.T) {
 			os.Exit(1)
 		}
 		os.Exit(0)
+	case "stream":
+		// Keeps sending on one connection (TCP or UDP) until killed.
+		network := os.Getenv("NL_NET")
+		var la net.Addr = &net.TCPAddr{IP: net.ParseIP(os.Getenv("NL_SRC"))}
+		if network == "udp" {
+			la = &net.UDPAddr{IP: net.ParseIP(os.Getenv("NL_SRC"))}
+		}
+		d := net.Dialer{Timeout: time.Second, LocalAddr: la}
+		conn, err := d.Dial(network, os.Getenv("NL_DST"))
+		if err != nil {
+			os.Exit(1)
+		}
+		go io.Copy(io.Discard, conn)
+		for {
+			conn.Write([]byte("x"))
+			time.Sleep(50 * time.Millisecond)
+		}
 	case "listen":
 		ln, err := net.Listen("tcp", os.Getenv("NL_ADDR"))
 		if err != nil {
@@ -867,4 +891,207 @@ func TestHelperProcess(t *testing.T) {
 	default:
 		t.Skip("helper process only")
 	}
+}
+
+// A connection cut by a policy change stays cut: its conntrack entry is
+// marked, and the table drops marked entries both ways. (Deleting the
+// entry instead cut it only until the server's own next packet, which
+// conntrack took for a new connection opened by this node, whose
+// "replies" then passed.) And the mesh address answers only on the mesh
+// interface and to the host itself, not on another interface's link.
+func TestIntegrationNFTablesCutAndGuard(t *testing.T) {
+	c := needRoot(t)
+	for _, ns := range []string{"nlcli", "nlund"} {
+		shQuiet("ip", "netns", "del", ns)
+	}
+	shQuiet("ip", "link", "del", "nlveth0")
+	shQuiet("ip", "link", "del", "nlunder0")
+	shQuiet("nft", "delete", "table", "inet", testTable)
+	t.Cleanup(func() {
+		shQuiet("nft", "delete", "table", "inet", testTable)
+		shQuiet("ip", "link", "del", "nlveth0")
+		shQuiet("ip", "link", "del", "nlunder0")
+		shQuiet("ip", "netns", "del", "nlcli")
+		shQuiet("ip", "netns", "del", "nlund")
+	})
+	// nlveth0 plays the subspace interface (peer 10.253.0.2 in nlcli);
+	// nlunder0 is another interface of this host, with a neighbour
+	// (10.254.0.2 in nlund) that routes the mesh address at it.
+	sh(t, "ip", "netns", "add", "nlcli")
+	sh(t, "ip", "netns", "add", "nlund")
+	sh(t, "ip", "link", "add", "nlveth0", "type", "veth", "peer", "name", "nlveth1", "netns", "nlcli")
+	sh(t, "ip", "addr", "add", "10.253.0.1/24", "dev", "nlveth0")
+	sh(t, "ip", "link", "set", "nlveth0", "up")
+	sh(t, "ip", "-n", "nlcli", "addr", "add", "10.253.0.2/24", "dev", "nlveth1")
+	sh(t, "ip", "-n", "nlcli", "link", "set", "nlveth1", "up")
+	sh(t, "ip", "link", "add", "nlunder0", "type", "veth", "peer", "name", "nlunder1", "netns", "nlund")
+	sh(t, "ip", "addr", "add", "10.254.0.1/24", "dev", "nlunder0")
+	sh(t, "ip", "link", "set", "nlunder0", "up")
+	sh(t, "ip", "-n", "nlund", "addr", "add", "10.254.0.2/24", "dev", "nlunder1")
+	sh(t, "ip", "-n", "nlund", "link", "set", "nlunder1", "up")
+	sh(t, "ip", "-n", "nlund", "route", "add", "10.253.0.1/32", "via", "10.254.0.1")
+
+	// One-shot listener (answers "ok") for the guard checks.
+	ln, err := net.Listen("tcp", ":7001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conn.Write([]byte("ok"))
+			conn.Close()
+		}
+	}()
+	dial := func(ns, src, dst string) bool {
+		cmd := exec.Command("ip", "netns", "exec", ns, os.Args[0], "-test.run=^TestHelperProcess$")
+		cmd.Env = append(os.Environ(), "NETLINK_HELPER=dial", "NL_SRC="+src, "NL_DST="+dst)
+		return cmd.Run() == nil
+	}
+	local := func() bool {
+		conn, err := net.DialTimeout("tcp", "10.253.0.1:7001", time.Second)
+		if err != nil {
+			return false
+		}
+		conn.Close()
+		return true
+	}
+	if !dial("nlund", "10.254.0.2", "10.253.0.1:7001") {
+		t.Fatal("baseline: the mesh address isn't reachable from the other interface's link without any table (the guard check would prove nothing)")
+	}
+	// The userspace datapath's table: the guard and nothing else.
+	guard := testSpec("nlveth0")
+	guard.GuardOnly = true
+	if err := c.ApplyTable(testTable, guard); err != nil {
+		t.Fatal(err)
+	}
+	if dial("nlund", "10.254.0.2", "10.253.0.1:7001") {
+		t.Error("guard only: the mesh address is reachable from another interface's link")
+	}
+	if !dial("nlcli", "10.253.0.2", "10.253.0.1:7001") || !local() {
+		t.Error("guard only: the mesh interface or the host itself is blocked")
+	}
+	if out := sh(t, "nft", "list", "table", "inet", testTable); strings.Contains(out, "chain mesh") || strings.Contains(out, "hook output") {
+		t.Errorf("guard only: the table has more than the guard:\n%s", out)
+	}
+	if err := c.ApplyTable(testTable, testSpec("nlveth0")); err != nil {
+		t.Fatal(err)
+	}
+	if dial("nlund", "10.254.0.2", "10.253.0.1:7001") {
+		t.Error("the mesh address is reachable from another interface's link")
+	}
+	if !dial("nlcli", "10.253.0.2", "10.253.0.1:7001") {
+		t.Error("an allowed mesh peer can't connect")
+	}
+	if !local() {
+		t.Error("the host itself can't reach its mesh address")
+	}
+
+	// Long-lived flows from the allowed peer; the server end keeps sending
+	// too, as a server retransmitting or sending keepalives would.
+	var tcpGot, udpGot atomic.Int64
+	sl, err := net.Listen("tcp", ":8006")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sl.Close() })
+	go func() {
+		for {
+			conn, err := sl.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				for {
+					if _, err := conn.Write([]byte("y")); err != nil {
+						return
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			}()
+			go func() {
+				b := make([]byte, 64)
+				for {
+					n, err := conn.Read(b)
+					if err != nil {
+						return
+					}
+					tcpGot.Add(int64(n))
+				}
+			}()
+		}
+	}()
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{Port: 5353})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { uc.Close() })
+	var peer atomic.Pointer[net.UDPAddr]
+	go func() {
+		b := make([]byte, 64)
+		for {
+			_, from, err := uc.ReadFromUDP(b)
+			if err != nil {
+				return
+			}
+			peer.Store(from)
+			udpGot.Add(1)
+		}
+	}()
+	go func() {
+		for {
+			if p := peer.Load(); p != nil {
+				if _, err := uc.WriteToUDP([]byte("y"), p); err != nil {
+					return
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+	for _, tc := range []struct {
+		network string
+		proto   uint8
+		port    uint16
+		got     *atomic.Int64
+	}{{"tcp", ProtoTCP, 8006, &tcpGot}, {"udp", ProtoUDP, 5353, &udpGot}} {
+		helper := exec.Command("ip", "netns", "exec", "nlcli", os.Args[0], "-test.run=^TestHelperProcess$")
+		helper.Env = append(os.Environ(), "NETLINK_HELPER=stream", "NL_NET="+tc.network, "NL_SRC=10.253.0.2", fmt.Sprintf("NL_DST=10.253.0.1:%d", tc.port))
+		if err := helper.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { helper.Process.Kill(); helper.Wait() })
+		deadline := time.Now().Add(3 * time.Second)
+		for tc.got.Load() < 5 && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if tc.got.Load() < 5 {
+			t.Fatalf("%s: the allowed flow never got going", tc.network)
+		}
+		src := netip.MustParseAddr("10.253.0.2")
+		n, err := c.MarkConntrack(func(f Flow) bool {
+			return f.Proto == tc.proto && f.Src.Addr() == src && f.Dst.Port() == tc.port
+		}, CutMark)
+		if err != nil || n != 1 {
+			t.Fatalf("%s: MarkConntrack marked %d entries, %v (want 1)", tc.network, n, err)
+		}
+		time.Sleep(300 * time.Millisecond) // packets already past the filter
+		before := tc.got.Load()
+		time.Sleep(1500 * time.Millisecond) // both ends keep sending meanwhile
+		if after := tc.got.Load(); after != before {
+			t.Errorf("%s: a cut connection still delivered (%d more) although only the server's own packets could have reopened it", tc.network, after-before)
+		}
+	}
+	// A new connection from the same peer is judged afresh.
+	if !dial("nlcli", "10.253.0.2", "10.253.0.1:7001") {
+		t.Error("after a cut, the peer can't open a new allowed connection")
+	}
+	out := sh(t, "nft", "list", "table", "inet", testTable)
+	if !strings.Contains(out, "ct mark") || !strings.Contains(out, "hook output") {
+		t.Errorf("nft doesn't show the cut rules:\n%s", out)
+	}
+	t.Logf("table after the cuts:\n%s", out)
 }

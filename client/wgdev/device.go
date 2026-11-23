@@ -65,8 +65,14 @@ type Device struct {
 	loadStart time.Time
 	loadCount int
 
-	mu      sync.RWMutex
-	peers   map[wireguard.PublicKey]*peer
+	// Lock order: mu, then a peer's mu, then idxMu. idxMu is a leaf: nothing
+	// else is taken while it is held, so the session code can retire an
+	// index with the peer locked. (When the index table shared mu, that
+	// inverted the order against Stats and SetPeers and hung the device.)
+	mu    sync.RWMutex
+	peers map[wireguard.PublicKey]*peer
+
+	idxMu   sync.RWMutex
 	byIndex map[uint32]*peer
 
 	closed    chan struct{}
@@ -187,11 +193,13 @@ func (d *Device) SetPeers(cfgs []PeerConfig) {
 			p.current, p.previous, p.next, p.queue = nil, nil, nil, nil
 			p.mu.Unlock()
 			delete(d.peers, k)
+			d.idxMu.Lock()
 			for idx, q := range d.byIndex {
 				if q == p {
 					delete(d.byIndex, idx)
 				}
 			}
+			d.idxMu.Unlock()
 		}
 	}
 }
@@ -369,8 +377,8 @@ func (p *peer) initiate(force bool) {
 }
 
 func (d *Device) newIndex(p *peer) uint32 {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.idxMu.Lock()
+	defer d.idxMu.Unlock()
 	for {
 		var b [4]byte
 		rand.Read(b[:])
@@ -382,10 +390,11 @@ func (d *Device) newIndex(p *peer) uint32 {
 	}
 }
 
+// dropIndex retires a session index. Callers may hold a peer's mu.
 func (d *Device) dropIndex(idx uint32) {
-	d.mu.Lock()
+	d.idxMu.Lock()
 	delete(d.byIndex, idx)
-	d.mu.Unlock()
+	d.idxMu.Unlock()
 }
 
 // ---- inbound: UDP -> TUN ----
@@ -426,8 +435,8 @@ func (d *Device) readUDP() {
 }
 
 func (d *Device) peerByIndex(idx uint32) *peer {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
+	d.idxMu.RLock()
+	defer d.idxMu.RUnlock()
 	return d.byIndex[idx]
 }
 

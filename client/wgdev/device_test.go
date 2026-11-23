@@ -213,6 +213,69 @@ func TestPeerRemoval(t *testing.T) {
 	expectNone(t, p.tb.out, 500*time.Millisecond)
 }
 
+// Retiring a session index happens with the peer locked (rotateIn, tick,
+// initiate). It must not wait for the device lock: Stats and SetPeers take
+// the device lock and then the peer's, and the two orders together hung a
+// node's whole datapath (public-edge, 2026-11-22).
+func TestRetireIndexWithPeerLocked(t *testing.T) {
+	p := newPair(t, wireguard.PresharedKey{}, wireguard.PresharedKey{}, nil)
+	d := p.a
+	d.mu.RLock() // a reader mid-flight, as Stats is while it walks the peers
+	defer d.mu.RUnlock()
+	pr := d.peers[p.kb.Public()]
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pr.mu.Lock()
+		defer pr.mu.Unlock()
+		idx := d.newIndex(pr)
+		d.dropIndex(idx)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("retiring an index with the peer locked waits for the device lock")
+	}
+}
+
+// Rekeys (which retire indexes) while Stats runs flat out on both ends.
+func TestRekeyWhileReadingStats(t *testing.T) {
+	psk := wireguard.PresharedKey{3}
+	p := newPair(t, psk, psk, nil)
+	pkt := udpPacket(ipA, ipB, []byte("before"))
+	p.ta.in <- pkt
+	expect(t, p.tb.out, pkt, 3*time.Second)
+	stop, done := make(chan struct{}), make(chan struct{}, 2)
+	for _, d := range []*Device{p.a, p.b} {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					d.Stats()
+				}
+			}
+		}()
+	}
+	for range 20 {
+		time.Sleep(30 * time.Millisecond) // past the responder's replay bucket
+		p.a.SetPSK(p.kb.Public(), psk, true)
+	}
+	close(stop)
+	for range 2 {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Stats hung while sessions rotated")
+		}
+	}
+	pkt = udpPacket(ipA, ipB, []byte("after"))
+	p.ta.in <- pkt
+	expect(t, p.tb.out, pkt, 3*time.Second)
+}
+
 // Finding 8: a burst of initiations gets cookie replies instead of
 // handshake work, and the device keeps working for real peers afterwards.
 func TestCookieUnderLoad(t *testing.T) {

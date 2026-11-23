@@ -63,10 +63,6 @@ type Peer struct {
 	// junk, replayed or forged Inits cost nothing and can't throttle the
 	// real initiator (findings #25). Only off for peers on older clients.
 	AuthInit bool
-	// Legacy marks a peer running a client older than the v2 exchange: we
-	// use (and accept from it) the v1 exchange, whose responder installs
-	// without key confirmation. Only for the rollout; the map says which.
-	Legacy bool
 }
 
 // Installer receives each new PSK (and random ones on expiry). rekey asks
@@ -256,7 +252,6 @@ func (m *Manager) tick() {
 		st      *peerState
 		wg      wireguard.PublicKey
 		spk     []byte
-		legacy  bool
 		authKey []byte
 		eps     []netip.AddrPort
 	}
@@ -316,7 +311,7 @@ func (m *Manager) tick() {
 			continue
 		}
 		st.lastAttempt = now
-		j := job{st: st, wg: st.WG, spk: st.SPK, legacy: st.Legacy, eps: eps}
+		j := job{st: st, wg: st.WG, spk: st.SPK, eps: eps}
 		if st.AuthInit {
 			j.authKey = st.authKey
 		}
@@ -330,15 +325,11 @@ func (m *Manager) tick() {
 		m.send(r.msg, r.to)
 	}
 	for _, j := range jobs {
-		initiate := m.static.Initiate2
-		if j.legacy {
-			initiate = m.static.Initiate
-		}
-		msg, pend, err := initiate(j.wg, j.spk)
+		msg, pend, err := m.static.Initiate2(j.wg, j.spk)
 		if err != nil {
 			continue
 		}
-		if !j.legacy && j.authKey != nil {
+		if j.authKey != nil {
 			msg = m.sealInit(j.authKey, msg)
 		}
 		m.mu.Lock()
@@ -494,9 +485,9 @@ func fragCount(size int) int { return (size + fragPayload - 1) / fragPayload }
 
 func expectedCount(t byte) int {
 	switch t {
-	case pqpsk.TypeInit, pqpsk.TypeInit2:
+	case pqpsk.TypeInit2:
 		return fragCount(pqpsk.InitSize)
-	case pqpsk.TypeResp, pqpsk.TypeResp2:
+	case pqpsk.TypeResp2:
 		return fragCount(pqpsk.RespSize)
 	case pqpsk.TypeInitConf, pqpsk.TypeAck:
 		return fragCount(pqpsk.ConfSize)
@@ -544,14 +535,8 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 		authed, authedPeer, msg = true, ast.WG, inner
 	}
 	switch msg[0] {
-	case pqpsk.TypeInit, pqpsk.TypeInit2:
+	case pqpsk.TypeInit2:
 		if !authed && !m.allowInit() {
-			return
-		}
-		if msg[0] == pqpsk.TypeInit {
-			if !authed {
-				m.handleLegacyInit(msg, from, lookup)
-			}
 			return
 		}
 		resp, c, err := m.static.Respond2(msg, lookup)
@@ -676,7 +661,7 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 		m.installIfCurrent(in)
 		m.send(ack, from)
 		m.log.Debug("PQ PSK established (responder)", "peer", in.peer.String())
-	case pqpsk.TypeResp, pqpsk.TypeResp2:
+	case pqpsk.TypeResp2:
 		sid, ok := pqpsk.SessionOf(msg)
 		if !ok {
 			return
@@ -696,15 +681,6 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 		m.mu.Unlock()
 		// The pending state survives a failed check: a forged response
 		// (the session id is visible on the wire) can't cancel it.
-		if msg[0] == pqpsk.TypeResp {
-			if !pend.V2 {
-				m.finishLegacy(st, pend, msg, from)
-			}
-			return
-		}
-		if !pend.V2 {
-			return
-		}
 		c, err := m.static.Finish2(pend, msg)
 		if err != nil {
 			m.log.Debug("PQ response rejected", "from", from, "err", err)
@@ -772,52 +748,6 @@ func (m *Manager) allowInit() bool {
 	}
 	m.inits = append(m.inits, now)
 	return true
-}
-
-// handleLegacyInit answers a v1 Init, only from peers the map marks as
-// legacy (older clients): v1 has no initiator confirmation.
-func (m *Manager) handleLegacyInit(msg []byte, from netip.AddrPort, lookup func(wireguard.PublicKey) ([]byte, bool)) {
-	resp, psk, who, err := m.static.Respond(msg, lookup)
-	if err != nil {
-		m.log.Debug("PQ init rejected", "from", from, "err", err)
-		return
-	}
-	m.mu.Lock()
-	st, ok := m.peers[who]
-	if !ok || !st.Legacy || m.now().Sub(st.lastInit) < minInitInterval {
-		m.mu.Unlock()
-		return
-	}
-	st.lastInit = m.now()
-	if st.pending != nil && m.designated(who) {
-		m.mu.Unlock()
-		return
-	}
-	if st.pending != nil {
-		st.pending.Wipe()
-		st.pending = nil
-	}
-	st.pskAt, st.lastFrom, st.failedAt = m.now(), from, time.Time{}
-	in := m.decide(st, psk, false)
-	m.mu.Unlock()
-	m.send(resp, from)
-	m.installIfCurrent(in)
-}
-
-func (m *Manager) finishLegacy(st *peerState, pend *pqpsk.Pending, msg []byte, from netip.AddrPort) {
-	psk, err := m.static.Finish(pend, msg)
-	if err != nil {
-		m.log.Debug("PQ response rejected", "from", from, "err", err)
-		return
-	}
-	m.mu.Lock()
-	if st.pending == pend {
-		st.pending = nil
-	}
-	st.pskAt, st.lastFrom, st.failedAt = m.now(), from, time.Time{}
-	in := m.decide(st, psk, true)
-	m.mu.Unlock()
-	m.installIfCurrent(in)
 }
 
 type install struct {

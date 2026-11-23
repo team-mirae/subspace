@@ -586,8 +586,7 @@ func (s *session) apply(m *api.NetMap) {
 					eps = append(eps, netip.AddrPortFrom(e.Addr(), p.PQPort))
 				}
 			}
-			legacy, authInit := pqFlags(p.ClientVersion)
-			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, Endpoints: eps, Legacy: legacy, AuthInit: authInit})
+			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, Endpoints: eps, AuthInit: pqAuthInit(p.ClientVersion)})
 		}
 	}
 	for k := range s.psks {
@@ -637,19 +636,19 @@ func (s *session) apply(m *api.NetMap) {
 	}
 }
 
-// pqFlags says how to run the PQ exchange with a peer on client version v.
-// The old forms are only for peers the map positively shows on an old
-// release: the v1 exchange (no key confirmation: a forged Init makes the
-// responder install a PSK) below v0.2.0, unauthenticated Inits below
-// v0.3.0. A version that is unknown (not reported since the coordinator
-// started) or not a release (a dev or git-describe build) gets the current
-// exchange; with a peer that really is old, that only delays the exchange
-// until the map carries its version.
-func pqFlags(v string) (legacy, authInit bool) {
+// pqAuthInit says whether the PQ exchange with a peer on client version v
+// uses authenticated Inits. Unauthenticated ones are only for peers the map
+// positively shows on a release older than v0.3.0. A version that is
+// unknown (not reported since the coordinator started) or not a release (a
+// dev or git-describe build) gets the current form; with a peer that really
+// is old, that only delays the exchange until the map carries its version.
+// (Clients older than v0.2.0 speak only the v1 exchange, removed in v0.5.5:
+// no PSK, so no traffic, with them.)
+func pqAuthInit(v string) bool {
 	if _, err := release.ParseVersion(v); err != nil {
-		return false, true
+		return true
 	}
-	return release.Compare(v, "v0.2.0") < 0, release.Compare(v, "v0.3.0") >= 0
+	return release.Compare(v, "v0.3.0") >= 0
 }
 
 // pickEndpoint prefers a public address (the coordinator's observed one),

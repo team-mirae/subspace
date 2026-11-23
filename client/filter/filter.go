@@ -25,6 +25,7 @@ package filter
 import (
 	"container/list"
 	"encoding/binary"
+	"encoding/json"
 	"net/netip"
 	"slices"
 	"sync"
@@ -115,6 +116,69 @@ func (f *Filter) SetLocal(addrs ...netip.Addr) {
 			f.remove(fl)
 		}
 	}
+}
+
+// savedFlow is one flow in a Save.
+type savedFlow struct {
+	Proto   uint8          `json:"proto"`
+	Remote  netip.AddrPort `json:"remote"`
+	Local   netip.AddrPort `json:"local"`
+	Exp     time.Time      `json:"exp"`
+	Inbound bool           `json:"inbound,omitempty"`
+	Closing bool           `json:"closing,omitempty"`
+}
+
+type saved struct {
+	At    time.Time   `json:"at"`
+	Flows []savedFlow `json:"flows"`
+}
+
+// Save returns the flow table, for Restore in the daemon that replaces
+// this one (an update re-executes it): without it, a restart would cut
+// every connection into this node, because their packets no longer belong
+// to a known flow and aren't connection openings.
+func (f *Filter) Save() []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := f.now()
+	out := saved{At: now, Flows: []savedFlow{}}
+	for _, fl := range f.flows {
+		if now.Before(fl.exp) {
+			out.Flows = append(out.Flows, savedFlow{fl.key.proto, fl.key.remote, fl.key.local, fl.exp, fl.inbound, fl.closing})
+		}
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
+
+// Restore loads a Save no older than maxAge into an empty filter and
+// returns the number of flows taken. Nothing is admitted on its word
+// alone: flows the remote side opened pass nothing until SetRules has
+// judged them against the current rules, flows to an address that is not
+// local go with SetLocal, and every flow keeps its expiry.
+func (f *Filter) Restore(b []byte, maxAge time.Duration) int {
+	var in saved
+	if json.Unmarshal(b, &in) != nil {
+		return 0
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := f.now()
+	if age := now.Sub(in.At); len(f.flows) != 0 || age < 0 || age > maxAge {
+		return 0
+	}
+	n := 0
+	for _, s := range in.Flows {
+		k := flowKey{s.Proto, s.Remote, s.Local}
+		// An expiry further out than a flow can have was not written by Save.
+		if !s.Remote.IsValid() || !s.Local.IsValid() || !now.Before(s.Exp) || s.Exp.After(now.Add(timeout(s.Proto))) || f.flows[k] != nil {
+			continue
+		}
+		fl := f.add(k, s.Inbound)
+		fl.exp, fl.closing, fl.revoked = s.Exp, s.Closing, s.Inbound
+		n++
+	}
+	return n
 }
 
 // Dropped returns the number of packets dropped so far.

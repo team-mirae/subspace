@@ -204,6 +204,13 @@ func observedIndex(snap *policy.Snapshot, dyn map[string]nodeState) map[string][
 			if snap.Grants(&o, &p).Empty() && snap.Grants(&p, &o).Empty() {
 				continue
 			}
+			// An observer adds a port, never a host: the address must be
+			// one the peer is known at already. Otherwise any peer of a
+			// node could have that node's other peers send their
+			// handshakes (and their own addresses) wherever it likes.
+			if !knownAt(dyn[p.ID], ob.Addr.Addr()) {
+				continue
+			}
 			if mine[p.ID] == nil {
 				peers = append(peers, p.ID)
 			}
@@ -223,6 +230,24 @@ func observedIndex(snap *policy.Snapshot, dyn map[string]nodeState) map[string][
 		}
 	}
 	return idx
+}
+
+// knownAt reports whether a is an address the node itself is known at: one
+// it reported (an interface address, or its mapping as a relay saw it), or
+// the one its syncs come from.
+func knownAt(ds nodeState, a netip.Addr) bool {
+	a = a.Unmap()
+	if ds.Public.IsValid() && ds.Public.Unmap() == a {
+		return true
+	}
+	for _, l := range [][]netip.AddrPort{ds.Endpoints, ds.Mapped} {
+		for _, e := range l {
+			if e.Addr().Unmap() == a {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // candidates orders a peer's endpoints (docs/relay.md, not sorted): what

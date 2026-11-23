@@ -345,3 +345,58 @@ func TestSyncMapPacing(t *testing.T) {
 		t.Fatalf("paced sync answered after %v, want about 200ms", d)
 	}
 }
+
+// What a node reports about itself re-sends every node's map when it
+// changes. One node can't use that to keep the whole mesh re-syncing: past
+// a burst its changes wait, and a node that is in nobody's map (here:
+// quarantined) causes none at all.
+func TestSyncStateChangesLimited(t *testing.T) {
+	w := setup(t)
+	w.c.LongPoll = 50 * time.Millisecond
+	mac, vps := w.enroll("mac", "core"), w.enroll("vps", "cloud")
+	m, _ := w.sync(vps, 0)
+	versions := map[uint64]bool{m.Version: true}
+	ver := m.Version
+	// Both nodes say which version they hold, so each gets a map only when
+	// there is a new one (and the per-node map pacing stays out of it).
+	flap := func(n *node, i int) {
+		if mm, code := w.syncWith(n, api.SyncRequest{KnownVersion: ver, WGPort: uint16(40000 + i), PQPort: 51821}); code == http.StatusOK {
+			ver = mm.Version
+		}
+		if vm, code := w.sync(vps, ver); code == http.StatusOK {
+			ver = vm.Version
+		}
+		versions[ver] = true
+	}
+	for i := 0; i < 60; i++ {
+		flap(mac, i)
+	}
+	// The first report plus a burst of 20 changes, give or take a refill.
+	if n := len(versions) - 1; n < 15 || n > 25 {
+		t.Fatalf("60 changes of one node's state made %d map versions, want about 21", n)
+	}
+	// The held-back state is not lost: once allowed again it is applied.
+	now := time.Now()
+	w.c.Now = func() time.Time { return now.Add(time.Hour) }
+	w.syncWith(mac, api.SyncRequest{WGPort: 45000, PQPort: 51821})
+	vm, _ := w.sync(vps, 0)
+	var got []netip.AddrPort
+	for _, p := range vm.Peers {
+		if p.Name == "mac" {
+			got = p.Endpoints
+		}
+	}
+	if len(got) == 0 || got[len(got)-1].Port() != 45000 {
+		t.Fatalf("mac's candidates after the limit refilled: %v", got)
+	}
+
+	// A quarantined node's reports change no map version.
+	w.setNodeStatus(mac.result.NodeID, model.NodeQuarantined)
+	vm, _ = w.sync(vps, 0)
+	for i := 0; i < 5; i++ {
+		w.syncWith(mac, api.SyncRequest{WGPort: uint16(46000 + i), PQPort: 51821})
+	}
+	if again, _ := w.sync(vps, 0); again.Version != vm.Version {
+		t.Fatalf("a quarantined node's sync changed the map version (%d -> %d)", vm.Version, again.Version)
+	}
+}

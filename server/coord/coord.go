@@ -332,7 +332,12 @@ func AllocIP4(tx *store.Tx, t model.Tranche) (netip.Addr, error) {
 
 // ---- live node state ----
 
-func (c *Coordinator) updateState(nodeID string, st nodeState) {
+// updateState records what a node reports about itself. A change to what
+// maps carry bumps the live-state version, which re-sends every node's
+// map, so a node gets only so many (limitSyncChange): past that the change
+// waits for the node's next sync. quiet (a node that is in nobody's map:
+// quarantined, suspended owner) records the state without a bump.
+func (c *Coordinator) updateState(nodeID string, st nodeState, quiet bool) {
 	c.dynMu.Lock()
 	defer c.dynMu.Unlock()
 	old := c.dyn[nodeID]
@@ -340,8 +345,16 @@ func (c *Coordinator) updateState(nodeID string, st nodeState) {
 	// endpoint-independent NAT; otherwise they are diagnostics.
 	changed := old == nil || old.Version != st.Version || !slices.Equal(old.Endpoints, st.Endpoints) || old.Public != st.Public || old.WGPort != st.WGPort || old.PQPort != st.PQPort || old.SSHPort != st.SSHPort ||
 		!slices.Equal(old.Observed, st.Observed) || !slices.Equal(old.mappedCandidates(), st.mappedCandidates())
+	if changed && !quiet && old != nil {
+		if ok, _ := c.take(limitSyncChange, nodeID); !ok {
+			held := *old
+			held.LastSeen = st.LastSeen
+			c.dyn[nodeID] = &held
+			return
+		}
+	}
 	c.dyn[nodeID] = &st
-	if changed {
+	if changed && !quiet {
 		c.dynVersion++
 		close(c.dynChanged)
 		c.dynChanged = make(chan struct{})

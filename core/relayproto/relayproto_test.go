@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
+	"math"
 	"net/netip"
 	"testing"
 	"time"
@@ -213,5 +214,28 @@ func TestPunchKey(t *testing.T) {
 	}
 	if _, err := PunchKey(aPriv, aPub, [KeyLen]byte{}); err == nil {
 		t.Fatal("low-order peer key accepted")
+	}
+}
+
+// The last counter must not hang the window (the loop that clears skipped
+// bits used to run "while i <= ctr", which 2^64-1 never ends).
+func TestReplayLastCounter(t *testing.T) {
+	var w Replay
+	if !w.Accept(math.MaxUint64 - 5) {
+		t.Fatal("jump refused")
+	}
+	if !w.Accept(math.MaxUint64-3) || !w.Accept(math.MaxUint64) {
+		t.Fatal("counters near the end refused")
+	}
+	if w.Accept(math.MaxUint64) || w.Accept(math.MaxUint64-3) || w.Accept(math.MaxUint64-5) {
+		t.Fatal("replay accepted")
+	}
+	for _, c := range []uint64{math.MaxUint64 - 4, math.MaxUint64 - 2, math.MaxUint64 - 1} {
+		if !w.Accept(c) {
+			t.Fatalf("skipped counter %d refused", c)
+		}
+	}
+	if w.Last() != math.MaxUint64 {
+		t.Fatal(w.Last())
 	}
 }

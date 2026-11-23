@@ -193,13 +193,23 @@ type parsed struct {
 	src, dst      netip.AddrPort
 	syn, ack      bool
 	fin, rst      bool
-	icmpType      uint8
-	icmpID        uint16
 	ok            bool
 	isEchoRequest bool
+	isEchoReply   bool
+	// icmpErr: an ICMP error; errSrc and errDst are the addresses of the
+	// packet it quotes (as that packet had them), valid if errOK.
+	icmpErr        bool
+	errOK          bool
+	errProto       uint8
+	errSrc, errDst netip.AddrPort
 }
 
-func parse(p []byte) parsed {
+func parse(p []byte) parsed { return parsePacket(p, false) }
+
+// parsePacket parses an IP packet. quoted: p is the start of a packet
+// quoted in an ICMP error (often only its first 8 transport bytes), so
+// only the addresses are wanted.
+func parsePacket(p []byte, quoted bool) parsed {
 	var r parsed
 	var l4 []byte
 	switch {
@@ -225,6 +235,11 @@ func parse(p []byte) parsed {
 	}
 	switch r.proto {
 	case protoTCP:
+		if quoted && len(l4) >= 4 {
+			r.src = netip.AddrPortFrom(r.src.Addr(), binary.BigEndian.Uint16(l4[0:2]))
+			r.dst = netip.AddrPortFrom(r.dst.Addr(), binary.BigEndian.Uint16(l4[2:4]))
+			break
+		}
 		if len(l4) < 14 {
 			return r
 		}
@@ -242,11 +257,29 @@ func parse(p []byte) parsed {
 		if len(l4) < 8 {
 			return r
 		}
-		r.icmpType, r.icmpID = l4[0], binary.BigEndian.Uint16(l4[4:6])
-		r.isEchoRequest = r.proto == protoICMP && r.icmpType == 8 || r.proto == protoICMPv6 && r.icmpType == 128
-		// Track echo flows by identifier in the port slot.
-		r.src = netip.AddrPortFrom(r.src.Addr(), r.icmpID)
-		r.dst = netip.AddrPortFrom(r.dst.Addr(), r.icmpID)
+		typ, id := l4[0], binary.BigEndian.Uint16(l4[4:6])
+		v6 := r.proto == protoICMPv6
+		// Echo flows are tracked by identifier, which stands in the port
+		// slot of whoever sent the request. A ping from the peer and a
+		// ping to the peer are then different flows even with one
+		// identifier, and each admits only its own direction.
+		switch {
+		case !v6 && typ == 8, v6 && typ == 128:
+			r.isEchoRequest = true
+			r.src = netip.AddrPortFrom(r.src.Addr(), id)
+		case !v6 && typ == 0, v6 && typ == 129:
+			r.isEchoReply = true
+			r.dst = netip.AddrPortFrom(r.dst.Addr(), id)
+		case !quoted && (!v6 && (typ == 3 || typ == 11 || typ == 12) || v6 && typ >= 1 && typ <= 4):
+			// Destination unreachable, time exceeded, parameter problem,
+			// packet too big: judged by the packet they quote.
+			r.icmpErr = true
+			if q := parsePacket(l4[8:], true); q.ok {
+				r.errOK, r.errProto, r.errSrc, r.errDst = true, q.proto, q.src, q.dst
+			}
+		default:
+			return r // nothing else is tracked or admitted
+		}
 	default:
 		return r
 	}
@@ -271,6 +304,9 @@ func (f *Filter) Outbound(pkt []byte) {
 	if !p.ok {
 		return
 	}
+	if p.icmpErr {
+		return // an error this node sends starts nothing
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	k := flowKey{p.proto, p.dst, p.src}
@@ -278,6 +314,9 @@ func (f *Filter) Outbound(pkt []byte) {
 	if fl != nil && fl.revoked {
 		f.touch(fl, false) // keep the tombstone while we keep sending
 		return
+	}
+	if p.isEchoReply && fl == nil {
+		return // only an echo request starts tracking an ICMP flow
 	}
 	if p.proto == protoTCP {
 		switch {
@@ -307,10 +346,34 @@ func (f *Filter) Inbound(pkt []byte) bool {
 		f.dropped++
 		return false
 	}
+	if p.icmpErr {
+		// An ICMP error passes only if it quotes a packet this node sent
+		// to that same peer on a live flow. It changes no flow.
+		if p.errOK && p.errDst.Addr() == p.src.Addr() && slices.Contains(f.local, p.errSrc.Addr()) {
+			if fl := f.lookup(flowKey{p.errProto, p.errDst, p.errSrc}); fl != nil && !fl.revoked {
+				return true
+			}
+		}
+		f.dropped++
+		return false
+	}
 	k := flowKey{p.proto, p.src, p.dst}
 	fl := f.lookup(k)
 	opening := p.proto == protoTCP && p.syn && !p.ack
 	switch {
+	case p.isEchoReply && (fl == nil || fl.inbound || fl.revoked):
+		// An echo reply needs an echo request this node sent.
+		f.dropped++
+		return false
+	case p.isEchoRequest && fl != nil && !fl.inbound:
+		// (Identifier 0 both ways makes a ping to the peer and a ping from
+		// it one key.) A flow this node opened admits replies, not
+		// requests: judge the request as new, leave the flow alone.
+		if !f.newAllowed(p) {
+			f.dropped++
+			return false
+		}
+		return true
 	case fl != nil && fl.inbound && (opening || fl.revoked):
 		// A new connection on a tracked tuple is still a new connection:
 		// it needs the rules, not the old entry. A revoked flow passes

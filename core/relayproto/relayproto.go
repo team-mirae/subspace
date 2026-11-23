@@ -268,8 +268,13 @@ func (w *Replay) Accept(ctr uint64) bool {
 		if ctr-w.last >= replayBits {
 			clear(w.bits[:])
 		} else {
-			for i := w.last + 1; i <= ctr; i++ {
+			// Ends on i == ctr, not on i > ctr: at ctr = 2^64-1 the
+			// increment wraps to 0 and "i <= ctr" would never be false.
+			for i := w.last + 1; ; i++ {
 				w.bits[(i%replayBits)/64] &^= 1 << (i % 64)
+				if i == ctr {
+					break
+				}
 			}
 		}
 		w.last = ctr

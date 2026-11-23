@@ -423,3 +423,86 @@ func TestRestoreKeepsExpiry(t *testing.T) {
 		t.Fatal("restored flow outlived its expiry")
 	}
 }
+
+// icmpError is an ICMP error (type 3: destination unreachable) from src
+// that quotes the start of a packet.
+func icmpError(src, dst netip.Addr, quoted []byte) []byte {
+	l4 := make([]byte, 8, 8+28)
+	l4[0], l4[1] = 3, 3
+	return ip4(src, dst, protoICMP, append(l4, quoted[:min(len(quoted), 28)]...))
+}
+
+// A peer that may open nothing gets no ICMP in, whatever this node sends it,
+// except the reply to this node's own echo request and errors about this
+// node's own packets.
+func TestICMPOnlyAnswersWhatWasSent(t *testing.T) {
+	f := New()
+	f.SetLocal(self)
+	f.SetRules(rules)
+	const echoReq, echoReply, timestamp = 8, 0, 13
+
+	// This node talks UDP to edge; a late reply finds the socket closed and
+	// the OS answers with port unreachable (identifier bytes zero).
+	f.Outbound(udp(self, edge, 40000, 53))
+	if !f.Inbound(udp(edge, self, 53, 40000)) {
+		t.Fatal("UDP reply dropped")
+	}
+	f.Outbound(icmpError(self, edge, udp(edge, self, 53, 40000)))
+	for _, typ := range []byte{echoReq, echoReply, timestamp} {
+		if f.Inbound(icmpEcho(edge, self, typ, 0)) {
+			t.Fatalf("an outbound ICMP error let ICMP type %d in", typ)
+		}
+	}
+
+	// An error about this node's own packet passes, from that peer only.
+	if !f.Inbound(icmpError(edge, self, udp(self, edge, 40000, 53))) {
+		t.Fatal("ICMP error about a live flow dropped")
+	}
+	if f.Inbound(icmpError(edge, self, udp(self, edge, 40001, 53))) {
+		t.Fatal("ICMP error about an unknown flow passed")
+	}
+	if f.Inbound(icmpError(core, self, udp(self, edge, 40000, 53))) {
+		t.Fatal("ICMP error about another peer's flow passed")
+	}
+	if f.Inbound(icmpError(edge, self, nil)) {
+		t.Fatal("ICMP error quoting nothing passed")
+	}
+
+	// This node pings edge with identifier 7: only that reply comes back.
+	f.Outbound(icmpEcho(self, edge, echoReq, 7))
+	if !f.Inbound(icmpEcho(edge, self, echoReply, 7)) {
+		t.Fatal("echo reply dropped")
+	}
+	if f.Inbound(icmpEcho(edge, self, echoReply, 8)) {
+		t.Fatal("echo reply with another identifier passed")
+	}
+	if f.Inbound(icmpEcho(edge, self, echoReq, 7)) {
+		t.Fatal("pinging a peer let it ping back")
+	}
+	if f.Inbound(icmpEcho(edge, self, timestamp, 7)) {
+		t.Fatal("pinging a peer let another ICMP type in")
+	}
+	// Identifier 0 in both directions is one key: still no way in.
+	f.Outbound(icmpEcho(self, edge, echoReq, 0))
+	if f.Inbound(icmpEcho(edge, self, echoReq, 0)) {
+		t.Fatal("pinging a peer with identifier 0 let it ping back")
+	}
+
+	// core has a rule, so it may ping; its ping doesn't admit echo replies
+	// this node never asked for.
+	if !f.Inbound(icmpEcho(core, self, echoReq, 9)) {
+		t.Fatal("allowed echo request dropped")
+	}
+	f.Outbound(icmpEcho(self, core, echoReply, 9))
+	if f.Inbound(icmpEcho(core, self, echoReply, 9)) {
+		t.Fatal("unsolicited echo reply passed")
+	}
+	if !f.Inbound(icmpEcho(core, self, echoReq, 9)) {
+		t.Fatal("second echo request of a tracked ping dropped")
+	}
+	// An echo reply this node sends without a tracked request starts nothing.
+	f.Outbound(icmpEcho(self, edge, echoReply, 11))
+	if f.Inbound(icmpEcho(edge, self, echoReq, 11)) {
+		t.Fatal("an outbound echo reply opened a flow")
+	}
+}

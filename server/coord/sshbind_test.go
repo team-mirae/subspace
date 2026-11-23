@@ -3,11 +3,15 @@
 package coord_test
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
+	"io"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
@@ -122,5 +126,60 @@ func TestSSHHostCertFQDN(t *testing.T) {
 	}
 	if r.FQDN != "vps.cloud.subspace.teammirae.dev" {
 		t.Fatalf("FQDN %q", r.FQDN)
+	}
+}
+
+// A node asking for an SSH certificate learns nothing about nodes it isn't
+// shown: a name (or mesh address) in a tranche above it gets the same
+// answer as one that doesn't exist.
+func TestSSHCertDoesNotRevealHiddenNodes(t *testing.T) {
+	w := setup(t)
+	// bob's core machine: alice's edge box has no grant to or from it, so
+	// it is not in the box's map.
+	bob := model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleMember},
+		EnrollTranches: []string{w.core.ID}, CreatedAt: time.Now()}
+	w.c.Store.Update(host, "user.add", func(tx *store.Tx) error { return store.Insert(tx, db.Users, bob) })
+	bobKey := w.registerKey("bob")
+	core := w.enrollWith("mac", "core", func(code string) error {
+		sess, u := w.sessionAs("bob", bobKey)
+		_, err := w.c.ApproveEnrollment(sess, u, code)
+		return err
+	})
+	edge := w.enroll("box", "edge")
+	if m, code := w.sync(edge, 0); code != 200 || len(m.Peers) != 0 {
+		t.Fatalf("the box sees peers (%d): the test needs a hidden node", code)
+	}
+	var coreIP netip.Addr
+	w.c.Store.View(func(v *store.View) error {
+		n, _ := store.Get(v, db.Nodes, core.result.NodeID)
+		coreIP = n.MeshIP4
+		return nil
+	})
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	line, _ := sshcert.MarshalAuthorizedKey(pub, "test")
+	ask := func(target string) (int, string) {
+		t.Helper()
+		b, _ := json.Marshal(api.SSHCertRequest{Target: target, Principal: "root", PublicKey: line})
+		resp, err := edge.client.Post(w.srv.URL+api.PathSSHCert, "application/json", bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		var e api.Error
+		json.Unmarshal(body, &e)
+		return resp.StatusCode, e.Error
+	}
+	codeNone, msgNone := ask("nosuchnode")
+	for _, target := range []string{"mac", "mac.core.subspace.teammirae.dev", coreIP.String()} {
+		code, msg := ask(target)
+		if code != codeNone || msg != strings.Replace(msgNone, "nosuchnode", target, 1) {
+			t.Errorf("target %q: %d %q; a node that doesn't exist gets %d %q", target, code, msg, codeNone, msgNone)
+		}
+		for _, leak := range []string{"core", "level", "trusted", "active", "quarantine"} {
+			if strings.Contains(strings.Replace(msg, target, "", -1), leak) {
+				t.Errorf("target %q: the answer mentions %q: %q", target, leak, msg)
+			}
+		}
 	}
 }

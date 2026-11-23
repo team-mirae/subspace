@@ -108,13 +108,20 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		if src, ok = store.Get(v, db.Nodes, an.id.NodeID); !ok {
 			return errors.New("node not found")
 		}
-		if dst, ok = c.findTarget(v, req.Target); !ok {
-			return fmt.Errorf("no node %q (or you may not see it)", req.Target)
+		// One answer for "no such node" and for a node this caller isn't
+		// shown in its map (no grant in either direction): the reason a
+		// connection is refused names the target's tranche, level and
+		// status, and a node must not learn those about nodes it can't see
+		// (spec §3c), by name or by sweeping mesh addresses.
+		snap := Snapshot(v, c.Now())
+		dst, ok = c.findTarget(v, req.Target)
+		if !ok || snap.Grants(&src, &dst).Empty() && snap.Grants(&dst, &src).Empty() {
+			return fmt.Errorf("no node %q that this node can reach", req.Target)
 		}
 		dstT, _ = store.Get(v, db.Tranches, dst.TrancheID)
 		owner, _ = store.Get(v, db.Users, src.OwnerUserID)
 		var perr error
-		grant, perr = Snapshot(v, c.Now()).SSHAccess(&src, &dst)
+		grant, perr = snap.SSHAccess(&src, &dst)
 		return perr
 	})
 	principals, touch := grant.Principals, grant.Touch

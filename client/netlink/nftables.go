@@ -69,6 +69,7 @@ const (
 	nftMetaNFProto = 15
 	nftMetaL4Proto = 16
 	nftMetaIifname = 6
+	nftMetaOifname = 7
 
 	nftaCmpSreg = 1
 	nftaCmpOp   = 2
@@ -86,6 +87,7 @@ const (
 	nftaCtDreg = 1
 	nftaCtKey  = 2
 	nftCtState = 0
+	nftCtMark  = 3
 
 	nftaBitwiseSreg = 1
 	nftaBitwiseDreg = 2
@@ -107,8 +109,9 @@ const (
 	nfAccept = 1
 	nftJump  = 0xfffffffd // NFT_JUMP (-3)
 
-	nfInetLocalIn = 1
-	nfInetForward = 2
+	nfInetLocalIn  = 1
+	nfInetForward  = 2
+	nfInetLocalOut = 3
 
 	ctStateInvalid     = 1
 	ctStateEstablished = 2
@@ -124,6 +127,7 @@ const (
 	setElemsPerMsg = 512
 
 	chainInput   = "input"
+	chainOutput  = "output"
 	chainForward = "forward"
 	chainMesh    = "mesh"
 	chainAllow   = "allow"
@@ -174,13 +178,19 @@ type Allow struct {
 // arrives on one interface (docs/spec.md §3c, §4). ApplyTable compiles it
 // to an inet table with:
 //
-//	chain input   { type filter hook input priority P; policy accept; iifname IF jump mesh }
+//	chain input {
+//		type filter hook input priority P; policy accept;
+//		iifname IF jump mesh
+//		iifname != IF iifname != "lo" ip daddr L counter drop    (per Local address)
+//	}
+//	chain output  { type filter hook output priority P; policy accept; oifname IF ct mark & CutMark != 0 counter drop }
 //	chain forward {
 //		type filter hook forward priority P; policy accept;
 //		iifname IF ct state established,related accept
 //		iifname IF counter drop
 //	}
 //	chain mesh {
+//		ct mark & CutMark != 0 counter drop
 //		ct state established,related accept
 //		ct state invalid drop
 //		ip daddr L jump allow    (one rule per Local address; ip6 likewise)
@@ -188,12 +198,27 @@ type Allow struct {
 //	}
 //	chain allow { <one rule per Allow> accept }
 //
+// A connection the policy stopped allowing is cut by marking its conntrack
+// entry (Client.MarkConntrack with CutMark) rather than deleting it: the
+// marked entry passes nothing in either direction and lives for as long as
+// either side keeps sending. Deleted, it would come back with the node's
+// own next packet (a retransmission, a keepalive), as a connection this
+// node opened, whose "replies" are then accepted.
+//
+// The node's own addresses are reachable only through the interface (and
+// from the host itself): Linux answers for any local address on any
+// interface, so without the input drop a host on the same link as another
+// interface could reach them with no policy applied.
+//
 // New connections are accepted only to the node's own addresses (Local);
 // nothing new is forwarded from the interface to elsewhere (there are no
 // subnet routes), while replies to connections the host opened through it
 // (e.g. from containers) still pass. Traffic on other interfaces is never
 // affected (base chain policy is accept). Note that a drop in any other
 // table still wins over an accept here.
+// CutMark is the conntrack mark bit of a connection cut by a policy change.
+const CutMark uint32 = 1 << 30
+
 type TableSpec struct {
 	Interface string // the subspace interface, e.g. "subspace0"
 	Priority  int32  // base chain priority; 0 is nft's "filter"
@@ -202,6 +227,11 @@ type TableSpec struct {
 	Local []netip.Addr
 	Sets  []Set
 	Allow []Allow
+	// GuardOnly leaves out everything but the input chain's drop of the
+	// Local addresses on other interfaces: for the userspace datapath,
+	// whose own filter judges what arrives through the interface but
+	// never sees what arrives beside it.
+	GuardOnly bool
 }
 
 func validName(kind, s string) error {
@@ -522,6 +552,26 @@ func (x *exprList) ctState(bits uint32) {
 	x.cmp(nftCmpNeq, make([]byte, 4))
 }
 
+// ctMark matches when any of the given conntrack mark bits is set.
+func (x *exprList) ctMark(bits uint32) {
+	x.expr("ct", func(e *encoder) {
+		e.be32(nftaCtDreg, nftReg1)
+		e.be32(nftaCtKey, nftCtMark)
+	})
+	x.expr("bitwise", func(e *encoder) {
+		e.be32(nftaBitwiseSreg, nftReg1)
+		e.be32(nftaBitwiseDreg, nftReg1)
+		e.be32(nftaBitwiseLen, 4)
+		m := e.nest(nftaBitwiseMask)
+		e.attr(nftaDataValue, ne.AppendUint32(nil, bits)) // ct mark is host order
+		e.end(m)
+		z := e.nest(nftaBitwiseXor)
+		e.attr(nftaDataValue, make([]byte, 4))
+		e.end(z)
+	})
+	x.cmp(nftCmpNeq, make([]byte, 4))
+}
+
 func (x *exprList) lookup(set string, id uint32) {
 	x.expr("lookup", func(e *encoder) {
 		e.str(nftaLookupSet, set)
@@ -559,6 +609,11 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 	b.addTable()
 	b.delTable()
 	b.addTable()
+	if spec.GuardOnly {
+		b.baseChain(chainInput, nfInetLocalIn, spec.Priority)
+		b.guardRules(spec)
+		return b.rs
+	}
 
 	type setInfo struct {
 		id     uint32
@@ -583,8 +638,14 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 	b.regularChain(chainMesh)
 	b.regularChain(chainAllow)
 	b.baseChain(chainInput, nfInetLocalIn, spec.Priority)
+	b.baseChain(chainOutput, nfInetLocalOut, spec.Priority)
 	b.baseChain(chainForward, nfInetForward, spec.Priority)
 
+	b.rule(chainMesh, "add rule: ct mark cut counter drop", func(x *exprList) {
+		x.ctMark(CutMark)
+		x.counter()
+		x.verdict(nfDrop, "")
+	})
 	b.rule(chainMesh, "add rule: ct state established,related accept", func(x *exprList) {
 		x.ctState(ctStateEstablished | ctStateRelated)
 		x.verdict(nfAccept, "")
@@ -666,6 +727,14 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 		x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
 		x.verdict(nftJump, chainMesh)
 	})
+	b.guardRules(spec)
+	b.rule(chainOutput, "add rule: oifname "+spec.Interface+" ct mark cut counter drop", func(x *exprList) {
+		x.meta(nftMetaOifname)
+		x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
+		x.ctMark(CutMark)
+		x.counter()
+		x.verdict(nfDrop, "")
+	})
 	b.rule(chainForward, "add rule: iifname "+spec.Interface+" ct state established,related accept", func(x *exprList) {
 		x.meta(nftMetaIifname)
 		x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
@@ -679,6 +748,30 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 		x.verdict(nfDrop, "")
 	})
 	return b.rs
+}
+
+// guardRules adds, to the input chain, the drop of each Local address
+// arriving on any interface but spec.Interface and lo.
+func (b *nftBuilder) guardRules(spec *TableSpec) {
+	for _, l := range spec.Local {
+		b.rule(chainInput, "add rule: daddr "+l.String()+" not from "+spec.Interface+" or lo: drop", func(x *exprList) {
+			x.meta(nftMetaIifname)
+			x.cmp(nftCmpNeq, ifnameBytes(spec.Interface))
+			x.meta(nftMetaIifname)
+			x.cmp(nftCmpNeq, ifnameBytes("lo"))
+			x.meta(nftMetaNFProto)
+			if l.Is4() {
+				x.cmp(nftCmpEq, []byte{nfprotoIPv4})
+				x.payload(nftPayloadNetwork, 16, 4)
+			} else {
+				x.cmp(nftCmpEq, []byte{nfprotoIPv6})
+				x.payload(nftPayloadNetwork, 24, 16)
+			}
+			x.cmp(nftCmpEq, l.AsSlice())
+			x.counter()
+			x.verdict(nfDrop, "")
+		})
+	}
 }
 
 func batchEnds() (begin, end request) {

@@ -41,7 +41,7 @@ func (c *Coordinator) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+api.PathSSHHostCert, c.nodeAuth(c.limited(limitHostCert, c.handleSSHHostCert)))
 	mux.HandleFunc("POST "+api.PathGateConfig, c.nodeAuth(c.handleGateConfig))
 	mux.HandleFunc("POST "+api.PathRelease, c.nodeAuth(c.handleRelease))
-	mux.HandleFunc("POST "+api.PathRelaySync, c.nodeAuth(c.handleRelaySync))
+	mux.HandleFunc("POST "+api.PathRelaySync, c.nodeAuth(c.limited(limitRelaySync, c.handleRelaySync)))
 	mux.HandleFunc("GET "+api.PathReleaseFiles+"{version}/{platform}/{name}", c.nodeAuth(c.handleReleaseFile))
 }
 
@@ -178,10 +178,11 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
-	var isRelay bool
+	var isRelay, active bool
 	c.Store.View(func(v *store.View) error {
-		_, t, ok := nodeAndTranche(v, an.id.NodeID)
+		n, t, ok := nodeAndTranche(v, an.id.NodeID)
 		isRelay = ok && t.Relay
+		active = ok && Snapshot(v, c.Now()).Active(&n)
 		return nil
 	})
 	if isRelay {
@@ -221,7 +222,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
 		st.Public = ap.Addr().Unmap()
 	}
-	c.updateState(an.id.NodeID, st)
+	c.updateState(an.id.NodeID, st, !active)
 
 	deadline := time.NewTimer(c.LongPoll)
 	defer deadline.Stop()

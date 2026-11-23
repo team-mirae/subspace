@@ -344,7 +344,9 @@ func TestRelaySync(t *testing.T) {
 }
 
 // Peer-observed addresses join a node's candidates after what it reported
-// (in its order, not sorted) and before the coordinator-observed address.
+// (in its order, not sorted) and before the coordinator-observed address,
+// but only at a host the node is already known at: an observer contributes
+// a port (the NAT mapping it saw), never an address of its choosing.
 func TestObservedEndpoints(t *testing.T) {
 	w := setup(t)
 	mac := w.enroll("mac", "core")
@@ -354,9 +356,10 @@ func TestObservedEndpoints(t *testing.T) {
 		Endpoints: []netip.AddrPort{ap("192.168.1.10:51820"), ap("127.0.0.1:9"), ap("0.0.0.0:51820"), ap("[fe80::1]:51820"), ap("10.0.0.5:51820")},
 		Mapped:    []netip.AddrPort{ap("203.0.113.9:51820")}, NAT: "endpoint-independent"})
 	vreq := api.SyncRequest{WGPort: 51820, PQPort: 51821, Observed: []api.ObservedEndpoint{
-		{Peer: mac.result.NodeID, Addr: ap("203.0.113.7:40000")},
-		{Peer: mac.result.NodeID, Addr: ap("127.0.0.1:9")},       // loopback: ignored
-		{Peer: mac.result.NodeID, Addr: ap("203.0.113.7:40000")}, // duplicate
+		{Peer: mac.result.NodeID, Addr: ap("198.51.100.66:41820")}, // not an address of mac's: ignored
+		{Peer: mac.result.NodeID, Addr: ap("203.0.113.9:40000")},   // mac's mapped address, another port
+		{Peer: mac.result.NodeID, Addr: ap("127.0.0.1:9")},         // loopback: ignored
+		{Peer: mac.result.NodeID, Addr: ap("203.0.113.9:40000")},   // duplicate
 		{Peer: "nosuchnode", Addr: ap("203.0.113.8:1")},
 	}}
 	vm, _ := w.syncWith(vps, vreq)
@@ -368,7 +371,7 @@ func TestObservedEndpoints(t *testing.T) {
 	}
 	// Then its relay-observed mapping (endpoint-independent NAT); last the
 	// coordinator-observed address (the test client's) + WG port.
-	want := []netip.AddrPort{ap("192.168.1.10:51820"), ap("10.0.0.5:51820"), ap("203.0.113.7:40000"), ap("203.0.113.9:51820"), ap("127.0.0.1:51820")}
+	want := []netip.AddrPort{ap("192.168.1.10:51820"), ap("10.0.0.5:51820"), ap("203.0.113.9:40000"), ap("203.0.113.9:51820"), ap("127.0.0.1:51820")}
 	if !slices.Equal(got, want) {
 		t.Fatalf("mac candidates %v, want %v", got, want)
 	}
@@ -382,7 +385,7 @@ func TestObservedEndpoints(t *testing.T) {
 			got = p.Endpoints
 		}
 	}
-	want = []netip.AddrPort{ap("192.168.1.10:51820"), ap("10.0.0.5:51820"), ap("203.0.113.7:40000"), ap("127.0.0.1:51820")}
+	want = []netip.AddrPort{ap("192.168.1.10:51820"), ap("10.0.0.5:51820"), ap("203.0.113.9:40000"), ap("127.0.0.1:51820")}
 	if !slices.Equal(got, want) {
 		t.Fatalf("mac candidates behind a symmetric NAT %v, want %v", got, want)
 	}
@@ -418,5 +421,51 @@ func TestRevokedSerialsShared(t *testing.T) {
 	m, _ := w.sync(mac, 0)
 	if !slices.Contains(m.RevokedSerials, serial) {
 		t.Fatalf("map revocations: %v", m.RevokedSerials)
+	}
+}
+
+// A relay's usage report is an audited commit that re-sends every map: a
+// relay that keeps changing the day or cap count gets one such commit a
+// minute, a day that isn't a date is refused, and the calls themselves are
+// rate limited.
+func TestRelaySyncCannotFloodTheStore(t *testing.T) {
+	w := setup(t)
+	w.c.LongPoll = 20 * time.Millisecond
+	aws := w.enrollRelay("aws")
+	if _, code := w.relaySync(aws, api.RelaySyncRequest{Day: "2026-11-24"}); code != http.StatusOK {
+		t.Fatalf("first relay sync: %d", code)
+	}
+	seq := w.c.Store.Seq()
+	for i := 0; i < 20; i++ {
+		day := "2026-11-25"
+		if i%2 == 1 {
+			day = "2026-11-26"
+		}
+		w.relaySync(aws, api.RelaySyncRequest{Day: day, CapReached: uint64(i)})
+	}
+	if got := w.c.Store.Seq() - seq; got != 0 {
+		t.Fatalf("20 reports within a minute made %d commits, want 0", got)
+	}
+	if _, code := w.relaySync(aws, api.RelaySyncRequest{Day: strings.Repeat("x", 4096)}); code != http.StatusBadRequest {
+		t.Fatalf("a day that isn't a date: %d, want 400", code)
+	}
+	// A minute later the new day is written, once.
+	now := time.Now()
+	w.c.Now = func() time.Time { return now.Add(61 * time.Second) }
+	w.relaySync(aws, api.RelaySyncRequest{Day: "2026-11-25", CapReached: 1})
+	w.relaySync(aws, api.RelaySyncRequest{Day: "2026-11-26", CapReached: 2})
+	if got := w.c.Store.Seq() - seq; got != 1 {
+		t.Fatalf("after a minute: %d commits, want 1", got)
+	}
+	// Past the burst the calls are refused.
+	w.c.Now = func() time.Time { return now.Add(2 * time.Hour) }
+	refused := 0
+	for i := 0; i < 40; i++ {
+		if _, code := w.relaySync(aws, api.RelaySyncRequest{Day: "2026-11-26", CapReached: 2}); code == http.StatusTooManyRequests {
+			refused++
+		}
+	}
+	if refused < 5 {
+		t.Fatalf("40 relay syncs at once: %d refused, want about 10", refused)
 	}
 }

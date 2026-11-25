@@ -4,7 +4,8 @@ Description: >-
   instance (AL2023, IMDSv2, encrypted EBS) serving only 443/80, no public SSH (EC2 Instance
   Connect Endpoint, MFA-gated operator role), KEK generated and escrowed in Secrets Manager
   (readable only by an MFA-gated restore role), encrypted backups in S3 (instance can only
-  write), and CloudTrail + EventBridge alerts to email on every sensitive access.
+  write, only the restore role reads), release signing keys usable only through an MFA-gated
+  release role, and CloudTrail + EventBridge alerts to email on every sensitive access.
 
 Metadata:
   AWSToolsMetrics:
@@ -25,7 +26,7 @@ Metadata:
       - Label: { default: Instance }
         Parameters: [InstanceType, ImageId]
       - Label: { default: Access and alerts }
-        Parameters: [OperatorPrincipalArn, AlertEmail, EipAllocationId]
+        Parameters: [OperatorPrincipalArn, ReleaseMfaMaxAge, AlertEmail, EipAllocationId]
 
 Conditions:
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
@@ -49,7 +50,15 @@ Parameters:
   OperatorPrincipalArn:
     Type: String
     AllowedPattern: "^arn:aws:iam::[0-9]{12}:(user|role)/.+$"
-    Description: IAM user or role allowed to assume the operator and restore roles (with MFA).
+    Description: IAM user or role allowed to assume the operator, restore and release roles (with MFA).
+  ReleaseMfaMaxAge:
+    Type: Number
+    Default: 3600
+    MinValue: 300
+    MaxValue: 43200
+    Description: >-
+      How old (in seconds) the MFA sign-in may be when the release role is assumed. A code
+      passed to AssumeRole itself always counts as fresh.
   EipAllocationId:
     Type: String
     AllowedPattern: "^eipalloc-[0-9a-f]+$"
@@ -104,6 +113,15 @@ Resources:
             Action: "s3:*"
             Resource: [!GetAtt BackupBucket.Arn, !Sub "${BackupBucket.Arn}/*"]
             Condition: { Bool: { "aws:SecureTransport": "false" } }
+          # Same rule as the KEK: an IAM policy alone (an account admin, a stolen session)
+          # must not be enough to read a backup. Listing stays open; uploads are unaffected.
+          - Sid: OnlyRestoreRoleReadsBackups
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:GetObject*"
+            Resource: !Sub "${BackupBucket.Arn}/*"
+            Condition:
+              ArnNotEquals: { "aws:PrincipalArn": !GetAtt RestoreRole.Arn }
 
   KekSecret:
     Type: AWS::SecretsManager::Secret
@@ -131,6 +149,15 @@ Resources:
   # Two KMS keys sign every client release manifest (spec 8: hybrid Ed25519 + ML-DSA-65;
   # clients require both). They live in this stack so they're managed with the coordinator,
   # but the coordinator can't use them (spec 3d: it never holds the release key).
+  #
+  # Who can sign: only ReleaseRole, which can only be assumed with MFA. The key policies
+  # carry the rule themselves, so an IAM policy can't widen it:
+  #   - the account gets administrative actions only (no kms:*), which still includes
+  #     PutKeyPolicy so the key can't be locked out; changing the policy alerts;
+  #   - kms:Sign is denied to every principal except ReleaseRole;
+  #   - kms:CreateGrant is denied to everyone (a grant would be a second way to sign).
+  # The MFA check sits in ReleaseRole's trust policy, not here: role sessions don't carry
+  # the MFA context keys, so a condition on them in a key policy would never match.
   ReleaseKeyEd25519:
     Type: AWS::KMS::Key
     DeletionPolicy: Retain
@@ -142,6 +169,7 @@ Resources:
           it means shipping a client that trusts the new key, so it is never replaced.
         must:
           - The instance role must never be able to sign (explicit deny below).
+          - Only ReleaseRole may sign, and no grants (explicit denies below).
     Properties:
       Description: subspace release signing key (Ed25519). Signs release manifests only.
       KeySpec: ECC_NIST_EDWARDS25519
@@ -152,12 +180,38 @@ Resources:
           - Sid: AccountAdministration
             Effect: Allow
             Principal: { AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root" }
-            Action: "kms:*"
+            Action:
+              - kms:Describe*
+              - kms:Get*
+              - kms:List*
+              - kms:Put*
+              - kms:Update*
+              - kms:Enable*
+              - kms:Disable*
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:CreateAlias
+              - kms:DeleteAlias
+              - kms:RevokeGrant
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
             Resource: "*"
-          - Sid: OperatorSigns
+          - Sid: ReleaseRoleSigns
             Effect: Allow
-            Principal: { AWS: !Ref OperatorPrincipalArn }
+            Principal: { AWS: !GetAtt ReleaseRole.Arn }
             Action: [kms:Sign, kms:GetPublicKey, kms:DescribeKey]
+            Resource: "*"
+          - Sid: OnlyReleaseRoleSigns
+            Effect: Deny
+            Principal: { AWS: "*" }
+            Action: kms:Sign
+            Resource: "*"
+            Condition:
+              ArnNotEquals: { "aws:PrincipalArn": !GetAtt ReleaseRole.Arn }
+          - Sid: NoGrants
+            Effect: Deny
+            Principal: { AWS: "*" }
+            Action: kms:CreateGrant
             Resource: "*"
           - Sid: CoordinatorNeverSigns
             Effect: Deny
@@ -182,12 +236,38 @@ Resources:
           - Sid: AccountAdministration
             Effect: Allow
             Principal: { AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root" }
-            Action: "kms:*"
+            Action:
+              - kms:Describe*
+              - kms:Get*
+              - kms:List*
+              - kms:Put*
+              - kms:Update*
+              - kms:Enable*
+              - kms:Disable*
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:CreateAlias
+              - kms:DeleteAlias
+              - kms:RevokeGrant
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
             Resource: "*"
-          - Sid: OperatorSigns
+          - Sid: ReleaseRoleSigns
             Effect: Allow
-            Principal: { AWS: !Ref OperatorPrincipalArn }
+            Principal: { AWS: !GetAtt ReleaseRole.Arn }
             Action: [kms:Sign, kms:GetPublicKey, kms:DescribeKey]
+            Resource: "*"
+          - Sid: OnlyReleaseRoleSigns
+            Effect: Deny
+            Principal: { AWS: "*" }
+            Action: kms:Sign
+            Resource: "*"
+            Condition:
+              ArnNotEquals: { "aws:PrincipalArn": !GetAtt ReleaseRole.Arn }
+          - Sid: NoGrants
+            Effect: Deny
+            Principal: { AWS: "*" }
+            Action: kms:CreateGrant
             Resource: "*"
           - Sid: CoordinatorNeverSigns
             Effect: Deny
@@ -407,6 +487,32 @@ Resources:
                 Action: s3:ListBucket
                 Resource: !GetAtt BackupBucket.Arn
 
+  ReleaseRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          The only identity that can sign a client release (scripts/publish.sh). It has no
+          permissions of its own: the two release key policies name it, and nothing else.
+        must:
+          - Assumable only with recent MFA by OperatorPrincipalArn.
+          - Never give it a way to reach the coordinator (Instance Connect, SSM); never give
+            OperatorRole or the instance role a way to sign.
+    Properties:
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Ref OperatorPrincipalArn }
+            Action: sts:AssumeRole
+            Condition:
+              Bool: { "aws:MultiFactorAuthPresent": "true" }
+              # IfExists: a code passed to AssumeRole itself is fresh by definition and may
+              # come without an age; an MFA session that assumes the role has one, and it is
+              # checked. MultiFactorAuthPresent above is required either way.
+              NumericLessThanIfExists: { "aws:MultiFactorAuthAge": !Ref ReleaseMfaMaxAge }
+
   # ---------------------------------------------------------------- audit and alerts
   TrailBucket:
     Type: AWS::S3::Bucket
@@ -479,8 +585,15 @@ Resources:
 
   AlertTopic:
     Type: AWS::SNS::Topic
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          Not encrypted with alias/aws/sns on purpose: EventBridge can't use the AWS managed
+          key, so a topic encrypted with it drops every alert (the rules only show
+          FailedInvocations). The messages are CloudTrail summaries that leave by plain email
+          anyway. If at-rest encryption is wanted, use a customer managed key whose policy
+          lets events.amazonaws.com call kms:GenerateDataKey* and kms:Decrypt.
     Properties:
-      KmsMasterKeyId: alias/aws/sns
       DisplayName: hyperspace security alerts
 
   AlertSubscription:
@@ -505,31 +618,75 @@ Resources:
             Resource: !Ref AlertTopic
             Condition:
               StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
 
+  # Every rule below matches "AWS API Call via CloudTrail" events and publishes to AlertTopic.
+  #
+  # State: read-only management events (GetSecretValue, kms:Sign, ...) reach a rule only in
+  # state ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS; with plain ENABLED such a rule looks
+  # fine and never fires. The patterns are narrow, so the wider state costs nothing.
+  #
+  # Filters: a filter on a request field only matches what the caller typed (a secret can be
+  # asked for by name, ARN or partial ARN), so each filter lists every form, and rules whose
+  # events don't name the resource in one known place are left unfiltered on purpose: a
+  # noisy alert gets narrowed, a silent one is never noticed. Test a rule by triggering it.
+  #
+  # Limits: one admin can still switch all of this off. Turning off the trail, a rule or the
+  # topic is itself alerted below, but only an SCP or a separate logging account makes that
+  # tamper-proof. IAM events exist only in us-east-1 (AlertIamChange).
   AlertInstanceConnect:
     Type: AWS::Events::Rule
     Properties:
-      Description: hyperspace - someone pushed an SSH key to or opened a tunnel toward the coordinator
-      State: ENABLED
+      Description: hyperspace - someone pushed an SSH key to, opened a tunnel toward, or used the serial console of an instance
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
       EventPattern:
         source: [aws.ec2-instance-connect]
         detail-type: [AWS API Call via CloudTrail]
         detail:
-          eventName: [SendSSHPublicKey, OpenTunnel]
+          eventName: [SendSSHPublicKey, OpenTunnel, SendSerialConsoleSSHPublicKey]
       Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
 
   AlertKekRead:
     Type: AWS::Events::Rule
     Properties:
-      Description: hyperspace - the KEK was read from Secrets Manager
-      State: ENABLED
+      Description: hyperspace - the KEK secret was read, changed, replicated, or its resource policy changed
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
       EventPattern:
         source: [aws.secretsmanager]
         detail-type: [AWS API Call via CloudTrail]
         detail:
-          eventName: [GetSecretValue, PutSecretValue, DeleteSecret, UpdateSecret]
-          requestParameters:
-            secretId: [!Ref KekSecret]
+          eventSource: [secretsmanager.amazonaws.com]
+          eventName:
+            - GetSecretValue
+            - PutSecretValue
+            - UpdateSecret
+            - UpdateSecretVersionStage
+            - DeleteSecret
+            - RestoreSecret
+            - PutResourcePolicy
+            - DeleteResourcePolicy
+            - ReplicateSecretToRegions
+          # secretId is whatever the caller passed: the name, the ARN or a partial ARN. The
+          # name is the ARN's last field without its random suffix, so both prefixes below
+          # are built from that field's first word ("KekSecret" for a generated name). Writes
+          # also carry the ARN in the response (CloudTrail spells the field either way).
+          $or:
+            - requestParameters:
+                secretId:
+                  - !Ref KekSecret
+                  - prefix: !Join ["", [!Select [0, !Split ["-", !Select [6, !Split [":", !Ref KekSecret]]]], "-"]]
+                  - prefix: !Sub
+                      - "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Word}-"
+                      - Word: !Select [0, !Split ["-", !Select [6, !Split [":", !Ref KekSecret]]]]
+            - responseElements:
+                arn: [!Ref KekSecret]
+            - responseElements:
+                aRN: [!Ref KekSecret]
       Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
 
   AlertBackupRead:
@@ -546,18 +703,177 @@ Resources:
             bucketName: [!Ref BackupBucket]
       Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
 
+  AlertBucketChange:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: hyperspace - the policy, replication, versioning or lifecycle of the backup or trail bucket changed
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [s3.amazonaws.com]
+          eventName:
+            - PutBucketPolicy
+            - DeleteBucketPolicy
+            - PutBucketAcl
+            - PutBucketPublicAccessBlock
+            - DeleteBucketPublicAccessBlock
+            - PutBucketReplication
+            - PutBucketVersioning
+            - PutBucketLifecycle
+            - DeleteBucket
+          requestParameters:
+            bucketName: [!Ref BackupBucket, !Ref TrailBucket]
+      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+
   AlertReleaseSign:
     Type: AWS::Events::Rule
     Properties:
-      Description: hyperspace - a client release was signed (or a release key changed)
-      State: ENABLED
+      Description: hyperspace - a client release was signed, or a release key, its policy, grants or alias changed
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
       EventPattern:
         source: [aws.kms]
         detail-type: [AWS API Call via CloudTrail]
         detail:
-          eventName: [Sign, DisableKey, ScheduleKeyDeletion, PutKeyPolicy]
+          eventSource: [kms.amazonaws.com]
+          eventName:
+            - Sign
+            - CreateGrant
+            - PutKeyPolicy
+            - DisableKey
+            - ScheduleKeyDeletion
+            - UpdateAlias
+            - DeleteAlias
+          # The aliases are listed too: repointing one at another key names that key, not ours.
           resources:
-            ARN: [!GetAtt ReleaseKeyEd25519.Arn, !GetAtt ReleaseKeyMLDSA.Arn]
+            ARN:
+              - !GetAtt ReleaseKeyEd25519.Arn
+              - !GetAtt ReleaseKeyMLDSA.Arn
+              - !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:${ReleaseKeyEd25519Alias}"
+              - !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:${ReleaseKeyMLDSAAlias}"
+      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+
+  AlertInstanceTamper:
+    Type: AWS::Events::Rule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          The ways to get the coordinator's disk or a root shell without logging in: copy the
+          volume (snapshot, image, detach, replace the root volume), change user data or the
+          metadata options, swap the instance profile, switch on the serial console. Moving
+          the Elastic IP is here too: whoever holds control_host's address can get a public
+          certificate for it. Unfiltered: several of these name a volume, an address or an
+          association, not the instance, so the rule covers every instance in this region.
+          Narrow it if that proves noisy.
+    Properties:
+      Description: hyperspace - an instance's disk was copied, or its attributes, metadata options, instance profile, serial console or Elastic IP changed (check whether it is the coordinator)
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ec2.amazonaws.com]
+          eventName:
+            - CreateSnapshot
+            - CreateSnapshots
+            - CreateImage
+            - DetachVolume
+            - CreateReplaceRootVolumeTask
+            - ModifyInstanceAttribute
+            - ModifyInstanceMetadataOptions
+            - AssociateIamInstanceProfile
+            - ReplaceIamInstanceProfileAssociation
+            - DisassociateIamInstanceProfile
+            - EnableSerialConsoleAccess
+            - AssociateAddress
+            - DisassociateAddress
+      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+
+  AlertSsm:
+    Type: AWS::Events::Rule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          Systems Manager runs commands as root (spec 3d). This rule only reports it; it
+          blocks nothing. Commands and sessions that name another instance are left out;
+          anything that picks its targets another way (tags, resource groups, automation,
+          associations) is reported because it may include the coordinator.
+    Properties:
+      Description: hyperspace - Systems Manager ran a command or opened a session on the coordinator, or started an automation or association
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.ssm]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ssm.amazonaws.com]
+          $or:
+            - eventName: [SendCommand]
+              requestParameters:
+                instanceIds: [!Ref Instance]
+            - eventName: [SendCommand]
+              requestParameters:
+                targets:
+                  key: [{ exists: true }]
+            - eventName: [StartSession]
+              requestParameters:
+                target: [!Ref Instance]
+            - eventName: [ResumeSession, StartAutomationExecution, CreateAssociation, CreateAssociationBatch, UpdateAssociation]
+      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+
+  AlertAuditTamper:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: hyperspace - a CloudTrail trail was stopped, deleted or changed (the alerts depend on it)
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.cloudtrail]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [cloudtrail.amazonaws.com]
+          eventName: [StopLogging, DeleteTrail, UpdateTrail, PutEventSelectors]
+      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+
+  AlertRuleTamper:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: hyperspace - one of these alert rules was disabled, deleted or changed (stack updates trigger it too)
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.events]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [events.amazonaws.com]
+          eventName: [DisableRule, DeleteRule, PutRule, RemoveTargets, PutTargets]
+          # Rule names are generated as <stack>-<logical id>-<random>.
+          $or:
+            - requestParameters:
+                name: [{ prefix: !Sub "${AWS::StackName}-Alert" }]
+            - requestParameters:
+                rule: [{ prefix: !Sub "${AWS::StackName}-Alert" }]
+      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+
+  AlertTopicTamper:
+    Type: AWS::Events::Rule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          Reaches whoever is still subscribed: removing the only subscription, or the topic,
+          silences this alert with the rest. Keep a second subscription to be told.
+    Properties:
+      Description: hyperspace - the alert topic lost a subscription, was deleted, or its policy or attributes changed
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.sns]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [sns.amazonaws.com]
+          eventName: [Unsubscribe, DeleteTopic, SetTopicAttributes, SetSubscriptionAttributes, AddPermission, RemovePermission]
+          $or:
+            - requestParameters:
+                topicArn: [!Ref AlertTopic]
+            - requestParameters:
+                subscriptionArn: [{ prefix: !Sub "${AlertTopic}:" }]
       Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
 
   AlertIamChange:
@@ -566,7 +882,8 @@ Resources:
       com.aws.cloudformation.Context:
         why: >-
           IAM is a global service: its CloudTrail events reach EventBridge only in us-east-1.
-          In other regions this rule never fires; deploy a copy of it in us-east-1.
+          In other regions this rule never fires; deploy a copy of it in us-east-1. Changes
+          to the release, operator, restore and instance roles are only seen there.
     Properties:
       Description: hyperspace - an IAM change happened in this account
       State: ENABLED
@@ -600,6 +917,9 @@ Outputs:
   RestoreRoleArn:
     Description: Assume (with MFA) to read the KEK and backups.
     Value: !GetAtt RestoreRole.Arn
+  ReleaseRoleArn:
+    Description: Assume (with MFA) to sign a client release (scripts/publish.sh).
+    Value: !GetAtt ReleaseRole.Arn
   ReleaseKeyEd25519Arn:
     Description: Release signing key, Ed25519 half (scripts/publish.sh).
     Value: !GetAtt ReleaseKeyEd25519.Arn

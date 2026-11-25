@@ -193,6 +193,12 @@ type NetMap struct {
 	// Priority, then measured RTT, then Name). Empty for quarantined nodes.
 	// (docs/relay.md)
 	Relays []Relay `json:"relays,omitempty"`
+	// MeshRanges are the mesh's address ranges (the deployment's mesh_cidr;
+	// v0.5.7). The node routes them to the mesh interface for as long as
+	// the tunnel is up, so traffic to a mesh address it has no peer for
+	// (lease over, quarantine, a peer that left) is dropped there instead
+	// of leaving in clear by another route (finding #28).
+	MeshRanges []netip.Prefix `json:"mesh_ranges,omitempty"`
 	// Tickets authorize this node to send to its peers through relays:
 	// exactly its WireGuard peer set (reply-only peers included), signed by
 	// the coordinator's ticket key, valid until at most LeaseExpires.

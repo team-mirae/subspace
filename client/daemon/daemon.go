@@ -316,8 +316,13 @@ func (d *Daemon) newSession() (*session, error) {
 	}
 	// Apply the cached map at once (if its lease is still valid), so a
 	// restart doesn't wait for the coordinator.
+	// With its lease over it still gives the address, the mesh ranges and
+	// the mesh domain: mesh traffic and names go nowhere, not elsewhere.
 	if d.st.NetMap != nil {
-		if m, err := d.st.NetMap.Verify(s.key); err == nil && time.Now().Before(m.LeaseExpires) {
+		if m, err := d.st.NetMap.Verify(s.key); err == nil {
+			if !time.Now().Before(m.LeaseExpires) {
+				m = closedMap(m, m.LeaseExpires)
+			}
 			s.apply(m)
 		}
 	}
@@ -454,7 +459,10 @@ func (s *session) syncLoop(ctx context.Context) {
 				continue
 			case 401:
 				s.setErr("the coordinator rejected this node (revoked or deleted); run subspace up again to re-enroll")
-				s.apply(&api.NetMap{LeaseExpires: time.Now()})
+				s.mu.Lock()
+				held := s.netmap
+				s.mu.Unlock()
+				s.apply(closedMap(held, time.Now()))
 				return
 			}
 		}
@@ -554,6 +562,12 @@ func (s *session) apply(m *api.NetMap) {
 			s.addr = m.Self.MeshIP4
 		}
 	}
+	// The mesh's ranges go to the tunnel whatever follows (finding #28).
+	if rs := meshRanges(m.MeshRanges); len(rs) > 0 {
+		if err := s.dp.SetMeshRanges(rs); err != nil {
+			s.d.log.Warn("routing the mesh ranges to the tunnel", "err", err)
+		}
+	}
 	var peers []datapath.Peer
 	var pqPeers []pq.Peer
 	keep := map[wireguard.PublicKey]bool{}
@@ -575,18 +589,19 @@ func (s *session) apply(m *api.NetMap) {
 				allowed = append(allowed, netip.PrefixFrom(p.MeshIP6, 128))
 			}
 			byKey[pk] = p.NodeID
-			best := pickEndpoint(p.Endpoints, m.Self.PublicAddr, localPrefixes())
-			cands[relaynet.Key(pk)] = append([]netip.AddrPort{best}, p.Endpoints...)
+			eps := usableEndpoints(p.Endpoints, m.MeshRanges)
+			best := pickEndpoint(eps, m.Self.PublicAddr, localPrefixes())
+			cands[relaynet.Key(pk)] = append([]netip.AddrPort{best}, eps...)
 			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), AllowedIPs: allowed, Keepalive: keepalive})
 			// The relay path for PQ messages first: it works whenever a relay
 			// does; direct addresses follow.
-			eps := []netip.AddrPort{s.paths.Virtual(relaynet.Key(pk), relaynet.VirtualPQPort)}
-			for _, e := range p.Endpoints {
+			pqEps := []netip.AddrPort{s.paths.Virtual(relaynet.Key(pk), relaynet.VirtualPQPort)}
+			for _, e := range eps {
 				if p.PQPort != 0 {
-					eps = append(eps, netip.AddrPortFrom(e.Addr(), p.PQPort))
+					pqEps = append(pqEps, netip.AddrPortFrom(e.Addr(), p.PQPort))
 				}
 			}
-			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, Endpoints: eps, AuthInit: pqAuthInit(p.ClientVersion)})
+			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, Endpoints: pqEps, AuthInit: pqAuthInit(p.ClientVersion)})
 		}
 	}
 	for k := range s.psks {
@@ -619,7 +634,15 @@ func (s *session) apply(m *api.NetMap) {
 	}
 	s.pq.SetPeers(pqPeers)
 	if s.dns != nil && m.MeshDomain != "" {
-		s.dns.Update(m)
+		// Failed closed, the stub keeps the mesh domain but has no names
+		// in it: a stale answer would point at an address with no peer.
+		dm := m
+		if !time.Now().Before(m.LeaseExpires) && len(m.DNS) > 0 {
+			c := *m
+			c.DNS = nil
+			dm = &c
+		}
+		s.dns.Update(dm)
 		if key := s.dnsWant(m); key != s.dnsKey {
 			if err := s.installDNS(m); err != nil {
 				if err.Error() != s.dnsSaid {
@@ -634,6 +657,56 @@ func (s *session) apply(m *api.NetMap) {
 			}
 		}
 	}
+}
+
+// closedMap is what a node applies when it fails closed (the lease held ran
+// out at until, or the coordinator rejected the node): no peers, no inbound
+// rules and no names, but the same address, mesh ranges and DNS setup.
+// Mesh addresses stay routed to the tunnel, which drops them, and mesh
+// names stop resolving; nothing falls through to the system's routes and
+// resolvers (finding #28). held may be nil.
+func closedMap(held *api.NetMap, until time.Time) *api.NetMap {
+	if held == nil {
+		return &api.NetMap{LeaseExpires: until}
+	}
+	return &api.NetMap{Self: held.Self, LeaseExpires: until, MeshDomain: held.MeshDomain, SearchDomains: held.SearchDomains,
+		DNSUpstreams: held.DNSUpstreams, MeshRanges: held.MeshRanges}
+}
+
+// meshRanges keeps the ranges of a map that can be a mesh's (private,
+// canonical, no wider than a /8): a wrong one must not take the node's
+// other traffic into the tunnel.
+func meshRanges(in []netip.Prefix) []netip.Prefix {
+	var out []netip.Prefix
+	for _, p := range in {
+		if p.IsValid() && p == p.Masked() && p.Addr().IsPrivate() && p.Bits() >= 8 && len(out) < 8 {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// usableEndpoints keeps the candidates of a peer this node can send
+// WireGuard packets to (finding #30: one with a zone made the kernel refuse
+// the whole peer update). Addresses inside the mesh are no underlay
+// either: they would loop into the tunnel.
+func usableEndpoints(in []netip.AddrPort, mesh []netip.Prefix) []netip.AddrPort {
+	var out []netip.AddrPort
+	for _, e := range in {
+		ip := e.Addr()
+		if !e.IsValid() || ip.Zone() != "" || e.Port() == 0 {
+			continue
+		}
+		ip = ip.Unmap()
+		if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() || ip.IsLinkLocalUnicast() ||
+			slices.ContainsFunc(mesh, func(p netip.Prefix) bool { return p.Contains(ip) }) {
+			continue
+		}
+		if e = netip.AddrPortFrom(ip, e.Port()); !slices.Contains(out, e) {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // pqAuthInit says whether the PQ exchange with a peer on client version v
@@ -803,9 +876,9 @@ func (s *session) maintain(ctx context.Context) {
 		s.mu.Lock()
 		m := s.netmap
 		s.mu.Unlock()
-		if m != nil && time.Now().After(m.LeaseExpires) && len(m.Peers) > 0 {
+		if m != nil && time.Now().After(m.LeaseExpires) && (len(m.Peers) > 0 || len(m.DNS) > 0) {
 			s.d.log.Warn("network map lease expired; removing all peers until the coordinator answers")
-			s.apply(&api.NetMap{Self: m.Self, LeaseExpires: m.LeaseExpires})
+			s.apply(closedMap(m, m.LeaseExpires))
 		}
 		// Renew when due, or at once when the node was renamed: the
 		// coordinator then retires the certificates naming the old name.
@@ -871,7 +944,9 @@ func (s *session) renew(ctx context.Context) error {
 // ---- enrollment ----
 
 // Up enrolls the node if needed and brings the tunnel up.
-func (d *Daemon) Up(server, caFile, tranche, name string) (Status, error) {
+// fingerprint, if set, is the coordinator fingerprint the operator expects
+// (api.CheckShownFingerprint).
+func (d *Daemon) Up(server, caFile, tranche, name, fingerprint string) (Status, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.st.Enrolled {
@@ -919,6 +994,9 @@ func (d *Daemon) Up(server, caFile, tranche, name string) (Status, error) {
 	resp, err := c.StartEnroll(ctx, req)
 	cancel()
 	if err != nil {
+		return d.statusLocked(), err
+	}
+	if err := api.CheckShownFingerprint(resp.Fingerprint, fingerprint); err != nil {
 		return d.statusLocked(), err
 	}
 	d.enroll = &EnrollInfo{UserCode: resp.UserCode, VerificationURL: resp.VerificationURL, ExpiresAt: resp.ExpiresAt,
@@ -1012,11 +1090,15 @@ func (d *Daemon) Logout() Status {
 
 // Status is the daemon's state for the CLI.
 type Status struct {
-	Version     string    `json:"version"`
-	Enrolled    bool      `json:"enrolled"`
-	Up          bool      `json:"up"`
-	Running     bool      `json:"running"`
-	Server      string    `json:"server,omitempty"`
+	Version  string `json:"version"`
+	Enrolled bool   `json:"enrolled"`
+	Up       bool   `json:"up"`
+	Running  bool   `json:"running"`
+	Server   string `json:"server,omitempty"`
+	// Fingerprint of the coordinator this node pinned at enrollment
+	// (api.CoordinatorFingerprint): what `subspace up --fingerprint` on
+	// another machine should be given.
+	Fingerprint string    `json:"coordinator_fingerprint,omitempty"`
 	Node        string    `json:"node,omitempty"`
 	FQDN        string    `json:"fqdn,omitempty"`
 	Tranche     string    `json:"tranche,omitempty"`
@@ -1081,6 +1163,9 @@ func (d *Daemon) Status() Status {
 func (d *Daemon) statusLocked() Status {
 	st := Status{Version: core.Version, Enrolled: d.st.Enrolled, Up: d.st.Up, Server: d.st.Server, FQDN: d.st.FQDN,
 		Enroll: d.enroll, Error: d.lastErr}
+	if d.st.Enrolled {
+		st.Fingerprint = api.CoordinatorFingerprint(d.st.RootCA, d.st.CoordinatorKey)
+	}
 	st.Executable, _ = Executable()
 	if leaf, err := d.st.Leaf(); err == nil {
 		st.CertExpires = leaf.NotAfter
@@ -1386,6 +1471,10 @@ func (s *session) pathLoop(ctx context.Context) {
 
 // observed lists where this node sees its peers (live direct paths only),
 // for the coordinator to offer as candidates to others.
+// observedFor is how long after a peer's last handshake the address it came
+// from is reported to the coordinator as a candidate.
+const observedFor = 15 * time.Minute
+
 func (s *session) observed() []api.ObservedEndpoint {
 	s.mu.Lock()
 	byKey := s.byKey
@@ -1393,7 +1482,11 @@ func (s *session) observed() []api.ObservedEndpoint {
 	var out []api.ObservedEndpoint
 	for k, st := range s.dp.Stats() {
 		ep := st.Endpoint
-		if !ep.IsValid() || relaynet.IsVirtual(ep) || ep.Addr().IsLoopback() || time.Since(st.LastHandshake) > 150*time.Second {
+		// Reported for observedFor after the handshake, not just while the
+		// session is live: an idle session's handshake is older than that
+		// every other minute, and each time an observation came or went
+		// the coordinator sent every node a new map.
+		if !ep.IsValid() || relaynet.IsVirtual(ep) || ep.Addr().IsLoopback() || time.Since(st.LastHandshake) > observedFor {
 			continue
 		}
 		if id, ok := byKey[k]; ok {

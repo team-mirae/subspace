@@ -20,6 +20,8 @@ type Request struct {
 	CAFile  string `json:"ca_file,omitempty"`
 	Tranche string `json:"tranche,omitempty"`
 	Name    string `json:"name,omitempty"`
+	// Fingerprint, for "up": the coordinator fingerprint to insist on.
+	Fingerprint string `json:"fingerprint,omitempty"`
 	// For "sshcert" and "sshhost".
 	SSH *api.SSHCertRequest `json:"ssh,omitempty"`
 	Key string              `json:"key,omitempty"`
@@ -155,7 +157,7 @@ func (d *Daemon) handle(req Request) Response {
 	var err error
 	switch req.Cmd {
 	case "up":
-		resp.Status, err = d.Up(req.Server, req.CAFile, req.Tranche, req.Name)
+		resp.Status, err = d.Up(req.Server, req.CAFile, req.Tranche, req.Name, req.Fingerprint)
 	case "down":
 		resp.Status = d.Down()
 	case "logout":

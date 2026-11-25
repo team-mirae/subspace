@@ -201,7 +201,82 @@ func hostCert(t *testing.T, pubLine string, until time.Time) *api.SSHHostRespons
 	}
 	line, _ := c.Marshal()
 	caLine, _ := sshcert.MarshalAuthorizedKey(ca.Public(), "ca")
-	return &api.SSHHostResponse{Certificate: strings.TrimSpace(string(line)), UserCA: caLine, ValidBefore: until}
+	return &api.SSHHostResponse{Certificate: strings.TrimSpace(string(line)), UserCA: caLine, ValidBefore: until, FQDN: "n.core.mesh.test"}
+}
+
+// The managed sshd never runs without the name its certificates are bound
+// to (finding #31): not with a host certificate response that names none,
+// and not from a cached certificate without its name file.
+func TestManagerNeedsFQDN(t *testing.T) {
+	log := fakeSSHD(t)
+	var noName, fail bool
+	m := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		HostCert: func(_ context.Context, pub string) (*api.SSHHostResponse, error) {
+			if fail {
+				return nil, errors.New("coordinator unreachable")
+			}
+			r := hostCert(t, pub, time.Now().Add(30*24*time.Hour))
+			if noName {
+				r.FQDN = ""
+			}
+			return r, nil
+		}}
+	ctx := context.Background()
+	want := Want{On: true, Addr: loopback, Tranche: "core"}
+	noName = true
+	m.Reconcile(ctx, want)
+	if in := m.Info(); in.State == "running" || runs(t, log) != 0 {
+		t.Fatalf("sshd started on a host certificate response without a name: %+v", in)
+	}
+	noName = false
+	m = &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert} // no retry backoff
+	m.Reconcile(ctx, want)
+	if in := m.Info(); in.State != "running" {
+		t.Fatalf("with a name: %+v", in)
+	}
+	cfg, _ := os.ReadFile(filepath.Join(m.Dir, "sshd_config"))
+	if !strings.Contains(string(cfg), " %u@n.core.mesh.test\n") || !strings.Contains(string(cfg), "AuthorizedPrincipalsFile none\n") {
+		t.Fatalf("config doesn't bind principals to the host:\n%s", cfg)
+	}
+	m.Stop()
+
+	// A new daemon process, the name file gone, the coordinator away: the
+	// cached certificate alone starts nothing.
+	os.Remove(filepath.Join(m.Dir, "fqdn"))
+	before := runs(t, log)
+	fail = true
+	m2 := &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert}
+	m2.Reconcile(ctx, want)
+	if in := m2.Info(); in.State == "running" || runs(t, log) != before {
+		t.Fatalf("sshd started from a cached certificate without its name: %+v", in)
+	}
+}
+
+func TestSystemDirectives(t *testing.T) {
+	want := SystemDirectives("/etc/ssh/k-cert.pub", "/etc/ssh/ca.pub", "n.core.mesh.test")
+	joined := strings.Join(want, "\n")
+	for _, l := range []string{"AuthorizedPrincipalsFile none", "TrustedUserCAKeys /etc/ssh/ca.pub", " %u@n.core.mesh.test", "AuthorizedPrincipalsCommandUser nobody"} {
+		if !strings.Contains(joined, l) {
+			t.Errorf("directives lack %q:\n%s", l, joined)
+		}
+	}
+	// sshd -T as it prints: lowercase keywords, other settings around.
+	effective := func(principalsFile string) string {
+		out := "port 22\nhostcertificate /etc/ssh/other-cert.pub\nhostcertificate /etc/ssh/k-cert.pub\ntrustedusercakeys /etc/ssh/ca.pub\n" +
+			"authorizedprincipalsfile " + principalsFile + "\n"
+		for _, l := range PrincipalsDirectives("n.core.mesh.test") {
+			k, v, _ := strings.Cut(l, " ")
+			out += strings.ToLower(k) + " " + v + "\n"
+		}
+		return out
+	}
+	if miss := MissingDirectives(effective("none"), want); len(miss) != 0 {
+		t.Fatalf("all in effect, yet missing: %v", miss)
+	}
+	// An earlier file set a principals file: plain logins would pass.
+	if miss := MissingDirectives(effective("/etc/ssh/auth_principals/%u"), want); len(miss) != 1 || miss[0] != "AuthorizedPrincipalsFile none" {
+		t.Fatalf("overridden principals file: missing %v", miss)
+	}
 }
 
 func TestUnavailableWithoutSSHD(t *testing.T) {

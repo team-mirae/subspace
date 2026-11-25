@@ -5,6 +5,7 @@ package coord
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -33,16 +34,18 @@ func (c *Coordinator) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+api.PathEnrollStart, c.handleEnrollStart)
 	mux.HandleFunc("POST "+api.PathEnrollPoll, c.handleEnrollPoll)
 	mux.HandleFunc("GET "+api.PathRoot, c.handleRoot)
-	mux.HandleFunc("POST "+api.PathSync, c.nodeAuth(c.handleSync))
-	// Calls that sign or commit are rate limited per node (limits.go).
+	// Every node call is rate limited per node (limits.go): the ones that
+	// sign or commit (#13), and the ones that read the store or the disk
+	// (#27), which a node could otherwise repeat as fast as it likes.
+	mux.HandleFunc("POST "+api.PathSync, c.nodeAuth(c.limited(limitSync, c.handleSync)))
 	mux.HandleFunc("POST "+api.PathRenew, c.nodeAuth(c.limited(limitRenew, c.handleRenew)))
 	mux.HandleFunc("POST "+api.PathServiceCert, c.nodeAuth(c.limited(limitServiceCert, c.handleServiceCert)))
 	mux.HandleFunc("POST "+api.PathSSHCert, c.nodeAuth(c.limited(limitSSHCert, c.handleSSHCert)))
 	mux.HandleFunc("POST "+api.PathSSHHostCert, c.nodeAuth(c.limited(limitHostCert, c.handleSSHHostCert)))
-	mux.HandleFunc("POST "+api.PathGateConfig, c.nodeAuth(c.handleGateConfig))
-	mux.HandleFunc("POST "+api.PathRelease, c.nodeAuth(c.handleRelease))
+	mux.HandleFunc("POST "+api.PathGateConfig, c.nodeAuth(c.limited(limitGateConfig, c.handleGateConfig)))
+	mux.HandleFunc("POST "+api.PathRelease, c.nodeAuth(c.limited(limitRelease, c.handleRelease)))
 	mux.HandleFunc("POST "+api.PathRelaySync, c.nodeAuth(c.limited(limitRelaySync, c.handleRelaySync)))
-	mux.HandleFunc("GET "+api.PathReleaseFiles+"{version}/{platform}/{name}", c.nodeAuth(c.handleReleaseFile))
+	mux.HandleFunc("GET "+api.PathReleaseFiles+"{version}/{platform}/{name}", c.nodeAuth(c.limited(limitReleaseFile, c.handleReleaseFile)))
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -197,13 +200,13 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	// public IPs). No sorting: the order is the node's preference.
 	for _, e := range req.Endpoints {
 		e = netip.AddrPortFrom(e.Addr().Unmap(), e.Port())
-		if usableAddr(e) && !slices.Contains(st.Endpoints, e) && len(st.Endpoints) < maxReportedEndpoints {
+		if c.usableAddr(e) && !slices.Contains(st.Endpoints, e) && len(st.Endpoints) < maxReportedEndpoints {
 			st.Endpoints = append(st.Endpoints, e)
 		}
 	}
 	for _, o := range req.Observed {
 		o.Addr = netip.AddrPortFrom(o.Addr.Addr().Unmap(), o.Addr.Port())
-		if o.Peer == "" || o.Peer == an.id.NodeID || !usableAddr(o.Addr) || slices.Contains(st.Observed, o) || len(st.Observed) >= maxObservedReport {
+		if o.Peer == "" || o.Peer == an.id.NodeID || !c.usableAddr(o.Addr) || slices.Contains(st.Observed, o) || len(st.Observed) >= maxObservedReport {
 			continue
 		}
 		st.Observed = append(st.Observed, o)
@@ -215,7 +218,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		return cmp.Or(strings.Compare(a.Peer, b.Peer), a.Addr.Compare(b.Addr))
 	})
 	for _, e := range req.Mapped {
-		if usableAddr(e) && !slices.Contains(st.Mapped, e) && len(st.Mapped) < 8 {
+		if c.usableAddr(e) && !slices.Contains(st.Mapped, e) && len(st.Mapped) < 8 {
 			st.Mapped = append(st.Mapped, e)
 		}
 	}
@@ -224,49 +227,93 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	}
 	c.updateState(an.id.NodeID, st, !active)
 
+	// One sync per node at a time: this one ends the node's previous one,
+	// which answers 429 without building anything.
+	slot := c.syncs.enter(an.id.NodeID)
+	defer c.syncs.leave(an.id.NodeID, slot)
+	replaced := func() {
+		w.Header().Set("Retry-After", "1")
+		apiErr(w, http.StatusTooManyRequests, errors.New("replaced by a newer sync from this node"))
+	}
+
 	deadline := time.NewTimer(c.LongPoll)
 	defer deadline.Stop()
 	paced := false
+	// known is the version the node is up to date with: the one it holds,
+	// or a later one that changed nothing for it.
+	known := req.KnownVersion
 	for {
 		ver, storeCh, dynCh := c.version()
+		// holds: the node has the map this coordinator last sent it. Then
+		// a version that leaves its map as it is isn't sent (sentMaps),
+		// until the lease of the one it holds is half over. Without a
+		// record of what it holds (a restart here, or there) it gets one.
+		last, holds := c.sent.get(an.id.NodeID)
+		holds = holds && last.version == req.KnownVersion
+		refresh := !holds || !c.Now().Before(last.lease.Add(-api.NetMapLeaseValid/2))
 		// Any difference, not just newer: a node holding a version from
 		// before a restart must still get the current map.
-		if ver != req.KnownVersion {
+		if ver != known || refresh {
 			// Pace the maps one node is sent: whatever makes live state
 			// churn, each node gets a bounded number of signed maps. After
-			// the wait the node gets the then-current map.
+			// the wait the node gets the then-current map. With one sync
+			// per node, waiting once per request is also one map per wait.
 			if ok, wait := c.take(limitSyncMap, an.id.NodeID); !ok && !paced {
 				paced = true // wait once: the delay is bounded whatever the clock does
 				pace := time.NewTimer(wait)
 				select {
 				case <-pace.C:
 					continue
+				case <-slot.replaced:
+					pace.Stop()
+					replaced()
+					return
 				case <-r.Context().Done():
 					pace.Stop()
 					return
 				}
 			}
+			select {
+			case <-slot.replaced:
+				replaced()
+				return
+			default:
+			}
 			var sm api.SignedNetMap
+			var m *api.NetMap
+			var digest [sha256.Size]byte
 			var err error
+			unchanged := false
 			c.Store.View(func(v *store.View) error {
-				var m *api.NetMap
-				if m, err = c.BuildNetMap(v, an.id.NodeID, ver); err == nil {
-					sm, err = c.CA.SignNetMap(m)
+				if m, err = c.BuildNetMap(v, an.id.NodeID, ver); err != nil {
+					return nil
 				}
+				if digest = mapDigest(m); !refresh && digest == last.digest {
+					unchanged = true
+					return nil
+				}
+				sm, err = c.CA.SignNetMap(m)
 				return nil
 			})
 			if err != nil {
 				apiErr(w, http.StatusInternalServerError, err)
 				return
 			}
-			writeJSON(w, http.StatusOK, sm)
-			return
+			if !unchanged {
+				c.sent.put(an.id.NodeID, sentMap{version: ver, digest: digest, lease: m.LeaseExpires})
+				writeJSON(w, http.StatusOK, sm)
+				return
+			}
+			known = ver // nothing new for this node: keep waiting
 		}
 		select {
 		case <-storeCh:
 		case <-dynCh:
 		case <-deadline.C:
 			w.WriteHeader(http.StatusNoContent)
+			return
+		case <-slot.replaced:
+			replaced()
 			return
 		case <-r.Context().Done():
 			return
@@ -275,10 +322,13 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 }
 
 // usableAddr reports whether an address can be a WireGuard endpoint
-// someone else dials.
-func usableAddr(a netip.AddrPort) bool {
+// someone else dials: a plain unicast address outside the mesh. One with a
+// zone made kernel nodes refuse their whole peer update (finding #30), and
+// a mesh address is no underlay.
+func (c *Coordinator) usableAddr(a netip.AddrPort) bool {
 	ip := a.Addr()
-	return a.IsValid() && a.Port() != 0 && !ip.IsUnspecified() && !ip.IsMulticast() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast()
+	return a.IsValid() && a.Port() != 0 && ip.Zone() == "" && !ip.IsUnspecified() && !ip.IsMulticast() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() &&
+		!slices.ContainsFunc(c.Deploy.MeshCIDR, func(p netip.Prefix) bool { return p.Contains(ip) })
 }
 
 // cleanDatapath keeps only the datapath kinds a node can report.

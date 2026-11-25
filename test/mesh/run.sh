@@ -327,12 +327,17 @@ ip5=$(ip n5)
 wait_ping n1 $ip5 || fail "new n1 can't reach old n5: $(docker exec ss$rid-n1 /w/subspace peers -socket /tmp/ss.sock)"
 wait_ping n5 $ip1 || fail "old n5 can't reach new n1"
 echo "ok  new n1 <-> old n5 (PQ exchange with a pre-v0.3.0 peer: unauthenticated Init)"
-# Its managed sshd predates target binding: certificates for it also carry
-# the plain login (compatibility).
+# Its managed sshd predates target binding and matches the plain login,
+# which certificates no longer carry (finding #31: such a certificate
+# opened every old host in the tranche). The login is refused until the
+# node is updated.
 docker exec ss$rid-n5 sh -c 'id tester >/dev/null 2>&1 || useradd -m -s /bin/sh tester'
 for _ in $(seq 50); do docker exec ss$rid-n5 /w/subspace-old status -socket /tmp/ss.sock | grep -q '^ssh server on' && break; sleep 0.2; done
-out=$(docker exec ss$rid-n1 /w/subspace ssh --socket /tmp/ss.sock tester@n5 -o BatchMode=yes -- 'echo old-ok' 2>&1) || fail "ssh n1 -> old n5: $out"
-echo "ok  n1 -> old n5 ssh (plain-login compatibility principal): $out"
+if out=$(docker exec ss$rid-n1 /w/subspace ssh --socket /tmp/ss.sock tester@n5 -o BatchMode=yes -- 'echo old-ok' 2>&1); then
+	fail "ssh n1 -> old n5 worked: a plain-login certificate was issued: $out"
+fi
+echo "$out" | grep -q 'Permission denied' || fail "ssh n1 -> old n5 failed for another reason: $out"
+echo "ok  n1 -> old n5 ssh refused (no plain-login certificates for old hosts)"
 
 log "a coordinator restart doesn't stall the maps"
 docker exec hs$rid sh -c 'pkill -f "[h]yperspace serve"; for i in $(seq 50); do pgrep -f "[h]yperspace serve" >/dev/null || exit 0; sleep 0.1; done; pkill -9 -f "[h]yperspace serve"; sleep 0.5; ! pgrep -f "[h]yperspace serve" >/dev/null' || fail "coordinator didn't stop"

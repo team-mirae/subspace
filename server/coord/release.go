@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/release"
@@ -163,6 +164,17 @@ func (c *Coordinator) CurrentRelease() (release.Signed, *release.Manifest, error
 	if _, err := release.ParseVersion(v); err != nil {
 		return release.Signed{}, nil, err
 	}
+	// Verified once per published manifest, not per call (#27): the cache
+	// is keyed by the version and the manifest file's size and time.
+	st, err := os.Stat(filepath.Join(c.ReleaseDir, v, manifestFile))
+	if err != nil {
+		return release.Signed{}, nil, err
+	}
+	c.relMu.Lock()
+	defer c.relMu.Unlock()
+	if rc := c.relCache; rc != nil && rc.version == v && rc.size == st.Size() && rc.mod.Equal(st.ModTime()) {
+		return rc.signed, rc.manifest, nil
+	}
 	signed, err := readSigned(filepath.Join(c.ReleaseDir, v))
 	if err != nil {
 		return signed, nil, err
@@ -172,7 +184,19 @@ func (c *Coordinator) CurrentRelease() (release.Signed, *release.Manifest, error
 		return signed, nil, err
 	}
 	m, err := release.Verify(signed, keys)
+	if err == nil {
+		c.relCache = &releaseCache{version: v, size: st.Size(), mod: st.ModTime(), signed: signed, manifest: m}
+	}
 	return signed, m, err
+}
+
+// releaseCache is the last release CurrentRelease verified.
+type releaseCache struct {
+	version  string
+	size     int64
+	mod      time.Time
+	signed   release.Signed
+	manifest *release.Manifest
 }
 
 // Releases lists published versions, newest first, and the current one.

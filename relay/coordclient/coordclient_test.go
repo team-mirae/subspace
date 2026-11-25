@@ -161,3 +161,57 @@ func TestPinnedRelayTrustsOnlyMeshRoot(t *testing.T) {
 		t.Error("NewPinned without a pinned root succeeded")
 	}
 }
+
+// A renewed certificate is presented only on a new connection. The
+// coordinator accepts only the certificate it issued last, so a relay that
+// kept its (always busy) HTTP/2 connection was refused from its first
+// renewal on: Reconnect leaves it.
+func TestReconnectPresentsTheNewCertificate(t *testing.T) {
+	var accepted atomic.Int64 // the serial the fake coordinator accepts
+	accepted.Store(1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+api.PathRelaySync, func(w http.ResponseWriter, r *http.Request) {
+		if len(r.TLS.PeerCertificates) == 0 || r.TLS.PeerCertificates[0].SerialNumber.Int64() != accepted.Load() {
+			w.WriteHeader(401)
+			json.NewEncoder(w).Encode(api.Error{Error: "node certificate revoked or node deleted"})
+			return
+		}
+		json.NewEncoder(w).Encode(api.RelaySyncResponse{TicketKey: make([]byte, 32)})
+	})
+	srv := httptest.NewUnstartedServer(mux)
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	srv.StartTLS()
+	defer srv.Close()
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	mk := func(serial int64) *tls.Certificate {
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: "relay"},
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+		der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	}
+	var current atomic.Pointer[tls.Certificate]
+	current.Store(mk(1))
+	c, err := New(srv.URL, caFile, current.Load)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := c.RelaySync(ctx, api.RelaySyncRequest{}); err != nil {
+		t.Fatalf("sync with the first certificate: %v", err)
+	}
+	// Renewed: the coordinator moves on to serial 2.
+	current.Store(mk(2))
+	accepted.Store(2)
+	if _, err := c.RelaySync(ctx, api.RelaySyncRequest{}); err == nil {
+		t.Fatal("the kept connection was expected to still present the old certificate (the test no longer shows the bug)")
+	}
+	c.Reconnect()
+	if _, err := c.RelaySync(ctx, api.RelaySyncRequest{}); err != nil {
+		t.Fatalf("sync after Reconnect: %v", err)
+	}
+}

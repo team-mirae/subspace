@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
@@ -27,7 +28,30 @@ import (
 // Client talks to one coordinator.
 type Client struct {
 	Server string
-	http   *http.Client
+
+	mu   sync.Mutex
+	http *http.Client
+	dial func() *http.Client // a client with no connections yet
+}
+
+func (c *Client) client() *http.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.http
+}
+
+// Reconnect makes later requests use new connections, opened with the
+// certificate current then. The coordinator accepts only the certificate
+// it issued last, and an HTTP/2 connection keeps the one it was opened
+// with for as long as it is busy, which a long-polling relay's always is:
+// without this the relay was refused (401) from its first renewal on.
+// Requests in flight finish on the old connection.
+func (c *Client) Reconnect() {
+	c.mu.Lock()
+	old := c.http
+	c.http = c.dial()
+	c.mu.Unlock()
+	old.CloseIdleConnections()
 }
 
 // New returns a client for first contact (relay enroll), before anything is
@@ -77,9 +101,12 @@ func newClient(server string, cfg *tls.Config, cert func() *tls.Certificate) *Cl
 			return &tls.Certificate{}, nil
 		}
 	}
-	tr := &http.Transport{TLSClientConfig: cfg, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second,
-		ResponseHeaderTimeout: api.DefaultLongPoll + 15*time.Second}
-	return &Client{Server: server, http: &http.Client{Transport: tr, Timeout: api.DefaultLongPoll + 20*time.Second}}
+	dial := func() *http.Client {
+		tr := &http.Transport{TLSClientConfig: cfg.Clone(), ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second,
+			ResponseHeaderTimeout: api.DefaultLongPoll + 15*time.Second}
+		return &http.Client{Transport: tr, Timeout: api.DefaultLongPoll + 20*time.Second}
+	}
+	return &Client{Server: server, http: dial(), dial: dial}
 }
 
 // HTTPError is a non-success response.
@@ -100,7 +127,7 @@ func (c *Client) post(ctx context.Context, path string, in, out any) (int, error
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(req)
+	resp, err := c.client().Do(req)
 	if err != nil {
 		return 0, err
 	}

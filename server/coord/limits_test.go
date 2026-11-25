@@ -66,7 +66,78 @@ func TestNodeRateLimits(t *testing.T) {
 		}
 	}
 	if code := post(t, vps.client, w.srv.URL+api.PathSync, api.SyncRequest{}, nil); code == http.StatusTooManyRequests {
-		t.Fatal("sync is not rate limited")
+		t.Fatal("a node's first sync was refused")
+	}
+}
+
+// The calls that only read are limited per node too (finding #27): sync,
+// gate configuration and the release manifest. Before, one node (even a
+// quarantined one) could repeat them as fast as the coordinator answered.
+func TestNodeReadLimits(t *testing.T) {
+	w := setup(t)
+	w.c.LongPoll = 10 * time.Millisecond
+	mac, vps := w.enroll("mac", "core"), w.enroll("vps", "cloud")
+	m, _ := w.sync(mac, 0)
+	count := func(n int, call func() int) (ok int, last int) {
+		for range n {
+			if last = call(); last != http.StatusTooManyRequests {
+				ok++
+			}
+		}
+		return
+	}
+	// Holding the current version: no map, so only the request limit acts.
+	ok, last := count(120, func() int { _, code := w.sync(mac, m.Version); return code })
+	if ok < 95 || ok > 105 || last != http.StatusTooManyRequests {
+		t.Fatalf("syncs: %d answered, last status %d; want a burst of about 100 then 429", ok, last)
+	}
+	ok, last = count(30, func() int { return post(t, mac.client, w.srv.URL+api.PathGateConfig, struct{}{}, nil) })
+	if ok != 20 || last != http.StatusTooManyRequests {
+		t.Fatalf("gate config: %d answered, last status %d; want a burst of 20 then 429", ok, last)
+	}
+	ok, last = count(15, func() int { return post(t, mac.client, w.srv.URL+api.PathRelease, struct{}{}, nil) })
+	if ok != 10 || last != http.StatusTooManyRequests {
+		t.Fatalf("release: %d answered, last status %d; want a burst of 10 then 429", ok, last)
+	}
+	// A quarantined node gets no bigger budget, and other nodes keep theirs.
+	w.setNodeStatus(mac.result.NodeID, model.NodeQuarantined)
+	if _, code := w.sync(mac, m.Version); code != http.StatusTooManyRequests {
+		t.Fatalf("quarantined node past its budget: %d", code)
+	}
+	if _, code := w.sync(vps, 0); code != http.StatusOK {
+		t.Fatalf("other node limited: %d", code)
+	}
+}
+
+// A node has one long-poll at a time (finding #27): a new sync ends the one
+// before it, which is told to back off and gets no map built.
+func TestOneSyncPerNode(t *testing.T) {
+	w := setup(t)
+	w.c.LongPoll = 5 * time.Second
+	mac := w.enroll("mac", "core")
+	m, _ := w.sync(mac, 0)
+	first := make(chan int, 1)
+	go func() { _, code := w.sync(mac, m.Version); first <- code }()
+	time.Sleep(100 * time.Millisecond) // let it start waiting
+	second := make(chan int, 1)
+	go func() { _, code := w.sync(mac, m.Version); second <- code }()
+	select {
+	case code := <-first:
+		if code != http.StatusTooManyRequests {
+			t.Fatalf("replaced sync: %d, want 429", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the first long-poll kept waiting after a second one from the same node")
+	}
+	// The newer one is the node's sync now: it gets the next change.
+	w.setNodeStatus(mac.result.NodeID, model.NodeQuarantined)
+	select {
+	case code := <-second:
+		if code != http.StatusOK {
+			t.Fatalf("current sync after a change: %d", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the current long-poll didn't see the change")
 	}
 }
 
@@ -316,10 +387,64 @@ func TestSyncObservedOrderIsNotAChange(t *testing.T) {
 	if _, code := w.sync(vps, vm.Version); code != http.StatusNoContent {
 		t.Fatalf("peer after reordered observations: %d, want 204", code)
 	}
-	// A different observation still is one.
-	req.Observed[0].Addr = ap("203.0.113.8:40002")
+	// A different observation still is one, when it changes a map: pi seen
+	// on another port of an address it reported itself. (One that changes
+	// no map, like the two above at addresses their peers never reported,
+	// sends none either.)
+	req.Observed[0].Addr = ap("192.168.1.10:40002")
 	if m2, code := w.syncWith(mac, req); code != http.StatusOK || m2.Version == m.Version {
 		t.Fatalf("changed observation: %d", code)
+	}
+}
+
+// A version that changes nothing for a node isn't sent to it: every change
+// of any node's live state used to go to every node as a full signed map.
+// The node still gets a map when its own changes, and a fresh lease when
+// the one it holds is half over.
+func TestSyncSkipsUnchangedMaps(t *testing.T) {
+	w := setup(t)
+	w.c.LongPoll = 150 * time.Millisecond
+	mac, vps, pi := w.enroll("mac", "core"), w.enroll("vps", "cloud"), w.enroll("pi", "core")
+	w.sync(pi, 0)
+	w.sync(vps, 0)
+	m, code := w.sync(mac, 0)
+	if code != http.StatusOK {
+		t.Fatalf("first sync: %d", code)
+	}
+	ap := netip.MustParseAddrPort
+	// vps reports an observation that adds nothing to any map (an address
+	// pi never reported): the version moves, mac's map doesn't.
+	ver := func() uint64 { mm, _ := w.sync(vps, 0); return mm.Version }
+	v0 := ver()
+	w.syncWith(vps, api.SyncRequest{WGPort: 51820, PQPort: 51821, Endpoints: []netip.AddrPort{ap("192.168.1.10:51820")},
+		Observed: []api.ObservedEndpoint{{Peer: pi.result.NodeID, Addr: ap("203.0.113.9:40000")}}})
+	if v1 := ver(); v1 == v0 {
+		t.Fatal("the test needs a version change that leaves mac's map alone")
+	}
+	if _, code := w.sync(mac, m.Version); code != http.StatusNoContent {
+		t.Fatalf("mac was sent a map that changes nothing for it: %d", code)
+	}
+	// A change that is mac's business arrives, under the new version.
+	w.syncWith(pi, api.SyncRequest{WGPort: 40123, PQPort: 51821, Endpoints: []netip.AddrPort{ap("192.168.1.77:40123")}})
+	m2, code := w.sync(mac, m.Version)
+	if code != http.StatusOK || m2.Version == m.Version {
+		t.Fatalf("mac's map changed (pi moved) but wasn't sent: %d", code)
+	}
+	// A node that lost its map (version 0) gets one whatever was sent before.
+	if _, code := w.sync(mac, 0); code != http.StatusOK {
+		t.Fatalf("mac without a map: %d", code)
+	}
+	m3, _ := w.sync(mac, 0)
+	if _, code := w.sync(mac, m3.Version); code != http.StatusNoContent {
+		t.Fatalf("mac up to date: %d", code)
+	}
+	// Half the lease on, the same map is sent again with a new lease:
+	// without any change in the mesh a node's lease would otherwise run out.
+	base := time.Now()
+	w.c.Now = func() time.Time { return base.Add(api.NetMapLeaseValid/2 + time.Minute) }
+	m4, code := w.sync(mac, m3.Version)
+	if code != http.StatusOK || !m4.LeaseExpires.After(m3.LeaseExpires.Add(time.Hour)) {
+		t.Fatalf("lease refresh at half time: %d", code)
 	}
 }
 
@@ -446,5 +571,39 @@ func TestExpirySendsNewMaps(t *testing.T) {
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("the new map came %v after the sync started, want about 1.2 s", d)
+	}
+}
+
+// Endpoints nobody can dial are dropped from what a node reports (finding
+// #30): one with a zone froze the peer configuration of every kernel node
+// that got it. Maps carry the mesh ranges (#28).
+func TestSyncDropsUnusableEndpoints(t *testing.T) {
+	w := setup(t)
+	mac, vps := w.enroll("mac", "core"), w.enroll("vps", "cloud")
+	ap := netip.MustParseAddrPort
+	good := ap("192.168.1.10:51820")
+	req := api.SyncRequest{WGPort: 51820, PQPort: 51821, Endpoints: []netip.AddrPort{
+		ap("[2001:db8::1%eth0]:51820"), ap("[fe80::1%en0]:51820"), ap("10.97.0.9:51820"), ap("[::1]:51820"), good}}
+	if _, code := w.syncWith(mac, req); code != http.StatusOK {
+		t.Fatalf("sync: %d", code)
+	}
+	m, _ := w.sync(vps, 0)
+	if !slices.Equal(m.MeshRanges, []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}) {
+		t.Fatalf("mesh ranges in the map: %v", m.MeshRanges)
+	}
+	var got []netip.AddrPort
+	for _, p := range m.Peers {
+		if p.Name == "mac" {
+			got = p.Endpoints
+		}
+	}
+	if !slices.Contains(got, good) {
+		t.Fatalf("mac's candidates lost the usable one: %v", got)
+	}
+	for _, e := range got {
+		// (127.0.0.1 is where the coordinator sees this test's requests come from.)
+		if e.Addr().Zone() != "" || e.Addr() == netip.IPv6Loopback() || e.Addr().IsLinkLocalUnicast() || netip.MustParsePrefix("10.96.0.0/12").Contains(e.Addr()) {
+			t.Fatalf("unusable candidate %v reached a peer's map", e)
+		}
 	}
 }

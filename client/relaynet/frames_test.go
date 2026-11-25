@@ -78,6 +78,55 @@ func TestResumeAtCapped(t *testing.T) {
 	}
 }
 
+// A relay can mark unreachable only current peers that a frame just went to
+// through it, and never more than maxTracked of them: a stream of Status
+// frames for made-up keys must not grow the node's memory (finding #34).
+func TestStatusFloodBounded(t *testing.T) {
+	var peer Key
+	peer[0] = 1
+	m, r, addr, key, _ := relayFrames(t, func(k Key) bool { return k == peer })
+	m.cfg.SendUDP = func([]byte, netip.AddrPort) error { return nil }
+	r.udpOK = time.Now() // Send goes out over UDP
+	nth := func(i int) (k Key) {
+		k[0], k[1], k[2], k[3] = 9, byte(i>>16), byte(i>>8), byte(i)
+		return k
+	}
+	for i := range 20000 {
+		m.HandleUDP(relayproto.Status(key, uint64(i+1), relayproto.StatusNotRegistered, nth(i), time.Time{}), addr)
+		m.handleFrame(r, relayproto.Status(nil, 0, relayproto.StatusDenied, nth(i), time.Time{}), false)
+	}
+	if n := len(r.unreachable); n != 0 {
+		t.Fatalf("%d entries for keys that aren't peers", n)
+	}
+	// A peer, but nothing was sent to it through this relay.
+	m.handleFrame(r, relayproto.Status(nil, 0, relayproto.StatusNotRegistered, peer, time.Time{}), false)
+	if len(r.unreachable) != 0 || len(m.Usable(peer)) != 1 {
+		t.Fatal("Status applied for a destination nothing was sent to")
+	}
+	// The answer to a frame of ours counts, for unreachableFor.
+	if err := m.Send("r", peer, relayproto.ChannelWG, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	m.handleFrame(r, relayproto.Status(nil, 0, relayproto.StatusNotRegistered, peer, time.Time{}), false)
+	if len(m.Usable(peer)) != 0 {
+		t.Fatal("NotRegistered for a peer we sent to was ignored")
+	}
+	r.prune(time.Now().Add(statusWindow + time.Second))
+	if len(r.unreachable) != 0 || len(r.sentTo) != 0 || len(m.Usable(peer)) != 1 {
+		t.Fatalf("expired state kept: %d unreachable, %d sent", len(r.unreachable), len(r.sentTo))
+	}
+	// Even with every key a peer and a frame sent to each, the tables stop
+	// at maxTracked.
+	m.cfg.IsPeer = func(Key) bool { return true }
+	for i := range maxTracked + 500 {
+		m.Send("r", nth(i), relayproto.ChannelWG, []byte("x"))
+		m.handleFrame(r, relayproto.Status(nil, 0, relayproto.StatusDenied, nth(i), time.Time{}), false)
+	}
+	if len(r.unreachable) > maxTracked || len(r.sentTo) > maxTracked {
+		t.Fatalf("tables grew past the cap: %d unreachable, %d sent", len(r.unreachable), len(r.sentTo))
+	}
+}
+
 // Deliveries from keys that aren't current peers never reach the
 // datapath, and the kernel forwarder opens no socket for them (#19).
 func TestUnknownSourceDropped(t *testing.T) {

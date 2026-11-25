@@ -525,3 +525,83 @@ func TestLateOwnExchangeWins(t *testing.T) {
 	}
 	c.agree(t)
 }
+
+// A peer that doesn't answer is tried less and less often: every
+// RetryEvery forever (a 2.3 kB Init to each of its addresses) was nearly
+// all the traffic of an idle node. New addresses for it start over.
+func TestRetryBackoff(t *testing.T) {
+	for tries, want := range map[int]time.Duration{0: RetryEvery, 3: RetryEvery, 4: 2 * RetryEvery, 5: 4 * RetryEvery, 9: maxRetryEvery, 500: maxRetryEvery} {
+		if got := retryWait(tries); got != want {
+			t.Errorf("retryWait(%d) = %v, want %v", tries, got, want)
+		}
+	}
+
+	// A socket nobody answers on stands for the peer; count the Inits it
+	// gets (first fragments) over a simulated hour.
+	silent, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:0")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	var inits sync.WaitGroup
+	var mu sync.Mutex
+	count := 0
+	inits.Add(1)
+	go func() {
+		defer inits.Done()
+		buf := make([]byte, 2048)
+		for {
+			n, _, err := silent.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			if n > 8 && buf[7] == 0 { // "SQ" | version | msg id (4) | index
+				mu.Lock()
+				count++
+				mu.Unlock()
+			}
+		}
+	}()
+	got := func() int {
+		time.Sleep(50 * time.Millisecond) // let the datagrams arrive
+		mu.Lock()
+		defer mu.Unlock()
+		return count
+	}
+
+	clock := time.Now()
+	var cmu sync.Mutex
+	now := func() time.Time { cmu.Lock(); defer cmu.Unlock(); return clock }
+	step := func(d time.Duration) { cmu.Lock(); clock = clock.Add(d); cmu.Unlock() }
+	a, _, _ := manager(t, now)
+	peerKey, _ := wireguard.GeneratePrivateKey(nil)
+	peer, _ := pqpsk.GenerateStatic(peerKey.Public())
+	dst := silent.LocalAddr().(*net.UDPAddr).AddrPort()
+	a.SetPeers([]Peer{{WG: peer.WG, SPK: peer.Public(), Endpoints: []netip.AddrPort{dst}}})
+	for range 720 { // an hour in RetryEvery steps
+		a.tick()
+		step(RetryEvery)
+	}
+	hour := got()
+	if hour < 10 || hour > 30 {
+		t.Fatalf("%d Inits to a silent peer in an hour, want about 20 (720 without backoff)", hour)
+	}
+	// Backed off: nothing more for minutes ...
+	a.tick()
+	step(RetryEvery)
+	a.tick()
+	if n := got(); n > hour+1 {
+		t.Fatalf("still retrying every RetryEvery after an hour: %d -> %d", hour, n)
+	}
+	before := got()
+	// ... until a map brings new addresses for the peer.
+	other := netip.AddrPortFrom(dst.Addr(), dst.Port()) // the same socket, listed with another candidate
+	a.SetPeers([]Peer{{WG: peer.WG, SPK: peer.Public(), Endpoints: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:9"), other}}})
+	step(RetryEvery)
+	a.tick()
+	if n := got(); n != before+1 {
+		t.Fatalf("new addresses for the peer: %d Inits, want one at once (had %d)", n, before)
+	}
+	silent.Close()
+	inits.Wait()
+}

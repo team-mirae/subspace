@@ -359,15 +359,23 @@ The last resort after that is the EC2 serial console, which the same alert repor
 
 ### Then: switch Systems Manager off
 
-Once both logins have worked from two machines:
+Once both logins have worked, on the coordinator and on the gate host:
 
 ```sh
-sudo systemctl disable --now amazon-ssm-agent      # on the coordinator and the gate host
+sudo systemctl disable --now amazon-ssm-agent && sudo systemctl mask amazon-ssm-agent
 ```
 
-and turn off Default Host Management Configuration for the region (Systems Manager → Fleet
-Manager → Account management), or remove the instance from whatever grants it SSM. Keep the
-`AlertSsm` rule: it then only ever fires if someone switches SSM back on and uses it.
+Masked, so nothing (a package update, a dependency) starts it again; `systemctl unmask`
+from a shell on the host brings it back. Check from outside: `aws ssm send-command` to the
+instance stays undelivered, and after a few minutes `aws ssm describe-instance-information`
+shows it as `ConnectionLost`.
+
+The hosts answer SSM at all because the region has Default Host Management Configuration on,
+which covers every instance in it. Turning that off (Systems Manager → Fleet Manager →
+Account management) also cuts the instances you still manage that way, so here the agent is
+stopped per host instead. An instance that is replaced comes back with the agent running:
+stop and mask it again as part of the reinstall (§5). Keep the `AlertSsm` rule: from now on
+it only fires if someone switches SSM back on and uses it.
 
 ## What to watch during the first live test
 

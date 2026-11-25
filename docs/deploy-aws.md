@@ -260,6 +260,125 @@ Connect). Every signature, and every refused attempt, sends an `AlertReleaseSign
 4. `sudo systemctl enable --now hyperspace`. The root CA, intermediates and coordinator identity
    are unchanged, so nodes reconnect without re-enrolling.
 
+## 6. Shell access to the coordinator
+
+Two ways in, neither of them Systems Manager: the mesh for every day, and a hardware-key
+login through the Instance Connect Endpoint for when the mesh or hyperspace itself is down.
+Set up and try both before switching SSM off.
+
+### Every day: `subspace ssh` with a key touch
+
+The coordinator host is itself a mesh node, in a tranche of its own:
+
+- **`control`, level 1, exposed.** A node opens connections only to its own tranche or to a
+  less trusted one (a higher level), so the tranche sits one level *below* `core`: core
+  devices can open to it; cloud (the same level, another tranche), edge, outer and gate
+  nodes can't. Exposed, because the host faces the internet: SSH into an exposed tranche
+  always needs a key touch, and node keys last 90 days.
+- **Owned by a service user**, not by an admin, so no `self` rule applies to it: nothing but
+  the one rule below opens a port on it, and the host itself can open nothing in the mesh.
+
+```sh
+sudo hyperspace tranche add control -level 1 -exposed -desc "the coordinator host"
+sudo hyperspace user tranches ADMIN +control          # to approve the enrollment
+sudo hyperspace user add svc-control -ttl 1m >/dev/null   # its registration link is never used
+sudo hyperspace user tranches svc-control +control    # or the transfer below is refused
+```
+
+Install the client on the coordinator host. It must not manage the host's DNS: on Amazon
+Linux 2023 `/etc/resolv.conf` is a symlink into `/run/systemd/resolve`, which the client
+would rewrite to put its stub first, and the coordinator needs its own resolver (ACME,
+backups). The drop-in goes in **before the first start**:
+
+```sh
+sudo install -m 0755 subspace /usr/local/bin/subspace     # e.g. from /var/lib/hyperspace/releases/<version>/linux-arm64/
+sudo mkdir -p /etc/systemd/system/subspace.service.d
+sudo tee /etc/systemd/system/subspace.service.d/keep-resolver.conf >/dev/null <<'EOF'
+[Service]
+ReadWritePaths=
+ReadWritePaths=/run /var/run
+ReadOnlyPaths=/run/systemd/resolve
+EOF
+sudo subspace install
+sudo subspace up --server https://CONTROL_HOST --tranche control --name coordinator \
+     --fingerprint XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX   # from `subspace status` on an enrolled node
+```
+
+`hyperspace` is a reserved name; `coordinator` is not. Approve the code on the device page,
+then hand the node to the service user and add the rule (keep the rules you have):
+
+```sh
+sudo hyperspace node transfer coordinator svc-control
+sudo hyperspace policy show > policy.json
+#   add: {"from":"user:ADMIN","to":"tranche:control","ports":["tcp/22"],"ssh_as":["ec2-user"],"require_touch":true}
+sudo hyperspace policy set policy.json
+sudo hyperspace policy test LAPTOP coordinator tcp/22       # ALLOW
+sudo hyperspace policy test CLOUD-NODE coordinator tcp/22   # DENY (ceiling)
+sudo hyperspace policy test coordinator CLOUD-NODE tcp/443  # DENY (owner-scope)
+cat /etc/resolv.conf                                        # still the VPC resolver
+```
+
+On the host, `journalctl -u subspace` shows one `installing the DNS hook … read-only file
+system` warning and `subspace doctor` reports mesh DNS as not installed: both expected. No
+inbound UDP is opened in the security group; peers reach the host over a punched or relayed
+path. The built-in sshd listens only on the mesh address.
+
+Use it from any core device:
+
+```sh
+subspace ssh ec2-user@coordinator
+```
+
+It prints an approval link; open it on any device and touch your security key. The
+certificate lasts five minutes, is good only for this host and only from the device that
+asked, and the coordinator's SSH log records which key approved it. From a server (cloud,
+edge) there is no direct way by design: jump through a core device (`ssh -J`), or add a
+pinhole for the time it is needed (`hyperspace pinhole add SERVER coordinator tcp/22
+-reason … -expires 1d`).
+
+This path needs hyperspace to be running: it issues the certificate.
+
+### Break-glass: a FIDO2 SSH key through the Instance Connect Endpoint
+
+Independent of hyperspace and of the mesh. On each hardware key (two: one spare), from a
+machine with an OpenSSH that can talk to it (on macOS, if `ssh-keygen` answers "No FIDO
+SecurityKeyProvider specified", use Homebrew's: `brew install openssh`):
+
+```sh
+ssh-keygen -t ed25519-sk -O resident -O verify-required -O application=ssh:coordinator -C "break-glass key 1"
+```
+
+Add each public key to `/home/ec2-user/.ssh/authorized_keys` on the coordinator, with the
+option that makes sshd insist on the PIN and touch:
+
+```
+verify-required sk-ssh-ed25519@openssh.com AAAA… break-glass key 1
+```
+
+(Per key, not `PubkeyAuthOptions verify-required` for all of sshd: that would refuse the
+keys Instance Connect pushes, which `scripts/publish.sh` uses.) Connect through the
+endpoint; IAM decides who may open the tunnel and `AlertInstanceConnect` reports it, the
+hardware key does the login, and no key is pushed:
+
+```sh
+ssh -o ProxyCommand='aws ec2-instance-connect open-tunnel --instance-id i-… --region REGION' \
+    -o HostKeyAlias=coordinator ec2-user@i-…
+```
+
+The last resort after that is the EC2 serial console (`AlertInstanceConnect` reports it too).
+
+### Then: switch Systems Manager off
+
+Once both logins have worked from two machines:
+
+```sh
+sudo systemctl disable --now amazon-ssm-agent      # on the coordinator and the gate host
+```
+
+and turn off Default Host Management Configuration for the region (Systems Manager → Fleet
+Manager → Account management), or remove the instance from whatever grants it SSM. Keep the
+`AlertSsm` rule: it then only ever fires if someone switches SSM back on and uses it.
+
 ## What to watch during the first live test
 
 - `subspace peers` on each node: `HANDSHAKE` and `PQ PSK` should be seconds to minutes ago.

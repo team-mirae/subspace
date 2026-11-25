@@ -48,6 +48,11 @@ type Coordinator struct {
 	ssh     sshTouches
 	meshTLS meshTLS
 	limits  limits
+	syncs   syncSlots
+	sent    sentMaps
+
+	relMu    sync.Mutex
+	relCache *releaseCache
 
 	dynMu      sync.Mutex
 	dyn        map[string]*nodeState // node id -> live state

@@ -22,8 +22,9 @@ import (
 )
 
 // Finding #12: user certificates are bound to their target (login@fqdn)
-// and their source (source-address), carry no forwarding unless policy
-// grants it, and add the plain login only for targets that may need it.
+// and their source (source-address) and carry no forwarding unless policy
+// grants it. Finding #31: never the plain login, whatever the target
+// reports about itself.
 func TestSSHCertBinding(t *testing.T) {
 	w := setup(t)
 	mac := w.enroll("mac", "core")
@@ -65,7 +66,7 @@ func TestSSHCertBinding(t *testing.T) {
 		return c
 	}
 	principals := func(c *sshcert.Certificate) string { return strings.Join(c.ValidPrincipals, ",") }
-	bound, both := "alice@"+fqdn, "alice@"+fqdn+",alice"
+	bound := "alice@" + fqdn
 
 	// A current client: login@fqdn only, from mac's mesh address, terminal only.
 	report("v0.3.0", 41822, false)
@@ -91,23 +92,44 @@ func TestSSHCertBinding(t *testing.T) {
 		t.Fatalf("forwarding grant: extensions %v", c.Extensions)
 	}
 
-	// Compatibility: an old client's managed sshd expects the plain login,
-	for _, v := range []string{"v0.2.1", "v0.2.0", "v0.1.4", ""} {
-		report(v, 41822, false)
-		if c := issue("alice"); principals(c) != both {
-			t.Fatalf("old target %q: principals %v", v, c.ValidPrincipals)
+	// A target can't talk its way to a plain-login certificate, which every
+	// legacy host in the tranche would accept: not with an old, odd or
+	// missing version, nor by reporting a legacy system sshd.
+	for _, v := range []string{"v0.2.1", "v0.1.4", "", "0.5.6", "v0.5.6-3-g8f16cec"} {
+		for _, legacy := range []bool{false, true} {
+			for _, port := range []uint16{0, 41822} {
+				report(v, port, legacy)
+				if c := issue("alice"); principals(c) != bound {
+					t.Fatalf("target reporting version %q, legacy sshd %v, port %d: principals %v", v, legacy, port, c.ValidPrincipals)
+				}
+			}
 		}
 	}
-	// and so does a system sshd set up by an older setup-host (when no
-	// managed sshd runs),
-	report("v0.3.0", 0, true)
-	if c := issue("alice"); principals(c) != both {
-		t.Fatalf("legacy system sshd: principals %v", c.ValidPrincipals)
+}
+
+// The same for a target the coordinator has not heard from since it
+// started (finding #31: that used to add the plain login).
+func TestSSHCertBindingUnknownTarget(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	w.enroll("vps", "cloud") // never syncs
+	w.c.Store.Update(host, "policy.set", func(tx *store.Tx) error {
+		return store.Put(tx, db.Policies, db.PolicyRow{ID: db.PolicyID, Policy: policy.Policy{Rules: []policy.Rule{
+			{From: "user:" + w.alice.ID, To: "tranche:" + w.cloud.ID, Ports: []model.PortRange{{Proto: "tcp", From: 22, To: 22}}, SSHAs: []string{"alice"}},
+		}}})
+	})
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	line, _ := sshcert.MarshalAuthorizedKey(pub, "test")
+	var r api.SSHCertResponse
+	if code := post(t, mac.client, w.srv.URL+api.PathSSHCert, api.SSHCertRequest{Target: "vps", Principal: "alice", PublicKey: line}, &r); code != 200 {
+		t.Fatalf("ssh cert: %d", code)
 	}
-	// but not while the managed sshd serves the logins.
-	report("v0.3.0", 41822, true)
-	if c := issue("alice"); principals(c) != bound {
-		t.Fatalf("managed sshd over a legacy system sshd: principals %v", c.ValidPrincipals)
+	c, err := sshcert.Parse([]byte(r.Certificate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(c.ValidPrincipals, ","); got != "alice@vps.cloud.subspace.teammirae.dev" {
+		t.Fatalf("principals for a target that never synced: %s", got)
 	}
 }
 

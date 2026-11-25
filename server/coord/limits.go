@@ -3,6 +3,8 @@
 package coord
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -10,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/server/ratelimit"
 )
 
@@ -27,6 +30,10 @@ const (
 	limitSyncMap
 	limitSyncChange
 	limitRelaySync
+	limitSync
+	limitGateConfig
+	limitRelease
+	limitReleaseFile
 	numLimits
 )
 
@@ -47,9 +54,93 @@ var limitSpecs = [numLimits]struct {
 	// change is held back until the node's next sync, never refused.
 	limitSyncChange: {30 * time.Second, 20},
 	limitRelaySync:  {2 * time.Second, 30}, // a relay long-polls about once a minute
+	// Sync requests of one node (finding #27): one per map it is sent
+	// (limitSyncMap) and one per long-poll that ends without one, so a node
+	// that behaves stays far below this. Refused, unlike the map pacing: each
+	// request costs a decode of the store before it can wait.
+	limitSync:        {2 * time.Second, 100},
+	limitGateConfig:  {5 * time.Second, 20}, // zeropoint refreshes every 30 s
+	limitRelease:     {time.Minute, 10},     // subspace update, by hand or from a timer
+	limitReleaseFile: {30 * time.Minute, 6}, // one binary per update; each range request counts
 }
 
 const limitMaxKeys = 20000
+
+// syncSlots holds the one long-poll each node may have open (finding #27):
+// a node's new sync ends its previous one, so a node can't stack waiting
+// requests that each get a map built and signed when the pacing lets go.
+type syncSlots struct {
+	mu sync.Mutex
+	m  map[string]*syncSlot
+}
+
+type syncSlot struct{ replaced chan struct{} }
+
+// enter makes the caller node's only sync and returns its slot; leave must
+// be called when the request ends.
+func (s *syncSlots) enter(nodeID string) *syncSlot {
+	slot := &syncSlot{replaced: make(chan struct{})}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m == nil {
+		s.m = map[string]*syncSlot{}
+	}
+	if old := s.m[nodeID]; old != nil {
+		close(old.replaced)
+	}
+	s.m[nodeID] = slot
+	return slot
+}
+
+// sentMaps remembers the map each node was last sent, so a version that
+// changes nothing for a node isn't sent to it. The version counts every
+// change of any node's live state (addresses, ports, observations), and
+// each one used to go to every node as a full signed map: megabytes a day
+// per node of the same map, growing with the square of the mesh.
+type sentMaps struct {
+	mu sync.Mutex
+	m  map[string]sentMap
+}
+
+type sentMap struct {
+	version uint64
+	digest  [sha256.Size]byte
+	lease   time.Time
+}
+
+func (s *sentMaps) get(nodeID string) (sentMap, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sm, ok := s.m[nodeID]
+	return sm, ok
+}
+
+func (s *sentMaps) put(nodeID string, sm sentMap) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m == nil {
+		s.m = map[string]sentMap{}
+	}
+	s.m[nodeID] = sm
+}
+
+// mapDigest hashes what a map tells its node: everything but the version,
+// the issue and lease times, and the relay tickets (the peer set again,
+// under those times).
+func mapDigest(m *api.NetMap) [sha256.Size]byte {
+	c := *m
+	c.Version, c.Issued, c.LeaseExpires, c.Tickets = 0, time.Time{}, time.Time{}, nil
+	b, _ := json.Marshal(&c)
+	return sha256.Sum256(b)
+}
+
+func (s *syncSlots) leave(nodeID string, slot *syncSlot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m[nodeID] == slot {
+		delete(s.m, nodeID)
+	}
+}
 
 type limits struct {
 	once sync.Once

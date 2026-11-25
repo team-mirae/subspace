@@ -40,10 +40,28 @@ const (
 	dialTimeout    = 10 * time.Second
 	maxBackoff     = 60 * time.Second
 	unreachableFor = 5 * time.Second // after NotRegistered/Denied for a destination
+	// A NotRegistered/Denied is believed only for a destination a frame went
+	// to through that relay within statusWindow, and a relay never has more
+	// than maxTracked destinations marked or remembered at once.
+	statusWindow = 10 * time.Second
+	maxTracked   = 4096
 	// maxExhausted bounds how long a LimitReached keeps a relay unused,
 	// whatever resume time it names (cap days are 24 h, plus slack).
 	maxExhausted = 25 * time.Hour
+	// sendQueue is how many frames wait for a relay's TLS writer; more are
+	// dropped, as a full socket buffer would.
+	sendQueue = 256
+	// A relay whose TLS stream timed out a write is tried after the others
+	// for stallHold, doubling with each time up to maxStallHold; stallForget
+	// without one starts over.
+	stallHold    = time.Minute
+	maxStallHold = 15 * time.Minute
+	stallForget  = time.Hour
 )
+
+// writeTimeout bounds one frame's write to a relay's TLS stream (a
+// variable for tests).
+var writeTimeout = 5 * time.Second
 
 // Config wires a Manager into the daemon.
 type Config struct {
@@ -94,7 +112,7 @@ type relay struct {
 	mu             sync.Mutex
 	tickets        *api.SignedTickets
 	conn           *tls.Conn
-	writeMu        sync.Mutex
+	sendq          chan []byte // frames for conn's writer (see serve)
 	session        [relayproto.SessionLen]byte
 	key            []byte
 	tx             uint64            // counter of the last UDP frame sent on this session
@@ -106,6 +124,9 @@ type relay struct {
 	mapped         netip.AddrPort
 	exhaustedUntil time.Time
 	unreachable    map[[relayproto.KeyLen]byte]time.Time
+	sentTo         map[[relayproto.KeyLen]byte]time.Time // destinations of recent frames
+	stalledUntil   time.Time                             // tried after the other relays until then
+	stalledFor     time.Duration                         // the current hold (see stallHold)
 	lastErr        string
 }
 
@@ -198,7 +219,7 @@ func (m *Manager) Update(relays []api.Relay, tickets *api.SignedTickets) {
 			continue
 		}
 		r := &relay{m: m, info: info, tickets: tickets, rereg: make(chan struct{}, 1),
-			unreachable: map[[relayproto.KeyLen]byte]time.Time{}}
+			unreachable: map[[relayproto.KeyLen]byte]time.Time{}, sentTo: map[[relayproto.KeyLen]byte]time.Time{}}
 		ctx, cancel := context.WithCancel(context.Background())
 		r.cancel = cancel
 		m.relays[name] = r
@@ -225,10 +246,14 @@ func (r *relay) stop() {
 	r.cancel()
 	r.mu.Lock()
 	if r.conn != nil {
-		r.conn.Close()
+		hangUp(r.conn)
 	}
 	r.mu.Unlock()
 }
+
+// hangUp closes conn's socket without TLS's close_notify: that is a write,
+// which can block for seconds on a relay that stopped reading.
+func hangUp(conn *tls.Conn) { conn.NetConn().Close() }
 
 func (r *relay) endpoint(transport string) (api.RelayEndpoint, bool) {
 	for _, e := range r.info.Endpoints {
@@ -365,10 +390,11 @@ func (r *relay) register(ctx context.Context) (*tls.Conn, *bufio.Reader, api.Rel
 	return conn, br, rr, nil
 }
 
-// install makes conn the relay's registration.
-func (r *relay) install(conn *tls.Conn, rr api.RelayRegistered) {
+// install makes conn the relay's registration and returns its send queue.
+func (r *relay) install(conn *tls.Conn, rr api.RelayRegistered) chan []byte {
+	q := make(chan []byte, sendQueue)
 	r.mu.Lock()
-	r.conn = conn
+	r.conn, r.sendq = conn, q
 	copy(r.session[:], rr.Session)
 	r.key = rr.Key
 	r.tx, r.rx = 0, relayproto.Replay{}
@@ -376,13 +402,18 @@ func (r *relay) install(conn *tls.Conn, rr api.RelayRegistered) {
 	r.lastErr = ""
 	r.mu.Unlock()
 	r.m.cfg.Log.Debug("relay registered", "relay", r.info.Name, "until", rr.Expires)
+	return q
 }
 
-// readLoop handles conn's frames until it fails; the error arrives on
-// the returned channel.
-func (r *relay) readLoop(br *bufio.Reader) <-chan error {
+// serve starts conn's reader and writer. The reader handles frames until
+// conn fails; the error arrives on the returned channel. The writer sends
+// what Send queued on q, so a relay that stops reading its stream never
+// blocks the datapath, and stops with the reader.
+func (r *relay) serve(conn *tls.Conn, br *bufio.Reader, q <-chan []byte) <-chan error {
 	done := make(chan error, 1)
+	gone := make(chan struct{})
 	go func() {
+		defer close(gone)
 		for {
 			f, err := readStream(br)
 			if err != nil {
@@ -392,7 +423,54 @@ func (r *relay) readLoop(br *bufio.Reader) <-chan error {
 			r.m.handleFrame(r, f, false)
 		}
 	}()
+	go func() {
+		for {
+			select {
+			case <-gone:
+				return
+			case f := <-q:
+				conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+				if _, err := conn.Write(f); err != nil {
+					r.writeFailed(conn, err)
+					return
+				}
+			}
+		}
+	}()
 	return done
+}
+
+// writeFailed handles a failed or timed-out write on conn, after which its
+// TLS stream is unusable. If conn is still the registration, that is
+// dropped at once, so Usable skips the relay until it has registered
+// again. After a timeout (the relay stopped reading) the relay also goes
+// after the others for a while: it would otherwise swallow traffic again
+// as soon as it is back. Other errors are a connection that went away, as
+// the old one does when new tickets are registered. Closing conn ends
+// session1.
+func (r *relay) writeFailed(conn *tls.Conn, err error) {
+	now := time.Now()
+	var ne net.Error
+	stalled := errors.As(err, &ne) && ne.Timeout()
+	r.mu.Lock()
+	if r.conn == conn {
+		r.conn, r.sendq, r.registered = nil, nil, time.Time{}
+		r.lastErr = "write: " + err.Error()
+		if stalled {
+			if now.Sub(r.stalledUntil) > stallForget {
+				r.stalledFor = 0
+			}
+			r.stalledFor = min(max(2*r.stalledFor, stallHold), maxStallHold)
+			r.stalledUntil = now.Add(r.stalledFor)
+		}
+	} else {
+		stalled = false
+	}
+	r.mu.Unlock()
+	hangUp(conn)
+	if stalled {
+		r.m.cfg.Log.Warn("relay stopped reading its stream", "relay", r.info.Name)
+	}
 }
 
 // session1 registers and serves one registration until its connection
@@ -405,10 +483,10 @@ func (r *relay) session1(ctx context.Context) (registered bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	r.install(conn, rr)
+	q := r.install(conn, rr)
 	r.m.cfg.Log.Info("relay registered", "relay", r.info.Name, "until", rr.Expires)
 	r.udpTick() // bind + echo right away
-	readErr := r.readLoop(br)
+	readErr := r.serve(conn, br, q)
 	retry := time.Duration(0) // after a failed re-registration
 	for {
 		wait := time.Until(rr.Expires) - 30*time.Second
@@ -419,13 +497,13 @@ func (r *relay) session1(ctx context.Context) (registered bool, err error) {
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			conn.Close()
 			r.uninstall(conn)
+			conn.Close()
 			return true, nil
 		case err := <-readErr:
 			t.Stop()
-			conn.Close()
 			r.uninstall(conn)
+			conn.Close()
 			return true, fmt.Errorf("relay %s connection: %w", r.info.Name, err)
 		case <-r.rereg:
 			t.Stop()
@@ -439,11 +517,11 @@ func (r *relay) session1(ctx context.Context) (registered bool, err error) {
 			continue
 		}
 		retry = 0
-		r.install(nconn, nrr)
+		nq := r.install(nconn, nrr)
+		nreadErr := r.serve(nconn, nbr, nq)
 		conn.Close()
 		<-readErr
-		conn, br, rr = nconn, nbr, nrr
-		readErr = r.readLoop(br)
+		conn, rr, readErr = nconn, nrr, nreadErr
 		r.udpTick() // bind the new session
 	}
 }
@@ -452,7 +530,7 @@ func (r *relay) session1(ctx context.Context) (registered bool, err error) {
 func (r *relay) uninstall(conn *tls.Conn) {
 	r.mu.Lock()
 	if r.conn == conn {
-		r.conn, r.registered = nil, time.Time{}
+		r.conn, r.sendq, r.registered = nil, nil, time.Time{}
 	}
 	r.mu.Unlock()
 }
@@ -514,7 +592,11 @@ func (m *Manager) ticker() {
 			}
 		}
 		m.mu.Unlock()
+		now := time.Now()
 		for _, r := range rs {
+			r.mu.Lock()
+			r.prune(now)
+			r.mu.Unlock()
 			r.udpTick()
 		}
 	}
@@ -596,6 +678,11 @@ func (m *Manager) handleFrame(r *relay, f []byte, udp bool) {
 		if err != nil || (udp && !r.accept(key, ctr)) {
 			return
 		}
+		// A relay may only report current peers unreachable (asked before
+		// r's lock is taken: IsPeer takes the path selector's).
+		if (code == relayproto.StatusNotRegistered || code == relayproto.StatusDenied) && (m.cfg.IsPeer == nil || !m.cfg.IsPeer(dst)) {
+			return
+		}
 		r.status(code, dst, resume, time.Now())
 	}
 }
@@ -624,20 +711,64 @@ func (r *relay) status(code byte, dst [relayproto.KeyLen]byte, resume, now time.
 		r.exhaustedUntil = resume
 		r.lastErr = "daily cap reached, resumes " + resume.Local().Format(time.DateTime)
 	case relayproto.StatusNotRegistered, relayproto.StatusDenied:
+		// The relay answers a frame of ours: without one for dst just now,
+		// or with the table full of live entries, this isn't that.
+		if t, ok := r.sentTo[dst]; !ok || now.Sub(t) > statusWindow {
+			return
+		}
+		if _, ok := r.unreachable[dst]; !ok && len(r.unreachable) >= maxTracked {
+			if r.prune(now); len(r.unreachable) >= maxTracked {
+				return
+			}
+		}
 		r.unreachable[dst] = now.Add(unreachableFor)
 	case relayproto.StatusBadSession:
 		r.udpOK = time.Time{} // fall back to TLS until re-bound
-		if r.conn != nil {
-			r.conn.Close() // reconnect and re-register
+		if conn := r.conn; conn != nil {
+			// Reconnect and re-register; unusable until then.
+			r.conn, r.sendq, r.registered = nil, nil, time.Time{}
+			hangUp(conn)
 		}
 	}
+}
+
+// prune drops expired per-destination state. r.mu must be held.
+func (r *relay) prune(now time.Time) {
+	for k, t := range r.unreachable {
+		if !now.Before(t) {
+			delete(r.unreachable, k)
+		}
+	}
+	for k, t := range r.sentTo {
+		if now.Sub(t) > statusWindow {
+			delete(r.sentTo, k)
+		}
+	}
+}
+
+// sent notes that a frame for dst goes to the relay now. r.mu must be held.
+func (r *relay) sent(dst [relayproto.KeyLen]byte, now time.Time) {
+	t, ok := r.sentTo[dst]
+	if ok && now.Sub(t) < time.Second {
+		return // fresh enough: this runs per packet
+	}
+	if !ok && len(r.sentTo) >= maxTracked {
+		if r.prune(now); len(r.sentTo) >= maxTracked {
+			return
+		}
+	}
+	r.sentTo[dst] = now
 }
 
 // ErrNoRelay means the relay isn't connected or can't reach dst now.
 var ErrNoRelay = errors.New("relay unavailable")
 
+var errQueueFull = errors.New("relay send queue full")
+
 // Send forwards payload to dst through the named relay: over UDP when that
-// path works, else over the TLS connection.
+// path works, else over the TLS connection. It never blocks (callers are
+// the datapath's goroutines): frames for the TLS stream are queued for the
+// connection's writer and dropped when the queue is full.
 func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, payload []byte) error {
 	m.mu.Lock()
 	r := m.relays[name]
@@ -645,27 +776,31 @@ func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, p
 	if r == nil {
 		return ErrNoRelay
 	}
+	now := time.Now()
 	r.mu.Lock()
-	conn, s, key, addr := r.conn, r.session, r.key, r.udpAddr
-	udp := time.Since(r.udpOK) < udpFresh && addr.IsValid() && !r.registered.IsZero()
+	q, s, key, addr := r.sendq, r.session, r.key, r.udpAddr
+	udp := now.Sub(r.udpOK) < udpFresh && addr.IsValid() && !r.registered.IsZero()
 	var ctr uint64
 	if udp {
 		r.tx++
 		ctr = r.tx
 	}
+	if udp || q != nil {
+		r.sent(dst, now)
+	}
 	r.mu.Unlock()
 	if udp {
 		return m.cfg.SendUDP(relayproto.Data(s, key, ctr, dst, channel, payload), addr)
 	}
-	if conn == nil {
+	if q == nil {
 		return ErrNoRelay
 	}
-	frame := relayproto.AppendStream(nil, relayproto.Data(s, nil, 0, dst, channel, payload))
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
-	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	_, err := conn.Write(frame)
-	return err
+	select {
+	case q <- relayproto.AppendStream(nil, relayproto.Data(s, nil, 0, dst, channel, payload)):
+		return nil
+	default:
+		return errQueueFull
+	}
 }
 
 // ---- choice and state ----
@@ -673,12 +808,14 @@ func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, p
 // Usable lists relays that can carry traffic to dst now, best first:
 // priority ascending, then measured RTT, then name. Exhausted relays (cap
 // reached) and those that reported dst unreachable are left out until their
-// time is up.
+// time is up; a relay that just stopped reading its stream (see
+// writeFailed) comes after all others until its hold is over.
 func (m *Manager) Usable(dst [relayproto.KeyLen]byte) []string {
 	type cand struct {
-		name string
-		prio uint32
-		rtt  time.Duration
+		name    string
+		prio    uint32
+		rtt     time.Duration
+		stalled bool
 	}
 	var cs []cand
 	now := time.Now()
@@ -686,17 +823,21 @@ func (m *Manager) Usable(dst [relayproto.KeyLen]byte) []string {
 	for _, r := range m.relays {
 		r.mu.Lock()
 		ok := !r.registered.IsZero() && now.After(r.exhaustedUntil) && now.After(r.unreachable[dst])
+		stalled := now.Before(r.stalledUntil)
 		rtt := r.rtt
 		if rtt == 0 {
 			rtt = time.Hour
 		}
 		r.mu.Unlock()
 		if ok {
-			cs = append(cs, cand{r.info.Name, r.info.Priority, rtt})
+			cs = append(cs, cand{r.info.Name, r.info.Priority, rtt, stalled})
 		}
 	}
 	m.mu.Unlock()
 	sort.Slice(cs, func(i, j int) bool {
+		if cs[i].stalled != cs[j].stalled {
+			return !cs[i].stalled
+		}
 		if cs[i].prio != cs[j].prio {
 			return cs[i].prio < cs[j].prio
 		}

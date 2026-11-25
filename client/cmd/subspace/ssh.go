@@ -186,8 +186,8 @@ const sshdDropIn = sshd.SystemDropIn
 // cmdSSHSetupHost gets a host certificate for this machine's sshd and makes
 // sshd trust only this tranche's user CA for certificate logins, and only
 // certificates issued for this host (principal <login>@<fqdn>). Hosts set up
-// by an older version accept plain-login certificates until it is re-run
-// (the daemon reports them, and the coordinator adds the plain login).
+// by a version before v0.3.0 expect plain-login certificates, which the
+// coordinator no longer issues: re-run this there.
 func cmdSSHSetupHost(args []string) error {
 	fs := flag.NewFlagSet("ssh setup-host", flag.ExitOnError)
 	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
@@ -216,18 +216,14 @@ func cmdSSHSetupHost(args []string) error {
 	if err := os.WriteFile(caFile, []byte(r.SSHHost.UserCA+"\n"), 0o644); err != nil {
 		return err
 	}
-	conf := fmt.Sprintf("# Managed by subspace (subspace ssh setup-host)\nHostCertificate %s\nTrustedUserCAKeys %s\n", certFile, caFile)
 	// Target binding: accept only certificates issued for this host
-	// (principal <login>@<fqdn>). Older coordinators send no FQDN and
-	// issue plain-login certificates; re-run setup-host after upgrading it.
-	if fqdn := r.SSHHost.FQDN; fqdn != "" {
-		if !sshd.ValidFQDN(fqdn) {
-			return fmt.Errorf("coordinator returned a bad host name %q", fqdn)
-		}
-		conf += strings.Join(sshd.PrincipalsDirectives(fqdn), "\n") + "\n"
-	} else {
-		fmt.Fprintln(os.Stderr, "warning: the coordinator predates target-bound SSH certificates; re-run setup-host after it is upgraded")
+	// (principal <login>@<fqdn>), and no principals file beside it.
+	fqdn := r.SSHHost.FQDN
+	if !sshd.ValidFQDN(fqdn) {
+		return fmt.Errorf("coordinator returned a bad host name %q", fqdn)
 	}
+	want := sshd.SystemDirectives(certFile, caFile, fqdn)
+	conf := "# Managed by subspace (subspace ssh setup-host)\n" + strings.Join(want, "\n") + "\n"
 	if *meshOnly {
 		st, err := call(*socket, daemon.Request{Cmd: "status"})
 		if err != nil || st.MeshIP == "" {
@@ -238,12 +234,29 @@ func cmdSSHSetupHost(args []string) error {
 	if err := os.MkdirAll(filepath.Dir(sshdDropIn), 0o755); err != nil {
 		return err
 	}
+	// On a failure below the drop-in goes back to what it was.
+	before, hadBefore := os.ReadFile(sshdDropIn)
+	undo := func() {
+		if hadBefore == nil {
+			os.WriteFile(sshdDropIn, before, 0o644)
+		} else {
+			os.Remove(sshdDropIn)
+		}
+	}
 	if err := os.WriteFile(sshdDropIn, []byte(conf), 0o644); err != nil {
 		return err
 	}
 	if out, err := exec.Command("sshd", "-t").CombinedOutput(); err != nil {
-		os.Remove(sshdDropIn)
-		return fmt.Errorf("sshd -t rejected the config (removed it): %s", out)
+		undo()
+		return fmt.Errorf("sshd -t rejected the config (put the old one back): %s", out)
+	}
+	// sshd takes the first value it reads for each setting, so a file read
+	// before the drop-in can override it: check what is in effect.
+	if out, err := exec.Command("sshd", "-T").Output(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not check the effective sshd configuration (sshd -T: %v)\n", err)
+	} else if miss := sshd.MissingDirectives(string(out), want); len(miss) > 0 {
+		undo()
+		return fmt.Errorf("another sshd configuration file overrides these settings (put the old drop-in back); remove them there and re-run:\n  %s", strings.Join(miss, "\n  "))
 	}
 	for _, unit := range []string{"sshd", "ssh"} {
 		if exec.Command("systemctl", "reload", unit).Run() == nil {

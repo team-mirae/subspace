@@ -49,14 +49,6 @@ func (darwinNet) addRoute(ifname string, p netip.Prefix) error {
 	return run("/sbin/route", "-q", "-n", "add", fam, p.String(), "-interface", ifname)
 }
 
-func (darwinNet) delRoute(ifname string, p netip.Prefix) error {
-	fam := "-inet"
-	if p.Addr().Is6() {
-		fam = "-inet6"
-	}
-	return run("/sbin/route", "-q", "-n", "delete", fam, p.String(), "-interface", ifname)
-}
-
 func (darwinNet) up(ifname string) error { return run("/sbin/ifconfig", ifname, "mtu", "1420", "up") }
 
 // close: routes on a utun disappear with the interface.

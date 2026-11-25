@@ -144,20 +144,19 @@ func cmdUp(args []string) error {
 	tranche := fs.String("tranche", "", "tranche to enroll into")
 	name := fs.String("name", "", "node name (default: hostname)")
 	ca := fs.String("ca", "", "extra CA file for the coordinator's TLS certificate (testing)")
+	fingerprint := fs.String("fingerprint", "", "enroll only with the coordinator that has this fingerprint (from the admin page, or subspace status on an enrolled node)")
 	fs.Parse(args)
 	if *server != "" && !strings.HasPrefix(*server, "https://") {
 		*server = "https://" + *server
 	}
-	st, err := call(*socket, daemon.Request{Cmd: "up", Server: *server, CAFile: *ca, Tranche: *tranche, Name: *name})
+	st, err := call(*socket, daemon.Request{Cmd: "up", Server: *server, CAFile: *ca, Tranche: *tranche, Name: *name, Fingerprint: *fingerprint})
 	if err != nil {
 		return err
 	}
 	if st.Enroll != nil {
 		fmt.Printf("To enroll this device, open:\n\n  %s\n\nsign in with your security key, and check the code matches:\n\n  %s\n\nWaiting for approval (until %s)...\n",
 			st.Enroll.VerificationURL, st.Enroll.UserCode, st.Enroll.ExpiresAt.Local().Format("15:04"))
-		if st.Enroll.Fingerprint != "" {
-			fmt.Printf("The approval page must show the same coordinator fingerprint:\n\n  %s\n\n", st.Enroll.Fingerprint)
-		}
+		fmt.Printf("The approval page must show the same coordinator fingerprint:\n\n  %s\n\n", st.Enroll.Fingerprint)
 		for st.Enroll != nil && !st.Enrolled {
 			time.Sleep(2 * time.Second)
 			if st, err = call(*socket, daemon.Request{Cmd: "status"}); err != nil {
@@ -234,6 +233,7 @@ func printStatus(st daemon.Status) {
 		fmt.Printf("%s  %s  (tranche %s, owner %s)\n", st.FQDN, st.MeshIP, st.Tranche, st.Owner)
 		fmt.Printf("datapath %s on %s, port %d; map v%d, lease until %s\n", st.Datapath, st.Interface, st.Port, st.MapVersion, st.MapLease.Local().Format(time.DateTime))
 		fmt.Printf("certificate until %s; node keys until %s\n", st.CertExpires.Local().Format(time.DateOnly), st.KeyExpires.Local().Format(time.DateOnly))
+		fmt.Printf("coordinator %s, fingerprint %s\n", st.Server, st.Fingerprint)
 		up := 0
 		for _, p := range st.Peers {
 			if !p.LastHandshake.IsZero() && time.Since(p.LastHandshake) < 3*time.Minute {

@@ -46,8 +46,15 @@ type Datapath interface {
 	// SetAddress assigns the node's mesh address. Inbound mesh traffic is
 	// admitted only to this address.
 	SetAddress(ip netip.Addr) error
-	// SetPeers replaces the peer set and the routes to it.
+	// SetPeers replaces the peer set and adds the routes to it. Routes are
+	// never removed before Close: traffic to a peer that left is dropped
+	// in the tunnel, not sent in clear by whatever other route matches
+	// (finding #28). A peer the datapath can't configure doesn't keep the
+	// others from changing (#30); the first error is returned.
 	SetPeers(peers []Peer) error
+	// SetMeshRanges routes the mesh's address ranges to the interface until
+	// Close, for the same reason: no mesh address is reached any other way.
+	SetMeshRanges(ranges []netip.Prefix) error
 	// SetEndpoint points one peer at an endpoint (path selection: a direct
 	// address, or the relay path's virtual/loopback endpoint) without
 	// touching its sessions.
@@ -80,6 +87,25 @@ type Options struct {
 	// Open), so a restart doesn't cut established connections. The kernel
 	// datapath needs none: conntrack outlives the daemon.
 	FlowFile string
+}
+
+// addRoutes routes to ifname every prefix of want that have doesn't hold
+// yet, records it there, and returns the first error.
+func addRoutes(osn osNet, ifname string, have map[netip.Prefix]bool, want []netip.Prefix) error {
+	var firstErr error
+	for _, p := range want {
+		if have[p] {
+			continue
+		}
+		if err := osn.addRoute(ifname, p); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		have[p] = true
+	}
+	return firstErr
 }
 
 // DefaultPort is the default WireGuard port; the PQ exchange uses Port+1.

@@ -39,7 +39,6 @@ const flowFileMaxAge = 2 * time.Minute
 type osNet interface {
 	setAddress(ifname string, ip netip.Addr) error
 	addRoute(ifname string, p netip.Prefix) error
-	delRoute(ifname string, p netip.Prefix) error
 	up(ifname string) error
 	close(ifname string)
 }
@@ -109,37 +108,21 @@ func (u *userspace) SetEndpoint(peer wireguard.PublicKey, ep netip.AddrPort) err
 
 func (u *userspace) SetPeers(peers []Peer) error {
 	cfgs := make([]wgdev.PeerConfig, len(peers))
-	want := map[netip.Prefix]bool{}
+	var want []netip.Prefix
 	for i, p := range peers {
 		cfgs[i] = wgdev.PeerConfig{PublicKey: p.PublicKey, PSK: p.PSK, Endpoint: p.Endpoint, AllowedIPs: p.AllowedIPs, Keepalive: p.Keepalive}
-		for _, a := range p.AllowedIPs {
-			want[a] = true
-		}
+		want = append(want, p.AllowedIPs...)
 	}
 	u.dev.SetPeers(cfgs)
-	return u.syncRoutes(want)
+	return u.SetMeshRanges(want)
 }
 
-func (u *userspace) syncRoutes(want map[netip.Prefix]bool) error {
+// SetMeshRanges adds routes to the TUN; the device drops what it has no
+// peer for.
+func (u *userspace) SetMeshRanges(ranges []netip.Prefix) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	var firstErr error
-	for p := range want {
-		if !u.routes[p] {
-			if err := u.os.addRoute(u.tun.Name(), p); err != nil && firstErr == nil {
-				firstErr = err
-			} else {
-				u.routes[p] = true
-			}
-		}
-	}
-	for p := range u.routes {
-		if !want[p] {
-			u.os.delRoute(u.tun.Name(), p)
-			delete(u.routes, p)
-		}
-	}
-	return firstErr
+	return addRoutes(u.os, u.tun.Name(), u.routes, ranges)
 }
 
 func (u *userspace) SetPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) error {

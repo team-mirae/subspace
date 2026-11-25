@@ -19,8 +19,9 @@ scripts/test.sh all                # local tests (Docker, mini-companion, public
 
 `deploy/aws/hyperspace.yaml` creates the instance (t4g, AL2023 arm64, IMDSv2, encrypted EBS,
 only 443/80 public), an EC2 Instance Connect Endpoint (no public SSH), the backup bucket, the
-KEK secret (generated as 64 hex characters), the MFA-gated operator and restore roles, a
-CloudTrail trail and EventBridge alerts to email.
+KEK secret (generated as 64 hex characters), the MFA-gated operator and restore roles, the two
+release signing keys with the MFA-gated release role that alone may use them, a CloudTrail
+trail and EventBridge alerts to email.
 
 Allocate the Elastic IP first, outside the stack, so the address and its DNS record survive
 stack rebuilds, and point `CONTROL_HOST` at it now:
@@ -44,11 +45,63 @@ aws cloudformation describe-stacks --stack-name hyperspace --query 'Stacks[0].Ou
 
 Then:
 
-- Confirm the SNS subscription email (alerts don't arrive until you do).
+- Confirm the SNS subscription email (alerts don't arrive until you do). Add a second
+  subscription (another address, or SMS) so that removing one is still reported to the other.
 - IAM events only reach EventBridge in `us-east-1`; if the stack is elsewhere, deploy the
-  `AlertIamChange` rule there too.
+  `AlertIamChange` rule there too. Until then nothing reports a change to the release,
+  operator, restore or instance role.
 - Harden the account itself as spec §3d says: hardware-key MFA on the root user, no long-lived
   access keys.
+- Test the alerts once; a rule that never fires looks exactly like a quiet day. Both of these
+  are refused by policy and must still send an email within a few minutes:
+
+  ```sh
+  aws secretsmanager get-secret-value --secret-id <KEK secret name, not the ARN>   # AlertKekRead
+  aws kms sign --key-id alias/subspace-release-ed25519 --message dGVzdA== \
+    --message-type RAW --signing-algorithm ED25519_SHA_512                        # AlertReleaseSign
+  ```
+
+  If nothing arrives, look at the rule's `FailedInvocations` metric and the topic's policy.
+
+What the alerts cover: Instance Connect and the serial console; reads of and changes to the
+KEK secret and its policy; backup reads; policy, replication or versioning changes on the two
+buckets; release signing and any change to the release keys, their policies, grants or
+aliases; snapshots, images, volume detaches, user-data, metadata-option, instance-profile and
+Elastic IP changes on any instance in the region; Systems Manager commands and sessions on
+the coordinator; and changes to the trail, the alert rules or the alert topic. One account
+admin can still switch all of it off; only an SCP or a separate logging account prevents that.
+
+### Updating the stack later
+
+Always go through a change set and read it before executing:
+
+```sh
+aws cloudformation create-change-set --stack-name hyperspace --region REGION \
+  --change-set-name update-1 --template-body file://deploy/aws/hyperspace.yaml \
+  --capabilities CAPABILITY_IAM \
+  --parameters ParameterKey=VpcId,UsePreviousValue=true ParameterKey=SubnetId,UsePreviousValue=true \
+               ParameterKey=InstanceType,UsePreviousValue=true ParameterKey=ImageId,UsePreviousValue=true \
+               ParameterKey=OperatorPrincipalArn,UsePreviousValue=true \
+               ParameterKey=AlertEmail,UsePreviousValue=true ParameterKey=EipAllocationId,UsePreviousValue=true
+aws cloudformation describe-change-set --stack-name hyperspace --region REGION --change-set-name update-1 \
+  --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output table
+aws cloudformation execute-change-set --stack-name hyperspace --region REGION --change-set-name update-1
+```
+
+**Do not execute it if `Instance` shows `Replacement: True`.** `ImageId` names the "latest
+Amazon Linux" parameter, and CloudFormation resolves it again on every update, even with
+`UsePreviousValue`: once a newer image is out, an unrelated update replaces the coordinator
+and deletes its disk. To keep the running instance, pin its image in a parameter of your own
+and pass that name instead:
+
+```sh
+ami=$(aws ec2 describe-instances --instance-ids i-... --query 'Reservations[0].Instances[0].ImageId' --output text)
+aws ssm put-parameter --name /hyperspace/ami --type String --data-type aws:ec2:image --value "$ami"
+# then: ParameterKey=ImageId,ParameterValue=/hyperspace/ami
+```
+
+The same goes for `Remove` or `Replacement: True` on the KEK secret, a bucket or a release key.
+An update that touches the alert rules emails `AlertRuleTamper` once per rule; that is expected.
 
 ## 2. Install the coordinator
 
@@ -173,7 +226,32 @@ mesh address, and carry no agent, X11 or port forwarding unless the rule also ha
 `AuthorizedPrincipalsCommand` that enforces the binding. Until then the coordinator keeps
 adding the plain login to their certificates.
 
-## 4. Disaster recovery drill (spec §3d)
+## 4. Publishing a client release (spec §8)
+
+```sh
+scripts/publish.sh vX.Y.Z      # build, sign with both release keys, verify, upload, publish
+```
+
+Signing is MFA-gated. The release keys' own policies let only the stack's release role sign
+(an IAM policy can't widen that, and grants are refused), and the role can only be assumed by
+`OperatorPrincipalArn` with an MFA sign-in no older than `ReleaseMfaMaxAge` (one hour by
+default). An `aws login` or access-key session carries no MFA, so the script stops before
+building and prints these two ways:
+
+- **Authenticator-app (TOTP) device.** Once: a CLI profile with `role_arn` = the
+  `ReleaseRoleArn` output, `source_profile` = your usual profile and `mfa_serial` = the
+  device's ARN. Then `RELEASE_PROFILE=<profile> scripts/publish.sh vX.Y.Z`; the AWS CLI asks
+  for the code. The script itself never asks for, prints or stores a credential or a code.
+- **Security key or passkey only.** These can't answer an MFA prompt from the CLI.
+  `scripts/publish.sh vX.Y.Z --manifest-only` builds and prints the console steps: sign in
+  with the key, switch to the release role, run the two `aws kms sign` commands in CloudShell,
+  download the two signature files. `scripts/publish.sh vX.Y.Z --signed` then verifies them
+  against the compiled-in keys and uploads.
+
+The release role can sign and nothing else; uploading uses your own session (Instance
+Connect). Every signature, and every refused attempt, sends an `AlertReleaseSign` email.
+
+## 5. Disaster recovery drill (spec §3d)
 
 1. Launch a fresh instance from the same stack (or replace the instance).
 2. As the restore role: put the KEK in `/etc/hyperspace/kek` (as above) and fetch the latest
@@ -189,4 +267,5 @@ adding the plain login to their certificates.
   can't reach each other yet: NAT hole punching and the relay fallback (spec §8) are not
   implemented.
 - `sudo hyperspace node list` shows last-seen times. `hyperspace audit` shows every change.
-- The alert email should arrive for each Instance Connect session and KEK read.
+- The alert email should arrive for each Instance Connect session, KEK read and release
+  signature (see the two test commands in §1).

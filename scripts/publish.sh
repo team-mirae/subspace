@@ -25,8 +25,15 @@
 # The script never asks for, prints or stores a credential or an MFA code. Uploading
 # always uses the current session, which the release role can't do.
 #
+# Clients built elsewhere from the interface contract join the same manifest:
+#   EXTRA_BINARIES="windows-amd64=/path/to/subspace.exe"   (space-separated <os>-<arch>=<file>
+#                          entries; no spaces in paths). Each is stored as <os>-<arch>/subspace,
+#                          the name nodes ask for. A platform this repo builds can't be replaced.
+# Re-publishing a version (to add such a binary) replaces its manifest on the coordinator;
+# nodes already on that version don't install it again.
+#
 # Environment: RELEASE_PROFILE, RELEASE_ROLE_ARN (skips the stack lookup),
-# HYPERSPACE_STACK (default hyperspace), HYPERSPACE_INSTANCE.
+# HYPERSPACE_STACK (default hyperspace), HYPERSPACE_INSTANCE, EXTRA_BINARIES.
 set -eu
 cd "$(dirname "$0")/.."
 usage="usage: scripts/publish.sh vX.Y.Z [--no-upload | --manifest-only | --signed]"
@@ -148,6 +155,19 @@ else
 		plat=$(basename "$d" | tr _ -)
 		[ -f "$d/subspace" ] || continue
 		mkdir -p "$out/$plat" && cp "$d/subspace" "$out/$plat/subspace"
+	done
+	for e in ${EXTRA_BINARIES:-}; do
+		plat=${e%%=*} src=${e#*=}
+		case $plat in
+		*[!a-z0-9-]* | -* | *- | *-*-*) plat="" ;;
+		*-*) ;;
+		*) plat="" ;;
+		esac
+		[ -n "$plat" ] && [ "$src" != "$e" ] || { echo "publish: EXTRA_BINARIES entry '$e' is not <os>-<arch>=<file>" >&2; exit 2; }
+		[ -f "$src" ] || { echo "publish: $src: no such file" >&2; exit 1; }
+		[ ! -e "$out/$plat" ] || { echo "publish: $plat is built from this repository; not replacing it with $src" >&2; exit 1; }
+		mkdir -p "$out/$plat" && cp "$src" "$out/$plat/subspace"
+		echo "added $plat from $src"
 	done
 	go run ./scripts/releasetool manifest "$version" "$out"
 fi

@@ -262,9 +262,9 @@ Connect). Every signature, and every refused attempt, sends an `AlertReleaseSign
 
 ## 6. Shell access to the coordinator
 
-Two ways in, neither of them Systems Manager: the mesh for every day, and a hardware-key
-login through the Instance Connect Endpoint for when the mesh or hyperspace itself is down.
-Set up and try both before switching SSM off.
+Two ways in, neither of them Systems Manager: the mesh for every day, and EC2 Instance
+Connect from the AWS console for when the mesh or hyperspace itself is down. Try both before
+switching SSM off.
 
 ### Every day: `subspace ssh` with a key touch
 
@@ -338,34 +338,24 @@ pinhole for the time it is needed (`hyperspace pinhole add SERVER coordinator tc
 
 This path needs hyperspace to be running: it issues the certificate.
 
-### Break-glass: a FIDO2 SSH key through the Instance Connect Endpoint
+### Break-glass: EC2 Instance Connect from the AWS console
 
-Independent of hyperspace and of the mesh. On each hardware key (two: one spare), from a
-machine with an OpenSSH that can talk to it (on macOS, if `ssh-keygen` answers "No FIDO
-SecurityKeyProvider specified", use Homebrew's: `brew install openssh`):
+For when hyperspace or the mesh is down. Nothing is installed on the host for it and no key
+is kept anywhere: the stack already provides the Instance Connect Endpoint (§1), the system
+sshd accepts only keys Instance Connect pushes for 60 seconds, and port 22 is open only to
+the endpoint.
 
-```sh
-ssh-keygen -t ed25519-sk -O resident -O verify-required -O application=ssh:coordinator -C "break-glass key 1"
-```
+1. Sign in to the AWS console with your security key, and switch to the stack's operator
+   role (`OperatorRoleArn` in the stack outputs; it can only be assumed with MFA, which the
+   key sign-in is).
+2. EC2 → Instances → the coordinator → **Connect** → **EC2 Instance Connect** → *Connect
+   using EC2 Instance Connect Endpoint*, pick the stack's endpoint, user name `ec2-user`.
+3. The browser opens a shell. `AlertInstanceConnect` emails for the pushed key and for the
+   tunnel.
 
-Add each public key to `/home/ec2-user/.ssh/authorized_keys` on the coordinator, with the
-option that makes sshd insist on the PIN and touch:
-
-```
-verify-required sk-ssh-ed25519@openssh.com AAAA… break-glass key 1
-```
-
-(Per key, not `PubkeyAuthOptions verify-required` for all of sshd: that would refuse the
-keys Instance Connect pushes, which `scripts/publish.sh` uses.) Connect through the
-endpoint; IAM decides who may open the tunnel and `AlertInstanceConnect` reports it, the
-hardware key does the login, and no key is pushed:
-
-```sh
-ssh -o ProxyCommand='aws ec2-instance-connect open-tunnel --instance-id i-… --region REGION' \
-    -o HostKeyAlias=coordinator ec2-user@i-…
-```
-
-The last resort after that is the EC2 serial console (`AlertInstanceConnect` reports it too).
+The same from a terminal with an MFA session of that role (this is what §2 uses):
+`aws ec2-instance-connect ssh --instance-id i-… --connection-type eice --os-user ec2-user`.
+The last resort after that is the EC2 serial console, which the same alert reports.
 
 ### Then: switch Systems Manager off
 

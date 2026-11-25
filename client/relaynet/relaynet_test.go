@@ -58,11 +58,12 @@ func (ca *testCA) leaf(t *testing.T, name string) *tls.Certificate {
 // fakeRelay accepts registrations like relay/engine: the newest
 // registration wins and the previous connection is closed.
 type fakeRelay struct {
-	ln   net.Listener
-	cert *tls.Certificate
-	mu   sync.Mutex
-	cur  net.Conn
-	regs []string // ticket payloads, in order
+	ln    net.Listener
+	cert  *tls.Certificate
+	stall chan struct{} // non-nil: registrations are answered, then nothing is read until it closes
+	mu    sync.Mutex
+	cur   net.Conn
+	regs  []string // ticket payloads, in order
 }
 
 func startFakeRelay(t *testing.T, ca *testCA) *fakeRelay {
@@ -97,7 +98,7 @@ func (f *fakeRelay) serve(c net.Conn) {
 	var req api.RelayRegister
 	json.Unmarshal(msg, &req)
 	f.mu.Lock()
-	old := f.cur
+	old, stall := f.cur, f.stall
 	f.cur = c
 	f.regs = append(f.regs, string(req.Tickets.Payload))
 	f.mu.Unlock()
@@ -107,6 +108,11 @@ func (f *fakeRelay) serve(c net.Conn) {
 	b, _ := json.Marshal(api.RelayRegistered{Session: make([]byte, relayproto.SessionLen), Key: make([]byte, 32),
 		Expires: time.Now().Add(time.Hour)})
 	c.Write(relayproto.AppendStream(nil, b))
+	if stall != nil {
+		<-stall
+		c.Close()
+		return
+	}
 	for {
 		if _, err := readStream(br); err != nil {
 			c.Close()
@@ -194,5 +200,75 @@ func TestRevokedRelayRefused(t *testing.T) {
 	}
 	if st := m.States(); len(st) != 1 || st[0].Error == "" {
 		t.Fatalf("no error reported: %+v", st)
+	}
+}
+
+// A relay that registers the node and then stops reading its stream must
+// not block Send (it runs on the datapath's goroutines), and once a write
+// times out the registration goes: the relay isn't usable until it has
+// registered again, and comes last for a while after that (finding #35).
+func TestStalledRelayNeverBlocksSend(t *testing.T) {
+	old := writeTimeout
+	writeTimeout = time.Second
+	defer func() { writeTimeout = old }()
+	ca := newTestCA(t)
+	fr := startFakeRelay(t, ca)
+	stall := make(chan struct{})
+	defer close(stall)
+	fr.mu.Lock()
+	fr.stall = stall
+	fr.mu.Unlock()
+	node := ca.leaf(t, "n1.core.test")
+	m, err := New(Config{Cert: func() (*tls.Certificate, error) { return node, nil }, Roots: ca.pool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	port := uint16(fr.ln.Addr().(*net.TCPAddr).Port)
+	m.Update([]api.Relay{{Name: "r", Identity: "r.relay.test", Endpoints: []api.RelayEndpoint{{Transport: "tls", Host: "127.0.0.1", Port: port}}}},
+		&api.SignedTickets{Payload: []byte("map-1")})
+	var dst Key
+	deadline := time.Now().Add(5 * time.Second)
+	for len(m.Usable(dst)) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("relay never registered")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Send until the socket buffers and the queue are full and the write
+	// times out. No call may wait for the relay.
+	payload := make([]byte, relayproto.MaxPayload)
+	var slowest time.Duration
+	var dropped bool
+	deadline = time.Now().Add(30 * time.Second)
+	for len(m.Usable(dst)) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("a relay that stopped reading stayed usable")
+		}
+		t0 := time.Now()
+		err := m.Send("r", dst, relayproto.ChannelWG, payload)
+		slowest = max(slowest, time.Since(t0))
+		if err == errQueueFull {
+			dropped = true
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if slowest > writeTimeout/2 {
+		t.Fatalf("a Send took %v: it waited for the relay", slowest)
+	}
+	if !dropped {
+		t.Fatal("no frame was dropped although the relay read nothing")
+	}
+	if err := m.Send("r", dst, relayproto.ChannelWG, payload); err != ErrNoRelay {
+		t.Fatalf("send after the write failed: %v, want ErrNoRelay", err)
+	}
+	m.mu.Lock()
+	r := m.relays["r"]
+	m.mu.Unlock()
+	r.mu.Lock()
+	conn, stalled := r.conn, time.Until(r.stalledUntil)
+	r.mu.Unlock()
+	if conn != nil || stalled <= 0 || stalled > stallHold {
+		t.Fatalf("after the write failed: conn %v, stalled for %v", conn != nil, stalled)
 	}
 }

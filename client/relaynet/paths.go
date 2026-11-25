@@ -19,9 +19,14 @@ type Key = [relayproto.KeyLen]byte
 const (
 	handshakeLive  = 150 * time.Second // a handshake this recent means the path works
 	tryDirectFor   = 5 * time.Second   // per direct candidate before the next one
-	tryRelayFor    = 15 * time.Second  // on a relay before trying direct again
+	tryRelayFor    = 15 * time.Second  // on a relay before trying the next one, then direct again
 	maxDirectTries = 4                 // candidates tried per round
 	punchHold      = 15 * time.Second  // relayed packets keep a fresh punched endpoint
+	// A relay that gave a peer no handshake although packets went to it is
+	// passed over for that peer for relayAvoidFor, doubling with each
+	// failure up to maxRelayAvoid.
+	relayAvoidFor = 10 * time.Minute
+	maxRelayAvoid = time.Hour
 )
 
 // virtualPrefix holds per-peer virtual addresses: a relayed peer's
@@ -72,10 +77,29 @@ type pathPeer struct {
 	mode      Mode
 	idx       int
 	since     time.Time
-	endpoint  netip.AddrPort // what we last told the datapath
-	confirmed netip.AddrPort // punch-confirmed direct address
-	relay     string         // relay last used
-	why       string         // why direct failed
+	endpoint  netip.AddrPort       // what we last told the datapath
+	confirmed netip.AddrPort       // punch-confirmed direct address
+	relay     string               // relay last used
+	lastAsk   time.Time            // when a packet last went to it (RelayFor)
+	avoid     map[string]relayMark // relays passed over for this peer
+	why       string               // why direct failed
+}
+
+// relayMark passes a relay over for one peer until a time.
+type relayMark struct {
+	until time.Time
+	hold  time.Duration // doubles with each failure
+}
+
+// pick returns the best of us (usable relays, best first) that isn't passed
+// over for this peer, or "" when all are.
+func (pp *pathPeer) pick(us []string, now time.Time) string {
+	for _, u := range us {
+		if !now.Before(pp.avoid[u].until) {
+			return u
+		}
+	}
+	return ""
 }
 
 // NewPaths returns a path selector; relayEndpoint maps a peer to the
@@ -226,7 +250,28 @@ func (p *Paths) Evaluate(stats map[Key]PeerStats, now time.Time) map[Key]netip.A
 				break
 			}
 			// The relay didn't produce a handshake either (peer offline,
-			// not registered there): try direct again, then relays again.
+			// not registered there, or the relay drops what it is given).
+			// If packets did go to it, pass it over for this peer and give
+			// the next relay its turn. Once every relay had one, the peer
+			// is probably offline, which says nothing about any of them.
+			if pp.relay != "" && now.Sub(pp.lastAsk) < tryRelayFor {
+				mk := pp.avoid[pp.relay]
+				if now.Sub(mk.until) > maxRelayAvoid {
+					mk.hold = 0
+				}
+				mk.hold = min(max(2*mk.hold, relayAvoidFor), maxRelayAvoid)
+				mk.until = now.Add(mk.hold)
+				if pp.avoid == nil {
+					pp.avoid = map[string]relayMark{}
+				}
+				pp.avoid[pp.relay] = mk
+				if pp.pick(p.rel.Usable(k), now) != "" {
+					pp.since = now
+					break
+				}
+				clear(pp.avoid)
+			}
+			// Try direct again, then relays again.
 			if len(pp.cands) > 0 {
 				pp.idx = 0
 				set(k, pp, pp.cands[0], ModeDirect)
@@ -238,18 +283,24 @@ func (p *Paths) Evaluate(stats map[Key]PeerStats, now time.Time) map[Key]netip.A
 	return changes
 }
 
-// RelayFor returns the relay to send through for peer (best usable).
+// RelayFor returns the relay to send through for peer: the best usable one
+// not passed over for it (see Evaluate), or the best usable when all are.
 func (p *Paths) RelayFor(peer Key) (string, bool) {
 	us := p.rel.Usable(peer)
 	if len(us) == 0 {
 		return "", false
 	}
+	now := time.Now()
+	name := us[0]
 	p.mu.Lock()
 	if pp := p.peers[peer]; pp != nil {
-		pp.relay = us[0]
+		if n := pp.pick(us, now); n != "" {
+			name = n
+		}
+		pp.relay, pp.lastAsk = name, now
 	}
 	p.mu.Unlock()
-	return us[0], true
+	return name, true
 }
 
 // Has reports whether peer is a current peer (in the last SetPeers). Relay

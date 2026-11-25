@@ -258,7 +258,7 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		r, err := m.HostCert(cctx, pubLine)
 		cancel()
-		if err == nil && r.FQDN != "" && !validFQDN(r.FQDN) {
+		if err == nil && !validFQDN(r.FQDN) {
 			err = fmt.Errorf("coordinator sent a bad host name %q", r.FQDN)
 		}
 		switch {
@@ -286,6 +286,12 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 		}
 	}
 	m.stopLocked()
+	// Never without the name certificates must be issued for: sshd would
+	// take any certificate of the tranche's user CA that names the login
+	// (finding #31; a cached certificate from before v0.2.1 has none).
+	if m.bindFQDN == "" {
+		return errors.New("no host name to bind SSH certificates to (the coordinator has not answered yet); not starting sshd")
+	}
 	port, err := pickPort(w.Addr, m.port)
 	if err != nil {
 		return err
@@ -457,8 +463,7 @@ type ConfigOptions struct {
 	Addr netip.Addr
 	Port uint16
 	// FQDN binds principals: a login as L needs a certificate for L@FQDN.
-	// Empty only with a host certificate from a coordinator before v0.2.1,
-	// whose user certificates carry the plain login.
+	// The manager never starts sshd without one.
 	FQDN string
 }
 
@@ -528,6 +533,38 @@ func PrincipalsDirectives(fqdn string) []string {
 	}
 }
 
+// SystemDirectives returns the sshd_config lines `subspace ssh setup-host`
+// writes for the system sshd: the host certificate, this tranche's user CA
+// as the only one, and certificate logins only for principals issued for
+// this host. AuthorizedPrincipalsFile none: a principals file elsewhere in
+// the configuration would also accept plain logins (finding #31).
+func SystemDirectives(certFile, caFile, fqdn string) []string {
+	return append([]string{
+		"HostCertificate " + certFile,
+		"TrustedUserCAKeys " + caFile,
+		"AuthorizedPrincipalsFile none",
+	}, PrincipalsDirectives(fqdn)...)
+}
+
+// MissingDirectives returns the lines of want that are not in effect
+// according to effective, the output of `sshd -T` (lowercase keywords, one
+// setting per line; HostCertificate may appear among several).
+func MissingDirectives(effective string, want []string) []string {
+	have := map[string]bool{}
+	for _, l := range strings.Split(effective, "\n") {
+		k, v, _ := strings.Cut(strings.TrimSpace(l), " ")
+		have[strings.ToLower(k)+" "+strings.TrimSpace(v)] = true
+	}
+	var miss []string
+	for _, w := range want {
+		k, v, _ := strings.Cut(w, " ")
+		if !have[strings.ToLower(k)+" "+v] {
+			miss = append(miss, w)
+		}
+	}
+	return miss
+}
+
 // validFQDN reports whether s is a lowercase DNS name, safe in sshd_config.
 func validFQDN(s string) bool {
 	if s == "" || len(s) > 253 || strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
@@ -550,7 +587,8 @@ const SystemDropIn = "/etc/ssh/sshd_config.d/50-subspace.conf"
 
 // SystemDropInLegacy reports whether SystemDropIn exists but was written
 // by a setup-host before target-bound principals, so the system sshd
-// accepts only plain-login certificates. The daemon reports it on sync
+// accepts only plain-login certificates, which the coordinator no longer
+// issues (finding #31). The daemon reports it on sync
 // (api.SyncRequest.SSHHostLegacy); re-running setup-host clears it.
 func SystemDropInLegacy() bool { return dropInLegacy(SystemDropIn) }
 

@@ -63,18 +63,50 @@ func PinnedCoordinatorTLS(rootDER []byte) (*tls.Config, error) {
 	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool, ServerName: CoordinatorServerName(mesh)}, nil
 }
 
+// ErrNoFingerprint is the refusal to enroll with a coordinator that sends
+// no fingerprint. Every coordinator since v0.5.0 sends one; without it
+// there is nothing for a person to compare and nothing to hold the pinned
+// root and key to, and whoever answers at first contact (still the public
+// web PKI) could leave it out to switch both checks off (finding #29).
+var ErrNoFingerprint = errors.New("the coordinator sent no fingerprint to compare with the approval page: not enrolling")
+
+// CheckShownFingerprint checks the fingerprint a coordinator sends at
+// enrollment start (EnrollStartResponse): there must be one, and when the
+// operator gave one out of band (--fingerprint, from the approval page, the
+// admin page or another node's `subspace status`), it must be that one.
+func CheckShownFingerprint(shown, expect string) error {
+	if shown == "" {
+		return ErrNoFingerprint
+	}
+	if expect != "" && NormalizeFingerprint(expect) != NormalizeFingerprint(shown) {
+		return fmt.Errorf("the coordinator's fingerprint is %s, not the expected %s: not enrolling", shown, expect)
+	}
+	return nil
+}
+
 // CheckEnrollFingerprint checks that the root and coordinator key a client
 // is about to pin match the fingerprint shown with the approval code (from
-// EnrollStartResponse). An empty shown fingerprint (a coordinator before
-// this check existed) passes.
+// EnrollStartResponse, checked with CheckShownFingerprint).
 func CheckEnrollFingerprint(shown string, res *EnrollResult) error {
 	if shown == "" {
-		return nil
+		return ErrNoFingerprint
 	}
 	if got := CoordinatorFingerprint(res.RootCA, res.CoordinatorKey); got != shown {
 		return fmt.Errorf("coordinator fingerprint changed during enrollment (shown %s, got %s): not pinning", shown, got)
 	}
 	return nil
+}
+
+// NormalizeFingerprint returns the hex digits of a fingerprint in upper
+// case, so one typed with other separators or in lower case compares equal.
+func NormalizeFingerprint(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToUpper(s) {
+		if r >= '0' && r <= '9' || r >= 'A' && r <= 'F' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // CoordinatorFingerprint is what a person compares at first contact, before

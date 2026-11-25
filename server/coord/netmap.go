@@ -58,6 +58,7 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 			Prefix4: st.Subnet4, KeyExpiresAt: self.KeyExpiresAt,
 		},
 		Peers: []api.Peer{}, Inbound: []api.InboundRule{}, DNS: []api.DNSRecord{}, SearchDomains: []string{},
+		MeshRanges: c.Deploy.MeshCIDR,
 	}
 	if ds, ok := dyn[self.ID]; ok {
 		m.Self.PublicAddr = ds.Public

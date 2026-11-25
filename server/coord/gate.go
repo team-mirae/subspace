@@ -62,8 +62,12 @@ func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 	var forbidden bool
 	c.Store.View(func(v *store.View) error {
 		self, t, ok := nodeAndTranche(v, an.id.NodeID)
+		if !ok || !t.Gate { // before the snapshot: any node can call this (#27)
+			forbidden = true
+			return nil
+		}
 		snap := Snapshot(v, now)
-		if !ok || !t.Gate || !snap.Active(&self) {
+		if !snap.Active(&self) {
 			forbidden = true
 			return nil
 		}

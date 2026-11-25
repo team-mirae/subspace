@@ -27,6 +27,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -36,8 +37,12 @@ import (
 
 // Timing and limits.
 const (
-	Rotate        = 120 * time.Second
-	RetryEvery    = 5 * time.Second
+	Rotate     = 120 * time.Second
+	RetryEvery = 5 * time.Second
+	// After quickRetries attempts RetryEvery apart with no sign of the peer,
+	// the wait doubles up to maxRetryEvery (see retryWait).
+	quickRetries  = 3
+	maxRetryEvery = 5 * time.Minute
 	MaxPSKAge     = 10 * time.Minute
 	fragPayload   = 1100
 	reassemblyTTL = 10 * time.Second
@@ -97,6 +102,7 @@ type peerState struct {
 	pskAt       time.Time // when the current PSK was established (zero = none)
 	pending     *pqpsk.Pending
 	lastAttempt time.Time
+	tries       int            // attempts since the peer last showed itself (retryWait)
 	lastFrom    netip.AddrPort // where the peer last reached us (authenticated exchanges only)
 	failedAt    time.Time      // the PSK expired without renewal (failed closed); zero once renewed
 	pendingAt   time.Time      // when pending was sent
@@ -186,6 +192,9 @@ func (m *Manager) SetPeers(peers []Peer) {
 	for _, p := range peers {
 		keep[p.WG] = true
 		if st, ok := m.peers[p.WG]; ok {
+			if !slices.Equal(st.Endpoints, p.Endpoints) {
+				st.tries = 0 // new addresses to try: the peer may be back
+			}
 			if !bytes.Equal(st.SPK, p.SPK) {
 				// Key changed: start over, and fail closed now: the old PSK
 				// must not outlive the key it was agreed with.
@@ -219,6 +228,21 @@ func (m *Manager) Established(peer wireguard.PublicKey) time.Time {
 		return st.pskAt
 	}
 	return time.Time{}
+}
+
+// retryWait is how long after an attempt the next one may follow when
+// tries were made since the peer last showed itself: RetryEvery for the
+// first few, then doubling up to maxRetryEvery. Each attempt is a 2.3 kB
+// Init to up to four of the peer's addresses; every RetryEvery forever, to
+// every peer that is switched off, that was nearly all the traffic of an
+// idle node (and went to addresses that may no longer be the peer's). A
+// peer that comes back starts its own exchange at once, and new addresses
+// for it in a map start over here.
+func retryWait(tries int) time.Duration {
+	if tries <= quickRetries {
+		return RetryEvery
+	}
+	return min(RetryEvery<<min(tries-quickRetries, 16), maxRetryEvery)
 }
 
 func (m *Manager) designated(peer wireguard.PublicKey) bool {
@@ -300,17 +324,23 @@ func (m *Manager) tick() {
 			}
 		}
 		due := st.pskAt.IsZero() || (m.designated(k) && now.Sub(st.pskAt) >= Rotate)
-		if !due || st.confirming != nil || now.Sub(st.lastAttempt) < RetryEvery {
+		if !due || st.confirming != nil || now.Sub(st.lastAttempt) < retryWait(st.tries) {
 			continue
 		}
 		eps := st.Endpoints
 		if st.lastFrom.IsValid() {
 			eps = append([]netip.AddrPort{st.lastFrom}, eps...)
+			// A rotation goes first only to where the peer last reached
+			// us; every address if that gets no answer.
+			if st.tries == 0 && !st.pskAt.IsZero() {
+				eps = eps[:1]
+			}
 		}
 		if len(eps) == 0 {
 			continue
 		}
 		st.lastAttempt = now
+		st.tries++
 		j := job{st: st, wg: st.WG, spk: st.SPK, eps: eps}
 		if st.AuthInit {
 			j.authKey = st.authKey
@@ -572,6 +602,9 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 		default:
 			st.lastInit = m.now()
 		}
+		if authed {
+			st.tries = 0 // the peer is there
+		}
 		// Both sides initiated at once: the lower key's exchange wins, for
 		// as long as it is in flight (Init sent, or InitConf sent and not
 		// yet acked). Answering the other side's Init in the second half
@@ -649,7 +682,7 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 			st.confirming.Wipe()
 			st.confirming = nil
 		}
-		st.pskAt, st.lastFrom, st.failedAt = m.now(), from, time.Time{}
+		st.pskAt, st.lastFrom, st.failedAt, st.tries = m.now(), from, time.Time{}, 0
 		if st.acked == nil {
 			st.acked = map[[8]byte]ackedConf{}
 		}
@@ -694,7 +727,7 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 			st.confirming.Wipe()
 		}
 		st.confirming, st.confTo, st.confSent, st.confCount = c, from, m.now(), 1
-		st.lastFrom = from
+		st.lastFrom, st.tries = from, 0
 		m.mu.Unlock()
 		m.send(c.InitConf(), from)
 	case pqpsk.TypeAck:
@@ -721,7 +754,7 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort) {
 			a.c.Wipe()
 			delete(st.awaiting, sid)
 		}
-		st.pskAt, st.lastFrom, st.failedAt = m.now(), from, time.Time{}
+		st.pskAt, st.lastFrom, st.failedAt, st.tries = m.now(), from, time.Time{}, 0
 		in := m.decide(st, c.PSK, true)
 		c.Wipe()
 		m.mu.Unlock()

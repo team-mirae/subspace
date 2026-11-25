@@ -5,6 +5,7 @@ package coord_test
 import (
 	"bytes"
 	"crypto/tls"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -112,7 +113,24 @@ func TestEnrollFingerprint(t *testing.T) {
 	if api.CheckEnrollFingerprint(fp, res) == nil {
 		t.Fatal("changed coordinator key passed the fingerprint check")
 	}
-	if api.CheckEnrollFingerprint("", res) != nil {
-		t.Fatal("empty shown fingerprint (old coordinator) should pass")
+	// No fingerprint is a refusal (finding #29): leaving it out must not
+	// switch the check off.
+	res.CoordinatorKey = w.c.CA.IdentityPublic()
+	if !errors.Is(api.CheckEnrollFingerprint("", res), api.ErrNoFingerprint) || !errors.Is(api.CheckShownFingerprint("", ""), api.ErrNoFingerprint) ||
+		!errors.Is(api.CheckShownFingerprint("", fp), api.ErrNoFingerprint) {
+		t.Fatal("a missing fingerprint passed")
+	}
+	// Pinned out of band: the same one in any spelling passes, another doesn't.
+	for _, same := range []string{fp, strings.ToLower(fp), strings.ReplaceAll(fp, "-", " "), strings.ReplaceAll(fp, "-", "")} {
+		if err := api.CheckShownFingerprint(fp, same); err != nil {
+			t.Fatalf("expected fingerprint %q: %v", same, err)
+		}
+	}
+	other := "0000" + fp[4:]
+	if fp[:4] == "0000" {
+		other = "1111" + fp[4:]
+	}
+	if api.CheckShownFingerprint(fp, other) == nil {
+		t.Fatal("a different expected fingerprint passed")
 	}
 }

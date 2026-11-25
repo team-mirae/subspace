@@ -79,10 +79,6 @@ func (l *linuxNet) addRoute(ifname string, p netip.Prefix) error {
 	return l.nl.AddRoute(ifname, netlink.Route{Dst: p})
 }
 
-func (l *linuxNet) delRoute(ifname string, p netip.Prefix) error {
-	return l.nl.DeleteRoute(ifname, netlink.Route{Dst: p})
-}
-
 func (l *linuxNet) up(ifname string) error {
 	if err := l.nl.SetLinkMTU(ifname, 1420); err != nil {
 		return err
@@ -190,7 +186,7 @@ func (k *kernel) SetPeers(peers []Peer) error {
 		}
 	}
 	cfg := netlink.DeviceConfig{}
-	want := map[netip.Prefix]bool{}
+	var want []netip.Prefix
 	keep := map[netlink.Key]bool{}
 	for _, p := range peers {
 		key := netlink.Key(p.PublicKey)
@@ -199,46 +195,51 @@ func (k *kernel) SetPeers(peers []Peer) error {
 		ka := p.Keepalive
 		pc := netlink.PeerConfig{PublicKey: key, PresharedKey: &psk, PersistentKeepalive: &ka,
 			ReplaceAllowedIPs: true, AllowedIPs: p.AllowedIPs}
-		if old, exists := cur[key]; !exists || old.LastHandshake.IsZero() || time.Since(old.LastHandshake) > 3*time.Minute || !old.Endpoint.IsValid() {
+		// An endpoint the kernel can't take (one with a zone) is left out:
+		// the peer is configured without one.
+		if old, exists := cur[key]; (!exists || old.LastHandshake.IsZero() || time.Since(old.LastHandshake) > 3*time.Minute || !old.Endpoint.IsValid()) &&
+			p.Endpoint.Addr().Zone() == "" && !p.Endpoint.Addr().IsUnspecified() {
 			pc.Endpoint = p.Endpoint
 		}
 		cfg.Peers = append(cfg.Peers, pc)
-		for _, a := range p.AllowedIPs {
-			want[a] = true
-		}
+		want = append(want, p.AllowedIPs...)
 	}
 	for key := range cur {
 		if !keep[key] {
 			cfg.Peers = append(cfg.Peers, netlink.PeerConfig{PublicKey: key, Remove: true})
 		}
 	}
+	var firstErr error
 	if len(cfg.Peers) > 0 {
 		if err := k.nl.ConfigureDevice(k.name, cfg); err != nil {
-			return err
+			// One peer the kernel refuses must not keep every other change
+			// from applying (finding #30: removals of revoked peers stopped
+			// there). Apply them one by one and go on.
+			firstErr = err
+			for _, pc := range cfg.Peers {
+				if err := k.nl.ConfigureDevice(k.name, netlink.DeviceConfig{Peers: []netlink.PeerConfig{pc}}); err != nil && k.log != nil {
+					k.log.Warn("configure peer", "peer", wireguard.PublicKey(pc.PublicKey).String(), "remove", pc.Remove, "err", err)
+				}
+			}
 		}
 	}
 	k.fmu.Lock()
-	for p := range want {
+	for _, p := range want {
 		k.sources[p] = true
 	}
 	k.fmu.Unlock()
+	if err := k.SetMeshRanges(want); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+// SetMeshRanges adds routes to the WireGuard interface; the kernel refuses
+// packets to an address no peer has (ENOKEY).
+func (k *kernel) SetMeshRanges(ranges []netip.Prefix) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	for p := range want {
-		if !k.routes[p] {
-			if err := k.net.addRoute(k.name, p); err != nil {
-				return err
-			}
-			k.routes[p] = true
-		}
-	}
-	for p := range k.routes {
-		if !want[p] {
-			k.net.delRoute(k.name, p)
-			delete(k.routes, p)
-		}
-	}
-	return nil
+	return addRoutes(k.net, k.name, k.routes, ranges)
 }
 
 // SetPSK updates only this peer's PSK; the kernel uses it from the next

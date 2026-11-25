@@ -97,6 +97,7 @@ func enroll(args []string) error {
 	name := fs.String("name", "", "relay name (e.g. aws)")
 	dir := fs.String("state", envOr("RELAY_STATE", state.DefaultDir), "state directory")
 	ca := fs.String("ca", "", "extra CA file (PEM) for the control host's TLS certificate")
+	fingerprint := fs.String("fingerprint", "", "enroll only with the coordinator that has this fingerprint")
 	fs.Parse(args)
 	if *server == "" || *name == "" {
 		return errors.New("enroll needs --server and --name")
@@ -146,11 +147,12 @@ func enroll(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := api.CheckShownFingerprint(resp.Fingerprint, *fingerprint); err != nil {
+		return err
+	}
 	fmt.Printf("To approve relay %q, open\n\n    %s\n\nand enter the code  %s  (expires %s).\nWaiting for approval...\n",
 		*name, resp.VerificationURL, resp.UserCode, resp.ExpiresAt.Local().Format(time.Kitchen))
-	if resp.Fingerprint != "" {
-		fmt.Printf("The approval page must show the same coordinator fingerprint:  %s\n", resp.Fingerprint)
-	}
+	fmt.Printf("The approval page must show the same coordinator fingerprint:  %s\n", resp.Fingerprint)
 	pctx, cancel := context.WithDeadline(ctx, resp.ExpiresAt)
 	defer cancel()
 	res, err := c.PollEnroll(pctx, resp.DeviceCode, time.Duration(max(resp.Interval, 1))*time.Second)
@@ -302,6 +304,9 @@ func runServe(parent context.Context, args []string) error {
 		id = nid
 		current.Store(c)
 		r.SetCertificate(c)
+		// The coordinator now accepts only the new certificate: leave the
+		// connection opened with the old one.
+		client.Reconnect()
 		log.Info("relay certificate renewed", "not_after", c.Leaf.NotAfter)
 		return nil
 	}
@@ -321,6 +326,13 @@ func runServe(parent context.Context, args []string) error {
 			if rerr := doRenew(ctx); rerr != nil {
 				return nil, fmt.Errorf("%v; renewal: %v", err, rerr)
 			}
+			resp, err = client.RelaySync(ctx, req)
+		}
+		if errors.As(err, &he) && he.Status == 401 {
+			// Refused: the connection may have been opened with a
+			// certificate since replaced (a renewal by an earlier process,
+			// or one whose answer was lost). Once more on a new one.
+			client.Reconnect()
 			resp, err = client.RelaySync(ctx, req)
 		}
 		if errors.Is(err, coordclient.ErrUnchanged) {

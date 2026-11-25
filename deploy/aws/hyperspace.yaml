@@ -639,6 +639,11 @@ Resources:
   # Limits: one admin can still switch all of this off. Turning off the trail, a rule or the
   # topic is itself alerted below, but only an SCP or a separate logging account makes that
   # tamper-proof. IAM events exist only in us-east-1 (AlertIamChange).
+  # Each target rewrites the event into a few readable lines (InputTransformer): what was
+  # called, on what, by whom, MFA or not, from where, when, the error code. Only structured
+  # fields are used: EventBridge doesn't escape what it inserts, so free text (errorMessage,
+  # userAgent) could break the message, and a broken message is an alert that never
+  # arrives. The full record is in CloudTrail under the event id. Missing fields stay empty.
   AlertInstanceConnect:
     Type: AWS::Events::Rule
     Properties:
@@ -649,7 +654,22 @@ Resources:
         detail-type: [AWS API Call via CloudTrail]
         detail:
           eventName: [SendSSHPublicKey, OpenTunnel, SendSerialConsoleSSHPublicKey]
-      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceId, b: $.detail.requestParameters.instanceOSUser }
+            InputTemplate: |
+              "hyperspace alert: SSH access to an instance was opened (Instance Connect or serial console)"
+              "What:  <name> (<src>)"
+              "On:    instance <a>, OS user <b>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
 
   AlertKekRead:
     Type: AWS::Events::Rule
@@ -687,7 +707,22 @@ Resources:
                 arn: [!Ref KekSecret]
             - responseElements:
                 aRN: [!Ref KekSecret]
-      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.secretId }
+            InputTemplate: |
+              "hyperspace alert: the KEK secret was read or changed"
+              "What:  <name> (<src>)"
+              "On:    secret <a>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
 
   AlertBackupRead:
     Type: AWS::Events::Rule
@@ -701,7 +736,22 @@ Resources:
           eventName: [GetObject]
           requestParameters:
             bucketName: [!Ref BackupBucket]
-      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.bucketName, b: $.detail.requestParameters.key }
+            InputTemplate: |
+              "hyperspace alert: a coordinator backup was read"
+              "What:  <name> (<src>)"
+              "On:    s3://<a>/<b>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
 
   AlertBucketChange:
     Type: AWS::Events::Rule
@@ -725,7 +775,22 @@ Resources:
             - DeleteBucket
           requestParameters:
             bucketName: [!Ref BackupBucket, !Ref TrailBucket]
-      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.bucketName }
+            InputTemplate: |
+              "hyperspace alert: the backup or audit bucket's settings were changed"
+              "What:  <name> (<src>)"
+              "On:    bucket <a>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
 
   AlertReleaseSign:
     Type: AWS::Events::Rule
@@ -752,7 +817,22 @@ Resources:
               - !GetAtt ReleaseKeyMLDSA.Arn
               - !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:${ReleaseKeyEd25519Alias}"
               - !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:${ReleaseKeyMLDSAAlias}"
-      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.keyId }
+            InputTemplate: |
+              "hyperspace alert: a release signing key was used or changed"
+              "What:  <name> (<src>)"
+              "On:    key <a>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
 
   AlertInstanceTamper:
     Type: AWS::Events::Rule
@@ -788,7 +868,22 @@ Resources:
             - EnableSerialConsoleAccess
             - AssociateAddress
             - DisassociateAddress
-      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceId, b: $.detail.requestParameters.volumeId, c: $.detail.requestParameters.allocationId }
+            InputTemplate: |
+              "hyperspace alert: an instance's disk, attributes, profile, serial console or address was changed (is it the coordinator?)"
+              "What:  <name> (<src>)"
+              "On:    instance <a> volume <b> address <c>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
 
   AlertSsm:
     Type: AWS::Events::Rule
@@ -819,7 +914,22 @@ Resources:
               requestParameters:
                 target: [!Ref Instance]
             - eventName: [ResumeSession, StartAutomationExecution, CreateAssociation, CreateAssociationBatch, UpdateAssociation]
-      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceIds, b: $.detail.requestParameters.target, c: $.detail.requestParameters.documentName }
+            InputTemplate: |
+              "hyperspace alert: Systems Manager was used on the coordinator"
+              "What:  <name> (<src>)"
+              "On:    instances <a> <b>, document <c>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
 
   AlertAuditTamper:
     Type: AWS::Events::Rule
@@ -832,7 +942,22 @@ Resources:
         detail:
           eventSource: [cloudtrail.amazonaws.com]
           eventName: [StopLogging, DeleteTrail, UpdateTrail, PutEventSelectors]
-      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.name }
+            InputTemplate: |
+              "hyperspace alert: CloudTrail logging was stopped or changed (these alerts depend on it)"
+              "What:  <name> (<src>)"
+              "On:    trail <a>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
 
   AlertRuleTamper:
     Type: AWS::Events::Rule
@@ -851,7 +976,22 @@ Resources:
                 name: [{ prefix: !Sub "${AWS::StackName}-Alert" }]
             - requestParameters:
                 rule: [{ prefix: !Sub "${AWS::StackName}-Alert" }]
-      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.name, b: $.detail.requestParameters.rule }
+            InputTemplate: |
+              "hyperspace alert: an alert rule was changed, disabled or deleted (a stack update does this too)"
+              "What:  <name> (<src>)"
+              "On:    rule <a><b>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
 
   AlertTopicTamper:
     Type: AWS::Events::Rule
@@ -874,7 +1014,22 @@ Resources:
                 topicArn: [!Ref AlertTopic]
             - requestParameters:
                 subscriptionArn: [{ prefix: !Sub "${AlertTopic}:" }]
-      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.topicArn, b: $.detail.requestParameters.subscriptionArn }
+            InputTemplate: |
+              "hyperspace alert: the alert topic, its policy or a subscription was changed"
+              "What:  <name> (<src>)"
+              "On:    <a> <b>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
 
   AlertIamChange:
     Type: AWS::Events::Rule
@@ -893,7 +1048,22 @@ Resources:
         detail:
           eventSource: [iam.amazonaws.com]
           readOnly: [false]
-      Targets: [{ Id: sns, Arn: !Ref AlertTopic }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.roleName, b: $.detail.requestParameters.userName, c: $.detail.requestParameters.policyArn }
+            InputTemplate: |
+              "hyperspace alert: an IAM change was made in this account"
+              "What:  <name> (<src>)"
+              "On:    role <a> user <b> policy <c>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
 
 Outputs:
   EipAllocation:

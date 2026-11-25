@@ -19,7 +19,6 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/policy"
-	"github.com/team-mirae/subspace/core/release"
 	"github.com/team-mirae/subspace/core/sshcert"
 	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/db"
@@ -181,7 +180,11 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 	reqID := randID()
 	fqdn := c.FQDN(dst, dstT)
 	ds, haveState := c.state(dst.ID)
-	certPrincipals := sshPrincipalsFor(req.Principal, fqdn, ds, haveState)
+	// login@fqdn only: no host but the target accepts it. (Until v0.5.6 a
+	// target that looked old, by its own report or by not having synced
+	// since a restart, also got the plain login, which every such host in
+	// the tranche accepted: finding #31.)
+	certPrincipals := []string{sshcert.TargetPrincipal(req.Principal, fqdn)}
 	ext := sshcert.DefaultUserExtensions()
 	if slices.Contains(grant.Forwarding, req.Principal) {
 		ext = sshcert.ForwardingExtensions()
@@ -229,28 +232,6 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		resp.Port = ds.SSHPort
 	}
 	writeJSON(w, http.StatusOK, resp)
-}
-
-// SSHBoundSince is the first client release whose sshds accept only
-// target-bound principals (login@fqdn, see sshcert.TargetPrincipal).
-const SSHBoundSince = "v0.3.0"
-
-// sshPrincipalsFor returns the principals of a user certificate for login
-// on the node named fqdn: login@fqdn, which only that node's sshd accepts.
-// Targets that may still expect the plain login also get it (compatibility,
-// to be removed once no such clients remain): a client release before
-// SSHBoundSince (its managed sshd matches the login name), a node whose
-// version the coordinator doesn't know yet (no sync since a restart), and a
-// node whose system sshd, used when no managed sshd runs, was set up by an
-// older `subspace ssh setup-host`. A plain-login certificate is accepted by
-// every such legacy host in the tranche; target-bound hosts refuse it.
-func sshPrincipalsFor(login, fqdn string, ds nodeState, known bool) []string {
-	p := []string{sshcert.TargetPrincipal(login, fqdn)}
-	newClient := ds.Version == "dev" || release.Compare(ds.Version, SSHBoundSince) >= 0
-	if !known || !newClient || ds.SSHPort == 0 && ds.SSHHostLegacy {
-		p = append(p, login)
-	}
-	return p
 }
 
 // sourceAddress is the source-address critical option for certificates

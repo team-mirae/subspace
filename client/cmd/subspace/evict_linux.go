@@ -110,3 +110,14 @@ func parentPID(pid int) (int, error) {
 	}
 	return strconv.Atoi(f[1])
 }
+
+// procIdentity tells one process from any other that has or will have its
+// pid: the command name and the time the process started (in clock ticks
+// since boot), from /proc/<pid>/stat.
+func procIdentity(pid int) (string, error) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return "", err
+	}
+	return parseProcIdentity(string(b))
+}

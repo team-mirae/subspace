@@ -3,9 +3,11 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -13,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -43,6 +46,14 @@ func cmdCert(args []string) error {
 	if name == "" {
 		return errors.New("usage: subspace cert issue <name>")
 	}
+	if name != filepath.Base(name) || strings.HasPrefix(name, ".") {
+		return fmt.Errorf("%q is not a service name", name)
+	}
+	// Before anything is issued: this runs as root, and the key must not
+	// land where another user can get at it or put something in its way.
+	if err := checkOutDir(*out, invokingUID()); err != nil {
+		return err
+	}
 	resp, err := daemon.Call(*socket, daemon.Request{Cmd: "cert", Name: name})
 	if err != nil {
 		return err
@@ -51,13 +62,89 @@ func cmdCert(args []string) error {
 		return errors.New(resp.Error)
 	}
 	crt, key := filepath.Join(*out, name+".crt"), filepath.Join(*out, name+".key")
-	if err := os.WriteFile(key, resp.KeyPEM, 0o600); err != nil {
+	if err := replaceWith(key, bytes.NewReader(resp.KeyPEM), 0o600); err != nil {
 		return err
 	}
-	if err := os.WriteFile(crt, resp.CertPEM, 0o644); err != nil {
+	if err := replaceWith(crt, bytes.NewReader(resp.CertPEM), 0o644); err != nil {
 		return err
 	}
-	fmt.Printf("Issued %s (valid 7 days; run again to renew):\n  %s\n  %s\nClients trust it after `subspace trust install`.\n", resp.Name, crt, key)
+	fmt.Printf("Issued %s (valid 7 days; run again to renew):\n  %s\n  %s\nClients trust it after `subspace trust install`.\n", clean(resp.Name), crt, key)
+	return nil
+}
+
+// invokingUID is the user this command acts for: under sudo, the one who
+// called it.
+func invokingUID() int {
+	if os.Geteuid() == 0 {
+		if uid, err := strconv.Atoi(os.Getenv("SUDO_UID")); err == nil && uid > 0 {
+			return uid
+		}
+	}
+	return os.Getuid()
+}
+
+// checkOutDir refuses a directory for a private key that other users can
+// write to: there they could replace or remove what is written, and it is
+// where a file or link planted under the key's name would have been
+// (finding #54: `sudo subspace cert issue` wrote into whatever was at
+// ./<name>.key, a world-readable file or a link to anywhere). The calling
+// user's own directory is fine whatever its mode: who may write there is
+// their decision. A shared directory such as /tmp is not.
+func checkOutDir(dir string, invoker int) error {
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	if fi.Mode().Perm()&0o022 == 0 {
+		return nil
+	}
+	if owner, ok := fileOwner(fi); ok && invoker != 0 && owner == invoker {
+		return nil
+	}
+	return fmt.Errorf("%s can be written by other users: not putting a private key there (use --out with a directory that only you can write)", dir)
+}
+
+// syncFile makes a file's contents, or a directory's entries, durable
+// (tests record its calls).
+var syncFile = (*os.File).Sync
+
+// replaceWith puts what src holds at target, with the given mode, without
+// ever writing into or through what is at target now: the contents go to a
+// new file beside it (created exclusively, so a file or link someone put
+// in the way is neither written nor followed), are synced, and the file is
+// renamed over target; then the directory is synced, so that a crash
+// leaves the old file or the complete new one, never an empty one
+// (findings #54, #76).
+func replaceWith(target string, src io.Reader, mode os.FileMode) error {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(target)+".new-*")
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(tmp, src)
+	if err == nil {
+		err = tmp.Chmod(mode)
+	}
+	if err == nil {
+		err = syncFile(tmp)
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), target)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		syncFile(d) // best effort: not every file system syncs directories
+		d.Close()
+	}
 	return nil
 }
 
@@ -83,14 +170,14 @@ func cmdTrust(args []string) error {
 		if err := oshook.InstallTrust(resp.CertPEM); err != nil {
 			return err
 		}
-		fmt.Printf("Trusted %q system-wide. It is name-constrained: it can only vouch for mesh names.\n", resp.Name)
+		fmt.Printf("Trusted %q system-wide for TLS. It is name-constrained: it can only vouch for mesh names.\n", clean(resp.Name))
 		fmt.Println("Apps with their own trust stores (Firefox, Node.js, Java) are not changed; see `subspace doctor`.")
 		return nil
 	}
 	if err := oshook.RemoveTrust(resp.CertPEM, resp.Name); err != nil {
 		return err
 	}
-	fmt.Printf("Removed %q from the system trust store.\n", resp.Name)
+	fmt.Printf("Removed %q from the system trust store.\n", clean(resp.Name))
 	return nil
 }
 
@@ -99,12 +186,14 @@ func cmdDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
 	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
 	fs.Parse(args)
-	ok := func(f string, a ...any) { fmt.Printf("  ok    "+f+"\n", a...) }
-	warn := func(f string, a ...any) { fmt.Printf("  WARN  "+f+"\n", a...) }
-	bad := func(f string, a ...any) { fmt.Printf("  FAIL  "+f+"\n", a...) }
+	// Each line is cleaned whole: its arguments are errors and names from
+	// the daemon, relays and the coordinator.
+	ok := func(f string, a ...any) { fmt.Println(clean(fmt.Sprintf("  ok    "+f, a...))) }
+	warn := func(f string, a ...any) { fmt.Println(clean(fmt.Sprintf("  WARN  "+f, a...))) }
+	bad := func(f string, a ...any) { fmt.Println(clean(fmt.Sprintf("  FAIL  "+f, a...))) }
 
 	d := oshook.DetectDistro()
-	fmt.Printf("subspace %s on %s (%s/%s)\n\n", core.Version, d.Pretty, runtime.GOOS, runtime.GOARCH)
+	fmt.Printf("subspace %s on %s (%s/%s)\n\n", core.Version, clean(d.Pretty), runtime.GOOS, runtime.GOARCH)
 
 	fmt.Println("daemon")
 	st, err := call(*socket, daemon.Request{Cmd: "status"})
@@ -202,7 +291,7 @@ func cmdDoctor(args []string) error {
 			c.Close()
 		}
 		for _, fw := range []string{"ufw", "firewalld"} {
-			if exec.Command("systemctl", "is-active", "--quiet", fw).Run() == nil {
+			if exec.Command(oshook.SystemTool("systemctl"), "is-active", "--quiet", fw).Run() == nil {
 				warn("%s is active: allow UDP 41820-41821 and the subspace0 interface", fw)
 			}
 		}
@@ -218,7 +307,7 @@ func cmdDoctor(args []string) error {
 		case d.Is("fedora") || d.Is("rhel") || d.ID == "amzn":
 			trustTool = "update-ca-trust"
 		}
-		if _, err := exec.LookPath(trustTool); err != nil {
+		if !oshook.HasSystemTool(trustTool) {
 			warn("%s not found: subspace trust install won't work", trustTool)
 		} else {
 			ok("trust store tool: %s", trustTool)

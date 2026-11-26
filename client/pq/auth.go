@@ -165,8 +165,8 @@ func (m *Manager) initKey(peer wireguard.PublicKey) []byte {
 
 // reindex rebuilds what openInit reads without the lock: every peer's MAC
 // key, and the peers expected at each source address (their endpoints from
-// the map, and where each last reached us). m.mu is held. Both are made
-// anew, never changed in place.
+// the map, where each last answered directly, and its relay address).
+// m.mu is held. Both are made anew, never changed in place.
 func (m *Manager) reindex() {
 	auth := make([]authKey, 0, len(m.peers))
 	known := map[netip.Addr][]authKey{}
@@ -192,7 +192,8 @@ func (m *Manager) reindex() {
 		for _, e := range st.Endpoints {
 			note(e)
 		}
-		note(st.lastFrom)
+		note(st.lastDirect)
+		note(st.viaRelay)
 	}
 	m.auth, m.known = auth, known
 }

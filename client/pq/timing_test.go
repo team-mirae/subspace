@@ -51,6 +51,10 @@ func newSim(t *testing.T) *sim {
 	mk := func(addr string) *simNode {
 		n := &simNode{base: base, q: &outq{}, addr: netip.MustParseAddrPort(addr)}
 		n.m, n.st, n.sink = manager(t, n.now)
+		// The simulation moves the clock and runs the timer pass itself.
+		n.m.mu.Lock()
+		n.m.manual = true
+		n.m.mu.Unlock()
 		n.m.SetVia(n.q.via)
 		return n
 	}

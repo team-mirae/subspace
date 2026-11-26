@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package pq
+
+import (
+	"bytes"
+	"crypto/ecdh"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/binary"
+	"net/netip"
+	"sync"
+	"time"
+
+	"github.com/team-mirae/subspace/core/wireguard"
+)
+
+// Authenticated Init framing: TypeInitAuth | timestamp (8, unix ns) |
+// MAC (16) | a v2 Init. MAC = HMAC-SHA256(K, sender WG key | timestamp |
+// Init)[:16], K = HKDF(X25519(our WG key, peer WG key), both keys sorted).
+const (
+	TypeInitAuth  = 7
+	initAuthExtra = 1 + 8 + 16
+	maxInitSkew   = 2 * time.Minute
+)
+
+// Finding who sent an Init means trying one HMAC over the whole 2.3 kB
+// message per peer. An Init from an address a peer is expected at is tried
+// against that peer first, which costs one or two; the scan over every
+// peer, for an Init from anywhere else, has a budget (findings #45).
+const (
+	// trialsPerSource and trialBurst: scans per second for one source (an
+	// IPv4 address, an IPv6 /64, or a peer's relay address).
+	trialsPerSource = 4
+	trialBurst      = 8
+	// trialsTotal and trialTotalBurst: scans per second in all. Sources can
+	// be forged, so this is what bounds the CPU: at 500 peers a scan is
+	// about half a millisecond.
+	trialsTotal     = 32
+	trialTotalBurst = 64
+	maxTrialSources = 1024
+	// maxKnownPerSource is how many peers are remembered per address (peers
+	// behind one NAT); the rest are found by the scan.
+	maxKnownPerSource = 8
+	// skewLogEvery: how often a peer's wrong clock is reported.
+	skewLogEvery = time.Hour
+)
+
+// authKey is one peer's Init MAC key.
+type authKey struct {
+	wg  wireguard.PublicKey
+	key []byte
+}
+
+// bucket is a token bucket.
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+// take takes one token from a bucket refilled at rate per second up to
+// burst, and reports whether there was one.
+func (b *bucket) take(now time.Time, rate, burst float64) bool {
+	if b.last.IsZero() {
+		b.tokens = burst
+	} else if d := now.Sub(b.last); d > 0 {
+		b.tokens = min(burst, b.tokens+d.Seconds()*rate)
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// full reports whether the bucket would be full at now: nothing was taken
+// from it for a while, so forgetting it changes nothing.
+func (b *bucket) full(now time.Time, rate, burst float64) bool {
+	return b.tokens+now.Sub(b.last).Seconds()*rate >= burst
+}
+
+// trialBudget bounds the scans over every peer's key.
+type trialBudget struct {
+	mu      sync.Mutex
+	total   bucket
+	sources map[netip.Addr]*bucket
+	swept   time.Time
+}
+
+func (t *trialBudget) allow(src netip.Addr, now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.sources == nil {
+		t.sources = map[netip.Addr]*bucket{}
+	}
+	b := t.sources[src]
+	if b == nil {
+		if len(t.sources) >= maxTrialSources {
+			// Forget the sources that have been quiet; under a flood from
+			// forged addresses there are none, and new ones wait.
+			if now.Sub(t.swept) < time.Second {
+				return false
+			}
+			t.swept = now
+			for a, x := range t.sources {
+				if x.full(now, trialsPerSource, trialBurst) {
+					delete(t.sources, a)
+				}
+			}
+			if len(t.sources) >= maxTrialSources {
+				return false
+			}
+		}
+		b = &bucket{}
+		t.sources[src] = b
+	}
+	// The source's own budget first: one host must not use up everyone's.
+	return b.take(now, trialsPerSource, trialBurst) && t.total.take(now, trialsTotal, trialTotalBurst)
+}
+
+// SetIdentity gives the manager this node's WireGuard private key, used
+// to authenticate Inits (findings #25). Call before SetPeers.
+func (m *Manager) SetIdentity(priv wireguard.PrivateKey) error {
+	k, err := ecdh.X25519().NewPrivateKey(priv[:])
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.wgPriv = k
+	for wg, st := range m.peers {
+		st.authKey = m.initKey(wg)
+	}
+	m.reindex()
+	m.schedule()
+	m.mu.Unlock()
+	return nil
+}
+
+// initKey derives the Init MAC key for a peer (m.mu held or during setup).
+func (m *Manager) initKey(peer wireguard.PublicKey) []byte {
+	if m.wgPriv == nil {
+		return nil
+	}
+	pub, err := ecdh.X25519().NewPublicKey(peer[:])
+	if err != nil {
+		return nil
+	}
+	ss, err := m.wgPriv.ECDH(pub)
+	if err != nil {
+		return nil
+	}
+	a, b := m.static.WG[:], peer[:]
+	if bytes.Compare(a, b) > 0 {
+		a, b = b, a
+	}
+	k, err := hkdf.Key(sha256.New, ss, append(append([]byte{}, a...), b...), "subspace-pq-init-auth", 32)
+	clear(ss)
+	if err != nil {
+		return nil
+	}
+	return k
+}
+
+// reindex rebuilds what openInit reads without the lock: every peer's MAC
+// key, and the peers expected at each source address (their endpoints from
+// the map, where each last answered directly, and its relay address).
+// m.mu is held. Both are made anew, never changed in place.
+func (m *Manager) reindex() {
+	auth := make([]authKey, 0, len(m.peers))
+	known := map[netip.Addr][]authKey{}
+	for wg, st := range m.peers {
+		if st.authKey == nil {
+			continue
+		}
+		k := authKey{wg, st.authKey}
+		auth = append(auth, k)
+		note := func(a netip.AddrPort) {
+			if !a.IsValid() {
+				return
+			}
+			// An endpoint is listed as it is and as a source would count:
+			// a relay's virtual address is matched whole, any other IPv6
+			// address by its /64.
+			for _, src := range [...]netip.Addr{a.Addr().Unmap(), sourceOf(a, false)} {
+				if l := known[src]; len(l) < maxKnownPerSource && (len(l) == 0 || l[len(l)-1].wg != wg) {
+					known[src] = append(l, k)
+				}
+			}
+		}
+		for _, e := range st.Endpoints {
+			note(e)
+		}
+		note(st.lastDirect)
+		note(st.viaRelay)
+	}
+	m.auth, m.known = auth, known
+}
+
+func initMAC(key []byte, sender wireguard.PublicKey, ts []byte, init []byte) []byte {
+	h := hmac.New(sha256.New, key)
+	h.Write(sender[:])
+	h.Write(ts)
+	h.Write(init)
+	return h.Sum(nil)[:16]
+}
+
+// sealInit wraps a v2 Init for peer.
+func (m *Manager) sealInit(key []byte, init []byte) []byte {
+	ts := binary.BigEndian.AppendUint64(nil, uint64(m.now().UnixNano()))
+	out := make([]byte, 0, initAuthExtra+len(init))
+	out = append(out, TypeInitAuth)
+	out = append(out, ts...)
+	out = append(out, initMAC(key, m.static.WG, ts, init)...)
+	return append(out, init...)
+}
+
+// opened is what openInit found.
+type opened struct {
+	peer  wireguard.PublicKey
+	inner []byte // the v2 Init, if it is to be answered
+	// dup: another copy of the Init last accepted from the peer (the
+	// initiator sends one per candidate path: relay and direct addresses).
+	// The caller answers that copy on its own path with the response it
+	// already made, so the exchange completes over whichever path works
+	// both ways.
+	dup bool
+}
+
+// openInit finds which peer sent an authenticated Init (a MAC per peer
+// tried, before any ML-KEM work), checks its timestamp against our clock
+// and against replays, and returns the inner v2 Init.
+func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool) (opened, bool) {
+	if len(msg) <= initAuthExtra || msg[0] != TypeInitAuth {
+		return opened{}, false
+	}
+	ts, mac, inner := msg[1:9], msg[9:25], msg[25:]
+	src := sourceOf(from, relayed)
+	m.mu.Lock()
+	known, all := m.known[src], m.auth
+	m.mu.Unlock()
+
+	// The MACs are computed without the manager's lock: under a flood of
+	// junk the timer and the other handlers must not wait for them.
+	var who wireguard.PublicKey
+	found := false
+	for _, k := range known {
+		if hmac.Equal(initMAC(k.key, k.wg, ts, inner), mac) {
+			who, found = k.wg, true
+			break
+		}
+	}
+	if !found {
+		if !m.trials.allow(src, m.now()) {
+			return opened{}, false
+		}
+		for _, k := range all {
+			if hmac.Equal(initMAC(k.key, k.wg, ts, inner), mac) {
+				who, found = k.wg, true
+				break
+			}
+		}
+	}
+	if !found {
+		return opened{}, false
+	}
+
+	t := int64(binary.BigEndian.Uint64(ts))
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.peers[who]
+	if p == nil {
+		return opened{}, false // removed meanwhile
+	}
+	if d := now.Sub(time.Unix(0, t)); d > maxInitSkew || d < -maxInitSkew {
+		// The message is the peer's own, and its time isn't ours: with the
+		// two clocks more than two minutes apart no exchange can succeed,
+		// and until this line nothing said why (findings #126). Not for a
+		// message no newer than one we took: that is an old one sent again
+		// by whoever recorded it, and says nothing of the peer's clock. And
+		// not more than once an hour.
+		if t > p.lastTS && (p.skewLogged.IsZero() || m.since(now, p.skewLogged) >= skewLogEvery) {
+			p.skewLogged = now
+			off := d.Round(time.Second).String() + " behind this node's"
+			if d < 0 {
+				off = (-d).Round(time.Second).String() + " ahead of this node's"
+			}
+			m.log.Warn("PQ exchange refused: the peer's clock and this node's are more than 2 minutes apart (or an old message was sent again); no PSK with this peer until the clocks agree",
+				"peer", who.String(), "peer_clock", off)
+		}
+		return opened{}, false
+	}
+	// Another copy of the Init we took last, while the exchange it started
+	// can still complete. After that it is a replay like any other: it used
+	// to count as a copy for as long as the peer sent no newer Init, which
+	// for a peer that never starts the exchange is for ever.
+	if t == p.lastTS && hmac.Equal(mac, p.lastMAC) && m.since(now, p.lastInit) < confirmTTL {
+		return opened{peer: who, dup: true}, true
+	}
+	if t <= p.lastTS || m.since(now, p.lastInit) < minInitInterval {
+		return opened{}, false // replay, or more than one per second
+	}
+	p.lastTS, p.lastInit, p.lastMAC = t, now, append([]byte(nil), mac...)
+	p.lastResp, p.dupFrom, p.respTo = nil, nil, nil
+	return opened{peer: who, inner: inner}, true
+}

@@ -145,12 +145,12 @@ func TestSilentFallbacksAreRacedThenProbed(t *testing.T) {
 	s.SetFallback(addrs)
 	s.SetUpstreams([]netip.AddrPort{own.addr})
 
-	// The first lookup: all four asked within three delays, then the
-	// system's own. In sequence it took four timeouts.
+	// The first lookup: all four asked within three delays, and the list
+	// gets one timeout in all; then the system's own. In sequence it took
+	// four timeouts.
 	got, _, took := ask(t, s, "www.example.org")
-	raced := 3*fast.raceDelay + fast.fallbackTimeout
-	if got != "192.0.2.53" || took < fast.fallbackTimeout || took > raced+250*time.Millisecond {
-		t.Fatalf("first lookup: %q after %v (raced: about %v; in sequence: %v)", got, took, raced, 4*fast.fallbackTimeout)
+	if got != "192.0.2.53" || took < fast.fallbackTimeout || took > fast.fallbackTimeout+250*time.Millisecond {
+		t.Fatalf("first lookup: %q after %v (raced: about %v; in sequence: %v)", got, took, fast.fallbackTimeout, 4*fast.fallbackTimeout)
 	}
 	for i, r := range fb {
 		if r.hits.Load() == 0 {

@@ -77,9 +77,11 @@ const TTL = 30
 
 // How resolvers are asked. The resolvers of a list are raced, not queued:
 // the next one is asked as well when the one before has failed or has not
-// answered within raceDelay. In sequence, with each given its whole
-// timeout, a network that drops queries to four public resolvers made a
-// lookup take six seconds (P9).
+// answered within raceDelay, and the list as a whole gets its timeout
+// (fallbackTimeout, ownTimeout), counted from the first question. In
+// sequence, with each resolver given the timeout for itself, a network
+// that drops queries to four public resolvers made a lookup take six
+// seconds (P9); it now takes one and a half, once.
 const (
 	raceDelay       = 250 * time.Millisecond
 	fallbackTimeout = 1500 * time.Millisecond
@@ -596,9 +598,10 @@ func (s *Server) unwell(u netip.AddrPort) *health {
 	return h
 }
 
-// silent pauses a resolver that was given its whole timeout and didn't
-// answer, or couldn't be reached at all, and probes it at once: a resolver
-// that only took too long over one name is back with the probe's answer.
+// silent pauses a resolver that didn't answer in the time it had, or
+// couldn't be reached at all, and probes it at once: a resolver that only
+// took too long over one name, or was asked late, is back with the probe's
+// answer.
 func (s *Server) silent(u netip.AddrPort) {
 	s.hmu.Lock()
 	h := s.unwell(u)
@@ -652,10 +655,11 @@ func (s *Server) probe(u netip.AddrPort) {
 // race asks ups in order and returns the first usable answer (ok). The
 // next resolver is asked as soon as the one before has failed, or when it
 // has not answered within raceDelay; all that were asked stay in the race
-// until their own timeout. An answer of SERVFAIL or REFUSED counts as a
-// failure (the next resolver may do better) but is returned if nothing
-// better comes. What each resolver did is remembered (answered, silent,
-// slow) for the queries that follow.
+// until timeout, which the list gets as a whole from the first question (a
+// resolver asked later has what is left of it). An answer of SERVFAIL or
+// REFUSED counts as a failure (the next resolver may do better) but is
+// returned if nothing better comes. What each resolver did is remembered
+// (answered, silent, slow) for the queries that follow.
 func (s *Server) race(pkt []byte, ups []netip.AddrPort, timeout time.Duration, tcp bool) (resp []byte, ok bool) {
 	if len(ups) == 0 {
 		return nil, false
@@ -670,11 +674,13 @@ func (s *Server) race(pkt []byte, ups []netip.AddrPort, timeout time.Duration, t
 	asked := make([]time.Time, len(ups))
 	done := make([]bool, len(ups))
 	next, pending := 0, 0
+	deadline := time.Now().Add(timeout)
 	ask := func() {
 		i := next
 		next, pending = next+1, pending+1
 		asked[i] = time.Now()
-		go func() { results <- result{i, exchange(ctx, pkt, ups[i], timeout, tcp)} }()
+		left := deadline.Sub(asked[i])
+		go func() { results <- result{i, exchange(ctx, pkt, ups[i], left, tcp)} }()
 	}
 	ask()
 	timer := time.NewTimer(s.raceDelay)
@@ -701,12 +707,12 @@ func (s *Server) race(pkt []byte, ups []netip.AddrPort, timeout time.Duration, t
 				s.silent(ups[res.i])
 			}
 			// This one is out: the next needn't wait for the delay.
-			if next < len(ups) {
+			if next < len(ups) && time.Now().Before(deadline) {
 				ask()
 				timer.Reset(s.raceDelay)
 			}
 		case <-timer.C:
-			if next < len(ups) {
+			if next < len(ups) && time.Now().Before(deadline) {
 				ask()
 				timer.Reset(s.raceDelay)
 			}

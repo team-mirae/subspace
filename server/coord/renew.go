@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -33,11 +34,19 @@ import (
 //   - The certificate a renewal was asked with stays good for every call
 //     until the new one is first used (and renewOverlap longer, for
 //     requests already on their way) or it expires. Asking again with it
-//     returns the certificate already issued.
+//     returns the certificate already issued, for as long as that one is
+//     the node's current one: never another, which would leave the node
+//     holding one that is neither current nor previous.
 //   - A node's current or previous certificate renews for model.RenewGrace
 //     after it expired, if the node is still there and active.
+//   - Any other certificate issued to the node that is on record and has
+//     not expired renews too. Nothing above should leave a node with one,
+//     but if something does, the node gets back in by itself.
 //   - For restoreAdoptFor after a restore from backup, a valid certificate
 //     newer than the one on record is adopted when its node renews with it.
+//   - A certificate that was retired (the node's owner, tranche or name
+//     changed, even if it has changed back since) is in every map as one to
+//     refuse: here it is good for getting the next one, and nothing else.
 //
 // Whoever presents any of these holds the node's identity key (TLS proves
 // it) and a certificate this CA issued to this node for that key: the
@@ -122,21 +131,33 @@ const (
 // on at renewal (after a restore).
 func (c *Coordinator) standing(r store.Reader, n *model.Node, an *authedNode, now time.Time) (s certStanding, adopt bool) {
 	serial := an.leaf.SerialNumber.Text(16)
+	// Peers, relays and gates are told to refuse a retired certificate, so
+	// a node must not go on as if it had a good one: it renews (finding
+	// #93: after a rename that was undone the certificate named the node as
+	// recorded again, so nothing made the node renew for days).
+	retired := onRecord(n.RevokedCerts, serial)
 	switch {
 	case serial == n.CertSerial:
-		if an.expired {
+		if an.expired || retired {
 			return certRenewOnly, false
 		}
 		return certCurrent, false
 	case n.PrevCertSerial != "" && serial == n.PrevCertSerial:
-		if !an.expired && now.Before(n.PrevCertUntil) {
+		if !an.expired && !retired && now.Before(n.PrevCertUntil) {
 			return certCurrent, false
 		}
+		return certRenewOnly, false
+	case !an.expired && onRecord(n.NodeCerts, serial):
 		return certRenewOnly, false
 	case c.adoptable(r, n, an, now):
 		return certRenewOnly, true
 	}
 	return certRefused, false
+}
+
+// onRecord reports whether a list of a node's certificates has serial.
+func onRecord(list []model.IssuedCert, serial string) bool {
+	return slices.ContainsFunc(list, func(c model.IssuedCert) bool { return c.Serial == serial })
 }
 
 // adoptable reports whether a certificate the record doesn't know may be
@@ -195,8 +216,7 @@ func (c *Coordinator) authNode(renewing bool, h http.HandlerFunc) http.HandlerFu
 			// The first call with a renewed certificate: the node has it,
 			// so the one before it has done its work.
 			if st == certCurrent && leaf.SerialNumber.Text(16) == n.CertSerial && n.PrevCertSerial != "" {
-				_, pending := store.Get(v, db.Renewals, n.ID)
-				firstUse = pending || n.PrevCertUntil.After(now.Add(renewOverlap))
+				firstUse = n.PrevCertUntil.After(now.Add(renewOverlap))
 			}
 			return nil
 		})
@@ -222,19 +242,16 @@ func nodeActor(an *authedNode) store.Actor {
 }
 
 // renewalUsed records that a node was seen with the certificate its last
-// renewal issued: the renewal is no longer repeated on request, and the
-// certificate before it stops authenticating after renewOverlap.
+// renewal issued: the certificate before it stops authenticating after
+// renewOverlap. (The renewal's answer is kept: a request with the old
+// certificate can still be on its way, or come from a state file of before,
+// and it gets the certificate the node has, not one that replaces it.)
 func (c *Coordinator) renewalUsed(an *authedNode) {
 	serial := an.leaf.SerialNumber.Text(16)
 	err := c.Store.Update(nodeActor(an), "node.renew.used", func(tx *store.Tx) error {
 		n, ok := store.Get(tx, db.Nodes, an.id.NodeID)
 		if !ok || n.CertSerial != serial {
 			return nil
-		}
-		if _, ok := store.Get(tx, db.Renewals, n.ID); ok {
-			if err := store.Delete(tx, db.Renewals, n.ID); err != nil {
-				return err
-			}
 		}
 		if end := c.Now().Add(renewOverlap); n.PrevCertUntil.After(end) {
 			n.PrevCertUntil = end
@@ -265,12 +282,12 @@ func (c *Coordinator) renewalStands(row *db.RenewalRow, n *model.Node, fqdn stri
 }
 
 // renewedAlready returns the answer to a renewal that was answered before:
-// the node asks with the certificate it asked with then, the certificate
-// issued then is still the current one, unexpired, and names the node as
-// the record does now.
+// the node asks with the certificate it asked with then, and the
+// certificate issued then is still the current one, unexpired, not retired,
+// and names the node as the record does now.
 func (c *Coordinator) renewedAlready(r store.Reader, n *model.Node, serial, fqdn string, now time.Time) *api.CertResponse {
 	row, ok := store.Get(r, db.Renewals, n.ID)
-	if !ok || row.From != serial || row.Serial != n.CertSerial || !now.Before(row.NotAfter) || !c.renewalStands(&row, n, fqdn) {
+	if !ok || row.From != serial || row.Serial != n.CertSerial || !now.Before(row.NotAfter) || onRecord(n.RevokedCerts, row.Serial) || !c.renewalStands(&row, n, fqdn) {
 		return nil
 	}
 	return &api.CertResponse{CertChain: row.Chain, NotAfter: row.NotAfter}
@@ -279,15 +296,16 @@ func (c *Coordinator) renewedAlready(r store.Reader, n *model.Node, serial, fqdn
 // handleRenew issues a fresh node certificate for the same identity key,
 // with the node's current owner, tranche and name. A certificate with more
 // than half its lifetime left is not renewed (429) unless the node's
-// identity or name changed: every renewal is a commit and a new map for
-// every peer. A renewal asked again with the same certificate, because its
-// answer never arrived, gets the certificate issued the first time.
+// identity or name changed, or the certificate was retired: every renewal
+// is a commit and a new map for every peer. A renewal asked again with the
+// same certificate, because its answer never arrived, gets the certificate
+// issued the first time.
 func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 	an := callerNode(r)
 	serial := an.leaf.SerialNumber.Text(16)
 	now := c.Now()
 	var fqdn string
-	var current, adopting bool
+	var current, retired, adopting bool
 	var again *api.CertResponse
 	c.Store.View(func(v *store.View) error {
 		n, t, ok := nodeAndTranche(v, an.id.NodeID)
@@ -295,7 +313,7 @@ func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		fqdn = c.FQDN(n, t)
-		current = serial == n.CertSerial
+		current, retired = serial == n.CertSerial, onRecord(n.RevokedCerts, serial)
 		_, adopting = c.standing(v, &n, an, now)
 		if nodeActive(v, &n, now) {
 			again = c.renewedAlready(v, &n, serial, fqdn, now)
@@ -307,7 +325,7 @@ func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sameName := len(an.leaf.DNSNames) == 1 && an.leaf.DNSNames[0] == fqdn
-	if due := an.leaf.NotAfter.Add(-ca.LeafLifetime / 2); an.strict && sameName && current && now.Before(due) {
+	if due := an.leaf.NotAfter.Add(-ca.LeafLifetime / 2); an.strict && sameName && current && !retired && now.Before(due) {
 		secs := int(due.Sub(now).Seconds()) + 1
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
 		apiErr(w, http.StatusTooManyRequests, fmt.Errorf("the node certificate is not due for renewal until %s", due.UTC().Format(time.RFC3339)))
@@ -344,6 +362,7 @@ func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 		}
 		strict := n.OwnerUserID == an.id.OwnerID && n.TrancheID == an.id.TrancheID
 		sameName := len(an.leaf.DNSNames) == 1 && an.leaf.DNSNames[0] == fqdn
+		retired := onRecord(n.RevokedCerts, serial)
 		n.PruneCerts(tx.Now())
 		if adopt {
 			// On record from here on, so it is revoked with the node's
@@ -375,17 +394,20 @@ func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 		// The certificate this was asked with is all the node holds until
 		// the answer has arrived and been saved: it stays good for every
 		// call until the new one is first used, or it expires. Not when it
-		// names an identity or a name the node no longer has, nor past its
-		// own end: then it is good for asking again, and nothing else.
+		// names an identity or a name the node no longer has, was retired,
+		// or is past its own end: then it is good for asking again, and
+		// nothing else.
 		n.PrevCertSerial, n.PrevCertNotAfter, n.PrevCertUntil = serial, an.leaf.NotAfter, time.Time{}
-		if strict && sameName && !an.expired {
+		if strict && sameName && !retired && !an.expired {
 			n.PrevCertUntil = an.leaf.NotAfter
 		}
 		n.CertSerial, n.CertNotAfter = leaf.SerialNumber.Text(16), leaf.NotAfter
 		n.NodeCerts = append(n.NodeCerts, model.IssuedCert{Serial: n.CertSerial, NotAfter: leaf.NotAfter})
 		resp = api.CertResponse{CertChain: chain, NotAfter: leaf.NotAfter}
-		// Kept until the node is seen with it: asked again, the node gets
-		// this chain. Renewals nobody collected go once they have expired.
+		// Kept while this is the node's current certificate: asked again
+		// with the one this was asked with, the node gets this chain. The
+		// node's next renewal replaces the row; those of nodes that never
+		// renewed again go once they have expired.
 		for _, row := range store.List(tx, db.Renewals) {
 			if row.NodeID != n.ID && !tx.Now().Before(row.NotAfter) {
 				if err := store.Delete(tx, db.Renewals, row.NodeID); err != nil {

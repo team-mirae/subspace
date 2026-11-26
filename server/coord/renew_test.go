@@ -140,18 +140,169 @@ func TestRenewAnswerLost(t *testing.T) {
 			t.Fatalf("%s: the new certificate: %d", n.name, code)
 		}
 		// The new one isn't due. The old one still renews, for a node that
-		// went back to it (a state file from before the renewal): that is a
-		// new certificate.
+		// went back to it (a state file from before the renewal), and gets
+		// the certificate the node has.
 		if _, code := w.renew(renewed); code != http.StatusTooManyRequests {
 			t.Fatalf("%s: renewing a certificate that isn't due: %d", n.name, code)
 		}
-		third, code := w.renew(n)
-		if code != http.StatusOK || serialOf(t, third.CertChain) == serialOf(t, first.CertChain) {
-			t.Fatalf("%s: renewing with the superseded certificate: %d", n.name, code)
+		back, code := w.renew(n)
+		if code != http.StatusOK || serialOf(t, back.CertChain) != serialOf(t, first.CertChain) {
+			t.Fatalf("%s: renewing with the superseded certificate: %d, the same certificate again: %v", n.name, code, code == http.StatusOK && serialOf(t, back.CertChain) == serialOf(t, first.CertChain))
 		}
-		if code := works(w, w.with(n, third)); code != http.StatusOK {
-			t.Fatalf("%s: the certificate from that renewal: %d", n.name, code)
+		if code := works(w, renewed); code != http.StatusOK {
+			t.Fatalf("%s: the certificate in use after that: %d", n.name, code)
 		}
+	}
+}
+
+// A renewal with the certificate before the current one that is handled
+// after the current one was first used: the daemon's second renewal of two
+// that crossed, delayed on the way, or any late repeat. It was issued a
+// third certificate, which made the one the node was using neither current
+// nor previous: 401 on every call from then on, renewal included, and the
+// node had to be enrolled again (finding #93 by another road). It gets the
+// certificate the node has.
+func TestRenewLateRepeat(t *testing.T) {
+	w := setup(t)
+	clk := w.fakeClock()
+	mac := w.enroll("mac", "core")
+	clk.step(4 * day)
+	first, code := w.renew(mac)
+	if code != http.StatusOK {
+		t.Fatalf("renew: %d", code)
+	}
+	renewed := w.with(mac, first)
+	if _, code := w.sync(renewed, 0); code != http.StatusOK {
+		t.Fatalf("first call with the new certificate: %d", code)
+	}
+	// Within the minute the old one still authenticates, and after it.
+	for _, wait := range []time.Duration{10 * time.Second, 5 * time.Minute, day} {
+		clk.step(wait)
+		seq := w.c.Store.Seq()
+		late, code := w.renew(mac)
+		if code != http.StatusOK || serialOf(t, late.CertChain) != serialOf(t, first.CertChain) {
+			t.Fatalf("%v after the new certificate was first used, a renewal with the old one: %d, the certificate in use again: %v", wait, code,
+				code == http.StatusOK && serialOf(t, late.CertChain) == serialOf(t, first.CertChain))
+		}
+		if w.c.Store.Seq() != seq {
+			t.Fatalf("the late renewal made %d commits", w.c.Store.Seq()-seq)
+		}
+		if _, code := w.sync(renewed, 0); code != http.StatusOK {
+			t.Fatalf("the certificate in use, after a late renewal with the one before it: %d", code)
+		}
+	}
+	if row := w.nodeRow(mac.result.NodeID); row.CertSerial != serialOf(t, first.CertChain) || len(row.NodeCerts) != 2 {
+		t.Fatalf("record: current %s, %d certificates, want the renewed one and 2", row.CertSerial, len(row.NodeCerts))
+	}
+	// The stored answer goes with the node's next renewal: the certificate
+	// before the previous one gets no answer from it then.
+	clk.step(3 * day)
+	second, code := w.renew(renewed)
+	if code != http.StatusOK || serialOf(t, second.CertChain) == serialOf(t, first.CertChain) {
+		t.Fatalf("the next renewal: %d", code)
+	}
+	if again, code := w.renew(renewed); code != http.StatusOK || serialOf(t, again.CertChain) != serialOf(t, second.CertChain) {
+		t.Fatalf("the next renewal asked again: %d", code)
+	}
+}
+
+// A certificate that was retired is in every map, relay and gate
+// configuration as one to refuse. After a rename that was undone before
+// the node renewed, it named the node as recorded again: nothing told the
+// node to renew, renewing was refused as not due, and the node went on for
+// days with a certificate its peers and relays turned away. Retired, a
+// certificate is good for getting the next one and nothing else. And no
+// certificate that was issued to the node and has not expired is refused
+// for good, whichever of them the node ends up holding.
+func TestRenewRetiredCertificate(t *testing.T) {
+	w := setup(t)
+	clk := w.fakeClock()
+	mac, pi, other := w.enroll("mac", "core"), w.enroll("pi", "core"), w.enroll("other", "edge")
+	run := func(cmd string, args ...string) {
+		t.Helper()
+		if out := hostctl.Execute(w.c, hostctl.Request{Cmd: cmd, Args: args, Caller: "test"}); out.Error != "" {
+			t.Fatalf("%s %v: %s", cmd, args, out.Error)
+		}
+	}
+	listed := func(serial string) bool {
+		t.Helper()
+		m, code := w.sync(other, 0)
+		if code != http.StatusOK {
+			t.Fatalf("sync: %d", code)
+		}
+		return slices.Contains(m.RevokedSerials, serial)
+	}
+	there := func(n *node, cr api.CertResponse) {
+		t.Helper()
+		leaf, _ := x509.ParseCertificate(cr.CertChain[0])
+		if len(leaf.DNSNames) != 1 || leaf.DNSNames[0] != n.result.FQDN {
+			t.Fatalf("%s: renewed into %v", n.name, leaf.DNSNames)
+		}
+		if listed(serialOf(t, cr.CertChain)) {
+			t.Fatalf("%s: the new certificate is listed as revoked", n.name)
+		}
+		if _, code := w.sync(w.with(n, cr), 0); code != http.StatusOK {
+			t.Fatalf("%s: sync with the new certificate: %d", n.name, code)
+		}
+	}
+	undone := func(n *node) {
+		run("node rename", n.name, n.name+"x")
+		run("node rename", n.name+"x", n.name)
+	}
+
+	// mac: its certificate is a few seconds old, nowhere near due.
+	undone(mac)
+	held := serialOf(t, mac.result.CertChain)
+	if !listed(held) {
+		t.Fatal("the certificate from before the rename is not listed as revoked")
+	}
+	if _, code := w.sync(mac, 0); code != http.StatusConflict {
+		t.Fatalf("sync with a retired certificate: %d, want 409 (renew)", code)
+	}
+	cr, code := w.renew(mac)
+	if code != http.StatusOK || serialOf(t, cr.CertChain) == held {
+		t.Fatalf("renewal with a retired certificate that names the node as recorded: %d", code)
+	}
+	there(mac, cr)
+	if _, code := w.sync(mac, 0); code != http.StatusConflict {
+		t.Fatalf("the retired certificate while the answer is on its way: %d, want 409", code)
+	}
+
+	// pi: a renewal is under way, its answer lost, when the same happens.
+	// Asking again must not return the certificate issued then: it was
+	// retired with the rest.
+	clk.step(4 * day)
+	lost, code := w.renew(pi)
+	if code != http.StatusOK {
+		t.Fatalf("pi: renew: %d", code)
+	}
+	undone(pi)
+	if !listed(serialOf(t, lost.CertChain)) {
+		t.Fatal("pi: the certificate of the renewal under way is not listed as revoked")
+	}
+	good, code := w.renew(pi)
+	if code != http.StatusOK || serialOf(t, good.CertChain) == serialOf(t, lost.CertChain) {
+		t.Fatalf("pi: renewal asked again after its certificates were retired: %d, the retired answer again: %v", code, code == http.StatusOK)
+	}
+	there(pi, good)
+	// The lost answer arrives after all and the node saves it over the good
+	// one: neither current nor previous by now, and retired. Still the
+	// node's own: it renews.
+	stray := w.with(pi, lost)
+	if _, code := w.sync(stray, 0); code != http.StatusConflict {
+		t.Fatalf("pi: sync with a certificate on record that is neither current nor previous: %d, want 409 (renew)", code)
+	}
+	cr, code = w.renew(stray)
+	if code != http.StatusOK {
+		t.Fatalf("pi: renewal with a certificate on record that is neither current nor previous: %d", code)
+	}
+	there(pi, cr)
+	// Once such a certificate has expired it is nobody's: the grace is for
+	// the current and the previous one. (The one pi was given in between
+	// is neither now.)
+	clk.step(8 * day)
+	if code := postQuiet(w.with(pi, good), w.srv.URL+api.PathRenew, api.RenewRequest{}); code != http.StatusUnauthorized {
+		t.Fatalf("pi: renewal with an expired certificate that is neither current nor previous: %d, want 401", code)
 	}
 }
 

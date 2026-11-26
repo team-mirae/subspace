@@ -107,7 +107,8 @@ func (f *fakeRelay) serve(c net.Conn) {
 	}
 	b, _ := json.Marshal(api.RelayRegistered{Session: make([]byte, relayproto.SessionLen), Key: make([]byte, 32),
 		Expires: time.Now().Add(time.Hour)})
-	c.Write(relayproto.AppendStream(nil, b))
+	b, _ = relayproto.AppendStream(nil, b)
+	c.Write(b)
 	if stall != nil {
 		<-stall
 		c.Close()

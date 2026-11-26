@@ -368,8 +368,14 @@ func (r *relay) register(ctx context.Context) (*tls.Conn, *bufio.Reader, api.Rel
 		return nil, nil, rr, err
 	}
 	reg, _ := json.Marshal(api.RelayRegister{Tickets: *tickets})
+	// A bundle too large for one frame (well over a thousand peers) is an
+	// error here, not a frame cut short that the relay can't read.
+	msg, err := relayproto.AppendStream(nil, reg)
+	if err != nil {
+		return fail(fmt.Errorf("register: %d-byte registration: %w", len(reg), err))
+	}
 	conn.SetDeadline(time.Now().Add(dialTimeout))
-	if _, err := conn.Write(relayproto.AppendStream(nil, reg)); err != nil {
+	if _, err := conn.Write(msg); err != nil {
 		return fail(err)
 	}
 	br := bufio.NewReader(conn)
@@ -795,8 +801,12 @@ func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, p
 	if q == nil {
 		return ErrNoRelay
 	}
+	f, err := relayproto.AppendStream(nil, relayproto.Data(s, nil, 0, dst, channel, payload))
+	if err != nil {
+		return err
+	}
 	select {
-	case q <- relayproto.AppendStream(nil, relayproto.Data(s, nil, 0, dst, channel, payload)):
+	case q <- f:
 		return nil
 	default:
 		return errQueueFull

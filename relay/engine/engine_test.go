@@ -169,6 +169,15 @@ type node struct {
 // testKey is any session key, for frame lengths.
 var testKey = make([]byte, 32)
 
+// framed adds the stream framing.
+func framed(b []byte) []byte {
+	out, err := relayproto.AppendStream(nil, b)
+	if err != nil {
+		panic(err)
+	}
+	return out
+}
+
 // parseDeliver parses a UDP Deliver to n: MAC'd with n's session key,
 // counter fresh.
 func (n *node) parseDeliver(b []byte) ([32]byte, byte, []byte, error) {
@@ -227,7 +236,7 @@ func (h *harness) dial(cert tls.Certificate, st api.SignedTickets) (*tls.Conn, a
 	}
 	h.t.Cleanup(func() { c.Close() })
 	b, _ := json.Marshal(api.RelayRegister{Tickets: st})
-	if _, err := c.Write(relayproto.AppendStream(nil, b)); err != nil {
+	if _, err := c.Write(framed(b)); err != nil {
 		return nil, api.RelayRegistered{}, err
 	}
 	c.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -486,7 +495,7 @@ func TestForwardFallsBackToTLS(t *testing.T) {
 		}
 		return false
 	})
-	b.conn.Write(relayproto.AppendStream(nil, relayproto.Data([16]byte{}, nil, 0, a.key, relayproto.ChannelPQ, []byte("pq"))))
+	b.conn.Write(framed(relayproto.Data([16]byte{}, nil, 0, a.key, relayproto.ChannelPQ, []byte("pq"))))
 	if src, ch, p, _ := a.parseDeliver(readUDP(t, a.udp)); src != b.key || ch != relayproto.ChannelPQ || string(p) != "pq" {
 		t.Fatalf("stream→udp: %q", p)
 	}
@@ -509,7 +518,7 @@ func TestDeniedAndNotRegistered(t *testing.T) {
 	expectStatus(t, readUDP(t, a.udp), a.mac, relayproto.StatusNotRegistered, ghost)
 
 	// Over the TLS stream the status comes back on the stream.
-	a.conn.Write(relayproto.AppendStream(nil, relayproto.Data([16]byte{}, nil, 0, c.key, relayproto.ChannelWG, []byte("x"))))
+	a.conn.Write(framed(relayproto.Data([16]byte{}, nil, 0, c.key, relayproto.ChannelWG, []byte("x"))))
 	expectStatus(t, readStream(t, a.conn), nil, relayproto.StatusDenied, c.key)
 
 	// Disabled relay: data denied, echo still answered.
@@ -827,7 +836,7 @@ func TestCapZeroRefusesEverything(t *testing.T) {
 	h.bind(a)
 	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, []byte("x")))
 	expectStatus(t, readUDP(t, a.udp), a.mac, relayproto.StatusLimitReached, b.key)
-	a.conn.Write(relayproto.AppendStream(nil, relayproto.Data([16]byte{}, nil, 0, b.key, relayproto.ChannelWG, []byte("x"))))
+	a.conn.Write(framed(relayproto.Data([16]byte{}, nil, 0, b.key, relayproto.ChannelWG, []byte("x"))))
 	expectStatus(t, readStream(t, a.conn), nil, relayproto.StatusLimitReached, b.key)
 	if h.egress() != 0 {
 		t.Fatal("egress with cap 0")

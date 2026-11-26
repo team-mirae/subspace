@@ -4,6 +4,7 @@ package coord
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -168,6 +169,23 @@ func BenchmarkSync(b *testing.B) {
 					}
 				}
 				c.mesh()
+				if what == "send" {
+					// What a map costs on the wire: with every ML-KEM key,
+					// and as a client that holds them gets it (finding G2).
+					size := func(byHash bool) float64 {
+						mv := c.mesh()
+						m, plan, _ := c.buildNetMap(mv, id, ver, c.Now().UTC())
+						fillKEM(m, mv, func(string) bool { return byHash })
+						c.signTickets(m, plan)
+						sm, _ := c.CA.SignNetMap(m)
+						body, _ := json.Marshal(sm)
+						return float64(len(body))
+					}
+					defer func(full, hashed float64) {
+						b.ReportMetric(full, "map-bytes")
+						b.ReportMetric(hashed, "map-bytes-keys-by-hash")
+					}(size(false), size(true))
+				}
 				b.ReportAllocs()
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {

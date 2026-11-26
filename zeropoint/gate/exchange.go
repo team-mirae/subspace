@@ -176,17 +176,17 @@ func (x *exchange) finish() {
 	x.mu.Unlock()
 	if x.hijacked {
 		x.g.upgrades.remove(x)
-	}
-	if x.h2 || x.hijacked {
 		return
 	}
-	// What the server still does on this connection for the request is
-	// bounded too: it flushes the response, and it reads what is left of an
-	// unread body before the next request. It sets its own deadlines after.
+	// What the server still does for the request is bounded too. It flushes
+	// what is left of the response: on HTTP/2 that waits for the client to
+	// make room in the stream, and this last deadline ends with the stream.
+	// On HTTP/1 it also reads what is left of an unread body before the
+	// next request, and sets its own deadlines after.
 	if d := x.g.writeIdle; d > 0 && !x.noWriteDeadline {
 		x.rc.SetWriteDeadline(time.Now().Add(d))
 	}
-	if d := x.g.readIdle; d > 0 && !x.noReadDeadline {
+	if d := x.g.readIdle; d > 0 && !x.noReadDeadline && !x.h2 {
 		x.rc.SetReadDeadline(time.Now().Add(d))
 	}
 }

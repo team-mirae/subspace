@@ -1133,6 +1133,24 @@ func (m *Manager) via(name string, peer Key) (sent, heard time.Time) {
 	return r.sentTo[peer], r.heard[peer]
 }
 
+// udpWorks reports whether UDP gets through to any relay. Where it
+// doesn't (a network that lets only TCP out), no direct path to a peer
+// will work either.
+func (m *Manager) udpWorks() bool {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range m.relays {
+		r.mu.Lock()
+		ok := now.Sub(r.udpOK) < udpFresh
+		r.mu.Unlock()
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
 // ErrNoRelay means the relay isn't connected or can't reach dst now.
 var ErrNoRelay = errors.New("relay unavailable")
 

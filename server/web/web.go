@@ -102,7 +102,7 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 	s.mux.HandleFunc("GET /{$}", s.signInPage)
 	s.mux.HandleFunc("GET /register/{token}", s.registerPage)
 	s.mux.HandleFunc("GET /home", s.homePage)
-	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok\n") })
+	s.mux.HandleFunc("GET /healthz", s.healthz)
 	s.mux.HandleFunc("POST /api/register/begin", s.api(s.registerBegin))
 	s.mux.HandleFunc("POST /api/register/finish", s.api(s.registerFinish))
 	s.mux.HandleFunc("POST /api/login/begin", s.api(s.loginBegin))
@@ -178,6 +178,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.Set("Strict-Transport-Security", "max-age=63072000")
 	}
 	s.mux.ServeHTTP(w, r)
+}
+
+// healthWithin is how long /healthz gives the store to answer (a variable
+// only so tests can shorten it).
+var healthWithin = 2 * time.Second
+
+// healthz answers "ok" only if the store still does: it reads through a
+// View and takes the writer lock, each within healthWithin, and answers 503
+// otherwise. A coordinator whose store is stuck (finding #92) or refuses
+// commits after an I/O failure stays alive and keeps accepting
+// connections, so "the process runs" says nothing; whatever watches this
+// endpoint can restart it.
+func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
+	if err := s.Auth.Store.Check(healthWithin); err != nil {
+		s.Log.Error("healthz", "err", err)
+		http.Error(w, "unhealthy", http.StatusServiceUnavailable)
+		return
+	}
+	io.WriteString(w, "ok\n")
 }
 
 // ---- pages ----
@@ -275,6 +294,21 @@ func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := pageData{Title: "Account", User: &u, Sunset: s.Auth.SunsetStatus(), Fresh: s.Auth.Fresh(sess)}
+	// The journal is read before the View, never inside it (finding #92:
+	// both took the store's read lock, and a commit arriving in between
+	// froze the coordinator). Keys are named afterwards, in the View.
+	type entry struct {
+		at  time.Time
+		key string
+	}
+	var recent []entry
+	// Recent journal entries only (served from memory).
+	store.ReadJournal(s.Auth.Store, store.Audit, signInScan, func(a store.AuditEntry) bool {
+		if a.Action == "auth.login" && a.Actor.UserID == u.ID {
+			recent = append(recent, entry{a.Time, a.Actor.CredentialID})
+		}
+		return len(recent) < maxSignIns
+	})
 	s.Auth.Store.View(func(v *store.View) error {
 		d.Keys = auth.Keys(v, u.ID)
 		label := func(id string) string {
@@ -290,13 +324,9 @@ func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
 			}
 			return k.Label()
 		}
-		// Recent journal entries only (served from memory).
-		store.ReadJournal(s.Auth.Store, store.Audit, signInScan, func(a store.AuditEntry) bool {
-			if a.Action == "auth.login" && a.Actor.UserID == u.ID {
-				d.SignIns = append(d.SignIns, signIn{Time: a.Time, Key: label(a.Actor.CredentialID)})
-			}
-			return len(d.SignIns) < maxSignIns
-		})
+		for _, e := range recent {
+			d.SignIns = append(d.SignIns, signIn{Time: e.at, Key: label(e.key)})
+		}
 		for _, n := range store.Filter(v, db.Nodes, func(n *model.Node) bool { return n.OwnerUserID == u.ID }) {
 			t, _ := store.Get(v, db.Tranches, n.TrancheID)
 			d.Devices = append(d.Devices, device{Name: n.Name, Tranche: t.Name, EnrollKey: label(n.EnrollCredentialID),

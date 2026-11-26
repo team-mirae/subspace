@@ -15,6 +15,7 @@ import (
 	"errors"
 
 	"github.com/team-mirae/subspace/core/crypto/chacha20"
+	"github.com/team-mirae/subspace/core/crypto/internal/alias"
 	"github.com/team-mirae/subspace/core/crypto/poly1305"
 )
 
@@ -35,13 +36,53 @@ const (
 
 var errOpen = errors.New("chacha20poly1305: message authentication failed")
 
-type aead struct {
-	key [KeySize]byte
+const noKey = "chacha20poly1305: no key (never set, or wiped)"
+
+// Key is a ChaCha20-Poly1305 key held by value, for callers that seal and
+// open on a hot path and want to erase the key when they are done with it.
+// Seal and Open on a Key are direct calls, so the nonce, the cipher state
+// and the one-time Poly1305 key stay on the caller's stack and are
+// overwritten before the call returns; through the cipher.AEAD that New
+// returns, every call moves the nonce to the heap. The zero value holds no
+// key: Seal and Open panic on it, as they do after Wipe.
+//
+// A Key is not safe for use at the same time as its own SetKey or Wipe;
+// callers that share one take a lock (as wireguard.Keypair does).
+type Key struct {
+	k   [KeySize]byte
+	set bool
 }
 
-type xaead struct {
-	key [KeySize]byte
+// SetKey stores a 32-byte key.
+func (k *Key) SetKey(key *[KeySize]byte) { k.k, k.set = *key, true }
+
+// Wipe overwrites the key.
+func (k *Key) Wipe() { *k = Key{} }
+
+// Seal encrypts and authenticates plaintext, authenticates additionalData,
+// and appends the result to dst. The output may share memory with plaintext
+// only by starting at the same byte (sealing in place).
+func (k *Key) Seal(dst []byte, nonce *[NonceSize]byte, plaintext, additionalData []byte) []byte {
+	if !k.set {
+		panic(noKey)
+	}
+	return seal(&k.k, nonce, dst, plaintext, additionalData)
 }
+
+// Open authenticates ciphertext and additionalData, decrypts, and appends
+// the plaintext to dst. Nothing is written unless the tag is right. The
+// output may share memory with ciphertext only by starting at the same
+// byte.
+func (k *Key) Open(dst []byte, nonce *[NonceSize]byte, ciphertext, additionalData []byte) ([]byte, error) {
+	if !k.set {
+		panic(noKey)
+	}
+	return open(&k.k, nonce, dst, ciphertext, additionalData)
+}
+
+type aead struct{ k Key }
+
+type xaead struct{ k Key }
 
 // New returns a ChaCha20-Poly1305 AEAD for a 32-byte key.
 func New(key []byte) (cipher.AEAD, error) {
@@ -49,7 +90,7 @@ func New(key []byte) (cipher.AEAD, error) {
 		return nil, errors.New("chacha20poly1305: key must be 32 bytes")
 	}
 	a := &aead{}
-	copy(a.key[:], key)
+	a.k.SetKey((*[KeySize]byte)(key))
 	return a, nil
 }
 
@@ -59,7 +100,7 @@ func NewX(key []byte) (cipher.AEAD, error) {
 		return nil, errors.New("chacha20poly1305: key must be 32 bytes")
 	}
 	a := &xaead{}
-	copy(a.key[:], key)
+	a.k.SetKey((*[KeySize]byte)(key))
 	return a, nil
 }
 
@@ -68,36 +109,47 @@ func (*aead) Overhead() int   { return Overhead }
 func (*xaead) NonceSize() int { return NonceSizeX }
 func (*xaead) Overhead() int  { return Overhead }
 
+// Wipe overwrites the key; the AEAD panics when used afterwards. Both
+// AEADs have it, for holders of the cipher.AEAD that New and NewX return.
+func (a *aead) Wipe()  { a.k.Wipe() }
+func (a *xaead) Wipe() { a.k.Wipe() }
+
 func (a *aead) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 	if len(nonce) != NonceSize {
 		panic("chacha20poly1305: bad nonce length")
 	}
-	return seal(&a.key, nonce, dst, plaintext, additionalData)
+	return a.k.Seal(dst, (*[NonceSize]byte)(nonce), plaintext, additionalData)
 }
 
 func (a *aead) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
 	if len(nonce) != NonceSize {
 		panic("chacha20poly1305: bad nonce length")
 	}
-	return open(&a.key, nonce, dst, ciphertext, additionalData)
+	return a.k.Open(dst, (*[NonceSize]byte)(nonce), ciphertext, additionalData)
 }
 
 func (a *xaead) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 	if len(nonce) != NonceSizeX {
 		panic("chacha20poly1305: bad nonce length")
 	}
+	if !a.k.set {
+		panic(noKey)
+	}
 	key, n := a.derive(nonce)
 	defer clear(key[:])
-	return seal(&key, n[:], dst, plaintext, additionalData)
+	return seal(&key, &n, dst, plaintext, additionalData)
 }
 
 func (a *xaead) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
 	if len(nonce) != NonceSizeX {
 		panic("chacha20poly1305: bad nonce length")
 	}
+	if !a.k.set {
+		panic(noKey)
+	}
 	key, n := a.derive(nonce)
 	defer clear(key[:])
-	return open(&key, n[:], dst, ciphertext, additionalData)
+	return open(&key, &n, dst, ciphertext, additionalData)
 }
 
 // derive turns an XChaCha20 key and 24-byte nonce into a ChaCha20 subkey and
@@ -105,21 +157,34 @@ func (a *xaead) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, err
 func (a *xaead) derive(nonce []byte) ([KeySize]byte, [NonceSize]byte) {
 	var hn [chacha20.HNonceSize]byte
 	copy(hn[:], nonce[:16])
-	key := chacha20.HChaCha20(&a.key, &hn)
+	key := chacha20.HChaCha20(&a.k.k, &hn)
 	var n [NonceSize]byte
 	copy(n[4:], nonce[16:24])
 	return key, n
 }
 
-func seal(key *[KeySize]byte, nonce, dst, plaintext, ad []byte) []byte {
+func seal(key *[KeySize]byte, nonce *[NonceSize]byte, dst, plaintext, ad []byte) []byte {
 	if uint64(len(plaintext)) > maxPlaintext {
 		panic("chacha20poly1305: plaintext too large")
 	}
 	ret, out := sliceForAppend(dst, len(plaintext)+Overhead)
+	// Output over an input not yet read gives wrong bytes with no error:
+	// refuse it, as golang.org/x/crypto does.
+	if alias.InexactOverlap(out, plaintext) {
+		panic("chacha20poly1305: invalid buffer overlap of output and input")
+	}
+	if alias.AnyOverlap(out, ad) {
+		panic("chacha20poly1305: invalid buffer overlap of output and additional data")
+	}
 	ct, tag := out[:len(plaintext)], out[len(plaintext):]
 
-	c, polyKey := setup(key, nonce)
+	// The cipher state holds the expanded key. It lives here, on the stack,
+	// and is overwritten before returning.
+	var c chacha20.Cipher
+	var polyKey [poly1305.KeySize]byte
+	setup(&c, &polyKey, key, nonce)
 	c.XORKeyStream(ct, plaintext)
+	c.Wipe()
 
 	var t [poly1305.TagSize]byte
 	authenticate(&t, &polyKey, ad, ct)
@@ -128,7 +193,7 @@ func seal(key *[KeySize]byte, nonce, dst, plaintext, ad []byte) []byte {
 	return ret
 }
 
-func open(key *[KeySize]byte, nonce, dst, ciphertext, ad []byte) ([]byte, error) {
+func open(key *[KeySize]byte, nonce *[NonceSize]byte, dst, ciphertext, ad []byte) ([]byte, error) {
 	if len(ciphertext) < Overhead {
 		return nil, errOpen
 	}
@@ -136,34 +201,45 @@ func open(key *[KeySize]byte, nonce, dst, ciphertext, ad []byte) ([]byte, error)
 		return nil, errOpen
 	}
 	ct, tag := ciphertext[:len(ciphertext)-Overhead], ciphertext[len(ciphertext)-Overhead:]
+	// The same overlap rules as in seal, checked before the tag so that a
+	// wrong call fails every time. Only output inside dst's own capacity
+	// can overlap anything; a new slice is made after the tag is checked.
+	if total := len(dst) + len(ct); cap(dst) >= total {
+		out := dst[len(dst):total]
+		if alias.InexactOverlap(out, ct) {
+			panic("chacha20poly1305: invalid buffer overlap of output and input")
+		}
+		if alias.AnyOverlap(out, ad) {
+			panic("chacha20poly1305: invalid buffer overlap of output and additional data")
+		}
+	}
 
-	c, polyKey := setup(key, nonce)
+	var c chacha20.Cipher
+	var polyKey [poly1305.KeySize]byte
+	setup(&c, &polyKey, key, nonce)
 	var want [poly1305.TagSize]byte
 	authenticate(&want, &polyKey, ad, ct)
 	clear(polyKey[:])
 	if subtle.ConstantTimeCompare(want[:], tag) != 1 {
+		c.Wipe()
 		return nil, errOpen
 	}
 
 	ret, out := sliceForAppend(dst, len(ct))
 	c.XORKeyStream(out, ct)
+	c.Wipe()
 	return ret, nil
 }
 
-// setup returns a ChaCha20 cipher positioned at block 1 and the Poly1305 key
-// taken from the first 32 bytes of block 0 (RFC 8439 §2.6).
-func setup(key *[KeySize]byte, nonce []byte) (*chacha20.Cipher, [poly1305.KeySize]byte) {
-	c, err := chacha20.New(key[:], nonce)
-	if err != nil {
-		panic(err) // sizes are checked by the callers
-	}
+// setup positions c at block 1 for key and nonce, and writes the Poly1305
+// key, the first 32 bytes of block 0 (RFC 8439 §2.6), to polyKey.
+func setup(c *chacha20.Cipher, polyKey *[poly1305.KeySize]byte, key *[KeySize]byte, nonce *[NonceSize]byte) {
+	c.Init(key, nonce)
 	var block [chacha20.BlockSize]byte
 	c.XORKeyStream(block[:], block[:])
-	var polyKey [poly1305.KeySize]byte
 	copy(polyKey[:], block[:])
 	clear(block[:])
 	c.SetCounter(1)
-	return c, polyKey
 }
 
 // authenticate computes the RFC 8439 §2.8 tag over

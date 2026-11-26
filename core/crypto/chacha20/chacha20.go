@@ -9,9 +9,12 @@
 package chacha20
 
 import (
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"math/bits"
+
+	"github.com/team-mirae/subspace/core/crypto/internal/alias"
 )
 
 const (
@@ -53,30 +56,44 @@ func quarterRound(a, b, c, d uint32) (uint32, uint32, uint32, uint32) {
 // rounds applies the 20 ChaCha rounds (10 column + 10 diagonal double rounds)
 // to x in place.
 func rounds(x *[16]uint32) {
+	x0, x1, x2, x3 := x[0], x[1], x[2], x[3]
+	x4, x5, x6, x7 := x[4], x[5], x[6], x[7]
+	x8, x9, x10, x11 := x[8], x[9], x[10], x[11]
+	x12, x13, x14, x15 := x[12], x[13], x[14], x[15]
 	for i := 0; i < 10; i++ {
-		x[0], x[4], x[8], x[12] = quarterRound(x[0], x[4], x[8], x[12])
-		x[1], x[5], x[9], x[13] = quarterRound(x[1], x[5], x[9], x[13])
-		x[2], x[6], x[10], x[14] = quarterRound(x[2], x[6], x[10], x[14])
-		x[3], x[7], x[11], x[15] = quarterRound(x[3], x[7], x[11], x[15])
-		x[0], x[5], x[10], x[15] = quarterRound(x[0], x[5], x[10], x[15])
-		x[1], x[6], x[11], x[12] = quarterRound(x[1], x[6], x[11], x[12])
-		x[2], x[7], x[8], x[13] = quarterRound(x[2], x[7], x[8], x[13])
-		x[3], x[4], x[9], x[14] = quarterRound(x[3], x[4], x[9], x[14])
+		x0, x4, x8, x12 = quarterRound(x0, x4, x8, x12)
+		x1, x5, x9, x13 = quarterRound(x1, x5, x9, x13)
+		x2, x6, x10, x14 = quarterRound(x2, x6, x10, x14)
+		x3, x7, x11, x15 = quarterRound(x3, x7, x11, x15)
+		x0, x5, x10, x15 = quarterRound(x0, x5, x10, x15)
+		x1, x6, x11, x12 = quarterRound(x1, x6, x11, x12)
+		x2, x7, x8, x13 = quarterRound(x2, x7, x8, x13)
+		x3, x4, x9, x14 = quarterRound(x3, x4, x9, x14)
 	}
+	x[0], x[1], x[2], x[3] = x0, x1, x2, x3
+	x[4], x[5], x[6], x[7] = x4, x5, x6, x7
+	x[8], x[9], x[10], x[11] = x8, x9, x10, x11
+	x[12], x[13], x[14], x[15] = x12, x13, x14, x15
 }
 
 // Cipher is a ChaCha20 keystream positioned at a block counter and an offset
-// within the current block. It is not safe for concurrent use.
+// within the current block. It is not safe for concurrent use. The zero
+// value has no key and panics when used: make one with New, or with Init on
+// a value the caller holds (on its stack, for a state that never reaches
+// the heap).
 type Cipher struct {
 	key     [8]uint32
 	nonce   [3]uint32
 	counter uint32
+	// ready is set by New and Init. Without it a zero Cipher would run on
+	// the all-zero key.
+	ready bool
 	// done is set once the block with counter 2^32-1 has been generated; any
 	// further keystream would repeat the counter, so XORKeyStream panics.
 	done bool
 
-	buf [BlockSize]byte // current keystream block
-	off int             // bytes of buf already used; BlockSize = none buffered
+	buf  [BlockSize]byte // current keystream block
+	left int             // bytes at the end of buf not used yet; 0 = none buffered
 }
 
 // New returns a Cipher for a 32-byte key and a 12-byte nonce, starting at
@@ -88,22 +105,37 @@ func New(key, nonce []byte) (*Cipher, error) {
 	if len(nonce) != NonceSize {
 		return nil, errors.New("chacha20: nonce must be 12 bytes")
 	}
-	c := &Cipher{off: BlockSize}
+	c := &Cipher{}
+	c.Init((*[KeySize]byte)(key), (*[NonceSize]byte)(nonce))
+	return c, nil
+}
+
+// Init makes c a cipher for key and nonce at block counter 0, like New but
+// in place: whatever c held is overwritten and nothing is allocated.
+func (c *Cipher) Init(key *[KeySize]byte, nonce *[NonceSize]byte) {
+	*c = Cipher{ready: true}
 	for i := range c.key {
 		c.key[i] = binary.LittleEndian.Uint32(key[4*i:])
 	}
 	for i := range c.nonce {
 		c.nonce[i] = binary.LittleEndian.Uint32(nonce[4*i:])
 	}
-	return c, nil
 }
 
+// Wipe overwrites the key and any buffered keystream. c is unusable until
+// the next Init.
+func (c *Cipher) Wipe() { *c = Cipher{} }
+
 // SetCounter repositions the keystream at the start of block counter n,
-// discarding any buffered keystream.
+// discarding any buffered keystream. It only moves forward: a counter
+// before the block already reached would produce the same keystream twice,
+// and SetCounter panics instead.
 func (c *Cipher) SetCounter(n uint32) {
+	if c.done || n < c.counter {
+		panic("chacha20: SetCounter would repeat keystream")
+	}
 	c.counter = n
-	c.done = false
-	c.off = BlockSize
+	c.left = 0
 }
 
 // block computes the keystream block for the current counter into out.
@@ -136,47 +168,46 @@ func (c *Cipher) next(out *[BlockSize]byte) {
 
 // XORKeyStream XORs each byte of src with the keystream and writes the result
 // to dst. dst and src must overlap entirely or not at all, and len(dst) must
-// be at least len(src). It panics if the message would wrap the 32-bit block
-// counter (RFC 8439 limits one key/nonce pair to 256 GiB).
+// be at least len(src): it panics otherwise, and if the message would wrap
+// the 32-bit block counter (RFC 8439 limits one key/nonce pair to 256 GiB).
 func (c *Cipher) XORKeyStream(dst, src []byte) {
+	if !c.ready {
+		panic("chacha20: cipher used without a key")
+	}
 	if len(dst) < len(src) {
 		panic("chacha20: output smaller than input")
 	}
 	dst = dst[:len(src)]
+	if alias.InexactOverlap(dst, src) {
+		panic("chacha20: invalid buffer overlap")
+	}
 	// Drain any buffered keystream first.
-	if c.off < BlockSize {
-		n := subtleXOR(dst, src, c.buf[c.off:])
-		c.off += n
+	if c.left > 0 {
+		n := subtle.XORBytes(dst, src, c.buf[BlockSize-c.left:])
+		c.left -= n
 		dst, src = dst[n:], src[n:]
 	}
 	var ks [BlockSize]byte
 	for len(src) >= BlockSize {
 		c.next(&ks)
-		subtleXOR(dst, src, ks[:])
+		subtle.XORBytes(dst, src[:BlockSize], ks[:])
 		dst, src = dst[BlockSize:], src[BlockSize:]
 	}
+	clear(ks[:]) // keystream of the message just processed
 	if len(src) > 0 {
 		c.next(&c.buf)
-		c.off = subtleXOR(dst, src, c.buf[:])
+		c.left = BlockSize - subtle.XORBytes(dst, src, c.buf[:])
 	}
-}
-
-// subtleXOR sets dst[i] = src[i] ^ ks[i] for the shorter of src and ks, and
-// returns the number of bytes written.
-func subtleXOR(dst, src, ks []byte) int {
-	n := min(len(src), len(ks))
-	for i := 0; i < n; i++ {
-		dst[i] = src[i] ^ ks[i]
-	}
-	return n
 }
 
 // Block writes the keystream block for key, nonce and counter into out
 // (RFC 8439 §2.3).
 func Block(out *[BlockSize]byte, key *[KeySize]byte, nonce *[NonceSize]byte, counter uint32) {
-	c, _ := New(key[:], nonce[:])
+	var c Cipher
+	c.Init(key, nonce)
 	c.counter = counter
 	c.block(out)
+	c.Wipe()
 }
 
 // HChaCha20 derives a 32-byte subkey from a 32-byte key and the first 16

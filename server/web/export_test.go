@@ -11,3 +11,10 @@ func SetHealthWithin(d time.Duration) (restore func()) {
 	healthWithin = d
 	return func() { healthWithin = old }
 }
+
+// SetBodyWithin shortens the deadline for an API request body.
+func SetBodyWithin(d time.Duration) (restore func()) {
+	old := bodyWithin
+	bodyWithin = d
+	return func() { bodyWithin = old }
+}

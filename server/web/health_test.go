@@ -4,6 +4,7 @@ package web_test
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"sync"
@@ -131,5 +132,51 @@ func TestHealthzDetectsAStuckStore(t *testing.T) {
 	}
 	if resp, _ := h.get("/healthz"); resp.StatusCode != http.StatusOK {
 		t.Fatalf("after the writer finished: %d", resp.StatusCode)
+	}
+}
+
+// Finding #41: the API read its request body with no deadline, before any
+// authentication or limit. A client that sent the headers of a sign-in
+// begin and then nothing held a handler for as long as it liked, and one
+// HTTP/2 connection carries many such requests.
+func TestStalledRequestBodyIsCutOff(t *testing.T) {
+	defer web.SetBodyWithin(150 * time.Millisecond)()
+	h := newHarness(t)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	req, _ := http.NewRequest("POST", h.srv.URL+"/api/login/begin", pr)
+	req.ContentLength = 40
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", h.origin)
+	go pw.Write([]byte(`{"username":`)) // and never the rest
+	type answer struct {
+		status int
+		err    error
+	}
+	done := make(chan answer, 1)
+	start := time.Now()
+	go func() {
+		resp, err := h.client.Do(req)
+		if err != nil {
+			done <- answer{err: err}
+			return
+		}
+		resp.Body.Close()
+		done <- answer{status: resp.StatusCode}
+	}()
+	select {
+	case a := <-done:
+		if a.err != nil || a.status != http.StatusRequestTimeout {
+			t.Fatalf("a stalled body: %d %v, want 408", a.status, a.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server is still waiting for a request body that stopped arriving")
+	}
+	if d := time.Since(start); d < 100*time.Millisecond {
+		t.Fatalf("answered after %v: before the deadline", d)
+	}
+	// Requests that arrive whole are not affected.
+	if resp, out := h.post("/api/login/begin", map[string]string{"username": "admin"}, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("an ordinary request afterwards: %d %v", resp.StatusCode, out)
 	}
 }

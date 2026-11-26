@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -40,8 +41,19 @@ import (
 	"github.com/team-mirae/subspace/core/validate"
 )
 
-// ConfigSource returns the current gate configuration.
-type ConfigSource func(ctx context.Context) (*api.GateConfig, error)
+// ConfigSource returns the gate configuration. known is the Version of the
+// configuration the gate holds, or 0 when it wants the configuration
+// whatever its version (it has none, or its lease is half over). A source
+// that can wait may hold a call with a known version until the
+// configuration is at another version, and returns ErrUnchanged when it
+// gave up waiting. A source that can't wait ignores known and returns the
+// configuration at once, as every source did before v0.5.8.
+type ConfigSource func(ctx context.Context, known uint64) (*api.GateConfig, error)
+
+// ErrUnchanged is a ConfigSource's answer when the configuration is still
+// at the version the gate named. The gate keeps what it has. Its lease is
+// not extended: only a configuration does that.
+var ErrUnchanged = errors.New("gate: configuration unchanged")
 
 // Gate serves routes. It is safe for concurrent use.
 type Gate struct {
@@ -57,6 +69,7 @@ type Gate struct {
 
 	mu     sync.RWMutex
 	cfg    *api.GateConfig
+	cfgAt  time.Time         // when cfg arrived, by this host's clock
 	routes map[string]*route // by host
 	jtis   map[string]time.Time
 	limits *limits
@@ -104,16 +117,43 @@ func New(source ConfigSource, log *slog.Logger) *Gate {
 // serving. A Host header may carry this port; any other port is refused.
 func (g *Gate) SetPort(port string) { g.port = port }
 
-// Refresh fetches the configuration once.
+// Refresh asks the source for the configuration once. A source that waits
+// for changes (ErrUnchanged) can make this take as long as it waits;
+// requests are served from the current configuration meanwhile.
 func (g *Gate) Refresh(ctx context.Context) error {
 	g.refreshMu.Lock()
 	defer g.refreshMu.Unlock()
-	cfg, err := g.source(ctx)
-	if err != nil {
+	known := g.knownVersion()
+	cfg, err := g.source(ctx, known)
+	switch {
+	case errors.Is(err, ErrUnchanged) && known != 0:
+		return nil
+	case errors.Is(err, ErrUnchanged):
+		return errors.New("gate: the source answered \"unchanged\" to a request for the whole configuration")
+	case err != nil:
 		return err
+	case cfg == nil:
+		return errors.New("gate: the source returned no configuration")
 	}
 	g.install(cfg)
 	return nil
+}
+
+// knownVersion is the version the gate tells the source it holds: its
+// configuration's, for the first half of the lease that configuration came
+// with. After that it asks for the whole configuration, changed or not, so
+// that the lease is renewed well before it ends even if the source would
+// rather keep answering "unchanged".
+func (g *Gate) knownVersion() uint64 {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if g.cfg == nil {
+		return 0
+	}
+	if half := g.cfgAt.Add(g.cfg.LeaseExpires.Sub(g.cfgAt) / 2); !g.now().Before(half) {
+		return 0
+	}
+	return g.cfg.Version
 }
 
 // install makes cfg the configuration requests are served from.
@@ -167,7 +207,7 @@ func (g *Gate) install(cfg *api.GateConfig) {
 	}
 	g.unserved = reported
 	g.mu.Lock()
-	g.cfg, g.routes = cfg, routes
+	g.cfg, g.cfgAt, g.routes = cfg, g.now(), routes
 	g.mu.Unlock()
 	// A transport no route uses any more gives its idle connections back
 	// now; the ones still carrying a request close when it ends.
@@ -209,18 +249,58 @@ func dnsLabel(s string) bool {
 	return true
 }
 
-// Run refreshes every interval until ctx is done.
+// Run keeps the configuration current until ctx is done: it calls Refresh
+// once per interval on average. With a source that answers at once that is
+// a fetch every interval, as before. With one that holds the call until
+// something changes, the next call follows the answer directly, so a change
+// arrives when it is made and nothing is fetched while nothing changes
+// (finding G4).
 func (g *Gate) Run(ctx context.Context, every time.Duration) {
+	p := pacer{every: every, tokens: pacerBurst, last: time.Now()}
 	for {
-		if err := g.Refresh(ctx); err != nil {
+		if wait := p.next(time.Now()); wait > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+			continue
+		}
+		if err := g.Refresh(ctx); err != nil && ctx.Err() == nil {
 			g.log.Warn("config refresh failed; serving from cache until the lease ends", "err", err)
 		}
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return
-		case <-time.After(every):
 		}
 	}
+}
+
+// pacerBurst is how many fetches may follow each other directly: the one
+// that returns a change, and the one that then waits for the next.
+const pacerBurst = 2
+
+// pacer spaces fetches: one per interval, saved up to pacerBurst. A call
+// that was held for an interval or longer has earned its successor, so
+// waiting for changes costs no pause; answers that come back at once use
+// the savings up and are then paced, whatever the source is or does.
+type pacer struct {
+	every  time.Duration
+	tokens float64
+	last   time.Time
+}
+
+// next reports how long to wait before the next fetch may start; at zero
+// the fetch is accounted for and should start now.
+func (p *pacer) next(now time.Time) time.Duration {
+	if el := now.Sub(p.last); el > 0 && p.every > 0 {
+		p.tokens = min(pacerBurst, p.tokens+float64(el)/float64(p.every))
+	}
+	p.last = now
+	if p.tokens >= 1-1e-9 || p.every <= 0 {
+		p.tokens = max(p.tokens-1, 0)
+		return 0
+	}
+	return max(time.Duration((1-p.tokens)*float64(p.every)), time.Millisecond)
 }
 
 // Hosts returns the route hosts (for certificate management).

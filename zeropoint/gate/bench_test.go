@@ -45,7 +45,7 @@ func benchWorld(b *testing.B, size int, https bool) (*Gate, *target) {
 	ap := netip.MustParseAddrPort(tg.srv.Listener.Addr().String())
 	cfg.Routes = []api.GateRoute{{ID: "r", Host: "a.zeropoint.test", TargetFQDN: fqdn, TargetIP: ap.Addr(), TargetPort: ap.Port(),
 		UpstreamScheme: scheme, Access: "public", Paths: []string{"/ok"}, Rate: "100000000/s"}}
-	g := New(func(context.Context) (*api.GateConfig, error) { return cfg, nil }, nil)
+	g := New(func(context.Context, uint64) (*api.GateConfig, error) { return cfg, nil }, nil)
 	if err := g.Refresh(context.Background()); err != nil {
 		b.Fatal(err)
 	}

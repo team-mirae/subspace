@@ -249,6 +249,11 @@ func writeStatus(w io.Writer, st daemon.Status, l look, now time.Time) {
 			}
 			row(label, l.paint(roleBad, l.cross()+" "+e))
 		}
+		// So is a mesh address that the machine's other networks reach,
+		// past the mesh's policy.
+		if st.GuardError != "" {
+			row("guard", l.paint(roleBad, l.cross()+" "+st.GuardError))
+		}
 	}
 	if st.Error != "" {
 		fmt.Fprintf(w, "%s %s\n", l.paint(roleBad, l.cross()+" error"), st.Error)

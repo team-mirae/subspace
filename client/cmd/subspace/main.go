@@ -302,6 +302,9 @@ func printStatus(st daemon.Status) {
 		for _, e := range st.RouteErrors {
 			fmt.Println("route error:", e)
 		}
+		if st.GuardError != "" {
+			fmt.Println("warning:", st.GuardError)
+		}
 	}
 	if st.Error != "" {
 		fmt.Println("error:", st.Error)

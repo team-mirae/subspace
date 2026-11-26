@@ -87,6 +87,10 @@ RELAY_DAILY_CAP=1GB
 RELAY_DAY_UTC_OFFSET=+09:00
 RELAY_UDP=:41900
 RELAY_TLS=:443
+# Once no node older than v0.5.8 is left: deliver over UDP only to
+# addresses a node has confirmed it receives at (older nodes can't, and
+# would be served over their TLS connection only).
+#RELAY_REQUIRE_BIND_CHECK=true
 `
 
 func install(args []string) error {

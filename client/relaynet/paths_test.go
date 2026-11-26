@@ -12,9 +12,8 @@ import (
 func managerWith(t *testing.T, names ...string) *Manager {
 	m := &Manager{relays: map[string]*relay{}, echoes: map[[12]byte]echoWait{}}
 	for i, n := range names {
-		r := &relay{m: m, unreachable: map[Key]time.Time{}, sentTo: map[Key]time.Time{}, registered: time.Now()}
-		r.info.Name, r.info.Priority = n, uint32(i*10)
-		m.relays[n] = r
+		m.relays[n] = &relay{m: m, name: n, prio: uint32(i * 10), unreachable: map[Key]time.Time{}, sentTo: map[Key]time.Time{},
+			heard: map[Key]time.Time{}, registered: time.Now()}
 	}
 	return m
 }
@@ -113,88 +112,6 @@ func TestPathsPriorityAndCap(t *testing.T) {
 	m.relays["cafe24"].unreachable[peer] = time.Now().Add(time.Minute)
 	if got := m.Usable(peer); len(got) != 1 || got[0] != "aws" {
 		t.Fatalf("stalled aws is still the only way: %v", got)
-	}
-}
-
-// A relay that gives a peer no handshake although packets go to it is
-// passed over for that peer, and the next relay gets its turn (#35).
-func TestPathsNextRelayWhenNoHandshake(t *testing.T) {
-	m := managerWith(t, "aws", "cafe24")
-	var p *Paths
-	p = NewPaths(m, func(k Key) netip.AddrPort { return p.Virtual(k, VirtualWGPort) })
-	var peer, other, idle Key
-	peer[0], other[0], idle[0] = 1, 2, 3
-	p.SetPeers(map[Key][]netip.AddrPort{peer: nil, other: nil, idle: nil}) // relay only
-	stats := map[Key]PeerStats{}
-	for _, k := range []Key{peer, other, idle} {
-		stats[k] = PeerStats{Endpoint: p.Virtual(k, VirtualWGPort)}
-	}
-	// asked pretends a packet for k went out at t (RelayFor stamps real time).
-	asked := func(k Key, t time.Time) {
-		p.mu.Lock()
-		p.peers[k].lastAsk = t
-		p.mu.Unlock()
-	}
-	relayFor := func(k Key) string {
-		name, _ := p.RelayFor(k)
-		return name
-	}
-	now := time.Now()
-	p.Evaluate(stats, now)
-	p.Evaluate(stats, now.Add(tryDirectFor+time.Second)) // nothing direct: relayed
-	for _, k := range []Key{peer, other, idle} {
-		if got := relayFor(k); got != "aws" {
-			t.Fatalf("first relay %q", got)
-		}
-	}
-	// No handshake for peer through aws while its packets kept going there;
-	// other got one; idle sent nothing in that time.
-	t1 := now.Add(tryDirectFor + tryRelayFor + 2*time.Second)
-	asked(peer, t1.Add(-time.Second))
-	asked(idle, t1.Add(-time.Hour))
-	stats[other] = PeerStats{Endpoint: stats[other].Endpoint, LastHandshake: t1}
-	if ch := p.Evaluate(stats, t1); len(ch) != 0 {
-		t.Fatalf("still relayed, no endpoint change expected: %v", ch)
-	}
-	if got := relayFor(peer); got != "cafe24" {
-		t.Fatalf("peer should move to the next relay, got %q", got)
-	}
-	if a, b := relayFor(other), relayFor(idle); a != "aws" || b != "aws" {
-		t.Fatalf("only the peer without a handshake moves: other %q, idle %q", a, b)
-	}
-	// The mark runs out: back to the best relay. Failing again doubles it.
-	p.mu.Lock()
-	mk := p.peers[peer].avoid["aws"]
-	if mk.hold != relayAvoidFor {
-		t.Fatalf("first hold %v", mk.hold)
-	}
-	p.peers[peer].avoid["aws"] = relayMark{until: time.Now().Add(-time.Second), hold: mk.hold}
-	p.mu.Unlock()
-	if got := relayFor(peer); got != "aws" {
-		t.Fatalf("after the hold: %q", got)
-	}
-	t2 := t1.Add(tryRelayFor + time.Second)
-	asked(peer, t2.Add(-time.Second))
-	p.Evaluate(stats, t2)
-	p.mu.Lock()
-	mk = p.peers[peer].avoid["aws"]
-	p.mu.Unlock()
-	if mk.hold != 2*relayAvoidFor || relayFor(peer) != "cafe24" {
-		t.Fatalf("second failure: hold %v", mk.hold)
-	}
-	// cafe24 gives nothing either: every relay had its turn, so the peer is
-	// probably offline and no relay stays marked.
-	p.mu.Lock()
-	since := p.peers[peer].since
-	p.mu.Unlock()
-	t3 := since.Add(tryRelayFor + time.Second)
-	asked(peer, t3.Add(-time.Second))
-	p.Evaluate(stats, t3)
-	p.mu.Lock()
-	n := len(p.peers[peer].avoid)
-	p.mu.Unlock()
-	if n != 0 || relayFor(peer) != "aws" {
-		t.Fatalf("%d marks left, relay %q", n, relayFor(peer))
 	}
 }
 

@@ -76,13 +76,17 @@ func ParseOffset(s string) (time.Duration, error) {
 // meter counts egress bytes per day against the cap. Not safe for
 // concurrent use; the Relay's mutex guards it.
 type meter struct {
-	zone    *time.Location
-	cap     uint64
-	u       state.Usage
-	dirty   bool
-	warned  bool
-	onWarn  func(day string, bytes, cap uint64)
-	onReset func(day string)
+	zone   *time.Location
+	cap    uint64
+	u      state.Usage
+	dirty  bool
+	warned bool
+	behind bool // the clock is before the counter's day (said once)
+	// The counter's day as instants, once roll has seen the clock in it.
+	from, until time.Time
+	onWarn      func(day string, bytes, cap uint64)
+	onReset     func(day string)
+	onBehind    func(clockDay, capDay string)
 }
 
 func newMeter(offset time.Duration, cap uint64, u state.Usage) *meter {
@@ -93,20 +97,60 @@ func newMeter(offset time.Duration, cap uint64, u state.Usage) *meter {
 
 func (m *meter) day(now time.Time) string { return now.In(m.zone).Format(time.DateOnly) }
 
-// nextDay is the next 00:00 in the configured offset.
-func (m *meter) nextDay(now time.Time) time.Time {
-	t := now.In(m.zone)
-	return time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, m.zone)
+// capDay is the start of the day the counter belongs to (false if it has
+// none yet, or what was persisted isn't a date).
+func (m *meter) capDay() (time.Time, bool) {
+	d, err := time.ParseInLocation(time.DateOnly, m.u.Day, m.zone)
+	return d, err == nil
 }
 
-// roll starts a new day if the boundary has passed.
+// nextDay is when the counter next resets: the next 00:00 in the
+// configured offset, or the end of the counter's day if the clock is still
+// before that day (see roll).
+func (m *meter) nextDay(now time.Time) time.Time {
+	t := now.In(m.zone)
+	next := time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, m.zone)
+	if d, ok := m.capDay(); ok {
+		if end := d.AddDate(0, 0, 1); end.After(next) {
+			return end
+		}
+	}
+	return next
+}
+
+// roll starts a new day if the boundary has passed. Days only go forward:
+// a clock that steps back across midnight (a correction after boot, a
+// wrong clock on a restart) would otherwise start "yesterday" with an empty
+// counter and, at midnight, today with another, a fresh cap each time.
+// While the clock is before the counter's day, the bytes keep counting
+// against that day and the counter resets when the clock has passed it.
 func (m *meter) roll(now time.Time) {
-	if d := m.day(now); d != m.u.Day {
+	// Nearly always the counter's day goes on: two comparisons per packet,
+	// where naming the day would format a date each time.
+	if !now.Before(m.from) && now.Before(m.until) {
+		return
+	}
+	d := m.day(now)
+	cur, ok := m.capDay()
+	switch {
+	case ok && d == m.u.Day:
+	case ok && cur.After(now):
+		if !m.behind {
+			m.behind = true
+			if m.onBehind != nil {
+				m.onBehind(d, m.u.Day)
+			}
+		}
+		return
+	default:
 		m.u.Day, m.u.Bytes, m.warned, m.dirty = d, 0, false, true
 		if m.onReset != nil {
 			m.onReset(d)
 		}
+		cur, _ = m.capDay()
 	}
+	m.behind = false
+	m.from, m.until = cur, cur.AddDate(0, 0, 1)
 }
 
 // take reserves n bytes of egress; false means the cap would be exceeded

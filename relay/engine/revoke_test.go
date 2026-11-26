@@ -33,7 +33,7 @@ func TestRevokedCertificates(t *testing.T) {
 		t.Fatalf("cached config %+v changed=%v", cfg, changed)
 	}
 	a.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := readFrame(a.conn, relayproto.MaxStreamFrame); err == nil {
+	if _, err := readFrame(a.conn, relayproto.MaxStreamFrame, nil); err == nil {
 		t.Fatal("revoked node's connection still open")
 	}
 	var s state.Status

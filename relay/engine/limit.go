@@ -3,12 +3,16 @@
 package engine
 
 import (
+	"hash/maphash"
 	"net/netip"
 	"time"
 )
 
 // limiter is a set of token buckets, one per key, bounded in size. Not
-// safe for concurrent use; the Relay's mutex guards it.
+// safe for concurrent use; the Relay's mutex guards it. It is for keys an
+// outsider can't make up (node ids from verified certificates): a table
+// full of them refuses new keys, which takes more nodes than a relay has
+// connections for. Limits per source address use srcLimiter.
 type limiter[K comparable] struct {
 	rate, burst float64 // tokens per second, bucket size
 	max         int     // most buckets kept; new keys are refused beyond it
@@ -63,6 +67,63 @@ func (l *limiter[K]) prune(now time.Time) {
 	}
 }
 
+// srcLimiter is a token bucket per source address, for traffic nobody has
+// authenticated yet. Anyone can send from any number of addresses (a /48
+// holds 65536 /64s, and UDP sources can be made up), so the buckets are a
+// fixed table and a source's bucket is picked by a keyed hash: the table
+// can't fill up and shut out sources it hasn't seen (finding #59), it costs
+// the same memory under a flood as without one, and nobody outside can aim
+// at the bucket of an address that isn't theirs. Sources that hash alike
+// share a bucket, so enough sources empty every bucket of a small one
+// (Echo's): what must work through a flood can't depend on this table
+// alone, which is why a bound node's echoes have their own bucket. Not
+// safe for concurrent use; the Relay's mutex guards it.
+type srcLimiter struct {
+	rate, burst float64
+	seed        maphash.Seed
+	b           []srcBucket // a power of two
+}
+
+// srcBucket is a bucket by what is missing from it, so that the zero value
+// is a full one.
+type srcBucket struct {
+	debt float64
+	last int64 // unix nanoseconds of the last change
+}
+
+// take takes n tokens at time t (unix nanoseconds), or reports false.
+func (b *srcBucket) take(rate, burst float64, t int64, n float64) bool {
+	if d := t - b.last; d > 0 {
+		b.debt = max(0, b.debt-float64(d)/1e9*rate)
+		b.last = t
+	}
+	if b.debt+n > burst {
+		return false
+	}
+	b.debt += n
+	return true
+}
+
+func newSrcLimiter(rate, burst float64, size int) *srcLimiter {
+	return &srcLimiter{rate: rate, burst: burst, seed: maphash.MakeSeed(), b: make([]srcBucket, size)}
+}
+
+// allow takes n tokens from a's bucket, or reports false (taking none).
+func (l *srcLimiter) allow(a netip.Addr, now time.Time, n float64) bool {
+	x := a.As16()
+	return l.b[maphash.Bytes(l.seed, x[:])&uint64(len(l.b)-1)].take(l.rate, l.burst, now.UnixNano(), n)
+}
+
+// budget is one token bucket for the whole relay.
+type budget struct {
+	rate, burst float64
+	b           srcBucket
+}
+
+func (g *budget) allow(now time.Time, n float64) bool {
+	return g.b.take(g.rate, g.burst, now.UnixNano(), n)
+}
+
 // sourceKey is the unit of per-address limits: the IPv4 address, or the
 // IPv6 /64 (one host can usually pick any address in its /64).
 func sourceKey(a netip.Addr) netip.Addr {
@@ -72,4 +133,17 @@ func sourceKey(a netip.Addr) netip.Addr {
 		return p.Addr()
 	}
 	return a
+}
+
+// aggregateKey is the wider unit some limits also apply to: for IPv6 the
+// /48 a site is usually given, whose /64s are all its own to use. The zero
+// Addr for IPv4, where an address is the widest unit one party is sure to
+// hold.
+func aggregateKey(a netip.Addr) netip.Addr {
+	a = a.Unmap()
+	if a.Is6() {
+		p, _ := a.Prefix(48)
+		return p.Addr()
+	}
+	return netip.Addr{}
 }

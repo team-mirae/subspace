@@ -4,7 +4,7 @@
 // registration over mutual TLS, the UDP listener (echo, bind, keepalive,
 // data), forwarding between registered nodes under coordinator-signed
 // tickets, the daily egress cap, and the configuration the coordinator
-// pushes (ticket key, denylist, enabled).
+// pushes (ticket key, denylist, enabled, served tranches).
 //
 // The relay only ever sees WireGuard ciphertext and PQ exchange messages;
 // payloads are forwarded opaquely, channel byte preserved.
@@ -26,7 +26,9 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,11 +60,21 @@ const (
 	maxConns        = 4096
 	maxConnsPerNode = 4
 	// Before the handshake completes, connections use a separate, small
-	// budget, maxPerSource of it per source address (IPv4 address or
-	// IPv6 /64), so idle connects can't lock nodes out. When the budget
-	// is full, the oldest of them makes room for a new connection.
+	// budget, so idle connects can't lock nodes out: maxPerSource of it per
+	// source address (IPv4 address or IPv6 /64) and maxPerSite per IPv6
+	// /48, whose /64s are one party's. When the budget is full, a
+	// connection of whoever holds most of it makes room for a new one.
 	maxPreHandshake = 256
 	maxPerSource    = 8
+	maxPerSite      = 32
+	// New connections are also paced, per source address and per IPv6 /48:
+	// a handshake costs the relay a key exchange, a signature and about
+	// 2.6 kB of answer whether or not a node is behind it, so the number
+	// allowed at once doesn't bound what a source can make the relay spend
+	// (finding #102). The burst lets the nodes behind one NAT come back
+	// together; beyond it they are refused and try again seconds later.
+	acceptRate, acceptBurst         = 4, 32
+	acceptSiteRate, acceptSiteBurst = 16, 128
 
 	// DefaultNodeShare is the part of the daily cap one node may use.
 	DefaultNodeShare = 0.25
@@ -76,10 +88,19 @@ const (
 	// authentication.
 	sourceRate, sourceBurst = 20_000, 20_000
 	echoRate, echoBurst     = 10, 20
-	// Status answers per node over UDP.
+	// All Echo answers together, except those to an address a registered
+	// node is bound to: sources can be made up faster than any table of
+	// them fills, and each answer is egress nothing else counts.
+	echoAllRate, echoAllBurst = 100, 200
+	// Status answers per node, over UDP and on the TLS stream together.
 	statusRate, statusBurst = 20, 20
-	// maxLimited bounds each limiter's table.
+	// BindAck answers per node: one goes to wherever a BindCheck claims to
+	// come from, before anything shows the node is there.
+	bindRate, bindBurst = 2, 10
+	// maxLimited bounds each per-node limiter's table, srcBuckets is the
+	// size of each per-source one (a power of two).
 	maxLimited = 1 << 16
+	srcBuckets = 1 << 14
 )
 
 // Options configures a Relay.
@@ -95,7 +116,15 @@ type Options struct {
 	// NodeRate is the egress rate one node may cause, in bytes per second
 	// (0: DefaultNodeRate).
 	NodeRate float64
-	Config   state.Config // cached coordinator configuration
+	// RequireBindCheck leaves a session that doesn't confirm its bindings
+	// (a node before v0.5.8, or one that doesn't list the capability)
+	// without a UDP binding: it is still served, with deliveries on its
+	// TLS stream. Without this such a session binds whatever source
+	// address its Bind comes from, as before v0.5.8, so the address check
+	// holds only for nodes that ask for it (finding #100). For when no
+	// node older than v0.5.8 is left.
+	RequireBindCheck bool
+	Config           state.Config // cached coordinator configuration
 	// SaveUsage persists the counter (Flush calls it when it changed).
 	SaveUsage func(state.Usage) error
 	Now       func() time.Time
@@ -108,49 +137,102 @@ type Relay struct {
 	opt        Options
 	now        func() time.Time
 	log        *slog.Logger
-	cert       atomic.Pointer[tls.Certificate]
+	id         atomic.Pointer[identity]
 	conns      chan struct{}
 
-	connMu   sync.Mutex
-	pre      int                // connections before the handshake
-	preBySrc map[netip.Addr]int // ... per source address
-	preList  list.List          // ... oldest first (*preConn)
-	byNode   map[string]int     // authenticated connections per node
+	connMu     sync.Mutex
+	pre        int                // connections before the handshake
+	preBySrc   map[netip.Addr]int // ... per source address
+	preBySite  map[netip.Addr]int // ... per IPv6 /48
+	preList    list.List          // ... oldest first (*preConn)
+	byNode     map[string]int     // authenticated connections per node
+	acceptLim  *srcLimiter        // new connections per source address
+	acceptSite *srcLimiter        // ... per IPv6 /48
 
 	mu        sync.Mutex
 	ticketKey ed25519.PublicKey
 	keySince  time.Time
 	denylist  map[[relayproto.KeyLen]byte]bool
-	revoked   api.RevokedSet // revoked node certificate serials
+	revoked   api.RevokedSet  // revoked node certificate serials
+	serves    map[string]bool // tranche ids this relay carries (empty: all)
 	enabled   bool
 	byKey     map[[relayproto.KeyLen]byte]*reg
 	bySession map[[relayproto.SessionLen]byte]*reg
+	byAddr    map[netip.AddrPort]*reg // by UDP binding
 	meter     *meter
 	nodeBytes map[string]uint64 // today's egress per source node
 	nodeRate  *limiter[string]
 	statusLim *limiter[string]
-	sourceLim *limiter[netip.Addr]
-	echoLim   *limiter[netip.Addr]
+	bindLim   *limiter[string]
+	sourceLim *srcLimiter
+	echoLim   *srcLimiter
+	echoAll   budget
 
 	udpMu sync.Mutex
 	udp   *net.UDPConn
 }
 
+// identity is the relay's certificate and what it says.
+type identity struct {
+	cert  *tls.Certificate
+	names []string // the leaf's DNS names, lower case: what a node asks for
+	node  string   // the relay's node id, as ticket bundles name it
+}
+
+func newIdentity(c *tls.Certificate) *identity {
+	id := &identity{cert: c}
+	leaf := c.Leaf
+	if leaf == nil && len(c.Certificate) > 0 {
+		leaf, _ = x509.ParseCertificate(c.Certificate[0])
+	}
+	if leaf == nil {
+		return id
+	}
+	for _, n := range leaf.DNSNames {
+		id.names = append(id.names, strings.ToLower(n))
+	}
+	if ni, err := api.ParseIdentity(leaf); err == nil {
+		id.node = ni.NodeID
+	}
+	return id
+}
+
 // reg is one node registration, bound to its TLS connection.
 type reg struct {
-	nodeID   string
-	serial   string // client certificate serial (hex, as api.RevokedSet)
-	key      [relayproto.KeyLen]byte
-	dsts     map[[relayproto.KeyLen]byte]bool
-	expires  time.Time
-	session  [relayproto.SessionLen]byte
-	mac      []byte
+	nodeID    string
+	tranche   string // tranche id from the node certificate
+	serial    string // client certificate serial (hex, as api.RevokedSet)
+	key       [relayproto.KeyLen]byte
+	dsts      map[[relayproto.KeyLen]byte]bool
+	expires   time.Time
+	session   [relayproto.SessionLen]byte
+	mac       []byte
+	bindCheck bool // the session confirms UDP bindings (api.RelayCapBindCheck)
+	stream    *stream
+
+	// macer is the session key's keyed hash, for checking the node's
+	// frames and sealing deliveries to it. It has its own lock so that
+	// neither happens under the relay's.
+	macMu sync.Mutex
+	macer *relayproto.MACer
+
+	// Below: guarded by the relay's mutex.
 	rx       relayproto.Replay // counters of UDP frames from the node
 	tx       uint64            // counter of the last UDP frame to the node
-	bindCtr  uint64            // counter of the Bind/Keepalive that set udpAddr
-	udpAddr  netip.AddrPort
+	bindCtr  uint64            // counter of the Bind/Keepalive/BindCheck handled last
+	udpAddr  netip.AddrPort    // where deliveries go (bind-check: once confirmed)
 	lastSeen time.Time
-	stream   *stream
+	echo     srcBucket // Echo answers to udpAddr
+	// The address the last BindAck went to and the nonce it carried: a
+	// BindCheck from there with that nonce confirms the address.
+	pendAddr  netip.AddrPort
+	pendNonce [relayproto.NonceLen]byte
+}
+
+func (g *reg) checkMAC(b []byte) bool {
+	g.macMu.Lock()
+	defer g.macMu.Unlock()
+	return g.macer.Check(b)
 }
 
 // New creates a relay.
@@ -168,15 +250,19 @@ func New(opt Options) *Relay {
 		opt.NodeRate = DefaultNodeRate
 	}
 	r := &Relay{opt: opt, now: opt.Now, log: opt.Log, conns: make(chan struct{}, maxConns),
-		preBySrc: map[netip.Addr]int{}, byNode: map[string]int{},
-		byKey: map[[relayproto.KeyLen]byte]*reg{}, bySession: map[[relayproto.SessionLen]byte]*reg{},
-		nodeBytes: map[string]uint64{},
+		preBySrc: map[netip.Addr]int{}, preBySite: map[netip.Addr]int{}, byNode: map[string]int{},
+		acceptLim:  newSrcLimiter(acceptRate, acceptBurst, srcBuckets),
+		acceptSite: newSrcLimiter(acceptSiteRate, acceptSiteBurst, srcBuckets),
+		byKey:      map[[relayproto.KeyLen]byte]*reg{}, bySession: map[[relayproto.SessionLen]byte]*reg{},
+		byAddr: map[netip.AddrPort]*reg{}, nodeBytes: map[string]uint64{},
 		nodeRate:  newLimiter[string](opt.NodeRate, max(nodeBurst, opt.NodeRate/4), maxLimited),
 		statusLim: newLimiter[string](statusRate, statusBurst, maxLimited),
-		sourceLim: newLimiter[netip.Addr](sourceRate, sourceBurst, maxLimited),
-		echoLim:   newLimiter[netip.Addr](echoRate, echoBurst, maxLimited)}
+		bindLim:   newLimiter[string](bindRate, bindBurst, maxLimited),
+		sourceLim: newSrcLimiter(sourceRate, sourceBurst, srcBuckets),
+		echoLim:   newSrcLimiter(echoRate, echoBurst, srcBuckets),
+		echoAll:   budget{rate: echoAllRate, burst: echoAllBurst}}
 	if opt.Cert != nil {
-		r.cert.Store(opt.Cert)
+		r.id.Store(newIdentity(opt.Cert))
 	}
 	r.meter = newMeter(opt.DayOffset, opt.Cap, opt.Usage)
 	r.meter.onWarn = func(day string, b, c uint64) {
@@ -186,8 +272,11 @@ func New(opt Options) *Relay {
 		clear(r.nodeBytes)
 		r.log.Info("new cap day", "day", day)
 	}
+	r.meter.onBehind = func(clockDay, capDay string) {
+		r.log.Warn("the clock is before the cap day; counting against that day until the clock has passed it", "clock_day", clockDay, "cap_day", capDay)
+	}
 	r.meter.roll(r.now())
-	r.applyLocked(opt.Config.TicketKey, opt.Config.Denylist, opt.Config.RevokedSerials, opt.Config.Enabled)
+	r.applyLocked(opt.Config.TicketKey, opt.Config.Denylist, opt.Config.RevokedSerials, opt.Config.Serves, opt.Config.Enabled)
 	if !opt.Config.TicketKeySince.IsZero() {
 		r.keySince = opt.Config.TicketKeySince
 	}
@@ -195,7 +284,7 @@ func New(opt Options) *Relay {
 }
 
 // SetCertificate swaps the relay's TLS identity (after renewal).
-func (r *Relay) SetCertificate(c *tls.Certificate) { r.cert.Store(c) }
+func (r *Relay) SetCertificate(c *tls.Certificate) { r.id.Store(newIdentity(c)) }
 
 // TLSConfig is the listener configuration: TLS 1.3, relay identity, node
 // certificate required and verified against the pinned root for client
@@ -205,11 +294,20 @@ func (r *Relay) TLSConfig() *tls.Config {
 		MinVersion: tls.VersionTLS13,
 		ClientAuth: tls.RequireAndVerifyClientCert,
 		ClientCAs:  r.opt.Roots,
-		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-			if c := r.cert.Load(); c != nil {
-				return c, nil
+		GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			id := r.id.Load()
+			if id == nil {
+				return nil, errors.New("relay: no certificate")
 			}
-			return nil, errors.New("relay: no certificate")
+			// Only for a client that asks for this relay by its mesh name,
+			// as every node does: failing here ends the handshake before
+			// the certificate, or the request for the client's that names
+			// the mesh root, is sent, so a scanner of the port learns
+			// neither (finding #126).
+			if !slices.Contains(id.names, strings.ToLower(strings.TrimSuffix(h.ServerName, "."))) {
+				return nil, errors.New("relay: not asked for by name")
+			}
+			return id.cert, nil
 		},
 	}
 }
@@ -217,12 +315,13 @@ func (r *Relay) TLSConfig() *tls.Config {
 // ---- configuration from the coordinator ----
 
 // Apply installs a configuration from the coordinator and returns it as
-// it should be cached, and whether it changed anything. Registrations of
-// newly denylisted keys are dropped at once.
+// it should be cached, and whether it changed anything. Registrations the
+// new configuration refuses (denylisted key, revoked certificate, tranche
+// no longer served) are dropped at once.
 func (r *Relay) Apply(c api.RelaySyncResponse) (state.Config, bool) {
 	r.mu.Lock()
 	before := r.configLocked()
-	closed := r.applyLocked(c.TicketKey, c.Denylist, c.RevokedSerials, c.Enabled)
+	closed := r.applyLocked(c.TicketKey, c.Denylist, c.RevokedSerials, c.Serves, c.Enabled)
 	r.cfgVersion = c.Version
 	cfg := r.configLocked()
 	r.mu.Unlock()
@@ -234,7 +333,7 @@ func (r *Relay) Apply(c api.RelaySyncResponse) (state.Config, bool) {
 	return cfg, !bytes.Equal(b1, b2)
 }
 
-func (r *Relay) applyLocked(key []byte, deny [][]byte, revoked []string, enabled bool) []*stream {
+func (r *Relay) applyLocked(key []byte, deny [][]byte, revoked, serves []string, enabled bool) []*stream {
 	if len(key) == ed25519.PublicKeySize && !bytes.Equal(key, r.ticketKey) {
 		if r.ticketKey != nil {
 			r.log.Info("ticket key changed")
@@ -253,6 +352,10 @@ func (r *Relay) applyLocked(key []byte, deny [][]byte, revoked []string, enabled
 		}
 	}
 	r.revoked = api.NewRevokedSet(revoked)
+	r.serves = make(map[string]bool, len(serves))
+	for _, t := range serves {
+		r.serves[t] = true
+	}
 	var closed []*stream
 	for k, g := range r.byKey {
 		switch {
@@ -262,10 +365,17 @@ func (r *Relay) applyLocked(key []byte, deny [][]byte, revoked []string, enabled
 		case r.revoked[g.serial]:
 			r.log.Info("dropping registration with a revoked certificate", "node", g.nodeID, "serial", g.serial)
 			closed = append(closed, r.dropLocked(g))
+		case !r.servesLocked(g.tranche):
+			r.log.Info("dropping registration of a tranche no longer served", "node", g.nodeID, "tranche", g.tranche)
+			closed = append(closed, r.dropLocked(g))
 		}
 	}
 	return closed
 }
+
+// servesLocked reports whether this relay carries traffic for nodes of a
+// tranche (by id): every tranche unless the coordinator named some.
+func (r *Relay) servesLocked(tranche string) bool { return len(r.serves) == 0 || r.serves[tranche] }
 
 func (r *Relay) configLocked() state.Config {
 	c := state.Config{TicketKey: bytes.Clone(r.ticketKey), TicketKeySince: r.keySince, Enabled: r.enabled}
@@ -277,6 +387,10 @@ func (r *Relay) configLocked() state.Config {
 		c.RevokedSerials = append(c.RevokedSerials, x)
 	}
 	sort.Strings(c.RevokedSerials)
+	for t := range r.serves {
+		c.Serves = append(c.Serves, t)
+	}
+	sort.Strings(c.Serves)
 	return c
 }
 
@@ -297,6 +411,11 @@ func (r *Relay) Snapshot(s *state.Status) {
 	r.meter.roll(now)
 	s.Day, s.EgressBytes, s.CapBytes, s.CapReachedTotal = r.meter.u.Day, r.meter.u.Bytes, r.meter.cap, r.meter.u.CapReachedTotal
 	s.Enabled, s.TicketKeyKnown, s.TicketKeySince, s.Denylisted = r.enabled, r.ticketKey != nil, r.keySince, len(r.denylist)
+	s.Serves = s.Serves[:0]
+	for t := range r.serves {
+		s.Serves = append(s.Serves, t)
+	}
+	sort.Strings(s.Serves)
 	s.Registrations = s.Registrations[:0]
 	for _, g := range r.byKey {
 		e := state.Registration{NodeID: g.nodeID, Key: base64.StdEncoding.EncodeToString(g.key[:]), Expires: g.expires}
@@ -341,8 +460,7 @@ func (r *Relay) Sweep() {
 	}
 	r.nodeRate.prune(now)
 	r.statusLim.prune(now)
-	r.sourceLim.prune(now)
-	r.echoLim.prune(now)
+	r.bindLim.prune(now)
 	r.mu.Unlock()
 	for _, s := range closed {
 		s.close()
@@ -379,7 +497,26 @@ func (r *Relay) dropLocked(g *reg) *stream {
 	if r.bySession[g.session] == g {
 		delete(r.bySession, g.session)
 	}
+	if r.byAddr[g.udpAddr] == g {
+		delete(r.byAddr, g.udpAddr)
+	}
 	return g.stream
+}
+
+// bindLocked makes addr the address g's deliveries go to.
+func (r *Relay) bindLocked(g *reg, addr netip.AddrPort, now time.Time) {
+	if g.udpAddr != addr {
+		if r.byAddr[g.udpAddr] == g {
+			delete(r.byAddr, g.udpAddr)
+		}
+		g.udpAddr = addr
+	}
+	// A registration that is gone (superseded, dropped) keeps no place in
+	// the index; the newest binding to an address has it.
+	if r.bySession[g.session] == g {
+		r.byAddr[addr] = g
+	}
+	g.lastSeen = now
 }
 
 // ---- registration (TLS) ----
@@ -392,18 +529,27 @@ func (r *Relay) register(id api.NodeIdentity, leaf *x509.Certificate, req api.Re
 	if key == nil {
 		return nil, api.RelayRegistered{}, errors.New("relay has no ticket key yet")
 	}
+	self := ""
+	if ri := r.id.Load(); ri != nil {
+		self = ri.node
+	}
 	t, err := req.Tickets.Verify(key)
 	switch {
 	case err != nil:
 		return nil, api.RelayRegistered{}, errors.New("bad ticket signature")
 	case t.SrcNode != id.NodeID:
 		return nil, api.RelayRegistered{}, errors.New("tickets are for another node")
+	case t.Relay != "" && t.Relay != self:
+		// A bundle made for one relay is no use at another, so a node can't
+		// take what a relay it is given lets it do to one it isn't (finding
+		// #103). Bundles from coordinators before v0.5.8 name no relay.
+		return nil, api.RelayRegistered{}, errors.New("tickets are for another relay")
 	case !now.Before(t.Expires):
 		return nil, api.RelayRegistered{}, errors.New("tickets expired")
 	case len(t.SrcKey) != relayproto.KeyLen:
 		return nil, api.RelayRegistered{}, errors.New("malformed tickets")
 	}
-	g := &reg{nodeID: id.NodeID, serial: leaf.SerialNumber.Text(16), key: [relayproto.KeyLen]byte(t.SrcKey), expires: t.Expires, stream: st,
+	g := &reg{nodeID: id.NodeID, tranche: id.TrancheID, serial: leaf.SerialNumber.Text(16), key: [relayproto.KeyLen]byte(t.SrcKey), expires: t.Expires, stream: st,
 		dsts: make(map[[relayproto.KeyLen]byte]bool, len(t.Dsts)), mac: make([]byte, 32)}
 	for _, d := range t.Dsts {
 		if len(d) == relayproto.KeyLen {
@@ -412,6 +558,13 @@ func (r *Relay) register(id api.NodeIdentity, leaf *x509.Certificate, req api.Re
 	}
 	rand.Read(g.session[:])
 	rand.Read(g.mac)
+	g.macer = relayproto.NewMACer(g.mac)
+	resp := api.RelayRegistered{Session: bytes.Clone(g.session[:]), Key: bytes.Clone(g.mac), Expires: t.Expires}
+	// Capabilities: the ones the node listed that this relay has.
+	if slices.Contains(req.Caps, api.RelayCapBindCheck) {
+		g.bindCheck = true
+		resp.Caps = append(resp.Caps, api.RelayCapBindCheck)
+	}
 
 	r.mu.Lock()
 	if r.denylist[g.key] {
@@ -421,6 +574,10 @@ func (r *Relay) register(id api.NodeIdentity, leaf *x509.Certificate, req api.Re
 	if r.revoked.Has(leaf) {
 		r.mu.Unlock()
 		return nil, api.RelayRegistered{}, errors.New("certificate revoked")
+	}
+	if !r.servesLocked(g.tranche) {
+		r.mu.Unlock()
+		return nil, api.RelayRegistered{}, errors.New("this relay doesn't serve the node's tranche")
 	}
 	var old *stream
 	if prev := r.byKey[g.key]; prev != nil {
@@ -432,7 +589,7 @@ func (r *Relay) register(id api.NodeIdentity, leaf *x509.Certificate, req api.Re
 	if old != nil && old != st {
 		old.close()
 	}
-	return g, api.RelayRegistered{Session: bytes.Clone(g.session[:]), Key: bytes.Clone(g.mac), Expires: t.Expires}, nil
+	return g, resp, nil
 }
 
 // ServeTLS accepts node connections on ln (a plain TCP listener; the TLS
@@ -441,22 +598,39 @@ func (r *Relay) register(id api.NodeIdentity, leaf *x509.Certificate, req api.Re
 // address's part of it, is full) and has handshakeTimeout to complete the
 // handshake with a valid node certificate; only then does it move to the
 // main budget (findings #18).
+//
+// Only the listener being closed ends the loop. Any other error from Accept
+// (no descriptors left, a connection reset before it was taken) passes: the
+// relay waits, a little longer each time, and goes on. Returning ended the
+// whole relay, and with it every registration, for the lack of one
+// descriptor (finding #126).
 func (r *Relay) ServeTLS(ln net.Listener) error {
 	cfg := r.TLSConfig()
+	var delay time.Duration
+	var said time.Time
 	for {
 		c, err := ln.Accept()
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				time.Sleep(50 * time.Millisecond)
-				continue
+			if errors.Is(err, net.ErrClosed) {
+				return err
 			}
-			return err
+			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+			if time.Since(said) > 30*time.Second {
+				said = time.Now()
+				r.log.Warn("accepting connections failed; trying again", "err", err)
+			}
+			time.Sleep(delay)
+			continue
 		}
-		src := netip.Addr{}
+		delay = 0
+		addr := netip.Addr{}
 		if ta, ok := c.RemoteAddr().(*net.TCPAddr); ok {
-			src = sourceKey(ta.AddrPort().Addr())
+			addr = ta.AddrPort().Addr()
 		}
-		pc := r.preAcquire(src, c)
+		if tc, ok := c.(*net.TCPConn); ok {
+			tc.SetKeepAliveConfig(relayproto.TCPKeepAlive)
+		}
+		pc := r.preAcquire(addr, c, time.Now())
 		if pc == nil {
 			c.Close()
 			continue
@@ -467,34 +641,49 @@ func (r *Relay) ServeTLS(ln net.Listener) error {
 
 // preConn is a connection holding a pre-handshake slot.
 type preConn struct {
-	src  netip.Addr
-	c    net.Conn
-	elem *list.Element // nil once the slot is given back
+	src, site netip.Addr // sourceKey and aggregateKey of its address
+	c         net.Conn
+	elem      *list.Element // nil once the slot is given back
 }
 
-// preAcquire takes a pre-handshake slot for a connection from src, or
-// returns nil if src already holds its share. With the whole budget in
-// use, the oldest connection still in its handshake is closed to make
-// room: refusing instead would let anyone who can keep 256 idle connects
-// open (a few dozen addresses) lock every node out of registering, while a
-// real handshake, done in milliseconds, is never the oldest for long.
-func (r *Relay) preAcquire(src netip.Addr, c net.Conn) *preConn {
+// preAcquire takes a pre-handshake slot for a connection from addr, or
+// returns nil if addr's source or site is over its pace or already holds
+// its share. With the whole budget in use, a connection still in its
+// handshake is closed to make room: refusing instead would let anyone who
+// can keep 256 idle connects open (a few dozen addresses) lock every node
+// out of registering. The one that goes is the oldest of the source holding
+// the most slots, so someone filling the budget loses their own connections
+// first, not the one handshake a node has in flight (finding #59).
+func (r *Relay) preAcquire(addr netip.Addr, c net.Conn, now time.Time) *preConn {
+	src, site := sourceKey(addr), aggregateKey(addr)
 	r.connMu.Lock()
 	defer r.connMu.Unlock()
-	if r.preBySrc[src] >= maxPerSource {
+	if r.preBySrc[src] >= maxPerSource || (site.IsValid() && r.preBySite[site] >= maxPerSite) {
+		return nil
+	}
+	if !r.acceptLim.allow(src, now, 1) || (site.IsValid() && !r.acceptSite.allow(site, now, 1)) {
 		return nil
 	}
 	if r.pre >= maxPreHandshake {
-		old := r.preList.Front().Value.(*preConn)
+		var old *preConn
+		most := 0
+		for e := r.preList.Front(); e != nil; e = e.Next() {
+			if pc := e.Value.(*preConn); r.preBySrc[pc.src] > most {
+				old, most = pc, r.preBySrc[pc.src]
+			}
+		}
 		r.preDropLocked(old)
 		if old.c != nil {
 			old.c.Close() // its handshake fails; its handler finds the slot gone
 		}
 	}
-	pc := &preConn{src: src, c: c}
+	pc := &preConn{src: src, site: site, c: c}
 	pc.elem = r.preList.PushBack(pc)
 	r.pre++
 	r.preBySrc[src]++
+	if site.IsValid() {
+		r.preBySite[site]++
+	}
 	return pc
 }
 
@@ -513,6 +702,11 @@ func (r *Relay) preDropLocked(pc *preConn) {
 	r.pre--
 	if r.preBySrc[pc.src]--; r.preBySrc[pc.src] <= 0 {
 		delete(r.preBySrc, pc.src)
+	}
+	if pc.site.IsValid() {
+		if r.preBySite[pc.site]--; r.preBySite[pc.site] <= 0 {
+			delete(r.preBySite, pc.site)
+		}
 	}
 }
 
@@ -567,7 +761,7 @@ func (r *Relay) handleConn(c *tls.Conn, pc *preConn) {
 	}
 	defer r.mainRelease(id.NodeID)
 	c.SetDeadline(time.Now().Add(registerTimeout))
-	msg, err := readFrame(c, maxRegisterFrame)
+	msg, err := readFrame(c, maxRegisterFrame, nil)
 	if err != nil {
 		return
 	}
@@ -583,22 +777,31 @@ func (r *Relay) handleConn(c *tls.Conn, pc *preConn) {
 	if err != nil {
 		r.log.Info("registration refused", "node", id.NodeID, "remote", c.RemoteAddr(), "err", err)
 		b, _ := json.Marshal(api.RelayRegistered{Error: err.Error()})
-		c.Write(relayproto.AppendStream(nil, b))
+		if b, err = relayproto.AppendStream(nil, b); err == nil {
+			c.Write(b)
+		}
 		return
 	}
 	b, _ := json.Marshal(resp)
-	if _, err := c.Write(relayproto.AppendStream(nil, b)); err != nil {
+	if b, err = relayproto.AppendStream(nil, b); err == nil {
+		_, err = c.Write(b)
+	}
+	if err != nil {
 		r.unregister(g)
 		return
 	}
 	c.SetDeadline(time.Time{})
-	r.log.Info("registered", "node", id.NodeID, "remote", c.RemoteAddr(), "expires", resp.Expires)
+	r.log.Info("registered", "node", id.NodeID, "remote", c.RemoteAddr(), "expires", resp.Expires, "caps", resp.Caps)
 	go st.run()
 	defer r.unregister(g)
+	var buf []byte // kept between frames; nothing until the node sends one
 	for {
-		f, err := readFrame(c, relayproto.MaxStreamFrame)
+		f, err := readFrame(c, relayproto.MaxStreamFrame, buf)
 		if err != nil {
 			return
+		}
+		if cap(f) > cap(buf) {
+			buf = f[:cap(f)]
 		}
 		if !relayproto.IsFrame(f) || relayproto.Type(f) != relayproto.TypeData {
 			continue // nothing else is meaningful node → relay on the stream
@@ -608,7 +811,17 @@ func (r *Relay) handleConn(c *tls.Conn, pc *preConn) {
 			continue
 		}
 		if code, resume := r.forward(g, d); code != 0 {
-			st.send(relayproto.Status(nil, 0, code, d.Dst, resume))
+			// Paced like the answers over UDP, from the same bucket: every
+			// refused frame used to get one, about three times its size on
+			// the wire, at whatever rate the node sent them and outside
+			// every count the relay keeps (finding #95). A node believes
+			// one answer for seconds, so nothing is lost.
+			r.mu.Lock()
+			ok := r.statusLim.allow(g.nodeID, r.now(), 1)
+			r.mu.Unlock()
+			if ok {
+				st.send(relayproto.Status(nil, 0, code, d.Dst, resume))
+			}
 		}
 	}
 }
@@ -620,7 +833,9 @@ func (r *Relay) unregister(g *reg) {
 	s.close()
 }
 
-func readFrame(rd io.Reader, max int) ([]byte, error) {
+// readFrame reads one stream frame of at most max bytes, into buf if it is
+// large enough (the frame is then only good until the next read).
+func readFrame(rd io.Reader, max int, buf []byte) ([]byte, error) {
 	var l [2]byte
 	if _, err := io.ReadFull(rd, l[:]); err != nil {
 		return nil, err
@@ -629,9 +844,11 @@ func readFrame(rd io.Reader, max int) ([]byte, error) {
 	if n == 0 || n > max {
 		return nil, relayproto.ErrMalformed
 	}
-	b := make([]byte, n)
-	_, err := io.ReadFull(rd, b)
-	return b, err
+	if n > len(buf) {
+		buf = make([]byte, n)
+	}
+	_, err := io.ReadFull(rd, buf[:n])
+	return buf[:n], err
 }
 
 // stream is the write side of a node's TLS connection: a bounded queue
@@ -650,6 +867,12 @@ func newStream(c net.Conn) *stream {
 // send queues a frame (stream framing added here); false if the queue is
 // full or the stream closed.
 func (s *stream) send(frame []byte) bool {
+	b, err := relayproto.AppendStream(nil, frame)
+	return err == nil && s.sendFramed(b)
+}
+
+// sendFramed queues bytes that already carry the stream framing.
+func (s *stream) sendFramed(b []byte) bool {
 	if s == nil {
 		return false
 	}
@@ -659,7 +882,7 @@ func (s *stream) send(frame []byte) bool {
 	default:
 	}
 	select {
-	case s.q <- relayproto.AppendStream(nil, frame):
+	case s.q <- b:
 		return true
 	default:
 		return false
@@ -693,7 +916,8 @@ func (s *stream) close() {
 
 // ---- UDP ----
 
-// ServeUDP handles datagrams on conn until it is closed.
+// ServeUDP handles datagrams on conn until it is closed. Like ServeTLS it
+// outlives other errors: a failed read is no reason to stop a relay.
 func (r *Relay) ServeUDP(conn *net.UDPConn) error {
 	r.udpMu.Lock()
 	r.udp = conn
@@ -702,10 +926,13 @@ func (r *Relay) ServeUDP(conn *net.UDPConn) error {
 	for {
 		n, from, err := conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				continue
+			if errors.Is(err, net.ErrClosed) {
+				return err
 			}
-			return err
+			if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+				time.Sleep(5 * time.Millisecond) // never a busy loop on a socket that keeps failing
+			}
+			continue
 		}
 		r.handleUDP(buf[:n], netip.AddrPortFrom(from.Addr().Unmap(), from.Port()))
 	}
@@ -730,125 +957,195 @@ func (r *Relay) handleUDP(b []byte, from netip.AddrPort) {
 	}
 	now := r.now()
 	src := sourceKey(from.Addr())
-	r.mu.Lock()
-	ok := r.sourceLim.allow(src, now, 1)
-	r.mu.Unlock()
-	if !ok {
-		return
-	}
-	switch relayproto.Type(b) {
-	case relayproto.TypeEcho:
+	t := relayproto.Type(b)
+	if t == relayproto.TypeEcho {
 		txid, err := relayproto.ParseEcho(b)
 		if err != nil {
 			return
 		}
+		// Each source has its pace, and all of them together a budget.
+		// The address a registered node is bound to has a pace of its own
+		// and is outside the budget, so a flood of made-up sources can't
+		// take a node's answers away: it is known by its binding, which
+		// only its authenticated frames set.
 		r.mu.Lock()
-		ok := r.echoLim.allow(src, now, 1)
+		ok := r.sourceLim.allow(src, now, 1)
+		if g := r.byAddr[from]; g != nil && now.Sub(g.lastSeen) < BindFresh {
+			ok = ok && g.echo.take(echoRate, echoBurst, now.UnixNano(), 1)
+		} else {
+			ok = ok && r.echoLim.allow(src, now, 1) && r.echoAll.allow(now, 1)
+		}
 		r.mu.Unlock()
 		if ok {
 			r.writeUDP(relayproto.EchoReply(txid, from), from)
 		}
+		return
+	}
+	// Everything else names a session. One lock for the source's budget
+	// and the lookup; the MAC is checked outside it.
+	s, ctr, named := relayproto.SessionOf(b)
+	r.mu.Lock()
+	ok := r.sourceLim.allow(src, now, 1)
+	var g *reg
+	if ok && named {
+		g = r.bySession[s]
+	}
+	r.mu.Unlock()
+	if g == nil || !now.Before(g.expires) || !g.checkMAC(b) {
+		return
+	}
+	switch t {
 	case relayproto.TypeBind, relayproto.TypeKeepalive:
-		g, ctr := r.authUDP(b, relayproto.SessionLen+relayproto.CounterLen+relayproto.MACLen)
-		if g == nil {
+		if len(b) != 4+relayproto.SessionLen+relayproto.CounterLen+relayproto.MACLen {
 			return
 		}
 		r.mu.Lock()
 		// Only the newest Bind/Keepalive moves the binding: a delayed one
-		// from an old address doesn't take it back.
-		if ctr > g.bindCtr {
-			g.udpAddr, g.lastSeen, g.bindCtr = from, now, ctr
+		// from an old address doesn't take it back. In a session that
+		// confirms its bindings neither does anything: the node said it
+		// would send BindCheck. Nor where the relay insists on confirmed
+		// bindings: that session's deliveries stay on its stream.
+		if g.rx.Accept(ctr) && !g.bindCheck && !r.opt.RequireBindCheck && ctr > g.bindCtr {
+			g.bindCtr = ctr
+			r.bindLocked(g, from, now)
 		}
 		r.mu.Unlock()
-	case relayproto.TypeData:
-		g, _ := r.authUDP(b, -1)
-		if g == nil {
+	case relayproto.TypeBindCheck:
+		nonce, err := relayproto.ParseBindCheck(b)
+		if err != nil {
 			return
 		}
+		var ack []byte
+		r.mu.Lock()
+		// Also newest only; and each is answered at the address it claims
+		// to come from, which may be anyone's, so they are paced per node.
+		if g.rx.Accept(ctr) && g.bindCheck && ctr > g.bindCtr && r.bindLim.allow(g.nodeID, now, 1) {
+			g.bindCtr = ctr
+			var flags byte
+			// The nonce went to pendAddr and nowhere else: whoever sends
+			// it back from there receives at that address.
+			if from == g.pendAddr && nonce == g.pendNonce && nonce != ([relayproto.NonceLen]byte{}) {
+				r.bindLocked(g, from, now)
+				flags = relayproto.BindConfirmed
+			}
+			g.pendAddr = from
+			rand.Read(g.pendNonce[:])
+			g.tx++
+			ack = relayproto.BindAck(g.mac, g.tx, flags, g.pendNonce, from)
+		}
+		r.mu.Unlock()
+		if ack != nil {
+			r.writeUDP(ack, from)
+		}
+	case relayproto.TypeData:
 		d, err := relayproto.ParseData(b, true)
 		if err != nil {
 			return
 		}
-		if code, resume := r.forward(g, d); code != 0 {
-			r.mu.Lock()
-			var st []byte
-			if r.statusLim.allow(g.nodeID, now, 1) {
-				g.tx++
-				st = relayproto.Status(g.mac, g.tx, code, d.Dst, resume)
-			}
+		r.mu.Lock()
+		if !g.rx.Accept(ctr) {
 			r.mu.Unlock()
-			if st != nil {
-				r.writeUDP(st, from)
-			}
+			return
+		}
+		dl, code, resume := r.planLocked(now, g, d)
+		var sctr uint64
+		if code != 0 && r.statusLim.allow(g.nodeID, now, 1) {
+			g.tx++
+			sctr = g.tx
+		}
+		r.mu.Unlock()
+		if code == 0 {
+			r.deliver(g, d, dl)
+		} else if sctr != 0 {
+			r.writeUDP(relayproto.Status(g.mac, sctr, code, d.Dst, resume), from)
 		}
 	}
-}
-
-// authUDP finds the session of a UDP frame, checks its MAC and counter,
-// and returns the registration and counter (nil if any check fails);
-// size, if >= 0, is the exact body length required.
-func (r *Relay) authUDP(b []byte, size int) (*reg, uint64) {
-	if size >= 0 && len(b) != 4+size {
-		return nil, 0
-	}
-	s, ctr, ok := relayproto.SessionOf(b)
-	if !ok {
-		return nil, 0
-	}
-	r.mu.Lock()
-	g := r.bySession[s]
-	r.mu.Unlock()
-	if g == nil || !r.now().Before(g.expires) || !relayproto.CheckMAC(g.mac, b) {
-		return nil, 0
-	}
-	r.mu.Lock()
-	ok = g.rx.Accept(ctr)
-	r.mu.Unlock()
-	if !ok {
-		return nil, 0
-	}
-	return g, ctr
 }
 
 // ---- forwarding ----
 
+// delivery is a forward that was decided and paid for under the relay's
+// lock, to be built and sent outside it.
+type delivery struct {
+	dst  *reg
+	to   netip.AddrPort // dst's UDP binding; invalid: its TLS stream
+	ctr  uint64         // dst's counter for the frame (UDP)
+	size int            // bytes reserved against the cap
+}
+
 // forward delivers d from src, or returns the status code to answer with.
 func (r *Relay) forward(src *reg, d relayproto.DataFrame) (byte, time.Time) {
-	now := r.now()
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	dl, code, resume := r.planLocked(r.now(), src, d)
+	r.mu.Unlock()
+	if code == 0 {
+		r.deliver(src, d, dl)
+	}
+	return code, resume
+}
+
+// planLocked decides whether d from src is forwarded and how, reserving its
+// bytes and the destination's counter, or returns the status code to answer
+// with. A zero delivery with code 0 is a frame dropped silently.
+func (r *Relay) planLocked(now time.Time, src *reg, d relayproto.DataFrame) (delivery, byte, time.Time) {
 	switch {
 	case r.byKey[src.key] != src || !now.Before(src.expires):
-		return relayproto.StatusBadSession, time.Time{} // superseded or expired: re-register
+		return delivery{}, relayproto.StatusBadSession, time.Time{} // superseded or expired: re-register
 	case !r.enabled, r.denylist[src.key], r.denylist[d.Dst], !src.dsts[d.Dst]:
-		return relayproto.StatusDenied, time.Time{}
+		return delivery{}, relayproto.StatusDenied, time.Time{}
 	}
 	dst := r.byKey[d.Dst]
 	if dst == nil || !now.Before(dst.expires) {
-		return relayproto.StatusNotRegistered, time.Time{}
+		return delivery{}, relayproto.StatusNotRegistered, time.Time{}
 	}
+	dl := delivery{dst: dst}
 	if dst.udpAddr.IsValid() && now.Sub(dst.lastSeen) < BindFresh {
 		// Over UDP, authenticated for dst with its session key.
-		frame := relayproto.Deliver(dst.mac, dst.tx+1, src.key, d.Channel, d.Payload)
-		if code, resume, ok := r.takeLocked(now, src, len(frame)); !ok {
-			return code, resume
-		}
+		dl.to, dl.size = dst.udpAddr, relayproto.DeliverLen(len(d.Payload), true)
+	} else {
+		dl.size = 2 + relayproto.DeliverLen(len(d.Payload), false)
+	}
+	code, resume, ok := r.takeLocked(now, src, dl.size)
+	if !ok {
+		return delivery{}, code, resume
+	}
+	if dl.to.IsValid() {
 		dst.tx++
-		to := dst.udpAddr
-		r.mu.Unlock()
-		r.writeUDP(frame, to)
+		dl.ctr = dst.tx
+	}
+	return dl, 0, time.Time{}
+}
+
+// frames are buffers for deliveries over UDP, which are written before
+// the call returns: the frame of one packet serves the next.
+var frames = sync.Pool{New: func() any { return new([2048]byte) }}
+
+// deliver builds and sends what planLocked decided. The MAC, the largest
+// part of the work on a packet, is computed here, outside the relay's lock.
+func (r *Relay) deliver(src *reg, d relayproto.DataFrame, dl delivery) {
+	dst := dl.dst
+	if dst == nil {
+		return
+	}
+	if dl.to.IsValid() {
+		buf := frames.Get().(*[2048]byte)
+		dst.macMu.Lock()
+		f := relayproto.AppendDeliver(buf[:0], dst.macer, dl.ctr, src.key, d.Channel, d.Payload)
+		dst.macMu.Unlock()
+		r.writeUDP(f, dl.to)
+		frames.Put(buf)
+		return
+	}
+	// On the stream the frame waits in dst's queue: its own bytes, framing
+	// included.
+	b := make([]byte, 2, dl.size)
+	b = relayproto.AppendDeliver(b, nil, 0, src.key, d.Channel, d.Payload)
+	binary.BigEndian.PutUint16(b, uint16(len(b)-2))
+	if !dst.stream.sendFramed(b) {
 		r.mu.Lock()
-		return 0, time.Time{}
+		r.refundLocked(src, dl.size) // backlog full: dropped, not sent
+		r.mu.Unlock()
 	}
-	frame := relayproto.Deliver(nil, 0, src.key, d.Channel, d.Payload)
-	size := 2 + len(frame)
-	if code, resume, ok := r.takeLocked(now, src, size); !ok {
-		return code, resume
-	}
-	if !dst.stream.send(frame) {
-		r.refundLocked(src, size) // backlog full: dropped, not sent
-	}
-	return 0, time.Time{}
 }
 
 // takeLocked reserves n bytes of egress for a frame from src: within its

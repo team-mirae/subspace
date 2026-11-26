@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"math"
 	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -77,6 +78,50 @@ func TestRejects(t *testing.T) {
 	deep[len(deep)-1] = 0x00
 	if _, err := Decode(deep); err == nil {
 		t.Error("over-deep nesting accepted")
+	}
+}
+
+// Finding #68: every array and map reserved room for the count it declared
+// before reading an item, so nested containers that each claimed all that
+// was left made a 48 KiB input cost about 270 times its size (13.4 MB), in
+// a request anyone can send (the extensions of a sign-in assertion).
+func TestDeclaredCountsDontPreallocate(t *testing.T) {
+	const size = 48 << 10
+	nested := func(major byte) []byte {
+		var in []byte
+		for range MaxDepth + 1 { // the deepest nesting the decoder follows
+			n := min(size-len(in)-3, MaxItems-1)
+			if major == 0xa0 {
+				n /= 2
+				in = append(in, 0xb9, byte(n>>8), byte(n), 0x00) // a map of n pairs; its first key is 0
+				continue
+			}
+			in = append(in, 0x99, byte(n>>8), byte(n)) // an array of n items
+		}
+		return in // and nothing for the innermost to hold
+	}
+	for name, in := range map[string][]byte{"arrays": nested(0x80), "maps": nested(0xa0)} {
+		in = append(in, make([]byte, size-len(in))...)[:size]
+		// Each container declares more than its input can hold once the
+		// ones inside it took theirs, so decoding fails; what matters is
+		// what it allocated on the way.
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		_, err := Decode(in)
+		runtime.ReadMemStats(&after)
+		if err == nil {
+			t.Errorf("%s: an input whose containers overrun it was accepted", name)
+		}
+		if got := after.TotalAlloc - before.TotalAlloc; got > 4*size {
+			t.Errorf("%s: decoding %d bytes allocated %d (%dx): declared counts must not be reserved up front", name, size, got, got/size)
+		}
+	}
+	// Large containers still decode: they grow as their items arrive.
+	big := append([]byte{0x99, 0x27, 0x10}, make([]byte, 10000)...) // 10,000 zeros
+	v, err := Decode(big)
+	if a, ok := v.([]any); err != nil || !ok || len(a) != 10000 {
+		t.Fatalf("an array of 10,000 items: %T %v", v, err)
 	}
 }
 

@@ -386,8 +386,7 @@ func crashChild() {
 		err := s.Update(host, "add", func(tx *Tx) error {
 			return Insert(tx, parents, parent{ID: fmt.Sprintf("p%06d", i), Name: fmt.Sprintf("n%06d", i)})
 		})
-		var se *SnapshotError
-		if err != nil && !errors.As(err, &se) {
+		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -400,9 +399,12 @@ func TestBackupRestore(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		addParent(t, s, fmt.Sprint("p", i), fmt.Sprint("n", i))
 	}
-	data, seq, err := s.Backup()
-	if err != nil || seq != 5 {
-		t.Fatal(seq, err)
+	data, info, err := s.Backup()
+	if err != nil || info.Seq != 5 || info.Time.IsZero() {
+		t.Fatal(info, err)
+	}
+	if got, err := ReadBackupInfo(data); err != nil || got.Seq != 5 || !got.Time.Equal(info.Time) {
+		t.Fatalf("ReadBackupInfo: %+v %v, want %+v", got, err, info)
 	}
 	s.Close()
 	dst := filepath.Join(t.TempDir(), "restored")

@@ -7,7 +7,9 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -58,7 +60,11 @@ func newCoordHarness(t *testing.T) (*harness, *coord.Coordinator) {
 	}
 	h := &harness{t: t}
 	var handler http.Handler
-	h.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.ServeHTTP(w, r) }))
+	// As hyperspace serve sets it up: client certificates are asked for and
+	// checked if given, so nodes can call the node API on the same server.
+	h.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.ServeHTTP(w, r) }))
+	h.srv.TLS = &tls.Config{ClientAuth: tls.VerifyClientCertIfGiven, ClientCAs: authority.RootPool()}
+	h.srv.StartTLS()
 	t.Cleanup(h.srv.Close)
 	h.origin = h.srv.URL
 	he, _ := hostenv.FromVars(nil)
@@ -100,6 +106,46 @@ func startEnrollment(t *testing.T, c *coord.Coordinator, name, remote string) ap
 		t.Fatal(err)
 	}
 	return resp
+}
+
+// Finding #86: approving and denying an enrollment were not limited. Both
+// answer differently for a code that exists, so a signed-in user could try
+// codes as fast as the server answered (and deny other people's requests
+// when one matched).
+func TestDeviceApproveAndDenyAreLimited(t *testing.T) {
+	h, c := newCoordHarness(t)
+	h.signUp(webauthntest.New("127.0.0.1", h.origin, false), "")
+	real := startEnrollment(t, c, "box", "127.0.0.1")
+	count := func(path string, n int) map[int]int {
+		codes := map[int]int{}
+		for i := range n {
+			resp, _ := h.post(path, map[string]string{"code": fmt.Sprintf("BCDF-%04d", i)}, nil)
+			codes[resp.StatusCode]++
+		}
+		return codes
+	}
+	// Approvals are changes: 30 guesses, then none.
+	if got := count("/api/device/approve", 40); got[http.StatusTooManyRequests] != 10 || got[http.StatusOK] != 0 {
+		t.Fatalf("40 approvals of made-up codes: %v, want 30 refused as unknown and 10 as too many", got)
+	}
+	if r, _ := h.post("/api/device/approve", map[string]string{"code": real.UserCode}, nil); r.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("an approval after the limit: %d", r.StatusCode)
+	}
+	// Denials and lookups share the other limit: 60, then none.
+	if got := count("/api/device/deny", 50); got[http.StatusOK] != 50 {
+		t.Fatalf("50 denials: %v", got)
+	}
+	// (One more is allowed each second, so a slow run answers a few more.)
+	if got := count("/api/device/lookup", 30); got[http.StatusNotFound] < 10 || got[http.StatusNotFound] > 13 || got[http.StatusNotFound]+got[http.StatusTooManyRequests] != 30 {
+		t.Fatalf("30 lookups after 50 denials: %v, want 10 answered and 20 refused", got)
+	}
+	if r, _ := h.post("/api/device/deny", map[string]string{"code": real.UserCode}, nil); r.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("a denial after the limit: %d", r.StatusCode)
+	}
+	// The real request is untouched by all the guessing.
+	if _, ok := c.LookupEnrollment(real.UserCode); !ok {
+		t.Fatal("the pending enrollment is gone")
+	}
 }
 
 // Finding #20: the approval page never takes the code from the link; the

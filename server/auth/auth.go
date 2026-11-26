@@ -6,6 +6,8 @@
 package auth
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -13,24 +15,34 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"sync"
+	"log/slog"
 	"time"
 
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/server/db"
 	"github.com/team-mirae/subspace/server/hostenv"
+	"github.com/team-mirae/subspace/server/ratelimit"
 	"github.com/team-mirae/subspace/server/store"
 	"github.com/team-mirae/subspace/server/webauthn"
 )
 
 // Durations.
 const (
-	ChallengeTTL       = 5 * time.Minute
-	SessionTTL         = 12 * time.Hour
-	DefaultLinkTTL     = time.Hour
-	MaxLinkTTL         = 7 * 24 * time.Hour
-	StepUpWindow       = 5 * time.Minute // spec §3a "Step-up"
-	maxPendingCeremony = 10000
+	ChallengeTTL   = 5 * time.Minute
+	SessionTTL     = 12 * time.Hour
+	DefaultLinkTTL = time.Hour
+	MaxLinkTTL     = 7 * 24 * time.Hour
+	StepUpWindow   = 5 * time.Minute // spec §3a "Step-up"
+)
+
+// Key uses per user: every assertion that verifies (a sign-in, a step-up,
+// an approval) is a commit and an audit row. A burst of useBurst, then one
+// per useEvery: far more than a person touches a key, far less than a
+// script with a software key needs to flush the audit journal (finding
+// #43).
+const (
+	useBurst = 60
+	useEvery = 10 * time.Second
 )
 
 // Errors shown to users. They are deliberately generic where detail would
@@ -43,6 +55,7 @@ var (
 	ErrNotFresh        = errors.New("please sign in again with your security key to continue")
 	ErrNoSession       = errors.New("not signed in")
 	ErrBadRequest      = errors.New("bad request")
+	ErrTooMany         = errors.New("too many sign-ins and approvals in a short time; wait a minute and try again")
 )
 
 // Service is the sign-in service. It is safe for concurrent use.
@@ -55,20 +68,18 @@ type Service struct {
 	// Origin is the public base URL, used to build registration links.
 	Origin string
 	Now    func() time.Time
+	// Log receives what maintenance does and fails at (nil: nowhere).
+	Log *slog.Logger
 
-	secret []byte // HMAC key for decoy credential ids
+	secret   []byte // HMAC key for decoy credential ids (SetDecoyKey)
+	decoyKey []byte // COSE key that assertions for unknown credentials are checked against
 
-	mu         sync.Mutex
-	ceremonies map[string]*ceremony
-	order      []string // ceremony ids, oldest first (may hold taken ones)
-}
-
-type ceremony struct {
-	purpose   string // "register", "login", "addkey"
-	challenge []byte
-	userID    string
-	linkID    string // register
-	expires   time.Time
+	pending ceremonies
+	creds   tableCache[*credIndex]
+	users   tableCache[*userIndex]
+	sunset  sunsetCache
+	uses    *ratelimit.Limiter // verified key uses, per user
+	recent  recentSignIns
 }
 
 // New returns a sign-in service.
@@ -76,7 +87,33 @@ func New(s *store.Store, wa *webauthn.Config, env *hostenv.Env, origin string) *
 	sec := make([]byte, 32)
 	rand.Read(sec)
 	return &Service{Store: s, WA: wa, Env: env, RPName: "subspace", Origin: origin, Now: time.Now,
-		secret: sec, ceremonies: map[string]*ceremony{}}
+		secret: sec, decoyKey: newDecoyKey(), uses: ratelimit.New(useEvery, useBurst, 100000)}
+}
+
+// SetDecoyKey sets the secret the made-up credentials of unknown usernames
+// are derived from. A random one (the default) changes at every start,
+// while real credential ids never change: asking for a name before and
+// after a restart then tells real from made up (finding #66). hyperspace
+// derives it from the KEK (ca.KEK.Derive), so it is the same at every
+// start and after a restore.
+func (s *Service) SetDecoyKey(key []byte) { s.secret = append([]byte(nil), key...) }
+
+// newDecoyKey returns a P-256 public key as a COSE_Key, whose private half
+// is thrown away: nothing can be signed for it.
+func newDecoyKey() []byte {
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	pt, err := k.PublicKey.Bytes() // 0x04 | X | Y
+	if err != nil {
+		panic(err)
+	}
+	// {1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: x, -3: y}
+	out := []byte{0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20}
+	out = append(out, pt[1:33]...)
+	out = append(out, 0x22, 0x58, 0x20)
+	return append(out, pt[33:65]...)
 }
 
 func randToken(n int) string {
@@ -104,54 +141,19 @@ func (s *Service) allowedAlgs() []int {
 	return nil
 }
 
-func (s *Service) addCeremony(c *ceremony) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.Now()
-	for id, x := range s.ceremonies {
-		if now.After(x.expires) {
-			delete(s.ceremonies, id)
-		}
-	}
-	// Full: shed the oldest entries, never a random one, so a flood can
-	// only push out ceremonies older than the flood (the web layer also
-	// limits begin calls per client address).
-	for len(s.ceremonies) >= maxPendingCeremony && len(s.order) > 0 {
-		delete(s.ceremonies, s.order[0])
-		s.order = s.order[1:]
-	}
-	if len(s.order) > 2*maxPendingCeremony { // drop ids already taken
-		live := make([]string, 0, len(s.ceremonies))
-		for _, id := range s.order {
-			if _, ok := s.ceremonies[id]; ok {
-				live = append(live, id)
-			}
-		}
-		s.order = live
-	}
-	id := randToken(16)
-	c.expires = now.Add(ChallengeTTL)
-	s.ceremonies[id] = c
-	s.order = append(s.order, id)
-	return id
+func (s *Service) addCeremony(c *ceremony, by Client) (string, error) {
+	return s.pending.add(c, by.owners(), s.Now())
 }
 
-// takeCeremony removes and returns a pending ceremony: every challenge is
-// single use, whether the attempt succeeds or not.
 func (s *Service) takeCeremony(id, purpose string) (*ceremony, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	c, ok := s.ceremonies[id]
-	delete(s.ceremonies, id)
-	if !ok || c.purpose != purpose || s.Now().After(c.expires) {
-		return nil, errors.New("the request expired; please try again")
-	}
-	return c, nil
+	return s.pending.take(id, purpose, s.Now())
 }
 
 // ---- Registration links ----
 
 // NewRegistrationLink issues a one-time link for username, valid for ttl.
+// Links issued for the user earlier and not used stop working: a link that
+// went to the wrong place is dealt with by issuing another.
 func (s *Service) NewRegistrationLink(actor store.Actor, username string, ttl time.Duration) (string, time.Time, error) {
 	if ttl <= 0 {
 		ttl = DefaultLinkTTL
@@ -162,12 +164,15 @@ func (s *Service) NewRegistrationLink(actor store.Actor, username string, ttl ti
 	tok := randToken(32)
 	var exp time.Time
 	err := s.Store.Update(actor, "user.register-link", func(tx *store.Tx) error {
-		u, ok := userByName(tx, username)
+		u, ok := s.userNamed(tx, username)
 		if !ok {
 			return fmt.Errorf("no user %q", username)
 		}
 		if u.Status != model.UserActive {
 			return fmt.Errorf("user %q is suspended", username)
+		}
+		if err := voidLinks(tx, u.ID); err != nil {
+			return err
 		}
 		exp = tx.Now().Add(ttl)
 		return store.Insert(tx, db.RegLinks, db.RegistrationLink{ID: hashToken(tok), UserID: u.ID, CreatedAt: tx.Now(), ExpiresAt: exp})
@@ -178,12 +183,30 @@ func (s *Service) NewRegistrationLink(actor store.Actor, username string, ttl ti
 	return s.Origin + "/register/" + tok, exp, nil
 }
 
-func userByName(r store.Reader, name string) (model.User, bool) {
-	us := store.Filter(r, db.Users, func(u *model.User) bool { return u.Username == name })
-	if len(us) != 1 {
-		return model.User{}, false
+// voidLinks marks every unused registration link of a user as used.
+func voidLinks(tx *store.Tx, userID string) error {
+	for _, l := range store.Filter(tx, db.RegLinks, func(l *db.RegistrationLink) bool { return l.UserID == userID && l.UsedAt.IsZero() }) {
+		l.UsedAt = tx.Now()
+		if err := store.Put(tx, db.RegLinks, l); err != nil {
+			return err
+		}
 	}
-	return us[0], true
+	return nil
+}
+
+// EndUserAccess ends what a user can still sign in or register with: it
+// deletes their sessions and voids their unused registration links. Call
+// it in the transaction that suspends the user. Suspension alone only
+// makes each use fail while it lasts, so resuming the user would revive a
+// session cookie (up to 12 hours old) or a link (up to 7 days) that the
+// suspension was meant to kill (finding #67).
+func EndUserAccess(tx *store.Tx, userID string) error {
+	for _, x := range store.Filter(tx, db.Sessions, func(x *model.Session) bool { return x.UserID == userID }) {
+		if err := store.Delete(tx, db.Sessions, x.ID); err != nil {
+			return err
+		}
+	}
+	return voidLinks(tx, userID)
 }
 
 // LinkUser returns the user a valid registration link is for.
@@ -279,39 +302,52 @@ func (s *Service) creationOptions(u model.User, challenge []byte, existing []mod
 	return o
 }
 
-func credentialsOf(r store.Reader, userID string) []model.Credential {
-	return store.Filter(r, db.Credentials, func(c *model.Credential) bool {
-		return c.UserID == userID && c.Status == model.CredentialActive
-	})
+func (s *Service) requestOptions(challenge []byte) RequestOptions {
+	return RequestOptions{Challenge: b64(challenge), RPID: s.WA.RPID, Timeout: int(ChallengeTTL / time.Millisecond),
+		AllowCredentials: []CredDesc{}, UserVerification: "required"}
+}
+
+// credentialsOf returns a user's keys that can be asked to sign in.
+func (s *Service) credentialsOf(r store.Reader, userID string) []model.Credential {
+	return s.credentialsOfUser(r, userID, func(c *model.Credential) bool { return c.Status == model.CredentialActive })
 }
 
 // registeredKeys is every key the user ever registered, whatever its
 // status: registration excludes them all, since the store refuses a key
 // that is already on file (even a removed one).
-func registeredKeys(r store.Reader, userID string) []model.Credential {
-	return store.Filter(r, db.Credentials, func(c *model.Credential) bool { return c.UserID == userID })
+func (s *Service) registeredKeys(r store.Reader, userID string) []model.Credential {
+	return s.credentialsOfUser(r, userID, nil)
 }
 
 // ---- Registration ceremony ----
 
 // BeginRegistration starts registering a key through a registration link.
 func (s *Service) BeginRegistration(token string) (string, CreationOptions, error) {
+	return s.BeginRegistrationFrom(Client{}, token)
+}
+
+// BeginRegistrationFrom is BeginRegistration for a known client, whose
+// pending ceremonies are capped (see Client).
+func (s *Service) BeginRegistrationFrom(by Client, token string) (string, CreationOptions, error) {
 	if len(s.allowedAlgs()) == 0 {
 		return "", CreationOptions{}, ErrClassicalSunset
 	}
 	var opts CreationOptions
-	var id string
+	c := &ceremony{purpose: "register", challenge: make([]byte, 32)}
+	rand.Read(c.challenge)
 	err := s.Store.View(func(v *store.View) error {
 		l, u, err := s.linkFor(v, token)
 		if err != nil {
 			return err
 		}
-		ch := make([]byte, 32)
-		rand.Read(ch)
-		opts = s.creationOptions(u, ch, registeredKeys(v, u.ID))
-		id = s.addCeremony(&ceremony{purpose: "register", challenge: ch, userID: u.ID, linkID: l.ID})
+		c.userID, c.linkID = u.ID, l.ID
+		opts = s.creationOptions(u, c.challenge, s.registeredKeys(v, u.ID))
 		return nil
 	})
+	if err != nil {
+		return "", CreationOptions{}, err
+	}
+	id, err := s.addCeremony(c, by)
 	return id, opts, err
 }
 
@@ -351,7 +387,10 @@ func (s *Service) FinishRegistration(token, ceremonyID string, resp Registration
 		if err := store.Put(tx, db.RegLinks, l); err != nil {
 			return err
 		}
-		cred.Position = nextPosition(tx, cred.UserID)
+		// No cap on keys here (see FinishAddKey): a link is an admin's
+		// decision, one key each, and the way back in for a user whose
+		// keys are all lost.
+		cred.Position = s.nextPosition(tx, cred.UserID)
 		return store.Insert(tx, db.Credentials, cred)
 	})
 	return cred, err
@@ -393,33 +432,50 @@ func authClass(c *model.Credential) string {
 // Unknown usernames get stable decoy credential ids so the response doesn't
 // reveal which usernames exist.
 func (s *Service) BeginLogin(username string) (string, RequestOptions, error) {
-	ch := make([]byte, 32)
-	rand.Read(ch)
-	o := RequestOptions{Challenge: b64(ch), RPID: s.WA.RPID, Timeout: int(ChallengeTTL / time.Millisecond),
-		AllowCredentials: []CredDesc{}, UserVerification: "required"}
+	return s.BeginLoginFrom(Client{}, username)
+}
+
+// BeginLoginFrom is BeginLogin for a known client, whose pending ceremonies
+// are capped (see Client).
+func (s *Service) BeginLoginFrom(by Client, username string) (string, RequestOptions, error) {
+	c := &ceremony{purpose: "login", challenge: make([]byte, 32)}
+	rand.Read(c.challenge)
+	o := s.requestOptions(c.challenge)
 	if username != "" {
+		// The made-up keys are worked out for every name, real or not, so
+		// both cost the same (finding #66: real names took longer).
+		decoys := s.decoys(username)
 		s.Store.View(func(v *store.View) error {
-			if u, ok := userByName(v, username); ok {
-				for _, c := range credentialsOf(v, u.ID) {
+			if u, ok := s.userNamed(v, username); ok {
+				for _, c := range s.credentialsOf(v, u.ID) {
 					o.AllowCredentials = append(o.AllowCredentials, CredDesc{"public-key", b64(c.CredentialID)})
 				}
 			}
 			return nil
 		})
 		if len(o.AllowCredentials) == 0 {
-			o.AllowCredentials = s.decoys(username)
+			o.AllowCredentials = decoys
 		}
 	}
-	return s.addCeremony(&ceremony{purpose: "login", challenge: ch}), o, nil
+	id, err := s.addCeremony(c, by)
+	return id, o, err
 }
 
 // decoyLengths are common credential id sizes (resident keys, platform
 // authenticators, U2F-style key handles, larger key-wrapped handles).
 var decoyLengths = []int{16, 20, 32, 48, 64, 64}
 
+// decoyCounts is how many keys a made-up user has, out of 256: mostly one
+// to three, now and then more, up to the cap on a real user's keys. (Real
+// users were told apart when decoys always numbered two or three.)
+var decoyCounts = [...]struct{ below, count int }{
+	{52, 1}, {154, 2}, {205, 3}, {230, 4}, {243, 5}, {248, 6}, {251, 7}, {253, 8}, {255, 9}, {256, MaxKeys},
+}
+
 // decoys returns stable, made-up credentials for an unknown username that
-// look like a real user's: two or three keys (users are asked to register
-// at least two) with ids of common lengths, all derived from the name.
+// look like a real user's: a likely number of keys with ids of common
+// lengths, most of them alike (people buy the same key twice), all derived
+// from the name and the decoy key.
 func (s *Service) decoys(username string) []CredDesc {
 	stream := func(label string, n int) []byte {
 		var out []byte
@@ -432,14 +488,21 @@ func (s *Service) decoys(username string) []CredDesc {
 		}
 		return out[:n]
 	}
-	shape := stream("shape", 4)
-	count := 2
-	if shape[0]%4 == 0 {
-		count = 3
+	shape := stream("shape", 2+2*MaxKeys)
+	count := 1
+	for _, c := range decoyCounts {
+		if int(shape[0]) < c.below {
+			count = c.count
+			break
+		}
 	}
+	usual := decoyLengths[int(shape[1])%len(decoyLengths)]
 	out := make([]CredDesc, 0, count)
 	for i := range count {
-		n := decoyLengths[int(shape[1+i])%len(decoyLengths)]
+		n := usual
+		if shape[2+2*i]%4 == 0 { // one key in four is another model
+			n = decoyLengths[int(shape[3+2*i])%len(decoyLengths)]
+		}
 		out = append(out, CredDesc{"public-key", b64(stream("id"+string(rune('0'+i)), n))})
 	}
 	return out
@@ -461,10 +524,22 @@ type AssertionResponse struct {
 // FinishLogin verifies a sign-in and creates a session. It returns the
 // session token for the cookie.
 func (s *Service) FinishLogin(ceremonyID string, resp AssertionResponse) (string, model.Session, model.User, error) {
+	return s.FinishLoginReplacing(ceremonyID, resp, "")
+}
+
+// FinishLoginReplacing is FinishLogin for a browser that already holds a
+// session cookie (its token is replaces): a step-up (spec §3a), where a
+// signed-in user touches their key again. If that session is this user's,
+// it ends in the commit that creates the new one. Step-ups used to leave
+// it alive, one more 12-hour session per touch (finding #67); and the new
+// token takes the old one's place rather than the old one being made fresh,
+// so a copy of the old cookie gains nothing from the user's touch.
+func (s *Service) FinishLoginReplacing(ceremonyID string, resp AssertionResponse, replaces string) (string, model.Session, model.User, error) {
 	c, err := s.takeCeremony(ceremonyID, "login")
 	if err != nil {
 		return "", model.Session{}, model.User{}, err
 	}
+	s.recent.load(s.Store) // before this sign-in is in the journal
 	cred, user, err := s.verifyAssertion(c, resp, "auth.login")
 	if err != nil {
 		return "", model.Session{}, model.User{}, err
@@ -478,16 +553,35 @@ func (s *Service) FinishLogin(ceremonyID string, resp AssertionResponse) (string
 		sess.ExpiresAt = s.Env.Cutoff
 	}
 	err = s.Store.Update(store.Actor{UserID: user.ID, CredentialID: cred.ID, AuthClass: sess.AuthClass}, "session.create", func(tx *store.Tx) error {
+		if replaces != "" {
+			if old, ok := store.Get(tx, db.Sessions, hashToken(replaces)); ok && old.UserID == user.ID {
+				if err := store.Delete(tx, db.Sessions, old.ID); err != nil {
+					return err
+				}
+			}
+		}
 		return store.Insert(tx, db.Sessions, sess)
 	})
 	if err != nil {
 		return "", model.Session{}, model.User{}, err
 	}
+	s.recent.add(user.ID, SignIn{Time: cred.LastUsedAt, CredentialID: cred.ID})
 	return tok, sess, user, nil
 }
 
+// testHookBeforeUse, if set, runs between an assertion's verification and
+// the commit that records it (tests put another commit there).
+var testHookBeforeUse func()
+
 // verifyAssertion checks an assertion against the stored credential and
 // records the use (counter, last used, or the clone flag).
+//
+// Until the signature has verified, every failure is ErrSignInFailed and
+// costs the same: the caller has shown nothing yet, and a different answer
+// for a key that is unknown, removed, flagged or past the sunset would tell
+// anyone which credential ids (and so which usernames) are real (finding
+// #66). Once it has verified, the caller holds the key and is told what is
+// wrong with it.
 func (s *Service) verifyAssertion(c *ceremony, resp AssertionResponse, action string) (model.Credential, model.User, error) {
 	rawID, err1 := unb64(resp.RawID)
 	cd, err2 := unb64(resp.Response.ClientDataJSON)
@@ -499,22 +593,21 @@ func (s *Service) verifyAssertion(c *ceremony, resp AssertionResponse, action st
 	}
 	var cred model.Credential
 	var user model.User
-	err := s.Store.View(func(v *store.View) error {
-		cs := store.Filter(v, db.Credentials, func(x *model.Credential) bool {
-			return x.RPID == s.WA.RPID && hmac.Equal(x.CredentialID, rawID)
-		})
-		if len(cs) != 1 {
-			return ErrSignInFailed
-		}
-		cred = cs[0]
-		var ok bool
-		if user, ok = store.Get(v, db.Users, cred.UserID); !ok {
-			return ErrSignInFailed
+	var known bool
+	s.Store.View(func(v *store.View) error {
+		if cred, known = s.credentialByRawID(v, s.WA.RPID, rawID); known {
+			user, known = store.Get(v, db.Users, cred.UserID)
 		}
 		return nil
 	})
+	if !known {
+		// The same check a key on file gets, against a key nobody holds.
+		s.WA.VerifyAssertion(c.challenge, cd, ad, sig, s.decoyKey, 0)
+		return model.Credential{}, model.User{}, ErrSignInFailed
+	}
+	as, err := s.WA.VerifyAssertion(c.challenge, cd, ad, sig, cred.PublicKey, cred.SignCount)
 	if err != nil {
-		return cred, user, err
+		return cred, user, ErrSignInFailed
 	}
 	switch {
 	case cred.Status != model.CredentialActive || user.Status != model.UserActive:
@@ -528,12 +621,13 @@ func (s *Service) verifyAssertion(c *ceremony, resp AssertionResponse, action st
 	case !cred.PQ() && !s.classicalAllowed():
 		return cred, user, ErrClassicalSunset
 	}
-	as, err := s.WA.VerifyAssertion(c.challenge, cd, ad, sig, cred.PublicKey, cred.SignCount)
-	if err != nil {
-		return cred, user, ErrSignInFailed
+	// Counted only now: a limit that anyone could run into with a
+	// credential id alone would let them keep its owner out.
+	if ok, _ := s.uses.Allow(user.ID, s.Now()); !ok {
+		return cred, user, ErrTooMany
 	}
 	actor := store.Actor{UserID: user.ID, CredentialID: cred.ID, AuthClass: authClass(&cred)}
-	if as.CloneWarning {
+	flag := func(seen uint32) {
 		// spec §3a: flag the credential and alert an admin; refuse the
 		// sign-in (fail closed).
 		s.Store.Update(actor, "credential.flag", func(tx *store.Tx) error {
@@ -541,20 +635,42 @@ func (s *Service) verifyAssertion(c *ceremony, resp AssertionResponse, action st
 			if !ok {
 				return nil
 			}
-			cur.Flagged = fmt.Sprintf("signature counter %d did not increase past %d at %s", as.SignCount, cred.SignCount, tx.Now().Format(time.RFC3339))
+			cur.Flagged = fmt.Sprintf("signature counter %d did not increase past %d at %s", as.SignCount, seen, tx.Now().Format(time.RFC3339))
 			return store.Put(tx, db.Credentials, cur)
 		})
+	}
+	if as.CloneWarning {
+		flag(cred.SignCount)
 		return cred, user, ErrFlagged
 	}
+	if testHookBeforeUse != nil {
+		testHookBeforeUse()
+	}
+	raced := false
 	err = s.Store.Update(actor, action, func(tx *store.Tx) error {
 		cur, ok := store.Get(tx, db.Credentials, cred.ID)
-		if !ok {
+		if !ok || cur.Status != model.CredentialActive || cur.Flagged != "" {
+			return ErrSignInFailed
+		}
+		// The counter is compared again here, where nothing can come in
+		// between: the assertion was checked against the counter read
+		// above, and another assertion of the same key may have been
+		// recorded since. Writing this one's lower counter over it would
+		// move the counter backwards, and the clone check with it.
+		if (as.SignCount != 0 || cur.SignCount != 0) && as.SignCount <= cur.SignCount {
+			raced = true
 			return ErrSignInFailed
 		}
 		cur.SignCount, cur.LastUsedAt = as.SignCount, tx.Now()
 		cred = cur
 		return store.Put(tx, db.Credentials, cur)
 	})
+	if raced {
+		// Two assertions of one key arrived out of order. The key signed
+		// them in order, so this one is older than one already used:
+		// refused, and no reason to call the key cloned.
+		return cred, user, ErrSignInFailed
+	}
 	return cred, user, err
 }
 
@@ -594,6 +710,9 @@ func (s *Service) Logout(token string) error {
 		return nil
 	}
 	return s.Store.Update(store.Actor{UserID: user.ID, CredentialID: sess.CredentialID, AuthClass: sess.AuthClass}, "session.logout", func(tx *store.Tx) error {
+		if _, ok := store.Get(tx, db.Sessions, sess.ID); !ok {
+			return nil // ended meanwhile
+		}
 		return store.Delete(tx, db.Sessions, sess.ID)
 	})
 }
@@ -609,14 +728,21 @@ func (s *Service) BeginAddKey(sess model.Session, user model.User) (string, Crea
 	if len(s.allowedAlgs()) == 0 {
 		return "", CreationOptions{}, ErrClassicalSunset
 	}
-	ch := make([]byte, 32)
-	rand.Read(ch)
+	c := &ceremony{purpose: "addkey", challenge: make([]byte, 32), userID: user.ID}
+	rand.Read(c.challenge)
 	var opts CreationOptions
-	s.Store.View(func(v *store.View) error {
-		opts = s.creationOptions(user, ch, registeredKeys(v, user.ID))
+	err := s.Store.View(func(v *store.View) error {
+		if err := s.mayAddKey(v, user.ID); err != nil {
+			return err
+		}
+		opts = s.creationOptions(user, c.challenge, s.registeredKeys(v, user.ID))
 		return nil
 	})
-	return s.addCeremony(&ceremony{purpose: "addkey", challenge: ch, userID: user.ID}), opts, nil
+	if err != nil {
+		return "", CreationOptions{}, err
+	}
+	id, err := s.addCeremony(c, Client{UserID: user.ID})
+	return id, opts, err
 }
 
 // FinishAddKey stores the additional key.
@@ -637,7 +763,10 @@ func (s *Service) FinishAddKey(sess model.Session, ceremonyID string, resp Regis
 		return model.Credential{}, err
 	}
 	err = s.Store.Update(sessionActor(sess), "credential.add", func(tx *store.Tx) error {
-		cred.Position = nextPosition(tx, cred.UserID)
+		if err := s.mayAddKey(tx, cred.UserID); err != nil {
+			return err
+		}
+		cred.Position = s.nextPosition(tx, cred.UserID)
 		return store.Insert(tx, db.Credentials, cred)
 	})
 	return cred, err

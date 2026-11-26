@@ -11,17 +11,19 @@ Placeholders: `CONTROL_HOST` (e.g. `hyperspace.teammirae.dev`), `MESH_CIDR` (mus
 On the dev Mac:
 
 ```sh
-scripts/release.sh v0.1.0          # dist/linux_arm64/hyperspace, dist/*/subspace, SHA256SUMS
+scripts/release.sh v0.1.0          # dist/linux_*/{hyperspace,relay,zeropoint}, dist/*/subspace, SHA256SUMS
 scripts/test.sh all                # local tests (Docker, mini-companion, public)
 ```
 
 ## 1. Stack
 
 `deploy/aws/hyperspace.yaml` creates the instance (t4g, AL2023 arm64, IMDSv2, encrypted EBS,
-only 443/80 public), an EC2 Instance Connect Endpoint (no public SSH), the backup bucket, the
-KEK secret (generated as 64 hex characters), the MFA-gated operator and restore roles, the two
-release signing keys with the MFA-gated release role that alone may use them, a CloudTrail
-trail and EventBridge alerts to email.
+only 443/80 public, termination protection), an EC2 Instance Connect Endpoint (no public SSH),
+the backup bucket, the KEK secret (generated as 64 hex characters), the MFA-gated operator and
+restore roles, the two release signing keys with the MFA-gated release role that alone may use
+them, a CloudTrail trail, EventBridge alerts to email with a dead-letter queue behind them, a
+daily "alerts alive" message, and two alarms (an alert that couldn't be delivered; surplus CPU
+credits being charged).
 
 Allocate the Elastic IP first, outside the stack, so the address and its DNS record survive
 stack rebuilds, and point `CONTROL_HOST` at it now:
@@ -45,31 +47,90 @@ aws cloudformation describe-stacks --stack-name hyperspace --query 'Stacks[0].Ou
 
 Then:
 
-- Confirm the SNS subscription email (alerts don't arrive until you do). Add a second
-  subscription (another address, or SMS) so that removing one is still reported to the other.
+- **Confirm the alert subscription from the command line, not with the link in the
+  confirmation email.** A subscription confirmed by the link can be removed by anyone who
+  ever sees one alert: every email ends in an unsubscribe link that needs no sign-in, a mail
+  scanner that follows links is enough, and SNS keeps no record of it. Alerts don't arrive
+  until the subscription is confirmed. The token is the `Token=` value in the email's link:
+
+  ```sh
+  aws sns confirm-subscription --region REGION --topic-arn <AlertTopicArn output> \
+    --token <Token from the link> --authenticate-on-unsubscribe true
+  aws sns get-subscription-attributes --region REGION --subscription-arn <the ARN it printed> \
+    --query Attributes.ConfirmationWasAuthenticated          # "true": confirmed by a signed call
+  ```
+
+  The unsubscribe link in the next alert must then refuse to work without a sign-in; try it
+  once. A subscription that was already confirmed with the link has to be made again: update
+  the stack with `AlertEmail` empty (the subscription goes), then with the address again (a
+  new confirmation email), and confirm that one as above. Alerts go nowhere in between unless
+  there is a second subscription.
+- Add a second subscription (another address, or SMS), confirmed the same way, so that
+  removing one is still reported to the other.
+- A message "hyperspace alerts alive" arrives every day at 00:00 UTC through the same rules,
+  topic and subscription as the alerts. Nothing else tells you that an email subscription
+  was removed with the link, so treat a day without it as an alert: check
+  `aws sns list-subscriptions-by-topic --topic-arn <AlertTopicArn>` first.
 - IAM events only reach EventBridge in `us-east-1`; if the stack is elsewhere, deploy the
   `AlertIamChange` rule there too. Until then nothing reports a change to the release,
   operator, restore or instance role.
 - Harden the account itself as spec §3d says: hardware-key MFA on the root user, no long-lived
-  access keys.
-- Test the alerts once; a rule that never fires looks exactly like a quiet day. Both of these
-  are refused by policy and must still send an email within a few minutes:
+  access keys. No other policy in the account may allow `ec2-instance-connect:*` or `ssm:*`
+  on these hosts: the template can alert on such calls but can't forbid them (only an SCP can).
+- Test the alerts once, and again after any change to a rule; a rule that never fires looks
+  exactly like a quiet day. Each of these is refused or harmless and must still send an email
+  within a few minutes:
 
   ```sh
   aws secretsmanager get-secret-value --secret-id <KEK secret name, not the ARN>   # AlertKekRead
   aws kms sign --key-id alias/subspace-release-ed25519 --message dGVzdA== \
     --message-type RAW --signing-algorithm ED25519_SHA_512                        # AlertReleaseSign
+  aws ssm send-command --document-name AWS-RunShellScript --parameters commands=true \
+    --instance-ids i-00000000000000000                                             # AlertSsm (no such instance)
+  aws ec2 stop-instances --instance-ids i-00000000000000000                        # AlertInstanceTamper (no such instance)
+  aws s3api put-object --bucket <BackupBucketName> --key backups/alert-test       # nothing (uploads don't alert)
+  aws s3api copy-object --bucket <BackupBucketName> --key backups/alert-test-2 \
+    --copy-source <BackupBucketName>/backups/alert-test                           # AlertBackupRead (refused: not the restore role)
+  aws s3api delete-object --bucket <BackupBucketName> --key backups/alert-test    # AlertBackupDelete
+  aws s3api list-object-versions --bucket <BackupBucketName> --prefix backups/alert-test
+  aws s3api delete-object --bucket <BackupBucketName> --key backups/alert-test \
+    --version-id <a VersionId from the list>                                       # AlertBackupDelete, and refused by the bucket policy
   ```
 
-  If nothing arrives, look at the rule's `FailedInvocations` metric and the topic's policy.
+  This leaves the test object behind as an old version under a delete marker (and
+  `alert-test-2` was never written). Nobody but the restore role can remove it; the
+  lifecycle does, 90 days later.
+
+  The alarms are tested by setting their state by hand, which also proves that CloudWatch may
+  publish to the topic, and the dead-letter queue by putting a message into it:
+
+  ```sh
+  aws cloudwatch describe-alarms --query 'MetricAlarms[].AlarmName' --output text   # the stack's and the relay's
+  aws cloudwatch set-alarm-state --alarm-name <name> --state-value ALARM --state-reason test
+  aws sqs send-message --queue-url <AlertDeadLettersUrl output> --message-body test   # AlertUndelivered, within 15 minutes
+  aws sqs purge-queue --queue-url <AlertDeadLettersUrl output>                         # afterwards
+  ```
+
+  If nothing arrives, look at the rule's `FailedInvocations` metric, the topic's policy and
+  the dead-letter queue.
+
+  One thing is not proven by any of this: that an alert whose text can't be built ends up in
+  the dead-letter queue. The alert text inserts the caller's ARN as it is, and an IAM user's
+  path may contain a double quote. To try it, create a throwaway IAM user with the path
+  `/a"b/`, let it attempt the `get-secret-value` above, and expect either the usual email or
+  the `AlertUndelivered` one a few minutes later; then delete the user. If neither arrives,
+  the rules need a second target without a rewritten text.
 
 What the alerts cover: Instance Connect and the serial console; reads of and changes to the
-KEK secret and its policy; backup reads; policy, replication or versioning changes on the two
-buckets; release signing and any change to the release keys, their policies, grants or
-aliases; snapshots, images, volume detaches, user-data, metadata-option, instance-profile and
-Elastic IP changes on any instance in the region; Systems Manager commands and sessions on
-the coordinator; and changes to the trail, the alert rules or the alert topic. One account
-admin can still switch all of it off; only an SCP or a separate logging account prevents that.
+KEK secret and its policy, and batch reads of secrets; backup reads, copies, queries and
+deletes; policy, replication, versioning or lifecycle changes on the two buckets; release
+signing and any change to the release keys, their policies, grants or aliases; stops,
+terminations, snapshots, images, volume detaches, user-data, metadata-option,
+instance-profile and Elastic IP changes on any instance in the region; Systems Manager
+commands, sessions, automations, change requests, associations, maintenance-window tasks and
+service-setting changes on any instance in the region; and changes to the trail, the alert
+rules or the alert topic. One account admin can still switch all of it off; only an SCP or a
+separate logging account prevents that. Changes to the two alarms themselves are not reported.
 
 ### Updating the stack later
 
@@ -90,9 +151,10 @@ aws cloudformation execute-change-set --stack-name hyperspace --region REGION --
 
 **Do not execute it if `Instance` shows `Replacement: True`.** `ImageId` names the "latest
 Amazon Linux" parameter, and CloudFormation resolves it again on every update, even with
-`UsePreviousValue`: once a newer image is out, an unrelated update replaces the coordinator
-and deletes its disk. To keep the running instance, pin its image in a parameter of your own
-and pass that name instead:
+`UsePreviousValue`: once a newer image is out, an unrelated update replaces the coordinator,
+and the coordinator's only disk goes with its instance. To keep the running instance, pin its
+image in a parameter of your own and pass that name instead (do this before the next update
+of any kind; it changes nothing as long as the value is the image the instance already runs):
 
 ```sh
 ami=$(aws ec2 describe-instances --instance-ids i-... --query 'Reservations[0].Instances[0].ImageId' --output text)
@@ -100,8 +162,52 @@ aws ssm put-parameter --name /hyperspace/ami --type String --data-type aws:ec2:i
 # then: ParameterKey=ImageId,ParameterValue=/hyperspace/ami
 ```
 
-The same goes for `Remove` or `Replacement: True` on the KEK secret, a bucket or a release key.
-An update that touches the alert rules emails `AlertRuleTamper` once per rule; that is expected.
+The same goes for `Remove` or `Replacement: True` on the KEK secret, a bucket or a release key,
+and for `RelayInstance` in the relay stack. Parameters added by a newer template
+(`AccessMfaMaxAge`) take their defaults when the command doesn't name them.
+
+The instances have termination protection. It doesn't stop CloudFormation from building a
+replacement: the new instance is created and the Elastic IP moves to it, and only then does
+deleting the old one fail. The old instance and its disk are still there, which is the point,
+but the mesh is down until the address is moved back
+(`aws ec2 associate-address --allocation-id eipalloc-... --instance-id <old instance>`). So
+the rule above stands: read the change set. To replace or delete an instance on purpose, set
+`DisableApiTermination` to `false` in an update of its own first.
+
+What the first update to this version of the template does, all of it in place:
+
+| Change | What it does to what is running |
+|---|---|
+| `DisableApiTermination` on `Instance` (and `RelayInstance`) | An instance attribute; no restart. |
+| MFA age on the operator and restore roles (`AccessMfaMaxAge`, one hour) | New role sessions need an MFA sign-in no older than that; running sessions run out. |
+| Alert rules: wider patterns, a dead-letter queue on every target | Each rule is updated; none is replaced. |
+| New: `AlertBackupDelete`, `AlertAlive`, the queue, the two alarms | Created; nothing existing changes. |
+| Topic policy: CloudWatch alarms may publish | A policy statement. |
+| Bucket policy: only the restore role deletes backup versions | A policy statement. |
+| Lifecycle: backups expire after 365 days, trail logs after 400, unfinished uploads after 7 | Objects already older than that start to expire within a day or two. **Copy anything older you still want first.** |
+
+Expect these emails during the update, and nothing else: `AlertRuleTamper` once or twice
+per alert rule (its pattern, its target), `AlertBucketChange` twice (the two lifecycles) and
+once more (the bucket policy), `AlertTopicTamper` (the topic policy), `AlertInstanceTamper`
+(the instance attribute, once per stack), and `AlertIamChange` for the two roles if that rule
+is deployed in `us-east-1`. Then run the tests of section 1 again: every rule changed.
+
+### The relay stack
+
+`deploy/aws/relay.yaml` is the AWS relay (`docs/relay.md`). It is updated the same way,
+through a change set, with the same rule for `RelayInstance` (its only new property,
+`DisableApiTermination`, is set in place). Give it the alert topic so that its alarms reach
+you, after the hyperspace stack has been updated (the topic's policy there is what lets
+CloudWatch alarms publish):
+
+```sh
+ParameterKey=AlarmTopicArn,ParameterValue=<AlertTopicArn output of the hyperspace stack>
+```
+
+Its alarms: CPU above 60% for 15 minutes; surplus CPU credits being charged; and more than
+`EgressAlarmBytesPerHour` sent in an hour. The default, 2 GB, is twice the default daily cap
+in one hour: the cap counts relayed packets only, and what the relay answers by itself is
+billed all the same. Raise it together with `RELAY_DAILY_CAP`.
 
 ## 2. Install the coordinator
 
@@ -173,6 +279,41 @@ sudo chmod 0755 /etc/hyperspace/backup-upload
 sudo systemctl start hyperspace-backup.service && sudo journalctl -u hyperspace-backup -n 5
 ```
 
+The bucket keeps a backup for a year (365 days as the current version, then 90 more as an
+old one).
+
+### Reaching the coordinator afterwards
+
+Day to day the coordinator is reached over the mesh, not through AWS. In this deployment the
+host is itself enrolled as a node (`coordinator`, alone in the tranche `control`, owned by a
+service user), and the way in is
+
+```sh
+subspace ssh ec2-user@coordinator        # prints a link; approve the login with your security key
+```
+
+from a device whose owner the policy lets log in there, with `require_touch` on that rule: a
+stolen AWS session opens no shell this way, and the coordinator records every certificate it
+issues for such a login. This is a deliberate departure from spec §3d, which says the
+coordinator is never a mesh node; the node hosts nothing else and nothing is routed to it.
+
+Instance Connect with the operator role (as at the top of this section) is the break-glass
+path, for when the mesh or the coordinator itself is what is broken. It needs an MFA sign-in
+no older than `AccessMfaMaxAge` (an hour), and each use sends an `AlertInstanceConnect` email.
+
+Systems Manager must not reach these hosts at all: a command sent through it runs as root
+with no MFA. The agent is stopped and masked by hand on the coordinator and on the gate
+host, and has to be on every relay instance too:
+
+```sh
+sudo systemctl mask --now amazon-ssm-agent     # on each host, once
+systemctl is-enabled amazon-ssm-agent          # "masked"
+```
+
+`AlertSsm` reports every command, session, automation, association and maintenance-window
+task in the region, whichever instance it names, so it also fires for routine use on hosts
+that have nothing to do with the mesh.
+
 ## 3. Enroll nodes
 
 On each node (as root), install and bring it up. The first `up` prints a URL and a code:
@@ -205,8 +346,9 @@ sudo subspace trust install              # trust mesh service certificates syste
 subspace doctor                          # firewall, DNS, Tailscale overlap, clock
 ```
 
-SSH with certificates (no keys, no TOFU): on each target, `sudo subspace ssh setup-host`; add
-`ssh_as` to the policy, e.g.
+SSH with certificates (no keys, no TOFU): by default every enrolled node runs a built-in sshd
+on its mesh address, so nothing needs setting up on a target (`sudo subspace ssh setup-host`
+is only for using the system sshd instead). Add `ssh_as` to the policy, e.g.
 
 ```sh
 cat > policy.json <<'EOF'
@@ -221,15 +363,28 @@ subspace ssh ec2-user@<node>
 
 Certificates are bound to their target (`ec2-user@<node fqdn>`) and to the requesting node's
 mesh address, and carry no agent, X11 or port forwarding unless the rule also has
-`"ssh_forwarding": true`. After updating clients to v0.3.0 or later, re-run
-`sudo subspace ssh setup-host` on hosts that use the system sshd: it adds the
-`AuthorizedPrincipalsCommand` that enforces the binding. Until then the coordinator keeps
-adding the plain login to their certificates.
+`"ssh_forwarding": true`. They never carry the plain login (since v0.5.7; until then the
+coordinator added it for targets that looked old). A host whose system sshd was set up by a
+client older than v0.3.0 therefore refuses them until `sudo subspace ssh setup-host` is run
+there again: it adds the `AuthorizedPrincipalsCommand` that enforces the binding.
 
 ## 4. Publishing a client release (spec §8)
 
 ```sh
-scripts/publish.sh vX.Y.Z      # build, sign with both release keys, verify, upload, publish
+git tag vX.Y.Z && git push origin vX.Y.Z      # the version names a commit
+scripts/publish.sh vX.Y.Z      # build, show the hashes, sign with both release keys, verify, upload, publish
+```
+
+The script builds whatever is checked out. It warns loudly when that isn't the commit tagged
+`vX.Y.Z` (or there is no such tag), because the version is all a node knows about what it
+runs. Before anything is signed it prints the SHA-256 of every platform's binary, which is
+what the signatures cover: read them.
+
+Clients built in another repository from the interface contract join the same manifest, each
+with the hash its own build reported; the file is added only if it has that hash:
+
+```sh
+EXTRA_BINARIES="windows-amd64=/path/to/subspace.exe@<sha256 in hex>" scripts/publish.sh vX.Y.Z
 ```
 
 Signing is MFA-gated. The release keys' own policies let only the stack's release role sign
@@ -241,31 +396,103 @@ building and prints these two ways:
 - **Authenticator-app (TOTP) device.** Once: a CLI profile with `role_arn` = the
   `ReleaseRoleArn` output, `source_profile` = your usual profile and `mfa_serial` = the
   device's ARN. Then `RELEASE_PROFILE=<profile> scripts/publish.sh vX.Y.Z`; the AWS CLI asks
-  for the code. The script itself never asks for, prints or stores a credential or a code.
+  for the code after the hashes are shown, so entering it is the go-ahead. The script itself
+  never asks for, prints or stores a credential or a code.
 - **Security key or passkey only.** These can't answer an MFA prompt from the CLI.
-  `scripts/publish.sh vX.Y.Z --manifest-only` builds and prints the console steps: sign in
-  with the key, switch to the release role, run the two `aws kms sign` commands in CloudShell,
-  download the two signature files. `scripts/publish.sh vX.Y.Z --signed` then verifies them
-  against the compiled-in keys and uploads.
+  `scripts/publish.sh vX.Y.Z --manifest-only` builds, shows the hashes and prints the console
+  steps: sign in with the key, switch to the release role, run the two `aws kms sign`
+  commands in CloudShell, download the two signature files. `scripts/publish.sh vX.Y.Z
+  --signed` then verifies them against the compiled-in keys and uploads.
 
-The release role can sign and nothing else; uploading uses your own session (Instance
-Connect). Every signature, and every refused attempt, sends an `AlertReleaseSign` email.
+The release role can sign and nothing else, and every signature, and every refused attempt,
+sends an `AlertReleaseSign` email.
+
+The upload doesn't use AWS at all. It is one `subspace ssh ec2-user@coordinator` login from
+the machine that publishes (see "Reaching the coordinator afterwards"): the script prints the
+approval link, you touch your security key, and the release is unpacked on the coordinator
+into a directory made for it, checked again by `hyperspace release publish`, and offered to
+nodes. So publishing needs this machine's mesh connection and the coordinator to be up;
+`--no-upload` stops after signing and leaves the release in `dist/release/vX.Y.Z` for later
+(`--signed` uploads it). `HYPERSPACE_NODE` and `HYPERSPACE_SSH_USER` name another node or
+login.
+
+`--instance-connect` is the break-glass upload for when the mesh can't be used: it pushes a
+throwaway SSH key with EC2 Instance Connect, as `OPERATOR_PROFILE` if that names a CLI
+profile for the MFA-gated operator role, and with the current AWS session otherwise (which
+is exactly the path a stolen session could use, so it says so, and sends an
+`AlertInstanceConnect` email).
 
 ## 5. Disaster recovery drill (spec §3d)
 
-1. Launch a fresh instance from the same stack (or replace the instance).
+1. Launch a fresh instance from the same stack (or replace the instance; termination
+   protection has to be switched off first, see "Updating the stack later"). Apply
+   "At the next rebuild" below while you are at it: this is that rebuild.
 2. As the restore role: put the KEK in `/etc/hyperspace/kek` (as above) and fetch the latest
-   backup: `aws s3 cp s3://<bucket>/backups/<latest>.ssbk .`
+   backup: `aws s3 cp s3://<bucket>/backups/<latest>.ssbk .` The role wants an MFA sign-in
+   no older than `AccessMfaMaxAge` (an hour): sign in again rather than reuse the morning's
+   session. Backups older than a year are no longer in the bucket.
 3. `sudo hyperspace install && sudo -u hyperspace hyperspace restore <latest>.ssbk -data /var/lib/hyperspace -env /etc/hyperspace/.env`
 4. `sudo systemctl enable --now hyperspace`. The root CA, intermediates and coordinator identity
    are unchanged, so nodes reconnect without re-enrolling.
+5. The new host is not the mesh node `coordinator` (that node's keys were on the old disk).
+   Until it is enrolled again, the way in is Instance Connect with the operator role, and
+   `scripts/publish.sh` needs `--instance-connect`.
+
+## 6. At the next rebuild (not in the templates yet)
+
+**These three need a new instance.** CloudFormation can only apply them by replacing the
+coordinator (or the relay), and the coordinator's only disk goes with its instance, so they
+were left out of the templates on purpose. Do them the next time an instance is built anyway
+(a disaster recovery, a move to another subnet), and delete this section when they are in
+`deploy/aws/`.
+
+1. **Mask the Systems Manager agent at first boot.** Amazon Linux 2023 starts the agent by
+   itself, and with it anyone who may call `ssm:SendCommand` is root on the host without MFA.
+   Today it is masked by hand (section 2), which a rebuilt instance forgets. Add to the
+   `UserData` of both launch templates (`LaunchTemplate` in `hyperspace.yaml`,
+   `RelayLaunchTemplate` in `relay.yaml`), before anything else:
+
+   ```sh
+   systemctl mask --now amazon-ssm-agent
+   ```
+
+   and check that the region doesn't hand every instance an agent role on its own (Default
+   Host Management Configuration). A setting nobody changed has `Status: Default`, which is
+   off; resetting it, like every change to it, sends an `AlertSsm` email:
+
+   ```sh
+   aws ssm get-service-setting --setting-id /ssm/managed-instance/default-ec2-instance-management-role
+   aws ssm reset-service-setting --setting-id /ssm/managed-instance/default-ec2-instance-management-role
+   ```
+
+   The same goes for the gate host, which has no template here.
+
+2. **Put the coordinator's data on a volume of its own that outlives the instance.** The
+   root volume is `DeleteOnTermination: true`, and everything since the last daily backup is
+   on it. Add an `AWS::EC2::Volume` (gp3, encrypted, the instance's availability zone,
+   `DeletionPolicy: Retain`) and an `AWS::EC2::VolumeAttachment`, and have `UserData` make a
+   file system on it if it has none and mount it at `/var/lib/hyperspace` by UUID before
+   `hyperspace install` runs. Replacing the instance then moves the volume instead of
+   restoring a backup: detach, attach to the new instance, start. A retained volume that
+   nobody uses any more costs about $1.80 a month until it is deleted by hand.
+   The KEK file stays on the root volume (`/etc/hyperspace/kek`) and is put back from
+   Secrets Manager by the restore role, as in a recovery.
+
+3. **Pin the AMI.** `ImageId` is the "latest Amazon Linux" alias, which changes under the
+   stack. Make the parameter's default a parameter of your own that holds one image id
+   (`/hyperspace/ami`, as in "Updating the stack later"), and change that value only when
+   you mean to rebuild. The relay template has the same alias.
+
+Termination protection (`DisableApiTermination`) is already in both templates and stays on
+the new instances.
 
 ## What to watch during the first live test
 
-- `subspace peers` on each node: `HANDSHAKE` and `PQ PSK` should be seconds to minutes ago.
-- A node behind NAT (the Mac) reaches public nodes directly. Two nodes both behind NAT
-  can't reach each other yet: NAT hole punching and the relay fallback (spec §8) are not
-  implemented.
+- `subspace peers` on each node: `SEEN` and `PQ PSK` should be seconds to minutes ago, and
+  `PATH` says how the peer is reached.
+- A node behind NAT (the Mac) reaches public nodes directly (`direct`). Two nodes both behind
+  NAT punch a hole to each other (`punched`) or, where that fails, go through a relay
+  (`relay:<name>`); see `docs/relay.md`.
 - `sudo hyperspace node list` shows last-seen times. `hyperspace audit` shows every change.
 - The alert email should arrive for each Instance Connect session, KEK read and release
-  signature (see the two test commands in §1).
+  signature (see the test commands in §1), and "hyperspace alerts alive" once a day.

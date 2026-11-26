@@ -3,6 +3,7 @@
 package coord
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -329,6 +330,12 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 		if err != nil {
 			return err
 		}
+		// What is certified is the key this request proved it holds
+		// (StartEnrollment), never one from a record: a certificate for
+		// any other key locks the node out at its first mTLS call.
+		if !sameKey(leaf.PublicKey, pub) {
+			return errors.New("the issued certificate is not for the enrolling node's key")
+		}
 		node.CertSerial, node.CertNotAfter = leaf.SerialNumber.Text(16), leaf.NotAfter
 		root, _ := c.CA.Root()
 		result = api.EnrollResult{NodeID: node.ID, FQDN: fqdn, CertChain: chain, RootCA: root.Raw,
@@ -348,6 +355,12 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 	p.result = &result
 	c.enroll.mu.Unlock()
 	return node, nil
+}
+
+// sameKey reports whether two parsed public keys are the same key.
+func sameKey(a, b any) bool {
+	k, ok := a.(interface{ Equal(crypto.PublicKey) bool })
+	return ok && k.Equal(b)
 }
 
 // PollEnrollment returns the result once approved (exactly once).

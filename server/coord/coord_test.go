@@ -595,3 +595,90 @@ func TestManagedSSHPort(t *testing.T) {
 		t.Fatalf("ssh cert after sshd stopped: %d port %d", code, r.Port)
 	}
 }
+
+// A name freed by deleting its node can be enrolled again, also by a
+// request that was already waiting while the name was held. Either way the
+// coordinator certifies the key that request proved it holds and records
+// that request's WireGuard and ML-KEM keys in a new node record: nothing of
+// the deleted node is reused. (On 2026-11-26 macbook-neo re-enrolled under
+// its old name and got a certificate that wasn't for its identity key; this
+// is the coordinator's half of that flow. The stale key came from the
+// client: client/daemon TestLogoutEndsPendingEnrollment.)
+func TestReenrollSameName(t *testing.T) {
+	w := setup(t)
+	old := w.enroll("laptop", "core")
+	if _, code := w.sync(old, 0); code != 200 {
+		t.Fatalf("first node's sync: %d", code)
+	}
+
+	// A second device asks for the same name.
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	wg, kem := make([]byte, 32), make([]byte, model.MLKEM768PublicKeySize)
+	rand.Read(wg)
+	rand.Read(kem)
+	req := api.EnrollStart{Name: "laptop", Tranche: "core", OS: "darwin", Arch: "arm64", WGPublicKey: wg, MLKEMStatic: kem, IdentityKey: pkix}
+	h := sha256.Sum256(req.SigningBytes())
+	req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
+	plain := w.srv.Client()
+	var start api.EnrollStartResponse
+	if code := post(t, plain, w.srv.URL+api.PathEnrollStart, req, &start); code != 200 {
+		t.Fatalf("enroll start: %d", code)
+	}
+	approve := func() (model.Node, error) {
+		sess, u := w.session()
+		return w.c.ApproveEnrollment(sess, u, start.UserCode)
+	}
+	// While a node holds the name, it can't be approved ...
+	if _, err := approve(); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("approval while the name is held: %v", err)
+	}
+	// ... until that node is deleted (hyperspace node delete) ...
+	if err := w.c.Store.Update(host, "node.delete", func(tx *store.Tx) error {
+		n := store.Filter(tx, db.Nodes, func(n *model.Node) bool { return n.Name == "laptop" })[0]
+		if err := coord.RetireNodeCerts(tx, n); err != nil {
+			return err
+		}
+		return store.Delete(tx, db.Nodes, n.ID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, code := w.sync(old, 0); code != http.StatusUnauthorized {
+		t.Fatalf("deleted node's sync: %d, want 401", code)
+	}
+	// ... and then the same request goes through.
+	if _, err := approve(); err != nil {
+		t.Fatalf("approval after the name was freed: %v", err)
+	}
+	var res api.EnrollResult
+	if code := post(t, plain, w.srv.URL+api.PathEnrollPoll, api.EnrollPoll{DeviceCode: start.DeviceCode}, &res); code != 200 {
+		t.Fatalf("poll after approval: %d", code)
+	}
+
+	leaf, err := x509.ParseCertificate(res.CertChain[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !k.PublicKey.Equal(leaf.PublicKey) {
+		t.Fatal("the certificate is not for the key the enrollment request proved")
+	}
+	if old.key.PublicKey.Equal(leaf.PublicKey) || res.NodeID == old.result.NodeID {
+		t.Fatal("the new enrollment reused the deleted node's key or record")
+	}
+	var rec model.Node
+	w.c.Store.View(func(v *store.View) error {
+		rec, _ = store.Get(v, db.Nodes, res.NodeID)
+		return nil
+	})
+	if !bytes.Equal(rec.WGPublicKey, wg) || !bytes.Equal(rec.MLKEMStatic, kem) || rec.CertSerial != leaf.SerialNumber.Text(16) {
+		t.Fatal("the node record doesn't hold the new request's WireGuard key, ML-KEM key and certificate")
+	}
+	n := &node{name: "laptop", key: k, result: &res, client: w.mtls(res.CertChain, k)}
+	m, code := w.sync(n, 0)
+	if code != 200 || m.Self.NodeID != res.NodeID || m.Self.Name != "laptop" {
+		t.Fatalf("re-enrolled node's sync: %d %+v", code, m)
+	}
+	if _, code := w.sync(old, 0); code != http.StatusUnauthorized {
+		t.Fatalf("deleted node's sync after the re-enrollment: %d, want 401", code)
+	}
+}

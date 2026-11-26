@@ -16,20 +16,27 @@ const vnodeEvents = syscall.NOTE_WRITE | syscall.NOTE_DELETE | syscall.NOTE_RENA
 // themselves, when one is written in place. The channel is closed when
 // the kqueue ends.
 func osEvents(paths []string, done <-chan struct{}) (<-chan struct{}, error) {
+	// A pipe ends the wait: a byte written to it makes its read end
+	// readable. Neither it nor the kqueue may reach a child process (the
+	// daemon starts sshd and the OS's tools), so they are made under the
+	// fork lock, which keeps a fork from falling between a descriptor's
+	// creation and its close-on-exec flag.
+	var stop [2]int
+	syscall.ForkLock.RLock()
 	kq, err := syscall.Kqueue()
+	if err == nil {
+		syscall.CloseOnExec(kq)
+		if err = syscall.Pipe(stop[:]); err == nil {
+			syscall.CloseOnExec(stop[0])
+			syscall.CloseOnExec(stop[1])
+		} else {
+			syscall.Close(kq)
+		}
+	}
+	syscall.ForkLock.RUnlock()
 	if err != nil {
 		return nil, err
 	}
-	syscall.CloseOnExec(kq)
-	// A pipe to end the wait: closing its write end makes the read end
-	// readable.
-	var stop [2]int
-	if err := syscall.Pipe(stop[:]); err != nil {
-		syscall.Close(kq)
-		return nil, err
-	}
-	syscall.CloseOnExec(stop[0])
-	syscall.CloseOnExec(stop[1])
 	var dirs []int
 	closeAll := func() {
 		for _, fd := range dirs {
@@ -73,6 +80,7 @@ func osEvents(paths []string, done <-chan struct{}) (<-chan struct{}, error) {
 	out := make(chan struct{}, 1)
 	go func() {
 		<-done
+		syscall.Write(stop[1], []byte{0})
 		syscall.Close(stop[1])
 	}()
 	go func() {

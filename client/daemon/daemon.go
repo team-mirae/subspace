@@ -63,6 +63,13 @@ type Config struct {
 	// disables it.
 	GateSocket string
 	GateGroup  string
+	// AllowDevUpdate lets `subspace update` replace this build with a
+	// release although its own version can't be placed among the releases
+	// (a "dev" build, a bare commit): such a build then counts as older
+	// than every release. Without it the update is refused: there is no
+	// telling whether what is offered is an upgrade (finding #71). It is
+	// for test meshes that update a development build.
+	AllowDevUpdate bool
 }
 
 // DefaultSocket is the CLI socket path.

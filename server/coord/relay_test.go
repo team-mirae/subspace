@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/x509"
+	"encoding/json"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -403,62 +404,144 @@ func TestRelayConfigVersionAcrossRestart(t *testing.T) {
 	}
 }
 
-// Peer-observed addresses join a node's candidates after what it reported
-// (in its order, not sorted) and before the coordinator-observed address,
-// but only at a host the node is already known at: an observer contributes
-// a port (the NAT mapping it saw), never an address of its choosing.
+// A node's candidates are what it reported (in its order, not sorted), its
+// own mappings if its NAT keeps them, and the address its syncs come from
+// with its WireGuard port. What a peer says it saw confirms one of the
+// node's own reports and never adds an address or a port (finding #36: on
+// a shared public address a peer could offer its own mapping as the
+// node's, and it was tried before the real one).
 func TestObservedEndpoints(t *testing.T) {
 	w := setup(t)
 	mac := w.enroll("mac", "core")
 	vps := w.enroll("vps", "cloud")
 	ap := netip.MustParseAddrPort
-	w.syncWith(mac, api.SyncRequest{WGPort: 51820, PQPort: 51821,
-		Endpoints: []netip.AddrPort{ap("192.168.1.10:51820"), ap("127.0.0.1:9"), ap("0.0.0.0:51820"), ap("[fe80::1]:51820"), ap("10.0.0.5:51820")},
-		Mapped:    []netip.AddrPort{ap("203.0.113.9:51820")}, NAT: "endpoint-independent"})
-	vreq := api.SyncRequest{WGPort: 51820, PQPort: 51821, Observed: []api.ObservedEndpoint{
-		{Peer: mac.result.NodeID, Addr: ap("198.51.100.66:41820")}, // not an address of mac's: ignored
-		{Peer: mac.result.NodeID, Addr: ap("203.0.113.9:40000")},   // mac's mapped address, another port
-		{Peer: mac.result.NodeID, Addr: ap("127.0.0.1:9")},         // loopback: ignored
-		{Peer: mac.result.NodeID, Addr: ap("203.0.113.9:40000")},   // duplicate
+	w.from(vps, "203.0.113.9:33333") // vps's NAT, as the coordinator sees it
+	report := func(nat string, mapped ...string) {
+		t.Helper()
+		req := api.SyncRequest{WGPort: 51820, PQPort: 51821, NAT: nat,
+			Endpoints: []netip.AddrPort{ap("192.168.1.10:51820"), ap("127.0.0.1:9"), ap("0.0.0.0:51820"), ap("[fe80::1]:51820"), ap("10.0.0.5:51820")}}
+		for _, m := range mapped {
+			req.Mapped = append(req.Mapped, ap(m))
+		}
+		if _, code := w.syncWith(vps, req); code != http.StatusOK {
+			t.Fatalf("vps sync: %d", code)
+		}
+	}
+	// What mac says it saw of vps.
+	observed := api.SyncRequest{WGPort: 51820, PQPort: 51821, Observed: []api.ObservedEndpoint{
+		{Peer: vps.result.NodeID, Addr: ap("198.51.100.66:41820")}, // an address vps never reported
+		{Peer: vps.result.NodeID, Addr: ap("203.0.113.9:40000")},   // vps's public address, a port vps never reported
+		{Peer: vps.result.NodeID, Addr: ap("127.0.0.1:9")},         // loopback
+		{Peer: vps.result.NodeID, Addr: ap("203.0.113.9:41000")},   // the mapping vps reports below
+		{Peer: vps.result.NodeID, Addr: ap("203.0.113.9:41000")},   // twice
 		{Peer: "nosuchnode", Addr: ap("203.0.113.8:1")},
 	}}
-	vm, _ := w.syncWith(vps, vreq)
-	var got []netip.AddrPort
-	for _, p := range vm.Peers {
-		if p.Name == "mac" {
-			got = p.Endpoints
+	candidates := func() []netip.AddrPort {
+		t.Helper()
+		m, code := w.syncWith(mac, observed)
+		if code != http.StatusOK {
+			t.Fatalf("mac sync: %d", code)
+		}
+		for _, p := range m.Peers {
+			if p.Name == "vps" {
+				return p.Endpoints
+			}
+		}
+		t.Fatal("vps is not among mac's peers")
+		return nil
+	}
+	check := func(what string, want ...string) {
+		t.Helper()
+		var w []netip.AddrPort
+		for _, s := range want {
+			w = append(w, ap(s))
+		}
+		if got := candidates(); !slices.Equal(got, w) {
+			t.Fatalf("%s: vps's candidates %v, want %v", what, got, w)
 		}
 	}
-	// Then its relay-observed mapping (endpoint-independent NAT); last the
-	// coordinator-observed address (the test client's) + WG port.
-	want := []netip.AddrPort{ap("192.168.1.10:51820"), ap("10.0.0.5:51820"), ap("203.0.113.9:40000"), ap("203.0.113.9:51820"), ap("127.0.0.1:51820")}
-	if !slices.Equal(got, want) {
-		t.Fatalf("mac candidates %v, want %v", got, want)
-	}
-	// Behind a symmetric NAT the mappings are per destination: not offered.
-	w.syncWith(mac, api.SyncRequest{WGPort: 51820, PQPort: 51821,
-		Endpoints: []netip.AddrPort{ap("192.168.1.10:51820"), ap("10.0.0.5:51820")},
-		Mapped:    []netip.AddrPort{ap("203.0.113.9:4000"), ap("203.0.113.9:4001")}, NAT: "symmetric"})
-	vm, _ = w.syncWith(vps, vreq)
-	for _, p := range vm.Peers {
-		if p.Name == "mac" {
-			got = p.Endpoints
-		}
-	}
-	want = []netip.AddrPort{ap("192.168.1.10:51820"), ap("10.0.0.5:51820"), ap("203.0.113.9:40000"), ap("127.0.0.1:51820")}
-	if !slices.Equal(got, want) {
-		t.Fatalf("mac candidates behind a symmetric NAT %v, want %v", got, want)
-	}
-	w.syncWith(mac, api.SyncRequest{WGPort: 51820, PQPort: 51821,
-		Endpoints: []netip.AddrPort{ap("192.168.1.10:51820"), ap("10.0.0.5:51820")},
-		Mapped:    []netip.AddrPort{ap("203.0.113.9:51820")}, NAT: "endpoint-independent"})
+	own := []string{"192.168.1.10:51820", "10.0.0.5:51820"}
+
+	// An endpoint-independent NAT: the mapping is offered on vps's word,
+	// ahead of the public address with the WireGuard port. mac's
+	// observations add nothing: not the foreign address, not the other port.
+	report("endpoint-independent", "203.0.113.9:41000")
+	check("NAT keeps mappings", append(own, "203.0.113.9:41000", "203.0.113.9:51820")...)
+
+	// A mapping on another host than the one vps's syncs come from is not
+	// offered, whatever a relay's echo said and whatever a peer "confirms".
+	report("endpoint-independent", "198.51.100.66:41820")
+	check("mapping on a foreign address", append(own, "203.0.113.9:51820")...)
+
+	// A NAT not known to keep mappings: the mapping isn't offered on vps's
+	// word, but a peer that reached vps there shows it holds. It comes
+	// after vps's own candidates.
+	report("unknown", "203.0.113.9:41000")
+	check("mapping a peer confirms", append(own, "203.0.113.9:51820", "203.0.113.9:41000")...)
+	// Without the confirmation it isn't there.
+	observed.Observed = observed.Observed[:2]
+	check("unconfirmed mapping, NAT unknown", append(own, "203.0.113.9:51820")...)
+	report("symmetric", "203.0.113.9:4000", "203.0.113.9:4001")
+	check("symmetric NAT", append(own, "203.0.113.9:51820")...)
+
 	// Mapped and NAT are kept for diagnostics and shown in node list.
-	if ni := w.c.NAT()[mac.result.NodeID]; ni.NAT != "endpoint-independent" || len(ni.Mapped) != 1 {
+	report("endpoint-independent", "203.0.113.9:41000")
+	if ni := w.c.NAT()[vps.result.NodeID]; ni.NAT != "endpoint-independent" || len(ni.Mapped) != 1 {
 		t.Fatalf("NAT state: %+v", ni)
 	}
 	out := hostctl.Execute(w.c, hostctl.Request{Cmd: "node list", Caller: "test"})
 	if out.Error != "" || !strings.Contains(out.Output, "NAT") || !strings.Contains(out.Output, "endpoint-independent") {
 		t.Fatalf("node list: %s %s", out.Output, out.Error)
+	}
+}
+
+// A peer this node may not open connections to is in its map with what
+// answering needs and nothing more (finding #37): an edge or gate host
+// used to be told the name, tranche, addresses, ports and client version
+// of every core machine of its users, kept current as they roamed.
+func TestReplyOnlyPeers(t *testing.T) {
+	w := setup(t)
+	w.c.LongPoll = 100 * time.Millisecond
+	mac, web := w.enroll("mac", "core"), w.enroll("web", "edge")
+	ap := netip.MustParseAddrPort
+	full := api.SyncRequest{WGPort: 51820, PQPort: 51821, SSHPort: 41822, ClientVersion: "v0.5.8",
+		Endpoints: []netip.AddrPort{ap("192.168.77.10:51820")}}
+	w.syncWith(mac, full)
+	wm, code := w.syncWith(web, api.SyncRequest{WGPort: 51820, PQPort: 51821, SSHPort: 41822, ClientVersion: "v0.5.7",
+		Endpoints: []netip.AddrPort{ap("192.168.88.10:51820")}})
+	if code != http.StatusOK || len(wm.Peers) != 1 {
+		t.Fatalf("web's map: %d, %d peers", code, len(wm.Peers))
+	}
+	row := w.nodeRow(mac.result.NodeID)
+	p := wm.Peers[0]
+	if p.MayOpen || p.NodeID != row.ID || !bytes.Equal(p.WGPublicKey, row.WGPublicKey) || !bytes.Equal(p.MLKEMStatic, row.MLKEMStatic) || p.MeshIP4 != row.MeshIP4 {
+		t.Fatalf("web needs mac's keys and mesh address to answer it: %+v", p)
+	}
+	if p.Name != "" || p.FQDN != "" || p.Tranche != "" || len(p.Endpoints) != 0 || p.PQPort != 0 || p.SSHPort != 0 || p.ClientVersion != "" || len(p.Ports) != 0 {
+		t.Fatalf("web learns more of mac than answering needs: name %q fqdn %q tranche %q endpoints %v pq %d ssh %d version %q ports %v",
+			p.Name, p.FQDN, p.Tranche, p.Endpoints, p.PQPort, p.SSHPort, p.ClientVersion, p.Ports)
+	}
+	raw, _ := json.Marshal(wm)
+	for _, leak := range []string{"mac.core", `"mac"`, `"core"`, "192.168.77.10", "v0.5.8"} {
+		if bytes.Contains(raw, []byte(leak)) {
+			t.Errorf("web's map mentions %s", leak)
+		}
+	}
+	// web still accepts what mac may open, and mac still sees all of web.
+	if len(wm.Inbound) != 1 || wm.Inbound[0].Peer != row.ID {
+		t.Fatalf("web's inbound rules: %+v", wm.Inbound)
+	}
+	mm, _ := w.sync(mac, 0)
+	if q := mm.Peers[0]; !q.MayOpen || q.Name != "web" || q.Tranche != "edge" || len(q.Endpoints) == 0 || q.PQPort != 51821 || q.SSHPort != 41822 || q.ClientVersion != "v0.5.7" {
+		t.Fatalf("mac's entry for web: %+v", q)
+	}
+	// mac roams: nothing for web to be told.
+	w.from(mac, "198.51.100.7:40000")
+	moved := full
+	moved.Endpoints = []netip.AddrPort{ap("10.20.30.40:51820")}
+	w.syncWith(mac, moved)
+	if _, code := w.sync(web, wm.Version); code != http.StatusNoContent {
+		t.Fatalf("web was sent a map when mac moved: %d", code)
 	}
 }
 

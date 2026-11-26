@@ -111,12 +111,40 @@ func setupWith(t *testing.T, relay bool) *world {
 
 	mux := http.NewServeMux()
 	c.Register(mux)
-	w.srv = httptest.NewUnstartedServer(mux)
+	w.srv = httptest.NewUnstartedServer(testRemote(mux))
 	w.srv.TLS = &tls.Config{}
 	c.TLSClientAuth(w.srv.TLS)
 	w.srv.StartTLS()
 	t.Cleanup(w.srv.Close)
 	return w
+}
+
+// testRemote lets a test choose the address a request comes from (every
+// test client is on 127.0.0.1): the Test-Remote-Addr header replaces it.
+func testRemote(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if a := r.Header.Get("Test-Remote-Addr"); a != "" {
+			r.RemoteAddr = a
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+type fromAddr struct {
+	rt   http.RoundTripper
+	addr string
+}
+
+func (f fromAddr) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Test-Remote-Addr", f.addr)
+	return f.rt.RoundTrip(r)
+}
+
+// from makes the coordinator see n's requests come from addr (ip:port),
+// as if n were behind that public address.
+func (w *world) from(n *node, addr string) {
+	n.client = &http.Client{Transport: fromAddr{n.client.Transport, addr}, Timeout: n.client.Timeout}
 }
 
 // restart stands for a restart of the coordinator: a new one on the same
@@ -129,7 +157,7 @@ func (w *world) restart() *world {
 	c.StartHold, c.ResendEvery = 0, 0
 	mux := http.NewServeMux()
 	c.Register(mux)
-	srv := httptest.NewUnstartedServer(mux)
+	srv := httptest.NewUnstartedServer(testRemote(mux))
 	srv.TLS = &tls.Config{}
 	c.TLSClientAuth(srv.TLS)
 	srv.StartTLS()
@@ -343,10 +371,17 @@ func TestEnrollAndNetMaps(t *testing.T) {
 		t.Fatalf("mac peers: %s", got)
 	}
 	for _, m := range []*api.NetMap{vm, wm} {
+		var sees bool
 		for _, p := range m.Peers {
-			if p.Name == "mac" && p.MayOpen {
-				t.Fatalf("%s may open connections to core", m.Self.Name)
+			if p.NodeID == mac.result.NodeID {
+				sees = true
+				if p.MayOpen {
+					t.Fatalf("%s may open connections to core", m.Self.Name)
+				}
 			}
+		}
+		if !sees {
+			t.Fatalf("%s has no peer entry for mac: it couldn't answer mac's connections", m.Self.Name)
 		}
 	}
 	// web (edge) sees mac only as reply-only, and can't resolve its name.
@@ -371,13 +406,14 @@ func TestEnrollAndNetMaps(t *testing.T) {
 		}
 	}
 	// The map tells each node the public address it's seen from, and that
-	// address is among its peers' candidates for it (same-NAT detection).
-	if !mm.Self.PublicAddr.IsValid() {
+	// address is among the candidates of the peers that may connect to it
+	// (same-NAT detection).
+	if !vm.Self.PublicAddr.IsValid() {
 		t.Fatal("netmap has no self public address")
 	}
-	for _, p := range vm.Peers {
-		if p.Name == "mac" && !slices.ContainsFunc(p.Endpoints, func(e netip.AddrPort) bool { return e.Addr() == mm.Self.PublicAddr }) {
-			t.Fatalf("mac's public address %v missing from its candidates %v", mm.Self.PublicAddr, p.Endpoints)
+	for _, p := range mm.Peers {
+		if p.Name == "vps" && !slices.ContainsFunc(p.Endpoints, func(e netip.AddrPort) bool { return e.Addr() == vm.Self.PublicAddr }) {
+			t.Fatalf("vps's public address %v missing from its candidates %v", vm.Self.PublicAddr, p.Endpoints)
 		}
 	}
 

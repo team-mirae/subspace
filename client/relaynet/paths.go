@@ -317,11 +317,11 @@ func (p *Paths) peerInfo(peer Key) PeerInfo {
 	return p.info[peer]
 }
 
-// Kick starts the search for direct paths over: the next round of punch
-// probes goes out at once and the rounds back off from the beginning, and
-// relayed peers that can't be punched get their try at a direct path the
-// next time they are idle. For changes no map shows: another network, a
-// wake from sleep.
+// Kick starts the search for direct paths to relayed peers over: the next
+// round of punch probes goes out at once, the next packets are copied to a
+// direct candidate (or, without a Sock, the next idle moment tries one),
+// and the waits in between begin again at their shortest. For changes no
+// map shows: another network, a wake from sleep.
 func (p *Paths) Kick() {
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -50,9 +50,13 @@ type jentry struct {
 }
 
 type journal struct {
-	dir     string
-	segMax  int64
-	keep    int
+	dir    string
+	segMax int64
+	keep   int
+	// mu is held for an append and, by readers, only to copy the cache and
+	// open the files: never while a file is read or a row decoded, since
+	// every commit that writes a journal row (all of them: the audit row)
+	// needs it.
 	mu      sync.Mutex
 	f       *os.File
 	size    int64
@@ -145,29 +149,101 @@ func (j *journal) segments() ([]string, error) {
 
 func segName(n int) string { return fmt.Sprintf("%s.%06d", journalName, n) }
 
+// pinned is a journal file opened for reading and how much of it to read.
+// An open file stays readable when a rotation renames or deletes it, so
+// the reading needs no lock.
+type pinned struct {
+	f    *os.File
+	size int64
+}
+
+func (p pinned) read() ([]byte, error) {
+	b := make([]byte, p.size)
+	if _, err := p.f.ReadAt(b, 0); err != nil && !(errors.Is(err, io.EOF) && p.size == 0) {
+		return nil, err
+	}
+	return b, nil
+}
+
+func closePinned(files []pinned) {
+	for _, p := range files {
+		p.f.Close()
+	}
+}
+
+// pin opens the journal's files as they are now, newest first: the current
+// file up to what has been written, then the rotated ones. With limit > 0
+// it stops before the first rotated file that would take the total past
+// limit bytes (Backup takes the newest 64 MiB, whole segments). The caller
+// closes them (closePinned).
+func (j *journal) pin(limit int64) ([]pinned, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.pinLocked(limit)
+}
+
+func (j *journal) pinLocked(limit int64) ([]pinned, error) {
+	segs, err := j.segments()
+	if err != nil {
+		return nil, err
+	}
+	var out []pinned
+	total := int64(0)
+	for i, path := range segs {
+		f, err := os.Open(path)
+		if errors.Is(err, os.ErrNotExist) && i > 0 {
+			continue
+		}
+		if err != nil {
+			closePinned(out)
+			return nil, err
+		}
+		st, err := f.Stat()
+		if err != nil {
+			f.Close()
+			closePinned(out)
+			return nil, err
+		}
+		size := st.Size()
+		if i == 0 {
+			size = min(size, j.size)
+		} else if limit > 0 && total+size > limit {
+			f.Close()
+			break
+		}
+		out = append(out, pinned{f, size})
+		total += size
+	}
+	return out, nil
+}
+
 // eachRecord calls fn with every record on disk, newest first, until fn
 // returns false. Caller holds mu (or is Open).
 func (j *journal) eachRecord(fn func(journalRecord) bool) error {
-	segs, err := j.segments()
+	files, err := j.pinLocked(0)
 	if err != nil {
 		return err
 	}
-	for i, path := range segs {
-		b, err := readAll(path)
+	defer closePinned(files)
+	return eachRecordIn(files, fn)
+}
+
+// eachRecordIn is eachRecord over pinned files; it needs no lock.
+func eachRecordIn(files []pinned, fn func(journalRecord) bool) error {
+	for _, p := range files {
+		b, err := p.read()
 		if err != nil {
 			return err
 		}
-		if i == 0 && j.f != nil {
-			b = b[:min(int64(len(b)), j.size)]
-		}
+		name := filepath.Base(p.f.Name())
 		var payloads [][]byte
 		if _, err := scanFrames(b, func(p []byte) { payloads = append(payloads, p) }); err != nil {
-			return fmt.Errorf("%w: %s: %v", ErrCorrupt, filepath.Base(path), err)
+			return fmt.Errorf("%w: %s: %v", ErrCorrupt, name, err)
 		}
 		for k := len(payloads) - 1; k >= 0; k-- {
 			var r journalRecord
 			if err := json.Unmarshal(payloads[k], &r); err != nil {
-				return fmt.Errorf("%w: %s holds an unreadable record", ErrCorrupt, filepath.Base(path))
+				return fmt.Errorf("%w: %s holds an unreadable record", ErrCorrupt, name)
 			}
 			if !fn(r) {
 				return nil
@@ -295,25 +371,39 @@ func (j *journal) close() error {
 // read calls fn with the entries of table, newest first, until fn returns
 // false or max entries (of any table; 0 = no limit) have been examined.
 func (j *journal) read(table string, max int, fn func([]byte) bool) error {
+	// Under the lock only this: a copy of the cache (entries are never
+	// modified) and, if the cache can't answer alone, the files opened as
+	// they are at this instant, so the two describe the same moment.
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	cache := slices.Clone(j.cache)
+	var files []pinned
+	var err error
+	if !j.cacheOK && (max == 0 || max > len(cache)) {
+		files, err = j.pinLocked(0)
+	}
+	j.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	defer closePinned(files)
+
 	seen := 0
-	for k := len(j.cache) - 1; k >= 0; k-- {
+	for k := len(cache) - 1; k >= 0; k-- {
 		if max > 0 && seen >= max {
 			return nil
 		}
 		seen++
-		if e := j.cache[k]; e.table == table && !fn(e.value) {
+		if e := cache[k]; e.table == table && !fn(e.value) {
 			return nil
 		}
 	}
-	if j.cacheOK {
+	if files == nil {
 		return nil
 	}
 	// Older entries: read the files, skipping what the cache already gave
 	// (the cache is always the newest stretch of the files).
-	skip := len(j.cache)
-	return j.eachRecord(func(r journalRecord) bool {
+	skip := len(cache)
+	return eachRecordIn(files, func(r journalRecord) bool {
 		for k := len(r.Ops) - 1; k >= 0; k-- {
 			if skip > 0 {
 				skip--
@@ -331,51 +421,19 @@ func (j *journal) read(table string, max int, fn func([]byte) bool) error {
 	})
 }
 
-// backupBytes returns the newest journal frames, oldest first, up to
-// backupJournalMax bytes (whole segments).
-func (j *journal) backupBytes() ([]byte, error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	segs, err := j.segments()
-	if err != nil {
-		return nil, err
-	}
-	var parts [][]byte
-	total := 0
-	for i, path := range segs {
-		b, err := readAll(path)
-		if err != nil {
-			return nil, err
-		}
-		if i == 0 {
-			b = b[:min(int64(len(b)), j.size)]
-		}
-		if i > 0 && total+len(b) > backupJournalMax {
-			break
-		}
-		parts = append(parts, b)
-		total += len(b)
-	}
-	out := make([]byte, 0, total)
-	for k := len(parts) - 1; k >= 0; k-- {
-		out = append(out, parts[k]...)
-	}
-	return out, nil
-}
-
 // ReadJournal calls fn with the rows of journal table t, newest first,
 // until fn returns false. max bounds how many journal entries (of any
 // table) are examined; 0 means all of them, which may read every journal
-// file. Recent entries are served from memory. fn must not call back into
-// the store.
+// file. Recent entries are served from memory.
+//
+// It takes none of the store's state locks and holds the journal's own
+// only to copy what it will read, so it may be called anywhere (a View
+// included) and neither waits for commits nor makes them wait.
 func ReadJournal[T any](s *Store, t *Table[T], max int, fn func(T) bool) error {
 	if !t.Journal {
 		return fmt.Errorf("store: %s is not a journal table", t.Name)
 	}
-	s.mu.RLock()
-	closed := s.closed
-	s.mu.RUnlock()
-	if closed {
+	if s.closed.Load() {
 		return ErrClosed
 	}
 	var derr error

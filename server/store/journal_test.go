@@ -64,7 +64,7 @@ func TestJournalRowsStayOutOfMemoryAndSnapshot(t *testing.T) {
 	addParent(t, s, "p1", "alpha")
 	addEvent(t, s, "e1")
 	addEvent(t, s, "e2")
-	if len(s.tables) != 2 || s.tables[AuditTable] != nil || s.tables["events"] != nil {
+	if len(s.tables) != 3 || s.tables[AuditTable] != nil || s.tables["events"] != nil { // parent, child, notes
 		t.Fatalf("journal tables are held in memory: %v", len(s.tables))
 	}
 	if got := readEvents(t, s, 0); strings.Join(got, ",") != "e2,e1" {
@@ -153,7 +153,7 @@ func TestJournalRotation(t *testing.T) {
 	for i := range 200 {
 		if err := s.Update(host, "event", func(tx *Tx) error {
 			return Insert(tx, events, event{ID: fmt.Sprintf("e%03d", i), What: strings.Repeat("x", 100)})
-		}); err != nil && !errors.As(err, new(*SnapshotError)) {
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	stdlog "log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -59,6 +60,10 @@ var ErrUnchanged = errors.New("gate: configuration unchanged")
 type Gate struct {
 	source ConfigSource
 	log    *slog.Logger
+	// errLog is where the proxies report what they can't answer for (an
+	// upstream that broke off mid-body). Through the structured handler,
+	// like everything else: the texts quote what the other side sent.
+	errLog *stdlog.Logger
 	now    func() time.Time
 	secret []byte // session HMAC key (sessions don't survive restarts)
 	port   string // the public listener's port, the only one accepted in Host
@@ -87,6 +92,7 @@ type Gate struct {
 	installMu sync.Mutex
 	unserved  map[string]bool
 	lease     *time.Timer
+	onConfig  func()
 }
 
 type route struct {
@@ -109,9 +115,14 @@ func New(source ConfigSource, log *slog.Logger) *Gate {
 	}
 	sec := make([]byte, 32)
 	rand.Read(sec)
-	return &Gate{source: source, log: log, now: time.Now, secret: sec, port: "443", routes: map[string]*route{}, jtis: map[string]time.Time{},
+	return &Gate{source: source, log: log, errLog: slog.NewLogLogger(log.Handler(), slog.LevelInfo), now: time.Now, secret: sec, port: "443",
+		routes: map[string]*route{}, jtis: map[string]time.Time{},
 		readIdle: ReadIdle, writeIdle: WriteIdle, limits: newLimits(), unserved: map[string]bool{}}
 }
+
+// OnConfig registers f to be called after every configuration the gate
+// takes on (for certificate management). Call it before Run.
+func (g *Gate) OnConfig(f func()) { g.onConfig = f }
 
 // SetPort sets the public listener's port (default 443). Call it before
 // serving. A Host header may carry this port; any other port is refused.
@@ -136,6 +147,9 @@ func (g *Gate) Refresh(ctx context.Context) error {
 		return errors.New("gate: the source returned no configuration")
 	}
 	g.install(cfg)
+	if g.onConfig != nil {
+		g.onConfig()
+	}
 	return nil
 }
 
@@ -303,7 +317,20 @@ func (p *pacer) next(now time.Time) time.Duration {
 	return max(time.Duration((1-p.tokens)*float64(p.every)), time.Millisecond)
 }
 
-// Hosts returns the route hosts (for certificate management).
+// Domain returns the gate domain, whose own name answers with the landing
+// page, or "" while there is no configuration or its gate domain is not a
+// domain name.
+func (g *Gate) Domain() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if g.cfg == nil || validate.Domain(g.cfg.GateDomain) != nil {
+		return ""
+	}
+	return g.cfg.GateDomain
+}
+
+// Hosts returns the route hosts (for certificate management): the names
+// directly under the gate domain that the configuration has a route for.
 func (g *Gate) Hosts() []string {
 	g.mu.RLock()
 	defer g.mu.RUnlock()

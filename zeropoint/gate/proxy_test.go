@@ -328,3 +328,26 @@ func TestBufPool(t *testing.T) {
 		t.Fatalf("buffer of %d bytes after a round trip", len(b))
 	}
 }
+
+// What the proxy itself reports (an upstream that broke off mid-body) goes
+// to the gate's structured log, not to the process's default logger, where
+// it would be a raw line.
+func TestProxyErrorsAreStructured(t *testing.T) {
+	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	w.answer = func(rw http.ResponseWriter, r *http.Request) bool {
+		rw.Header().Set("Content-Length", "1000")
+		io.WriteString(rw, "only the start")
+		rw.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}
+	w.do("GET", "app.zeropoint.test", "/", nil, "")
+	var found bool
+	for _, l := range strings.Split(w.log.String(), "\n") {
+		if strings.Contains(l, "ReverseProxy read error") {
+			found = strings.HasPrefix(l, "time=") && strings.Contains(l, "level=INFO")
+		}
+	}
+	if !found {
+		t.Fatalf("the proxy's report isn't a record in the gate's log:\n%s", w.log)
+	}
+}

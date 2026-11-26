@@ -4,17 +4,24 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/team-mirae/subspace/core/acme"
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/zeropoint/gate"
 )
@@ -141,5 +148,162 @@ func TestDaemonSource(t *testing.T) {
 	// No daemon at all.
 	if _, err := daemonSource(filepath.Join(t.TempDir(), "none.sock"))(ctx, 0); err == nil {
 		t.Fatal("no socket, no error")
+	}
+}
+
+// syncBuf is a log sink.
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// Finding #115: the TLS server name is whatever bytes the client sends. It
+// used to reach the journal as it came, so a name with a newline in it
+// wrote log lines of the sender's choosing. Wired as serve does it.
+func TestServerNameCantWriteLogLines(t *testing.T) {
+	out := &syncBuf{}
+	log := slog.New(slog.NewTextHandler(out, nil))
+	certs := newCertManager(t.Context(), "http://127.0.0.1:1/directory", t.TempDir(), log)
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1", acme.ALPNProto}, GetCertificate: certs.get}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.NotFoundHandler(), TLSConfig: cfg, ErrorLog: errorLog(log)}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	hello := func(sni string, protos ...string) {
+		raw, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		c := tls.Client(raw, &tls.Config{ServerName: sni, NextProtos: protos, InsecureSkipVerify: true})
+		c.SetDeadline(time.Now().Add(2 * time.Second))
+		if err := c.Handshake(); err == nil {
+			t.Errorf("handshake for %q succeeded", sni)
+		}
+	}
+	const forged = "INFO zeropoint: route admin.zeropoint.test removed by operator"
+	evil := "x\n2026/11/26 09:00:00 " + forged + "\x1b[2K"
+	sent := 0
+	for _, protos := range [][]string{{acme.ALPNProto}, {"h2", "http/1.1"}} {
+		for _, sni := range []string{evil, "a b.zeropoint.test", "unknown.zeropoint.test", "UNKNOWN.zeropoint.test"} {
+			hello(sni, protos...)
+			sent++
+		}
+	}
+	var lines []string
+	for i := 0; i < 200; i++ { // the server logs after the client has its answer
+		if lines = strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n"); len(lines) >= sent {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(lines) != sent {
+		t.Fatalf("%d handshakes left %d log lines:\n%s", sent, len(lines), out)
+	}
+	for _, l := range lines {
+		if !strings.HasPrefix(l, "time=") || strings.ContainsFunc(l, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			t.Errorf("a log line that isn't one record: %q", l)
+		}
+		if strings.Contains(l, forged) {
+			t.Errorf("the forged text reached the log: %q", l)
+		}
+	}
+	// A real name is still named, so a missing route can be found in the log.
+	if !strings.Contains(out.String(), "unknown.zeropoint.test") {
+		t.Errorf("an unknown but well-formed name isn't in the log:\n%s", out)
+	}
+
+	// And whatever else net/http reports through this logger stays one line.
+	before := len(out.String())
+	errorLog(log).Printf("http: something about %s", "a\nb\x1b[31m")
+	if got := out.String()[before:]; strings.Count(got, "\n") != 1 || strings.Contains(got, "\x1b") {
+		t.Fatalf("a message with control bytes: %q", got)
+	}
+}
+
+// Finding #91: a certificate is managed for the names the route table has,
+// and no longer once a route is gone. Finding #126: every name's manager
+// uses the one account.
+func TestCertManagerFollowsRoutes(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(&syncBuf{}, nil))
+	// Nothing listens on port 1: each manager fails to reach the CA and
+	// waits to retry, which is all this test needs of it.
+	certs := newCertManager(t.Context(), "http://127.0.0.1:1/directory", t.TempDir(), log)
+	names := func() string {
+		certs.mu.RLock()
+		defer certs.mu.RUnlock()
+		var out []string
+		for n := range certs.managers {
+			out = append(out, n)
+		}
+		slices.Sort(out)
+		return strings.Join(out, " ")
+	}
+	certs.ensure([]string{"a.zeropoint.test", "b.zeropoint.test", "zeropoint.test", ""})
+	if got := names(); got != "a.zeropoint.test b.zeropoint.test zeropoint.test" {
+		t.Fatalf("managers: %q", got)
+	}
+	certs.mu.RLock()
+	a, b := certs.managers["a.zeropoint.test"], certs.managers["b.zeropoint.test"]
+	certs.mu.RUnlock()
+	if a.Account == nil || a.Account != b.Account {
+		t.Fatal("the managers don't share one account")
+	}
+	certs.ensure([]string{"b.zeropoint.test", "c.zeropoint.test", "zeropoint.test"})
+	if got := names(); got != "b.zeropoint.test c.zeropoint.test zeropoint.test" {
+		t.Fatalf("managers after a route left and one arrived: %q", got)
+	}
+	select {
+	case <-a.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the removed route's manager is still running")
+	}
+	select {
+	case <-b.done:
+		t.Fatal("a kept route's manager was stopped")
+	default:
+	}
+	certs.mu.RLock()
+	same := certs.managers["b.zeropoint.test"] == b
+	certs.mu.RUnlock()
+	if !same {
+		t.Fatal("a kept route's manager was replaced")
+	}
+	if _, err := certs.get(&tls.ClientHelloInfo{ServerName: "a.zeropoint.test"}); err == nil {
+		t.Fatal("a removed route still answers handshakes")
+	}
+	// An empty table (no configuration yet, or no routes) stops them all.
+	certs.mu.RLock()
+	var rest []*managed
+	for _, m := range certs.managers {
+		rest = append(rest, m)
+	}
+	certs.mu.RUnlock()
+	certs.ensure(nil)
+	if got := names(); got != "" {
+		t.Fatalf("managers with no routes: %q", got)
+	}
+	for _, m := range rest {
+		select {
+		case <-m.done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("the manager for %v is still running", m.Names)
+		}
 	}
 }

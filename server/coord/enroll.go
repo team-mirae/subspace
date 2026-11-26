@@ -326,7 +326,7 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 			ID: db.NewID(), OwnerUserID: owner, TrancheID: t.ID, Name: req.Name, MeshIP4: ip,
 			OS: req.OS, Arch: req.Arch, Datapath: req.Datapath, ClientVersion: req.ClientVersion,
 			WGPublicKey: req.WGPublicKey, MLKEMStatic: req.MLKEMStatic,
-			KeyExpiresAt: now.Add(keyLifetime(t)), Status: model.NodeActive, CreatedAt: now,
+			KeyExpiresAt: now.Add(KeyLifetime(t)), Status: model.NodeActive, CreatedAt: now,
 			EnrollCredentialID: sess.CredentialID, LastCredentialID: sess.CredentialID, LastCredentialAt: now,
 		}
 		if t.Relay {

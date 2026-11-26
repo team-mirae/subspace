@@ -345,9 +345,9 @@ func nodeAndTranche(r store.Reader, id string) (model.Node, model.Tranche, bool)
 	return n, t, ok
 }
 
-// keyLifetime is how long node keys stay valid before re-authorization
+// KeyLifetime is how long node keys stay valid before re-authorization
 // (spec §8 "Node key expiry"); shorter for exposed tranches.
-func keyLifetime(t model.Tranche) time.Duration {
+func KeyLifetime(t model.Tranche) time.Duration {
 	if t.Exposed {
 		return 90 * 24 * time.Hour
 	}

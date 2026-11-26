@@ -465,6 +465,11 @@ Resources:
       # new instance and moves the address to it, but can't delete the old one, so its disk
       # is still there. Updates in place (an instance attribute, no restart). To replace or
       # delete the instance on purpose, set this to false in an update of its own first.
+      #
+      # Needs care once: the update that brings this property can't protect from itself. If
+      # that same update replaced the instance (ImageId is the "latest" alias), the old one,
+      # which never got the attribute, would be deleted. Turn the protection on by hand
+      # before that update and pin the image: docs/deploy-aws.md, "Updating the stack later".
       DisableApiTermination: true
       Tags:
         - { Key: Name, Value: !Sub "${AWS::StackName}-hyperspace" }

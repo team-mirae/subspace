@@ -64,6 +64,18 @@ func TestSharedView(t *testing.T) {
 	if v3 == v2 {
 		t.Fatal("the view outlived a change of a node's live state")
 	}
+	// However many handlers ask at once after a change: one decode.
+	w.touch(2)
+	views, _ = w.c.Counts()
+	var wg sync.WaitGroup
+	for range 64 {
+		wg.Add(1)
+		go func() { defer wg.Done(); w.c.MeshView() }()
+	}
+	wg.Wait()
+	if got, _ := w.c.Counts(); got != views+1 {
+		t.Fatalf("64 handlers after one commit decoded %d views, want 1", got-views)
+	}
 	// So does a quarantined node's own report, which changes no version
 	// but shows in its own map.
 	w.setNodeStatus(vps.result.NodeID, model.NodeQuarantined)

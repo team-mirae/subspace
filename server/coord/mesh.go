@@ -91,6 +91,13 @@ func (c *Coordinator) newMeshView(r store.Reader, now time.Time) *meshView {
 // inside a store view or update, where taking the store's read lock again
 // can deadlock with a commit (finding #92).
 func (c *Coordinator) mesh() *meshView {
+	// One build at a time: the syncs a change wakes all want the same view.
+	// The clock and the two counters are read under the lock too, so each
+	// caller's are no older than those of the one before it: read outside,
+	// callers arriving out of order would each find the view made for a
+	// later moment than theirs, and build again.
+	c.meshMu.Lock()
+	defer c.meshMu.Unlock()
 	now := c.Now().UTC()
 	// Read before building: a commit that lands in between makes the view
 	// newer than its label, never older, and the next caller builds again.
@@ -98,10 +105,6 @@ func (c *Coordinator) mesh() *meshView {
 	c.dynMu.Lock()
 	gen := c.dynGen
 	c.dynMu.Unlock()
-
-	// One build at a time: the syncs a change wakes all want the same view.
-	c.meshMu.Lock()
-	defer c.meshMu.Unlock()
 	if mv := c.meshCur; mv != nil && mv.seq == seq && mv.dynGen == gen && mv.holdsAt(now) {
 		return mv
 	}

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/team-mirae/subspace/client/daemon"
 )
@@ -44,6 +45,27 @@ func TestWriteStatusRouteErrors(t *testing.T) {
 `
 	if !strings.HasSuffix(got, want) {
 		t.Errorf("got:\n%s\nwant it to end with:\n%s", got, want)
+	}
+}
+
+// Keys that end soon are said in words, styled and plain: when, and what
+// extends them (finding #94).
+func TestStatusShowsKeyWarning(t *testing.T) {
+	st := prettyStatus()
+	st.KeyExpires = prettyNow.Add(12 * 24 * time.Hour)
+	const warning = "this node's keys expire in 12 days, on 2026-12-06: extend them on the coordinator before then (hyperspace node reauthorize mini)"
+	st.KeyWarning = warning
+	got := render(func(b *bytes.Buffer) { writeStatus(b, st, plainLook, prettyNow) })
+	keys := strings.Index(got, "\n  keys ")
+	if keys < 0 || !strings.HasPrefix(got[keys+1+strings.Index(got[keys+1:], "\n"):], "\n           "+warning+"\n") {
+		t.Errorf("styled status doesn't have the warning under the keys:\n%s", got)
+	}
+	if plain := captureStdout(t, func() { printStatus(st) }); !strings.Contains(plain, "\nwarning: "+warning+"\n") {
+		t.Errorf("plain status lacks the warning:\n%s", plain)
+	}
+	st = prettyStatus()
+	if out := render(func(b *bytes.Buffer) { writeStatus(b, st, plainLook, prettyNow) }) + captureStdout(t, func() { printStatus(st) }); strings.Contains(out, "reauthorize") {
+		t.Errorf("a status with keys far from their end has the warning:\n%s", out)
 	}
 }
 

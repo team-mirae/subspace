@@ -364,6 +364,9 @@ type session struct {
 	// (the mesh address is not shielded; reconcileSSH). Empty: it is not
 	// being refused.
 	sshRefused string
+	// keyWarned: how close to their end the node's keys were when that was
+	// last logged (keyExpiry's level): each step is logged once.
+	keyWarned int
 	// An apply that failed: what was last logged of it, how often in a row,
 	// and when it is tried again (zero: nothing is owed).
 	applySaid    string
@@ -1166,8 +1169,11 @@ type Status struct {
 	Quarantined bool      `json:"quarantined,omitempty"`
 	CertExpires time.Time `json:"cert_expires,omitzero"`
 	KeyExpires  time.Time `json:"key_expires,omitzero"`
-	DNS         string    `json:"dns,omitempty"`
-	DNSMethod   string    `json:"dns_method,omitempty"`
+	// KeyWarning: the node's keys end within 30 days, or have ended: when,
+	// and what to do about it (empty before that; keyExpiry).
+	KeyWarning string `json:"key_warning,omitempty"`
+	DNS        string `json:"dns,omitempty"`
+	DNSMethod  string `json:"dns_method,omitempty"`
 	// DNSAll: the stub takes all of the system's queries, sending non-mesh
 	// ones to DNSFallback in order, then to DNSOwn (the system's own).
 	DNSAll      bool     `json:"dns_all,omitempty"`
@@ -1311,6 +1317,7 @@ func (st *Status) peersLocked(s *session, stats map[wireguard.PublicKey]datapath
 			st.MeshIP6 = m.Self.MeshIP6.String()
 		}
 		st.MapVersion, st.MapLease, st.Quarantined, st.KeyExpires = m.Version, m.LeaseExpires, m.Quarantined, m.Self.KeyExpiresAt
+		_, st.KeyWarning = keyExpiry(m.Self.Name, m.Self.KeyExpiresAt, now)
 		for _, p := range m.Peers {
 			var pk wireguard.PublicKey
 			copy(pk[:], p.WGPublicKey)

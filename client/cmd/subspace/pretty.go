@@ -207,6 +207,15 @@ func writeStatus(w io.Writer, st daemon.Status, l look, now time.Time) {
 		row("map", fmt.Sprintf("v%d", st.MapVersion)+sep+l.until("lease ", st.MapLease, now, lease, roleWarn))
 		row("cert", l.until("", st.CertExpires, now, time.DateOnly, roleBad))
 		row("keys", l.until("", st.KeyExpires, now, time.DateOnly, roleBad))
+		// Their end takes the node out of the mesh: said in words once it
+		// is near, with what to do about it.
+		if st.KeyWarning != "" {
+			r := roleWarn
+			if !st.KeyExpires.After(now.Add(7 * 24 * time.Hour)) {
+				r = roleBad
+			}
+			row("", l.paint(r, st.KeyWarning))
+		}
 		up := 0
 		for _, p := range st.Peers {
 			if isLive(p, now) {

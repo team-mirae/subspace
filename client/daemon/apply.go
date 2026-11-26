@@ -444,6 +444,15 @@ func (s *session) applyLocked(m *api.NetMap) {
 		}
 	}
 	s.applied(failed, !open, now)
+	// The end of the node's keys is said in the log as it comes near, once
+	// at 30 days, at 7, at one and when it has come: a node nobody looks at
+	// (a relay, a gate) has no status that anyone reads (finding #94).
+	if level, text := keyExpiry(m.Self.Name, m.Self.KeyExpiresAt, now); level != s.keyWarned {
+		if level > s.keyWarned {
+			s.d.log.Warn(text)
+		}
+		s.keyWarned = level
+	}
 	poke(s.sshPoke)
 	poke(s.maintPoke)
 	poke(s.pathPoke) // other peers, other candidates: the path loop looks now

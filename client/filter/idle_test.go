@@ -3,6 +3,7 @@
 package filter
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -248,14 +249,71 @@ func TestSaveRestoreEstablished(t *testing.T) {
 		{``, tcpTimeout + time.Hour, 0},                       // not established: the short bound
 		{`,"est":true`, tcpEstablishedTimeout + time.Hour, 0}, // nothing lives longer than a day
 		{`,"est":true,"closing":true`, time.Hour, 0},          // closing: the closing bound
-		{`,"est":true`, tcpEstablishedTimeout - time.Hour, 1}, // what Save writes
+		{`,"est":true`, tcpEstablishedTimeout - time.Hour, 1}, // an expiry an established flow can have
 		{``, tcpTimeout - time.Minute, 1},                     // and a table from before v0.5.8
 		{`,"est":true,"closing":true`, closingTimeout / 2, 1}, //
+		// The real expiry beside one an older daemon accepts (what Save
+		// writes), held to the same bounds.
+		{`,"est":true,"until":"` + c.t.Add(tcpEstablishedTimeout-time.Hour).Format(time.RFC3339) + `"`, tcpTimeout, 1},
+		{`,"est":true,"until":"` + c.t.Add(tcpEstablishedTimeout+time.Hour).Format(time.RFC3339) + `"`, tcpTimeout, 0},
+		{`,"until":"` + c.t.Add(time.Hour).Format(time.RFC3339) + `"`, tcpTimeout, 0},
+		{`,"est":true,"until":"` + c.t.Add(-time.Hour).Format(time.RFC3339) + `"`, tcpTimeout, 0},
 	} {
 		h := New()
 		h.now = c.now
 		if n := h.Restore(forged(tc.est, tc.exp), time.Minute); n != tc.want {
 			t.Errorf("flow {%s} expiring in %v: restored %d, want %d", tc.est, tc.exp, n, tc.want)
 		}
+	}
+}
+
+// A daemon before v0.5.8 refuses a saved flow that expires more than
+// tcpTimeout from now: no flow of its own could. Had Save written an
+// established connection's expiry, up to a day out, as it is, rolling an
+// update back would have cut every established connection through the
+// filter. The expiry such a daemon reads is one it accepts, and gives the
+// connection all the idle time that daemon gives any; the real one is
+// beside it for a daemon that knows it.
+func TestSaveIsTakenByAnOlderDaemon(t *testing.T) {
+	f, c := idleFilter()
+	lp, rp := open(t, f, true)                   // established
+	f.Outbound(tcp(self, edge, 51000, 443, syn)) // unanswered
+	c.advance(5 * time.Minute)
+	var tbl struct {
+		At    time.Time
+		Flows []struct {
+			Proto      uint8
+			Exp, Until time.Time
+			Est        bool
+		}
+	}
+	b := f.Save()
+	if err := json.Unmarshal(b, &tbl); err != nil || len(tbl.Flows) != 2 {
+		t.Fatalf("saved table: %v, %d flows", err, len(tbl.Flows))
+	}
+	for _, fl := range tbl.Flows {
+		// What Restore checked before v0.5.8, at the moment of the save and
+		// a while after it.
+		if !tbl.At.Before(fl.Exp) || fl.Exp.After(tbl.At.Add(tcpTimeout)) {
+			t.Errorf("a flow saved with expiry %v after the save (est=%v): an older daemon refuses it", fl.Exp.Sub(tbl.At), fl.Est)
+		}
+		if fl.Est != !fl.Until.IsZero() {
+			t.Errorf("est=%v, real expiry %v: only the established flow needs one", fl.Est, fl.Until)
+		}
+		if fl.Est && fl.Until.Sub(tbl.At) != tcpEstablishedTimeout-5*time.Minute {
+			t.Errorf("the established flow's real expiry is %v after the save", fl.Until.Sub(tbl.At))
+		}
+	}
+	// This daemon gives the connection back its day.
+	g := New()
+	g.now = c.now
+	if n := g.Restore(b, time.Minute); n != 2 {
+		t.Fatalf("restored %d flows, want 2", n)
+	}
+	g.SetLocal(self)
+	g.SetRules(rules)
+	c.advance(20 * time.Hour)
+	if !g.Inbound(tcp(core, self, rp, lp, pshack)) {
+		t.Fatal("an established connection lost its idle time in the restart")
 	}
 }

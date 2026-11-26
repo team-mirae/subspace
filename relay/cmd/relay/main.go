@@ -465,6 +465,9 @@ func status(args []string) error {
 		en = "DISABLED (data refused, echo still answered)"
 	}
 	fmt.Printf("relaying:      %s; %d denylisted keys\n", en, s.Denylisted)
+	if len(s.Serves) > 0 {
+		fmt.Printf("serves:        nodes of %d tranches only (%s)\n", len(s.Serves), strings.Join(s.Serves, ", "))
+	}
 	if s.TicketKeyKnown {
 		fmt.Printf("ticket key:    known, since %s (%s)\n", s.TicketKeySince.Local().Format(time.DateTime), ago(s.TicketKeySince))
 	} else {

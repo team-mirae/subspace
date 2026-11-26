@@ -100,6 +100,7 @@ type Config struct {
 	TicketKeySince time.Time `json:"ticket_key_since,omitzero"` // when this key was first seen
 	Denylist       [][]byte  `json:"denylist,omitempty"`
 	RevokedSerials []string  `json:"revoked_serials,omitempty"` // node certificates refused
+	Serves         []string  `json:"serves,omitempty"`          // tranche ids carried (empty: all)
 	Enabled        bool      `json:"enabled"`
 	SyncedAt       time.Time `json:"synced_at,omitzero"`
 }
@@ -129,6 +130,7 @@ type Status struct {
 	TicketKeyKnown  bool           `json:"ticket_key_known"`
 	TicketKeySince  time.Time      `json:"ticket_key_since,omitzero"`
 	Denylisted      int            `json:"denylisted"`
+	Serves          []string       `json:"serves,omitempty"` // tranche ids carried (empty: all)
 	LastSyncAttempt time.Time      `json:"last_sync_attempt,omitzero"`
 	LastSyncOK      time.Time      `json:"last_sync_ok,omitzero"`
 	LastSyncError   string         `json:"last_sync_error,omitempty"`

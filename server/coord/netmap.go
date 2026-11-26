@@ -183,6 +183,9 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 			if ds, ok := dyn[other.ID]; ok {
 				p.Endpoints, p.PQPort, p.SSHPort = candidates(ds, mv.observed[other.ID]), ds.PQPort, ds.SSHPort
 				p.ClientVersion = ds.Version
+				// The peer can't tell this node that it started over (it
+				// may have no address for it): its token does.
+				p.Instance = ds.Instance
 			}
 		}
 		m.Peers = append(m.Peers, p)

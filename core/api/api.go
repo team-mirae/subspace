@@ -146,6 +146,13 @@ type SyncRequest struct {
 	// NeedKEM asks for every peer's ML-KEM key in full (SyncCapKEMHash):
 	// set after a map named a key by hash that this node doesn't hold.
 	NeedKEM bool `json:"need_kem,omitempty"`
+	// Instance is a random token the daemon makes each time it brings the
+	// tunnel up (v0.5.8). A node that started over holds no PQ PSKs and no
+	// WireGuard sessions, and towards peers it may only answer it has no
+	// address to start a new exchange from (finding #37): the coordinator
+	// passes the token on to the peers that may open connections to this
+	// node (Peer.Instance), and they start one when it changes.
+	Instance string `json:"instance,omitempty"`
 }
 
 // Sync capabilities (SyncRequest.Caps).
@@ -472,7 +479,13 @@ type Peer struct {
 	// key before (v0.5.8): the key never changes for a node id, and it is
 	// most of a map. The client uses the key it holds if its hash matches,
 	// and asks again with NeedKEM otherwise.
-	MLKEMHash []byte           `json:"mlkem_static_sha256,omitempty"`
+	MLKEMHash []byte `json:"mlkem_static_sha256,omitempty"`
+	// Instance is the peer's SyncRequest.Instance (v0.5.8; only for peers
+	// this node may open connections to). When it changes from one
+	// non-empty value to another, the peer's daemon restarted: this node
+	// replaces the PQ PSK with it at once and handshakes anew, instead of
+	// leaving the peer unreachable until the next rotation.
+	Instance  string           `json:"instance,omitempty"`
 	MeshIP4   netip.Addr       `json:"mesh_ip4"`
 	MeshIP6   netip.Addr       `json:"mesh_ip6,omitzero"`
 	Endpoints []netip.AddrPort `json:"endpoints,omitempty"`

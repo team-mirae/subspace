@@ -15,9 +15,7 @@
 package wireguard
 
 import (
-	"crypto/hmac"
 	"encoding/binary"
-	"hash"
 	"time"
 
 	"github.com/team-mirae/subspace/core/crypto/blake2s"
@@ -53,6 +51,18 @@ const (
 	HandshakeInitiationRate = time.Second / 50
 )
 
+// Elapsed is how long ago then was, as of now: the larger of what the
+// monotonic clock and the wall clock say. Go's monotonic clock stops while
+// the system sleeps, so after a sleep now.Sub(then) leaves the sleep out,
+// and a session or a PSK looks as young as when the lid closed although the
+// peer dropped it long ago (findings P1). The wall clock counts the sleep.
+// A wall clock set forward makes a key look older than it is (one early
+// rekey); set back, it can't make one look younger than the monotonic clock
+// says. Whoever judges the age of a key uses this, not Sub.
+func Elapsed(now, then time.Time) time.Duration {
+	return max(now.Sub(then), now.Round(0).Sub(then.Round(0)))
+}
+
 // Precomputed initial chain key and hash: C = HASH(construction),
 // H = HASH(C || identifier).
 var initialChainKey, initialHash = func() ([32]byte, [32]byte) {
@@ -61,40 +71,67 @@ var initialChainKey, initialHash = func() ([32]byte, [32]byte) {
 	return c, h
 }()
 
-func newBLAKE2s256() hash.Hash {
-	d, _ := blake2s.New256(nil)
-	return d
-}
+// The digests below are values on the stack, wiped before returning: what
+// they hash is mostly secret (chaining keys, DH results), and a digest made
+// with New, or an HMAC from crypto/hmac, leaves its state on the heap for
+// the garbage collector (findings #48).
 
 // hashOf is HASH(parts...) = BLAKE2s-256 over the concatenation.
 func hashOf(parts ...[]byte) (out [32]byte) {
-	d, _ := blake2s.New256(nil)
+	var d blake2s.Digest
+	d.Init(blake2s.Size, nil)
 	for _, p := range parts {
 		d.Write(p)
 	}
 	d.Sum(out[:0])
+	d.Wipe()
 	return
 }
 
 // macOf is MAC(key, parts...) = keyed BLAKE2s-128.
 func macOf(key []byte, parts ...[]byte) (out [16]byte) {
-	d, err := blake2s.New128(key)
-	if err != nil {
+	var d blake2s.Digest
+	if err := d.Init(blake2s.Size128, key); err != nil {
 		panic(err) // keys here are always 16 or 32 bytes
 	}
 	for _, p := range parts {
 		d.Write(p)
 	}
 	d.Sum(out[:0])
+	d.Wipe()
 	return
 }
 
+// hmacOf is HMAC-BLAKE2s-256(key, parts...) (RFC 2104), which is what
+// WireGuard's KDF is built on. Every key here is 32 bytes, shorter than a
+// block, so it is used as it is.
 func hmacOf(key []byte, parts ...[]byte) (out [32]byte) {
-	m := hmac.New(newBLAKE2s256, key)
-	for _, p := range parts {
-		m.Write(p)
+	if len(key) > blake2s.BlockSize {
+		panic("wireguard: HMAC key longer than a block")
 	}
-	m.Sum(out[:0])
+	var ipad, opad [blake2s.BlockSize]byte
+	copy(ipad[:], key)
+	copy(opad[:], key)
+	for i := range ipad {
+		ipad[i] ^= 0x36
+		opad[i] ^= 0x5c
+	}
+	var d blake2s.Digest
+	var inner [32]byte
+	d.Init(blake2s.Size, nil)
+	d.Write(ipad[:])
+	for _, p := range parts {
+		d.Write(p)
+	}
+	d.Sum(inner[:0])
+	d.Init(blake2s.Size, nil)
+	d.Write(opad[:])
+	d.Write(inner[:])
+	d.Sum(out[:0])
+	d.Wipe()
+	clear(ipad[:])
+	clear(opad[:])
+	clear(inner[:])
 	return
 }
 

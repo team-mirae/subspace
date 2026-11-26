@@ -61,17 +61,32 @@ var _ hash.Hash = (*Digest)(nil)
 // New returns a BLAKE2s digest producing size bytes (1..32), keyed with key
 // (0..32 bytes; empty means unkeyed).
 func New(size int, key []byte) (*Digest, error) {
-	if size < 1 || size > Size {
-		return nil, errors.New("blake2s: digest size must be 1..32 bytes")
+	d := &Digest{}
+	if err := d.Init(size, key); err != nil {
+		return nil, err
 	}
-	if len(key) > MaxKeySize {
-		return nil, errors.New("blake2s: key longer than 32 bytes")
-	}
-	d := &Digest{size: size, keyLen: len(key)}
-	copy(d.key[:], key)
-	d.Reset()
 	return d, nil
 }
+
+// Init makes d a fresh digest producing size bytes, keyed with key, like
+// New but in place: a Digest the caller holds on its stack never reaches
+// the heap, which callers hashing secrets want (see Wipe).
+func (d *Digest) Init(size int, key []byte) error {
+	if size < 1 || size > Size {
+		return errors.New("blake2s: digest size must be 1..32 bytes")
+	}
+	if len(key) > MaxKeySize {
+		return errors.New("blake2s: key longer than 32 bytes")
+	}
+	*d = Digest{size: size, keyLen: len(key)}
+	copy(d.key[:], key)
+	d.Reset()
+	return nil
+}
+
+// Wipe overwrites the state, the buffered input and the key. d is unusable
+// until the next Init.
+func (d *Digest) Wipe() { *d = Digest{} }
 
 // New256 returns a BLAKE2s-256 digest, keyed if key is non-empty.
 func New256(key []byte) (*Digest, error) { return New(Size, key) }
@@ -133,7 +148,7 @@ func (d *Digest) Sum(b []byte) []byte {
 	var out [Size]byte
 	dd := *d
 	dd.checkSum(out[:])
-	clear(dd.key[:])
+	dd.Wipe() // the copy held the key and everything hashed so far
 	return append(b, out[:d.size]...)
 }
 

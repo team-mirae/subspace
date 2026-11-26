@@ -3,7 +3,6 @@
 package wireguard
 
 import (
-	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 	"sync"
@@ -18,13 +17,19 @@ var (
 	ErrNotConfirmed = errors.New("wireguard: responder session not yet confirmed by initiator")
 	ErrExhausted    = errors.New("wireguard: session message limit reached")
 	ErrReplay       = errors.New("wireguard: replayed or too old counter")
+	ErrWiped        = errors.New("wireguard: session keys wiped")
 )
 
 // Keypair is one established session: a pair of transport keys plus the
-// send counter and the receive replay window. Seal and Open are safe for
-// concurrent use.
+// send counter and the receive replay window. Seal, Open and Wipe are safe
+// for concurrent use.
 type Keypair struct {
-	send, recv cipher.AEAD
+	// keys guards the two keys against Wipe: sealing or opening with a key
+	// that is being overwritten would use a partly zero key. Seal and Open
+	// hold it shared, Wipe exclusively.
+	keys       sync.RWMutex
+	send, recv chacha20poly1305.Key
+	wiped      bool
 
 	// LocalIndex is our receiver index for this session (incoming transport
 	// messages carry it); RemoteIndex is the peer's, written into outgoing
@@ -33,7 +38,7 @@ type Keypair struct {
 	// Initiator is true on the side that sent the initiation.
 	Initiator bool
 	// Created is when the session was derived, for RejectAfterTime and
-	// RekeyAfterTime decisions by the caller.
+	// RekeyAfterTime decisions by the caller (measured with Elapsed).
 	Created time.Time
 
 	sendCounter atomic.Uint64
@@ -43,12 +48,14 @@ type Keypair struct {
 	replay   ReplayFilter
 }
 
-func newKeypair(send, recv [32]byte, initiator bool, local, remote uint32, now time.Time) *Keypair {
-	s, _ := chacha20poly1305.New(send[:])
-	r, _ := chacha20poly1305.New(recv[:])
+// newKeypair takes the two transport keys and overwrites the caller's
+// copies.
+func newKeypair(send, recv *[32]byte, initiator bool, local, remote uint32, now time.Time) *Keypair {
+	kp := &Keypair{LocalIndex: local, RemoteIndex: remote, Initiator: initiator, Created: now}
+	kp.send.SetKey(send)
+	kp.recv.SetKey(recv)
 	clear(send[:])
 	clear(recv[:])
-	kp := &Keypair{send: s, recv: r, LocalIndex: local, RemoteIndex: remote, Initiator: initiator, Created: now}
 	kp.confirmed.Store(initiator)
 	return kp
 }
@@ -60,20 +67,48 @@ func (k *Keypair) SendCounter() uint64 { return k.sendCounter.Load() }
 // is confirmed at once; the responder's after its first successful Open.
 func (k *Keypair) Confirmed() bool { return k.confirmed.Load() }
 
+// Wipe overwrites both transport keys. The session is over: Seal and Open
+// return ErrWiped from then on. Callers wipe a session when it expires, is
+// replaced or its peer goes (findings #48); until then the keys of a
+// session the protocol considers finished would sit in memory.
+func (k *Keypair) Wipe() {
+	k.keys.Lock()
+	k.send.Wipe()
+	k.recv.Wipe()
+	k.wiped = true
+	k.keys.Unlock()
+}
+
 // Seal encrypts an IP packet (or nil for a keepalive) into a transport
 // message appended to dst. The plaintext is zero-padded to a multiple of 16
 // bytes, as the whitepaper specifies; the receiver recovers the real length
-// from the IP header.
-func (k *Keypair) Seal(dst, packet []byte) ([]byte, error) {
+// from the IP header. A caller that knows the tunnel's MTU uses SealMTU.
+func (k *Keypair) Seal(dst, packet []byte) ([]byte, error) { return k.SealMTU(dst, packet, 0) }
+
+// SealMTU is Seal for a tunnel interface with the given MTU (0: unknown):
+// the padding never grows a packet past the MTU, as in the Linux and Go
+// implementations of WireGuard. Padding a full 1420-byte packet to 1424
+// made a 1504-byte datagram on an IPv6 path (findings P4). A packet that is
+// already longer than the MTU gets no padding.
+//
+// dst may be a buffer the caller reuses (dst[:0]); nothing is allocated
+// when it has room for the message. It must not overlap packet.
+func (k *Keypair) SealMTU(dst, packet []byte, mtu int) ([]byte, error) {
 	if !k.confirmed.Load() {
 		return nil, ErrNotConfirmed
+	}
+	k.keys.RLock()
+	if k.wiped {
+		k.keys.RUnlock()
+		return nil, ErrWiped
 	}
 	n := k.sendCounter.Add(1) - 1
 	if n >= RejectAfterMessages {
 		k.sendCounter.Store(RejectAfterMessages)
+		k.keys.RUnlock()
 		return nil, ErrExhausted
 	}
-	padded := (len(packet) + 15) &^ 15
+	padded := PaddedSize(len(packet), mtu)
 	total := MessageTransportHeaderSize + padded + chacha20poly1305.Overhead
 	ret, out := grow(dst, total)
 	out[0] = MessageTransportType
@@ -85,13 +120,29 @@ func (k *Keypair) Seal(dst, packet []byte) ([]byte, error) {
 	clear(body[len(packet):])
 	var nonce [chacha20poly1305.NonceSize]byte
 	binary.LittleEndian.PutUint64(nonce[4:], n)
-	k.send.Seal(body[:0], nonce[:], body, nil)
+	k.send.Seal(body[:0], &nonce, body, nil)
+	k.keys.RUnlock()
 	return ret, nil
+}
+
+// PaddedSize is the plaintext size of a transport message carrying a packet
+// of n bytes on a tunnel with the given MTU (0: unknown): n rounded up to a
+// multiple of 16, but not past the MTU.
+func PaddedSize(n, mtu int) int {
+	padded := (n + 15) &^ 15
+	if mtu > 0 && padded > mtu {
+		padded = max(n, mtu)
+	}
+	return padded
 }
 
 // Open decrypts a transport message addressed to this session (the caller
 // has already routed it by its receiver index) and returns the padded
 // plaintext, appended to dst. An empty result is a keepalive.
+//
+// To decrypt in place, without allocating, pass the message's own
+// ciphertext start as dst: msg[MessageTransportHeaderSize:][:0]. Nothing is
+// written unless the message is authentic.
 func (k *Keypair) Open(dst, msg []byte) ([]byte, error) {
 	if len(msg) < MessageTransportMinSize || msg[0] != MessageTransportType || msg[1]|msg[2]|msg[3] != 0 {
 		return nil, ErrBadMessage
@@ -105,7 +156,13 @@ func (k *Keypair) Open(dst, msg []byte) ([]byte, error) {
 	}
 	var nonce [chacha20poly1305.NonceSize]byte
 	binary.LittleEndian.PutUint64(nonce[4:], n)
-	out, err := k.recv.Open(dst, nonce[:], msg[MessageTransportHeaderSize:], nil)
+	k.keys.RLock()
+	if k.wiped {
+		k.keys.RUnlock()
+		return nil, ErrWiped
+	}
+	out, err := k.recv.Open(dst, &nonce, msg[MessageTransportHeaderSize:], nil)
+	k.keys.RUnlock()
 	if err != nil {
 		return nil, ErrDecrypt
 	}

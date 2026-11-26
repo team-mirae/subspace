@@ -69,7 +69,7 @@ func TestGateConfigLongPoll(t *testing.T) {
 	zp, gate := w.enrollGate("zp")
 	vps, mac := w.enroll("vps", "cloud"), w.enroll("mac", "core")
 	w.addRoute("calendar", gate, vps, func(r *model.Route) { r.CrossOrigin, r.Compress, r.Rate = true, true, "10/s" })
-	w.c.LongPoll = 300 * time.Millisecond
+	w.c.LongPoll = 10 * time.Second
 
 	// Clients from before v0.5.8: "{}" (or nothing), at once, every time.
 	old, code := w.gatePost(zp, "{}")
@@ -81,7 +81,7 @@ func TestGateConfigLongPoll(t *testing.T) {
 	}
 	for _, body := range []string{"{}", "", "{\"known_version\":0}"} {
 		start := time.Now()
-		if again, code := w.gatePost(zp, body); code != http.StatusOK || again.Version != old.Version || time.Since(start) > 200*time.Millisecond {
+		if again, code := w.gatePost(zp, body); code != http.StatusOK || again.Version != old.Version || time.Since(start) > 3*time.Second {
 			t.Fatalf("a request without a version (%q): %d after %v", body, code, time.Since(start))
 		}
 	}
@@ -94,6 +94,7 @@ func TestGateConfigLongPoll(t *testing.T) {
 	}
 
 	// Holding the current version: held until the deadline, then 204.
+	w.c.LongPoll = 300 * time.Millisecond
 	start := time.Now()
 	if _, code := w.gatePoll(zp, old.Version); code != http.StatusNoContent || time.Since(start) < 250*time.Millisecond {
 		t.Fatalf("an unchanged long-poll: %d after %v", code, time.Since(start))

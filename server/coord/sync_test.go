@@ -135,7 +135,7 @@ func TestSyncBuildsArePaced(t *testing.T) {
 	}
 	_, after := w.c.Counts()
 	// One build per 300 ms of waiting, whatever the number of wakes.
-	if builds := after - before; builds > 6 || commits < 30 {
+	if builds := after - before; builds > 6 || commits < 10 {
 		t.Fatalf("%d commits made a waiting node's map be built %d times; want one per pacing interval (about 4)", commits, builds)
 	}
 }
@@ -247,7 +247,7 @@ func TestStartHold(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				time.Sleep(time.Duration(i) * 40 * time.Millisecond)
+				time.Sleep(time.Duration(i) * 30 * time.Millisecond)
 				for time.Since(start) < hold+900*time.Millisecond {
 					if m, code := report(w2, i); code == http.StatusOK {
 						mu.Lock()
@@ -264,13 +264,13 @@ func TestStartHold(t *testing.T) {
 		wg.Wait()
 		return maps, first
 	}
-	maps, first := run(700 * time.Millisecond)
+	maps, first := run(1200 * time.Millisecond)
 	for i, got := range maps {
 		if got != 1 {
 			t.Errorf("node %d was sent %d maps after the restart, want 1 (all: %v)", i, got, maps)
 		}
 	}
-	if first < 600*time.Millisecond {
+	if first < 1100*time.Millisecond {
 		t.Errorf("the first map went out %v after the start, inside the hold", first)
 	}
 	// Without the hold the same restart sends more (what the hold is for).

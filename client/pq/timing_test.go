@@ -343,6 +343,29 @@ func TestNoIdleWakeups(t *testing.T) {
 	}
 }
 
+// On a pair that rotates on time, nothing ever comes due for the side that
+// answers: its timer pass never runs. What it keeps per finished exchange
+// (to acknowledge a retransmitted InitConf) must not wait for that pass to
+// be dropped.
+func TestFinishedExchangesAreForgottenWithoutATimerPass(t *testing.T) {
+	s := newSim(t)
+	s.establish()
+	for range 40 * 60 { // 20 rotations; only the designated side's timer runs
+		s.advance(time.Second)
+		s.tick(s.lo)
+		s.pump()
+	}
+	if !s.agreed() {
+		t.Fatal("the pair fell apart")
+	}
+	s.hi.m.mu.Lock()
+	kept := len(s.hi.m.peers[s.lo.st.WG].acked)
+	s.hi.m.mu.Unlock()
+	if kept > 1 {
+		t.Fatalf("the answering side still keeps %d finished exchanges after 20 rotations", kept)
+	}
+}
+
 // What the timer is set for is what the timer pass acts on: right after a
 // pass nothing that was due is left, so no wake is wasted or repeated.
 func TestScheduleMatchesTick(t *testing.T) {

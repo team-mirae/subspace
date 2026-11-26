@@ -6,16 +6,29 @@
 // subspace daemon's tunnel).
 //
 // Rules per route: canonical paths only, path-prefix allowlist (no paths =
-// nothing served), method allowlist (default GET, HEAD), body limit,
-// per-client rate, a jail for repeat offenders (a client is an IPv4 address
-// or an IPv6 /64), and header hygiene: Host must name the route; client-sent
-// forwarding headers, zeropoint headers and cookies, and any header whose
-// name contains "_" are stripped; Forwarded, X-Forwarded-* and
-// Zeropoint-Client-IP are set from the accepted TCP connection and the
-// route; upstream cookies are made host-only. Access modes: public, and user
-// (a coordinator-signed assertion turned into a short session). The mesh
-// mode (device presence) fails closed until its design decision is made
-// (spec §3e open question).
+// nothing served), method allowlist (default GET, HEAD), body limit, and per
+// client a rate, a number of requests in flight and a jail for repeat
+// offenders (a client is an IPv4 address or an IPv6 /64, which is also
+// counted as its /56 and /48). A request that stands still is cut off. A
+// route whose rules can't be read is not served.
+//
+// Header hygiene: Host must name the route; client-sent forwarding,
+// method-override, URL-rewrite and client-address headers, zeropoint headers
+// and cookies, and any header whose name contains "_" are stripped;
+// Forwarded, X-Forwarded-* and Zeropoint-Client-IP are set from the accepted
+// TCP connection and the route; upstream cookies are made host-only and
+// Clear-Site-Data origin-only.
+//
+// Access modes: public, and user (a coordinator-signed assertion turned
+// into a short session; pages of other origins can't write or open
+// WebSockets there). The mesh mode (device presence) fails closed until its
+// design decision is made (spec §3e open question).
+//
+// The files: gate.go has the configuration and the request path, limits.go
+// the per-client limits, exchange.go the per-request state and deadlines,
+// headers.go the header rules, session.go user access, proxy.go the
+// upstream transports, upgrades.go the lifetime of WebSockets and
+// compress.go the optional gzip.
 package gate
 
 import (

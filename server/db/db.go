@@ -50,6 +50,13 @@ var (
 	// Tombstones keep the WireGuard keys of deleted nodes denylisted at
 	// relays until the tickets those nodes were last issued have expired.
 	Tombstones *store.Table[TombstoneRow]
+	// Renewals holds, per node, the certificate its last renewal issued
+	// until the node is seen using it, so a renewal asked again gets the
+	// same certificate.
+	Renewals *store.Table[RenewalRow]
+	// Restores holds the one row that says the store was restored from a
+	// backup, and when.
+	Restores *store.Table[RestoreRow]
 	// DNSRecords are operator-defined DNS names (hyperspace dns): mesh
 	// names and overrides of outside names.
 	DNSRecords *store.Table[model.DNSRecord]
@@ -161,6 +168,49 @@ type TombstoneRow struct {
 	WGPublicKey []byte    `json:"wg_pubkey"`
 	DeletedAt   time.Time `json:"deleted_at"`
 	Until       time.Time `json:"until"`
+}
+
+// RenewalRow is a node certificate renewal whose answer may not have
+// reached the node: the chain that was issued, kept until the node first
+// uses it (or it expires). A node that asks again with the certificate it
+// asked with before gets this chain, not a refusal and not another
+// certificate (finding #93: the answer could be lost on the way, and the
+// node was then locked out for good).
+type RenewalRow struct {
+	NodeID   string    `json:"node_id"`
+	From     string    `json:"from"`   // serial (hex) of the certificate the renewal was asked with
+	Serial   string    `json:"serial"` // serial of the certificate issued
+	Chain    [][]byte  `json:"chain"`  // DER: node certificate, intermediate
+	NotAfter time.Time `json:"not_after"`
+	At       time.Time `json:"at"`
+}
+
+// RestoreRow says that the store was restored from a backup (hyperspace
+// restore), and when. Nodes that renewed their certificate after the
+// backup was taken hold one the restored store has never heard of: for a
+// while after At such a certificate is adopted when its node renews with
+// it (finding #93).
+type RestoreRow struct {
+	ID  string    `json:"id"` // always RestoreID
+	At  time.Time `json:"at"`
+	Seq uint64    `json:"seq"` // the backup's store sequence
+}
+
+// RestoreID is the id of the single restore row.
+const RestoreID = "restore"
+
+// MarkRestored records that the store was just restored from a backup at
+// store sequence seq. hyperspace restore calls it.
+func MarkRestored(s *store.Store, actor store.Actor, seq uint64) error {
+	return s.Update(actor, "restore", func(tx *store.Tx) error {
+		return store.Put(tx, Restores, RestoreRow{ID: RestoreID, At: tx.Now(), Seq: seq})
+	})
+}
+
+// RestoredAt returns when the store was last restored from a backup.
+func RestoredAt(r store.Reader) (time.Time, bool) {
+	row, ok := store.Get(r, Restores, RestoreID)
+	return row.At, ok
 }
 
 // SSHLogRow records one SSH certificate issuance (spec §7 "Audit").
@@ -509,6 +559,33 @@ func init() {
 		Validate: func(r *TombstoneRow) error {
 			if len(r.WGPublicKey) != 32 || !r.Until.After(r.DeletedAt) {
 				return errors.New("a tombstone needs the node's WireGuard key and an end after its start")
+			}
+			return nil
+		},
+	})
+
+	// No foreign key to the node: deleting a node must not trip over a
+	// renewal it never collected (node delete removes the row too).
+	Renewals = store.Define(s, &store.Table[RenewalRow]{
+		Name: "renewal",
+		ID:   func(r *RenewalRow) string { return r.NodeID },
+		Validate: func(r *RenewalRow) error {
+			if r.From == "" || r.Serial == "" || len(r.Chain) == 0 {
+				return errors.New("a renewal needs both serials and the chain")
+			}
+			return nil
+		},
+		// The chain is public, but audit rows stay small.
+		Redact: func(r *RenewalRow) any {
+			return map[string]any{"node_id": r.NodeID, "from": r.From, "serial": r.Serial, "not_after": r.NotAfter}
+		},
+	})
+	Restores = store.Define(s, &store.Table[RestoreRow]{
+		Name: "restore",
+		ID:   func(r *RestoreRow) string { return r.ID },
+		Validate: func(r *RestoreRow) error {
+			if r.ID != RestoreID || r.At.IsZero() {
+				return fmt.Errorf("the restore row has id %q and a time", RestoreID)
 			}
 			return nil
 		},

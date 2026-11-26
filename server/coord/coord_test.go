@@ -479,18 +479,26 @@ func TestNodeAuthAndRenew(t *testing.T) {
 	if code := post(t, mac.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, nil); code != http.StatusTooManyRequests {
 		t.Fatalf("early renew: %d", code)
 	}
-	w.c.Now = func() time.Time { return time.Now().Add(4 * 24 * time.Hour) }
-	// Renew: new serial, the old cert stops working.
+	base := time.Now().Add(4 * 24 * time.Hour)
+	w.c.Now = func() time.Time { return base }
+	// Renew: a new serial. The old certificate is all the node holds until
+	// the answer has arrived: it works until the new one is first used
+	// (TestRenewAnswerLost), and a minute longer.
 	var cr api.CertResponse
 	if code := post(t, mac.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, &cr); code != 200 {
 		t.Fatalf("renew: %d", code)
 	}
-	if code := post(t, mac.client, w.srv.URL+api.PathSync, api.SyncRequest{}, nil); code != http.StatusUnauthorized {
-		t.Fatalf("old cert after renew: %d", code)
+	old := mac.client
+	if code := post(t, old, w.srv.URL+api.PathSync, api.SyncRequest{}, nil); code != http.StatusOK {
+		t.Fatalf("old cert before the new one is used: %d", code)
 	}
 	mac.client = w.mtls(cr.CertChain, mac.key)
 	if _, code := w.sync(mac, 0); code != 200 {
 		t.Fatalf("new cert: %d", code)
+	}
+	w.c.Now = func() time.Time { return base.Add(2 * time.Minute) }
+	if code := post(t, old, w.srv.URL+api.PathSync, api.SyncRequest{}, nil); code != http.StatusConflict {
+		t.Fatalf("old cert once the new one is in use: %d, want 409", code)
 	}
 	// Service certificate for its own name only.
 	sk, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

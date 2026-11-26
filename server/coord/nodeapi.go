@@ -4,7 +4,6 @@ package coord
 
 import (
 	"cmp"
-	"context"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -21,7 +20,6 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/validate"
-	"github.com/team-mirae/subspace/server/ca"
 	"github.com/team-mirae/subspace/server/db"
 	"github.com/team-mirae/subspace/server/ratelimit"
 	"github.com/team-mirae/subspace/server/store"
@@ -37,7 +35,7 @@ func (c *Coordinator) Register(mux *http.ServeMux) {
 	// sign or commit (#13), and the ones that read the store or the disk
 	// (#27), which a node could otherwise repeat as fast as it likes.
 	mux.HandleFunc("POST "+api.PathSync, c.nodeAuth(c.limited(limitSync, c.handleSync)))
-	mux.HandleFunc("POST "+api.PathRenew, c.nodeAuth(c.limited(limitRenew, c.handleRenew)))
+	mux.HandleFunc("POST "+api.PathRenew, c.renewAuth(c.limited(limitRenew, c.handleRenew)))
 	mux.HandleFunc("POST "+api.PathServiceCert, c.nodeAuth(c.limited(limitServiceCert, c.handleServiceCert)))
 	mux.HandleFunc("POST "+api.PathSSHCert, c.nodeAuth(c.limited(limitSSHCert, c.handleSSHCert)))
 	mux.HandleFunc("POST "+api.PathSSHHostCert, c.nodeAuth(c.limited(limitHostCert, c.handleSSHHostCert)))
@@ -139,48 +137,6 @@ func (c *Coordinator) handleEnrollPoll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, res)
 	}
 }
-
-type nodeCtxKey struct{}
-
-// authedNode is the verified caller of a node endpoint.
-type authedNode struct {
-	id     api.NodeIdentity
-	leaf   *x509.Certificate
-	strict bool // identity matches the store exactly
-}
-
-// nodeAuth verifies the client certificate chain against the root and the
-// identity against the store: the node must exist, and the certificate
-// serial must be the one issued last (re-enrollment or renewal retires
-// older ones).
-func (c *Coordinator) nodeAuth(h http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-			apiErr(w, http.StatusUnauthorized, errors.New("node certificate required"))
-			return
-		}
-		id, leaf, err := c.CA.VerifyNode(r.TLS.PeerCertificates, c.Now())
-		if err != nil {
-			apiErr(w, http.StatusUnauthorized, errors.New("node certificate not valid"))
-			return
-		}
-		an := &authedNode{id: id, leaf: leaf}
-		var ok bool
-		c.Store.View(func(v *store.View) error {
-			n, found := store.Get(v, db.Nodes, id.NodeID)
-			ok = found && n.CertSerial == leaf.SerialNumber.Text(16)
-			an.strict = ok && n.OwnerUserID == id.OwnerID && n.TrancheID == id.TrancheID
-			return nil
-		})
-		if !ok {
-			apiErr(w, http.StatusUnauthorized, errors.New("node certificate revoked or node deleted"))
-			return
-		}
-		h(w, r.WithContext(context.WithValue(r.Context(), nodeCtxKey{}, an)))
-	}
-}
-
-func callerNode(r *http.Request) *authedNode { return r.Context().Value(nodeCtxKey{}).(*authedNode) }
 
 // limited rate limits h per calling node (after nodeAuth).
 func (c *Coordinator) limited(class limitClass, h http.HandlerFunc) http.HandlerFunc {
@@ -428,72 +384,6 @@ func cleanNAT(s string) string {
 		return s
 	}
 	return ""
-}
-
-// handleRenew issues a fresh node certificate for the same identity key,
-// with the node's current owner, tranche and name. A certificate with more
-// than half its lifetime left is not renewed (429) unless the node's
-// identity or name changed: every renewal is a commit and a new map for
-// every peer.
-func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
-	an := callerNode(r)
-	var fqdn string
-	c.Store.View(func(v *store.View) error {
-		if n, t, ok := nodeAndTranche(v, an.id.NodeID); ok {
-			fqdn = c.FQDN(n, t)
-		}
-		return nil
-	})
-	sameName := len(an.leaf.DNSNames) == 1 && an.leaf.DNSNames[0] == fqdn
-	if due := an.leaf.NotAfter.Add(-ca.LeafLifetime / 2); an.strict && sameName && c.Now().Before(due) {
-		secs := int(due.Sub(c.Now()).Seconds()) + 1
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		apiErr(w, http.StatusTooManyRequests, fmt.Errorf("the node certificate is not due for renewal until %s", due.UTC().Format(time.RFC3339)))
-		return
-	}
-	var resp api.CertResponse
-	err := c.Store.Update(nodeActor(an), "node.renew", func(tx *store.Tx) error {
-		n, t, ok := nodeAndTranche(tx, an.id.NodeID)
-		if !ok {
-			return errors.New("node not found")
-		}
-		if !nodeActive(tx, &n, tx.Now()) {
-			return errors.New("node is not active")
-		}
-		if !an.strict || !sameName {
-			// Renewing into a new owner or tranche: what was issued for
-			// the old identity is revoked (hostctl already does this for
-			// demote and transfer; this covers any other path). After a
-			// rename, the node certificate and service certificates name
-			// the old FQDN, which another node may take: revoke them too.
-			// A plain renewal (same key, identity and name) revokes
-			// nothing: whoever could use the old certificate can use the
-			// new one.
-			n.RetireCerts(tx.Now(), an.leaf.NotAfter)
-		}
-		n.PruneCerts(tx.Now())
-		chain, leaf, err := c.CA.IssueNode(api.NodeIdentity{NodeID: n.ID, OwnerID: n.OwnerUserID, TrancheID: n.TrancheID}, c.FQDN(n, t), an.leaf.PublicKey, tx.Now())
-		if err != nil {
-			return err
-		}
-		// A renewal certifies the key the node authenticated with, as
-		// enrollment certifies the key its request proved.
-		if !sameKey(leaf.PublicKey, an.leaf.PublicKey) {
-			return errors.New("the renewed certificate is not for the node's key")
-		}
-		n.CertSerial, n.CertNotAfter = leaf.SerialNumber.Text(16), leaf.NotAfter
-		resp = api.CertResponse{CertChain: chain, NotAfter: leaf.NotAfter}
-		return store.Put(tx, db.Nodes, n)
-	})
-	if err != nil {
-		apiErr(w, http.StatusForbidden, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func nodeActor(an *authedNode) store.Actor {
-	return store.Actor{UserID: an.id.OwnerID, Host: "node:" + an.id.NodeID}
 }
 
 // maxServiceCerts bounds the unexpired service certificates per node.

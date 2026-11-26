@@ -351,10 +351,22 @@ type Node struct {
 	CertSerial    string     `json:"node_cert_serial,omitempty"`
 	// CertNotAfter is when the certificate CertSerial expires.
 	CertNotAfter time.Time `json:"node_cert_not_after,omitzero"`
-	// ServiceCerts are the unexpired service certificates issued to the
-	// node, so they can be revoked with it. RevokedCerts are certificates
-	// of this node retired before they expire (issued for an owner or
-	// tranche it no longer has). Both are pruned once expired.
+	// PrevCertSerial is the certificate the last renewal was asked with
+	// (normally the one CertSerial replaced), and PrevCertNotAfter when it
+	// expires. Until PrevCertUntil it authenticates the node like the
+	// current one: the node holds only that one until the renewal's answer
+	// has arrived and been saved. After that, and for RenewGrace after it
+	// expired, it is still good for renewing (finding #93).
+	PrevCertSerial   string    `json:"prev_cert_serial,omitempty"`
+	PrevCertNotAfter time.Time `json:"prev_cert_not_after,omitzero"`
+	PrevCertUntil    time.Time `json:"prev_cert_until,omitzero"`
+	// NodeCerts are the unexpired node certificates issued to the node, the
+	// current one included, so all of them are revoked with it and not
+	// only the newest (finding #49). ServiceCerts are the unexpired service
+	// certificates issued to it. RevokedCerts are certificates of this
+	// node retired before they expire (issued for an owner, tranche or
+	// name it no longer has). All are pruned once expired.
+	NodeCerts    []IssuedCert `json:"node_certs,omitempty"`
 	ServiceCerts []IssuedCert `json:"service_certs,omitempty"`
 	RevokedCerts []IssuedCert `json:"revoked_certs,omitempty"`
 	// RestrictScope optionally narrows what the node may reach; it can
@@ -384,32 +396,70 @@ type IssuedCert struct {
 	NotAfter time.Time `json:"not_after"`
 }
 
-// PruneCerts drops expired entries from ServiceCerts and RevokedCerts.
+// RenewGrace is how long after it expired a node certificate can still be
+// renewed: a node that was off, or cut off from the coordinator, for longer
+// than a certificate lasts comes back by itself (finding #93).
+const RenewGrace = 30 * 24 * time.Hour
+
+// PruneCerts drops expired entries from NodeCerts, ServiceCerts and
+// RevokedCerts, and the previous certificate once it is past renewing.
 func (n *Node) PruneCerts(now time.Time) {
-	keep := func(c IssuedCert) bool { return now.After(c.NotAfter) }
-	n.ServiceCerts = slices.DeleteFunc(n.ServiceCerts, keep)
-	n.RevokedCerts = slices.DeleteFunc(n.RevokedCerts, keep)
+	expired := func(c IssuedCert) bool { return now.After(c.NotAfter) }
+	n.NodeCerts = slices.DeleteFunc(n.NodeCerts, expired)
+	n.ServiceCerts = slices.DeleteFunc(n.ServiceCerts, expired)
+	n.RevokedCerts = slices.DeleteFunc(n.RevokedCerts, expired)
+	if len(n.NodeCerts) == 0 {
+		n.NodeCerts = nil
+	}
 	if len(n.ServiceCerts) == 0 {
 		n.ServiceCerts = nil
 	}
 	if len(n.RevokedCerts) == 0 {
 		n.RevokedCerts = nil
 	}
+	if n.PrevCertSerial != "" && now.After(n.PrevCertNotAfter.Add(RenewGrace)) {
+		n.PrevCertSerial, n.PrevCertNotAfter, n.PrevCertUntil = "", time.Time{}, time.Time{}
+	}
 }
 
-// RetireCerts revokes the node's current certificate and its service
-// certificates (its owner or tranche is changing; the node renews into the
-// new identity). certNotAfter is used when CertNotAfter is unknown.
+// LiveCerts lists the unexpired certificates issued to the node that are
+// on record: its node certificates (current, previous and any other still
+// valid) and its service certificates. certNotAfter stands in for the
+// current certificate's expiry on rows from before it was recorded.
+func (n *Node) LiveCerts(now, certNotAfter time.Time) []IssuedCert {
+	var out []IssuedCert
+	add := func(c IssuedCert) {
+		if c.Serial != "" && now.Before(c.NotAfter) && !slices.ContainsFunc(out, func(x IssuedCert) bool { return x.Serial == c.Serial }) {
+			out = append(out, c)
+		}
+	}
+	na := n.CertNotAfter
+	if na.IsZero() {
+		na = certNotAfter
+	}
+	add(IssuedCert{Serial: n.CertSerial, NotAfter: na})
+	add(IssuedCert{Serial: n.PrevCertSerial, NotAfter: n.PrevCertNotAfter})
+	for _, c := range n.NodeCerts {
+		add(c)
+	}
+	for _, c := range n.ServiceCerts {
+		add(c)
+	}
+	return out
+}
+
+// RetireCerts revokes every certificate issued to the node that is still
+// valid: its node certificates, superseded ones included, and its service
+// certificates (its owner, tranche or name is changing; the node renews
+// into the new identity). certNotAfter is used when CertNotAfter is
+// unknown.
 func (n *Node) RetireCerts(now, certNotAfter time.Time) {
 	n.PruneCerts(now)
-	if n.CertSerial != "" && !slices.ContainsFunc(n.RevokedCerts, func(c IssuedCert) bool { return c.Serial == n.CertSerial }) {
-		na := n.CertNotAfter
-		if na.IsZero() {
-			na = certNotAfter
+	for _, c := range n.LiveCerts(now, certNotAfter) {
+		if !slices.ContainsFunc(n.RevokedCerts, func(x IssuedCert) bool { return x.Serial == c.Serial }) {
+			n.RevokedCerts = append(n.RevokedCerts, c)
 		}
-		n.RevokedCerts = append(n.RevokedCerts, IssuedCert{Serial: n.CertSerial, NotAfter: na})
 	}
-	n.RevokedCerts = append(n.RevokedCerts, n.ServiceCerts...)
 	n.ServiceCerts = nil
 }
 

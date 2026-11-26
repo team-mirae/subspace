@@ -41,6 +41,13 @@ const (
 	RekeyTimeout        = 5 * time.Second
 	KeepaliveTimeout    = 10 * time.Second
 	CookieRefreshTime   = 120 * time.Second
+
+	// DefaultMTU is the tunnel interface MTU (v0.5.8; 1420 before). 1280
+	// fits a full packet in one datagram through a relay and over an IPv6
+	// or small-MTU underlay: 1280 + 32 (transport message) + 77 (relay
+	// Data frame) + 48 (IPv6, UDP) = 1437. Transport padding never grows a
+	// packet past it.
+	DefaultMTU = 1280
 	// HandshakeInitiationRate is the minimum spacing between initiations
 	// accepted from one peer (flood protection, as in wireguard-go).
 	HandshakeInitiationRate = time.Second / 50

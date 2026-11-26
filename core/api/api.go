@@ -15,6 +15,7 @@ package api
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -129,6 +130,46 @@ type SyncRequest struct {
 	Datapath      string `json:"datapath"`
 	OS            string `json:"os"`
 	Arch          string `json:"arch"`
+	// Caps are optional protocol features this client understands (SyncCap*;
+	// v0.5.8). A coordinator uses a feature only with clients that list it,
+	// and ignores names it doesn't know.
+	Caps []string `json:"caps,omitempty"`
+	// ReportHash (SyncCapReportHash) stands for the report fields above when
+	// they are what the coordinator last accepted from this node: the client
+	// then sends only KnownVersion, Caps and ReportHash, and the coordinator
+	// keeps the stored report. A coordinator that holds no report with this
+	// hash (a restart, a change) answers SyncReportNeeded and the client
+	// repeats the request in full. See ReportDigest.
+	ReportHash []byte `json:"report_hash,omitempty"`
+	// NeedKEM asks for every peer's ML-KEM key in full (SyncCapKEMHash):
+	// set after a map named a key by hash that this node doesn't hold.
+	NeedKEM bool `json:"need_kem,omitempty"`
+}
+
+// Sync capabilities (SyncRequest.Caps).
+const (
+	// SyncCapKEMHash: the client keeps peers' ML-KEM keys (immutable per
+	// node id) and accepts Peer.MLKEMHash in place of a key it was sent
+	// before.
+	SyncCapKEMHash = "kem-hash"
+	// SyncCapReportHash: the client may send ReportHash instead of an
+	// unchanged report.
+	SyncCapReportHash = "report-hash"
+)
+
+// SyncReportNeeded is the HTTP status a coordinator answers a sync with when
+// the request carried only a ReportHash it has no report for: repeat it
+// with the full report.
+const SyncReportNeeded = 428
+
+// ReportDigest is the hash a client sends as ReportHash for the report in
+// r: SHA-256 over the JSON of r with KnownVersion, ReportHash and NeedKEM
+// cleared.
+func ReportDigest(r SyncRequest) []byte {
+	r.KnownVersion, r.ReportHash, r.NeedKEM = 0, nil, false
+	b, _ := json.Marshal(r)
+	h := sha256.Sum256(b)
+	return h[:]
 }
 
 // SignedNetMap carries a NetMap and the coordinator's signature over it.
@@ -203,6 +244,14 @@ type NetMap struct {
 	// exactly its WireGuard peer set (reply-only peers included), signed by
 	// the coordinator's ticket key, valid until at most LeaseExpires.
 	Tickets *SignedTickets `json:"tickets,omitempty"`
+	// RelayTickets are ticket bundles per relay, by relay name (v0.5.8):
+	// each names its relay (Tickets.Relay) and lists only the destinations
+	// that relay serves, so a relay learns no more of a node's peers than
+	// it may carry (findings #38, #103). A node registers at a relay with
+	// that relay's bundle when there is one, else with Tickets (which
+	// coordinators keep sending while relays or clients from before v0.5.8
+	// remain).
+	RelayTickets map[string]*SignedTickets `json:"relay_tickets,omitempty"`
 }
 
 // Relay is one relay in a node's map.
@@ -212,6 +261,10 @@ type Relay struct {
 	Identity  string          `json:"identity"` // its certificate's DNS name: <name>.relay.<mesh_domain>
 	Priority  uint32          `json:"priority"` // lower is tried first
 	Endpoints []RelayEndpoint `json:"endpoints"`
+	// Serves are the names of the tranches this relay carries traffic for
+	// (v0.5.8); empty means all. A node sends to a peer through a relay
+	// only if the relay serves the peer's tranche (finding #38).
+	Serves []string `json:"serves,omitempty"`
 }
 
 // RelayEndpoint is where a relay listens. Host is a name under the
@@ -229,6 +282,9 @@ type Tickets struct {
 	Dsts    [][]byte  `json:"dsts"`    // WireGuard public keys it may send to
 	Issued  time.Time `json:"issued"`
 	Expires time.Time `json:"expires"`
+	// Relay is the node id of the one relay this bundle is for (v0.5.8);
+	// empty means any relay. A relay refuses a bundle that names another.
+	Relay string `json:"relay,omitempty"`
 }
 
 // SignedTickets is a ticket bundle signed (Ed25519) by the coordinator's
@@ -257,7 +313,21 @@ func (s *SignedTickets) Verify(ticketKey ed25519.PublicKey) (*Tickets, error) {
 // RelayRegister is the node's first message after the TLS handshake.
 type RelayRegister struct {
 	Tickets SignedTickets `json:"tickets"`
+	// Caps are optional relay protocol features this node understands
+	// (RelayCap*; v0.5.8). The relay answers with the ones it will use.
+	Caps []string `json:"caps,omitempty"`
 }
+
+// Relay protocol capabilities (RelayRegister.Caps, RelayRegistered.Caps).
+const (
+	// RelayCapBindCheck: UDP bindings are confirmed before use. The relay
+	// answers a Bind with an authenticated BindAck (a nonce and the source
+	// address it saw) sent to that address, and delivers there only after
+	// the node echoes the nonce (finding #100). The BindAck's address is
+	// also the node's authenticated mapping, replacing the unauthenticated
+	// Echo for registered nodes (finding #36).
+	RelayCapBindCheck = "bind-check"
+)
 
 // RelayRegistered answers it.
 type RelayRegistered struct {
@@ -265,6 +335,9 @@ type RelayRegistered struct {
 	Key     []byte    `json:"key"`     // 32-byte MAC key for UDP frames
 	Expires time.Time `json:"expires"` // re-register (new tickets) before this
 	Error   string    `json:"error,omitempty"`
+	// Caps are the capabilities from RelayRegister.Caps this relay uses
+	// with the session.
+	Caps []string `json:"caps,omitempty"`
 }
 
 // ---- relay <-> coordinator ----
@@ -297,6 +370,11 @@ type RelaySyncResponse struct {
 	// registration, as in the network map.
 	RevokedSerials []string `json:"revoked_serials,omitempty"`
 	Enabled        bool     `json:"enabled"`
+	// Serves are the ids of the tranches this relay may carry traffic for
+	// (v0.5.8); empty means all. The relay refuses registrations of nodes
+	// in other tranches (the tranche id is in the node certificate) and
+	// ticket bundles made for another relay (finding #103).
+	Serves []string `json:"serves,omitempty"`
 	// Version of this configuration (ticket key, denylist, enabled): it
 	// grows whenever any of them changes, never 0. Send it back as
 	// KnownVersion.
@@ -325,17 +403,23 @@ type Self struct {
 
 // Peer is a node this node exchanges traffic with.
 type Peer struct {
-	NodeID      string           `json:"node_id"`
-	Name        string           `json:"name"`
-	FQDN        string           `json:"fqdn"`
-	Tranche     string           `json:"tranche"`
-	WGPublicKey []byte           `json:"wg_pubkey"`
-	MLKEMStatic []byte           `json:"mlkem_static_pubkey"`
-	MeshIP4     netip.Addr       `json:"mesh_ip4"`
-	MeshIP6     netip.Addr       `json:"mesh_ip6,omitzero"`
-	Endpoints   []netip.AddrPort `json:"endpoints,omitempty"`
-	PQPort      uint16           `json:"pq_port"`
-	SSHPort     uint16           `json:"ssh_port,omitempty"` // managed sshd, if running
+	NodeID      string `json:"node_id"`
+	Name        string `json:"name"`
+	FQDN        string `json:"fqdn"`
+	Tranche     string `json:"tranche"`
+	WGPublicKey []byte `json:"wg_pubkey"`
+	MLKEMStatic []byte `json:"mlkem_static_pubkey,omitempty"`
+	// MLKEMHash is the SHA-256 of the peer's ML-KEM key, sent in place of
+	// MLKEMStatic to a client that lists SyncCapKEMHash and was sent the
+	// key before (v0.5.8): the key never changes for a node id, and it is
+	// most of a map. The client uses the key it holds if its hash matches,
+	// and asks again with NeedKEM otherwise.
+	MLKEMHash []byte           `json:"mlkem_static_sha256,omitempty"`
+	MeshIP4   netip.Addr       `json:"mesh_ip4"`
+	MeshIP6   netip.Addr       `json:"mesh_ip6,omitzero"`
+	Endpoints []netip.AddrPort `json:"endpoints,omitempty"`
+	PQPort    uint16           `json:"pq_port"`
+	SSHPort   uint16           `json:"ssh_port,omitempty"` // managed sshd, if running
 	// ClientVersion is the peer's last reported client version ("" if it
 	// hasn't synced since the coordinator started). Nodes use the v1 PQ
 	// exchange only with peers on a release older than v0.2.0.
@@ -463,24 +547,37 @@ type SSHHostResponse struct {
 // PathGateConfig is where a gate node fetches its route table.
 const PathGateConfig = "/api/v1/node/gate"
 
+// GateConfigRequest asks for the gate configuration. With KnownVersion set
+// to the GateConfig.Version the caller holds (v0.5.8), the coordinator
+// holds the request like a sync: it answers at once when the configuration
+// is at another version or the lease it sent is half over, and with 204
+// (unchanged) when the long-poll times out. KnownVersion 0, and requests
+// from before v0.5.8 (an empty body), are answered at once.
+type GateConfigRequest struct {
+	KnownVersion uint64 `json:"known_version,omitempty"`
+}
+
 // GateRoute is one published route as zeropoint needs it.
 type GateRoute struct {
-	ID             string            `json:"id"`
-	Host           string            `json:"host"` // full public name: <label>.<gate_domain>
-	TargetFQDN     string            `json:"target_fqdn"`
-	TargetIP       netip.Addr        `json:"target_ip"`
-	TargetPort     uint16            `json:"target_port"`
-	UpstreamScheme string            `json:"upstream_scheme"`
-	Access         string            `json:"access"` // public | user | mesh
-	Paths          []string          `json:"paths"`
-	Methods        []string          `json:"methods,omitempty"`
-	BodyLimit      int64             `json:"body_limit,omitempty"`
-	Rate           string            `json:"rate,omitempty"`
-	Jail           string            `json:"jail,omitempty"`
-	Geo            string            `json:"geo,omitempty"`
-	DenyAnonymizer bool              `json:"deny_anonymizers,omitempty"`
-	ReviewAt       time.Time         `json:"review_at"`
-	Extra          map[string]string `json:"extra,omitempty"`
+	ID             string     `json:"id"`
+	Host           string     `json:"host"` // full public name: <label>.<gate_domain>
+	TargetFQDN     string     `json:"target_fqdn"`
+	TargetIP       netip.Addr `json:"target_ip"`
+	TargetPort     uint16     `json:"target_port"`
+	UpstreamScheme string     `json:"upstream_scheme"`
+	Access         string     `json:"access"` // public | user | mesh
+	Paths          []string   `json:"paths"`
+	Methods        []string   `json:"methods,omitempty"`
+	BodyLimit      int64      `json:"body_limit,omitempty"`
+	Rate           string     `json:"rate,omitempty"`
+	Jail           string     `json:"jail,omitempty"`
+	Geo            string     `json:"geo,omitempty"`
+	DenyAnonymizer bool       `json:"deny_anonymizers,omitempty"`
+	ReviewAt       time.Time  `json:"review_at"`
+	// CrossOrigin and Compress: see model.Route (v0.5.8).
+	CrossOrigin bool              `json:"cross_origin,omitempty"`
+	Compress    bool              `json:"compress,omitempty"`
+	Extra       map[string]string `json:"extra,omitempty"`
 }
 
 // GateConfig is a gate node's view: its routes, the key that signs user

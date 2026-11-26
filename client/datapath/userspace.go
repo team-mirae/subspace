@@ -77,6 +77,12 @@ func newUserspace(o Options, osn osNet) (*userspace, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newUserspaceOn(o, osn, t)
+}
+
+// newUserspaceOn builds the userspace datapath on an open TUN, which it
+// closes if it fails.
+func newUserspaceOn(o Options, osn osNet, t tun.Device) (*userspace, error) {
 	f := filter.New()
 	if o.FlowFile != "" {
 		if b, err := os.ReadFile(o.FlowFile); err == nil {
@@ -95,7 +101,11 @@ func newUserspace(o Options, osn osNet) (*userspace, error) {
 	if o.WrapConn != nil {
 		conn = o.WrapConn(udp)
 	}
-	dev, err := wgdev.NewWithConn(o.Private, conn, filteredTUN{t, f}, filterHook(f), o.Log)
+	newDevice := o.NewDevice
+	if newDevice == nil {
+		newDevice = wgdev.NewWithConn
+	}
+	dev, err := newDevice(o.Private, conn, filteredTUN{t, f}, filterHook(f), o.Log)
 	if err != nil {
 		conn.Close()
 		t.Close()

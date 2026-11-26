@@ -44,7 +44,7 @@ func withStub(t *testing.T, ts *testSession) {
 func TestDNSWatchActsOnChanges(t *testing.T) {
 	_, ts := enrolledSession(t)
 	withStub(t, ts)
-	ts.dnsTimes = dnsTimes{check: time.Hour, listen: time.Hour}
+	ts.dnsTimes = dnsTimes{check: time.Hour, listen: time.Hour, early: noEarly}
 	ts.apply(testMap(1))
 	if n, domain := ts.hook.installed(); n != 1 || domain != meshDomain {
 		t.Fatalf("the hook was installed %d times for %q", n, domain)
@@ -76,7 +76,7 @@ func TestDNSWatchActsOnChanges(t *testing.T) {
 
 	// Without a report (one that got lost, a hook that makes none), the
 	// check that comes now and then finds it.
-	ts.dnsTimes = dnsTimes{check: 50 * time.Millisecond, listen: time.Hour}
+	ts.dnsTimes = dnsTimes{check: 50 * time.Millisecond, listen: time.Hour, early: noEarly}
 	ts.hook.mu.Lock()
 	ts.hook.broken, ts.hook.changes = true, nil // a hook with nothing to report (systemd-resolved)
 	ts.hook.mu.Unlock()
@@ -87,6 +87,47 @@ func TestDNSWatchActsOnChanges(t *testing.T) {
 		n, _ := ts.hook.installed()
 		return n == 3 && ts.hook.Intact()
 	})
+}
+
+// noEarly leaves out the looks at the hook while the tunnel comes up.
+var noEarly = []time.Duration{}
+
+// While the tunnel comes up the hook is asked a few times whatever it
+// reports: that is when other programs rewrite what it set, and a rewrite
+// then must not wait for the check that comes every five minutes.
+func TestDNSWatchLooksWhileTheTunnelComesUp(t *testing.T) {
+	if len(dnsEarly) < 3 || dnsEarly[0] > 5*time.Second || dnsEarly[len(dnsEarly)-1] >= time.Minute {
+		t.Fatalf("the early looks are at %v: want a few within the first minute, the first within seconds", dnsEarly)
+	}
+	_, ts := enrolledSession(t)
+	withStub(t, ts)
+	ts.dnsTimes = dnsTimes{check: time.Hour, listen: time.Hour, early: []time.Duration{100 * time.Millisecond, 600 * time.Millisecond}}
+	ts.apply(testMap(1))
+	ts.hook.mu.Lock()
+	ts.hook.broken, ts.hook.changes = true, nil // overwritten, and nothing reports it
+	ts.hook.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	begun := time.Now()
+	go ts.watchDNS(ctx)
+	eventually(t, 5*time.Second, "the hook installed again at the first early look", func() bool {
+		n, _ := ts.hook.installed()
+		return n == 2
+	})
+	if d := time.Since(begun); d < 90*time.Millisecond {
+		t.Fatalf("the first early look came after %v, want 100 ms", d)
+	}
+	ts.hook.mu.Lock()
+	ts.hook.broken = true
+	ts.hook.mu.Unlock()
+	eventually(t, 5*time.Second, "the hook installed again at the second early look", func() bool {
+		n, _ := ts.hook.installed()
+		return n == 3
+	})
+	// After the last of them only a report or the check brings a look.
+	eventually(t, 5*time.Second, "both early looks", func() bool { return ts.dnsRuns.Load() >= 2 })
+	runs := ts.dnsRuns.Load()
+	never(t, 400*time.Millisecond, "the DNS watch went on looking after the tunnel had come up", func() bool { return ts.dnsRuns.Load() > runs })
 }
 
 // A hook that can't be installed again when it was found overwritten is
@@ -131,7 +172,7 @@ func TestDNSStubListensLater(t *testing.T) {
 	addr, release := heldAddr(t)
 	ts.hook.listen = addr
 	ts.dnsErr = "the mesh DNS stub can't listen (trying again): address already in use" // as newSession leaves it
-	ts.dnsTimes = dnsTimes{check: time.Hour, listen: 20 * time.Millisecond}
+	ts.dnsTimes = dnsTimes{check: time.Hour, listen: 20 * time.Millisecond, early: noEarly}
 	ts.apply(testMap(1))
 	if n, _ := ts.hook.installed(); n != 0 {
 		t.Fatal("a DNS hook was installed with no stub to answer")
@@ -169,7 +210,7 @@ func TestDNSCaptureListensLater(t *testing.T) {
 	withStub(t, ts)
 	addr, release := heldAddr(t)
 	ts.hook.capture = addr
-	ts.dnsTimes = dnsTimes{check: time.Hour, listen: 20 * time.Millisecond}
+	ts.dnsTimes = dnsTimes{check: time.Hour, listen: 20 * time.Millisecond, early: noEarly}
 	m := testMap(1)
 	m.DNSUpstreams = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.53:53")}
 	ts.apply(m)

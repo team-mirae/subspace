@@ -872,3 +872,34 @@ One release. Every wire change is optional and negotiated, so v0.5.7 nodes, rela
 - Routes gain `cross_origin` and `compress` (public routes only).
 - Release binaries are also stored gzip-compressed and served that way to clients that accept it; hashes are over the decoded bytes. The download has its own timeout.
 
+### zeropoint (§3e; #39, #72–#75, #88, #91, #114–#116, P8, G8)
+- **Limits are per route and per client**, never across routes: rate, in-flight cap, strikes and jail. A client is an IPv4 address or an IPv6 /64; an IPv6 client also counts toward its /56 and /48, which get 4 and 16 times the route's allowance. A route serves at most twice its burst (at least 16) requests of one client at a time; streams and WebSockets hold a slot while open.
+- A strike is a path or method the route doesn't serve, a non-canonical path, or an oversize body. Being over the rate or the in-flight cap is one strike per jail window. A request the browser marks as sent by another site's or another route's page (`Sec-Fetch-Site: cross-site` or `same-site`) is refused as usual but is never a strike, so a web page can no longer get its visitors jailed.
+- A route whose rate or jail can't be parsed answers 503 and is logged once (it used to fall back to the defaults). A route whose host is not one label directly under the gate domain is not a route. `zeropoint routes` lists both with the reason.
+- A request body may stall 60 s between reads and a response 60 s in a write. A body whose declared length exceeds the limit gets 413 before the upstream is contacted; one without a declared length is cut at the limit and gets 413. Both are strikes.
+- Stripped from client requests: client-address aliases (`X-Real-IP`, `True-Client-IP`, `CF-Connecting-IP` and their kin), method-override headers, and `X-Original-URL` / `X-Rewrite-URL`. A decoded path must be valid UTF-8 and may not contain control characters, `;`, `\`, `%`, or Unicode look-alikes of dot, slash, backslash, percent or semicolon.
+- **Cross-site writes (finding #39).** On `user` and `mesh` routes a state-changing request or a WebSocket upgrade is refused with 403 unless `Sec-Fetch-Site` is `same-origin` or `none`, or, when that header is absent, `Origin` is absent or the route's own. `cross_origin` on the route opts out. The sign-in callback is exempt.
+- The `Cookie` header reaches the upstream byte for byte minus cookies in the `__Host-zp_` namespace; upstream cookies in that namespace are dropped. Of an upstream's `Clear-Site-Data`, only origin-scoped directives pass.
+- Each sign-in on a `user` route writes one log line: user, route, client address, auth strength, expiry.
+- An upgraded connection ends with the session that admitted it (15 minutes at most), with the gate's lease, or when its route is removed or changed.
+- A route keeps its upstream connections across configuration refreshes while target, scheme, certificate name, mesh root and revoked serials are unchanged. Upstream TLS sessions are resumed, with chain, validity, revocation and name checked on resumed sessions too.
+- With `compress` on a `public` route, the gate gzips text, JSON, JavaScript and XML responses of at least 1 KiB when the client accepts gzip and the upstream sent no `Content-Encoding`. `user` and `mesh` routes are never compressed (BREACH).
+- The gate tells the local daemon the configuration version it holds; the daemon may hold the call and answer "unchanged". Only a full configuration renews the lease.
+- A certificate is requested only for names in the route table and for the gate domain, and renewal stops when a route is removed. A TLS server name that is not a DNS name is refused before any lookup and is never written to a log unquoted. All names share one ACME account. Renewal starts at the smaller of 30 days and a third of the lifetime before expiry.
+
+### Releases and scripts (§8; #71, #77, #96, #124)
+- `scripts/publish.sh` uploads with `subspace ssh ec2-user@coordinator` (a security-key touch) into a `mktemp -d` directory; `--instance-connect` is the break-glass path. Until v0.5.7 the upload opened a root shell through Instance Connect with a session that had no MFA.
+- `EXTRA_BINARIES` entries are `<os>-<arch>=<file>@<sha256>`, and the file is added only if it has that hash. Every platform's hash is printed and checked before any signature is asked for. The script warns loudly when HEAD is not the commit tagged with the version.
+- A build described as `vX.Y.Z-N-g<commit>` is newer than `vX.Y.Z` and older than the next release. `subspace update` refuses to act on a version it cannot place.
+- `scripts/release.sh` also builds zeropoint. `scripts/test.sh remote` works in a `mktemp -d` directory whose owner it checks before anything runs as root.
+
+### AWS (§3d; #117–#123, G1, G7)
+Only changes that update in place are in the templates; nothing that replaces an instance. `docs/deploy-aws.md` has the order for the first update and the steps kept for the next rebuild (masking the Systems Manager agent at first boot, a retained data volume, a pinned AMI).
+- The operator and restore roles need an MFA sign-in no older than `AccessMfaMaxAge` (one hour), like the release role.
+- Both instances have termination protection.
+- A backup expires 365 days after it was written; trail logs after 400 days. Backup versions can be deleted by nobody.
+- Alerts also cover Systems Manager use and stop or terminate on every instance, backup copies, queries and deletes, batch secret reads, and the alert topic's data protection policy. An alert that can't be delivered waits in a dead-letter queue, and an alarm reports it. A daily message proves the alert path.
+- Alarms report surplus CPU credit charges on the coordinator and the relay, and the relay's outbound bytes.
+- Alert subscriptions are confirmed with `--authenticate-on-unsubscribe`, so the unsubscribe link in an alert email does nothing without credentials.
+- This deployment reaches the coordinator host as a mesh node of its own tranche with `subspace ssh`, with Instance Connect as break-glass. §3d above still says the coordinator is never a mesh node; that text is not changed here.
+

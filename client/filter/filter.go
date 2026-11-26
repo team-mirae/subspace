@@ -17,9 +17,15 @@
 //
 // Flows the remote side opened are re-checked whenever the rules change and
 // dropped if they no longer match, a bare TCP SYN is always checked against
-// the rules, TCP entries end on RST (and soon after FIN), and only this
-// node's own packets extend an entry's lifetime, so a remote peer alone
-// can't keep a tuple open.
+// the rules, TCP entries end on RST (and soon after the last packet this
+// node sends once a FIN was seen), and only this node's own packets extend
+// an entry's lifetime, so a remote peer alone can't keep a tuple open.
+//
+// A TCP connection that has seen packets both ways may then stay silent for
+// a day, as with the kernel's conntrack: an idle ssh or database connection
+// is still there on its next use. (Until v0.5.7 it was cut after 15 silent
+// minutes, and nothing could bring it back: this node's next packet is no
+// SYN, and the peer's matches no flow.)
 package filter
 
 import (
@@ -41,10 +47,17 @@ const (
 	protoUDP    = 17
 	protoICMPv6 = 58
 
-	tcpTimeout     = 15 * time.Minute
-	udpTimeout     = 2 * time.Minute
-	icmpTimeout    = 30 * time.Second
-	closingTimeout = 30 * time.Second // after a FIN: enough for the close handshake
+	// tcpTimeout is for a connection not yet answered: packets one way only.
+	tcpTimeout = 15 * time.Minute
+	// tcpEstablishedTimeout is how long a connection that has seen packets
+	// both ways may be silent (findings P5).
+	tcpEstablishedTimeout = 24 * time.Hour
+	udpTimeout            = 2 * time.Minute
+	icmpTimeout           = 30 * time.Second
+	// closingTimeout applies once a FIN was seen: from each packet this
+	// node still sends. Enough for the close handshake; a half-closed
+	// connection lives while this node keeps sending or acknowledging.
+	closingTimeout = 30 * time.Second
 
 	maxFlows = 65536
 	// maxFlowsPerPeer caps one remote address's share of the table, so a
@@ -62,7 +75,10 @@ type flow struct {
 	key     flowKey
 	exp     time.Time
 	inbound bool // opened by the remote side: subject to the rules
-	closing bool // FIN seen: expires soon and is no longer extended
+	closing bool // FIN seen: expires soon after this node's last packet
+	// in and out: a packet was seen from the remote side, from this node.
+	// With both, a TCP connection is established and may be idle for long.
+	in, out bool
 	// revoked: an inbound flow the rules stopped allowing. It is kept as a
 	// tombstone that passes nothing, so this node's own packets on the
 	// tuple (a server still answering) can't re-open it as an outbound
@@ -126,6 +142,10 @@ type savedFlow struct {
 	Exp     time.Time      `json:"exp"`
 	Inbound bool           `json:"inbound,omitempty"`
 	Closing bool           `json:"closing,omitempty"`
+	// Est: packets were seen both ways (v0.5.8). A table from an older
+	// daemon has none: its flows are established again by their next
+	// packets.
+	Est bool `json:"est,omitempty"`
 }
 
 type saved struct {
@@ -144,7 +164,7 @@ func (f *Filter) Save() []byte {
 	out := saved{At: now, Flows: []savedFlow{}}
 	for _, fl := range f.flows {
 		if now.Before(fl.exp) {
-			out.Flows = append(out.Flows, savedFlow{fl.key.proto, fl.key.remote, fl.key.local, fl.exp, fl.inbound, fl.closing})
+			out.Flows = append(out.Flows, savedFlow{fl.key.proto, fl.key.remote, fl.key.local, fl.exp, fl.inbound, fl.closing, fl.in && fl.out})
 		}
 	}
 	b, _ := json.Marshal(out)
@@ -170,12 +190,14 @@ func (f *Filter) Restore(b []byte, maxAge time.Duration) int {
 	n := 0
 	for _, s := range in.Flows {
 		k := flowKey{s.Proto, s.Remote, s.Local}
+		fl := &flow{key: k, inbound: s.Inbound, closing: s.Closing, in: s.Est, out: s.Est}
 		// An expiry further out than a flow can have was not written by Save.
-		if !s.Remote.IsValid() || !s.Local.IsValid() || !now.Before(s.Exp) || s.Exp.After(now.Add(timeout(s.Proto))) || f.flows[k] != nil {
+		if !s.Remote.IsValid() || !s.Local.IsValid() || !now.Before(s.Exp) || s.Exp.After(now.Add(lifetime(fl))) || f.flows[k] != nil {
 			continue
 		}
-		fl := f.add(k, s.Inbound)
+		fl = f.add(k, s.Inbound)
 		fl.exp, fl.closing, fl.revoked = s.Exp, s.Closing, s.Inbound
+		fl.in, fl.out = s.Est, s.Est
 		n++
 	}
 	return n
@@ -287,14 +309,19 @@ func parsePacket(p []byte, quoted bool) parsed {
 	return r
 }
 
-func timeout(proto uint8) time.Duration {
-	switch proto {
-	case protoTCP:
-		return tcpTimeout
-	case protoUDP:
+// lifetime is how long a flow lives past a packet this node sends on it.
+func lifetime(fl *flow) time.Duration {
+	switch {
+	case fl.key.proto == protoUDP:
 		return udpTimeout
+	case fl.key.proto != protoTCP:
+		return icmpTimeout
+	case fl.closing:
+		return closingTimeout
+	case fl.in && fl.out && !fl.revoked:
+		return tcpEstablishedTimeout
 	}
-	return icmpTimeout
+	return tcpTimeout
 }
 
 // Outbound records a packet this node sends, so replies are admitted. Only
@@ -329,11 +356,16 @@ func (f *Filter) Outbound(pkt []byte) {
 			// Only an opening SYN starts tracking an outbound TCP flow.
 			// (A reply to a dropped inbound packet must not open a hole.)
 			return
+		case fl != nil && p.syn && !p.ack:
+			// This node opens a new connection on a tuple it used before:
+			// it is neither closing nor answered yet.
+			fl.closing, fl.in = false, false
 		}
 	}
 	if fl == nil {
 		fl = f.add(k, false)
 	}
+	fl.out = true
 	f.touch(fl, p.fin)
 }
 
@@ -386,20 +418,28 @@ func (f *Filter) Inbound(pkt []byte) bool {
 			return false
 		}
 		fl.closing, fl.revoked = false, false
-		fl.exp = time.Time{}
+		fl.in, fl.out = true, false
 		f.touch(fl, false)
 		return true
 	case fl != nil:
 		if p.proto == protoTCP && p.rst {
 			f.remove(fl)
-		} else if p.proto == protoTCP && p.fin && !fl.closing {
+			return true
+		}
+		// The remote side alone doesn't extend the entry: seeing its packet
+		// only makes the connection established, and the next packet this
+		// node sends gives it the long lifetime. Its first FIN starts the
+		// short one.
+		fl.in = true
+		if p.proto == protoTCP && p.fin && !fl.closing {
 			fl.closing = true
 			fl.exp = f.now().Add(closingTimeout)
 		}
-		// The remote side alone doesn't extend the entry.
 		return true
 	case f.newAllowed(p):
-		f.touch(f.add(k, true), false)
+		fl = f.add(k, true)
+		fl.in = true
+		f.touch(fl, false)
 		return true
 	}
 	f.dropped++
@@ -485,19 +525,16 @@ func (f *Filter) add(k flowKey, inbound bool) *flow {
 	return fl
 }
 
-// touch extends a flow after one of this node's packets (fin: it is
-// closing) and marks it most recently used.
+// touch extends a flow after one of this node's packets (fin: it carries a
+// FIN) and marks it most recently used. A closing flow is extended too, by
+// the short closing time: a connection one side has finished sending on
+// lives while this node still sends or acknowledges, and ends soon after
+// its last packet.
 func (f *Filter) touch(fl *flow, fin bool) {
 	if fin {
 		fl.closing = true
 	}
-	d := timeout(fl.key.proto)
-	if fl.closing {
-		d = closingTimeout
-	}
-	if exp := f.now().Add(d); !fl.closing || exp.Before(fl.exp) || fl.exp.IsZero() {
-		fl.exp = exp
-	}
+	fl.exp = f.now().Add(lifetime(fl))
 	f.peers[fl.key.remote.Addr()].MoveToBack(fl.elem)
 }
 

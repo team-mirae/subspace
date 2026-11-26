@@ -440,7 +440,7 @@ func newTestSession(t *testing.T, d *Daemon) *testSession {
 	ctx, cancel := context.WithCancel(context.Background())
 	ts := &testSession{dp: newFakeDP(), ssh: newFakeSSH(), hook: newFakeHook(), ctx: ctx}
 	s := &session{d: d, cancel: cancel, dp: ts.dp, static: static, key: key, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
-		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1)}
+		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1)}
 	s.ssh, s.dnsHook = ts.ssh, ts.hook
 	if s.pq, err = pq.New(static, netip.MustParseAddrPort("127.0.0.1:0"), s.installPSK, nil); err != nil {
 		t.Fatal(err)
@@ -491,7 +491,7 @@ var (
 // testMap is a live map for the node pki.enroll makes of a daemon as
 // "laptop", with the given peers.
 func testMap(version uint64, peers ...api.Peer) *api.NetMap {
-	now := time.Now()
+	now := time.Now().Round(0) // as decoded from a map: no monotonic reading
 	return &api.NetMap{Version: version, Issued: now, LeaseExpires: now.Add(time.Hour), MeshDomain: meshDomain,
 		Self: api.Self{NodeID: "node-laptop", Name: "laptop", FQDN: "laptop.core." + meshDomain, Tranche: "core", Owner: "tester",
 			MeshIP4: testAddr, KeyExpiresAt: now.Add(100 * 24 * time.Hour)},

@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/team-mirae/subspace/client/control"
@@ -272,16 +273,51 @@ type session struct {
 	fwd   *relaynet.Forwarder            // kernel datapath: loopback endpoints for relayed peers
 	byKey map[wireguard.PublicKey]string // peer WireGuard key -> node id (current map)
 
-	ssh     sshServer
-	sshPoke chan struct{} // reconcile the managed sshd now
-	resync  chan struct{} // cut the current long-poll short (e.g. the SSH port changed)
+	ssh       sshServer
+	sshPoke   chan struct{} // reconcile the managed sshd now
+	resync    chan struct{} // cut the current long-poll short (e.g. the SSH port changed)
+	maintPoke chan struct{} // something the maintenance loop waits for has moved
+
+	// How long failed steps wait for their next try (tests shorten these).
+	applyTimes applyTimes
+	renewTimes renewTimes
+	// maintRuns counts the maintenance loop's passes, for tests.
+	maintRuns atomic.Uint64
 
 	mu     sync.Mutex
 	client *control.Client
 	netmap *api.NetMap
-	psks   map[wireguard.PublicKey]wireguard.PresharedKey
-	addr   netip.Addr
-	err    string
+	// The lease of netmap: leaseLeft is how long it had to run when the map
+	// became the session's, at leaseAt (leaseValidLocked). lapsed: the map
+	// was last applied with its lease over.
+	leaseAt   time.Time
+	leaseLeft time.Duration
+	lapsed    bool
+	psks      map[wireguard.PublicKey]wireguard.PresharedKey
+	addr      netip.Addr
+	// What is wrong, for status: err with the coordinator (the last sync),
+	// renewErr with the certificate's renewal, applyErr with applying the
+	// map to this system, mapErr with the map itself.
+	err, renewErr, applyErr, mapErr string
+	// An apply that failed: what was last logged of it, how often in a row,
+	// and when it is tried again (zero: nothing is owed).
+	applySaid    string
+	applyTries   int
+	applyRetryAt time.Time
+	// A renewal that failed: how often in a row, and when it is tried again.
+	renewTries   int
+	renewRetryAt time.Time
+}
+
+// errLocked is what status shows as the session's error: the first of its
+// errors there is. s.mu is held.
+func (s *session) errLocked() string {
+	for _, e := range []string{s.err, s.renewErr, s.applyErr, s.mapErr} {
+		if e != "" {
+			return e
+		}
+	}
+	return ""
 }
 
 // sshServer is the managed sshd as the session drives it (*sshd.Manager;
@@ -423,7 +459,7 @@ func (d *Daemon) newSession() (*session, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &session{d: d, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
-		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1)}
+		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1)}
 	// Under systemd (INVOCATION_ID is set for services), sshd runs as its
 	// own unit, outside this service's sandbox.
 	underSystemd := runtime.GOOS == "linux" && os.Getenv("INVOCATION_ID") != ""
@@ -622,11 +658,8 @@ func (s *session) syncLoop(ctx context.Context) {
 				backoff = min(backoff*2, time.Minute)
 				continue
 			case 401:
+				s.failClosed()
 				s.setErr("the coordinator rejected this node (revoked or deleted); run subspace up again to re-enroll")
-				s.mu.Lock()
-				held := s.netmap
-				s.mu.Unlock()
-				s.apply(closedMap(held, time.Now()))
 				return
 			}
 		}
@@ -740,162 +773,6 @@ func (s *session) setErr(msg string) {
 	s.mu.Lock()
 	s.err = msg
 	s.mu.Unlock()
-}
-
-// apply configures the datapath from a verified map.
-func (s *session) apply(m *api.NetMap) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.netmap, s.err = m, ""
-	poke(s.sshPoke)
-	// Everything a map says about addresses is held to the mesh's ranges,
-	// and those to being private: each address becomes a route into the
-	// tunnel, and one outside them would take traffic that was never the
-	// mesh's (finding #111).
-	ranges := meshRanges(m.MeshRanges)
-	inMesh := func(a netip.Addr) bool {
-		return a.IsValid() && slices.ContainsFunc(ranges, func(p netip.Prefix) bool { return p.Contains(a) })
-	}
-	var outside []string // what the map names that is not in the mesh
-	switch {
-	case !m.Self.MeshIP4.IsValid() || m.Self.MeshIP4 == s.addr:
-	case !inMesh(m.Self.MeshIP4):
-		outside = append(outside, "this node's address "+m.Self.MeshIP4.String())
-	default:
-		if err := s.dp.SetAddress(m.Self.MeshIP4); err != nil {
-			s.d.log.Error("set mesh address", "err", err)
-		} else {
-			s.addr = m.Self.MeshIP4
-		}
-	}
-	// The mesh's ranges go to the tunnel whatever follows (finding #28).
-	if len(ranges) > 0 {
-		if err := s.dp.SetMeshRanges(ranges); err != nil {
-			s.d.log.Warn("routing the mesh ranges to the tunnel", "err", err)
-		}
-	}
-	var peers []datapath.Peer
-	var pqPeers []pq.Peer
-	keep := map[wireguard.PublicKey]bool{}
-	cands := map[relaynet.Key][]netip.AddrPort{}
-	byKey := map[wireguard.PublicKey]string{}
-	// Behind NAT (no public address on this host), keep mappings open so
-	// peers can keep reaching us (spec §8 NAT traversal).
-	var keepalive time.Duration
-	if behindNAT(localEndpoints(s.dp.Port())) {
-		keepalive = 25 * time.Second
-	}
-	if time.Now().Before(m.LeaseExpires) && !m.Quarantined {
-		for _, p := range m.Peers {
-			var pk wireguard.PublicKey
-			copy(pk[:], p.WGPublicKey)
-			var allowed []netip.Prefix
-			for _, a := range []netip.Addr{p.MeshIP4, p.MeshIP6} {
-				switch {
-				case !a.IsValid():
-				case !inMesh(a):
-					outside = append(outside, "peer "+p.NodeID+"'s address "+a.String())
-				default:
-					allowed = append(allowed, netip.PrefixFrom(a, a.BitLen()))
-				}
-			}
-			if len(allowed) == 0 {
-				continue // a peer with no address in the mesh is no peer
-			}
-			keep[pk] = true
-			byKey[pk] = p.NodeID
-			eps := usableEndpoints(p.Endpoints, ranges)
-			best := pickEndpoint(eps, m.Self.PublicAddr, localPrefixes())
-			cands[relaynet.Key(pk)] = append([]netip.AddrPort{best}, eps...)
-			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), AllowedIPs: allowed, Keepalive: keepalive})
-			// The relay path for PQ messages first: it works whenever a relay
-			// does; direct addresses follow.
-			pqEps := []netip.AddrPort{s.paths.Virtual(relaynet.Key(pk), relaynet.VirtualPQPort)}
-			for _, e := range eps {
-				if p.PQPort != 0 {
-					pqEps = append(pqEps, netip.AddrPortFrom(e.Addr(), p.PQPort))
-				}
-			}
-			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, Endpoints: pqEps, AuthInit: pqAuthInit(p.ClientVersion)})
-		}
-	}
-	for k := range s.psks {
-		if !keep[k] {
-			delete(s.psks, k)
-		}
-	}
-	s.byKey = byKey
-	s.paths.SetPeers(cands)
-	for i := range peers {
-		peers[i].Endpoint = s.paths.Initial(relaynet.Key(peers[i].PublicKey))
-	}
-	if time.Now().Before(m.LeaseExpires) && !m.Quarantined {
-		s.rel.Update(m.Relays, m.Tickets)
-	} else {
-		s.rel.Update(nil, nil)
-	}
-	if s.fwd != nil {
-		fk := map[relaynet.Key]bool{}
-		for k := range keep {
-			fk[relaynet.Key(k)] = true
-		}
-		s.fwd.Retain(fk)
-	}
-	if err := s.dp.SetPeers(peers); err != nil {
-		s.d.log.Error("configure peers", "err", err)
-	}
-	if err := s.dp.SetInbound(m.Inbound); err != nil {
-		s.d.log.Error("configure filter", "err", err)
-	}
-	s.pq.SetPeers(pqPeers)
-	if len(outside) > 0 {
-		// Said once per set, and shown in status: a coordinator that sends
-		// such a map is broken, or not the coordinator.
-		if said := strings.Join(outside, ", "); said != s.outsideSaid {
-			s.d.log.Error("the network map names addresses outside the mesh's private ranges; they are ignored", "ranges", ranges, "addresses", said)
-			s.outsideSaid = said
-		}
-		s.err = "the network map names addresses outside the mesh's private ranges, which are ignored: " + strings.Join(outside, ", ")
-	}
-	// The names the mesh's search domains made resolvable are remembered
-	// from the last map that was live. Failed closed (the lease over, the
-	// node quarantined or rejected) they are answered NXDOMAIN by the stub
-	// instead of going, as bare names, to the system's own resolvers, where
-	// whoever answers for the local network could name an address of their
-	// own for them (finding #111).
-	closed := !time.Now().Before(m.LeaseExpires) || m.Quarantined
-	if !closed {
-		s.closedNames = meshdns.ShortNames(m)
-	}
-	if s.dns != nil && m.MeshDomain != "" {
-		// Failed closed, the stub keeps the mesh domain but has no names
-		// in it: a stale answer would point at an address with no peer.
-		dm := m
-		if closed && len(m.DNS) > 0 {
-			c := *m
-			c.DNS = nil
-			dm = &c
-		}
-		if closed {
-			s.dns.SetClosedNames(s.closedNames)
-		} else {
-			s.dns.SetClosedNames(nil)
-		}
-		s.dns.Update(dm)
-		if key := s.dnsWant(m); key != s.dnsKey {
-			if err := s.installDNS(m); err != nil {
-				if err.Error() != s.dnsSaid {
-					s.d.log.Warn("installing the DNS hook", "method", s.dnsHook.Name(), "err", err)
-					s.dnsSaid = err.Error()
-				} else {
-					s.d.log.Debug("installing the DNS hook", "method", s.dnsHook.Name(), "err", err)
-				}
-				s.dnsErr = err.Error()
-			} else {
-				s.dnsKey, s.dnsErr, s.dnsSaid = key, "", ""
-			}
-		}
-	}
 }
 
 // closedMap is what a node applies when it fails closed (the lease held ran
@@ -1078,11 +955,11 @@ func (s *session) sshLoop(ctx context.Context) {
 		on := !s.d.st.SSHServerOff
 		s.d.mu.Unlock()
 		s.mu.Lock()
-		m, addr := s.netmap, s.addr
+		m, addr, live := s.netmap, s.addr, s.leaseValidLocked(time.Now())
 		s.mu.Unlock()
 		w := sshd.Want{Addr: addr}
 		if m != nil {
-			w.On = on && !m.Quarantined && time.Now().Before(m.LeaseExpires)
+			w.On = on && !m.Quarantined && live
 			w.Tranche, w.FQDN = m.Self.Tranche, m.Self.FQDN
 		}
 		before := s.ssh.Port()
@@ -1112,35 +989,6 @@ func (d *Daemon) SetSSHServer(on bool) (Status, error) {
 		poke(d.sess.sshPoke)
 	}
 	return d.statusLocked(), nil
-}
-
-// maintain renews the node certificate and enforces the map lease.
-func (s *session) maintain(ctx context.Context) {
-	go s.watchDNS(ctx)
-	t := time.NewTicker(30 * time.Second)
-	defer t.Stop()
-	for {
-		s.mu.Lock()
-		m := s.netmap
-		s.mu.Unlock()
-		if m != nil && time.Now().After(m.LeaseExpires) && (len(m.Peers) > 0 || len(m.DNS) > 0) {
-			s.d.log.Warn("network map lease expired; removing all peers until the coordinator answers")
-			s.apply(closedMap(m, m.LeaseExpires))
-		}
-		// Renew when due, or at once when the node was renamed: the
-		// coordinator then retires the certificates naming the old name.
-		if leaf, err := s.d.st.Leaf(); err == nil && (time.Until(leaf.NotAfter) < 3*24*time.Hour ||
-			m != nil && m.Self.FQDN != "" && !slices.Contains(leaf.DNSNames, m.Self.FQDN)) {
-			if err := s.renew(ctx); err != nil {
-				s.setErr("certificate renewal: " + err.Error())
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-	}
 }
 
 func (s *session) renew(ctx context.Context) error {
@@ -1541,8 +1389,8 @@ func (d *Daemon) statusLocked() Status {
 	}
 	now := time.Now()
 	s.mu.Lock()
-	if s.err != "" {
-		st.Error = s.err
+	if e := s.errLocked(); e != "" {
+		st.Error = e
 	}
 	st.DNSError, st.DNSRedone = s.dnsErr, s.dnsRedo
 	if s.dns != nil {

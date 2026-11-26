@@ -109,6 +109,7 @@ func cmdDaemon(args []string) error {
 	gateGroup := fs.String("gate-group", daemon.DefaultGateGroup, "group allowed on the gate socket (root only if it doesn't exist)")
 	verbose := fs.Bool("v", false, "debug logging")
 	logPath := fs.String("log", "", "log to this file instead of stderr: readable by root and the CLI's group only, rotated at 16 MiB (one old file kept)")
+	allowDevUpdate := fs.Bool("allow-dev-update", false, "let subspace update replace this build with a release although its own version is not one a release can be compared with (a development build)")
 	fs.Parse(args)
 	level := slog.LevelInfo
 	if *verbose {
@@ -125,7 +126,7 @@ func cmdDaemon(args []string) error {
 		return errors.New("-userspace and -kernel exclude each other")
 	}
 	d, err := daemon.New(daemon.Config{StateDir: *dir, Socket: *socket, Port: uint16(*port), ForceUserspace: *userspace, ForceKernel: *kernel, Log: log,
-		GateSocket: *gateSocket, GateGroup: *gateGroup})
+		GateSocket: *gateSocket, GateGroup: *gateGroup, AllowDevUpdate: *allowDevUpdate})
 	if err != nil {
 		return err
 	}

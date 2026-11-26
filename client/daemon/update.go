@@ -24,6 +24,10 @@ type ReleaseInfo struct {
 	Offered string          `json:"offered"` // the coordinator's current release
 	Signed  *release.Signed `json:"signed,omitempty"`
 	Staged  string          `json:"staged,omitempty"` // verified binary, ready to install
+	// DevUpdate: the daemon was started with -allow-dev-update, so a
+	// running version that can't be placed among the releases may be
+	// replaced by one (UpgradeOrder).
+	DevUpdate bool `json:"dev_update,omitempty"`
 }
 
 // maxBinary bounds a release download.
@@ -56,14 +60,14 @@ func (d *Daemon) FetchRelease(checkOnly bool) (*ReleaseInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	info := &ReleaseInfo{Running: core.Version, Offered: m.Version, Signed: signed}
+	info := &ReleaseInfo{Running: core.Version, Offered: m.Version, Signed: signed, DevUpdate: d.cfg.AllowDevUpdate}
 	if checkOnly {
 		return info, nil
 	}
 	// Compare the manifest being staged, not the one an earlier check saw:
 	// the coordinator (or whoever answers for it) could offer a newer
 	// release to the check and an older signed one here.
-	if err := CheckUpgrade(core.Version, m.Version, true); err != nil {
+	if err := CheckUpgrade(core.Version, m.Version, true, d.cfg.AllowDevUpdate); err != nil {
 		return nil, err
 	}
 	f, ok := m.Find("subspace", runtime.GOOS, runtime.GOARCH)
@@ -104,11 +108,40 @@ func (d *Daemon) FetchRelease(checkOnly bool) (*ReleaseInfo, error) {
 	return info, nil
 }
 
+// UpgradeOrder places an offered release against the version that is
+// running: 1 if it is newer, 0 if it is the same, -1 if it is older.
+//
+// A running version that can't be placed among the releases ("dev", a bare
+// commit hash: release.ErrUnordered) is an error. It used to sort below
+// every release, so such a build took any signed release for an upgrade,
+// the oldest one too (finding #71). With devUpdate, which is the daemon's
+// -allow-dev-update flag, such a build counts as older than every release
+// instead: the operator said that replacing it is what is wanted. Nothing
+// else can't be placed: what is offered must be a release.
+func UpgradeOrder(running, offered string, devUpdate bool) (int, error) {
+	if _, err := release.ParseVersion(offered); err != nil {
+		return 0, fmt.Errorf("the offered version %q is not a release (vX.Y.Z): not updating", offered)
+	}
+	c, err := release.Order(offered, running)
+	switch {
+	case err == nil:
+		return c, nil
+	case devUpdate:
+		return 1, nil
+	}
+	return 0, fmt.Errorf("this build's version is %q, which can't be placed among the releases, so there is no telling whether %s is an upgrade: not updating. "+
+		"Install a release by hand, or start the daemon with -allow-dev-update to let a release replace this build (%w)", running, offered, release.ErrUnordered)
+}
+
 // CheckUpgrade refuses to install candidate over running if it is older
-// (never downgrade), or the same version unless allowSame (a forced
-// reinstall).
-func CheckUpgrade(running, candidate string, allowSame bool) error {
-	switch c := release.Compare(candidate, running); {
+// (never downgrade), the same version unless allowSame (a forced
+// reinstall), or if the two can't be ordered (UpgradeOrder, which says
+// what devUpdate allows).
+func CheckUpgrade(running, candidate string, allowSame, devUpdate bool) error {
+	c, err := UpgradeOrder(running, candidate, devUpdate)
+	switch {
+	case err != nil:
+		return err
 	case c < 0:
 		return fmt.Errorf("release %s is older than the running %s; not downgrading", candidate, running)
 	case c == 0 && !allowSame:

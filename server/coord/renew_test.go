@@ -504,7 +504,7 @@ func TestRenewAfterRestore(t *testing.T) {
 	w := setup(t)
 	clk := w.fakeClock()
 	mac, vps, pi, old := w.enroll("mac", "core"), w.enroll("vps", "cloud"), w.enroll("pi", "core"), w.enroll("old", "core")
-	backup, seq, err := w.c.Store.Backup()
+	backup, info, err := w.c.Store.Backup()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,7 +530,7 @@ func TestRenewAfterRestore(t *testing.T) {
 
 	// Without the stamp (a store restored before it existed): refused, as
 	// it always was.
-	bare := w.restoreFrom(backup, seq, false)
+	bare := w.restoreFrom(backup, info.Seq, false)
 	if _, code := bare.sync(mac, 0); code != http.StatusUnauthorized {
 		t.Fatalf("no restore on record: sync with a certificate the store doesn't know: %d, want 401", code)
 	}
@@ -538,7 +538,7 @@ func TestRenewAfterRestore(t *testing.T) {
 		t.Fatalf("no restore on record: renewal with a certificate the store doesn't know: %d, want 401", code)
 	}
 
-	r := w.restoreFrom(backup, seq, true)
+	r := w.restoreFrom(backup, info.Seq, true)
 	// The node that didn't renew notices nothing.
 	if _, code := r.sync(pi, 0); code != http.StatusOK {
 		t.Fatalf("a node whose certificate is the one in the backup: %d", code)

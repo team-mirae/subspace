@@ -60,6 +60,10 @@ var tableClasses = map[string]tableClass{
 	"session":    quiet,
 	"reglink":    quiet,
 	"relayusage": quiet, // shown by relay list
+
+	"tombstone": feedsMaps, // deleted nodes' keys in every relay's denylist
+	"renewal":   quiet,     // the chain a repeated renewal is answered with
+	"restore":   quiet,     // the stamp that lets renewals adopt newer certificates
 }
 
 func TestEveryTableIsClassified(t *testing.T) {

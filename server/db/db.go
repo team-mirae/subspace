@@ -578,7 +578,10 @@ func init() {
 	// renewal it never collected (node delete removes the row too).
 	Renewals = store.Define(s, &store.Table[RenewalRow]{
 		Name: "renewal",
-		ID:   func(r *RenewalRow) string { return r.NodeID },
+		// Read only when a node renews: no map, relay or gate configuration
+		// depends on it (the node row, written with it, is what they read).
+		Unwatched: true,
+		ID:        func(r *RenewalRow) string { return r.NodeID },
 		Validate: func(r *RenewalRow) error {
 			if r.From == "" || r.Serial == "" || len(r.Chain) == 0 {
 				return errors.New("a renewal needs both serials and the chain")
@@ -592,7 +595,10 @@ func init() {
 	})
 	Restores = store.Define(s, &store.Table[RestoreRow]{
 		Name: "restore",
-		ID:   func(r *RestoreRow) string { return r.ID },
+		// Read only when a node renews with a certificate the store doesn't
+		// know.
+		Unwatched: true,
+		ID:        func(r *RestoreRow) string { return r.ID },
 		Validate: func(r *RestoreRow) error {
 			if r.ID != RestoreID || r.At.IsZero() {
 				return fmt.Errorf("the restore row has id %q and a time", RestoreID)

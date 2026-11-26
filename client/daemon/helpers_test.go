@@ -432,7 +432,6 @@ type testSession struct {
 	dp   *fakeDP
 	ssh  *fakeSSH
 	hook *fakeHook
-	ctx  context.Context
 }
 
 func newTestSession(t *testing.T, d *Daemon) *testSession {
@@ -444,10 +443,9 @@ func newTestSession(t *testing.T, d *Daemon) *testSession {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	ts := &testSession{dp: newFakeDP(), ssh: newFakeSSH(), hook: newFakeHook(), ctx: ctx}
+	ts := &testSession{dp: newFakeDP(), ssh: newFakeSSH(), hook: newFakeHook()}
 	d.mu.Lock()
-	s := d.bareSession(ts.dp, static, cancel)
+	s := d.bareSession(ts.dp, static)
 	d.mu.Unlock()
 	s.ssh, s.dnsHook = ts.ssh, ts.hook
 	if s.pq, err = pq.New(static, netip.MustParseAddrPort("127.0.0.1:0"), s.installPSK, nil); err != nil {

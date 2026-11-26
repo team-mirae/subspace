@@ -109,6 +109,10 @@ type Daemon struct {
 	// caller (enter, leave).
 	callMu  sync.Mutex
 	callers [callerKinds]int
+
+	// gate is what zeropoint was last given, and the long-poll for what
+	// comes after it (GateConfig).
+	gate gateState
 }
 
 // restoreDNS undoes what an earlier daemon process left of the system's DNS
@@ -243,7 +247,10 @@ func listenSocket(path, group string) (net.Listener, error) {
 // ---- tunnel session ----
 
 type session struct {
-	d      *Daemon
+	d *Daemon
+	// ctx ends with the session (cancel): its loops and its calls to the
+	// coordinator end with it.
+	ctx    context.Context
 	cancel context.CancelFunc
 	dp     datapath.Datapath
 	pq     *pq.Manager
@@ -456,8 +463,9 @@ func (s *session) close() {
 // keys kept from the last run. Its parts (the PQ manager, the relays, the
 // sshd, the DNS hook, the control client) are the caller's to add. The
 // daemon's lock is held.
-func (d *Daemon) bareSession(dp datapath.Datapath, static *pqpsk.Static, cancel context.CancelFunc) *session {
-	return &session{d: d, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
+func (d *Daemon) bareSession(dp datapath.Datapath, static *pqpsk.Static) *session {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &session{d: d, ctx: ctx, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
 		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1),
 		kem: control.NewKEMKeys(d.st.KEMKeys)}
 }
@@ -482,8 +490,8 @@ func (d *Daemon) newSession() (*session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("datapath: %w", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s := d.bareSession(dp, static, cancel)
+	s := d.bareSession(dp, static)
+	ctx, cancel := s.ctx, s.cancel
 	// Under systemd (INVOCATION_ID is set for services), sshd runs as its
 	// own unit, outside this service's sandbox.
 	underSystemd := runtime.GOOS == "linux" && os.Getenv("INVOCATION_ID") != ""
@@ -1111,6 +1119,10 @@ func (d *Daemon) Logout() Status {
 	os.Remove(d.flowFile())
 	// A request still waiting for approval carries the keys discarded here.
 	d.cancelEnrollLocked()
+	// Whatever enrollment comes next may be with another coordinator.
+	d.gate.mu.Lock()
+	d.gate.held = nil
+	d.gate.mu.Unlock()
 	d.st.Reset()
 	d.st.Save()
 	return d.statusLocked()
@@ -1411,21 +1423,6 @@ func (s *session) hostCert(ctx context.Context, pub string) (resp *api.SSHHostRe
 		return err
 	})
 	return resp, err
-}
-
-// GateConfig fetches this gate node's routes for the local zeropoint.
-func (d *Daemon) GateConfig() (cfg *api.GateConfig, err error) {
-	s, err := d.session()
-	if err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	err = s.call(ctx, func(c *control.Client) (err error) {
-		cfg, err = c.GateConfig(ctx)
-		return err
-	})
-	return cfg, err
 }
 
 // setupRelays creates the relay manager, the path selector and, per

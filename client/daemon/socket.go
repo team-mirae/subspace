@@ -27,6 +27,12 @@ type Request struct {
 	// For "sshcert" and "sshhost".
 	SSH *api.SSHCertRequest `json:"ssh,omitempty"`
 	Key string              `json:"key,omitempty"`
+	// KnownVersion, for "gate" (v0.5.8): the version of the gate
+	// configuration the caller holds. With it the daemon may hold the call
+	// until the coordinator has another one, and answer Unchanged when it
+	// gives up waiting (Daemon.GateConfig). Without it the configuration is
+	// returned at once, as to every caller before v0.5.8.
+	KnownVersion uint64 `json:"known_version,omitempty"`
 }
 
 // Response carries the status after the command, or an error.
@@ -40,7 +46,10 @@ type Response struct {
 	SSH     *api.SSHCertResponse `json:"ssh,omitempty"`
 	SSHHost *api.SSHHostResponse `json:"ssh_host,omitempty"`
 	Gate    *api.GateConfig      `json:"gate,omitempty"`
-	Release *ReleaseInfo         `json:"release,omitempty"`
+	// Unchanged answers a "gate" that named a version: the configuration
+	// is still that one, and Gate is left out.
+	Unchanged bool         `json:"unchanged,omitempty"`
+	Release   *ReleaseInfo `json:"release,omitempty"`
 }
 
 // Who may run what. The CLI socket is open to root and to the members of
@@ -214,8 +223,11 @@ func (d *Daemon) serveConn(c net.Conn, gateOnly bool) {
 	if err := authorize(req, privileged, d.enrolled(), gateOnly); err != nil {
 		resp.Error = err.Error()
 	} else {
-		if req.Cmd == "release" {
+		switch {
+		case req.Cmd == "release":
 			c.SetDeadline(time.Now().Add(LongCallTimeout))
+		case req.Cmd == "gate" && req.KnownVersion != 0:
+			c.SetDeadline(time.Now().Add(gateCallWait)) // it may be held for a change
 		}
 		resp = d.handle(req)
 	}
@@ -266,7 +278,7 @@ func (d *Daemon) handle(req Request) Response {
 			resp.SSH, err = d.SSHCert(*req.SSH)
 		}
 	case "gate":
-		resp.Gate, err = d.GateConfig()
+		resp.Gate, resp.Unchanged, err = d.GateConfig(req.KnownVersion)
 	case "release": // Name "check": manifest only; otherwise also stage the binary
 		resp.Release, err = d.FetchRelease(req.Name == "check")
 	case "reexec":

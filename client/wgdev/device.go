@@ -126,6 +126,10 @@ type Device struct {
 	// rest, longest prefix first.
 	hosts map[netip.Addr]*peer
 	nets  []route
+	// configured: SetPeers was called. Before that the device knows of no
+	// peer because nobody told it yet, which is not the same as there
+	// being none (see unreachable).
+	configured atomic.Bool
 
 	idxMu   sync.RWMutex
 	byIndex map[uint32]*peer
@@ -382,6 +386,7 @@ func (d *Device) SetPeers(cfgs []PeerConfig) {
 	}
 	slices.SortStableFunc(nets, func(a, b route) int { return b.prefix.Bits() - a.prefix.Bits() })
 	d.hosts, d.nets = hosts, nets
+	d.configured.Store(true)
 	for k, p := range d.peers {
 		if !keep[k] {
 			p.mu.Lock()
@@ -592,7 +597,8 @@ func (d *Device) readTUN() {
 		}
 		p := d.route(dst)
 		if p == nil {
-			continue // no peer for this destination
+			d.unreachable(pkt, w) // no peer for this destination
+			continue
 		}
 		if d.opt.Filter != nil {
 			d.opt.Filter(p.key, pkt, false)

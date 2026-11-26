@@ -470,6 +470,8 @@ func cmdRestore(args []string) error {
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
 	data := fs.String("data", defaultData, "store directory (must be empty or absent)")
 	envPath := fs.String("env", defaultEnv, "host .env file (for the KEK path)")
+	newerThan := fs.String("newer-than", "", "refuse a backup older than this reference: the name of the newest backup you know of (hyperspace-<time>-seq<N>.ssbk), a time (RFC 3339 or YYYY-MM-DD), or seq:N")
+	allowOlder := fs.Bool("allow-older", false, "with -newer-than: restore the backup although it is older than the reference")
 	var file string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		file, args = args[0], args[1:]
@@ -479,7 +481,7 @@ func cmdRestore(args []string) error {
 		file = fs.Arg(0)
 	}
 	if file == "" {
-		return errors.New("usage: hyperspace restore <backup-file> [-data DIR]")
+		return errors.New("usage: hyperspace restore <backup-file> [-data DIR] [-newer-than REF [-allow-older]]")
 	}
 	env, err := hostenv.Load(*envPath)
 	if err != nil {
@@ -493,7 +495,7 @@ func cmdRestore(args []string) error {
 	if err != nil {
 		return err
 	}
-	plain, err := kek.OpenBackup(blob)
+	plain, _, err := openBackup(kek, blob, *newerThan, *allowOlder, os.Stdout)
 	if err != nil {
 		return err
 	}

@@ -200,7 +200,12 @@ dx c1 ping -c1 -W1 10.77.4.11 >/dev/null 2>&1 && fail "c1 reaches lanC2 directly
 echo "ok  NATs in place (LANs isolated from each other, coordinator reachable)"
 
 # path NODE PEER: direct | punched | relay:NAME | none (from subspace peers).
-path() { st $1 | jq -r --arg p "$2" '.peers[]? | select(.name == $p) | .path + (if .path == "relay" and .relay then ":" + .relay else "" end)'; }
+# The peer is found by its mesh address: one the node may not open
+# connections to (b1's core peers) comes without a name.
+path() {
+	eval "pip=\$ip_$2"
+	st $1 | jq -r --arg ip "$pip" '.peers[]? | select(.mesh_ip == $ip) | .path + (if .path == "relay" and .relay then ":" + .relay else "" end)'
+}
 ping_ok() { dx $1 ping -c 1 -W 2 $2 >/dev/null 2>&1; }
 wait_ping() { for _ in $(seq ${3:-60}); do ping_ok $1 $2 && return 0; sleep 0.5; done; return 1; }
 # wait_path NODE PEER REGEX [TRIES]: keep traffic flowing, wait for the path.

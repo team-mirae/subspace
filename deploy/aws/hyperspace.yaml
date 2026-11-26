@@ -700,12 +700,102 @@ Resources:
             Resource: !Ref AlertTopic
             Condition:
               StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+          # CloudWatch alarms of this account and region (the ones below, and the relay
+          # stack's when it is given this topic). Without this statement an alarm's action
+          # fails and the alarm only changes colour in the console. Updates in place.
+          - Sid: CloudWatchAlarmsPublish
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*" }
           - Sid: DenyInsecureTransport
             Effect: Deny
             Principal: "*"
             Action: sns:Publish
             Resource: !Ref AlertTopic
             Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  # Where an alert goes that EventBridge could not hand to the topic: every rule target
+  # below names this queue as its dead-letter queue. Two things end up here. An event whose
+  # rewritten text came out broken (the targets insert fields such as the caller's ARN
+  # unescaped, and an IAM path may hold a quote or a backslash): without the queue that
+  # alert was simply lost, by the very caller it was about. And any event from a time when
+  # the topic refused or was gone. The queue holds the original event for 14 days;
+  # AlertUndelivered says that something is in it.
+  #
+  # New resources: creating them changes nothing that exists. Adding DeadLetterConfig to
+  # the rules updates each rule in place (and sends one AlertRuleTamper email per rule).
+  # Untested against the account: whether a broken rewrite really arrives here (the
+  # documented error code is INVALID_JSON) has to be tried once, see docs/deploy-aws.md.
+  AlertDeadLetters:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  AlertDeadLettersPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref AlertDeadLetters]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AlertRulesDeadLetters
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt AlertDeadLetters.Arn
+            Condition:
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${AWS::StackName}-Alert*" }
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "sqs:*"
+            Resource: !GetAtt AlertDeadLetters.Arn
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  AlertUndelivered:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        hyperspace - an alert could not be delivered and is waiting in the dead-letter queue.
+        Read it (aws sqs receive-message --queue-url <AlertDeadLettersUrl output>
+        --message-attribute-names All): the body is the event, ERROR_CODE says why it was not
+        delivered. Then purge the queue, or this alarm stays on and says nothing new.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt AlertDeadLetters.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  # Unlimited CPU credits mean the coordinator is never throttled, and that sustained load
+  # is billed: surplus credits beyond what the instance earns in a day are charged. This is
+  # the metric that says the charging has started (a new resource; nothing existing changes).
+  SurplusCreditsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        hyperspace - the coordinator is being charged for surplus CPU credits: it has run
+        above its baseline for long enough to use up a day's worth. Find what is busy
+        (a flood of node or page requests, a stuck job) before it adds up.
+      Namespace: AWS/EC2
+      MetricName: CPUSurplusCreditsCharged
+      Dimensions: [{ Name: InstanceId, Value: !Ref Instance }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
 
   # Every rule below matches "AWS API Call via CloudTrail" events and publishes to AlertTopic.
   #
@@ -724,8 +814,14 @@ Resources:
   # Each target rewrites the event into a few readable lines (InputTransformer): what was
   # called, on what, by whom, MFA or not, from where, when, the error code. Only structured
   # fields are used: EventBridge doesn't escape what it inserts, so free text (errorMessage,
-  # userAgent) could break the message, and a broken message is an alert that never
-  # arrives. The full record is in CloudTrail under the event id. Missing fields stay empty.
+  # userAgent) could break the message. A structured field can too (an IAM path may hold a
+  # quote), so every target has a dead-letter queue: an event that couldn't be delivered,
+  # for that or any other reason, waits there and sets off AlertUndelivered. Delivery is
+  # retried for an hour at most before that. The full record is in CloudTrail under the
+  # event id. Missing fields stay empty; a list is inserted without its quotes.
+  #
+  # Everything that changes in these rules updates in place (a pattern, a description, a
+  # target), and each rule that changes sends one AlertRuleTamper email during the update.
   AlertInstanceConnect:
     Type: AWS::Events::Rule
     Properties:
@@ -739,6 +835,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceId, b: $.detail.requestParameters.instanceOSUser }
             InputTemplate: |
@@ -788,6 +886,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.secretId }
             InputTemplate: |
@@ -829,6 +929,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.bucketName, b: $.detail.requestParameters.key, c: $.detail.requestParameters.x-amz-copy-source }
             InputTemplate: |
@@ -867,6 +969,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.bucketName, b: $.detail.requestParameters.key, c: $.detail.requestParameters.versionId }
             InputTemplate: |
@@ -907,6 +1011,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.bucketName }
             InputTemplate: |
@@ -949,6 +1055,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.keyId }
             InputTemplate: |
@@ -1005,6 +1113,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceId, b: $.detail.requestParameters.volumeId, c: $.detail.requestParameters.allocationId, d: $.detail.requestParameters.instancesSet.items }
             InputTemplate: |
@@ -1060,6 +1170,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceIds, b: $.detail.requestParameters.target, c: $.detail.requestParameters.documentName, d: $.detail.requestParameters.settingId }
             InputTemplate: |
@@ -1088,6 +1200,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.name }
             InputTemplate: |
@@ -1122,6 +1236,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.name, b: $.detail.requestParameters.rule }
             InputTemplate: |
@@ -1145,7 +1261,7 @@ Resources:
           silences this alert with the rest. Keep a second subscription to be told. An
           unsubscribe through the link in an alert email is not an API call anyone signed,
           so it never shows up here: confirm subscriptions so that the link doesn't work
-          (docs/deploy-aws.md). A data
+          (docs/deploy-aws.md), and miss the daily AlertAlive message when it stops. A data
           protection policy can drop or mask messages, which silences alerts as well; it
           names the topic as resourceArn.
     Properties:
@@ -1167,6 +1283,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.topicArn, b: $.detail.requestParameters.subscriptionArn, c: $.detail.requestParameters.resourceArn }
             InputTemplate: |
@@ -1201,6 +1319,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.roleName, b: $.detail.requestParameters.userName, c: $.detail.requestParameters.policyArn }
             InputTemplate: |
@@ -1215,7 +1335,44 @@ Resources:
               "Event: <id> (CloudTrail event ID)"
               "Rule:  <aws.events.rule-name>"
 
+  AlertAlive:
+    Type: AWS::Events::Rule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          A quiet day and a broken alert path look the same. Above all, an email subscription
+          confirmed by clicking the link can be removed by anyone who sees one alert (every
+          email carries an unsubscribe link, and a mail scanner that follows links is
+          enough), and SNS records nothing when that happens. This message comes once a day
+          through the same rule engine, topic and subscription as the alerts: the day it
+          doesn't come, something on that path is gone. A new rule on a schedule: creating it
+          changes nothing that exists. Its name starts with the stack's "-Alert" prefix, so
+          AlertRuleTamper reports changes to it like to the others.
+    Properties:
+      Description: hyperspace - daily message that proves alerts still arrive (00:00 UTC)
+      State: ENABLED
+      ScheduleExpression: "cron(0 0 * * ? *)"
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { time: $.time }
+            InputTemplate: |
+              "hyperspace alerts alive: the daily test of the alert path (rule, topic, subscription)"
+              "Nothing happened; this message is the point. If a day passes without it, alerts are not reaching you either."
+              "Check the topic's subscriptions first (docs/deploy-aws.md, section 1)."
+              "Sent:  <time>"
+              "Rule:  <aws.events.rule-name>"
+
 Outputs:
+  AlertTopicArn:
+    Description: The alert topic (the relay stack's AlarmTopicArn parameter).
+    Value: !Ref AlertTopic
+  AlertDeadLettersUrl:
+    Description: Queue of alerts that could not be delivered (aws sqs receive-message --queue-url ...).
+    Value: !Ref AlertDeadLetters
   EipAllocation:
     Description: The Elastic IP control_host points at (allocated outside the stack).
     Value: !Ref EipAllocationId

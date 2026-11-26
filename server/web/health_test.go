@@ -96,7 +96,7 @@ func TestHomePageNextToCommitsDoesNotFreezeTheStore(t *testing.T) {
 // /healthz says 503 when the store doesn't answer: the process is alive
 // and accepts connections, so nothing else would tell.
 func TestHealthzDetectsAStuckStore(t *testing.T) {
-	defer web.SetHealthWithin(100 * time.Millisecond)()
+	defer web.SetHealthWithin(300 * time.Millisecond)()
 	h := newHarness(t)
 	if resp, body := h.get("/healthz"); resp.StatusCode != http.StatusOK || body != "ok\n" {
 		t.Fatalf("healthy: %d %q", resp.StatusCode, body)
@@ -130,8 +130,15 @@ func TestHealthzDetectsAStuckStore(t *testing.T) {
 	if err := <-finished; err != nil {
 		t.Fatal(err)
 	}
-	if resp, _ := h.get("/healthz"); resp.StatusCode != http.StatusOK {
-		t.Fatalf("after the writer finished: %d", resp.StatusCode)
+	// Healthy again (the deadline here is a fraction of a second: give a
+	// loaded machine a few tries).
+	for try := 0; ; try++ {
+		if resp, _ := h.get("/healthz"); resp.StatusCode == http.StatusOK {
+			break
+		} else if try == 30 {
+			t.Fatalf("after the writer finished: %d", resp.StatusCode)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 

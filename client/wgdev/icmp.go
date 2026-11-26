@@ -62,7 +62,28 @@ func answerable(pkt []byte) bool {
 		if src[0] == 0xff || dst[0] == 0xff || [16]byte(src) == [16]byte{} {
 			return false // multicast, unspecified
 		}
-		return pkt[6] != protoICMPv6 || pkt[40] == 128
+		// What the packet carries may come after extension headers: an
+		// ICMPv6 error is one behind them too, and of a fragment other
+		// than the first there is no telling what it is.
+		next, off := pkt[6], 40
+		for range 8 {
+			if len(pkt) < off+8 {
+				return false
+			}
+			switch next {
+			case 0, 43, 60: // hop-by-hop options, routing, destination options
+				next, off = pkt[off], off+8+int(pkt[off+1])*8
+			case 51: // authentication
+				next, off = pkt[off], off+8+int(pkt[off+1])*4
+			case 44: // fragment
+				if binary.BigEndian.Uint16(pkt[off+2:])&0xfff8 != 0 {
+					return false
+				}
+				next, off = pkt[off], off+8
+			default:
+				return next != protoICMPv6 || pkt[off] == 128
+			}
+		}
 	}
 	return false
 }

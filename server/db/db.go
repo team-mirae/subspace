@@ -266,10 +266,15 @@ func init() {
 		Check: checkUser,
 	})
 
+	// Credentials, sessions and registration links feed no network map and
+	// no relay or gate configuration: they are Unwatched, so a sign-in or a
+	// renamed key doesn't make every waiting node rebuild its map (findings
+	// #43, #104). Every table is classified in TestEveryTableIsClassified.
 	Credentials = store.Define(s, &store.Table[model.Credential]{
-		Name:     "credential",
-		ID:       func(c *model.Credential) string { return c.ID },
-		Validate: (*model.Credential).Validate,
+		Name:      "credential",
+		Unwatched: true,
+		ID:        func(c *model.Credential) string { return c.ID },
+		Validate:  (*model.Credential).Validate,
 		Unique: []store.Unique[model.Credential]{{
 			Name: "rp_id+credential_id",
 			Key: func(c *model.Credential) (string, bool) {
@@ -295,9 +300,10 @@ func init() {
 	})
 
 	Sessions = store.Define(s, &store.Table[model.Session]{
-		Name:     "session",
-		ID:       func(x *model.Session) string { return x.ID },
-		Validate: (*model.Session).Validate,
+		Name:      "session",
+		Unwatched: true,
+		ID:        func(x *model.Session) string { return x.ID },
+		Validate:  (*model.Session).Validate,
 		Refs: []store.Ref[model.Session]{
 			{Name: "user", Table: "user", IDs: func(x *model.Session) []string { return one(x.UserID) }},
 			{Name: "credential", Table: "credential", IDs: func(x *model.Session) []string { return one(x.CredentialID) }},
@@ -360,8 +366,9 @@ func init() {
 	})
 
 	RegLinks = store.Define(s, &store.Table[RegistrationLink]{
-		Name: "reglink",
-		ID:   func(l *RegistrationLink) string { return l.ID },
+		Name:      "reglink",
+		Unwatched: true,
+		ID:        func(l *RegistrationLink) string { return l.ID },
 		Validate: func(l *RegistrationLink) error {
 			if len(l.ID) != 64 || !l.ExpiresAt.After(l.CreatedAt) {
 				return errors.New("registration link needs a token hash and a future expiry")
@@ -477,9 +484,11 @@ func init() {
 
 	// Usage reports outlive nothing important; no foreign keys, so deleting
 	// a relay's node never trips over them (node delete removes them too).
+	// Unwatched: a report is shown by relay list and feeds no map.
 	RelayUsage = store.Define(s, &store.Table[RelayUsageRow]{
-		Name: "relayusage",
-		ID:   func(u *RelayUsageRow) string { return u.NodeID },
+		Name:      "relayusage",
+		Unwatched: true,
+		ID:        func(u *RelayUsageRow) string { return u.NodeID },
 	})
 	RetiredCerts = store.Define(s, &store.Table[RetiredCertRow]{
 		Name: "retiredcerts",

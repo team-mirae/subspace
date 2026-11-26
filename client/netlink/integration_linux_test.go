@@ -1095,3 +1095,44 @@ func TestIntegrationNFTablesCutAndGuard(t *testing.T) {
 	}
 	t.Logf("table after the cuts:\n%s", out)
 }
+
+// The ruleset generation moves by exactly one with each commit, ours or
+// anyone else's, and not otherwise: the kernel datapath relies on it to
+// skip re-applying a table that is still as it left it.
+func TestIntegrationGeneration(t *testing.T) {
+	c := needRoot(t)
+	shQuiet("nft", "delete", "table", "inet", testTable)
+	t.Cleanup(func() { shQuiet("nft", "delete", "table", "inet", testTable) })
+	shQuiet("nft", "delete", "table", "inet", "nl_gen")
+	t.Cleanup(func() { shQuiet("nft", "delete", "table", "inet", "nl_gen") })
+	gen := func() uint32 {
+		t.Helper()
+		g, err := c.Generation()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	g0 := gen()
+	if g := gen(); g != g0 {
+		t.Fatalf("generation moved without a commit: %d -> %d", g0, g)
+	}
+	if err := c.ApplyTable(testTable, testSpec(testIf)); err != nil {
+		t.Fatal(err)
+	}
+	g1 := gen()
+	if g1 != g0+1 {
+		t.Fatalf("one ApplyTable moved the generation from %d to %d", g0, g1)
+	}
+	// Another program's commit, to another table.
+	sh(t, "nft", "add", "table", "inet", "nl_gen")
+	g2 := gen()
+	if g2 == g1 {
+		t.Fatal("generation unchanged after another program's commit")
+	}
+	// A flush by someone else is seen the same way.
+	sh(t, "nft", "delete", "table", "inet", testTable)
+	if g := gen(); g == g2 {
+		t.Fatal("generation unchanged after our table was deleted")
+	}
+}

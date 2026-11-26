@@ -5,6 +5,7 @@ package netlink
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -812,6 +813,49 @@ func (c *Client) DeleteTable(name string) error {
 	b.addTable()
 	b.delTable()
 	return c.nftBatch(b.rs)
+}
+
+// NFT_MSG_NEWGEN and its generation attribute (the reply to nftMsgGetGen).
+const (
+	nftMsgNewGen = 15
+	nftaGenID    = 1
+)
+
+// Generation returns the generation of the nf_tables ruleset in this
+// network namespace: a number the kernel moves on by one with every
+// committed transaction, on any table, by anyone. Two equal readings mean
+// nothing changed in between, so a caller that remembers the generation its
+// own ApplyTable produced can tell later, with one small request, that its
+// table is still there as it left it (and must apply again if not: a
+// flushed ruleset has no policy at all).
+func (c *Client) Generation() (uint32, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.sock(protoNetfilter)
+	if err != nil {
+		return 0, err
+	}
+	ms, err := s.do(getGenRequest())
+	if err != nil {
+		return 0, err
+	}
+	return parseGeneration(ms)
+}
+
+func parseGeneration(ms []message) (uint32, error) {
+	for _, m := range ms {
+		if m.typ != nfnlSubsysNFTables<<8|nftMsgNewGen || len(m.data) < nfgenHdrLen {
+			continue
+		}
+		am, err := attrMap(m.data[nfgenHdrLen:])
+		if err != nil {
+			return 0, err
+		}
+		if v := am[nftaGenID]; len(v) == 4 {
+			return binary.BigEndian.Uint32(v), nil
+		}
+	}
+	return 0, errors.New("netlink: the kernel's reply carries no ruleset generation")
 }
 
 // Tables lists the names of the inet tables.

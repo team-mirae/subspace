@@ -149,9 +149,13 @@ type kernel struct {
 	// configured holds the peers this process has configured and not yet
 	// seen removed (pmu). Peers that left are removed from it as well as
 	// from what the device reports, so a device that can't be read doesn't
-	// leave them configured (finding #112).
+	// leave them configured (finding #112). peers are the current peers as
+	// they were last set, each with the pre-shared key it has now: what a
+	// peer is configured from again when its sessions are dropped
+	// (DropSessions).
 	pmu        sync.Mutex
 	configured map[netlink.Key]bool
+	peers      map[netlink.Key]Peer
 
 	// The inbound policy's inputs (fmu): rules, the node's own address,
 	// and every source prefix ever configured for a peer in this session
@@ -268,9 +272,11 @@ func (k *kernel) SetPeers(peers []Peer) error {
 	cfg := netlink.DeviceConfig{}
 	var want []netip.Prefix
 	keep := map[netlink.Key]bool{}
+	k.peers = make(map[netlink.Key]Peer, len(peers))
 	for _, p := range peers {
 		key := netlink.Key(p.PublicKey)
 		keep[key] = true
+		k.peers[key] = p
 		psk := netlink.Key(p.PSK)
 		ka := p.Keepalive
 		pc := netlink.PeerConfig{PublicKey: key, PresharedKey: &psk, PersistentKeepalive: &ka,
@@ -356,8 +362,56 @@ func (k *kernel) FailedRoutes() []*RouteError { return k.routes.failures() }
 // SetPSK updates only this peer's PSK; the kernel uses it from the next
 // handshake (at most RekeyAfterTime later while traffic flows).
 func (k *kernel) SetPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, _ bool) error {
+	k.pmu.Lock()
+	defer k.pmu.Unlock()
+	if p, ok := k.peers[netlink.Key(peer)]; ok {
+		p.PSK = psk
+		k.peers[netlink.Key(peer)] = p
+	}
 	return k.nl.SetPresharedKey(k.name, netlink.Key(peer), netlink.Key(psk))
 }
+
+// DropSessions ends the kernel's sessions with a peer. WireGuard's netlink
+// interface has no call for that, so the peer is removed, which discards
+// its sessions, and configured again as it was: its allowed IPs, its
+// keepalive, the pre-shared key it has now and the endpoint the kernel was
+// sending to (it may have roamed there). Its counters start over.
+func (k *kernel) DropSessions(peer wireguard.PublicKey) error {
+	k.pmu.Lock()
+	defer k.pmu.Unlock()
+	key := netlink.Key(peer)
+	p, ok := k.peers[key]
+	if !ok {
+		return nil
+	}
+	ep := p.Endpoint
+	if d, err := k.nl.Device(k.name); err == nil {
+		for _, kp := range d.Peers {
+			if kp.PublicKey == key && kp.Endpoint.IsValid() {
+				ep = kp.Endpoint
+			}
+		}
+	}
+	if err := k.nl.ConfigureDevice(k.name, netlink.DeviceConfig{Peers: []netlink.PeerConfig{{PublicKey: key, Remove: true}}}); err != nil {
+		return fmt.Errorf("removing peer %s to end its sessions: %w", peer, err)
+	}
+	psk, ka := netlink.Key(p.PSK), p.Keepalive
+	pc := netlink.PeerConfig{PublicKey: key, PresharedKey: &psk, PersistentKeepalive: &ka, ReplaceAllowedIPs: true, AllowedIPs: p.AllowedIPs}
+	if ep.IsValid() && ep.Addr().Zone() == "" && !ep.Addr().IsUnspecified() {
+		pc.Endpoint = ep
+	}
+	if err := k.nl.ConfigureDevice(k.name, netlink.DeviceConfig{Peers: []netlink.PeerConfig{pc}}); err != nil {
+		// Gone from the device, and still a peer: the next SetPeers
+		// configures it (the caller applies its map again on an error).
+		delete(k.configured, key)
+		return fmt.Errorf("configuring peer %s again after ending its sessions: %w", peer, err)
+	}
+	return nil
+}
+
+// DropStaleSessions: the kernel ends its sessions by its own clock, which
+// counts the time asleep.
+func (k *kernel) DropStaleSessions() int { return 0 }
 
 // SetInbound replaces the nftables policy and, if the rules changed or a
 // peer source is new to this process (SetPeers), cuts the connections

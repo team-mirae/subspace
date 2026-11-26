@@ -61,7 +61,11 @@ func cmdPing(args []string) error {
 	if p.Endpoint != "" {
 		path += " " + p.Endpoint
 	}
-	fmt.Fprintf(os.Stderr, "%s (%s) via %s, handshake %s\n", p.FQDN, p.MeshIP, path, ago(p.LastHandshake))
+	who := p.FQDN
+	if who == "" {
+		who = p.Name // a peer the map gives no name for: its mesh address
+	}
+	fmt.Fprintf(os.Stderr, "%s (%s) via %s, handshake %s\n", who, p.MeshIP, path, ago(p.LastHandshake))
 	if !p.MayOpen {
 		// The filter passes echo requests only from sources with an inbound rule.
 		fmt.Fprintf(os.Stderr, "note: %s accepts no connections from this node, so it drops echo requests; the tunnel may still be fine\n", p.Name)

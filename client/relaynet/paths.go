@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/team-mirae/subspace/core/relayproto"
@@ -57,6 +58,13 @@ const (
 	quietProven = wireguard.KeepaliveTimeout + 2*wireguard.RekeyTimeout
 	quietOther  = wireguard.KeepaliveTimeout + answerWait
 )
+
+// AnswerWait is how long Evaluate gives a handshake message to be answered
+// before the endpoint it went to counts as tried (answerWait). A caller
+// that calls Evaluate when something happens, not every second, calls it
+// this long after a handshake was begun: an endpoint that didn't answer is
+// then passed over before the datapath's retry.
+const AnswerWait = answerWait
 
 // probeSteps are the waits between rounds of punch probes to a relayed
 // peer that answers none: every 30 s at first, every 5 minutes in the end
@@ -148,6 +156,13 @@ type Paths struct {
 	info    map[Key]PeerInfo
 	traffic bool // the datapath reports traffic (see PeerStats)
 	punches bool // a Sock sends and answers punch probes for these peers
+	// held are the direct addresses that relayed datagrams were given as
+	// their source (DeliverFrom), each with the peer it was given for and
+	// until when it counts as that peer's alone (PunchHeld). heldUntil is
+	// the latest of those times in Unix nanoseconds, read without the lock:
+	// most of the time there is none.
+	held      map[netip.AddrPort]heldAddr
+	heldUntil atomic.Int64
 
 	tmu sync.Mutex // direct sends the Sock saw (separate: taken per packet)
 	dtx map[netip.AddrPort]time.Time
@@ -825,6 +840,23 @@ func (p *Paths) start(k Key, pp *pathPeer, relayEP netip.AddrPort, now time.Time
 	return relayEP, false
 }
 
+// Trying reports whether some peer's endpoint is a direct address on trial
+// (see start): its working path is a relay, and it rests on a direct
+// candidate until its next packets show whether that one answers. A caller
+// that calls Evaluate less often while nothing is going on must not while
+// this is so: packets sent there and not answered go back to the relay
+// within answerWait only if Evaluate is there to see them go out.
+func (p *Paths) Trying() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, pp := range p.peers {
+		if pp.trial {
+			return true
+		}
+	}
+	return false
+}
+
 // planFor lists the endpoints of an attempt that just had its first
 // endpoint fail, in the order they get their tries; it starts with that
 // endpoint, and the attempt goes round until something answers or the
@@ -973,17 +1005,85 @@ func (p *Paths) keys() ([]Key, uint64) {
 // after the switch: once the peer has moved too, nothing comes through the
 // relay, and if the direct path breaks, roaming back to the relay heals it.
 func (p *Paths) DeliverFrom(peer Key) netip.AddrPort {
+	now := time.Now()
 	p.mu.Lock()
 	pp := p.peers[peer]
 	var ep netip.AddrPort
-	if pp != nil && pp.mode == ModePunched && time.Since(pp.since) < punchHold && pp.endpoint.IsValid() && !IsVirtual(pp.endpoint) {
+	if pp != nil && pp.mode == ModePunched && now.Sub(pp.since) < punchHold && pp.endpoint.IsValid() && !IsVirtual(pp.endpoint) {
 		ep = pp.endpoint
+		p.holdLocked(peer, ep, now)
 	}
 	p.mu.Unlock()
 	if ep.IsValid() {
 		return ep
 	}
 	return p.Virtual(peer, VirtualWGPort)
+}
+
+// heldAddr is a direct address that relayed datagrams of a peer were given
+// as their source.
+type heldAddr struct {
+	peer  Key
+	until time.Time
+}
+
+// holdLocked notes that a relayed datagram of peer is given addr as its
+// source now. p.mu is held.
+func (p *Paths) holdLocked(peer Key, addr netip.AddrPort, now time.Time) {
+	until := now.Add(punchHold)
+	// (This runs per relayed datagram: written when it says something new.)
+	if h, ok := p.held[addr]; ok && h.peer == peer && until.Sub(h.until) < time.Second {
+		return
+	}
+	if p.held == nil {
+		p.held = map[netip.AddrPort]heldAddr{}
+	}
+	for a, h := range p.held {
+		if !now.Before(h.until) {
+			delete(p.held, a)
+		}
+	}
+	p.held[addr] = heldAddr{peer, until}
+	if ns := until.UnixNano(); ns > p.heldUntil.Load() {
+		p.heldUntil.Store(ns)
+	}
+}
+
+// PunchHeld returns the peer that a direct address is held for: one that
+// relayed datagrams of that peer were given as their source (DeliverFrom),
+// until punchHold after the last of them.
+//
+// A datagram from a peer's virtual address came through a relay, which
+// names its sender, and whoever takes datagrams by their source (the
+// WireGuard device) takes one from a virtual address for the peer it
+// stands for only (PeerOf): a relay must not be able to move one peer's
+// endpoint to another's address by delivering the first one's packets
+// under the second one's name. A datagram relabelled by DeliverFrom has a
+// real address for its source and came through a relay all the same, so
+// that address needs the same rule while it is used so: taken for the peer
+// PunchHeld names, and for no other (finding #57). The peer's own direct
+// packets come from there too, so nothing of its is refused.
+//
+// It is called per packet: while no address is held, which is nearly
+// always, it takes no lock.
+func (p *Paths) PunchHeld(addr netip.AddrPort) (Key, bool) {
+	if p == nil {
+		return Key{}, false
+	}
+	now := time.Now()
+	if now.UnixNano() >= p.heldUntil.Load() {
+		return Key{}, false
+	}
+	addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	h, ok := p.held[addr]
+	if !ok || !now.Before(h.until) {
+		return Key{}, false
+	}
+	// (Also when the peer has left meanwhile: what was relabelled for it may
+	// still be on its way to the device, and is then nobody's.)
+	return h.peer, true
 }
 
 // Confirmed records a punch-confirmed direct address for peer.

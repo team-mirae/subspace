@@ -373,12 +373,18 @@ publish() { # version binary-file
 (cd "$root" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "$relflag -X github.com/team-mirae/subspace/core.Version=v9.0.1" -o "$work/subspace-v9.0.1" ./client/cmd/subspace)
 publish v9.0.1 "$work/subspace-v9.0.1"
 docker exec ss$rid-n1 sh -c 'cp /w/subspace /usr/local/bin/subspace-n1' >/dev/null
-docker exec ss$rid-n1 /w/subspace update -socket /tmp/ss.sock --check | sed 's/^/  n1: /'
+# This build's version is "dev", which no release can be compared with: a
+# daemon refuses to update from it (finding #71) unless it was started with
+# -allow-dev-update.
+out=$(docker exec ss$rid-n1 /w/subspace update -socket /tmp/ss.sock --check 2>&1) && fail "a dev build without -allow-dev-update took a release for an update: $out"
+echo "$out" | grep -q 'allow-dev-update' || fail "update --check on a dev build: $out"
+echo "ok  a dev build doesn't take a release for an update unless its daemon allows it"
 # Restart n1's daemon from its own copy first, so the update replaces that.
 # ([/] keeps pkill from matching this shell's own command line.)
 docker exec ss$rid-n1 sh -c 'pkill -f "while :; do [/]w/subspace daemon"; pkill -f "[/]w/subspace daemon"; sleep 1' || true
-docker exec -d ss$rid-n1 sh -c "while :; do /usr/local/bin/subspace-n1 daemon -socket /tmp/ss.sock -state /var/lib/ss -v >>/tmp/daemon.log 2>&1; sleep 0.5; done"
+docker exec -d ss$rid-n1 sh -c "while :; do /usr/local/bin/subspace-n1 daemon -socket /tmp/ss.sock -state /var/lib/ss -v -allow-dev-update >>/tmp/daemon.log 2>&1; sleep 0.5; done"
 for _ in $(seq 40); do docker exec ss$rid-n1 /w/subspace status -socket /tmp/ss.sock 2>/dev/null | grep -q 'live session' && break; sleep 0.25; done
+docker exec ss$rid-n1 /w/subspace update -socket /tmp/ss.sock --check | sed 's/^/  n1: /'
 out=$(docker exec ss$rid-n1 /usr/local/bin/subspace-n1 update -socket /tmp/ss.sock 2>&1) || fail "update: $out"
 echo "$out" | sed 's/^/  n1: /'
 docker exec ss$rid-n1 /usr/local/bin/subspace-n1 version | grep -q v9.0.1 || fail "binary not replaced"

@@ -41,7 +41,13 @@ func cmdUpdate(args []string) error {
 	}
 	// Version strings from the daemon and the coordinator are printed below.
 	running, offered := clean(r.Release.Running), clean(r.Release.Offered)
-	cmp := release.Compare(offered, running)
+	// A running version that can't be placed among the releases is no
+	// reason to take whatever is offered for an upgrade (finding #71): the
+	// update is refused, unless the daemon was started to allow it.
+	cmp, err := daemon.UpgradeOrder(running, offered, r.Release.DevUpdate)
+	if err != nil {
+		return err
+	}
 	switch {
 	case *check && cmp > 0:
 		fmt.Printf("update available: %s -> %s (sudo subspace update)\n", running, offered)
@@ -86,7 +92,7 @@ func cmdUpdate(args []string) error {
 	}
 	// The no-downgrade check above saw the first fetch's manifest; this is
 	// the one being installed, and it may differ.
-	if err := daemon.CheckUpgrade(running, m.Version, *force); err != nil {
+	if err := daemon.CheckUpgrade(running, m.Version, *force, r.Release.DevUpdate); err != nil {
 		os.Remove(r.Release.Staged)
 		return err
 	}

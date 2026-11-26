@@ -3,9 +3,9 @@
 package daemon
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"time"
@@ -20,11 +20,19 @@ type Request struct {
 	CAFile  string `json:"ca_file,omitempty"`
 	Tranche string `json:"tranche,omitempty"`
 	Name    string `json:"name,omitempty"`
-	// Fingerprint, for "up": the coordinator fingerprint to insist on.
-	Fingerprint string `json:"fingerprint,omitempty"`
+	// Fingerprint, for "up": the coordinator fingerprint to insist on. A
+	// pointer, so that one given empty (--fingerprint "$UNSET") is not
+	// taken for none given: see Fingerprint.
+	Fingerprint *string `json:"fingerprint,omitempty"`
 	// For "sshcert" and "sshhost".
 	SSH *api.SSHCertRequest `json:"ssh,omitempty"`
 	Key string              `json:"key,omitempty"`
+	// KnownVersion, for "gate" (v0.5.8): the version of the gate
+	// configuration the caller holds. With it the daemon may hold the call
+	// until the coordinator has another one, and answer Unchanged when it
+	// gives up waiting (Daemon.GateConfig). Without it the configuration is
+	// returned at once, as to every caller before v0.5.8.
+	KnownVersion uint64 `json:"known_version,omitempty"`
 }
 
 // Response carries the status after the command, or an error.
@@ -38,7 +46,10 @@ type Response struct {
 	SSH     *api.SSHCertResponse `json:"ssh,omitempty"`
 	SSHHost *api.SSHHostResponse `json:"ssh_host,omitempty"`
 	Gate    *api.GateConfig      `json:"gate,omitempty"`
-	Release *ReleaseInfo         `json:"release,omitempty"`
+	// Unchanged answers a "gate" that named a version: the configuration
+	// is still that one, and Gate is left out.
+	Unchanged bool         `json:"unchanged,omitempty"`
+	Release   *ReleaseInfo `json:"release,omitempty"`
 }
 
 // Who may run what. The CLI socket is open to root and to the members of
@@ -62,7 +73,9 @@ type Response struct {
 //
 // Root only: up that enrolls (node not enrolled, or any of server, CA file,
 // tranche or name given), logout, cert, sshhost, sshserver on/off, release
-// (staging a binary) and reexec.
+// (staging a binary) and reexec. The code and page of an enrollment that
+// waits for approval are root's too: every status a group member is sent
+// comes without them (withoutCode).
 //
 // The gate socket answers gate and nothing else, for whoever can open it
 // (zeropoint's user, through the socket's group).
@@ -132,23 +145,108 @@ func (d *Daemon) serve(l net.Listener, gateOnly bool) {
 	}
 }
 
+// What one caller may cost the daemon (finding #90: a connection used to
+// cost a goroutine for 30 seconds and a request as much memory as its
+// sender cared to fill, and anyone in the socket's group could open as many
+// as they liked).
+const (
+	// maxRequest bounds a request: a command and a few names, the largest
+	// with an SSH public key in it.
+	maxRequest = 64 << 10
+	// requestWait is how long a caller has to send its request, callWait
+	// how long the daemon has to answer it.
+	requestWait = 10 * time.Second
+	callWait    = 30 * time.Second
+)
+
+// A kind of caller, each with a number of connections served at a time of
+// its own: root's commands don't wait behind the group's, and neither waits
+// behind zeropoint's on the gate socket, which holds a call for a minute
+// when it waits for a change.
+const (
+	callerRoot = iota
+	callerGroup
+	callerGate
+	callerKinds
+)
+
+// maxCallers is how many connections of each kind are served at a time (a
+// variable for tests). One more is told so and closed.
+var maxCallers = [callerKinds]int{callerRoot: 16, callerGroup: 32, callerGate: 8}
+
+var errBusy = errors.New("the daemon is answering too many callers; try again in a moment")
+
+// enter takes a place among the callers of a kind and reports whether there
+// was one; leave gives it back.
+func (d *Daemon) enter(kind int) bool {
+	d.callMu.Lock()
+	defer d.callMu.Unlock()
+	if d.callers[kind] >= maxCallers[kind] {
+		return false
+	}
+	d.callers[kind]++
+	return true
+}
+
+func (d *Daemon) leave(kind int) {
+	d.callMu.Lock()
+	d.callers[kind]--
+	d.callMu.Unlock()
+}
+
 func (d *Daemon) serveConn(c net.Conn, gateOnly bool) {
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(30 * time.Second))
-	var req Request
-	if err := json.NewDecoder(bufio.NewReader(c)).Decode(&req); err != nil {
+	privileged := d.privileged(c)
+	kind := callerGroup
+	switch {
+	case gateOnly:
+		kind = callerGate
+	case privileged:
+		kind = callerRoot
+	}
+	c.SetDeadline(time.Now().Add(requestWait))
+	if !d.enter(kind) {
+		json.NewEncoder(c).Encode(Response{Error: errBusy.Error()})
 		return
 	}
+	defer d.leave(kind)
+	var req Request
+	body := &io.LimitedReader{R: c, N: maxRequest + 1}
+	if err := json.NewDecoder(body).Decode(&req); err != nil {
+		if body.N <= 0 {
+			json.NewEncoder(c).Encode(Response{Error: "request too large"})
+		}
+		return
+	}
+	c.SetDeadline(time.Now().Add(callWait))
 	var resp Response
-	if err := authorize(req, d.privileged(c), d.enrolled(), gateOnly); err != nil {
+	if err := authorize(req, privileged, d.enrolled(), gateOnly); err != nil {
 		resp.Error = err.Error()
 	} else {
-		if req.Cmd == "release" {
+		switch {
+		case req.Cmd == "release":
 			c.SetDeadline(time.Now().Add(LongCallTimeout))
+		case req.Cmd == "gate" && req.KnownVersion != 0:
+			c.SetDeadline(time.Now().Add(gateCallWait)) // it may be held for a change
 		}
 		resp = d.handle(req)
 	}
+	if !privileged {
+		resp.Status.Enroll = resp.Status.Enroll.withoutCode()
+	}
 	json.NewEncoder(c).Encode(resp)
+}
+
+// withoutCode is what a caller who isn't root sees of an enrollment that
+// waits for approval: that there is one, until when, and with which
+// coordinator, but not its code or its page. Whoever types the code on that
+// page, signed in as themselves, becomes the owner of this node; status is
+// open to the CLI's whole group, and only root may enroll (finding #40).
+func (e *EnrollInfo) withoutCode() *EnrollInfo {
+	if e == nil {
+		return nil
+	}
+	return &EnrollInfo{ExpiresAt: e.ExpiresAt, Fingerprint: e.Fingerprint}
 }
 
 // handle runs an authorized request.
@@ -157,7 +255,12 @@ func (d *Daemon) handle(req Request) Response {
 	var err error
 	switch req.Cmd {
 	case "up":
-		resp.Status, err = d.Up(req.Server, req.CAFile, req.Tranche, req.Name, req.Fingerprint)
+		var fp string
+		if fp, err = Fingerprint(req.Fingerprint); err == nil {
+			resp.Status, err = d.Up(req.Server, req.CAFile, req.Tranche, req.Name, fp)
+		} else {
+			resp.Status = d.Status()
+		}
 	case "down":
 		resp.Status = d.Down()
 	case "logout":
@@ -175,7 +278,7 @@ func (d *Daemon) handle(req Request) Response {
 			resp.SSH, err = d.SSHCert(*req.SSH)
 		}
 	case "gate":
-		resp.Gate, err = d.GateConfig()
+		resp.Gate, resp.Unchanged, err = d.GateConfig(req.KnownVersion)
 	case "release": // Name "check": manifest only; otherwise also stage the binary
 		resp.Release, err = d.FetchRelease(req.Name == "check")
 	case "reexec":
@@ -198,6 +301,22 @@ func (d *Daemon) handle(req Request) Response {
 		resp.Error = err.Error()
 	}
 	return resp
+}
+
+// Fingerprint returns the coordinator fingerprint an up was given: "" when
+// none was (given is nil), and an error for one that has no hex digit in
+// it. An empty one used to count as none given, so `subspace up
+// --fingerprint "$FP"` with FP unset enrolled with whoever answered
+// (finding #109). The CLI checks its flag with this, and the daemon checks
+// what arrives on the socket.
+func Fingerprint(given *string) (string, error) {
+	if given == nil {
+		return "", nil
+	}
+	if api.NormalizeFingerprint(*given) == "" {
+		return "", errors.New("the fingerprint given is empty; give the coordinator's (the approval page and subspace status on an enrolled node show it), or leave --fingerprint out")
+	}
+	return *given, nil
 }
 
 // ErrNoDaemon means the daemon isn't running (nothing answers on the

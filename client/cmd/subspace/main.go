@@ -109,6 +109,7 @@ func cmdDaemon(args []string) error {
 	gateGroup := fs.String("gate-group", daemon.DefaultGateGroup, "group allowed on the gate socket (root only if it doesn't exist)")
 	verbose := fs.Bool("v", false, "debug logging")
 	logPath := fs.String("log", "", "log to this file instead of stderr: readable by root and the CLI's group only, rotated at 16 MiB (one old file kept)")
+	allowDevUpdate := fs.Bool("allow-dev-update", false, "let subspace update replace this build with a release although its own version is not one a release can be compared with (a development build)")
 	fs.Parse(args)
 	level := slog.LevelInfo
 	if *verbose {
@@ -125,7 +126,7 @@ func cmdDaemon(args []string) error {
 		return errors.New("-userspace and -kernel exclude each other")
 	}
 	d, err := daemon.New(daemon.Config{StateDir: *dir, Socket: *socket, Port: uint16(*port), ForceUserspace: *userspace, ForceKernel: *kernel, Log: log,
-		GateSocket: *gateSocket, GateGroup: *gateGroup})
+		GateSocket: *gateSocket, GateGroup: *gateGroup, AllowDevUpdate: *allowDevUpdate})
 	if err != nil {
 		return err
 	}
@@ -157,9 +158,11 @@ func callRaw(socket string, req daemon.Request) (daemon.Status, error) {
 	return resp.Status, nil
 }
 
-func cmdUp(args []string) error {
+// upRequest is what `subspace up` with these arguments asks of the daemon,
+// and the socket to ask on.
+func upRequest(args []string) (socket string, req daemon.Request, err error) {
 	fs := flag.NewFlagSet("up", flag.ExitOnError)
-	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
+	fs.StringVar(&socket, "socket", daemon.DefaultSocket, "CLI socket")
 	server := fs.String("server", "", "coordinator URL, e.g. https://hyperspace.teammirae.dev")
 	tranche := fs.String("tranche", "", "tranche to enroll into")
 	name := fs.String("name", "", "node name (default: hostname)")
@@ -169,7 +172,25 @@ func cmdUp(args []string) error {
 	if *server != "" && !strings.HasPrefix(*server, "https://") {
 		*server = "https://" + *server
 	}
-	st, err := call(*socket, daemon.Request{Cmd: "up", Server: *server, CAFile: *ca, Tranche: *tranche, Name: *name, Fingerprint: *fingerprint})
+	req = daemon.Request{Cmd: "up", Server: *server, CAFile: *ca, Tranche: *tranche, Name: *name}
+	// A fingerprint that was given goes on as given, empty or not:
+	// --fingerprint "$FP" with FP unset must not enroll as if no fingerprint
+	// had been asked for (finding #109).
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "fingerprint" {
+			req.Fingerprint = fingerprint
+		}
+	})
+	_, err = daemon.Fingerprint(req.Fingerprint)
+	return socket, req, err
+}
+
+func cmdUp(args []string) error {
+	sock, req, err := upRequest(args)
+	if err != nil {
+		return err
+	}
+	st, err := call(sock, req)
 	if err != nil {
 		return err
 	}
@@ -179,7 +200,7 @@ func cmdUp(args []string) error {
 		fmt.Printf("The approval page must show the same coordinator fingerprint:\n\n  %s\n\n", st.Enroll.Fingerprint)
 		for st.Enroll != nil && !st.Enrolled {
 			time.Sleep(2 * time.Second)
-			if st, err = call(*socket, daemon.Request{Cmd: "status"}); err != nil {
+			if st, err = call(sock, daemon.Request{Cmd: "status"}); err != nil {
 				return err
 			}
 		}
@@ -190,7 +211,7 @@ func cmdUp(args []string) error {
 	}
 	for i := 0; i < 20 && st.MeshIP == ""; i++ {
 		time.Sleep(500 * time.Millisecond)
-		st, _ = call(*socket, daemon.Request{Cmd: "status"})
+		st, _ = call(sock, daemon.Request{Cmd: "status"})
 	}
 	printStatus(st)
 	return nil
@@ -278,6 +299,15 @@ func printStatus(st daemon.Status) {
 		if st.Quarantined {
 			fmt.Println("QUARANTINED: only the coordinator is reachable")
 		}
+		for _, e := range st.RouteErrors {
+			fmt.Println("route error:", e)
+		}
+		if st.GuardError != "" {
+			fmt.Println("warning:", st.GuardError)
+		}
+		if st.KeyWarning != "" {
+			fmt.Println("warning:", st.KeyWarning)
+		}
 	}
 	if st.Error != "" {
 		fmt.Println("error:", st.Error)
@@ -305,7 +335,18 @@ func printPeers(st daemon.Status) {
 		if p.PQFailed {
 			pq = "failed closed"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n", p.Name, p.Tranche, p.MeshIP, mayOpen, path, p.Endpoint,
+		// A column is never empty: whoever splits this on spaces would
+		// take the next one for it. (A peer this node may not open
+		// connections to has no tranche in the map, and no endpoint until
+		// its handshake.)
+		tranche, endpoint := p.Tranche, p.Endpoint
+		if tranche == "" {
+			tranche = "-"
+		}
+		if endpoint == "" {
+			endpoint = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n", p.Name, tranche, p.MeshIP, mayOpen, path, endpoint,
 			ago(p.LastHandshake), pq, p.RxBytes, p.TxBytes)
 	}
 	tw.Flush()

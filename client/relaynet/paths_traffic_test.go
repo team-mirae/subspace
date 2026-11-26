@@ -688,5 +688,72 @@ func TestRelayedPeerTriesDirectWhenIdle(t *testing.T) {
 		if len(s.moves) != 0 {
 			t.Fatalf("%s: idle relayed peer moved to %v", name, s.moves)
 		}
+		if s.p.Trying() {
+			t.Fatalf("%s: a try is said to be waiting, and the peer never left the relay", name)
+		}
+	}
+}
+
+// Trying tells whoever calls Evaluate that a peer rests on a direct address
+// that may not work: from the try's beginning until traffic settled it.
+func TestTryingWhileATrialWaits(t *testing.T) {
+	c := aps("203.0.113.7:41820")
+	s := newSim(t, c, "aws")
+	s.m.relays["aws"].udpOK = time.Now()
+	if s.p.Trying() {
+		t.Fatal("a try before anything happened")
+	}
+	for s.st.Endpoint != s.virt() {
+		s.tick(true, false)
+		if s.p.Trying() {
+			t.Fatal("an attempt that walks the candidates is no try from a relay")
+		}
+	}
+	s.handshake()
+	for range 30 {
+		s.tick(true, true)
+	}
+	if s.p.Trying() {
+		t.Fatal("a try while the peer talks through the relay")
+	}
+	// Idle: the endpoint goes to the candidate and waits there, for as long
+	// as nothing is sent.
+	s.run(30, 0)
+	if s.st.Endpoint != c[0] || !s.p.Trying() {
+		t.Fatalf("idle relayed peer: endpoint %v, trying=%v; want the candidate, on trial", s.st.Endpoint, s.p.Trying())
+	}
+	s.run(600, 0)
+	if !s.p.Trying() {
+		t.Fatal("the try ended with nothing sent")
+	}
+	// Traffic that nothing answers ends it: back on the relay.
+	for range 6 {
+		s.tick(true, false)
+	}
+	if s.st.Endpoint != s.virt() || s.p.Trying() {
+		t.Fatalf("after a failed try: endpoint %v, trying=%v", s.st.Endpoint, s.p.Trying())
+	}
+	// And so does the peer's own packet through the relay, which takes the
+	// datapath's endpoint back there.
+	s.tick(true, true)
+	s.p.Kick()
+	s.run(30, 0)
+	if !s.p.Trying() {
+		t.Fatal("no try after Kick with the peer idle")
+	}
+	s.st.Endpoint = s.virt()
+	s.tick(false, true)
+	if s.p.Trying() {
+		t.Fatal("still a try after the datapath roamed back to the relay")
+	}
+	// A peer that leaves takes its try along.
+	s.p.Kick()
+	s.run(30, 0)
+	if !s.p.Trying() {
+		t.Fatal("no try after the second Kick")
+	}
+	s.p.SetPeers(nil)
+	if s.p.Trying() {
+		t.Fatal("a try for a peer that is gone")
 	}
 }

@@ -216,6 +216,11 @@ func TestKick(t *testing.T) {
 	if ts.dp.called("peers") != applied+1 {
 		t.Error("the map wasn't applied again")
 	}
+	// (The path loop looks closely for a while, as after traffic: the
+	// relays come back in the next moments.)
+	if !ts.links.traffic.Load() {
+		t.Error("the path loop wasn't told to look closely after the kick")
+	}
 	if p, _ := ts.dp.peer(wgKey(peer)); p.Keepalive != natKeepalive {
 		t.Errorf("keepalive %v after the kick behind NAT, want %v", p.Keepalive, natKeepalive)
 	}

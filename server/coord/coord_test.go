@@ -79,6 +79,9 @@ func setupWith(t *testing.T, relay bool) *world {
 	he, _ := hostenv.FromVars(nil)
 	a := auth.New(s, &webauthn.Config{RPID: rp, Origin: "https://" + rp, RequireUV: true}, he, "https://"+rp)
 	c := coord.New(s, a, authority, kek, d, "https://"+rp, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	// Tests ask for "the current map" (version 0) again and again, and are
+	// never just restarted: the limits on both get their own tests.
+	c.StartHold, c.ResendEvery = 0, 0
 	w := &world{t: t, c: c}
 	if relay {
 		if err := c.EnsureRelay(host); err != nil {
@@ -123,6 +126,7 @@ func (w *world) restart() *world {
 	w.t.Helper()
 	c := coord.New(w.c.Store, w.c.Auth, w.c.CA, w.c.KEK, w.c.Deploy, w.c.Origin, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	c.Now, c.LongPoll, c.ReleaseDir, c.ReleaseKeys = w.c.Now, w.c.LongPoll, w.c.ReleaseDir, w.c.ReleaseKeys
+	c.StartHold, c.ResendEvery = 0, 0
 	mux := http.NewServeMux()
 	c.Register(mux)
 	srv := httptest.NewUnstartedServer(mux)

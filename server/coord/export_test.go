@@ -6,6 +6,13 @@ import "time"
 
 // Hooks for the package's external tests.
 
+// MeshView returns the shared view's identity: equal values are the same
+// view.
+func (c *Coordinator) MeshView() any { return c.mesh() }
+
+// Counts returns how many views were decoded and maps built so far.
+func (c *Coordinator) Counts() (views, maps uint64) { return c.meshBuilds.Load(), c.mapBuilds.Load() }
+
 // SetBodyReadTimeout changes how long a request body may take to arrive and
 // returns a function that puts the old value back.
 func SetBodyReadTimeout(d time.Duration) (restore func()) {

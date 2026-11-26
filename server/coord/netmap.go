@@ -35,20 +35,50 @@ func (c *Coordinator) FQDN(n model.Node, t model.Tranche) string {
 }
 
 // BuildNetMap computes the network map for one node from a consistent view
-// (spec §3c peer visibility, §4). A node that isn't active gets a map with
-// no peers and Quarantined set: it keeps only its coordinator connection.
+// (spec §3c peer visibility, §4), with its relay tickets signed. A node that
+// isn't active gets a map with no peers and Quarantined set: it keeps only
+// its coordinator connection. It decodes the store for this one map: the
+// node API builds from the shared view (mesh.go).
 func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64) (*api.NetMap, error) {
 	now := c.Now().UTC()
-	snap := Snapshot(r, now)
+	m, plan, err := c.buildNetMap(c.newMeshView(r, now), nodeID, version, now)
+	if err != nil {
+		return nil, err
+	}
+	return m, c.signTickets(m, plan)
+}
+
+// ticketPlan is what a map's relay tickets will say. Signing them is put
+// off until the map is known to be sent: most builds end at "nothing
+// changed for this node", and each used to cost a signature first.
+type ticketPlan struct {
+	src  model.Node
+	dsts [][]byte // exactly the map's WireGuard peer set, reply-only peers included
+}
+
+// signTickets signs a map's tickets, valid no longer than the map.
+func (c *Coordinator) signTickets(m *api.NetMap, plan *ticketPlan) error {
+	if plan == nil || c.CA.TicketKey() == nil {
+		return nil
+	}
+	var err error
+	m.Tickets, err = c.CA.SignTickets(&api.Tickets{SrcNode: plan.src.ID, SrcKey: plan.src.WGPublicKey, Dsts: plan.dsts, Issued: m.Issued, Expires: m.LeaseExpires})
+	return err
+}
+
+// buildNetMap computes the network map for one node from a view, without
+// its relay tickets (plan is nil when it gets none: a quarantined node).
+func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, now time.Time) (*api.NetMap, *ticketPlan, error) {
+	c.mapBuilds.Add(1)
+	snap, dyn := mv.snap, mv.dyn
 	self, ok := snap.Nodes[nodeID]
 	if !ok {
-		return nil, errors.New("node not found")
+		return nil, nil, errors.New("node not found")
 	}
 	st := snap.Tranches[self.TrancheID]
 	if st.Relay {
-		return nil, errors.New("relays are not mesh peers and get no network map")
+		return nil, nil, errors.New("relays are not mesh peers and get no network map")
 	}
-	dyn := c.dynSnapshot()
 	owner := snap.Users[self.OwnerUserID]
 	m := &api.NetMap{
 		Version: version, Issued: now, LeaseExpires: now.Add(api.NetMapLeaseValid), MeshDomain: c.Deploy.MeshDomain,
@@ -66,38 +96,26 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 	m.DNS = append(m.DNS, api.DNSRecord{Name: m.Self.FQDN, Addr: self.MeshIP4})
 	zones := map[string]bool{st.Name + "." + c.Deploy.MeshDomain: true}
 
-	m.RevokedSerials = revokedSerials(snap, now)
+	m.RevokedSerials = mv.revoked
 	m.DNSUpstreams = snap.DNSUpstreams
 
 	if !snap.Active(&self) {
 		m.Quarantined = true
-		return m, nil // no peers, no relays, no tickets
+		return m, nil, nil // no peers, no relays, no tickets
 	}
-	ids := make([]string, 0, len(snap.Nodes))
-	for id := range snap.Nodes {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	observed := observedIndex(snap, dyn)
+	selfSSH := dyn[self.ID].SSHPort
 	reach := map[string]bool{self.ID: true} // nodes this node may open connections to
-	for _, id := range ids {
-		other := snap.Nodes[id]
-		if id == self.ID || snap.IsRelay(&other) {
-			continue // relays are never peers (docs/relay.md)
+	for _, id := range mv.peers {
+		if id == self.ID {
+			continue
 		}
+		other := snap.Nodes[id]
 		out := snap.Grants(&self, &other)
 		in := snap.Grants(&other, &self)
-		var selfSSH, otherSSH uint16
-		if ds, ok := dyn[self.ID]; ok {
-			selfSSH = ds.SSHPort
-		}
-		if ds, ok := dyn[other.ID]; ok {
-			otherSSH = ds.SSHPort
-		}
-		out, in = withSSHPort(out, otherSSH), withSSHPort(in, selfSSH)
 		if out.Empty() && in.Empty() {
 			continue // not visible at all: no keys, no address, no name
 		}
+		out, in = withSSHPort(out, dyn[other.ID].SSHPort), withSSHPort(in, selfSSH)
 		ot := snap.Tranches[other.TrancheID]
 		p := api.Peer{
 			NodeID: other.ID, Name: other.Name, FQDN: c.FQDN(other, ot), Tranche: ot.Name,
@@ -105,7 +123,7 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 			MeshIP4: other.MeshIP4, MeshIP6: other.MeshIP6, MayOpen: !out.Empty(), Ports: out.Ranges(),
 		}
 		if ds, ok := dyn[other.ID]; ok {
-			p.Endpoints, p.PQPort, p.SSHPort = candidates(ds, observed[other.ID]), ds.PQPort, ds.SSHPort
+			p.Endpoints, p.PQPort, p.SSHPort = candidates(ds, mv.observed[other.ID]), ds.PQPort, ds.SSHPort
 			p.ClientVersion = ds.Version
 		}
 		m.Peers = append(m.Peers, p)
@@ -132,27 +150,22 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 	}
 	sort.Strings(m.SearchDomains)
 
-	m.Relays = c.relaysFor(r, snap, &self)
+	m.Relays = c.relaysFor(mv, &self)
 	// Tickets: exactly the WireGuard peer set above, reply-only peers
 	// included, valid no longer than the map.
-	t := api.Tickets{SrcNode: self.ID, SrcKey: self.WGPublicKey, Dsts: [][]byte{}, Issued: now, Expires: m.LeaseExpires}
+	plan := &ticketPlan{src: self, dsts: [][]byte{}}
 	for _, p := range m.Peers {
-		t.Dsts = append(t.Dsts, p.WGPublicKey)
+		plan.dsts = append(plan.dsts, p.WGPublicKey)
 	}
-	if c.CA.TicketKey() != nil {
-		var err error
-		if m.Tickets, err = c.CA.SignTickets(&t); err != nil {
-			return nil, err
-		}
-	}
-	return m, nil
+	return m, plan, nil
 }
 
 // relaysFor lists the active relays serving a node's tranche, by priority
 // then name.
-func (c *Coordinator) relaysFor(r store.Reader, snap *policy.Snapshot, self *model.Node) []api.Relay {
+func (c *Coordinator) relaysFor(mv *meshView, self *model.Node) []api.Relay {
+	snap := mv.snap
 	var out []api.Relay
-	for _, rl := range store.List(r, db.Relays) {
+	for _, rl := range mv.relays {
 		n, ok := snap.Nodes[rl.NodeID]
 		if !ok || rl.Status != model.RelayActive || !snap.Active(&n) {
 			continue
@@ -313,35 +326,40 @@ func withSSHPort(g policy.PortSet, port uint16) policy.PortSet {
 // certificates of a node that isn't active (its node and service
 // certificates), certificates retired before expiry (issued for an
 // owner or tranche a node no longer has), and the certificates of deleted
-// nodes. Nodes, zeropoint and relays all
-// get this list (network map, gate config, relay sync).
-func revokedSerials(snap *policy.Snapshot, now time.Time) []string {
+// nodes. Nodes, zeropoint and relays all get this list (network map, gate
+// config, relay sync). ends is when the first of them expires and leaves
+// the list (zero: none will).
+func revokedSerials(snap *policy.Snapshot, now time.Time) (serials []string, ends time.Time) {
 	var out []string
+	add := func(c model.IssuedCert) {
+		if c.Serial == "" || !now.Before(c.NotAfter) {
+			return
+		}
+		out = append(out, c.Serial)
+		if ends.IsZero() || c.NotAfter.Before(ends) {
+			ends = c.NotAfter
+		}
+	}
 	for _, n := range snap.Nodes {
-		live := func(c model.IssuedCert) bool { return now.Before(c.NotAfter) }
 		if !snap.Active(&n) {
 			if n.CertSerial != "" {
+				// Whatever its recorded expiry: rows from before
+				// node_cert_not_after was kept have none.
 				out = append(out, n.CertSerial)
 			}
 			for _, c := range n.ServiceCerts {
-				if live(c) {
-					out = append(out, c.Serial)
-				}
+				add(c)
 			}
 		}
 		for _, c := range n.RevokedCerts {
-			if live(c) {
-				out = append(out, c.Serial)
-			}
+			add(c)
 		}
 	}
 	for _, c := range snap.RetiredCerts {
-		if now.Before(c.NotAfter) {
-			out = append(out, c.Serial)
-		}
+		add(c)
 	}
 	sort.Strings(out)
-	return slices.Compact(out)
+	return slices.Compact(out), ends
 }
 
 // RetireNodeCerts records the unexpired certificates of a node about to be

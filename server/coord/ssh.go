@@ -67,12 +67,11 @@ func randSerial() uint64 {
 	return binary.BigEndian.Uint64(b[:])
 }
 
-func (c *Coordinator) findTarget(r store.Reader, target string) (model.Node, bool) {
+func (c *Coordinator) findTarget(mv *meshView, target string) (model.Node, bool) {
 	target = strings.TrimSuffix(strings.ToLower(target), ".")
 	ip, ipErr := netip.ParseAddr(target)
-	for _, n := range store.List(r, db.Nodes) {
-		t, _ := store.Get(r, db.Tranches, n.TrancheID)
-		if n.Name == target || c.FQDN(n, t) == target || (ipErr == nil && n.MeshIP4 == ip) {
+	for _, n := range mv.snap.Nodes {
+		if n.Name == target || c.FQDN(n, mv.snap.Tranches[n.TrancheID]) == target || (ipErr == nil && n.MeshIP4 == ip) {
 			return n, true
 		}
 	}
@@ -105,13 +104,15 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusBadRequest, err)
 		return
 	}
-	var src, dst model.Node
+	var dst model.Node
 	var dstT model.Tranche
 	var grant policy.SSHGrant
 	var owner model.User
-	err = c.Store.View(func(v *store.View) error {
-		var ok bool
-		if src, ok = store.Get(v, db.Nodes, an.id.NodeID); !ok {
+	mv := c.mesh()
+	snap := mv.snap
+	src, ok := snap.Nodes[an.id.NodeID]
+	err = func() error {
+		if !ok {
 			return errors.New("node not found")
 		}
 		// One answer for "no such node" and for a node this caller isn't
@@ -119,17 +120,14 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		// connection is refused names the target's tranche, level and
 		// status, and a node must not learn those about nodes it can't see
 		// (spec §3c), by name or by sweeping mesh addresses.
-		snap := Snapshot(v, c.Now())
-		dst, ok = c.findTarget(v, req.Target)
-		if !ok || snap.Grants(&src, &dst).Empty() && snap.Grants(&dst, &src).Empty() {
+		if dst, ok = c.findTarget(mv, req.Target); !ok || snap.Grants(&src, &dst).Empty() && snap.Grants(&dst, &src).Empty() {
 			return fmt.Errorf("no node %q that this node can reach", req.Target)
 		}
-		dstT, _ = store.Get(v, db.Tranches, dst.TrancheID)
-		owner, _ = store.Get(v, db.Users, src.OwnerUserID)
+		dstT, owner = snap.Tranches[dst.TrancheID], snap.Users[src.OwnerUserID]
 		var perr error
 		grant, perr = snap.SSHAccess(&src, &dst)
 		return perr
-	})
+	}()
 	principals, touch := grant.Principals, grant.Touch
 	if err != nil {
 		apiErr(w, http.StatusForbidden, err)
@@ -278,7 +276,7 @@ func (c *Coordinator) handleSSHHostCert(w http.ResponseWriter, r *http.Request) 
 	c.Store.View(func(v *store.View) error {
 		var ok bool
 		n, t, ok = nodeAndTranche(v, an.id.NodeID)
-		active = ok && Snapshot(v, c.Now()).Active(&n)
+		active = ok && nodeActive(v, &n, c.Now())
 		return nil
 	})
 	if !active {

@@ -145,11 +145,14 @@ type Decision struct {
 // active, its owner is active, and its keys haven't expired. Quarantined
 // nodes keep only their coordinator connection (spec §3c).
 func (s *Snapshot) Active(n *model.Node) bool {
-	if n.Status != model.NodeActive || !s.Now.Before(n.KeyExpiresAt) {
-		return false
-	}
 	u, ok := s.Users[n.OwnerUserID]
-	return ok && u.Status == model.UserActive
+	return ok && NodeActive(n, &u, s.Now)
+}
+
+// NodeActive is Snapshot.Active for a node and its owner, for callers that
+// hold just those two rows.
+func NodeActive(n *model.Node, owner *model.User, now time.Time) bool {
+	return n.Status == model.NodeActive && now.Before(n.KeyExpiresAt) && owner.Status == model.UserActive
 }
 
 // NextExpiry returns the first instant after Now at which the passing of
@@ -226,24 +229,54 @@ func (s *Snapshot) targetMatches(ref string, src, dst *model.Node) bool {
 	return false
 }
 
-// ceilingOpen reports whether the tranche ceiling lets src open
-// connections to dst on any port.
-func (s *Snapshot) ceilingOpen(src, dst *model.Node) (bool, string) {
+// The tranche ceiling's verdicts for a source and a destination tranche.
+const (
+	ceilMissing  = iota // a tranche is missing
+	ceilGateSame        // both in one gate tranche
+	ceilGateOut         // out of a gate tranche
+	ceilSame            // open: same tranche
+	ceilDown            // open: toward a less trusted tranche
+	ceilUp              // toward a more trusted tranche
+)
+
+// ceiling judges the tranche ceiling for src opening connections to dst.
+func (s *Snapshot) ceiling(src, dst *model.Node) (verdict int, st, dt model.Tranche) {
 	st, ok1 := s.Tranches[src.TrancheID]
 	dt, ok2 := s.Tranches[dst.TrancheID]
 	switch {
 	case !ok1 || !ok2:
-		return false, "tranche missing"
+		return ceilMissing, st, dt
 	case st.ID == dt.ID && st.Gate:
-		return false, fmt.Sprintf("nodes in gate tranche %q don't talk to each other", st.Name)
+		return ceilGateSame, st, dt
 	case st.Gate:
 		// Whatever the levels: a second gate tranche, or any tranche given
 		// a higher level number than gate, is not downhill from a zeropoint
 		// host (finding #55).
-		return false, fmt.Sprintf("routes are the only way out of gate tranche %q", st.Name)
+		return ceilGateOut, st, dt
 	case st.ID == dt.ID:
-		return true, fmt.Sprintf("same tranche %q", st.Name)
+		return ceilSame, st, dt
 	case st.Level < dt.Level:
+		return ceilDown, st, dt
+	}
+	return ceilUp, st, dt
+}
+
+// ceilingOpen reports whether the tranche ceiling lets src open
+// connections to dst on any port, and why. (Grants asks ceiling itself:
+// it is called for every pair of nodes of every map and has no use for
+// the sentence.)
+func (s *Snapshot) ceilingOpen(src, dst *model.Node) (bool, string) {
+	v, st, dt := s.ceiling(src, dst)
+	switch v {
+	case ceilMissing:
+		return false, "tranche missing"
+	case ceilGateSame:
+		return false, fmt.Sprintf("nodes in gate tranche %q don't talk to each other", st.Name)
+	case ceilGateOut:
+		return false, fmt.Sprintf("routes are the only way out of gate tranche %q", st.Name)
+	case ceilSame:
+		return true, fmt.Sprintf("same tranche %q", st.Name)
+	case ceilDown:
 		return true, fmt.Sprintf("%q (level %d) may open connections to less-trusted %q (level %d)", st.Name, st.Level, dt.Name, dt.Level)
 	}
 	return false, fmt.Sprintf("%q (level %d) can never open connections to more-trusted %q (level %d)", st.Name, st.Level, dt.Name, dt.Level)
@@ -309,9 +342,16 @@ func (s *Snapshot) Grants(src, dst *model.Node) PortSet {
 		return PortSet{}
 	}
 	pin, route := s.exceptions(src, dst)
+	v, _, _ := s.ceiling(src, dst)
+	open := v == ceilSame || v == ceilDown
+	if !open && pin.Empty() && route.Empty() {
+		return PortSet{} // most pairs that grant nothing: uphill, no exception
+	}
 	owner := s.ownerScope(src, dst)
-	owner = owner.Union(route)
-	if open, _ := s.ceilingOpen(src, dst); open {
+	if !route.Empty() {
+		owner = owner.Union(route)
+	}
+	if open {
 		return owner
 	}
 	return owner.Intersect(pin.Union(route))

@@ -5,7 +5,6 @@ package coord
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -206,22 +205,175 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
+	id := an.id.NodeID
+	// Whether the caller is a relay, and active: two rows, where this used
+	// to decode every table (finding P7).
 	var isRelay, active bool
 	c.Store.View(func(v *store.View) error {
-		n, t, ok := nodeAndTranche(v, an.id.NodeID)
+		n, t, ok := nodeAndTranche(v, id)
 		isRelay = ok && t.Relay
-		active = ok && Snapshot(v, c.Now()).Active(&n)
+		active = ok && nodeActive(v, &n, c.Now())
 		return nil
 	})
 	if isRelay {
 		apiErr(w, http.StatusForbidden, errors.New("relays are not mesh peers; use "+api.PathRelaySync))
 		return
 	}
-	st := nodeState{WGPort: req.WGPort, PQPort: req.PQPort, SSHPort: req.SSHPort, LastSeen: c.Now(), Version: cleanVersion(req.ClientVersion),
+	st := c.reportedState(&req, id)
+	st.LastSeen = c.Now()
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		st.Public = ap.Addr().Unmap()
+	}
+	c.updateState(id, st, !active)
+
+	// One sync per node at a time: this one ends the node's previous one,
+	// which answers 429 without building anything.
+	slot := c.syncs.enter(id)
+	defer c.syncs.leave(id, slot)
+	replaced := func() {
+		w.Header().Set("Retry-After", "1")
+		apiErr(w, http.StatusTooManyRequests, errors.New("replaced by a newer sync from this node"))
+	}
+	deadline := time.NewTimer(c.LongPoll)
+	defer deadline.Stop()
+	// pause waits for d and reports whether the request goes on: it ends
+	// (answered, where there is something to answer) at the poll's deadline,
+	// when a newer sync replaces it, and when the client leaves.
+	pause := func(d time.Duration) bool {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			return true
+		case <-deadline.C:
+			w.WriteHeader(http.StatusNoContent)
+		case <-slot.replaced:
+			replaced()
+		case <-r.Context().Done():
+		}
+		return false
+	}
+
+	// Just started: a node that holds a map waits until the others have
+	// had time to report in, and then gets one map instead of one for each
+	// of them (StartHold). A node without a map is not kept waiting.
+	if left := c.StartHold - time.Since(c.started); left > 0 && req.KnownVersion != 0 {
+		if !pause(left) {
+			return
+		}
+	}
+
+	// known is the version the node is up to date with: the one it holds,
+	// or a later one that changed nothing for it.
+	known := req.KnownVersion
+	// granted: this request waited out the map pacing and may build once.
+	granted := false
+	// limited: the node says it doesn't hold the map it was last sent, and
+	// has been sent that map again already; resend fires when it may be
+	// once more.
+	limited := false
+	var resend <-chan time.Time
+	for {
+		ver, storeCh, dynCh := c.version()
+		// holds: the node has the map this coordinator last sent it. Then
+		// a version that leaves its map as it is isn't sent (sentMaps),
+		// until the lease of the one it holds is half over. Without a
+		// record of what it holds (a restart here, or there) it gets one.
+		last, have := c.sent.get(id)
+		holds := have && last.version == req.KnownVersion
+		stale := holds && !c.Now().Before(last.lease.Add(-api.NetMapLeaseValid/2))
+		// Any difference, not just newer: a node holding a version from
+		// before a restart must still get the current map.
+		if ver != known || ((!holds || stale) && !limited) {
+			// Pace what one node makes the coordinator build, not only what
+			// it is sent (finding #104): every commit and every change of
+			// any node's live state wakes every waiting sync, and each wake
+			// used to build at once. Without a token the request waits for
+			// one, then builds the map that is current by then.
+			if !granted {
+				if ok, d := c.take(limitSyncMap, id); !ok {
+					if !pause(d) {
+						return
+					}
+					// The token this waited for. (None if the clock stands
+					// still; the wait was real either way.)
+					c.take(limitSyncMap, id)
+					granted = true
+					continue
+				}
+			}
+			granted = false
+			select {
+			case <-slot.replaced:
+				replaced()
+				return
+			default:
+			}
+			now := c.Now().UTC()
+			m, plan, err := c.buildNetMap(c.mesh(), id, ver, now)
+			if err != nil {
+				apiErr(w, http.StatusInternalServerError, err)
+				return
+			}
+			digest := mapDigest(m)
+			same := have && digest == last.digest
+			switch {
+			case same && holds && !stale:
+				known = ver // nothing new for this node: keep waiting
+			case same && !holds && last.resent && now.Sub(last.sentAt) < c.ResendEvery:
+				// The node says it doesn't hold the map it was sent last,
+				// and was sent it again already: once more only when
+				// ResendEvery has passed (finding #105). A node could
+				// otherwise have a full signed map every few seconds for as
+				// long as it asked.
+				known, limited = ver, true
+				// (At least a moment: a clock that stands still, as in a
+				// test, must not make this a busy loop.)
+				t := time.NewTimer(max(c.ResendEvery-now.Sub(last.sentAt), 100*time.Millisecond))
+				defer t.Stop()
+				resend = t.C
+			default:
+				// Only now: most builds end above, and tickets and the map
+				// each cost a signature.
+				if err := c.signTickets(m, plan); err != nil {
+					apiErr(w, http.StatusInternalServerError, err)
+					return
+				}
+				sm, err := c.CA.SignNetMap(m)
+				if err != nil {
+					apiErr(w, http.StatusInternalServerError, err)
+					return
+				}
+				c.sent.put(id, sentMap{version: ver, digest: digest, lease: m.LeaseExpires, sentAt: now, resent: same && !holds})
+				writeJSON(w, http.StatusOK, sm)
+				return
+			}
+		}
+		select {
+		case <-storeCh:
+		case <-dynCh:
+		case <-resend:
+			limited, resend = false, nil
+		case <-deadline.C:
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case <-slot.replaced:
+			replaced()
+			return
+		case <-r.Context().Done():
+			return
+		}
+	}
+}
+
+// reportedState is the live state a sync request reports for its node,
+// with what nobody could use left out.
+func (c *Coordinator) reportedState(req *api.SyncRequest, nodeID string) nodeState {
+	st := nodeState{WGPort: req.WGPort, PQPort: req.PQPort, SSHPort: req.SSHPort, Version: cleanVersion(req.ClientVersion),
 		SSHHostLegacy: req.SSHHostLegacy, Datapath: cleanDatapath(req.Datapath), NAT: cleanNAT(req.NAT)}
 	// Candidates are kept in the node's order (default-route address
-	// first); BuildNetMap appends peer observations and the public address
-	// we see (with its WireGuard port; correct behind 1:1 NAT such as EC2
+	// first); map building appends its mappings and the public address we
+	// see (with its WireGuard port; correct behind 1:1 NAT such as EC2
 	// public IPs). No sorting: the order is the node's preference.
 	for _, e := range req.Endpoints {
 		e = netip.AddrPortFrom(e.Addr().Unmap(), e.Port())
@@ -231,7 +383,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, o := range req.Observed {
 		o.Addr = netip.AddrPortFrom(o.Addr.Addr().Unmap(), o.Addr.Port())
-		if o.Peer == "" || o.Peer == an.id.NodeID || !c.usableAddr(o.Addr) || slices.Contains(st.Observed, o) || len(st.Observed) >= maxObservedReport {
+		if o.Peer == "" || o.Peer == nodeID || !c.usableAddr(o.Addr) || slices.Contains(st.Observed, o) || len(st.Observed) >= maxObservedReport {
 			continue
 		}
 		st.Observed = append(st.Observed, o)
@@ -247,103 +399,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 			st.Mapped = append(st.Mapped, e)
 		}
 	}
-	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
-		st.Public = ap.Addr().Unmap()
-	}
-	c.updateState(an.id.NodeID, st, !active)
-
-	// One sync per node at a time: this one ends the node's previous one,
-	// which answers 429 without building anything.
-	slot := c.syncs.enter(an.id.NodeID)
-	defer c.syncs.leave(an.id.NodeID, slot)
-	replaced := func() {
-		w.Header().Set("Retry-After", "1")
-		apiErr(w, http.StatusTooManyRequests, errors.New("replaced by a newer sync from this node"))
-	}
-
-	deadline := time.NewTimer(c.LongPoll)
-	defer deadline.Stop()
-	paced := false
-	// known is the version the node is up to date with: the one it holds,
-	// or a later one that changed nothing for it.
-	known := req.KnownVersion
-	for {
-		ver, storeCh, dynCh := c.version()
-		// holds: the node has the map this coordinator last sent it. Then
-		// a version that leaves its map as it is isn't sent (sentMaps),
-		// until the lease of the one it holds is half over. Without a
-		// record of what it holds (a restart here, or there) it gets one.
-		last, holds := c.sent.get(an.id.NodeID)
-		holds = holds && last.version == req.KnownVersion
-		refresh := !holds || !c.Now().Before(last.lease.Add(-api.NetMapLeaseValid/2))
-		// Any difference, not just newer: a node holding a version from
-		// before a restart must still get the current map.
-		if ver != known || refresh {
-			// Pace the maps one node is sent: whatever makes live state
-			// churn, each node gets a bounded number of signed maps. After
-			// the wait the node gets the then-current map. With one sync
-			// per node, waiting once per request is also one map per wait.
-			if ok, wait := c.take(limitSyncMap, an.id.NodeID); !ok && !paced {
-				paced = true // wait once: the delay is bounded whatever the clock does
-				pace := time.NewTimer(wait)
-				select {
-				case <-pace.C:
-					continue
-				case <-slot.replaced:
-					pace.Stop()
-					replaced()
-					return
-				case <-r.Context().Done():
-					pace.Stop()
-					return
-				}
-			}
-			select {
-			case <-slot.replaced:
-				replaced()
-				return
-			default:
-			}
-			var sm api.SignedNetMap
-			var m *api.NetMap
-			var digest [sha256.Size]byte
-			var err error
-			unchanged := false
-			c.Store.View(func(v *store.View) error {
-				if m, err = c.BuildNetMap(v, an.id.NodeID, ver); err != nil {
-					return nil
-				}
-				if digest = mapDigest(m); !refresh && digest == last.digest {
-					unchanged = true
-					return nil
-				}
-				sm, err = c.CA.SignNetMap(m)
-				return nil
-			})
-			if err != nil {
-				apiErr(w, http.StatusInternalServerError, err)
-				return
-			}
-			if !unchanged {
-				c.sent.put(an.id.NodeID, sentMap{version: ver, digest: digest, lease: m.LeaseExpires})
-				writeJSON(w, http.StatusOK, sm)
-				return
-			}
-			known = ver // nothing new for this node: keep waiting
-		}
-		select {
-		case <-storeCh:
-		case <-dynCh:
-		case <-deadline.C:
-			w.WriteHeader(http.StatusNoContent)
-			return
-		case <-slot.replaced:
-			replaced()
-			return
-		case <-r.Context().Done():
-			return
-		}
-	}
+	return st
 }
 
 // usableAddr reports whether an address can be a WireGuard endpoint
@@ -401,7 +457,7 @@ func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return errors.New("node not found")
 		}
-		if !Snapshot(tx, tx.Now()).Active(&n) {
+		if !nodeActive(tx, &n, tx.Now()) {
 			return errors.New("node is not active")
 		}
 		if !an.strict || !sameName {
@@ -469,7 +525,7 @@ func (c *Coordinator) handleServiceCert(w http.ResponseWriter, r *http.Request) 
 	var resp api.CertResponse
 	err = c.Store.Update(nodeActor(an), "node.service-cert", func(tx *store.Tx) error {
 		n, t, ok := nodeAndTranche(tx, an.id.NodeID)
-		if !ok || !Snapshot(tx, tx.Now()).Active(&n) {
+		if !ok || !nodeActive(tx, &n, tx.Now()) {
 			return errors.New("node is not active")
 		}
 		if t.Relay {

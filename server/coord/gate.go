@@ -56,61 +56,57 @@ func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusServiceUnavailable, errors.New("route assertion key not ready"))
 		return
 	}
-	root, _ := c.CA.Root()
-	now := c.Now().UTC()
-	// Read before the view, never inside it: version() takes the store's
+	// (Read here, never inside a store view: version() takes the store's
 	// read lock, and taking it twice deadlocks with a commit that arrives
-	// in between (finding #92).
+	// in between, finding #92.)
 	ver, _, _ := c.version()
-	var cfg api.GateConfig
-	var forbidden bool
-	c.Store.View(func(v *store.View) error {
-		self, t, ok := nodeAndTranche(v, an.id.NodeID)
-		if !ok || !t.Gate { // before the snapshot: any node can call this (#27)
-			forbidden = true
-			return nil
-		}
-		snap := Snapshot(v, now)
-		if !snap.Active(&self) {
-			forbidden = true
-			return nil
-		}
-		cfg = api.GateConfig{Version: ver, Issued: now, LeaseExpires: now.Add(GateLease), GateDomain: c.Deploy.GateDomain,
-			SignInURL: c.Origin + "/zp/authorize", AssertionKey: key.Public().(ed25519.PublicKey), MeshRoot: root.Raw, Routes: []api.GateRoute{},
-			RevokedSerials: revokedSerials(snap, now)}
-		for _, rt := range store.List(v, db.Routes) {
-			if rt.Status != model.RouteActive || !now.Before(rt.ReviewAt) {
-				continue
-			}
-			if rt.GateNodeID != self.ID && rt.GateTrancheID != self.TrancheID {
-				continue
-			}
-			if rt.CheckRules() != nil {
-				// A rate, jail or method zeropoint can't read (stored before
-				// they were checked): zeropoint would fall back to a default
-				// or drop the rule, so the route isn't served until it is
-				// corrected (finding #74; `hyperspace status` says which).
-				continue
-			}
-			tn, tt, ok := nodeAndTranche(v, rt.TargetNodeID)
-			if !ok || !snap.Active(&tn) {
-				continue // target gone or inactive: route fails closed (spec §3 Lifecycle)
-			}
-			cfg.Routes = append(cfg.Routes, api.GateRoute{ID: rt.ID, Host: c.RouteHost(rt), TargetFQDN: c.FQDN(tn, tt),
-				TargetIP: tn.MeshIP4, TargetPort: rt.TargetPort, UpstreamScheme: rt.UpstreamScheme, Access: rt.Access,
-				Paths: rt.Paths, Methods: rt.Methods, BodyLimit: rt.BodyLimit, Rate: rt.Rate, Jail: rt.Jail, Geo: rt.Geo,
-				DenyAnonymizer: rt.DenyAnonymizer, ReviewAt: rt.ReviewAt,
-				// Compress never leaves the coordinator for a route that isn't
-				// public, whatever the stored row says.
-				CrossOrigin: rt.CrossOrigin, Compress: rt.Compress && rt.Access == model.AccessPublic})
-		}
-		return nil
-	})
-	if forbidden {
+	cfg, ok := c.gateConfig(c.mesh(), an.id.NodeID, ver, c.Now().UTC())
+	if !ok {
 		apiErr(w, http.StatusForbidden, errors.New("only active nodes in a gate tranche get route configuration"))
 		return
 	}
 	writeJSON(w, http.StatusOK, cfg)
+}
+
+// gateConfig is the configuration of one gate node: ok is false unless the
+// node is an active node in a gate tranche.
+func (c *Coordinator) gateConfig(mv *meshView, nodeID string, ver uint64, now time.Time) (api.GateConfig, bool) {
+	snap := mv.snap
+	self, ok := snap.Nodes[nodeID]
+	if !ok || !snap.Tranches[self.TrancheID].Gate || !snap.Active(&self) {
+		return api.GateConfig{}, false
+	}
+	root, _ := c.CA.Root()
+	cfg := api.GateConfig{Version: ver, Issued: now, LeaseExpires: now.Add(GateLease), GateDomain: c.Deploy.GateDomain,
+		SignInURL: c.Origin + "/zp/authorize", AssertionKey: c.CA.RouteKey().Public().(ed25519.PublicKey), MeshRoot: root.Raw, Routes: []api.GateRoute{},
+		RevokedSerials: mv.revoked}
+	for _, rt := range snap.Routes {
+		if rt.Status != model.RouteActive || !now.Before(rt.ReviewAt) {
+			continue
+		}
+		if rt.GateNodeID != self.ID && rt.GateTrancheID != self.TrancheID {
+			continue
+		}
+		if rt.CheckRules() != nil {
+			// A rate, jail or method zeropoint can't read (stored before
+			// they were checked): zeropoint would fall back to a default
+			// or drop the rule, so the route isn't served until it is
+			// corrected (finding #74; `hyperspace status` says which).
+			continue
+		}
+		tn, ok := snap.Nodes[rt.TargetNodeID]
+		if !ok || !snap.Active(&tn) {
+			continue // target gone or inactive: route fails closed (spec §3 Lifecycle)
+		}
+		cfg.Routes = append(cfg.Routes, api.GateRoute{ID: rt.ID, Host: c.RouteHost(rt), TargetFQDN: c.FQDN(tn, snap.Tranches[tn.TrancheID]),
+			TargetIP: tn.MeshIP4, TargetPort: rt.TargetPort, UpstreamScheme: rt.UpstreamScheme, Access: rt.Access,
+			Paths: rt.Paths, Methods: rt.Methods, BodyLimit: rt.BodyLimit, Rate: rt.Rate, Jail: rt.Jail, Geo: rt.Geo,
+			DenyAnonymizer: rt.DenyAnonymizer, ReviewAt: rt.ReviewAt,
+			// Compress never leaves the coordinator for a route that isn't
+			// public, whatever the stored row says.
+			CrossOrigin: rt.CrossOrigin, Compress: rt.Compress && rt.Access == model.AccessPublic})
+	}
+	return cfg, true
 }
 
 // RouteAuthorization checks that user may use the route at host and signs

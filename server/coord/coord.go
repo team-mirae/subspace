@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
@@ -43,6 +44,17 @@ type Coordinator struct {
 	ReleaseDir string
 	// ReleaseKeys overrides the compiled-in release keys (tests only).
 	ReleaseKeys *release.Keys
+	// StartHold is how long after its start the coordinator holds back
+	// maps for nodes that already hold one (DefaultStartHold; tests set 0).
+	// Live state is memory only, so after a restart every node's first
+	// sync is a change to every map it is in: answered as they came, a
+	// node was sent about half as many maps as it has peers (finding P7).
+	// Held, each gets one, built when the others have reported too.
+	StartHold time.Duration
+	// ResendEvery is how often a node that says it doesn't hold the map it
+	// was last sent is sent that map again, after one resend at once
+	// (DefaultResendEvery; 0: every time it asks).
+	ResendEvery time.Duration
 
 	enroll  enrollments
 	ssh     sshTouches
@@ -50,14 +62,26 @@ type Coordinator struct {
 	limits  limits
 	syncs   syncSlots
 	sent    sentMaps
+	started time.Time // wall clock: the hold is real time, whatever Now says
 
 	relMu    sync.Mutex
 	relCache *releaseCache
 
+	// dynMu guards the live state. Like relayMu it is a leaf lock: nothing
+	// may call the store while holding it.
 	dynMu      sync.Mutex
 	dyn        map[string]*nodeState // node id -> live state
-	dynVersion uint64
+	dynVersion uint64                // counts changes to what maps carry; part of the map version
+	dynGen     uint64                // counts every change to what dyn holds for maps (the view cache's key)
 	dynChanged chan struct{}
+
+	// meshMu guards meshCur, the shared view (mesh.go). It is held while a
+	// view is built, which reads the store: never take it inside a store
+	// view or update.
+	meshMu  sync.Mutex
+	meshCur *meshView
+	// Counters, for tests and benchmarks: views decoded and maps built.
+	meshBuilds, mapBuilds atomic.Uint64
 
 	// relayMu guards relays. It is taken inside store views (RelayUsages),
 	// so nothing may call the store while holding it.
@@ -96,9 +120,18 @@ func (s *nodeState) mappedCandidates() []netip.AddrPort {
 	return s.Mapped
 }
 
+// DefaultStartHold is how long a coordinator holds maps back after it
+// starts (Coordinator.StartHold): about what nodes take to notice the
+// restart and sync again.
+const DefaultStartHold = 5 * time.Second
+
+// DefaultResendEvery is Coordinator.ResendEvery's default.
+const DefaultResendEvery = time.Minute
+
 // New builds a coordinator. The authority must already be unsealed.
 func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, d validate.Deployment, origin string, log *slog.Logger) *Coordinator {
 	return &Coordinator{Store: s, Auth: a, CA: authority, KEK: kek, Deploy: d, Origin: origin, Log: log, Now: time.Now, LongPoll: api.DefaultLongPoll,
+		StartHold: DefaultStartHold, ResendEvery: DefaultResendEvery, started: time.Now(),
 		dyn: map[string]*nodeState{}, dynChanged: make(chan struct{}), enroll: enrollments{pending: map[string]*pending{}},
 		// Map versions are store seq + dynVersion, and dynVersion lives in
 		// memory: start it at the clock (ms) so versions keep growing across
@@ -274,14 +307,9 @@ func (c *Coordinator) RunMaintenance(stop <-chan struct{}) {
 func (c *Coordinator) RunExpiries(stop <-chan struct{}) {
 	for {
 		_, changed := c.Store.Watch()
-		var next time.Time
-		var ok bool
-		c.Store.View(func(v *store.View) error {
-			next, ok = Snapshot(v, c.Now()).NextExpiry()
-			return nil
-		})
+		next := c.mesh().expiry
 		wait := time.Hour // look again now and then, whatever the clock does
-		if ok {
+		if !next.IsZero() {
 			wait = max(min(wait, next.Sub(c.Now())), 0)
 		}
 		t := time.NewTimer(wait)
@@ -292,7 +320,7 @@ func (c *Coordinator) RunExpiries(stop <-chan struct{}) {
 		case <-changed: // the store changed: what expires next may have too
 			t.Stop()
 		case <-t.C:
-			if ok && !c.Now().Before(next) {
+			if !next.IsZero() && !c.Now().Before(next) {
 				c.Log.Info("a pinhole, route review date or node key expired; sending new maps")
 				c.dynMu.Lock()
 				c.dynVersion++
@@ -377,6 +405,16 @@ func AllocIP4(tx *store.Tx, t model.Tranche) (netip.Addr, error) {
 
 // ---- live node state ----
 
+// sameForMaps reports whether two states put the same into every map: all
+// but when the node was last seen and what it says about itself for
+// diagnostics only.
+func (s *nodeState) sameForMaps(o *nodeState) bool {
+	// Mapped and NAT reach maps only as candidates behind an
+	// endpoint-independent NAT; otherwise they are diagnostics.
+	return s.Version == o.Version && slices.Equal(s.Endpoints, o.Endpoints) && s.Public == o.Public && s.WGPort == o.WGPort && s.PQPort == o.PQPort && s.SSHPort == o.SSHPort &&
+		slices.Equal(s.Observed, o.Observed) && slices.Equal(s.mappedCandidates(), o.mappedCandidates())
+}
+
 // updateState records what a node reports about itself. A change to what
 // maps carry bumps the live-state version, which re-sends every node's
 // map, so a node gets only so many (limitSyncChange): past that the change
@@ -386,10 +424,7 @@ func (c *Coordinator) updateState(nodeID string, st nodeState, quiet bool) {
 	c.dynMu.Lock()
 	defer c.dynMu.Unlock()
 	old := c.dyn[nodeID]
-	// Mapped and NAT reach maps only as candidates behind an
-	// endpoint-independent NAT; otherwise they are diagnostics.
-	changed := old == nil || old.Version != st.Version || !slices.Equal(old.Endpoints, st.Endpoints) || old.Public != st.Public || old.WGPort != st.WGPort || old.PQPort != st.PQPort || old.SSHPort != st.SSHPort ||
-		!slices.Equal(old.Observed, st.Observed) || !slices.Equal(old.mappedCandidates(), st.mappedCandidates())
+	changed := old == nil || !old.sameForMaps(&st)
 	if changed && !quiet && old != nil {
 		if ok, _ := c.take(limitSyncChange, nodeID); !ok {
 			held := *old
@@ -399,6 +434,9 @@ func (c *Coordinator) updateState(nodeID string, st nodeState, quiet bool) {
 		}
 	}
 	c.dyn[nodeID] = &st
+	if changed {
+		c.dynGen++ // a quiet node's own map still shows its state
+	}
 	if changed && !quiet {
 		c.dynVersion++
 		close(c.dynChanged)

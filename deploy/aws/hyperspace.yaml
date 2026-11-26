@@ -16,9 +16,18 @@ Metadata:
       open a shell on the coordinator controls every tranche. The template therefore makes
       every path to the instance, the KEK and the backups MFA-gated and alerting.
     must:
-      - The instance must not be enrolled as a mesh node or host other workloads.
+      - The instance hosts nothing but the coordinator. It is a mesh node of a tranche of its
+        own only so that operators reach it with subspace ssh (a security-key touch per login);
+        it is never an edge box, a relay or a zeropoint host.
       - Only 443 and 80 may be open to the internet; SSH only from the Instance Connect Endpoint.
       - The instance role must stay write-only to the backup prefix (no read of backups or the KEK).
+    updating: >-
+      The coordinator's only disk dies with its instance, so an update must never replace
+      Instance: no change to LaunchTemplate (user data, block devices, metadata options),
+      ImageId, SubnetId or anything else CloudFormation can only apply to a new instance.
+      Everything below that was added after the first deployment says how it updates. What
+      needs a new instance (masking the SSM agent at first boot, a retained data volume, a
+      pinned AMI) is in docs/deploy-aws.md under "At the next rebuild".
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label: { default: Network }
@@ -26,7 +35,7 @@ Metadata:
       - Label: { default: Instance }
         Parameters: [InstanceType, ImageId]
       - Label: { default: Access and alerts }
-        Parameters: [OperatorPrincipalArn, ReleaseMfaMaxAge, AlertEmail, EipAllocationId]
+        Parameters: [OperatorPrincipalArn, AccessMfaMaxAge, ReleaseMfaMaxAge, AlertEmail, EipAllocationId]
 
 Conditions:
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
@@ -51,6 +60,16 @@ Parameters:
     Type: String
     AllowedPattern: "^arn:aws:iam::[0-9]{12}:(user|role)/.+$"
     Description: IAM user or role allowed to assume the operator, restore and release roles (with MFA).
+  AccessMfaMaxAge:
+    Type: Number
+    Default: 3600
+    MinValue: 300
+    MaxValue: 43200
+    Description: >-
+      How old (in seconds) the MFA sign-in may be when the operator or the restore role is
+      assumed. A code passed to AssumeRole itself always counts as fresh. An MFA session lasts
+      12 to 36 hours; without this bound a copy of it reaches the coordinator's shell, the KEK
+      and the backups for all that time.
   ReleaseMfaMaxAge:
     Type: Number
     Default: 3600
@@ -94,11 +113,25 @@ Resources:
       VersioningConfiguration: { Status: Enabled }
       OwnershipControls:
         Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      # Every backup has a key of its own, so nothing here was ever "an old version": the
+      # bucket only grew. A backup now expires a year after it was written (it becomes a
+      # noncurrent version, and is gone for good 90 days later), and the parts of an upload
+      # that never completed are dropped after a week instead of being billed for ever.
+      # Updates in place (lifecycle is a bucket setting). It applies to what is already
+      # there: backups older than a year start expiring within a day or two of the update.
+      # The update itself sends one AlertBucketChange email (PutBucketLifecycle).
       LifecycleConfiguration:
         Rules:
           - Id: expire-old-versions
             Status: Enabled
             NoncurrentVersionExpiration: { NoncurrentDays: 90 }
+          - Id: expire-old-backups
+            Status: Enabled
+            Prefix: backups/
+            ExpirationInDays: 365
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 }
 
   BackupBucketPolicy:
     Type: AWS::S3::BucketPolicy
@@ -120,6 +153,18 @@ Resources:
             Principal: "*"
             Action: "s3:GetObject*"
             Resource: !Sub "${BackupBucket.Arn}/*"
+            Condition:
+              ArnNotEquals: { "aws:PrincipalArn": !GetAtt RestoreRole.Arn }
+          # Versioning keeps a deleted or overwritten backup as an old version; deleting the
+          # version is what destroys it. Nobody but the restore role may, whatever their IAM
+          # policy says (and the restore role's own policy doesn't allow it either, so today
+          # that is nobody: add the permission there for a deliberate clean-up). The lifecycle
+          # rules above are S3's own doing and are not affected. Updates in place.
+          - Sid: OnlyRestoreRoleDeletesBackupVersions
+            Effect: Deny
+            Principal: "*"
+            Action: s3:DeleteObjectVersion
+            Resource: !Sub "${BackupBucket.Arn}/backups/*"
             Condition:
               ArnNotEquals: { "aws:PrincipalArn": !GetAtt RestoreRole.Arn }
 
@@ -400,7 +445,9 @@ Resources:
     Type: AWS::EC2::Instance
     Metadata:
       com.aws.cloudformation.Context:
-        why: The dedicated coordinator (spec 3d). Never a mesh node, edge box or zeropoint host.
+        why: >-
+          The dedicated coordinator (spec 3d). Never an edge box, a relay or a zeropoint host;
+          a mesh node of its own tranche only for subspace ssh.
     Properties:
       ImageId: !Ref ImageId
       InstanceType: !Ref InstanceType
@@ -410,6 +457,15 @@ Resources:
       LaunchTemplate:
         LaunchTemplateId: !Ref LaunchTemplate
         Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      # Termination protection: one TerminateInstances call (a mistyped instance id, a
+      # clean-up script) was all it took to delete the coordinator's only disk. Now the call
+      # fails until someone turns the protection off, which AlertInstanceTamper reports
+      # (ModifyInstanceAttribute). It also turns a stack update that would replace the
+      # instance from a silent loss into a failed clean-up: CloudFormation still builds the
+      # new instance and moves the address to it, but can't delete the old one, so its disk
+      # is still there. Updates in place (an instance attribute, no restart). To replace or
+      # delete the instance on purpose, set this to false in an update of its own first.
+      DisableApiTermination: true
       Tags:
         - { Key: Name, Value: !Sub "${AWS::StackName}-hyperspace" }
 
@@ -427,9 +483,14 @@ Resources:
     Type: AWS::IAM::Role
     Metadata:
       com.aws.cloudformation.Context:
-        why: The only way to a shell on the coordinator (spec 3d "Instance Connect").
+        why: >-
+          The break-glass way to a shell on the coordinator (spec 3d "Instance Connect"), for
+          when the mesh can't be used; day to day it is subspace ssh with a key touch. Nothing
+          in this stack stops another principal of the account that has
+          ec2-instance-connect permissions of its own from doing the same without MFA: keep
+          such permissions out of every other policy (AlertInstanceConnect reports each use).
         must:
-          - Assumable only with MFA by OperatorPrincipalArn.
+          - Assumable only with recent MFA by OperatorPrincipalArn.
     Properties:
       MaxSessionDuration: 3600
       AssumeRolePolicyDocument:
@@ -438,7 +499,11 @@ Resources:
           - Effect: Allow
             Principal: { AWS: !Ref OperatorPrincipalArn }
             Action: sts:AssumeRole
-            Condition: { Bool: { "aws:MultiFactorAuthPresent": "true" } }
+            # The same form as ReleaseRole below: MFA, and not older than AccessMfaMaxAge.
+            # Updates in place (a trust policy); sessions already assumed run out their hour.
+            Condition:
+              Bool: { "aws:MultiFactorAuthPresent": "true" }
+              NumericLessThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
       Policies:
         - PolicyName: instance-connect-to-coordinator
           PolicyDocument:
@@ -462,7 +527,7 @@ Resources:
       com.aws.cloudformation.Context:
         why: Provisioning and disaster recovery - the only reader of the KEK and the backups.
         must:
-          - Assumable only with MFA; the instance role must never get these permissions.
+          - Assumable only with recent MFA; the instance role must never get these permissions.
     Properties:
       MaxSessionDuration: 3600
       AssumeRolePolicyDocument:
@@ -471,7 +536,11 @@ Resources:
           - Effect: Allow
             Principal: { AWS: !Ref OperatorPrincipalArn }
             Action: sts:AssumeRole
-            Condition: { Bool: { "aws:MultiFactorAuthPresent": "true" } }
+            # As for OperatorRole. During a recovery this means signing in with MFA again if
+            # the session is older than AccessMfaMaxAge. Updates in place.
+            Condition:
+              Bool: { "aws:MultiFactorAuthPresent": "true" }
+              NumericLessThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
       Policies:
         - PolicyName: kek-and-backups
           PolicyDocument:
@@ -530,6 +599,19 @@ Resources:
       VersioningConfiguration: { Status: Enabled }
       OwnershipControls:
         Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      # Trail logs were kept for ever. They now expire after 400 days (a year of history
+      # and a month to notice), old versions 30 days after that. Updates in place; logs
+      # older than 400 days start expiring within a day or two of the update, and the update
+      # sends one AlertBucketChange email.
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-logs
+            Status: Enabled
+            ExpirationInDays: 400
+            NoncurrentVersionExpiration: { NoncurrentDays: 30 }
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 }
 
   TrailBucketPolicy:
     Type: AWS::S3::BucketPolicy

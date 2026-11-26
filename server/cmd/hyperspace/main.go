@@ -216,7 +216,8 @@ func open(data, envPath string) (*coord.Coordinator, *store.Store, *hostenv.Env,
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("KEK: %w", err)
 	}
-	s, rep, err := store.Open(data, db.Schema, store.Options{})
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	s, rep, err := store.Open(data, db.Schema, store.Options{Log: log})
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -236,7 +237,6 @@ func open(data, envPath string) (*coord.Coordinator, *store.Store, *hostenv.Env,
 		return nil, nil, nil, nil, err
 	}
 	origin := "https://" + d.ControlHost
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	a := auth.New(s, &webauthn.Config{RPID: d.RPID, Origin: origin, RequireUV: true}, env, origin)
 	a.Log = log
 	// The made-up credentials shown for unknown usernames must not change
@@ -263,6 +263,12 @@ func cmdServe(args []string) error {
 	meshOnly := fs.Bool("node-api-mesh-only", false, "refuse node and relay API requests that don't use the mesh TLS name (turn on once every node and relay pins the mesh root)")
 	fs.Parse(args)
 
+	// Before anything is opened: the server does not start on a KEK or a
+	// .env that someone else could read or change (finding #86: this was a
+	// warning in the log, and .env was never looked at).
+	if err := checkHostFiles(*envPath); err != nil {
+		return err
+	}
 	c, s, env, rep, err := open(*data, *envPath)
 	if err != nil {
 		return err
@@ -275,12 +281,15 @@ func cmdServe(args []string) error {
 	for _, k := range env.Unknown {
 		log.Warn("unknown variable in .env", "var", k)
 	}
-	if err := env.CheckKEKFile(); err != nil {
-		log.Warn("KEK file permissions", "err", err)
-	}
 	log.Info("store opened", "seq", rep.Seq, "snapshot", rep.SnapshotSeq, "replayed", rep.Replayed, "migrated_to_journal", rep.Migrated)
 	if rep.TornTail {
 		log.Warn("discarded an incomplete final log record (a commit that never finished)", "bytes", rep.TornBytes)
+	}
+	// The sunset, sessions, certificates and leases are all judged by this
+	// clock (spec §3b).
+	synced, known := hostenv.ClockSynchronized()
+	if problem := hostenv.ClockProblem(time.Now(), rep.LastTime, synced, known); problem != "" {
+		log.Warn("the host clock looks wrong: sign-in cutoffs, certificate lifetimes and leases depend on it", "problem", problem)
 	}
 	hostActor := store.Actor{Host: "host:" + caller()}
 	if err := c.EnsureRouteKey(hostActor); err != nil {
@@ -416,6 +425,23 @@ func cmdServe(args []string) error {
 	case err := <-errc:
 		return err
 	}
+}
+
+// checkHostFiles refuses a .env or a KEK file whose owner or mode lets
+// someone other than root or the service user change (or, for the KEK,
+// read) it. See hostenv.CheckFile and Env.CheckKEKFile.
+func checkHostFiles(envPath string) error {
+	if err := hostenv.CheckFile(envPath); err != nil {
+		return fmt.Errorf("refusing to start: %w", err)
+	}
+	env, err := hostenv.Load(envPath)
+	if err != nil {
+		return err
+	}
+	if err := env.CheckKEKFile(); err != nil {
+		return fmt.Errorf("refusing to start: KEK file: %w", err)
+	}
+	return nil
 }
 
 // cmdHost runs a host command through the running server's control socket,

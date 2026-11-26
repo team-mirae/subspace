@@ -43,15 +43,18 @@ docker network create $net >/dev/null
 # (a quarantined n2 at 10.97.0.1 "replied" via the real companion).
 log "coordinator"
 docker run -d --name hs$rid --network $net --network-alias hyperspace.test -v "$work:/w" subspace-mesh sleep infinity >/dev/null
-hs() { docker exec hs$rid /w/hyperspace "$@" -data /var/lib/hs -env /w/hs.env; }
-printf 'HYPERSPACE_KEK_FILE=/var/lib/hs-kek\n' > "$work/hs.env"
+hs() { docker exec hs$rid /w/hyperspace "$@" -data /var/lib/hs -env /var/lib/hs.env; }
+# Written inside the container, like the KEK: serve refuses a .env that
+# belongs to anyone but root or the user it runs as, and who owns a file on
+# the shared directory depends on the Docker host.
+docker exec hs$rid sh -c "printf 'HYPERSPACE_KEK_FILE=/var/lib/hs-kek\n' > /var/lib/hs.env"
 docker exec hs$rid /w/meshtool gencert hyperspace.test /w/ca.pem /w/key.pem
 hs init -control-host hyperspace.test -mesh-domain subspace.test -gate-domain zeropoint.test -mesh-cidr 10.192.0.0/12 -admin admin >/dev/null
 hs tranche add core -level 0 >/dev/null
 hs tranche add cloud -level 1 -routable >/dev/null
 hs tranche add edge -level 2 -exposed -routable >/dev/null
 hs user tranches admin +core +cloud +edge
-docker exec -d hs$rid sh -c '/w/hyperspace serve -data /var/lib/hs -env /w/hs.env -listen :443 -http-listen "" -tls-cert /w/ca.pem -tls-key /w/key.pem >/tmp/hs.log 2>&1'
+docker exec -d hs$rid sh -c '/w/hyperspace serve -data /var/lib/hs -env /var/lib/hs.env -listen :443 -http-listen "" -tls-cert /w/ca.pem -tls-key /w/key.pem >/tmp/hs.log 2>&1'
 sleep 1
 link=$(hs user register-link admin | grep -o 'https://[^ ]*')
 
@@ -341,7 +344,7 @@ echo "ok  n1 -> old n5 ssh refused (no plain-login certificates for old hosts)"
 
 log "a coordinator restart doesn't stall the maps"
 docker exec hs$rid sh -c 'pkill -f "[h]yperspace serve"; for i in $(seq 50); do pgrep -f "[h]yperspace serve" >/dev/null || exit 0; sleep 0.1; done; pkill -9 -f "[h]yperspace serve"; sleep 0.5; ! pgrep -f "[h]yperspace serve" >/dev/null' || fail "coordinator didn't stop"
-docker exec -d hs$rid sh -c '/w/hyperspace serve -data /var/lib/hs -env /w/hs.env -listen :443 -http-listen "" -tls-cert /w/ca.pem -tls-key /w/key.pem >>/tmp/hs.log 2>&1'
+docker exec -d hs$rid sh -c '/w/hyperspace serve -data /var/lib/hs -env /var/lib/hs.env -listen :443 -http-listen "" -tls-cert /w/ca.pem -tls-key /w/key.pem >>/tmp/hs.log 2>&1'
 for _ in $(seq 50); do docker exec hs$rid curl -fsS --max-time 1 --cacert /w/ca.pem https://hyperspace.test/healthz >/dev/null 2>&1 && break; sleep 0.2; done
 docker exec hs$rid curl -fsS --max-time 2 --cacert /w/ca.pem https://hyperspace.test/healthz >/dev/null || fail "coordinator didn't come back: $(docker exec hs$rid tail -5 /tmp/hs.log)"
 echo "ok  coordinator restarted"

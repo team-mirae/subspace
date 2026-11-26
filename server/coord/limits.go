@@ -4,6 +4,7 @@ package coord
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -128,14 +129,31 @@ func (s *sentMaps) put(nodeID string, sm sentMap) {
 	s.m[nodeID] = sm
 }
 
-// mapDigest hashes what a map tells its node: everything but the version,
-// the issue and lease times, and the relay tickets (the peer set again,
-// under those times).
-func mapDigest(m *api.NetMap) [sha256.Size]byte {
+// mapDigest hashes what a map tells its node: everything but the version
+// and the issue and lease times, with the relay tickets as they will say
+// (plan) in place of the signed ones (the peer set again, under those
+// times).
+func mapDigest(m *api.NetMap, plan *ticketPlan) [sha256.Size]byte {
 	c := *m
-	c.Version, c.Issued, c.LeaseExpires, c.Tickets = 0, time.Time{}, time.Time{}, nil
+	c.Version, c.Issued, c.LeaseExpires, c.Tickets, c.RelayTickets = 0, time.Time{}, time.Time{}, nil, nil
 	b, _ := json.Marshal(&c)
-	return sha256.Sum256(b)
+	h := sha256.New()
+	h.Write(b)
+	if plan != nil {
+		list := func(dsts [][]byte) {
+			binary.Write(h, binary.BigEndian, uint32(len(dsts)))
+			for _, k := range dsts {
+				h.Write(k)
+			}
+		}
+		list(plan.dsts)
+		for _, rb := range plan.relays {
+			h.Write([]byte(rb.nodeID))
+			h.Write([]byte{0})
+			list(rb.dsts)
+		}
+	}
+	return [sha256.Size]byte(h.Sum(nil))
 }
 
 func (s *syncSlots) leave(nodeID string, slot *syncSlot) {

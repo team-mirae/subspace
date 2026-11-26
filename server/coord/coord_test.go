@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,6 +50,17 @@ type world struct {
 	alice             model.User
 	key, adminKey     *webauthntest.Key
 	core, cloud, edge model.Tranche
+	// storeClock is the store's clock when set (setClock); the wall clock
+	// otherwise.
+	storeClock *atomic.Pointer[func() time.Time]
+}
+
+// setClock sets the clock of the coordinator and of its store. (Assigning
+// w.c.Now alone moves the coordinator's only: what it writes, and the
+// certificates it issues, are then still dated by the wall clock.)
+func (w *world) setClock(now func() time.Time) {
+	w.c.Now = now
+	w.storeClock.Store(&now)
 }
 
 func setup(t *testing.T) *world { t.Helper(); return setupWith(t, true) }
@@ -58,7 +70,13 @@ func setup(t *testing.T) *world { t.Helper(); return setupWith(t, true) }
 // milestone 8.
 func setupWith(t *testing.T, relay bool) *world {
 	t.Helper()
-	s, _, err := store.Open(t.TempDir(), db.Schema, store.Options{})
+	clock := &atomic.Pointer[func() time.Time]{}
+	s, _, err := store.Open(t.TempDir(), db.Schema, store.Options{Now: func() time.Time {
+		if f := clock.Load(); f != nil {
+			return (*f)()
+		}
+		return time.Now()
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +100,7 @@ func setupWith(t *testing.T, relay bool) *world {
 	// Tests ask for "the current map" (version 0) again and again, and are
 	// never just restarted: the limits on both get their own tests.
 	c.StartHold, c.ResendEvery = 0, 0
-	w := &world{t: t, c: c}
+	w := &world{t: t, c: c, storeClock: clock}
 	if relay {
 		if err := c.EnsureRelay(host); err != nil {
 			t.Fatal(err)

@@ -156,7 +156,7 @@ func BenchmarkSync(b *testing.B) {
 					if err != nil {
 						b.Fatal(err)
 					}
-					_ = mapDigest(m)
+					_ = mapDigest(m, plan)
 					if send {
 						if err := c.signTickets(m, plan); err != nil {
 							b.Fatal(err)

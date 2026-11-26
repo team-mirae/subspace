@@ -345,6 +345,162 @@ func TestRelaySync(t *testing.T) {
 	}
 }
 
+// Each relay gets a ticket bundle of its own: made for that relay, and
+// listing only the peers in the tranches it serves (findings #38, #103).
+// With the one bundle for every relay, a relay kept for edge was shown an
+// edge node's core peers, and a node could register the bundle at a relay
+// it had been left out of. The relay is told which tranches it serves.
+// The bundle for any relay is still sent, for relays and clients from
+// before v0.5.8.
+func TestRelayTicketsPerRelay(t *testing.T) {
+	w := setup(t)
+	mac, vps, web := w.enroll("mac", "core"), w.enroll("vps", "cloud"), w.enroll("web", "edge")
+	all, low := w.enrollRelay("all"), w.enrollRelay("low")
+	w.updateRelay(all.result.NodeID, func(r *model.Relay) {
+		r.Status, r.Priority, r.Endpoints = model.RelayActive, 0, []model.RelayEndpoint{{Transport: "tls", Host: "203.0.113.1", Port: 443}}
+	})
+	w.updateRelay(low.result.NodeID, func(r *model.Relay) {
+		r.Status, r.Priority, r.Endpoints = model.RelayActive, 10, []model.RelayEndpoint{{Transport: "tls", Host: "203.0.113.2", Port: 443}}
+		r.Serves = []string{w.edge.ID, w.cloud.ID}
+	})
+	ticketKey := w.c.CA.TicketKey().Public().(ed25519.PublicKey)
+	key := func(n *node) []byte { return w.nodeRow(n.result.NodeID).WGPublicKey }
+	has := func(tk *api.Tickets, n *node) bool {
+		return slices.ContainsFunc(tk.Dsts, func(d []byte) bool { return bytes.Equal(d, key(n)) })
+	}
+	open := func(st *api.SignedTickets) *api.Tickets {
+		t.Helper()
+		if st == nil {
+			t.Fatal("no ticket bundle")
+		}
+		tk, err := st.Verify(ticketKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+
+	// web (edge) uses both relays. Its peers: mac (core, reply-only) and vps.
+	wm, _ := w.sync(web, 0)
+	if len(wm.Relays) != 2 || wm.Relays[0].Name != "all" || wm.Relays[1].Name != "low" {
+		t.Fatalf("web's relays: %+v", wm.Relays)
+	}
+	if len(wm.Relays[0].Serves) != 0 || !slices.Equal(wm.Relays[1].Serves, []string{"cloud", "edge"}) {
+		t.Fatalf("serves in web's map: %v and %v, want none (all) and [cloud edge]", wm.Relays[0].Serves, wm.Relays[1].Serves)
+	}
+	legacy := open(wm.Tickets)
+	if legacy.Relay != "" || !has(legacy, mac) || !has(legacy, vps) || len(legacy.Dsts) != 2 {
+		t.Fatalf("the bundle for any relay: %+v", legacy)
+	}
+	if len(wm.RelayTickets) != 2 {
+		t.Fatalf("%d per-relay bundles for 2 relays", len(wm.RelayTickets))
+	}
+	forAll, forLow := open(wm.RelayTickets["all"]), open(wm.RelayTickets["low"])
+	if forAll.Relay != all.result.NodeID || !has(forAll, mac) || !has(forAll, vps) || len(forAll.Dsts) != 2 {
+		t.Fatalf("bundle for the relay that serves all: %+v", forAll)
+	}
+	// The relay kept away from core is not shown web's core peer.
+	if forLow.Relay != low.result.NodeID || has(forLow, mac) || !has(forLow, vps) || len(forLow.Dsts) != 1 {
+		t.Fatalf("bundle for the relay that serves cloud and edge: relay %q, %d destinations (core peer among them: %v)", forLow.Relay, len(forLow.Dsts), has(forLow, mac))
+	}
+	for _, tk := range []*api.Tickets{legacy, forAll, forLow} {
+		if tk.SrcNode != web.result.NodeID || !bytes.Equal(tk.SrcKey, key(web)) || !tk.Expires.Equal(wm.LeaseExpires) {
+			t.Fatalf("ticket bundle: %+v", tk)
+		}
+	}
+	// mac (core) isn't served by "low": no bundle for it, and the relay
+	// isn't in its map.
+	mm, _ := w.sync(mac, 0)
+	if len(mm.Relays) != 1 || len(mm.RelayTickets) != 1 || mm.RelayTickets["low"] != nil {
+		t.Fatalf("mac's relays %+v, bundles %d", mm.Relays, len(mm.RelayTickets))
+	}
+
+	// The relays are told what they serve, by tranche id (what node
+	// certificates carry), and a change is a new configuration.
+	ra, _ := w.relaySync(all, api.RelaySyncRequest{})
+	rl, code := w.relaySync(low, api.RelaySyncRequest{})
+	want := []string{w.cloud.ID, w.edge.ID}
+	slices.Sort(want)
+	if code != http.StatusOK || len(ra.Serves) != 0 || !slices.Equal(rl.Serves, want) {
+		t.Fatalf("serves in relay sync: %v and %v, want none and %v", ra.Serves, rl.Serves, want)
+	}
+	w.updateRelay(low.result.NodeID, func(r *model.Relay) { r.Serves = []string{w.edge.ID} })
+	rl2, code := w.relaySync(low, api.RelaySyncRequest{KnownVersion: rl.Version})
+	if code != http.StatusOK || rl2.Version == rl.Version || !slices.Equal(rl2.Serves, []string{w.edge.ID}) {
+		t.Fatalf("after changing what the relay serves: %d %+v", code, rl2)
+	}
+	// And web's map changes with it: vps is no longer reachable there.
+	wm2, code := w.sync(web, wm.Version)
+	if code != http.StatusOK || len(open(wm2.RelayTickets["low"]).Dsts) != 0 || !slices.Equal(wm2.Relays[1].Serves, []string{"edge"}) {
+		t.Fatalf("web's map after the relay's serves changed: %d", code)
+	}
+	// A quarantined node gets no bundles at all.
+	w.setNodeStatus(web.result.NodeID, model.NodeQuarantined)
+	if m, _ := w.sync(web, 0); m.Tickets != nil || len(m.RelayTickets) != 0 {
+		t.Fatal("a quarantined node got tickets")
+	}
+}
+
+// A deleted node's WireGuard key stays on the relays' denylist until the
+// tickets it was last issued have run out, a map lease after the deletion
+// (finding #50): it is in no snapshot any more, so nothing else named its
+// key, and it could keep registering at relays for up to a day.
+func TestDeletedNodeDeniedAtRelays(t *testing.T) {
+	w := setup(t)
+	w.enroll("mac", "core")
+	vps, old := w.enroll("vps", "cloud"), w.enroll("old", "cloud")
+	aws := w.enrollRelay("aws")
+	w.enrollRelay("gone")
+	var mu sync.Mutex
+	now := time.Now()
+	w.setClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+	step := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+	denied := func(n *node, key []byte) bool {
+		t.Helper()
+		resp, code := w.relaySync(aws, api.RelaySyncRequest{})
+		if code != http.StatusOK {
+			t.Fatalf("relay sync: %d", code)
+		}
+		return slices.ContainsFunc(resp.Denylist, func(k []byte) bool { return bytes.Equal(k, key) })
+	}
+	oldKey, vpsKey := w.nodeRow(old.result.NodeID).WGPublicKey, w.nodeRow(vps.result.NodeID).WGPublicKey
+	if denied(old, oldKey) {
+		t.Fatal("an active node's key is denied")
+	}
+	del := func(name string) {
+		t.Helper()
+		if out := hostctl.Execute(w.c, hostctl.Request{Cmd: "node delete", Args: []string{name}, Caller: "test"}); out.Error != "" {
+			t.Fatal(out.Error)
+		}
+	}
+	del("old")
+	if !denied(old, oldKey) {
+		t.Fatal("a deleted node's key is not on the relay's denylist")
+	}
+	step(api.NetMapLeaseValid - time.Minute)
+	if !denied(old, oldKey) {
+		t.Fatal("the key left the denylist before the node's last tickets ran out")
+	}
+	step(2 * time.Minute)
+	if denied(old, oldKey) {
+		t.Fatal("the key is still denied after the node's last tickets ran out")
+	}
+	// The next deletion prunes the row, and leaves its own. A relay leaves
+	// none: its WireGuard key is a placeholder.
+	del("vps")
+	del("gone")
+	w.c.Store.View(func(v *store.View) error {
+		rows := store.List(v, db.Tombstones)
+		if len(rows) != 1 || !bytes.Equal(rows[0].WGPublicKey, vpsKey) || rows[0].NodeName != "vps" {
+			t.Fatalf("tombstones after the next deletions: %+v", rows)
+		}
+		return nil
+	})
+	if !denied(vps, vpsKey) {
+		t.Fatal("the second deleted node's key is not denied")
+	}
+}
+
 // A relay's configuration version is a digest of the configuration: the
 // same after a coordinator restart when nothing changed, and another when
 // something did. As a counter restarted from the store sequence (until

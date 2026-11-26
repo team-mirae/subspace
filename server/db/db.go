@@ -47,6 +47,9 @@ var (
 	// they expire (node delete removes the node record, and with it the
 	// only other record of them).
 	RetiredCerts *store.Table[RetiredCertRow]
+	// Tombstones keep the WireGuard keys of deleted nodes denylisted at
+	// relays until the tickets those nodes were last issued have expired.
+	Tombstones *store.Table[TombstoneRow]
 	// DNSRecords are operator-defined DNS names (hyperspace dns): mesh
 	// names and overrides of outside names.
 	DNSRecords *store.Table[model.DNSRecord]
@@ -145,6 +148,19 @@ type RetiredCertRow struct {
 	NodeID    string    `json:"node_id"`
 	NodeName  string    `json:"node_name"`
 	RetiredAt time.Time `json:"retired_at"`
+}
+
+// TombstoneRow is what is kept of a deleted node for relays: its WireGuard
+// key, denylisted until Until. A deleted node is in no snapshot, so nothing
+// else names its key, and the tickets it was last issued are good at every
+// relay for up to a map lease after the deletion (finding #50). Rows are
+// pruned once Until has passed.
+type TombstoneRow struct {
+	NodeID      string    `json:"node_id"`
+	NodeName    string    `json:"node_name"`
+	WGPublicKey []byte    `json:"wg_pubkey"`
+	DeletedAt   time.Time `json:"deleted_at"`
+	Until       time.Time `json:"until"`
 }
 
 // SSHLogRow records one SSH certificate issuance (spec §7 "Audit").
@@ -484,6 +500,18 @@ func init() {
 	RetiredCerts = store.Define(s, &store.Table[RetiredCertRow]{
 		Name: "retiredcerts",
 		ID:   func(r *RetiredCertRow) string { return r.Serial },
+	})
+
+	// No foreign keys: the node is gone.
+	Tombstones = store.Define(s, &store.Table[TombstoneRow]{
+		Name: "tombstone",
+		ID:   func(r *TombstoneRow) string { return r.NodeID },
+		Validate: func(r *TombstoneRow) error {
+			if len(r.WGPublicKey) != 32 || !r.Until.After(r.DeletedAt) {
+				return errors.New("a tombstone needs the node's WireGuard key and an end after its start")
+			}
+			return nil
+		},
 	})
 
 	DNSRecords = store.Define(s, &store.Table[model.DNSRecord]{

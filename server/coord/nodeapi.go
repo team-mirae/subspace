@@ -315,7 +315,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 				apiErr(w, http.StatusInternalServerError, err)
 				return
 			}
-			digest := mapDigest(m)
+			digest := mapDigest(m, plan)
 			same := have && digest == last.digest
 			switch {
 			case same && holds && !stale:

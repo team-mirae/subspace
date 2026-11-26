@@ -170,14 +170,31 @@ func (c *Coordinator) relayConfig(mv *meshView, nodeID string) (api.RelaySyncRes
 	for _, rl := range mv.relays {
 		if rl.NodeID == nodeID {
 			resp.Enabled = rl.Status == model.RelayActive
+			// The tranches it may carry traffic for (ids, as in node
+			// certificates): the relay refuses nodes of other tranches
+			// itself. Leaving a relay out of their maps didn't stop a node
+			// that guessed its address (finding #103).
+			resp.Serves = slices.Sorted(slices.Values(rl.Serves))
 		}
 	}
+	held := map[string]bool{} // keys of the nodes there are
 	for _, n := range snap.Nodes {
+		held[string(n.WGPublicKey)] = true
 		if !snap.Active(&n) && !snap.IsRelay(&n) {
 			resp.Denylist = append(resp.Denylist, n.WGPublicKey)
 		}
 	}
+	// Deleted nodes: their last tickets are good for up to a map lease, and
+	// their certificates until they expire or the relay learns they are
+	// revoked (finding #50). A key that a node holds again (enrolled anew,
+	// with a new approval) is that node's to answer for.
+	for _, tb := range mv.tombs {
+		if !held[string(tb.WGPublicKey)] {
+			resp.Denylist = append(resp.Denylist, tb.WGPublicKey)
+		}
+	}
 	slices.SortFunc(resp.Denylist, bytes.Compare)
+	resp.Denylist = slices.CompactFunc(resp.Denylist, bytes.Equal)
 	resp.Version = relayConfigVersion(&resp)
 	return resp, true
 }
@@ -204,6 +221,10 @@ func relayConfigVersion(resp *api.RelaySyncResponse) uint64 {
 	}
 	list(len(resp.RevokedSerials))
 	for _, s := range resp.RevokedSerials {
+		field([]byte(s))
+	}
+	list(len(resp.Serves))
+	for _, s := range resp.Serves {
 		field([]byte(s))
 	}
 	return max(binary.BigEndian.Uint64(h.Sum(nil)), 1)

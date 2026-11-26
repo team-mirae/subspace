@@ -120,6 +120,9 @@ type Manager struct {
 	// moment it is issued, and the Manager would order one after another
 	// until the CA's rate limit stopped it.
 	RenewBefore time.Duration
+	// now is the clock that decides whether a certificate is due (tests
+	// set it; nil means time.Now).
+	now func() time.Time
 	// TLSALPN answers TLS-ALPN-01 through GetCertificate. Nil means a
 	// private solver; set it to share one solver between Managers.
 	TLSALPN *TLSALPN01Solver
@@ -280,7 +283,11 @@ func (m *Manager) renewAt(leaf *x509.Certificate) time.Time {
 
 // good reports whether leaf covers every name and isn't due for renewal.
 func (m *Manager) good(leaf *x509.Certificate) bool {
-	if leaf == nil || !time.Now().Before(m.renewAt(leaf)) {
+	now := time.Now()
+	if m.now != nil {
+		now = m.now()
+	}
+	if leaf == nil || !now.Before(m.renewAt(leaf)) {
 		return false
 	}
 	for _, n := range m.Names {

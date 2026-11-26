@@ -237,7 +237,10 @@ func TestPebbleManager(t *testing.T) {
 	}
 	first := cur.Certificate()
 	p.verify(t, first, n)
-	if want := first.Leaf.NotAfter.Add(-30 * 24 * time.Hour); !renewAt.Equal(want) {
+	// Renewal starts 30 days before the end, or a third of the lifetime if
+	// that is less (finding #88; Pebble's 90 days less a second is).
+	before := min(30*24*time.Hour, first.Leaf.NotAfter.Sub(first.Leaf.NotBefore)/3)
+	if want := first.Leaf.NotAfter.Add(-before); !renewAt.Equal(want) {
 		t.Fatalf("renewAt %s, want %s", renewAt, want)
 	}
 	for _, k := range []string{accountKeyName, cur.certName()} {
@@ -265,9 +268,11 @@ func TestPebbleManager(t *testing.T) {
 		t.Fatalf("reload ordered a new cert (serial %x, want %x)", got, first.Leaf.SerialNumber)
 	}
 
-	// Inside the renewal window: a new cert, same account key.
+	// Inside the renewal window: a new cert, same account key. (The
+	// window is never more than a third of the lifetime, so it is the
+	// clock that moves here, to a day before the certificate's end.)
 	cur = newManager()
-	cur.RenewBefore = 365 * 24 * time.Hour
+	cur.now = func() time.Time { return first.Leaf.NotAfter.Add(-24 * time.Hour) }
 	if _, err := cur.Obtain(ctx); err != nil {
 		t.Fatal(err)
 	}

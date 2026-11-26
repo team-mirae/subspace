@@ -542,3 +542,33 @@ func TestApplyTableBatch(t *testing.T) {
 		t.Fatal("replace idiom flags")
 	}
 }
+
+// The reply to a generation query: NFT_MSG_NEWGEN with the generation as a
+// big-endian attribute, next to the committing process's pid and name.
+func TestParseGeneration(t *testing.T) {
+	littleEndian(t)
+	newGen := message{typ: nfnlSubsysNFTables<<8 | nftMsgNewGen, data: h(`
+		00 00 00 2a
+		08000100 0001e240
+		08000200 000004d2
+		08000300 6e667400`)}
+	gen, err := parseGeneration([]message{{typ: nfnlSubsysNFTables<<8 | nftMsgNewTable, data: h("01 00 00 00")}, newGen})
+	if err != nil || gen != 123456 {
+		t.Fatalf("generation %d, %v", gen, err)
+	}
+	for name, ms := range map[string][]message{
+		"no message":        nil,
+		"another message":   {{typ: nfnlSubsysNFTables<<8 | nftMsgNewTable, data: newGen.data}},
+		"no generation":     {{typ: newGen.typ, data: h("00 00 00 2a 08000200 000004d2")}},
+		"short generation":  {{typ: newGen.typ, data: h("00 00 00 2a 06000100 0001 0000")}},
+		"header only":       {{typ: newGen.typ, data: h("00 00 00 2a")}},
+		"truncated message": {{typ: newGen.typ, data: h("00 00")}},
+	} {
+		if gen, err := parseGeneration(ms); err == nil {
+			t.Errorf("%s: generation %d without an error", name, gen)
+		}
+	}
+	// The request is the one Supported already sends.
+	eqBytes(t, "generation query", (&request{typ: getGenRequest().typ, flags: flagRequest | flagAck, data: getGenRequest().data}).marshal(7, 0),
+		h("14000000 100a 0500 07000000 00000000 00000000"))
+}

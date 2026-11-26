@@ -267,8 +267,12 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		holds := have && last.version == req.KnownVersion
 		stale := holds && !c.Now().Before(last.lease.Add(-api.NetMapLeaseValid/2))
 		// lost: the node says it doesn't hold the map it was last sent, or
-		// not all of the keys that map named by hash.
-		lost := !holds || req.NeedKEM
+		// not all of the keys that map named by hash; or it doesn't read
+		// hashes, and the map came with some. (A daemon put back to a build
+		// from before v0.5.8 starts from the map it has stored and asks with
+		// that map's version: told that nothing had changed, it went without
+		// its peers' keys until its map next changed.)
+		lost := !holds || req.NeedKEM || (last.hashed && !kemByHash)
 		// Any difference, not just newer: a node holding a version from
 		// before a restart must still get the current map.
 		if ver != known || ((lost || stale) && !limited) {
@@ -325,7 +329,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 				// each cost a signature. The ML-KEM keys go in here too: by
 				// hash for the peers whose keys the node was sent in the map
 				// it holds, if it can take that and hasn't said it lacks one.
-				fillKEM(m, mv, func(peer string) bool {
+				hashed := fillKEM(m, mv, func(peer string) bool {
 					_, held := last.peers[peer]
 					return held && kemByHash && !lost
 				})
@@ -342,7 +346,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 				for _, p := range m.Peers {
 					peers[p.NodeID] = struct{}{}
 				}
-				c.sent.put(id, sentMap{version: ver, digest: digest, lease: m.LeaseExpires, sentAt: now, resent: same && lost, peers: peers})
+				c.sent.put(id, sentMap{version: ver, digest: digest, lease: m.LeaseExpires, sentAt: now, resent: same && lost, peers: peers, hashed: hashed != 0})
 				writeJSON(w, http.StatusOK, sm)
 				return
 			}

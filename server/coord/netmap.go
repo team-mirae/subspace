@@ -54,15 +54,18 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 // by hash: the key itself, except for the peers byHash selects, whose keys
 // the receiving node holds already. An ML-KEM-768 key is 1184 bytes, most
 // of a peer's entry and about two thirds of a map, and it never changes
-// for a node id: sent once, a hash stands for it (finding G2).
-func fillKEM(m *api.NetMap, mv *meshView, byHash func(nodeID string) bool) {
+// for a node id: sent once, a hash stands for it (finding G2). hashed is
+// how many keys the map still names by hash.
+func fillKEM(m *api.NetMap, mv *meshView, byHash func(nodeID string) bool) (hashed int) {
 	for i := range m.Peers {
 		p := &m.Peers[i]
 		if byHash != nil && byHash(p.NodeID) && len(p.MLKEMHash) != 0 {
+			hashed++
 			continue
 		}
 		p.MLKEMStatic, p.MLKEMHash = mv.snap.Nodes[p.NodeID].MLKEMStatic, nil
 	}
+	return hashed
 }
 
 // ticketPlan is what a map's relay tickets will say. Signing them is put

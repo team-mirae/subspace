@@ -181,6 +181,26 @@ func TestMLKEMKeysByHash(t *testing.T) {
 	if full, hashed := keys(m7); full != 0 || hashed != len(m6.Peers) {
 		t.Fatalf("second map from a restarted coordinator: %d keys in full, %d by hash", full, hashed)
 	}
+
+	// The node's daemon is put back to a build from before v0.5.8. It
+	// starts from the map it has stored, can't read the hashes in it, and
+	// asks with that map's version: it was told nothing had changed, and
+	// went without its peers' keys until its map next changed. A client
+	// that doesn't read hashes doesn't hold a map that came with them.
+	w2.c.LongPoll = 100 * time.Millisecond
+	plain := report(m7.Version, 51820)
+	m8, code, _, _ := w2.syncRaw(mac, plain)
+	if code != http.StatusOK {
+		t.Fatalf("a client without the capability that holds a map sent with hashes: %d, want the map with keys", code)
+	}
+	if full, hashed := keys(m8); full != len(m7.Peers) || hashed != 0 || m8.Version != m7.Version {
+		t.Fatalf("that map: %d of %d keys in full, %d by hash", full, len(m7.Peers), hashed)
+	}
+	// That one it holds.
+	plain.KnownVersion = m8.Version
+	if _, code := w2.syncWith(mac, plain); code != http.StatusNoContent {
+		t.Fatalf("the same client again, nothing changed: %d, want 204", code)
+	}
 }
 
 // A client fills in the keys it holds, and only those whose hash matches.

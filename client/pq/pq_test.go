@@ -132,10 +132,14 @@ func TestRotationAndExpiry(t *testing.T) {
 	b.SetPeers([]Peer{{WG: sa.WG, SPK: sa.Public(), Endpoints: []netip.AddrPort{ep(a)}}})
 	waitFor(t, func() bool { _, n := ka.last(sb.WG); return n > 0 })
 	first, n0 := ka.last(sb.WG)
-	// After the rotation interval the designated initiator rekeys.
+	// After the rotation interval the designated initiator rekeys. (The
+	// managers sleep until something is due by the clock they were given;
+	// a test that moves that clock runs their timer pass itself.)
 	mu.Lock()
 	clock = clock.Add(Rotate + RetryEvery)
 	mu.Unlock()
+	a.tick()
+	b.tick()
 	waitFor(t, func() bool { p, n := ka.last(sb.WG); return n > n0 && p != first })
 
 	// b goes away: after MaxPSKAge a installs a random PSK (fail closed).
@@ -144,6 +148,7 @@ func TestRotationAndExpiry(t *testing.T) {
 	mu.Lock()
 	clock = clock.Add(MaxPSKAge + time.Minute)
 	mu.Unlock()
+	a.tick()
 	waitFor(t, func() bool { _, n := ka.last(sb.WG); return n > n1 })
 	if !a.Established(sb.WG).IsZero() {
 		t.Fatal("expired PSK still marked established")
@@ -736,10 +741,12 @@ func TestRetryBackoff(t *testing.T) {
 		t.Fatalf("still retrying every RetryEvery after an hour: %d -> %d", hour, n)
 	}
 	before := got()
-	// ... until a map brings new addresses for the peer.
+	// ... until a map brings new addresses for the peer: then at once (the
+	// last attempt being RetryEvery ago), with no wait for a timer.
+	step(RetryEvery)
 	other := netip.AddrPortFrom(dst.Addr(), dst.Port()) // the same socket, listed with another candidate
 	a.SetPeers([]Peer{{WG: peer.WG, SPK: peer.Public(), Endpoints: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:9"), other}}})
-	step(RetryEvery)
+	waitFor(t, func() bool { return got() > before })
 	a.tick()
 	if n := got(); n != before+1 {
 		t.Fatalf("new addresses for the peer: %d Inits, want one at once (had %d)", n, before)

@@ -218,6 +218,38 @@ func TestBindAckPaced(t *testing.T) {
 	}
 }
 
+// A relay told to insist on confirmed bindings still serves a node that
+// can't confirm one, over its TLS stream: its Bind attaches nothing. That
+// closes the way around the check (not listing the capability) once no old
+// node is left.
+func TestRequireBindCheck(t *testing.T) {
+	h := newHarness(t, hopt{cap: 1e9})
+	h.r.opt.RequireBindCheck = true
+	old, cur := h.node("node-old"), h.node("node-new")
+	h.registerCaps(old, nil, cur.key)
+	h.registerCaps(cur, []string{api.RelayCapBindCheck}, old.key)
+	h.sendUDP(old, old.bindFrame())
+	h.sendUDP(old, old.keepalive())
+	_, n := h.bindCheck(cur, cur.udp, [relayproto.NonceLen]byte{})
+	if ok, _ := h.bindCheck(cur, cur.udp, n); !ok {
+		t.Fatal("a confirmed binding was refused")
+	}
+	if got := h.boundAt(old); got != "" {
+		t.Fatalf("an unconfirmed binding at %s", got)
+	}
+	// Both directions still work: UDP in from the old node, the stream out
+	// to it.
+	h.sendUDP(old, old.data(cur.key, relayproto.ChannelWG, []byte("from old")))
+	if _, _, p, err := cur.parseDeliver(readUDP(t, cur.udp)); err != nil || string(p) != "from old" {
+		t.Fatalf("delivery from the old node: %q %v", p, err)
+	}
+	h.sendUDP(cur, cur.data(old.key, relayproto.ChannelWG, []byte("to old")))
+	if _, _, p, _ := streamDeliver(readStream(t, old.conn)); string(p) != "to old" {
+		t.Fatalf("delivery to the old node: want the stream, got %q", p)
+	}
+	noUDP(t, old.udp)
+}
+
 // Nodes and relays from before bind-check keep working: a node that lists
 // no capability gets none and binds with Bind, and a BindCheck in its
 // session is ignored.

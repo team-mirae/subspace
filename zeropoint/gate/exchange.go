@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,6 +48,9 @@ type exchange struct {
 	ip   string   // the client's address
 	user string   // the signed-in user, on user routes
 	keys []string // what the client is counted as on rt (limitKeys)
+	// noStrike: the browser says another page made it send this request, so
+	// refusing it must not count against the visitor.
+	noStrike bool
 
 	armed    time.Time // when the write deadline was last set
 	hijacked bool      // the connection was handed to the proxy (a WebSocket)
@@ -61,6 +65,7 @@ type exchange struct {
 	mu       sync.Mutex
 	closed   bool
 	slowBody atomic.Bool // a body read ran into its deadline
+	tooLarge atomic.Bool // the body ran into the route's limit
 }
 
 type exchangeKey struct{}
@@ -205,7 +210,13 @@ func (b *guardedBody) Read(p []byte) (int, error) {
 	}
 	if err != nil {
 		b.done = true
-		if errors.Is(err, os.ErrDeadlineExceeded) {
+		// The transport wraps what a body read returns in errors that hide
+		// it, so the cause is noted here, where it is still plain.
+		var tooLarge *http.MaxBytesError
+		switch {
+		case errors.As(err, &tooLarge):
+			b.x.tooLarge.Store(true)
+		case errors.Is(err, os.ErrDeadlineExceeded):
 			b.x.slowBody.Store(true)
 		}
 	}
@@ -240,4 +251,16 @@ func (x *exchange) readDeadline(set bool) bool {
 // proxy forwards the request to the route's upstream.
 func (x *exchange) proxy(r *http.Request) {
 	x.rt.proxy.ServeHTTP(x, r.WithContext(context.WithValue(r.Context(), exchangeKey{}, x)))
+}
+
+// strike counts a violation against the client on the route (see
+// limits.strike) and logs a jailing.
+func (x *exchange) strike(rate bool) {
+	if x.noStrike {
+		return
+	}
+	for _, k := range x.g.limits.strike(x.rt, x.keys, x.g.now(), rate) {
+		_, client, _ := strings.Cut(k, "|")
+		x.g.log.Warn("client jailed", "client", client, "route", x.rt.Host, "for", x.rt.jail.window)
+	}
 }

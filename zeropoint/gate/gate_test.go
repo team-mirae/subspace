@@ -35,7 +35,8 @@ type world struct {
 	key      ed25519.PrivateKey
 	cfg      *api.GateConfig
 	now      time.Time
-	log      *logBuf // everything the gate logged
+	log      *logBuf      // everything the gate logged
+	hits     atomic.Int32 // requests that reached the upstream
 
 	// Requests for /hold... stay in the upstream until release is closed;
 	// held counts the ones that arrived.
@@ -54,6 +55,7 @@ func newWorld(t *testing.T, routes ...api.GateRoute) *world {
 	t.Helper()
 	w := &world{now: time.Now(), log: &logBuf{}, release: make(chan struct{}), bigDone: make(chan error, 16)}
 	up := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		w.hits.Add(1)
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/hold"):
 			w.held.Add(1)

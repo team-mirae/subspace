@@ -279,13 +279,20 @@ func (g *Gate) newProxy(rt *route, roots *x509.CertPool) *httputil.ReverseProxy 
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			if x := exchangeOf(r); x != nil && x.slowBody.Load() {
+			x := exchangeOf(r)
+			switch {
+			case x != nil && x.tooLarge.Load():
+				// The upstream has the request and the start of the body by
+				// now, and gets an aborted body instead of the rest.
+				x.strike(false)
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			case x != nil && x.slowBody.Load():
 				g.log.Info("request body stalled", "route", rt.Host, "client", x.ip)
 				http.Error(w, "request timeout", http.StatusRequestTimeout)
-				return
+			default:
+				g.log.Info("upstream error", "route", rt.Host, "err", err)
+				http.Error(w, "upstream unavailable", http.StatusBadGateway)
 			}
-			g.log.Info("upstream error", "route", rt.Host, "err", err)
-			http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		},
 	}
 }
@@ -369,9 +376,7 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		http.Error(w, "route misconfigured", http.StatusServiceUnavailable) // fail closed
 		return
 	}
-	x.rt = rt
-	keys := rt.limitKeys(x.ip)
-	x.keys = keys
+	x.rt, x.keys = rt, rt.limitKeys(x.ip)
 	// A page on another site can make a visitor's browser send any number
 	// of requests here (thirty <img> tags are enough). The browser marks
 	// those, and they are refused like any other but never count as
@@ -380,23 +385,20 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	// is another route's page and gets the same treatment. A client that
 	// isn't a browser can send the header too; it then only dodges the
 	// jail, not the refusals.
-	strike := func(rate bool) {
-		switch r.Header.Get("Sec-Fetch-Site") {
-		case "cross-site", "same-site":
-			return
-		}
-		g.strike(rt, keys, rate)
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "cross-site", "same-site":
+		x.noStrike = true
 	}
-	switch g.limits.admit(rt, keys, g.now()) {
+	switch g.limits.admit(rt, x.keys, g.now()) {
 	case refusedJail:
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	case refusedRate, refusedBusy:
-		strike(true)
+		x.strike(true)
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}
-	defer g.limits.release(keys)
+	defer g.limits.release(x.keys)
 	// Geo and anonymizer lists aren't loaded yet; spec §3e: missing data makes
 	// the rule fail closed for every route that uses it.
 	if rt.Geo != "" || rt.DenyAnonymizer {
@@ -404,7 +406,7 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !canonicalPath(r.URL) {
-		strike(false)
+		x.strike(false)
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
@@ -414,7 +416,7 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !pathAllowed(rt.Paths, r.URL.Path) || !methodAllowed(rt.Methods, r.Method) {
-		strike(false)
+		x.strike(false)
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -429,6 +431,14 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		x.user = s.Name
 	default: // "mesh" and anything unknown: fail closed
 		http.Error(w, "this route's access mode is not available", http.StatusForbidden)
+		return
+	}
+	// A body that says it is too large is refused before the upstream hears
+	// of the request. One that doesn't say (chunked) is cut at the limit
+	// while it is forwarded; the error handler answers that (finding #75).
+	if rt.BodyLimit > 0 && r.ContentLength > rt.BodyLimit {
+		x.strike(false)
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	x.guardBody(r, rt.BodyLimit)
@@ -699,13 +709,4 @@ func (g *Gate) callback(w http.ResponseWriter, r *http.Request, rt *route) {
 		ret = "/"
 	}
 	http.Redirect(w, r, ret, http.StatusSeeOther)
-}
-
-// strike counts a violation against a client on a route (see limits.strike)
-// and logs a jailing.
-func (g *Gate) strike(rt *route, keys []string, rate bool) {
-	for _, k := range g.limits.strike(rt, keys, g.now(), rate) {
-		_, client, _ := strings.Cut(k, "|")
-		g.log.Warn("client jailed", "client", client, "route", rt.Host, "for", rt.jail.window)
-	}
 }

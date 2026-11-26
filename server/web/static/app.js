@@ -246,15 +246,17 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const sshForm = document.getElementById("sshapprove");
   if (sshForm) {
+    // The touch signs a challenge the server made for this login alone:
+    // it is not a sign-in, and approves nothing else.
     sshForm.addEventListener("submit", (e) => {
       e.preventDefault();
       if (!supported()) return;
       withButton(document.getElementById("ssh-approve-button"), async () => {
         status("Touch your security key to approve…");
-        const begin = await api("/api/login/begin", { username: sshForm.dataset.username });
+        const id = sshForm.dataset.id;
+        const begin = await api("/api/ssh/approve/begin", { id });
         const cred = await navigator.credentials.get({ publicKey: requestOptions(begin.publicKey) });
-        await api("/api/login/finish", { ceremony: begin.ceremony, credential: encodeAssertion(cred) });
-        await api("/api/ssh/approve", { id: sshForm.dataset.id });
+        await api("/api/ssh/approve", { id, ceremony: begin.ceremony, credential: encodeAssertion(cred) });
         sshForm.querySelector("button").remove();
         status("Approved. The login continues in your terminal.");
       });

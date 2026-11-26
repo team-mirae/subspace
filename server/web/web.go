@@ -120,6 +120,7 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 		s.mux.HandleFunc("POST /api/device/deny", s.api(s.deviceDeny))
 		s.mux.HandleFunc("GET /ssh-approve", s.sshPage)
 		s.mux.HandleFunc("GET /zp/authorize", s.zpAuthorize)
+		s.mux.HandleFunc("POST /api/ssh/approve/begin", s.api(s.sshApproveBegin))
 		s.mux.HandleFunc("POST /api/ssh/approve", s.api(s.sshApprove))
 		s.Coord.Register(s.mux)
 	}
@@ -371,7 +372,7 @@ func userMessage(err error) string {
 		return "this enrollment code is unknown or has expired"
 	}
 	for _, e := range []error{auth.ErrLinkInvalid, auth.ErrSignInFailed, auth.ErrClassicalSunset, auth.ErrFlagged, auth.ErrNotFresh, auth.ErrNoSession, auth.ErrBadRequest,
-		auth.ErrNoKey, auth.ErrBadNickname, auth.ErrLastKey, auth.ErrKeysChanged, auth.ErrTooManyKeys, auth.ErrKeysToday, auth.ErrBusy, auth.ErrTooMany} {
+		auth.ErrNoKey, auth.ErrBadNickname, auth.ErrLastKey, auth.ErrKeysChanged, auth.ErrTooManyKeys, auth.ErrKeysToday, auth.ErrBusy, auth.ErrTooMany, auth.ErrBoundMismatch} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}
@@ -706,7 +707,9 @@ func (s *Server) sshPage(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "ssh.html", pageData{Title: "Approve SSH login", User: &u, SSH: &info, Sunset: s.Auth.SunsetStatus()}, http.StatusOK)
 }
 
-func (s *Server) sshApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+// sshApproveBegin starts the key ceremony for one touch request: the
+// challenge it returns commits to that request (finding #51).
+func (s *Server) sshApproveBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
 	sess, u, err := s.requireSession(r)
 	if err != nil {
 		return nil, err
@@ -717,13 +720,50 @@ func (s *Server) sshApprove(_ http.ResponseWriter, r *http.Request, body []byte)
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
-	if err := s.Coord.ApproveSSH(sess, u, in.ID); err != nil {
-		if errors.Is(err, auth.ErrNotFresh) {
-			return nil, err
-		}
-		return nil, bad(err.Error())
+	id, opts, err := s.Coord.BeginSSHApproval(sess, u, in.ID)
+	if err != nil {
+		return nil, sshApprovalError(err)
+	}
+	return map[string]any{"ceremony": id, "publicKey": opts}, nil
+}
+
+// sshApprove approves a touch request with the assertion made for it. A
+// session alone approves nothing, however fresh.
+func (s *Server) sshApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, u, err := s.requireSession(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		ID         string                 `json:"id"`
+		Ceremony   string                 `json:"ceremony"`
+		Credential auth.AssertionResponse `json:"credential"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	if in.Ceremony == "" {
+		// A page from before the update, still open in a tab.
+		return nil, bad("this page is out of date; reload it and approve again")
+	}
+	if err := s.Coord.ApproveSSH(sess, u, in.ID, in.Ceremony, in.Credential); err != nil {
+		return nil, sshApprovalError(err)
 	}
 	return map[string]any{"ok": true}, nil
+}
+
+// sshApprovalError lets the sign-in service's own errors through (they map
+// to statuses and messages in api) and shows the coordinator's as they are.
+func sshApprovalError(err error) error {
+	for _, e := range []error{auth.ErrSignInFailed, auth.ErrFlagged, auth.ErrClassicalSunset, auth.ErrBoundMismatch, auth.ErrBusy, auth.ErrTooMany, auth.ErrBadRequest, auth.ErrNoSession} {
+		if errors.Is(err, e) {
+			return err
+		}
+	}
+	if strings.Contains(err.Error(), "expired; please try again") {
+		return err
+	}
+	return bad(err.Error())
 }
 
 // zpAuthorize is where zeropoint sends browsers for user-access routes

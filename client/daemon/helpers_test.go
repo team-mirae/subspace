@@ -503,7 +503,7 @@ func newTestSessionOn(t *testing.T, d *Daemon, kind string) *testSession {
 	d.mu.Unlock()
 	ts.session = s
 	t.Cleanup(s.close)
-	s.ssh, s.dnsHook, s.links = ts.ssh, ts.hook, &links{}
+	s.ssh, s.dnsHook, s.links = ts.ssh, ts.hook, newLinks()
 	// By default as a host with a public address: no keepalives.
 	s.behindNAT = func() bool { return false }
 	if kind == "userspace" {

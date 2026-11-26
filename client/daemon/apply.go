@@ -441,6 +441,7 @@ func (s *session) applyLocked(m *api.NetMap) {
 	s.applied(failed, !open, now)
 	poke(s.sshPoke)
 	poke(s.maintPoke)
+	poke(s.pathPoke) // other peers, other candidates: the path loop looks now
 }
 
 // applied records how an apply went: which steps failed (an empty entry is

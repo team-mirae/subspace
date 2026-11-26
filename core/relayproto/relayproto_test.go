@@ -239,3 +239,165 @@ func TestReplayLastCounter(t *testing.T) {
 		t.Fatal(w.Last())
 	}
 }
+
+// The stream framing can't describe a frame of more than 65535 bytes, or
+// an empty one: both are errors, never a wrong length on the wire (finding
+// #84).
+func TestAppendStreamLength(t *testing.T) {
+	if b, err := AppendStream([]byte{9}, []byte("ab")); err != nil || !bytes.Equal(b, []byte{9, 0, 2, 'a', 'b'}) {
+		t.Fatalf("framing: %v %v", b, err)
+	}
+	if b, err := AppendStream(nil, make([]byte, 0xffff)); err != nil || len(b) != 2+0xffff || b[0] != 0xff || b[1] != 0xff {
+		t.Fatalf("largest frame: %d bytes, %v", len(b), err)
+	}
+	for _, n := range []int{0, 0x10000, 0x10005, 200_000} {
+		if b, err := AppendStream([]byte{9}, make([]byte, n)); err != ErrTooLong || len(b) != 1 {
+			t.Fatalf("%d-byte frame: %d bytes out, %v", n, len(b), err)
+		}
+	}
+}
+
+// A MACer gives the MACs MAC does, frame after frame, and AppendDeliver the
+// frame Deliver does.
+func TestMACer(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	m := NewMACer(key)
+	var src [KeyLen]byte
+	src[3] = 9
+	buf := make([]byte, 0, 2048)
+	for i, n := range []int{0, 1, 31, 55, 56, 64, 119, 120, 1312, MaxPayload} {
+		payload := bytes.Repeat([]byte{byte(n)}, n)
+		want := Deliver(key, uint64(i+1), src, ChannelWG, payload)
+		got := AppendDeliver(buf[:0], m, uint64(i+1), src, ChannelWG, payload)
+		if !bytes.Equal(got, want) || len(got) != DeliverLen(n, true) {
+			t.Fatalf("%d-byte payload: frames differ (%d and %d bytes, DeliverLen %d)", n, len(got), len(want), DeliverLen(n, true))
+		}
+		if !m.Check(want) || !CheckMAC(key, got) {
+			t.Fatalf("%d-byte payload: MAC not accepted", n)
+		}
+		if !bytes.Equal(m.Seal(bytes.Clone(want[:len(want)-MACLen])), want) {
+			t.Fatalf("%d-byte payload: Seal differs", n)
+		}
+		want[len(want)-1] ^= 1
+		if m.Check(want) {
+			t.Fatal("tampered MAC accepted")
+		}
+		// After a prefix, the MAC still covers the frame only.
+		pre := AppendDeliver([]byte("xy"), m, uint64(i+1), src, ChannelWG, payload)
+		if !bytes.Equal(pre[2:], got) {
+			t.Fatal("frame after a prefix differs")
+		}
+		st := AppendDeliver(nil, nil, 0, src, ChannelPQ, payload)
+		if !bytes.Equal(st, Deliver(nil, 0, src, ChannelPQ, payload)) || len(st) != DeliverLen(n, false) {
+			t.Fatal("stream frame differs")
+		}
+	}
+	if m.Check(Magic[:]) || NewMACer([]byte("another key......................")).Check(Deliver(key, 1, src, ChannelWG, nil)) {
+		t.Fatal("short frame or wrong key accepted")
+	}
+}
+
+func TestBindCheck(t *testing.T) {
+	var s [SessionLen]byte
+	copy(s[:], "session-id-12345")
+	key := []byte("0123456789abcdef0123456789abcdef")
+	nonce := [NonceLen]byte{1, 2, 3, 4, 5, 6, 7, 8}
+	b := BindCheck(s, key, 7, nonce)
+	if got, ctr, ok := SessionOf(b); !ok || got != s || ctr != 7 || !CheckMAC(key, b) {
+		t.Fatal("bind check session/mac")
+	}
+	if got, err := ParseBindCheck(b); err != nil || got != nonce {
+		t.Fatal("bind check nonce", got, err)
+	}
+	if _, err := ParseBindCheck(b[:len(b)-1]); err == nil {
+		t.Fatal("short bind check accepted")
+	}
+	if _, err := ParseBindCheck(Bind(s, key, 1)); err == nil {
+		t.Fatal("a Bind parsed as a BindCheck")
+	}
+	// The nonce is under the MAC.
+	b[header+SessionLen+CounterLen] ^= 1
+	if CheckMAC(key, b) {
+		t.Fatal("changed nonce passed the MAC")
+	}
+	for _, o := range []netip.AddrPort{netip.MustParseAddrPort("203.0.113.62:41830"), netip.MustParseAddrPort("[2001:db8::1]:9")} {
+		ack := BindAck(key, 3, BindConfirmed, nonce, o)
+		ctr, flags, n, obs, err := ParseBindAck(ack, key)
+		if err != nil || ctr != 3 || flags != BindConfirmed || n != nonce || obs != o {
+			t.Fatal("bind ack", ctr, flags, n, obs, err)
+		}
+		// Never more towards an unconfirmed address than came from it.
+		if len(ack) > len(BindCheck(s, key, 1, nonce)) {
+			t.Fatalf("%d-byte BindAck for a %d-byte BindCheck", len(ack), len(BindCheck(s, key, 1, nonce)))
+		}
+		if _, _, _, _, err := ParseBindAck(ack, []byte("another key......................")); err != ErrBadMAC {
+			t.Fatal("bind ack with another key accepted", err)
+		}
+		if _, _, _, _, err := ParseBindAck(ack, nil); err == nil {
+			t.Fatal("bind ack accepted without a key")
+		}
+		ack[header+CounterLen+1+NonceLen+2] ^= 1 // the observed address
+		if _, _, _, _, err := ParseBindAck(ack, key); err != ErrBadMAC {
+			t.Fatal("changed address accepted", err)
+		}
+	}
+	if _, f, _, _, _ := ParseBindAck(BindAck(key, 1, 0, nonce, netip.MustParseAddrPort("192.0.2.1:1")), key); f != 0 {
+		t.Fatal("flags", f)
+	}
+}
+
+// Punch2 names a tag only the two peers can compute, different in each
+// direction and each epoch, and no key (finding #58).
+func TestPunch2(t *testing.T) {
+	aPriv, aPub := x25519(t)
+	bPriv, bPub := x25519(t)
+	_, cPub := x25519(t)
+	k, _ := PunchKey(aPriv, aPub, bPub)
+	kb, _ := PunchKey(bPriv, bPub, aPub)
+	kc, _ := PunchKey(aPriv, aPub, cPub)
+	at := time.Date(2026, 11, 26, 10, 30, 0, 0, time.UTC)
+	e := PunchEpochOf(at)
+	if PunchEpochOf(at.Add(29*time.Minute)) != e || PunchEpochOf(at.Add(30*time.Minute)) != e+1 || PunchEpochOf(at.Add(-31*time.Minute)) != e-1 {
+		t.Fatal("epochs")
+	}
+	tag := PunchTag(k, e, aPub)
+	if tag != PunchTag(kb, e, aPub) {
+		t.Fatal("the peer computes another tag")
+	}
+	for name, other := range map[string][PunchTagLen]byte{
+		"other direction": PunchTag(k, e, bPub),
+		"next epoch":      PunchTag(k, e+1, aPub),
+		"another pair":    PunchTag(kc, e, aPub),
+	} {
+		if other == tag {
+			t.Fatalf("%s: same tag", name)
+		}
+	}
+	var tx [TxIDLen]byte
+	copy(tx[:], "abcdefghijkl")
+	ms := uint64(at.UnixMilli())
+	p := Punch2(k, tag, ms, tx)
+	gt, gms, gtx, err := ParsePunch2(p)
+	if err != nil || gt != tag || gms != ms || gtx != tx || !CheckMAC(kb, p) {
+		t.Fatal("punch2", err)
+	}
+	if bytes.Contains(p, aPub[:]) || bytes.Contains(p, bPub[:]) {
+		t.Fatal("probe carries a key")
+	}
+	// The time is under the MAC.
+	p[header+PunchTagLen+7] ^= 1
+	if CheckMAC(k, p) {
+		t.Fatal("changed time passed the MAC")
+	}
+	if _, _, _, err := ParsePunch2(Punch(k, aPub, tx)); err == nil {
+		t.Fatal("a Punch parsed as a Punch2")
+	}
+	if _, _, err := ParsePunch(Punch2(k, tag, ms, tx)); err == nil {
+		t.Fatal("a Punch2 parsed as a Punch")
+	}
+	for _, o := range []netip.AddrPort{netip.MustParseAddrPort("203.0.113.62:41830"), netip.MustParseAddrPort("[2001:db8::1]:9")} {
+		if ack := PunchAck(k, tx, o); len(ack) > len(Punch2(k, tag, ms, tx)) {
+			t.Fatalf("%d-byte ack for a %d-byte probe", len(ack), len(Punch2(k, tag, ms, tx)))
+		}
+	}
+}

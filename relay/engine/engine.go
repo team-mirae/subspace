@@ -583,11 +583,16 @@ func (r *Relay) handleConn(c *tls.Conn, pc *preConn) {
 	if err != nil {
 		r.log.Info("registration refused", "node", id.NodeID, "remote", c.RemoteAddr(), "err", err)
 		b, _ := json.Marshal(api.RelayRegistered{Error: err.Error()})
-		c.Write(relayproto.AppendStream(nil, b))
+		if b, err = relayproto.AppendStream(nil, b); err == nil {
+			c.Write(b)
+		}
 		return
 	}
 	b, _ := json.Marshal(resp)
-	if _, err := c.Write(relayproto.AppendStream(nil, b)); err != nil {
+	if b, err = relayproto.AppendStream(nil, b); err == nil {
+		_, err = c.Write(b)
+	}
+	if err != nil {
 		r.unregister(g)
 		return
 	}
@@ -658,8 +663,12 @@ func (s *stream) send(frame []byte) bool {
 		return false
 	default:
 	}
+	b, err := relayproto.AppendStream(nil, frame)
+	if err != nil {
+		return false
+	}
 	select {
-	case s.q <- relayproto.AppendStream(nil, frame):
+	case s.q <- b:
 		return true
 	default:
 		return false

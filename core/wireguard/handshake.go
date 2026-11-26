@@ -565,3 +565,29 @@ func (p *Peer) ConsumeCookieReply(msg []byte) error {
 	p.cookieAt = p.local.Now()
 	return nil
 }
+
+// AddMAC2 fills msg, the initiation p made last and still waits for an
+// answer to, with a mac2 from the cookie p holds, and reports whether it
+// did: msg can then be sent again as it is. The MACs are outside what the
+// handshake hashes, so it stays the same handshake, and a response to
+// either copy completes it. A caller that answered a cookie reply with a
+// new initiation instead would abandon the state the first one's response
+// needs, and a cookie reply can be made by anyone who saw the initiation
+// and knows the responder's public key.
+func (p *Peer) AddMAC2(msg []byte) bool {
+	if len(msg) != MessageInitiationSize || msg[0] != MessageInitiationType {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state != hsInitiationCreated || binary.LittleEndian.Uint32(msg[4:8]) != p.localIndex ||
+		!p.hasLastMAC || subtle.ConstantTimeCompare(msg[initMAC1:initMAC2], p.lastMAC1[:]) != 1 {
+		return false // not the initiation in flight
+	}
+	if p.cookieAt.IsZero() || p.local.Now().Sub(p.cookieAt) >= CookieRefreshTime {
+		return false
+	}
+	m2 := macOf(p.cookie[:], msg[:initMAC2])
+	copy(msg[initMAC2:], m2[:])
+	return true
+}

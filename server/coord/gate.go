@@ -110,7 +110,9 @@ func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, cfg)
 			return
 		}
-		refresh := time.NewTimer(half.Sub(now))
+		// (At least a moment: a clock that stands still, as in a test, must
+		// not make this a busy loop.)
+		refresh := time.NewTimer(max(half.Sub(now), 100*time.Millisecond))
 		select {
 		case <-changed:
 		case <-expired: // a route's review date or a node's keys ran out

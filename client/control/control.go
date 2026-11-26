@@ -45,6 +45,10 @@ var (
 	// after request, each one running into its full timeout (finding P1).
 	pingAfter   = 60 * time.Second
 	pingTimeout = 10 * time.Second
+	// hashRetry is how long reports go in full after the coordinator asked
+	// for the report twice in a row (SyncReport), and what is added for
+	// each time more.
+	hashRetry = 15 * time.Minute
 )
 
 const (
@@ -67,15 +71,17 @@ type Client struct {
 	dl *http.Client
 
 	mu sync.Mutex
-	// caps are the sync capabilities the coordinator last listed
-	// (api.HeaderSyncCaps).
+	// caps are the sync capabilities the coordinator listed with its last
+	// answer to a sync (api.HeaderSyncCaps); none if it listed none.
 	caps []string
-	// accepted is the digest of the report the coordinator last took in
-	// full; needed counts the syncs in a row it answered with
-	// SyncReportNeeded, and noHash gives up on hashes for this client.
-	accepted []byte
-	needed   int
-	noHash   bool
+	// accepted is the digest of the report the coordinator holds, as far
+	// as the last sync says: set when a sync is answered, cleared when the
+	// next one is sent. needed counts the syncs in a row the coordinator
+	// answered with SyncReportNeeded, and fullUntil is until when reports
+	// go in full because of that.
+	accepted  []byte
+	needed    int
+	fullUntil time.Time
 }
 
 // ErrNoChange means a long-poll ended without a new map.
@@ -172,9 +178,12 @@ func (c *Client) post(ctx context.Context, path string, in, out any) (int, error
 		return 0, err
 	}
 	defer resp.Body.Close()
-	if caps := resp.Header.Values(api.HeaderSyncCaps); len(caps) != 0 {
+	if path == api.PathSync && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent) {
+		// What the coordinator that answered this sync can do: also
+		// nothing, when it lists nothing (it was put back to a version from
+		// before v0.5.8, which would take a bare hash for an empty report).
 		c.mu.Lock()
-		c.caps = caps
+		c.caps = resp.Header.Values(api.HeaderSyncCaps)
 		c.mu.Unlock()
 	}
 	body, err := readAnswer(resp.Body, maxAnswer)
@@ -260,13 +269,18 @@ func (c *Client) Sync(ctx context.Context, req api.SyncRequest) (*api.SignedNetM
 // node's report, with one observation per peer, is most of what it sends
 // (finding G5).
 //
-// The report goes in full to a coordinator that hasn't said it reads
-// hashes (api.HeaderSyncCaps: a coordinator before v0.5.8 would take a
-// bare hash for a report with nothing in it), whenever the report changed,
-// on a new Client, and again after the coordinator answers
-// api.SyncReportNeeded (it restarted). A coordinator that answers that way
-// twice in a row doesn't compute the hash as this client does, and gets
-// full reports from then on.
+// The hash goes only where the sync before this one shows it will be
+// read: that sync was answered (with a map or "no change"), by a
+// coordinator that said it reads hashes (api.HeaderSyncCaps: one from
+// before v0.5.8 would take a bare hash for a report with nothing in it),
+// and the report is the one sent then. So the report goes in full on a new
+// Client, whenever it changed, and after any sync that failed or was cut
+// short: the coordinator may have been restarted since, or replaced by
+// another version. It also goes again when the coordinator answers
+// api.SyncReportNeeded (it restarted and holds no report). A coordinator
+// that answers that way twice in a row may not compute the hash as this
+// client does: it gets full reports for hashRetry, longer each time it
+// happens again.
 func (c *Client) SyncReport(ctx context.Context, req api.SyncRequest) (*api.SignedNetMap, error) {
 	if !api.HasCap(req.Caps, api.SyncCapReportHash) {
 		req.Caps = append(slices.Clone(req.Caps), api.SyncCapReportHash)
@@ -274,35 +288,37 @@ func (c *Client) SyncReport(ctx context.Context, req api.SyncRequest) (*api.Sign
 	req.ReportHash = nil
 	digest := api.ReportDigest(req)
 	c.mu.Lock()
-	byHash := !c.noHash && bytes.Equal(c.accepted, digest) && api.HasCap(c.caps, api.SyncCapReportHash)
+	byHash := bytes.Equal(c.accepted, digest) && api.HasCap(c.caps, api.SyncCapReportHash) && !time.Now().Before(c.fullUntil)
+	c.accepted = nil // until this sync is answered
 	c.mu.Unlock()
+	// answered notes a sync that came back with a map or "no change": the
+	// coordinator has the report.
+	answered := func(err error) {
+		if err == nil || errors.Is(err, ErrNoChange) {
+			c.mu.Lock()
+			c.accepted = digest
+			if byHash {
+				c.needed = 0
+			}
+			c.mu.Unlock()
+		}
+	}
 	if byHash {
 		sm, err := c.Sync(ctx, api.SyncRequest{KnownVersion: req.KnownVersion, Caps: req.Caps, ReportHash: digest, NeedKEM: req.NeedKEM})
 		var he *HTTPError
 		if !errors.As(err, &he) || he.Status != api.SyncReportNeeded {
-			if err == nil || errors.Is(err, ErrNoChange) {
-				c.mu.Lock()
-				c.needed = 0
-				c.mu.Unlock()
-			}
+			answered(err)
 			return sm, err
 		}
 		c.mu.Lock()
-		c.accepted = nil
 		if c.needed++; c.needed >= 2 {
-			c.noHash = true
+			c.fullUntil = time.Now().Add(time.Duration(min(c.needed-1, 16)) * hashRetry)
 		}
 		c.mu.Unlock()
+		byHash = false
 	}
 	sm, err := c.Sync(ctx, req)
-	if err == nil || errors.Is(err, ErrNoChange) {
-		// Answered with a map or "no change": the coordinator has read the
-		// report. (Any other end, a replaced or cancelled request among
-		// them, leaves that open: the next one goes in full.)
-		c.mu.Lock()
-		c.accepted = digest
-		c.mu.Unlock()
-	}
+	answered(err)
 	return sm, err
 }
 

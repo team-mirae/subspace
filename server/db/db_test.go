@@ -243,6 +243,34 @@ func TestNodes(t *testing.T) {
 		n.WGPublicKey = make([]byte, 32)
 		return store.Put(tx, Nodes, n)
 	})
+	// Nor out of gate, even toward a less trusted tranche: the node's routes
+	// would go with it (finding #55).
+	var iot model.Tranche
+	f.mustUpdate(t, func(tx *store.Tx) error {
+		sub, err := FreeSubnet4(tx, 16)
+		if err != nil {
+			return err
+		}
+		iot = model.Tranche{ID: NewID(), Name: "iot", Level: 4, Subnet4: sub, CreatedAt: t0}
+		return store.Insert(tx, Tranches, iot)
+	})
+	f.mustFail(t, "out of gate", "out of a gate tranche", func(tx *store.Tx) error {
+		n := f.zp
+		n.TrancheID, n.MeshIP4 = iot.ID, iot.Subnet4.Addr().Next().Next()
+		return store.Put(tx, Nodes, n)
+	})
+	// A node that a route publishes can't move where routes may not point
+	// (finding #85); it can move to another routable tranche.
+	f.mustUpdate(t, func(tx *store.Tx) error {
+		return store.Insert(tx, Routes, model.Route{ID: NewID(), Host: "calendar", GateTrancheID: f.gate.ID, TargetNodeID: f.vps.ID, TargetPort: 8080,
+			UpstreamScheme: "http", Access: model.AccessPublic, Paths: []string{"/"}, ReviewAt: f.now.Add(24 * time.Hour),
+			CreatedBy: f.admin.ID, CreatedAt: f.now, Status: model.RouteDisabled})
+	})
+	f.mustFail(t, "route target into a tranche that isn't routable", "delete the route first", func(tx *store.Tx) error {
+		n := f.vps
+		n.TrancheID, n.MeshIP4 = iot.ID, iot.Subnet4.Addr().Next().Next()
+		return store.Put(tx, Nodes, n)
+	})
 	f.mustUpdate(t, func(tx *store.Tx) error {
 		n := f.vps
 		n.TrancheID, n.MeshIP4 = f.edge.ID, netip.MustParseAddr("10.98.0.3")

@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package coord
+
+import (
+	"net/netip"
+	"slices"
+	"testing"
+)
+
+// Finding #36: which of a node's reports become candidates on its word,
+// and which addresses a peer's observation may confirm.
+func TestCandidateRules(t *testing.T) {
+	ap := netip.MustParseAddrPort
+	base := nodeState{Public: netip.MustParseAddr("203.0.113.9"), WGPort: 51820, NAT: "endpoint-independent",
+		Endpoints: []netip.AddrPort{ap("192.168.1.10:51820"), ap("[2001:db8::10]:51820")}}
+	with := func(nat string, mapped ...string) nodeState {
+		s := base
+		s.NAT = nat
+		for _, m := range mapped {
+			s.Mapped = append(s.Mapped, ap(m))
+		}
+		return s
+	}
+	for _, c := range []struct {
+		what string
+		s    nodeState
+		want []string
+	}{
+		{"an IPv4 mapping on the address the syncs come from", with("endpoint-independent", "203.0.113.9:41000"), []string{"203.0.113.9:41000"}},
+		{"an IPv4 mapping on another address (a relay's echo is not authenticated)", with("endpoint-independent", "198.51.100.66:41000"), nil},
+		{"an IPv6 mapping", with("endpoint-independent", "[2001:db8::10]:41000"), []string{"[2001:db8::10]:41000"}},
+		{"a symmetric NAT", with("symmetric", "203.0.113.9:41000"), nil},
+		{"a NAT of unknown kind", with("unknown", "203.0.113.9:41000"), nil},
+		{"no NAT report", with("", "203.0.113.9:41000"), nil},
+	} {
+		var want []netip.AddrPort
+		for _, w := range c.want {
+			want = append(want, ap(w))
+		}
+		if got := c.s.mappedCandidates(); !slices.Equal(got, want) {
+			t.Errorf("%s: offered %v, want %v", c.what, got, want)
+		}
+	}
+	s := with("symmetric", "203.0.113.9:41000", "198.51.100.66:41000", "[2001:db8::99]:41000")
+	for addr, want := range map[string]bool{
+		"192.168.1.10:51820":         true,  // an interface address it reported
+		"192.168.1.10:40000":         false, // the same host, another port
+		"203.0.113.9:51820":          true,  // its public address with its WireGuard port
+		"203.0.113.9:40000":          false, // its public address, a port it never reported: a neighbour's mapping behind a shared address
+		"203.0.113.9:41000":          true,  // a mapping it reported, on its public address
+		"198.51.100.66:41000":        false, // a mapping it reported, elsewhere: what a relay made it believe
+		"[2001:db8::99]:41000":       false, // the same over IPv6
+		"[2001:db8::10]:51820":       true,
+		"198.51.100.1:51820":         false,
+		"[::ffff:203.0.113.9]:41000": true, // the same address, IPv4-mapped
+	} {
+		if got := s.confirms(ap(addr)); got != want {
+			t.Errorf("an observation at %s confirms: %v, want %v", addr, got, want)
+		}
+	}
+	// Order: the node's own reports, its mappings, its public address,
+	// then what peers confirmed.
+	es := with("endpoint-independent", "203.0.113.9:41000")
+	got := candidates(es, []netip.AddrPort{ap("203.0.113.9:42000"), ap("192.168.1.10:51820")})
+	want := []netip.AddrPort{ap("192.168.1.10:51820"), ap("[2001:db8::10]:51820"), ap("203.0.113.9:41000"), ap("203.0.113.9:51820"), ap("203.0.113.9:42000")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("candidate order %v, want %v", got, want)
+	}
+}

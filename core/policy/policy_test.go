@@ -108,6 +108,58 @@ func TestRoute(t *testing.T) {
 	}
 }
 
+// Finding #55: "routes are the only way out of gate" held only while the
+// gate tranche had the highest level number. With a tranche below it, or a
+// second gate tranche, a zeropoint host opened connections there like any
+// node going downhill (with `* -> *`: every port of a camera).
+func TestGateOpensOnlyThroughRoutes(t *testing.T) {
+	s, n := world()
+	s.Tranches["iot"] = model.Tranche{ID: "iot", Name: "iot", Level: 4}
+	s.Tranches["gate2"] = model.Tranche{ID: "gate2", Name: "gate2", Level: 5, Exposed: true, Gate: true}
+	add := func(id, tranche string) *model.Node {
+		x := model.Node{ID: id, Name: id, OwnerUserID: "svc", TrancheID: tranche, Status: model.NodeActive, KeyExpiresAt: now.Add(time.Hour)}
+		s.Nodes[id] = x
+		return &x
+	}
+	cam, zp3 := add("cam", "iot"), add("zp3", "gate2")
+	s.Policy = Policy{Rules: []Rule{{From: "*", To: "*", Ports: AllPorts}}}
+	for _, dst := range []*model.Node{cam, zp3, n["zp2"], n["web"], n["mac"]} {
+		if d := s.Check(n["zp"], dst, "tcp", 443); d.Allow || d.Step != "ceiling" {
+			t.Errorf("zp -> %s: %+v", dst.ID, d)
+		}
+		if g := s.Grants(n["zp"], dst); !g.Empty() {
+			t.Errorf("zp -> %s: granted %v", dst.ID, g.Ranges())
+		}
+	}
+	// Other tranches still open downhill into the lower ones.
+	if d := s.Check(n["web"], cam, "tcp", 443); !d.Allow {
+		t.Fatalf("edge -> iot: %+v", d)
+	}
+	// A pinhole out of gate doesn't count (the store refuses to create one).
+	s.Pinholes = []model.Pinhole{{ID: "p", FromNodeID: "zp", ToNodeID: "cam", Ports: []model.PortRange{tcp(554)}, ExpiresAt: now.Add(time.Hour)}}
+	if d := s.Check(n["zp"], cam, "tcp", 554); d.Allow {
+		t.Fatalf("pinhole out of gate: %+v", d)
+	}
+	if g := s.Grants(n["zp"], cam); !g.Empty() {
+		t.Fatalf("pinhole out of gate granted %v", g.Ranges())
+	}
+	// A route does, for its port only.
+	s.Routes = []model.Route{{ID: "r", GateNodeID: "zp", TargetNodeID: "cam", TargetPort: 8080, Status: model.RouteActive, ReviewAt: now.Add(time.Hour)}}
+	if d := s.Check(n["zp"], cam, "tcp", 8080); !d.Allow {
+		t.Fatalf("route out of gate: %+v", d)
+	}
+	if g := s.Grants(n["zp"], cam).Ranges(); len(g) != 1 || g[0] != tcp(8080) {
+		t.Fatalf("route out of gate granted %v", g)
+	}
+	// A route is a grant to a zeropoint host: if its gate node were in
+	// another tranche (the store refuses that move), it would grant nothing.
+	s.Policy = Policy{}
+	n["zp"].TrancheID = "iot"
+	if g := s.Grants(n["zp"], cam); !g.Empty() {
+		t.Fatalf("a route for a node outside gate granted %v", g.Ranges())
+	}
+}
+
 func TestOwnerScopeRules(t *testing.T) {
 	s, n := world()
 	s.Policy.Rules = append(s.Policy.Rules, Rule{From: "group:ops", To: "user:bob", Ports: []model.PortRange{tcp(22), {Proto: "tcp", From: 8000, To: 8100}}})
@@ -139,6 +191,18 @@ func TestInactiveAndRestriction(t *testing.T) {
 	if !s.Check(n["mac"], n["web"], "tcp", 22).Allow {
 		t.Fatal("restriction should allow its own target")
 	}
+	// A scope that names nothing usable restricts to nothing; only the
+	// empty one is no restriction. "*" is not a way to lift one.
+	for _, scope := range []string{" ", ",", "*", "nonsense", "tranche:"} {
+		n["mac"].RestrictScope = scope
+		if d := s.Check(n["mac"], n["web"], "tcp", 22); d.Allow || d.Step != "restriction" {
+			t.Fatalf("restrict_scope %q: %+v, want everything refused", scope, d)
+		}
+		if g := s.Grants(n["mac"], n["web"]); !g.Empty() {
+			t.Fatalf("restrict_scope %q grants %v", scope, g.Ranges())
+		}
+	}
+	n["mac"].RestrictScope = "tranche:edge"
 	s.Users["alice"] = model.User{ID: "alice", Status: model.UserSuspended}
 	if s.Check(n["mac"], n["web"], "tcp", 22).Allow {
 		t.Fatal("suspended owner's node allowed")
@@ -200,6 +264,18 @@ func TestValidate(t *testing.T) {
 	} {
 		if (Policy{Rules: []Rule{bad}}).Validate() == nil {
 			t.Errorf("accepted %+v", bad)
+		}
+	}
+	// ssh_as is a POSIX login name (finding #89): the certificate principal
+	// is login@fqdn, so "root@mac.core" or "root x" must not be a login.
+	ok := Rule{From: "*", To: "self", Ports: AllPorts, SSHAs: []string{"root", "ec2-user", "first.last", "_svc", "Administrator", "u1"}}
+	if err := (Policy{Rules: []Rule{ok}}).Validate(); err != nil {
+		t.Fatalf("login names refused: %v", err)
+	}
+	for _, login := range []string{"", "root@mac.core.subspace.teammirae.dev", "root x", "root\n", "-rf", "ro/ot", "naïve", "a,b", strings.Repeat("a", 33), "root\x00"} {
+		bad := Rule{From: "*", To: "self", Ports: AllPorts, SSHAs: []string{"root", login}}
+		if err := (Policy{Rules: []Rule{bad}}).Validate(); err == nil {
+			t.Errorf("ssh_as %q accepted", login)
 		}
 	}
 }

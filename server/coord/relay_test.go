@@ -768,3 +768,54 @@ func TestRelaySyncCannotFloodTheStore(t *testing.T) {
 		t.Fatalf("40 relay syncs at once: %d refused, want about 10", refused)
 	}
 }
+
+// A node that starts over (a daemon restart) holds no PSKs, and towards
+// peers it may only answer it has no address to start an exchange from
+// (finding #37). Its session token reaches the peers that may open
+// connections to it, as a change of their maps, so they start one; the
+// peers it may only answer are told nothing new about it.
+func TestPeerInstanceTellsOfARestart(t *testing.T) {
+	w := setup(t)
+	w.c.LongPoll = 100 * time.Millisecond
+	mac, web := w.enroll("mac", "core"), w.enroll("web", "edge")
+	ap := netip.MustParseAddrPort
+	report := func(instance, ep string) api.SyncRequest {
+		return api.SyncRequest{WGPort: 51820, PQPort: 51821, ClientVersion: "v0.5.8", Instance: instance,
+			Endpoints: []netip.AddrPort{ap(ep)}}
+	}
+	w.syncWith(web, report("aaaa1111", "192.168.88.10:51820"))
+	mm, code := w.syncWith(mac, report("cccc3333", "192.168.77.10:51820"))
+	if code != http.StatusOK || len(mm.Peers) != 1 || !mm.Peers[0].MayOpen || mm.Peers[0].Instance != "aaaa1111" {
+		t.Fatalf("mac's entry for web: %d %+v", code, mm.Peers)
+	}
+	wm, _ := w.sync(web, 0)
+	if len(wm.Peers) != 1 || wm.Peers[0].MayOpen || wm.Peers[0].Instance != "" {
+		t.Fatalf("web's entry for mac (it may only answer it): %+v", wm.Peers)
+	}
+
+	// web's daemon restarts: same addresses, a new token. mac is sent a map.
+	again := report("bbbb2222", "192.168.88.10:51820")
+	w.syncWith(web, again)
+	kept := report("cccc3333", "192.168.77.10:51820")
+	kept.KnownVersion = mm.Version
+	mm2, code := w.syncWith(mac, kept)
+	if code != http.StatusOK || mm2.Peers[0].Instance != "bbbb2222" {
+		t.Fatalf("mac after web's restart: %d %+v", code, mm2)
+	}
+	// mac's restart is nothing web is told.
+	wm2, _ := w.sync(web, 0)
+	restarted := report("dddd4444", "192.168.77.10:51820")
+	restarted.KnownVersion = mm2.Version
+	w.syncWith(mac, restarted)
+	again.KnownVersion = wm2.Version
+	if _, code := w.syncWith(web, again); code != http.StatusNoContent {
+		t.Fatalf("web was sent a map when mac restarted: %d", code)
+	}
+	// A token is a short lowercase word; anything else isn't passed on.
+	junk := report("Not A Token\x1b[2J", "192.168.88.10:51820")
+	w.syncWith(web, junk)
+	mm3, _ := w.sync(mac, 0)
+	if mm3.Peers[0].Instance != "" {
+		t.Fatalf("a malformed token reached mac's map: %q", mm3.Peers[0].Instance)
+	}
+}

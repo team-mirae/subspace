@@ -172,7 +172,9 @@ type peerState struct {
 	// carries half an exchange can't keep the attempts to itself.
 	tries, sinceOK int
 	// kicked: the next attempt needn't wait out the backoff (Kick).
-	kicked   bool
+	kicked bool
+	// renew: replace the PSK now although it is fresh (Renew).
+	renew    bool
 	failedAt time.Time // the PSK expired without renewal (failed closed); zero once renewed
 
 	// Where the peer is. lastDirect is the address it last answered from
@@ -425,6 +427,24 @@ func (m *Manager) Kick(peer wireguard.PublicKey) {
 	}
 }
 
+// Renew makes the manager replace the PSK with a peer now, however fresh
+// it is and whichever side would rotate it next: the caller has learned
+// that the peer started over (the map shows its daemon restarted) and so
+// holds no PSK and no session any more. The peer itself can't always start
+// the exchange: towards peers it may only answer, it is given no address
+// (finding #37), and until v0.5.8 that left such a pair without a tunnel
+// until this side's next rotation, up to two minutes. The attempt goes to
+// every address the peer has, in the fragment size every client takes.
+func (m *Manager) Renew(peer wireguard.PublicKey) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if st := m.peers[peer]; st != nil {
+		st.renew, st.tries, st.kicked = true, 0, true
+		st.sinceOK = max(st.sinceOK, 1)
+		m.schedule()
+	}
+}
+
 // KickAll is Kick for every peer.
 func (m *Manager) KickAll() {
 	m.mu.Lock()
@@ -647,7 +667,7 @@ func (m *Manager) heardAt(st *peerState, from netip.AddrPort, relayed, copy bool
 // completed records that an exchange with st just finished. m.mu is held.
 func (m *Manager) completed(st *peerState, now time.Time) {
 	st.pskAt, st.failedAt = now, time.Time{}
-	st.tries, st.sinceOK, st.kicked = 0, 0, false
+	st.tries, st.sinceOK, st.kicked, st.renew = 0, 0, false, false
 	// The next rotation goes to where the peer answered directly during
 	// this exchange; if only the relay carried it, to every path again.
 	if st.lastDirect != st.heard {
@@ -690,7 +710,7 @@ func (m *Manager) attemptIn(st *peerState, now time.Time) (time.Duration, bool) 
 	}
 	var due time.Duration // until the PSK wants renewing
 	switch {
-	case st.pskAt.IsZero():
+	case st.pskAt.IsZero(), st.renew:
 	case m.designated(st.WG):
 		due = Rotate - m.since(now, st.pskAt)
 	default:

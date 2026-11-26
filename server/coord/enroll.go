@@ -115,6 +115,15 @@ func cleanVersion(v string) string {
 	return v
 }
 
+// cleanInstance returns a node's session token (api.SyncRequest.Instance)
+// if it is a short lowercase token, else "": it goes into its peers' maps.
+func cleanInstance(v string) string {
+	if !token(v, 32, "") {
+		return ""
+	}
+	return v
+}
+
 // checkPlatform validates what an enrolling node says about itself.
 func checkPlatform(req api.EnrollStart) error {
 	if !token(req.OS, 16, "_") || !token(req.Arch, 16, "_") {

@@ -372,7 +372,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 // with what nobody could use left out.
 func (c *Coordinator) reportedState(req *api.SyncRequest, nodeID string) nodeState {
 	st := nodeState{WGPort: req.WGPort, PQPort: req.PQPort, SSHPort: req.SSHPort, Version: cleanVersion(req.ClientVersion),
-		SSHHostLegacy: req.SSHHostLegacy, Datapath: cleanDatapath(req.Datapath), NAT: cleanNAT(req.NAT)}
+		SSHHostLegacy: req.SSHHostLegacy, Datapath: cleanDatapath(req.Datapath), NAT: cleanNAT(req.NAT), Instance: cleanInstance(req.Instance)}
 	// Candidates are kept in the node's order (default-route address
 	// first); map building appends its mappings and the public address we
 	// see (with its WireGuard port; correct behind 1:1 NAT such as EC2

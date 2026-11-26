@@ -696,8 +696,10 @@ var commands = map[string]command{
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return err
 			}
-			name := filepath.Join(dir, fmt.Sprintf("hyperspace-%s-seq%d.ssbk", e.c.Now().UTC().Format("20060102T150405Z"), info.Seq))
-			if err := os.WriteFile(name, e.c.KEK.SealBackup(data), 0o600); err != nil {
+			// Named after the snapshot inside (its time and sequence), which
+			// the file also carries sealed: restore -newer-than compares them.
+			name := filepath.Join(dir, fmt.Sprintf("hyperspace-%s-seq%d.ssbk", info.Time.UTC().Format("20060102T150405Z"), info.Seq))
+			if err := os.WriteFile(name, e.c.KEK.SealBackup(data, info.Seq, info.Time), 0o600); err != nil {
 				return err
 			}
 			e.printf("%s\n", name)

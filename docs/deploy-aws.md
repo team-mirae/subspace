@@ -292,6 +292,25 @@ sudo hyperspace user tranches ADMIN +core +cloud +edge
 sudo hyperspace status
 ```
 
+### Once every node runs v0.5.8 or later
+
+Until then a pair of nodes with an older client in it is told what v0.5.7 told it: the node that
+may only answer the other still learns its name, addresses and client version (spec §10,
+"Reply-only peers"). The coordinator's log says so at each start. When `sudo hyperspace node list`
+shows no client older than v0.5.8, add the flag that ends it and restart:
+
+```sh
+sudo systemctl edit hyperspace     # a drop-in:
+#   [Service]
+#   ExecStart=
+#   ExecStart=/usr/local/bin/hyperspace serve -data /var/lib/hyperspace -env /etc/hyperspace/.env -withhold-from-old-clients
+sudo systemctl restart hyperspace
+```
+
+Not before: a v0.5.7 node below another one can then be without a tunnel to it for minutes
+after either restarts. The relays have a switch of the same kind, `RELAY_REQUIRE_BIND_CHECK=true`
+(docs/relay.md).
+
 ### Backups to S3
 
 ```sh

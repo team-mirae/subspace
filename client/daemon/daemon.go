@@ -353,10 +353,10 @@ type session struct {
 	// (api.Peer.Instance): another one for a peer means its daemon started
 	// over; versions are their client versions, kept for the same reason
 	// (a peer updated from a client that sent no token). restarted are the
-	// peers that started over and are still owed a handshake
-	// from this side (and, on kernel WireGuard, the end of their old
-	// session), when the next PSK for them is installed. nudge sends the
-	// datagram that starts it (nudgePeer; tests replace it).
+	// peers that started over and are still owed a handshake from this
+	// side (and, on kernel WireGuard, the end of their old session), when
+	// the next PSK for them is installed. nudge sends the datagram that
+	// starts it (nudgePeer; tests replace it).
 	instances map[wireguard.PublicKey]string
 	versions  map[wireguard.PublicKey]string
 	restarted map[wireguard.PublicKey]bool
@@ -628,9 +628,10 @@ func (s *session) installPSK(peer wireguard.PublicKey, psk wireguard.PresharedKe
 }
 
 // nudgePeer sends one byte to a peer's mesh address, UDP port 9 (discard),
-// so that this node's WireGuard has a packet for it and handshakes. The
-// peer's filter drops the datagram; the handshake and the authenticated
-// packet are what it is for (the peer learns where this node is).
+// so that this node's WireGuard has a packet for it and handshakes.
+// Nothing listens there, and the peer's filter drops the datagram unless
+// its policy admits the port; the handshake and the authenticated packet
+// are what it is for (the peer learns where this node is).
 func nudgePeer(mesh netip.Addr) {
 	c, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(mesh, 9)))
 	if err != nil {

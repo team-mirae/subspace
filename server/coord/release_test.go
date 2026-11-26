@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -202,5 +203,32 @@ func TestReleaseServedCompressed(t *testing.T) {
 	// Nothing else is served from the directory.
 	if resp, _ := n.client.Get(url + ".gz"); resp.StatusCode == 200 {
 		t.Fatal("the gzip copy is served by name")
+	}
+}
+
+// Finding #123: published versions stay on disk only while they can be
+// offered again: the newest three, and always the current one.
+func TestOldReleasesAreRemoved(t *testing.T) {
+	w := setup(t)
+	s := newTestSigner(t)
+	w.c.ReleaseDir, w.c.ReleaseKeys = t.TempDir(), &s.keys
+	for _, v := range []string{"v0.6.0", "v0.6.1", "v0.6.2", "v0.6.3", "v0.6.4"} {
+		if _, err := w.c.PublishRelease(s.writeRelease(t, v, []byte("bin "+v))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	versions, current := w.c.Releases()
+	if current != "v0.6.4" || !slices.Equal(versions, []string{"v0.6.4", "v0.6.3", "v0.6.2"}) {
+		t.Fatalf("after five releases: %v, current %s", versions, current)
+	}
+	// Offering an older one again keeps it across the next publish.
+	if err := w.c.SetCurrentRelease("v0.6.2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.c.PublishRelease(s.writeRelease(t, "v0.6.5", []byte("bin v0.6.5"))); err != nil {
+		t.Fatal(err)
+	}
+	if versions, current = w.c.Releases(); current != "v0.6.5" || !slices.Equal(versions, []string{"v0.6.5", "v0.6.4", "v0.6.3"}) {
+		t.Fatalf("after a sixth: %v, current %s", versions, current)
 	}
 }

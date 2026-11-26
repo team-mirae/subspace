@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -749,12 +750,16 @@ var commands = map[string]command{
 		return nil
 	}},
 	"backup": {
-		usage: "[-dir DIR]   encrypted snapshot (KEK-sealed; the KEK itself is never included)",
-		flags: func(fs *flag.FlagSet) { fs.String("dir", "", "") },
+		usage: "[-dir DIR] [-keep N]   encrypted snapshot (KEK-sealed; the KEK itself is never included); keeps the newest N backups in DIR (default 30, 0: all)",
+		flags: func(fs *flag.FlagSet) { fs.String("dir", "", ""); fs.Int("keep", defaultBackupsKept, "") },
 		run: func(e *env, fs *flag.FlagSet, _ []string) error {
 			dir := fs.Lookup("dir").Value.String()
 			if dir == "" {
 				dir = e.c.BackupDir
+			}
+			keep, err := strconv.Atoi(fs.Lookup("keep").Value.String())
+			if err != nil || keep < 0 {
+				return errors.New("-keep takes a number of backups, 0 for all")
 			}
 			data, info, err := e.c.Store.Backup()
 			if err != nil {
@@ -770,6 +775,14 @@ var commands = map[string]command{
 				return err
 			}
 			e.printf("%s\n", name)
+			// Each backup is a new file of up to 64 MiB of journal plus the
+			// state; kept forever, they fill the volume the store commits to
+			// (finding #123). The upload hook has its own copy of each.
+			if removed, err := pruneBackups(dir, keep); err != nil {
+				e.printf("could not remove older backups: %v\n", err)
+			} else if removed > 0 {
+				e.printf("removed %d older backups (keeping the newest %d)\n", removed, keep)
+			}
 			return nil
 		},
 	},
@@ -781,6 +794,39 @@ var commands = map[string]command{
 		e.printf("rotated: %v\n", r)
 		return nil
 	}},
+}
+
+// defaultBackupsKept is how many local backups `hyperspace backup` leaves
+// in its directory: a month of the daily ones.
+const defaultBackupsKept = 30
+
+// pruneBackups removes all but the newest keep backup files in dir (0
+// keeps all) and reports how many it removed. Only files named as the
+// backup command names them are touched; the names carry the snapshot's UTC
+// time, so the newest sort last.
+func pruneBackups(dir string, keep int) (int, error) {
+	if keep <= 0 {
+		return 0, nil
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	var names []string
+	for _, ent := range ents {
+		if n := ent.Name(); ent.Type().IsRegular() && strings.HasPrefix(n, "hyperspace-") && strings.HasSuffix(n, ".ssbk") {
+			names = append(names, n)
+		}
+	}
+	slices.Sort(names)
+	removed := 0
+	for len(names) > keep {
+		if err := os.Remove(filepath.Join(dir, names[0])); err != nil {
+			return removed, err
+		}
+		names, removed = names[1:], removed+1
+	}
+	return removed, nil
 }
 
 func registerLink(e *env, username string, ttl time.Duration, adminOnly bool) error {

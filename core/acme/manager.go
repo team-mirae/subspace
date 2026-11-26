@@ -85,12 +85,24 @@ func (d DirStorage) Put(_ context.Context, key string, data []byte) error {
 // accountKeyName is the Storage key of the account key (PKCS #8 PEM).
 const accountKeyName = "acme-account.key"
 
+// SharedAccount is one ACME account for several Managers. Without it each
+// Manager loads the account key from Storage on its own, and Managers that
+// start together before a key exists (one per route, on a gate's first
+// start) each create and register their own: as many accounts as routes,
+// against a CA that limits new accounts per address. With it the key is
+// loaded or created, and registered, once, under a lock, by whichever
+// Manager needs it first. The zero value is ready to use.
+type SharedAccount struct {
+	mu     sync.Mutex
+	client *Client
+}
+
 // Manager keeps one certificate for Names: it loads it from Storage,
 // obtains a new one when it is missing, does not cover every name, or
-// expires within RenewBefore, and serves it through GetCertificate. Set the
-// fields, wire GetCertificate (and HTTP01, if used) into the listeners, then
-// start Run in a goroutine. The account key is created on first use and kept
-// in Storage.
+// is due for renewal (RenewBefore), and serves it through GetCertificate.
+// Set the fields, wire GetCertificate (and HTTP01, if used) into the
+// listeners, then start Run in a goroutine. The account key is created on
+// first use and kept in Storage.
 type Manager struct {
 	DirectoryURL string       // ACME directory; required
 	Names        []string     // DNS names on the certificate; required
@@ -98,7 +110,15 @@ type Manager struct {
 	Contact      []string     // optional "mailto:" URLs for the account
 	HTTPClient   *http.Client // optional, see Client.HTTPClient
 
-	// RenewBefore is how long before expiry to renew; 0 means 30 days.
+	// Account, if set, is shared with other Managers; they must all use the
+	// same DirectoryURL, Storage, Contact and HTTPClient.
+	Account *SharedAccount
+
+	// RenewBefore is how long before expiry to renew; 0 means 30 days. It
+	// is never more than a third of the certificate's lifetime: a
+	// certificate that lives 30 days or less would otherwise be due the
+	// moment it is issued, and the Manager would order one after another
+	// until the CA's rate limit stopped it.
 	RenewBefore time.Duration
 	// TLSALPN answers TLS-ALPN-01 through GetCertificate. Nil means a
 	// private solver; set it to share one solver between Managers.
@@ -255,7 +275,7 @@ func (m *Manager) set(c *tls.Certificate) {
 }
 
 func (m *Manager) renewAt(leaf *x509.Certificate) time.Time {
-	return leaf.NotAfter.Add(-m.renewBefore())
+	return leaf.NotAfter.Add(-min(m.renewBefore(), leaf.NotAfter.Sub(leaf.NotBefore)/3))
 }
 
 // good reports whether leaf covers every name and isn't due for renewal.
@@ -271,11 +291,36 @@ func (m *Manager) good(leaf *x509.Certificate) bool {
 	return true
 }
 
-// account returns a registered Client, creating the account key if needed.
+// account returns a registered Client: its own, or the shared account's.
 func (m *Manager) account(ctx context.Context) (*Client, error) {
 	if m.client != nil {
 		return m.client, nil
 	}
+	if a := m.Account; a != nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.client == nil {
+			cl, err := m.register(ctx)
+			if err != nil {
+				return nil, err
+			}
+			a.client = cl
+		}
+		m.client = a.client
+		return m.client, nil
+	}
+	cl, err := m.register(ctx)
+	if err != nil {
+		return nil, err
+	}
+	m.client = cl
+	return cl, nil
+}
+
+// register loads the account key from Storage, creating it if there is
+// none, and registers it with the CA (which answers with the existing
+// account for a key it knows).
+func (m *Manager) register(ctx context.Context) (*Client, error) {
 	var key *ecdsa.PrivateKey
 	b, err := m.Storage.Get(ctx, accountKeyName)
 	switch {
@@ -310,7 +355,6 @@ func (m *Manager) account(ctx context.Context) (*Client, error) {
 	if _, err := cl.Register(ctx, m.Contact...); err != nil {
 		return nil, err
 	}
-	m.client = cl
 	return cl, nil
 }
 

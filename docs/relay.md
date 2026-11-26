@@ -127,3 +127,51 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
 - PQ exchange messages to a relayed peer go through the same relay (channel PQ).
 - `subspace peers`: PATH column `direct` / `punched` / `relay:aws` / `none (…)`; `doctor`: NAT type,
   mapped addresses, relays with registration state and cap status.
+
+## v0.5.8 additions
+
+Everything here is optional and negotiated: a v0.5.8 relay still serves v0.5.7 nodes, and a v0.5.8 node still works with a v0.5.7 relay. Unknown capability names and unknown frame types are ignored, never fatal.
+
+### Capabilities
+- `RelayRegister.caps` lists what the node understands; `RelayRegistered.caps` lists what the relay uses with the session. Only `bind-check` exists.
+
+### Bind check (`bind-check`; findings #100, #36)
+- **BindCheck**, type 0x12, node → relay, UDP: `magic | type | session(16) | counter(8) | nonce(8) | zero(4) | MAC(16)`, 56 bytes. Counter and MAC as for Bind. The nonce is the one from the relay's last BindAck, all zero before the first.
+- **BindAck**, type 0x13, relay → node, UDP only: `magic | type | counter(8) | flags(1) | nonce(8) | family(1) addr(4|16) port(2) | MAC(16)`, 44 or 56 bytes. Counter and MAC as for Deliver and Status, sharing their replay window. Flag bit 1 means the BindCheck it answers confirmed the binding. The address is the source the relay saw: it is the node's authenticated mapping.
+- The relay answers every BindCheck at its source address with a fresh nonce. It delivers over UDP to an address only after a BindCheck from that address echoed the nonce last sent there, and only while that repeats within 60 s. Until then it uses the last confirmed address or the TLS stream.
+- In such a session Bind and Keepalive do nothing, and the node sends no Echo: one BindCheck and one BindAck per 20 s beat replace Bind, Echo and EchoReply.
+- A node that gets "not confirmed" sends the next BindCheck at once, at most 3 extra per beat. BindAcks are paced at 2 a second, burst 10, per node.
+- Without the capability an EchoReply still counts, but only from the relay's own address.
+- A node that doesn't list the capability is served as in v0.5.7, which leaves the unchecked binding open for it. `RELAY_REQUIRE_BIND_CHECK=true` (off by default) gives such sessions no UDP binding and serves them on the stream; turn it on once no v0.5.7 node is left.
+
+### Punch probes without the static key (finding #58)
+- **Punch2**, type 0x32, node → node: `magic | type | tag(8) | time(8) | txid(12) | zero(4) | MAC(16)`, 52 bytes.
+- Tag: the first 8 bytes of HMAC-SHA256(PunchKey, `"subspace-punch-tag"` | epoch as 8 bytes big-endian | sender's WireGuard public key), epoch = unix seconds / 3600. Time: the sender's unix milliseconds, strictly increasing per peer. MAC: HMAC-SHA256/128 with PunchKey over the frame.
+- The receiver accepts tags for the current epoch and both neighbours, a time within 2 minutes of its clock, and each time value once per peer (a 1024-wide replay window). The answer is the existing PunchAck.
+- Send Punch2 only to peers on v0.5.8 or later; answer Punch2 from any peer; answer the old Punch only from peers not known to be on v0.5.8. PunchAcks: 1 a second, burst 16, per peer; 2 a second, burst 16, per source.
+- Probes back off after unanswered rounds (30 s, 1, 2, 5 min) and start over when candidates change or the network does. A peer whose traffic is going through the relay is probed at least once a minute.
+
+### Tickets, serves and registration (findings #38, #103, #50)
+- The coordinator sends each relay its `serves` (tranche ids) and each node a ticket bundle per relay in `relay_tickets` (by relay name), whose `relay` field is that relay's node id and whose destinations are only peers in tranches the relay serves. The legacy `tickets` bundle is still sent.
+- The relay refuses a bundle whose `relay` is set and isn't its own node id. With a non-empty serves list it refuses, and drops, nodes whose certificate tranche id isn't listed.
+- A node offers a relay for a peer only if the relay's `serves` (tranche names, in the map) is empty or holds the peer's tranche, and the bundle it registered there names the peer.
+- A registration is kept while a new bundle has the same source, relay and destination set and less than half of the registered bundle's lifetime has passed; the newer bundle is registered at that midpoint or 30 s before expiry. Until v0.5.7 every map meant a new TLS registration with every relay.
+- The relay configuration's version is a digest of its content (compare for equality only). Its denylist includes the keys of deleted nodes for 24 hours.
+
+### Limits on the relay (findings #95, #102, #59)
+- Accepted connections: 4 a second, burst 32, per source, and 16 a second, burst 128, per IPv6 /48, before any TLS work. Pre-handshake slots: 8 per source, 32 per /48, 256 in all; eviction takes from the source holding most.
+- Echo: 10 a second, burst 20, per source, and 100 a second, burst 200, for the whole relay; a registered node's bound address has its own bucket. Per-source limits are a fixed hashed table that cannot fill.
+- Status: 20 a second per node, UDP and stream together. Until v0.5.7 Status answers on the stream were unlimited and uncounted.
+- A stream frame of 0 or more than 65,535 bytes is an error. A relay's `Expires` brings a node back at most once a minute.
+- The relay's certificate and its client-certificate request are sent only when the SNI is one of the certificate's DNS names. The accept loop survives transient errors. The cap day only moves forward.
+- TCP keep-alive is 45 s idle, 45 s interval, 4 probes on node ↔ relay and relay ↔ coordinator connections (Go's default is 15 s).
+
+### Path selection on the node (findings P3, W6)
+With traffic counters from the datapath (the daemon supplies them; without them the v0.5.7 rules apply):
+- **Idle is not broken.** A peer nothing was sent to for 12 s is idle: its endpoint rests on the one that last answered, else the best candidate.
+- **No session:** the last-good endpoint gets 2 handshake messages, any other direct candidate 1, a relay 3; each gets 3 s to answer.
+- **With a session:** the last-good endpoint is given up after 20 s of unanswered sends and the relay goes next; any other endpoint after 13 s.
+- **Candidates** are ordered by usefulness before the walk is cut: mapped, observed and public addresses first; private addresses only when the peer shares this node's public address or a subnet; IPv6 only when this node has a global IPv6 address. More candidates are probed than walked.
+- **A relay is passed over** for a peer only after 3 rounds of 15 s in a row with frames going out through it and nothing delivered or answered. An offline peer does not move traffic to a lower-priority relay.
+- **Leaving a relay without a punch.** On a node with the userspace socket, a relayed peer's WireGuard datagrams are also sent to one direct candidate for 1 s, at 30 s, 1, 2, then 5 minute spacing while traffic flows. If the direct copy arrives first, both ends roam to the direct path with no packet lost; the duplicate is rejected by WireGuard's replay window. On a kernel-datapath node, an idle relayed peer's endpoint is parked on a direct candidate on the same schedule.
+

@@ -146,7 +146,32 @@ func (c *Coordinator) PublishRelease(src string) (*release.Manifest, error) {
 	if err := c.setCurrentRelease(m.Version); err != nil {
 		return nil, err
 	}
+	c.pruneReleases()
 	return m, nil
+}
+
+// releasesKept is how many published versions stay on disk: the newest
+// ones, for rolling the offer back, and always the current one. Each is
+// every platform's binary twice (plain and gzip); kept forever they fill
+// the volume the store commits to (finding #123).
+const releasesKept = 3
+
+// pruneReleases removes published versions beyond the newest releasesKept,
+// never the one nodes are offered.
+func (c *Coordinator) pruneReleases() {
+	versions, current := c.Releases()
+	kept := 0
+	for _, v := range versions { // newest first
+		if v == current || kept < releasesKept {
+			kept++
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(c.ReleaseDir, v)); err != nil {
+			c.Log.Warn("removing an old release", "version", v, "err", err)
+		} else {
+			c.Log.Info("removed an old release", "version", v, "kept", releasesKept)
+		}
+	}
 }
 
 // releaseBinary is the one file name nodes download.

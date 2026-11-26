@@ -174,6 +174,7 @@ type fakeDP struct {
 	routes  []*datapath.RouteError
 	guard   error
 	closed  bool
+	dropped []wireguard.PublicKey // peers whose sessions were dropped
 }
 
 func newFakeDP() *fakeDP {
@@ -246,6 +247,20 @@ func (f *fakeDP) SetEndpoint(k wireguard.PublicKey, ep netip.AddrPort) error {
 }
 
 func (f *fakeDP) SetPSK(wireguard.PublicKey, wireguard.PresharedKey, bool) error { return nil }
+
+func (f *fakeDP) DropSessions(k wireguard.PublicKey) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dropped = append(f.dropped, k)
+	return f.step("drop")
+}
+
+func (f *fakeDP) DropStaleSessions() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls["stale"]++
+	return 0
+}
 
 func (f *fakeDP) SetInbound(r []api.InboundRule) error {
 	f.mu.Lock()

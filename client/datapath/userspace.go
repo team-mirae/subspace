@@ -166,6 +166,13 @@ func (u *userspace) SetPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey,
 	return nil
 }
 
+func (u *userspace) DropSessions(peer wireguard.PublicKey) error {
+	u.dev.DropSessions(peer)
+	return nil
+}
+
+func (u *userspace) DropStaleSessions() int { return u.dev.DropStaleSessions() }
+
 func (u *userspace) SetInbound(rules []api.InboundRule) error {
 	u.filter.SetRules(rules)
 	return nil

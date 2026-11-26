@@ -633,6 +633,10 @@ type GateRoute struct {
 // GateConfig is a gate node's view: its routes, the key that signs user
 // assertions, and the mesh root for verifying upstream service certs.
 type GateConfig struct {
+	// Version identifies the configuration apart from its times (routes,
+	// keys, revoked serials): never 0, and since v0.5.8 a digest, so
+	// compare it for equality only. Send it back as
+	// GateConfigRequest.KnownVersion to long-poll.
 	Version      uint64      `json:"version"`
 	Issued       time.Time   `json:"issued"`
 	LeaseExpires time.Time   `json:"lease_expires"` // refuse everything after this

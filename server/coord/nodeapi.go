@@ -66,18 +66,27 @@ var bodyReadTimeout = 15 * time.Second
 // then nothing, or a byte now and then, no longer holds a handler (and the
 // node's rate-limit token and sync slot) for as long as it likes.
 func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
+	b, err := readBody(w, r)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+
+// readBody is readJSON without the decoding.
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	rc := http.NewResponseController(w)
 	rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
 	b, err := io.ReadAll(io.LimitReader(r.Body, api.MaxRequestBody))
 	if err != nil {
 		// The deadline stays: the server reads what is left of the body
 		// before it answers, and would wait for it without one.
-		return err
+		return nil, err
 	}
 	// Cleared again: the deadline would otherwise end a long-poll, whose
 	// connection the server keeps reading to notice the client leaving.
 	rc.SetReadDeadline(time.Time{})
-	return json.Unmarshal(b, v)
+	return b, nil
 }
 
 func (c *Coordinator) handleRoot(w http.ResponseWriter, _ *http.Request) {

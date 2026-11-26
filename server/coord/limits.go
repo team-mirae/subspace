@@ -60,7 +60,7 @@ var limitSpecs = [numLimits]struct {
 	// that behaves stays far below this. Refused, unlike the map pacing: each
 	// request costs a decode of the store before it can wait.
 	limitSync:        {2 * time.Second, 100},
-	limitGateConfig:  {5 * time.Second, 20}, // zeropoint refreshes every 30 s
+	limitGateConfig:  {5 * time.Second, 20}, // zeropoint long-polls; before v0.5.8 it asked every 30 s
 	limitRelease:     {time.Minute, 10},     // subspace update, by hand or from a timer
 	limitReleaseFile: {30 * time.Minute, 6}, // one binary per update; each range request counts
 }

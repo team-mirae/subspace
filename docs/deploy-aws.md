@@ -119,7 +119,10 @@ Then:
   path may contain a double quote. To try it, create a throwaway IAM user with the path
   `/a"b/`, let it attempt the `get-secret-value` above, and expect either the usual email or
   the `AlertUndelivered` one a few minutes later; then delete the user. If neither arrives,
-  the rules need a second target without a rewritten text.
+  look at the rule's `InvocationsFailedToBeSentToDlq` metric first: above zero, the queue's
+  policy turned the event away (it lets in rules whose names start with the stack's name and
+  `-Alert`). At zero, a broken text is simply dropped, and the rules need a second target
+  without a rewritten text.
 
 What the alerts cover: Instance Connect and the serial console; reads of and changes to the
 KEK secret and its policy, and batch reads of secrets; backup reads, copies, queries and

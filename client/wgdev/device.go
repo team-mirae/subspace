@@ -12,18 +12,22 @@ package wgdev
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
 // TUN is the OS packet interface (utun, /dev/net/tun, or a test pipe).
-// Read and Write move one IP packet each.
+// Read and Write move one IP packet each. Read is called from one
+// goroutine, Write from several. Neither may keep p after it returns: the
+// device reads and decrypts into buffers it uses again for the next packet.
 type TUN interface {
 	Read(p []byte) (int, error)
 	Write(p []byte) (int, error)
@@ -32,7 +36,8 @@ type TUN interface {
 
 // Filter decides whether a decrypted inbound packet from peer may be
 // delivered (inbound=true), and records outbound packets for connection
-// tracking (inbound=false; the return value is ignored).
+// tracking (inbound=false; the return value is ignored). pkt is the
+// device's buffer: it must not be kept or changed.
 type Filter func(peer wireguard.PublicKey, pkt []byte, inbound bool) bool
 
 // PeerConfig describes one peer.
@@ -53,61 +58,242 @@ type PeerStats struct {
 	TxBytes       uint64
 }
 
+// Options are the optional parts of a device. The zero value works: no
+// filter, no log, the default MTU, no relay paths.
+type Options struct {
+	// Filter is the policy hook.
+	Filter Filter
+	Log    *slog.Logger
+	// MTU is the tunnel interface's MTU (0: wireguard.DefaultMTU).
+	// Transport padding never grows a packet past it.
+	MTU int
+
+	// IsRelay reports whether a datagram's source or a peer's endpoint is a
+	// relay path: the virtual address that stands for a peer reached
+	// through a relay (client/relaynet). With it the device limits what it
+	// answers through relays, whose daily cap the answers are charged to
+	// (findings #101).
+	IsRelay func(netip.AddrPort) bool
+	// PeerOfRelayed returns the peer a relay address stands for. A relay
+	// names the sender of what it delivers, and the device would take a
+	// session's packets from whatever address they came from; with this,
+	// packets from a relay address are accepted, and the endpoint moved,
+	// only for the peer that address stands for, so a relay can't point
+	// one peer's endpoint at another (findings #57).
+	PeerOfRelayed func(netip.AddrPort) (wireguard.PublicKey, bool)
+
+	// OnInitiation is called when a valid handshake initiation arrived
+	// from a peer: the peer is alive and wants a session. (The PQ manager
+	// starts its retry backoff over on it: pq.Manager.Seen.)
+	OnInitiation func(peer wireguard.PublicKey)
+	// RotationDue reports when the peer's pre-shared key is next due to be
+	// replaced (pq.Manager.RotationDue); zero if unknown. The new key
+	// comes with a handshake (SetPSK with rekey), so a session whose own
+	// rekey timer runs out within a couple of seconds of that waits for it
+	// instead of handshaking twice (findings W3).
+	RotationDue func(peer wireguard.PublicKey) time.Time
+	// OnFatal is called, once and on its own goroutine, when reading the
+	// socket or the TUN keeps failing: the device can't carry traffic and
+	// its owner should replace it.
+	OnFatal func(err error)
+
+	// jitter returns the random part of a wait, below max (tests replace it).
+	jitter func(max time.Duration) time.Duration
+}
+
 // Device is a running userspace WireGuard interface.
 type Device struct {
-	local  *wireguard.Local
-	conn   PacketConn
-	tun    TUN
-	log    *slog.Logger
-	filter Filter
+	local *wireguard.Local
+	conn  PacketConn
+	tun   TUN
+	log   *slog.Logger
+	opt   Options
+	mtu   int
+	now   func() time.Time
 
 	loadMu    sync.Mutex
 	loadStart time.Time
 	loadCount int
 
-	// Lock order: mu, then a peer's mu, then idxMu. idxMu is a leaf: nothing
-	// else is taken while it is held, so the session code can retire an
-	// index with the peer locked. (When the index table shared mu, that
-	// inverted the order against Stats and SetPeers and hung the device.)
+	// Lock order: mu, then a peer's mu, then idxMu or timerMu. Those two
+	// are leaves: nothing else is taken while one is held, so the session
+	// code can retire an index or set the timer with the peer locked. (When
+	// the index table shared mu, that inverted the order against Stats and
+	// SetPeers and hung the device.) Options' functions are called with no
+	// device lock held.
 	mu    sync.RWMutex
 	peers map[wireguard.PublicKey]*peer
+	// Cryptokey routing of outbound packets. hosts holds the allowed IPs
+	// that are one address, which in a mesh is all of them: looking a
+	// destination up used to scan every peer (findings P6). nets holds the
+	// rest, longest prefix first.
+	hosts map[netip.Addr]*peer
+	nets  []route
+	// configured: SetPeers was called. Before that the device knows of no
+	// peer because nobody told it yet, which is not the same as there
+	// being none (see unreachable).
+	configured atomic.Bool
 
 	idxMu   sync.RWMutex
 	byIndex map[uint32]*peer
 
+	// timer runs the timer pass at timerAt, the earliest time anything is
+	// due for any peer (zero: nothing is, and nothing wakes). wakeups
+	// counts its firings, for tests.
+	timer   *time.Timer
+	timerMu sync.Mutex
+	timerAt time.Time
+	wakeups atomic.Uint64
+
+	limitMu     sync.Mutex
+	unreach     bucket // ICMP errors written to the TUN
+	relayCookie bucket // cookie replies through a relay nobody is named for
+
+	fatalOnce sync.Once
 	closed    chan struct{}
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 }
 
+type route struct {
+	prefix netip.Prefix
+	p      *peer
+}
+
 const (
 	maxQueued     = 64
-	tickInterval  = 250 * time.Millisecond
 	maxPacketSize = 65535
+
+	// minTimerGap keeps two timer passes apart, should a deadline ever be
+	// one the pass doesn't act on.
+	minTimerGap = 20 * time.Millisecond
+	// A timer-driven rekey that comes due within rotationLead before the
+	// peer's PSK rotation, or up to rotationGrace after the rotation was
+	// due, waits for the rotation's handshake until rotationGrace after
+	// that time, and goes ahead if it didn't come.
+	rotationLead  = 2 * time.Second
+	rotationGrace = 3 * time.Second
+
+	// A handshake is tried again RekeyTimeout after the last initiation
+	// plus a random time below retryJitter, as in the kernel and
+	// wireguard-go. Two nodes whose initiations crossed each drop their own
+	// handshake for the other's, and both responses are refused; without
+	// the random part they would try again at the same moment, and cross
+	// again, until they gave up. The random part doubles with each retry of
+	// a handshake, up to retryJitterGrowth times: a third of a second
+	// doesn't separate two nodes whose packets take longer than that to
+	// arrive, as they can through a relay.
+	retryJitter       = 334 * time.Millisecond
+	retryJitterGrowth = 3 // doublings
+	// forcedGap is how far the handshake for a new PSK keeps from the
+	// initiation before it (see SetPSK): the 20 ms a responder insists on,
+	// and room for the two to arrive closer together than they left.
+	forcedGap = 50 * time.Millisecond
+
+	// clockSlack is how far the wall clock must be ahead of the monotonic
+	// one, over a session's life, to count as having jumped (see expire).
+	// A wall clock that is being slewed runs a little fast, well under a
+	// second in three minutes; that is no jump.
+	clockSlack = 10 * time.Second
+
+	// Handshake responses and cookie replies that go back through a relay,
+	// per peer: a burst, then one a second. A peer could draw 50 a second,
+	// charged to this node's share of the relay's daily cap (findings
+	// #101); an honest peer sends an initiation every few seconds at most.
+	relayAnswerBurst = 3
+	relayAnswerRate  = 1.0
+	// ICMP errors for packets to addresses no peer has, in all.
+	unreachBurst = 10
+	unreachRate  = 10.0
+
+	// A failed read of the socket or the TUN is tried again after a pause
+	// that doubles up to maxReadPause, and after readFailuresFatal in a row
+	// the owner is told (Options.OnFatal). The socket's used to be tried
+	// again at once: a socket that failed for good spun a core (findings
+	// P11).
+	readPause         = 10 * time.Millisecond
+	maxReadPause      = time.Second
+	readFailuresFatal = 8
 )
 
 type peer struct {
 	d   *Device
-	cfg PeerConfig
+	key wireguard.PublicKey
 	hs  *wireguard.Peer
 
-	mu                 sync.Mutex
-	endpoint           netip.AddrPort
-	current, previous  *wireguard.Keypair
-	next               *wireguard.Keypair // responder side, awaiting confirmation
-	queue              [][]byte
-	handshakeStarted   time.Time // first attempt of the current handshake
-	lastInitiation     time.Time
-	pendingIndex       uint32
-	lastHandshake      time.Time
-	lastSent, lastRecv time.Time
-	rx, tx             uint64
+	mu  sync.Mutex
+	cfg PeerConfig
+	// gone: the peer was removed from the device. Whatever still holds it
+	// (a reader mid-packet, an index in the table) makes no new session
+	// for it and accepts nothing from it.
+	gone              bool
+	endpoint          netip.AddrPort
+	current, previous *wireguard.Keypair
+	next              *wireguard.Keypair // responder side, awaiting confirmation
+	queue             [][]byte
+	handshakeStarted  time.Time // first attempt of the current handshake
+	lastInitiation    time.Time
+	// retryAfter is how long after lastInitiation the next initiation may
+	// follow: RekeyTimeout and a random part (see retryJitter). attempts
+	// counts the initiations of the current handshake.
+	retryAfter   time.Duration
+	attempts     int
+	pendingIndex uint32
+	// pendingInit is the initiation in flight, kept to be sent again with a
+	// mac2 if the peer answers it with a cookie. cookieRetried: it was;
+	// the next retry is the timer's.
+	pendingInit   []byte
+	cookieRetried bool
+	lastHandshake time.Time
+	// lastSent is when something was last sent to the peer, or would have
+	// been had the socket taken it: a failed write counts, as it does in
+	// the kernel and wireguard-go, or what is due would stay due and be
+	// tried again without a pause.
+	lastSent time.Time
+	// unanswered is when data arrived that nothing has been sent since
+	// (zero: none). A keepalive is owed KeepaliveTimeout after it.
+	unanswered time.Time
+	// rekeyHeld: the timer-driven rekey of the current session waits for a
+	// PSK rotation until then (zero: it doesn't).
+	rekeyHeld time.Time
+	drops     uint64 // see dropCount
+	rx, tx    uint64
+	relayHS   bucket // answers that may still go through a relay
+}
+
+// work is one goroutine's scratch space: packets are sealed into out and
+// ICMP errors built in icmp, both used again for the next packet.
+type work struct {
+	out, icmp []byte
+}
+
+// bucket is a token bucket.
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+// take takes one token from a bucket refilled at rate per second up to
+// burst, and reports whether there was one.
+func (b *bucket) take(now time.Time, rate, burst float64) bool {
+	if b.last.IsZero() {
+		b.tokens = burst
+	} else if d := now.Sub(b.last); d > 0 {
+		b.tokens = min(burst, b.tokens+d.Seconds()*rate)
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
 }
 
 // PacketConn is the device's datagram socket. A plain *net.UDPConn works;
 // client/magicsock wraps one to add relayed paths, which appear to the
 // device as ordinary endpoints (so WireGuard roaming moves a peer between
-// direct and relayed paths without touching sessions).
+// direct and relayed paths without touching sessions). WriteToUDPAddrPort
+// must not keep b after it returns.
 type PacketConn interface {
 	ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error)
 	WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error)
@@ -130,15 +316,33 @@ func New(priv wireguard.PrivateKey, listen netip.AddrPort, tun TUN, filter Filte
 
 // NewWithConn starts a device on an existing socket.
 func NewWithConn(priv wireguard.PrivateKey, conn PacketConn, tun TUN, filter Filter, log *slog.Logger) (*Device, error) {
+	return NewWithOptions(priv, conn, tun, Options{Filter: filter, Log: log})
+}
+
+// NewWithOptions starts a device on an existing socket, with options.
+func NewWithOptions(priv wireguard.PrivateKey, conn PacketConn, tun TUN, o Options) (*Device, error) {
+	return newDevice(priv, conn, tun, o, time.Now)
+}
+
+func newDevice(priv wireguard.PrivateKey, conn PacketConn, tun TUN, o Options, now func() time.Time) (*Device, error) {
 	l, err := wireguard.NewLocal(priv)
 	if err != nil {
 		return nil, err
 	}
-	if log == nil {
-		log = slog.New(slog.DiscardHandler)
+	l.Now = now
+	if o.Log == nil {
+		o.Log = slog.New(slog.DiscardHandler)
 	}
-	d := &Device{local: l, conn: conn, tun: tun, log: log, filter: filter,
-		peers: map[wireguard.PublicKey]*peer{}, byIndex: map[uint32]*peer{}, closed: make(chan struct{})}
+	if o.jitter == nil {
+		o.jitter = jitter
+	}
+	d := &Device{local: l, conn: conn, tun: tun, log: o.Log, opt: o, mtu: o.MTU, now: now,
+		peers: map[wireguard.PublicKey]*peer{}, hosts: map[netip.Addr]*peer{}, byIndex: map[uint32]*peer{}, closed: make(chan struct{})}
+	if d.mtu <= 0 {
+		d.mtu = wireguard.DefaultMTU
+	}
+	d.timer = time.NewTimer(time.Hour)
+	d.timer.Stop() // nothing is due until there is a peer
 	d.wg.Add(3)
 	go d.readUDP()
 	go d.readTUN()
@@ -146,13 +350,25 @@ func NewWithConn(priv wireguard.PrivateKey, conn PacketConn, tun TUN, filter Fil
 	return d, nil
 }
 
+// jitter returns a random duration below max.
+func jitter(max time.Duration) time.Duration {
+	var b [8]byte
+	rand.Read(b[:])
+	return time.Duration(binary.LittleEndian.Uint64(b[:]) % uint64(max))
+}
+
+// since is how long ago then was: by the wall clock as well as the
+// monotonic one, so a session that was live when the system went to sleep
+// is as old as it is when it wakes (findings P1).
+func (d *Device) since(now, then time.Time) time.Duration { return wireguard.Elapsed(now, then) }
+
 // Port returns the UDP port the device listens on.
 func (d *Device) Port() uint16 { return uint16(d.conn.LocalAddr().(*net.UDPAddr).Port) }
 
 // Public returns the device's public key.
 func (d *Device) Public() wireguard.PublicKey { return d.local.Public() }
 
-// Close stops the device and wipes session state.
+// Close stops the device and overwrites the keys of every session.
 func (d *Device) Close() error {
 	d.closeOnce.Do(func() {
 		close(d.closed)
@@ -160,79 +376,243 @@ func (d *Device) Close() error {
 		d.tun.Close()
 	})
 	d.wg.Wait()
+	d.timer.Stop()
+	d.mu.RLock()
+	for _, p := range d.peers {
+		p.mu.Lock()
+		p.dropSessions()
+		p.queue = nil
+		p.mu.Unlock()
+	}
+	d.mu.RUnlock()
 	return nil
+}
+
+func (d *Device) isClosed() bool {
+	select {
+	case <-d.closed:
+		return true
+	default:
+		return false
+	}
 }
 
 // SetPeers replaces the peer set. Peers whose public key is unchanged keep
 // their sessions; their PSK, endpoint (if given) and allowed IPs update.
+// A peer that is no longer listed loses its sessions, whose keys are
+// overwritten.
 func (d *Device) SetPeers(cfgs []PeerConfig) {
+	now := d.now()
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	keep := map[wireguard.PublicKey]bool{}
+	hosts := make(map[netip.Addr]*peer, len(cfgs))
+	var nets []route
 	for _, c := range cfgs {
 		keep[c.PublicKey] = true
 		p, ok := d.peers[c.PublicKey]
 		if !ok {
-			p = &peer{d: d, hs: d.local.NewPeer(c.PublicKey)}
+			p = &peer{d: d, key: c.PublicKey, hs: d.local.NewPeer(c.PublicKey)}
 			d.peers[c.PublicKey] = p
 		}
 		p.mu.Lock()
 		p.cfg = c
 		// Keep an endpoint learned by roaming while sessions are fresh; take
 		// the map's otherwise.
-		if c.Endpoint.IsValid() && (!p.endpoint.IsValid() || p.lastHandshake.IsZero() || time.Since(p.lastHandshake) > 3*time.Minute) {
+		if c.Endpoint.IsValid() && (!p.endpoint.IsValid() || p.lastHandshake.IsZero() || d.since(now, p.lastHandshake) > 3*time.Minute) {
 			p.endpoint = c.Endpoint
 		}
 		p.mu.Unlock()
 		p.hs.SetPresharedKey(c.PSK)
-	}
-	for k, p := range d.peers {
-		if !keep[k] {
-			// Drop session state now rather than leaving it to the GC.
-			p.mu.Lock()
-			p.current, p.previous, p.next, p.queue = nil, nil, nil, nil
-			p.mu.Unlock()
-			delete(d.peers, k)
-			d.idxMu.Lock()
-			for idx, q := range d.byIndex {
-				if q == p {
-					delete(d.byIndex, idx)
-				}
+		for _, pfx := range c.AllowedIPs {
+			if pfx.IsSingleIP() {
+				hosts[pfx.Addr()] = p
+			} else if pfx.IsValid() {
+				nets = append(nets, route{pfx.Masked(), p})
 			}
-			d.idxMu.Unlock()
 		}
 	}
+	slices.SortStableFunc(nets, func(a, b route) int { return b.prefix.Bits() - a.prefix.Bits() })
+	d.hosts, d.nets = hosts, nets
+	d.configured.Store(true)
+	for k, p := range d.peers {
+		if !keep[k] {
+			p.mu.Lock()
+			p.gone = true
+			p.dropSessions()
+			p.queue = nil
+			if p.pendingIndex != 0 {
+				d.dropIndex(p.pendingIndex)
+				p.pendingIndex = 0
+			}
+			p.pendingInit = nil
+			p.handshakeStarted = time.Time{}
+			p.mu.Unlock()
+			delete(d.peers, k)
+		}
+	}
+	d.mu.Unlock()
+	d.arm(now) // keepalive intervals and endpoints may have changed
+}
+
+// dropSessions ends every session with the peer: their indexes are retired
+// and their keys overwritten. p.mu is held.
+func (p *peer) dropSessions() {
+	for _, kp := range []**wireguard.Keypair{&p.current, &p.previous, &p.next} {
+		if *kp != nil {
+			p.d.dropIndex((*kp).LocalIndex)
+			(*kp).Wipe()
+			*kp = nil
+		}
+	}
+	p.unanswered, p.rekeyHeld = time.Time{}, time.Time{}
+	p.drops++
+}
+
+// dropCount is how often the peer's sessions were dropped. A handshake
+// reads the pre-shared key and makes its session without the peer's lock;
+// one that was at that when the sessions were dropped (the PSK had just
+// ended: DropSessions) made a session under the PSK that ended, and the
+// count having moved tells its handler not to keep it.
+func (p *peer) dropCount() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.drops
 }
 
 // SetPSK replaces one peer's pre-shared key for the next handshake (the
-// post-quantum PSK rotation, spec §2). If rekey is true and this side has a
-// session, a new handshake starts now so the new PSK takes effect.
+// post-quantum PSK rotation, spec §2). If rekey is true a new handshake
+// starts now, so the new PSK takes effect.
+//
+// Now, unless an initiation went to the peer a moment ago: a WireGuard
+// responder takes no two initiations less than 20 ms apart, so this one
+// would be thrown away and the next not sent for RekeyTimeout. On a fast
+// path that is the usual case when a packet is waiting: the device has
+// just tried a handshake (under the PSK that is being replaced), and the
+// PQ exchange that brings the new one takes a few milliseconds. The
+// handshake then starts when forcedGap has passed since that initiation,
+// if the one it began has not meanwhile ended in a session under the new
+// PSK.
 func (d *Device) SetPSK(pub wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) bool {
-	d.mu.RLock()
-	p, ok := d.peers[pub]
-	d.mu.RUnlock()
-	if !ok {
+	p := d.peer(pub)
+	if p == nil {
 		return false
 	}
 	p.hs.SetPresharedKey(psk)
+	now := d.now()
 	p.mu.Lock()
 	p.cfg.PSK = psk
+	wait := forcedGap - d.since(now, p.lastInitiation)
 	p.mu.Unlock()
-	if rekey {
-		p.initiate(true)
+	switch {
+	case !rekey:
+	case wait <= 0:
+		p.initiate(initForced)
+	default:
+		time.AfterFunc(wait, func() {
+			p.mu.Lock()
+			// A handshake reads the PSK when it is completed: a session
+			// made since was made under this one.
+			done := p.current != nil && p.current.Created.After(now)
+			p.mu.Unlock()
+			if !done && !d.isClosed() {
+				p.initiate(initForced)
+			}
+		})
 	}
 	return true
 }
 
+// DropSessions ends every session with a peer at once and overwrites their
+// keys. A new pre-shared key only applies to the next handshake, so when a
+// peer's PSK ended without a successor (the PQ exchange failed closed:
+// pq.Manager.SetOnFailClosed), the caller sets the new PSK and then drops
+// the sessions that were agreed under the old one; they used to run on for
+// up to three minutes (findings #46). Packets queued for the peer wait for
+// the next handshake. It reports whether the peer exists.
+func (d *Device) DropSessions(pub wireguard.PublicKey) bool {
+	p := d.peer(pub)
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	p.dropSessions()
+	p.mu.Unlock()
+	return true
+}
+
+// DropStaleSessions ends, now, every session that is older than a session
+// may be (wireguard.RejectAfterTime), by the wall clock as well as the
+// monotonic one, and returns how many it ended. The device does this by
+// itself on its timers and before it uses a session; the timers, though,
+// run on the monotonic clock, which stops while the system sleeps, so
+// after a wake the caller that noticed it calls this instead of leaving
+// the keys of long-dead sessions in memory until the timers get to them
+// (findings P1). A peer whose session in use ended this way gets a
+// handshake at once: after a short sleep the tunnel is back in one round
+// trip, and after a long one the handshake that follows the peer's new
+// pre-shared key (SetPSK) replaces this one.
+func (d *Device) DropStaleSessions() int {
+	now := d.now()
+	n := 0
+	for _, p := range d.peerList() {
+		p.mu.Lock()
+		ended, jumped := p.expire(now)
+		again := jumped && p.handshakeStarted.IsZero()
+		p.mu.Unlock()
+		n += ended
+		if again {
+			p.initiate(initNormal)
+		}
+	}
+	d.arm(now)
+	return n
+}
+
+// expire ends the peer's sessions that are past RejectAfterTime and returns
+// how many there were. jumped: the one in use was among them although the
+// monotonic clock makes it younger than that. The clocks disagree, after a
+// sleep or a step of the wall clock, so the session did not end the way
+// sessions do, replaced in time by the side that started it, and the peer
+// may still think it alive: the caller starts the handshake that replaces
+// it, where it would otherwise wait for a packet to send. p.mu is held.
+func (p *peer) expire(now time.Time) (n int, jumped bool) {
+	for _, kp := range []**wireguard.Keypair{&p.current, &p.previous, &p.next} {
+		if *kp != nil && p.d.since(now, (*kp).Created) >= wireguard.RejectAfterTime {
+			if kp == &p.current && now.Sub((*kp).Created) < wireguard.RejectAfterTime-clockSlack {
+				jumped = true
+			}
+			// Neither direction accepts the session any more: its keys go
+			// now, not when the garbage collector gets to them.
+			p.d.dropIndex((*kp).LocalIndex)
+			(*kp).Wipe()
+			*kp = nil
+			n++
+		}
+	}
+	if p.current == nil {
+		p.unanswered, p.rekeyHeld = time.Time{}, time.Time{}
+	}
+	return n, jumped
+}
+
 // SetEndpoint overrides a peer's endpoint (e.g. after NAT discovery).
 func (d *Device) SetEndpoint(pub wireguard.PublicKey, ep netip.AddrPort) {
-	d.mu.RLock()
-	p, ok := d.peers[pub]
-	d.mu.RUnlock()
-	if ok {
-		p.mu.Lock()
-		p.endpoint = ep
-		p.mu.Unlock()
+	p := d.peer(pub)
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	first := ep.IsValid() && !p.endpoint.IsValid()
+	p.endpoint = ep
+	waiting := len(p.queue) > 0
+	p.mu.Unlock()
+	// (Path selection calls this often: nothing is woken for an endpoint
+	// that merely changed.)
+	if first {
+		if waiting {
+			p.initiate(initNormal) // packets were waiting for somewhere to handshake with
+		}
+		d.arm(d.now())
 	}
 }
 
@@ -249,23 +629,67 @@ func (d *Device) Stats() []PeerStats {
 	return out
 }
 
+func (d *Device) peer(pub wireguard.PublicKey) *peer {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.peers[pub]
+}
+
+func (d *Device) peerList() []*peer {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	peers := make([]*peer, 0, len(d.peers))
+	for _, p := range d.peers {
+		peers = append(peers, p)
+	}
+	return peers
+}
+
+// readFailed is called after the fails-th failed read in a row of what
+// (the socket or the TUN). It waits before the next try and reports
+// whether there is to be one: not once the device is closed.
+func (d *Device) readFailed(what string, err error, fails int) bool {
+	if d.isClosed() {
+		return false
+	}
+	d.log.Debug(what+" read", "err", err)
+	if fails == readFailuresFatal {
+		d.fatalOnce.Do(func() {
+			d.log.Error("the tunnel's "+what+" keeps failing; the device carries nothing until it is replaced", "err", err)
+			if d.opt.OnFatal != nil {
+				// On its own goroutine: the owner will close the device,
+				// and Close waits for the reader this is called from.
+				go d.opt.OnFatal(fmt.Errorf("wgdev: reading the %s: %w", what, err))
+			}
+		})
+	}
+	t := time.NewTimer(min(readPause<<min(fails-1, 10), maxReadPause))
+	defer t.Stop()
+	select {
+	case <-d.closed:
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 // ---- outbound: TUN -> peer ----
 
 func (d *Device) readTUN() {
 	defer d.wg.Done()
 	buf := make([]byte, maxPacketSize)
+	w := &work{}
+	fails := 0
 	for {
 		n, err := d.tun.Read(buf)
 		if err != nil {
-			select {
-			case <-d.closed:
+			fails++
+			if !d.readFailed("TUN", err, fails) {
 				return
-			default:
 			}
-			d.log.Debug("tun read", "err", err)
-			time.Sleep(10 * time.Millisecond)
 			continue
 		}
+		fails = 0
 		pkt := buf[:n]
 		dst, ok := dstAddr(pkt)
 		if !ok {
@@ -273,12 +697,13 @@ func (d *Device) readTUN() {
 		}
 		p := d.route(dst)
 		if p == nil {
-			continue // no peer for this destination
+			d.unreachable(pkt, w) // no peer for this destination
+			continue
 		}
-		if d.filter != nil {
-			d.filter(p.hs.Remote(), pkt, false)
+		if d.opt.Filter != nil {
+			d.opt.Filter(p.key, pkt, false)
 		}
-		p.send(slices.Clone(pkt))
+		p.send(pkt, w, false)
 	}
 }
 
@@ -286,94 +711,124 @@ func (d *Device) readTUN() {
 func (d *Device) route(dst netip.Addr) *peer {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	var best *peer
-	bestBits := -1
-	for _, p := range d.peers {
-		for _, pfx := range p.cfg.AllowedIPs {
-			if pfx.Contains(dst) && pfx.Bits() > bestBits {
-				best, bestBits = p, pfx.Bits()
-			}
+	if p := d.hosts[dst]; p != nil {
+		return p
+	}
+	for _, r := range d.nets {
+		if r.prefix.Contains(dst) {
+			return r.p
 		}
 	}
-	return best
+	return nil
 }
 
 func (p *peer) usable(now time.Time) *wireguard.Keypair {
 	kp := p.current
-	if kp == nil || now.Sub(kp.Created) >= wireguard.RejectAfterTime || kp.SendCounter() >= wireguard.RejectAfterMessages-1 {
+	if kp == nil || p.d.since(now, kp.Created) >= wireguard.RejectAfterTime || kp.SendCounter() >= wireguard.RejectAfterMessages-1 {
 		return nil
 	}
 	return kp
 }
 
-func (p *peer) send(pkt []byte) {
-	now := time.Now()
+// send encrypts pkt to the peer, or queues it and starts a handshake if
+// there is no session. owned: pkt is the caller's to give away; otherwise
+// it is the reader's buffer, and is copied only if it has to be queued.
+func (p *peer) send(pkt []byte, w *work, owned bool) {
+	now := p.d.now()
 	p.mu.Lock()
 	kp := p.usable(now)
 	ep := p.endpoint
 	if kp == nil || !ep.IsValid() {
+		if !owned {
+			pkt = slices.Clone(pkt)
+		}
 		if len(p.queue) >= maxQueued {
 			p.queue = p.queue[1:]
 		}
 		p.queue = append(p.queue, pkt)
 		p.mu.Unlock()
-		p.initiate(false)
+		p.initiate(initNormal)
 		return
 	}
-	needRekey := kp.Initiator && now.Sub(kp.Created) >= wireguard.RekeyAfterTime || kp.SendCounter() >= wireguard.RekeyAfterMessages
+	// Rekeying by age is the timer's job: it knows when a PSK rotation is
+	// about to bring a handshake anyway. Here only if the timer is late (a
+	// timer set before a sleep), and for the message limit.
+	needRekey := kp.SendCounter() >= wireguard.RekeyAfterMessages ||
+		(kp.Initiator && p.d.since(now, kp.Created) >= wireguard.RekeyAfterTime+rotationLead+rotationGrace+time.Second)
 	p.mu.Unlock()
-	p.sealAndSend(kp, ep, pkt)
+	p.sealAndSend(kp, ep, pkt, w, now)
 	if needRekey {
-		p.initiate(false)
+		p.initiate(initNormal)
 	}
 }
 
-func (p *peer) sealAndSend(kp *wireguard.Keypair, ep netip.AddrPort, pkt []byte) {
-	msg, err := kp.Seal(nil, pkt)
+// sealAndSend encrypts pkt (nil: a keepalive) into the caller's scratch
+// buffer and sends it.
+func (p *peer) sealAndSend(kp *wireguard.Keypair, ep netip.AddrPort, pkt []byte, w *work, now time.Time) {
+	msg, err := kp.SealMTU(w.out[:0], pkt, p.d.mtu)
 	if err != nil {
 		return
 	}
-	if _, err := p.d.conn.WriteToUDPAddrPort(msg, ep); err == nil {
-		p.mu.Lock()
-		p.lastSent = time.Now()
+	w.out = msg[:0] // keep what it grew to
+	_, err = p.d.conn.WriteToUDPAddrPort(msg, ep)
+	p.mu.Lock()
+	p.lastSent, p.unanswered = now, time.Time{} // sent or not: see lastSent
+	if err == nil {
 		p.tx += uint64(len(msg))
-		p.mu.Unlock()
 	}
+	p.mu.Unlock()
 }
 
-// initiate sends a handshake initiation unless one was sent within
-// RekeyTimeout (or force).
-func (p *peer) initiate(force bool) {
-	now := time.Now()
+// Why an initiation is sent.
+const (
+	initNormal = iota // traffic or a timer: not within the retry time of the last one
+	initForced        // a new PSK: now
+)
+
+// initiate sends a handshake initiation.
+func (p *peer) initiate(why int) {
+	d := p.d
+	now := d.now()
 	p.mu.Lock()
 	ep := p.endpoint
-	if !ep.IsValid() || (!force && now.Sub(p.lastInitiation) < wireguard.RekeyTimeout) {
+	if p.gone || !ep.IsValid() || (why == initNormal && d.since(now, p.lastInitiation) < p.retryAfter) {
 		p.mu.Unlock()
 		return
 	}
 	if p.handshakeStarted.IsZero() {
 		p.handshakeStarted = now
+		p.attempts = 0
 	}
+	p.attempts++
 	p.lastInitiation = now
+	retry := wireguard.RekeyTimeout + d.opt.jitter(retryJitter<<min(p.attempts-1, retryJitterGrowth))
+	p.retryAfter = retry
 	p.mu.Unlock()
 
-	idx := p.d.newIndex(p)
+	idx := d.newIndex(p)
 	msg, err := p.hs.CreateInitiation(idx)
 	if err != nil {
-		p.d.log.Debug("create initiation", "err", err)
+		// The index must not stay in the table: nothing would ever retire
+		// it (findings #126).
+		d.dropIndex(idx)
+		d.log.Debug("create initiation", "err", err)
+		d.arm(now.Add(retry)) // tried again, and given up in time
 		return
 	}
 	p.mu.Lock()
-	if p.pendingIndex != 0 {
-		p.d.dropIndex(p.pendingIndex)
-	}
-	p.pendingIndex = idx
-	p.mu.Unlock()
-	if _, err := p.d.conn.WriteToUDPAddrPort(msg, ep); err == nil {
-		p.mu.Lock()
-		p.lastSent = now
+	if p.gone {
 		p.mu.Unlock()
+		d.dropIndex(idx)
+		return
 	}
+	if p.pendingIndex != 0 {
+		d.dropIndex(p.pendingIndex)
+	}
+	p.pendingIndex, p.pendingInit, p.cookieRetried = idx, msg, false
+	p.lastSent, p.unanswered = now, time.Time{}
+	p.mu.Unlock()
+	d.conn.WriteToUDPAddrPort(msg, ep)
+	d.arm(now.Add(retry)) // the retry
 }
 
 func (d *Device) newIndex(p *peer) uint32 {
@@ -402,16 +857,18 @@ func (d *Device) dropIndex(idx uint32) {
 func (d *Device) readUDP() {
 	defer d.wg.Done()
 	buf := make([]byte, maxPacketSize)
+	w := &work{}
+	fails := 0
 	for {
 		n, src, err := d.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
-			select {
-			case <-d.closed:
+			fails++
+			if !d.readFailed("socket", err, fails) {
 				return
-			default:
 			}
 			continue
 		}
+		fails = 0
 		if n == 0 {
 			continue
 		}
@@ -421,15 +878,11 @@ func (d *Device) readUDP() {
 		case wireguard.MessageInitiationType:
 			d.handleInitiation(msg, src)
 		case wireguard.MessageResponseType:
-			d.handleResponse(msg, src)
+			d.handleResponse(msg, src, w)
 		case wireguard.MessageCookieReplyType:
-			if idx, ok := wireguard.ReceiverIndex(msg); ok {
-				if p := d.peerByIndex(idx); p != nil {
-					p.hs.ConsumeCookieReply(msg)
-				}
-			}
+			d.handleCookieReply(msg, w)
 		case wireguard.MessageTransportType:
-			d.handleTransport(msg, src)
+			d.handleTransport(msg, src, w)
 		}
 	}
 }
@@ -440,26 +893,75 @@ func (d *Device) peerByIndex(idx uint32) *peer {
 	return d.byIndex[idx]
 }
 
+func (d *Device) isRelay(a netip.AddrPort) bool { return d.opt.IsRelay != nil && d.opt.IsRelay(a) }
+
+// fromPeer reports whether a packet from src may be p's: always from a
+// direct address (the session's keys decide), and from a relay address
+// only if that address stands for p. A relay names the sender of what it
+// delivers; taking its word would let it move p's endpoint to another
+// peer's relay address, and p's traffic with it (findings #57).
+func (d *Device) fromPeer(src netip.AddrPort, p *peer) bool {
+	if d.opt.PeerOfRelayed == nil || !d.isRelay(src) {
+		return true
+	}
+	who, ok := d.opt.PeerOfRelayed(src)
+	return ok && who == p.key
+}
+
+// relayAnswer reports whether one more handshake answer may go to the peer
+// through a relay.
+func (p *peer) relayAnswer(now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.relayHS.take(now, relayAnswerRate, relayAnswerBurst)
+}
+
 func (d *Device) handleInitiation(msg []byte, src netip.AddrPort) {
+	// Only a message whose sender knows this node's public key is an
+	// initiation, and only those count towards being under load. Anything
+	// whose first byte was 1 used to count, so a thousand one-byte
+	// datagrams a second, from anyone, put a node in cookie mode (findings
+	// #99).
+	if !d.local.CheckMAC1(msg) {
+		return
+	}
+	now := d.now()
+	relay := d.isRelay(src)
+	var named wireguard.PublicKey // the peer a relay address stands for
+	isNamed := false
+	if relay && d.opt.PeerOfRelayed != nil {
+		if named, isNamed = d.opt.PeerOfRelayed(src); !isNamed {
+			return
+		}
+	}
 	// Under load (a burst of initiations, e.g. a flood from spoofed
-	// sources), demand a valid mac2: answer with a cookie reply bound to the
-	// source address instead of doing the handshake's DH work.
-	srcb := cookieSource(src)
-	ok, needCookie := d.local.CheckMACs(msg, srcb, d.underLoad())
-	if needCookie {
+	// sources), demand a valid mac2: answer with a cookie reply bound to
+	// the source address instead of doing the handshake's DH work.
+	if srcb := cookieSource(src); d.underLoad(now) && !d.local.CheckMAC2(msg, srcb) {
+		if relay {
+			ok := false
+			if p := d.peer(named); isNamed && p != nil {
+				ok = p.relayAnswer(now)
+			} else if !isNamed {
+				d.limitMu.Lock()
+				ok = d.relayCookie.take(now, relayAnswerRate, relayAnswerBurst)
+				d.limitMu.Unlock()
+			}
+			if !ok {
+				return
+			}
+		}
 		if reply, err := d.local.CreateCookieReply(msg, srcb); err == nil {
 			d.conn.WriteToUDPAddrPort(reply, src)
 		}
 		return
 	}
-	if !ok {
-		return
-	}
 	var found *peer
 	hp, err := d.local.ConsumeInitiation(msg, func(k wireguard.PublicKey) *wireguard.Peer {
-		d.mu.RLock()
-		defer d.mu.RUnlock()
-		if p, ok := d.peers[k]; ok {
+		if isNamed && k != named {
+			return nil // the relay says another peer sent this (see fromPeer)
+		}
+		if p := d.peer(k); p != nil {
 			found = p
 			return p.hs
 		}
@@ -469,6 +971,13 @@ func (d *Device) handleInitiation(msg []byte, src netip.AddrPort) {
 		return
 	}
 	p := found
+	if d.opt.OnInitiation != nil {
+		d.opt.OnInitiation(p.key)
+	}
+	if relay && !p.relayAnswer(now) {
+		return
+	}
+	drops := p.dropCount()
 	idx := d.newIndex(p)
 	resp, kp, err := hp.CreateResponse(idx)
 	if err != nil {
@@ -476,45 +985,105 @@ func (d *Device) handleInitiation(msg []byte, src netip.AddrPort) {
 		return
 	}
 	p.mu.Lock()
+	if p.gone || p.drops != drops { // see dropCount
+		p.mu.Unlock()
+		d.dropIndex(idx)
+		kp.Wipe()
+		return
+	}
 	if p.next != nil {
 		d.dropIndex(p.next.LocalIndex)
+		p.next.Wipe()
 	}
 	p.next = kp
 	p.endpoint = src // roaming: answer where the initiation came from
+	p.lastSent, p.unanswered = now, time.Time{}
+	// The unconfirmed session's end, and whatever waited for the peer to
+	// have an endpoint if this is its first.
+	wake := p.deadline(now)
 	p.mu.Unlock()
-	if _, err := d.conn.WriteToUDPAddrPort(resp, src); err == nil {
-		p.mu.Lock()
-		p.lastSent = time.Now()
-		p.mu.Unlock()
-	}
+	d.conn.WriteToUDPAddrPort(resp, src)
+	d.arm(wake)
 }
 
-func (d *Device) handleResponse(msg []byte, src netip.AddrPort) {
-	idx, _ := wireguard.ReceiverIndex(msg)
-	p := d.peerByIndex(idx)
-	if p == nil {
+func (d *Device) handleResponse(msg []byte, src netip.AddrPort, w *work) {
+	idx, ok := wireguard.ReceiverIndex(msg)
+	if !ok {
 		return
 	}
+	p := d.peerByIndex(idx)
+	if p == nil || !d.fromPeer(src, p) {
+		return
+	}
+	drops := p.dropCount()
 	kp, err := p.hs.ConsumeResponse(msg)
 	if err != nil {
 		return
 	}
-	now := time.Now()
+	d.sessionMade(p, kp, drops, src, w)
+}
+
+// sessionMade takes the session a handshake we started ended in. drops is
+// the peer's dropCount from before the response was looked at.
+func (d *Device) sessionMade(p *peer, kp *wireguard.Keypair, drops uint64, src netip.AddrPort, w *work) {
+	now := d.now()
 	p.mu.Lock()
+	if p.gone || p.drops != drops {
+		// (The handshake goes on being tried, under the PSK there is now.)
+		p.mu.Unlock()
+		d.dropIndex(kp.LocalIndex)
+		kp.Wipe()
+		return
+	}
 	p.rotateIn(kp)
-	p.pendingIndex = 0
-	p.handshakeStarted = time.Time{}
+	p.pendingIndex, p.pendingInit = 0, nil
+	p.handshakeStarted, p.cookieRetried = time.Time{}, false
 	p.lastHandshake = now
 	p.endpoint = src
 	queue := p.queue
 	p.queue = nil
-	ep := p.endpoint
+	next := p.deadline(now)
 	p.mu.Unlock()
+	d.arm(next)
 	if len(queue) == 0 {
-		queue = [][]byte{nil} // keepalive, so the responder confirms the session
+		p.sealAndSend(kp, src, nil, w, now) // keepalive, so the responder confirms the session
+		return
 	}
 	for _, pkt := range queue {
-		p.sealAndSend(kp, ep, pkt)
+		p.sealAndSend(kp, src, pkt, w, now)
+	}
+}
+
+// handleCookieReply takes the cookie of a reply to our initiation and
+// sends that initiation again at once, now with a valid mac2: the peer is
+// under load, not gone, and waiting for the next retry cost five seconds
+// (findings #99). Once per initiation; a second reply waits for the timer.
+//
+// It is the same initiation that goes again, not a new one. A cookie reply
+// proves only that its sender saw the initiation and knows the peer's
+// public key, and a new initiation would give up the state the response to
+// the first one needs: one forged reply per initiation would then stop
+// every handshake. As it is, a forged reply costs one more datagram, which
+// the peer drops as a replay while its response completes the handshake.
+func (d *Device) handleCookieReply(msg []byte, w *work) {
+	idx, ok := wireguard.ReceiverIndex(msg)
+	if !ok {
+		return
+	}
+	p := d.peerByIndex(idx)
+	if p == nil || p.hs.ConsumeCookieReply(msg) != nil {
+		return
+	}
+	p.mu.Lock()
+	ep := p.endpoint
+	again := !p.gone && p.pendingIndex == idx && !p.handshakeStarted.IsZero() && !p.cookieRetried && ep.IsValid() && p.pendingInit != nil
+	if again {
+		p.cookieRetried = true
+		w.out = append(w.out[:0], p.pendingInit...)
+	}
+	p.mu.Unlock()
+	if again && p.hs.AddMAC2(w.out) {
+		d.conn.WriteToUDPAddrPort(w.out, ep)
 	}
 }
 
@@ -522,50 +1091,95 @@ func (d *Device) handleResponse(msg []byte, src netip.AddrPort) {
 func (p *peer) rotateIn(kp *wireguard.Keypair) {
 	if p.previous != nil {
 		p.d.dropIndex(p.previous.LocalIndex)
+		p.previous.Wipe() // replaced twice over: nothing uses it again
 	}
 	p.previous, p.current = p.current, kp
+	p.rekeyHeld = time.Time{}
 }
 
-func (d *Device) handleTransport(msg []byte, src netip.AddrPort) {
-	idx, _ := wireguard.ReceiverIndex(msg)
-	p := d.peerByIndex(idx)
-	if p == nil {
+func (d *Device) handleTransport(msg []byte, src netip.AddrPort, w *work) {
+	idx, ok := wireguard.ReceiverIndex(msg)
+	if !ok {
 		return
 	}
+	p := d.peerByIndex(idx)
+	if p == nil || !d.fromPeer(src, p) {
+		return
+	}
+	now := d.now()
 	p.mu.Lock()
 	var kp *wireguard.Keypair
-	for _, k := range []*wireguard.Keypair{p.current, p.next, p.previous} {
-		if k != nil && k.LocalIndex == idx {
-			kp = k
-		}
+	switch {
+	case p.current != nil && p.current.LocalIndex == idx:
+		kp = p.current
+	case p.next != nil && p.next.LocalIndex == idx:
+		kp = p.next
+	case p.previous != nil && p.previous.LocalIndex == idx:
+		kp = p.previous
+	}
+	again := false
+	if kp != nil && d.since(now, kp.Created) >= wireguard.RejectAfterTime {
+		// Over, and so are the peer's others of that age. If it is the one
+		// in use and only the wall clock ends it, the peer doesn't know
+		// (here it is, using it): replace it now rather than drop what the
+		// peer sends until one of its own timers runs out.
+		_, jumped := p.expire(now)
+		again = jumped && p.handshakeStarted.IsZero()
+		kp = nil
 	}
 	p.mu.Unlock()
-	if kp == nil || time.Since(kp.Created) >= wireguard.RejectAfterTime {
+	if again {
+		p.initiate(initNormal)
+	}
+	if kp == nil {
 		return
 	}
-	pt, err := kp.Open(nil, msg)
+	// Decrypted in place, in the reader's buffer: nothing is allocated, and
+	// nothing below keeps the packet.
+	pt, err := kp.Open(msg[wireguard.MessageTransportHeaderSize:][:0], msg)
 	if err != nil {
 		return
 	}
-	now := time.Now()
+	data := len(pt) > 0
+	var wake time.Time
 	p.mu.Lock()
-	if kp == p.next { // first packet from the initiator confirms the session
+	if p.gone {
+		p.mu.Unlock()
+		return
+	}
+	confirmed := kp == p.next
+	if confirmed { // first packet from the initiator confirms the session
 		p.next = nil
 		p.rotateIn(kp)
 		p.lastHandshake = now
 		p.handshakeStarted = time.Time{}
 	}
+	first := !p.endpoint.IsValid()
 	p.endpoint = src // roaming
-	p.lastRecv = now
 	p.rx += uint64(len(msg))
+	// Data that nothing was sent since is owed a keepalive. A keepalive is
+	// not data: counting it, two nodes answered each other's keepalives
+	// for as long as the session lived (findings W3).
+	if data && p.unanswered.IsZero() {
+		p.unanswered = now
+		wake = now.Add(wireguard.KeepaliveTimeout)
+	}
+	if confirmed || first {
+		// The new session's timers, that keepalive among them; or the
+		// timers that waited for the peer to have an endpoint.
+		wake = p.deadline(now)
+	}
 	queue := p.queue
 	p.queue = nil
 	allowed := p.cfg.AllowedIPs
 	p.mu.Unlock()
-	for _, q := range queue {
-		p.send(q)
+	if !wake.IsZero() {
+		d.arm(wake)
 	}
-	if len(pt) == 0 {
+	for _, q := range queue {
+		p.send(q, w, true)
+	}
+	if !data {
 		return // keepalive
 	}
 	pkt, ok := trimPacket(pt)
@@ -575,73 +1189,174 @@ func (d *Device) handleTransport(msg []byte, src netip.AddrPort) {
 	// Cryptokey routing: the inner source must be one of the peer's
 	// allowed IPs, or the packet is dropped.
 	srcIP, ok := srcAddr(pkt)
-	if !ok || !slices.ContainsFunc(allowed, func(pfx netip.Prefix) bool { return pfx.Contains(srcIP) }) {
+	if !ok || !containsAddr(allowed, srcIP) {
 		return
 	}
-	if d.filter != nil && !d.filter(p.hs.Remote(), pkt, true) {
+	if d.opt.Filter != nil && !d.opt.Filter(p.key, pkt, true) {
 		return
 	}
 	d.tun.Write(pkt)
 }
 
+func containsAddr(ps []netip.Prefix, a netip.Addr) bool {
+	for _, p := range ps {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
 // ---- timers ----
 
+// arm makes the timer pass run at at, if it isn't set to run before. It is
+// called whenever something becomes due sooner than before: an initiation
+// was sent (its retry), a session was made (its rekey and its end), data
+// arrived (the keepalive owed), the peers changed.
+func (d *Device) arm(at time.Time) {
+	if at.IsZero() {
+		return
+	}
+	d.timerMu.Lock()
+	if d.timerAt.IsZero() || at.Before(d.timerAt) {
+		d.timerAt = at
+		d.timer.Reset(max(at.Sub(d.now()), 0))
+	}
+	d.timerMu.Unlock()
+}
+
+// timers runs the timer pass when something is due. It used to run four
+// times a second whether or not there was a session, or a peer (findings
+// W1).
 func (d *Device) timers() {
 	defer d.wg.Done()
-	t := time.NewTicker(tickInterval)
-	defer t.Stop()
+	w := &work{}
 	for {
 		select {
 		case <-d.closed:
 			return
-		case <-t.C:
+		case <-d.timer.C:
 		}
-		d.mu.RLock()
-		peers := make([]*peer, 0, len(d.peers))
-		for _, p := range d.peers {
-			peers = append(peers, p)
+		d.wakeups.Add(1)
+		d.timerMu.Lock()
+		d.timerAt = time.Time{}
+		d.timerMu.Unlock()
+		now := d.now()
+		var next time.Time
+		for _, p := range d.peerList() {
+			if t := p.tick(now, w); !t.IsZero() && (next.IsZero() || t.Before(next)) {
+				next = t
+			}
 		}
-		d.mu.RUnlock()
-		now := time.Now()
-		for _, p := range peers {
-			p.tick(now)
+		if !next.IsZero() {
+			if soonest := now.Add(minTimerGap); next.Before(soonest) {
+				next = soonest
+			}
+			d.arm(next)
 		}
 	}
 }
 
-func (p *peer) tick(now time.Time) {
+// tick does what is due for the peer and returns when something next is
+// (zero: nothing).
+func (p *peer) tick(now time.Time, w *work) time.Time {
+	d := p.d
 	p.mu.Lock()
+	inHandshake := !p.handshakeStarted.IsZero()
 	// Give up a handshake after RekeyAttemptTime; drop queued packets.
-	if !p.handshakeStarted.IsZero() && now.Sub(p.handshakeStarted) > wireguard.RekeyAttemptTime {
-		p.handshakeStarted = time.Time{}
-		p.queue = nil
+	if inHandshake && d.since(now, p.handshakeStarted) >= wireguard.RekeyAttemptTime {
+		p.handshakeStarted, p.queue, inHandshake = time.Time{}, nil, false
 	}
-	retry := !p.handshakeStarted.IsZero() && now.Sub(p.lastInitiation) >= wireguard.RekeyTimeout
-	// Expire sessions entirely after 3x RejectAfterTime (zeroize).
-	for _, kp := range []**wireguard.Keypair{&p.current, &p.previous, &p.next} {
-		if *kp != nil && now.Sub((*kp).Created) >= 3*wireguard.RejectAfterTime {
-			p.d.dropIndex((*kp).LocalIndex)
-			*kp = nil
-		}
+	retry := inHandshake && p.endpoint.IsValid() && d.since(now, p.lastInitiation) >= p.retryAfter
+	// A session past RejectAfterTime is over in both directions: its keys
+	// are overwritten. One that a jump of the clock ended is replaced.
+	if _, jumped := p.expire(now); jumped && !inHandshake {
+		retry = true
 	}
 	kp := p.usable(now)
 	ep := p.endpoint
-	// Passive keepalive: we received data but sent nothing for a while.
-	keepalive := kp != nil && !p.lastRecv.IsZero() && p.lastRecv.After(p.lastSent) && now.Sub(p.lastSent) >= wireguard.KeepaliveTimeout
-	// Persistent keepalive.
-	if p.cfg.Keepalive > 0 && kp != nil && now.Sub(p.lastSent) >= p.cfg.Keepalive {
-		keepalive = true
-	}
-	// Initiator rekey before the session ages out, even when idle traffic
-	// keeps flowing only the other way.
-	rekey := kp != nil && kp.Initiator && now.Sub(kp.Created) >= wireguard.RekeyAfterTime && p.handshakeStarted.IsZero()
+	// Passive keepalive: data arrived and nothing was sent since. And the
+	// persistent one.
+	keepalive := kp != nil && ep.IsValid() &&
+		((!p.unanswered.IsZero() && d.since(now, p.unanswered) >= wireguard.KeepaliveTimeout) ||
+			(p.cfg.Keepalive > 0 && d.since(now, p.lastSent) >= p.cfg.Keepalive))
+	// Initiator rekey before the session ages out, with traffic or without.
+	rekey := kp != nil && kp.Initiator && !inHandshake && ep.IsValid() && d.since(now, kp.Created) >= wireguard.RekeyAfterTime
+	held := p.rekeyHeld
 	p.mu.Unlock()
+
+	if rekey && held.IsZero() && d.opt.RotationDue != nil {
+		// The PSK's rotation brings a handshake of its own (SetPSK with
+		// rekey). If it is due about now, wait for it rather than
+		// handshake now and again a second later; if it doesn't come, go
+		// ahead.
+		if due := d.opt.RotationDue(p.key); !due.IsZero() {
+			if in := due.Sub(now); in <= rotationLead && in > -rotationGrace {
+				held = due.Add(rotationGrace)
+				p.mu.Lock()
+				if p.current == kp {
+					p.rekeyHeld = held
+				}
+				p.mu.Unlock()
+			}
+		}
+	}
+	if rekey && now.Before(held) {
+		rekey = false
+	}
 	if retry || rekey {
-		p.initiate(false)
+		p.initiate(initNormal)
 	}
-	if keepalive && ep.IsValid() {
-		p.sealAndSend(kp, ep, nil)
+	if keepalive {
+		p.sealAndSend(kp, ep, nil, w, now)
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.deadline(d.now())
+}
+
+// deadline is when tick next has something to do for the peer (zero:
+// never, as things stand). p.mu is held.
+func (p *peer) deadline(now time.Time) time.Time {
+	d := p.d
+	const none = time.Duration(-1)
+	next := none
+	want := func(in time.Duration) {
+		if in = max(in, 0); next == none || in < next {
+			next = in
+		}
+	}
+	inHandshake := !p.handshakeStarted.IsZero()
+	if inHandshake {
+		want(wireguard.RekeyAttemptTime - d.since(now, p.handshakeStarted))
+		if p.endpoint.IsValid() {
+			want(p.retryAfter - d.since(now, p.lastInitiation))
+		}
+	}
+	for _, kp := range []*wireguard.Keypair{p.current, p.previous, p.next} {
+		if kp != nil {
+			want(wireguard.RejectAfterTime - d.since(now, kp.Created))
+		}
+	}
+	if kp := p.usable(now); kp != nil && p.endpoint.IsValid() {
+		if !p.unanswered.IsZero() {
+			want(wireguard.KeepaliveTimeout - d.since(now, p.unanswered))
+		}
+		if p.cfg.Keepalive > 0 {
+			want(p.cfg.Keepalive - d.since(now, p.lastSent))
+		}
+		if kp.Initiator && !inHandshake {
+			if now.Before(p.rekeyHeld) {
+				want(p.rekeyHeld.Sub(now))
+			} else {
+				want(max(wireguard.RekeyAfterTime-d.since(now, kp.Created), p.retryAfter-d.since(now, p.lastInitiation)))
+			}
+		}
+	}
+	if next == none {
+		return time.Time{}
+	}
+	return now.Add(next)
 }
 
 // ---- IP header helpers ----
@@ -692,10 +1407,11 @@ const (
 	loadThreshold = 64
 )
 
-func (d *Device) underLoad() bool {
+// underLoad counts one initiation (with a valid mac1) and reports whether
+// that makes more than the threshold in the window.
+func (d *Device) underLoad(now time.Time) bool {
 	d.loadMu.Lock()
 	defer d.loadMu.Unlock()
-	now := time.Now()
 	if now.Sub(d.loadStart) > loadWindow {
 		d.loadStart, d.loadCount = now, 0
 	}

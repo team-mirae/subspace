@@ -22,8 +22,9 @@ func FuzzRespond(f *testing.F) {
 		if _, _, err := r.Respond2(msg, lookup); err == nil && string(msg) != string(init) {
 			t.Fatal("forged init accepted")
 		}
-		p := *pend
-		if _, err := i.Finish2(&p, msg); err == nil {
+		// A refused response leaves the pending state as it was, so one
+		// pending exchange serves every input.
+		if _, err := i.Finish2(pend, msg); err == nil {
 			t.Fatal("forged response accepted")
 		}
 	})

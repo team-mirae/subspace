@@ -306,12 +306,25 @@ func (s *session) applyLocked(m *api.NetMap) {
 			// connections to come with one). Another one than the map
 			// before had: its daemon started over, and holds no PSK and no
 			// session with this node any more. One seen for the first
-			// time, or none, says nothing.
+			// time, or none, says nothing. So a client from before v0.5.8,
+			// which sends none, is not seen to start over, except when it
+			// is updated: its version, which the same maps carry, is then
+			// another one, and its first token alone would say nothing.
+			over := false
 			if p.Instance != "" {
 				if was, ok := s.instances[pk]; ok && was != p.Instance {
-					startedOver = append(startedOver, pk)
+					over = true
 				}
 				s.instances[pk] = p.Instance
+			}
+			if p.ClientVersion != "" {
+				if was, ok := s.versions[pk]; ok && was != p.ClientVersion {
+					over = true
+				}
+				s.versions[pk] = p.ClientVersion
+			}
+			if over {
+				startedOver = append(startedOver, pk)
 			}
 			// A peer this node may not open connections to comes with its
 			// keys and mesh addresses and nothing else (v0.5.8): no
@@ -343,6 +356,11 @@ func (s *session) applyLocked(m *api.NetMap) {
 	for k := range s.instances {
 		if !keep[k] {
 			delete(s.instances, k) // a peer that left: should it come back, its token is new to this node
+		}
+	}
+	for k := range s.versions {
+		if !keep[k] {
+			delete(s.versions, k)
 		}
 	}
 	for k := range s.restarted {
@@ -383,15 +401,13 @@ func (s *session) applyLocked(m *api.NetMap) {
 	// A peer that started over can't always start the PQ exchange itself:
 	// toward peers it may only answer, the map gives it no address (finding
 	// #37). So this node, which has one, replaces the PSK now instead of at
-	// its next rotation, up to two minutes away. On the userspace datapath
-	// the handshake that follows the new PSK replaces the dead session; the
-	// kernel would keep sending into it, so there it is dropped when the
-	// PSK is installed (installPSK).
+	// its next rotation, up to two minutes away. When that PSK is installed
+	// this side also starts the WireGuard handshake (installPSK): the peer
+	// may have no address for this node any more, and a connection on which
+	// only the peer has something to say would wait for this node to speak.
 	for _, pk := range startedOver {
 		s.d.log.Info("a peer's daemon started over; replacing the PSK with it", "peer", pk.String())
-		if s.dp.Kind() == "kernel" {
-			s.restarted[pk] = true
-		}
+		s.restarted[pk] = true
 		s.pq.Renew(pk)
 	}
 	s.mapErr = ""

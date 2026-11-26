@@ -150,15 +150,17 @@ aws cloudformation create-change-set --stack-name hyperspace --region REGION \
                ParameterKey=AlertEmail,UsePreviousValue=true ParameterKey=EipAllocationId,UsePreviousValue=true
 aws cloudformation describe-change-set --stack-name hyperspace --region REGION --change-set-name update-1 \
   --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output table
+# only when no line says Replacement True (or Remove) for something that must stay:
 aws cloudformation execute-change-set --stack-name hyperspace --region REGION --change-set-name update-1
 ```
 
-**Do not execute it if `Instance` shows `Replacement: True`.** `ImageId` names the "latest
-Amazon Linux" parameter, and CloudFormation resolves it again on every update, even with
-`UsePreviousValue`: once a newer image is out, an unrelated update replaces the coordinator,
-and the coordinator's only disk goes with its instance. Amazon publishes a new image every
-few weeks, so whenever the last update was a while ago, the next one is in that position.
-So, **before the first update of any kind**, on the coordinator and on the relay instance:
+**Do not execute it if `Instance` shows `Replacement: True` (`Conditional` counts as
+`True`).** `ImageId` names the "latest Amazon Linux" parameter, and CloudFormation resolves it
+again on every update, even with `UsePreviousValue`: once a newer image is out, an unrelated
+update replaces the coordinator, and the coordinator's only disk goes with its instance.
+Amazon publishes a new image every few weeks, so whenever the last update was a while ago,
+the next one is in that position. So, **before the first update of any kind**, on the
+coordinator and on the relay instance:
 
 1. Turn termination protection on by hand. The template sets it too, but the update that
    brings it can't protect from itself: if that update replaced the instance, the old one,

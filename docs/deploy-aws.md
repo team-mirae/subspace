@@ -535,6 +535,123 @@ were left out of the templates on purpose. Do them the next time an instance is 
 Termination protection (`DisableApiTermination`) is already in both templates and stays on
 the new instances.
 
+## 6. Shell access to the coordinator
+
+Two ways in, neither of them Systems Manager: the mesh for every day, and EC2 Instance
+Connect from the AWS console for when the mesh or hyperspace itself is down. Try both before
+switching SSM off.
+
+### Every day: `subspace ssh` with a key touch
+
+The coordinator host is itself a mesh node, in a tranche of its own:
+
+- **`control`, level 1, exposed.** A node opens connections only to its own tranche or to a
+  less trusted one (a higher level), so the tranche sits one level *below* `core`: core
+  devices can open to it; cloud (the same level, another tranche), edge, outer and gate
+  nodes can't. Exposed, because the host faces the internet: SSH into an exposed tranche
+  always needs a key touch, and node keys last 90 days.
+- **Owned by a service user**, not by an admin, so no `self` rule applies to it: nothing but
+  the one rule below opens a port on it, and the host itself can open nothing in the mesh.
+
+```sh
+sudo hyperspace tranche add control -level 1 -exposed -desc "the coordinator host"
+sudo hyperspace user tranches ADMIN +control          # to approve the enrollment
+sudo hyperspace user add svc-control -ttl 1m >/dev/null   # its registration link is never used
+sudo hyperspace user tranches svc-control +control    # or the transfer below is refused
+```
+
+Install the client on the coordinator host. It must not manage the host's DNS: on Amazon
+Linux 2023 `/etc/resolv.conf` is a symlink into `/run/systemd/resolve`, which the client
+would rewrite to put its stub first, and the coordinator needs its own resolver (ACME,
+backups). The drop-in goes in **before the first start**:
+
+```sh
+sudo install -m 0755 subspace /usr/local/bin/subspace     # e.g. from /var/lib/hyperspace/releases/<version>/linux-arm64/
+sudo mkdir -p /etc/systemd/system/subspace.service.d
+sudo tee /etc/systemd/system/subspace.service.d/keep-resolver.conf >/dev/null <<'EOF'
+[Service]
+ReadWritePaths=
+ReadWritePaths=/run /var/run
+ReadOnlyPaths=/run/systemd/resolve
+EOF
+sudo subspace install
+sudo subspace up --server https://CONTROL_HOST --tranche control --name coordinator \
+     --fingerprint XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX   # from `subspace status` on an enrolled node
+```
+
+`hyperspace` is a reserved name; `coordinator` is not. Approve the code on the device page,
+then hand the node to the service user and add the rule (keep the rules you have):
+
+```sh
+sudo hyperspace node transfer coordinator svc-control
+sudo hyperspace policy show > policy.json
+#   add: {"from":"user:ADMIN","to":"tranche:control","ports":["tcp/22"],"ssh_as":["ec2-user"],"require_touch":true}
+sudo hyperspace policy set policy.json
+sudo hyperspace policy test LAPTOP coordinator tcp/22       # ALLOW
+sudo hyperspace policy test CLOUD-NODE coordinator tcp/22   # DENY (ceiling)
+sudo hyperspace policy test coordinator CLOUD-NODE tcp/443  # DENY (owner-scope)
+cat /etc/resolv.conf                                        # still the VPC resolver
+```
+
+On the host, `journalctl -u subspace` shows one `installing the DNS hook … read-only file
+system` warning and `subspace doctor` reports mesh DNS as not installed: both expected. No
+inbound UDP is opened in the security group; peers reach the host over a punched or relayed
+path. The built-in sshd listens only on the mesh address.
+
+Use it from any core device:
+
+```sh
+subspace ssh ec2-user@coordinator
+```
+
+It prints an approval link; open it on any device and touch your security key. The
+certificate lasts five minutes, is good only for this host and only from the device that
+asked, and the coordinator's SSH log records which key approved it. From a server (cloud,
+edge) there is no direct way by design: jump through a core device (`ssh -J`), or add a
+pinhole for the time it is needed (`hyperspace pinhole add SERVER coordinator tcp/22
+-reason … -expires 1d`).
+
+This path needs hyperspace to be running: it issues the certificate.
+
+### Break-glass: EC2 Instance Connect from the AWS console
+
+For when hyperspace or the mesh is down. Nothing is installed on the host for it and no key
+is kept anywhere: the stack already provides the Instance Connect Endpoint (§1), the system
+sshd accepts only keys Instance Connect pushes for 60 seconds, and port 22 is open only to
+the endpoint.
+
+1. Sign in to the AWS console with your security key, and switch to the stack's operator
+   role (`OperatorRoleArn` in the stack outputs; it can only be assumed with MFA, which the
+   key sign-in is).
+2. EC2 → Instances → the coordinator → **Connect** → **EC2 Instance Connect** → *Connect
+   using EC2 Instance Connect Endpoint*, pick the stack's endpoint, user name `ec2-user`.
+3. The browser opens a shell. `AlertInstanceConnect` emails for the pushed key and for the
+   tunnel.
+
+The same from a terminal with an MFA session of that role (this is what §2 uses):
+`aws ec2-instance-connect ssh --instance-id i-… --connection-type eice --os-user ec2-user`.
+The last resort after that is the EC2 serial console, which the same alert reports.
+
+### Then: switch Systems Manager off
+
+Once both logins have worked, on the coordinator and on the gate host:
+
+```sh
+sudo systemctl disable --now amazon-ssm-agent && sudo systemctl mask amazon-ssm-agent
+```
+
+Masked, so nothing (a package update, a dependency) starts it again; `systemctl unmask`
+from a shell on the host brings it back. Check from outside: `aws ssm send-command` to the
+instance stays undelivered, and after a few minutes `aws ssm describe-instance-information`
+shows it as `ConnectionLost`.
+
+The hosts answer SSM at all because the region has Default Host Management Configuration on,
+which covers every instance in it. Turning that off (Systems Manager → Fleet Manager →
+Account management) also cuts the instances you still manage that way, so here the agent is
+stopped per host instead. An instance that is replaced comes back with the agent running:
+stop and mask it again as part of the reinstall (§5). Keep the `AlertSsm` rule: from now on
+it only fires if someone switches SSM back on and uses it.
+
 ## What to watch during the first live test
 
 - `subspace peers` on each node: `SEEN` and `PQ PSK` should be seconds to minutes ago, and

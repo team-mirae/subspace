@@ -2,7 +2,10 @@
 
 // releasetool builds and checks release directories for scripts/publish.sh.
 //
+//	releasetool add <dir> <os>-<arch>=<file>@<sha256>
+//	                                        copy a client built elsewhere into <dir>, if it is the file with that hash
 //	releasetool manifest <version> <dir>   write <dir>/manifest.json from <dir>/<os>-<arch>/subspace
+//	releasetool show <dir>                  print what <dir>/manifest.json lists, after checking every file against it
 //	releasetool verify <dir>                verify both signatures (compiled-in keys) and every hash
 //
 // Test only (the Docker mesh test; production keys never leave KMS):
@@ -20,10 +23,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -39,8 +44,12 @@ func main() {
 
 func run(a []string) error {
 	switch {
+	case len(a) == 3 && a[0] == "add":
+		return add(a[1], a[2])
 	case len(a) == 3 && a[0] == "manifest":
 		return manifest(a[1], a[2])
+	case len(a) == 2 && a[0] == "show":
+		return show(os.Stdout, a[1])
 	case len(a) == 2 && a[0] == "verify":
 		return verify(a[1])
 	case len(a) == 2 && a[0] == "testkeys":
@@ -48,7 +57,100 @@ func run(a []string) error {
 	case len(a) == 3 && a[0] == "testsign":
 		return testSign(a[1], a[2])
 	}
-	return fmt.Errorf("usage: releasetool manifest <version> <dir> | verify <dir>")
+	return fmt.Errorf("usage: releasetool add <dir> <os>-<arch>=<file>@<sha256> | manifest <version> <dir> | show <dir> | verify <dir>")
+}
+
+var platformRE = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
+
+// add copies a client built elsewhere (from the interface contract, in
+// another repository) into the release directory as <os>-<arch>/subspace,
+// the name nodes ask for. The entry names the SHA-256 the file must have:
+// whoever built it says which bytes they mean, and the release role signs
+// those and no others. Without it the manifest took whatever the path held
+// at that moment (finding #124). A platform already in the directory, one
+// this repository builds, is never replaced.
+func add(dir, entry string) error {
+	plat, rest, ok := strings.Cut(entry, "=")
+	at := strings.LastIndex(rest, "@")
+	if !ok || at < 0 || !platformRE.MatchString(plat) {
+		return fmt.Errorf("entry %q is not <os>-<arch>=<file>@<sha256>", entry)
+	}
+	src, want := rest[:at], strings.ToLower(rest[at+1:])
+	if b, err := hex.DecodeString(want); err != nil || len(b) != sha256.Size {
+		return fmt.Errorf("entry %q: what follows @ is not a SHA-256 (64 hex characters)", entry)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, plat)); err == nil {
+		return fmt.Errorf("%s is built from this repository; not replacing it with %s", plat, src)
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := os.MkdirAll(filepath.Join(dir, plat), 0o755); err != nil {
+		return err
+	}
+	dst := filepath.Join(dir, plat, "subspace")
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755)
+	if err != nil {
+		return err
+	}
+	// Hashed while it is copied: what is checked is what ends up in the
+	// release, not what the path held a moment earlier.
+	h := sha256.New()
+	_, err = io.Copy(io.MultiWriter(out, h), in)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); err == nil && got != want {
+		err = fmt.Errorf("%s has SHA-256 %s, not the %s given for %s: not added", src, got, want, plat)
+	}
+	if err != nil {
+		os.RemoveAll(filepath.Join(dir, plat))
+		return err
+	}
+	fmt.Printf("added %s from %s (SHA-256 as given)\n", plat, src)
+	return nil
+}
+
+// show prints what the manifest in dir lists, which is what the release
+// keys are about to sign: the version and every platform's SHA-256 and
+// size. It checks each file in dir against its entry first, so the hashes
+// shown are those of the files that would be uploaded.
+func show(w io.Writer, dir string) error {
+	b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		return err
+	}
+	var m release.Manifest
+	if err := json.Unmarshal(b, &m); err != nil {
+		return fmt.Errorf("manifest.json: %w", err)
+	}
+	if _, err := release.ParseVersion(m.Version); err != nil {
+		return err
+	}
+	if len(m.Files) == 0 {
+		return errors.New("the manifest lists no files")
+	}
+	for _, f := range m.Files {
+		if !platformRE.MatchString(f.OS+"-"+f.Arch) || f.Name != "subspace" {
+			return fmt.Errorf("the manifest lists %q/%q/%q, which is not a client binary", f.OS, f.Arch, f.Name)
+		}
+		fh, err := os.Open(filepath.Join(dir, f.OS+"-"+f.Arch, f.Name))
+		if err != nil {
+			return err
+		}
+		err = f.Check(fh)
+		fh.Close()
+		if err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(w, "release %s (manifest of %s, %d bytes), SHA-256 of each client:\n", m.Version, m.Created.Format(time.RFC3339), len(b))
+	for _, f := range m.Files {
+		fmt.Fprintf(w, "  %-16s %s  %9d bytes\n", f.OS+"-"+f.Arch, f.SHA256, f.Size)
+	}
+	return nil
 }
 
 func manifest(version, dir string) error {

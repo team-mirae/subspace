@@ -7,8 +7,9 @@
 //
 // A new connection from node A to node B on a port is allowed only if:
 //  1. tranche ceiling: A's tranche may open connections to B's (same tranche,
-//     except gate tranches, or A more trusted than B), or a live pinhole or
-//     active route covers exactly this A -> B port;
+//     or A more trusted than B; never from a gate tranche, whatever the
+//     levels), or a live pinhole or active route covers exactly this A -> B
+//     port (out of a gate tranche: a route only);
 //  2. owner scope: a rule grants A's owner (or one of their groups) B on
 //     this port; a route counts as its own grant;
 //  3. node restriction: A's restrict_scope, if set, includes B.
@@ -229,6 +230,11 @@ func (s *Snapshot) ceilingOpen(src, dst *model.Node) (bool, string) {
 		return false, "tranche missing"
 	case st.ID == dt.ID && st.Gate:
 		return false, fmt.Sprintf("nodes in gate tranche %q don't talk to each other", st.Name)
+	case st.Gate:
+		// Whatever the levels: a second gate tranche, or any tranche given
+		// a higher level number than gate, is not downhill from a zeropoint
+		// host (finding #55).
+		return false, fmt.Sprintf("routes are the only way out of gate tranche %q", st.Name)
 	case st.ID == dt.ID:
 		return true, fmt.Sprintf("same tranche %q", st.Name)
 	case st.Level < dt.Level:
@@ -241,8 +247,11 @@ func (s *Snapshot) ceilingOpen(src, dst *model.Node) (bool, string) {
 // src to dst (they lift the ceiling for exactly these ports), and
 // separately the route ports (which also count as owner scope).
 func (s *Snapshot) exceptions(src, dst *model.Node) (pinhole, route PortSet) {
+	// Nothing but a route opens out of a gate tranche: the store refuses
+	// pinholes that start there, and one that exists anyway doesn't count.
+	fromGate := s.Tranches[src.TrancheID].Gate
 	for _, p := range s.Pinholes {
-		if p.ToNodeID != dst.ID || !s.Now.Before(p.ExpiresAt) {
+		if fromGate || p.ToNodeID != dst.ID || !s.Now.Before(p.ExpiresAt) {
 			continue
 		}
 		if p.FromNodeID == src.ID || p.FromTrancheID != "" && p.FromTrancheID == src.TrancheID {
@@ -250,7 +259,9 @@ func (s *Snapshot) exceptions(src, dst *model.Node) (pinhole, route PortSet) {
 		}
 	}
 	for _, r := range s.Routes {
-		if r.TargetNodeID != dst.ID || r.Status != model.RouteActive || !s.Now.Before(r.ReviewAt) {
+		// A route is a grant to a zeropoint host: it counts only while its
+		// gate node is in a gate tranche.
+		if !fromGate || r.TargetNodeID != dst.ID || r.Status != model.RouteActive || !s.Now.Before(r.ReviewAt) {
 			continue
 		}
 		if r.GateNodeID == src.ID || r.GateTrancheID != "" && r.GateTrancheID == src.TrancheID {

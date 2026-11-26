@@ -748,14 +748,29 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 			return errors.New("nodes can't move into or out of the relay tranche; enroll relays there fresh")
 		case t.Gate:
 			return errors.New("nodes can't be moved into a gate tranche; enroll zeropoint hosts there fresh")
+		case ot.Gate:
+			// Routes are the only way out of gate, for the node too: its
+			// routes would keep granting it their targets from wherever it
+			// went (finding #55).
+			return errors.New("nodes can't be moved out of a gate tranche; delete the node and enroll it fresh")
 		case t.Level <= ot.Level:
 			// Promotion is never done in place: old keys may be compromised.
 			return fmt.Errorf("moving %q from %q to %q is not a demotion; re-enroll with fresh keys instead",
 				new.Name, ot.Name, t.Name)
 		}
+		// The routes that publish the node were checked against the tranche
+		// it was in; they must hold in the one it moves to.
+		for _, rt := range store.List(r, Routes) {
+			if rt.TargetNodeID == new.ID && !routableTranche(t) {
+				return fmt.Errorf("route %q publishes %q, and tranche %q is not routable: delete the route first", rt.Host, new.Name, t.Name)
+			}
+		}
 	}
 	return nil
 }
+
+// routableTranche reports whether routes may target nodes in t (spec §3e).
+func routableTranche(t model.Tranche) bool { return t.Routable && t.Level != 0 && !t.Gate && !t.Relay }
 
 func checkPinhole(r store.Reader, old, new *model.Pinhole) error {
 	if old == nil || !old.ExpiresAt.Equal(new.ExpiresAt) {
@@ -820,7 +835,7 @@ func checkRoute(r store.Reader, old, new *model.Route) error {
 	if !ok {
 		return nil
 	}
-	if !tt.Routable || tt.Level == 0 || tt.Gate {
+	if !routableTranche(tt) {
 		return fmt.Errorf("route target %q is in tranche %q, which is not routable", target.Name, tt.Name)
 	}
 	return nil

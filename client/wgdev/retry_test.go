@@ -344,6 +344,78 @@ func TestTimersStartWhenAnEndpointIsLearned(t *testing.T) {
 	})
 }
 
+// A handshake reads the pre-shared key and makes its session without the
+// peer's lock. One that was at that when the PSK ended and the sessions
+// were dropped (findings #46) put, a moment after the drop, a session in
+// place that was agreed under the PSK that had ended. The handler now sees
+// that sessions were dropped since it began, and keeps nothing.
+func TestHandshakeAcrossADropInstallsNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newMemNet()
+		a, b := memPair(t, n, Options{}, Options{})
+		defer a.dev.Close()
+		defer b.dev.Close()
+		// b's responses don't reach a's reader: the test takes them through
+		// the reader's two steps itself, with what it likes in between.
+		var mu sync.Mutex
+		var resp []byte
+		n.mu.Lock()
+		n.via = func(from, to netip.AddrPort, m []byte) (netip.AddrPort, netip.AddrPort, bool) {
+			if kindOf(m) != "response" {
+				return from, to, true
+			}
+			mu.Lock()
+			resp = m
+			mu.Unlock()
+			return from, to, false
+		}
+		n.mu.Unlock()
+		response := func() (*peer, *wireguard.Keypair, uint64) {
+			t.Helper()
+			synctest.Wait()
+			mu.Lock()
+			defer mu.Unlock()
+			if resp == nil {
+				t.Fatal("no response to take")
+			}
+			idx, _ := wireguard.ReceiverIndex(resp)
+			p := a.dev.peerByIndex(idx)
+			if p == nil {
+				t.Fatal("the response is for no handshake of a's")
+			}
+			drops := p.dropCount()
+			kp, err := p.hs.ConsumeResponse(resp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp = nil
+			return p, kp, drops
+		}
+		psk := wireguard.PresharedKey{7} // memPair's
+		a.tun.in <- udpPacket(ipA, ipB, []byte("waits for the session"))
+		p, kp, drops := response() // the session is made, under the PSK a holds
+		// ... which ends before the reader gets the peer's lock.
+		a.dev.SetPSK(b.key.Public(), wireguard.PresharedKey{99}, false)
+		a.dev.DropSessions(b.key.Public())
+		a.dev.sessionMade(p, kp, drops, b.conn.addr, &work{})
+		if a.session(b) != nil {
+			t.Fatal("a session agreed under a PSK that ended was put in place after the sessions were dropped")
+		}
+		if _, err := kp.Seal(nil, nil); err != wireguard.ErrWiped {
+			t.Fatal("the session that was not kept still holds its keys")
+		}
+		// The handshake goes on being tried, and a session made with nothing
+		// dropped meanwhile is kept.
+		a.dev.SetPSK(b.key.Public(), psk, false)
+		time.Sleep(wireguard.RekeyTimeout + time.Second)
+		p, kp, drops = response()
+		a.dev.sessionMade(p, kp, drops, b.conn.addr, &work{})
+		if a.session(b) != kp {
+			t.Fatal("a session made with nothing dropped meanwhile was not kept")
+		}
+	})
+}
+
 // sleepClock is a device clock whose wall time can be moved ahead of its
 // monotonic time, as a sleep or a step of the system clock does.
 type sleepClock struct{ ahead atomic.Int64 }

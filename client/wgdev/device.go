@@ -252,6 +252,7 @@ type peer struct {
 	// rekeyHeld: the timer-driven rekey of the current session waits for a
 	// PSK rotation until then (zero: it doesn't).
 	rekeyHeld time.Time
+	drops     uint64 // see dropCount
 	rx, tx    uint64
 	relayHS   bucket // answers that may still go through a relay
 }
@@ -460,6 +461,18 @@ func (p *peer) dropSessions() {
 		}
 	}
 	p.unanswered, p.rekeyHeld = time.Time{}, time.Time{}
+	p.drops++
+}
+
+// dropCount is how often the peer's sessions were dropped. A handshake
+// reads the pre-shared key and makes its session without the peer's lock;
+// one that was at that when the sessions were dropped (the PSK had just
+// ended: DropSessions) made a session under the PSK that ended, and the
+// count having moved tells its handler not to keep it.
+func (p *peer) dropCount() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.drops
 }
 
 // SetPSK replaces one peer's pre-shared key for the next handshake (the
@@ -935,6 +948,7 @@ func (d *Device) handleInitiation(msg []byte, src netip.AddrPort) {
 	if relay && !p.relayAnswer(now) {
 		return
 	}
+	drops := p.dropCount()
 	idx := d.newIndex(p)
 	resp, kp, err := hp.CreateResponse(idx)
 	if err != nil {
@@ -942,7 +956,7 @@ func (d *Device) handleInitiation(msg []byte, src netip.AddrPort) {
 		return
 	}
 	p.mu.Lock()
-	if p.gone {
+	if p.gone || p.drops != drops { // see dropCount
 		p.mu.Unlock()
 		d.dropIndex(idx)
 		kp.Wipe()
@@ -972,15 +986,23 @@ func (d *Device) handleResponse(msg []byte, src netip.AddrPort, w *work) {
 	if p == nil || !d.fromPeer(src, p) {
 		return
 	}
+	drops := p.dropCount()
 	kp, err := p.hs.ConsumeResponse(msg)
 	if err != nil {
 		return
 	}
+	d.sessionMade(p, kp, drops, src, w)
+}
+
+// sessionMade takes the session a handshake we started ended in. drops is
+// the peer's dropCount from before the response was looked at.
+func (d *Device) sessionMade(p *peer, kp *wireguard.Keypair, drops uint64, src netip.AddrPort, w *work) {
 	now := d.now()
 	p.mu.Lock()
-	if p.gone {
+	if p.gone || p.drops != drops {
+		// (The handshake goes on being tried, under the PSK there is now.)
 		p.mu.Unlock()
-		d.dropIndex(idx)
+		d.dropIndex(kp.LocalIndex)
 		kp.Wipe()
 		return
 	}

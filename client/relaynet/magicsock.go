@@ -415,9 +415,15 @@ func (s *Sock) WriteToUDPAddrPort(b []byte, to netip.AddrPort) (int, error) {
 		if !ok {
 			return 0, ErrNoRelay
 		}
-		name, ok := paths.relayFor(peer, true)
+		name, also, ok := paths.relayFor(peer, true)
 		if !ok {
 			return 0, ErrNoRelay
+		}
+		if also.IsValid() {
+			// A try at a direct path: the same datagram goes there too
+			// (see Paths.relayFor). Whether it arrives is the peer's to
+			// show.
+			s.udp.WriteToUDPAddrPort(b, also)
 		}
 		return len(b), rel.Send(name, peer, relayproto.ChannelWG, b)
 	}

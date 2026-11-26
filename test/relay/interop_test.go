@@ -174,6 +174,13 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// egress is what the relay has forwarded today, in bytes.
+func (m *mesh) egress() uint64 {
+	var s state.Status
+	m.relay.Snapshot(&s)
+	return s.EgressBytes
+}
+
 // registration is the relay's view of a node ("" fields: not there).
 func (m *mesh) registration(id string) (udp string, ok bool) {
 	var s state.Status

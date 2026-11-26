@@ -314,6 +314,91 @@ func TestPunchAcksPaced(t *testing.T) {
 	}
 }
 
+// A relayed peer is tried directly while its packets flow: now and then a
+// few WireGuard datagrams go to a direct candidate as well as to the relay.
+// Nothing is lost if the candidate is dead, and a peer whose datapath can't
+// answer punch probes (kernel WireGuard) is found this way (P3).
+func TestRelayedDatagramsAlsoGoDirect(t *testing.T) {
+	a := newPunchNode(t)
+	peer, second := newRawPeer(t), newRawPeer(t)
+	a.paths.SetPeers(map[Key][]netip.AddrPort{peer.key: {peer.addr, second.addr}})
+	a.paths.SetPeerInfo(map[Key]PeerInfo{peer.key: {NoPunch: true}})
+	r := a.sock.rel.relays["r"]
+	r.sendq = make(chan []byte, 64)
+	virt := a.paths.Virtual(peer.key, VirtualWGPort)
+	send := func(n int) {
+		t.Helper()
+		for i := range n {
+			if _, err := a.sock.WriteToUDPAddrPort([]byte{4, 0, 0, byte(i)}, virt); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	count := func(p *rawPeer) (n int) {
+		for p.recv() != nil {
+			n++
+		}
+		return n
+	}
+	// UDP doesn't get out of this network (no relay answers over it): no
+	// direct path will work, nothing is tried.
+	send(5)
+	if n := count(peer); n != 0 {
+		t.Fatalf("%d copies although UDP doesn't work", n)
+	}
+	// A try: for a second every datagram goes both ways (one through the
+	// relay alone would take the peer back there before its answer came).
+	r.udpOK = time.Now()
+	send(10)
+	if n, m := count(peer), count(second); n != 10 || m != 0 {
+		t.Fatalf("first try: %d copies to the first candidate, %d to the second; want 10 and 0", n, m)
+	}
+	if got := len(r.sendq); got != 15 {
+		t.Fatalf("%d datagrams went to the relay, want all 15", got)
+	}
+	a.paths.mu.Lock()
+	pp := a.paths.peers[peer.key]
+	if d := time.Until(pp.copyUntil); d <= 0 || d > copyFor {
+		t.Fatalf("the try lasts another %v", d)
+	}
+	pp.copyUntil = time.Now() // as if its second were over
+	wait := time.Until(pp.copyAt)
+	a.paths.mu.Unlock()
+	send(5)
+	if n := count(peer) + count(second); n != 0 {
+		t.Fatalf("%d copies after the try", n)
+	}
+	if wait < 25*time.Second || wait > 31*time.Second {
+		t.Fatalf("next try in %v, want 30 s", wait)
+	}
+	// The next try takes the next candidate, and the one after waits longer.
+	a.paths.mu.Lock()
+	pp.copyAt = time.Now() // as if the wait were over
+	a.paths.mu.Unlock()
+	send(4)
+	if n, m := count(peer), count(second); n != 0 || m != 4 {
+		t.Fatalf("second try: %d copies to the first candidate, %d to the second; want 0 and 4", n, m)
+	}
+	a.paths.mu.Lock()
+	wait = time.Until(pp.copyAt)
+	pp.copyUntil = time.Now()
+	a.paths.mu.Unlock()
+	if wait < 55*time.Second || wait > 61*time.Second {
+		t.Fatalf("third try in %v, want a minute", wait)
+	}
+	// Kick starts over.
+	a.paths.Kick()
+	send(1)
+	if n := count(peer) + count(second); n != 1 {
+		t.Fatalf("after Kick: %d copies of one datagram", n)
+	}
+	// A PQ message through the relay is never copied.
+	a.paths.Kick()
+	if _, also, _ := a.paths.relayFor(peer.key, false); also.IsValid() {
+		t.Fatal("a PQ message got a direct copy")
+	}
+}
+
 // What the socket sends to a direct address is a send for the path
 // selector (the userspace datapath's counters leave handshake messages
 // out), and a WireGuard datagram for a relayed peer is one too.

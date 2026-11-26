@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"io"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -230,6 +231,54 @@ func TestRevokedUpstreamCert(t *testing.T) {
 	w.refresh(t)
 	if code := get("/"); code != 200 {
 		t.Fatalf("no longer revoked: %d", code)
+	}
+}
+
+// A route keeps its transport while the revoked serials are the same set,
+// however the coordinator lists them, and never across two lists that
+// revoke different certificates: the key of two lists is the same exactly
+// when the sets made of them are.
+func TestRevokedKey(t *testing.T) {
+	lists := [][]string{
+		nil,
+		{},
+		{""},
+		{"beef42"},
+		{"BEEF42"},
+		{"beef42", "beef42"},
+		{"abc123", "beef42"},
+		{"BeEf42", "ABC123", "abc123"},
+		{"abc123,beef42"}, // one serial, with what could be read as two
+		{"abc123", ",beef42"},
+		{"12", "3"},
+		{"1", "23"},
+		{"123"},
+		{"1:a"},
+		{"a", ""},
+		{"a"},
+		{"3:abc"},
+		{"abc", "3:abc"},
+	}
+	for i, a := range lists {
+		for _, b := range lists[i:] {
+			same := maps.Equal(api.NewRevokedSet(a), api.NewRevokedSet(b))
+			if (revokedKey(a) == revokedKey(b)) != same {
+				t.Errorf("%q and %q: keys %q and %q, same set: %v", a, b, revokedKey(a), revokedKey(b), same)
+			}
+		}
+	}
+	// The key is only part of an https upstream's: a plain one keeps its
+	// connections whatever is revoked.
+	r := api.GateRoute{UpstreamScheme: "http", TargetIP: netip.MustParseAddr("10.9.0.7"), TargetPort: 8080, TargetFQDN: fqdn}
+	if upstreamKeyOf(r, "root", revokedKey([]string{"a"})) != upstreamKeyOf(r, "other root", revokedKey(nil)) {
+		t.Error("an http upstream's key depends on the root or the revoked serials")
+	}
+	r.UpstreamScheme = "https"
+	if upstreamKeyOf(r, "root", revokedKey([]string{"a"})) == upstreamKeyOf(r, "root", revokedKey(nil)) {
+		t.Error("an https upstream's key doesn't depend on the revoked serials")
+	}
+	if upstreamKeyOf(r, "root", "") == upstreamKeyOf(r, "other root", "") {
+		t.Error("an https upstream's key doesn't depend on the root")
 	}
 }
 

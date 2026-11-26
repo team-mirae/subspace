@@ -192,6 +192,8 @@ func (g *Gate) install(cfg *api.GateConfig) {
 		pool.AddCert(root)
 	}
 	revoked := api.NewRevokedSet(cfg.RevokedSerials)
+	// Written out once for the whole table, not once per route.
+	rootKey, revKey := string(cfg.MeshRoot), revokedKey(cfg.RevokedSerials)
 	g.mu.RLock()
 	old := g.routes
 	g.mu.RUnlock()
@@ -223,7 +225,7 @@ func (g *Gate) install(cfg *api.GateConfig) {
 		rt.inflight = rt.rate.inFlight()
 		// The route keeps its transport, and the connections it holds, for
 		// as long as nothing they depend on changes.
-		key := g.upstreamKeyOf(r, cfg)
+		key := upstreamKeyOf(r, rootKey, revKey)
 		if was := old[r.Host]; was != nil && was.up.key == key {
 			rt.up = was.up
 		} else {

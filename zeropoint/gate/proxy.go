@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,17 +43,36 @@ type upstream struct {
 	tr  *http.Transport
 }
 
-func (g *Gate) upstreamKeyOf(r api.GateRoute, cfg *api.GateConfig) upstreamKey {
+// upstreamKeyOf is the key of a route's upstream under a configuration's
+// mesh root and revoked serials (as revokedKey writes them). A plain http
+// upstream depends on neither.
+func upstreamKeyOf(r api.GateRoute, root, revoked string) upstreamKey {
 	k := upstreamKey{scheme: r.UpstreamScheme, addr: netip.AddrPortFrom(r.TargetIP, r.TargetPort), fqdn: r.TargetFQDN}
 	if k.scheme == "https" {
-		serials := make([]string, len(cfg.RevokedSerials))
-		for i, s := range cfg.RevokedSerials {
-			serials[i] = strings.ToLower(s)
-		}
-		slices.Sort(serials)
-		k.root, k.revoked = string(cfg.MeshRoot), strings.Join(slices.Compact(serials), ",")
+		k.root, k.revoked = root, revoked
 	}
 	return k
+}
+
+// revokedKey writes a list of revoked serials as one string that is the
+// same for two lists exactly when api.NewRevokedSet makes the same set of
+// them: lower case, sorted, each once, and each with its length in front,
+// so that no two different sets can read the same whatever bytes a serial
+// holds. (Were two sets to share a key, a route would keep the transport
+// that checks against the older one.)
+func revokedKey(list []string) string {
+	serials := make([]string, len(list))
+	for i, s := range list {
+		serials[i] = strings.ToLower(s)
+	}
+	slices.Sort(serials)
+	var b strings.Builder
+	for _, s := range slices.Compact(serials) {
+		b.WriteString(strconv.Itoa(len(s)))
+		b.WriteByte(':')
+		b.WriteString(s)
+	}
+	return b.String()
 }
 
 // newUpstream builds the transport for key. roots and revoked are what an

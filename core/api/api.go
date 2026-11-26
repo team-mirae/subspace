@@ -614,14 +614,21 @@ type SSHHostResponse struct {
 // PathGateConfig is where a gate node fetches its route table.
 const PathGateConfig = "/api/v1/node/gate"
 
-// GateConfigRequest asks for the gate configuration. With KnownVersion set
-// to the GateConfig.Version the caller holds (v0.5.8), the coordinator
-// holds the request like a sync: it answers at once when the configuration
-// is at another version or the lease it sent is half over, and with 204
-// (unchanged) when the long-poll times out. KnownVersion 0, and requests
-// from before v0.5.8 (an empty body), are answered at once.
+// GateConfigRequest asks for the gate configuration. With KnownVersion and
+// LeaseExpires set to the Version and LeaseExpires of the GateConfig the
+// caller holds (v0.5.8), the coordinator holds the request like a sync: it
+// answers at once when the configuration is at another version or that
+// lease is half over, and with 204 (unchanged) when the long-poll times
+// out. A request without both, and requests from before v0.5.8 (an empty
+// body), are answered at once.
+//
+// The caller names the lease because the coordinator can't know which of
+// its answers arrived: going by the lease it last sent, a gate whose answer
+// was lost would be kept waiting until the lease it really holds had run
+// out.
 type GateConfigRequest struct {
-	KnownVersion uint64 `json:"known_version,omitempty"`
+	KnownVersion uint64    `json:"known_version,omitempty"`
+	LeaseExpires time.Time `json:"lease_expires,omitzero"`
 }
 
 // GateRoute is one published route as zeropoint needs it.
@@ -653,7 +660,7 @@ type GateConfig struct {
 	// Version identifies the configuration apart from its times (routes,
 	// keys, revoked serials): never 0, and since v0.5.8 a digest, so
 	// compare it for equality only. Send it back as
-	// GateConfigRequest.KnownVersion to long-poll.
+	// GateConfigRequest.KnownVersion, with LeaseExpires, to long-poll.
 	Version      uint64      `json:"version"`
 	Issued       time.Time   `json:"issued"`
 	LeaseExpires time.Time   `json:"lease_expires"` // refuse everything after this

@@ -159,13 +159,17 @@ func TestGateConfigPoll(t *testing.T) {
 	if err != nil || cfg.Version != 7 {
 		t.Fatalf("GateConfig: %v %+v", err, cfg)
 	}
-	if cfg, err = c.GateConfigPoll(ctx, 3); err != nil || cfg.Version != 7 {
+	lease := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
+	if cfg, err = c.GateConfigPoll(ctx, &api.GateConfig{Version: 3, LeaseExpires: lease}); err != nil || cfg.Version != 7 {
 		t.Fatalf("poll holding another version: %v", err)
 	}
-	if _, err = c.GateConfigPoll(ctx, 7); !errors.Is(err, ErrNoChange) {
+	// The lease held goes with the version: the coordinator can't know
+	// which of its answers arrived.
+	if _, err = c.GateConfigPoll(ctx, &api.GateConfig{Version: 7, LeaseExpires: lease, GateDomain: "zeropoint.test"}); !errors.Is(err, ErrNoChange) {
 		t.Fatalf("poll holding the current version: %v, want ErrNoChange", err)
 	}
-	want := []string{api.PathGateConfig + " {}", api.PathGateConfig + ` {"known_version":3}`, api.PathGateConfig + ` {"known_version":7}`}
+	want := []string{api.PathGateConfig + " {}", api.PathGateConfig + ` {"known_version":3,"lease_expires":"2026-11-26T12:00:00Z"}`,
+		api.PathGateConfig + ` {"known_version":7,"lease_expires":"2026-11-26T12:00:00Z"}`}
 	if strings.Join(bodies, "|") != strings.Join(want, "|") {
 		t.Fatalf("requests %q, want %q", bodies, want)
 	}

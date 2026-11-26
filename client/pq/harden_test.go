@@ -323,7 +323,7 @@ func TestRetransmissionAnswersAreBounded(t *testing.T) {
 	key := i.initKey(sr.WG)
 	i.mu.Unlock()
 	sealed := i.sealInit(key, init)
-	respFrames := fragCount(pqpsk.RespSize)
+	respFrames := fragCount(pqpsk.RespSize, fragPayload)
 	r.handle(sealed, from, false)
 	if n := sent(); n != respFrames {
 		t.Fatalf("the Init was answered with %d frames, want %d", n, respFrames)

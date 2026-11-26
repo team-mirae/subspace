@@ -356,11 +356,21 @@ func TestFragmentFloodDoesNotBlockOthers(t *testing.T) {
 	if len(got) != len(msg) {
 		t.Fatal("an honest message didn't reassemble")
 	}
-	// A wrong fragment count for the type is refused.
-	bad := junkFirst(1)
-	bad[8] = 2
-	if m.frags.add(bad, honest, false, now) != nil {
-		t.Fatal("wrong fragment count accepted")
+	// A wrong fragment count for the type is refused (an Init comes in
+	// three fragments or two, an InitConf in one).
+	for _, bad := range [][]byte{junkFirst(1), junkFirst(2)} {
+		bad[8] = 1
+		if bad[frameHeader] = pqpsk.TypeInitConf; len(bad) > 0 {
+			bad[8] = 3
+		}
+		if m.frags.add(bad, honest, false, now) != nil {
+			t.Fatal("wrong fragment count accepted")
+		}
+	}
+	one := junkFirst(3)
+	one[8] = 1
+	if m.frags.add(one, honest, false, now) != nil {
+		t.Fatal("an Init in one fragment accepted")
 	}
 	if total, _ := m.frags.size(honest.Addr()); total > maxFragsPerSrc {
 		t.Fatalf("a refused fragment was kept: %d in assembly", total)

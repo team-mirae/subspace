@@ -89,6 +89,11 @@ type Peer struct {
 	// #25); the unauthenticated Init of clients older than v0.3.0 is
 	// refused since v0.5.8 (#47). The field stays so callers compile.
 	AuthInit bool
+	// LargeFragments: the peer's client is a release from v0.5.8 on, which
+	// takes an Init and a response in two fragments of 1200 bytes instead
+	// of three of 1100 (findings G9). Older clients drop anything but
+	// three, so the default is the old size; both are accepted from anyone.
+	LargeFragments bool
 }
 
 // Installer receives each new PSK (and random ones on expiry). rekey asks
@@ -636,6 +641,7 @@ func (m *Manager) tick() {
 		spk     []byte
 		authKey []byte
 		eps     []netip.AddrPort
+		large   bool
 	}
 	var jobs []job
 	type resend struct {
@@ -701,7 +707,7 @@ func (m *Manager) tick() {
 		st.tries++
 		st.sinceOK++
 		if len(eps) > 0 { // else: only a relay, and too much went through it lately
-			jobs = append(jobs, job{st: st, wg: st.WG, spk: st.SPK, authKey: st.authKey, eps: eps})
+			jobs = append(jobs, job{st: st, wg: st.WG, spk: st.SPK, authKey: st.authKey, eps: eps, large: st.LargeFragments})
 		}
 	}
 	m.schedule()
@@ -714,7 +720,7 @@ func (m *Manager) tick() {
 	}
 	for _, r := range resends {
 		for _, to := range r.to {
-			m.send(r.msg, to)
+			m.send(r.msg, to, false)
 		}
 	}
 	for _, j := range jobs {
@@ -732,7 +738,7 @@ func (m *Manager) tick() {
 			old.Wipe()
 		}
 		for _, ep := range j.eps {
-			m.send(msg, ep)
+			m.send(msg, ep, j.large)
 		}
 	}
 }
@@ -746,15 +752,21 @@ func (m *Manager) Inject(frame []byte, from netip.AddrPort) {
 	}
 }
 
-func (m *Manager) send(msg []byte, to netip.AddrPort) {
+// send cuts msg into fragments and sends them to to. large: the peer takes
+// the larger fragment size (Peer.LargeFragments).
+func (m *Manager) send(msg []byte, to netip.AddrPort, large bool) {
 	m.mu.Lock()
 	via := m.via
 	m.mu.Unlock()
 	var id [4]byte
 	rand.Read(id[:])
-	count := (len(msg) + fragPayload - 1) / fragPayload
+	size := fragPayload
+	if large {
+		size = largeFragPayload
+	}
+	count := fragCount(len(msg), size)
 	for i := 0; i < count; i++ {
-		part := msg[i*fragPayload : min((i+1)*fragPayload, len(msg))]
+		part := msg[i*size : min((i+1)*size, len(msg))]
 		frame := append([]byte{'S', 'Q', 1}, id[:]...)
 		frame = append(frame, byte(i), byte(count))
 		frame = append(frame, part...)
@@ -878,11 +890,12 @@ func (m *Manager) answerCopy(peer wireguard.PublicKey, from netip.AddrPort, rela
 		return
 	}
 	m.heardAt(st, from, relayed)
+	large := st.LargeFragments
 	if m.ownWins(st) {
 		again := m.crossed(st, from, now)
 		m.mu.Unlock()
 		for _, msg := range again {
-			m.send(msg, from)
+			m.send(msg, from, large)
 		}
 		return
 	}
@@ -903,7 +916,7 @@ func (m *Manager) answerCopy(peer wireguard.PublicKey, from netip.AddrPort, rela
 	}
 	m.mu.Unlock()
 	if resp != nil {
-		m.send(resp, from)
+		m.send(resp, from, large)
 	}
 }
 
@@ -921,6 +934,7 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed bool) {
 	}
 	st.tries = 0 // the peer is there
 	m.heardAt(st, from, relayed)
+	large := st.LargeFragments
 	// Both sides initiated at once: the lower key's exchange wins, for
 	// as long as it is in flight (Init sent, or InitConf sent and not
 	// yet acked). Answering the other side's Init in the second half
@@ -930,7 +944,7 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed bool) {
 		m.schedule()
 		m.mu.Unlock()
 		for _, msg := range again {
-			m.send(msg, from)
+			m.send(msg, from, large)
 		}
 		return
 	}
@@ -956,7 +970,7 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed bool) {
 		m.mu.Unlock()
 		c.Wipe()
 		for _, msg := range again {
-			m.send(msg, from)
+			m.send(msg, from, large)
 		}
 		return
 	}
@@ -991,7 +1005,7 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed bool) {
 	m.mu.Unlock()
 	// Nothing changes until the initiator proves the key (InitConf).
 	for _, a := range to {
-		m.send(resp, a)
+		m.send(resp, a, large)
 	}
 }
 
@@ -1024,7 +1038,7 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 	if a == nil {
 		m.mu.Unlock()
 		if again != nil {
-			m.send(again, from)
+			m.send(again, from, false)
 		}
 		return
 	}
@@ -1061,7 +1075,7 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 		lost.Wipe()
 	}
 	m.installIfCurrent(in)
-	m.send(ack, from)
+	m.send(ack, from, false)
 	m.log.Debug("PQ PSK established (responder)", "peer", in.peer.String())
 }
 
@@ -1091,7 +1105,7 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool) {
 			}
 			m.mu.Unlock()
 			if conf != nil {
-				m.send(conf, from)
+				m.send(conf, from, false)
 			}
 			return
 		}
@@ -1132,7 +1146,7 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool) {
 	conf := c.InitConf()
 	m.schedule()
 	m.mu.Unlock()
-	m.send(conf, from)
+	m.send(conf, from, false)
 }
 
 func (m *Manager) handleAck(msg []byte, from netip.AddrPort, relayed bool) {

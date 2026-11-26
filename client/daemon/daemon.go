@@ -82,12 +82,16 @@ type Daemon struct {
 	log *slog.Logger
 	// peerUID reads a socket caller's uid (tests replace it).
 	peerUID func(net.Conn) (int, error)
+	// openSession brings the tunnel up (newSession; tests replace it).
+	openSession func() (*session, error)
 
-	mu      sync.Mutex
-	st      *state.State
-	sess    *session
-	enroll  *EnrollInfo
-	lastErr string
+	mu     sync.Mutex
+	st     *state.State
+	sess   *session
+	enroll *EnrollInfo
+	// enrollCancel ends the wait for enroll's approval (cancelEnrollLocked).
+	enrollCancel context.CancelFunc
+	lastErr      string
 }
 
 // EnrollInfo is shown while waiting for approval.
@@ -218,7 +222,18 @@ func (d *Daemon) startLocked() {
 	if d.sess != nil {
 		return
 	}
-	s, err := d.newSession()
+	// No coordinator call can succeed with a certificate for another key
+	// (each fails in the TLS handshake): say what is wrong instead.
+	if err := d.certForOwnKey(d.st.CertChain); err != nil {
+		d.lastErr = err.Error() + "; run subspace logout, have the node deleted on the coordinator (hyperspace node delete), then run subspace up again"
+		d.log.Error("cannot bring the tunnel up", "err", d.lastErr)
+		return
+	}
+	open := d.openSession
+	if open == nil {
+		open = d.newSession
+	}
+	s, err := open()
 	if err != nil {
 		d.lastErr = err.Error()
 		d.log.Error("cannot bring the tunnel up", "err", err)
@@ -999,11 +1014,45 @@ func (d *Daemon) Up(server, caFile, tranche, name, fingerprint string) (Status, 
 	if err := api.CheckShownFingerprint(resp.Fingerprint, fingerprint); err != nil {
 		return d.statusLocked(), err
 	}
-	d.enroll = &EnrollInfo{UserCode: resp.UserCode, VerificationURL: resp.VerificationURL, ExpiresAt: resp.ExpiresAt,
+	d.cancelEnrollLocked() // an expired one: its wait is over too
+	info := &EnrollInfo{UserCode: resp.UserCode, VerificationURL: resp.VerificationURL, ExpiresAt: resp.ExpiresAt,
 		Fingerprint: resp.Fingerprint}
+	wctx, wcancel := context.WithDeadline(context.Background(), resp.ExpiresAt)
+	d.enroll, d.enrollCancel = info, wcancel
 	d.lastErr = ""
-	go d.waitApproval(c, resp)
+	go d.waitApproval(wctx, c, resp, info)
 	return d.statusLocked(), nil
+}
+
+// cancelEnrollLocked forgets the enrollment waiting for approval, if any,
+// and ends its wait. The request carries the keys the state held when it
+// was made: once those are gone (logout), its approval must not be used.
+func (d *Daemon) cancelEnrollLocked() {
+	if d.enrollCancel != nil {
+		d.enrollCancel()
+	}
+	d.enroll, d.enrollCancel = nil, nil
+}
+
+// certForOwnKey checks that chain's leaf certifies this node's identity
+// key. A certificate for any other key makes every mTLS call fail in the
+// handshake ("tls: error decrypting message").
+func (d *Daemon) certForOwnKey(chain [][]byte) error {
+	if len(chain) == 0 {
+		return errors.New("no node certificate")
+	}
+	leaf, err := x509.ParseCertificate(chain[0])
+	if err != nil {
+		return fmt.Errorf("bad node certificate: %w", err)
+	}
+	id, err := d.st.Identity()
+	if err != nil {
+		return err
+	}
+	if !samePublicKey(leaf.PublicKey, &id.PublicKey) {
+		return errors.New("the node certificate is not for this node's key")
+	}
+	return nil
 }
 
 func defaultName() string {
@@ -1036,13 +1085,22 @@ done:
 	return string(out)
 }
 
-func (d *Daemon) waitApproval(c *control.Client, resp *api.EnrollStartResponse) {
-	ctx, cancel := context.WithDeadline(context.Background(), resp.ExpiresAt)
-	defer cancel()
+// waitApproval waits for the approval of the enrollment info (started by
+// Up, which made ctx) and stores its result.
+func (d *Daemon) waitApproval(ctx context.Context, c *control.Client, resp *api.EnrollStartResponse, info *EnrollInfo) {
 	res, err := c.PollEnroll(ctx, resp.DeviceCode, time.Duration(max(resp.Interval, 1))*time.Second)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.enroll = nil
+	if d.enroll != info {
+		// Cancelled by a logout, or replaced by a later request: this one
+		// was made with keys the state no longer holds. Storing its
+		// certificate next to the new keys locked a node out (2026-11-26).
+		if err == nil {
+			d.log.Warn("an enrollment was approved after this node dropped it; delete that node on the coordinator (hyperspace node delete)", "node", res.FQDN)
+		}
+		return
+	}
+	d.cancelEnrollLocked()
 	if err != nil {
 		d.lastErr = "enrollment: " + err.Error()
 		return
@@ -1051,6 +1109,13 @@ func (d *Daemon) waitApproval(c *control.Client, resp *api.EnrollStartResponse) 
 	// shown next to the approval code.
 	if err := api.CheckEnrollFingerprint(resp.Fingerprint, res); err != nil {
 		d.lastErr = "enrollment: " + err.Error()
+		return
+	}
+	// The certificate must be for the key this node holds now; nothing is
+	// saved otherwise.
+	if err := d.certForOwnKey(res.CertChain); err != nil {
+		d.lastErr = "enrollment: " + err.Error() + "; have the node deleted on the coordinator (hyperspace node delete) and run subspace up again"
+		d.log.Error(d.lastErr, "node", res.FQDN)
 		return
 	}
 	d.st.NodeID, d.st.FQDN, d.st.CertChain = res.NodeID, res.FQDN, res.CertChain
@@ -1081,6 +1146,8 @@ func (d *Daemon) Logout() Status {
 	defer d.mu.Unlock()
 	d.stopLocked()
 	os.Remove(d.flowFile())
+	// A request still waiting for approval carries the keys discarded here.
+	d.cancelEnrollLocked()
 	d.st.Reset()
 	d.st.Save()
 	return d.statusLocked()

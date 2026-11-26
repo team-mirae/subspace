@@ -10,15 +10,17 @@ import (
 )
 
 type fakeNet struct {
-	added []netip.Prefix
-	fail  map[netip.Prefix]error
-	guard error
+	added  []netip.Prefix
+	fail   map[netip.Prefix]error
+	guard  error
+	addr   netip.Addr
+	closed bool
 }
 
-func (f *fakeNet) setAddress(string, netip.Addr) error { return nil }
-func (f *fakeNet) up(string) error                     { return nil }
-func (f *fakeNet) close(string)                        {}
-func (f *fakeNet) guardErr() error                     { return f.guard }
+func (f *fakeNet) setAddress(_ string, ip netip.Addr) error { f.addr = ip; return nil }
+func (f *fakeNet) up(string) error                          { return nil }
+func (f *fakeNet) close(string)                             { f.closed = true }
+func (f *fakeNet) guardErr() error                          { return f.guard }
 func (f *fakeNet) addRoute(_ string, p netip.Prefix) error {
 	if err := f.fail[p]; err != nil {
 		return err

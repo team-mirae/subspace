@@ -154,6 +154,14 @@ type Options struct {
 	// Open), so a restart doesn't cut established connections. The kernel
 	// datapath needs none: conntrack outlives the daemon.
 	FlowFile string
+	// NewDevice, if set, makes the userspace datapath's WireGuard device in
+	// place of wgdev.NewWithConn, from the same arguments: the socket
+	// (wrapped, if WrapConn is set), the TUN as the device must read it
+	// (without the packets the filter refuses to send), the filter's hook
+	// and the log. The daemon uses it to give the device options that only
+	// it knows (what a relay path is, when a key rotation is due), without
+	// this package having to carry each of them.
+	NewDevice func(priv wireguard.PrivateKey, conn wgdev.PacketConn, tun wgdev.TUN, filter wgdev.Filter, log *slog.Logger) (*wgdev.Device, error)
 }
 
 // The two lists of prefixes a datapath is given to route.

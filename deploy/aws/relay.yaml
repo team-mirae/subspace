@@ -16,6 +16,11 @@ Metadata:
       - Only the relay UDP port and TLS port are open to the internet.
       - SSH only from the coordinator stack's Instance Connect Endpoint.
       - The instance role grants nothing.
+    updating: >-
+      An update must not replace RelayInstance by accident: no change to RelayLaunchTemplate
+      (user data, block devices, credit specification), ImageId or SubnetId. What needs a
+      new instance (masking the SSM agent at first boot, a pinned AMI) is in
+      docs/deploy-aws.md under "At the next rebuild".
 
 Parameters:
   VpcId:
@@ -133,6 +138,12 @@ Resources:
       LaunchTemplate:
         LaunchTemplateId: !Ref RelayLaunchTemplate
         Version: !GetAtt RelayLaunchTemplate.LatestVersionNumber
+      # Termination protection: a TerminateInstances call fails until someone turns this
+      # off. The relay holds little (its identity and state are re-made by enrolling again),
+      # but losing it by accident is an outage for every node that needs it. Updates in
+      # place (an instance attribute, no restart). To replace the instance on purpose, set
+      # this to false in an update of its own first.
+      DisableApiTermination: true
       Tags:
         - { Key: Name, Value: !Sub "${AWS::StackName}" }
 

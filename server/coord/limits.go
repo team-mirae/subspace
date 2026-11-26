@@ -114,6 +114,9 @@ type sentMap struct {
 	// peers are the node ids of the map's peers: a node that holds this
 	// map holds their ML-KEM keys.
 	peers map[string]struct{}
+	// hashed: the map named keys by hash. Only a client that reads hashes
+	// holds such a map.
+	hashed bool
 }
 
 func (s *sentMaps) get(nodeID string) (sentMap, bool) {

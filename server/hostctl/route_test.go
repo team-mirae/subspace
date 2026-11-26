@@ -61,6 +61,49 @@ func routeRow(t *testing.T, c *coord.Coordinator, label string) model.Route {
 	return r
 }
 
+// restrict_scope could be read by policy but set by nothing (finding #85):
+// `node restrict` sets it, by name, and it only ever narrows.
+func TestNodeRestrict(t *testing.T) {
+	c := meshWorld(t)
+	if out := mustRun(t, c, "policy test", "web", "zp", "tcp/22"); !strings.Contains(out, "ALLOW") {
+		t.Fatalf("before any restriction:\n%s", out)
+	}
+	out := mustRun(t, c, "node restrict", "web", "tranche:edge, self,tranche:edge")
+	if !strings.Contains(out, "only to: tranche:edge, self") {
+		t.Fatalf("node restrict:\n%s", out)
+	}
+	var web model.Node
+	c.Store.View(func(v *store.View) error { web, _ = nodeByName(v, "web"); return nil })
+	if strings.Contains(web.RestrictScope, "edge") || !strings.HasPrefix(web.RestrictScope, "tranche:") || !strings.HasSuffix(web.RestrictScope, ",self") {
+		t.Fatalf("restrict_scope as stored (by id): %q", web.RestrictScope)
+	}
+	if out := mustRun(t, c, "policy test", "web", "zp", "tcp/22"); !strings.Contains(out, "ALLOW") {
+		t.Fatalf("self is in the scope:\n%s", out)
+	}
+	mustRun(t, c, "node restrict", "web", "tranche:edge")
+	if out := mustRun(t, c, "policy test", "web", "zp", "tcp/22"); !strings.Contains(out, "DENY") || !strings.Contains(out, "restriction") {
+		t.Fatalf("zp is outside the scope:\n%s", out)
+	}
+	if out := mustRun(t, c, "node restrict", "web"); !strings.Contains(out, "only to: tranche:edge") {
+		t.Fatalf("showing the restriction:\n%s", out)
+	}
+	mustRefuse(t, c, "no tranche", "node restrict", "web", "tranche:nosuch")
+	mustRefuse(t, c, "restricts nothing", "node restrict", "web", "*")
+	mustRefuse(t, c, "no node", "node restrict", "nosuch", "self")
+	mustRun(t, c, "node restrict", "web", "none")
+	if out := mustRun(t, c, "policy test", "web", "zp", "tcp/22"); !strings.Contains(out, "ALLOW") {
+		t.Fatalf("after removing the restriction:\n%s", out)
+	}
+	// The store takes only targets, by reference.
+	err := c.Store.Update(hostActor, "test", func(tx *store.Tx) error {
+		web.RestrictScope = "*"
+		return store.Put(tx, db.Nodes, web)
+	})
+	if err == nil || !strings.Contains(err.Error(), "restrict_scope") {
+		t.Fatalf("restrict_scope \"*\" stored: %v", err)
+	}
+}
+
 // Finding #74: route rules zeropoint can't read are refused when the route
 // is written, not weakened when it is served; the cross-origin and compress
 // switches; route edit.

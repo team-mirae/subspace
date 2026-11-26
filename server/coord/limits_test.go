@@ -425,12 +425,24 @@ func TestSyncObservedOrderIsNotAChange(t *testing.T) {
 		t.Fatalf("peer after reordered observations: %d, want 204", code)
 	}
 	// A different observation still is one, when it changes a map: pi seen
-	// on another port of an address it reported itself. (One that changes
-	// no map, like the two above at addresses their peers never reported,
-	// sends none either.)
-	req.Observed[0].Addr = ap("192.168.1.10:40002")
-	if m2, code := w.syncWith(mac, req); code != http.StatusOK || m2.Version == m.Version {
+	// at the mapping it reported, which isn't offered on pi's word alone
+	// (its NAT is not known to keep mappings). One that changes no map,
+	// like the two above at addresses their peers never reported, sends
+	// none.
+	w.from(pi, "203.0.113.8:40001")
+	w.syncWith(pi, api.SyncRequest{WGPort: 51820, PQPort: 51821, Endpoints: []netip.AddrPort{ap("192.168.1.10:51820")},
+		Mapped: []netip.AddrPort{ap("203.0.113.8:40009")}, NAT: "unknown"})
+	m1, _ := w.syncWith(mac, func() api.SyncRequest { r := req; r.KnownVersion = 0; return r }())
+	req.KnownVersion = m1.Version
+	req.Observed[0].Addr = ap("203.0.113.8:40009")
+	m2, code := w.syncWith(mac, req)
+	if code != http.StatusOK || m2.Version == m1.Version {
 		t.Fatalf("changed observation: %d", code)
+	}
+	for _, p := range m2.Peers {
+		if p.Name == "pi" && !slices.Contains(p.Endpoints, ap("203.0.113.8:40009")) {
+			t.Fatalf("pi's confirmed mapping is not among its candidates: %v", p.Endpoints)
+		}
 	}
 }
 
@@ -516,22 +528,24 @@ func TestSyncStateChangesLimited(t *testing.T) {
 	w := setup(t)
 	w.c.LongPoll = 50 * time.Millisecond
 	mac, vps := w.enroll("mac", "core"), w.enroll("vps", "cloud")
-	m, _ := w.sync(vps, 0)
+	// vps's state changes; mac, which may connect to it, has it in its map.
+	// Each says which version it holds, so each gets a map only when there
+	// is a new one for it (and the per-node map pacing stays out of it).
+	w.sync(vps, 0)
+	m, _ := w.sync(mac, 0)
 	versions := map[uint64]bool{m.Version: true}
-	ver := m.Version
-	// Both nodes say which version they hold, so each gets a map only when
-	// there is a new one (and the per-node map pacing stays out of it).
-	flap := func(n *node, i int) {
-		if mm, code := w.syncWith(n, api.SyncRequest{KnownVersion: ver, WGPort: uint16(40000 + i), PQPort: 51821}); code == http.StatusOK {
-			ver = mm.Version
+	held := map[*node]uint64{mac: m.Version}
+	flap := func(i int) {
+		if vm, code := w.syncWith(vps, api.SyncRequest{KnownVersion: held[vps], WGPort: uint16(40000 + i), PQPort: 51821}); code == http.StatusOK {
+			held[vps] = vm.Version
 		}
-		if vm, code := w.sync(vps, ver); code == http.StatusOK {
-			ver = vm.Version
+		if mm, code := w.sync(mac, held[mac]); code == http.StatusOK {
+			held[mac] = mm.Version
+			versions[mm.Version] = true
 		}
-		versions[ver] = true
 	}
 	for i := 0; i < 60; i++ {
-		flap(mac, i)
+		flap(i)
 	}
 	// The first report plus a burst of 20 changes, give or take a refill.
 	if n := len(versions) - 1; n < 15 || n > 25 {
@@ -540,26 +554,26 @@ func TestSyncStateChangesLimited(t *testing.T) {
 	// The held-back state is not lost: once allowed again it is applied.
 	now := time.Now()
 	w.c.Now = func() time.Time { return now.Add(time.Hour) }
-	w.syncWith(mac, api.SyncRequest{WGPort: 45000, PQPort: 51821})
-	vm, _ := w.sync(vps, 0)
+	w.syncWith(vps, api.SyncRequest{WGPort: 45000, PQPort: 51821})
+	mm, _ := w.sync(mac, 0)
 	var got []netip.AddrPort
-	for _, p := range vm.Peers {
-		if p.Name == "mac" {
+	for _, p := range mm.Peers {
+		if p.Name == "vps" {
 			got = p.Endpoints
 		}
 	}
 	if len(got) == 0 || got[len(got)-1].Port() != 45000 {
-		t.Fatalf("mac's candidates after the limit refilled: %v", got)
+		t.Fatalf("vps's candidates after the limit refilled: %v", got)
 	}
 
 	// A quarantined node's reports change no map version.
-	w.setNodeStatus(mac.result.NodeID, model.NodeQuarantined)
-	vm, _ = w.sync(vps, 0)
+	w.setNodeStatus(vps.result.NodeID, model.NodeQuarantined)
+	mm, _ = w.sync(mac, 0)
 	for i := 0; i < 5; i++ {
-		w.syncWith(mac, api.SyncRequest{WGPort: uint16(46000 + i), PQPort: 51821})
+		w.syncWith(vps, api.SyncRequest{WGPort: uint16(46000 + i), PQPort: 51821})
 	}
-	if again, _ := w.sync(vps, 0); again.Version != vm.Version {
-		t.Fatalf("a quarantined node's sync changed the map version (%d -> %d)", vm.Version, again.Version)
+	if again, _ := w.sync(mac, 0); again.Version != mm.Version {
+		t.Fatalf("a quarantined node's sync changed the map version (%d -> %d)", mm.Version, again.Version)
 	}
 }
 
@@ -621,21 +635,21 @@ func TestSyncDropsUnusableEndpoints(t *testing.T) {
 	good := ap("192.168.1.10:51820")
 	req := api.SyncRequest{WGPort: 51820, PQPort: 51821, Endpoints: []netip.AddrPort{
 		ap("[2001:db8::1%eth0]:51820"), ap("[fe80::1%en0]:51820"), ap("10.97.0.9:51820"), ap("[::1]:51820"), good}}
-	if _, code := w.syncWith(mac, req); code != http.StatusOK {
+	if _, code := w.syncWith(vps, req); code != http.StatusOK {
 		t.Fatalf("sync: %d", code)
 	}
-	m, _ := w.sync(vps, 0)
+	m, _ := w.sync(mac, 0)
 	if !slices.Equal(m.MeshRanges, []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}) {
 		t.Fatalf("mesh ranges in the map: %v", m.MeshRanges)
 	}
 	var got []netip.AddrPort
 	for _, p := range m.Peers {
-		if p.Name == "mac" {
+		if p.Name == "vps" {
 			got = p.Endpoints
 		}
 	}
 	if !slices.Contains(got, good) {
-		t.Fatalf("mac's candidates lost the usable one: %v", got)
+		t.Fatalf("vps's candidates lost the usable one: %v", got)
 	}
 	for _, e := range got {
 		// (127.0.0.1 is where the coordinator sees this test's requests come from.)

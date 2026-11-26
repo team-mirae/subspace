@@ -117,14 +117,22 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 		}
 		out, in = withSSHPort(out, dyn[other.ID].SSHPort), withSSHPort(in, selfSSH)
 		ot := snap.Tranches[other.TrancheID]
-		p := api.Peer{
-			NodeID: other.ID, Name: other.Name, FQDN: c.FQDN(other, ot), Tranche: ot.Name,
-			WGPublicKey: other.WGPublicKey, MLKEMStatic: other.MLKEMStatic,
-			MeshIP4: other.MeshIP4, MeshIP6: other.MeshIP6, MayOpen: !out.Empty(), Ports: out.Ranges(),
-		}
-		if ds, ok := dyn[other.ID]; ok {
-			p.Endpoints, p.PQPort, p.SSHPort = candidates(ds, mv.observed[other.ID]), ds.PQPort, ds.SSHPort
-			p.ClientVersion = ds.Version
+		// A peer this node may not open connections to (it only answers
+		// one that may open them here) gets what answering needs: the
+		// peer's keys and mesh addresses, and nothing else. Its name,
+		// tranche, addresses, ports and client version would tell an edge
+		// or gate host where the core machines of its users are, what they
+		// are called and what they run, kept current as they roam (finding
+		// #37). The peer's own handshake brings its address, and relays
+		// cover two nodes that are both behind NAT.
+		p := api.Peer{NodeID: other.ID, WGPublicKey: other.WGPublicKey, MLKEMStatic: other.MLKEMStatic,
+			MeshIP4: other.MeshIP4, MeshIP6: other.MeshIP6, MayOpen: !out.Empty()}
+		if p.MayOpen {
+			p.Name, p.FQDN, p.Tranche, p.Ports = other.Name, c.FQDN(other, ot), ot.Name, out.Ranges()
+			if ds, ok := dyn[other.ID]; ok {
+				p.Endpoints, p.PQPort, p.SSHPort = candidates(ds, mv.observed[other.ID]), ds.PQPort, ds.SSHPort
+				p.ClientVersion = ds.Version
+			}
 		}
 		m.Peers = append(m.Peers, p)
 		if !in.Empty() {
@@ -188,10 +196,10 @@ func (c *Coordinator) relaysFor(mv *meshView, self *model.Node) []api.Relay {
 	return out
 }
 
-// observedIndex collects, per node, the addresses other nodes see it at.
-// An observation counts only if the observer is an active mesh node that
-// may exchange traffic with the observed one, so nodes can't plant
-// candidates for strangers.
+// observedIndex collects, per node, the addresses other nodes see it at
+// that count as candidates (confirms). An observation counts only if the
+// observer is an active mesh node that may exchange traffic with the
+// observed one, so nodes can't plant candidates for strangers.
 func observedIndex(snap *policy.Snapshot, dyn map[string]nodeState) map[string][]netip.AddrPort {
 	idx := map[string][]netip.AddrPort{}
 	observers := make([]string, 0, len(dyn))
@@ -215,14 +223,11 @@ func observedIndex(snap *policy.Snapshot, dyn map[string]nodeState) map[string][
 			if !ok || p.ID == o.ID || slices.Contains(mine[p.ID], ob.Addr) || len(mine[p.ID]) >= maxObservedPerObserver {
 				continue
 			}
-			if snap.Grants(&o, &p).Empty() && snap.Grants(&p, &o).Empty() {
+			pd, ok := dyn[p.ID]
+			if !ok || !pd.confirms(ob.Addr) {
 				continue
 			}
-			// An observer adds a port, never a host: the address must be
-			// one the peer is known at already. Otherwise any peer of a
-			// node could have that node's other peers send their
-			// handshakes (and their own addresses) wherever it likes.
-			if !knownAt(dyn[p.ID], ob.Addr.Addr()) {
+			if snap.Grants(&o, &p).Empty() && snap.Grants(&p, &o).Empty() {
 				continue
 			}
 			if mine[p.ID] == nil {
@@ -246,29 +251,34 @@ func observedIndex(snap *policy.Snapshot, dyn map[string]nodeState) map[string][
 	return idx
 }
 
-// knownAt reports whether a is an address the node itself is known at: one
-// it reported (an interface address, or its mapping as a relay saw it), or
-// the one its syncs come from.
-func knownAt(ds nodeState, a netip.Addr) bool {
-	a = a.Unmap()
-	if ds.Public.IsValid() && ds.Public.Unmap() == a {
+// confirms reports whether a peer's observation of the node at a is one of
+// the addresses the node reported itself, port included: an interface
+// address, its public address with its WireGuard port, or a mapping a relay
+// showed it on the address its syncs come from. An observation confirms;
+// it never adds. (Until v0.5.7 it added a port to any host the node was
+// known at. On a shared public address, an office NAT or a VPN exit, that
+// let a peer behind the same address offer its own mapping as the node's,
+// and observations were tried before the node's real mapping: finding
+// #36.) What it can still add is a mapping the node reported but that
+// isn't taken on the node's word, because its NAT isn't known to keep
+// mappings (mappedCandidates): a peer that reached the node there shows it
+// does.
+func (s *nodeState) confirms(a netip.AddrPort) bool {
+	a = netip.AddrPortFrom(a.Addr().Unmap(), a.Port())
+	pub := s.Public.Unmap()
+	if slices.Contains(s.Endpoints, a) || s.Public.IsValid() && s.WGPort != 0 && a == netip.AddrPortFrom(pub, s.WGPort) {
 		return true
 	}
-	for _, l := range [][]netip.AddrPort{ds.Endpoints, ds.Mapped} {
-		for _, e := range l {
-			if e.Addr().Unmap() == a {
-				return true
-			}
-		}
-	}
-	return false
+	return s.Public.IsValid() && a.Addr() == pub && slices.ContainsFunc(s.Mapped, func(m netip.AddrPort) bool {
+		return netip.AddrPortFrom(m.Addr().Unmap(), m.Port()) == a
+	})
 }
 
 // candidates orders a peer's endpoints (docs/relay.md, not sorted): what
-// the node reported, in its order (default-route address first); then
-// where other nodes observed it; then its own mappings as relays saw them,
-// if its NAT is endpoint-independent; then the public address the
-// coordinator sees, with its WireGuard port.
+// the node reported, in its order (default-route address first); then its
+// own mappings as relays saw them, if its NAT is endpoint-independent; then
+// the public address the coordinator sees, with its WireGuard port; last,
+// what its peers confirm (confirms).
 func candidates(ds nodeState, observed []netip.AddrPort) []netip.AddrPort {
 	mapped := ds.mappedCandidates()
 	out := make([]netip.AddrPort, 0, len(ds.Endpoints)+len(observed)+len(mapped)+1)
@@ -280,14 +290,14 @@ func candidates(ds nodeState, observed []netip.AddrPort) []netip.AddrPort {
 	for _, e := range ds.Endpoints {
 		add(e)
 	}
-	for _, e := range observed {
-		add(e)
-	}
 	for _, e := range mapped {
 		add(e)
 	}
 	if ds.Public.IsValid() && ds.WGPort != 0 {
 		add(netip.AddrPortFrom(ds.Public, ds.WGPort))
+	}
+	for _, e := range observed {
+		add(e)
 	}
 	return out
 }

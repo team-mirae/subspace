@@ -109,15 +109,26 @@ type nodeState struct {
 	SSHHostLegacy bool
 }
 
-// mappedCandidates returns the relay-observed mappings peers can use: behind
-// an endpoint-independent NAT the mapping is the same for every
-// destination (it need not keep the WireGuard port, so the coordinator's
-// public-address guess can miss it); behind a symmetric one it is useless.
+// mappedCandidates returns the relay-observed mappings peers can use on
+// the node's word: behind an endpoint-independent NAT the mapping is the
+// same for every destination (it need not keep the WireGuard port, so the
+// coordinator's public-address guess can miss it); behind a symmetric one
+// it is useless. An IPv4 mapping must be on the address the node's syncs
+// come from: what a relay's echo says is not authenticated, so a relay (or
+// whoever answers in its place) could otherwise name any host as the
+// node's mapping and have the node's peers send their handshakes there
+// (finding #36).
 func (s *nodeState) mappedCandidates() []netip.AddrPort {
 	if s.NAT != "endpoint-independent" {
 		return nil
 	}
-	return s.Mapped
+	var out []netip.AddrPort
+	for _, m := range s.Mapped {
+		if a := m.Addr().Unmap(); a.Is6() || s.Public.IsValid() && a == s.Public.Unmap() {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // DefaultStartHold is how long a coordinator holds maps back after it
@@ -409,10 +420,10 @@ func AllocIP4(tx *store.Tx, t model.Tranche) (netip.Addr, error) {
 // but when the node was last seen and what it says about itself for
 // diagnostics only.
 func (s *nodeState) sameForMaps(o *nodeState) bool {
-	// Mapped and NAT reach maps only as candidates behind an
-	// endpoint-independent NAT; otherwise they are diagnostics.
+	// NAT reaches maps only through what it makes of Mapped; Mapped itself
+	// also as what a peer's observation may confirm.
 	return s.Version == o.Version && slices.Equal(s.Endpoints, o.Endpoints) && s.Public == o.Public && s.WGPort == o.WGPort && s.PQPort == o.PQPort && s.SSHPort == o.SSHPort &&
-		slices.Equal(s.Observed, o.Observed) && slices.Equal(s.mappedCandidates(), o.mappedCandidates())
+		slices.Equal(s.Observed, o.Observed) && slices.Equal(s.Mapped, o.Mapped) && slices.Equal(s.mappedCandidates(), o.mappedCandidates())
 }
 
 // updateState records what a node reports about itself. A change to what

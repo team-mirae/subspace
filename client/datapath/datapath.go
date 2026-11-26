@@ -7,9 +7,13 @@
 package datapath
 
 import (
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/team-mirae/subspace/client/wgdev"
@@ -50,10 +54,15 @@ type Datapath interface {
 	// never removed before Close: traffic to a peer that left is dropped
 	// in the tunnel, not sent in clear by whatever other route matches
 	// (finding #28). A peer the datapath can't configure doesn't keep the
-	// others from changing (#30); the first error is returned.
+	// others from changing (#30). The error names everything that went
+	// wrong: the device couldn't be read, a peer was refused, a route
+	// couldn't be added (a *RouteError each).
 	SetPeers(peers []Peer) error
 	// SetMeshRanges routes the mesh's address ranges to the interface until
 	// Close, for the same reason: no mesh address is reached any other way.
+	// A range that can't be routed is an error to show, not only to log:
+	// until it is fixed, addresses in it that no peer has follow the
+	// system's other routes (a *RouteError each; see also FailedRoutes).
 	SetMeshRanges(ranges []netip.Prefix) error
 	// SetEndpoint points one peer at an endpoint (path selection: a direct
 	// address, or the relay path's virtual/loopback endpoint) without
@@ -69,6 +78,64 @@ type Datapath interface {
 	Stats() map[wireguard.PublicKey]Stats
 	// Close removes the interface, routes and filter.
 	Close() error
+}
+
+// Guarded is implemented by the datapaths that can tell whether the node's
+// mesh address is shielded: reachable through the tunnel only, not from
+// hosts on the networks of the machine's other interfaces, where no mesh
+// policy is applied (finding #62). GuardErr is nil while it is shielded and
+// says why not otherwise:
+//
+//   - Linux, userspace datapath: the small nftables table that drops the
+//     address on other interfaces couldn't be installed (no nf_tables);
+//   - Linux, kernel datapath: the policy table, which holds the same rule,
+//     isn't in place for the current address;
+//   - macOS: IP forwarding is on (Internet Sharing, a virtual machine's
+//     shared network): the kernel's check that a packet arrived on the
+//     interface that has its address only works while forwarding is off.
+//
+// The daemon should start no service on the mesh address (the managed
+// sshd) while GuardErr is not nil.
+type Guarded interface {
+	GuardErr() error
+}
+
+// GuardErr is dp's GuardErr; nil for a datapath that can't tell.
+func GuardErr(dp Datapath) error {
+	if g, ok := dp.(Guarded); ok {
+		return g.GuardErr()
+	}
+	return nil
+}
+
+// RouteError is a prefix that should be routed to the tunnel and is not.
+type RouteError struct {
+	Prefix    netip.Prefix
+	Interface string
+	Err       error
+}
+
+func (e *RouteError) Error() string {
+	return fmt.Sprintf("%v is not routed to %s: %v", e.Prefix, e.Interface, e.Err)
+}
+
+func (e *RouteError) Unwrap() error { return e.Err }
+
+// RouteReporter is implemented by the datapaths: FailedRoutes lists the
+// prefixes of the last SetPeers and SetMeshRanges that are still not routed
+// to the tunnel (each is tried again on the next call), in address order.
+// Empty means every mesh address goes into the tunnel; status can show the
+// rest (finding #111).
+type RouteReporter interface {
+	FailedRoutes() []*RouteError
+}
+
+// FailedRoutes is dp's FailedRoutes; nil for a datapath that keeps none.
+func FailedRoutes(dp Datapath) []*RouteError {
+	if r, ok := dp.(RouteReporter); ok {
+		return r.FailedRoutes()
+	}
+	return nil
 }
 
 // Options selects and configures a datapath.
@@ -89,23 +156,99 @@ type Options struct {
 	FlowFile string
 }
 
-// addRoutes routes to ifname every prefix of want that have doesn't hold
-// yet, records it there, and returns the first error.
-func addRoutes(osn osNet, ifname string, have map[netip.Prefix]bool, want []netip.Prefix) error {
-	var firstErr error
+// The two lists of prefixes a datapath is given to route.
+const (
+	peerRoutes = iota
+	rangeRoutes
+	routeKinds
+)
+
+// routes are the prefixes routed to the tunnel interface. They are added
+// once and stay (finding #28): there is no call that removes one before the
+// interface goes. What couldn't be added is remembered per list, so it can
+// be shown, and tried again with the next list.
+type routes struct {
+	mu     sync.Mutex
+	have   map[netip.Prefix]bool
+	failed [routeKinds]map[netip.Prefix]*RouteError
+}
+
+// add routes to ifname every prefix of want (the whole current list of
+// its kind) that isn't routed yet, and returns what failed.
+func (r *routes) add(osn osNet, ifname string, kind int, want []netip.Prefix) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.have == nil {
+		r.have = map[netip.Prefix]bool{}
+	}
+	failed := map[netip.Prefix]*RouteError{}
+	var errs []error
 	for _, p := range want {
-		if have[p] {
+		if r.have[p] || failed[p] != nil {
 			continue
 		}
 		if err := osn.addRoute(ifname, p); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+			failed[p] = &RouteError{Prefix: p, Interface: ifname, Err: err}
+			errs = append(errs, failed[p])
 			continue
 		}
-		have[p] = true
+		r.have[p] = true
 	}
-	return firstErr
+	r.failed[kind] = failed
+	return joinErrors(errs...)
+}
+
+// failures lists the prefixes of the last lists that are not routed.
+func (r *routes) failures() []*RouteError {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []*RouteError
+	for _, m := range r.failed {
+		for p, e := range m {
+			if !r.have[p] && !slices.ContainsFunc(out, func(o *RouteError) bool { return o.Prefix == p }) {
+				out = append(out, e)
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b *RouteError) int {
+		if c := a.Prefix.Addr().Compare(b.Prefix.Addr()); c != 0 {
+			return c
+		}
+		return a.Prefix.Bits() - b.Prefix.Bits()
+	})
+	return out
+}
+
+// joined is several errors as one line (errors.Join puts each on its own),
+// for a log entry or a status line.
+type joined []error
+
+func (j joined) Error() string {
+	s := make([]string, len(j))
+	for i, e := range j {
+		s[i] = e.Error()
+	}
+	return strings.Join(s, "; ")
+}
+
+func (j joined) Unwrap() []error { return j }
+
+// joinErrors returns the non-nil errors as one: nil for none, the error
+// itself for one.
+func joinErrors(errs ...error) error {
+	var j joined
+	for _, e := range errs {
+		if e != nil {
+			j = append(j, e)
+		}
+	}
+	switch len(j) {
+	case 0:
+		return nil
+	case 1:
+		return j[0]
+	}
+	return j
 }
 
 // DefaultPort is the default WireGuard port; the PQ exchange uses Port+1.

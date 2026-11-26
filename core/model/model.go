@@ -9,9 +9,11 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -596,14 +598,91 @@ func (r *Route) Validate() error {
 	if r.BodyLimit < 0 {
 		return errors.New("body_limit must not be negative")
 	}
+	if r.Compress && r.Access != AccessPublic {
+		return errors.New("compress is for public routes only: compressing pages that mix secrets with reflected input leaks them")
+	}
 	if r.Status != RouteActive && r.Status != RouteDisabled {
 		return fmt.Errorf("status %q: want active or disabled", r.Status)
+	}
+	// A disabled route serves nothing, so its rules are checked when it is
+	// enabled: a route with a rule from before these checks existed can
+	// always be disabled.
+	if r.Status == RouteActive {
+		if err := r.CheckRules(); err != nil {
+			return err
+		}
 	}
 	review := r.ReviewAt.Sub(later(r.CreatedAt, r.RenewedAt))
 	if review <= 0 || review > MaxRouteReview {
 		return fmt.Errorf("route review date %v after creation or renewal: must be positive and at most 180 days", review)
 	}
 	return noDuplicates("allowed_users", r.AllowedUsers)
+}
+
+// RouteMethods are the HTTP methods a route may allow.
+var RouteMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+
+// CheckRules checks the rules zeropoint parses for itself: rate, jail and
+// methods. A value zeropoint couldn't read used to fall back to the default
+// or switch the rule off (`5/min` became 20/s, `NaN/s` never limited), so a
+// typo weakened a route instead of failing (finding #74). The coordinator
+// refuses such a route, and leaves one that is already stored out of the
+// gate configuration until it is corrected.
+func (r *Route) CheckRules() error {
+	if err := CheckRate(r.Rate); err != nil {
+		return err
+	}
+	if err := CheckJail(r.Jail); err != nil {
+		return err
+	}
+	for _, m := range r.Methods {
+		// In any case: zeropoint compares methods that way, and routes
+		// stored with "get" keep working.
+		if !slices.ContainsFunc(RouteMethods, func(known string) bool { return strings.EqualFold(known, m) }) {
+			return fmt.Errorf("method %q: want one of %s", m, strings.Join(RouteMethods, ", "))
+		}
+	}
+	return nil
+}
+
+// decimal parses a plain decimal number: digits with at most one point, no
+// sign, exponent, "Inf" or "NaN".
+func decimal(s string) (float64, bool) {
+	if s == "" || strings.Count(s, ".") > 1 || strings.Trim(s, "0123456789.") != "" || s == "." {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	return v, err == nil && !math.IsInf(v, 0) && !math.IsNaN(v)
+}
+
+// CheckRate checks a route's rate: "" (zeropoint's default), or N/s, N/m or
+// N/h with N a positive decimal number of requests per client.
+func CheckRate(s string) error {
+	if s == "" {
+		return nil
+	}
+	n, unit, ok := strings.Cut(s, "/")
+	v, num := decimal(n)
+	if !ok || !num || v <= 0 || (unit != "s" && unit != "m" && unit != "h") {
+		return fmt.Errorf("rate %q: want N/s, N/m or N/h with N above 0, e.g. 10/s or 600/h", s)
+	}
+	return nil
+}
+
+// CheckJail checks a route's jail: "" (zeropoint's default), or N/D: N
+// strikes within the duration D jail a client for D. N is a positive whole
+// number and D a positive duration in h, m and s.
+func CheckJail(s string) error {
+	if s == "" {
+		return nil
+	}
+	n, d, ok := strings.Cut(s, "/")
+	v, err1 := strconv.Atoi(n)
+	dur, err2 := time.ParseDuration(d)
+	if !ok || err1 != nil || strings.Trim(n, "0123456789") != "" || v <= 0 || err2 != nil || dur <= 0 {
+		return fmt.Errorf("jail %q: want N/D with N strikes above 0 and D a duration above 0 in h, m and s, e.g. 20/10m or 5/24h", s)
+	}
+	return nil
 }
 
 func later(a, b time.Time) time.Time {

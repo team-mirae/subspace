@@ -85,6 +85,13 @@ func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 			if rt.GateNodeID != self.ID && rt.GateTrancheID != self.TrancheID {
 				continue
 			}
+			if rt.CheckRules() != nil {
+				// A rate, jail or method zeropoint can't read (stored before
+				// they were checked): zeropoint would fall back to a default
+				// or drop the rule, so the route isn't served until it is
+				// corrected (finding #74; `hyperspace status` says which).
+				continue
+			}
 			tn, tt, ok := nodeAndTranche(v, rt.TargetNodeID)
 			if !ok || !snap.Active(&tn) {
 				continue // target gone or inactive: route fails closed (spec §3 Lifecycle)
@@ -92,7 +99,10 @@ func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 			cfg.Routes = append(cfg.Routes, api.GateRoute{ID: rt.ID, Host: c.RouteHost(rt), TargetFQDN: c.FQDN(tn, tt),
 				TargetIP: tn.MeshIP4, TargetPort: rt.TargetPort, UpstreamScheme: rt.UpstreamScheme, Access: rt.Access,
 				Paths: rt.Paths, Methods: rt.Methods, BodyLimit: rt.BodyLimit, Rate: rt.Rate, Jail: rt.Jail, Geo: rt.Geo,
-				DenyAnonymizer: rt.DenyAnonymizer, ReviewAt: rt.ReviewAt})
+				DenyAnonymizer: rt.DenyAnonymizer, ReviewAt: rt.ReviewAt,
+				// Compress never leaves the coordinator for a route that isn't
+				// public, whatever the stored row says.
+				CrossOrigin: rt.CrossOrigin, Compress: rt.Compress && rt.Access == model.AccessPublic})
 		}
 		return nil
 	})

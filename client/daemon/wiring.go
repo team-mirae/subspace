@@ -190,16 +190,18 @@ func (d *Daemon) newSession() (*session, error) {
 	// own unit, outside this service's sandbox.
 	underSystemd := runtime.GOOS == "linux" && os.Getenv("INVOCATION_ID") != ""
 	s.ssh = &sshd.Manager{Dir: filepath.Join(d.cfg.StateDir, "sshd"), Log: d.log, Systemd: underSystemd, HostCert: s.hostCert}
-	if s.pq, err = pq.New(static, netip.AddrPortFrom(netip.IPv6Unspecified(), dp.Port()+1), s.installPSK, d.log); err != nil {
+	m, err := pq.New(static, netip.AddrPortFrom(netip.IPv6Unspecified(), dp.Port()+1), s.installPSK, d.log)
+	if err != nil {
 		return fail(fmt.Errorf("PQ exchange port: %w", err))
 	}
-	if err := s.pq.SetIdentity(priv); err != nil {
+	s.pq = m
+	if err := m.SetIdentity(priv); err != nil {
 		return fail(fmt.Errorf("PQ identity: %w", err))
 	}
 	if err := s.setupRelays(); err != nil {
 		return fail(fmt.Errorf("relays: %w", err))
 	}
-	s.wirePQ()
+	s.wirePQ(m)
 	if err := s.newClientLocked(); err != nil {
 		return fail(err)
 	}
@@ -298,9 +300,9 @@ func (s *session) fwdOrNil() *relaynet.Forwarder { return s.fwd.Load() }
 // for relayed peers go through the relays, it knows a relay address when
 // it sees one, a PSK that ended takes the sessions agreed under it along,
 // and a socket that died is the session's end.
-func (s *session) wirePQ() {
+func (s *session) wirePQ(m *pq.Manager) {
 	d, l, rel, paths := s.d, s.links, s.rel, s.paths
-	s.pq.SetVia(func(to netip.AddrPort, frame []byte) bool {
+	m.SetVia(func(to netip.AddrPort, frame []byte) bool {
 		peer, ok := paths.PeerOf(to)
 		if !ok {
 			return false
@@ -315,17 +317,17 @@ func (s *session) wirePQ() {
 	// its own (findings #97), and limits what it sends through one (#101).
 	// (Only the virtual addresses: an address the device holds for a
 	// punched peer is that peer's own.)
-	s.pq.SetIsRelay(relaynet.IsVirtual)
+	m.SetIsRelay(relaynet.IsVirtual)
 	// A PSK that ended without a successor (it expired, or the peer's
 	// static key changed) has a random one in its place, which only applies
 	// to the next handshake: the sessions agreed under the old one go now
 	// (findings #46).
-	s.pq.SetOnFailClosed(func(peer wireguard.PublicKey) {
+	m.SetOnFailClosed(func(peer wireguard.PublicKey) {
 		if err := s.dp.DropSessions(peer); err != nil {
 			d.log.Warn("ending the sessions of a peer whose PSK ended; applying the map again", "peer", peer.String(), "err", err)
 			s.retryApplyNow()
 		}
 	})
-	s.pq.SetOnFatal(func(err error) { l.failed(d, err) })
-	l.pq.Store(s.pq)
+	m.SetOnFatal(func(err error) { l.failed(d, err) })
+	l.pq.Store(m)
 }

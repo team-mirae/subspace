@@ -17,7 +17,9 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/user"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -27,9 +29,14 @@ import (
 
 // Request is one command: its name, its arguments (as typed), and who ran it.
 type Request struct {
-	Cmd    string   `json:"cmd"` // e.g. "node quarantine"
-	Args   []string `json:"args"`
-	Caller string   `json:"caller"`
+	Cmd  string   `json:"cmd"` // e.g. "node quarantine"
+	Args []string `json:"args"`
+	// Caller names who ran the command, for the audit log ("root@host").
+	// Over the control socket the server fills it in from the connection's
+	// peer credentials and ignores what the client sent (finding #86): the
+	// socket's file mode says who may run commands, and until v0.5.7 the
+	// audit entry named whoever the client said it was.
+	Caller string `json:"caller"`
 }
 
 // Response is the command's text output or error.
@@ -138,11 +145,31 @@ func Serve(path string, c *coord.Coordinator) (net.Listener, error) {
 					json.NewEncoder(conn).Encode(Response{Error: "bad request"})
 					return
 				}
+				req.Caller = peerCaller(conn)
 				json.NewEncoder(conn).Encode(Execute(c, req))
 			}()
 		}
 	}()
 	return l, nil
+}
+
+// peerCaller names the process at the other end of a control-socket
+// connection, from the kernel's record of it: "<user>@<host>", or
+// "uid<N>@<host>" when the uid has no name here.
+func peerCaller(conn net.Conn) string {
+	host, _ := os.Hostname()
+	uid, err := peerUID(conn)
+	if err != nil {
+		return "unknown@" + host
+	}
+	return uidName(uid) + "@" + host
+}
+
+func uidName(uid int) string {
+	if u, err := user.LookupId(strconv.Itoa(uid)); err == nil && u.Username != "" {
+		return u.Username
+	}
+	return "uid" + strconv.Itoa(uid)
 }
 
 // ErrNoServer means no server is listening on the control socket.

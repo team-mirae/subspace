@@ -139,6 +139,7 @@ func (g *Gate) newProxy(rt *route) *httputil.ReverseProxy {
 		ModifyResponse: func(resp *http.Response) error {
 			hostOnlyCookies(resp.Header)
 			originOnlyClearSiteData(resp.Header)
+			g.compress(rt, resp)
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {

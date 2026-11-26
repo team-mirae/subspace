@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/validate"
 )
 
 // Rule grants access. Subjects and targets name entities by id:
@@ -72,6 +73,11 @@ func (p Policy) Validate() error {
 		}
 		if r.SSHForwarding && len(r.SSHAs) == 0 {
 			return fmt.Errorf("rule %d: ssh_forwarding needs ssh_as", i+1)
+		}
+		for _, login := range r.SSHAs {
+			if err := validate.LoginName(login); err != nil {
+				return fmt.Errorf("rule %d ssh_as: %w", i+1, err)
+			}
 		}
 		for _, pr := range r.Ports {
 			if err := pr.Validate(); err != nil {

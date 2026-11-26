@@ -20,6 +20,7 @@ import (
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/policy"
 	"github.com/team-mirae/subspace/core/sshcert"
+	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/db"
 	"github.com/team-mirae/subspace/server/store"
@@ -96,6 +97,12 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 	pub, _, err := sshcert.ParseAuthorizedKey([]byte(req.PublicKey))
 	if err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("bad SSH public key"))
+		return
+	}
+	// Whatever a policy stored before logins were checked may hold: no
+	// certificate for a login that isn't a login name (finding #89).
+	if err := validate.LoginName(req.Principal); err != nil {
+		apiErr(w, http.StatusBadRequest, err)
 		return
 	}
 	var src, dst model.Node

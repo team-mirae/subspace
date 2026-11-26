@@ -62,7 +62,9 @@ type Response struct {
 //
 // Root only: up that enrolls (node not enrolled, or any of server, CA file,
 // tranche or name given), logout, cert, sshhost, sshserver on/off, release
-// (staging a binary) and reexec.
+// (staging a binary) and reexec. The code and page of an enrollment that
+// waits for approval are root's too: every status a group member is sent
+// comes without them (withoutCode).
 //
 // The gate socket answers gate and nothing else, for whoever can open it
 // (zeropoint's user, through the socket's group).
@@ -140,7 +142,8 @@ func (d *Daemon) serveConn(c net.Conn, gateOnly bool) {
 		return
 	}
 	var resp Response
-	if err := authorize(req, d.privileged(c), d.enrolled(), gateOnly); err != nil {
+	privileged := d.privileged(c)
+	if err := authorize(req, privileged, d.enrolled(), gateOnly); err != nil {
 		resp.Error = err.Error()
 	} else {
 		if req.Cmd == "release" {
@@ -148,7 +151,22 @@ func (d *Daemon) serveConn(c net.Conn, gateOnly bool) {
 		}
 		resp = d.handle(req)
 	}
+	if !privileged {
+		resp.Status.Enroll = resp.Status.Enroll.withoutCode()
+	}
 	json.NewEncoder(c).Encode(resp)
+}
+
+// withoutCode is what a caller who isn't root sees of an enrollment that
+// waits for approval: that there is one, until when, and with which
+// coordinator, but not its code or its page. Whoever types the code on that
+// page, signed in as themselves, becomes the owner of this node; status is
+// open to the CLI's whole group, and only root may enroll (finding #40).
+func (e *EnrollInfo) withoutCode() *EnrollInfo {
+	if e == nil {
+		return nil
+	}
+	return &EnrollInfo{ExpiresAt: e.ExpiresAt, Fingerprint: e.Fingerprint}
 }
 
 // handle runs an authorized request.

@@ -404,6 +404,7 @@ func (f *fakeSSH) reconciles() (int, sshd.Want) {
 type fakeHook struct {
 	mu        sync.Mutex
 	listen    netip.AddrPort
+	capture   netip.AddrPort // where the stub must also listen to take all queries (zero: nowhere else)
 	installs  int
 	removes   int
 	domain    string
@@ -420,7 +421,7 @@ func newFakeHook() *fakeHook {
 
 func (h *fakeHook) Name() string                  { return "test hook" }
 func (h *fakeHook) Listen() netip.AddrPort        { return h.listen }
-func (h *fakeHook) CaptureListen() netip.AddrPort { return netip.AddrPort{} }
+func (h *fakeHook) CaptureListen() netip.AddrPort { return h.capture }
 func (h *fakeHook) Recover() error                { return nil }
 
 func (h *fakeHook) Upstreams() []netip.AddrPort {

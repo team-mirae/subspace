@@ -265,12 +265,15 @@ type session struct {
 	// that see another one know this daemon started over.
 	instance string
 
+	// dns is the DNS stub (s.mu; nil while its address couldn't be listened
+	// on: watchDNS tries again).
 	dns            *meshdns.Server
 	dnsHook        oshook.DNSHook
 	dnsKey         string // what the last installed map asked for (dnsWant)
 	dnsAll         bool   // the stub takes all of the system's queries
 	dnsCaptureSaid string // last capture-listener error logged
-	dnsErr         string // last install error ("" when installed)
+	dnsCaptureOwed bool   // ... and the map wants what that listener is for: tried again (watchDNS)
+	dnsErr         string // why there is no mesh DNS, or no hook for it ("" when installed)
 	dnsSaid        string // last error logged at warn level (log each distinct error once)
 	dnsDropSaid    string // last set of dropped search domains logged
 	dnsRedo        int    // times the installed config was found overwritten and re-applied
@@ -295,11 +298,15 @@ type session struct {
 	// read off the host's addresses otherwise: natted).
 	behindNAT func() bool
 
-	ssh       sshServer
-	sshPoke   chan struct{} // reconcile the managed sshd now
-	resync    chan struct{} // cut the current long-poll short (e.g. the SSH port changed)
-	maintPoke chan struct{} // something the maintenance loop waits for has moved
-	pathPoke  chan struct{} // the path loop is to look at the peers now
+	ssh sshServer
+	// sshNeedsGuard: the managed sshd is not started while the mesh address
+	// is not shielded from the machine's other networks (Linux; see
+	// reconcileSSH).
+	sshNeedsGuard bool
+	sshPoke       chan struct{} // reconcile the managed sshd now
+	resync        chan struct{} // cut the current long-poll short (e.g. the SSH port changed)
+	maintPoke     chan struct{} // something the maintenance loop waits for has moved
+	pathPoke      chan struct{} // the path loop is to look at the peers now
 
 	// How long failed steps wait for their next try, and the loops' own
 	// waits (tests shorten these).
@@ -307,9 +314,11 @@ type session struct {
 	renewTimes renewTimes
 	syncTimes  syncTimes
 	pathTimes  pathTimes
-	// maintRuns and pathLooks count the maintenance loop's passes and the
-	// path loop's looks, for tests.
-	maintRuns, pathLooks atomic.Uint64
+	dnsTimes   dnsTimes
+	// maintRuns, sshRuns, dnsRuns and pathLooks count the passes of the
+	// maintenance loop, the ssh loop and the DNS watch, and the path loop's
+	// looks, for tests.
+	maintRuns, sshRuns, dnsRuns, pathLooks atomic.Uint64
 	// renewing is held by the renewal under way (renew); the sync loop
 	// waits for it before each sync.
 	renewing gate
@@ -343,6 +352,10 @@ type session struct {
 	// renewErr with the certificate's renewal, applyErr with applying the
 	// map to this system, mapErr with the map itself.
 	err, renewErr, applyErr, mapErr string
+	// sshRefused: why the managed sshd, which is wanted, is not started
+	// (the mesh address is not shielded; reconcileSSH). Empty: it is not
+	// being refused.
+	sshRefused string
 	// An apply that failed: what was last logged of it, how often in a row,
 	// and when it is tried again (zero: nothing is owed).
 	applySaid    string
@@ -476,8 +489,13 @@ func (s *session) close() {
 			s.d.log.Warn("removing the DNS hook", "err", err)
 		}
 	}
-	if s.dns != nil {
-		s.dns.Close()
+	// (Under the lock: watchDNS may be starting the stub just now, and
+	// closes its own once it sees the session over.)
+	s.mu.Lock()
+	stub := s.dns
+	s.mu.Unlock()
+	if stub != nil {
+		stub.Close()
 	}
 	if s.dp != nil {
 		s.dp.Close()
@@ -495,7 +513,7 @@ func (d *Daemon) bareSession(dp datapath.Datapath, static *pqpsk.Static) *sessio
 	rand.Read(token[:])
 	return &session{d: d, ctx: ctx, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
 		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1), pathPoke: make(chan struct{}, 1),
-		kem: control.NewKEMKeys(d.st.KEMKeys), instance: hex.EncodeToString(token[:]),
+		kem: control.NewKEMKeys(d.st.KEMKeys), instance: hex.EncodeToString(token[:]), sshNeedsGuard: runtime.GOOS == "linux",
 		instances: map[wireguard.PublicKey]string{}, restarted: map[wireguard.PublicKey]bool{}}
 }
 
@@ -620,13 +638,15 @@ func (s *session) installDNS(m *api.NetMap) error {
 		}
 	}
 	all := len(fallback) > 0
+	s.dnsCaptureOwed = false
 	if a := s.dnsHook.CaptureListen(); all && a.IsValid() && !s.dns.Listening(a) {
 		if err := s.dns.AddListener(a); err != nil {
 			if msg := err.Error(); msg != s.dnsCaptureSaid {
-				s.d.log.Warn("mesh DNS can't take the system's DNS; leaving it as it is", "listen", a, "err", err)
+				s.d.log.Warn("mesh DNS can't take the system's DNS; leaving it as it is, and trying again", "listen", a, "err", err)
 				s.dnsCaptureSaid = msg
 			}
 			all = false
+			s.dnsCaptureOwed = true // watchDNS tries the address again
 		}
 	}
 	if all {
@@ -774,27 +794,26 @@ func poke(ch chan struct{}) {
 	}
 }
 
-// sshLoop keeps the managed sshd in the wanted state: on (the node
-// setting), with a valid, non-quarantined map and a mesh address.
+// sshLoop keeps the managed sshd in the wanted state (reconcileSSH). It
+// acts when something changes: the node setting or the map (sshPoke), sshd
+// exiting by itself, and the time the manager names for its next look (a
+// retry after a failure, the host certificate's renewal). It used to
+// reconcile every minute whether anything had happened or not (finding
+// W1).
 func (s *session) sshLoop(ctx context.Context) {
-	t := time.NewTicker(time.Minute)
+	t := time.NewTimer(time.Hour)
 	defer t.Stop()
 	for {
-		s.d.mu.Lock()
-		on := !s.d.st.SSHServerOff
-		s.d.mu.Unlock()
-		s.mu.Lock()
-		m, addr, live := s.netmap, s.addr, s.leaseValidLocked(time.Now())
-		s.mu.Unlock()
-		w := sshd.Want{Addr: addr}
-		if m != nil {
-			w.On = on && !m.Quarantined && live
-			w.Tranche, w.FQDN = m.Self.Tranche, m.Self.FQDN
-		}
-		before := s.ssh.Port()
-		s.ssh.Reconcile(ctx, w)
-		if s.ssh.Port() != before {
-			poke(s.resync)
+		s.sshRuns.Add(1)
+		s.reconcileSSH(ctx)
+		if next := s.ssh.Next(); next.IsZero() {
+			t.Stop() // sshd is off: nothing to wait for but a change
+		} else {
+			// (No sooner than a second: a time that is already past must not
+			// make this a busy loop. No later than the maintenance loop's
+			// longest sleep, for the same reason as there: the timer's clock
+			// stops while the machine sleeps, and the certificate's doesn't.)
+			t.Reset(min(max(time.Until(next), time.Second), maintainMax))
 		}
 		select {
 		case <-ctx.Done():
@@ -802,7 +821,54 @@ func (s *session) sshLoop(ctx context.Context) {
 			return
 		case <-t.C:
 		case <-s.sshPoke:
+		case <-s.ssh.Exited():
 		}
+	}
+}
+
+// reconcileSSH moves the managed sshd toward what is wanted: on (the node
+// setting) with a live, non-quarantined map and a mesh address that only
+// the tunnel reaches.
+//
+// sshd listens on the mesh address, and the mesh's policy is applied to
+// what arrives through the tunnel. On Linux, which answers for an address
+// on any interface, a rule of the datapath's keeps the address off the
+// others; while that rule is missing (datapath.GuardErr) hosts on the
+// machine's other networks would reach sshd past the policy, so it isn't
+// started (finding #62). On macOS the kernel's own check does that job, and
+// a missing guard there (forwarding is on) is shown in status only.
+func (s *session) reconcileSSH(ctx context.Context) {
+	s.d.mu.Lock()
+	on := !s.d.st.SSHServerOff
+	s.d.mu.Unlock()
+	var unguarded string
+	if s.sshNeedsGuard {
+		if err := datapath.GuardErr(s.dp); err != nil {
+			unguarded = err.Error()
+		}
+	}
+	s.mu.Lock()
+	m, addr, live := s.netmap, s.addr, s.leaseValidLocked(time.Now())
+	w := sshd.Want{Addr: addr}
+	if m != nil {
+		w.On = on && !m.Quarantined && live
+		w.Tranche, w.FQDN = m.Self.Tranche, m.Self.FQDN
+	}
+	if !w.On {
+		unguarded = "" // not wanted anyway: nothing is being refused
+	}
+	if unguarded != "" {
+		w.On = false
+		if unguarded != s.sshRefused {
+			s.d.log.Error("not starting the ssh server", "err", unguarded)
+		}
+	}
+	s.sshRefused = unguarded
+	s.mu.Unlock()
+	before := s.ssh.Port()
+	s.ssh.Reconcile(ctx, w)
+	if s.ssh.Port() != before {
+		poke(s.resync)
 	}
 }
 
@@ -1100,8 +1166,13 @@ type Status struct {
 	// RouteErrors: mesh addresses and ranges that are not routed to the
 	// tunnel, each with why. Traffic for them follows the system's other
 	// routes until that is fixed.
-	RouteErrors []string  `json:"route_errors,omitempty"`
-	SSHServer   sshd.Info `json:"ssh_server"`
+	RouteErrors []string `json:"route_errors,omitempty"`
+	// GuardError: why the node's mesh address is reachable from the
+	// machine's other networks, where no mesh policy applies (empty: it is
+	// reachable through the tunnel only). On Linux the managed sshd is not
+	// started while this is set.
+	GuardError string    `json:"guard_error,omitempty"`
+	SSHServer  sshd.Info `json:"ssh_server"`
 	// Relays, this node's public mapping(s) as relays see them, and the NAT
 	// type from comparing two relays (userspace datapath only).
 	Relays     []relaynet.RelayState `json:"relays,omitempty"`
@@ -1170,6 +1241,11 @@ func (d *Daemon) statusLocked() Status {
 	for _, e := range datapath.FailedRoutes(s.dp) {
 		st.RouteErrors = append(st.RouteErrors, e.Error())
 	}
+	// So is a mesh address that hosts on the machine's other networks can
+	// reach, past the mesh's policy (finding #62).
+	if err := datapath.GuardErr(s.dp); err != nil {
+		st.GuardError = err.Error()
+	}
 	stats := s.dp.Stats()
 	st.Relays = s.rel.States()
 	if s.sock != nil {
@@ -1195,6 +1271,10 @@ func (d *Daemon) statusLocked() Status {
 		}
 	}
 	st.peersLocked(s, stats, now)
+	if s.sshRefused != "" && st.SSHServer.Port == 0 {
+		// On, and not started: say why (reconcileSSH).
+		st.SSHServer.State, st.SSHServer.Error = "error", "not started: "+s.sshRefused
+	}
 	s.mu.Unlock()
 	if st.DNSAll {
 		// (Outside the session's lock: on macOS this may run scutil.)
@@ -1413,49 +1493,6 @@ func defaultSource() netip.Addr {
 	}
 	defer c.Close()
 	return c.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
-}
-
-// watchDNS checks the DNS hook every 2 s (Intact is a small file read, or
-// nothing): systemd-resolved in uplink mode regenerates its resolv.conf as
-// soon as the mesh interface appears, right after the first install.
-func (s *session) watchDNS(ctx context.Context) {
-	start := time.Now()
-	t := time.NewTicker(2 * time.Second)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-		s.checkDNS(time.Since(start) < time.Minute)
-	}
-}
-
-// checkDNS re-applies the DNS hook if another program overwrote it (e.g.
-// NetworkManager rewriting resolv.conf). Overwrites while the tunnel is
-// coming up (settling) are expected (resolved reacting to the new
-// interface) and not counted as a problem.
-func (s *session) checkDNS(settling bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.dns == nil || s.dnsKey == "" || s.dnsHook.Intact() {
-		return
-	}
-	if settling {
-		s.d.log.Info("mesh DNS configuration rewritten while the tunnel came up; re-applying", "method", s.dnsHook.Name())
-	} else {
-		s.dnsRedo++
-		s.d.log.Warn("mesh DNS configuration was overwritten by another program; re-applying", "method", s.dnsHook.Name(), "times", s.dnsRedo)
-	}
-	s.dnsKey = "" // the next apply installs again
-	if m := s.netmap; m != nil && m.MeshDomain != "" {
-		if err := s.installDNS(m); err != nil {
-			s.dnsErr = err.Error()
-		} else {
-			s.dnsKey, s.dnsErr = s.dnsWant(m), ""
-		}
-	}
 }
 
 // useUserspace decides the Linux datapath. Kernel WireGuard owns its UDP

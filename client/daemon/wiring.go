@@ -220,7 +220,10 @@ func (d *Daemon) newSession() (*session, error) {
 		d.log.Warn("restoring the system's DNS settings left by an earlier run", "err", err)
 	}
 	if srv, err := meshdns.Listen(s.dnsHook.Listen(), d.log); err != nil {
-		d.log.Warn("mesh DNS unavailable", "listen", s.dnsHook.Listen(), "err", err)
+		// (Something holds the stub's address, on UDP or on TCP: often the
+		// process this one replaces, for a moment. watchDNS tries again.)
+		d.log.Warn("mesh DNS unavailable; trying again", "listen", s.dnsHook.Listen(), "err", err)
+		s.dnsErr = "the mesh DNS stub can't listen (trying again): " + err.Error()
 	} else {
 		s.dns = srv
 	}

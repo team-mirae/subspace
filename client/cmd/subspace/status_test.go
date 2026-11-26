@@ -46,3 +46,31 @@ func TestWriteStatusRouteErrors(t *testing.T) {
 		t.Errorf("got:\n%s\nwant it to end with:\n%s", got, want)
 	}
 }
+
+// A mesh address that the machine's other networks can reach shows in the
+// status, styled and plain, with what it means for the ssh server.
+func TestStatusShowsGuardError(t *testing.T) {
+	st := prettyStatus()
+	st.DNSAll = false
+	const why = "the mesh address is reachable from other interfaces: IPv4 forwarding is on (net.inet.ip.forwarding=1: Internet Sharing, or a virtual machine's shared network)"
+	st.GuardError = why
+	got := render(func(b *bytes.Buffer) { writeStatus(b, st, plainLook, prettyNow) })
+	if want := "  guard    ✗ " + why + "\n"; !strings.HasSuffix(got, want) {
+		t.Errorf("styled status:\n%s\nwant it to end with:\n%s", got, want)
+	}
+	plain := captureStdout(t, func() { printStatus(st) })
+	if !strings.Contains(plain, "\nwarning: "+why+"\n") {
+		t.Errorf("plain status lacks the warning:\n%s", plain)
+	}
+	// On Linux the ssh server is not started then, and its line says why.
+	st.SSHServer.State, st.SSHServer.Port, st.SSHServer.Error = "error", 0, "not started: "+why
+	plain = captureStdout(t, func() { printStatus(st) })
+	if !strings.Contains(plain, "\nssh server error: not started: "+why+"\n") {
+		t.Errorf("plain status doesn't say why the ssh server is not started:\n%s", plain)
+	}
+	// Without one, nothing about it.
+	st = prettyStatus()
+	if out := render(func(b *bytes.Buffer) { writeStatus(b, st, plainLook, prettyNow) }) + captureStdout(t, func() { printStatus(st) }); strings.Contains(out, "guard") || strings.Contains(out, "warning:") {
+		t.Errorf("a status with nothing wrong has a warning:\n%s", out)
+	}
+}

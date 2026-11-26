@@ -170,12 +170,13 @@ type TombstoneRow struct {
 	Until       time.Time `json:"until"`
 }
 
-// RenewalRow is a node certificate renewal whose answer may not have
-// reached the node: the chain that was issued, kept until the node first
-// uses it (or it expires). A node that asks again with the certificate it
-// asked with before gets this chain, not a refusal and not another
-// certificate (finding #93: the answer could be lost on the way, and the
-// node was then locked out for good).
+// RenewalRow is a node's last certificate renewal: the chain that was
+// issued, kept until the node renews again (or the chain expires). Its
+// answer may not have reached the node, or a request with the certificate
+// from before may still be on its way: a node that asks again with the
+// certificate it asked with before gets this chain, not a refusal and not
+// another certificate (finding #93: the answer could be lost on the way,
+// and the node was then locked out for good).
 type RenewalRow struct {
 	NodeID   string    `json:"node_id"`
 	From     string    `json:"from"`   // serial (hex) of the certificate the renewal was asked with

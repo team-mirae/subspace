@@ -116,7 +116,15 @@ type Options struct {
 	// NodeRate is the egress rate one node may cause, in bytes per second
 	// (0: DefaultNodeRate).
 	NodeRate float64
-	Config   state.Config // cached coordinator configuration
+	// RequireBindCheck leaves a session that doesn't confirm its bindings
+	// (a node before v0.5.8, or one that doesn't list the capability)
+	// without a UDP binding: it is still served, with deliveries on its
+	// TLS stream. Without this such a session binds whatever source
+	// address its Bind comes from, as before v0.5.8, so the address check
+	// holds only for nodes that ask for it (finding #100). For when no
+	// node older than v0.5.8 is left.
+	RequireBindCheck bool
+	Config           state.Config // cached coordinator configuration
 	// SaveUsage persists the counter (Flush calls it when it changed).
 	SaveUsage func(state.Usage) error
 	Now       func() time.Time
@@ -995,8 +1003,9 @@ func (r *Relay) handleUDP(b []byte, from netip.AddrPort) {
 		// Only the newest Bind/Keepalive moves the binding: a delayed one
 		// from an old address doesn't take it back. In a session that
 		// confirms its bindings neither does anything: the node said it
-		// would send BindCheck.
-		if g.rx.Accept(ctr) && !g.bindCheck && ctr > g.bindCtr {
+		// would send BindCheck. Nor where the relay insists on confirmed
+		// bindings: that session's deliveries stay on its stream.
+		if g.rx.Accept(ctr) && !g.bindCheck && !r.opt.RequireBindCheck && ctr > g.bindCtr {
 			g.bindCtr = ctr
 			r.bindLocked(g, from, now)
 		}

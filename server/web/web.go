@@ -47,25 +47,73 @@ type Server struct {
 
 	tmpl *template.Template
 	mux  *http.ServeMux
-	// begins limits unauthenticated ceremony starts (and device code
-	// lookups) per client address (finding #21).
-	begins *ratelimit.Limiter
+	// begins limits ceremony starts by callers without a session, per
+	// client address and per network around it (findings #21, #42).
+	begins *ratelimit.Tiered
+	// changes and asks limit what a session may do, per user: changes are
+	// the calls that commit (each is an fsync and an audit row), asks the
+	// ones that don't (a ceremony start, a code lookup).
+	changes, asks *ratelimit.Limiter
 }
 
-// Per client address: a burst of beginBurst ceremony starts, then one per
-// beginEvery.
+// Without a session, per client address: beginStart ceremony starts at
+// once for an address not seen lately, one more per beginEvery, up to
+// beginBurst saved up. A network (/24, /48) gets four times that in all.
+// New addresses start low: a full burst each would be a full burst per
+// address for anyone who has many (finding #42).
 const (
 	beginBurst = 30
+	beginStart = 6
 	beginEvery = 2 * time.Second
 )
 
-// limitBegin refuses a ceremony start from an address that is starting
-// too many.
+// With a session, per user. Until v0.5.7 nothing bounded these: one member
+// renaming a key in a loop committed as fast as the disk allowed, which
+// flushed the audit journal in minutes and froze the store (findings #43,
+// #92). A person never comes near either limit.
+const (
+	changeBurst = 30
+	changeEvery = 30 * time.Second
+	askBurst    = 60
+	askEvery    = time.Second
+)
+
+var errTooMany = &apiError{http.StatusTooManyRequests, "too many requests; wait a moment and try again"}
+
+// limitBegin refuses a ceremony start from an address (or a network) that
+// is starting too many.
 func (s *Server) limitBegin(r *http.Request) error {
-	if ok, _ := s.begins.Allow(ratelimit.ClientKey(r.RemoteAddr), time.Now()); !ok {
-		return &apiError{http.StatusTooManyRequests, "too many attempts; wait a moment and try again"}
+	if ok, _ := s.begins.Allow(r.RemoteAddr, time.Now()); !ok {
+		return errTooMany
 	}
 	return nil
+}
+
+// limitUser takes a token from one of the per-user limits.
+func limitUser(l *ratelimit.Limiter, u model.User) error {
+	if ok, _ := l.Allow(u.ID, time.Now()); !ok {
+		return errTooMany
+	}
+	return nil
+}
+
+// changing is requireSession for a call that commits: the session's user
+// may make only so many.
+func (s *Server) changing(r *http.Request) (model.Session, model.User, error) {
+	sess, u, err := s.requireSession(r)
+	if err == nil {
+		err = limitUser(s.changes, u)
+	}
+	return sess, u, err
+}
+
+// asking is requireSession for a call that commits nothing.
+func (s *Server) asking(r *http.Request) (model.Session, model.User, error) {
+	sess, u, err := s.requireSession(r)
+	if err == nil {
+		err = limitUser(s.asks, u)
+	}
+	return sess, u, err
 }
 
 // New builds the handler.
@@ -93,7 +141,9 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{Auth: a, Origin: origin, Log: log, tmpl: t, mux: http.NewServeMux(), begins: ratelimit.New(beginEvery, beginBurst, 50000)}
+	s := &Server{Auth: a, Origin: origin, Log: log, tmpl: t, mux: http.NewServeMux(),
+		begins:  ratelimit.NewTiered(beginEvery, beginBurst, beginStart, 50000),
+		changes: ratelimit.New(changeEvery, changeBurst, 100000), asks: ratelimit.New(askEvery, askBurst, 100000)}
 	for _, o := range opts {
 		o(s)
 	}
@@ -447,8 +497,10 @@ func (s *Server) loginBegin(_ http.ResponseWriter, r *http.Request, body []byte)
 	by := auth.ClientAt(r.RemoteAddr)
 	if _, u, ok := s.session(r); ok {
 		by = auth.Client{UserID: u.ID}
-	}
-	if err := s.limitBegin(r); err != nil {
+		if err := limitUser(s.asks, u); err != nil {
+			return nil, err
+		}
+	} else if err := s.limitBegin(r); err != nil {
 		return nil, err
 	}
 	var in struct {
@@ -498,10 +550,7 @@ func (s *Server) requireSession(r *http.Request) (model.Session, model.User, err
 }
 
 func (s *Server) addKeyBegin(_ http.ResponseWriter, r *http.Request, _ []byte) (any, error) {
-	if err := s.limitBegin(r); err != nil {
-		return nil, err
-	}
-	sess, u, err := s.requireSession(r)
+	sess, u, err := s.asking(r)
 	if err != nil {
 		return nil, err
 	}
@@ -513,7 +562,7 @@ func (s *Server) addKeyBegin(_ http.ResponseWriter, r *http.Request, _ []byte) (
 }
 
 func (s *Server) addKeyFinish(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, _, err := s.requireSession(r)
+	sess, _, err := s.changing(r)
 	if err != nil {
 		return nil, err
 	}
@@ -533,7 +582,7 @@ func (s *Server) addKeyFinish(_ http.ResponseWriter, r *http.Request, body []byt
 }
 
 func (s *Server) renameKey(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, _, err := s.requireSession(r)
+	sess, _, err := s.changing(r)
 	if err != nil {
 		return nil, err
 	}
@@ -552,7 +601,7 @@ func (s *Server) renameKey(_ http.ResponseWriter, r *http.Request, body []byte) 
 }
 
 func (s *Server) reorderKeys(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, _, err := s.requireSession(r)
+	sess, _, err := s.changing(r)
 	if err != nil {
 		return nil, err
 	}
@@ -572,7 +621,7 @@ func (s *Server) reorderKeys(_ http.ResponseWriter, r *http.Request, body []byte
 // key being removed is the one this session signed in with, the session
 // ends and so does the cookie.
 func (s *Server) removeKey(w http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, _, err := s.requireSession(r)
+	sess, _, err := s.changing(r)
 	if err != nil {
 		return nil, err
 	}
@@ -596,6 +645,8 @@ func clearSessionCookie(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: "", Path: "/", MaxAge: -1, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 }
 
+// logout is the one session call without a limit: ending a session must
+// always work, and there is only one to end per sign-in.
 func (s *Server) logout(w http.ResponseWriter, r *http.Request, _ []byte) (any, error) {
 	if c, err := r.Cookie(SessionCookie); err == nil {
 		s.Auth.Logout(c.Value)
@@ -617,16 +668,15 @@ func (s *Server) devicePage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/?next="+url.QueryEscape("/device"), http.StatusSeeOther)
 		return
 	}
-	s.render(w, "device.html", pageData{Title: "Enroll a device", User: &u, Sunset: s.Auth.SunsetStatus(), Fingerprint: s.Coord.Fingerprint()}, http.StatusOK)
+	s.render(w, "device.html", pageData{Title: "Enroll a device", User: &u, Sunset: s.Auth.Countdown(), Fingerprint: s.Coord.Fingerprint()}, http.StatusOK)
 }
 
 // deviceLookup shows what a typed code would enroll, and whether the
-// request came from the browser's network.
+// request came from the browser's network. Lookup, approve and deny all
+// say whether a code exists, so each is limited per user: no guessing
+// codes (finding #86: approve and deny were not limited at all).
 func (s *Server) deviceLookup(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	if _, _, err := s.requireSession(r); err != nil {
-		return nil, err
-	}
-	if err := s.limitBegin(r); err != nil { // no guessing codes
+	if _, _, err := s.asking(r); err != nil {
 		return nil, err
 	}
 	var in struct {
@@ -652,7 +702,7 @@ func (s *Server) deviceLookup(_ http.ResponseWriter, r *http.Request, body []byt
 }
 
 func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, u, err := s.requireSession(r)
+	sess, u, err := s.changing(r)
 	if err != nil {
 		return nil, err
 	}
@@ -677,7 +727,7 @@ func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []by
 }
 
 func (s *Server) deviceDeny(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	if _, _, err := s.requireSession(r); err != nil {
+	if _, _, err := s.asking(r); err != nil {
 		return nil, err
 	}
 	var in struct {
@@ -704,13 +754,13 @@ func (s *Server) sshPage(w http.ResponseWriter, r *http.Request) {
 		s.render(w, "error.html", pageData{Title: "Approve SSH login", Error: "This SSH approval is unknown, expired, or not yours."}, http.StatusNotFound)
 		return
 	}
-	s.render(w, "ssh.html", pageData{Title: "Approve SSH login", User: &u, SSH: &info, Sunset: s.Auth.SunsetStatus()}, http.StatusOK)
+	s.render(w, "ssh.html", pageData{Title: "Approve SSH login", User: &u, SSH: &info, Sunset: s.Auth.Countdown()}, http.StatusOK)
 }
 
 // sshApproveBegin starts the key ceremony for one touch request: the
 // challenge it returns commits to that request (finding #51).
 func (s *Server) sshApproveBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, u, err := s.requireSession(r)
+	sess, u, err := s.asking(r)
 	if err != nil {
 		return nil, err
 	}
@@ -728,9 +778,10 @@ func (s *Server) sshApproveBegin(_ http.ResponseWriter, r *http.Request, body []
 }
 
 // sshApprove approves a touch request with the assertion made for it. A
-// session alone approves nothing, however fresh.
+// session alone approves nothing, however fresh. (The commit it makes is
+// counted where the assertion verifies: auth's limit on key uses.)
 func (s *Server) sshApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, u, err := s.requireSession(r)
+	sess, u, err := s.asking(r)
 	if err != nil {
 		return nil, err
 	}
@@ -779,6 +830,10 @@ func (s *Server) zpAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	if !plainPath(ret) {
 		ret = "/"
+	}
+	if err := limitUser(s.asks, u); err != nil { // each one is a signature
+		s.render(w, "error.html", pageData{Title: "Slow down", Error: err.Error()}, http.StatusTooManyRequests)
+		return
 	}
 	cb, tok, err := s.Coord.RouteAuthorization(sess, u, host, state)
 	if err != nil {

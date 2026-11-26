@@ -272,6 +272,55 @@ func TestOwnResolversRaced(t *testing.T) {
 	}
 }
 
+// A name under the mesh domain never reaches a resolver, whatever it is and
+// however it is asked: known or not, any type, over UDP or TCP, with the
+// resolvers answering, silent or paused.
+func TestMeshNamesAreNeverForwarded(t *testing.T) {
+	s := stub(t, fast)
+	fb, own := newResolver(t, "192.0.2.8"), newResolver(t, "192.0.2.53")
+	s.SetFallback([]netip.AddrPort{fb.addr})
+	s.SetUpstreams([]netip.AddrPort{own.addr})
+	names := []string{"db.core.mesh.test", "DB.Core.Mesh.Test.", "grafana.db.core.mesh.test", "nope.core.mesh.test",
+		"a.b.db.core.mesh.test", "core.mesh.test", "mesh.test", "hidden.vault.mesh.test"}
+	askAll := func() {
+		t.Helper()
+		for _, name := range names {
+			for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeNS, 16 /* TXT */, 255 /* ANY */} {
+				c, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(s.Addr()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.SetDeadline(time.Now().Add(3 * time.Second))
+				c.Write(dns.BuildQuery(7, name, typ))
+				buf := make([]byte, 1500)
+				if _, err := c.Read(buf); err != nil {
+					t.Fatalf("%s type %d: %v", name, typ, err)
+				}
+				c.Close()
+			}
+			if s.answer(dns.BuildQuery(8, name, dns.TypeA), true) == nil {
+				t.Fatalf("%s over TCP: no answer", name)
+			}
+		}
+	}
+	askAll()
+	fb.silent.Store(true)
+	if _, rc, _ := ask(t, s, "www.example.org"); rc != dns.RcodeSuccess { // pauses the fallback; the own resolver answers
+		t.Fatalf("outside name: rcode %d", rc)
+	}
+	askAll()
+	if n := fb.hits.Load() - fb.probes.Load(); n != 1 {
+		t.Fatalf("the fallback resolver got %d queries, want only the outside name", n)
+	}
+	if n := own.hits.Load(); n != 1 {
+		t.Fatalf("the system's own resolver got %d queries, want only the outside name", n)
+	}
+	// The names the map does have are answered all along.
+	if got, _, _ := ask(t, s, "db.core.mesh.test"); got != "10.96.0.7" {
+		t.Fatalf("known mesh name: %q", got)
+	}
+}
+
 // Failed closed, the short names the last map made resolvable are answered
 // NXDOMAIN, not forwarded to the system's resolvers (finding #111); mesh
 // names are never forwarded, closed or not.

@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package meshdns
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"runtime"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/dns"
+)
+
+// fast are limits that keep the timing tests short: resolvers get 400 ms,
+// the next is asked after 100 ms, and a pause lasts 300 ms.
+var fast = limits{queries: maxForwarding, tcpConns: maxConns, raceDelay: 100 * time.Millisecond,
+	fallbackTimeout: 400 * time.Millisecond, ownTimeout: 800 * time.Millisecond, fallbackPause: 300 * time.Millisecond}
+
+func stub(t *testing.T, l limits) *Server {
+	t.Helper()
+	s, err := listen(netip.MustParseAddrPort("127.0.0.1:0"), nil, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	s.Update(&api.NetMap{MeshDomain: "mesh.test", SearchDomains: []string{"core.mesh.test"},
+		DNS: []api.DNSRecord{{Name: "db.core.mesh.test", Addr: netip.MustParseAddr("10.96.0.7")}}})
+	return s
+}
+
+// resolver is an upstream whose behaviour a test can change as it goes.
+type resolver struct {
+	addr   netip.AddrPort
+	hits   atomic.Int64 // queries received (probes included)
+	probes atomic.Int64 // of those, questions for the root
+	silent atomic.Bool  // receive, never answer
+	delay  atomic.Int64 // answer after this long (ns)
+	bogus  atomic.Bool  // send a datagram with another id before the answer
+	rcode  atomic.Int64
+	answer string
+}
+
+func newResolver(t *testing.T, answer string) *resolver {
+	t.Helper()
+	c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	r := &resolver{addr: c.LocalAddr().(*net.UDPAddr).AddrPort(), answer: answer}
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, err := c.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			q, err := dns.ParseQuery(buf[:n])
+			if err != nil {
+				continue
+			}
+			r.hits.Add(1)
+			if q.Name == "" {
+				r.probes.Add(1)
+			}
+			if r.silent.Load() {
+				continue
+			}
+			reply := q.Reply(int(r.rcode.Load()), 60, nil)
+			if r.rcode.Load() == dns.RcodeSuccess {
+				reply = q.Reply(dns.RcodeSuccess, 60, []netip.Addr{netip.MustParseAddr(r.answer)})
+			}
+			go func() {
+				time.Sleep(time.Duration(r.delay.Load()))
+				if r.bogus.Load() {
+					other := append([]byte(nil), reply...)
+					other[0] ^= 0xff
+					other[len(other)-1] ^= 0xff // and another address
+					c.WriteToUDPAddrPort(other, from)
+				}
+				c.WriteToUDPAddrPort(reply, from)
+			}()
+		}
+	}()
+	return r
+}
+
+// ask sends one query and returns the answer's first address ("" if none),
+// its rcode and how long it took.
+func ask(t *testing.T, s *Server, name string) (string, int, time.Duration) {
+	t.Helper()
+	c, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(s.Addr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	start := time.Now()
+	c.Write(dns.BuildQuery(0x1234, name, dns.TypeA))
+	buf := make([]byte, 4096)
+	n, err := c.Read(buf)
+	if err != nil {
+		t.Fatalf("%s: no answer: %v", name, err)
+	}
+	took := time.Since(start)
+	rc, addrs, err := dns.ParseAnswers(buf[:n])
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	if len(addrs) == 0 {
+		return "", rc, took
+	}
+	return addrs[0].String(), rc, took
+}
+
+func waitUntil(t *testing.T, what string, f func() bool) {
+	t.Helper()
+	for range 400 {
+		if f() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// Four fallbacks that never answer (a network that drops queries to public
+// resolvers): they are raced, not each given its whole timeout in turn, and
+// after that no client waits for them again, not after the pause either.
+// The stub probes them itself and uses them again once they answer (P9).
+func TestSilentFallbacksAreRacedThenProbed(t *testing.T) {
+	s := stub(t, fast)
+	var fb []*resolver
+	var addrs []netip.AddrPort
+	for range 4 {
+		r := newResolver(t, "192.0.2.8")
+		r.silent.Store(true)
+		fb, addrs = append(fb, r), append(addrs, r.addr)
+	}
+	own := newResolver(t, "192.0.2.53")
+	s.SetFallback(addrs)
+	s.SetUpstreams([]netip.AddrPort{own.addr})
+
+	// The first lookup: all four asked within three delays, then the
+	// system's own. In sequence it took four timeouts.
+	got, _, took := ask(t, s, "www.example.org")
+	raced := 3*fast.raceDelay + fast.fallbackTimeout
+	if got != "192.0.2.53" || took < fast.fallbackTimeout || took > raced+250*time.Millisecond {
+		t.Fatalf("first lookup: %q after %v (raced: about %v; in sequence: %v)", got, took, raced, 4*fast.fallbackTimeout)
+	}
+	for i, r := range fb {
+		if r.hits.Load() == 0 {
+			t.Fatalf("fallback %d was never asked", i)
+		}
+	}
+	// Right after: straight to the system's own.
+	if got, _, took := ask(t, s, "www.example.net"); got != "192.0.2.53" || took > fast.raceDelay {
+		t.Fatalf("second lookup: %q after %v", got, took)
+	}
+	// Each silent resolver got a probe of the stub's own, not a client's query.
+	waitUntil(t, "the probes", func() bool { return fb[0].probes.Load() >= 1 && fb[3].probes.Load() >= 1 })
+
+	// The pause is over and they are still silent: the client doesn't wait
+	// to find that out (it used to: every 30 s a lookup took 6 s again).
+	time.Sleep(fast.fallbackPause + fast.fallbackTimeout + 100*time.Millisecond)
+	before := fb[0].hits.Load() - fb[0].probes.Load()
+	for i := range 3 {
+		if got, _, took := ask(t, s, "www.example.com"); got != "192.0.2.53" || took > fast.raceDelay {
+			t.Fatalf("lookup %d after the pause: %q after %v", i, got, took)
+		}
+	}
+	if after := fb[0].hits.Load() - fb[0].probes.Load(); after != before {
+		t.Fatalf("a client's query went to a resolver that hasn't answered since it was paused (%d more)", after-before)
+	}
+	waitUntil(t, "a second probe", func() bool { return fb[0].probes.Load() >= 2 })
+
+	// They answer again: a probe finds out, and lookups return to them.
+	for _, r := range fb {
+		r.silent.Store(false)
+	}
+	waitUntil(t, "the fallbacks to be used again", func() bool {
+		got, _, _ := ask(t, s, "www.example.com")
+		return got == "192.0.2.8"
+	})
+}
+
+// One fallback is down, the next is fine: the second answers after one
+// delay, and once that has happened twice the first is left out, so
+// lookups stop paying the delay.
+func TestSlowFallbackIsLeftOut(t *testing.T) {
+	s := stub(t, fast)
+	down, up := newResolver(t, "192.0.2.8"), newResolver(t, "192.0.2.1")
+	down.silent.Store(true)
+	s.SetFallback([]netip.AddrPort{down.addr, up.addr})
+	for i := range strikeOut {
+		got, _, took := ask(t, s, "www.example.org")
+		if got != "192.0.2.1" || took < fast.raceDelay || took > fast.raceDelay+200*time.Millisecond {
+			t.Fatalf("lookup %d: %q after %v, want the second resolver after about %v", i, got, took, fast.raceDelay)
+		}
+	}
+	asked := down.hits.Load()
+	got, _, took := ask(t, s, "www.example.org")
+	if got != "192.0.2.1" || took >= fast.raceDelay {
+		t.Fatalf("after %d slow answers: %q after %v, want the second resolver at once", strikeOut, got, took)
+	}
+	if down.hits.Load() != asked {
+		t.Fatal("the resolver that was left out was asked a client's query")
+	}
+	// A resolver that is only slow now and then is not left out: one
+	// answer clears its count.
+	s2 := stub(t, fast)
+	slowish, other := newResolver(t, "192.0.2.8"), newResolver(t, "192.0.2.1")
+	s2.SetFallback([]netip.AddrPort{slowish.addr, other.addr})
+	for range 3 {
+		slowish.delay.Store(int64(2 * fast.raceDelay))
+		if got, _, _ := ask(t, s2, "www.example.org"); got != "192.0.2.1" {
+			t.Fatalf("slow first resolver: %q", got)
+		}
+		slowish.delay.Store(0)
+		time.Sleep(3 * fast.raceDelay) // its late answer is not waited for
+		if got, _, took := ask(t, s2, "www.example.org"); got != "192.0.2.8" || took >= fast.raceDelay {
+			t.Fatalf("the first resolver, quick again: %q after %v", got, took)
+		}
+	}
+}
+
+// A datagram with another id from the resolver's address is not its
+// answer and not its failure: the stub keeps reading, and the real answer
+// that follows is used (finding #126). The next resolver is not needed.
+func TestOtherIDIsNotTheAnswer(t *testing.T) {
+	s := stub(t, fast)
+	first, second := newResolver(t, "192.0.2.8"), newResolver(t, "192.0.2.1")
+	first.bogus.Store(true)
+	s.SetFallback([]netip.AddrPort{first.addr, second.addr})
+	for range 5 {
+		if got, rc, _ := ask(t, s, "www.example.org"); got != "192.0.2.8" || rc != dns.RcodeSuccess {
+			t.Fatalf("answer %q rcode %d, want the first resolver's real answer", got, rc)
+		}
+	}
+	if n := second.hits.Load(); n != 0 {
+		t.Fatalf("the second resolver was asked %d times: the first was given up on a stray datagram", n)
+	}
+}
+
+// The system's own resolvers are raced too, and stay in use even when none
+// of them has been answering: there is nothing after them.
+func TestOwnResolversRaced(t *testing.T) {
+	s := stub(t, fast)
+	down, up := newResolver(t, "192.0.2.52"), newResolver(t, "192.0.2.53")
+	down.silent.Store(true)
+	s.SetUpstreams([]netip.AddrPort{down.addr, up.addr})
+	if got, _, took := ask(t, s, "printer.lan"); got != "192.0.2.53" || took > fast.raceDelay+200*time.Millisecond {
+		t.Fatalf("second own resolver: %q after %v", got, took)
+	}
+	// Both silent: SERVFAIL, and the next query still asks them.
+	up.silent.Store(true)
+	if _, rc, _ := ask(t, s, "printer.lan"); rc != dns.RcodeServFail {
+		t.Fatalf("no resolver answers: rcode %d", rc)
+	}
+	before := up.hits.Load() - up.probes.Load()
+	up.silent.Store(false)
+	down.silent.Store(false)
+	if got, rc, _ := ask(t, s, "printer.lan"); rc != dns.RcodeSuccess || got == "" {
+		t.Fatalf("own resolvers back: %q rcode %d", got, rc)
+	}
+	if up.hits.Load()-up.probes.Load() == before && down.hits.Load() == 0 {
+		t.Fatal("paused own resolvers were not asked although there is no other")
+	}
+}
+
+// Failed closed, the short names the last map made resolvable are answered
+// NXDOMAIN, not forwarded to the system's resolvers (finding #111); mesh
+// names are never forwarded, closed or not.
+func TestClosedNames(t *testing.T) {
+	s := stub(t, fast)
+	own := newResolver(t, "192.0.2.66") // whoever answers on the local network
+	fb := newResolver(t, "192.0.2.8")
+	s.SetUpstreams([]netip.AddrPort{own.addr})
+	s.SetFallback([]netip.AddrPort{fb.addr})
+
+	m := &api.NetMap{MeshDomain: "mesh.test", SearchDomains: []string{"core.mesh.test", "Cloud.Mesh.Test."},
+		DNS: []api.DNSRecord{
+			{Name: "db.core.mesh.test", Addr: netip.MustParseAddr("10.96.0.7")},
+			{Name: "DB.core.mesh.test", Addr: netip.MustParseAddr("fd7a::7")},
+			{Name: "web.cloud.mesh.test", Addr: netip.MustParseAddr("10.97.0.3")},
+			{Name: "grafana.web.cloud.mesh.test", Addr: netip.MustParseAddr("10.97.0.3")}, // two labels under a zone
+			{Name: "edge1.edge.mesh.test", Addr: netip.MustParseAddr("10.98.0.2")},        // not a search domain
+			{Name: "ad.example.net", Addr: netip.MustParseAddr("0.0.0.0")},                // an override
+		}}
+	short := ShortNames(m)
+	if len(short) != 2 || short[0] != "db" || short[1] != "web" {
+		t.Fatalf("short names %q", short)
+	}
+
+	// The node fails closed: the mesh domain stays, its names go.
+	closed := *m
+	closed.DNS = nil
+	s.Update(&closed)
+	s.SetClosedNames(short)
+	for _, name := range []string{"db", "DB.", "web"} {
+		if got, rc, _ := ask(t, s, name); rc != dns.RcodeNXDomain || got != "" {
+			t.Fatalf("%s while failed closed: %q rcode %d, want NXDOMAIN", name, got, rc)
+		}
+	}
+	if got, rc, _ := ask(t, s, "db.core.mesh.test"); rc != dns.RcodeNXDomain || got != "" {
+		t.Fatalf("a mesh name while failed closed: %q rcode %d", got, rc)
+	}
+	if own.hits.Load() != 0 || fb.hits.Load() != 0 {
+		t.Fatalf("mesh names reached resolvers while failed closed (own %d, fallback %d)", own.hits.Load(), fb.hits.Load())
+	}
+	// Other single labels are the local network's, as before.
+	if got, _, _ := ask(t, s, "printer"); got != "192.0.2.66" {
+		t.Fatalf("another short name: %q", got)
+	}
+
+	// A live map again: the names resolve in the mesh, and the bare name is
+	// the local network's business once more.
+	s.Update(m)
+	s.SetClosedNames(nil)
+	if got, _, _ := ask(t, s, "db.core.mesh.test"); got != "10.96.0.7" {
+		t.Fatalf("mesh name with a live map: %q", got)
+	}
+	if got, _, _ := ask(t, s, "db"); got != "192.0.2.66" {
+		t.Fatalf("short name with a live map: %q", got)
+	}
+	// Only single labels can be closed: nothing else is taken from the resolvers.
+	s.SetClosedNames([]string{"www.example.org", "", "."})
+	if got, _, _ := ask(t, s, "www.example.org"); got != "192.0.2.8" {
+		t.Fatalf("a full name was closed: %q", got)
+	}
+}
+
+// The stub listens on TCP as well as UDP or not at all (finding #64): with
+// the TCP port in someone else's hands it would answer UDP only, and
+// clients that retry over TCP would be asking whoever holds the port.
+func TestListenNeedsTCP(t *testing.T) {
+	squatter, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer squatter.Close()
+	addr := squatter.Addr().(*net.TCPAddr).AddrPort()
+	if s, err := Listen(addr, nil); err == nil {
+		s.Close()
+		t.Fatalf("listening on %v although its TCP port is taken", addr)
+	}
+	// And the UDP port was not kept.
+	u, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		t.Fatalf("the UDP port was left bound: %v", err)
+	}
+	u.Close()
+
+	// A second address that can't be had on TCP is refused; the first works on.
+	s := stub(t, fast)
+	if err := s.AddListener(addr); err == nil {
+		t.Fatal("AddListener took an address whose TCP port is taken")
+	}
+	if s.Listening(addr) {
+		t.Fatal("the refused address counts as listening")
+	}
+	if got, _, _ := ask(t, s, "db.core.mesh.test"); got != "10.96.0.7" {
+		t.Fatalf("after a refused listener: %q", got)
+	}
+	// Both protocols answer on every address it did take.
+	other, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	free := other.LocalAddr().(*net.UDPAddr).AddrPort()
+	other.Close()
+	if err := s.AddListener(free); err != nil {
+		t.Skipf("port %v was taken meanwhile: %v", free, err)
+	}
+	c, err := net.Dial("tcp", free.String())
+	if err != nil {
+		t.Fatalf("no TCP on the second address: %v", err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	writeTCPMessage(c, dns.BuildQuery(5, "db.core.mesh.test", dns.TypeA))
+	r, err := readTCPMessage(c)
+	if _, a, perr := dns.ParseAnswers(r); err != nil || perr != nil || len(a) != 1 {
+		t.Fatalf("TCP answer on the second address: %v %v %v", a, err, perr)
+	}
+}
+
+// Local clients can't make the stub hold more than a fixed number of
+// forwarded queries and TCP connections (finding #64). Names it answers
+// itself are not affected.
+func TestForwardingIsBounded(t *testing.T) {
+	l := fast
+	l.queries, l.tcpConns, l.ownTimeout = 3, 2, 700*time.Millisecond
+	s := stub(t, l)
+	slow := newResolver(t, "192.0.2.53")
+	slow.silent.Store(true)
+	s.SetUpstreams([]netip.AddrPort{slow.addr})
+
+	c, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(s.Addr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for i := range 20 {
+		c.Write(dns.BuildQuery(uint16(100+i), "printer.lan", dns.TypeA))
+	}
+	waitUntil(t, "the flood to be read", func() bool { return s.dropped.Load() >= 17 })
+	if n := len(s.forwarding); n != 3 {
+		t.Fatalf("%d forwarded queries in progress, want the limit of 3", n)
+	}
+	if n := slow.hits.Load(); n > 3 {
+		t.Fatalf("%d queries reached the resolver, want at most 3", n)
+	}
+	// Mesh names are answered meanwhile.
+	if got, _, took := ask(t, s, "db.core.mesh.test"); got != "10.96.0.7" || took > 200*time.Millisecond {
+		t.Fatalf("mesh name during a flood: %q after %v", got, took)
+	}
+	// When the slow ones are done there is room again.
+	slow.silent.Store(false)
+	waitUntil(t, "the slots to free up", func() bool { return len(s.forwarding) == 0 })
+	if got, _, _ := ask(t, s, "printer.lan"); got != "192.0.2.53" {
+		t.Fatalf("after the flood: %q", got)
+	}
+
+	// TCP: two connections may be open; a third is closed at once.
+	dial := func() net.Conn {
+		t.Helper()
+		c, err := net.Dial("tcp", s.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		c.SetDeadline(time.Now().Add(3 * time.Second))
+		return c
+	}
+	works := func(c net.Conn) bool {
+		if writeTCPMessage(c, dns.BuildQuery(9, "db.core.mesh.test", dns.TypeA)) != nil {
+			return false
+		}
+		_, err := readTCPMessage(c)
+		return err == nil
+	}
+	a, b := dial(), dial()
+	if !works(a) || !works(b) {
+		t.Fatal("the first two connections don't work")
+	}
+	if third := dial(); works(third) {
+		t.Fatal("a third connection was served")
+	}
+	a.Close()
+	waitUntil(t, "a connection slot", func() bool { return len(s.conns) < 2 })
+	if !works(dial()) {
+		t.Fatal("no room after a connection closed")
+	}
+}
+
+// Reading a resolver's answer takes a pooled buffer, not a new 64 KiB one
+// per query (P9).
+func TestExchangePoolsBuffers(t *testing.T) {
+	up := newResolver(t, "192.0.2.8")
+	query := dns.BuildQuery(7, "www.example.org", dns.TypeA)
+	for range 20 { // warm the pool
+		if exchange(context.Background(), query, up.addr, time.Second, false) == nil {
+			t.Fatal("no answer")
+		}
+	}
+	const n = 200
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range n {
+		if exchange(context.Background(), query, up.addr, time.Second, false) == nil {
+			t.Fatal("no answer")
+		}
+	}
+	runtime.ReadMemStats(&after)
+	// A few hundred bytes each normally. Under the race detector sync.Pool
+	// drops a quarter of what is put back, which makes it about 16 KiB.
+	if per := (after.TotalAlloc - before.TotalAlloc) / n; per > 40<<10 {
+		t.Fatalf("%d bytes allocated per forwarded query (the resolver's side included); a 64 KiB buffer each?", per)
+	}
+}

@@ -30,6 +30,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/team-mirae/subspace/client/oshook"
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/sshcert"
 )
@@ -90,6 +91,7 @@ type Manager struct {
 	Systemd bool
 
 	mu        sync.Mutex
+	wanted    bool // the last Reconcile wanted sshd running
 	started   bool // we started sshd and haven't stopped it
 	proc      *os.Process
 	exited    chan struct{}
@@ -105,7 +107,22 @@ type Manager struct {
 	lastErr   string
 	failures  int
 	nextTry   time.Time
+
+	// The transient unit's state as systemctl last gave it, and when: it is
+	// asked at most every unitPoll (unitActiveLocked). leftover: a unit an
+	// earlier daemon process may have left has been looked for.
+	unitUp   bool
+	unitAt   time.Time
+	leftover bool
+
+	exitOnce sync.Once
+	exitCh   chan struct{} // Exited
 }
+
+// unitPoll is how often systemd is asked whether the transient unit still
+// runs. Every Port, Info and Reconcile used to ask (systemctl is-active),
+// four processes a minute for a daemon with nothing to do.
+const unitPoll = 45 * time.Second
 
 // Port returns the port sshd is listening on, or 0 if it isn't running.
 func (m *Manager) Port() uint16 {
@@ -115,6 +132,52 @@ func (m *Manager) Port() uint16 {
 		return m.port
 	}
 	return 0
+}
+
+// Exited delivers a value when sshd has exited on its own (not when the
+// manager stopped it): the moment to call Reconcile, which restarts it
+// after a backoff. Together with Next the daemon needs no ticker to keep
+// sshd running. As a systemd unit sshd's exit isn't reported; Next then
+// names the time of the next look at the unit instead.
+func (m *Manager) Exited() <-chan struct{} { return m.exitChan() }
+
+func (m *Manager) exitChan() chan struct{} {
+	m.exitOnce.Do(func() { m.exitCh = make(chan struct{}, 1) })
+	return m.exitCh
+}
+
+// Next returns when Reconcile should be called again if nothing changes
+// before (the node setting, the map, an exit): the retry after a failure,
+// the renewal of the host certificate, the next look at the systemd unit,
+// or another look for an sshd binary. The zero time: not until something
+// changes. It is never more than a little in the past, and a caller that
+// sleeps until then and reconciles does what the minute ticker did.
+func (m *Manager) Next() time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.wanted {
+		return time.Time{}
+	}
+	now := time.Now()
+	switch {
+	case m.nextTry.After(now):
+		return m.nextTry // Reconcile does nothing before the backoff is over
+	case m.state == "unavailable":
+		return now.Add(5 * time.Minute)
+	case !m.started:
+		return now.Add(time.Minute) // wanted, not running, no retry set: soon
+	}
+	// Running: the certificate's renewal, but not sooner than a minute from
+	// now, so that one which is always due (a coordinator issuing short
+	// ones) can't make the caller spin.
+	next := m.certUntil.Add(-renewBefore)
+	if soon := now.Add(time.Minute); next.Before(soon) {
+		next = soon
+	}
+	if look := m.unitAt.Add(unitPoll); m.Systemd && look.Before(next) {
+		next = look
+	}
+	return next
 }
 
 // Info returns the current state.
@@ -143,7 +206,7 @@ func (m *Manager) runningLocked() bool {
 		return false
 	}
 	if m.Systemd {
-		return unitActive()
+		return m.unitActiveLocked()
 	}
 	if m.proc == nil {
 		return false
@@ -164,7 +227,8 @@ func (m *Manager) Reconcile(ctx context.Context, w Want) {
 	if ctx.Err() != nil {
 		return
 	}
-	if !w.On || !w.Addr.IsValid() {
+	m.wanted = w.On && w.Addr.IsValid()
+	if !m.wanted {
 		m.stopLocked()
 		m.state, m.lastErr, m.failures = "off", "", 0
 		return
@@ -214,11 +278,13 @@ func (m *Manager) Stop() {
 
 func (m *Manager) stopLocked() {
 	if m.Systemd {
-		// Also a unit left running by a previous daemon process.
-		if m.started || unitActive() {
-			exec.Command(systemctlBin(), "stop", Unit).Run()
+		// Also a unit left running by a previous daemon process, which is
+		// looked for once: nobody else starts this unit.
+		if m.started || !m.leftover && unitActive() {
+			exec.Command(tool("systemctl"), "stop", Unit).Run()
 		}
-		m.started = false
+		m.started, m.leftover = false, true
+		m.unitUp, m.unitAt = false, time.Now()
 		return
 	}
 	m.started = false
@@ -338,10 +404,15 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 	}()
 	go func() {
 		err := cmd.Wait()
-		if !m.stopping.Load() {
+		stopping := m.stopping.Load()
+		close(exited) // first: stopLocked may be waiting for it with mu held
+		if !stopping {
 			m.Log.Warn("managed sshd exited", "err", err)
+			select {
+			case m.exitChan() <- struct{}{}:
+			default:
+			}
 		}
-		close(exited)
 	}()
 	m.failures = 0
 	m.Log.Info("managed sshd listening", "addr", netip.AddrPortFrom(w.Addr, port).String(), "cert_until", m.certUntil)
@@ -352,26 +423,33 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 // log is `journalctl -u subspace-sshd`.
 const Unit = "subspace-sshd"
 
-func systemctlBin() string {
-	if p, err := exec.LookPath("systemctl"); err == nil {
-		return p
-	}
-	return "/usr/bin/systemctl"
-}
+// tool returns the path of a systemd tool: in a system directory, not
+// looked up in PATH (oshook.SystemTool; tests replace it).
+var tool = oshook.SystemTool
 
 func unitActive() bool {
-	return exec.Command(systemctlBin(), "is-active", "--quiet", Unit).Run() == nil
+	return exec.Command(tool("systemctl"), "is-active", "--quiet", Unit).Run() == nil
+}
+
+// unitActiveLocked is unitActive, asked of systemd at most every unitPoll.
+// A unit that died is noticed that much later; starting and stopping it
+// here set the answer at once. m.mu is held.
+func (m *Manager) unitActiveLocked() bool {
+	if m.unitAt.IsZero() || time.Since(m.unitAt) >= unitPoll {
+		m.unitUp, m.unitAt = unitActive(), time.Now()
+	}
+	return m.unitUp
 }
 
 // startUnitLocked runs sshd as a transient unit, outside the daemon
 // service's sandbox. KillMode=process: stopping it (restart, update,
 // quarantine) stops new logins but leaves established sessions alone.
 func (m *Manager) startUnitLocked(w Want, port uint16) error {
-	run, err := exec.LookPath("systemd-run")
-	if err != nil {
+	run := tool("systemd-run")
+	if !fileExists(run) {
 		return errors.New("systemd-run not found")
 	}
-	exec.Command(systemctlBin(), "reset-failed", Unit).Run()
+	exec.Command(tool("systemctl"), "reset-failed", Unit).Run()
 	out, err := exec.Command(run, "--unit="+Unit, "--description=subspace mesh sshd", "--collect", "--quiet",
 		"--property=KillMode=process", "--property=Restart=no",
 		m.bin, "-D", "-e", "-f", m.path("sshd_config")).CombinedOutput()
@@ -379,10 +457,13 @@ func (m *Manager) startUnitLocked(w Want, port uint16) error {
 		return fmt.Errorf("systemd-run: %s", strings.TrimSpace(string(out)))
 	}
 	m.addr, m.port, m.started = w.Addr, port, true
-	for i := 0; i < 10 && !unitActive(); i++ {
+	up := unitActive()
+	for i := 0; i < 10 && !up; i++ {
 		time.Sleep(100 * time.Millisecond)
+		up = unitActive()
 	}
-	if !unitActive() {
+	m.unitUp, m.unitAt = up, time.Now()
+	if !up {
 		m.started = false
 		return fmt.Errorf("sshd exited at once (journalctl -u %s)", Unit)
 	}

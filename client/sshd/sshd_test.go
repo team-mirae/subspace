@@ -310,7 +310,15 @@ stop) [ -f `+pid+` ] && kill $(cat `+pid+`) 2>/dev/null; rm -f `+pid+`; exit 0;;
 *) exit 0;;
 esac
 `)
-	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	// The tools are run by their path in a system directory, not found
+	// through PATH: here that directory is bin.
+	oldTool := tool
+	tool = func(name string) string { return filepath.Join(bin, name) }
+	t.Cleanup(func() { tool = oldTool })
+	asked := func() int {
+		b, _ := os.ReadFile(calls)
+		return strings.Count(string(b), "systemctl is-active")
+	}
 
 	m := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Systemd: true,
 		HostCert: func(_ context.Context, pub string) (*api.SSHHostResponse, error) {
@@ -325,14 +333,65 @@ esac
 	if !strings.Contains(string(b), "systemd-run --unit=subspace-sshd") || !strings.Contains(string(b), "--property=KillMode=process") || !strings.Contains(string(b), " -D -e -f ") {
 		t.Fatalf("systemd-run call:\n%s", b)
 	}
-	// A unit that dies is noticed and restarted after the backoff.
-	exec.Command(filepath.Join(bin, "systemctl"), "stop").Run()
-	if m.Port() != 0 {
-		t.Fatal("dead unit still reported running")
+
+	// A minute in the daemon's life: the port for two syncs and the ssh
+	// loop, a status, a reconcile. systemd is not asked again for any of it
+	// (it was asked every time: four processes a minute).
+	before := asked()
+	for range 5 {
+		if m.Port() == 0 || m.Info().State != "running" {
+			t.Fatal("not running")
+		}
+		m.Reconcile(context.Background(), want)
 	}
+	if n := asked() - before; n != 0 {
+		t.Fatalf("systemctl is-active ran %d times within one poll interval", n)
+	}
+	if next := time.Until(m.Next()); next <= 0 || next > unitPoll {
+		t.Fatalf("next look at the unit in %v, want within %v", next, unitPoll)
+	}
+
+	// A unit that dies is noticed at the next look and restarted after the
+	// backoff.
+	exec.Command(filepath.Join(bin, "systemctl"), "stop").Run()
+	m.mu.Lock()
+	m.unitAt = time.Now().Add(-unitPoll)
+	m.mu.Unlock()
+	if m.Port() != 0 {
+		t.Fatal("dead unit still reported running after the poll interval")
+	}
+	if n := asked() - before; n != 1 {
+		t.Fatalf("systemctl is-active ran %d times for one look", n)
+	}
+	m.Reconcile(context.Background(), want)
+	if in := m.Info(); in.State == "running" || in.Port != 0 {
+		t.Fatalf("restarted without a backoff: %+v", in)
+	}
+	if next := time.Until(m.Next()); next <= 0 || next > backoff(1) {
+		t.Fatalf("retry in %v, want within %v", next, backoff(1))
+	}
+	m.mu.Lock()
+	m.nextTry = time.Time{}
+	m.mu.Unlock()
+	m.Reconcile(context.Background(), want)
+	if in := m.Info(); in.State != "running" {
+		t.Fatalf("not restarted after the backoff: %+v", in)
+	}
+
 	m.Reconcile(context.Background(), Want{On: false})
 	if unitActive() {
 		t.Fatal("unit left running after off")
+	}
+	if !m.Next().IsZero() {
+		t.Fatal("something is due although sshd is not wanted")
+	}
+	// Off stays quiet: systemd is not asked on every reconcile.
+	before = asked()
+	for range 5 {
+		m.Reconcile(context.Background(), Want{On: false})
+	}
+	if n := asked() - before; n != 0 {
+		t.Fatalf("systemctl is-active ran %d times while sshd is off", n)
 	}
 	// A daemon restart finds a unit left behind and replaces it.
 	m.Reconcile(context.Background(), want)
@@ -341,7 +400,88 @@ esac
 	if in := m2.Info(); in.State != "running" {
 		t.Fatalf("restart over a leftover unit: %+v", in)
 	}
+	if b, _ := os.ReadFile(calls); strings.Count(string(b), "systemctl stop") < 2 {
+		t.Fatalf("the leftover unit was not stopped first:\n%s", b)
+	}
 	m2.Stop()
+}
+
+// The daemon needs no ticker to keep sshd running: an exit is announced,
+// and Next says when else to look (a retry, the certificate's renewal).
+func TestManagerExitedAndNext(t *testing.T) {
+	fakeSSHD(t)
+	m := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		HostCert: func(_ context.Context, pub string) (*api.SSHHostResponse, error) {
+			return hostCert(t, pub, time.Now().Add(30*24*time.Hour)), nil
+		}}
+	ctx := context.Background()
+	want := Want{On: true, Addr: loopback, Tranche: "core"}
+	if !m.Next().IsZero() {
+		t.Fatal("something is due before the first reconcile")
+	}
+	m.Reconcile(ctx, want)
+	if m.Info().State != "running" {
+		t.Fatalf("not running: %+v", m.Info())
+	}
+	// Running: the next thing is the certificate's renewal, 7 days before
+	// it runs out.
+	if next := time.Until(m.Next()); next < 22*24*time.Hour || next > 23*24*time.Hour {
+		t.Fatalf("next reconcile in %v, want at the renewal in about 23 days", next)
+	}
+	select {
+	case <-m.Exited():
+		t.Fatal("an exit was announced while sshd runs")
+	default:
+	}
+	// sshd dies: announced at once.
+	m.mu.Lock()
+	m.proc.Kill()
+	m.mu.Unlock()
+	select {
+	case <-m.Exited():
+	case <-time.After(5 * time.Second):
+		t.Fatal("sshd's exit was not announced")
+	}
+	m.Reconcile(ctx, want) // notes the failure and backs off
+	if next := time.Until(m.Next()); next <= 0 || next > backoff(1) {
+		t.Fatalf("retry in %v, want within %v", next, backoff(1))
+	}
+	m.mu.Lock()
+	m.nextTry = time.Time{}
+	m.mu.Unlock()
+	m.Reconcile(ctx, want)
+	if m.Info().State != "running" {
+		t.Fatalf("not restarted: %+v", m.Info())
+	}
+	// Stopping it on purpose is not an exit to react to.
+	m.Reconcile(ctx, Want{On: false, Addr: loopback})
+	select {
+	case <-m.Exited():
+		t.Fatal("a stop was announced as an exit")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if !m.Next().IsZero() {
+		t.Fatal("something is due although sshd is off")
+	}
+	// A certificate that is always due doesn't make the caller spin.
+	short := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: m.Log,
+		HostCert: func(_ context.Context, pub string) (*api.SSHHostResponse, error) {
+			return hostCert(t, pub, time.Now().Add(24*time.Hour)), nil
+		}}
+	short.Reconcile(ctx, want)
+	if next := time.Until(short.Next()); next < 50*time.Second {
+		t.Fatalf("next reconcile in %v for a certificate that is already due", next)
+	}
+	short.Stop()
+	// No sshd binary: look again now and then.
+	old := binaries
+	binaries = []string{filepath.Join(t.TempDir(), "missing")}
+	defer func() { binaries = old }()
+	none := &Manager{Dir: t.TempDir(), Log: m.Log}
+	none.Reconcile(ctx, want)
+	if next := time.Until(none.Next()); next < time.Minute || next > 5*time.Minute {
+		t.Fatalf("without an sshd binary the next look is in %v", next)
+	}
 }
 
 // Stopping sshd must not wait for its sessions: each session process

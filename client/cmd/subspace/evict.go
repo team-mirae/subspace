@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -81,35 +82,88 @@ func cmdEvictSSH(args []string) error {
 	}
 	// Our own session (evict-ssh run over mesh ssh) goes last.
 	mine := ancestors(os.Getpid())
-	var own []int
-	for _, pid := range pids {
-		if mine[pid] {
-			own = append(own, pid)
-			continue
-		}
-		signalPID(pid, syscall.SIGTERM)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for _, pid := range pids {
-		if mine[pid] {
-			continue
-		}
-		for time.Now().Before(deadline) && signalPID(pid, syscall.Signal(0)) == nil {
-			time.Sleep(50 * time.Millisecond)
-		}
-		if signalPID(pid, syscall.Signal(0)) == nil {
-			signalPID(pid, syscall.SIGKILL)
+	var others, own []pinned
+	for _, p := range pin(pids) {
+		if mine[p.pid] {
+			own = append(own, p)
+		} else {
+			others = append(others, p)
 		}
 	}
+	terminate(others, 2*time.Second)
 	fmt.Printf("ended %d session(s); new logins are still accepted (subspace ssh server off refuses them)\n", len(seen))
 	if len(own) > 0 {
 		fmt.Println("ending this session too")
 		os.Stdout.Sync()
-		for _, pid := range own {
-			signalPID(pid, syscall.SIGTERM)
+		for _, p := range own {
+			p.signal(syscall.SIGTERM)
 		}
 	}
 	return nil
+}
+
+// pinned is a process to signal, held to the process it was when it was
+// found: its pid together with when it started and what it runs
+// (procIdentity). A pid alone names whatever process has it now. An sshd
+// that exits after SIGTERM frees its pid, and within the two seconds
+// before SIGKILL, or the minute an update takes before it ends its own
+// session, another process can have been given it (finding #89).
+type pinned struct {
+	pid      int
+	identity string
+}
+
+// What pinned uses (tests replace them).
+var (
+	identityOf = procIdentity
+	sendSignal = func(pid int, sig syscall.Signal) error {
+		p, err := os.FindProcess(pid)
+		if err != nil {
+			return err
+		}
+		return p.Signal(sig)
+	}
+)
+
+// pin holds each pid to its process. Pids that are gone already, or that
+// no longer belong to an sshd (the pid was reused between listing the
+// sessions and now), are left out.
+func pin(pids []int) []pinned {
+	var out []pinned
+	for _, pid := range pids {
+		if id, err := identityOf(pid); err == nil && strings.Contains(id, "sshd") {
+			out = append(out, pinned{pid, id})
+		}
+	}
+	return out
+}
+
+// same reports whether the pid still belongs to the pinned process.
+func (p pinned) same() bool {
+	id, err := identityOf(p.pid)
+	return err == nil && id == p.identity
+}
+
+// signal sends sig to the process if it is still the one that was pinned.
+func (p pinned) signal(sig syscall.Signal) bool {
+	return p.same() && sendSignal(p.pid, sig) == nil
+}
+
+// terminate asks the processes to end (SIGTERM) and kills (SIGKILL) those
+// that are still there, and still themselves, after grace.
+func terminate(procs []pinned, grace time.Duration) {
+	for _, p := range procs {
+		p.signal(syscall.SIGTERM)
+	}
+	deadline := time.Now().Add(grace)
+	for _, p := range procs {
+		// Waiting only asks whether the pid is in use; whose it is matters
+		// when it is about to be killed.
+		for time.Now().Before(deadline) && sendSignal(p.pid, syscall.Signal(0)) == nil {
+			time.Sleep(50 * time.Millisecond)
+		}
+		p.signal(syscall.SIGKILL)
+	}
 }
 
 // meshAddrs returns the node's own mesh addresses.
@@ -125,8 +179,9 @@ func meshAddrs(st daemon.Status) []netip.Addr {
 
 // ownMeshSSH returns the sshd processes of the SSH session this command
 // runs in, if that session came in over the mesh (none otherwise, or when
-// it can't be told).
-func ownMeshSSH(st daemon.Status) []int {
+// it can't be told), pinned: they are signalled later, after the daemon's
+// restart.
+func ownMeshSSH(st daemon.Status) []pinned {
 	mesh := meshAddrs(st)
 	if len(mesh) == 0 {
 		return nil
@@ -135,7 +190,7 @@ func ownMeshSSH(st daemon.Status) []int {
 	if err != nil {
 		return nil
 	}
-	return ownSessions(meshSessions(socks, mesh, st.SSHServer.Port), ancestors(os.Getpid()))
+	return pin(ownSessions(meshSessions(socks, mesh, st.SSHServer.Port), ancestors(os.Getpid())))
 }
 
 // ownSessions picks the processes of sessions that are among mine.
@@ -149,16 +204,16 @@ func ownSessions(sessions []sockInfo, mine map[int]bool) []int {
 	return out
 }
 
-// endOwnSSH ends the SSH session this command runs in (pids from
+// endOwnSSH ends the SSH session this command runs in (processes from
 // ownMeshSSH), after giving sshd a moment to send what was printed.
-func endOwnSSH(pids []int, why string) {
-	if len(pids) == 0 {
+func endOwnSSH(procs []pinned, why string) {
+	if len(procs) == 0 {
 		return
 	}
 	fmt.Println(why)
 	time.Sleep(300 * time.Millisecond)
-	for _, pid := range pids {
-		signalPID(pid, syscall.SIGTERM)
+	for _, p := range procs {
+		p.signal(syscall.SIGTERM)
 	}
 }
 
@@ -200,10 +255,19 @@ func ancestors(pid int) map[int]bool {
 	return out
 }
 
-func signalPID(pid int, sig syscall.Signal) error {
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return err
+// parseProcIdentity reads a process's identity from the contents of
+// Linux's /proc/<pid>/stat: its command name and the time it started
+// (field 22, in clock ticks since boot). The name stands in parentheses
+// and may itself contain spaces and parentheses.
+func parseProcIdentity(stat string) (string, error) {
+	open, shut := strings.IndexByte(stat, '('), strings.LastIndexByte(stat, ')')
+	if open < 0 || shut < open {
+		return "", fmt.Errorf("bad stat %q", stat)
 	}
-	return p.Signal(sig)
+	// After the name: state (field 3) ... starttime (field 22).
+	f := strings.Fields(stat[shut+1:])
+	if len(f) < 20 {
+		return "", fmt.Errorf("bad stat %q", stat)
+	}
+	return stat[open+1:shut] + " started " + f[19], nil
 }

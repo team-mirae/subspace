@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"reflect"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -91,7 +92,8 @@ func main() {
 		usage()
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "subspace:", err)
+		// Errors quote what servers sent: never raw onto the terminal.
+		fmt.Fprintln(os.Stderr, "subspace:", clean(err.Error()))
 		os.Exit(1)
 	}
 }
@@ -106,12 +108,19 @@ func cmdDaemon(args []string) error {
 	gateSocket := fs.String("gate-socket", daemon.DefaultGateSocket, "socket that answers only zeropoint's route fetch (empty: none)")
 	gateGroup := fs.String("gate-group", daemon.DefaultGateGroup, "group allowed on the gate socket (root only if it doesn't exist)")
 	verbose := fs.Bool("v", false, "debug logging")
+	logPath := fs.String("log", "", "log to this file instead of stderr: readable by root and the CLI's group only, rotated at 16 MiB (one old file kept)")
 	fs.Parse(args)
 	level := slog.LevelInfo
 	if *verbose {
 		level = slog.LevelDebug
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	out, err := daemonLog(*logPath)
+	if err != nil {
+		// A daemon without its log file is better than no daemon.
+		fmt.Fprintf(os.Stderr, "subspace: log file %s: %v; logging to stderr\n", *logPath, err)
+		out = os.Stderr
+	}
+	log := slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level}))
 	if *userspace && *kernel {
 		return errors.New("-userspace and -kernel exclude each other")
 	}
@@ -126,7 +135,18 @@ func cmdDaemon(args []string) error {
 	return d.Run(ctx)
 }
 
+// call sends a command to the daemon and returns its status, with every
+// string in it made safe to print (clean): names, owners, endpoints and
+// error texts in it come from the coordinator, relays and peers.
 func call(socket string, req daemon.Request) (daemon.Status, error) {
+	st, err := callRaw(socket, req)
+	cleanStrings(reflect.ValueOf(&st).Elem())
+	return st, err
+}
+
+// callRaw is call with the status as the daemon sent it (for JSON output,
+// which escapes on its own; jsonSafe).
+func callRaw(socket string, req daemon.Request) (daemon.Status, error) {
 	resp, err := daemon.Call(socket, req)
 	if err != nil {
 		return daemon.Status{}, err
@@ -193,14 +213,20 @@ func cmdStatus(args []string, peers bool) error {
 	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
 	asJSON := fs.Bool("json", false, "JSON output")
 	fs.Parse(args)
+	if *asJSON {
+		// The values as they are, for whoever parses this; characters that
+		// act on a terminal as JSON escapes.
+		st, err := callRaw(*socket, daemon.Request{Cmd: "status"})
+		if err != nil {
+			return err
+		}
+		b, _ := json.MarshalIndent(st, "", "  ")
+		os.Stdout.Write(append(jsonSafe(b), '\n'))
+		return nil
+	}
 	st, err := call(*socket, daemon.Request{Cmd: "status"})
 	if err != nil {
 		return err
-	}
-	if *asJSON {
-		b, _ := json.MarshalIndent(st, "", "  ")
-		fmt.Println(string(b))
-		return nil
 	}
 	if peers {
 		printPeers(st)

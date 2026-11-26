@@ -11,3 +11,5 @@ func sshdSockets() ([]sockInfo, error) {
 }
 
 func parentPID(int) (int, error) { return 0, errors.New("unsupported") }
+
+func procIdentity(int) (string, error) { return "", errors.New("unsupported") }

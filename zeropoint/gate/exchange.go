@@ -21,9 +21,15 @@ import (
 // off after these (finding #73). They are per read and per write, not for
 // the whole exchange, so downloads, streams and uploads of any length are
 // unaffected as long as bytes move.
+//
+// A minute each, which is what nginx allows by default. A phone on a bad
+// link does stall for tens of seconds and then carries on, and until now
+// nothing here ever cut it off. What bounds a client that stalls on purpose
+// is the number of requests it may have in flight (limits.go); these only
+// end the ones that are dead.
 const (
 	// ReadIdle is how long the next bytes of a request body may take.
-	ReadIdle = 30 * time.Second
+	ReadIdle = 60 * time.Second
 	// WriteIdle is how long a write of response bytes may be stuck.
 	WriteIdle = 60 * time.Second
 )

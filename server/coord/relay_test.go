@@ -660,11 +660,12 @@ func TestReplyOnlyPeers(t *testing.T) {
 	w.c.LongPoll = 100 * time.Millisecond
 	mac, web := w.enroll("mac", "core"), w.enroll("web", "edge")
 	ap := netip.MustParseAddrPort
-	full := api.SyncRequest{WGPort: 51820, PQPort: 51821, SSHPort: 41822, ClientVersion: "v0.5.8",
+	full := api.SyncRequest{WGPort: 51820, PQPort: 51821, SSHPort: 41822, ClientVersion: "v0.5.8", Instance: "aaaa1111aaaa1111",
 		Endpoints: []netip.AddrPort{ap("192.168.77.10:51820")}}
 	w.syncWith(mac, full)
-	wm, code := w.syncWith(web, api.SyncRequest{WGPort: 51820, PQPort: 51821, SSHPort: 41822, ClientVersion: "v0.5.7",
-		Endpoints: []netip.AddrPort{ap("192.168.88.10:51820")}})
+	webReport := api.SyncRequest{WGPort: 51820, PQPort: 51821, SSHPort: 41822, ClientVersion: "v0.5.8", Instance: "bbbb2222bbbb2222",
+		Endpoints: []netip.AddrPort{ap("192.168.88.10:51820")}}
+	wm, code := w.syncWith(web, webReport)
 	if code != http.StatusOK || len(wm.Peers) != 1 {
 		t.Fatalf("web's map: %d, %d peers", code, len(wm.Peers))
 	}
@@ -673,12 +674,15 @@ func TestReplyOnlyPeers(t *testing.T) {
 	if p.MayOpen || p.NodeID != row.ID || !bytes.Equal(p.WGPublicKey, row.WGPublicKey) || !bytes.Equal(p.MLKEMStatic, row.MLKEMStatic) || p.MeshIP4 != row.MeshIP4 {
 		t.Fatalf("web needs mac's keys and mesh address to answer it: %+v", p)
 	}
-	if p.Name != "" || p.FQDN != "" || p.Tranche != "" || len(p.Endpoints) != 0 || p.PQPort != 0 || p.SSHPort != 0 || p.ClientVersion != "" || len(p.Ports) != 0 {
+	bare := func(p api.Peer) bool {
+		return p.Name == "" && p.FQDN == "" && p.Tranche == "" && len(p.Endpoints) == 0 && p.PQPort == 0 && p.SSHPort == 0 && p.ClientVersion == "" && len(p.Ports) == 0 && p.Instance == ""
+	}
+	if !bare(p) {
 		t.Fatalf("web learns more of mac than answering needs: name %q fqdn %q tranche %q endpoints %v pq %d ssh %d version %q ports %v",
 			p.Name, p.FQDN, p.Tranche, p.Endpoints, p.PQPort, p.SSHPort, p.ClientVersion, p.Ports)
 	}
 	raw, _ := json.Marshal(wm)
-	for _, leak := range []string{"mac.core", `"mac"`, `"core"`, "192.168.77.10", "v0.5.8"} {
+	for _, leak := range []string{"mac.core", `"mac"`, `"core"`, "192.168.77.10", "aaaa1111"} {
 		if bytes.Contains(raw, []byte(leak)) {
 			t.Errorf("web's map mentions %s", leak)
 		}
@@ -687,8 +691,8 @@ func TestReplyOnlyPeers(t *testing.T) {
 	if len(wm.Inbound) != 1 || wm.Inbound[0].Peer != row.ID {
 		t.Fatalf("web's inbound rules: %+v", wm.Inbound)
 	}
-	mm, _ := w.sync(mac, 0)
-	if q := mm.Peers[0]; !q.MayOpen || q.Name != "web" || q.Tranche != "edge" || len(q.Endpoints) == 0 || q.PQPort != 51821 || q.SSHPort != 41822 || q.ClientVersion != "v0.5.7" {
+	mm, _ := w.syncWith(mac, full)
+	if q := mm.Peers[0]; !q.MayOpen || q.Name != "web" || q.Tranche != "edge" || len(q.Endpoints) == 0 || q.PQPort != 51821 || q.SSHPort != 41822 || q.ClientVersion != "v0.5.8" {
 		t.Fatalf("mac's entry for web: %+v", q)
 	}
 	// mac roams: nothing for web to be told.
@@ -696,8 +700,100 @@ func TestReplyOnlyPeers(t *testing.T) {
 	moved := full
 	moved.Endpoints = []netip.AddrPort{ap("10.20.30.40:51820")}
 	w.syncWith(mac, moved)
-	if _, code := w.sync(web, wm.Version); code != http.StatusNoContent {
+	webReport.KnownVersion = wm.Version
+	if _, code := w.syncWith(web, webReport); code != http.StatusNoContent {
 		t.Fatalf("web was sent a map when mac moved: %d", code)
+	}
+}
+
+// That takes two nodes that send a session token (v0.5.8): the one without
+// the other's address can't start the key exchange after it starts over,
+// and the token is what has the other start it. A pair with an older client
+// in it is told what v0.5.7 told it, until the coordinator is started with
+// -withhold-from-old-clients.
+func TestReplyOnlyPeersAndOldClients(t *testing.T) {
+	w := setup(t)
+	w.c.LongPoll = 100 * time.Millisecond
+	mac, old := w.enroll("mac", "core"), w.enroll("old", "core")
+	web, kiosk := w.enroll("web", "edge"), w.enroll("kiosk", "edge")
+	ap := netip.MustParseAddrPort
+	report := func(version, instance, ep string) api.SyncRequest {
+		return api.SyncRequest{WGPort: 51820, PQPort: 51821, SSHPort: 41822, ClientVersion: version, Instance: instance,
+			Endpoints: []netip.AddrPort{ap(ep)}}
+	}
+	w.syncWith(mac, report("v0.5.8", "aaaa1111aaaa1111", "192.168.77.10:51820"))
+	w.syncWith(old, report("v0.5.7", "", "192.168.77.11:51820"))
+	w.syncWith(kiosk, report("v0.5.7", "", "192.168.88.11:51820"))
+	wm, _ := w.syncWith(web, report("v0.5.8", "bbbb2222bbbb2222", "192.168.88.10:51820"))
+	km, _ := w.syncWith(kiosk, report("v0.5.7", "", "192.168.88.11:51820"))
+	entry := func(m *api.NetMap, of *node) api.Peer {
+		t.Helper()
+		for _, p := range m.Peers {
+			if p.NodeID == of.result.NodeID {
+				return p
+			}
+		}
+		t.Fatalf("%s's map has no entry for %s", m.Self.Name, of.result.NodeID)
+		return api.Peer{}
+	}
+	isBare := func(p api.Peer) bool {
+		return p.Name == "" && p.FQDN == "" && p.Tranche == "" && len(p.Endpoints) == 0 && p.PQPort == 0 && p.SSHPort == 0 && p.ClientVersion == ""
+	}
+	asBefore := func(p api.Peer, name, version string) bool {
+		return p.Name == name && p.Tranche == "core" && len(p.Endpoints) != 0 && p.PQPort == 51821 && p.SSHPort == 41822 && p.ClientVersion == version
+	}
+	// What tells the operator when no older client is left (node list).
+	if v := w.c.ClientVersions(); v[mac.result.NodeID] != "v0.5.8" || v[old.result.NodeID] != "v0.5.7" || v[kiosk.result.NodeID] != "v0.5.7" || len(v) != 4 {
+		t.Fatalf("client versions as reported: %v", v)
+	}
+	// Both send a token: keys and mesh addresses only.
+	if p := entry(wm, mac); p.MayOpen || !isBare(p) {
+		t.Fatalf("web (v0.5.8) is told more of mac (v0.5.8) than answering needs: %+v", p)
+	}
+	// One of the two is older: as v0.5.7 had it, without what only the
+	// peers that may open connections get.
+	for _, c := range []struct {
+		what    string
+		p       api.Peer
+		name, v string
+	}{
+		{"web (v0.5.8) of old (v0.5.7)", entry(wm, old), "old", "v0.5.7"},
+		{"kiosk (v0.5.7) of mac (v0.5.8)", entry(km, mac), "mac", "v0.5.8"},
+		{"kiosk (v0.5.7) of old (v0.5.7)", entry(km, old), "old", "v0.5.7"},
+	} {
+		if c.p.MayOpen || !asBefore(c.p, c.name, c.v) || len(c.p.Ports) != 0 || c.p.Instance != "" {
+			t.Errorf("%s: %+v, want the entry v0.5.7 sent (name, tranche, addresses, ports, version), no ports to open and no token", c.what, c.p)
+		}
+	}
+	// And nobody resolves the name of a node it may not open connections to.
+	for _, m := range []*api.NetMap{wm, km} {
+		for _, r := range m.DNS {
+			if strings.HasPrefix(r.Name, "mac.") || strings.HasPrefix(r.Name, "old.") {
+				t.Errorf("%s resolves %s", m.Self.Name, r.Name)
+			}
+		}
+	}
+	// The older node is updated: its entries for the token-sending nodes
+	// above it lose what they had, at once.
+	km2, code := w.syncWith(kiosk, report("v0.5.8", "cccc3333cccc3333", "192.168.88.11:51820"))
+	if code != http.StatusOK {
+		t.Fatalf("kiosk's sync after its update: %d", code)
+	}
+	if p := entry(km2, mac); !isBare(p) {
+		t.Errorf("kiosk, updated, is still told of mac: %+v", p)
+	}
+	if p := entry(km2, old); !asBefore(p, "old", "v0.5.7") {
+		t.Errorf("kiosk, updated, lost old's entry, and old (v0.5.7) can't be told that kiosk started over: %+v", p)
+	}
+	// With -withhold-from-old-clients every such entry is bare.
+	w.c.WithholdFromOldClients = true
+	w.syncWith(mac, report("v0.5.8", "aaaa1111aaaa1111", "192.168.77.12:51820")) // a change, so maps are built again
+	wm3, _ := w.syncWith(web, report("v0.5.8", "bbbb2222bbbb2222", "192.168.88.10:51820"))
+	km3, _ := w.syncWith(kiosk, report("v0.5.8", "cccc3333cccc3333", "192.168.88.11:51820"))
+	for what, p := range map[string]api.Peer{"web of mac": entry(wm3, mac), "web of old": entry(wm3, old), "kiosk of mac": entry(km3, mac), "kiosk of old": entry(km3, old)} {
+		if p.MayOpen || !isBare(p) {
+			t.Errorf("withholding from old clients too, %s: %+v", what, p)
+		}
 	}
 }
 
@@ -788,7 +884,7 @@ func TestPeerInstanceTellsOfARestart(t *testing.T) {
 	if code != http.StatusOK || len(mm.Peers) != 1 || !mm.Peers[0].MayOpen || mm.Peers[0].Instance != "aaaa1111" {
 		t.Fatalf("mac's entry for web: %d %+v", code, mm.Peers)
 	}
-	wm, _ := w.sync(web, 0)
+	wm, _ := w.syncWith(web, report("aaaa1111", "192.168.88.10:51820"))
 	if len(wm.Peers) != 1 || wm.Peers[0].MayOpen || wm.Peers[0].Instance != "" {
 		t.Fatalf("web's entry for mac (it may only answer it): %+v", wm.Peers)
 	}
@@ -803,7 +899,7 @@ func TestPeerInstanceTellsOfARestart(t *testing.T) {
 		t.Fatalf("mac after web's restart: %d %+v", code, mm2)
 	}
 	// mac's restart is nothing web is told.
-	wm2, _ := w.sync(web, 0)
+	wm2, _ := w.syncWith(web, again)
 	restarted := report("dddd4444", "192.168.77.10:51820")
 	restarted.KnownVersion = mm2.Version
 	w.syncWith(mac, restarted)

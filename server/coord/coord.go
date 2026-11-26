@@ -45,6 +45,12 @@ type Coordinator struct {
 	ReleaseDir string
 	// ReleaseKeys overrides the compiled-in release keys (tests only).
 	ReleaseKeys *release.Keys
+	// WithholdFromOldClients gives every node the peers it may only answer
+	// as keys and mesh addresses (finding #37), also when one of the two
+	// is a client from before v0.5.8 (hyperspace serve
+	// -withhold-from-old-clients; see buildNetMap). Until it is set, a
+	// node that poses as an old client is told what such a client is.
+	WithholdFromOldClients bool
 	// StartHold is how long after its start the coordinator holds back
 	// maps for nodes that already hold one (DefaultStartHold; tests set 0).
 	// Live state is memory only, so after a restart every node's first
@@ -592,6 +598,20 @@ func (c *Coordinator) LastSeen() map[string]time.Time {
 type NATInfo struct {
 	NAT    string
 	Mapped []netip.AddrPort
+}
+
+// ClientVersions returns the client version each node last reported. A
+// node not heard from since the coordinator started is not in it.
+func (c *Coordinator) ClientVersions() map[string]string {
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	m := map[string]string{}
+	for id, s := range c.dyn {
+		if s.Version != "" {
+			m[id] = s.Version
+		}
+	}
+	return m
 }
 
 // NAT returns each node's last reported NAT type and public mappings.

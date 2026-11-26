@@ -256,6 +256,9 @@ func TestSyncReportByHash(t *testing.T) {
 	if _, code := w.syncWith(vps, hashOnly(0)); code != api.SyncReportNeeded {
 		t.Fatalf("a hash the coordinator holds no report for: %d, want %d", code, api.SyncReportNeeded)
 	}
+	// (mac's own report first: vps's entry for mac holds it, since this
+	// test's reports carry no session token, as an older client's.)
+	w.sync(mac, 0)
 	vm, code := w.syncWith(vps, full)
 	if code != http.StatusOK {
 		t.Fatalf("the report in full: %d", code)

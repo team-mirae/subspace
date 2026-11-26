@@ -107,6 +107,31 @@ func TestRestoreRefusesABackupOlderThanTheReference(t *testing.T) {
 			t.Errorf("-newer-than %s: %v, want refused: %v", ref, err, older)
 		}
 	}
+	// Two backups a moment apart (the daily one, and one made by hand):
+	// the time can't tell them apart, the sequence does.
+	nearData, nearInfo := backupAt(t, newAt.Add(50*time.Millisecond), "alice", "bob", "carol")
+	nearFile := kek.SealBackup(nearData, nearInfo.Seq, nearInfo.Time)
+	if nearInfo.Seq <= newInfo.Seq || name(nearInfo)[:len("hyperspace-20261126T030511Z")] != newName[:len("hyperspace-20261126T030511Z")] {
+		t.Fatalf("test bug: want a later backup in the same second: %s then %s", newName, name(nearInfo))
+	}
+	if _, _, err := open(newFile, name(nearInfo), false); err == nil {
+		t.Error("the earlier of two backups taken in the same second passed for the later one")
+	}
+	if _, _, err := open(nearFile, newName, false); err != nil {
+		t.Errorf("the later of two backups taken in the same second: %v", err)
+	}
+	// After a restore from an older backup the sequence starts again
+	// lower: a later backup with a lower sequence is still the newer one.
+	laterData, laterInfo := backupAt(t, newAt.Add(96*time.Hour))
+	if laterInfo.Seq >= newInfo.Seq {
+		t.Fatalf("test bug: want a later backup with a lower sequence, got %d after %d", laterInfo.Seq, newInfo.Seq)
+	}
+	if _, _, err := open(kek.SealBackup(laterData, laterInfo.Seq, laterInfo.Time), newName, false); err != nil {
+		t.Errorf("a later backup with a lower sequence (the store was restored in between): %v", err)
+	}
+	if _, _, err := open(newFile, name(laterInfo), false); err == nil {
+		t.Error("an earlier backup with a higher sequence passed for the later one")
+	}
 	for _, bad := range []string{"yesterday", "seq:x", "hyperspace-latest.ssbk", "26/11/2026"} {
 		if _, _, err := open(newFile, bad, false); err == nil || !strings.Contains(err.Error(), "-newer-than") {
 			t.Errorf("-newer-than %q: %v", bad, err)

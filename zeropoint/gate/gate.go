@@ -41,6 +41,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/validate"
@@ -331,15 +332,45 @@ func (g *Gate) hostName(h string) (string, bool) {
 
 // canonicalPath reports whether the request path is the one form every
 // upstream reads the same way: absolute, already clean (a trailing slash is
-// allowed), sent without unnecessary escapes (no RawPath, so no %2f), and
-// free of ';', '\', '%' (double encoding) and control bytes once decoded.
+// allowed), sent without unnecessary escapes (no RawPath, so no %2f), valid
+// UTF-8 once decoded (so no overlong encoding of '/' or '.'), and free of
+// the characters in pathRuneRefused.
 func canonicalPath(u *url.URL) bool {
 	p := u.Path
-	if u.RawPath != "" || u.Opaque != "" || !strings.HasPrefix(p, "/") || strings.ContainsAny(p, ";\\%") || hasCtl(p) {
+	if u.RawPath != "" || u.Opaque != "" || !strings.HasPrefix(p, "/") || !utf8.ValidString(p) || strings.ContainsFunc(p, pathRuneRefused) {
 		return false
 	}
 	c := path.Clean(p)
 	return p == c || p == c+"/"
+}
+
+// pathRuneRefused reports whether a decoded path may not contain r:
+//
+//   - ';' (path parameters), '\' and '%' (double encoding);
+//   - control characters, including the C1 range and the Unicode line and
+//     paragraph separators;
+//   - characters that an upstream which normalizes Unicode (NFKC), or maps
+//     it to a legacy code page, turns into '.', '/', '\', '%' or ';': a path
+//     the allowlist read as one segment would be several there, or climb
+//     out with "..". The horizontal ellipsis is not among them: it becomes
+//     "...", which is no path element, and it is common in real titles.
+//
+// Other non-ASCII text (a Korean file name) is fine.
+func pathRuneRefused(r rune) bool {
+	switch {
+	case r < 0x20, r >= 0x7f && r <= 0x9f, r == 0x2028, r == 0x2029:
+		return true
+	case r == ';', r == '\\', r == '%':
+		return true
+	}
+	switch r {
+	case 0x2024, 0x2025, 0xFE30, 0xFE52, 0xFF0E, // one and two dot leaders, small and fullwidth full stop
+		0x2044, 0x2215, 0x29F8, 0xFF0F, // fraction, division, big and fullwidth solidus
+		0x2216, 0x29F5, 0x29F9, 0xFE68, 0xFF3C, // set minus, reverse solidus operator, big, small and fullwidth reverse solidus
+		0xFE6A, 0xFF05, 0xFE54, 0xFF1B: // small and fullwidth percent sign and semicolon
+		return true
+	}
+	return false
 }
 
 func hasCtl(s string) bool {
@@ -483,105 +514,6 @@ func methodAllowed(methods []string, m string) bool {
 		return m == http.MethodGet || m == http.MethodHead
 	}
 	return slices.ContainsFunc(methods, func(x string) bool { return strings.EqualFold(x, m) })
-}
-
-// sanitize removes client-controlled forwarding and zeropoint headers and
-// cookies, and every header whose name contains "_" (CGI, WSGI and PHP fold
-// "_" and "-" together, so Zeropoint_User would read as Zeropoint-User).
-func sanitize(r *http.Request) {
-	for k := range r.Header {
-		lk := strings.ToLower(k)
-		if strings.Contains(lk, "_") || lk == "forwarded" || lk == "x-real-ip" || strings.HasPrefix(lk, "x-forwarded-") || strings.HasPrefix(lk, "zeropoint-") {
-			r.Header.Del(k)
-		}
-	}
-	if cs := r.Cookies(); len(cs) > 0 {
-		r.Header.Del("Cookie")
-		for _, c := range cs {
-			if !strings.HasPrefix(c.Name, cookiePrefix) {
-				r.AddCookie(c)
-			}
-		}
-	}
-	plainUnlessWebSocket(r)
-}
-
-// plainUnlessWebSocket lets only a WebSocket upgrade through. The proxy
-// forwards whatever protocol switch the client asks for and, once the
-// upstream answers 101, copies bytes without looking: with "Upgrade: h2c"
-// an upstream that accepts it would take any request, to any path, with
-// forged Zeropoint-* headers, past everything checked here. Any other
-// upgrade is forwarded as the plain request it also is.
-func plainUnlessWebSocket(r *http.Request) {
-	up := r.Header.Values("Upgrade")
-	if len(up) == 0 || len(up) == 1 && strings.EqualFold(strings.TrimSpace(up[0]), "websocket") {
-		return
-	}
-	r.Header.Del("Upgrade")
-	r.Header.Del("HTTP2-Settings")
-	var keep []string
-	for _, v := range r.Header.Values("Connection") {
-		for _, tok := range strings.Split(v, ",") {
-			if t := strings.TrimSpace(tok); t != "" && !strings.EqualFold(t, "upgrade") && !strings.EqualFold(t, "http2-settings") {
-				keep = append(keep, t)
-			}
-		}
-	}
-	r.Header.Del("Connection")
-	if len(keep) > 0 {
-		r.Header.Set("Connection", strings.Join(keep, ", "))
-	}
-}
-
-// setTrusted sets what the upstream may trust (only from zeropoint's mesh
-// address, which the destination filter guarantees): ip is the accepted
-// TCP peer and user the signed-in user, never anything the client sent.
-func setTrusted(h http.Header, host, ip, user string) {
-	fwdFor := ip
-	if strings.Contains(ip, ":") {
-		fwdFor = `"[` + ip + `]"`
-	}
-	h.Set("Forwarded", "for="+fwdFor+";proto=https;host="+host)
-	h.Set("X-Forwarded-For", ip)
-	h.Set("X-Forwarded-Host", host)
-	h.Set("X-Forwarded-Proto", "https")
-	h.Set("Zeropoint-Client-IP", ip)
-	h.Del("Zeropoint-User")
-	if user != "" {
-		h.Set("Zeropoint-User", user)
-	}
-}
-
-// hostOnlyCookies drops the Domain attribute from upstream cookies, so a
-// route can set cookies only for its own host and never for the gate domain
-// (which every other route shares), and drops cookies in zeropoint's own
-// namespace.
-func hostOnlyCookies(h http.Header) {
-	in := h.Values("Set-Cookie")
-	if len(in) == 0 {
-		return
-	}
-	var out []string
-	for _, sc := range in {
-		parts := strings.Split(sc, ";")
-		name, _, _ := strings.Cut(parts[0], "=")
-		if strings.HasPrefix(strings.TrimSpace(name), cookiePrefix) {
-			continue
-		}
-		kept := parts[:1]
-		for _, a := range parts[1:] {
-			an, _, _ := strings.Cut(a, "=")
-			if strings.EqualFold(strings.TrimSpace(an), "domain") {
-				continue
-			}
-			kept = append(kept, a)
-		}
-		out = append(out, strings.Join(kept, ";"))
-	}
-	h.Del("Set-Cookie")
-	for _, v := range out {
-		h.Add("Set-Cookie", v)
-	}
 }
 
 // ---- user access ----

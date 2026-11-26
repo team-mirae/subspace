@@ -185,6 +185,10 @@ const (
 	// arrive, as they can through a relay.
 	retryJitter       = 334 * time.Millisecond
 	retryJitterGrowth = 3 // doublings
+	// forcedGap is how far the handshake for a new PSK keeps from the
+	// initiation before it (see SetPSK): the 20 ms a responder insists on,
+	// and room for the two to arrive closer together than they left.
+	forcedGap = 50 * time.Millisecond
 
 	// clockSlack is how far the wall clock must be ahead of the monotonic
 	// one, over a session's life, to count as having jumped (see expire).
@@ -478,17 +482,42 @@ func (p *peer) dropCount() uint64 {
 // SetPSK replaces one peer's pre-shared key for the next handshake (the
 // post-quantum PSK rotation, spec §2). If rekey is true a new handshake
 // starts now, so the new PSK takes effect.
+//
+// Now, unless an initiation went to the peer a moment ago: a WireGuard
+// responder takes no two initiations less than 20 ms apart, so this one
+// would be thrown away and the next not sent for RekeyTimeout. On a fast
+// path that is the usual case when a packet is waiting: the device has
+// just tried a handshake (under the PSK that is being replaced), and the
+// PQ exchange that brings the new one takes a few milliseconds. The
+// handshake then starts when forcedGap has passed since that initiation,
+// if the one it began has not meanwhile ended in a session under the new
+// PSK.
 func (d *Device) SetPSK(pub wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) bool {
 	p := d.peer(pub)
 	if p == nil {
 		return false
 	}
 	p.hs.SetPresharedKey(psk)
+	now := d.now()
 	p.mu.Lock()
 	p.cfg.PSK = psk
+	wait := forcedGap - d.since(now, p.lastInitiation)
 	p.mu.Unlock()
-	if rekey {
+	switch {
+	case !rekey:
+	case wait <= 0:
 		p.initiate(initForced)
+	default:
+		time.AfterFunc(wait, func() {
+			p.mu.Lock()
+			// A handshake reads the PSK when it is completed: a session
+			// made since was made under this one.
+			done := p.current != nil && p.current.Created.After(now)
+			p.mu.Unlock()
+			if !done && !d.isClosed() {
+				p.initiate(initForced)
+			}
+		})
 	}
 	return true
 }

@@ -416,6 +416,66 @@ func TestHandshakeAcrossADropInstallsNothing(t *testing.T) {
 	})
 }
 
+// A WireGuard responder takes no two initiations from a peer less than
+// 20 ms apart. With a packet waiting the device has just tried a handshake
+// (under a PSK the peer doesn't share: none was agreed yet, or it ended),
+// and on a fast path the PQ exchange that brings the PSK takes less than
+// that: the handshake SetPSK then started was thrown away by the peer, and
+// the packet waited RekeyTimeout for the retry. On a wake the device and
+// the PQ manager each start at once, so that was the rule there.
+func TestHandshakeForANewPSKKeepsItsDistance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newMemNet()
+		a := n.node(t, "192.0.2.1:41820", ipA, Options{})
+		b := n.node(t, "192.0.2.2:41820", ipB, Options{})
+		defer a.dev.Close()
+		defer b.dev.Close()
+		a.dev.SetPeers([]PeerConfig{b.peerOf(wireguard.PresharedKey{1}, true)}) // placeholders: no PSK was
+		b.dev.SetPeers([]PeerConfig{a.peerOf(wireguard.PresharedKey{2}, true)}) // agreed yet
+		pkt := udpPacket(ipA, ipB, []byte("waits for the PSK"))
+		a.tun.in <- pkt
+		synctest.Wait()
+		if b.tun.got() != nil {
+			t.Fatal("delivered without a common PSK")
+		}
+		time.Sleep(3 * time.Millisecond) // the PQ exchange, on a fast path
+		psk := wireguard.PresharedKey{3}
+		b.dev.SetPSK(a.key.Public(), psk, false)
+		a.dev.SetPSK(b.key.Public(), psk, true)
+		took, ok := deliveredWithin(wireguard.RekeyTimeout+time.Second, b.tun)
+		if !ok || took > 2*forcedGap {
+			t.Fatalf("the packet that waited for the PSK was delivered %v after it came (ok=%v), want within %v", took, ok, 2*forcedGap)
+		}
+		if got := n.count(a.conn, "initiation"); got != 2 {
+			t.Fatalf("%d initiations, want the one before the PSK and the one for it", got)
+		}
+	})
+	// When the handshake in flight ends in a session under the new PSK (the
+	// response was made and read after both ends had it), no second one is
+	// started for it.
+	synctest.Test(t, func(t *testing.T) {
+		n := newMemNet()
+		a, b := memPair(t, n, Options{}, Options{})
+		defer a.dev.Close()
+		defer b.dev.Close()
+		delayed(n, 10*time.Millisecond, nil)
+		pkt := udpPacket(ipA, ipB, []byte("starts a handshake"))
+		a.tun.in <- pkt
+		time.Sleep(3 * time.Millisecond) // the initiation is on its way
+		psk := wireguard.PresharedKey{3}
+		b.dev.SetPSK(a.key.Public(), psk, false)
+		a.dev.SetPSK(b.key.Public(), psk, true)
+		if took, ok := deliveredWithin(time.Second, b.tun); !ok || took > 100*time.Millisecond {
+			t.Fatalf("delivered after %v (ok=%v)", took, ok)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := n.count(a.conn, "initiation"); got != 1 {
+			t.Fatalf("%d initiations, want one: its session is under the new PSK already", got)
+		}
+	})
+}
+
 // sleepClock is a device clock whose wall time can be moved ahead of its
 // monotonic time, as a sleep or a step of the system clock does.
 type sleepClock struct{ ahead atomic.Int64 }

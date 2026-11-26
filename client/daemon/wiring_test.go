@@ -343,7 +343,7 @@ func TestLinksRelayedSource(t *testing.T) {
 	}
 	// Before there is a path selector: a virtual address is still a relay
 	// path, and nobody's, so the device takes nothing from it.
-	early := &links{}
+	early := newLinks()
 	if !early.isRelay(virt) || early.isRelay(direct) {
 		t.Error("without a path selector, isRelay doesn't go by the virtual prefix alone")
 	}

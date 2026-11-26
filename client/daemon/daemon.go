@@ -299,13 +299,17 @@ type session struct {
 	sshPoke   chan struct{} // reconcile the managed sshd now
 	resync    chan struct{} // cut the current long-poll short (e.g. the SSH port changed)
 	maintPoke chan struct{} // something the maintenance loop waits for has moved
+	pathPoke  chan struct{} // the path loop is to look at the peers now
 
-	// How long failed steps wait for their next try (tests shorten these).
+	// How long failed steps wait for their next try, and the loops' own
+	// waits (tests shorten these).
 	applyTimes applyTimes
 	renewTimes renewTimes
 	syncTimes  syncTimes
-	// maintRuns counts the maintenance loop's passes, for tests.
-	maintRuns atomic.Uint64
+	pathTimes  pathTimes
+	// maintRuns and pathLooks count the maintenance loop's passes and the
+	// path loop's looks, for tests.
+	maintRuns, pathLooks atomic.Uint64
 	// renewing is held by the renewal under way (renew); the sync loop
 	// waits for it before each sync.
 	renewing gate
@@ -490,7 +494,7 @@ func (d *Daemon) bareSession(dp datapath.Datapath, static *pqpsk.Static) *sessio
 	var token [8]byte
 	rand.Read(token[:])
 	return &session{d: d, ctx: ctx, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
-		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1),
+		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1), pathPoke: make(chan struct{}, 1),
 		kem: control.NewKEMKeys(d.st.KEMKeys), instance: hex.EncodeToString(token[:]),
 		instances: map[wireguard.PublicKey]string{}, restarted: map[wireguard.PublicKey]bool{}}
 }
@@ -1235,7 +1239,7 @@ func (st *Status) peersLocked(s *session, stats map[wireguard.PublicKey]datapath
 			}
 			pi.Ports = formatPorts(p)
 			pi.PQFailed = s.pq.FailedClosed(pk)
-			info := s.paths.Info(relaynet.Key(pk), relaynet.PeerStats{Endpoint: ps.Endpoint, LastHandshake: ps.LastHandshake}, now)
+			info := s.paths.Info(relaynet.Key(pk), pathStats(ps), now)
 			pi.Path, pi.Relay, pi.PathWhy = string(info.Mode), info.Relay, info.Why
 			if relaynet.IsVirtual(ps.Endpoint) || ps.Endpoint.Addr().IsLoopback() {
 				pi.Endpoint = "relay"
@@ -1365,37 +1369,6 @@ func (s *session) hostCert(ctx context.Context, pub string) (resp *api.SSHHostRe
 		return err
 	})
 	return resp, err
-}
-
-// pathLoop applies path selection: every second it checks handshakes and
-// moves peers between direct addresses and relays; every 30 s it sends
-// hole-punch probes to relayed peers (userspace datapath).
-func (s *session) pathLoop(ctx context.Context) {
-	t := time.NewTicker(time.Second)
-	defer t.Stop()
-	var lastProbe time.Time
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-		stats := map[relaynet.Key]relaynet.PeerStats{}
-		for k, st := range s.dp.Stats() {
-			stats[relaynet.Key(k)] = relaynet.PeerStats{Endpoint: st.Endpoint, LastHandshake: st.LastHandshake}
-		}
-		for k, ep := range s.paths.Evaluate(stats, time.Now()) {
-			if err := s.dp.SetEndpoint(wireguard.PublicKey(k), ep); err != nil {
-				s.d.log.Debug("set endpoint", "err", err)
-			}
-		}
-		if s.sock != nil && time.Since(lastProbe) > 30*time.Second {
-			lastProbe = time.Now()
-			for k, cs := range s.paths.ProbeTargets() {
-				s.sock.Probe(k, cs)
-			}
-		}
-	}
 }
 
 // observed lists where this node sees its peers (live direct paths only),

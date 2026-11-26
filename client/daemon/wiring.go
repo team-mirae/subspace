@@ -39,10 +39,18 @@ type links struct {
 	paths atomic.Pointer[relaynet.Paths]
 	pq    atomic.Pointer[pq.Manager]
 
+	// What the datapath's socket tells the path loop (paths.go): traffic,
+	// that data passed since the loop last looked; began, that a handshake
+	// was begun since it last asked; wake, that one of the two is news.
+	traffic, began atomic.Bool
+	wake           chan struct{}
+
 	mu    sync.Mutex
 	sess  *session // the session these belong to, once it is made
 	early error    // a part failed for good before that
 }
+
+func newLinks() *links { return &links{wake: make(chan struct{}, 1)} }
 
 // isRelay reports whether a datagram's source, or a peer's endpoint, is one
 // that a relay's delivery can have: a peer's virtual address, or a direct
@@ -163,7 +171,7 @@ func (d *Daemon) newSession() (*session, error) {
 	if userspace && runtime.GOOS == "linux" {
 		d.log.Info("using the userspace datapath", "reason", why)
 	}
-	l := &links{}
+	l := newLinks()
 	var sock *relaynet.Sock
 	dp, err := datapath.Open(datapath.Options{Port: d.cfg.Port, Private: priv, ForceUserspace: userspace, Log: d.log,
 		FlowFile: d.flowFile(),
@@ -171,7 +179,8 @@ func (d *Daemon) newSession() (*session, error) {
 			sock = relaynet.NewSock(u, priv)
 			// A socket that stopped delivering is the device's end too.
 			sock.SetOnFatal(func(err error) { l.failed(d, err) })
-			return sock
+			// The device's side of it tells the path loop what passes.
+			return watchedConn{sock, l}
 		},
 		NewDevice: func(priv wireguard.PrivateKey, conn wgdev.PacketConn, tun wgdev.TUN, filter wgdev.Filter, log *slog.Logger) (*wgdev.Device, error) {
 			return wgdev.NewWithOptions(priv, conn, tun, l.deviceOptions(d, filter, log))
@@ -254,20 +263,7 @@ func (s *session) setupRelays() error {
 			}
 			return &tls.Certificate{Certificate: d.st.CertChain, PrivateKey: key}, nil
 		},
-		Deliver: func(src [relayproto.KeyLen]byte, ch byte, payload []byte) {
-			switch ch {
-			case relayproto.ChannelWG:
-				if sock != nil {
-					sock.Deliver(src, payload)
-				} else if f := s.fwdOrNil(); f != nil {
-					f.Deliver(src, payload)
-				}
-			case relayproto.ChannelPQ:
-				if p, m := l.paths.Load(), l.pq.Load(); p != nil && m != nil {
-					m.Inject(payload, p.Virtual(src, relaynet.VirtualPQPort))
-				}
-			}
-		},
+		Deliver: s.deliver,
 		// Only current peers (findings #19): the relay can't make us open
 		// sockets or virtual addresses for arbitrary keys.
 		IsPeer: func(src [relayproto.KeyLen]byte) bool { return l.paths.Load().Has(src) }}
@@ -293,8 +289,31 @@ func (s *session) setupRelays() error {
 	return nil
 }
 
-// fwdOrNil is the kernel datapath's forwarder, once there is one.
-func (s *session) fwdOrNil() *relaynet.Forwarder { return s.fwd.Load() }
+// deliver takes what a relay forwarded from a peer (the relay manager lets
+// through current peers' only): a WireGuard datagram for the datapath, or a
+// PQ exchange message.
+func (s *session) deliver(src [relayproto.KeyLen]byte, ch byte, payload []byte) {
+	l := s.links
+	switch ch {
+	case relayproto.ChannelWG:
+		if s.sock != nil {
+			// (The device reads it from its socket, which tells the path
+			// loop: watchedConn.)
+			s.sock.Deliver(src, payload)
+		} else if f := s.fwd.Load(); f != nil {
+			// Kernel WireGuard reads it from the forwarder's socket: this is
+			// the one place where the daemon sees that datapath's traffic.
+			if trafficMessage(payload) {
+				l.noteTraffic()
+			}
+			f.Deliver(src, payload)
+		}
+	case relayproto.ChannelPQ:
+		if p, m := l.paths.Load(), l.pq.Load(); p != nil && m != nil {
+			m.Inject(payload, p.Virtual(src, relaynet.VirtualPQPort))
+		}
+	}
+}
 
 // wirePQ connects the PQ manager to the rest of the session: its frames
 // for relayed peers go through the relays, it knows a relay address when

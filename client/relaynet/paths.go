@@ -59,6 +59,13 @@ const (
 	quietOther  = wireguard.KeepaliveTimeout + answerWait
 )
 
+// AnswerWait is how long Evaluate gives a handshake message to be answered
+// before the endpoint it went to counts as tried (answerWait). A caller
+// that calls Evaluate when something happens, not every second, calls it
+// this long after a handshake was begun: an endpoint that didn't answer is
+// then passed over before the datapath's retry.
+const AnswerWait = answerWait
+
 // probeSteps are the waits between rounds of punch probes to a relayed
 // peer that answers none: every 30 s at first, every 5 minutes in the end
 // (W6). A peer that is exchanging traffic through the relay is probed at
@@ -831,6 +838,23 @@ func (p *Paths) start(k Key, pp *pathPeer, relayEP netip.AddrPort, now time.Time
 		return pp.cands[0], false
 	}
 	return relayEP, false
+}
+
+// Trying reports whether some peer's endpoint is a direct address on trial
+// (see start): its working path is a relay, and it rests on a direct
+// candidate until its next packets show whether that one answers. A caller
+// that calls Evaluate less often while nothing is going on must not while
+// this is so: packets sent there and not answered go back to the relay
+// within answerWait only if Evaluate is there to see them go out.
+func (p *Paths) Trying() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, pp := range p.peers {
+		if pp.trial {
+			return true
+		}
+	}
+	return false
 }
 
 // planFor lists the endpoints of an attempt that just had its first

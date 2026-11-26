@@ -68,6 +68,23 @@ func TestKnownVersionAndUnchanged(t *testing.T) {
 		t.Fatalf("after a new configuration: %d", rec.Code)
 	}
 
+	// A lease too short to wait in: a call held just before its half would
+	// leave no room to come back and renew it. The gate never names its
+	// version then, and is answered at once, as before v0.5.8.
+	asked = nil
+	w.cfg.Version, w.cfg.LeaseExpires = 43, w.now.Add(2*holdRoom-time.Second)
+	w.refresh(t) // takes the short lease on
+	w.refresh(t)
+	if len(asked) != 2 || asked[0] != 41 || asked[1] != 0 {
+		t.Fatalf("with a lease just too short the gate asked with %v, want [41 0]", asked)
+	}
+	w.cfg.LeaseExpires = w.now.Add(2 * holdRoom)
+	w.refresh(t) // takes the longer one on
+	w.refresh(t)
+	if len(asked) != 4 || asked[2] != 0 || asked[3] != 43 {
+		t.Fatalf("with a lease just long enough the gate asked with %v, want [41 0 0 43]", asked)
+	}
+
 	// A gate without a configuration asks for all of it.
 	asked = nil
 	g := New(w.fetch, nil)

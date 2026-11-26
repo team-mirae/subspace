@@ -57,10 +57,11 @@ import (
 
 // ConfigSource returns the gate configuration. known is the Version of the
 // configuration the gate holds, or 0 when it wants the configuration
-// whatever its version (it has none, or its lease is half over). A source
-// that can wait may hold a call with a known version until the
-// configuration is at another version, and returns ErrUnchanged when it
-// gave up waiting. A source that can't wait ignores known and returns the
+// whatever its version (it has none, its lease is half over, or the lease
+// is too short to wait in). A source that can wait may hold a call with a
+// known version until the configuration is at another version, for a minute
+// or two at most (see holdRoom), and returns ErrUnchanged when it gave up
+// waiting. A source that can't wait ignores known and returns the
 // configuration at once, as every source did before v0.5.8.
 type ConfigSource func(ctx context.Context, known uint64) (*api.GateConfig, error)
 
@@ -166,18 +167,30 @@ func (g *Gate) Refresh(ctx context.Context) error {
 	return nil
 }
 
+// holdRoom is how much of a lease must be left when the gate stops naming
+// its version. A call that names it may have started just before and be
+// held; it has to come back (a source holds one for a minute or two at
+// most) and be followed by the fetch that renews the lease, with time for
+// that fetch to fail and be tried again.
+const holdRoom = 3 * time.Minute
+
 // knownVersion is the version the gate tells the source it holds: its
 // configuration's, for the first half of the lease that configuration came
 // with. After that it asks for the whole configuration, changed or not, so
 // that the lease is renewed well before it ends even if the source would
-// rather keep answering "unchanged".
+// rather keep answering "unchanged". A lease whose second half is shorter
+// than holdRoom is never waited in: the gate asks for the whole
+// configuration every time, as it did before v0.5.8. (The lease is measured
+// from when it arrived by this host's clock, so a gate whose clock is far
+// ahead of the coordinator's sees a short one, and falls back the same way.)
 func (g *Gate) knownVersion() uint64 {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	if g.cfg == nil {
 		return 0
 	}
-	if half := g.cfgAt.Add(g.cfg.LeaseExpires.Sub(g.cfgAt) / 2); !g.now().Before(half) {
+	half := g.cfg.LeaseExpires.Sub(g.cfgAt) / 2
+	if half < holdRoom || !g.now().Before(g.cfgAt.Add(half)) {
 		return 0
 	}
 	return g.cfg.Version

@@ -146,6 +146,13 @@ type savedFlow struct {
 	// daemon has none: its flows are established again by their next
 	// packets.
 	Est bool `json:"est,omitempty"`
+	// Until is the flow's expiry when that is later than a daemon before
+	// v0.5.8 takes from a table: such a daemon refuses a flow that expires
+	// more than tcpTimeout from now, and would cut every established
+	// connection when an update is rolled back to it. Exp is then the
+	// latest it accepts, which is all the idle time it would have given
+	// the flow itself.
+	Until time.Time `json:"until,omitzero"`
 }
 
 type saved struct {
@@ -164,7 +171,11 @@ func (f *Filter) Save() []byte {
 	out := saved{At: now, Flows: []savedFlow{}}
 	for _, fl := range f.flows {
 		if now.Before(fl.exp) {
-			out.Flows = append(out.Flows, savedFlow{fl.key.proto, fl.key.remote, fl.key.local, fl.exp, fl.inbound, fl.closing, fl.in && fl.out})
+			s := savedFlow{Proto: fl.key.proto, Remote: fl.key.remote, Local: fl.key.local, Exp: fl.exp, Inbound: fl.inbound, Closing: fl.closing, Est: fl.in && fl.out}
+			if old := now.Add(tcpTimeout); s.Exp.After(old) {
+				s.Exp, s.Until = old, fl.exp
+			}
+			out.Flows = append(out.Flows, s)
 		}
 	}
 	b, _ := json.Marshal(out)
@@ -191,12 +202,16 @@ func (f *Filter) Restore(b []byte, maxAge time.Duration) int {
 	for _, s := range in.Flows {
 		k := flowKey{s.Proto, s.Remote, s.Local}
 		fl := &flow{key: k, inbound: s.Inbound, closing: s.Closing, in: s.Est, out: s.Est}
+		exp := s.Exp
+		if !s.Until.IsZero() {
+			exp = s.Until
+		}
 		// An expiry further out than a flow can have was not written by Save.
-		if !s.Remote.IsValid() || !s.Local.IsValid() || !now.Before(s.Exp) || s.Exp.After(now.Add(lifetime(fl))) || f.flows[k] != nil {
+		if !s.Remote.IsValid() || !s.Local.IsValid() || !now.Before(exp) || exp.After(now.Add(lifetime(fl))) || f.flows[k] != nil {
 			continue
 		}
 		fl = f.add(k, s.Inbound)
-		fl.exp, fl.closing, fl.revoked = s.Exp, s.Closing, s.Inbound
+		fl.exp, fl.closing, fl.revoked = exp, s.Closing, s.Inbound
 		fl.in, fl.out = s.Est, s.Est
 		n++
 	}

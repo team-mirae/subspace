@@ -22,10 +22,19 @@ const (
 	dnsListenFirst = 5 * time.Second
 )
 
+// dnsEarly are the times after the tunnel came up at which the hook is
+// asked as well. That is when other programs react to the new interface
+// and rewrite what the hook set (systemd-resolved in uplink mode makes its
+// resolv.conf anew), and the one moment not to rely on a report alone: a
+// file that is mounted into its directory, as a container's resolv.conf
+// is, can be written without the directory's watch seeing it.
+var dnsEarly = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, 45 * time.Second}
+
 // dnsTimes are those waits for one session (tests shorten them; a zero
-// value is the constant).
+// value is the constant, and early is dnsEarly while it is nil).
 type dnsTimes struct {
 	check, listen time.Duration
+	early         []time.Duration
 }
 
 func (t dnsTimes) orDefault() dnsTimes {
@@ -35,6 +44,9 @@ func (t dnsTimes) orDefault() dnsTimes {
 	if t.listen <= 0 {
 		t.listen = dnsListenFirst
 	}
+	if t.early == nil {
+		t.early = dnsEarly
+	}
 	return t
 }
 
@@ -43,7 +55,8 @@ func (t dnsTimes) orDefault() dnsTimes {
 // The hook is installed again when another program overwrote what it set
 // (checkDNS). The hook says when that may have happened (Changes: a file it
 // depends on was written). It used to be asked every 2 s whether anything
-// had (finding W1); now it is asked then, and every dnsCheckEvery.
+// had (finding W1); now it is asked then, a few times while the tunnel
+// comes up (dnsEarly), and every dnsCheckEvery.
 //
 // An address the stub couldn't listen on when it was wanted is tried again
 // (listenDNS): its own, without which the node has no mesh DNS for as long
@@ -53,17 +66,24 @@ func (t dnsTimes) orDefault() dnsTimes {
 func (s *session) watchDNS(ctx context.Context) {
 	start := time.Now()
 	times := s.dnsTimes.orDefault()
+	early := times.early
 	t := time.NewTimer(times.check)
 	defer t.Stop()
 	retry := times.listen
 	for {
 		wait := times.check
+		for len(early) > 0 && time.Since(start) >= early[0] {
+			early = early[1:]
+		}
+		if len(early) > 0 {
+			wait = min(wait, early[0]-time.Since(start))
+		}
 		if s.dnsOwed() {
-			wait, retry = retry, min(2*retry, times.check)
+			wait, retry = min(wait, retry), min(2*retry, times.check)
 		} else {
 			retry = times.listen
 		}
-		t.Reset(wait)
+		t.Reset(max(wait, 0))
 		select {
 		case <-ctx.Done():
 			return

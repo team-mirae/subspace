@@ -52,6 +52,8 @@ type memConn struct {
 	failing atomic.Bool
 	poke    chan struct{}
 	reads   atomic.Int64
+	// down makes every write fail, as with no route to anywhere.
+	down atomic.Bool
 }
 
 func newMemNet() *memNet {
@@ -153,6 +155,9 @@ func (c *memConn) fail(on bool) {
 }
 
 func (c *memConn) WriteToUDPAddrPort(b []byte, to netip.AddrPort) (int, error) {
+	if c.down.Load() {
+		return 0, errors.New("network is unreachable")
+	}
 	c.net.deliver(c.addr, to, b)
 	return len(b), nil
 }
@@ -241,9 +246,16 @@ func (n *memNet) node(t *testing.T, addr string, ip netip.Addr, o Options) *node
 	return n.nodeWithClock(t, addr, ip, o, time.Now)
 }
 
-// nodeWithClock is node with the device's clock given.
+// noJitter makes a handshake's retries come exactly RekeyTimeout apart.
+func noJitter(time.Duration) time.Duration { return 0 }
+
+// nodeWithClock is node with the device's clock given. Retries have no
+// random part unless o says so: the tests count them.
 func (n *memNet) nodeWithClock(t *testing.T, addr string, ip netip.Addr, o Options, now func() time.Time) *node {
 	t.Helper()
+	if o.jitter == nil {
+		o.jitter = noJitter
+	}
 	k, _ := wireguard.GeneratePrivateKey(nil)
 	nd := &node{conn: n.listen(addr), tun: newMemTUN(), key: k, ip: ip}
 	var err error

@@ -114,9 +114,10 @@ type SyncRequest struct {
 	// grants of tcp/22 onto this port.
 	SSHPort uint16 `json:"ssh_port,omitempty"`
 	// Observed are the source addresses this node currently sees its peers
-	// at (from completed WireGuard handshakes). With endpoint-independent
-	// NATs a peer's mapping seen by anyone works for everyone, so the
-	// coordinator adds them to that peer's candidates.
+	// at (from completed WireGuard handshakes). An observation confirms an
+	// address the peer reported itself and adds none (v0.5.8, finding #36):
+	// it makes a candidate of a mapping the peer reported, on the address
+	// its syncs come from, when the peer's NAT isn't known to keep mappings.
 	Observed []ObservedEndpoint `json:"observed,omitempty"`
 	// Mapped is this node's own public mapping as relay echoes reported it;
 	// NAT classifies it by comparing two relays.
@@ -414,7 +415,7 @@ type RelaySyncRequest struct {
 // RelaySyncResponse configures a relay.
 type RelaySyncResponse struct {
 	TicketKey []byte   `json:"ticket_key"` // Ed25519 public key tickets are signed with
-	Denylist  [][]byte `json:"denylist"`   // WireGuard keys of quarantined/disabled/suspended nodes
+	Denylist  [][]byte `json:"denylist"`   // WireGuard keys of quarantined/disabled/suspended nodes, and of nodes deleted less than a map lease ago
 	// RevokedSerials: node certificates (hex serials) to refuse at TLS
 	// registration, as in the network map.
 	RevokedSerials []string `json:"revoked_serials,omitempty"`
@@ -452,6 +453,12 @@ type Self struct {
 }
 
 // Peer is a node this node exchanges traffic with.
+//
+// A peer this node may not open connections to (MayOpen false: it only
+// answers the peer's connections) comes with NodeID, WGPublicKey, the
+// ML-KEM key (or its hash) and the mesh addresses, and nothing else
+// (v0.5.8, finding #37): no name, FQDN, tranche, endpoints, ports or client
+// version. The peer's own handshake brings its address.
 type Peer struct {
 	NodeID      string `json:"node_id"`
 	Name        string `json:"name"`
@@ -508,6 +515,16 @@ type CertResponse struct {
 }
 
 // RenewRequest renews the node certificate for the same identity key.
+//
+// Since v0.5.8 a renewal can be asked again: until the new certificate has
+// been used, the coordinator answers with the chain it issued the first
+// time, and the certificate the renewal was asked with keeps working for
+// every call. A node's current or previous certificate also renews for 30
+// days after it expired. A certificate that is good for renewing only
+// (expired, or superseded by one already in use) gets HTTP 409 on every
+// other call: renew, then repeat the call. 401 means the certificate will
+// never be accepted (the node was deleted, or the certificate is not on
+// record for it).
 type RenewRequest struct{}
 
 // Error is the JSON error body.

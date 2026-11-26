@@ -16,6 +16,7 @@ import (
 // Record types and classes.
 const (
 	TypeA    = 1
+	TypeNS   = 2
 	TypeAAAA = 28
 	ClassIN  = 1
 )
@@ -140,6 +141,31 @@ func (q *Query) Reply(rcode int, ttl uint32, addrs []netip.Addr) []byte {
 		b = append(b, data...)
 	}
 	return b
+}
+
+// AnswersQuery reports whether resp is a response to query (both as sent on
+// the wire): the same id, the response bit, and the same question. A
+// forwarder waits for such a message and passes over anything else that
+// arrives on its socket (a stray or late datagram, a guess at the id)
+// instead of taking it for the answer or giving the resolver up. Names
+// compare without case. A response without a question section counts only
+// if it reports an error: some servers leave the question out of those.
+func AnswersQuery(resp, query []byte) bool {
+	if len(resp) < 12 || len(query) < 12 || resp[0] != query[0] || resp[1] != query[1] || resp[2]&0x80 == 0 {
+		return false
+	}
+	if binary.BigEndian.Uint16(resp[4:6]) == 0 {
+		return resp[3]&0x0f != RcodeSuccess
+	}
+	qn, qoff, err := readName(query, 12, 0)
+	if err != nil || qoff+4 > len(query) || binary.BigEndian.Uint16(query[4:6]) != 1 {
+		return false
+	}
+	rn, roff, err := readName(resp, 12, 0)
+	if err != nil || roff+4 > len(resp) {
+		return false
+	}
+	return rn == qn && [4]byte(resp[roff:roff+4]) == [4]byte(query[qoff:qoff+4])
 }
 
 // BuildQuery builds a recursive query (used by tests and diagnostics).

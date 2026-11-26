@@ -13,11 +13,13 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/team-mirae/subspace/client/daemon"
+	"github.com/team-mirae/subspace/client/oshook"
 	"github.com/team-mirae/subspace/client/sshd"
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/sshcert"
@@ -70,7 +72,7 @@ func cmdSSH(args []string) error {
 			break
 		}
 		if !prompted {
-			fmt.Fprintf(os.Stderr, "%s requires a security-key touch for each login. Approve it here:\n\n  %s\n\nWaiting...\n", target, resp.ApproveURL)
+			fmt.Fprintf(os.Stderr, "%s requires a security-key touch for each login. Approve it here:\n\n  %s\n\nWaiting...\n", clean(target), clean(resp.ApproveURL))
 			prompted = true
 		}
 		req.Approval = resp.Approval
@@ -224,12 +226,18 @@ func cmdSSHSetupHost(args []string) error {
 	}
 	want := sshd.SystemDirectives(certFile, caFile, fqdn)
 	conf := "# Managed by subspace (subspace ssh setup-host)\n" + strings.Join(want, "\n") + "\n"
+	st, serr := call(*socket, daemon.Request{Cmd: "status"})
 	if *meshOnly {
-		st, err := call(*socket, daemon.Request{Cmd: "status"})
-		if err != nil || st.MeshIP == "" {
+		if serr != nil || st.MeshIP == "" {
 			return errors.New("--mesh-only needs the tunnel up")
 		}
 		conf += "ListenAddress " + st.MeshIP + "\n"
+	}
+	// The system's sshd, by its path: this runs as root, and PATH may be
+	// the calling user's.
+	sshdBin, err := sshd.Find()
+	if err != nil {
+		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(sshdDropIn), 0o755); err != nil {
 		return err
@@ -246,25 +254,108 @@ func cmdSSHSetupHost(args []string) error {
 	if err := os.WriteFile(sshdDropIn, []byte(conf), 0o644); err != nil {
 		return err
 	}
-	if out, err := exec.Command("sshd", "-t").CombinedOutput(); err != nil {
+	if out, err := exec.Command(sshdBin, "-t").CombinedOutput(); err != nil {
 		undo()
 		return fmt.Errorf("sshd -t rejected the config (put the old one back): %s", out)
 	}
 	// sshd takes the first value it reads for each setting, so a file read
-	// before the drop-in can override it: check what is in effect.
-	if out, err := exec.Command("sshd", "-T").Output(); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not check the effective sshd configuration (sshd -T: %v)\n", err)
-	} else if miss := sshd.MissingDirectives(string(out), want); len(miss) > 0 {
+	// before the drop-in can override it, and a Match block can override
+	// it for some logins: check what is in effect, for a mesh login as
+	// each user who can log in.
+	passwd, _ := os.ReadFile("/etc/passwd")
+	users := loginUsers(string(passwd), os.Getenv("SUDO_USER"))
+	effective := func(args ...string) (string, error) {
+		out, err := exec.Command(sshdBin, args...).Output()
+		return string(out), err
+	}
+	who, miss, err := overriddenDirectives(effective, want, users, fqdn, st.MeshIP)
+	switch {
+	case err != nil:
+		fmt.Fprintf(os.Stderr, "warning: could not check the effective sshd configuration (%s)\n", clean(err.Error()))
+	case len(miss) > 0 && who == "":
 		undo()
 		return fmt.Errorf("another sshd configuration file overrides these settings (put the old drop-in back); remove them there and re-run:\n  %s", strings.Join(miss, "\n  "))
+	case len(miss) > 0:
+		undo()
+		return fmt.Errorf("a Match block in the sshd configuration overrides these settings for logins as %s (put the old drop-in back); remove them there and re-run:\n  %s", who, strings.Join(miss, "\n  "))
 	}
 	for _, unit := range []string{"sshd", "ssh"} {
-		if exec.Command("systemctl", "reload", unit).Run() == nil {
+		if exec.Command(oshook.SystemTool("systemctl"), "reload", unit).Run() == nil {
 			break
 		}
 	}
 	fmt.Printf("sshd now presents a host certificate (valid until %s) and trusts this tranche's user CA.\nRe-run before then to renew.\n", r.SSHHost.ValidBefore.Local().Format(time.DateOnly))
 	return nil
+}
+
+// loginUsers lists the users a Match block could single out: root, the
+// user who called sudo, and the accounts in passwd (the contents of
+// /etc/passwd) that have a login shell. At most 64, and only names that
+// are safe in a connection specification.
+func loginUsers(passwd, sudoUser string) []string {
+	users := []string{"root"}
+	add := func(name string) {
+		safe := name != "" && len(name) <= 64
+		for _, r := range name {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.') {
+				safe = false
+			}
+		}
+		if safe && len(users) < 64 && !slices.Contains(users, name) {
+			users = append(users, name)
+		}
+	}
+	add(sudoUser)
+	for _, l := range strings.Split(passwd, "\n") {
+		f := strings.Split(l, ":")
+		if len(f) < 7 || strings.HasPrefix(l, "#") {
+			continue
+		}
+		switch filepath.Base(f[6]) {
+		case "nologin", "false", "sync", "shutdown", "halt", "":
+			continue
+		}
+		add(f[0])
+	}
+	return users
+}
+
+// overriddenDirectives returns the lines of want that are not in effect in
+// the sshd configuration, and for whom: who is "" if they are missing for
+// every login (another file sets them first), else the first user for whom
+// a Match block changes them. `sshd -T` alone prints the configuration
+// outside every Match block, so a block such as
+//
+//	Match User alice
+//	    AuthorizedPrincipalsFile /etc/ssh/principals/%u
+//
+// went unnoticed, and alice's plain-login certificates were accepted again
+// (finding #31's hole, per user). With -C sshd applies the Match blocks
+// that fit a connection: here a login as each user from this node's mesh
+// address. effective runs sshd with the given arguments. An error means
+// the configuration could not be checked at all.
+func overriddenDirectives(effective func(args ...string) (string, error), want, users []string, fqdn, meshIP string) (who string, miss []string, err error) {
+	out, err := effective("-T")
+	if err != nil {
+		return "", nil, fmt.Errorf("sshd -T: %w", err)
+	}
+	if miss := sshd.MissingDirectives(out, want); len(miss) > 0 {
+		return "", miss, nil
+	}
+	if meshIP == "" {
+		meshIP = "127.0.0.1" // tunnel down: still evaluates User, Group and Host blocks
+	}
+	for _, u := range users {
+		spec := "user=" + u + ",host=" + fqdn + ",addr=" + meshIP + ",laddr=" + meshIP + ",lport=22"
+		out, err := effective("-T", "-C", spec)
+		if err != nil {
+			return "", nil, fmt.Errorf("sshd -T -C %s: %w", spec, err)
+		}
+		if miss := sshd.MissingDirectives(out, want); len(miss) > 0 {
+			return u, miss, nil
+		}
+	}
+	return "", nil, nil
 }
 
 // cmdSSHServer turns the built-in mesh sshd on or off, or shows it.

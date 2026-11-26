@@ -40,6 +40,25 @@ func Label(s string) error {
 	return nil
 }
 
+// LoginName checks a login name (policy ssh_as, SSH certificate requests):
+// a POSIX user name, 1-32 characters of the portable filename character set
+// (letters, digits, '.', '_', '-'), not starting with a hyphen. Certificate
+// principals are "login@fqdn", so a login with an '@', a space or a control
+// character in it could be read as another login on another host.
+func LoginName(s string) error {
+	if len(s) == 0 || len(s) > 32 {
+		return fmt.Errorf("login name %q: must be 1-32 characters", s)
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-' && i > 0
+		if !ok {
+			return fmt.Errorf("login name %q: only letters, digits, '.', '_' and '-' (not first) are allowed", s)
+		}
+	}
+	return nil
+}
+
 // Domain checks a fully qualified domain name (without trailing dot): at
 // least two labels, each a valid hostname label, 253 characters at most.
 // Reserved labels are allowed here (e.g. "subspace.teammirae.dev").

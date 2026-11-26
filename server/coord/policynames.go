@@ -4,7 +4,9 @@ package coord
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -164,6 +166,39 @@ func PolicyToNamed(r store.Reader, p policy.Policy) NamedPolicy {
 			SSHAs: rule.SSHAs, RequireTouch: rule.RequireTouch, SSHForwarding: rule.SSHForwarding})
 	}
 	return np
+}
+
+// RestrictScopeFromNames turns restriction targets as admins write them
+// (self, user:alice, group:ops, node:web, tranche:edge) into a node's
+// restrict_scope, which names them by id.
+func RestrictScopeFromNames(r store.Reader, targets []string) (string, error) {
+	var ids []string
+	for _, t := range targets {
+		if t = strings.TrimSpace(t); t == "*" {
+			return "", errors.New(`"*" restricts nothing; use "none" to remove the restriction`)
+		}
+		ref, err := resolveRef(r, t, false)
+		if err != nil {
+			return "", err
+		}
+		if !slices.Contains(ids, ref) {
+			ids = append(ids, ref)
+		}
+	}
+	return strings.Join(ids, ","), nil
+}
+
+// RestrictScopeNames renders a node's restrict_scope with names.
+func RestrictScopeNames(r store.Reader, scope string) []string {
+	var out []string
+	for _, ref := range model.RestrictScopeTargets(scope) {
+		name, err := resolveRef(r, ref, true)
+		if err != nil {
+			name = ref + " (missing)"
+		}
+		out = append(out, name)
+	}
+	return out
 }
 
 // ParseNamedPolicy decodes JSON strictly.

@@ -8,6 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+
+	"github.com/team-mirae/subspace/client/oshook"
+	"github.com/team-mirae/subspace/client/state"
 )
 
 const (
@@ -43,15 +46,23 @@ ReadWritePaths=/run /var/run -/etc/resolv.conf
 WantedBy=multi-user.target
 `
 
+// macLog is the daemon's log file on macOS. launchd opens it as the
+// daemon's stderr (so that what a daemon that can't even start says is
+// kept), and the daemon is told its path with -log: it takes the file out
+// of everyone's reach but root's and the CLI group's, and rotates it
+// (logfile.go). launchd alone made it world-readable and let it grow for
+// good (finding #126).
+const macLog = "/var/log/subspace.log"
+
 const plistText = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key><string>dev.teammirae.subspace</string>
-  <key>ProgramArguments</key><array><string>/usr/local/bin/subspace</string><string>daemon</string></array>
+  <key>ProgramArguments</key><array><string>/usr/local/bin/subspace</string><string>daemon</string><string>-log</string><string>` + macLog + `</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardErrorPath</key><string>/var/log/subspace.log</string>
+  <key>StandardErrorPath</key><string>` + macLog + `</string>
   <key>SoftResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>
 </dict>
 </plist>
@@ -81,29 +92,29 @@ func cmdInstall(args []string) error {
 		return err
 	}
 	if self != binPath {
-		b, err := os.ReadFile(self)
+		f, err := os.Open(self)
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(binPath+".new", b, 0o755); err != nil {
-			return err
-		}
-		if err := os.Rename(binPath+".new", binPath); err != nil {
+		err = replaceWith(binPath, f, 0o755) // synced before it replaces the old one (#76)
+		f.Close()
+		if err != nil {
 			return err
 		}
 	}
 	switch runtime.GOOS {
 	case "linux":
-		if exec.Command("getent", "group", "subspace").Run() != nil {
-			run("groupadd", "--system", "subspace")
+		systemctl := oshook.SystemTool("systemctl")
+		if exec.Command(oshook.SystemTool("getent"), "group", "subspace").Run() != nil {
+			run(oshook.SystemTool("groupadd"), "--system", "subspace")
 		}
 		if err := os.WriteFile(systemdUnit, []byte(unitText), 0o644); err != nil {
 			return err
 		}
-		if err := run("systemctl", "daemon-reload"); err != nil {
+		if err := run(systemctl, "daemon-reload"); err != nil {
 			return err
 		}
-		if err := run("systemctl", "enable", "--now", "subspace"); err != nil {
+		if err := run(systemctl, "enable", "--now", "subspace"); err != nil {
 			return err
 		}
 		fmt.Println("Installed and started subspace.service. Add users to the 'subspace' group to use the CLI without sudo.")
@@ -128,14 +139,21 @@ func cmdUninstall([]string) error {
 	}
 	switch runtime.GOOS {
 	case "linux":
-		run("systemctl", "disable", "--now", "subspace")
+		systemctl := oshook.SystemTool("systemctl")
+		run(systemctl, "disable", "--now", "subspace")
 		os.Remove(systemdUnit)
-		run("systemctl", "daemon-reload")
+		run(systemctl, "daemon-reload")
 	case "darwin":
 		run("/bin/launchctl", "bootout", "system/"+launchdLabel)
 		os.Remove(launchdPlist)
 	}
 	os.Remove("/var/run/subspace.sock")
+	// A daemon that stopped cleanly has put the system's DNS back itself.
+	// One that was already dead (it crashed, or was killed) has not, and
+	// with the service gone no later start will: do it here (finding #110).
+	if err := oshook.RestoreDNS(state.DefaultDir()); err != nil {
+		fmt.Fprintln(os.Stderr, "warning: the system's DNS settings may still point at subspace:", clean(err.Error()))
+	}
 	fmt.Println("Removed the service (interface, routes and filter go with the daemon). State and the binary are kept; delete /var/lib/subspace (Linux) or /var/db/subspace (macOS) to discard the node's keys.")
 	return nil
 }
@@ -157,7 +175,7 @@ func refreshUnit() (bool, error) {
 	if err := os.WriteFile(systemdUnit, []byte(unitText), 0o644); err != nil {
 		return false, err
 	}
-	return true, run("systemctl", "daemon-reload")
+	return true, run(oshook.SystemTool("systemctl"), "daemon-reload")
 }
 
 // unitOutdated describes an installed unit that differs from this

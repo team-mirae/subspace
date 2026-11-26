@@ -128,7 +128,8 @@ func TestServeSmoke(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer c.Close()
-		c.Write(relayproto.AppendStream(nil, reg))
+		msg, _ := relayproto.AppendStream(nil, reg)
+		c.Write(msg)
 		var l [2]byte
 		io.ReadFull(c, l[:])
 		b := make([]byte, binary.BigEndian.Uint16(l[:]))

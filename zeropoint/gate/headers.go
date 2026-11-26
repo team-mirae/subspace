@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package gate
+
+import (
+	"net/http"
+	"strings"
+)
+
+// impersonating are request headers an upstream might read as the word of
+// a proxy in front of it: who the client is, or what the request "really"
+// is. zeropoint is that proxy and says these things only through the
+// headers of setTrusted, so whatever a client sends under these names is
+// dropped (finding #72). Lower case.
+var impersonating = map[string]bool{
+	// The client's address. Many "real IP" helpers read the first of these
+	// they find.
+	"forwarded": true, "forwarded-for": true, "x-forwarded": true, "x-real-ip": true,
+	"x-client-ip": true, "client-ip": true, "true-client-ip": true, "cf-connecting-ip": true,
+	"x-cluster-client-ip": true, "fastly-client-ip": true, "x-originating-ip": true,
+	// The method: Laravel, Symfony, Rack and ASP.NET run a POST carrying one
+	// of these as the method it names, past the route's method allowlist.
+	"x-http-method-override": true, "x-http-method": true, "x-method-override": true,
+	// The path: IIS-fronted and some PHP and Java applications route on
+	// these instead of the request line, past the route's path allowlist.
+	"x-original-url": true, "x-rewrite-url": true,
+}
+
+// sanitize removes client-controlled forwarding and zeropoint headers and
+// cookies, the headers in impersonating, and every header whose name
+// contains "_" (CGI, WSGI and PHP fold "_" and "-" together, so
+// Zeropoint_User would read as Zeropoint-User). A "_method" field in a form
+// body, which some frameworks honour too, can't be filtered here.
+func sanitize(r *http.Request) {
+	for k := range r.Header {
+		lk := strings.ToLower(k)
+		if strings.Contains(lk, "_") || impersonating[lk] || strings.HasPrefix(lk, "x-forwarded-") || strings.HasPrefix(lk, "zeropoint-") {
+			r.Header.Del(k)
+		}
+	}
+	forwardCookies(r.Header)
+	plainUnlessWebSocket(r)
+}
+
+// forwardCookies takes zeropoint's own cookies out of the Cookie header and
+// leaves every other byte as the client sent it. (Parsing the cookies and
+// writing them out again dropped every value with a quote, a space or a
+// non-ASCII byte in it before the upstream saw it: JSON in a cookie, a
+// name in Korean.)
+func forwardCookies(h http.Header) {
+	lines := h["Cookie"]
+	kept := lines[:0]
+	for _, line := range lines {
+		if line = withoutOwnCookies(line); line != "" {
+			kept = append(kept, line)
+		}
+	}
+	if len(kept) == 0 {
+		h.Del("Cookie")
+	} else {
+		h["Cookie"] = kept
+	}
+}
+
+func withoutOwnCookies(line string) string {
+	own := false
+	for pair := range strings.SplitSeq(line, ";") {
+		own = own || ownCookie(pair)
+	}
+	if !own {
+		return line
+	}
+	var b strings.Builder
+	for pair := range strings.SplitSeq(line, ";") {
+		if ownCookie(pair) {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte(';')
+		}
+		b.WriteString(pair)
+	}
+	return strings.TrimLeft(b.String(), " \t")
+}
+
+// ownCookie reports whether a cookie pair ("name=value", as in a Cookie
+// header or at the start of a Set-Cookie) is in zeropoint's namespace: its
+// name starts with cookiePrefix in any case, or it has no name and its
+// value starts so. A nameless cookie is sent back as its bare value, so
+// "=__Host-zp_session=x" comes back as a cookie named __Host-zp_session
+// without the browser ever applying the __Host- rules to it.
+func ownCookie(pair string) bool {
+	name, value, named := strings.Cut(pair, "=")
+	if name = strings.Trim(name, " \t"); name == "" && named {
+		name = strings.Trim(value, " \t")
+	}
+	return len(name) >= len(cookiePrefix) && strings.EqualFold(name[:len(cookiePrefix)], cookiePrefix)
+}
+
+// plainUnlessWebSocket lets only a WebSocket upgrade through. The proxy
+// forwards whatever protocol switch the client asks for and, once the
+// upstream answers 101, copies bytes without looking: with "Upgrade: h2c"
+// an upstream that accepts it would take any request, to any path, with
+// forged Zeropoint-* headers, past everything checked here. Any other
+// upgrade is forwarded as the plain request it also is.
+func plainUnlessWebSocket(r *http.Request) {
+	up := r.Header.Values("Upgrade")
+	if len(up) == 0 || len(up) == 1 && strings.EqualFold(strings.TrimSpace(up[0]), "websocket") {
+		return
+	}
+	r.Header.Del("Upgrade")
+	r.Header.Del("HTTP2-Settings")
+	var keep []string
+	for _, v := range r.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if t := strings.TrimSpace(tok); t != "" && !strings.EqualFold(t, "upgrade") && !strings.EqualFold(t, "http2-settings") {
+				keep = append(keep, t)
+			}
+		}
+	}
+	r.Header.Del("Connection")
+	if len(keep) > 0 {
+		r.Header.Set("Connection", strings.Join(keep, ", "))
+	}
+}
+
+// setTrusted sets what the upstream may trust (only from zeropoint's mesh
+// address, which the destination filter guarantees): ip is the accepted
+// TCP peer and user the signed-in user, never anything the client sent.
+func setTrusted(h http.Header, host, ip, user string) {
+	fwdFor := ip
+	if strings.Contains(ip, ":") {
+		fwdFor = `"[` + ip + `]"`
+	}
+	h.Set("Forwarded", "for="+fwdFor+";proto=https;host="+host)
+	h.Set("X-Forwarded-For", ip)
+	h.Set("X-Forwarded-Host", host)
+	h.Set("X-Forwarded-Proto", "https")
+	h.Set("Zeropoint-Client-IP", ip)
+	h.Del("Zeropoint-User")
+	if user != "" {
+		h.Set("Zeropoint-User", user)
+	}
+}
+
+// hostOnlyCookies drops the Domain attribute from upstream cookies, so a
+// route can set cookies only for its own host and never for the gate domain
+// (which every other route shares), and drops cookies in zeropoint's own
+// namespace (ownCookie).
+func hostOnlyCookies(h http.Header) {
+	in := h.Values("Set-Cookie")
+	if len(in) == 0 {
+		return
+	}
+	var out []string
+	for _, sc := range in {
+		parts := strings.Split(sc, ";")
+		if ownCookie(parts[0]) {
+			continue
+		}
+		kept := parts[:1]
+		for _, a := range parts[1:] {
+			an, _, _ := strings.Cut(a, "=")
+			if strings.EqualFold(strings.TrimSpace(an), "domain") {
+				continue
+			}
+			kept = append(kept, a)
+		}
+		out = append(out, strings.Join(kept, ";"))
+	}
+	h.Del("Set-Cookie")
+	for _, v := range out {
+		h.Add("Set-Cookie", v)
+	}
+}
+
+// fromAnotherOrigin reports whether a request that changes state, or opens
+// a WebSocket, was sent by a page of another origin. origin is the route's
+// own ("https://host", with the port when it isn't 443).
+//
+// Routes are same-site with each other and with the coordinator, so
+// SameSite cookies don't keep one route's page from acting on another with
+// the visitor's session (finding #39). Browsers say where a request comes
+// from in Sec-Fetch-Site, and older ones in Origin; a page can set neither.
+// A request with neither header is not from a browser's page (curl, an API
+// client) and passes: it carries only credentials its sender already has.
+func fromAnotherOrigin(r *http.Request, origin string) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		if !wantsWebSocket(r) {
+			return false
+		}
+	}
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-origin", "none": // the route's own page, or the user's own navigation
+		return false
+	case "":
+		o := r.Header.Get("Origin")
+		return o != "" && strings.ToLower(o) != origin
+	}
+	return true
+}
+
+// wantsWebSocket reports whether the request asks for a WebSocket: once
+// open, it is read and written by the page that opened it, whatever its
+// origin, and browsers apply no same-origin rule to it.
+func wantsWebSocket(r *http.Request) bool {
+	for _, v := range r.Header.Values("Upgrade") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "websocket") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// clearSiteDataKept are the Clear-Site-Data directives that concern only
+// the origin that sends them. "cookies" clears the cookies of the whole
+// registrable domain, and "*" includes it: from any route's upstream it
+// would sign the visitor out of every route and of the coordinator
+// (finding #116). Those two, and anything not known to be origin-only, are
+// not passed on.
+var clearSiteDataKept = map[string]bool{
+	`"cache"`: true, `"storage"`: true, `"executionContexts"`: true,
+	`"clientHints"`: true, `"prefetchCache"`: true, `"prerenderCache"`: true,
+}
+
+// originOnlyClearSiteData keeps of an upstream's Clear-Site-Data only the
+// directives in clearSiteDataKept.
+func originOnlyClearSiteData(h http.Header) {
+	in := h.Values("Clear-Site-Data")
+	if len(in) == 0 {
+		return
+	}
+	var kept []string
+	for _, v := range in {
+		for d := range strings.SplitSeq(v, ",") {
+			if d = strings.Trim(d, " \t"); clearSiteDataKept[d] {
+				kept = append(kept, d)
+			}
+		}
+	}
+	h.Del("Clear-Site-Data")
+	if len(kept) > 0 {
+		h.Set("Clear-Site-Data", strings.Join(kept, ", "))
+	}
+}

@@ -46,7 +46,7 @@ func TestPunchConfirmsOnDualStackSocket(t *testing.T) {
 		a.Probe(kb, []netip.AddrPort{bAddr})
 		time.Sleep(50 * time.Millisecond)
 		p.mu.Lock()
-		got := p.peers[kb].confirmed
+		got := p.peers[kb].punched
 		p.mu.Unlock()
 		if got == bAddr {
 			return
@@ -174,7 +174,7 @@ func TestForgedPunchAckIgnored(t *testing.T) {
 	fake.WriteToUDPAddrPort(relayproto.PunchAck(make([]byte, 32), tx, from), from)
 	time.Sleep(200 * time.Millisecond)
 	p.mu.Lock()
-	got := p.peers[kb].confirmed
+	got := p.peers[kb].punched
 	p.mu.Unlock()
 	if got.IsValid() {
 		t.Fatalf("forged ack confirmed %v", got)
@@ -185,7 +185,7 @@ func TestForgedPunchAckIgnored(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		p.mu.Lock()
-		got = p.peers[kb].confirmed
+		got = p.peers[kb].punched
 		p.mu.Unlock()
 		if got == fakeAddr {
 			break

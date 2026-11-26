@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -63,6 +64,16 @@ type Table[T any] struct {
 	// keys. The audit table is one; use it for logs that grow without
 	// bound.
 	Journal bool
+	// Unwatched keeps commits to this table from waking Watch: a commit
+	// that changes only unwatched (and journal) tables advances Seq and
+	// leaves Watch's sequence and channel alone. Set it on tables that feed
+	// nothing that waits on Watch. In hyperspace those waiters rebuild
+	// network maps and relay and gate configuration, once per waiting node,
+	// so a table read by none of them (sessions, say) must not wake them
+	// (findings #43, #104). When in doubt leave it unset: an unwatched
+	// table that does feed a map means stale maps until something else
+	// changes.
+	Unwatched bool
 	// Redact, if set, returns the row as it should appear in audit records.
 	Redact func(*T) any
 }
@@ -76,7 +87,25 @@ type tableDef interface {
 	refs([]byte) map[string][]string          // table -> ids
 	appendOnly() bool
 	journal() bool
+	unwatched() bool
 	redact([]byte) json.RawMessage
+}
+
+// TableInfo describes one table of a schema.
+type TableInfo struct {
+	Name string
+	// Journal and Unwatched are the Table fields of the same names.
+	Journal, Unwatched bool
+}
+
+// Tables lists the schema's tables, by name.
+func (s *Schema) Tables() []TableInfo {
+	out := make([]TableInfo, 0, len(s.tables))
+	for name, def := range s.tables {
+		out = append(out, TableInfo{Name: name, Journal: def.journal(), Unwatched: def.unwatched()})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
 
 // Define registers t in s and returns it.
@@ -109,6 +138,7 @@ func appendOnce(l []string, v string) []string {
 func (t *Table[T]) tableName() string { return t.Name }
 func (t *Table[T]) appendOnly() bool  { return t.AppendOnly }
 func (t *Table[T]) journal() bool     { return t.Journal }
+func (t *Table[T]) unwatched() bool   { return t.Unwatched }
 
 func (t *Table[T]) decode(b []byte) (any, error) {
 	var v T
@@ -189,9 +219,20 @@ func (t *Table[T]) redact(b []byte) json.RawMessage {
 type Reader interface {
 	get(table, id string) ([]byte, bool)
 	ids(table string) []string
+	version(table string) (uint64, bool)
 	// Now is the commit time of the transaction, or the current time for a
 	// plain view.
 	Now() time.Time
+}
+
+// TableVersion returns a number that changes whenever a commit changes
+// table t (and only then), for caches of what was decoded from it: a cache
+// built at one version is good for every reader that reports the same one.
+// A transaction that has written to t has no version for it (ok is false):
+// it sees its own uncommitted rows, which no version describes.
+func TableVersion[T any](r Reader, t *Table[T]) (ver uint64, ok bool) {
+	mustNotJournal(t)
+	return r.version(t.Name)
 }
 
 // View is a read-only view of committed state.
@@ -203,6 +244,8 @@ func (v *View) get(table, id string) ([]byte, bool) {
 }
 
 func (v *View) ids(table string) []string { return sortedIDs(v.s.tables[table]) }
+
+func (v *View) version(table string) (uint64, bool) { return v.s.vers[table], true }
 
 // Now returns the store clock.
 func (v *View) Now() time.Time { return v.s.opts.Now().UTC() }
@@ -238,6 +281,13 @@ func (tx *Tx) ids(table string) []string {
 		}
 	}
 	return sortedIDs(m)
+}
+
+func (tx *Tx) version(table string) (uint64, bool) {
+	if len(tx.writes[table]) > 0 {
+		return 0, false
+	}
+	return tx.s.vers[table], true
 }
 
 // Now returns the transaction's commit timestamp.

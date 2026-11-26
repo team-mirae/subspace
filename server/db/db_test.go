@@ -243,6 +243,34 @@ func TestNodes(t *testing.T) {
 		n.WGPublicKey = make([]byte, 32)
 		return store.Put(tx, Nodes, n)
 	})
+	// Nor out of gate, even toward a less trusted tranche: the node's routes
+	// would go with it (finding #55).
+	var iot model.Tranche
+	f.mustUpdate(t, func(tx *store.Tx) error {
+		sub, err := FreeSubnet4(tx, 16)
+		if err != nil {
+			return err
+		}
+		iot = model.Tranche{ID: NewID(), Name: "iot", Level: 4, Subnet4: sub, CreatedAt: t0}
+		return store.Insert(tx, Tranches, iot)
+	})
+	f.mustFail(t, "out of gate", "out of a gate tranche", func(tx *store.Tx) error {
+		n := f.zp
+		n.TrancheID, n.MeshIP4 = iot.ID, iot.Subnet4.Addr().Next().Next()
+		return store.Put(tx, Nodes, n)
+	})
+	// A node that a route publishes can't move where routes may not point
+	// (finding #85); it can move to another routable tranche.
+	f.mustUpdate(t, func(tx *store.Tx) error {
+		return store.Insert(tx, Routes, model.Route{ID: NewID(), Host: "calendar", GateTrancheID: f.gate.ID, TargetNodeID: f.vps.ID, TargetPort: 8080,
+			UpstreamScheme: "http", Access: model.AccessPublic, Paths: []string{"/"}, ReviewAt: f.now.Add(24 * time.Hour),
+			CreatedBy: f.admin.ID, CreatedAt: f.now, Status: model.RouteDisabled})
+	})
+	f.mustFail(t, "route target into a tranche that isn't routable", "delete the route first", func(tx *store.Tx) error {
+		n := f.vps
+		n.TrancheID, n.MeshIP4 = iot.ID, iot.Subnet4.Addr().Next().Next()
+		return store.Put(tx, Nodes, n)
+	})
 	f.mustUpdate(t, func(tx *store.Tx) error {
 		n := f.vps
 		n.TrancheID, n.MeshIP4 = f.edge.ID, netip.MustParseAddr("10.98.0.3")
@@ -252,6 +280,43 @@ func TestNodes(t *testing.T) {
 	f.mustFail(t, "transfer", "may not own nodes", func(tx *store.Tx) error {
 		n := f.mac
 		n.OwnerUserID = f.svc.ID
+		return store.Put(tx, Nodes, n)
+	})
+}
+
+// One user owns at most model.MaxNodesPerUser nodes, by enrollment or by
+// transfer: every member may enroll, and each node is in the map of each of
+// its owner's other nodes.
+func TestNodesPerUserCap(t *testing.T) {
+	f := newFixture(t)
+	bob := model.User{ID: NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleMember},
+		EnrollTranches: []string{f.edge.ID}, CreatedAt: t0}
+	f.mustUpdate(t, func(tx *store.Tx) error { return store.Insert(tx, Users, bob) })
+	mk := func(i int, owner model.User) model.Node {
+		n := node("n"+strings.Repeat("x", i/26)+string(rune('a'+i%26)), owner, f.edge, netip.AddrFrom4([4]byte{10, 98, 1, byte(i + 1)}).String(), 0)
+		n.WGPublicKey[1], n.WGPublicKey[2] = byte(i), 1
+		return n
+	}
+	// alice has one edge node (web) and two elsewhere: 97 more fill her up.
+	f.mustUpdate(t, func(tx *store.Tx) error {
+		for i := range model.MaxNodesPerUser - 3 {
+			if err := store.Insert(tx, Nodes, mk(i, f.alice)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	f.mustFail(t, "one node too many", "the most one user may", func(tx *store.Tx) error { return store.Insert(tx, Nodes, mk(200, f.alice)) })
+	extra := mk(201, bob)
+	f.mustUpdate(t, func(tx *store.Tx) error { return store.Insert(tx, Nodes, extra) })
+	f.mustFail(t, "transfer to a user at the cap", "the most one user may", func(tx *store.Tx) error {
+		extra.OwnerUserID = f.alice.ID
+		return store.Put(tx, Nodes, extra)
+	})
+	// Changing one of her nodes is not owning one more.
+	f.mustUpdate(t, func(tx *store.Tx) error {
+		n := f.web
+		n.Status = model.NodeQuarantined
 		return store.Put(tx, Nodes, n)
 	})
 }

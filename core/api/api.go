@@ -14,7 +14,9 @@
 package api
 
 import (
+	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -112,9 +114,10 @@ type SyncRequest struct {
 	// grants of tcp/22 onto this port.
 	SSHPort uint16 `json:"ssh_port,omitempty"`
 	// Observed are the source addresses this node currently sees its peers
-	// at (from completed WireGuard handshakes). With endpoint-independent
-	// NATs a peer's mapping seen by anyone works for everyone, so the
-	// coordinator adds them to that peer's candidates.
+	// at (from completed WireGuard handshakes). An observation confirms an
+	// address the peer reported itself and adds none (v0.5.8, finding #36):
+	// it makes a candidate of a mapping the peer reported, on the address
+	// its syncs come from, when the peer's NAT isn't known to keep mappings.
 	Observed []ObservedEndpoint `json:"observed,omitempty"`
 	// Mapped is this node's own public mapping as relay echoes reported it;
 	// NAT classifies it by comparing two relays.
@@ -129,6 +132,102 @@ type SyncRequest struct {
 	Datapath      string `json:"datapath"`
 	OS            string `json:"os"`
 	Arch          string `json:"arch"`
+	// Caps are optional protocol features this client understands (SyncCap*;
+	// v0.5.8). A coordinator uses a feature only with clients that list it,
+	// and ignores names it doesn't know.
+	Caps []string `json:"caps,omitempty"`
+	// ReportHash (SyncCapReportHash) stands for the report fields above when
+	// they are what the coordinator last accepted from this node: the client
+	// then sends only KnownVersion, Caps and ReportHash, and the coordinator
+	// keeps the stored report. A coordinator that holds no report with this
+	// hash (a restart, a change) answers SyncReportNeeded and the client
+	// repeats the request in full. See ReportDigest.
+	ReportHash []byte `json:"report_hash,omitempty"`
+	// NeedKEM asks for every peer's ML-KEM key in full (SyncCapKEMHash):
+	// set after a map named a key by hash that this node doesn't hold.
+	NeedKEM bool `json:"need_kem,omitempty"`
+	// Instance is a random token the daemon makes each time it brings the
+	// tunnel up (v0.5.8). A node that started over holds no PQ PSKs and no
+	// WireGuard sessions, and towards peers it may only answer it has no
+	// address to start a new exchange from (finding #37): the coordinator
+	// passes the token on to the peers that may open connections to this
+	// node (Peer.Instance), and they start one when it changes.
+	Instance string `json:"instance,omitempty"`
+}
+
+// Sync capabilities (SyncRequest.Caps).
+const (
+	// SyncCapKEMHash: the client keeps peers' ML-KEM keys (immutable per
+	// node id) and accepts Peer.MLKEMHash in place of a key it was sent
+	// before.
+	SyncCapKEMHash = "kem-hash"
+	// SyncCapReportHash: the client may send ReportHash instead of an
+	// unchanged report.
+	SyncCapReportHash = "report-hash"
+)
+
+// SyncReportNeeded is the HTTP status a coordinator answers a sync with when
+// the request carried only a ReportHash it has no report for: repeat it
+// with the full report.
+const SyncReportNeeded = 428
+
+// HeaderSyncCaps is the response header in which a coordinator lists the
+// sync capabilities (SyncCap*) it implements, comma-separated, on every
+// answer to a sync (v0.5.8). A client sends ReportHash in place of its
+// report only when its sync before this one was answered (200 or 204) with
+// SyncCapReportHash listed: a coordinator from before v0.5.8 ignores the
+// field and would take the request as a report with nothing in it, and
+// after a sync that failed the coordinator may be another one by now.
+const HeaderSyncCaps = "Subspace-Sync-Caps"
+
+// HasCap reports whether a capability list (SyncRequest.Caps, or the
+// value of HeaderSyncCaps) names c.
+func HasCap(list []string, c string) bool {
+	for _, l := range list {
+		for _, x := range strings.Split(l, ",") {
+			if strings.TrimSpace(x) == c {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ReportDigest is the hash a client sends as ReportHash for the report in
+// r: SHA-256 over the JSON of r with KnownVersion, ReportHash and NeedKEM
+// cleared.
+func ReportDigest(r SyncRequest) []byte {
+	r.KnownVersion, r.ReportHash, r.NeedKEM = 0, nil, false
+	b, _ := json.Marshal(r)
+	h := sha256.Sum256(b)
+	return h[:]
+}
+
+// KEMHash is how a map names an ML-KEM key it doesn't repeat
+// (Peer.MLKEMHash): the SHA-256 of the key.
+func KEMHash(key []byte) []byte {
+	h := sha256.Sum256(key)
+	return h[:]
+}
+
+// ResolveKEM fills in the ML-KEM keys that a map names by hash, from the
+// keys the client keeps: held returns the key kept for a node id, or nil.
+// A kept key is used only if it has the named hash. missing lists the node
+// ids of the peers that are still without a key afterwards: the client
+// then leaves the map it holds in place and syncs again with NeedKEM.
+func (m *NetMap) ResolveKEM(held func(nodeID string) []byte) (missing []string) {
+	for i := range m.Peers {
+		p := &m.Peers[i]
+		if len(p.MLKEMStatic) != 0 || len(p.MLKEMHash) == 0 {
+			continue
+		}
+		if key := held(p.NodeID); len(key) != 0 && bytes.Equal(KEMHash(key), p.MLKEMHash) {
+			p.MLKEMStatic = key
+			continue
+		}
+		missing = append(missing, p.NodeID)
+	}
+	return missing
 }
 
 // SignedNetMap carries a NetMap and the coordinator's signature over it.
@@ -203,6 +302,14 @@ type NetMap struct {
 	// exactly its WireGuard peer set (reply-only peers included), signed by
 	// the coordinator's ticket key, valid until at most LeaseExpires.
 	Tickets *SignedTickets `json:"tickets,omitempty"`
+	// RelayTickets are ticket bundles per relay, by relay name (v0.5.8):
+	// each names its relay (Tickets.Relay) and lists only the destinations
+	// that relay serves, so a relay learns no more of a node's peers than
+	// it may carry (findings #38, #103). A node registers at a relay with
+	// that relay's bundle when there is one, else with Tickets (which
+	// coordinators keep sending while relays or clients from before v0.5.8
+	// remain).
+	RelayTickets map[string]*SignedTickets `json:"relay_tickets,omitempty"`
 }
 
 // Relay is one relay in a node's map.
@@ -212,6 +319,10 @@ type Relay struct {
 	Identity  string          `json:"identity"` // its certificate's DNS name: <name>.relay.<mesh_domain>
 	Priority  uint32          `json:"priority"` // lower is tried first
 	Endpoints []RelayEndpoint `json:"endpoints"`
+	// Serves are the names of the tranches this relay carries traffic for
+	// (v0.5.8); empty means all. A node sends to a peer through a relay
+	// only if the relay serves the peer's tranche (finding #38).
+	Serves []string `json:"serves,omitempty"`
 }
 
 // RelayEndpoint is where a relay listens. Host is a name under the
@@ -229,6 +340,9 @@ type Tickets struct {
 	Dsts    [][]byte  `json:"dsts"`    // WireGuard public keys it may send to
 	Issued  time.Time `json:"issued"`
 	Expires time.Time `json:"expires"`
+	// Relay is the node id of the one relay this bundle is for (v0.5.8);
+	// empty means any relay. A relay refuses a bundle that names another.
+	Relay string `json:"relay,omitempty"`
 }
 
 // SignedTickets is a ticket bundle signed (Ed25519) by the coordinator's
@@ -257,7 +371,21 @@ func (s *SignedTickets) Verify(ticketKey ed25519.PublicKey) (*Tickets, error) {
 // RelayRegister is the node's first message after the TLS handshake.
 type RelayRegister struct {
 	Tickets SignedTickets `json:"tickets"`
+	// Caps are optional relay protocol features this node understands
+	// (RelayCap*; v0.5.8). The relay answers with the ones it will use.
+	Caps []string `json:"caps,omitempty"`
 }
+
+// Relay protocol capabilities (RelayRegister.Caps, RelayRegistered.Caps).
+const (
+	// RelayCapBindCheck: UDP bindings are confirmed before use. The relay
+	// answers a Bind with an authenticated BindAck (a nonce and the source
+	// address it saw) sent to that address, and delivers there only after
+	// the node echoes the nonce (finding #100). The BindAck's address is
+	// also the node's authenticated mapping, replacing the unauthenticated
+	// Echo for registered nodes (finding #36).
+	RelayCapBindCheck = "bind-check"
+)
 
 // RelayRegistered answers it.
 type RelayRegistered struct {
@@ -265,6 +393,9 @@ type RelayRegistered struct {
 	Key     []byte    `json:"key"`     // 32-byte MAC key for UDP frames
 	Expires time.Time `json:"expires"` // re-register (new tickets) before this
 	Error   string    `json:"error,omitempty"`
+	// Caps are the capabilities from RelayRegister.Caps this relay uses
+	// with the session.
+	Caps []string `json:"caps,omitempty"`
 }
 
 // ---- relay <-> coordinator ----
@@ -292,14 +423,20 @@ type RelaySyncRequest struct {
 // RelaySyncResponse configures a relay.
 type RelaySyncResponse struct {
 	TicketKey []byte   `json:"ticket_key"` // Ed25519 public key tickets are signed with
-	Denylist  [][]byte `json:"denylist"`   // WireGuard keys of quarantined/disabled/suspended nodes
+	Denylist  [][]byte `json:"denylist"`   // WireGuard keys of quarantined/disabled/suspended nodes, and of nodes deleted less than a map lease ago
 	// RevokedSerials: node certificates (hex serials) to refuse at TLS
 	// registration, as in the network map.
 	RevokedSerials []string `json:"revoked_serials,omitempty"`
 	Enabled        bool     `json:"enabled"`
-	// Version of this configuration (ticket key, denylist, enabled): it
-	// grows whenever any of them changes, never 0. Send it back as
-	// KnownVersion.
+	// Serves are the ids of the tranches this relay may carry traffic for
+	// (v0.5.8); empty means all. The relay refuses registrations of nodes
+	// in other tranches (the tranche id is in the node certificate) and
+	// ticket bundles made for another relay (finding #103).
+	Serves []string `json:"serves,omitempty"`
+	// Version of this configuration (ticket key, denylist, revoked serials,
+	// enabled, serves): another value whenever any of them changes, never
+	// 0. Send it back as KnownVersion. It is a digest of the content since
+	// v0.5.8 (until then a counter): compare it for equality only.
 	Version uint64 `json:"version"`
 }
 
@@ -324,18 +461,36 @@ type Self struct {
 }
 
 // Peer is a node this node exchanges traffic with.
+//
+// A peer this node may not open connections to (MayOpen false: it only
+// answers the peer's connections) comes with NodeID, WGPublicKey, the
+// ML-KEM key (or its hash) and the mesh addresses, and nothing else
+// (v0.5.8, finding #37): no name, FQDN, tranche, endpoints, ports or client
+// version. The peer's own handshake brings its address.
 type Peer struct {
-	NodeID      string           `json:"node_id"`
-	Name        string           `json:"name"`
-	FQDN        string           `json:"fqdn"`
-	Tranche     string           `json:"tranche"`
-	WGPublicKey []byte           `json:"wg_pubkey"`
-	MLKEMStatic []byte           `json:"mlkem_static_pubkey"`
-	MeshIP4     netip.Addr       `json:"mesh_ip4"`
-	MeshIP6     netip.Addr       `json:"mesh_ip6,omitzero"`
-	Endpoints   []netip.AddrPort `json:"endpoints,omitempty"`
-	PQPort      uint16           `json:"pq_port"`
-	SSHPort     uint16           `json:"ssh_port,omitempty"` // managed sshd, if running
+	NodeID      string `json:"node_id"`
+	Name        string `json:"name"`
+	FQDN        string `json:"fqdn"`
+	Tranche     string `json:"tranche"`
+	WGPublicKey []byte `json:"wg_pubkey"`
+	MLKEMStatic []byte `json:"mlkem_static_pubkey,omitempty"`
+	// MLKEMHash is the SHA-256 of the peer's ML-KEM key, sent in place of
+	// MLKEMStatic to a client that lists SyncCapKEMHash and was sent the
+	// key before (v0.5.8): the key never changes for a node id, and it is
+	// most of a map. The client uses the key it holds if its hash matches,
+	// and asks again with NeedKEM otherwise.
+	MLKEMHash []byte `json:"mlkem_static_sha256,omitempty"`
+	// Instance is the peer's SyncRequest.Instance (v0.5.8; only for peers
+	// this node may open connections to). When it changes from one
+	// non-empty value to another, the peer's daemon restarted: this node
+	// replaces the PQ PSK with it at once and handshakes anew, instead of
+	// leaving the peer unreachable until the next rotation.
+	Instance  string           `json:"instance,omitempty"`
+	MeshIP4   netip.Addr       `json:"mesh_ip4"`
+	MeshIP6   netip.Addr       `json:"mesh_ip6,omitzero"`
+	Endpoints []netip.AddrPort `json:"endpoints,omitempty"`
+	PQPort    uint16           `json:"pq_port"`
+	SSHPort   uint16           `json:"ssh_port,omitempty"` // managed sshd, if running
 	// ClientVersion is the peer's last reported client version ("" if it
 	// hasn't synced since the coordinator started). Nodes use the v1 PQ
 	// exchange only with peers on a release older than v0.2.0.
@@ -374,6 +529,19 @@ type CertResponse struct {
 }
 
 // RenewRequest renews the node certificate for the same identity key.
+//
+// Since v0.5.8 a renewal can be asked again: with the certificate it was
+// asked with, the coordinator answers with the chain it issued the first
+// time, for as long as that is the node's current certificate. Until the
+// new certificate has been used (and a minute longer), the one the renewal
+// was asked with keeps working for every call. A node's current or
+// previous certificate also renews for 30 days after it expired, and any
+// other unexpired certificate issued to the node renews too. A certificate
+// that is good for renewing only (expired, superseded by one already in
+// use, or retired because the node's owner, tranche or name changed) gets
+// HTTP 409 on every other call: renew, then repeat the call. 401 means the
+// certificate will never be accepted (the node was deleted, or the
+// certificate is not on record for it).
 type RenewRequest struct{}
 
 // Error is the JSON error body.
@@ -463,29 +631,53 @@ type SSHHostResponse struct {
 // PathGateConfig is where a gate node fetches its route table.
 const PathGateConfig = "/api/v1/node/gate"
 
+// GateConfigRequest asks for the gate configuration. With KnownVersion and
+// LeaseExpires set to the Version and LeaseExpires of the GateConfig the
+// caller holds (v0.5.8), the coordinator holds the request like a sync: it
+// answers at once when the configuration is at another version or that
+// lease is half over, and with 204 (unchanged) when the long-poll times
+// out. A request without both, and requests from before v0.5.8 (an empty
+// body), are answered at once.
+//
+// The caller names the lease because the coordinator can't know which of
+// its answers arrived: going by the lease it last sent, a gate whose answer
+// was lost would be kept waiting until the lease it really holds had run
+// out.
+type GateConfigRequest struct {
+	KnownVersion uint64    `json:"known_version,omitempty"`
+	LeaseExpires time.Time `json:"lease_expires,omitzero"`
+}
+
 // GateRoute is one published route as zeropoint needs it.
 type GateRoute struct {
-	ID             string            `json:"id"`
-	Host           string            `json:"host"` // full public name: <label>.<gate_domain>
-	TargetFQDN     string            `json:"target_fqdn"`
-	TargetIP       netip.Addr        `json:"target_ip"`
-	TargetPort     uint16            `json:"target_port"`
-	UpstreamScheme string            `json:"upstream_scheme"`
-	Access         string            `json:"access"` // public | user | mesh
-	Paths          []string          `json:"paths"`
-	Methods        []string          `json:"methods,omitempty"`
-	BodyLimit      int64             `json:"body_limit,omitempty"`
-	Rate           string            `json:"rate,omitempty"`
-	Jail           string            `json:"jail,omitempty"`
-	Geo            string            `json:"geo,omitempty"`
-	DenyAnonymizer bool              `json:"deny_anonymizers,omitempty"`
-	ReviewAt       time.Time         `json:"review_at"`
-	Extra          map[string]string `json:"extra,omitempty"`
+	ID             string     `json:"id"`
+	Host           string     `json:"host"` // full public name: <label>.<gate_domain>
+	TargetFQDN     string     `json:"target_fqdn"`
+	TargetIP       netip.Addr `json:"target_ip"`
+	TargetPort     uint16     `json:"target_port"`
+	UpstreamScheme string     `json:"upstream_scheme"`
+	Access         string     `json:"access"` // public | user | mesh
+	Paths          []string   `json:"paths"`
+	Methods        []string   `json:"methods,omitempty"`
+	BodyLimit      int64      `json:"body_limit,omitempty"`
+	Rate           string     `json:"rate,omitempty"`
+	Jail           string     `json:"jail,omitempty"`
+	Geo            string     `json:"geo,omitempty"`
+	DenyAnonymizer bool       `json:"deny_anonymizers,omitempty"`
+	ReviewAt       time.Time  `json:"review_at"`
+	// CrossOrigin and Compress: see model.Route (v0.5.8).
+	CrossOrigin bool              `json:"cross_origin,omitempty"`
+	Compress    bool              `json:"compress,omitempty"`
+	Extra       map[string]string `json:"extra,omitempty"`
 }
 
 // GateConfig is a gate node's view: its routes, the key that signs user
 // assertions, and the mesh root for verifying upstream service certs.
 type GateConfig struct {
+	// Version identifies the configuration apart from its times (routes,
+	// keys, revoked serials): never 0, and since v0.5.8 a digest, so
+	// compare it for equality only. Send it back as
+	// GateConfigRequest.KnownVersion, with LeaseExpires, to long-poll.
 	Version      uint64      `json:"version"`
 	Issued       time.Time   `json:"issued"`
 	LeaseExpires time.Time   `json:"lease_expires"` // refuse everything after this

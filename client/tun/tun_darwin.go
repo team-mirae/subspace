@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -22,6 +23,9 @@ const (
 	ctliocginfo     = 0xc0644e03 // _IOWR('N', 3, struct ctl_info)
 	utunOptIfname   = 2
 	utunControlName = "com.apple.net.utun_control"
+
+	// utun frames each packet with a 4-byte address family (network order).
+	utunHeader = 4
 )
 
 type ctlInfo struct {
@@ -41,6 +45,30 @@ type sockaddrCtl struct {
 type darwinTUN struct {
 	f    *os.File
 	name string
+
+	// One kept buffer per direction holds the frame (header and packet).
+	// Read and Write used to allocate one per packet: 64 KB for every
+	// outbound packet, since the device reads into a 65535-byte buffer
+	// (findings P6). rbuf belongs to the one reader; wmu guards wbuf, since
+	// the device writes from more than one goroutine.
+	rbuf []byte
+	wmu  sync.Mutex
+	wbuf []byte
+}
+
+// controlSocket returns a PF_SYSTEM control socket that is closed in any
+// program the process starts. macOS has no SOCK_CLOEXEC, so the flag is set
+// under the fork lock, as package net does: without it every child (ssh,
+// sshd, route, networksetup) inherited the tunnel's descriptor.
+func controlSocket() (int, error) {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	fd, err := syscall.Socket(afSystem, syscall.SOCK_DGRAM, sysprotoControl)
+	if err != nil {
+		return -1, err
+	}
+	syscall.CloseOnExec(fd)
+	return fd, nil
 }
 
 // Open creates a utun interface. name may be "" (next free) or "utunN".
@@ -53,7 +81,7 @@ func Open(name string) (Device, error) {
 		}
 		unit = n + 1
 	}
-	fd, err := syscall.Socket(afSystem, syscall.SOCK_DGRAM, sysprotoControl)
+	fd, err := controlSocket()
 	if err != nil {
 		return nil, fmt.Errorf("tun: utun socket (needs root): %w", err)
 	}
@@ -86,35 +114,39 @@ func Open(name string) (Device, error) {
 	return &darwinTUN{f: os.NewFile(uintptr(fd), "utun"), name: string(buf[:n])}, nil
 }
 
-// utun frames each packet with a 4-byte address family (network order).
+// Read reads one packet into p. It is for one reader at a time.
 func (t *darwinTUN) Read(p []byte) (int, error) {
-	buf := make([]byte, len(p)+4)
-	n, err := t.f.Read(buf)
+	if len(t.rbuf) < len(p)+utunHeader {
+		t.rbuf = make([]byte, len(p)+utunHeader)
+	}
+	n, err := t.f.Read(t.rbuf[:len(p)+utunHeader])
 	if err != nil {
 		return 0, err
 	}
-	if n < 4 {
+	if n < utunHeader {
 		return 0, errors.New("tun: short utun read")
 	}
-	return copy(p, buf[4:n]), nil
+	return copy(p, t.rbuf[utunHeader:n]), nil
 }
 
+// Write writes one packet. It may be called from several goroutines.
 func (t *darwinTUN) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	buf := make([]byte, len(p)+4)
 	af := uint32(syscall.AF_INET)
 	if p[0]>>4 == 6 {
 		af = syscall.AF_INET6
 	}
-	binary.BigEndian.PutUint32(buf, af)
-	copy(buf[4:], p)
-	n, err := t.f.Write(buf)
-	if n >= 4 {
-		n -= 4
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	if len(t.wbuf) < len(p)+utunHeader {
+		t.wbuf = make([]byte, len(p)+utunHeader)
 	}
-	return n, err
+	binary.BigEndian.PutUint32(t.wbuf, af)
+	copy(t.wbuf[utunHeader:], p)
+	n, err := t.f.Write(t.wbuf[:len(p)+utunHeader])
+	return max(n-utunHeader, 0), err
 }
 
 func (t *darwinTUN) Close() error { return t.f.Close() }

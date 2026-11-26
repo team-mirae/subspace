@@ -91,3 +91,17 @@ func parentPID(pid int) (int, error) {
 	}
 	return strconv.Atoi(strings.TrimSpace(string(out)))
 }
+
+// procIdentity tells one process from any other that has or will have its
+// pid: when it started and what it runs, as ps prints them.
+func procIdentity(pid int) (string, error) {
+	out, err := exec.Command("/bin/ps", "-o", "lstart=,comm=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return "", fmt.Errorf("ps: %w", err)
+	}
+	id := strings.Join(strings.Fields(string(out)), " ")
+	if id == "" {
+		return "", fmt.Errorf("no process %d", pid)
+	}
+	return id, nil
+}

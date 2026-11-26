@@ -4,10 +4,23 @@ package auth
 
 import (
 	"errors"
+	"fmt"
+	"time"
 
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/server/db"
 	"github.com/team-mirae/subspace/server/store"
+)
+
+// A user holds at most MaxKeys keys at once and adds at most
+// MaxKeysPerDay in any 24 hours. Without a cap a member could script
+// additions (any software authenticator registers) until the credential
+// table made sign-in a CPU sink and snapshots too large to write (finding
+// #44). Removed keys keep their rows, so the daily cap also bounds how
+// fast one member can grow the table by adding and removing.
+const (
+	MaxKeys       = 10
+	MaxKeysPerDay = 5
 )
 
 // Errors from managing keys, shown to users.
@@ -16,6 +29,8 @@ var (
 	ErrBadNickname = errors.New("a key name is at most 64 characters and can't contain control characters")
 	ErrLastKey     = errors.New("this is your only usable security key; add another key before removing it")
 	ErrKeysChanged = errors.New("your list of keys changed; reload the page and try again")
+	ErrTooManyKeys = fmt.Errorf("you already have %d security keys; remove one before adding another", MaxKeys)
+	ErrKeysToday   = fmt.Errorf("you have added %d security keys in the last 24 hours; add the next one tomorrow", MaxKeysPerDay)
 )
 
 // cleanNickname is model.CleanNickname with the user-facing error.
@@ -31,24 +46,56 @@ func sessionActor(sess model.Session) store.Actor {
 	return store.Actor{UserID: sess.UserID, CredentialID: sess.CredentialID, AuthClass: sess.AuthClass}
 }
 
-// keysOf returns a user's keys that have not been removed, in their
-// account-page order.
-func keysOf(r store.Reader, userID string) []model.Credential {
-	cs := store.Filter(r, db.Credentials, func(c *model.Credential) bool {
-		return c.UserID == userID && c.Status != model.CredentialRemoved
-	})
+// Keys returns a user's keys that have not been removed, in the order the
+// user arranged them (the account page's order).
+func (s *Service) Keys(r store.Reader, userID string) []model.Credential {
+	cs := s.credentialsOfUser(r, userID, func(c *model.Credential) bool { return c.Status != model.CredentialRemoved })
 	model.SortCredentials(cs)
 	return cs
 }
 
-// Keys returns a user's keys that have not been removed, in the order the
-// user arranged them.
-func Keys(r store.Reader, userID string) []model.Credential { return keysOf(r, userID) }
+// KeyLabel names one of userID's keys by Credential.ID for the account
+// page: its label, marked "(removed)" if the key was removed, no longer
+// exists or is someone else's; "" for no key.
+func (s *Service) KeyLabel(r store.Reader, userID, id string) string {
+	if id == "" {
+		return ""
+	}
+	k, ok := s.credIndex(r).byID[id]
+	switch {
+	case !ok || k.UserID != userID:
+		return model.CredentialLabel(id, "") + " (removed)"
+	case k.Status == model.CredentialRemoved:
+		return k.Label() + " (removed)"
+	}
+	return k.Label()
+}
+
+// mayAddKey applies the caps on self-service key additions.
+func (s *Service) mayAddKey(r store.Reader, userID string) error {
+	held, today := 0, 0
+	dayAgo := r.Now().Add(-24 * time.Hour)
+	for _, c := range s.credIndex(r).byUser[userID] {
+		if c.Status != model.CredentialRemoved {
+			held++
+		}
+		if c.CreatedAt.After(dayAgo) {
+			today++
+		}
+	}
+	switch {
+	case held >= MaxKeys:
+		return ErrTooManyKeys
+	case today >= MaxKeysPerDay:
+		return ErrKeysToday
+	}
+	return nil
+}
 
 // nextPosition is the Position for a user's newest key: after all others.
-func nextPosition(r store.Reader, userID string) int {
+func (s *Service) nextPosition(r store.Reader, userID string) int {
 	p := 0
-	for _, c := range store.Filter(r, db.Credentials, func(c *model.Credential) bool { return c.UserID == userID }) {
+	for _, c := range s.credIndex(r).byUser[userID] {
 		p = max(p, c.Position)
 	}
 	return p + 1
@@ -95,7 +142,7 @@ func (s *Service) RenameKey(sess model.Session, id, nickname string) (model.Cred
 func (s *Service) ReorderKeys(sess model.Session, ids []string) error {
 	return s.Store.Update(sessionActor(sess), "credential.reorder", func(tx *store.Tx) error {
 		have := map[string]model.Credential{}
-		for _, c := range keysOf(tx, sess.UserID) {
+		for _, c := range s.Keys(tx, sess.UserID) {
 			have[c.ID] = c
 		}
 		if len(ids) != len(have) {
@@ -135,7 +182,7 @@ func (s *Service) RemoveKey(sess model.Session, id string) (signedOut bool, err 
 		}
 		if s.usable(&c) {
 			others := false
-			for _, o := range keysOf(tx, sess.UserID) {
+			for _, o := range s.Keys(tx, sess.UserID) {
 				if o.ID != c.ID && s.usable(&o) {
 					others = true
 					break

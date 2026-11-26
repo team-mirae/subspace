@@ -113,15 +113,18 @@ host() {
 
 log "coordinator"
 host hs pub $HS
-hs() { dx hs /w/hyperspace "$@" -data /var/lib/hs -env /w/hs.env; }
-printf 'HYPERSPACE_KEK_FILE=/var/lib/hs-kek\n' > "$work/hs.env"
+hs() { dx hs /w/hyperspace "$@" -data /var/lib/hs -env /var/lib/hs.env; }
+# Written inside the container, like the KEK: serve refuses a .env that
+# belongs to anyone but root or the user it runs as, and who owns a file on
+# the shared directory depends on the Docker host.
+dx hs sh -c "printf 'HYPERSPACE_KEK_FILE=/var/lib/hs-kek\n' > /var/lib/hs.env"
 dx hs /w/meshtool gencert hyperspace.test /w/ca.pem /w/key.pem
 hs init -control-host hyperspace.test -mesh-domain subspace.test -gate-domain zeropoint.test -mesh-cidr 10.192.0.0/12 -admin admin >/dev/null
 hs tranche add core -level 0 >/dev/null
 hs tranche add edge -level 2 -exposed -routable >/dev/null
 hs user tranches admin +core +edge >/dev/null
 hs config set relay_domain relay.test
-docker exec -d $P-hs sh -c '/w/hyperspace serve -data /var/lib/hs -env /w/hs.env -listen :443 -http-listen "" -tls-cert /w/ca.pem -tls-key /w/key.pem >/tmp/hs.log 2>&1'
+docker exec -d $P-hs sh -c '/w/hyperspace serve -data /var/lib/hs -env /var/lib/hs.env -listen :443 -http-listen "" -tls-cert /w/ca.pem -tls-key /w/key.pem >/tmp/hs.log 2>&1'
 sleep 1
 link=$(hs user register-link admin | grep -o 'https://[^ ]*')
 
@@ -200,7 +203,12 @@ dx c1 ping -c1 -W1 10.77.4.11 >/dev/null 2>&1 && fail "c1 reaches lanC2 directly
 echo "ok  NATs in place (LANs isolated from each other, coordinator reachable)"
 
 # path NODE PEER: direct | punched | relay:NAME | none (from subspace peers).
-path() { st $1 | jq -r --arg p "$2" '.peers[]? | select(.name == $p) | .path + (if .path == "relay" and .relay then ":" + .relay else "" end)'; }
+# The peer is found by its mesh address: one the node may not open
+# connections to (b1's core peers) comes without a name.
+path() {
+	eval "pip=\$ip_$2"
+	st $1 | jq -r --arg ip "$pip" '.peers[]? | select(.mesh_ip == $ip) | .path + (if .path == "relay" and .relay then ":" + .relay else "" end)'
+}
 ping_ok() { dx $1 ping -c 1 -W 2 $2 >/dev/null 2>&1; }
 wait_ping() { for _ in $(seq ${3:-60}); do ping_ok $1 $2 && return 0; sleep 0.5; done; return 1; }
 # wait_path NODE PEER REGEX [TRIES]: keep traffic flowing, wait for the path.

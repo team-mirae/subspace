@@ -17,6 +17,10 @@
 # set RELAY_TLS=:443 and add --cap-add NET_BIND_SERVICE, or redirect 443 to
 # 8443 on the host. Register the port you use with
 # `hyperspace relay set NAME --endpoint tls:HOST:PORT`.
+#
+# Once no node older than v0.5.8 is left, add -e RELAY_REQUIRE_BIND_CHECK=true:
+# the relay then delivers over UDP only to addresses a node has confirmed it
+# receives at (older nodes can't, and would be served over TLS only).
 FROM debian:13-slim
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null \
       && rm -rf /var/lib/apt/lists/* \

@@ -10,7 +10,6 @@ import (
 	"errors"
 	"html/template"
 	"io"
-	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -36,7 +35,11 @@ var assets embed.FS
 // browser insist on Secure, Path=/ and no Domain attribute.
 const SessionCookie = "__Host-hs_session"
 
+// An API request body is at most maxBody bytes and has bodyWithin to
+// arrive (a variable only so tests can shorten it).
 const maxBody = 64 << 10
+
+var bodyWithin = 15 * time.Second
 
 // Server is the HTTP handler.
 type Server struct {
@@ -45,27 +48,76 @@ type Server struct {
 	Origin string             // exact expected Origin header, e.g. https://hyperspace.teammirae.dev
 	Log    *slog.Logger
 
-	tmpl *template.Template
-	mux  *http.ServeMux
-	// begins limits unauthenticated ceremony starts (and device code
-	// lookups) per client address (finding #21).
-	begins *ratelimit.Limiter
+	tmpl   *template.Template
+	mux    *http.ServeMux
+	static map[string]*staticFile // by plain and by content-hashed name
+	// begins limits ceremony starts by callers without a session, per
+	// client address and per network around it (findings #21, #42).
+	begins *ratelimit.Tiered
+	// changes and asks limit what a session may do, per user: changes are
+	// the calls that commit (each is an fsync and an audit row), asks the
+	// ones that don't (a ceremony start, a code lookup).
+	changes, asks *ratelimit.Limiter
 }
 
-// Per client address: a burst of beginBurst ceremony starts, then one per
-// beginEvery.
+// Without a session, per client address: beginStart ceremony starts at
+// once for an address not seen lately, one more per beginEvery, up to
+// beginBurst saved up. A network (/24, /48) gets four times that in all.
+// New addresses start low: a full burst each would be a full burst per
+// address for anyone who has many (finding #42).
 const (
 	beginBurst = 30
+	beginStart = 6
 	beginEvery = 2 * time.Second
 )
 
-// limitBegin refuses a ceremony start from an address that is starting
-// too many.
+// With a session, per user. Until v0.5.7 nothing bounded these: one member
+// renaming a key in a loop committed as fast as the disk allowed, which
+// flushed the audit journal in minutes and froze the store (findings #43,
+// #92). A person never comes near either limit.
+const (
+	changeBurst = 30
+	changeEvery = 30 * time.Second
+	askBurst    = 60
+	askEvery    = time.Second
+)
+
+var errTooMany = &apiError{http.StatusTooManyRequests, "too many requests; wait a moment and try again"}
+
+// limitBegin refuses a ceremony start from an address (or a network) that
+// is starting too many.
 func (s *Server) limitBegin(r *http.Request) error {
-	if ok, _ := s.begins.Allow(ratelimit.ClientKey(r.RemoteAddr), time.Now()); !ok {
-		return &apiError{http.StatusTooManyRequests, "too many attempts; wait a moment and try again"}
+	if ok, _ := s.begins.Allow(r.RemoteAddr, time.Now()); !ok {
+		return errTooMany
 	}
 	return nil
+}
+
+// limitUser takes a token from one of the per-user limits.
+func limitUser(l *ratelimit.Limiter, u model.User) error {
+	if ok, _ := l.Allow(u.ID, time.Now()); !ok {
+		return errTooMany
+	}
+	return nil
+}
+
+// changing is requireSession for a call that commits: the session's user
+// may make only so many.
+func (s *Server) changing(r *http.Request) (model.Session, model.User, error) {
+	sess, u, err := s.requireSession(r)
+	if err == nil {
+		err = limitUser(s.changes, u)
+	}
+	return sess, u, err
+}
+
+// asking is requireSession for a call that commits nothing.
+func (s *Server) asking(r *http.Request) (model.Session, model.User, error) {
+	sess, u, err := s.requireSession(r)
+	if err == nil {
+		err = limitUser(s.asks, u)
+	}
+	return sess, u, err
 }
 
 // New builds the handler.
@@ -89,20 +141,35 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 			return "alg " + strconv.Itoa(alg)
 		},
 	}
+	static, err := loadStatic()
+	if err != nil {
+		return nil, err
+	}
+	// static is the address a page loads an asset from: a name that
+	// changes whenever the file does (static.go).
+	funcs["static"] = func(name string) (string, error) {
+		f, ok := static[name]
+		if !ok {
+			return "", errors.New("no static file " + name)
+		}
+		return "/static/" + f.hashed, nil
+	}
 	t, err := template.New("").Funcs(funcs).ParseFS(assets, "templates/*.html")
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{Auth: a, Origin: origin, Log: log, tmpl: t, mux: http.NewServeMux(), begins: ratelimit.New(beginEvery, beginBurst, 50000)}
+	s := &Server{Auth: a, Origin: origin, Log: log, tmpl: t, mux: http.NewServeMux(),
+		begins:  ratelimit.NewTiered(beginEvery, beginBurst, beginStart, 50000),
+		changes: ratelimit.New(changeEvery, changeBurst, 100000), asks: ratelimit.New(askEvery, askBurst, 100000)}
 	for _, o := range opts {
 		o(s)
 	}
-	static, _ := fs.Sub(assets, "static")
-	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
+	s.static = static
+	s.mux.HandleFunc("GET /static/{file}", s.staticFile)
 	s.mux.HandleFunc("GET /{$}", s.signInPage)
 	s.mux.HandleFunc("GET /register/{token}", s.registerPage)
 	s.mux.HandleFunc("GET /home", s.homePage)
-	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok\n") })
+	s.mux.HandleFunc("GET /healthz", s.healthz)
 	s.mux.HandleFunc("POST /api/register/begin", s.api(s.registerBegin))
 	s.mux.HandleFunc("POST /api/register/finish", s.api(s.registerFinish))
 	s.mux.HandleFunc("POST /api/login/begin", s.api(s.loginBegin))
@@ -120,6 +187,7 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 		s.mux.HandleFunc("POST /api/device/deny", s.api(s.deviceDeny))
 		s.mux.HandleFunc("GET /ssh-approve", s.sshPage)
 		s.mux.HandleFunc("GET /zp/authorize", s.zpAuthorize)
+		s.mux.HandleFunc("POST /api/ssh/approve/begin", s.api(s.sshApproveBegin))
 		s.mux.HandleFunc("POST /api/ssh/approve", s.api(s.sshApprove))
 		s.Coord.Register(s.mux)
 	}
@@ -180,6 +248,35 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+// healthWithin is how long /healthz gives the store to answer (a variable
+// only so tests can shorten it).
+var healthWithin = 2 * time.Second
+
+// healthz answers "ok" only if the store still does: it reads through a
+// View and takes the writer lock, each within healthWithin, and answers 503
+// otherwise. A coordinator whose store is stuck (finding #92) or refuses
+// commits after an I/O failure stays alive and keeps accepting
+// connections, so "the process runs" says nothing; whatever watches this
+// endpoint can restart it.
+func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
+	if err := s.Auth.Store.Check(healthWithin); err != nil {
+		s.Log.Error("healthz", "err", err)
+		http.Error(w, "unhealthy", http.StatusServiceUnavailable)
+		return
+	}
+	// What the coordinator itself reports (an SSH certificate whose record
+	// could not be committed, finding #107): the same answer, so one probe
+	// covers both.
+	if s.Coord != nil {
+		if problems := s.Coord.Health(); len(problems) > 0 {
+			s.Log.Error("healthz", "problems", problems)
+			http.Error(w, "unhealthy", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	io.WriteString(w, "ok\n")
+}
+
 // ---- pages ----
 
 type pageData struct {
@@ -216,13 +313,6 @@ type device struct {
 	LastKeyAt                         time.Time
 }
 
-// maxSignIns is how many recent sign-ins the account page lists, found
-// among the newest signInScan audit entries.
-const (
-	maxSignIns = 10
-	signInScan = 2000
-)
-
 func (s *Server) render(w http.ResponseWriter, name string, d pageData, code int) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(code)
@@ -249,8 +339,9 @@ func (s *Server) signInPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, dest, http.StatusSeeOther)
 		return
 	}
-	st := s.Auth.SunsetStatus()
-	s.render(w, "signin.html", pageData{Title: "Sign in", Sunset: st, Next: safeNext(r.URL.Query().Get("next"))}, http.StatusOK)
+	// The countdown only (the clock decides it): nothing a visitor without
+	// a session loads may cost a walk over the users (finding #106).
+	s.render(w, "signin.html", pageData{Title: "Sign in", Sunset: s.Auth.Countdown(), Next: safeNext(r.URL.Query().Get("next"))}, http.StatusOK)
 }
 
 func (s *Server) registerPage(w http.ResponseWriter, r *http.Request) {
@@ -265,7 +356,7 @@ func (s *Server) registerPage(w http.ResponseWriter, r *http.Request) {
 		s.render(w, "error.html", pageData{Title: "Registration", Error: err.Error()}, http.StatusNotFound)
 		return
 	}
-	s.render(w, "register.html", pageData{Title: "Register a security key", Token: tok, Username: name, Sunset: s.Auth.SunsetStatus()}, http.StatusOK)
+	s.render(w, "register.html", pageData{Title: "Register a security key", Token: tok, Username: name, Sunset: s.Auth.Countdown()}, http.StatusOK)
 }
 
 func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
@@ -274,35 +365,24 @@ func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	d := pageData{Title: "Account", User: &u, Sunset: s.Auth.SunsetStatus(), Fresh: s.Auth.Fresh(sess)}
+	d := pageData{Title: "Account", User: &u, Sunset: s.Auth.Countdown(), Fresh: s.Auth.Fresh(sess)}
+	// The user's latest sign-ins are kept in memory. The page used to find
+	// them among the newest 2,000 audit entries on every load, inside the
+	// View below (findings #92, P7); it reads no journal now. Keys are
+	// named in the View.
+	recent := s.Auth.RecentSignIns(u.ID)
 	s.Auth.Store.View(func(v *store.View) error {
-		d.Keys = auth.Keys(v, u.ID)
-		label := func(id string) string {
-			if id == "" {
-				return ""
-			}
-			k, ok := store.Get(v, db.Credentials, id)
-			switch {
-			case !ok || k.UserID != u.ID:
-				return model.CredentialLabel(id, "") + " (removed)"
-			case k.Status == model.CredentialRemoved:
-				return k.Label() + " (removed)"
-			}
-			return k.Label()
+		d.Keys = s.Auth.Keys(v, u.ID)
+		label := func(id string) string { return s.Auth.KeyLabel(v, u.ID, id) }
+		for _, in := range recent {
+			d.SignIns = append(d.SignIns, signIn{Time: in.Time, Key: label(in.CredentialID)})
 		}
-		// Recent journal entries only (served from memory).
-		store.ReadJournal(s.Auth.Store, store.Audit, signInScan, func(a store.AuditEntry) bool {
-			if a.Action == "auth.login" && a.Actor.UserID == u.ID {
-				d.SignIns = append(d.SignIns, signIn{Time: a.Time, Key: label(a.Actor.CredentialID)})
-			}
-			return len(d.SignIns) < maxSignIns
-		})
 		for _, n := range store.Filter(v, db.Nodes, func(n *model.Node) bool { return n.OwnerUserID == u.ID }) {
 			t, _ := store.Get(v, db.Tranches, n.TrancheID)
 			d.Devices = append(d.Devices, device{Name: n.Name, Tranche: t.Name, EnrollKey: label(n.EnrollCredentialID),
 				LastKey: label(n.LastCredentialID), LastKeyAt: n.LastCredentialAt})
 		}
-		if !auth.HasPQ(v, u.ID) {
+		if !s.Auth.HasPQ(v, u.ID) {
 			d.WarnPQ = auth.WarnLevel(d.Sunset.DaysLeft)
 		}
 		return nil
@@ -330,9 +410,16 @@ func (s *Server) api(fn func(w http.ResponseWriter, r *http.Request, body []byte
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin or non-JSON request refused"})
 			return
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
-		if err != nil {
+		// The body is read before the handler knows who asks, so it is
+		// small and has to arrive soon (finding #41: without a deadline a
+		// client could send its headers and hold the handler for good).
+		body, err := ratelimit.ReadBody(w, r, maxBody, bodyWithin)
+		switch {
+		case errors.Is(err, ratelimit.ErrBodyTooLarge):
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request too large"})
+			return
+		case err != nil:
+			writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "the request did not arrive in time"})
 			return
 		}
 		out, err := fn(w, r, body)
@@ -346,10 +433,12 @@ func (s *Server) api(fn func(w http.ResponseWriter, r *http.Request, body []byte
 				code = http.StatusUnauthorized
 			case errors.Is(err, auth.ErrNoKey):
 				code = http.StatusNotFound
-			case errors.Is(err, auth.ErrLastKey), errors.Is(err, auth.ErrKeysChanged):
+			case errors.Is(err, auth.ErrLastKey), errors.Is(err, auth.ErrKeysChanged), errors.Is(err, auth.ErrTooManyKeys):
 				code = http.StatusConflict
 			case errors.Is(err, auth.ErrSignInFailed), errors.Is(err, auth.ErrFlagged), errors.Is(err, auth.ErrClassicalSunset):
 				code = http.StatusForbidden
+			case errors.Is(err, auth.ErrBusy), errors.Is(err, auth.ErrTooMany), errors.Is(err, auth.ErrKeysToday):
+				code = http.StatusTooManyRequests
 			}
 			s.Log.Info("api", "path", r.URL.Path, "status", code, "err", err)
 			writeJSON(w, code, map[string]string{"error": userMessage(err)})
@@ -367,7 +456,7 @@ func userMessage(err error) string {
 		return "this enrollment code is unknown or has expired"
 	}
 	for _, e := range []error{auth.ErrLinkInvalid, auth.ErrSignInFailed, auth.ErrClassicalSunset, auth.ErrFlagged, auth.ErrNotFresh, auth.ErrNoSession, auth.ErrBadRequest,
-		auth.ErrNoKey, auth.ErrBadNickname, auth.ErrLastKey, auth.ErrKeysChanged} {
+		auth.ErrNoKey, auth.ErrBadNickname, auth.ErrLastKey, auth.ErrKeysChanged, auth.ErrTooManyKeys, auth.ErrKeysToday, auth.ErrBusy, auth.ErrTooMany, auth.ErrBoundMismatch} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}
@@ -410,7 +499,7 @@ func (s *Server) registerBegin(_ http.ResponseWriter, r *http.Request, body []by
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
-	id, opts, err := s.Auth.BeginRegistration(in.Token)
+	id, opts, err := s.Auth.BeginRegistrationFrom(auth.ClientAt(r.RemoteAddr), in.Token)
 	if err != nil {
 		return nil, err
 	}
@@ -435,7 +524,17 @@ func (s *Server) registerFinish(_ http.ResponseWriter, _ *http.Request, body []b
 }
 
 func (s *Server) loginBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	if err := s.limitBegin(r); err != nil {
+	// A signed-in user stepping up is counted as that user; everyone else
+	// by where they come from. So a flood of begins from outside (or from
+	// a neighbour behind the same address) fills its own share of the
+	// pending ceremonies and not a signed-in user's (finding #42).
+	by := auth.ClientAt(r.RemoteAddr)
+	if _, u, ok := s.session(r); ok {
+		by = auth.Client{UserID: u.ID}
+		if err := limitUser(s.asks, u); err != nil {
+			return nil, err
+		}
+	} else if err := s.limitBegin(r); err != nil {
 		return nil, err
 	}
 	var in struct {
@@ -444,14 +543,14 @@ func (s *Server) loginBegin(_ http.ResponseWriter, r *http.Request, body []byte)
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
-	id, opts, err := s.Auth.BeginLogin(strings.TrimSpace(in.Username))
+	id, opts, err := s.Auth.BeginLoginFrom(by, strings.TrimSpace(in.Username))
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"ceremony": id, "publicKey": opts}, nil
 }
 
-func (s *Server) loginFinish(w http.ResponseWriter, _ *http.Request, body []byte) (any, error) {
+func (s *Server) loginFinish(w http.ResponseWriter, r *http.Request, body []byte) (any, error) {
 	var in struct {
 		Ceremony   string                 `json:"ceremony"`
 		Credential auth.AssertionResponse `json:"credential"`
@@ -459,7 +558,13 @@ func (s *Server) loginFinish(w http.ResponseWriter, _ *http.Request, body []byte
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
-	tok, sess, u, err := s.Auth.FinishLogin(in.Ceremony, in.Credential)
+	// A browser that is signed in already is stepping up: the session its
+	// cookie names gives way to the new one (finding #67).
+	var old string
+	if c, err := r.Cookie(SessionCookie); err == nil {
+		old = c.Value
+	}
+	tok, sess, u, err := s.Auth.FinishLoginReplacing(in.Ceremony, in.Credential, old)
 	if err != nil {
 		return nil, err
 	}
@@ -479,10 +584,7 @@ func (s *Server) requireSession(r *http.Request) (model.Session, model.User, err
 }
 
 func (s *Server) addKeyBegin(_ http.ResponseWriter, r *http.Request, _ []byte) (any, error) {
-	if err := s.limitBegin(r); err != nil {
-		return nil, err
-	}
-	sess, u, err := s.requireSession(r)
+	sess, u, err := s.asking(r)
 	if err != nil {
 		return nil, err
 	}
@@ -494,7 +596,7 @@ func (s *Server) addKeyBegin(_ http.ResponseWriter, r *http.Request, _ []byte) (
 }
 
 func (s *Server) addKeyFinish(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, _, err := s.requireSession(r)
+	sess, _, err := s.changing(r)
 	if err != nil {
 		return nil, err
 	}
@@ -514,7 +616,7 @@ func (s *Server) addKeyFinish(_ http.ResponseWriter, r *http.Request, body []byt
 }
 
 func (s *Server) renameKey(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, _, err := s.requireSession(r)
+	sess, _, err := s.changing(r)
 	if err != nil {
 		return nil, err
 	}
@@ -533,7 +635,7 @@ func (s *Server) renameKey(_ http.ResponseWriter, r *http.Request, body []byte) 
 }
 
 func (s *Server) reorderKeys(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, _, err := s.requireSession(r)
+	sess, _, err := s.changing(r)
 	if err != nil {
 		return nil, err
 	}
@@ -553,7 +655,7 @@ func (s *Server) reorderKeys(_ http.ResponseWriter, r *http.Request, body []byte
 // key being removed is the one this session signed in with, the session
 // ends and so does the cookie.
 func (s *Server) removeKey(w http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, _, err := s.requireSession(r)
+	sess, _, err := s.changing(r)
 	if err != nil {
 		return nil, err
 	}
@@ -577,6 +679,8 @@ func clearSessionCookie(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: "", Path: "/", MaxAge: -1, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 }
 
+// logout is the one session call without a limit: ending a session must
+// always work, and there is only one to end per sign-in.
 func (s *Server) logout(w http.ResponseWriter, r *http.Request, _ []byte) (any, error) {
 	if c, err := r.Cookie(SessionCookie); err == nil {
 		s.Auth.Logout(c.Value)
@@ -598,16 +702,15 @@ func (s *Server) devicePage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/?next="+url.QueryEscape("/device"), http.StatusSeeOther)
 		return
 	}
-	s.render(w, "device.html", pageData{Title: "Enroll a device", User: &u, Sunset: s.Auth.SunsetStatus(), Fingerprint: s.Coord.Fingerprint()}, http.StatusOK)
+	s.render(w, "device.html", pageData{Title: "Enroll a device", User: &u, Sunset: s.Auth.Countdown(), Fingerprint: s.Coord.Fingerprint()}, http.StatusOK)
 }
 
 // deviceLookup shows what a typed code would enroll, and whether the
-// request came from the browser's network.
+// request came from the browser's network. Lookup, approve and deny all
+// say whether a code exists, so each is limited per user: no guessing
+// codes (finding #86: approve and deny were not limited at all).
 func (s *Server) deviceLookup(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	if _, _, err := s.requireSession(r); err != nil {
-		return nil, err
-	}
-	if err := s.limitBegin(r); err != nil { // no guessing codes
+	if _, _, err := s.asking(r); err != nil {
 		return nil, err
 	}
 	var in struct {
@@ -633,7 +736,7 @@ func (s *Server) deviceLookup(_ http.ResponseWriter, r *http.Request, body []byt
 }
 
 func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, u, err := s.requireSession(r)
+	sess, u, err := s.changing(r)
 	if err != nil {
 		return nil, err
 	}
@@ -658,7 +761,7 @@ func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []by
 }
 
 func (s *Server) deviceDeny(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	if _, _, err := s.requireSession(r); err != nil {
+	if _, _, err := s.asking(r); err != nil {
 		return nil, err
 	}
 	var in struct {
@@ -685,11 +788,13 @@ func (s *Server) sshPage(w http.ResponseWriter, r *http.Request) {
 		s.render(w, "error.html", pageData{Title: "Approve SSH login", Error: "This SSH approval is unknown, expired, or not yours."}, http.StatusNotFound)
 		return
 	}
-	s.render(w, "ssh.html", pageData{Title: "Approve SSH login", User: &u, SSH: &info, Sunset: s.Auth.SunsetStatus()}, http.StatusOK)
+	s.render(w, "ssh.html", pageData{Title: "Approve SSH login", User: &u, SSH: &info, Sunset: s.Auth.Countdown()}, http.StatusOK)
 }
 
-func (s *Server) sshApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, u, err := s.requireSession(r)
+// sshApproveBegin starts the key ceremony for one touch request: the
+// challenge it returns commits to that request (finding #51).
+func (s *Server) sshApproveBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, u, err := s.asking(r)
 	if err != nil {
 		return nil, err
 	}
@@ -699,13 +804,51 @@ func (s *Server) sshApprove(_ http.ResponseWriter, r *http.Request, body []byte)
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
-	if err := s.Coord.ApproveSSH(sess, u, in.ID); err != nil {
-		if errors.Is(err, auth.ErrNotFresh) {
-			return nil, err
-		}
-		return nil, bad(err.Error())
+	id, opts, err := s.Coord.BeginSSHApproval(sess, u, in.ID)
+	if err != nil {
+		return nil, sshApprovalError(err)
+	}
+	return map[string]any{"ceremony": id, "publicKey": opts}, nil
+}
+
+// sshApprove approves a touch request with the assertion made for it. A
+// session alone approves nothing, however fresh. (The commit it makes is
+// counted where the assertion verifies: auth's limit on key uses.)
+func (s *Server) sshApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, u, err := s.asking(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		ID         string                 `json:"id"`
+		Ceremony   string                 `json:"ceremony"`
+		Credential auth.AssertionResponse `json:"credential"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	if in.Ceremony == "" {
+		// A page from before the update, still open in a tab.
+		return nil, bad("this page is out of date; reload it and approve again")
+	}
+	if err := s.Coord.ApproveSSH(sess, u, in.ID, in.Ceremony, in.Credential); err != nil {
+		return nil, sshApprovalError(err)
 	}
 	return map[string]any{"ok": true}, nil
+}
+
+// sshApprovalError lets the sign-in service's own errors through (they map
+// to statuses and messages in api) and shows the coordinator's as they are.
+func sshApprovalError(err error) error {
+	for _, e := range []error{auth.ErrSignInFailed, auth.ErrFlagged, auth.ErrClassicalSunset, auth.ErrBoundMismatch, auth.ErrBusy, auth.ErrTooMany, auth.ErrBadRequest, auth.ErrNoSession} {
+		if errors.Is(err, e) {
+			return err
+		}
+	}
+	if strings.Contains(err.Error(), "expired; please try again") {
+		return err
+	}
+	return bad(err.Error())
 }
 
 // zpAuthorize is where zeropoint sends browsers for user-access routes
@@ -721,6 +864,10 @@ func (s *Server) zpAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	if !plainPath(ret) {
 		ret = "/"
+	}
+	if err := limitUser(s.asks, u); err != nil { // each one is a signature
+		s.render(w, "error.html", pageData{Title: "Slow down", Error: err.Error()}, http.StatusTooManyRequests)
+		return
 	}
 	cb, tok, err := s.Coord.RouteAuthorization(sess, u, host, state)
 	if err != nil {

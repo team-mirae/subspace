@@ -9,7 +9,8 @@ package tun
 
 import "errors"
 
-// Device is an open TUN interface.
+// Device is an open TUN interface. Read is for one goroutine at a time;
+// Write may be called from several. Neither keeps p after it returns.
 type Device interface {
 	Read(p []byte) (int, error)
 	Write(p []byte) (int, error)

@@ -64,7 +64,7 @@ func (f *Forwarder) pump(peer Key, c *net.UDPConn) {
 		if p == nil {
 			continue
 		}
-		if name, ok := p.RelayFor(peer); ok {
+		if name, _, ok := p.relayFor(peer, true); ok {
 			f.rel.Send(name, peer, relayproto.ChannelWG, buf[:n])
 		}
 	}

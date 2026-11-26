@@ -73,9 +73,10 @@ func TestPreHandshakeBudget(t *testing.T) {
 
 func TestConnectionBudgets(t *testing.T) {
 	r := New(Options{})
+	now := time.Now()
 	var first *preConn
 	for i := range maxPreHandshake {
-		pc := r.preAcquire(netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), nil)
+		pc := r.preAcquire(netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), nil, now)
 		if pc == nil {
 			t.Fatalf("pre-handshake slot %d refused", i)
 		}
@@ -90,7 +91,7 @@ func TestConnectionBudgets(t *testing.T) {
 	second := r.preList.Front().Next().Value.(*preConn)
 	second.c = theirs
 	other := netip.MustParseAddr("192.0.2.1")
-	if r.preAcquire(other, nil) == nil {
+	if r.preAcquire(other, nil, now) == nil {
 		t.Fatal("a full pre-handshake budget refused a new source")
 	}
 	if first.elem != nil || r.pre != maxPreHandshake || len(r.preBySrc) != maxPreHandshake {
@@ -101,7 +102,7 @@ func TestConnectionBudgets(t *testing.T) {
 		t.Fatalf("an evicted slot was released twice: %d slots", r.pre)
 	}
 	// The connection that gave way is closed.
-	if r.preAcquire(netip.MustParseAddr("192.0.2.2"), nil) == nil {
+	if r.preAcquire(netip.MustParseAddr("192.0.2.2"), nil, now) == nil {
 		t.Fatal("second new source refused")
 	}
 	ours.SetReadDeadline(time.Now().Add(time.Second))
@@ -129,11 +130,11 @@ func TestConnectionBudgets(t *testing.T) {
 	r2 := New(Options{})
 	for i := range maxPerSource {
 		a := netip.AddrFrom16([16]byte{0x20, 0x01, 0xd, 0xb8, 15: byte(i + 1)})
-		if r2.preAcquire(sourceKey(a), nil) == nil {
+		if r2.preAcquire(a, nil, now) == nil {
 			t.Fatal("v6 slot refused")
 		}
 	}
-	if r2.preAcquire(sourceKey(netip.MustParseAddr("2001:db8::ffff")), nil) != nil {
+	if r2.preAcquire(netip.MustParseAddr("2001:db8::ffff"), nil, now) != nil {
 		t.Fatal("per-/64 limit exceeded")
 	}
 }

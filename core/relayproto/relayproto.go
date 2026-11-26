@@ -16,6 +16,11 @@
 // Every UDP datagram of this protocol starts with Magic, which can't be
 // mistaken for a WireGuard message (whose first byte is 1..4) or a PQ
 // exchange frame ("SQ"), so all three can share a socket.
+//
+// Frame types added after v0.5.7 are used only with a peer that said it
+// understands them: a relay and a node agree per session (api.RelayRegister
+// Caps), two nodes go by the client version the map reports. A receiver
+// ignores a type it doesn't know; it is never an error.
 package relayproto
 
 import (
@@ -27,6 +32,8 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
+	"hash"
+	"net"
 	"net/netip"
 	"time"
 )
@@ -43,12 +50,22 @@ const (
 	TypeEchoReply byte = 0x02 // relay → node: txid + observed source address
 	TypeBind      byte = 0x10 // node → relay (UDP): attach this UDP source to a session
 	TypeKeepalive byte = 0x11 // node → relay (UDP): keep the NAT mapping and binding alive
+	TypeBindCheck byte = 0x12 // node → relay (UDP): Bind that echoes the relay's last nonce (bind-check sessions)
+	TypeBindAck   byte = 0x13 // relay → node (UDP): a nonce and the source address the relay saw
 	TypeData      byte = 0x20 // node → relay: forward payload to dst
 	TypeDeliver   byte = 0x21 // relay → node: payload from src
 	TypeStatus    byte = 0x22 // relay → node: why a Data frame wasn't forwarded
-	TypePunch     byte = 0x30 // node → node: hole-punch probe (peer-authenticated)
+	TypePunch     byte = 0x30 // node → node: hole-punch probe naming the sender's key (to peers before v0.5.8)
 	TypePunchAck  byte = 0x31 // node → node: probe answer (echoes txid, reports observed source)
+	TypePunch2    byte = 0x32 // node → node: hole-punch probe naming a per-pair tag, with a timestamp
 )
+
+// TCPKeepAlive is the keep-alive both ends set on a node's TLS connection
+// to a relay, and a relay on its connection to the coordinator: a probe
+// after 45 s of silence and every 45 s after that, the connection given up
+// after 4 unanswered ones (3 minutes). Go's default probes every 15 s, far
+// more often than a NAT needs, on every idle node for every relay.
+var TCPKeepAlive = net.KeepAliveConfig{Enable: true, Idle: 45 * time.Second, Interval: 45 * time.Second, Count: 4}
 
 // Channels inside Data/Deliver frames.
 const (
@@ -151,6 +168,36 @@ func MAC(key, msg []byte) []byte {
 
 func sealed(key []byte, b []byte) []byte { return append(b, MAC(key, b)...) }
 
+// MACer computes frame MACs with one session key and keeps the keyed hash
+// between frames: setting it up costs more than hashing a small frame, and
+// a relay or node does it for every packet of a session. A MACer gives the
+// same MACs as MAC and CheckMAC. It is not safe for concurrent use.
+type MACer struct {
+	h   hash.Hash
+	sum [sha256.Size]byte
+}
+
+// NewMACer returns a MACer for key.
+func NewMACer(key []byte) *MACer { return &MACer{h: hmac.New(sha256.New, key)} }
+
+func (m *MACer) mac(msg []byte) []byte {
+	m.h.Reset()
+	m.h.Write(msg)
+	return m.h.Sum(m.sum[:0])[:MACLen]
+}
+
+// Seal appends b's MAC to b.
+func (m *MACer) Seal(b []byte) []byte { return append(b, m.mac(b)...) }
+
+// Check verifies a frame's trailing MAC, like CheckMAC.
+func (m *MACer) Check(b []byte) bool {
+	if len(b) < header+MACLen {
+		return false
+	}
+	n := len(b) - MACLen
+	return hmac.Equal(m.mac(b[:n]), b[n:])
+}
+
 func upHeader(t byte, session [SessionLen]byte, ctr uint64, n int) []byte {
 	b := start(t, SessionLen+CounterLen+n+MACLen)
 	b = append(b, session[:]...)
@@ -165,6 +212,59 @@ func Bind(session [SessionLen]byte, key []byte, ctr uint64) []byte {
 // Keepalive refreshes the binding and the NAT mapping.
 func Keepalive(session [SessionLen]byte, key []byte, ctr uint64) []byte {
 	return sealed(key, upHeader(TypeKeepalive, session, ctr, 0))
+}
+
+// ---- confirmed bindings (api.RelayCapBindCheck) ----
+//
+// A Bind proves the session, not that its source address wants traffic: a
+// node on a network without egress filtering could bind a spoofed address
+// and have the relay send its deliveries there. In a session that agreed on
+// bind-check, the node sends BindCheck instead of Bind and Keepalive, and
+// the relay answers each with a BindAck sent to the address it came from:
+//
+//	BindCheck: magic | type | session (16) | counter (8) | nonce (8) | zero (4) | MAC (16)
+//	BindAck:   magic | type | counter (8) | flags (1) | nonce (8) | observed address | MAC (16)
+//
+// A BindAck carries a fresh nonce; the next BindCheck echoes it (all zero
+// before the first BindAck). The relay delivers to an address only once a
+// BindCheck arrived from it with the nonce the relay last sent there, and
+// only while that keeps happening, so a binding always belongs to someone
+// who receives at that address. BindAck flag 1 says the BindCheck it
+// answers confirmed the binding; without it the node sends a BindCheck with
+// the new nonce at once. Both are authenticated like the other frames of
+// their direction (counter and MAC over the whole frame). The observed
+// address is the node's mapping as the relay sees it: unlike an EchoReply,
+// nobody else can make it up.
+//
+// A BindCheck is padded to the size of the largest BindAck, so the relay
+// never sends more than it received towards an address not yet confirmed.
+
+// NonceLen is the size of a bind nonce.
+const NonceLen = 8
+
+const (
+	bindPad      = 4
+	bindCheckLen = header + SessionLen + CounterLen + NonceLen + bindPad + MACLen
+	// BindConfirmed is the BindAck flag for "this address is now used for
+	// deliveries".
+	BindConfirmed byte = 1
+)
+
+// BindCheck attaches the sender's UDP source address to a session that
+// confirms bindings; nonce is the one from the relay's last BindAck.
+func BindCheck(session [SessionLen]byte, key []byte, ctr uint64, nonce [NonceLen]byte) []byte {
+	b := append(upHeader(TypeBindCheck, session, ctr, NonceLen+bindPad), nonce[:]...)
+	return sealed(key, append(b, make([]byte, bindPad)...))
+}
+
+// ParseBindCheck returns the nonce of a BindCheck (check its MAC and
+// counter first, as for any frame SessionOf accepts).
+func ParseBindCheck(b []byte) (nonce [NonceLen]byte, err error) {
+	if !IsFrame(b) || Type(b) != TypeBindCheck || len(b) != bindCheckLen {
+		return nonce, ErrMalformed
+	}
+	copy(nonce[:], b[header+SessionLen+CounterLen:])
+	return nonce, nil
 }
 
 // Data asks the relay to forward payload to dst. Over UDP it carries the
@@ -186,14 +286,15 @@ func Data(session [SessionLen]byte, key []byte, ctr uint64, dst [KeyLen]byte, ch
 	return b
 }
 
-// SessionOf returns the session id and counter of a UDP Bind, Keepalive
-// or Data frame (not yet authenticated: check the MAC with CheckMAC).
+// SessionOf returns the session id and counter of a UDP Bind, Keepalive,
+// BindCheck or Data frame (not yet authenticated: check the MAC with
+// CheckMAC).
 func SessionOf(b []byte) (s [SessionLen]byte, ctr uint64, ok bool) {
 	if !IsFrame(b) || len(b) < header+SessionLen+CounterLen+MACLen {
 		return s, 0, false
 	}
 	switch Type(b) {
-	case TypeBind, TypeKeepalive, TypeData:
+	case TypeBind, TypeKeepalive, TypeBindCheck, TypeData:
 	default:
 		return s, 0, false
 	}
@@ -346,6 +447,65 @@ func Deliver(key []byte, ctr uint64, src [KeyLen]byte, channel byte, payload []b
 	return seal(key, append(b, payload...))
 }
 
+// DeliverLen is the size of a Deliver frame for a payload of n bytes: over
+// UDP (counter and MAC) or on the TLS stream.
+func DeliverLen(n int, udp bool) int {
+	if udp {
+		return header + CounterLen + KeyLen + 1 + n + MACLen
+	}
+	return header + KeyLen + 1 + n
+}
+
+// AppendDeliver appends the frame Deliver builds to dst, which a relay's
+// hot path reuses between packets; m is the receiving node's MACer (nil on
+// the TLS stream, where ctr isn't sent either).
+func AppendDeliver(dst []byte, m *MACer, ctr uint64, src [KeyLen]byte, channel byte, payload []byte) []byte {
+	at := len(dst)
+	dst = append(dst, Magic[:]...)
+	dst = append(dst, TypeDeliver)
+	if m != nil {
+		dst = binary.BigEndian.AppendUint64(dst, ctr)
+	}
+	dst = append(dst, src[:]...)
+	dst = append(dst, channel)
+	dst = append(dst, payload...)
+	if m != nil {
+		dst = append(dst, m.mac(dst[at:])...)
+	}
+	return dst
+}
+
+// BindAck answers a BindCheck (see there): flags (BindConfirmed), the
+// nonce the next BindCheck must echo, and the source address the relay saw.
+// Only ever sent over UDP.
+func BindAck(key []byte, ctr uint64, flags byte, nonce [NonceLen]byte, observed netip.AddrPort) []byte {
+	b := downHeader(TypeBindAck, key, ctr, 1+NonceLen+19)
+	b = append(b, flags)
+	b = append(b, nonce[:]...)
+	return seal(key, appendAddrPort(b, observed))
+}
+
+// ParseBindAck parses a BindAck, checking its MAC with the session key.
+// Check ctr against the Replay window Deliver and Status share.
+func ParseBindAck(b, key []byte) (ctr uint64, flags byte, nonce [NonceLen]byte, observed netip.AddrPort, err error) {
+	if !IsFrame(b) || Type(b) != TypeBindAck || key == nil {
+		return 0, 0, nonce, observed, ErrMalformed
+	}
+	ctr, body, err := openDown(b, key)
+	if err != nil {
+		return 0, 0, nonce, observed, err
+	}
+	if len(body) < 1+NonceLen {
+		return 0, 0, nonce, observed, ErrMalformed
+	}
+	copy(nonce[:], body[1:])
+	observed, rest, err := readAddrPort(body[1+NonceLen:])
+	if err == nil && len(rest) != 0 {
+		err = ErrMalformed
+	}
+	return ctr, body[0], nonce, observed, err
+}
+
 // ParseDeliver parses a Deliver frame, checking its MAC with key (nil on
 // the TLS stream). Check ctr against a Replay window.
 func ParseDeliver(b, key []byte) (ctr uint64, src [KeyLen]byte, channel byte, payload []byte, err error) {
@@ -409,6 +569,72 @@ func ParseStatus(b, key []byte) (ctr uint64, code byte, dst [KeyLen]byte, resume
 //
 // The answer names no key (the prober knows whom it probed by txid) and is
 // never larger than the probe.
+//
+// Punch still names the sender's static key in clear, on every network a
+// probe crosses, and its MAC covers no time, so a captured probe draws an
+// answer for as long as the keys last. Punch2 (v0.5.8) has neither fault:
+//
+//	Punch2: magic | type | tag (8) | time (8) | txid (12) | zero (4) | MAC (16)
+//
+// The tag stands for the sender: the first 8 bytes of HMAC(PunchKey,
+// "subspace-punch-tag" | epoch (8) | sender WG key), epoch being the unix
+// time divided by PunchEpoch. Only the receiver, which works out the tags
+// its peers would use, can tell who sent the probe, and the tag changes
+// with the epoch. time is the sender's clock in unix milliseconds; the
+// receiver answers only within PunchWindow of its own clock, and each time
+// value only once per peer (a Replay window), so a captured probe gets one
+// answer at most. The answer is the same PunchAck.
+//
+// A node sends Punch2 only to a peer on v0.5.8 or later, and from then on
+// no longer answers that peer's Punch; Punch remains for older peers.
+
+// Punch2 timing.
+const (
+	// PunchEpoch is how long a punch tag stays the same.
+	PunchEpoch = time.Hour
+	// PunchWindow is how far a Punch2's time may be from the receiver's
+	// clock (the PQ exchange asks the same of clocks).
+	PunchWindow = 2 * time.Minute
+	// PunchTagLen is the size of a punch tag.
+	PunchTagLen = 8
+)
+
+const punchPad = 4
+
+// PunchEpochOf is the tag epoch t falls in.
+func PunchEpochOf(t time.Time) uint64 { return uint64(t.Unix()) / uint64(PunchEpoch/time.Second) }
+
+// PunchTag is the tag the node with WireGuard key from puts in its probes
+// during epoch; key is the pair's PunchKey.
+func PunchTag(key []byte, epoch uint64, from [KeyLen]byte) (tag [PunchTagLen]byte) {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte("subspace-punch-tag"))
+	m.Write(binary.BigEndian.AppendUint64(nil, epoch))
+	m.Write(from[:])
+	copy(tag[:], m.Sum(nil))
+	return tag
+}
+
+// Punch2 is a probe carrying the sender's tag for the current epoch and
+// its clock (unix milliseconds), MAC'd with the pair's PunchKey.
+func Punch2(key []byte, tag [PunchTagLen]byte, ms uint64, txid [TxIDLen]byte) []byte {
+	b := append(start(TypePunch2, PunchTagLen+8+TxIDLen+punchPad+MACLen), tag[:]...)
+	b = binary.BigEndian.AppendUint64(b, ms)
+	b = append(b, txid[:]...)
+	return sealed(key, append(b, make([]byte, punchPad)...))
+}
+
+// ParsePunch2 parses a Punch2 (find the sender by its tag, then check the
+// MAC with CheckMAC and that pair's PunchKey).
+func ParsePunch2(b []byte) (tag [PunchTagLen]byte, ms uint64, txid [TxIDLen]byte, err error) {
+	if !IsFrame(b) || Type(b) != TypePunch2 || len(b) != header+PunchTagLen+8+TxIDLen+punchPad+MACLen {
+		return tag, 0, txid, ErrMalformed
+	}
+	copy(tag[:], b[header:])
+	ms = binary.BigEndian.Uint64(b[header+PunchTagLen:])
+	copy(txid[:], b[header+PunchTagLen+8:])
+	return tag, ms, txid, nil
+}
 
 // PunchKey derives the punch MAC key between our WireGuard key pair and a
 // peer's public key; both sides get the same key.
@@ -479,10 +705,20 @@ func ParsePunchAck(b []byte) (txid [TxIDLen]byte, observed netip.AddrPort, err e
 // MaxStreamFrame bounds a frame on the TLS stream.
 const MaxStreamFrame = 4096
 
-// AppendStream frames b for the TLS stream.
-func AppendStream(dst, b []byte) []byte {
+// ErrTooLong means a frame is empty or longer than the stream framing's
+// 2-byte length can say.
+var ErrTooLong = errors.New("relayproto: frame doesn't fit the stream framing")
+
+// AppendStream frames b for the TLS stream. A frame of more than 65535
+// bytes (a registration naming over a thousand peers) is an error: its
+// length used to be cut to 16 bits without a word, and the other end read
+// the rest as frames.
+func AppendStream(dst, b []byte) ([]byte, error) {
+	if len(b) == 0 || len(b) > 0xffff {
+		return dst, ErrTooLong
+	}
 	dst = binary.BigEndian.AppendUint16(dst, uint16(len(b)))
-	return append(dst, b...)
+	return append(dst, b...), nil
 }
 
 // ---- address encoding: 1 byte family (4|6) + addr + 2 byte port ----

@@ -395,6 +395,11 @@ func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		// A renewal certifies the key the node authenticated with, as
+		// enrollment certifies the key its request proved.
+		if !sameKey(leaf.PublicKey, an.leaf.PublicKey) {
+			return errors.New("the renewed certificate is not for the node's key")
+		}
 		n.CertSerial, n.CertNotAfter = leaf.SerialNumber.Text(16), leaf.NotAfter
 		resp = api.CertResponse{CertChain: chain, NotAfter: leaf.NotAfter}
 		return store.Put(tx, db.Nodes, n)

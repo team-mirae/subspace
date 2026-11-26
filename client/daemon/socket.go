@@ -3,9 +3,9 @@
 package daemon
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"time"
@@ -136,15 +136,81 @@ func (d *Daemon) serve(l net.Listener, gateOnly bool) {
 	}
 }
 
+// What one caller may cost the daemon (finding #90: a connection used to
+// cost a goroutine for 30 seconds and a request as much memory as its
+// sender cared to fill, and anyone in the socket's group could open as many
+// as they liked).
+const (
+	// maxRequest bounds a request: a command and a few names, the largest
+	// with an SSH public key in it.
+	maxRequest = 64 << 10
+	// requestWait is how long a caller has to send its request, callWait
+	// how long the daemon has to answer it.
+	requestWait = 10 * time.Second
+	callWait    = 30 * time.Second
+)
+
+// A kind of caller, each with a number of connections served at a time of
+// its own: root's commands don't wait behind the group's, and neither waits
+// behind zeropoint's on the gate socket, which holds a call for a minute
+// when it waits for a change.
+const (
+	callerRoot = iota
+	callerGroup
+	callerGate
+	callerKinds
+)
+
+// maxCallers is how many connections of each kind are served at a time (a
+// variable for tests). One more is told so and closed.
+var maxCallers = [callerKinds]int{callerRoot: 16, callerGroup: 32, callerGate: 8}
+
+var errBusy = errors.New("the daemon is answering too many callers; try again in a moment")
+
+// enter takes a place among the callers of a kind and reports whether there
+// was one; leave gives it back.
+func (d *Daemon) enter(kind int) bool {
+	d.callMu.Lock()
+	defer d.callMu.Unlock()
+	if d.callers[kind] >= maxCallers[kind] {
+		return false
+	}
+	d.callers[kind]++
+	return true
+}
+
+func (d *Daemon) leave(kind int) {
+	d.callMu.Lock()
+	d.callers[kind]--
+	d.callMu.Unlock()
+}
+
 func (d *Daemon) serveConn(c net.Conn, gateOnly bool) {
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(30 * time.Second))
-	var req Request
-	if err := json.NewDecoder(bufio.NewReader(c)).Decode(&req); err != nil {
+	privileged := d.privileged(c)
+	kind := callerGroup
+	switch {
+	case gateOnly:
+		kind = callerGate
+	case privileged:
+		kind = callerRoot
+	}
+	c.SetDeadline(time.Now().Add(requestWait))
+	if !d.enter(kind) {
+		json.NewEncoder(c).Encode(Response{Error: errBusy.Error()})
 		return
 	}
+	defer d.leave(kind)
+	var req Request
+	body := &io.LimitedReader{R: c, N: maxRequest + 1}
+	if err := json.NewDecoder(body).Decode(&req); err != nil {
+		if body.N <= 0 {
+			json.NewEncoder(c).Encode(Response{Error: "request too large"})
+		}
+		return
+	}
+	c.SetDeadline(time.Now().Add(callWait))
 	var resp Response
-	privileged := d.privileged(c)
 	if err := authorize(req, privileged, d.enrolled(), gateOnly); err != nil {
 		resp.Error = err.Error()
 	} else {

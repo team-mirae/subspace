@@ -14,12 +14,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	stdlog "log"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"text/tabwriter"
@@ -28,6 +31,7 @@ import (
 	"github.com/team-mirae/subspace/core"
 	"github.com/team-mirae/subspace/core/acme"
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/zeropoint/gate"
 )
 
@@ -177,7 +181,6 @@ func serve(args []string) error {
 	if err := g.Refresh(ctx); err != nil {
 		log.Warn("no gate configuration yet; refusing all requests until it arrives", "err", err)
 	}
-	go g.Run(ctx, *refresh)
 
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}}
 	if *certFile != "" {
@@ -193,35 +196,29 @@ func serve(args []string) error {
 		certs := newCertManager(ctx, *acmeDir, filepath.Join(*data, "acme"), log)
 		cfg.NextProtos = append(cfg.NextProtos, acme.ALPNProto)
 		cfg.GetCertificate = certs.get
-		go func() {
-			for {
-				names := g.Hosts()
-				if c := g.Config(); c != nil {
-					names = append(names, c.GateDomain)
-				}
-				certs.ensure(names)
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(*refresh):
-				}
-			}
-		}()
+		// The names with a certificate follow the route table: a route's is
+		// requested when the route arrives and no longer renewed once it is
+		// gone. The gate domain itself has one for the landing page.
+		follow := func() { certs.ensure(append(g.Hosts(), g.Domain())) }
+		g.OnConfig(follow)
+		follow()
 	}
+	go g.Run(ctx, *refresh)
 	// No ReadTimeout or WriteTimeout: they would end every long download,
 	// upload and stream. The gate sets a deadline for each read of a request
 	// body and each write of a response instead (gate.ReadIdle, WriteIdle);
 	// on HTTP/2 those are per stream, and WriteByteTimeout is the same rule
 	// for the connection underneath, when the client stops reading at all.
 	srv := &http.Server{Handler: g, TLSConfig: cfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
-		HTTP2: &http.HTTP2Config{WriteByteTimeout: gate.WriteIdle}}
+		HTTP2: &http.HTTP2Config{WriteByteTimeout: gate.WriteIdle}, ErrorLog: errorLog(log)}
 	ln, err := tls.Listen("tcp", *listen, cfg)
 	if err != nil {
 		return err
 	}
 	if *httpListen != "" {
 		redir := &http.Server{Addr: *httpListen, Handler: g.RedirectHandler(), ReadHeaderTimeout: 5 * time.Second,
-			ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
+			ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
+			ErrorLog: errorLog(log)}
 		go func() {
 			if err := redir.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Warn("http redirect listener failed", "err", err)
@@ -242,44 +239,86 @@ func serve(args []string) error {
 	}
 }
 
+// errorLog is the logger for what net/http itself reports about a server:
+// failed handshakes mostly, with the error text of whoever caused them. It
+// writes through the structured handler, which quotes a message with
+// control bytes in it, so a hostile name or header can't start a new line
+// in the journal (finding #115).
+func errorLog(log *slog.Logger) *stdlog.Logger {
+	return slog.NewLogLogger(log.Handler(), slog.LevelInfo)
+}
+
+// certManager keeps one ACME certificate per route name.
 type certManager struct {
 	ctx     context.Context
 	dir     string
 	storage acme.DirStorage
 	alpn    *acme.TLSALPN01Solver
+	account *acme.SharedAccount // one account for every name, registered once
 	log     *slog.Logger
 
 	mu       sync.RWMutex
-	managers map[string]*acme.Manager
+	managers map[string]*managed
+}
+
+// managed is one name's manager; stop ends its renewals, and done is closed
+// when they have ended.
+type managed struct {
+	*acme.Manager
+	stop context.CancelFunc
+	done chan struct{}
 }
 
 func newCertManager(ctx context.Context, dir, storage string, log *slog.Logger) *certManager {
-	return &certManager{ctx: ctx, dir: dir, storage: acme.DirStorage(storage), alpn: &acme.TLSALPN01Solver{}, log: log, managers: map[string]*acme.Manager{}}
+	return &certManager{ctx: ctx, dir: dir, storage: acme.DirStorage(storage), alpn: &acme.TLSALPN01Solver{}, account: &acme.SharedAccount{},
+		log: log, managers: map[string]*managed{}}
 }
 
+// ensure makes names the names with a certificate: a manager is started for
+// each new one and stopped for each that is gone (its stored certificate
+// stays, and is used again should the route come back).
 func (c *certManager) ensure(names []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for n, m := range c.managers {
+		if !slices.Contains(names, n) {
+			m.stop()
+			delete(c.managers, n)
+			c.log.Info("acme: route gone; its certificate is no longer renewed", "name", n)
+		}
+	}
 	for _, n := range names {
 		if _, ok := c.managers[n]; ok || n == "" {
 			continue
 		}
-		m := &acme.Manager{DirectoryURL: c.dir, Names: []string{n}, Storage: c.storage, TLSALPN: c.alpn,
-			Logf: func(f string, a ...any) { c.log.Info("acme: " + fmt.Sprintf(f, a...)) }}
+		ctx, stop := context.WithCancel(c.ctx)
+		m := &managed{stop: stop, done: make(chan struct{}), Manager: &acme.Manager{DirectoryURL: c.dir, Names: []string{n},
+			Storage: c.storage, TLSALPN: c.alpn, Account: c.account,
+			Logf: func(f string, a ...any) { c.log.Info("acme: " + fmt.Sprintf(f, a...)) }}}
 		c.managers[n] = m
-		go m.Run(c.ctx)
+		go func() {
+			defer close(m.done)
+			m.Run(ctx)
+		}()
 	}
 }
 
 func (c *certManager) get(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	// The server name is the client's to choose. Only a host name can be a
+	// route, so anything else is refused before it is looked up anywhere,
+	// and without repeating it.
+	name := strings.ToLower(hello.ServerName)
+	if validate.Domain(name) != nil {
+		return nil, errors.New("server name is not a host name")
+	}
 	if acme.IsALPNChallenge(hello) {
 		return c.alpn.GetCertificate(hello)
 	}
 	c.mu.RLock()
-	m := c.managers[hello.ServerName]
+	m := c.managers[name]
 	c.mu.RUnlock()
 	if m == nil {
-		return nil, fmt.Errorf("no route %q", hello.ServerName)
+		return nil, fmt.Errorf("no route %q", name)
 	}
 	return m.GetCertificate(hello)
 }

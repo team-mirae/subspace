@@ -127,6 +127,7 @@ func (g *Gate) newProxy(rt *route) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Transport:  rt.up.tr,
 		BufferPool: &g.bufs,
+		ErrorLog:   g.errLog,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.Out.Host = rt.Host // the public name (apps derive origin from Host), never the client's spelling

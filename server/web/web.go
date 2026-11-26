@@ -10,7 +10,6 @@ import (
 	"errors"
 	"html/template"
 	"io"
-	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -49,8 +48,9 @@ type Server struct {
 	Origin string             // exact expected Origin header, e.g. https://hyperspace.teammirae.dev
 	Log    *slog.Logger
 
-	tmpl *template.Template
-	mux  *http.ServeMux
+	tmpl   *template.Template
+	mux    *http.ServeMux
+	static map[string]*staticFile // by plain and by content-hashed name
 	// begins limits ceremony starts by callers without a session, per
 	// client address and per network around it (findings #21, #42).
 	begins *ratelimit.Tiered
@@ -141,6 +141,19 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 			return "alg " + strconv.Itoa(alg)
 		},
 	}
+	static, err := loadStatic()
+	if err != nil {
+		return nil, err
+	}
+	// static is the address a page loads an asset from: a name that
+	// changes whenever the file does (static.go).
+	funcs["static"] = func(name string) (string, error) {
+		f, ok := static[name]
+		if !ok {
+			return "", errors.New("no static file " + name)
+		}
+		return "/static/" + f.hashed, nil
+	}
 	t, err := template.New("").Funcs(funcs).ParseFS(assets, "templates/*.html")
 	if err != nil {
 		return nil, err
@@ -151,8 +164,8 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 	for _, o := range opts {
 		o(s)
 	}
-	static, _ := fs.Sub(assets, "static")
-	s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
+	s.static = static
+	s.mux.HandleFunc("GET /static/{file}", s.staticFile)
 	s.mux.HandleFunc("GET /{$}", s.signInPage)
 	s.mux.HandleFunc("GET /register/{token}", s.registerPage)
 	s.mux.HandleFunc("GET /home", s.homePage)

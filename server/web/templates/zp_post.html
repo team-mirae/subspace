@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>{{.Title}}</title>
-<link rel="stylesheet" href="/static/app.css"><script src="/static/zp.js" defer></script></head>
+<link rel="stylesheet" href="{{static "app.css"}}"><script src="{{static "zp.js"}}" defer></script></head>
 <body><main>
 <form id="zp-post" method="post" action="{{.PostURL}}">
   <input type="hidden" name="assertion" value="{{.PostTok}}">

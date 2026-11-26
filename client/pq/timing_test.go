@@ -398,3 +398,19 @@ func TestSocketFailureIsReported(t *testing.T) {
 		t.Fatalf("the owner was told %d times, want once", len(got))
 	}
 }
+
+// The owner told of a dead socket closes the manager, from the callback.
+func TestOnFatalMayCloseTheManager(t *testing.T) {
+	m, _, _ := manager(t)
+	closed := make(chan struct{})
+	m.SetOnFatal(func(error) {
+		m.Close()
+		close(closed)
+	})
+	m.conn.Close()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("closing the manager from OnFatal hangs")
+	}
+}

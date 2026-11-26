@@ -160,6 +160,19 @@ func isLive(p daemon.PeerInfo, now time.Time) bool {
 	return !p.LastHandshake.IsZero() && now.Sub(p.LastHandshake) < liveWithin
 }
 
+// pathLabel is a peer's path for the peers table: the relay by name, and
+// "idle" for a peer nothing is being sent to, whose path nobody is judging
+// ("none" is for one that was tried and didn't answer).
+func pathLabel(p daemon.PeerInfo) string {
+	switch {
+	case p.Path == "relay" && p.Relay != "":
+		return "relay:" + p.Relay
+	case p.Path == "none" && p.PathWhy == "idle":
+		return "idle"
+	}
+	return p.Path
+}
+
 // writeStatus is subspace status on a terminal: one fact per row behind a
 // label column.
 func writeStatus(w io.Writer, st daemon.Status, l look, now time.Time) {
@@ -194,6 +207,15 @@ func writeStatus(w io.Writer, st daemon.Status, l look, now time.Time) {
 		row("map", fmt.Sprintf("v%d", st.MapVersion)+sep+l.until("lease ", st.MapLease, now, lease, roleWarn))
 		row("cert", l.until("", st.CertExpires, now, time.DateOnly, roleBad))
 		row("keys", l.until("", st.KeyExpires, now, time.DateOnly, roleBad))
+		// Their end takes the node out of the mesh: said in words once it
+		// is near, with what to do about it.
+		if st.KeyWarning != "" {
+			r := roleWarn
+			if !st.KeyExpires.After(now.Add(7 * 24 * time.Hour)) {
+				r = roleBad
+			}
+			row("", l.paint(r, st.KeyWarning))
+		}
 		up := 0
 		for _, p := range st.Peers {
 			if isLive(p, now) {
@@ -226,6 +248,20 @@ func writeStatus(w io.Writer, st daemon.Status, l look, now time.Time) {
 			} else {
 				row("", l.dim("then this system's own: none found"))
 			}
+		}
+		// Mesh addresses that don't go into the tunnel go wherever the
+		// system's other routes send them.
+		for i, e := range st.RouteErrors {
+			label := ""
+			if i == 0 {
+				label = "routes"
+			}
+			row(label, l.paint(roleBad, l.cross()+" "+e))
+		}
+		// So is a mesh address that the machine's other networks reach,
+		// past the mesh's policy.
+		if st.GuardError != "" {
+			row("guard", l.paint(roleBad, l.cross()+" "+st.GuardError))
 		}
 	}
 	if st.Error != "" {
@@ -292,12 +328,17 @@ func writePeers(w io.Writer, st daemon.Status, l look, now time.Time) {
 		if !isLive(p, now) {
 			base, mark = roleDim, l.dim(l.idle())
 		}
-		name := cell{p.Name + "." + p.Tranche, l.paint(base, p.Name) + l.dim("."+p.Tranche)}
+		// A peer this node may not open connections to has no name or
+		// tranche in the map: the daemon names it by its mesh address.
+		name := l.cell(base, p.Name)
+		if p.Tranche != "" {
+			name = cell{p.Name + "." + p.Tranche, l.paint(base, p.Name) + l.dim("."+p.Tranche)}
+		}
 		r := []cell{name, l.cell(base, p.MeshIP)}
 		if !sameAccess {
 			r = append(r, l.cell(base, access(p)))
 		}
-		path, pathRole := p.Path, roleDim
+		path, pathRole := pathLabel(p), roleDim
 		switch p.Path {
 		case "direct":
 			pathRole = roleOK
@@ -305,9 +346,6 @@ func writePeers(w io.Writer, st daemon.Status, l look, now time.Time) {
 			pathRole = roleInfo
 		case "relay":
 			pathRole = roleWarn
-			if p.Relay != "" {
-				path = "relay:" + p.Relay
-			}
 		}
 		endpoint := l.cell(base, p.Endpoint)
 		if p.Endpoint == "" {

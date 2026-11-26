@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAuthorize(t *testing.T) {
@@ -74,6 +75,24 @@ func TestAuthorize(t *testing.T) {
 	}
 }
 
+// askAs sends req through the socket handler as a caller with the given
+// peer credentials and returns the answer.
+func askAs(t *testing.T, d *Daemon, uid int, credErr error, gateOnly bool, req Request) Response {
+	t.Helper()
+	d.peerUID = func(net.Conn) (int, error) { return uid, credErr }
+	a, b := net.Pipe()
+	done := make(chan struct{})
+	go func() { d.serveConn(a, gateOnly); close(done) }()
+	go json.NewEncoder(b).Encode(req)
+	var resp Response
+	if err := json.NewDecoder(b).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	<-done
+	return resp
+}
+
 // TestServeConnCredentials runs requests through the socket handler with
 // injected peer credentials.
 func TestServeConnCredentials(t *testing.T) {
@@ -83,18 +102,7 @@ func TestServeConnCredentials(t *testing.T) {
 	}
 	ask := func(uid int, credErr error, gateOnly bool, req Request) Response {
 		t.Helper()
-		d.peerUID = func(net.Conn) (int, error) { return uid, credErr }
-		a, b := net.Pipe()
-		done := make(chan struct{})
-		go func() { d.serveConn(a, gateOnly); close(done) }()
-		go json.NewEncoder(b).Encode(req)
-		var resp Response
-		if err := json.NewDecoder(b).Decode(&resp); err != nil {
-			t.Fatal(err)
-		}
-		b.Close()
-		<-done
-		return resp
+		return askAs(t, d, uid, credErr, gateOnly, req)
 	}
 	other := os.Geteuid() + 12345
 	if r := ask(other, nil, false, Request{Cmd: "status"}); r.Error != "" {
@@ -160,5 +168,41 @@ func TestPeerUID(t *testing.T) {
 	}
 	if uid != os.Geteuid() {
 		t.Fatalf("peerUID = %d, want %d", uid, os.Geteuid())
+	}
+}
+
+// The code of an enrollment that waits for approval is root's: whoever
+// types it on the approval page owns the node. A member of the CLI's group
+// may ask for status and must not get it (finding #40).
+func TestStatusHidesEnrollCodeFromGroup(t *testing.T) {
+	d := testDaemon(t)
+	until := time.Now().Add(10 * time.Minute)
+	d.mu.Lock()
+	d.enroll = &EnrollInfo{UserCode: "BCDF-GHJK", VerificationURL: "https://hyperspace.example/device", ExpiresAt: until,
+		Fingerprint: "0123-4567-89AB-CDEF-0123-4567-89AB-CDEF"}
+	d.mu.Unlock()
+	other := os.Geteuid() + 12345
+	for _, req := range []Request{{Cmd: "status"}, {Cmd: "sshserver"}, {Cmd: "sshserver", Name: "status"}, {Cmd: "down"}} {
+		for _, who := range []struct {
+			name    string
+			uid     int
+			credErr error
+		}{{"a group member", other, nil}, {"a caller without credentials", 0, errors.New("no creds")}} {
+			r := askAs(t, d, who.uid, who.credErr, false, req)
+			e := r.Status.Enroll
+			if r.Error != "" || e == nil {
+				t.Fatalf("%s %s: error %q, pending enrollment %v; want the status with a pending enrollment", req.Cmd, who.name, r.Error, e)
+			}
+			if e.UserCode != "" || e.VerificationURL != "" {
+				t.Errorf("%s as %s returned the enrollment code %q and page %q", req.Cmd, who.name, e.UserCode, e.VerificationURL)
+			}
+			if !e.ExpiresAt.Equal(until) || e.Fingerprint == "" {
+				t.Errorf("%s as %s: pending enrollment %+v lost its expiry or fingerprint", req.Cmd, who.name, e)
+			}
+		}
+	}
+	// Root, who started it, sees it whole; and hiding it changed nothing.
+	if e := askAs(t, d, 0, nil, false, Request{Cmd: "status"}).Status.Enroll; e == nil || e.UserCode != "BCDF-GHJK" || e.VerificationURL == "" {
+		t.Fatalf("root's status: pending enrollment %+v, want the code and page", e)
 	}
 }

@@ -5,6 +5,7 @@ package relaynet
 import (
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -41,6 +42,8 @@ type Sock struct {
 	once   sync.Once
 
 	mu        sync.Mutex
+	onFatal   func(error) // told when reading the socket keeps failing (SetOnFatal)
+	fatal     bool        // it was told
 	probes    map[[relayproto.TxIDLen]byte]probe
 	punchKeys map[Key][]byte // per peer, see relayproto.PunchKey
 	// Punch2: the tags current peers' probes carry now, the time values
@@ -123,21 +126,92 @@ func (s *Sock) SendUDP(b []byte, to netip.AddrPort) error {
 	return err
 }
 
+// A read of the socket that fails is tried again after a pause that doubles
+// up to maxReadPause, and after readFailuresFatal in a row the owner is
+// told (SetOnFatal). The first failure used to close the socket for good,
+// whatever it was, and the device above it then read a closed socket in a
+// loop (findings P11).
+const (
+	readPause         = 10 * time.Millisecond
+	maxReadPause      = time.Second
+	readFailuresFatal = 8
+)
+
+// SetOnFatal sets what is called, once and on its own goroutine, when
+// reading the socket keeps failing: nothing arrives any more, and the
+// owner should replace the socket and the device on it (it may close this
+// one from f). Without it the socket closes itself at that point, and the
+// device's reads fail.
+func (s *Sock) SetOnFatal(f func(error)) {
+	s.mu.Lock()
+	s.onFatal = f
+	s.mu.Unlock()
+}
+
 func (s *Sock) read() {
 	buf := make([]byte, 65535)
+	fails := 0
 	for {
 		n, from, err := s.udp.ReadFromUDPAddrPort(buf)
 		if err != nil {
-			s.Close()
-			return
-		}
-		b := buf[:n]
-		if relayproto.IsFrame(b) {
-			s.handleControl(b, from)
+			fails++
+			if !s.readFailed(err, fails) {
+				return
+			}
 			continue
 		}
-		s.push(append([]byte(nil), b...), from)
+		fails = 0
+		s.received(buf[:n], from)
 	}
+}
+
+// readFailed is called after the fails-th failed read in a row. It waits
+// before the next try and reports whether there is to be one.
+func (s *Sock) readFailed(err error, fails int) bool {
+	select {
+	case <-s.closed:
+		return false
+	default:
+	}
+	if fails == readFailuresFatal {
+		s.mu.Lock()
+		f, told := s.onFatal, s.fatal
+		s.fatal = true
+		s.mu.Unlock()
+		if f == nil {
+			s.Close() // nobody to tell: the device's reads fail from here on
+			return false
+		}
+		if !told {
+			// On its own goroutine: the owner will close this socket.
+			go f(fmt.Errorf("relaynet: reading the socket: %w", err))
+		}
+	}
+	t := time.NewTimer(min(readPause<<min(fails-1, 10), maxReadPause))
+	defer t.Stop()
+	select {
+	case <-s.closed:
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// received takes one datagram that arrived on the socket.
+func (s *Sock) received(b []byte, from netip.AddrPort) {
+	// A virtual address stands for a peer reached through a relay, and
+	// only what a relay delivered may have one for its source (Deliver).
+	// A datagram that arrives with one was sent by someone on this
+	// network who wrote it there, to be taken for that peer's relayed
+	// traffic: the device accepts a relayed peer's packets by that address.
+	if IsVirtual(from) {
+		return
+	}
+	if relayproto.IsFrame(b) {
+		s.handleControl(b, from)
+		return
+	}
+	s.push(append([]byte(nil), b...), from)
 }
 
 func (s *Sock) push(b []byte, from netip.AddrPort) {

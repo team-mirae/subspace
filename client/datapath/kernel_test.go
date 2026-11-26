@@ -25,7 +25,9 @@ type fakeNL struct {
 	calls  []string         // method names, in order
 	fail   map[string]error // by method name
 	refuse map[netlink.Key]error
-	closed bool
+	// refuseAdd: the peer can be removed and not configured.
+	refuseAdd map[netlink.Key]error
+	closed    bool
 
 	link   bool
 	mtu    int
@@ -116,6 +118,9 @@ func (f *fakeNL) ConfigureDevice(_ string, cfg netlink.DeviceConfig) error {
 		if err := f.refuse[p.PublicKey]; err != nil {
 			return err
 		}
+		if err := f.refuseAdd[p.PublicKey]; err != nil && !p.Remove {
+			return err
+		}
 	}
 	if cfg.ReplacePeers {
 		f.peers = map[netlink.Key]netlink.Peer{}
@@ -136,13 +141,26 @@ func (f *fakeNL) ConfigureDevice(_ string, cfg netlink.DeviceConfig) error {
 		if p.ReplaceAllowedIPs {
 			old.AllowedIPs = p.AllowedIPs
 		}
+		if p.PresharedKey != nil {
+			old.PresharedKey = *p.PresharedKey
+		}
+		if p.PersistentKeepalive != nil {
+			old.PersistentKeepalive = *p.PersistentKeepalive
+		}
 		f.peers[p.PublicKey] = old
 	}
 	return nil
 }
 
-func (f *fakeNL) SetPresharedKey(string, netlink.Key, netlink.Key) error {
-	return f.call("SetPresharedKey")
+func (f *fakeNL) SetPresharedKey(_ string, peer, psk netlink.Key) error {
+	if err := f.call("SetPresharedKey"); err != nil {
+		return err
+	}
+	if p, ok := f.peers[peer]; ok {
+		p.PresharedKey = psk
+		f.peers[peer] = p
+	}
+	return nil
 }
 
 func (f *fakeNL) Device(name string) (*netlink.Device, error) {

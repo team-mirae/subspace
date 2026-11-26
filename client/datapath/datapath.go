@@ -71,6 +71,20 @@ type Datapath interface {
 	// SetPSK rotates one peer's pre-shared key; rekey asks for an
 	// immediate handshake where the datapath supports it.
 	SetPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) error
+	// DropSessions ends every session with a peer now. A new pre-shared
+	// key only applies to the next handshake: when a peer's PSK ended
+	// without a successor (the PQ exchange failed closed, or the peer's
+	// static key changed), the daemon sets the new PSK and then drops the
+	// sessions agreed under the old one, which would otherwise run on for
+	// up to three minutes (finding #46). A peer that isn't configured is no
+	// error.
+	DropSessions(peer wireguard.PublicKey) error
+	// DropStaleSessions ends the sessions that are older than a session
+	// may be by the wall clock, and returns how many those were: for after
+	// a wake, when the datapath's own timers, which stop while the machine
+	// sleeps, haven't got to them yet (finding P1). The kernel datapath
+	// keeps its own time and has nothing to do.
+	DropStaleSessions() int
 	// SetInbound replaces the inbound filter rules. Connections peers
 	// opened that the new rules no longer allow are cut.
 	SetInbound(rules []api.InboundRule) error

@@ -305,6 +305,9 @@ func printStatus(st daemon.Status) {
 		if st.GuardError != "" {
 			fmt.Println("warning:", st.GuardError)
 		}
+		if st.KeyWarning != "" {
+			fmt.Println("warning:", st.KeyWarning)
+		}
 	}
 	if st.Error != "" {
 		fmt.Println("error:", st.Error)

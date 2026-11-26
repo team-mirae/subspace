@@ -8,8 +8,10 @@ import (
 	"errors"
 	"hash"
 	"testing"
+	"time"
 
 	"github.com/team-mirae/subspace/core/crypto/blake2s"
+	"github.com/team-mirae/subspace/core/crypto/chacha20poly1305"
 )
 
 // The KDF's HMAC is written out here so its state stays on the stack and is
@@ -121,5 +123,98 @@ func TestMAC1ThenMAC2(t *testing.T) {
 	}
 	if p.b.CheckMAC2(init2, []byte{192, 0, 2, 2, 0xca, 0x6c}) {
 		t.Fatal("the cookie was accepted from another address")
+	}
+}
+
+// forgedCookieReply is the cookie reply anyone can make who saw an
+// initiation on the wire and knows the responder's public key: the reply is
+// sealed with a key made from that public key, over the initiation's mac1.
+func forgedCookieReply(responder PublicKey, init []byte) []byte {
+	key := hashOf([]byte(labelCookie), responder[:])
+	x, _ := chacha20poly1305.NewX(key[:])
+	reply := make([]byte, MessageCookieReplySize)
+	reply[0] = MessageCookieReplyType
+	copy(reply[4:8], init[4:8])
+	rand.Read(reply[8:32])
+	x.Seal(reply[32:32], reply[8:32], make([]byte, 16), init[initMAC1:initMAC2])
+	return reply
+}
+
+// A cookie reply is answered by sending the same initiation again with a
+// mac2, not by making a new one: the handshake's state stays, so a response
+// to the first copy still completes it. When the device made a new
+// initiation, one forged cookie reply per initiation ended every handshake
+// (review of the fix for findings #99).
+func TestCookieRetryKeepsTheHandshake(t *testing.T) {
+	src := []byte{192, 0, 2, 1, 0xca, 0x6c}
+
+	// The responder is under load: it answers with a cookie and consumes
+	// nothing; the same initiation, now with a mac2, is taken.
+	p := newPair(t)
+	init, _ := p.pa.CreateInitiation(9)
+	if p.pa.AddMAC2(init) {
+		t.Fatal("a mac2 was added without a cookie")
+	}
+	reply, _ := p.b.CreateCookieReply(init, src)
+	if err := p.pa.ConsumeCookieReply(reply); err != nil {
+		t.Fatal(err)
+	}
+	if !p.pa.AddMAC2(init) {
+		t.Fatal("no mac2 was added to the initiation in flight")
+	}
+	if !p.b.CheckMAC1(init) || !p.b.CheckMAC2(init, src) {
+		t.Fatal("the initiation sent again has no valid mac1 and mac2")
+	}
+	peer, err := p.b.ConsumeInitiation(init, p.lookupB)
+	if err != nil {
+		t.Fatal("the initiation sent again was refused:", err)
+	}
+	resp, _, err := peer.CreateResponse(22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.pa.ConsumeResponse(resp); err != nil {
+		t.Fatal("the response to the initiation sent again was refused:", err)
+	}
+
+	// The responder is not under load and has answered; the cookie reply is
+	// a forger's. The copy sent for it is a replay to the responder, and the
+	// response to the first copy completes the handshake all the same.
+	p = newPair(t)
+	init, _ = p.pa.CreateInitiation(9)
+	first := append([]byte(nil), init...)
+	if peer, err = p.b.ConsumeInitiation(first, p.lookupB); err != nil {
+		t.Fatal(err)
+	}
+	resp, _, _ = peer.CreateResponse(22)
+	if err := p.pa.ConsumeCookieReply(forgedCookieReply(p.b.Public(), first)); err != nil {
+		t.Fatal("the forged reply should pass for a real one:", err)
+	}
+	if !p.pa.AddMAC2(init) {
+		t.Fatal("no mac2 was added")
+	}
+	if _, err := p.b.ConsumeInitiation(init, p.lookupB); !errors.Is(err, ErrReplayedHS) {
+		t.Fatalf("the second copy of a consumed initiation: %v", err)
+	}
+	if _, err := p.pa.ConsumeResponse(resp); err != nil {
+		t.Fatal("a forged cookie reply ended the handshake:", err)
+	}
+
+	// Only the initiation in flight gets a mac2.
+	p = newPair(t)
+	old, _ := p.pa.CreateInitiation(9)
+	reply, _ = p.b.CreateCookieReply(old, src)
+	if err := p.pa.ConsumeCookieReply(reply); err != nil {
+		t.Fatal(err)
+	}
+	p.now = p.now.Add(time.Second)
+	if _, err := p.pa.CreateInitiation(10); err != nil {
+		t.Fatal(err)
+	}
+	if p.pa.AddMAC2(old) {
+		t.Fatal("an initiation that was replaced got a mac2")
+	}
+	if p.pa.AddMAC2(old[:len(old)-1]) || p.pa.AddMAC2(nil) {
+		t.Fatal("a short message got a mac2")
 	}
 }

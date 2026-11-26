@@ -270,6 +270,38 @@ func TestRegistrationKeptForSameTickets(t *testing.T) {
 	settled(10, "Reregister")
 }
 
+// Maps that arrive while a registration is being made don't each cost one
+// more: the newest tickets are registered once.
+func TestMapsDuringRegistration(t *testing.T) {
+	ca := newTestCA(t)
+	fr := startTestRelay(t, ca, true)
+	m := newTestManager(t, ca)
+	relays := []api.Relay{fr.info("r")}
+	now := time.Now()
+	var last *api.SignedTickets
+	for i := range 6 {
+		var k Key
+		k[0] = byte(i + 1)
+		last = tickets("", now, now.Add(time.Hour), k)
+		m.Update(relays, last)
+	}
+	waitFor(t, "the newest tickets registered", func() bool {
+		regs := fr.registrations()
+		return len(regs) > 0 && string(regs[len(regs)-1].Tickets.Payload) == string(last.Payload)
+	})
+	time.Sleep(200 * time.Millisecond)
+	regs := fr.registrations()
+	n := 0
+	for _, g := range regs {
+		if string(g.Tickets.Payload) == string(last.Payload) {
+			n++
+		}
+	}
+	if n != 1 || len(regs) > 2 {
+		t.Fatalf("%d registrations, %d of them with the newest tickets; want it registered once", len(regs), n)
+	}
+}
+
 // A session with a relay that confirms bindings: one BindCheck per beat,
 // answered by a BindAck that also says UDP works and what this node's
 // mapping is. No Bind, no Echo (finding #100, W4).

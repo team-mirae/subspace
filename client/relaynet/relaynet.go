@@ -137,6 +137,7 @@ type relay struct {
 	rereg  chan struct{} // register again now (cap 1)
 
 	mu         sync.Mutex
+	force      bool // Reregister asked: register again whatever the tickets
 	prio       uint32
 	serves     []string // tranche names it carries (empty: all)
 	want       bundle   // the newest ticket bundle for this relay
@@ -404,6 +405,9 @@ func (m *Manager) Reregister() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, r := range m.relays {
+		r.mu.Lock()
+		r.force = true // even with the tickets it is registered with
+		r.mu.Unlock()
 		r.again()
 	}
 }
@@ -470,6 +474,7 @@ func (r *relay) register(ctx context.Context) (*tls.Conn, *bufio.Reader, api.Rel
 	var rr api.RelayRegistered
 	r.mu.Lock()
 	used := r.want
+	r.force = false // this registration takes the certificate as it is now
 	r.mu.Unlock()
 	fail := func(err error) (*tls.Conn, *bufio.Reader, api.RelayRegistered, bundle, error) {
 		return nil, nil, rr, bundle{}, err
@@ -766,6 +771,13 @@ func (r *relay) session1(ctx context.Context) (registered bool, err error) {
 			t.Stop()
 			asked = true
 		case <-t.C:
+		}
+		if asked {
+			// Asked for tickets that a registration made meanwhile already
+			// used: nothing to do, unless it is the certificate that is new.
+			r.mu.Lock()
+			asked = r.force || !sameTickets(r.want.raw, r.reg.raw)
+			r.mu.Unlock()
 		}
 		if !asked && retry == 0 && !r.renewDue(rr.Expires) {
 			continue // half-time, and nothing newer to register

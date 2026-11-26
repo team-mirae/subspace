@@ -314,6 +314,18 @@ sudo systemctl mask --now amazon-ssm-agent     # on each host, once
 systemctl is-enabled amazon-ssm-agent          # "masked"
 ```
 
+Check the region as well, now and after every rebuild. With Default Host Management
+Configuration switched on, Systems Manager manages every instance in the region through a
+role of the account's, whatever the instance's own role grants ("the instance role grants
+nothing" is then no protection, and an instance whose agent isn't masked yet answers). A
+setting nobody changed has `Status: Default`, which is off; anything else, reset it. Like
+every change to it, that sends an `AlertSsm` email:
+
+```sh
+aws ssm get-service-setting --region REGION --setting-id /ssm/managed-instance/default-ec2-instance-management-role
+aws ssm reset-service-setting --region REGION --setting-id /ssm/managed-instance/default-ec2-instance-management-role
+```
+
 `AlertSsm` reports every command, session, automation, association and maintenance-window
 task in the region, whichever instance it names, so it also fires for routine use on hosts
 that have nothing to do with the mesh.
@@ -460,16 +472,10 @@ were left out of the templates on purpose. Do them the next time an instance is 
    systemctl mask --now amazon-ssm-agent
    ```
 
-   and check that the region doesn't hand every instance an agent role on its own (Default
-   Host Management Configuration). A setting nobody changed has `Status: Default`, which is
-   off; resetting it, like every change to it, sends an `AlertSsm` email:
-
-   ```sh
-   aws ssm get-service-setting --setting-id /ssm/managed-instance/default-ec2-instance-management-role
-   aws ssm reset-service-setting --setting-id /ssm/managed-instance/default-ec2-instance-management-role
-   ```
-
-   The same goes for the gate host, which has no template here.
+   and check again that Default Host Management is off for the region (section 2,
+   "Reaching the coordinator afterwards"): until the agent is masked, that setting decides
+   whether a new instance answers. The same goes for the gate host, which has no template
+   here.
 
 2. **Put the coordinator's data on a volume of its own that outlives the instance.** The
    root volume is `DeleteOnTermination: true`, and everything since the last daily backup is

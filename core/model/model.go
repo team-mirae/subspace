@@ -524,26 +524,35 @@ const (
 
 // Route publishes one mesh service through zeropoint (spec §3e).
 type Route struct {
-	ID             string    `json:"id"`
-	Host           string    `json:"host"`                      // label under gate_domain
-	GateNodeID     string    `json:"gate_node_id,omitempty"`    // exactly one of
-	GateTrancheID  string    `json:"gate_tranche_id,omitempty"` // these two
-	TargetNodeID   string    `json:"target_node_id"`
-	TargetPort     uint16    `json:"target_port"`
-	UpstreamScheme string    `json:"upstream_scheme"` // http | https
-	Access         string    `json:"access"`
-	AllowedUsers   []string  `json:"allowed_users,omitempty"`
-	AllowedGroups  []string  `json:"allowed_groups,omitempty"`
-	Paths          []string  `json:"paths"`
-	Methods        []string  `json:"methods,omitempty"`
-	BodyLimit      int64     `json:"body_limit,omitempty"`
-	Rate           string    `json:"rate,omitempty"`
-	Jail           string    `json:"jail,omitempty"`
-	Geo            string    `json:"geo,omitempty"`
-	DenyAnonymizer bool      `json:"deny_anonymizers,omitempty"`
-	ReviewAt       time.Time `json:"review_at"`
-	CreatedBy      string    `json:"created_by"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID             string   `json:"id"`
+	Host           string   `json:"host"`                      // label under gate_domain
+	GateNodeID     string   `json:"gate_node_id,omitempty"`    // exactly one of
+	GateTrancheID  string   `json:"gate_tranche_id,omitempty"` // these two
+	TargetNodeID   string   `json:"target_node_id"`
+	TargetPort     uint16   `json:"target_port"`
+	UpstreamScheme string   `json:"upstream_scheme"` // http | https
+	Access         string   `json:"access"`
+	AllowedUsers   []string `json:"allowed_users,omitempty"`
+	AllowedGroups  []string `json:"allowed_groups,omitempty"`
+	Paths          []string `json:"paths"`
+	Methods        []string `json:"methods,omitempty"`
+	BodyLimit      int64    `json:"body_limit,omitempty"`
+	Rate           string   `json:"rate,omitempty"`
+	Jail           string   `json:"jail,omitempty"`
+	Geo            string   `json:"geo,omitempty"`
+	DenyAnonymizer bool     `json:"deny_anonymizers,omitempty"`
+	// CrossOrigin lets other sites' pages send state-changing requests and
+	// WebSocket upgrades to a user or mesh route (v0.5.8). Off by default:
+	// zeropoint refuses them unless the browser marks them same-origin
+	// (finding #39), which a real cross-origin API has to opt out of.
+	CrossOrigin bool `json:"cross_origin,omitempty"`
+	// Compress makes zeropoint gzip compressible responses the upstream
+	// sent uncompressed (v0.5.8). Only for public routes: compressing
+	// pages that mix secrets with reflected input leaks them (BREACH).
+	Compress  bool      `json:"compress,omitempty"`
+	ReviewAt  time.Time `json:"review_at"`
+	CreatedBy string    `json:"created_by"`
+	CreatedAt time.Time `json:"created_at"`
 	// RenewedAt is set by each renewal; the 180-day limit counts from the
 	// later of CreatedAt and RenewedAt.
 	RenewedAt time.Time `json:"renewed_at,omitzero"`

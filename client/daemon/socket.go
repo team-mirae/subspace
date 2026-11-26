@@ -20,8 +20,10 @@ type Request struct {
 	CAFile  string `json:"ca_file,omitempty"`
 	Tranche string `json:"tranche,omitempty"`
 	Name    string `json:"name,omitempty"`
-	// Fingerprint, for "up": the coordinator fingerprint to insist on.
-	Fingerprint string `json:"fingerprint,omitempty"`
+	// Fingerprint, for "up": the coordinator fingerprint to insist on. A
+	// pointer, so that one given empty (--fingerprint "$UNSET") is not
+	// taken for none given: see Fingerprint.
+	Fingerprint *string `json:"fingerprint,omitempty"`
 	// For "sshcert" and "sshhost".
 	SSH *api.SSHCertRequest `json:"ssh,omitempty"`
 	Key string              `json:"key,omitempty"`
@@ -175,7 +177,12 @@ func (d *Daemon) handle(req Request) Response {
 	var err error
 	switch req.Cmd {
 	case "up":
-		resp.Status, err = d.Up(req.Server, req.CAFile, req.Tranche, req.Name, req.Fingerprint)
+		var fp string
+		if fp, err = Fingerprint(req.Fingerprint); err == nil {
+			resp.Status, err = d.Up(req.Server, req.CAFile, req.Tranche, req.Name, fp)
+		} else {
+			resp.Status = d.Status()
+		}
 	case "down":
 		resp.Status = d.Down()
 	case "logout":
@@ -216,6 +223,22 @@ func (d *Daemon) handle(req Request) Response {
 		resp.Error = err.Error()
 	}
 	return resp
+}
+
+// Fingerprint returns the coordinator fingerprint an up was given: "" when
+// none was (given is nil), and an error for one that has no hex digit in
+// it. An empty one used to count as none given, so `subspace up
+// --fingerprint "$FP"` with FP unset enrolled with whoever answered
+// (finding #109). The CLI checks its flag with this, and the daemon checks
+// what arrives on the socket.
+func Fingerprint(given *string) (string, error) {
+	if given == nil {
+		return "", nil
+	}
+	if api.NormalizeFingerprint(*given) == "" {
+		return "", errors.New("the fingerprint given is empty; give the coordinator's (the approval page and subspace status on an enrolled node show it), or leave --fingerprint out")
+	}
+	return *given, nil
 }
 
 // ErrNoDaemon means the daemon isn't running (nothing answers on the

@@ -475,6 +475,7 @@ type testSession struct {
 	dp   *fakeDP
 	ssh  *fakeSSH
 	hook *fakeHook
+	pq   *recPQ
 }
 
 func newTestSession(t *testing.T, d *Daemon) *testSession {
@@ -515,18 +516,51 @@ func newTestSessionOn(t *testing.T, d *Daemon, kind string) *testSession {
 	}
 	// (No identity for the PQ manager: without one it starts no exchange,
 	// so nothing is sent to the addresses a test gives its peers.)
-	if s.pq, err = pq.New(static, netip.MustParseAddrPort("127.0.0.1:0"), s.installPSK, nil); err != nil {
+	m, err := pq.New(static, netip.MustParseAddrPort("127.0.0.1:0"), s.installPSK, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
+	ts.pq = &recPQ{Manager: m}
+	s.pq = ts.pq
 	d.mu.Lock()
 	err = s.setupRelays()
 	d.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.wirePQ()
+	s.wirePQ(m)
 	s.links.bind(d, s)
 	return ts
+}
+
+// recPQ is the PQ manager with a record of what the session asked of it.
+type recPQ struct {
+	*pq.Manager
+	mu      sync.Mutex
+	renewed []wireguard.PublicKey
+	kicks   int
+}
+
+func (r *recPQ) Renew(peer wireguard.PublicKey) {
+	r.mu.Lock()
+	r.renewed = append(r.renewed, peer)
+	r.mu.Unlock()
+	r.Manager.Renew(peer)
+}
+
+func (r *recPQ) KickAll() {
+	r.mu.Lock()
+	r.kicks++
+	r.mu.Unlock()
+	r.Manager.KickAll()
+}
+
+// renewals returns the peers whose PSK the session asked to be replaced,
+// in order.
+func (r *recPQ) renewals() []wireguard.PublicKey {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.renewed)
 }
 
 // open makes ts the session d.startLocked starts.

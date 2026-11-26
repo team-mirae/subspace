@@ -251,6 +251,7 @@ func (s *session) applyLocked(m *api.NetMap) {
 	cands := map[relaynet.Key][]netip.AddrPort{}
 	byKey := map[wireguard.PublicKey]string{}
 	info := map[relaynet.Key]relaynet.PeerInfo{}
+	var startedOver []wireguard.PublicKey // peers whose session token changed
 	tranches := map[relaynet.Key]string{}
 	// Where this node is, for the order a peer's addresses are tried in:
 	// the subnets it is on, and the addresses others see it at (the
@@ -296,6 +297,17 @@ func (s *session) applyLocked(m *api.NetMap) {
 			}
 			keep[pk] = true
 			byKey[pk] = p.NodeID
+			// The peer's session token (only peers this node may open
+			// connections to come with one). Another one than the map
+			// before had: its daemon started over, and holds no PSK and no
+			// session with this node any more. One seen for the first
+			// time, or none, says nothing.
+			if p.Instance != "" {
+				if was, ok := s.instances[pk]; ok && was != p.Instance {
+					startedOver = append(startedOver, pk)
+				}
+				s.instances[pk] = p.Instance
+			}
 			// A peer this node may not open connections to comes with its
 			// keys and mesh addresses and nothing else (v0.5.8): no
 			// candidates, so its endpoint is the relay path until its own
@@ -321,6 +333,16 @@ func (s *session) applyLocked(m *api.NetMap) {
 	for k := range s.psks {
 		if !keep[k] {
 			delete(s.psks, k)
+		}
+	}
+	for k := range s.instances {
+		if !keep[k] {
+			delete(s.instances, k) // a peer that left: should it come back, its token is new to this node
+		}
+	}
+	for k := range s.restarted {
+		if !keep[k] {
+			delete(s.restarted, k)
 		}
 	}
 	s.byKey = byKey
@@ -353,6 +375,20 @@ func (s *session) applyLocked(m *api.NetMap) {
 		fail("configuring the filter", err)
 	}
 	s.pq.SetPeers(pqPeers)
+	// A peer that started over can't always start the PQ exchange itself:
+	// toward peers it may only answer, the map gives it no address (finding
+	// #37). So this node, which has one, replaces the PSK now instead of at
+	// its next rotation, up to two minutes away. On the userspace datapath
+	// the handshake that follows the new PSK replaces the dead session; the
+	// kernel would keep sending into it, so there it is dropped when the
+	// PSK is installed (installPSK).
+	for _, pk := range startedOver {
+		s.d.log.Info("a peer's daemon started over; replacing the PSK with it", "peer", pk.String())
+		if s.dp.Kind() == "kernel" {
+			s.restarted[pk] = true
+		}
+		s.pq.Renew(pk)
+	}
 	s.mapErr = ""
 	if len(outside) > 0 {
 		// Said once per set, and shown in status: a coordinator that sends

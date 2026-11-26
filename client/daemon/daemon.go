@@ -14,6 +14,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -249,9 +250,13 @@ type session struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	dp     datapath.Datapath
-	pq     *pq.Manager
+	pq     pqExchange
 	static *pqpsk.Static
 	key    []byte // pinned coordinator Ed25519 key
+	// instance is this session's token (api.SyncRequest.Instance): random,
+	// new each time the tunnel comes up, and sent with every report. Peers
+	// that see another one know this daemon started over.
+	instance string
 
 	dns            *meshdns.Server
 	dnsHook        oshook.DNSHook
@@ -316,6 +321,13 @@ type session struct {
 	lapsed    bool
 	psks      map[wireguard.PublicKey]wireguard.PresharedKey
 	addr      netip.Addr
+	// instances are the peers' session tokens as the maps last gave them
+	// (api.Peer.Instance): another one for a peer means its daemon started
+	// over. restarted (kernel datapath) are the peers that did and whose
+	// old session is still to be dropped, when the next PSK for them is
+	// installed.
+	instances map[wireguard.PublicKey]string
+	restarted map[wireguard.PublicKey]bool
 	// What is wrong, for status: err with the coordinator (the last sync),
 	// renewErr with the certificate's renewal, applyErr with applying the
 	// map to this system, mapErr with the map itself.
@@ -468,9 +480,23 @@ func (s *session) close() {
 // daemon's lock is held.
 func (d *Daemon) bareSession(dp datapath.Datapath, static *pqpsk.Static) *session {
 	ctx, cancel := context.WithCancel(context.Background())
+	var token [8]byte
+	rand.Read(token[:])
 	return &session{d: d, ctx: ctx, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
 		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1),
-		kem: control.NewKEMKeys(d.st.KEMKeys)}
+		kem: control.NewKEMKeys(d.st.KEMKeys), instance: hex.EncodeToString(token[:]),
+		instances: map[wireguard.PublicKey]string{}, restarted: map[wireguard.PublicKey]bool{}}
+}
+
+// pqExchange is the PQ manager as the session drives it (*pq.Manager; tests
+// put a recorder around it).
+type pqExchange interface {
+	SetPeers(peers []pq.Peer)
+	Renew(peer wireguard.PublicKey)
+	KickAll()
+	Established(peer wireguard.PublicKey) time.Time
+	FailedClosed(peer wireguard.PublicKey) bool
+	Close()
 }
 
 // applyStored applies the map kept from the last run, if the pinned key
@@ -509,9 +535,21 @@ func (s *session) applyStored(sm *api.SignedNetMap) {
 func (s *session) installPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) {
 	s.mu.Lock()
 	s.psks[peer] = psk
+	drop := s.restarted[peer]
+	delete(s.restarted, peer)
 	s.mu.Unlock()
 	if err := s.dp.SetPSK(peer, psk, rekey); err != nil {
 		s.d.log.Warn("set PSK", "peer", peer.String(), "err", err)
+	}
+	if drop {
+		// The peer's daemon started over (applyLocked marked it): the
+		// session the kernel holds with it is dead on the peer's side, and
+		// the kernel would go on sending into it until its own rekey. With
+		// the session gone, the next packet handshakes, with this PSK.
+		if err := s.dp.DropSessions(peer); err != nil {
+			s.d.log.Warn("ending the session with a peer that started over; applying the map again", "peer", peer.String(), "err", err)
+			s.retryApplyNow()
+		}
 	}
 }
 

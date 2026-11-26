@@ -27,11 +27,7 @@ func FuzzReplay(f *testing.F) {
 	f.Add([]byte("SSR1garbage"))
 	f.Fuzz(func(t *testing.T, log []byte) {
 		replay := func(b []byte) (*OpenReport, int64, error) {
-			st := &Store{schema: testSchema, tables: map[string]map[string][]byte{}}
-			for name := range testSchema.tables {
-				st.tables[name] = map[string][]byte{}
-			}
-			return st.replay(nil, b)
+			return newStore(testSchema).replay(nil, b)
 		}
 		rep, end, err := replay(log)
 		if err != nil {

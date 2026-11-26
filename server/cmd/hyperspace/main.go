@@ -11,7 +11,6 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -216,7 +215,8 @@ func open(data, envPath string) (*coord.Coordinator, *store.Store, *hostenv.Env,
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("KEK: %w", err)
 	}
-	s, rep, err := store.Open(data, db.Schema, store.Options{})
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	s, rep, err := store.Open(data, db.Schema, store.Options{Log: log})
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -237,7 +237,11 @@ func open(data, envPath string) (*coord.Coordinator, *store.Store, *hostenv.Env,
 	}
 	origin := "https://" + d.ControlHost
 	a := auth.New(s, &webauthn.Config{RPID: d.RPID, Origin: origin, RequireUV: true}, env, origin)
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	a.Log = log
+	// The made-up credentials shown for unknown usernames must not change
+	// when the server restarts (real ones don't): their key comes from the
+	// KEK, which is the same at every start and after a restore.
+	a.SetDecoyKey(kek.Derive("sign-in decoys"))
 	c := coord.New(s, a, authority, kek, d, origin, log)
 	c.BackupDir = filepath.Join(data, "backups")
 	c.ReleaseDir = filepath.Join(data, "releases")
@@ -256,8 +260,16 @@ func cmdServe(args []string) error {
 	acmeEmail := fs.String("acme-email", "", "contact email for the ACME account (optional)")
 	dev := fs.String("dev", "", "development mode: plain HTTP on this loopback address (e.g. 127.0.0.1:8080), RP ID localhost")
 	meshOnly := fs.Bool("node-api-mesh-only", false, "refuse node and relay API requests that don't use the mesh TLS name (turn on once every node and relay pins the mesh root)")
+	maxConns := fs.Int("max-conns", 1024, "connections served at once, per listener")
+	maxConnsPerClient := fs.Int("max-conns-per-client", 64, "connections served at once from one client address (IPv4 address or IPv6 /64; a /56 gets twice as many, a /48 or an IPv4 /24 four times); every node behind one address needs one")
 	fs.Parse(args)
 
+	// Before anything is opened: the server does not start on a KEK or a
+	// .env that someone else could read or change (finding #86: this was a
+	// warning in the log, and .env was never looked at).
+	if err := checkHostFiles(*envPath); err != nil {
+		return err
+	}
 	c, s, env, rep, err := open(*data, *envPath)
 	if err != nil {
 		return err
@@ -270,12 +282,15 @@ func cmdServe(args []string) error {
 	for _, k := range env.Unknown {
 		log.Warn("unknown variable in .env", "var", k)
 	}
-	if err := env.CheckKEKFile(); err != nil {
-		log.Warn("KEK file permissions", "err", err)
-	}
 	log.Info("store opened", "seq", rep.Seq, "snapshot", rep.SnapshotSeq, "replayed", rep.Replayed, "migrated_to_journal", rep.Migrated)
 	if rep.TornTail {
 		log.Warn("discarded an incomplete final log record (a commit that never finished)", "bytes", rep.TornBytes)
+	}
+	// The sunset, sessions, certificates and leases are all judged by this
+	// clock (spec §3b).
+	synced, known := hostenv.ClockSynchronized()
+	if problem := hostenv.ClockProblem(time.Now(), rep.LastTime, synced, known); problem != "" {
+		log.Warn("the host clock looks wrong: sign-in cutoffs, certificate lifetimes and leases depend on it", "problem", problem)
 	}
 	hostActor := store.Actor{Host: "host:" + caller()}
 	if err := c.EnsureRouteKey(hostActor); err != nil {
@@ -323,15 +338,19 @@ func cmdServe(args []string) error {
 	defer stop()
 	go c.RunMaintenance(ctx.Done())
 	go c.RunExpiries(ctx.Done())
+	go c.Auth.RunMaintenance(ctx.Done()) // expired sessions, spent links
 
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
-	var ln net.Listener
-	var plain *http.Server
+	srv := publicServer(h, log)
+	listen443 := *listen
 	if *dev != "" {
-		if ln, err = net.Listen("tcp", *dev); err != nil {
-			return err
-		}
-	} else {
+		listen443 = *dev
+	}
+	ln, err := listenPublic(ctx, listen443, *maxConnsPerClient, *maxConns, log)
+	if err != nil {
+		return err
+	}
+	var plain *http.Server
+	if *dev == "" {
 		// The node API is served under two certificates, chosen by SNI: the
 		// public one for control_host (browsers, first contact) and one from
 		// the mesh root for hyperspace.<mesh_domain>, the only one enrolled
@@ -343,7 +362,7 @@ func cmdServe(args []string) error {
 			srv.Handler = c.RequireMeshSNI(srv.Handler)
 			log.Info("node API: mesh TLS name only", "name", c.MeshServerName())
 		}
-		cfg := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}}
+		cfg := publicTLS()
 		c.TLSClientAuth(cfg)
 		if *cert != "" || *key != "" {
 			pair, err := tls.LoadX509KeyPair(*cert, *key)
@@ -381,18 +400,20 @@ func cmdServe(args []string) error {
 				mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 					http.Redirect(w, r, "https://"+c.Deploy.ControlHost+r.URL.RequestURI(), http.StatusMovedPermanently)
 				})
-				plain = &http.Server{Addr: *httpListen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+				plain = redirectServer(mux, log)
+				ln80, err := listenPublic(ctx, *httpListen, *maxConnsPerClient, *maxConns, log)
+				if err != nil {
+					return err
+				}
 				go func() {
-					if err := plain.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					if err := plain.Serve(ln80); err != nil && !errors.Is(err, http.ErrServerClosed) {
 						log.Error("http listener", "err", err)
 					}
 				}()
 			}
 		}
 		srv.TLSConfig = cfg
-		if ln, err = tls.Listen("tcp", *listen, cfg); err != nil {
-			return err
-		}
+		ln = tls.NewListener(ln, cfg)
 	}
 	log.Info("serving", "addr", ln.Addr().String(), "origin", c.Origin, "version", core.Version)
 
@@ -410,6 +431,23 @@ func cmdServe(args []string) error {
 	case err := <-errc:
 		return err
 	}
+}
+
+// checkHostFiles refuses a .env or a KEK file whose owner or mode lets
+// someone other than root or the service user change (or, for the KEK,
+// read) it. See hostenv.CheckFile and Env.CheckKEKFile.
+func checkHostFiles(envPath string) error {
+	if err := hostenv.CheckFile(envPath); err != nil {
+		return fmt.Errorf("refusing to start: %w", err)
+	}
+	env, err := hostenv.Load(envPath)
+	if err != nil {
+		return err
+	}
+	if err := env.CheckKEKFile(); err != nil {
+		return fmt.Errorf("refusing to start: KEK file: %w", err)
+	}
+	return nil
 }
 
 // cmdHost runs a host command through the running server's control socket,
@@ -470,6 +508,8 @@ func cmdRestore(args []string) error {
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
 	data := fs.String("data", defaultData, "store directory (must be empty or absent)")
 	envPath := fs.String("env", defaultEnv, "host .env file (for the KEK path)")
+	newerThan := fs.String("newer-than", "", "refuse a backup older than this reference: the name of the newest backup you know of (hyperspace-<time>-seq<N>.ssbk), a time (RFC 3339 or YYYY-MM-DD), or seq:N")
+	allowOlder := fs.Bool("allow-older", false, "with -newer-than: restore the backup although it is older than the reference")
 	var file string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		file, args = args[0], args[1:]
@@ -479,7 +519,7 @@ func cmdRestore(args []string) error {
 		file = fs.Arg(0)
 	}
 	if file == "" {
-		return errors.New("usage: hyperspace restore <backup-file> [-data DIR]")
+		return errors.New("usage: hyperspace restore <backup-file> [-data DIR] [-newer-than REF [-allow-older]]")
 	}
 	env, err := hostenv.Load(*envPath)
 	if err != nil {
@@ -493,7 +533,7 @@ func cmdRestore(args []string) error {
 	if err != nil {
 		return err
 	}
-	plain, err := kek.OpenBackup(blob)
+	plain, _, err := openBackup(kek, blob, *newerThan, *allowOlder, os.Stdout)
 	if err != nil {
 		return err
 	}

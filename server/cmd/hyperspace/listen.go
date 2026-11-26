@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	stdlog "log"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/team-mirae/subspace/server/ratelimit"
+)
+
+const (
+	// maxStreams is how many requests one HTTP/2 connection may have in
+	// flight (net/http allows 250 by default). A node holds one long-poll
+	// and makes a few short calls; a browser loads a page and its script.
+	maxStreams = 32
+
+	// keepAlive is how long a public connection is silent before TCP
+	// probes it. Go's default is 15 s: four probes a minute, from each
+	// side, on a connection whose long-poll exchanges data every 55 s
+	// anyway (W5: half of what an idle node costs the coordinator).
+	keepAlive = 60 * time.Second
+)
+
+// publicServer is the HTTPS server: sign-in pages, their API and the node
+// API. It has no ReadTimeout or WriteTimeout: a sync is a long-poll, and a
+// release download takes as long as it takes. Request bodies get their
+// deadline where they are read (ratelimit.ReadBody), and what a client can
+// hold open is bounded by the stream and connection limits (finding #41).
+func publicServer(h http.Handler, log *slog.Logger) *http.Server {
+	return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10,
+		HTTP2:    &http.HTTP2Config{MaxConcurrentStreams: maxStreams},
+		ErrorLog: serverLog(log, "https")}
+}
+
+// redirectServer is the port-80 server. It answers an ACME challenge or a
+// redirect and nothing else, so every phase of a request has a deadline
+// (it had one for the headers only, and idle connections never expired).
+func redirectServer(h http.Handler, log *slog.Logger) *http.Server {
+	return &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
+		WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: serverLog(log, "http")}
+}
+
+// publicTLS is the HTTPS listener's TLS configuration before certificates:
+// TLS 1.3 only. Every browser in use negotiates it, and so does every
+// subspace client and relay (Go's TLS has spoken 1.3 since before v0.1).
+func publicTLS() *tls.Config {
+	return &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{"h2", "http/1.1"}}
+}
+
+// listenPublic opens a listener for a public port: TCP keep-alive after
+// keepAlive of silence, and no more than total connections at once, nor
+// perClient from one client address (ratelimit.LimitListener; finding
+// #41). Connections it turns away are counted and logged once a minute,
+// until ctx ends.
+func listenPublic(ctx context.Context, addr string, perClient, total int, log *slog.Logger) (net.Listener, error) {
+	lc := net.ListenConfig{KeepAlive: keepAlive}
+	tcp, err := lc.Listen(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	l := ratelimit.LimitListener(tcp, perClient, total)
+	go func() {
+		tick := time.NewTicker(time.Minute)
+		defer tick.Stop()
+		var seen uint64
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+			if n := l.Refused(); n != seen {
+				log.Warn("connections closed on arrival: over the total or the per-client limit", "listener", addr, "in_the_last_minute", n-seen)
+				seen = n
+			}
+		}
+	}()
+	return l, nil
+}
+
+// serverLog is an http.Server.ErrorLog that writes through log with
+// control bytes escaped. net/http prints what the other side sent into its
+// error lines as it came (the server name of a failed TLS handshake, for
+// one), so without this a client writes whatever it likes, newlines
+// included, into the log operators read (finding #115).
+func serverLog(log *slog.Logger, server string) *stdlog.Logger {
+	return stdlog.New(logWriter{log, server}, "", 0)
+}
+
+type logWriter struct {
+	log    *slog.Logger
+	server string
+}
+
+func (w logWriter) Write(p []byte) (int, error) {
+	w.log.Warn("http server", "server", w.server, "line", escapeLog(strings.TrimRight(string(p), "\r\n")))
+	return len(p), nil
+}
+
+// maxLogLine bounds one escaped line.
+const maxLogLine = 1024
+
+// Unicode's line and paragraph separators: some viewers end a line at them.
+const (
+	lineSeparator      = 0x2028
+	paragraphSeparator = 0x2029
+)
+
+// escapeLog returns s with every control character (C0, DEL, C1), every
+// byte that isn't valid UTF-8 and the two Unicode separators written as
+// backslash escapes (x and two hex digits, or u and four), and backslashes
+// doubled so the result reads one way only.
+func escapeLog(s string) string {
+	const hex = "0123456789abcdef"
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if b.Len() >= maxLogLine {
+			b.WriteString("…")
+			break
+		}
+		r, n := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && n == 1, r < 0x20, r == 0x7f:
+			b.WriteString(`\x`)
+			b.WriteByte(hex[s[i]>>4])
+			b.WriteByte(hex[s[i]&0xf])
+		case r >= 0x80 && r < 0xa0, r == lineSeparator, r == paragraphSeparator:
+			b.WriteString(`\u`)
+			for shift := 12; shift >= 0; shift -= 4 {
+				b.WriteByte(hex[(r>>shift)&0xf])
+			}
+		case r == '\\':
+			b.WriteString(`\\`)
+		default:
+			b.WriteString(s[i : i+n])
+		}
+		i += n
+	}
+	return b.String()
+}

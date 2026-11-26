@@ -76,20 +76,28 @@ type client struct {
 
 func (c *client) post(path string, in any) map[string]any {
 	b, _ := json.Marshal(in)
-	req, _ := http.NewRequest("POST", c.origin+path, bytes.NewReader(b))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", c.origin)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		die("%s: %v", path, err)
+	for try := 0; ; try++ {
+		req, _ := http.NewRequest("POST", c.origin+path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", c.origin)
+		resp, err := c.http.Do(req)
+		if err != nil {
+			die("%s: %v", path, err)
+		}
+		var out map[string]any
+		json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		// The server limits what one user or address may ask; a test that
+		// approves many devices in a row waits like anyone else.
+		if resp.StatusCode == http.StatusTooManyRequests && try < 90 {
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		if resp.StatusCode != 200 {
+			die("%s: HTTP %d: %v", path, resp.StatusCode, out["error"])
+		}
+		return out
 	}
-	defer resp.Body.Close()
-	var out map[string]any
-	json.NewDecoder(resp.Body).Decode(&out)
-	if resp.StatusCode != 200 {
-		die("%s: HTTP %d: %v", path, resp.StatusCode, out["error"])
-	}
-	return out
 }
 
 // enrollStart starts a device-code enrollment as a node would and prints
@@ -152,14 +160,19 @@ func approver(origin, caFile, username, link string) {
 		if code == "" {
 			continue
 		}
+		// assert answers a ceremony the server began, as the key would.
+		assert := func(begin map[string]any) map[string]any {
+			cd, ad, sig := key.Get(unb64(begin["publicKey"].(map[string]any)["challenge"].(string)))
+			return map[string]any{"id": b64(key.CredentialID), "rawId": b64(key.CredentialID), "type": "public-key",
+				"response": map[string]string{"clientDataJSON": b64(cd), "authenticatorData": b64(ad), "signature": b64(sig)}}
+		}
 		lb := c.post("/api/login/begin", map[string]string{"username": username})
-		lpk := lb["publicKey"].(map[string]any)
-		cd, ad, sig := key.Get(unb64(lpk["challenge"].(string)))
-		c.post("/api/login/finish", map[string]any{"ceremony": lb["ceremony"],
-			"credential": map[string]any{"id": b64(key.CredentialID), "rawId": b64(key.CredentialID), "type": "public-key",
-				"response": map[string]string{"clientDataJSON": b64(cd), "authenticatorData": b64(ad), "signature": b64(sig)}}})
+		c.post("/api/login/finish", map[string]any{"ceremony": lb["ceremony"], "credential": assert(lb)})
 		if id, ok := strings.CutPrefix(code, "ssh:"); ok {
-			c.post("/api/ssh/approve", map[string]string{"id": id})
+			// An SSH login is approved by a touch made for that login (the
+			// sign-in above only gets the session the page needs).
+			sb := c.post("/api/ssh/approve/begin", map[string]string{"id": id})
+			c.post("/api/ssh/approve", map[string]any{"id": id, "ceremony": sb["ceremony"], "credential": assert(sb)})
 			fmt.Printf("approved ssh %s\n", id)
 			continue
 		}

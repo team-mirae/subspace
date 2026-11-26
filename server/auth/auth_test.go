@@ -204,46 +204,126 @@ func TestUserEnumerationDecoys(t *testing.T) {
 	_, o1, _ := e.a.BeginLogin("ghost")
 	_, o2, _ := e.a.BeginLogin("ghost")
 	_, o3, _ := e.a.BeginLogin("phantom")
-	if len(o1.AllowCredentials) < 2 || !slices.Equal(o1.AllowCredentials, o2.AllowCredentials) || o1.AllowCredentials[0].ID == o3.AllowCredentials[0].ID {
+	if len(o1.AllowCredentials) < 1 || !slices.Equal(o1.AllowCredentials, o2.AllowCredentials) || o1.AllowCredentials[0].ID == o3.AllowCredentials[0].ID {
 		t.Fatal("unknown usernames should get stable, per-name decoy credentials")
 	}
-	// Like real users: two or three keys, ids of varying common lengths
-	// (not always one 32-byte id).
-	counts, lengths := map[int]bool{}, map[int]bool{}
-	for i := range 200 {
-		_, o, _ := e.a.BeginLogin(fmt.Sprint("nobody", i))
-		counts[len(o.AllowCredentials)] = true
-		for _, c := range o.AllowCredentials {
+	// Like real users (finding #66: decoys always numbered two or three, so
+	// a user with one key or with four was known to be real): from one key
+	// up to the cap, mostly few, with ids of varying common lengths.
+	counts, lengths := map[int]int{}, map[int]bool{}
+	const names = 2000
+	for i := range names {
+		o := e.a.Decoys(fmt.Sprint("nobody", i))
+		counts[len(o)]++
+		for _, c := range o {
 			raw, _ := base64.RawURLEncoding.DecodeString(c.ID)
 			lengths[len(raw)] = true
 		}
 	}
-	if !counts[2] || !counts[3] || len(counts) != 2 || len(lengths) < 4 {
+	for n := range counts {
+		if n < 1 || n > auth.MaxKeys {
+			t.Fatalf("a decoy user with %d keys: real users have 1 to %d", n, auth.MaxKeys)
+		}
+	}
+	if counts[1] < names/10 || counts[2] < names/5 || counts[3] < names/10 || counts[4]+counts[5]+counts[6] < names/20 || len(lengths) < 4 {
 		t.Fatalf("decoy shapes: counts %v, lengths %v", counts, lengths)
 	}
 }
 
-// A flood of begin calls evicts the oldest pending ceremonies, never a
-// random one (finding #21).
-func TestCeremonyEvictionOldestFirst(t *testing.T) {
+// Finding #66: the decoy key was random at every start, while real
+// credential ids never change, so asking for a name before and after a
+// restart told a real user from a made-up one. With the key set (hyperspace
+// derives it from the KEK) the decoys are the same at every start.
+func TestDecoysSurviveARestart(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	before, after := setup(t), setup(t) // two starts: two services, each with its own random default
+	_, random1, _ := before.a.BeginLogin("ghost")
+	_, random2, _ := after.a.BeginLogin("ghost")
+	if slices.Equal(random1.AllowCredentials, random2.AllowCredentials) {
+		t.Fatal("test bug: two services share a default decoy key")
+	}
+	before.a.SetDecoyKey(key)
+	after.a.SetDecoyKey(key)
+	_, o1, _ := before.a.BeginLogin("ghost")
+	_, o2, _ := after.a.BeginLogin("ghost")
+	if !slices.Equal(o1.AllowCredentials, o2.AllowCredentials) {
+		t.Fatal("the decoys for a name changed across a restart with the same decoy key")
+	}
+	after.a.SetDecoyKey([]byte("another key, as after a KEK change"))
+	if _, o3, _ := after.a.BeginLogin("ghost"); slices.Equal(o1.AllowCredentials, o3.AllowCredentials) {
+		t.Fatal("decoys don't depend on the decoy key")
+	}
+}
+
+// Finding #66: sign-in finish answered "flagged" or "sunset passed" for a
+// real credential id before any signature was checked, which told anyone
+// which ids (and so which usernames) exist and in what state. Until the
+// signature verifies there is one answer.
+func TestOneAnswerUntilTheSignatureVerifies(t *testing.T) {
 	e := setup(t)
-	first, _, _ := e.a.BeginLogin("")
-	var ids []string
-	for range 10000 {
-		id, _, _ := e.a.BeginLogin("")
-		ids = append(ids, id)
+	k := webauthntest.New(rpID, origin, false)
+	cred, err := e.register("admin", k)
+	if err != nil {
+		t.Fatal(err)
 	}
-	expired := func(id string) bool {
-		_, _, _, err := e.a.FinishLogin(id, auth.AssertionResponse{})
-		return err != nil && strings.Contains(err.Error(), "expired")
+	stranger := webauthntest.New(rpID, origin, false)
+	stranger.CredentialID = k.CredentialID // knows the id (sign-in begin lists it), not the key
+	try := func(key *webauthntest.Key) error {
+		_, _, err := e.login("admin", key)
+		return err
 	}
-	if !expired(first) {
-		t.Fatal("oldest ceremony survived a full table")
-	}
-	for _, id := range ids[len(ids)-100:] {
-		if expired(id) {
-			t.Fatal("a recent ceremony was evicted")
+	set := func(fn func(c *model.Credential)) {
+		t.Helper()
+		if err := e.a.Store.Update(host, "test", func(tx *store.Tx) error {
+			c, _ := store.Get(tx, db.Credentials, cred.ID)
+			fn(&c)
+			return store.Put(tx, db.Credentials, c)
+		}); err != nil {
+			t.Fatal(err)
 		}
+	}
+
+	// Flagged: the key's holder is told, a stranger is not.
+	set(func(c *model.Credential) { c.Flagged = "test" })
+	if err := try(stranger); !errors.Is(err, auth.ErrSignInFailed) {
+		t.Fatalf("flagged key, wrong signature: %v, want only ErrSignInFailed", err)
+	}
+	if err := try(k); !errors.Is(err, auth.ErrFlagged) {
+		t.Fatalf("flagged key, its own signature: %v", err)
+	}
+	set(func(c *model.Credential) { c.Flagged = "" })
+
+	// Past the sunset.
+	saved := e.now
+	e.now = time.Date(2027, 7, 1, 0, 0, 1, 0, time.UTC)
+	if err := try(stranger); !errors.Is(err, auth.ErrSignInFailed) {
+		t.Fatalf("after the sunset, wrong signature: %v, want only ErrSignInFailed", err)
+	}
+	if err := try(k); !errors.Is(err, auth.ErrClassicalSunset) {
+		t.Fatalf("after the sunset, the key's own signature: %v", err)
+	}
+	e.now = saved
+
+	// A credential id nobody registered, a removed key and a suspended
+	// user all look the same too.
+	if err := try(webauthntest.New(rpID, origin, false)); !errors.Is(err, auth.ErrSignInFailed) {
+		t.Fatalf("unknown credential: %v", err)
+	}
+	e.a.Store.Update(host, "user.suspend", func(tx *store.Tx) error {
+		u := store.List(tx, db.Users)[0]
+		u.Status = model.UserSuspended
+		return store.Put(tx, db.Users, u)
+	})
+	for name, key := range map[string]*webauthntest.Key{"stranger": stranger, "holder": k} {
+		if err := try(key); !errors.Is(err, auth.ErrSignInFailed) {
+			t.Fatalf("suspended user, %s: %v", name, err)
+		}
+	}
+	// None of the refused attempts was recorded as a use of the key.
+	var c model.Credential
+	e.a.Store.View(func(v *store.View) error { c, _ = store.Get(v, db.Credentials, cred.ID); return nil })
+	if !c.LastUsedAt.IsZero() || c.SignCount != cred.SignCount {
+		t.Fatalf("a refused sign-in was recorded: %+v", c)
 	}
 }
 

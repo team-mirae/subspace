@@ -327,19 +327,71 @@ func (c *Coordinator) LookupSSHApproval(id string, user model.User) (SSHApproval
 	return SSHApprovalInfo{ID: id, Source: src.Name, Target: dst.Name, Principal: t.principal, Expires: t.expires}, true
 }
 
-// ApproveSSH approves a touch request with a fresh key ceremony by the
-// source node's owner.
-func (c *Coordinator) ApproveSSH(sess model.Session, user model.User, id string) error {
-	if !c.Auth.Fresh(sess) {
-		return auth.ErrNotFresh
+// sshApprovePurpose names the key ceremony that approves a touch request
+// (auth.BeginBound).
+const sshApprovePurpose = "ssh-approve"
+
+var errNoSSHApproval = errors.New("unknown or expired SSH approval")
+
+// binding is what a key assertion must commit to in order to approve this
+// request: its id and everything it would allow (who logs in from where to
+// where). Each part is preceded by its length, so no two requests encode
+// alike.
+func (t *sshTouch) binding(id string) []byte {
+	var b []byte
+	for _, part := range []string{id, t.srcNode, t.dstNode, t.principal} {
+		b = binary.BigEndian.AppendUint32(b, uint32(len(part)))
+		b = append(b, part...)
 	}
+	return b
+}
+
+// pendingSSH returns owner's pending touch request id and its binding.
+func (c *Coordinator) pendingSSH(id string, owner model.User) (*sshTouch, []byte, bool) {
 	c.ssh.mu.Lock()
 	defer c.ssh.mu.Unlock()
 	t, ok := c.ssh.m[id]
-	if !ok || t.owner != user.ID || c.Now().After(t.expires) {
-		return errors.New("unknown or expired SSH approval")
+	if !ok || t.owner != owner.ID || c.Now().After(t.expires) {
+		return nil, nil, false
+	}
+	return t, t.binding(id), true
+}
+
+// BeginSSHApproval starts the key ceremony that approves touch request id.
+// Its challenge commits to that request, so the assertion it yields
+// approves this login and nothing else.
+func (c *Coordinator) BeginSSHApproval(sess model.Session, user model.User, id string) (string, auth.RequestOptions, error) {
+	_, binding, ok := c.pendingSSH(id, user)
+	if !ok {
+		return "", auth.RequestOptions{}, errNoSSHApproval
+	}
+	return c.Auth.BeginBound(sess, user, sshApprovePurpose, binding)
+}
+
+// ApproveSSH approves a touch request on a key assertion by the source
+// node's owner, made for this request (BeginSSHApproval).
+//
+// Until v0.5.7 any session from the last five minutes approved any pending
+// request, and "one touch per approval" was the page's own doing: a touch
+// that the user meant for a sign-in, or for another login, approved
+// whatever a compromised node of theirs had asked for (finding #51). The
+// touch now signs a challenge that names the request.
+func (c *Coordinator) ApproveSSH(sess model.Session, user model.User, id, ceremony string, resp auth.AssertionResponse) error {
+	t, binding, ok := c.pendingSSH(id, user)
+	if !ok {
+		return errNoSSHApproval
+	}
+	// Verified without the lock: it reads the store and commits the use.
+	approver, err := c.Auth.FinishBound(sess, ceremony, resp, sshApprovePurpose, binding)
+	if err != nil {
+		return err
+	}
+	c.ssh.mu.Lock()
+	defer c.ssh.mu.Unlock()
+	if cur, ok := c.ssh.m[id]; !ok || cur != t || c.Now().After(t.expires) {
+		return errNoSSHApproval
 	}
 	t.approved = true
-	t.approvedBy = store.Actor{UserID: user.ID, CredentialID: sess.CredentialID, AuthClass: sess.AuthClass}
+	t.approvedBy = approver
 	return nil
 }

@@ -689,15 +689,17 @@ var commands = map[string]command{
 			if dir == "" {
 				dir = e.c.BackupDir
 			}
-			data, seq, err := e.c.Store.Backup()
+			data, info, err := e.c.Store.Backup()
 			if err != nil {
 				return err
 			}
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return err
 			}
-			name := filepath.Join(dir, fmt.Sprintf("hyperspace-%s-seq%d.ssbk", e.c.Now().UTC().Format("20060102T150405Z"), seq))
-			if err := os.WriteFile(name, e.c.KEK.SealBackup(data), 0o600); err != nil {
+			// Named after the snapshot inside (its time and sequence), which
+			// the file also carries sealed: restore -newer-than compares them.
+			name := filepath.Join(dir, fmt.Sprintf("hyperspace-%s-seq%d.ssbk", info.Time.UTC().Format("20060102T150405Z"), info.Seq))
+			if err := os.WriteFile(name, e.c.KEK.SealBackup(data, info.Seq, info.Time), 0o600); err != nil {
 				return err
 			}
 			e.printf("%s\n", name)
@@ -744,6 +746,13 @@ func setUserStatus(e *env, a []string, status string) error {
 			return err
 		}
 		u.Status = status
+		if status == model.UserSuspended {
+			// Their sessions and unused registration links end here, for
+			// good: resuming the user must not revive them (finding #67).
+			if err := auth.EndUserAccess(tx, u.ID); err != nil {
+				return err
+			}
+		}
 		return store.Put(tx, db.Users, u)
 	})
 }
@@ -788,6 +797,9 @@ func parseDays(s string) (time.Duration, error) {
 func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {
 	st := e.c.Auth.SunsetStatus()
 	e.printf("store seq %d\n", e.c.Store.Seq())
+	if h := e.c.Store.Health(); !h.OK() {
+		e.printf("  STORE %s\n", h)
+	}
 	e.printf("classical-auth sunset: last day %s UTC (cutoff %s)", st.Sunset, st.Cutoff.Format(time.RFC3339))
 	if st.Defaulted {
 		e.printf(" [default]")

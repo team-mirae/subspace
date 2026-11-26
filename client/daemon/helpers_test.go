@@ -272,15 +272,43 @@ func (f *fakeDP) SetInbound(r []api.InboundRule) error {
 	return nil
 }
 
+// Stats reports every configured peer: with the endpoint it was last given,
+// and whatever the test set for it (setStats).
 func (f *fakeDP) Stats() map[wireguard.PublicKey]datapath.Stats {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls["stats"]++
-	out := make(map[wireguard.PublicKey]datapath.Stats, len(f.stats))
-	for k, v := range f.stats {
-		out[k] = v
+	out := make(map[wireguard.PublicKey]datapath.Stats, len(f.peers))
+	for _, p := range f.peers {
+		st := f.stats[p.PublicKey]
+		if !st.Endpoint.IsValid() {
+			st.Endpoint = p.Endpoint
+			if eps := f.eps[p.PublicKey]; len(eps) > 0 {
+				st.Endpoint = eps[len(eps)-1]
+			}
+		}
+		out[p.PublicKey] = st
 	}
 	return out
+}
+
+// setStats sets what the datapath reports for a peer.
+func (f *fakeDP) setStats(k wireguard.PublicKey, st datapath.Stats) {
+	f.mu.Lock()
+	f.stats[k] = st
+	f.mu.Unlock()
+}
+
+// peer returns a configured peer.
+func (f *fakeDP) peer(k wireguard.PublicKey) (datapath.Peer, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, p := range f.peers {
+		if p.PublicKey == k {
+			return p, true
+		}
+	}
+	return datapath.Peer{}, false
 }
 
 func (f *fakeDP) FailedRoutes() []*datapath.RouteError {
@@ -451,30 +479,53 @@ type testSession struct {
 
 func newTestSession(t *testing.T, d *Daemon) *testSession {
 	t.Helper()
+	return newTestSessionOn(t, d, "userspace")
+}
+
+// newTestSessionOn is newTestSession for a datapath of the given kind. The
+// userspace kind has the shared socket (on loopback) and virtual addresses
+// for relayed peers; the kernel kind has the loopback forwarder instead.
+// The session's parts are wired as newSession wires them.
+func newTestSessionOn(t *testing.T, d *Daemon, kind string) *testSession {
+	t.Helper()
 	d.mu.Lock()
 	static, err := d.st.Static()
-	self := d.st.WGKey().Public()
+	priv := d.st.WGKey()
 	d.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
 	ts := &testSession{dp: newFakeDP(), ssh: newFakeSSH(), hook: newFakeHook()}
+	ts.dp.kind = kind
 	d.mu.Lock()
 	s := d.bareSession(ts.dp, static)
 	d.mu.Unlock()
-	s.ssh, s.dnsHook = ts.ssh, ts.hook
+	ts.session = s
+	t.Cleanup(s.close)
+	s.ssh, s.dnsHook, s.links = ts.ssh, ts.hook, &links{}
+	// By default as a host with a public address: no keepalives.
+	s.behindNAT = func() bool { return false }
+	if kind == "userspace" {
+		udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.sock = relaynet.NewSock(udp, priv)
+		t.Cleanup(func() { s.sock.Close() })
+	}
+	// (No identity for the PQ manager: without one it starts no exchange,
+	// so nothing is sent to the addresses a test gives its peers.)
 	if s.pq, err = pq.New(static, netip.MustParseAddrPort("127.0.0.1:0"), s.installPSK, nil); err != nil {
 		t.Fatal(err)
 	}
-	if s.rel, err = relaynet.New(relaynet.Config{Self: relaynet.Key(self), Log: d.log}); err != nil {
-		s.pq.Close()
+	d.mu.Lock()
+	err = s.setupRelays()
+	d.mu.Unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
-	var paths *relaynet.Paths
-	paths = relaynet.NewPaths(s.rel, func(k relaynet.Key) netip.AddrPort { return paths.Virtual(k, relaynet.VirtualWGPort) })
-	s.paths = paths
-	ts.session = s
-	t.Cleanup(s.close)
+	s.wirePQ()
+	s.links.bind(d, s)
 	return ts
 }
 

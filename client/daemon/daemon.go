@@ -13,7 +13,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -40,12 +39,9 @@ import (
 	"github.com/team-mirae/subspace/client/relaynet"
 	"github.com/team-mirae/subspace/client/sshd"
 	"github.com/team-mirae/subspace/client/state"
-	"github.com/team-mirae/subspace/client/wgdev"
 	"github.com/team-mirae/subspace/core"
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/pqpsk"
-	"github.com/team-mirae/subspace/core/relayproto"
-	"github.com/team-mirae/subspace/core/release"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -276,9 +272,16 @@ type session struct {
 
 	rel   *relaynet.Manager
 	paths *relaynet.Paths
-	sock  *relaynet.Sock                 // userspace datapath: the shared WireGuard socket
-	fwd   *relaynet.Forwarder            // kernel datapath: loopback endpoints for relayed peers
+	sock  *relaynet.Sock // userspace datapath: the shared WireGuard socket
+	// fwd (kernel datapath) holds the loopback endpoints for relayed peers.
+	// The relay manager, which is made before it, delivers to it.
+	fwd   atomic.Pointer[relaynet.Forwarder]
 	byKey map[wireguard.PublicKey]string // peer WireGuard key -> node id (current map)
+	// links is what the session's parts ask of each other (wiring.go).
+	links *links
+	// behindNAT, if set, says whether this host is behind NAT (tests; it is
+	// read off the host's addresses otherwise: natted).
+	behindNAT func() bool
 
 	ssh       sshServer
 	sshPoke   chan struct{} // reconcile the managed sshd now
@@ -434,8 +437,8 @@ func (s *session) close() {
 	if s.rel != nil {
 		s.rel.Close()
 	}
-	if s.fwd != nil {
-		s.fwd.Close()
+	if f := s.fwd.Load(); f != nil {
+		f.Close()
 	}
 	if s.pq != nil {
 		s.pq.Close()
@@ -468,76 +471,6 @@ func (d *Daemon) bareSession(dp datapath.Datapath, static *pqpsk.Static) *sessio
 	return &session{d: d, ctx: ctx, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
 		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1),
 		kem: control.NewKEMKeys(d.st.KEMKeys)}
-}
-
-func (d *Daemon) newSession() (*session, error) {
-	static, err := d.st.Static()
-	if err != nil {
-		return nil, err
-	}
-	self := relaynet.Key(d.st.WGKey().Public())
-	var sock *relaynet.Sock
-	userspace, why := d.useUserspace()
-	if userspace && runtime.GOOS == "linux" {
-		d.log.Info("using the userspace datapath", "reason", why)
-	}
-	dp, err := datapath.Open(datapath.Options{Port: d.cfg.Port, Private: d.st.WGKey(), ForceUserspace: userspace, Log: d.log,
-		FlowFile: d.flowFile(),
-		WrapConn: func(u *net.UDPConn) wgdev.PacketConn {
-			sock = relaynet.NewSock(u, d.st.WGKey())
-			return sock
-		}})
-	if err != nil {
-		return nil, fmt.Errorf("datapath: %w", err)
-	}
-	s := d.bareSession(dp, static)
-	ctx, cancel := s.ctx, s.cancel
-	// Under systemd (INVOCATION_ID is set for services), sshd runs as its
-	// own unit, outside this service's sandbox.
-	underSystemd := runtime.GOOS == "linux" && os.Getenv("INVOCATION_ID") != ""
-	s.ssh = &sshd.Manager{Dir: filepath.Join(d.cfg.StateDir, "sshd"), Log: d.log, Systemd: underSystemd, HostCert: s.hostCert}
-	s.pq, err = pq.New(static, netip.AddrPortFrom(netip.IPv6Unspecified(), dp.Port()+1), s.installPSK, d.log)
-	if err != nil {
-		cancel()
-		dp.Close()
-		return nil, fmt.Errorf("PQ exchange port: %w", err)
-	}
-	if err := s.pq.SetIdentity(d.st.WGKey()); err != nil {
-		cancel()
-		s.pq.Close()
-		dp.Close()
-		return nil, fmt.Errorf("PQ identity: %w", err)
-	}
-	if err := s.setupRelays(sock, self); err != nil {
-		cancel()
-		s.pq.Close()
-		dp.Close()
-		return nil, fmt.Errorf("relays: %w", err)
-	}
-	if err := s.newClientLocked(); err != nil { // (the daemon's lock is held: startLocked)
-		cancel()
-		s.pq.Close()
-		dp.Close()
-		return nil, err
-	}
-	// Mesh DNS is best effort: the tunnel works without it.
-	s.dnsHook = oshook.NewDNSHook(d.cfg.StateDir)
-	if err := s.dnsHook.Recover(); err != nil {
-		d.log.Warn("restoring the system's DNS settings left by an earlier run", "err", err)
-	}
-	if srv, err := meshdns.Listen(s.dnsHook.Listen(), d.log); err != nil {
-		d.log.Warn("mesh DNS unavailable", "listen", s.dnsHook.Listen(), "err", err)
-	} else {
-		s.dns = srv
-	}
-	// The cached map at once, so a restart doesn't wait for the coordinator.
-	s.applyStored(d.st.NetMap)
-	d.log.Info("tunnel up", "datapath", dp.Kind(), "interface", dp.Interface(), "port", dp.Port())
-	go s.syncLoop(ctx)
-	go s.maintain(ctx)
-	go s.pathLoop(ctx)
-	go s.sshLoop(ctx)
-	return s, nil
 }
 
 // applyStored applies the map kept from the last run, if the pinned key
@@ -727,55 +660,6 @@ func usableEndpoints(in []netip.AddrPort, mesh []netip.Prefix) []netip.AddrPort 
 		}
 	}
 	return out
-}
-
-// pqAuthInit says whether the PQ exchange with a peer on client version v
-// uses authenticated Inits. Unauthenticated ones are only for peers the map
-// positively shows on a release older than v0.3.0. A version that is
-// unknown (not reported since the coordinator started) or not a release (a
-// dev or git-describe build) gets the current form; with a peer that really
-// is old, that only delays the exchange until the map carries its version.
-// (Clients older than v0.2.0 speak only the v1 exchange, removed in v0.5.5:
-// no PSK, so no traffic, with them.)
-func pqAuthInit(v string) bool {
-	if _, err := release.ParseVersion(v); err != nil {
-		return true
-	}
-	return release.Compare(v, "v0.3.0") >= 0
-}
-
-// pickEndpoint prefers a public address (the coordinator's observed one),
-// then any other.
-func pickEndpoint(eps []netip.AddrPort, selfPublic netip.Addr, local []netip.Prefix) netip.AddrPort {
-	// Same NAT as us (the peer's candidates include our own public
-	// address): its public address needs the router to hairpin, which most
-	// don't. Use its LAN address, preferring one on a subnet we're on.
-	if selfPublic.IsValid() && slices.ContainsFunc(eps, func(e netip.AddrPort) bool { return e.Addr() == selfPublic }) {
-		var lan netip.AddrPort
-		for _, e := range eps {
-			if !e.Addr().IsPrivate() {
-				continue
-			}
-			if slices.ContainsFunc(local, func(p netip.Prefix) bool { return p.Contains(e.Addr()) }) {
-				return e
-			}
-			if !lan.IsValid() {
-				lan = e
-			}
-		}
-		if lan.IsValid() {
-			return lan
-		}
-	}
-	for _, e := range eps {
-		if !e.Addr().IsPrivate() && !e.Addr().IsLoopback() {
-			return e
-		}
-	}
-	if len(eps) > 0 {
-		return eps[0]
-	}
-	return netip.AddrPort{}
 }
 
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
@@ -1180,7 +1064,9 @@ type Status struct {
 	Error      string                `json:"error,omitempty"`
 }
 
-// PeerInfo is one peer's state.
+// PeerInfo is one peer's state. A peer this node may not open connections
+// to (MayOpen false) has no FQDN and no tranche here, and its mesh address
+// for a name: the map says no more about it (v0.5.8).
 type PeerInfo struct {
 	Name          string    `json:"name"`
 	FQDN          string    `json:"fqdn"`
@@ -1194,9 +1080,11 @@ type PeerInfo struct {
 	PQFailed      bool      `json:"pq_failed,omitempty"` // PSK expired without renewal: failed closed
 	Path          string    `json:"path"`                // direct | punched | relay | none
 	Relay         string    `json:"relay,omitempty"`
-	PathWhy       string    `json:"path_why,omitempty"`
-	RxBytes       uint64    `json:"rx_bytes"`
-	TxBytes       uint64    `json:"tx_bytes"`
+	// PathWhy says why there is no path, or why it is the relay: "idle" for
+	// a peer nothing is being sent to, which says nothing about its path.
+	PathWhy string `json:"path_why,omitempty"`
+	RxBytes uint64 `json:"rx_bytes"`
+	TxBytes uint64 `json:"tx_bytes"`
 }
 
 // Status returns the current state.
@@ -1285,8 +1173,17 @@ func (st *Status) peersLocked(s *session, stats map[wireguard.PublicKey]datapath
 		for _, p := range m.Peers {
 			var pk wireguard.PublicKey
 			copy(pk[:], p.WGPublicKey)
+			if _, configured := s.byKey[pk]; !configured {
+				continue // no address in the mesh: no peer (the status error says so)
+			}
 			ps := stats[pk]
-			pi := PeerInfo{Name: p.Name, FQDN: p.FQDN, Tranche: p.Tranche, MeshIP: p.MeshIP4.String(), MayOpen: p.MayOpen,
+			ip := p.MeshIP4
+			if !ip.IsValid() {
+				ip = p.MeshIP6
+			}
+			// A peer this node may not open connections to comes without a
+			// name (v0.5.8): its mesh address stands for it.
+			pi := PeerInfo{Name: cmp.Or(p.Name, ip.String()), FQDN: p.FQDN, Tranche: p.Tranche, MeshIP: ip.String(), MayOpen: p.MayOpen,
 				LastHandshake: ps.LastHandshake, RxBytes: ps.RxBytes, TxBytes: ps.TxBytes, PQEstablished: s.pq.Established(pk)}
 			if ps.Endpoint.IsValid() {
 				pi.Endpoint = ps.Endpoint.String()
@@ -1423,79 +1320,6 @@ func (s *session) hostCert(ctx context.Context, pub string) (resp *api.SSHHostRe
 		return err
 	})
 	return resp, err
-}
-
-// setupRelays creates the relay manager, the path selector and, per
-// datapath kind, the socket adapter (userspace) or loopback forwarder
-// (kernel). Relays and tickets arrive with each map.
-func (s *session) setupRelays(sock *relaynet.Sock, self relaynet.Key) error {
-	d := s.d
-	roots := x509.NewCertPool()
-	if root, err := x509.ParseCertificate(d.st.RootCA); err == nil {
-		roots.AddCert(root)
-	}
-	cfg := relaynet.Config{Log: d.log, Self: self, Roots: roots,
-		Revoked: func() api.RevokedSet {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if s.netmap == nil {
-				return nil
-			}
-			return api.NewRevokedSet(s.netmap.RevokedSerials)
-		},
-		Cert: func() (*tls.Certificate, error) {
-			d.mu.Lock()
-			defer d.mu.Unlock()
-			key, err := d.st.Identity()
-			if err != nil {
-				return nil, err
-			}
-			return &tls.Certificate{Certificate: d.st.CertChain, PrivateKey: key}, nil
-		},
-		Deliver: func(src [relayproto.KeyLen]byte, ch byte, payload []byte) {
-			switch ch {
-			case relayproto.ChannelWG:
-				if s.sock != nil {
-					s.sock.Deliver(src, payload)
-				} else if s.fwd != nil {
-					s.fwd.Deliver(src, payload)
-				}
-			case relayproto.ChannelPQ:
-				s.pq.Inject(payload, s.paths.Virtual(src, relaynet.VirtualPQPort))
-			}
-		},
-		// Only current peers (findings #19): the relay can't make us open
-		// sockets or virtual addresses for arbitrary keys.
-		IsPeer: func(src [relayproto.KeyLen]byte) bool { return s.paths.Has(src) }}
-	if sock != nil {
-		cfg.SendUDP = sock.SendUDP
-	}
-	rel, err := relaynet.New(cfg)
-	if err != nil {
-		return err
-	}
-	s.rel, s.sock = rel, sock
-	if sock != nil {
-		var paths *relaynet.Paths
-		paths = relaynet.NewPaths(rel, func(k relaynet.Key) netip.AddrPort { return paths.Virtual(k, relaynet.VirtualWGPort) })
-		s.paths = paths
-		sock.SetRelay(rel, paths)
-	} else {
-		s.fwd = relaynet.NewForwarder(s.dp.Port(), rel, func() *relaynet.Paths { return s.paths })
-		s.paths = relaynet.NewPaths(rel, s.fwd.Endpoint)
-	}
-	paths := s.paths
-	s.pq.SetVia(func(to netip.AddrPort, frame []byte) bool {
-		peer, ok := paths.PeerOf(to)
-		if !ok {
-			return false
-		}
-		if name, ok := paths.RelayFor(peer); ok {
-			rel.Send(name, peer, relayproto.ChannelPQ, frame)
-		}
-		return true
-	})
-	return nil
 }
 
 // pathLoop applies path selection: every second it checks handshakes and

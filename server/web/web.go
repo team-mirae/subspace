@@ -36,7 +36,11 @@ var assets embed.FS
 // browser insist on Secure, Path=/ and no Domain attribute.
 const SessionCookie = "__Host-hs_session"
 
+// An API request body is at most maxBody bytes and has bodyWithin to
+// arrive (a variable only so tests can shorten it).
 const maxBody = 64 << 10
+
+var bodyWithin = 15 * time.Second
 
 // Server is the HTTP handler.
 type Server struct {
@@ -383,9 +387,16 @@ func (s *Server) api(fn func(w http.ResponseWriter, r *http.Request, body []byte
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin or non-JSON request refused"})
 			return
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
-		if err != nil {
+		// The body is read before the handler knows who asks, so it is
+		// small and has to arrive soon (finding #41: without a deadline a
+		// client could send its headers and hold the handler for good).
+		body, err := ratelimit.ReadBody(w, r, maxBody, bodyWithin)
+		switch {
+		case errors.Is(err, ratelimit.ErrBodyTooLarge):
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request too large"})
+			return
+		case err != nil:
+			writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "the request did not arrive in time"})
 			return
 		}
 		out, err := fn(w, r, body)

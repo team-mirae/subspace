@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package pq
+
+import (
+	"bytes"
+	"encoding/binary"
+	"log/slog"
+	"net/netip"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/wireguard"
+)
+
+// junkInit is an "authenticated" Init nobody sent: the right size, the
+// current time, a MAC of nothing.
+func junkInit(now time.Time, n int) []byte {
+	msg := make([]byte, initAuthExtra+pqpsk.InitSize)
+	msg[0] = TypeInitAuth
+	binary.BigEndian.PutUint64(msg[1:9], uint64(now.UnixNano()))
+	binary.BigEndian.PutUint32(msg[9:], uint32(n))
+	msg[initAuthExtra] = pqpsk.TypeInit2
+	return msg
+}
+
+// Findings #45: to find who sent an Init the responder tries a MAC per
+// peer. That scan had no budget, so junk Inits could keep the reader busy
+// until every PSK expired. An Init from an address a peer is expected at is
+// tried against that peer first and needs no scan; scans, for Inits from
+// anywhere else, are limited per source and in all.
+func TestTrialMACBudget(t *testing.T) {
+	r, sr, _ := manager(t)
+	i, si, _ := manager(t)
+	home := netip.MustParseAddrPort("198.51.100.7:41821") // where the map says i is
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), Endpoints: []netip.AddrPort{home}}})
+	now := time.Now()
+	accepted := func() int64 {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.peers[si.WG].lastTS
+	}
+
+	// One host floods: it gets its own few scans and no more.
+	flooder := netip.MustParseAddrPort("203.0.113.5:999")
+	for n := 0; n < 500; n++ {
+		r.handle(junkInit(now, n), netip.AddrPortFrom(flooder.Addr(), uint16(1000+n)), false)
+	}
+	if r.trials.allow(flooder.Addr(), now) {
+		t.Fatal("a source that sent 500 junk Inits still has scans left")
+	}
+	// It used up only its own: an Init of the peer's from an address
+	// nobody listed (a new NAT mapping) is still found.
+	sealed := sealedInit(t, i, sr)
+	r.handle(sealed, netip.MustParseAddrPort("192.0.2.200:5555"), false)
+	first := accepted()
+	if first == 0 {
+		t.Fatal("one flooding host kept a real Init from an unlisted address from being found")
+	}
+
+	// A flood from forged addresses, each new: the budget for all sources
+	// runs out, and unlisted addresses wait.
+	for n := 0; n < 4*trialTotalBurst; n++ {
+		r.handle(junkInit(now, n), netip.AddrPortFrom(netip.AddrFrom4([4]byte{100, 64, byte(n >> 8), byte(n)}), 4000), false)
+	}
+	if r.trials.allow(netip.MustParseAddr("192.0.2.201"), now) {
+		t.Fatal("scans left after a flood from forged sources: nothing bounds the work")
+	}
+	// The peer at its listed address needs no scan, so it is not held up.
+	time.Sleep(time.Second + 100*time.Millisecond) // one Init per peer per second
+	r.handle(sealedInit(t, i, sr), home, false)
+	if accepted() == first {
+		t.Fatal("a flood of junk Inits kept a peer at its listed address from being answered")
+	}
+	// Nor is a relayed peer: its address is its own, and the flood can't
+	// take it.
+	virt := netip.MustParseAddrPort("[fd73:7562:7370::9]:2")
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), Endpoints: []netip.AddrPort{virt}}})
+	time.Sleep(time.Second + 100*time.Millisecond)
+	before := accepted()
+	r.handle(sealedInit(t, i, sr), virt, true)
+	if accepted() == before {
+		t.Fatal("a flood of junk Inits kept a relayed peer from being answered")
+	}
+}
+
+// The budget's table of sources stays bounded, and quiet sources are
+// forgotten to make room.
+func TestTrialBudgetTable(t *testing.T) {
+	var b trialBudget
+	now := time.Now()
+	for n := 0; n < 3*maxTrialSources; n++ {
+		b.allow(netip.AddrFrom4([4]byte{10, byte(n >> 16), byte(n >> 8), byte(n)}), now)
+	}
+	if len(b.sources) > maxTrialSources {
+		t.Fatalf("%d sources remembered", len(b.sources))
+	}
+	later := now.Add(time.Minute)
+	if !b.allow(netip.MustParseAddr("192.0.2.1"), later) {
+		t.Fatal("a new source is refused although every other one has been quiet for a minute")
+	}
+	if len(b.sources) > 2 {
+		t.Fatalf("quiet sources were not forgotten: %d left", len(b.sources))
+	}
+	var one bucket
+	n := 0
+	for range 100 {
+		if one.take(now, trialsPerSource, trialBurst) {
+			n++
+		}
+	}
+	if n != trialBurst {
+		t.Fatalf("a burst of %d passed, want %d", n, trialBurst)
+	}
+	if !one.take(now.Add(time.Second/trialsPerSource+time.Millisecond), trialsPerSource, trialBurst) {
+		t.Fatal("no token after the refill time")
+	}
+}
+
+// logSink collects log lines.
+type logSink struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *logSink) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *logSink) count(sub string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Count(l.buf.String(), sub)
+}
+
+// Findings #126: a peer whose clock is more than two minutes off gets no
+// PSK, and nothing said why. One line per peer says it now.
+func TestClockSkewIsReported(t *testing.T) {
+	var out logSink
+	kr, _ := wireguard.GeneratePrivateKey(nil)
+	sr, _ := pqpsk.GenerateStatic(kr.Public())
+	base := time.Now()
+	var mu sync.Mutex
+	offset := time.Duration(0)
+	rnow := func() time.Time { mu.Lock(); defer mu.Unlock(); return base.Add(offset) }
+	r, err := newManager(sr, netip.MustParseAddrPort("127.0.0.1:0"), func(wireguard.PublicKey, wireguard.PresharedKey, bool) {},
+		slog.New(slog.NewTextHandler(&out, nil)), rnow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.Close)
+	if err := r.SetIdentity(kr); err != nil {
+		t.Fatal(err)
+	}
+	// i's clock is five minutes behind r's.
+	i, si, _ := manager(t, func() time.Time { return rnow().Add(-5 * time.Minute) })
+	from := netip.MustParseAddrPort("192.0.2.9:41821")
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), Endpoints: []netip.AddrPort{from}}})
+	const line = "PQ exchange refused"
+	for range 3 {
+		r.handle(sealedInit(t, i, sr), from, false)
+	}
+	if n := out.count(line); n != 1 {
+		t.Fatalf("%d lines about the peer's clock after three refused Inits, want 1:\n%s", n, out.buf.String())
+	}
+	if !strings.Contains(out.buf.String(), "5m0s behind") || !strings.Contains(out.buf.String(), si.WG.String()) {
+		t.Fatalf("the line doesn't name the peer and the difference:\n%s", out.buf.String())
+	}
+	r.mu.Lock()
+	awaiting := len(r.peers[si.WG].awaiting)
+	r.mu.Unlock()
+	if awaiting != 0 {
+		t.Fatal("an Init with a time far from ours was answered")
+	}
+	// Junk with a far-off time is nobody's: no line.
+	old := junkInit(base.Add(-time.Hour), 1)
+	r.handle(old, from, false)
+	if n := out.count(line); n != 1 {
+		t.Fatalf("junk with an old time was reported as a peer's clock (%d lines)", n)
+	}
+	// It is said again after an hour, not before.
+	mu.Lock()
+	offset = skewLogEvery + time.Minute
+	mu.Unlock()
+	r.handle(sealedInit(t, i, sr), from, false)
+	r.handle(sealedInit(t, i, sr), from, false)
+	if n := out.count(line); n != 2 {
+		t.Fatalf("%d lines after an hour, want 2", n)
+	}
+}
+
+// Findings #126: the timer wipes a pending exchange while a reader checks
+// a response against it. Run with -race: this reported the wipe.
+func TestPendingWipedWhileChecked(t *testing.T) {
+	clock := time.Now()
+	var cmu sync.Mutex
+	now := func() time.Time { cmu.Lock(); defer cmu.Unlock(); return clock }
+	step := func(d time.Duration) { cmu.Lock(); clock = clock.Add(d); cmu.Unlock() }
+	a, _, _ := manager(t, now)
+	pk, _ := wireguard.GeneratePrivateKey(nil)
+	peer, _ := pqpsk.GenerateStatic(pk.Public())
+	nowhere := netip.MustParseAddrPort("127.0.0.1:9")
+	a.SetPeers([]Peer{{WG: peer.WG, SPK: peer.Public(), Endpoints: []netip.AddrPort{nowhere}}})
+	a.tick()
+	a.mu.Lock()
+	pend := a.peers[peer.WG].pending
+	a.mu.Unlock()
+	if pend == nil {
+		t.Fatal("no pending exchange")
+	}
+	forged := make([]byte, pqpsk.RespSize) // the right session id (it travels in clear), junk otherwise
+	forged[0] = pqpsk.TypeResp2
+	copy(forged[1:], pend.SessionID[:])
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				a.handle(forged, nowhere, false)
+			}
+		}
+	}()
+	time.Sleep(20 * time.Millisecond)
+	step(pendingTTL + time.Second) // the timer now wipes the pending the reader is using
+	a.tick()
+	time.Sleep(20 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+}
+
+// exchangeTo runs i's Init through r and returns r's view of the exchange
+// awaiting its InitConf, and the InitConf i would send.
+func exchangeTo(t *testing.T, i *Manager, si *pqpsk.Static, r *Manager, sr *pqpsk.Static, from netip.AddrPort) (sid [8]byte, conf []byte) {
+	t.Helper()
+	init, pend, err := si.Initiate2(sr.WG, sr.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.mu.Lock()
+	key := i.initKey(sr.WG)
+	i.mu.Unlock()
+	r.handle(i.sealInit(key, init), from, false)
+	r.mu.Lock()
+	a := r.peers[si.WG].awaiting[pend.SessionID]
+	resp := r.peers[si.WG].lastResp
+	r.mu.Unlock()
+	if a == nil || resp == nil {
+		t.Fatal("the Init was not answered")
+	}
+	c, err := si.Finish2(pend, resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pend.SessionID, c.InitConf()
+}
+
+// Findings #78: session ids travel in clear. A second peer that used one it
+// saw made the first peer's InitConf miss whenever the responder happened
+// to look at the wrong peer first. Every peer waiting on the id is tried.
+func TestInitConfFindsItsPeerAmongSameSessionIDs(t *testing.T) {
+	for round := 0; round < 20; round++ { // map order decided it: about half failed
+		r, sr, kr := manager(t)
+		a, sa, _ := manager(t)
+		var peers []Peer
+		peers = append(peers, Peer{WG: sa.WG, SPK: sa.Public()})
+		var others []*pqpsk.Static
+		for range 6 {
+			_, s, _ := manager(t)
+			others = append(others, s)
+			peers = append(peers, Peer{WG: s.WG, SPK: s.Public()})
+		}
+		r.SetPeers(peers)
+		from := netip.MustParseAddrPort("192.0.2.1:41821")
+		sid, conf := exchangeTo(t, a, sa, r, sr, from)
+		// The other peers each have an exchange awaiting confirmation
+		// under the same session id (as if each had sent an Init with it).
+		r.mu.Lock()
+		for _, s := range others {
+			c := &pqpsk.Confirmed{SessionID: sid, Peer: s.WG}
+			r.peers[s.WG].awaiting = map[[8]byte]*awaitConf{sid: {c: c, at: time.Now()}}
+		}
+		r.mu.Unlock()
+		r.handle(conf, from, false)
+		if _, n := kr.last(sa.WG); n != 1 {
+			t.Fatalf("round %d: the InitConf missed its peer among others holding the same session id", round)
+		}
+		for _, s := range others {
+			if _, n := kr.last(s.WG); n != 0 {
+				t.Fatal("an InitConf installed a PSK for a peer it was not for")
+			}
+		}
+		r.Close()
+		a.Close()
+	}
+}
+
+// Findings #79: answers to retransmissions went to any source address, any
+// number of times. An Ack is sent again only for the InitConf that was
+// accepted, a bounded number of times; another copy of an Init is answered
+// once per source.
+func TestRetransmissionAnswersAreBounded(t *testing.T) {
+	r, sr, kr := manager(t)
+	i, si, _ := manager(t)
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public()}})
+	q := &outq{}
+	r.SetVia(func(to netip.AddrPort, frame []byte) bool { return q.via(to, frame) })
+	sent := func() int { n := q.n(); q.drain(); return n }
+	from := netip.MustParseAddrPort("192.0.2.1:41821")
+	elsewhere := netip.MustParseAddrPort("203.0.113.77:53")
+
+	init, pend, _ := si.Initiate2(sr.WG, sr.Public())
+	i.mu.Lock()
+	key := i.initKey(sr.WG)
+	i.mu.Unlock()
+	sealed := i.sealInit(key, init)
+	respFrames := fragCount(pqpsk.RespSize)
+	r.handle(sealed, from, false)
+	if n := sent(); n != respFrames {
+		t.Fatalf("the Init was answered with %d frames, want %d", n, respFrames)
+	}
+	// The same Init again from the same source: not answered again.
+	r.handle(sealed, from, false)
+	r.handle(sealed, from, false)
+	if n := sent(); n != 0 {
+		t.Fatalf("a second copy from the same source drew %d frames", n)
+	}
+	// A copy that came by another path is answered there, once.
+	r.handle(sealed, elsewhere, false)
+	if n := sent(); n != respFrames {
+		t.Fatalf("a copy from another path drew %d frames, want %d", n, respFrames)
+	}
+	r.handle(sealed, elsewhere, false)
+	if n := sent(); n != 0 {
+		t.Fatal("the second copy from the other path was answered again")
+	}
+	// No more than a few paths in all.
+	for n := 0; n < 3*maxCopies; n++ {
+		r.handle(sealed, netip.AddrPortFrom(elsewhere.Addr(), uint16(2000+n)), false)
+	}
+	if n := sent(); n > (maxCopies-2)*respFrames {
+		t.Fatalf("copies from %d sources drew %d frames", 3*maxCopies, n)
+	}
+
+	// Finish the exchange.
+	r.mu.Lock()
+	resp := r.peers[si.WG].lastResp
+	r.mu.Unlock()
+	c, err := si.Finish2(pend, resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := c.InitConf()
+	r.handle(conf, from, false)
+	if n := sent(); n != 1 {
+		t.Fatalf("the InitConf drew %d frames, want the Ack", n)
+	}
+	if _, n := kr.last(si.WG); n != 1 {
+		t.Fatal("no PSK installed")
+	}
+	// Something with the session id but not the InitConf: no Ack, wherever
+	// it claims to come from.
+	forged := bytes.Clone(conf)
+	forged[len(forged)-1] ^= 1
+	r.handle(forged, elsewhere, false)
+	if n := sent(); n != 0 {
+		t.Fatal("an Ack was sent for an InitConf that doesn't verify")
+	}
+	// The real one, retransmitted because the Ack was lost: acked again,
+	// but not for ever.
+	acks := 0
+	for range 3 * maxReAcks {
+		r.handle(conf, from, false)
+		acks += sent()
+	}
+	if acks != maxReAcks {
+		t.Fatalf("%d Acks for %d retransmissions, want %d", acks, 3*maxReAcks, maxReAcks)
+	}
+	if _, n := kr.last(si.WG); n != 1 {
+		t.Fatal("a retransmitted InitConf installed again")
+	}
+}

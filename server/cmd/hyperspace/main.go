@@ -11,7 +11,6 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -261,6 +260,8 @@ func cmdServe(args []string) error {
 	acmeEmail := fs.String("acme-email", "", "contact email for the ACME account (optional)")
 	dev := fs.String("dev", "", "development mode: plain HTTP on this loopback address (e.g. 127.0.0.1:8080), RP ID localhost")
 	meshOnly := fs.Bool("node-api-mesh-only", false, "refuse node and relay API requests that don't use the mesh TLS name (turn on once every node and relay pins the mesh root)")
+	maxConns := fs.Int("max-conns", 1024, "connections served at once, per listener")
+	maxConnsPerClient := fs.Int("max-conns-per-client", 64, "connections served at once from one client address (IPv4 address or IPv6 /64; a /56 gets twice as many, a /48 or an IPv4 /24 four times); every node behind one address needs one")
 	fs.Parse(args)
 
 	// Before anything is opened: the server does not start on a KEK or a
@@ -339,14 +340,17 @@ func cmdServe(args []string) error {
 	go c.RunExpiries(ctx.Done())
 	go c.Auth.RunMaintenance(ctx.Done()) // expired sessions, spent links
 
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
-	var ln net.Listener
-	var plain *http.Server
+	srv := publicServer(h, log)
+	listen443 := *listen
 	if *dev != "" {
-		if ln, err = net.Listen("tcp", *dev); err != nil {
-			return err
-		}
-	} else {
+		listen443 = *dev
+	}
+	ln, err := listenPublic(ctx, listen443, *maxConnsPerClient, *maxConns, log)
+	if err != nil {
+		return err
+	}
+	var plain *http.Server
+	if *dev == "" {
 		// The node API is served under two certificates, chosen by SNI: the
 		// public one for control_host (browsers, first contact) and one from
 		// the mesh root for hyperspace.<mesh_domain>, the only one enrolled
@@ -358,7 +362,7 @@ func cmdServe(args []string) error {
 			srv.Handler = c.RequireMeshSNI(srv.Handler)
 			log.Info("node API: mesh TLS name only", "name", c.MeshServerName())
 		}
-		cfg := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}}
+		cfg := publicTLS()
 		c.TLSClientAuth(cfg)
 		if *cert != "" || *key != "" {
 			pair, err := tls.LoadX509KeyPair(*cert, *key)
@@ -396,18 +400,20 @@ func cmdServe(args []string) error {
 				mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 					http.Redirect(w, r, "https://"+c.Deploy.ControlHost+r.URL.RequestURI(), http.StatusMovedPermanently)
 				})
-				plain = &http.Server{Addr: *httpListen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+				plain = redirectServer(mux, log)
+				ln80, err := listenPublic(ctx, *httpListen, *maxConnsPerClient, *maxConns, log)
+				if err != nil {
+					return err
+				}
 				go func() {
-					if err := plain.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					if err := plain.Serve(ln80); err != nil && !errors.Is(err, http.ErrServerClosed) {
 						log.Error("http listener", "err", err)
 					}
 				}()
 			}
 		}
 		srv.TLSConfig = cfg
-		if ln, err = tls.Listen("tcp", *listen, cfg); err != nil {
-			return err
-		}
+		ln = tls.NewListener(ln, cfg)
 	}
 	log.Info("serving", "addr", ln.Addr().String(), "origin", c.Origin, "version", core.Version)
 

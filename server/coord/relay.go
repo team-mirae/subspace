@@ -5,9 +5,9 @@ package coord
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"hash/fnv"
 	"net/http"
 	"slices"
 	"time"
@@ -116,7 +116,9 @@ func ensureRelayServiceUser(tx *store.Tx, relayTranche string) (model.User, erro
 }
 
 // RelayUsages returns every relay's last usage report: live if it synced
-// since this process started, else the last persisted one.
+// since this process started, else the last persisted one. Callers hold a
+// view, so relayMu is taken inside one: nothing may call the store while
+// holding relayMu (finding #92).
 func (c *Coordinator) RelayUsages(r store.Reader) map[string]RelayUsage {
 	m := map[string]RelayUsage{}
 	for _, row := range store.List(r, db.RelayUsage) {
@@ -158,11 +160,11 @@ func (c *Coordinator) recordRelayUsage(an *authedNode, req api.RelaySyncRequest)
 
 // relayConfig computes a relay's configuration from a consistent view; ok
 // is false if the caller is not an active relay-tranche node.
-func (c *Coordinator) relayConfig(r store.Reader, nodeID string) (api.RelaySyncResponse, uint64, bool) {
+func (c *Coordinator) relayConfig(r store.Reader, nodeID string) (api.RelaySyncResponse, bool) {
 	snap := Snapshot(r, c.Now().UTC())
 	self, ok := snap.Nodes[nodeID]
 	if !ok || !snap.IsRelay(&self) || !snap.Active(&self) {
-		return api.RelaySyncResponse{}, 0, false
+		return api.RelaySyncResponse{}, false
 	}
 	resp := api.RelaySyncResponse{TicketKey: c.CA.TicketKey().Public().(ed25519.PublicKey), Denylist: [][]byte{}}
 	if rl, ok := store.Get(r, db.Relays, nodeID); ok {
@@ -175,40 +177,36 @@ func (c *Coordinator) relayConfig(r store.Reader, nodeID string) (api.RelaySyncR
 	}
 	slices.SortFunc(resp.Denylist, bytes.Compare)
 	resp.RevokedSerials = revokedSerials(snap, c.Now().UTC())
-	h := fnv.New64a()
-	h.Write(resp.TicketKey)
-	h.Write([]byte{map[bool]byte{false: 0, true: 1}[resp.Enabled]})
+	resp.Version = relayConfigVersion(&resp)
+	return resp, true
+}
+
+// relayConfigVersion is a configuration's version: a digest of its content
+// (never 0). The same configuration has the same version on every
+// coordinator process, and another configuration another one. (Until v0.5.7
+// versions were counters kept in memory and restarted from the store
+// sequence; after a restart one could come out equal to what a relay held
+// for an earlier configuration, and that relay was told "unchanged" while
+// its denylist was stale: finding #108.)
+func relayConfigVersion(resp *api.RelaySyncResponse) uint64 {
+	h := sha256.New()
+	field := func(b []byte) {
+		binary.Write(h, binary.BigEndian, uint32(len(b)))
+		h.Write(b)
+	}
+	list := func(n int) { binary.Write(h, binary.BigEndian, uint32(n)) }
+	field(resp.TicketKey)
+	field([]byte{map[bool]byte{false: 0, true: 1}[resp.Enabled]})
+	list(len(resp.Denylist))
 	for _, k := range resp.Denylist {
-		binary.Write(h, binary.BigEndian, uint32(len(k)))
-		h.Write(k)
+		field(k)
 	}
+	list(len(resp.RevokedSerials))
 	for _, s := range resp.RevokedSerials {
-		h.Write([]byte(s))
-		h.Write([]byte{0})
+		field([]byte(s))
 	}
-	return resp, h.Sum64(), true // the caller sets Version (outside the view: relayConfigVersion reads the store)
+	return max(binary.BigEndian.Uint64(h.Sum(nil)), 1)
 }
-
-// relayConfigVersion turns a configuration digest into a version that grows
-// whenever the digest changes. Versions start from the store sequence, which
-// only grows and survives restarts, so a restarted coordinator never hands
-// out a version a relay already holds for a different configuration.
-func (c *Coordinator) relayConfigVersion(nodeID string, digest uint64) uint64 {
-	c.relayMu.Lock()
-	defer c.relayMu.Unlock()
-	cur, ok := c.relayCfg[nodeID]
-	if ok && cur.digest == digest {
-		return cur.version
-	}
-	v := max(c.Store.Seq(), 1)
-	if ok && v <= cur.version {
-		v = cur.version + 1
-	}
-	c.relayCfg[nodeID] = relayCfgVersion{digest: digest, version: v}
-	return v
-}
-
-type relayCfgVersion struct{ digest, version uint64 }
 
 // handleRelaySync records a relay's usage and long-polls for its
 // configuration (docs/relay.md): only active relay-tranche nodes may call
@@ -233,7 +231,7 @@ func (c *Coordinator) handleRelaySync(w http.ResponseWriter, r *http.Request) {
 	}
 	var ok bool
 	c.Store.View(func(v *store.View) error {
-		_, _, ok = c.relayConfig(v, an.id.NodeID)
+		_, ok = c.relayConfig(v, an.id.NodeID)
 		return nil
 	})
 	if !ok {
@@ -253,16 +251,14 @@ func (c *Coordinator) handleRelaySync(w http.ResponseWriter, r *http.Request) {
 	for {
 		_, changed := c.Store.Watch()
 		var resp api.RelaySyncResponse
-		var digest uint64
 		c.Store.View(func(v *store.View) error {
-			resp, digest, ok = c.relayConfig(v, an.id.NodeID)
+			resp, ok = c.relayConfig(v, an.id.NodeID)
 			return nil
 		})
 		if !ok {
 			apiErr(w, http.StatusForbidden, errors.New("relay is no longer active"))
 			return
 		}
-		resp.Version = c.relayConfigVersion(an.id.NodeID, digest)
 		if resp.Version != req.KnownVersion {
 			writeJSON(w, http.StatusOK, resp)
 			return

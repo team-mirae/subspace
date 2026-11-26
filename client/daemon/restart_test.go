@@ -3,8 +3,10 @@
 package daemon
 
 import (
+	"net/netip"
 	"regexp"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,6 +38,17 @@ func TestPeerRestartRenewsPSK(t *testing.T) {
 				return slices.Clone(ts.dp.dropped)
 			}
 			var psk wireguard.PresharedKey
+			var nmu sync.Mutex
+			var nudged []netip.Addr
+			nudgedOnce := make(chan struct{}, 8)
+			ts.mu.Lock()
+			ts.nudge = func(a netip.Addr) { nmu.Lock(); nudged = append(nudged, a); nmu.Unlock(); nudgedOnce <- struct{}{} }
+			ts.mu.Unlock()
+			rekeyed := func() []wireguard.PublicKey {
+				ts.dp.mu.Lock()
+				defer ts.dp.mu.Unlock()
+				return slices.Clone(ts.dp.rekeyed)
+			}
 
 			// The first map: every token is new to this node.
 			ts.apply(testMap(1, withToken(a, "1111111111111111"), b, withToken(c, "cccccccccccccccc")))
@@ -47,6 +60,9 @@ func TestPeerRestartRenewsPSK(t *testing.T) {
 			ts.installPSK(wgKey(a), psk, false)
 			if got := dropped(); len(got) != 0 {
 				t.Fatalf("an ordinary PSK install dropped the sessions of %d peers", len(got))
+			}
+			if got := rekeyed(); len(got) != 0 {
+				t.Fatalf("an install that asked for no handshake started %d", len(got))
 			}
 
 			// a's token changes; b reports one for the first time; c's stays.
@@ -69,7 +85,18 @@ func TestPeerRestartRenewsPSK(t *testing.T) {
 				t.Fatalf("sessions dropped before the new PSK was installed: %d", len(got))
 			}
 			psk[0] = 2
-			ts.installPSK(wgKey(a), psk, true)
+			// The PSK may be the peer's making (this node answered): the
+			// handshake still starts here, and a datagram goes to a's mesh
+			// address to carry it, once.
+			ts.installPSK(wgKey(a), psk, false)
+			if got := rekeyed(); len(got) != 1 || got[0] != wgKey(a) {
+				t.Fatalf("the install after a's restart asked for %d handshakes, want one, with a", len(got))
+			}
+			select {
+			case <-nudgedOnce:
+			case <-time.After(2 * time.Second):
+				t.Fatal("no datagram sent to a after its restart: only a's side could start the handshake, and it has no address for this node")
+			}
 			psk[0] = 3
 			ts.installPSK(wgKey(a), psk, true) // the rotation after it
 			ts.installPSK(wgKey(c), psk, true) // another peer's
@@ -80,6 +107,12 @@ func TestPeerRestartRenewsPSK(t *testing.T) {
 			if got := dropped(); len(got) != want || (want == 1 && got[0] != wgKey(a)) {
 				t.Fatalf("on the %s datapath, sessions dropped for %d peers after the installs; want %d (a's, once)", kind, len(got), want)
 			}
+			time.Sleep(50 * time.Millisecond)
+			nmu.Lock()
+			if len(nudged) != 1 || nudged[0] != a.MeshIP4 {
+				t.Fatalf("datagrams sent to start handshakes: %v, want one, to a (%s)", nudged, a.MeshIP4)
+			}
+			nmu.Unlock()
 
 			// The coordinator restarted and has no token for a for a while:
 			// nothing. The same one back: nothing. Another: a restart.
@@ -115,6 +148,61 @@ func TestPeerRestartRenewsPSK(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// withVersion is p as the map lists it while it runs the given client.
+func withVersion(p api.Peer, version string) api.Peer {
+	p.ClientVersion = version
+	return p
+}
+
+// A client from before v0.5.8 sends no token, and the first one a peer
+// sends says nothing; but an update starts the daemon over as well, and the
+// peer's version in the map shows it.
+func TestPeerUpdateRenewsPSK(t *testing.T) {
+	d := testDaemon(t)
+	newMeshPKI(t).enroll(d, "https://hyperspace.example", "laptop", time.Now().Add(week))
+	ts := newTestSessionOn(t, d, "kernel")
+	ts.mu.Lock()
+	ts.nudge = func(netip.Addr) {}
+	ts.mu.Unlock()
+	a, b, c := testPeer(t, "a", "10.96.0.1"), testPeer(t, "b", "10.96.0.2"), testPeer(t, "c", "10.96.0.3")
+	renewed := func() []wireguard.PublicKey { return ts.pq.renewals() }
+
+	// a and b run v0.5.7 (no tokens); c's version isn't known yet.
+	ts.apply(testMap(1, a, b, withVersion(c, "")))
+	ts.apply(testMap(2, a, b, withVersion(c, "v0.5.8")))
+	if got := renewed(); len(got) != 0 {
+		t.Fatalf("%d PSKs renewed for versions seen for the first time", len(got))
+	}
+	// a is updated: another version, and its first token.
+	ts.apply(testMap(3, withToken(withVersion(a, "v0.5.8"), "aaaaaaaaaaaaaaaa"), b, withVersion(c, "v0.5.8")))
+	if got := renewed(); len(got) != 1 || got[0] != wgKey(a) {
+		t.Fatalf("after a's update, PSKs renewed for %d peers; want one renewal, a's", len(got))
+	}
+	// The same again; then the coordinator restarts and knows neither a's
+	// version nor its token for a while; then both are back.
+	ts.apply(testMap(4, withToken(withVersion(a, "v0.5.8"), "aaaaaaaaaaaaaaaa"), b, withVersion(c, "v0.5.8")))
+	ts.apply(testMap(5, withVersion(a, ""), withVersion(b, ""), withVersion(c, "")))
+	ts.apply(testMap(6, withToken(withVersion(a, "v0.5.8"), "aaaaaaaaaaaaaaaa"), b, withVersion(c, "v0.5.8")))
+	if got := renewed(); len(got) != 1 {
+		t.Fatalf("%d renewals after maps that said nothing new, want still 1", len(got))
+	}
+	// An update that changes both counts once; a's PSK is installed and its
+	// old session dropped once.
+	ts.apply(testMap(7, withToken(withVersion(a, "v0.5.9"), "bbbbbbbbbbbbbbbb"), b, withVersion(c, "v0.5.8")))
+	if got := renewed(); len(got) != 2 || got[1] != wgKey(a) {
+		t.Fatalf("after a's second update: %d renewals in all, want 2", len(got))
+	}
+	var psk wireguard.PresharedKey
+	ts.installPSK(wgKey(a), psk, false)
+	ts.installPSK(wgKey(a), psk, false)
+	ts.dp.mu.Lock()
+	dropped := slices.Clone(ts.dp.dropped)
+	ts.dp.mu.Unlock()
+	if len(dropped) != 1 || dropped[0] != wgKey(a) {
+		t.Fatalf("sessions dropped for %d peers after a's update, want a's, once", len(dropped))
 	}
 }
 

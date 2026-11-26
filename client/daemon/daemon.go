@@ -351,11 +351,16 @@ type session struct {
 	addr      netip.Addr
 	// instances are the peers' session tokens as the maps last gave them
 	// (api.Peer.Instance): another one for a peer means its daemon started
-	// over. restarted (kernel datapath) are the peers that did and whose
-	// old session is still to be dropped, when the next PSK for them is
-	// installed.
+	// over; versions are their client versions, kept for the same reason
+	// (a peer updated from a client that sent no token). restarted are the
+	// peers that started over and are still owed a handshake
+	// from this side (and, on kernel WireGuard, the end of their old
+	// session), when the next PSK for them is installed. nudge sends the
+	// datagram that starts it (nudgePeer; tests replace it).
 	instances map[wireguard.PublicKey]string
+	versions  map[wireguard.PublicKey]string
 	restarted map[wireguard.PublicKey]bool
+	nudge     func(mesh netip.Addr)
 	// What is wrong, for status: err with the coordinator (the last sync),
 	// renewErr with the certificate's renewal, applyErr with applying the
 	// map to this system, mapErr with the map itself.
@@ -529,7 +534,7 @@ func (d *Daemon) bareSession(dp datapath.Datapath, static *pqpsk.Static) *sessio
 	return &session{d: d, ctx: ctx, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
 		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1), pathPoke: make(chan struct{}, 1),
 		kem: control.NewKEMKeys(d.st.KEMKeys), instance: hex.EncodeToString(token[:]), sshNeedsGuard: runtime.GOOS == "linux",
-		instances: map[wireguard.PublicKey]string{}, restarted: map[wireguard.PublicKey]bool{}}
+		instances: map[wireguard.PublicKey]string{}, versions: map[wireguard.PublicKey]string{}, restarted: map[wireguard.PublicKey]bool{}}
 }
 
 // pqExchange is the PQ manager as the session drives it (*pq.Manager; tests
@@ -579,22 +584,61 @@ func (s *session) applyStored(sm *api.SignedNetMap) {
 func (s *session) installPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) {
 	s.mu.Lock()
 	s.psks[peer] = psk
-	drop := s.restarted[peer]
+	restarted := s.restarted[peer]
 	delete(s.restarted, peer)
+	var mesh netip.Addr
+	if restarted && s.netmap != nil {
+		for _, p := range s.netmap.Peers {
+			if string(p.WGPublicKey) == string(peer[:]) {
+				mesh = p.MeshIP4
+			}
+		}
+	}
+	nudge := s.nudge
 	s.mu.Unlock()
-	if err := s.dp.SetPSK(peer, psk, rekey); err != nil {
+	// For a peer whose daemon started over (applyLocked marked it), the
+	// handshake starts from this side whichever of the two made the PSK:
+	// the peer has lost this node's address with its sessions, and toward
+	// a peer it may only answer the map gives it none (finding #37).
+	if err := s.dp.SetPSK(peer, psk, rekey || restarted); err != nil {
 		s.d.log.Warn("set PSK", "peer", peer.String(), "err", err)
 	}
-	if drop {
-		// The peer's daemon started over (applyLocked marked it): the
-		// session the kernel holds with it is dead on the peer's side, and
-		// the kernel would go on sending into it until its own rekey. With
-		// the session gone, the next packet handshakes, with this PSK.
+	if !restarted {
+		return
+	}
+	if s.dp.Kind() == "kernel" {
+		// The session the kernel holds is dead on the peer's side, and the
+		// kernel would go on sending into it until its own rekey. With the
+		// session gone, the next packet handshakes, with this PSK.
 		if err := s.dp.DropSessions(peer); err != nil {
 			s.d.log.Warn("ending the session with a peer that started over; applying the map again", "peer", peer.String(), "err", err)
 			s.retryApplyNow()
 		}
 	}
+	// And that next packet is sent now: one datagram to the peer's discard
+	// port through the tunnel. The kernel can't be told to handshake, and
+	// without it a connection on which only the peer has something to say
+	// (it answers, then closes) would hang until this node spoke.
+	if mesh.IsValid() {
+		if nudge == nil {
+			nudge = nudgePeer
+		}
+		go nudge(mesh)
+	}
+}
+
+// nudgePeer sends one byte to a peer's mesh address, UDP port 9 (discard),
+// so that this node's WireGuard has a packet for it and handshakes. The
+// peer's filter drops the datagram; the handshake and the authenticated
+// packet are what it is for (the peer learns where this node is).
+func nudgePeer(mesh netip.Addr) {
+	c, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(mesh, 9)))
+	if err != nil {
+		return
+	}
+	defer c.Close()
+	c.SetWriteDeadline(time.Now().Add(time.Second))
+	c.Write([]byte{0})
 }
 
 // placeholderPSK gives a peer a random PSK until the PQ exchange completes:

@@ -175,6 +175,7 @@ type fakeDP struct {
 	guard   error
 	closed  bool
 	dropped []wireguard.PublicKey // peers whose sessions were dropped
+	rekeyed []wireguard.PublicKey // SetPSK calls that asked for a handshake
 }
 
 func newFakeDP() *fakeDP {
@@ -246,7 +247,14 @@ func (f *fakeDP) SetEndpoint(k wireguard.PublicKey, ep netip.AddrPort) error {
 	return nil
 }
 
-func (f *fakeDP) SetPSK(wireguard.PublicKey, wireguard.PresharedKey, bool) error { return nil }
+func (f *fakeDP) SetPSK(k wireguard.PublicKey, _ wireguard.PresharedKey, rekey bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if rekey {
+		f.rekeyed = append(f.rekeyed, k)
+	}
+	return nil
+}
 
 func (f *fakeDP) DropSessions(k wireguard.PublicKey) error {
 	f.mu.Lock()
@@ -507,6 +515,8 @@ func newTestSessionOn(t *testing.T, d *Daemon, kind string) *testSession {
 	s.ssh, s.dnsHook, s.links = ts.ssh, ts.hook, newLinks()
 	// By default as a host with a public address: no keepalives.
 	s.behindNAT = func() bool { return false }
+	// And nothing is sent to a peer's mesh address (tests replace it).
+	s.nudge = func(netip.Addr) {}
 	if kind == "userspace" {
 		udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {

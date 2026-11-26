@@ -258,6 +258,13 @@ type session struct {
 	dnsSaid        string // last error logged at warn level (log each distinct error once)
 	dnsDropSaid    string // last set of dropped search domains logged
 	dnsRedo        int    // times the installed config was found overwritten and re-applied
+	// dnsFallbackSaid: the last list of fallback resolvers some of which
+	// were refused, as logged. outsideSaid: the last set of addresses a map
+	// named outside the mesh's ranges, as logged.
+	dnsFallbackSaid, outsideSaid string
+	// closedNames are the short names the last live map made resolvable:
+	// what the stub answers NXDOMAIN while the node has failed closed.
+	closedNames []string
 
 	rel   *relaynet.Manager
 	paths *relaynet.Paths
@@ -460,24 +467,35 @@ func (d *Daemon) newSession() (*session, error) {
 	} else {
 		s.dns = srv
 	}
-	// Apply the cached map at once (if its lease is still valid), so a
-	// restart doesn't wait for the coordinator.
-	// With its lease over it still gives the address, the mesh ranges and
-	// the mesh domain: mesh traffic and names go nowhere, not elsewhere.
-	if d.st.NetMap != nil {
-		if m, err := d.st.NetMap.Verify(s.key); err == nil {
-			if !time.Now().Before(m.LeaseExpires) {
-				m = closedMap(m, m.LeaseExpires)
-			}
-			s.apply(m)
-		}
-	}
+	// The cached map at once, so a restart doesn't wait for the coordinator.
+	s.applyStored(d.st.NetMap)
 	d.log.Info("tunnel up", "datapath", dp.Kind(), "interface", dp.Interface(), "port", dp.Port())
 	go s.syncLoop(ctx)
 	go s.maintain(ctx)
 	go s.pathLoop(ctx)
 	go s.sshLoop(ctx)
 	return s, nil
+}
+
+// applyStored applies the map kept from the last run, if the pinned key
+// signed it. With its lease over it still gives the address, the mesh
+// ranges and the mesh domain, and the names that must not be looked up
+// anywhere else meanwhile.
+func (s *session) applyStored(sm *api.SignedNetMap) {
+	if sm == nil {
+		return
+	}
+	m, err := sm.Verify(s.key)
+	if err != nil {
+		return
+	}
+	if !time.Now().Before(m.LeaseExpires) {
+		s.mu.Lock()
+		s.closedNames = meshdns.ShortNames(m)
+		s.mu.Unlock()
+		m = closedMap(m, m.LeaseExpires)
+	}
+	s.apply(m)
 }
 
 func (s *session) newClient() error {
@@ -626,7 +644,29 @@ func (s *session) syncLoop(ctx context.Context) {
 // map doesn't reinstall.
 func (s *session) dnsWant(m *api.NetMap) string {
 	domain, search := s.dnsDomains(m)
-	return fmt.Sprint(domain, search, m.DNSUpstreams)
+	return fmt.Sprint(domain, search, fallbackResolvers(m))
+}
+
+// fallbackResolvers are the network-wide resolvers of a map that the stub
+// will send this machine's other queries to. Not a loopback address (the
+// stub itself, or whatever else listens on this machine), not an
+// unspecified or multicast one, and not an address in the mesh: failed
+// closed, the tunnel drops what is sent there, and every lookup on the
+// machine would wait for it first (finding #111).
+func fallbackResolvers(m *api.NetMap) []netip.AddrPort {
+	mesh := meshRanges(m.MeshRanges)
+	var out []netip.AddrPort
+	for _, u := range m.DNSUpstreams {
+		a := u.Addr().Unmap()
+		if !u.IsValid() || u.Port() == 0 || a.Zone() != "" || a.IsLoopback() || a.IsUnspecified() || a.IsMulticast() ||
+			slices.ContainsFunc(mesh, func(p netip.Prefix) bool { return p.Contains(a) }) {
+			continue
+		}
+		if u = netip.AddrPortFrom(a, u.Port()); !slices.Contains(out, u) {
+			out = append(out, u)
+		}
+	}
+	return out
 }
 
 // installDNS installs the DNS hook for a map. With network-wide fallback
@@ -636,7 +676,14 @@ func (s *session) dnsWant(m *api.NetMap) string {
 // alone and only the mesh domain comes to the stub. Caller holds s.mu.
 func (s *session) installDNS(m *api.NetMap) error {
 	domain, search := s.dnsDomains(m)
-	all := len(m.DNSUpstreams) > 0
+	fallback := fallbackResolvers(m)
+	if len(fallback) != len(m.DNSUpstreams) {
+		if said := fmt.Sprint(m.DNSUpstreams); said != s.dnsFallbackSaid {
+			s.d.log.Warn("ignoring fallback resolvers from the coordinator that can't be one (loopback, unspecified, or inside the mesh)", "given", m.DNSUpstreams, "used", fallback)
+			s.dnsFallbackSaid = said
+		}
+	}
+	all := len(fallback) > 0
 	if a := s.dnsHook.CaptureListen(); all && a.IsValid() && !s.dns.Listening(a) {
 		if err := s.dns.AddListener(a); err != nil {
 			if msg := err.Error(); msg != s.dnsCaptureSaid {
@@ -647,7 +694,7 @@ func (s *session) installDNS(m *api.NetMap) error {
 		}
 	}
 	if all {
-		s.dns.SetFallback(m.DNSUpstreams)
+		s.dns.SetFallback(fallback)
 	} else {
 		s.dns.SetFallback(nil)
 	}
@@ -701,7 +748,20 @@ func (s *session) apply(m *api.NetMap) {
 	defer s.mu.Unlock()
 	s.netmap, s.err = m, ""
 	poke(s.sshPoke)
-	if m.Self.MeshIP4.IsValid() && m.Self.MeshIP4 != s.addr {
+	// Everything a map says about addresses is held to the mesh's ranges,
+	// and those to being private: each address becomes a route into the
+	// tunnel, and one outside them would take traffic that was never the
+	// mesh's (finding #111).
+	ranges := meshRanges(m.MeshRanges)
+	inMesh := func(a netip.Addr) bool {
+		return a.IsValid() && slices.ContainsFunc(ranges, func(p netip.Prefix) bool { return p.Contains(a) })
+	}
+	var outside []string // what the map names that is not in the mesh
+	switch {
+	case !m.Self.MeshIP4.IsValid() || m.Self.MeshIP4 == s.addr:
+	case !inMesh(m.Self.MeshIP4):
+		outside = append(outside, "this node's address "+m.Self.MeshIP4.String())
+	default:
 		if err := s.dp.SetAddress(m.Self.MeshIP4); err != nil {
 			s.d.log.Error("set mesh address", "err", err)
 		} else {
@@ -709,8 +769,8 @@ func (s *session) apply(m *api.NetMap) {
 		}
 	}
 	// The mesh's ranges go to the tunnel whatever follows (finding #28).
-	if rs := meshRanges(m.MeshRanges); len(rs) > 0 {
-		if err := s.dp.SetMeshRanges(rs); err != nil {
+	if len(ranges) > 0 {
+		if err := s.dp.SetMeshRanges(ranges); err != nil {
 			s.d.log.Warn("routing the mesh ranges to the tunnel", "err", err)
 		}
 	}
@@ -729,13 +789,22 @@ func (s *session) apply(m *api.NetMap) {
 		for _, p := range m.Peers {
 			var pk wireguard.PublicKey
 			copy(pk[:], p.WGPublicKey)
-			keep[pk] = true
-			allowed := []netip.Prefix{netip.PrefixFrom(p.MeshIP4, 32)}
-			if p.MeshIP6.IsValid() {
-				allowed = append(allowed, netip.PrefixFrom(p.MeshIP6, 128))
+			var allowed []netip.Prefix
+			for _, a := range []netip.Addr{p.MeshIP4, p.MeshIP6} {
+				switch {
+				case !a.IsValid():
+				case !inMesh(a):
+					outside = append(outside, "peer "+p.NodeID+"'s address "+a.String())
+				default:
+					allowed = append(allowed, netip.PrefixFrom(a, a.BitLen()))
+				}
 			}
+			if len(allowed) == 0 {
+				continue // a peer with no address in the mesh is no peer
+			}
+			keep[pk] = true
 			byKey[pk] = p.NodeID
-			eps := usableEndpoints(p.Endpoints, m.MeshRanges)
+			eps := usableEndpoints(p.Endpoints, ranges)
 			best := pickEndpoint(eps, m.Self.PublicAddr, localPrefixes())
 			cands[relaynet.Key(pk)] = append([]netip.AddrPort{best}, eps...)
 			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), AllowedIPs: allowed, Keepalive: keepalive})
@@ -779,14 +848,38 @@ func (s *session) apply(m *api.NetMap) {
 		s.d.log.Error("configure filter", "err", err)
 	}
 	s.pq.SetPeers(pqPeers)
+	if len(outside) > 0 {
+		// Said once per set, and shown in status: a coordinator that sends
+		// such a map is broken, or not the coordinator.
+		if said := strings.Join(outside, ", "); said != s.outsideSaid {
+			s.d.log.Error("the network map names addresses outside the mesh's private ranges; they are ignored", "ranges", ranges, "addresses", said)
+			s.outsideSaid = said
+		}
+		s.err = "the network map names addresses outside the mesh's private ranges, which are ignored: " + strings.Join(outside, ", ")
+	}
+	// The names the mesh's search domains made resolvable are remembered
+	// from the last map that was live. Failed closed (the lease over, the
+	// node quarantined or rejected) they are answered NXDOMAIN by the stub
+	// instead of going, as bare names, to the system's own resolvers, where
+	// whoever answers for the local network could name an address of their
+	// own for them (finding #111).
+	closed := !time.Now().Before(m.LeaseExpires) || m.Quarantined
+	if !closed {
+		s.closedNames = meshdns.ShortNames(m)
+	}
 	if s.dns != nil && m.MeshDomain != "" {
 		// Failed closed, the stub keeps the mesh domain but has no names
 		// in it: a stale answer would point at an address with no peer.
 		dm := m
-		if !time.Now().Before(m.LeaseExpires) && len(m.DNS) > 0 {
+		if closed && len(m.DNS) > 0 {
 			c := *m
 			c.DNS = nil
 			dm = &c
+		}
+		if closed {
+			s.dns.SetClosedNames(s.closedNames)
+		} else {
+			s.dns.SetClosedNames(nil)
 		}
 		s.dns.Update(dm)
 		if key := s.dnsWant(m); key != s.dnsKey {
@@ -819,13 +912,21 @@ func closedMap(held *api.NetMap, until time.Time) *api.NetMap {
 		DNSUpstreams: held.DNSUpstreams, MeshRanges: held.MeshRanges}
 }
 
-// meshRanges keeps the ranges of a map that can be a mesh's (private,
-// canonical, no wider than a /8): a wrong one must not take the node's
-// other traffic into the tunnel.
+// privateBlocks are the address blocks a mesh can lie in: RFC 1918 and the
+// unique local addresses (what netip.Addr.IsPrivate goes by).
+var privateBlocks = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"), netip.MustParsePrefix("fc00::/7")}
+
+// meshRanges keeps the ranges of a map that can be a mesh's: canonical, no
+// wider than a /8, and private from their first address to their last. A
+// wrong one must not take the node's other traffic into the tunnel. Only
+// the first address used to be looked at, so 192.168.0.0/13, which runs
+// from 192.168.0.0 to 192.175.255.255, passed (finding #111).
 func meshRanges(in []netip.Prefix) []netip.Prefix {
 	var out []netip.Prefix
 	for _, p := range in {
-		if p.IsValid() && p == p.Masked() && p.Addr().IsPrivate() && p.Bits() >= 8 && len(out) < 8 {
+		whole := slices.ContainsFunc(privateBlocks, func(b netip.Prefix) bool { return b.Bits() <= p.Bits() && b.Contains(p.Addr()) })
+		if p.IsValid() && p == p.Masked() && whole && p.Bits() >= 8 && len(out) < 8 {
 			out = append(out, p)
 		}
 	}
@@ -1355,11 +1456,15 @@ type Status struct {
 	DNSMethod   string    `json:"dns_method,omitempty"`
 	// DNSAll: the stub takes all of the system's queries, sending non-mesh
 	// ones to DNSFallback in order, then to DNSOwn (the system's own).
-	DNSAll      bool      `json:"dns_all,omitempty"`
-	DNSFallback []string  `json:"dns_fallback,omitempty"`
-	DNSOwn      []string  `json:"dns_own,omitempty"`
-	DNSError    string    `json:"dns_error,omitempty"`       // the hook isn't installed: why
-	DNSRedone   int       `json:"dns_overwritten,omitempty"` // times another program overwrote it
+	DNSAll      bool     `json:"dns_all,omitempty"`
+	DNSFallback []string `json:"dns_fallback,omitempty"`
+	DNSOwn      []string `json:"dns_own,omitempty"`
+	DNSError    string   `json:"dns_error,omitempty"`       // the hook isn't installed: why
+	DNSRedone   int      `json:"dns_overwritten,omitempty"` // times another program overwrote it
+	// RouteErrors: mesh addresses and ranges that are not routed to the
+	// tunnel, each with why. Traffic for them follows the system's other
+	// routes until that is fixed.
+	RouteErrors []string  `json:"route_errors,omitempty"`
 	SSHServer   sshd.Info `json:"ssh_server"`
 	// Relays, this node's public mapping(s) as relays see them, and the NAT
 	// type from comparing two relays (userspace datapath only).
@@ -1417,26 +1522,13 @@ func (d *Daemon) statusLocked() Status {
 	if d.st.SSHServerOff && st.SSHServer.Port == 0 {
 		st.SSHServer.State = "off"
 	}
-	defer func() {
-		// On, but not up yet (right after up): say so, unless it's off
-		// because the node is quarantined.
-		if !d.st.SSHServerOff && st.SSHServer.State == "off" && !st.Quarantined {
-			st.SSHServer.State = "starting"
-		}
-	}()
 	st.Running, st.Datapath, st.Interface, st.Port = true, s.dp.Kind(), s.dp.Interface(), s.dp.Port()
-	if s.dns != nil {
-		st.DNS = s.dnsHook.Name() + " -> " + s.dns.Addr().String()
-	}
 	st.DNSMethod = s.dnsHook.Name()
-	if s.dns != nil && s.dnsAll && s.netmap != nil {
-		st.DNSAll = true
-		for _, u := range s.netmap.DNSUpstreams {
-			st.DNSFallback = append(st.DNSFallback, u.String())
-		}
-		for _, u := range s.dnsHook.Upstreams() {
-			st.DNSOwn = append(st.DNSOwn, u.String())
-		}
+	// A mesh address or range that isn't routed to the tunnel follows the
+	// system's other routes: that is to be seen, not only logged (finding
+	// #111).
+	for _, e := range datapath.FailedRoutes(s.dp) {
+		st.RouteErrors = append(st.RouteErrors, e.Error())
 	}
 	stats := s.dp.Stats()
 	st.Relays = s.rel.States()
@@ -1449,11 +1541,38 @@ func (d *Daemon) statusLocked() Status {
 	}
 	now := time.Now()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.err != "" {
 		st.Error = s.err
 	}
 	st.DNSError, st.DNSRedone = s.dnsErr, s.dnsRedo
+	if s.dns != nil {
+		st.DNS = s.dnsHook.Name() + " -> " + s.dns.Addr().String()
+		if s.dnsAll && s.netmap != nil {
+			st.DNSAll = true
+			for _, u := range fallbackResolvers(s.netmap) {
+				st.DNSFallback = append(st.DNSFallback, u.String())
+			}
+		}
+	}
+	st.peersLocked(s, stats, now)
+	s.mu.Unlock()
+	if st.DNSAll {
+		// (Outside the session's lock: on macOS this may run scutil.)
+		for _, u := range s.dnsHook.Upstreams() {
+			st.DNSOwn = append(st.DNSOwn, u.String())
+		}
+	}
+	// On, but not up yet (right after up): say so, unless it's off because
+	// the node is quarantined.
+	if !d.st.SSHServerOff && st.SSHServer.State == "off" && !st.Quarantined {
+		st.SSHServer.State = "starting"
+	}
+	return st
+}
+
+// peersLocked fills in what the session's map says: this node and its
+// peers. s.mu is held.
+func (st *Status) peersLocked(s *session, stats map[wireguard.PublicKey]datapath.Stats, now time.Time) {
 	if m := s.netmap; m != nil {
 		st.Node, st.Tranche, st.Owner, st.MeshIP = m.Self.Name, m.Self.Tranche, m.Self.Owner, m.Self.MeshIP4.String()
 		if m.Self.MeshIP6.IsValid() {
@@ -1479,7 +1598,6 @@ func (d *Daemon) statusLocked() Status {
 			st.Peers = append(st.Peers, pi)
 		}
 	}
-	return st
 }
 
 func formatPorts(p api.Peer) string {

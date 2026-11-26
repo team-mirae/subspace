@@ -298,6 +298,9 @@ func printStatus(st daemon.Status) {
 		if st.Quarantined {
 			fmt.Println("QUARANTINED: only the coordinator is reachable")
 		}
+		for _, e := range st.RouteErrors {
+			fmt.Println("route error:", e)
+		}
 	}
 	if st.Error != "" {
 		fmt.Println("error:", st.Error)

@@ -3,6 +3,7 @@
 package coord
 
 import (
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -125,6 +127,13 @@ func (c *Coordinator) PublishRelease(src string) (*release.Manifest, error) {
 			err = f.Check(fh)
 			fh.Close()
 		}
+		// And keep a gzip copy of what nodes download, served to clients
+		// that take it: a release binary is about 60% smaller that way
+		// (finding G3). The node checks what it has decoded against the
+		// signed manifest either way.
+		if err == nil && f.Name == releaseBinary {
+			err = gzipCopy(filepath.Join(tmp, f.OS+"-"+f.Arch, f.Name), f)
+		}
 		if err != nil {
 			os.RemoveAll(tmp)
 			return nil, err
@@ -138,6 +147,57 @@ func (c *Coordinator) PublishRelease(src string) (*release.Manifest, error) {
 		return nil, err
 	}
 	return m, nil
+}
+
+// releaseBinary is the one file name nodes download.
+const releaseBinary = "subspace"
+
+// gzipCopy writes path+".gz" and checks that it decodes to the file the
+// manifest signs.
+func gzipCopy(path string, f release.File) error {
+	in, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(path+".gz", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	zw, _ := gzip.NewWriterLevel(out, gzip.BestCompression)
+	if _, err = io.Copy(zw, in); err == nil {
+		err = zw.Close()
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	gz, err := os.Open(path + ".gz")
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	zr, err := gzip.NewReader(gz)
+	if err != nil {
+		return err
+	}
+	return f.Check(zr)
+}
+
+// acceptsGzip reports whether a request's Accept-Encoding takes gzip.
+func acceptsGzip(r *http.Request) bool {
+	for _, v := range r.Header.Values("Accept-Encoding") {
+		for _, e := range strings.Split(v, ",") {
+			name, params, _ := strings.Cut(strings.TrimSpace(e), ";")
+			if strings.EqualFold(strings.TrimSpace(name), "gzip") {
+				q := strings.TrimPrefix(strings.ReplaceAll(params, " ", ""), "q=")
+				return q != "0" && q != "0.0" && q != "0.00" && q != "0.000"
+			}
+		}
+	}
+	return false
 }
 
 func (c *Coordinator) setCurrentRelease(v string) error {
@@ -251,11 +311,27 @@ func (c *Coordinator) handleRelease(w http.ResponseWriter, r *http.Request) {
 // handleReleaseFile serves one binary of a published release.
 func (c *Coordinator) handleReleaseFile(w http.ResponseWriter, r *http.Request) {
 	v, platform, name := r.PathValue("version"), r.PathValue("platform"), r.PathValue("name")
-	if _, err := release.ParseVersion(v); err != nil || !platformRE.MatchString(platform) || name != "subspace" {
+	if _, err := release.ParseVersion(v); err != nil || !platformRE.MatchString(platform) || name != releaseBinary {
 		apiErr(w, http.StatusNotFound, errors.New("no such release file"))
 		return
 	}
 	p := filepath.Join(c.ReleaseDir, v, platform, name)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Add("Vary", "Accept-Encoding")
+	// The gzip copy made at publish, for a client that takes it and wants
+	// the whole file (a range is of the file itself). Releases published
+	// before there was one are served as they are.
+	if acceptsGzip(r) && r.Header.Get("Range") == "" {
+		if gz, err := os.Open(p + ".gz"); err == nil {
+			defer gz.Close()
+			if st, err := gz.Stat(); err == nil && st.Mode().IsRegular() {
+				w.Header().Set("Content-Encoding", "gzip")
+				w.Header().Set("Content-Length", strconv.FormatInt(st.Size(), 10))
+				io.Copy(w, gz)
+				return
+			}
+		}
+	}
 	f, err := os.Open(p)
 	if err != nil {
 		apiErr(w, http.StatusNotFound, errors.New("no such release file"))
@@ -267,6 +343,5 @@ func (c *Coordinator) handleReleaseFile(w http.ResponseWriter, r *http.Request) 
 		apiErr(w, http.StatusNotFound, errors.New("no such release file"))
 		return
 	}
-	w.Header().Set("Content-Type", "application/octet-stream")
 	http.ServeContent(w, r, name, st.ModTime(), f)
 }

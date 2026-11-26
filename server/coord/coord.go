@@ -6,12 +6,14 @@
 package coord
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
@@ -43,6 +45,17 @@ type Coordinator struct {
 	ReleaseDir string
 	// ReleaseKeys overrides the compiled-in release keys (tests only).
 	ReleaseKeys *release.Keys
+	// StartHold is how long after its start the coordinator holds back
+	// maps for nodes that already hold one (DefaultStartHold; tests set 0).
+	// Live state is memory only, so after a restart every node's first
+	// sync is a change to every map it is in: answered as they came, a
+	// node was sent about half as many maps as it has peers (finding P7).
+	// Held, each gets one, built when the others have reported too.
+	StartHold time.Duration
+	// ResendEvery is how often a node that says it doesn't hold the map it
+	// was last sent is sent that map again, after one resend at once
+	// (DefaultResendEvery; 0: every time it asks).
+	ResendEvery time.Duration
 
 	enroll  enrollments
 	ssh     sshTouches
@@ -50,18 +63,48 @@ type Coordinator struct {
 	limits  limits
 	syncs   syncSlots
 	sent    sentMaps
+	// gatePolls is the same for gate configuration polls.
+	gatePolls syncSlots
+	started   time.Time // wall clock: the hold is real time, whatever Now says
 
 	relMu    sync.Mutex
 	relCache *releaseCache
 
+	// dynMu guards the live state. Like relayMu it is a leaf lock: nothing
+	// may call the store while holding it.
 	dynMu      sync.Mutex
 	dyn        map[string]*nodeState // node id -> live state
-	dynVersion uint64
+	dynVersion uint64                // counts changes to what maps carry; part of the map version
+	dynGen     uint64                // counts every change to what dyn holds for maps (the view cache's key)
 	dynChanged chan struct{}
+	// expired is closed (and replaced) when an expiry instant passes
+	// (RunExpiries): what waits for configurations that carry no live
+	// state, the gates' and the relays', wakes on it and not on every
+	// node's report.
+	expired chan struct{}
+	// reports holds each node's last report as it came (api.ReportDigest)
+	// and as it was read, for the syncs that name it by hash instead of
+	// sending it again.
+	reports map[string]savedReport
 
-	relayMu  sync.Mutex
-	relays   map[string]*relayState     // relay node id -> live state
-	relayCfg map[string]relayCfgVersion // relay node id -> config version
+	// meshMu guards meshCur, the shared view (mesh.go). It is held while a
+	// view is built, which reads the store: never take it inside a store
+	// view or update.
+	meshMu  sync.Mutex
+	meshCur *meshView
+	// Counters, for tests and benchmarks: views decoded and maps built.
+	meshBuilds, mapBuilds atomic.Uint64
+
+	healthMu sync.Mutex
+	problems map[string]*problem // what Health reports, by kind
+	// sshRecordErr, when set, stands for a store that can't commit SSH
+	// issuance records (tests).
+	sshRecordErr error
+
+	// relayMu guards relays. It is taken inside store views (RelayUsages),
+	// so nothing may call the store while holding it.
+	relayMu sync.Mutex
+	relays  map[string]*relayState // relay node id -> live state
 }
 
 // nodeState is what a node reports on each sync; kept in memory, not in the
@@ -84,26 +127,84 @@ type nodeState struct {
 	SSHHostLegacy bool
 }
 
-// mappedCandidates returns the relay-observed mappings peers can use: behind
-// an endpoint-independent NAT the mapping is the same for every
-// destination (it need not keep the WireGuard port, so the coordinator's
-// public-address guess can miss it); behind a symmetric one it is useless.
+// mappedCandidates returns the relay-observed mappings peers can use on
+// the node's word: behind an endpoint-independent NAT the mapping is the
+// same for every destination (it need not keep the WireGuard port, so the
+// coordinator's public-address guess can miss it); behind a symmetric one
+// it is useless. An IPv4 mapping must be on the address the node's syncs
+// come from: what a relay's echo says is not authenticated, so a relay (or
+// whoever answers in its place) could otherwise name any host as the
+// node's mapping and have the node's peers send their handshakes there
+// (finding #36).
 func (s *nodeState) mappedCandidates() []netip.AddrPort {
 	if s.NAT != "endpoint-independent" {
 		return nil
 	}
-	return s.Mapped
+	var out []netip.AddrPort
+	for _, m := range s.Mapped {
+		if a := m.Addr().Unmap(); a.Is6() || s.Public.IsValid() && a == s.Public.Unmap() {
+			out = append(out, m)
+		}
+	}
+	return out
 }
+
+// DefaultStartHold is how long a coordinator holds maps back after it
+// starts (Coordinator.StartHold): about what nodes take to notice the
+// restart and sync again.
+const DefaultStartHold = 5 * time.Second
+
+// DefaultResendEvery is Coordinator.ResendEvery's default.
+const DefaultResendEvery = time.Minute
 
 // New builds a coordinator. The authority must already be unsealed.
 func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, d validate.Deployment, origin string, log *slog.Logger) *Coordinator {
 	return &Coordinator{Store: s, Auth: a, CA: authority, KEK: kek, Deploy: d, Origin: origin, Log: log, Now: time.Now, LongPoll: api.DefaultLongPoll,
+		StartHold: DefaultStartHold, ResendEvery: DefaultResendEvery, started: time.Now(),
 		dyn: map[string]*nodeState{}, dynChanged: make(chan struct{}), enroll: enrollments{pending: map[string]*pending{}},
+		reports: map[string]savedReport{}, expired: make(chan struct{}),
 		// Map versions are store seq + dynVersion, and dynVersion lives in
 		// memory: start it at the clock (ms) so versions keep growing across
 		// restarts (nodes ask for "newer than what I have").
 		dynVersion: uint64(time.Now().UnixMilli()),
-		relays:     map[string]*relayState{}, relayCfg: map[string]relayCfgVersion{}}
+		relays:     map[string]*relayState{}}
+}
+
+// problem is something wrong with the running coordinator that an operator
+// has to look at (Health).
+type problem struct {
+	msg   string
+	since time.Time
+	count int
+}
+
+// raise records a problem of one kind; it stays until the process ends.
+func (c *Coordinator) raise(kind, msg string) {
+	c.healthMu.Lock()
+	defer c.healthMu.Unlock()
+	if c.problems == nil {
+		c.problems = map[string]*problem{}
+	}
+	p := c.problems[kind]
+	if p == nil {
+		p = &problem{since: c.Now().UTC()}
+		c.problems[kind] = p
+	}
+	p.msg, p.count = msg, p.count+1
+}
+
+// Health lists what is wrong with the running coordinator, nothing when
+// all is well: for `hyperspace status` and a health endpoint. A problem
+// stays listed until the process is restarted.
+func (c *Coordinator) Health() []string {
+	c.healthMu.Lock()
+	defer c.healthMu.Unlock()
+	var out []string
+	for _, p := range c.problems {
+		out = append(out, fmt.Sprintf("%s (%d times since %s)", p.msg, p.count, p.since.Format(time.RFC3339)))
+	}
+	slices.Sort(out)
+	return out
 }
 
 // InitPKI creates the root CA, the coordinator identity key and the default
@@ -273,14 +374,9 @@ func (c *Coordinator) RunMaintenance(stop <-chan struct{}) {
 func (c *Coordinator) RunExpiries(stop <-chan struct{}) {
 	for {
 		_, changed := c.Store.Watch()
-		var next time.Time
-		var ok bool
-		c.Store.View(func(v *store.View) error {
-			next, ok = Snapshot(v, c.Now()).NextExpiry()
-			return nil
-		})
+		next := c.mesh().expiry
 		wait := time.Hour // look again now and then, whatever the clock does
-		if ok {
+		if !next.IsZero() {
 			wait = max(min(wait, next.Sub(c.Now())), 0)
 		}
 		t := time.NewTimer(wait)
@@ -291,16 +387,25 @@ func (c *Coordinator) RunExpiries(stop <-chan struct{}) {
 		case <-changed: // the store changed: what expires next may have too
 			t.Stop()
 		case <-t.C:
-			if ok && !c.Now().Before(next) {
+			if !next.IsZero() && !c.Now().Before(next) {
 				c.Log.Info("a pinhole, route review date or node key expired; sending new maps")
 				c.dynMu.Lock()
 				c.dynVersion++
 				close(c.dynChanged)
 				c.dynChanged = make(chan struct{})
+				close(c.expired)
+				c.expired = make(chan struct{})
 				c.dynMu.Unlock()
 			}
 		}
 	}
+}
+
+// expiredCh returns the channel that is closed at the next expiry instant.
+func (c *Coordinator) expiredCh() <-chan struct{} {
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	return c.expired
 }
 
 // Snapshot builds the policy evaluation input from a consistent view.
@@ -376,6 +481,16 @@ func AllocIP4(tx *store.Tx, t model.Tranche) (netip.Addr, error) {
 
 // ---- live node state ----
 
+// sameForMaps reports whether two states put the same into every map: all
+// but when the node was last seen and what it says about itself for
+// diagnostics only.
+func (s *nodeState) sameForMaps(o *nodeState) bool {
+	// NAT reaches maps only through what it makes of Mapped; Mapped itself
+	// also as what a peer's observation may confirm.
+	return s.Version == o.Version && slices.Equal(s.Endpoints, o.Endpoints) && s.Public == o.Public && s.WGPort == o.WGPort && s.PQPort == o.PQPort && s.SSHPort == o.SSHPort &&
+		slices.Equal(s.Observed, o.Observed) && slices.Equal(s.Mapped, o.Mapped) && slices.Equal(s.mappedCandidates(), o.mappedCandidates())
+}
+
 // updateState records what a node reports about itself. A change to what
 // maps carry bumps the live-state version, which re-sends every node's
 // map, so a node gets only so many (limitSyncChange): past that the change
@@ -385,10 +500,7 @@ func (c *Coordinator) updateState(nodeID string, st nodeState, quiet bool) {
 	c.dynMu.Lock()
 	defer c.dynMu.Unlock()
 	old := c.dyn[nodeID]
-	// Mapped and NAT reach maps only as candidates behind an
-	// endpoint-independent NAT; otherwise they are diagnostics.
-	changed := old == nil || old.Version != st.Version || !slices.Equal(old.Endpoints, st.Endpoints) || old.Public != st.Public || old.WGPort != st.WGPort || old.PQPort != st.PQPort || old.SSHPort != st.SSHPort ||
-		!slices.Equal(old.Observed, st.Observed) || !slices.Equal(old.mappedCandidates(), st.mappedCandidates())
+	changed := old == nil || !old.sameForMaps(&st)
 	if changed && !quiet && old != nil {
 		if ok, _ := c.take(limitSyncChange, nodeID); !ok {
 			held := *old
@@ -398,11 +510,38 @@ func (c *Coordinator) updateState(nodeID string, st nodeState, quiet bool) {
 		}
 	}
 	c.dyn[nodeID] = &st
+	if changed {
+		c.dynGen++ // a quiet node's own map still shows its state
+	}
 	if changed && !quiet {
 		c.dynVersion++
 		close(c.dynChanged)
 		c.dynChanged = make(chan struct{})
 	}
+}
+
+// savedReport is a node's last report: its digest and what it said.
+type savedReport struct {
+	digest []byte
+	st     nodeState
+}
+
+// saveReport keeps a node's report for the syncs that will name it by hash.
+func (c *Coordinator) saveReport(nodeID string, digest []byte, st nodeState) {
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	c.reports[nodeID] = savedReport{digest: digest, st: st}
+}
+
+// reportByHash returns the node's last report if hash names it.
+func (c *Coordinator) reportByHash(nodeID string, hash []byte) (nodeState, bool) {
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	r, ok := c.reports[nodeID]
+	if !ok || !bytes.Equal(r.digest, hash) {
+		return nodeState{}, false
+	}
+	return r.st, true
 }
 
 func (c *Coordinator) state(nodeID string) (nodeState, bool) {

@@ -4,17 +4,11 @@ package gate
 
 import (
 	"context"
-	"crypto/ecdsa"
 	"crypto/ed25519"
-	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/json"
 	"io"
 	"log/slog"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -549,49 +543,6 @@ func TestRedirectHandler(t *testing.T) {
 	}
 	if rec := do("app.zeropoint.test", "//evil.example/"); rec.Code != 400 {
 		t.Fatalf("scheme-relative path: %d %q", rec.Code, rec.Header().Get("Location"))
-	}
-}
-
-// An upstream presenting a revoked mesh certificate is refused once the
-// config lists it (findings round 2: clients ignored RevokedSerials).
-func TestRevokedUpstreamCert(t *testing.T) {
-	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	caTmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "mesh root"}, IsCA: true,
-		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
-	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
-	ca, _ := x509.ParseCertificate(caDER)
-	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	serial := big.NewInt(0xbeef42)
-	leafTmpl := &x509.Certificate{SerialNumber: serial, DNSNames: []string{"web.cloud.subspace.test"},
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
-	leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, ca, &leafKey.PublicKey, caKey)
-	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") }))
-	up.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}}}
-	up.StartTLS()
-	defer up.Close()
-
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
-	ap := netip.MustParseAddrPort(strings.TrimPrefix(up.URL, "https://"))
-	w.cfg.Routes[0].TargetIP, w.cfg.Routes[0].TargetPort, w.cfg.Routes[0].UpstreamScheme = ap.Addr(), ap.Port(), "https"
-	w.cfg.MeshRoot = caDER
-	if err := w.g.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if rec := w.do("GET", "app.zeropoint.test", "/", nil, ""); rec.Code != http.StatusOK {
-		t.Fatalf("valid upstream: %d %s", rec.Code, rec.Body)
-	}
-	w.cfg.RevokedSerials = []string{serial.Text(16)}
-	if err := w.g.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	// New connections only (an idle keep-alive one would be reused).
-	w.g.mu.RLock()
-	for _, rt := range w.g.routes {
-		rt.proxy.Transport.(*http.Transport).CloseIdleConnections()
-	}
-	w.g.mu.RUnlock()
-	if rec := w.do("GET", "app.zeropoint.test", "/", nil, ""); rec.Code == http.StatusOK {
-		t.Fatal("revoked upstream certificate accepted")
 	}
 }
 

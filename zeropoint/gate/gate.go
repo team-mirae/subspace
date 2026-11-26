@@ -21,9 +21,7 @@ package gate
 import (
 	"context"
 	"crypto/rand"
-	"crypto/tls"
 	"crypto/x509"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -33,7 +31,6 @@ import (
 	"net/url"
 	"path"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -60,10 +57,10 @@ type Gate struct {
 
 	mu     sync.RWMutex
 	cfg    *api.GateConfig
-	rev    api.RevokedSet    // revoked certificate serials, from cfg
 	routes map[string]*route // by host
 	jtis   map[string]time.Time
 	limits *limits
+	bufs   bufPool // the proxies' copy buffers
 
 	// refreshMu serializes Refresh. unserved, which only Refresh uses,
 	// remembers which refused routes were already reported (by route and
@@ -75,6 +72,7 @@ type Gate struct {
 
 type route struct {
 	api.GateRoute
+	up       *upstream // the transport to the target; kept across refreshes
 	proxy    *httputil.ReverseProxy
 	rate     rateSpec
 	jail     jailSpec
@@ -108,10 +106,21 @@ func (g *Gate) Refresh(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	g.install(cfg)
+	return nil
+}
+
+// install makes cfg the configuration requests are served from. Called
+// with refreshMu held.
+func (g *Gate) install(cfg *api.GateConfig) {
 	pool := x509.NewCertPool()
 	if root, err := x509.ParseCertificate(cfg.MeshRoot); err == nil {
 		pool.AddCert(root)
 	}
+	revoked := api.NewRevokedSet(cfg.RevokedSerials)
+	g.mu.RLock()
+	old := g.routes
+	g.mu.RUnlock()
 	routes := map[string]*route{}
 	reported := map[string]bool{}
 	report := func(r api.GateRoute, why string) {
@@ -138,14 +147,28 @@ func (g *Gate) Refresh(ctx context.Context) error {
 			report(r, rt.broken)
 		}
 		rt.inflight = rt.rate.inFlight()
-		rt.proxy = g.newProxy(rt, pool)
+		// The route keeps its transport, and the connections it holds, for
+		// as long as nothing they depend on changes.
+		key := g.upstreamKeyOf(r, cfg)
+		if was := old[r.Host]; was != nil && was.up.key == key {
+			rt.up = was.up
+		} else {
+			rt.up = newUpstream(key, pool, revoked)
+		}
+		rt.proxy = g.newProxy(rt)
 		routes[r.Host] = rt
 	}
 	g.unserved = reported
 	g.mu.Lock()
-	g.cfg, g.routes, g.rev = cfg, routes, api.NewRevokedSet(cfg.RevokedSerials)
+	g.cfg, g.routes = cfg, routes
 	g.mu.Unlock()
-	return nil
+	// A transport no route uses any more gives its idle connections back
+	// now; the ones still carrying a request close when it ends.
+	for host, was := range old {
+		if now := routes[host]; now == nil || now.up != was.up {
+			was.up.tr.CloseIdleConnections()
+		}
+	}
 }
 
 // routeHost checks that host is a route name of this gate: one DNS label
@@ -175,13 +198,6 @@ func dnsLabel(s string) bool {
 		}
 	}
 	return true
-}
-
-// revoked returns the current revoked-certificate set.
-func (g *Gate) revoked() api.RevokedSet {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	return g.rev
 }
 
 // Run refreshes every interval until ctx is done.
@@ -215,84 +231,6 @@ func (g *Gate) Config() *api.GateConfig {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.cfg
-}
-
-// upstream TLS: the target presents a mesh service certificate for
-// <service>.<target fqdn> (or the node name itself), chained to the mesh root.
-func (g *Gate) newProxy(rt *route, roots *x509.CertPool) *httputil.ReverseProxy {
-	target := &url.URL{Scheme: rt.UpstreamScheme, Host: net.JoinHostPort(rt.TargetIP.String(), strconv.Itoa(int(rt.TargetPort)))}
-	tr := &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-		ResponseHeaderTimeout: 60 * time.Second,
-		IdleConnTimeout:       90 * time.Second,
-		MaxIdleConnsPerHost:   16,
-		TLSClientConfig: &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: true, // verified below against the mesh root and target name
-			VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
-				var certs []*x509.Certificate
-				for _, d := range raw {
-					c, err := x509.ParseCertificate(d)
-					if err != nil {
-						return err
-					}
-					certs = append(certs, c)
-				}
-				if len(certs) == 0 {
-					return errors.New("no upstream certificate")
-				}
-				inter := x509.NewCertPool()
-				for _, c := range certs[1:] {
-					inter.AddCert(c)
-				}
-				if _, err := certs[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter}); err != nil {
-					return err
-				}
-				if g.revoked().Has(certs[0]) {
-					return errors.New("upstream certificate is revoked")
-				}
-				for _, n := range certs[0].DNSNames {
-					if n == rt.TargetFQDN || strings.HasSuffix(n, "."+rt.TargetFQDN) {
-						return nil
-					}
-				}
-				return fmt.Errorf("upstream certificate is not for %s", rt.TargetFQDN)
-			},
-		},
-	}
-	return &httputil.ReverseProxy{
-		Transport: tr,
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(target)
-			pr.Out.Host = rt.Host // the public name (apps derive origin from Host), never the client's spelling
-			// ReverseProxy has already removed Forwarded, X-Forwarded-* and
-			// any header the client named in Connection, so the trusted
-			// headers are set here, where the client can't strip them.
-			x := exchangeOf(pr.In)
-			setTrusted(pr.Out.Header, rt.Host, x.ip, x.user)
-		},
-		ModifyResponse: func(resp *http.Response) error {
-			hostOnlyCookies(resp.Header)
-			originOnlyClearSiteData(resp.Header)
-			return nil
-		},
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			x := exchangeOf(r)
-			switch {
-			case x != nil && x.tooLarge.Load():
-				// The upstream has the request and the start of the body by
-				// now, and gets an aborted body instead of the rest.
-				x.strike(false)
-				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-			case x != nil && x.slowBody.Load():
-				g.log.Info("request body stalled", "route", rt.Host, "client", x.ip)
-				http.Error(w, "request timeout", http.StatusRequestTimeout)
-			default:
-				g.log.Info("upstream error", "route", rt.Host, "err", err)
-				http.Error(w, "upstream unavailable", http.StatusBadGateway)
-			}
-		},
-	}
 }
 
 // ---- request handling ----

@@ -290,6 +290,11 @@ var commands = map[string]command{
 			return store.Put(tx, db.Nodes, n)
 		})
 	}},
+	"node reauthorize": {
+		usage: "<node> [-days N]   let the node's keys expire N days from now (default and most: its tranche's key lifetime)",
+		flags: func(fs *flag.FlagSet) { fs.Int("days", 0, "") },
+		run:   cmdNodeReauthorize,
+	},
 	"node restrict": {usage: "<node> [<target>,...|none]   narrow what the node may open connections to (self, user:NAME, group:NAME, node:NAME, tranche:NAME); no targets: show", run: func(e *env, _ *flag.FlagSet, a []string) error {
 		if len(a) < 1 || len(a) > 2 {
 			return errors.New("usage: node restrict <node> [<target>,...|none]")
@@ -883,10 +888,83 @@ func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {
 				e.printf("route %s is NOT SERVED: %v (correct it with: hyperspace route edit %s ...)\n", r.Host, err, r.Host)
 			}
 		}
+		// Node keys about to expire, relays included: at the instant the
+		// node is out of the mesh (a relay out of every map) until it is
+		// re-authorized.
+		for _, n := range store.List(v, db.Nodes) {
+			note := keyExpiry(n.KeyExpiresAt, now)
+			if note == "" || n.Status != model.NodeActive {
+				continue
+			}
+			t, _ := store.Get(v, db.Tranches, n.TrancheID)
+			if note == "EXPIRED" {
+				e.printf("node %s (%s): keys EXPIRED on %s; it is out of the mesh until: hyperspace node reauthorize %s\n", n.Name, t.Name, n.KeyExpiresAt.Format("2006-01-02"), n.Name)
+			} else {
+				e.printf("node %s (%s): keys expire %s, %s: hyperspace node reauthorize %s\n", n.Name, t.Name, n.KeyExpiresAt.Format("2006-01-02"), note, n.Name)
+			}
+		}
 		e.printf("%d users, %d tranches, %d nodes\n", len(store.List(v, db.Users)), len(store.List(v, db.Tranches)), len(store.List(v, db.Nodes)))
 		return nil
 	})
 	return nil
+}
+
+// cmdNodeReauthorize extends a node's key expiry. Keys expire 90 or 180
+// days after enrollment, and until this command nothing could move the
+// date: at the instant, the node dropped out of the mesh and could only be
+// deleted and enrolled again (finding #94).
+func cmdNodeReauthorize(e *env, fs *flag.FlagSet, a []string) error {
+	if err := need(a, 1, "node reauthorize <node> [-days N]"); err != nil {
+		return err
+	}
+	days := fs.Lookup("days").Value.(flag.Getter).Get().(int)
+	return e.update("node.reauthorize", func(tx *store.Tx) error {
+		n, err := nodeByName(tx, a[0])
+		if err != nil {
+			return err
+		}
+		t, _ := store.Get(tx, db.Tranches, n.TrancheID)
+		most := coord.KeyLifetime(t)
+		life := most
+		if days != 0 {
+			if life = time.Duration(days) * 24 * time.Hour; days < 0 || life > most {
+				return fmt.Errorf("-days must be 1 to %d for a node in tranche %s", int(most/(24*time.Hour)), t.Name)
+			}
+		}
+		was := n.KeyExpiresAt
+		n.KeyExpiresAt = tx.Now().Add(life)
+		e.printf("%s: keys now expire %s (was %s)\n", n.Name, n.KeyExpiresAt.Format("2006-01-02"), was.Format("2006-01-02"))
+		if n.Status != model.NodeActive {
+			e.printf("  note: the node is %s\n", n.Status)
+		}
+		// A node whose keys had expired couldn't renew its certificate
+		// either. Within the grace it comes back by itself; past it, only
+		// a new enrollment brings it back.
+		if end := n.CertNotAfter; !end.IsZero() && tx.Now().After(end.Add(model.RenewGrace)) {
+			e.printf("  note: its certificate expired on %s, more than %d days ago: it can't renew any more; delete the node and enroll it again\n",
+				end.Format("2006-01-02"), int(model.RenewGrace/(24*time.Hour)))
+		} else if !end.IsZero() && tx.Now().After(end) {
+			e.printf("  its certificate expired on %s; it renews by itself when it next reaches the coordinator\n", end.Format("2006-01-02"))
+		}
+		return store.Put(tx, db.Nodes, n)
+	})
+}
+
+// keyExpiry describes how close a node's key expiry is: "" while it is
+// more than 30 days away, then a note that gets louder at 7 days and at 1.
+func keyExpiry(exp, now time.Time) string {
+	left := exp.Sub(now)
+	switch {
+	case left <= 0:
+		return "EXPIRED"
+	case left <= 24*time.Hour:
+		return fmt.Sprintf("%d hours left!!", int(left/time.Hour))
+	case left <= 7*24*time.Hour:
+		return fmt.Sprintf("%d days left!", int(left/(24*time.Hour)))
+	case left <= 30*24*time.Hour:
+		return fmt.Sprintf("%d days left", int(left/(24*time.Hour)))
+	}
+	return ""
 }
 
 func cmdNodeList(e *env, _ *flag.FlagSet, _ []string) error {
@@ -914,7 +992,11 @@ func cmdNodeList(e *env, _ *flag.FlagSet, _ []string) error {
 			if t.Relay {
 				lastSeen = relaySeen[n.ID].LastSeen
 			}
-			rows = append(rows, []string{n.Name, t.Name, addr, u.Username, n.Status, n.OS + "/" + n.Arch, natType, ago(lastSeen, now), n.KeyExpiresAt.Format("2006-01-02"),
+			expires := n.KeyExpiresAt.Format("2006-01-02")
+			if note := keyExpiry(n.KeyExpiresAt, now); note != "" {
+				expires += " (" + note + ")"
+			}
+			rows = append(rows, []string{n.Name, t.Name, addr, u.Username, n.Status, n.OS + "/" + n.Arch, natType, ago(lastSeen, now), expires,
 				keys.of(n.EnrollCredentialID), last})
 		}
 		return nil

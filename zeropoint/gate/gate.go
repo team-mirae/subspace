@@ -19,7 +19,6 @@
 package gate
 
 import (
-	"container/list"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -32,11 +31,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"net/netip"
 	"net/url"
 	"path"
 	"slices"
@@ -60,13 +57,12 @@ type Gate struct {
 	secret []byte // session HMAC key (sessions don't survive restarts)
 	port   string // the public listener's port, the only one accepted in Host
 
-	mu      sync.RWMutex
-	cfg     *api.GateConfig
-	rev     api.RevokedSet    // revoked certificate serials, from cfg
-	routes  map[string]*route // by host
-	jtis    map[string]time.Time
-	limiter limiter
-	jail    jail
+	mu     sync.RWMutex
+	cfg    *api.GateConfig
+	rev    api.RevokedSet    // revoked certificate serials, from cfg
+	routes map[string]*route // by host
+	jtis   map[string]time.Time
+	limits *limits
 
 	// refreshMu serializes Refresh. unserved, which only Refresh uses,
 	// remembers which refused routes were already reported (by route and
@@ -78,18 +74,15 @@ type Gate struct {
 
 type route struct {
 	api.GateRoute
-	proxy *httputil.ReverseProxy
-	rate  rateSpec
-	jail  jailSpec
+	proxy    *httputil.ReverseProxy
+	rate     rateSpec
+	jail     jailSpec
+	inflight int // requests one client may have in flight
 	// broken is why the route is not served ("" when it is). A rule that
 	// doesn't parse closes the route: falling back to a default would turn
 	// an operator's typo into a weaker rule than the one they asked for.
 	broken string
 }
-
-// maxTracked bounds each client table (rate buckets, strikes, jail); the
-// least recently used entry is evicted beyond it.
-const maxTracked = 100000
 
 // New returns a gate that refuses everything until the first config.
 func New(source ConfigSource, log *slog.Logger) *Gate {
@@ -99,9 +92,7 @@ func New(source ConfigSource, log *slog.Logger) *Gate {
 	sec := make([]byte, 32)
 	rand.Read(sec)
 	return &Gate{source: source, log: log, now: time.Now, secret: sec, port: "443", routes: map[string]*route{}, jtis: map[string]time.Time{},
-		limiter:  limiter{buckets: newLRU[*bucket](maxTracked)},
-		jail:     jail{strikes: newLRU[[]time.Time](maxTracked), until: newLRU[time.Time](maxTracked)},
-		unserved: map[string]bool{}}
+		limits: newLimits(), unserved: map[string]bool{}}
 }
 
 // SetPort sets the public listener's port (default 443). Call it before
@@ -145,6 +136,7 @@ func (g *Gate) Refresh(ctx context.Context) error {
 		if rt.broken != "" {
 			report(r, rt.broken)
 		}
+		rt.inflight = rt.rate.inFlight()
 		rt.proxy = g.newProxy(rt, pool)
 		routes[r.Host] = rt
 	}
@@ -298,29 +290,6 @@ const (
 	callbackPath  = "/_zp/callback"
 )
 
-func clientIP(r *http.Request) string {
-	ap, err := netip.ParseAddrPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return ap.Addr().Unmap().String()
-}
-
-// clientKey is what rate limits and the jail count against: the address for
-// IPv4, the /64 for IPv6 (one subscriber usually holds a whole /64).
-func clientKey(ip string) string {
-	a, err := netip.ParseAddr(ip)
-	if err != nil {
-		return ip
-	}
-	a = a.Unmap()
-	if a.Is6() {
-		p, _ := a.Prefix(64)
-		return p.String()
-	}
-	return a.String()
-}
-
 // hostName validates a Host header and returns the lowercased name. The
 // only port accepted is the gate's own; anything else that isn't a plain DNS
 // name is refused.
@@ -390,16 +359,32 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := clientIP(r)
-	key := clientKey(ip)
-	if g.jail.jailed(key, g.now()) {
+	keys := rt.limitKeys(ip)
+	// A page on another site can make a visitor's browser send any number
+	// of requests here (thirty <img> tags are enough). The browser marks
+	// those, and they are refused like any other but never count as
+	// strikes: otherwise any web page could get its visitors jailed
+	// (finding #114). Routes are same-site with each other, so "same-site"
+	// is another route's page and gets the same treatment. A client that
+	// isn't a browser can send the header too; it then only dodges the
+	// jail, not the refusals.
+	strike := func(rate bool) {
+		switch r.Header.Get("Sec-Fetch-Site") {
+		case "cross-site", "same-site":
+			return
+		}
+		g.strike(rt, keys, rate)
+	}
+	switch g.limits.admit(rt, keys, g.now()) {
+	case refusedJail:
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
-	}
-	if !g.limiter.allow(rt.ID+"|"+key, rt.rate, g.now()) {
-		g.strike(rt, key)
+	case refusedRate, refusedBusy:
+		strike(true)
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}
+	defer g.limits.release(keys)
 	// Geo and anonymizer lists aren't loaded yet; spec §3e: missing data makes
 	// the rule fail closed for every route that uses it.
 	if rt.Geo != "" || rt.DenyAnonymizer {
@@ -407,7 +392,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !canonicalPath(r.URL) {
-		g.strike(rt, key)
+		strike(false)
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
@@ -416,7 +401,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !pathAllowed(rt.Paths, r.URL.Path) || !methodAllowed(rt.Methods, r.Method) {
-		g.strike(rt, key)
+		strike(false)
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -713,178 +698,11 @@ func (g *Gate) callback(w http.ResponseWriter, r *http.Request, rt *route) {
 	http.Redirect(w, r, ret, http.StatusSeeOther)
 }
 
-// ---- rate limiting and jail ----
-
-// lru is a bounded map that evicts the least recently used entry. Not safe
-// for concurrent use.
-type lru[V any] struct {
-	max int
-	ll  *list.List // front = most recent; values are *lruEntry[V]
-	m   map[string]*list.Element
-}
-
-type lruEntry[V any] struct {
-	key string
-	val V
-}
-
-func newLRU[V any](max int) *lru[V] {
-	return &lru[V]{max: max, ll: list.New(), m: map[string]*list.Element{}}
-}
-
-func (c *lru[V]) get(k string) (V, bool) {
-	if e, ok := c.m[k]; ok {
-		c.ll.MoveToFront(e)
-		return e.Value.(*lruEntry[V]).val, true
+// strike counts a violation against a client on a route (see limits.strike)
+// and logs a jailing.
+func (g *Gate) strike(rt *route, keys []string, rate bool) {
+	for _, k := range g.limits.strike(rt, keys, g.now(), rate) {
+		_, client, _ := strings.Cut(k, "|")
+		g.log.Warn("client jailed", "client", client, "route", rt.Host, "for", rt.jail.window)
 	}
-	var zero V
-	return zero, false
-}
-
-func (c *lru[V]) put(k string, v V) {
-	if e, ok := c.m[k]; ok {
-		e.Value.(*lruEntry[V]).val = v
-		c.ll.MoveToFront(e)
-		return
-	}
-	c.m[k] = c.ll.PushFront(&lruEntry[V]{k, v})
-	for c.ll.Len() > c.max {
-		old := c.ll.Back()
-		c.ll.Remove(old)
-		delete(c.m, old.Value.(*lruEntry[V]).key)
-	}
-}
-
-func (c *lru[V]) del(k string) {
-	if e, ok := c.m[k]; ok {
-		c.ll.Remove(e)
-		delete(c.m, k)
-	}
-}
-
-func (c *lru[V]) len() int { return c.ll.Len() }
-
-type rateSpec struct {
-	per   float64 // tokens per second
-	burst float64
-}
-
-// parseRate reads "N/s", "N/m" or "N/h" (empty = 20/s). N is a positive,
-// finite number; anything else is an error, never a default (finding #74:
-// "5/min" used to mean 20/s, and "NaN/s" no limit at all).
-func parseRate(s string) (rateSpec, error) {
-	if s == "" {
-		return rateSpec{per: 20, burst: 40}, nil
-	}
-	n, unit, ok := strings.Cut(s, "/")
-	v, err := strconv.ParseFloat(n, 64)
-	if !ok || err != nil || !(v > 0) || math.IsInf(v, 0) {
-		return rateSpec{}, fmt.Errorf("bad rate %q (want N/s, N/m or N/h)", s)
-	}
-	d := map[string]float64{"s": 1, "m": 60, "h": 3600}[unit]
-	if d == 0 {
-		return rateSpec{}, fmt.Errorf("bad rate %q (want N/s, N/m or N/h)", s)
-	}
-	return rateSpec{per: v / d, burst: max(v, 1)}, nil
-}
-
-type bucket struct {
-	tokens float64
-	last   time.Time
-}
-
-type limiter struct {
-	mu      sync.Mutex
-	buckets *lru[*bucket]
-}
-
-func (l *limiter) allow(key string, r rateSpec, now time.Time) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	b, ok := l.buckets.get(key)
-	if !ok {
-		b = &bucket{tokens: r.burst, last: now}
-		l.buckets.put(key, b)
-	}
-	b.tokens = min(r.burst, b.tokens+now.Sub(b.last).Seconds()*r.per)
-	b.last = now
-	if b.tokens < 1 {
-		return false
-	}
-	b.tokens--
-	return true
-}
-
-type jailSpec struct {
-	strikes int
-	window  time.Duration
-}
-
-// parseJail reads "N/duration" (N strikes within duration jail the client
-// for that duration; empty = 30/10m). N and the duration must be positive;
-// anything else is an error, never a default ("5/1d" used to mean 30/10m,
-// and "5/0s" no jail at all).
-func parseJail(s string) (jailSpec, error) {
-	if s == "" {
-		return jailSpec{30, 10 * time.Minute}, nil
-	}
-	n, d, ok := strings.Cut(s, "/")
-	v, err1 := strconv.Atoi(n)
-	dur, err2 := time.ParseDuration(d)
-	if !ok || err1 != nil || err2 != nil || v <= 0 || dur <= 0 {
-		return jailSpec{}, fmt.Errorf("bad jail %q (want N/duration, like 30/10m)", s)
-	}
-	return jailSpec{v, dur}, nil
-}
-
-type jail struct {
-	mu      sync.Mutex
-	strikes *lru[[]time.Time]
-	until   *lru[time.Time]
-}
-
-// strike counts a violation against a client key (see clientKey).
-func (g *Gate) strike(rt *route, key string) {
-	now := g.now()
-	j := &g.jail
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	l, _ := j.strikes.get(key)
-	l = append(l, now)
-	for len(l) > 0 && now.Sub(l[0]) > rt.jail.window {
-		l = l[1:]
-	}
-	if len(l) > rt.jail.strikes {
-		l = l[len(l)-rt.jail.strikes:]
-	}
-	if len(l) >= rt.jail.strikes {
-		j.until.put(key, now.Add(rt.jail.window))
-		j.strikes.del(key)
-		g.log.Warn("client jailed", "client", key, "route", rt.Host, "for", rt.jail.window)
-		return
-	}
-	j.strikes.put(key, l)
-}
-
-func (j *jail) jailed(key string, now time.Time) bool {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	u, ok := j.until.get(key)
-	if ok && now.After(u) {
-		j.until.del(key)
-		return false
-	}
-	return ok
-}
-
-// Jailed lists jailed clients (addresses or IPv6 /64s) and until when.
-func (g *Gate) Jailed() map[string]time.Time {
-	g.jail.mu.Lock()
-	defer g.jail.mu.Unlock()
-	out := map[string]time.Time{}
-	for e := g.jail.until.ll.Front(); e != nil; e = e.Next() {
-		ent := e.Value.(*lruEntry[time.Time])
-		out[ent.key] = ent.val
-	}
-	return out
 }

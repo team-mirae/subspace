@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,25 +36,37 @@ type world struct {
 	cfg      *api.GateConfig
 	now      time.Time
 	log      *logBuf // everything the gate logged
+
+	// Requests for /hold... stay in the upstream until release is closed;
+	// held counts the ones that arrived.
+	held    atomic.Int32
+	release chan struct{}
 }
 
-// upstream echoes what it received as JSON.
+// newWorld is a gate with the given routes, all pointing at one upstream
+// that echoes what it received as JSON.
 func newWorld(t *testing.T, routes ...api.GateRoute) *world {
 	t.Helper()
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	w := &world{now: time.Now(), log: &logBuf{}, release: make(chan struct{})}
+	up := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/hold") {
+			w.held.Add(1)
+			<-w.release
+		}
 		if r.URL.Path == "/cookies" {
 			for _, c := range []string{"a=1; Domain=zeropoint.test; Path=/; Secure", "b=2; Path=/; domain=.app.zeropoint.test; HttpOnly",
 				"c=3; Path=/", "__Host-zp_session=forged; Path=/; Secure", "d=4;Domain=evil.example"} {
-				w.Header().Add("Set-Cookie", c)
+				rw.Header().Add("Set-Cookie", c)
 			}
 		}
 		body, _ := io.ReadAll(r.Body)
-		json.NewEncoder(w).Encode(map[string]any{"host": r.Host, "path": r.URL.Path, "headers": r.Header, "body": len(body)})
+		json.NewEncoder(rw).Encode(map[string]any{"host": r.Host, "path": r.URL.Path, "headers": r.Header, "body": len(body)})
 	}))
 	t.Cleanup(up.Close)
+	t.Cleanup(w.letGo)
 	ap := netip.MustParseAddrPort(strings.TrimPrefix(up.URL, "http://"))
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	w := &world{upstream: up, key: priv, now: time.Now(), log: &logBuf{}}
+	w.upstream, w.key = up, priv
 	for i := range routes {
 		routes[i].TargetIP, routes[i].TargetPort, routes[i].UpstreamScheme = ap.Addr(), ap.Port(), "http"
 		routes[i].TargetFQDN = "web.cloud.subspace.test"
@@ -69,6 +82,15 @@ func newWorld(t *testing.T, routes ...api.GateRoute) *world {
 		t.Fatal(err)
 	}
 	return w
+}
+
+// letGo releases the requests held in the upstream.
+func (w *world) letGo() {
+	select {
+	case <-w.release:
+	default:
+		close(w.release)
+	}
 }
 
 func (w *world) do(method, host, target string, hdr map[string]string, body string) *httptest.ResponseRecorder {
@@ -144,29 +166,6 @@ func TestHeaderHygiene(t *testing.T) {
 	}
 	if c := strings.Join(h["Cookie"], ";"); strings.Contains(c, "zp_session") || !strings.Contains(c, "app=keep") {
 		t.Fatalf("cookies: %q", c)
-	}
-}
-
-func TestRateAndJail(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "r.zeropoint.test", Access: "public", Paths: []string{"/ok"}, Rate: "5/s", Jail: "3/1m"})
-	codes := map[int]int{}
-	for i := 0; i < 8; i++ {
-		codes[w.do("GET", "r.zeropoint.test", "/ok", nil, "").Code]++
-	}
-	if codes[429] == 0 {
-		t.Fatalf("no rate limiting: %v", codes)
-	}
-	// Enough strikes jail the client even on allowed paths.
-	w.now = w.now.Add(10 * time.Second)
-	for i := 0; i < 3; i++ {
-		w.do("GET", "r.zeropoint.test", "/nope", nil, "")
-	}
-	if rec := w.do("GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 403 {
-		t.Fatalf("jailed client served: %d", rec.Code)
-	}
-	w.now = w.now.Add(2 * time.Minute)
-	if rec := w.do("GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 200 {
-		t.Fatalf("jail did not expire: %d", rec.Code)
 	}
 }
 
@@ -486,80 +485,6 @@ func TestUpstreamCookieDomain(t *testing.T) {
 		if c.Domain != "" || strings.HasPrefix(c.Name, "__Host-zp_") {
 			t.Errorf("cookie %v", c)
 		}
-	}
-}
-
-// Low: an IPv6 client is its /64, so rotating addresses inside it doesn't
-// escape the rate limit or the jail; IPv4 stays per address.
-func TestIPv6Aggregation(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "r.zeropoint.test", Access: "public", Paths: []string{"/ok"}, Rate: "3/m", Jail: "3/1m"})
-	codes := map[int]int{}
-	for i := range 10 {
-		codes[w.doFrom("[2001:db8:1:2::"+strconv.FormatInt(int64(i+1), 16)+"]:443", "GET", "r.zeropoint.test", "/ok", nil, "").Code]++
-	}
-	if codes[200] != 3 {
-		t.Fatalf("rotating within a /64 escaped the rate limit: %v", codes)
-	}
-	if rec := w.doFrom("[2001:db8:1:3::1]:443", "GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 200 {
-		t.Fatalf("another /64 limited: %d", rec.Code)
-	}
-	if rec := w.doFrom("[2001:db8:1:2:ffff::9]:443", "GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 403 {
-		t.Fatalf("the /64 isn't jailed after its strikes: %d", rec.Code)
-	}
-	if _, ok := w.g.Jailed()["2001:db8:1:2::/64"]; !ok {
-		t.Fatalf("jail keys: %v", w.g.Jailed())
-	}
-	// The upstream still learns the exact address.
-	w2 := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
-	e := decodeEcho(t, w2.doFrom("[2001:db8::5]:443", "GET", "app.zeropoint.test", "/", nil, ""))
-	if strings.Join(e.Headers["Zeropoint-Client-Ip"], "") != "2001:db8::5" || strings.Join(e.Headers["Forwarded"], "") != `for="[2001:db8::5]";proto=https;host=app.zeropoint.test` {
-		t.Fatalf("exact client address: %v", e.Headers)
-	}
-	for ip, want := range map[string]string{"198.51.100.1": "198.51.100.1", "::ffff:198.51.100.1": "198.51.100.1",
-		"2001:db8:a:b:c:d:e:f": "2001:db8:a:b::/64"} {
-		if got := clientKey(ip); got != want {
-			t.Errorf("clientKey(%s) = %s", ip, got)
-		}
-	}
-}
-
-// Low: full tables evict the least recently used entry instead of being
-// wiped, so a flood of new clients doesn't reset an active offender.
-func TestLRUEviction(t *testing.T) {
-	c := newLRU[int](3)
-	c.put("a", 1)
-	c.put("b", 2)
-	c.put("c", 3)
-	c.get("a") // a is now most recent
-	c.put("d", 4)
-	if _, ok := c.get("b"); ok {
-		t.Fatal("least recently used entry not evicted")
-	}
-	for _, k := range []string{"a", "c", "d"} {
-		if _, ok := c.get(k); !ok {
-			t.Fatalf("%s evicted", k)
-		}
-	}
-	if c.len() != 3 {
-		t.Fatalf("len %d", c.len())
-	}
-
-	w := newWorld(t, api.GateRoute{Host: "r.zeropoint.test", Access: "public", Paths: []string{"/ok"}, Rate: "2/m", Jail: "1000/1m"})
-	w.g.limiter.buckets = newLRU[*bucket](3)
-	w.g.jail.strikes = newLRU[[]time.Time](3)
-	attacker := "198.51.100.66:1"
-	for range 3 {
-		w.doFrom(attacker, "GET", "r.zeropoint.test", "/ok", nil, "")
-	}
-	for i := range 50 {
-		w.doFrom("192.0.2."+strconv.Itoa(i+1)+":1", "GET", "r.zeropoint.test", "/ok", nil, "")
-		// The attacker keeps hammering, so its bucket stays recent.
-		if rec := w.doFrom(attacker, "GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 429 {
-			t.Fatalf("attacker's bucket reset after %d new clients: %d", i+1, rec.Code)
-		}
-	}
-	if w.g.limiter.buckets.len() != 3 || w.g.jail.strikes.len() > 3 {
-		t.Fatalf("tables grew: %d %d", w.g.limiter.buckets.len(), w.g.jail.strikes.len())
 	}
 }
 

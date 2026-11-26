@@ -283,6 +283,41 @@ var commands = map[string]command{
 			return store.Put(tx, db.Nodes, n)
 		})
 	}},
+	"node restrict": {usage: "<node> [<target>,...|none]   narrow what the node may open connections to (self, user:NAME, group:NAME, node:NAME, tranche:NAME); no targets: show", run: func(e *env, _ *flag.FlagSet, a []string) error {
+		if len(a) < 1 || len(a) > 2 {
+			return errors.New("usage: node restrict <node> [<target>,...|none]")
+		}
+		show := func(r store.Reader, n model.Node) {
+			if names := coord.RestrictScopeNames(r, n.RestrictScope); len(names) > 0 {
+				e.printf("%s opens connections only to: %s (and only where its owner's scope and its tranche allow)\n", n.Name, strings.Join(names, ", "))
+			} else {
+				e.printf("%s has no restriction beyond its owner's scope and its tranche\n", n.Name)
+			}
+		}
+		if len(a) == 1 {
+			return e.c.Store.View(func(v *store.View) error {
+				n, err := nodeByName(v, a[0])
+				if err == nil {
+					show(v, n)
+				}
+				return err
+			})
+		}
+		return e.update("node.restrict", func(tx *store.Tx) error {
+			n, err := nodeByName(tx, a[0])
+			if err != nil {
+				return err
+			}
+			n.RestrictScope = ""
+			if a[1] != "none" {
+				if n.RestrictScope, err = coord.RestrictScopeFromNames(tx, strings.Split(a[1], ",")); err != nil {
+					return err
+				}
+			}
+			show(tx, n)
+			return store.Put(tx, db.Nodes, n)
+		})
+	}},
 	"node transfer": {usage: "<node> <username>", run: func(e *env, _ *flag.FlagSet, a []string) error {
 		if err := need(a, 2, "node transfer <node> <username>"); err != nil {
 			return err

@@ -289,11 +289,14 @@ func (s *Snapshot) ownerScope(src, dst *model.Node) PortSet {
 }
 
 func (s *Snapshot) restricted(src, dst *model.Node) bool {
-	if src.RestrictScope == "" {
+	targets := model.RestrictScopeTargets(src.RestrictScope)
+	if targets == nil {
 		return false
 	}
-	for _, t := range strings.Split(src.RestrictScope, ",") {
-		if s.targetMatches(strings.TrimSpace(t), src, dst) {
+	for _, t := range targets {
+		// "*" would be no restriction at all: it is not a restrict_scope
+		// target (model.Node.Validate), and doesn't count as one here.
+		if t != "*" && s.targetMatches(t, src, dst) {
 			return false
 		}
 	}

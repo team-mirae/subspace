@@ -358,8 +358,11 @@ type Node struct {
 	ServiceCerts []IssuedCert `json:"service_certs,omitempty"`
 	RevokedCerts []IssuedCert `json:"revoked_certs,omitempty"`
 	// RestrictScope optionally narrows what the node may reach; it can
-	// never widen the owner's scope. Its format is defined with policy
-	// (milestone 7); an empty value means no extra restriction.
+	// never widen the owner's scope. It lists policy targets by id,
+	// comma-separated (self, user:<id>, group:<id>, node:<id>,
+	// tranche:<id>): the node opens connections only to nodes one of them
+	// matches. Empty means no extra restriction. Set with `hyperspace node
+	// restrict`.
 	RestrictScope string    `json:"restrict_scope,omitempty"`
 	KeyExpiresAt  time.Time `json:"key_expires_at"`
 	LastSeen      time.Time `json:"last_seen,omitzero"`
@@ -444,7 +447,26 @@ func (n *Node) Validate() error {
 	default:
 		return fmt.Errorf("datapath %q: want kernel or userspace", n.Datapath)
 	}
+	for _, ref := range RestrictScopeTargets(n.RestrictScope) {
+		kind, id, ok := strings.Cut(ref, ":")
+		if ref != "self" && (!ok || id == "" || !slices.Contains([]string{"user", "group", "node", "tranche"}, kind)) {
+			return fmt.Errorf("restrict_scope entry %q: want self, user:<id>, group:<id>, node:<id> or tranche:<id>", ref)
+		}
+	}
 	return nil
+}
+
+// RestrictScopeTargets splits a node's restrict_scope into its targets
+// (policy target references, comma-separated); nil for no restriction.
+func RestrictScopeTargets(scope string) []string {
+	if strings.TrimSpace(scope) == "" {
+		return nil
+	}
+	out := strings.Split(scope, ",")
+	for i := range out {
+		out[i] = strings.TrimSpace(out[i])
+	}
+	return out
 }
 
 // PortRange is an inclusive range of ports for one protocol.

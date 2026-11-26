@@ -126,3 +126,44 @@ func hostOnlyCookies(h http.Header) {
 		h.Add("Set-Cookie", v)
 	}
 }
+
+// fromAnotherOrigin reports whether a request that changes state, or opens
+// a WebSocket, was sent by a page of another origin. origin is the route's
+// own ("https://host", with the port when it isn't 443).
+//
+// Routes are same-site with each other and with the coordinator, so
+// SameSite cookies don't keep one route's page from acting on another with
+// the visitor's session (finding #39). Browsers say where a request comes
+// from in Sec-Fetch-Site, and older ones in Origin; a page can set neither.
+// A request with neither header is not from a browser's page (curl, an API
+// client) and passes: it carries only credentials its sender already has.
+func fromAnotherOrigin(r *http.Request, origin string) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		if !wantsWebSocket(r) {
+			return false
+		}
+	}
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-origin", "none": // the route's own page, or the user's own navigation
+		return false
+	case "":
+		o := r.Header.Get("Origin")
+		return o != "" && strings.ToLower(o) != origin
+	}
+	return true
+}
+
+// wantsWebSocket reports whether the request asks for a WebSocket: once
+// open, it is read and written by the page that opened it, whatever its
+// origin, and browsers apply no same-origin rule to it.
+func wantsWebSocket(r *http.Request) bool {
+	for _, v := range r.Header.Values("Upgrade") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "websocket") {
+				return true
+			}
+		}
+	}
+	return false
+}

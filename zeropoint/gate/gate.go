@@ -307,6 +307,14 @@ const (
 	callbackPath  = "/_zp/callback"
 )
 
+// origin is the web origin of a route (or of the gate domain).
+func (g *Gate) origin(host string) string {
+	if g.port == "443" {
+		return "https://" + host
+	}
+	return "https://" + host + ":" + g.port
+}
+
 // hostName validates a Host header and returns the lowercased name. The
 // only port accepted is the gate's own; anything else that isn't a plain DNS
 // name is refused.
@@ -449,6 +457,14 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	if !pathAllowed(rt.Paths, r.URL.Path) || !methodAllowed(rt.Methods, r.Method) {
 		x.strike(false)
 		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	// Where a visitor's session counts, another origin's page may read
+	// (which the browser's same-origin policy governs) but not write or
+	// open a WebSocket, unless the route says it is an API for other
+	// origins. Not a strike: the visitor didn't choose to send it.
+	if rt.Access != "public" && !rt.CrossOrigin && fromAnotherOrigin(r, g.origin(rt.Host)) {
+		http.Error(w, "cross-origin request refused", http.StatusForbidden)
 		return
 	}
 	switch rt.Access {

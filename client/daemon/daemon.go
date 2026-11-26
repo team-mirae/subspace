@@ -287,6 +287,9 @@ type session struct {
 	// renewing is held by the renewal under way (renew); the sync loop
 	// waits for it before each sync.
 	renewing gate
+	// kem keeps the peers' ML-KEM keys, which the coordinator sends once
+	// and names by hash afterwards (takeMap).
+	kem *control.KEMKeys
 
 	mu sync.Mutex
 	// client is the control client for every call to the coordinator, and
@@ -448,6 +451,17 @@ func (s *session) close() {
 	}
 }
 
+// bareSession is a session on dp with what every session starts from: its
+// channels, an empty PSK table, the pinned coordinator key, and the ML-KEM
+// keys kept from the last run. Its parts (the PQ manager, the relays, the
+// sshd, the DNS hook, the control client) are the caller's to add. The
+// daemon's lock is held.
+func (d *Daemon) bareSession(dp datapath.Datapath, static *pqpsk.Static, cancel context.CancelFunc) *session {
+	return &session{d: d, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
+		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1),
+		kem: control.NewKEMKeys(d.st.KEMKeys)}
+}
+
 func (d *Daemon) newSession() (*session, error) {
 	static, err := d.st.Static()
 	if err != nil {
@@ -469,8 +483,7 @@ func (d *Daemon) newSession() (*session, error) {
 		return nil, fmt.Errorf("datapath: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &session{d: d, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
-		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1)}
+	s := d.bareSession(dp, static, cancel)
 	// Under systemd (INVOCATION_ID is set for services), sshd runs as its
 	// own unit, outside this service's sandbox.
 	underSystemd := runtime.GOOS == "linux" && os.Getenv("INVOCATION_ID") != ""
@@ -523,6 +536,12 @@ func (d *Daemon) newSession() (*session, error) {
 // signed it. With its lease over it still gives the address, the mesh
 // ranges and the mesh domain, and the names that must not be looked up
 // anywhere else meanwhile.
+//
+// A stored map may name ML-KEM keys by their hash; the keys are stored
+// beside it. If one is not there (a state file another version wrote, or a
+// damaged one), there is nothing to configure that peer from: the map is
+// applied in its closed form, and the first sync, which then names version
+// 0, is answered with every key.
 func (s *session) applyStored(sm *api.SignedNetMap) {
 	if sm == nil {
 		return
@@ -531,11 +550,17 @@ func (s *session) applyStored(sm *api.SignedNetMap) {
 	if err != nil {
 		return
 	}
-	if !time.Now().Before(m.LeaseExpires) {
+	until := m.LeaseExpires
+	lacking := s.kem.Resolve(m)
+	if len(lacking) > 0 {
+		s.d.log.Warn("the stored network map names ML-KEM keys that are not stored with it; starting without peers until the coordinator sends them", "peers", len(lacking))
+		until = time.Now()
+	}
+	if !time.Now().Before(until) {
 		s.mu.Lock()
 		s.closedNames = meshdns.ShortNames(m)
 		s.mu.Unlock()
-		m = closedMap(m, m.LeaseExpires)
+		m = closedMap(m, until)
 	}
 	s.apply(m)
 }

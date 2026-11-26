@@ -3,9 +3,11 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/team-mirae/subspace/client/control"
 	"github.com/team-mirae/subspace/client/state"
+	"github.com/team-mirae/subspace/core/api"
 )
 
 // week is a node certificate's life.
@@ -33,21 +36,243 @@ func TestSyncFollowsMaps(t *testing.T) {
 		t.Fatalf("status: map v%d, error %q", st.MapVersion, st.Error)
 	}
 	// The map is on disk, for the next start.
-	saved, err := state.Load(d.cfg.StateDir)
-	if err != nil || saved.NetMap == nil {
-		t.Fatalf("no map in the saved state: %v", err)
-	}
-	if m, err := saved.NetMap.Verify(tc.pki.pub); err != nil || m.Version != 2 {
-		t.Fatalf("saved map: %v, %v", m, err)
-	}
+	eventually(t, 5*time.Second, "the map was stored", func() bool {
+		saved, err := state.Load(d.cfg.StateDir)
+		if err != nil || saved.NetMap == nil {
+			return false
+		}
+		m, err := saved.NetMap.Verify(tc.pki.pub)
+		return err == nil && m.Version == 2
+	})
+	eventually(t, 5*time.Second, "the long-poll for the next map is under way", func() bool { return tc.syncCount() == 3 })
 	syncs, _ := tc.calls()
 	if len(syncs) != 3 {
 		t.Fatalf("%d syncs for two maps and the wait for a third, want 3", len(syncs))
 	}
 	for i, want := range []uint64{0, 1, 2} {
-		if c := syncs[i]; c.req.KnownVersion != want || c.serial != serial || c.req.WGPort != 41820 || c.req.PQPort != 41821 || c.req.Datapath != "userspace" {
-			t.Errorf("sync %d: known version %d (want %d), serial %s, request %+v", i+1, c.req.KnownVersion, want, c.serial, c.req)
+		if c := syncs[i]; c.req.KnownVersion != want || c.serial != serial || c.report.WGPort != 41820 || c.report.PQPort != 41821 || c.report.Datapath != "userspace" {
+			t.Errorf("sync %d: known version %d (want %d), serial %s, report %+v", i+1, c.req.KnownVersion, want, c.serial, c.report)
 		}
+	}
+}
+
+// The report goes in full once and by its hash while it is unchanged
+// (finding G5), to a coordinator that says it reads hashes; a change of
+// the report goes in full again.
+func TestSyncReportsByHash(t *testing.T) {
+	tc := newTestCoord(t)
+	tc.hold = 100 * time.Millisecond
+	_, ts, _ := coordSession(t, tc, time.Now().Add(week))
+	tc.setMap(testMap(1))
+	go ts.syncLoop(ts.ctx)
+	eventually(t, 5*time.Second, "five syncs went by", func() bool { return tc.syncCount() >= 5 })
+	syncs, _ := tc.calls()
+	if syncs[0].byHash || len(syncs[0].req.ReportHash) != 0 || syncs[0].req.WGPort != 41820 {
+		t.Fatalf("the first sync didn't carry the report in full: %+v", syncs[0].req)
+	}
+	for i, c := range syncs[1:5] {
+		if !c.byHash || c.req.WGPort != 0 || len(c.req.Endpoints) != 0 || c.report.WGPort != 41820 {
+			t.Errorf("sync %d with an unchanged report: by hash %v, request %+v", i+2, c.byHash, c.req)
+		}
+		if !api.HasCap(c.req.Caps, api.SyncCapKEMHash) || !api.HasCap(c.req.Caps, api.SyncCapReportHash) {
+			t.Errorf("sync %d lists capabilities %v, want the key hash and the report hash", i+2, c.req.Caps)
+		}
+	}
+	// The managed sshd comes up: the report is another, and goes in full.
+	ts.ssh.mu.Lock()
+	ts.ssh.port = 41822
+	ts.ssh.mu.Unlock()
+	poke(ts.resync)
+	eventually(t, 5*time.Second, "the changed report arrived in full", func() bool {
+		syncs, _ := tc.calls()
+		last := syncs[len(syncs)-1]
+		return last.req.SSHPort == 41822 && !last.byHash
+	})
+	n := tc.syncCount()
+	eventually(t, 5*time.Second, "and by its hash after that", func() bool {
+		syncs, _ := tc.calls()
+		return len(syncs) > n && syncs[len(syncs)-1].byHash && syncs[len(syncs)-1].report.SSHPort == 41822
+	})
+
+	// A coordinator from before v0.5.8 lists no capabilities, and would
+	// take a bare hash for an empty report: it gets the report every time.
+	old := newTestCoord(t)
+	old.caps, old.hold = false, 50*time.Millisecond
+	_, ts2, _ := coordSession(t, old, time.Now().Add(week))
+	old.setMap(testMap(1))
+	go ts2.syncLoop(ts2.ctx)
+	eventually(t, 5*time.Second, "four syncs went by", func() bool { return old.syncCount() >= 4 })
+	syncs, _ = old.calls()
+	for i, c := range syncs {
+		if len(c.req.ReportHash) != 0 || c.req.WGPort != 41820 {
+			t.Fatalf("sync %d to a coordinator that lists no capabilities: %+v, want the report in full", i+1, c.req)
+		}
+	}
+}
+
+// Peers' ML-KEM keys arrive once and are named by their hash afterwards.
+// The node completes each map from the keys it keeps, stores them beside
+// the map, and asks for the keys when a map names one it doesn't hold,
+// without applying or storing that map.
+func TestSyncKEMKeysByHash(t *testing.T) {
+	tc := newTestCoord(t)
+	d, ts, _ := coordSession(t, tc, time.Now().Add(week))
+	db, web, extra := testPeer(t, "db", "10.96.0.9"), testPeer(t, "web", "10.96.0.10"), testPeer(t, "new", "10.96.0.11")
+	// A coordinator that names extra's key by hash although it never sent
+	// it (it lost track, or the node lost its keys).
+	tc.sent = func(call syncCall, m *api.NetMap) *api.NetMap {
+		if call.req.NeedKEM {
+			return m
+		}
+		for i := range m.Peers {
+			if p := &m.Peers[i]; p.NodeID == "new" && len(p.MLKEMStatic) != 0 {
+				p.MLKEMHash, p.MLKEMStatic = api.KEMHash(p.MLKEMStatic), nil
+			}
+		}
+		return m
+	}
+	keysOf := func() map[string][]byte {
+		ts.mu.Lock()
+		defer ts.mu.Unlock()
+		out := map[string][]byte{}
+		for _, p := range ts.netmap.Peers {
+			out[p.NodeID] = p.MLKEMStatic
+		}
+		return out
+	}
+	tc.setMap(testMap(1, db, web))
+	go ts.syncLoop(ts.ctx)
+	eventually(t, 5*time.Second, "the first map was applied", func() bool { return len(ts.dp.peerKeys()) == 2 })
+
+	// The next map names both keys by hash: completed from the keys kept.
+	web2 := web
+	web2.Endpoints = []netip.AddrPort{netip.MustParseAddrPort("203.0.113.7:41820")}
+	tc.setMap(testMap(2, db, web2))
+	// storedMap is the map in the state file (nil: none, or not signed by
+	// the coordinator).
+	storedMap := func() (*api.NetMap, *state.State) {
+		saved, err := state.Load(d.cfg.StateDir)
+		if err != nil || saved.NetMap == nil {
+			return nil, saved
+		}
+		m, _ := saved.NetMap.Verify(tc.pki.pub)
+		return m, saved
+	}
+	eventually(t, 5*time.Second, "the second map was applied and stored", func() bool {
+		m, _ := storedMap()
+		return d.Status().MapVersion == 2 && m != nil && m.Version == 2
+	})
+	if k := keysOf(); !bytes.Equal(k["db"], db.MLKEMStatic) || !bytes.Equal(k["web"], web.MLKEMStatic) {
+		t.Fatal("a map that names keys by hash was applied without the keys this node keeps for them")
+	}
+	m, saved := storedMap()
+	if len(m.Peers[0].MLKEMStatic) != 0 || len(m.Peers[0].MLKEMHash) == 0 {
+		t.Fatalf("the stored map is not the signed one, which names keys by hash (peer 1: key of %d bytes, hash of %d)", len(m.Peers[0].MLKEMStatic), len(m.Peers[0].MLKEMHash))
+	}
+	if !bytes.Equal(saved.KEMKeys["db"], db.MLKEMStatic) || !bytes.Equal(saved.KEMKeys["web"], web.MLKEMStatic) || len(saved.KEMKeys) != 2 {
+		t.Fatalf("the keys stored beside the map: %d of them, want db's and web's", len(saved.KEMKeys))
+	}
+
+	// A map that names a key this node was never sent.
+	tc.setMap(testMap(3, db, extra))
+	eventually(t, 5*time.Second, "the map was applied and stored after the keys were asked for", func() bool {
+		m, _ := storedMap()
+		return d.Status().MapVersion == 3 && m != nil && m.Version == 3
+	})
+	syncs, _ := tc.calls()
+	var asked []api.SyncRequest
+	for _, c := range syncs {
+		if c.req.NeedKEM {
+			asked = append(asked, c.req)
+		}
+	}
+	if len(asked) != 1 || asked[0].KnownVersion != 2 {
+		t.Fatalf("after a map with a key it doesn't hold, the node asked for the keys %d times (%+v); want once, naming version 2 as held", len(asked), asked)
+	}
+	if k := keysOf(); !bytes.Equal(k["new"], extra.MLKEMStatic) || !bytes.Equal(k["db"], db.MLKEMStatic) {
+		t.Fatal("the map applied after asking for the keys lacks them")
+	}
+	_, saved = storedMap()
+	if _, gone := saved.KEMKeys["web"]; gone || !bytes.Equal(saved.KEMKeys["new"], extra.MLKEMStatic) {
+		t.Fatalf("the keys stored after the peers changed: %d of them, want db's and new's", len(saved.KEMKeys))
+	}
+	if st := d.Status(); st.Error != "" {
+		t.Fatalf("status error %q", st.Error)
+	}
+
+	// The next start, from a stored map that names its keys by hash: it is
+	// completed from the keys stored beside it.
+	stored := testMap(4, db, extra)
+	for i := range stored.Peers {
+		p := &stored.Peers[i]
+		p.MLKEMHash, p.MLKEMStatic = api.KEMHash(p.MLKEMStatic), nil
+	}
+	d2, err := New(Config{StateDir: d.cfg.StateDir, Log: d.log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts2 := newTestSession(t, d2) // with the keys of the saved state: db's and new's
+	ts2.applyStored(tc.pki.sign(stored))
+	if n := len(ts2.dp.peerKeys()); n != 2 {
+		t.Fatalf("%d peers from the stored map and keys, want 2", n)
+	}
+	ts2.mu.Lock()
+	for _, p := range ts2.netmap.Peers {
+		if len(p.MLKEMStatic) == 0 {
+			t.Errorf("peer %s of the stored map has no ML-KEM key", p.NodeID)
+		}
+	}
+	ts2.mu.Unlock()
+	if req := ts2.syncRequest(false); req.KnownVersion != 4 {
+		t.Fatalf("after a start from the stored map, the sync names version %d, want 4", req.KnownVersion)
+	}
+
+	// Without one of the keys (a state file from elsewhere): no peers from
+	// it, the node's address kept, and the sync starts from version 0.
+	d3, err := New(Config{StateDir: d.cfg.StateDir, Log: d.log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d3.st.KEMKeys = map[string][]byte{"db": db.MLKEMStatic}
+	ts3 := newTestSession(t, d3)
+	ts3.applyStored(tc.pki.sign(stored))
+	if n := len(ts3.dp.peerKeys()); n != 0 {
+		t.Fatalf("%d peers from a stored map whose keys are not all stored", n)
+	}
+	ts3.dp.mu.Lock()
+	addr := ts3.dp.addr
+	ts3.dp.mu.Unlock()
+	if req := ts3.syncRequest(false); req.KnownVersion != 0 || addr != testAddr {
+		t.Fatalf("with keys missing at the start: the sync names version %d (want 0), address %v (want %v)", req.KnownVersion, addr, testAddr)
+	}
+}
+
+// A coordinator that keeps sending maps without the keys, also when asked
+// for them, is not asked in a loop, and its map is never applied.
+func TestSyncKEMKeysNeverSent(t *testing.T) {
+	tc := newTestCoord(t)
+	d, ts, _ := coordSession(t, tc, time.Now().Add(week))
+	tc.sent = func(_ syncCall, m *api.NetMap) *api.NetMap {
+		for i := range m.Peers {
+			p := &m.Peers[i]
+			if len(p.MLKEMStatic) != 0 {
+				p.MLKEMHash, p.MLKEMStatic = api.KEMHash(p.MLKEMStatic), nil
+			}
+		}
+		return m
+	}
+	tc.setMap(testMap(1, testPeer(t, "db", "10.96.0.9")))
+	go ts.syncLoop(ts.ctx)
+	eventually(t, 5*time.Second, "the status says the keys are missing", func() bool { return strings.Contains(d.Status().Error, "ML-KEM") })
+	time.Sleep(300 * time.Millisecond)
+	if n := tc.syncCount(); n > 10 {
+		t.Fatalf("%d syncs in a third of a second against a coordinator that never sends the keys", n)
+	}
+	if n := len(ts.dp.peerKeys()); n != 0 {
+		t.Fatalf("%d peers configured from a map without their ML-KEM keys", n)
+	}
+	if saved, _ := state.Load(d.cfg.StateDir); saved != nil && saved.NetMap != nil {
+		t.Fatal("a map without its keys was stored")
 	}
 }
 

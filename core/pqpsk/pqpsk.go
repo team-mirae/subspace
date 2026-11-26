@@ -36,6 +36,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
+	"sync"
 
 	"github.com/team-mirae/subspace/core/crypto/chacha20poly1305"
 	"github.com/team-mirae/subspace/core/wireguard"
@@ -101,14 +102,19 @@ func (s *Static) Seed() []byte { return s.dk.Bytes() }
 // Public returns the static encapsulation key the coordinator publishes.
 func (s *Static) Public() []byte { return s.dk.EncapsulationKey().Bytes() }
 
-// Pending is an initiator's in-flight exchange.
+// Pending is an initiator's in-flight exchange. Finish2 and Wipe may be
+// called from different goroutines: a timer that gives up on the exchange
+// wipes it while a reader may be finishing it with a response that just
+// arrived.
 type Pending struct {
 	SessionID [sidSize]byte
 	peerWG    wireguard.PublicKey
 	peerSPK   []byte
-	esk       *mlkem.DecapsulationKey768
-	ssR       []byte
 	init      []byte
+
+	mu  sync.Mutex // guards the secrets below
+	esk *mlkem.DecapsulationKey768
+	ssR []byte
 }
 
 // Confirmed is an exchange after Resp2 (initiator) or Init2
@@ -163,11 +169,17 @@ func ConfSession(msg []byte) ([sidSize]byte, bool) {
 // PeerWG returns the responder this exchange is with.
 func (p *Pending) PeerWG() wireguard.PublicKey { return p.peerWG }
 
-// Wipe drops secret state.
+// Wipe drops secret state: the exchange can no longer be finished. It waits
+// for a Finish2 that is running on p.
 func (p *Pending) Wipe() {
-	if p.ssR != nil {
-		clear(p.ssR)
-	}
+	p.mu.Lock()
+	p.wipe()
+	p.mu.Unlock()
+}
+
+// wipe is Wipe with p.mu held.
+func (p *Pending) wipe() {
+	clear(p.ssR)
 	p.esk = nil
 }
 
@@ -321,8 +333,16 @@ func (s *Static) Finish2(p *Pending, resp []byte) (*Confirmed, error) {
 	if !ok {
 		return nil, ErrMalformed
 	}
-	if sid != p.SessionID || p.esk == nil {
+	if sid != p.SessionID {
 		return nil, ErrSession
+	}
+	// The whole check runs with the pending state locked: Wipe, from the
+	// goroutine that times exchanges out, used to clear esk and ssR while
+	// they were being read here (findings #126).
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.esk == nil {
+		return nil, ErrSession // wiped, or already finished
 	}
 	ctE := resp[1+sidSize : 1+sidSize+ctSize]
 	ctI := resp[1+sidSize+ctSize : 1+sidSize+2*ctSize]
@@ -342,6 +362,6 @@ func (s *Static) Finish2(p *Pending, resp []byte) (*Confirmed, error) {
 		clear(psk[:])
 		return nil, ErrDecrypt
 	}
-	p.Wipe()
+	p.wipe()
 	return &Confirmed{SessionID: sid, Peer: p.peerWG, PSK: psk, initConf: initConf, ack: ack}, nil
 }

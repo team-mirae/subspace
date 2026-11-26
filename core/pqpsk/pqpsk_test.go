@@ -4,6 +4,7 @@ package pqpsk
 
 import (
 	"bytes"
+	"sync"
 	"testing"
 
 	"github.com/team-mirae/subspace/core/wireguard"
@@ -120,8 +121,8 @@ func TestAuthentication(t *testing.T) {
 	for _, i := range []int{0, 20, 1200, RespSize - 1} {
 		bad := bytes.Clone(resp)
 		bad[i] ^= 1
-		p2 := *pend
-		if _, err := a.Finish2(&p2, bad); err == nil {
+		// (A refused response leaves the pending state as it was.)
+		if _, err := a.Finish2(pend, bad); err == nil {
 			t.Fatalf("tampered resp byte %d accepted", i)
 		}
 	}
@@ -196,5 +197,34 @@ func TestV2Confirmation(t *testing.T) {
 	}
 	if _, ok := SessionOf(v1); ok {
 		t.Fatal("SessionOf read a v1 Resp")
+	}
+}
+
+// Findings #126: the goroutine that times an exchange out wipes its pending
+// state while a reader may be finishing it. Both now lock the state; the
+// race detector reported the wipe before.
+func TestFinishWhileWiping(t *testing.T) {
+	a, b := node(t), node(t)
+	for range 20 {
+		init, pend, err := a.Initiate2(b.WG, b.Public())
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _, err := b.Respond2(init, lookupOf(a))
+		if err != nil {
+			t.Fatal(err)
+		}
+		forged := bytes.Clone(resp)
+		forged[len(forged)-1] ^= 1
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() { defer wg.Done(); a.Finish2(pend, forged) }()
+		go func() { defer wg.Done(); a.Finish2(pend, resp) }()
+		go func() { defer wg.Done(); pend.Wipe() }()
+		wg.Wait()
+		// Wiped, or finished once: either way it can't be finished again.
+		if _, err := a.Finish2(pend, resp); err != ErrSession {
+			t.Fatalf("an exchange was finished after its state was wiped: %v", err)
+		}
 	}
 }

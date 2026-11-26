@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"syscall"
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/pqpsk"
@@ -52,6 +53,14 @@ type State struct {
 	CoordinatorKey []byte   `json:"coordinator_key,omitempty"`
 
 	NetMap *api.SignedNetMap `json:"netmap,omitempty"`
+
+	// KEMKeys caches peers' static ML-KEM public keys by node id (v0.5.8).
+	// A node's key never changes, so a coordinator that knows this client
+	// holds one sends only its hash (api.SyncCapKEMHash, api.Peer.MLKEMHash)
+	// and the map is completed from here. It is a cache: a missing or
+	// mismatching entry is asked for again (api.SyncRequest.NeedKEM), and
+	// state files from before v0.5.8 simply have none.
+	KEMKeys map[string][]byte `json:"kem_keys,omitempty"`
 
 	path string
 }
@@ -107,9 +116,15 @@ func (s *State) Reset() error {
 	return s.newKeys()
 }
 
-// Save writes the state atomically with mode 0600.
+// Save writes the state atomically with mode 0600, and durably: the new
+// contents reach the disk before the rename, and the rename before Save
+// returns. The file holds the node's keys and is rewritten on every map, so
+// a crash or power loss between a plain write and rename could leave it
+// empty (the identity gone, the node must re-enroll) or leave the old one
+// after a certificate renewal (finding #113).
 func (s *State) Save() error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(s, "", " ")
@@ -117,10 +132,52 @@ func (s *State) Save() error {
 		return err
 	}
 	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	// A leftover from a crash goes first: O_EXCL then gives a new file with
+	// mode 0600 whatever the old one was.
+	os.Remove(tmp)
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	_, err = f.Write(b)
+	if err == nil {
+		err = syncFile(f)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = rename(tmp, s.path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return syncDir(dir)
+}
+
+// syncFile and rename are what Save calls (tests record their order).
+var (
+	syncFile = (*os.File).Sync
+	rename   = os.Rename
+)
+
+// syncDir makes a rename inside dir durable. A file system that can't sync
+// a directory (EINVAL, ENOTSUP) has nothing more to offer; that is not an
+// error.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = syncFile(d)
+	if cerr := d.Close(); err == nil {
+		err = cerr
+	}
+	if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) {
+		return nil
+	}
+	return err
 }
 
 // WGKey returns the WireGuard private key.

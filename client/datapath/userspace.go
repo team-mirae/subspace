@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/team-mirae/subspace/client/filter"
@@ -25,9 +24,7 @@ type userspace struct {
 	flows  string // Options.FlowFile
 	os     osNet
 	log    *slog.Logger
-
-	mu     sync.Mutex
-	routes map[netip.Prefix]bool
+	routes routes
 }
 
 // flowFileMaxAge is how old a saved flow table may be to be taken over: a
@@ -41,6 +38,38 @@ type osNet interface {
 	addRoute(ifname string, p netip.Prefix) error
 	up(ifname string) error
 	close(ifname string)
+	// guardErr says why the address set last is not shielded from the
+	// machine's other interfaces (Guarded); nil when it is.
+	guardErr() error
+}
+
+// filteredTUN is the TUN as the device reads it: without the packets this
+// node may not send. The filter used to see what this node sends only to
+// record it (the device ignores its packet hook's verdict on the way out),
+// so a server here kept streaming to a peer whose connection the rules had
+// cut, while the kernel datapath drops both directions (finding #61). Such
+// a packet is now dropped where it is read, before the device has it.
+type filteredTUN struct {
+	tun.Device
+	filter *filter.Filter
+}
+
+func (t filteredTUN) Read(p []byte) (int, error) {
+	for {
+		n, err := t.Device.Read(p)
+		if err != nil || t.filter.OutboundAllowed(p[:n]) {
+			return n, err
+		}
+	}
+}
+
+// filterHook is the device's packet hook: the filter judges what a peer
+// sends before it reaches the OS. What this node sends was judged, and
+// recorded for its replies, when it was read from the TUN (filteredTUN).
+func filterHook(f *filter.Filter) wgdev.Filter {
+	return func(_ wireguard.PublicKey, pkt []byte, inbound bool) bool {
+		return !inbound || f.Inbound(pkt)
+	}
 }
 
 func newUserspace(o Options, osn osNet) (*userspace, error) {
@@ -48,6 +77,12 @@ func newUserspace(o Options, osn osNet) (*userspace, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newUserspaceOn(o, osn, t)
+}
+
+// newUserspaceOn builds the userspace datapath on an open TUN, which it
+// closes if it fails.
+func newUserspaceOn(o Options, osn osNet, t tun.Device) (*userspace, error) {
 	f := filter.New()
 	if o.FlowFile != "" {
 		if b, err := os.ReadFile(o.FlowFile); err == nil {
@@ -56,13 +91,6 @@ func newUserspace(o Options, osn osNet) (*userspace, error) {
 				o.Log.Info("carried over the filter's connections from the previous run", "flows", n)
 			}
 		}
-	}
-	hook := func(_ wireguard.PublicKey, pkt []byte, inbound bool) bool {
-		if inbound {
-			return f.Inbound(pkt)
-		}
-		f.Outbound(pkt)
-		return true
 	}
 	udp, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.IPv6Unspecified(), o.Port)))
 	if err != nil {
@@ -73,13 +101,17 @@ func newUserspace(o Options, osn osNet) (*userspace, error) {
 	if o.WrapConn != nil {
 		conn = o.WrapConn(udp)
 	}
-	dev, err := wgdev.NewWithConn(o.Private, conn, t, hook, o.Log)
+	newDevice := o.NewDevice
+	if newDevice == nil {
+		newDevice = wgdev.NewWithConn
+	}
+	dev, err := newDevice(o.Private, conn, filteredTUN{t, f}, filterHook(f), o.Log)
 	if err != nil {
 		conn.Close()
 		t.Close()
 		return nil, err
 	}
-	u := &userspace{dev: dev, tun: t, filter: f, flows: o.FlowFile, os: osn, log: o.Log, routes: map[netip.Prefix]bool{}}
+	u := &userspace{dev: dev, tun: t, filter: f, flows: o.FlowFile, os: osn, log: o.Log}
 	if err := osn.up(t.Name()); err != nil {
 		u.Close()
 		return nil, err
@@ -101,6 +133,10 @@ func (u *userspace) SetAddress(ip netip.Addr) error {
 	return nil
 }
 
+// GuardErr: the filter sees only what comes through the TUN, so keeping the
+// address off the other interfaces is the OS's part (osNet).
+func (u *userspace) GuardErr() error { return u.os.guardErr() }
+
 func (u *userspace) SetEndpoint(peer wireguard.PublicKey, ep netip.AddrPort) error {
 	u.dev.SetEndpoint(peer, ep)
 	return nil
@@ -114,16 +150,16 @@ func (u *userspace) SetPeers(peers []Peer) error {
 		want = append(want, p.AllowedIPs...)
 	}
 	u.dev.SetPeers(cfgs)
-	return u.SetMeshRanges(want)
+	return u.routes.add(u.os, u.tun.Name(), peerRoutes, want)
 }
 
 // SetMeshRanges adds routes to the TUN; the device drops what it has no
 // peer for.
 func (u *userspace) SetMeshRanges(ranges []netip.Prefix) error {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	return addRoutes(u.os, u.tun.Name(), u.routes, ranges)
+	return u.routes.add(u.os, u.tun.Name(), rangeRoutes, ranges)
 }
+
+func (u *userspace) FailedRoutes() []*RouteError { return u.routes.failures() }
 
 func (u *userspace) SetPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) error {
 	u.dev.SetPSK(peer, psk, rekey)

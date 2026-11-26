@@ -76,20 +76,28 @@ type client struct {
 
 func (c *client) post(path string, in any) map[string]any {
 	b, _ := json.Marshal(in)
-	req, _ := http.NewRequest("POST", c.origin+path, bytes.NewReader(b))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", c.origin)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		die("%s: %v", path, err)
+	for try := 0; ; try++ {
+		req, _ := http.NewRequest("POST", c.origin+path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", c.origin)
+		resp, err := c.http.Do(req)
+		if err != nil {
+			die("%s: %v", path, err)
+		}
+		var out map[string]any
+		json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		// The server limits what one user or address may ask; a test that
+		// approves many devices in a row waits like anyone else.
+		if resp.StatusCode == http.StatusTooManyRequests && try < 90 {
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		if resp.StatusCode != 200 {
+			die("%s: HTTP %d: %v", path, resp.StatusCode, out["error"])
+		}
+		return out
 	}
-	defer resp.Body.Close()
-	var out map[string]any
-	json.NewDecoder(resp.Body).Decode(&out)
-	if resp.StatusCode != 200 {
-		die("%s: HTTP %d: %v", path, resp.StatusCode, out["error"])
-	}
-	return out
 }
 
 // enrollStart starts a device-code enrollment as a node would and prints

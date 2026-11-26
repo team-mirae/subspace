@@ -133,6 +133,31 @@ func TestSSHCertBindingUnknownTarget(t *testing.T) {
 	}
 }
 
+// A login is a POSIX login name (finding #89): the certificate principal is
+// login@fqdn, and a login that carried an '@' or a space of its own could
+// be read as another login on another host. Policies refuse such ssh_as
+// entries, and so does the issuing call, whatever the stored policy says.
+func TestSSHLoginNames(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	w.enroll("vps", "cloud")
+	rule := policy.Rule{From: "user:" + w.alice.ID, To: "tranche:" + w.cloud.ID, Ports: []model.PortRange{{Proto: "tcp", From: 22, To: 22}}}
+	for _, login := range []string{"alice@mac.core.subspace.teammirae.dev", "alice root", "al\nice", "-oProxyCommand=x"} {
+		rule.SSHAs = []string{"alice", login}
+		err := w.c.Store.Update(host, "policy.set", func(tx *store.Tx) error {
+			return store.Put(tx, db.Policies, db.PolicyRow{ID: db.PolicyID, Policy: policy.Policy{Rules: []policy.Rule{rule}}})
+		})
+		if err == nil || !strings.Contains(err.Error(), "login name") {
+			t.Fatalf("policy with ssh_as %q: %v", login, err)
+		}
+		pub, _, _ := ed25519.GenerateKey(rand.Reader)
+		line, _ := sshcert.MarshalAuthorizedKey(pub, "test")
+		if code := post(t, mac.client, w.srv.URL+api.PathSSHCert, api.SSHCertRequest{Target: "vps", Principal: login, PublicKey: line}, nil); code != 400 {
+			t.Fatalf("certificate request for login %q: %d, want 400", login, code)
+		}
+	}
+}
+
 func hasExt(c *sshcert.Certificate, name string) bool { _, ok := c.Extensions[name]; return ok }
 
 // Host certificate responses name the FQDN the node's sshd must bind

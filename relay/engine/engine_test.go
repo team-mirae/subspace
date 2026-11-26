@@ -34,7 +34,7 @@ type testCA struct {
 	pool      *x509.CertPool
 }
 
-func newKey(t *testing.T) *ecdsa.PrivateKey {
+func newKey(t testing.TB) *ecdsa.PrivateKey {
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +42,7 @@ func newKey(t *testing.T) *ecdsa.PrivateKey {
 	return k
 }
 
-func newCA(t *testing.T) *testCA {
+func newCA(t testing.TB) *testCA {
 	now := time.Now()
 	rk := newKey(t)
 	rt := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test root"},
@@ -68,14 +68,18 @@ func newCA(t *testing.T) *testCA {
 }
 
 // issue mints a node certificate; subject nil means a node identity for
-// nodeID, eku nil means client+server auth.
-func (ca *testCA) issue(t *testing.T, nodeID string, subject *pkix.Name, eku []x509.ExtKeyUsage) tls.Certificate {
-	k := newKey(t)
+// nodeID in tranche t1, eku nil means client+server auth.
+func (ca *testCA) issue(t testing.TB, nodeID string, subject *pkix.Name, eku []x509.ExtKeyUsage) tls.Certificate {
 	fqdn := nodeID + ".test"
 	sub := api.NodeIdentity{NodeID: nodeID, OwnerID: "u1", TrancheID: "t1"}.Subject(fqdn)
 	if subject != nil {
 		sub = *subject
 	}
+	return ca.issueFor(t, fqdn, sub, eku)
+}
+
+func (ca *testCA) issueFor(t testing.TB, fqdn string, sub pkix.Name, eku []x509.ExtKeyUsage) tls.Certificate {
+	k := newKey(t)
 	if eku == nil {
 		eku = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}
 	}
@@ -108,7 +112,7 @@ var t0 = time.Date(2026, 11, 20, 5, 0, 0, 0, time.UTC)
 // ---- harness ----
 
 type harness struct {
-	t         *testing.T
+	t         testing.TB
 	ca        *testCA
 	clk       *clock
 	ticketKey ed25519.PrivateKey
@@ -127,7 +131,7 @@ type hopt struct {
 	rate  float64 // per-node egress rate (0: the default)
 }
 
-func newHarness(t *testing.T, o hopt) *harness {
+func newHarness(t testing.TB, o hopt) *harness {
 	ca := newCA(t)
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	h := &harness{t: t, ca: ca, clk: &clock{t: t0}, ticketKey: priv, saved: make(chan state.Usage, 100)}
@@ -168,6 +172,15 @@ type node struct {
 
 // testKey is any session key, for frame lengths.
 var testKey = make([]byte, 32)
+
+// framed adds the stream framing.
+func framed(b []byte) []byte {
+	out, err := relayproto.AppendStream(nil, b)
+	if err != nil {
+		panic(err)
+	}
+	return out
+}
 
 // parseDeliver parses a UDP Deliver to n: MAC'd with n's session key,
 // counter fresh.
@@ -218,20 +231,20 @@ func signTickets(key ed25519.PrivateKey, src string, srcKey [32]byte, expires ti
 	return api.SignedTickets{Payload: b, Sig: ed25519.Sign(key, b)}
 }
 
-// dial connects with cert and sends a registration.
-func (h *harness) dial(cert tls.Certificate, st api.SignedTickets) (*tls.Conn, api.RelayRegistered, error) {
+// dial connects with cert and sends a registration listing caps.
+func (h *harness) dial(cert tls.Certificate, st api.SignedTickets, caps ...string) (*tls.Conn, api.RelayRegistered, error) {
 	c, err := tls.Dial("tcp", h.tlsAddr, &tls.Config{RootCAs: h.ca.pool, ServerName: "relay-node.test",
 		Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
 	if err != nil {
 		return nil, api.RelayRegistered{}, err
 	}
 	h.t.Cleanup(func() { c.Close() })
-	b, _ := json.Marshal(api.RelayRegister{Tickets: st})
-	if _, err := c.Write(relayproto.AppendStream(nil, b)); err != nil {
+	b, _ := json.Marshal(api.RelayRegister{Tickets: st, Caps: caps})
+	if _, err := c.Write(framed(b)); err != nil {
 		return nil, api.RelayRegistered{}, err
 	}
 	c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	f, err := readFrame(c, maxRegisterFrame)
+	f, err := readFrame(c, maxRegisterFrame, nil)
 	if err != nil {
 		return nil, api.RelayRegistered{}, err
 	}
@@ -291,7 +304,7 @@ func (h *harness) waitFor(what string, cond func(*state.Status) bool) {
 	h.t.Fatalf("timed out waiting for %s", what)
 }
 
-func readUDP(t *testing.T, c *net.UDPConn) []byte {
+func readUDP(t testing.TB, c *net.UDPConn) []byte {
 	t.Helper()
 	b := make([]byte, 2048)
 	c.SetReadDeadline(time.Now().Add(3 * time.Second))
@@ -302,7 +315,7 @@ func readUDP(t *testing.T, c *net.UDPConn) []byte {
 	return b[:n]
 }
 
-func noUDP(t *testing.T, c *net.UDPConn) {
+func noUDP(t testing.TB, c *net.UDPConn) {
 	t.Helper()
 	b := make([]byte, 2048)
 	c.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
@@ -311,17 +324,17 @@ func noUDP(t *testing.T, c *net.UDPConn) {
 	}
 }
 
-func readStream(t *testing.T, c *tls.Conn) []byte {
+func readStream(t testing.TB, c *tls.Conn) []byte {
 	t.Helper()
 	c.SetReadDeadline(time.Now().Add(3 * time.Second))
-	f, err := readFrame(c, relayproto.MaxStreamFrame)
+	f, err := readFrame(c, relayproto.MaxStreamFrame, nil)
 	if err != nil {
 		t.Fatalf("reading stream: %v", err)
 	}
 	return f
 }
 
-func expectStatus(t *testing.T, b, key []byte, code byte, dst [32]byte) time.Time {
+func expectStatus(t testing.TB, b, key []byte, code byte, dst [32]byte) time.Time {
 	t.Helper()
 	_, got, d, resume, err := relayproto.ParseStatus(b, key)
 	if err != nil {
@@ -486,7 +499,7 @@ func TestForwardFallsBackToTLS(t *testing.T) {
 		}
 		return false
 	})
-	b.conn.Write(relayproto.AppendStream(nil, relayproto.Data([16]byte{}, nil, 0, a.key, relayproto.ChannelPQ, []byte("pq"))))
+	b.conn.Write(framed(relayproto.Data([16]byte{}, nil, 0, a.key, relayproto.ChannelPQ, []byte("pq"))))
 	if src, ch, p, _ := a.parseDeliver(readUDP(t, a.udp)); src != b.key || ch != relayproto.ChannelPQ || string(p) != "pq" {
 		t.Fatalf("stream→udp: %q", p)
 	}
@@ -509,7 +522,7 @@ func TestDeniedAndNotRegistered(t *testing.T) {
 	expectStatus(t, readUDP(t, a.udp), a.mac, relayproto.StatusNotRegistered, ghost)
 
 	// Over the TLS stream the status comes back on the stream.
-	a.conn.Write(relayproto.AppendStream(nil, relayproto.Data([16]byte{}, nil, 0, c.key, relayproto.ChannelWG, []byte("x"))))
+	a.conn.Write(framed(relayproto.Data([16]byte{}, nil, 0, c.key, relayproto.ChannelWG, []byte("x"))))
 	expectStatus(t, readStream(t, a.conn), nil, relayproto.StatusDenied, c.key)
 
 	// Disabled relay: data denied, echo still answered.
@@ -591,7 +604,7 @@ func TestBadSession(t *testing.T) {
 	old := *a
 	h.register(a, b.key)
 	old.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := readFrame(old.conn, relayproto.MaxStreamFrame); err == nil {
+	if _, err := readFrame(old.conn, relayproto.MaxStreamFrame, nil); err == nil {
 		t.Fatal("superseded connection still open")
 	}
 	h.sendUDP(a, old.data(b.key, relayproto.ChannelWG, []byte("x")))
@@ -736,7 +749,7 @@ func TestDenylistDropsLiveRegistration(t *testing.T) {
 	h.bind(a)
 	h.r.Apply(api.RelaySyncResponse{TicketKey: h.ticketKey.Public().(ed25519.PublicKey), Enabled: true, Denylist: [][]byte{a.key[:]}})
 	a.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := readFrame(a.conn, relayproto.MaxStreamFrame); err == nil {
+	if _, err := readFrame(a.conn, relayproto.MaxStreamFrame, nil); err == nil {
 		t.Fatal("denylisted node's connection still open")
 	}
 	var s state.Status
@@ -827,7 +840,7 @@ func TestCapZeroRefusesEverything(t *testing.T) {
 	h.bind(a)
 	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, []byte("x")))
 	expectStatus(t, readUDP(t, a.udp), a.mac, relayproto.StatusLimitReached, b.key)
-	a.conn.Write(relayproto.AppendStream(nil, relayproto.Data([16]byte{}, nil, 0, b.key, relayproto.ChannelWG, []byte("x"))))
+	a.conn.Write(framed(relayproto.Data([16]byte{}, nil, 0, b.key, relayproto.ChannelWG, []byte("x"))))
 	expectStatus(t, readStream(t, a.conn), nil, relayproto.StatusLimitReached, b.key)
 	if h.egress() != 0 {
 		t.Fatal("egress with cap 0")

@@ -47,6 +47,16 @@ var (
 	// they expire (node delete removes the node record, and with it the
 	// only other record of them).
 	RetiredCerts *store.Table[RetiredCertRow]
+	// Tombstones keep the WireGuard keys of deleted nodes denylisted at
+	// relays until the tickets those nodes were last issued have expired.
+	Tombstones *store.Table[TombstoneRow]
+	// Renewals holds, per node, the certificate its last renewal issued
+	// until the node is seen using it, so a renewal asked again gets the
+	// same certificate.
+	Renewals *store.Table[RenewalRow]
+	// Restores holds the one row that says the store was restored from a
+	// backup, and when.
+	Restores *store.Table[RestoreRow]
 	// DNSRecords are operator-defined DNS names (hyperspace dns): mesh
 	// names and overrides of outside names.
 	DNSRecords *store.Table[model.DNSRecord]
@@ -145,6 +155,63 @@ type RetiredCertRow struct {
 	NodeID    string    `json:"node_id"`
 	NodeName  string    `json:"node_name"`
 	RetiredAt time.Time `json:"retired_at"`
+}
+
+// TombstoneRow is what is kept of a deleted node for relays: its WireGuard
+// key, denylisted until Until. A deleted node is in no snapshot, so nothing
+// else names its key, and the tickets it was last issued are good at every
+// relay for up to a map lease after the deletion (finding #50). Rows are
+// pruned once Until has passed.
+type TombstoneRow struct {
+	NodeID      string    `json:"node_id"`
+	NodeName    string    `json:"node_name"`
+	WGPublicKey []byte    `json:"wg_pubkey"`
+	DeletedAt   time.Time `json:"deleted_at"`
+	Until       time.Time `json:"until"`
+}
+
+// RenewalRow is a node's last certificate renewal: the chain that was
+// issued, kept until the node renews again (or the chain expires). Its
+// answer may not have reached the node, or a request with the certificate
+// from before may still be on its way: a node that asks again with the
+// certificate it asked with before gets this chain, not a refusal and not
+// another certificate (finding #93: the answer could be lost on the way,
+// and the node was then locked out for good).
+type RenewalRow struct {
+	NodeID   string    `json:"node_id"`
+	From     string    `json:"from"`   // serial (hex) of the certificate the renewal was asked with
+	Serial   string    `json:"serial"` // serial of the certificate issued
+	Chain    [][]byte  `json:"chain"`  // DER: node certificate, intermediate
+	NotAfter time.Time `json:"not_after"`
+	At       time.Time `json:"at"`
+}
+
+// RestoreRow says that the store was restored from a backup (hyperspace
+// restore), and when. Nodes that renewed their certificate after the
+// backup was taken hold one the restored store has never heard of: for a
+// while after At such a certificate is adopted when its node renews with
+// it (finding #93).
+type RestoreRow struct {
+	ID  string    `json:"id"` // always RestoreID
+	At  time.Time `json:"at"`
+	Seq uint64    `json:"seq"` // the backup's store sequence
+}
+
+// RestoreID is the id of the single restore row.
+const RestoreID = "restore"
+
+// MarkRestored records that the store was just restored from a backup at
+// store sequence seq. hyperspace restore calls it.
+func MarkRestored(s *store.Store, actor store.Actor, seq uint64) error {
+	return s.Update(actor, "restore", func(tx *store.Tx) error {
+		return store.Put(tx, Restores, RestoreRow{ID: RestoreID, At: tx.Now(), Seq: seq})
+	})
+}
+
+// RestoredAt returns when the store was last restored from a backup.
+func RestoredAt(r store.Reader) (time.Time, bool) {
+	row, ok := store.Get(r, Restores, RestoreID)
+	return row.At, ok
 }
 
 // SSHLogRow records one SSH certificate issuance (spec §7 "Audit").
@@ -266,10 +333,15 @@ func init() {
 		Check: checkUser,
 	})
 
+	// Credentials, sessions and registration links feed no network map and
+	// no relay or gate configuration: they are Unwatched, so a sign-in or a
+	// renamed key doesn't make every waiting node rebuild its map (findings
+	// #43, #104). Every table is classified in TestEveryTableIsClassified.
 	Credentials = store.Define(s, &store.Table[model.Credential]{
-		Name:     "credential",
-		ID:       func(c *model.Credential) string { return c.ID },
-		Validate: (*model.Credential).Validate,
+		Name:      "credential",
+		Unwatched: true,
+		ID:        func(c *model.Credential) string { return c.ID },
+		Validate:  (*model.Credential).Validate,
 		Unique: []store.Unique[model.Credential]{{
 			Name: "rp_id+credential_id",
 			Key: func(c *model.Credential) (string, bool) {
@@ -295,9 +367,10 @@ func init() {
 	})
 
 	Sessions = store.Define(s, &store.Table[model.Session]{
-		Name:     "session",
-		ID:       func(x *model.Session) string { return x.ID },
-		Validate: (*model.Session).Validate,
+		Name:      "session",
+		Unwatched: true,
+		ID:        func(x *model.Session) string { return x.ID },
+		Validate:  (*model.Session).Validate,
 		Refs: []store.Ref[model.Session]{
 			{Name: "user", Table: "user", IDs: func(x *model.Session) []string { return one(x.UserID) }},
 			{Name: "credential", Table: "credential", IDs: func(x *model.Session) []string { return one(x.CredentialID) }},
@@ -360,8 +433,9 @@ func init() {
 	})
 
 	RegLinks = store.Define(s, &store.Table[RegistrationLink]{
-		Name: "reglink",
-		ID:   func(l *RegistrationLink) string { return l.ID },
+		Name:      "reglink",
+		Unwatched: true,
+		ID:        func(l *RegistrationLink) string { return l.ID },
 		Validate: func(l *RegistrationLink) error {
 			if len(l.ID) != 64 || !l.ExpiresAt.After(l.CreatedAt) {
 				return errors.New("registration link needs a token hash and a future expiry")
@@ -477,13 +551,60 @@ func init() {
 
 	// Usage reports outlive nothing important; no foreign keys, so deleting
 	// a relay's node never trips over them (node delete removes them too).
+	// Unwatched: a report is shown by relay list and feeds no map.
 	RelayUsage = store.Define(s, &store.Table[RelayUsageRow]{
-		Name: "relayusage",
-		ID:   func(u *RelayUsageRow) string { return u.NodeID },
+		Name:      "relayusage",
+		Unwatched: true,
+		ID:        func(u *RelayUsageRow) string { return u.NodeID },
 	})
 	RetiredCerts = store.Define(s, &store.Table[RetiredCertRow]{
 		Name: "retiredcerts",
 		ID:   func(r *RetiredCertRow) string { return r.Serial },
+	})
+
+	// No foreign keys: the node is gone.
+	Tombstones = store.Define(s, &store.Table[TombstoneRow]{
+		Name: "tombstone",
+		ID:   func(r *TombstoneRow) string { return r.NodeID },
+		Validate: func(r *TombstoneRow) error {
+			if len(r.WGPublicKey) != 32 || !r.Until.After(r.DeletedAt) {
+				return errors.New("a tombstone needs the node's WireGuard key and an end after its start")
+			}
+			return nil
+		},
+	})
+
+	// No foreign key to the node: deleting a node must not trip over a
+	// renewal it never collected (node delete removes the row too).
+	Renewals = store.Define(s, &store.Table[RenewalRow]{
+		Name: "renewal",
+		// Read only when a node renews: no map, relay or gate configuration
+		// depends on it (the node row, written with it, is what they read).
+		Unwatched: true,
+		ID:        func(r *RenewalRow) string { return r.NodeID },
+		Validate: func(r *RenewalRow) error {
+			if r.From == "" || r.Serial == "" || len(r.Chain) == 0 {
+				return errors.New("a renewal needs both serials and the chain")
+			}
+			return nil
+		},
+		// The chain is public, but audit rows stay small.
+		Redact: func(r *RenewalRow) any {
+			return map[string]any{"node_id": r.NodeID, "from": r.From, "serial": r.Serial, "not_after": r.NotAfter}
+		},
+	})
+	Restores = store.Define(s, &store.Table[RestoreRow]{
+		Name: "restore",
+		// Read only when a node renews with a certificate the store doesn't
+		// know.
+		Unwatched: true,
+		ID:        func(r *RestoreRow) string { return r.ID },
+		Validate: func(r *RestoreRow) error {
+			if r.ID != RestoreID || r.At.IsZero() {
+				return fmt.Errorf("the restore row has id %q and a time", RestoreID)
+			}
+			return nil
+		},
 	})
 
 	DNSRecords = store.Define(s, &store.Table[model.DNSRecord]{
@@ -728,6 +849,15 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 	if ownerChanged && !slices.Contains(owner.EnrollTranches, new.TrancheID) {
 		return fmt.Errorf("user %q may not own nodes in tranche %q", owner.Username, t.Name)
 	}
+	if ownerChanged {
+		// Every node is in the map of each of its owner's other nodes, and
+		// every member may enroll: without a bound one member could grow the
+		// store and every map without limit.
+		owned := store.Filter(r, Nodes, func(n *model.Node) bool { return n.OwnerUserID == new.OwnerUserID })
+		if len(owned) > model.MaxNodesPerUser {
+			return fmt.Errorf("user %q already owns %d nodes, the most one user may; delete one first", owner.Username, model.MaxNodesPerUser)
+		}
+	}
 	if old == nil {
 		return nil
 	}
@@ -748,14 +878,29 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 			return errors.New("nodes can't move into or out of the relay tranche; enroll relays there fresh")
 		case t.Gate:
 			return errors.New("nodes can't be moved into a gate tranche; enroll zeropoint hosts there fresh")
+		case ot.Gate:
+			// Routes are the only way out of gate, for the node too: its
+			// routes would keep granting it their targets from wherever it
+			// went (finding #55).
+			return errors.New("nodes can't be moved out of a gate tranche; delete the node and enroll it fresh")
 		case t.Level <= ot.Level:
 			// Promotion is never done in place: old keys may be compromised.
 			return fmt.Errorf("moving %q from %q to %q is not a demotion; re-enroll with fresh keys instead",
 				new.Name, ot.Name, t.Name)
 		}
+		// The routes that publish the node were checked against the tranche
+		// it was in; they must hold in the one it moves to.
+		for _, rt := range store.List(r, Routes) {
+			if rt.TargetNodeID == new.ID && !routableTranche(t) {
+				return fmt.Errorf("route %q publishes %q, and tranche %q is not routable: delete the route first", rt.Host, new.Name, t.Name)
+			}
+		}
 	}
 	return nil
 }
+
+// routableTranche reports whether routes may target nodes in t (spec §3e).
+func routableTranche(t model.Tranche) bool { return t.Routable && t.Level != 0 && !t.Gate && !t.Relay }
 
 func checkPinhole(r store.Reader, old, new *model.Pinhole) error {
 	if old == nil || !old.ExpiresAt.Equal(new.ExpiresAt) {
@@ -820,7 +965,7 @@ func checkRoute(r store.Reader, old, new *model.Route) error {
 	if !ok {
 		return nil
 	}
-	if !tt.Routable || tt.Level == 0 || tt.Gate {
+	if !routableTranche(tt) {
 		return fmt.Errorf("route target %q is in tranche %q, which is not routable", target.Name, tt.Name)
 	}
 	return nil

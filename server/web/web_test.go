@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/db"
@@ -217,7 +218,30 @@ func TestCSRFAndLimits(t *testing.T) {
 // signUp registers admin's first key through a link and signs in with it.
 func (h *harness) signUp(k *webauthntest.Key, nickname string) {
 	h.t.Helper()
-	link, _, err := h.a.NewRegistrationLink(store.Actor{Host: "test"}, "admin", 0)
+	h.signUpAs("admin", k, nickname)
+}
+
+// another returns the same server seen from another browser (its own
+// cookies), signed in as a new user with key k.
+func (h *harness) another(username string, k *webauthntest.Key) *harness {
+	h.t.Helper()
+	if err := h.a.Store.Update(store.Actor{Host: "test"}, "user.add", func(tx *store.Tx) error {
+		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: username, Status: model.UserActive, Roles: []string{model.RoleMember}, CreatedAt: tx.Now()})
+	}); err != nil {
+		h.t.Fatal(err)
+	}
+	o := *h
+	jar, _ := cookiejar.New(nil)
+	c := *h.client
+	c.Jar = jar
+	o.client = &c
+	o.signUpAs(username, k, "")
+	return &o
+}
+
+func (h *harness) signUpAs(username string, k *webauthntest.Key, nickname string) {
+	h.t.Helper()
+	link, _, err := h.a.NewRegistrationLink(store.Actor{Host: "test"}, username, 0)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -232,12 +256,14 @@ func (h *harness) signUp(k *webauthntest.Key, nickname string) {
 	}, nil); resp.StatusCode != 200 {
 		h.t.Fatalf("register: %d %v", resp.StatusCode, out)
 	}
-	h.signIn(k)
+	h.signInAs(username, k)
 }
 
-func (h *harness) signIn(k *webauthntest.Key) {
+func (h *harness) signIn(k *webauthntest.Key) { h.t.Helper(); h.signInAs("admin", k) }
+
+func (h *harness) signInAs(username string, k *webauthntest.Key) {
 	h.t.Helper()
-	_, out := h.post("/api/login/begin", map[string]string{"username": "admin"}, nil)
+	_, out := h.post("/api/login/begin", map[string]string{"username": username}, nil)
 	cd, ad, sig := k.Get(unb64(out["publicKey"].(map[string]any)["challenge"].(string)))
 	if resp, out := h.post("/api/login/finish", map[string]any{
 		"ceremony": out["ceremony"],

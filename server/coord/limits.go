@@ -4,6 +4,7 @@ package coord
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -48,7 +49,7 @@ var limitSpecs = [numLimits]struct {
 	limitServiceCert: {5 * time.Minute, 10},  // per service, weekly
 	limitSSHCert:     {2 * time.Second, 30},  // interactive logins and scripts
 	limitEnrollStart: {time.Minute, 10},      // per client address
-	limitSyncMap:     {3 * time.Second, 30},  // network maps sent to one node; paced, never refused
+	limitSyncMap:     {3 * time.Second, 30},  // network maps built for one node; paced, never refused
 	// Changes to what a node reports about itself (endpoints, ports,
 	// observations): each one re-sends every node's map. Past the burst a
 	// change is held back until the node's next sync, never refused.
@@ -59,7 +60,7 @@ var limitSpecs = [numLimits]struct {
 	// that behaves stays far below this. Refused, unlike the map pacing: each
 	// request costs a decode of the store before it can wait.
 	limitSync:        {2 * time.Second, 100},
-	limitGateConfig:  {5 * time.Second, 20}, // zeropoint refreshes every 30 s
+	limitGateConfig:  {5 * time.Second, 20}, // zeropoint long-polls; before v0.5.8 it asked every 30 s
 	limitRelease:     {time.Minute, 10},     // subspace update, by hand or from a timer
 	limitReleaseFile: {30 * time.Minute, 6}, // one binary per update; each range request counts
 }
@@ -106,6 +107,16 @@ type sentMap struct {
 	version uint64
 	digest  [sha256.Size]byte
 	lease   time.Time
+	sentAt  time.Time
+	// resent: this was the same map again, for a node that said it didn't
+	// hold the one it had been sent.
+	resent bool
+	// peers are the node ids of the map's peers: a node that holds this
+	// map holds their ML-KEM keys.
+	peers map[string]struct{}
+	// hashed: the map named keys by hash. Only a client that reads hashes
+	// holds such a map.
+	hashed bool
 }
 
 func (s *sentMaps) get(nodeID string) (sentMap, bool) {
@@ -124,14 +135,31 @@ func (s *sentMaps) put(nodeID string, sm sentMap) {
 	s.m[nodeID] = sm
 }
 
-// mapDigest hashes what a map tells its node: everything but the version,
-// the issue and lease times, and the relay tickets (the peer set again,
-// under those times).
-func mapDigest(m *api.NetMap) [sha256.Size]byte {
+// mapDigest hashes what a map tells its node: everything but the version
+// and the issue and lease times, with the relay tickets as they will say
+// (plan) in place of the signed ones (the peer set again, under those
+// times).
+func mapDigest(m *api.NetMap, plan *ticketPlan) [sha256.Size]byte {
 	c := *m
-	c.Version, c.Issued, c.LeaseExpires, c.Tickets = 0, time.Time{}, time.Time{}, nil
+	c.Version, c.Issued, c.LeaseExpires, c.Tickets, c.RelayTickets = 0, time.Time{}, time.Time{}, nil, nil
 	b, _ := json.Marshal(&c)
-	return sha256.Sum256(b)
+	h := sha256.New()
+	h.Write(b)
+	if plan != nil {
+		list := func(dsts [][]byte) {
+			binary.Write(h, binary.BigEndian, uint32(len(dsts)))
+			for _, k := range dsts {
+				h.Write(k)
+			}
+		}
+		list(plan.dsts)
+		for _, rb := range plan.relays {
+			h.Write([]byte(rb.nodeID))
+			h.Write([]byte{0})
+			list(rb.dsts)
+		}
+	}
+	return [sha256.Size]byte(h.Sum(nil))
 }
 
 func (s *syncSlots) leave(nodeID string, slot *syncSlot) {

@@ -32,6 +32,13 @@ const (
 	// MaxItems bounds the number of elements a single array or map may
 	// declare; the input length bounds the rest.
 	MaxItems = 1 << 16
+	// prealloc bounds what an array or map reserves for the count it
+	// declares, before any of its items is read. The count is the sender's
+	// word: reserving all of it let a 48 KiB input (16 nested arrays, each
+	// claiming everything that was left) make the decoder allocate over
+	// 13 MB before it failed, in a request anyone may send (finding #68).
+	// Past this, a container grows as its items actually arrive.
+	prealloc = 16
 )
 
 // Tag is a tagged data item.
@@ -156,7 +163,7 @@ func (d *decoder) item(depth int) (any, error) {
 		if arg > MaxItems || arg > uint64(len(d.b)-d.off) {
 			return nil, d.errf("array of %d items is too large", arg)
 		}
-		a := make([]any, 0, arg)
+		a := make([]any, 0, min(arg, prealloc))
 		for i := uint64(0); i < arg; i++ {
 			v, err := d.item(depth + 1)
 			if err != nil {
@@ -169,7 +176,7 @@ func (d *decoder) item(depth int) (any, error) {
 		if arg > MaxItems || arg*2 > uint64(len(d.b)-d.off) {
 			return nil, d.errf("map of %d pairs is too large", arg)
 		}
-		m := make(map[any]any, arg)
+		m := make(map[any]any, min(arg, prealloc))
 		for i := uint64(0); i < arg; i++ {
 			k, err := d.item(depth + 1)
 			if err != nil {

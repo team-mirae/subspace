@@ -18,6 +18,7 @@ func (f *fakeHook) Upstreams() []netip.AddrPort                  { return nil }
 func (f *fakeHook) Recover() error                               { return nil }
 func (f *fakeHook) Remove() error                                { return nil }
 func (f *fakeHook) Intact() bool                                 { return true }
+func (f *fakeHook) Changes() <-chan struct{}                     { return nil }
 
 func TestCheckedRejectsUnsafeDomains(t *testing.T) {
 	f := &fakeHook{}

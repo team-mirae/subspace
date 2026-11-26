@@ -28,7 +28,7 @@ type testCA struct {
 	pool *x509.CertPool
 }
 
-func newTestCA(t *testing.T) *testCA {
+func newTestCA(t testing.TB) *testCA {
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test root"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true,
@@ -43,7 +43,7 @@ func newTestCA(t *testing.T) *testCA {
 	return &testCA{cert: c, key: key, pool: pool}
 }
 
-func (ca *testCA) leaf(t *testing.T, name string) *tls.Certificate {
+func (ca *testCA) leaf(t testing.TB, name string) *tls.Certificate {
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name},
 		DNSNames: []string{name}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
@@ -107,7 +107,8 @@ func (f *fakeRelay) serve(c net.Conn) {
 	}
 	b, _ := json.Marshal(api.RelayRegistered{Session: make([]byte, relayproto.SessionLen), Key: make([]byte, 32),
 		Expires: time.Now().Add(time.Hour)})
-	c.Write(relayproto.AppendStream(nil, b))
+	b, _ = relayproto.AppendStream(nil, b)
+	c.Write(b)
 	if stall != nil {
 		<-stall
 		c.Close()

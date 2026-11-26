@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -254,7 +255,7 @@ var commands = map[string]command{
 				return err
 			}
 			e.printf("deleted %s\n", n.Name)
-			if err := coord.RetireNodeCerts(tx, n); err != nil {
+			if err := coord.RetireNode(tx, n); err != nil {
 				return err
 			}
 			if _, ok := store.Get(tx, db.Relays, n.ID); ok {
@@ -279,7 +280,54 @@ var commands = map[string]command{
 			if err != nil {
 				return err
 			}
+			if n.Name != a[1] {
+				// Its certificates name the old FQDN, which the next node
+				// may take at once: revoke them now, not when the node gets
+				// round to renewing (finding #49).
+				n.RetireCerts(tx.Now(), tx.Now().Add(ca.LeafLifetime))
+			}
 			n.Name = a[1]
+			e.printf("%s is now %s; it renews its certificate automatically\n", a[0], a[1])
+			return store.Put(tx, db.Nodes, n)
+		})
+	}},
+	"node reauthorize": {
+		usage: "<node> [-days N]   let the node's keys expire N days from now (default and most: its tranche's key lifetime)",
+		flags: func(fs *flag.FlagSet) { fs.Int("days", 0, "") },
+		run:   cmdNodeReauthorize,
+	},
+	"node restrict": {usage: "<node> [<target>,...|none]   narrow what the node may open connections to (self, user:NAME, group:NAME, node:NAME, tranche:NAME); no targets: show", run: func(e *env, _ *flag.FlagSet, a []string) error {
+		if len(a) < 1 || len(a) > 2 {
+			return errors.New("usage: node restrict <node> [<target>,...|none]")
+		}
+		show := func(r store.Reader, n model.Node) {
+			if names := coord.RestrictScopeNames(r, n.RestrictScope); len(names) > 0 {
+				e.printf("%s opens connections only to: %s (and only where its owner's scope and its tranche allow)\n", n.Name, strings.Join(names, ", "))
+			} else {
+				e.printf("%s has no restriction beyond its owner's scope and its tranche\n", n.Name)
+			}
+		}
+		if len(a) == 1 {
+			return e.c.Store.View(func(v *store.View) error {
+				n, err := nodeByName(v, a[0])
+				if err == nil {
+					show(v, n)
+				}
+				return err
+			})
+		}
+		return e.update("node.restrict", func(tx *store.Tx) error {
+			n, err := nodeByName(tx, a[0])
+			if err != nil {
+				return err
+			}
+			n.RestrictScope = ""
+			if a[1] != "none" {
+				if n.RestrictScope, err = coord.RestrictScopeFromNames(tx, strings.Split(a[1], ",")); err != nil {
+					return err
+				}
+			}
+			show(tx, n)
 			return store.Put(tx, db.Nodes, n)
 		})
 	}},
@@ -541,12 +589,14 @@ var commands = map[string]command{
 		return nil
 	}},
 	"route add": {
-		usage: "<label> -to NODE:PORT [-https] -access public|user|mesh [-users a,b] [-groups g] -paths /p,/q [-methods GET,POST] [-body-limit 1048576] [-rate 10/s] [-jail 20/10m] [-review 180d] [-gate-node NODE]",
+		usage: "<label> -to NODE:PORT [-https] -access public|user|mesh [-users a,b] [-groups g] -paths /p,/q [-methods GET,POST] [-body-limit 1048576] [-rate 10/s] [-jail 20/10m] [-cross-origin] [-compress] [-review 180d] [-gate-node NODE]",
 		flags: func(fs *flag.FlagSet) {
 			for _, f := range []string{"to", "access", "users", "groups", "paths", "methods", "rate", "jail", "gate-node"} {
 				fs.String(f, "", "")
 			}
 			fs.Bool("https", false, "")
+			fs.Bool("cross-origin", false, "")
+			fs.Bool("compress", false, "")
 			fs.Int64("body-limit", 1<<20, "")
 			fs.String("review", "180d", "")
 		},
@@ -579,11 +629,13 @@ var commands = map[string]command{
 				if err != nil {
 					return err
 				}
+				flagOn := func(n string) bool { return fs.Lookup(n).Value.(flag.Getter).Get().(bool) }
 				rt := model.Route{ID: db.NewID(), Host: a[0], TargetNodeID: target.ID, TargetPort: uint16(port), UpstreamScheme: "http",
-					Access: get("access"), Paths: split(get("paths")), Methods: split(get("methods")),
+					Access: get("access"), Paths: split(get("paths")), Methods: split(strings.ToUpper(get("methods"))),
 					BodyLimit: fs.Lookup("body-limit").Value.(flag.Getter).Get().(int64), Rate: get("rate"), Jail: get("jail"),
+					CrossOrigin: flagOn("cross-origin"), Compress: flagOn("compress"),
 					ReviewAt: tx.Now().Add(review), CreatedBy: creator, CreatedAt: tx.Now(), Status: model.RouteActive}
-				if fs.Lookup("https").Value.(flag.Getter).Get().(bool) {
+				if flagOn("https") {
 					rt.UpstreamScheme = "https"
 				}
 				for _, un := range split(get("users")) {
@@ -632,13 +684,29 @@ var commands = map[string]command{
 		e.c.Store.View(func(v *store.View) error {
 			for _, r := range store.List(v, db.Routes) {
 				t, _ := store.Get(v, db.Nodes, r.TargetNodeID)
-				rows = append(rows, []string{r.Host + "." + e.c.Deploy.GateDomain, fmt.Sprintf("%s:%d", t.Name, r.TargetPort), r.Access, strings.Join(r.Paths, ","), r.Status, r.ReviewAt.Format(time.DateOnly)})
+				status := r.Status
+				if r.Status == model.RouteActive && r.CheckRules() != nil {
+					status = "not served (rules; see status)"
+				}
+				rows = append(rows, []string{r.Host + "." + e.c.Deploy.GateDomain, fmt.Sprintf("%s:%d", t.Name, r.TargetPort), r.Access, strings.Join(r.Paths, ","), routeRules(r), status, r.ReviewAt.Format(time.DateOnly)})
 			}
 			return nil
 		})
-		e.table("ROUTE\tTARGET\tACCESS\tPATHS\tSTATUS\tREVIEW BY", rows)
+		e.table("ROUTE\tTARGET\tACCESS\tPATHS\tRULES\tSTATUS\tREVIEW BY", rows)
 		return nil
 	}},
+	"route edit": {
+		usage: "<label> [-paths /p,/q] [-methods GET,POST] [-body-limit N] [-rate 10/s] [-jail 20/10m] [-cross-origin=true|false] [-compress=true|false]   change the rules given; \"\" for a default",
+		flags: func(fs *flag.FlagSet) {
+			for _, f := range []string{"paths", "methods", "rate", "jail"} {
+				fs.String(f, "", "")
+			}
+			fs.Bool("cross-origin", false, "")
+			fs.Bool("compress", false, "")
+			fs.Int64("body-limit", 1<<20, "")
+		},
+		run: cmdRouteEdit,
+	},
 	"route disable": {usage: "<label>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "disable") }},
 	"route enable":  {usage: "<label>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "enable") }},
 	"route renew":   {usage: "<label>   push the review date 180 days out (a fresh decision)", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "renew") }},
@@ -682,25 +750,39 @@ var commands = map[string]command{
 		return nil
 	}},
 	"backup": {
-		usage: "[-dir DIR]   encrypted snapshot (KEK-sealed; the KEK itself is never included)",
-		flags: func(fs *flag.FlagSet) { fs.String("dir", "", "") },
+		usage: "[-dir DIR] [-keep N]   encrypted snapshot (KEK-sealed; the KEK itself is never included); keeps the newest N backups in DIR (default 30, 0: all)",
+		flags: func(fs *flag.FlagSet) { fs.String("dir", "", ""); fs.Int("keep", defaultBackupsKept, "") },
 		run: func(e *env, fs *flag.FlagSet, _ []string) error {
 			dir := fs.Lookup("dir").Value.String()
 			if dir == "" {
 				dir = e.c.BackupDir
 			}
-			data, seq, err := e.c.Store.Backup()
+			keep, err := strconv.Atoi(fs.Lookup("keep").Value.String())
+			if err != nil || keep < 0 {
+				return errors.New("-keep takes a number of backups, 0 for all")
+			}
+			data, info, err := e.c.Store.Backup()
 			if err != nil {
 				return err
 			}
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return err
 			}
-			name := filepath.Join(dir, fmt.Sprintf("hyperspace-%s-seq%d.ssbk", e.c.Now().UTC().Format("20060102T150405Z"), seq))
-			if err := os.WriteFile(name, e.c.KEK.SealBackup(data), 0o600); err != nil {
+			// Named after the snapshot inside (its time and sequence), which
+			// the file also carries sealed: restore -newer-than compares them.
+			name := filepath.Join(dir, fmt.Sprintf("hyperspace-%s-seq%d.ssbk", info.Time.UTC().Format("20060102T150405Z"), info.Seq))
+			if err := os.WriteFile(name, e.c.KEK.SealBackup(data, info.Seq, info.Time), 0o600); err != nil {
 				return err
 			}
 			e.printf("%s\n", name)
+			// Each backup is a new file of up to 64 MiB of journal plus the
+			// state; kept forever, they fill the volume the store commits to
+			// (finding #123). The upload hook has its own copy of each.
+			if removed, err := pruneBackups(dir, keep); err != nil {
+				e.printf("could not remove older backups: %v\n", err)
+			} else if removed > 0 {
+				e.printf("removed %d older backups (keeping the newest %d)\n", removed, keep)
+			}
 			return nil
 		},
 	},
@@ -712,6 +794,39 @@ var commands = map[string]command{
 		e.printf("rotated: %v\n", r)
 		return nil
 	}},
+}
+
+// defaultBackupsKept is how many local backups `hyperspace backup` leaves
+// in its directory: a month of the daily ones.
+const defaultBackupsKept = 30
+
+// pruneBackups removes all but the newest keep backup files in dir (0
+// keeps all) and reports how many it removed. Only files named as the
+// backup command names them are touched; the names carry the snapshot's UTC
+// time, so the newest sort last.
+func pruneBackups(dir string, keep int) (int, error) {
+	if keep <= 0 {
+		return 0, nil
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	var names []string
+	for _, ent := range ents {
+		if n := ent.Name(); ent.Type().IsRegular() && strings.HasPrefix(n, "hyperspace-") && strings.HasSuffix(n, ".ssbk") {
+			names = append(names, n)
+		}
+	}
+	slices.Sort(names)
+	removed := 0
+	for len(names) > keep {
+		if err := os.Remove(filepath.Join(dir, names[0])); err != nil {
+			return removed, err
+		}
+		names, removed = names[1:], removed+1
+	}
+	return removed, nil
 }
 
 func registerLink(e *env, username string, ttl time.Duration, adminOnly bool) error {
@@ -744,6 +859,13 @@ func setUserStatus(e *env, a []string, status string) error {
 			return err
 		}
 		u.Status = status
+		if status == model.UserSuspended {
+			// Their sessions and unused registration links end here, for
+			// good: resuming the user must not revive them (finding #67).
+			if err := auth.EndUserAccess(tx, u.ID); err != nil {
+				return err
+			}
+		}
 		return store.Put(tx, db.Users, u)
 	})
 }
@@ -787,7 +909,13 @@ func parseDays(s string) (time.Duration, error) {
 
 func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {
 	st := e.c.Auth.SunsetStatus()
+	for _, p := range e.c.Health() {
+		e.printf("UNHEALTHY: %s\n", p)
+	}
 	e.printf("store seq %d\n", e.c.Store.Seq())
+	if h := e.c.Store.Health(); !h.OK() {
+		e.printf("  STORE %s\n", h)
+	}
 	e.printf("classical-auth sunset: last day %s UTC (cutoff %s)", st.Sunset, st.Cutoff.Format(time.RFC3339))
 	if st.Defaulted {
 		e.printf(" [default]")
@@ -817,6 +945,24 @@ func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {
 			if r.Status == model.RouteActive && r.ReviewAt.Sub(now) < 30*24*time.Hour {
 				e.printf("route %s review due %s\n", r.Host, r.ReviewAt.Format("2006-01-02"))
 			}
+			if err := r.CheckRules(); r.Status == model.RouteActive && err != nil {
+				e.printf("route %s is NOT SERVED: %v (correct it with: hyperspace route edit %s ...)\n", r.Host, err, r.Host)
+			}
+		}
+		// Node keys about to expire, relays included: at the instant the
+		// node is out of the mesh (a relay out of every map) until it is
+		// re-authorized.
+		for _, n := range store.List(v, db.Nodes) {
+			note := keyExpiry(n.KeyExpiresAt, now)
+			if note == "" || n.Status != model.NodeActive {
+				continue
+			}
+			t, _ := store.Get(v, db.Tranches, n.TrancheID)
+			if note == "EXPIRED" {
+				e.printf("node %s (%s): keys EXPIRED on %s; it is out of the mesh until: hyperspace node reauthorize %s\n", n.Name, t.Name, n.KeyExpiresAt.Format("2006-01-02"), n.Name)
+			} else {
+				e.printf("node %s (%s): keys expire %s, %s: hyperspace node reauthorize %s\n", n.Name, t.Name, n.KeyExpiresAt.Format("2006-01-02"), note, n.Name)
+			}
 		}
 		e.printf("%d users, %d tranches, %d nodes\n", len(store.List(v, db.Users)), len(store.List(v, db.Tranches)), len(store.List(v, db.Nodes)))
 		return nil
@@ -824,9 +970,68 @@ func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {
 	return nil
 }
 
+// cmdNodeReauthorize extends a node's key expiry. Keys expire 90 or 180
+// days after enrollment, and until this command nothing could move the
+// date: at the instant, the node dropped out of the mesh and could only be
+// deleted and enrolled again (finding #94).
+func cmdNodeReauthorize(e *env, fs *flag.FlagSet, a []string) error {
+	if err := need(a, 1, "node reauthorize <node> [-days N]"); err != nil {
+		return err
+	}
+	days := fs.Lookup("days").Value.(flag.Getter).Get().(int)
+	return e.update("node.reauthorize", func(tx *store.Tx) error {
+		n, err := nodeByName(tx, a[0])
+		if err != nil {
+			return err
+		}
+		t, _ := store.Get(tx, db.Tranches, n.TrancheID)
+		most := coord.KeyLifetime(t)
+		life := most
+		if days != 0 {
+			if life = time.Duration(days) * 24 * time.Hour; days < 0 || life > most {
+				return fmt.Errorf("-days must be 1 to %d for a node in tranche %s", int(most/(24*time.Hour)), t.Name)
+			}
+		}
+		was := n.KeyExpiresAt
+		n.KeyExpiresAt = tx.Now().Add(life)
+		e.printf("%s: keys now expire %s (was %s)\n", n.Name, n.KeyExpiresAt.Format("2006-01-02"), was.Format("2006-01-02"))
+		if n.Status != model.NodeActive {
+			e.printf("  note: the node is %s\n", n.Status)
+		}
+		// A node whose keys had expired couldn't renew its certificate
+		// either. Within the grace it comes back by itself; past it, only
+		// a new enrollment brings it back.
+		if end := n.CertNotAfter; !end.IsZero() && tx.Now().After(end.Add(model.RenewGrace)) {
+			e.printf("  note: its certificate expired on %s, more than %d days ago: it can't renew any more; delete the node and enroll it again\n",
+				end.Format("2006-01-02"), int(model.RenewGrace/(24*time.Hour)))
+		} else if !end.IsZero() && tx.Now().After(end) {
+			e.printf("  its certificate expired on %s; it renews by itself when it next reaches the coordinator\n", end.Format("2006-01-02"))
+		}
+		return store.Put(tx, db.Nodes, n)
+	})
+}
+
+// keyExpiry describes how close a node's key expiry is: "" while it is
+// more than 30 days away, then a note that gets louder at 7 days and at 1.
+func keyExpiry(exp, now time.Time) string {
+	left := exp.Sub(now)
+	switch {
+	case left <= 0:
+		return "EXPIRED"
+	case left <= 24*time.Hour:
+		return fmt.Sprintf("%d hours left!!", int(left/time.Hour))
+	case left <= 7*24*time.Hour:
+		return fmt.Sprintf("%d days left!", int(left/(24*time.Hour)))
+	case left <= 30*24*time.Hour:
+		return fmt.Sprintf("%d days left", int(left/(24*time.Hour)))
+	}
+	return ""
+}
+
 func cmdNodeList(e *env, _ *flag.FlagSet, _ []string) error {
 	seen := e.c.LastSeen()
 	nat := e.c.NAT()
+	clients := e.c.ClientVersions()
 	now := e.c.Now()
 	var rows [][]string
 	e.c.Store.View(func(v *store.View) error {
@@ -843,19 +1048,116 @@ func cmdNodeList(e *env, _ *flag.FlagSet, _ []string) error {
 			if n.MeshIP4.IsValid() {
 				addr = n.MeshIP4.String()
 			}
+			// What the node's client last said it is (relays say nothing;
+			// "-" also for a node not heard from since the server started).
+			client := clients[n.ID]
+			if client == "" {
+				client = "-"
+			}
 			if ni := nat[n.ID]; ni.NAT != "" {
 				natType = ni.NAT
 			}
 			if t.Relay {
 				lastSeen = relaySeen[n.ID].LastSeen
 			}
-			rows = append(rows, []string{n.Name, t.Name, addr, u.Username, n.Status, n.OS + "/" + n.Arch, natType, ago(lastSeen, now), n.KeyExpiresAt.Format("2006-01-02"),
+			expires := n.KeyExpiresAt.Format("2006-01-02")
+			if note := keyExpiry(n.KeyExpiresAt, now); note != "" {
+				expires += " (" + note + ")"
+			}
+			rows = append(rows, []string{n.Name, t.Name, addr, u.Username, n.Status, n.OS + "/" + n.Arch, client, natType, ago(lastSeen, now), expires,
 				keys.of(n.EnrollCredentialID), last})
 		}
 		return nil
 	})
-	e.table("NODE\tTRANCHE\tADDRESS\tOWNER\tSTATUS\tOS\tNAT\tLAST SEEN\tKEYS EXPIRE\tENROLLED WITH\tLAST KEY", rows)
+	e.table("NODE\tTRANCHE\tADDRESS\tOWNER\tSTATUS\tOS\tCLIENT\tNAT\tLAST SEEN\tKEYS EXPIRE\tENROLLED WITH\tLAST KEY", rows)
 	return nil
+}
+
+// routeRules summarizes a route's rules for route list.
+func routeRules(r model.Route) string {
+	var out []string
+	if len(r.Methods) > 0 {
+		out = append(out, strings.Join(r.Methods, "+"))
+	}
+	if r.Rate != "" {
+		out = append(out, "rate "+r.Rate)
+	}
+	if r.Jail != "" {
+		out = append(out, "jail "+r.Jail)
+	}
+	if r.CrossOrigin {
+		out = append(out, "cross-origin")
+	}
+	if r.Compress {
+		out = append(out, "compress")
+	}
+	if len(out) == 0 {
+		return "-"
+	}
+	return strings.Join(out, " ")
+}
+
+func routeByLabel(r store.Reader, label string) (model.Route, error) {
+	for _, rt := range store.List(r, db.Routes) {
+		if rt.Host == label {
+			return rt, nil
+		}
+	}
+	return model.Route{}, fmt.Errorf("no route %q", label)
+}
+
+// cmdRouteEdit changes the rules given on the command line and leaves the
+// others as they are.
+func cmdRouteEdit(e *env, fs *flag.FlagSet, a []string) error {
+	if err := need(a, 1, "route edit <label> [-paths ...] [-methods ...] [-body-limit N] [-rate ...] [-jail ...] [-cross-origin=BOOL] [-compress=BOOL]"); err != nil {
+		return err
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if len(set) == 0 {
+		return errors.New("nothing to change; give at least one rule")
+	}
+	str := func(n string) string { return fs.Lookup(n).Value.String() }
+	list := func(v string) []string {
+		if v == "" {
+			return nil
+		}
+		return strings.Split(v, ",")
+	}
+	return e.update("route.edit", func(tx *store.Tx) error {
+		rt, err := routeByLabel(tx, a[0])
+		if err != nil {
+			return err
+		}
+		if set["paths"] {
+			rt.Paths = list(str("paths"))
+		}
+		if set["methods"] {
+			rt.Methods = list(strings.ToUpper(str("methods")))
+		}
+		if set["rate"] {
+			rt.Rate = str("rate")
+		}
+		if set["jail"] {
+			rt.Jail = str("jail")
+		}
+		if set["body-limit"] {
+			rt.BodyLimit = fs.Lookup("body-limit").Value.(flag.Getter).Get().(int64)
+		}
+		if set["cross-origin"] {
+			rt.CrossOrigin = fs.Lookup("cross-origin").Value.(flag.Getter).Get().(bool)
+		}
+		if set["compress"] {
+			rt.Compress = fs.Lookup("compress").Value.(flag.Getter).Get().(bool)
+		}
+		// Checked here whatever the status, so a typo isn't found only when
+		// the route is enabled.
+		if err := rt.CheckRules(); err != nil {
+			return err
+		}
+		e.printf("route %s: paths %s, rules %s (%s)\n", rt.Host, strings.Join(rt.Paths, ","), routeRules(rt), rt.Status)
+		return store.Put(tx, db.Routes, rt)
+	})
 }
 
 func setRoute(e *env, a []string, op string) error {
@@ -863,15 +1165,9 @@ func setRoute(e *env, a []string, op string) error {
 		return err
 	}
 	return e.update("route."+op, func(tx *store.Tx) error {
-		var rt model.Route
-		var found bool
-		for _, r := range store.List(tx, db.Routes) {
-			if r.Host == a[0] {
-				rt, found = r, true
-			}
-		}
-		if !found {
-			return fmt.Errorf("no route %q", a[0])
+		rt, err := routeByLabel(tx, a[0])
+		if err != nil {
+			return err
 		}
 		switch op {
 		case "delete":

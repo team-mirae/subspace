@@ -224,7 +224,7 @@ WireGuard's `psk` slot is mixed into the Noise handshake. The overall result is 
 3. I → R (**InitConf**): a MAC from the derived key (I proves it derived the key too). I resends it every second until acknowledged (up to 5 times).
 4. R → I (**Ack**): R installs the PSK only on a valid InitConf, then acks; I installs on the Ack and starts a WireGuard handshake. Both: `psk = HKDF(ss_e ‖ ss_R ‖ ss_I ‖ transcript_hash)`; I wipes `esk_I`.
 
-Key confirmation in both directions means a replayed or forged Init costs the responder some CPU but changes nothing (it never installs without InitConf), and a forged response can't cancel an exchange (pending state is kept until success or timeout). From v0.3.0 the Init is also **authenticated before any ML-KEM work**: it carries a timestamp and a MAC keyed from the X25519 static-static secret of the two WireGuard keys; the responder finds the sender by checking that MAC per peer (cheap), rejects stale or replayed timestamps, and only then decapsulates, so junk or replayed Inits cost nothing and can't use up a peer's rate limit. Unauthenticated Init2 is accepted only from peers whose client predates v0.3.0. Responders process at most one Init per peer per second, and 20 unauthenticated ones per second in total; fragment reassembly is capped per source address (oldest evicted) and checks each message type's fragment count. The v1 exchange (steps 1–2 only, R installing on Init) was **removed in v0.5.5**: a forged v1 Init made the responder install a PSK, which let anyone holding two public keys keep a pair of nodes disconnected. Clients older than v0.2.0 speak nothing else, so they get no PSK and no traffic until they are updated. A peer whose client version is unknown or not a release is treated as current (authenticated Init2).
+Key confirmation in both directions means a replayed or forged Init costs the responder some CPU but changes nothing (it never installs without InitConf), and a forged response can't cancel an exchange (pending state is kept until success or timeout). From v0.3.0 the Init is also **authenticated before any ML-KEM work**: it carries a timestamp and a MAC keyed from the X25519 static-static secret of the two WireGuard keys; the responder finds the sender by checking that MAC per peer (cheap), rejects stale or replayed timestamps, and only then decapsulates, so junk or replayed Inits cost nothing and can't use up a peer's rate limit. Until v0.5.7 an unauthenticated Init2 was still accepted from peers whose client predated v0.3.0; from v0.5.8 an Init2 without the MAC is never answered. Responders process at most one Init per peer per second, and 20 unauthenticated ones per second in total; fragment reassembly is capped per source address (oldest evicted) and checks each message type's fragment count. The v1 exchange (steps 1–2 only, R installing on Init) was **removed in v0.5.5**: a forged v1 Init made the responder install a PSK, which let anyone holding two public keys keep a pair of nodes disconnected. Clients older than v0.2.0 speak nothing else, so they get no PSK and no traffic until they are updated. A peer whose client version is unknown or not a release is treated as current (authenticated Init2).
 
 - `ss_e` (ephemeral) gives **forward secrecy**: a later theft of a node's static ML-KEM key does not expose past PSKs.
 - `ss_R` and `ss_I` (static) give **mutual authentication**: only the real holder of each static key can derive the PSK.
@@ -235,7 +235,7 @@ Key confirmation in both directions means a replayed or forged Init costs the re
 - Rotation is aligned to WireGuard's rekey (120 s). WireGuard has a single PSK slot, so there is no literal overlap window: a new PSK applies to the next handshake, and established sessions keep running on keys from the previous one until they rekey. The userspace datapath starts that handshake at once when the initiator installs; **the kernel datapath can't be told to rekey** over netlink, so there the new PSK takes effect at the next natural handshake (at most ~2 minutes while traffic flows). A changed static key fails closed immediately (random PSK) rather than waiting for expiry.
 - **Retries back off (v0.5.7).** A peer that doesn't answer gets three attempts 5 s apart, then the wait doubles up to 5 minutes; an authenticated message from the peer, or new addresses for it in a map, starts over. Until v0.5.6 every node sent a 2.3 kB Init to up to four addresses of every offline peer every 5 s, forever, which was nearly all of an idle node's traffic. A rotation goes first only to the address the peer last answered from, and to every address if that gets no answer.
 - **Fail-closed:** if the exchange fails, the tunnel keeps the last good PSK until it expires, then tears down. It never falls back to a zero PSK.
-- **Zeroization caveat:** Go cannot guarantee that GC-managed memory gets wiped, and Go's `crypto/mlkem` and `cipher.AEAD` keep key material in unexported fields: "wiping" an ML-KEM private key or an old WireGuard session only drops the reference; the bytes are reclaimed by the GC, not overwritten. Mitigations are explicit overwrite of `[]byte` key material, `mlock` on key buffers (syscall), and core dumps disabled in the daemon. Revisit if Go ships a supported secret-erasure API.
+- **Zeroization caveat:** Go cannot guarantee that GC-managed memory gets wiped, and Go's `crypto/mlkem` and `cipher.AEAD` keep key material in unexported fields: "wiping" an ML-KEM private key or an old WireGuard session only drops the reference; the bytes are reclaimed by the GC, not overwritten. Mitigations are explicit overwrite of `[]byte` key material and core dumps disabled in the daemon. From v0.5.8 WireGuard session keys, the cipher state and the handshake's KDF state are overwritten on expiry, on peer removal and on close (finding #48). `mlock` on key buffers is **not** implemented, although earlier versions of this note promised it. Revisit if Go ships a supported secret-erasure API.
 
 **What the trust chain still relies on**
 - **The coordinator's signing key** vouches for each node's static public keys. This protects against impersonation, not decryption.
@@ -457,7 +457,7 @@ A lower `level` number means more trusted. `exposed` marks nodes that accept tra
 
 ### Rationale
 - The control plane is already the single point of trust: whoever controls the coordinator already controls peer lists, policy, enrollment and every online intermediate. An offline root mainly helps you **recover after** a coordinator compromise without re-rooting, and that benefit is modest at this scale.
-- **Recovery becomes cheap.** If the instance is lost, restore the backup + KEK onto a new instance and get the **same root**. Nodes notice nothing.
+- **Recovery becomes cheap.** If the instance is lost, restore the backup + KEK onto a new instance and get the **same root**. Nodes keep their enrollment: one that renewed its certificate after the backup was taken is let back in by its next renewal, for 7 days after the restore (§10, node certificates).
 - **No physical ceremony and no root-loss scenario.** As long as the AWS account and the backups exist, the root exists.
 - Nitro Enclaves would require a non-burstable instance (≥ 2 vCPU Graviton; no `t4g`) plus vsock plumbing. CloudHSM costs about $1,152/month per HSM. Neither buys much against the realistic risks.
 
@@ -506,7 +506,7 @@ A lower `level` number means more trusted. `exposed` marks nodes that accept tra
 1. Launch a fresh instance from the same template.
 2. The restore role pulls the KEK from Secrets Manager and the latest backup from S3.
 3. Run `hyperspace restore <backup>`, then `hyperspace serve`.
-4. The root, intermediates and coordinator identity are unchanged, so nodes and zeropoint reconnect without re-enrollment.
+4. The root, intermediates and coordinator identity are unchanged, so nodes and zeropoint reconnect without re-enrollment. A node whose certificate is newer than the backup presents a serial the restored store doesn't know; for 7 days after `hyperspace restore` its renewal is accepted and the newer certificate adopted (v0.5.8, finding #93). Until v0.5.7 such a node was refused for good.
 
 ### Revisit if
 - the mesh grows beyond a small team, or tranches with genuinely hostile operators are added
@@ -614,7 +614,7 @@ route  host                 <label>.zeropoint.teammirae.dev (or custom, later)
 - Peers outside a node's policy and tranche ceiling aren't configured as WireGuard peers at all, so they get no handshake and nothing to scan.
 - Nodes that may only send replies to a peer (e.g. an `edge` node replying to `core`) do get that peer configured, but their filter allows only established return traffic toward it.
 - A route target gets its zeropoint node(s) configured as peers, with new connections allowed **only** on the routed port.
-- A cross-platform test suite runs the same policy vectors against both filter implementations (nftables and userspace), so macOS and Linux nodes enforce identical rules.
+- A cross-platform test suite runs the same policy vectors against both filter implementations (nftables and userspace), so macOS and Linux nodes enforce identical rules. One known difference remains: the kernel rules accept conntrack-related ICMP errors more widely than the userspace filter (finding #60, open).
 
 ---
 
@@ -680,6 +680,7 @@ subspace daemon                     # foreground mode (launchd/systemd entrypoin
 - Clients pin the coordinator's identity key, not its hostname, so a `control_host` change doesn't need re-enrollment.
 - **Enrolled clients never trust the public web PKI for the coordinator.** The coordinator serves the node API on the same listener under two certificates, chosen by SNI: the public one for `control_host` (browsers, first contact) and one issued by the mesh root for `hyperspace.<mesh_domain>` (30 days, renewed automatically, key only in memory). Enrolled nodes and relays dial `control_host` but send the mesh name as SNI and verify only against the root pinned at enrollment, so everything the node API returns (SSH CAs, gate config, renewed and service certs, relay ticket key and denylist) is bound to the mesh root, and a publicly trusted certificate for `control_host` is not enough to impersonate the coordinator.
 - **First contact** (`subspace up`, `relay enroll`) can only use the public PKI. Both print a coordinator fingerprint (SHA-256 over the mesh root and coordinator identity key, 128 bits) next to the code; the approval page shows the same value, and the client refuses to pin a root and key that don't match what it printed. A coordinator that sends no fingerprint is refused (v0.5.7, finding #29: leaving it out used to switch the check off). `subspace up --fingerprint F` and `relay enroll --fingerprint F` enroll only with the coordinator whose fingerprint is F, taken out of band (the approval page, or `subspace status` on an enrolled node).
+- **An enrollment belongs to the keys it was requested with.** `subspace logout` makes new keys, so it also ends a request that is still waiting for approval; the next `subspace up` makes a new request with a new code. A node stores an enrollment only if the certificate is for its own identity key, and the coordinator checks at issuance that the certificate is for the key the request proved. (2026-11-26: a request approved after a logout left a node holding a certificate for its previous key; every call to the coordinator then failed with `tls: error decrypting message`, and the node record held the previous WireGuard and ML-KEM keys.)
 - Clients from before this change send `control_host` as SNI, so the coordinator still answers the node API under the public name. Once every node and relay is updated, start `hyperspace serve` with `-node-api-mesh-only` to refuse node and relay API requests (everything except enrollment) that don't use the mesh name.
 - The node reports `os`, `arch`, `datapath` and `client_version` to the coordinator at enrollment and on each check-in (§3 data model).
 
@@ -739,7 +740,7 @@ Goal: no long-lived SSH keys, no TOFU prompts, every session tied to a user, the
 - **Behaviour when the coordinator is down**: the datapath and PQ rotation keep running on cached peer, policy and cert state. Only enrollment, sign-in, policy and route changes, new zeropoint sessions and SSH cert issuance stop.
 
 **Recommended**
-- **Node key expiry**: WireGuard and static ML-KEM keys expire (e.g. 180 days, shorter for `exposed` tranches) and must be re-authorized by the owner with a key touch.
+- **Node key expiry**: WireGuard and static ML-KEM keys expire (e.g. 180 days, shorter for `exposed` tranches) and must be re-authorized by the owner with a key touch. **As built (v0.5.8):** keys expire 90 days (exposed tranches) or 180 days after enrollment; `hyperspace node reauthorize <node> [-days N]` on the coordinator extends them, and `hyperspace status`, `node list` and `subspace status` warn at 30, 7 and 1 days. The owner-facing key-touch flow is not built.
 - **Ephemeral nodes**: CI runners and containers that auto-delete when they go offline. They're owned by a service user, placed in a fixed tranche, and enrolled with a pre-authorized, short-lived, single-use enrollment key, because CI can't touch a hardware key. Containers will usually run the Linux TUN fallback (§1a).
 - **Subnet routers / exit nodes**: advertised routes need admin approval and are scope-checked by owner. A routed subnet inherits the router's tranche.
 - **Clock-skew handling**: 5-minute SSH certs, 60-second zeropoint assertions and short leases need a sane time source. Warn or refuse when skew exceeds a threshold. The coordinator's own clock also matters, because it decides the sunset cutoff, pinhole expiry, route review dates and CA rotation.
@@ -784,4 +785,141 @@ From milestone 5 on, every client-side milestone is done **on macOS and Linux to
 11. **zeropoint** (§3e): `gate` tranche, dedicated host on `zeropoint.teammirae.dev`, ACME TLS-ALPN-01 per route, route push + leases, path/method/body/rate/jail rules, header hygiene; `public` access first, then `user`, then `mesh`; geo/anonymizer data; magic-gate route import
 12. Key expiry, ephemeral nodes, subnet routes, quarantine, tailnet import, self-update (dual-signature on macOS), distro packages, disaster-recovery drill
 13. PQ hardware-key credentials (must ship well before **2027-06-30**; review checkpoint **2027-03-31**)
+
+---
+
+## 10. v0.5.8: what the round-4 fixes changed
+
+One release. Every wire change is optional and negotiated, so v0.5.7 nodes, relays and coordinators, and the sibling clients built from the same contract, keep working; where an older peer leaves a hole open, the item says so. Relay frames and limits are in `docs/relay.md`.
+
+### Node certificates and re-admission (findings #93, #94, #49)
+- A node's certificate authenticates every call if it is the current one, or the previous one until the new one is first used and one minute longer.
+- `/node/renew` also takes: the current or previous certificate up to **30 days after it expired**; any other unexpired certificate issued to the node that is on record; a retired certificate (renamed, transferred or demoted nodes renew into their new identity); and, for **7 days after `hyperspace restore`**, a chain-valid certificate newer than the recorded one that names the node as the restored record does (adopted, logged, audited as `node.renew.adopt`). Deleted and inactive nodes do not renew.
+- A renewal asked again with the same certificate returns the **same chain** for as long as that chain is the node's current certificate: a lost answer no longer locks a node out. A current certificate that is not due gets 429 as before.
+- A certificate good for renewing only gets 409 on every other call; 401 means it will never be accepted. The TLS layer requests client certificates and lets one expired within 30 days through the handshake; every node endpoint verifies again.
+- Every issued node certificate is on record until it expires. Demotion, transfer, rename and deletion revoke all of them; a rename revokes at once.
+- The client treats 401 on sync as "retry later with the certificate on disk", not as the end of syncing.
+
+### Network maps and sync (#36, #37, #104, #105, G2, G5)
+- **Reply-only peers** (`may_open: false`) carry only node id, WireGuard key, ML-KEM key or its hash, and mesh addresses: no name, FQDN, tranche, endpoints, PQ port, SSH port or client version. The higher node's handshake teaches the endpoint; when both ends are behind NAT such a pair starts through a relay.
+  - **Only between two nodes that send a session token (v0.5.8).** The node without the other's address can't start the key exchange after it starts over; the token is what has the other node start it (see "A restarted node is re-keyed by its peers" below). A v0.5.7 client neither sends a token nor acts on one. Worse, where it holds the lower WireGuard key it keeps an exchange of its own pending that it can send nowhere, and answers nobody else's while one is pending: such a pair had no tunnel for minutes after the node started. So when either node of a pair sends no token, the entry is what v0.5.7 sent (name, FQDN, tranche, endpoints, PQ port, SSH port, client version), still without ports to open and without DNS records.
+  - **`hyperspace serve -withhold-from-old-clients`** trims the entry for every pair. Turn it on once every node runs v0.5.8 or later. Until then the trimming protects nothing from a node that poses as an old client by leaving its token out, so finding #37 is closed only with this flag set. With it set, a v0.5.7 node below another one can be without a tunnel to it for minutes after either restarts.
+- **Endpoint candidates**, in order: the node's own endpoints; its relay-seen mappings, only if its NAT is endpoint-independent and (IPv4) on the address the coordinator sees; that address with the WireGuard port; addresses peers confirm. An observation never adds an address the node did not report.
+- **Capabilities.** A client lists what it understands in `SyncRequest.caps`; the coordinator names what it supports in the `Subspace-Sync-Caps` response header.
+  - `kem-hash`: a peer's ML-KEM key that the node was sent in the map it holds comes as `mlkem_static_sha256`; the node uses its stored key if the hash matches and asks again with `need_kem` otherwise. Clients without the capability always get keys in full.
+  - `report-hash`: an unchanged report may be replaced by its hash (`report_hash`); HTTP 428 asks for it in full.
+- A commit to credentials, sessions, registration links, relay usage, the renewal record or the restore stamp wakes no map long-poll. Map builds are paced per node (one per 3 s, burst 30). The same map is resent once to a node that says it lacks it, then at most once a minute. For 5 s after a start, nodes that hold a map are not sent one.
+- Maps carry `relay_tickets` per relay next to the legacy `tickets`, and each relay's `serves`.
+
+### PQ exchange (§2; #45, #47, #97, #98, #101, P1, P2)
+- Reassembly holds 8 messages per IPv4 address, IPv6 /64 or relay address, and 256 in all. Finding an Init's sender by trial MAC has a budget: 4 a second per source, 32 in all.
+- A message may come in two fragments of 1200 bytes or three of 1100; both are accepted. The larger form is sent only as the first Init of an exchange to a peer on v0.5.8 or later; a retry uses the old form, and a response uses the form its Init came in.
+- A rotation's first Init goes only to the address the peer last answered from **directly**. Any other attempt goes to every address, with the relay as one of them and never the only one while the peer has others. (A v0.5.7 peer holding the lower key still sends its rotations through whichever path answered last.)
+- Through a relay, per peer: responses 3, then one per 10 s; Acks the same; own Inits 4, then one per 10 s.
+- **Either side can rotate.** The side without the lower key starts a rotation 8 s after it was due. The lower key's exchange still wins a crossing, and it resends its Init to where the peer's came from. This is what keeps a pair rotating when the lower-key side can't reach the other's PQ port (a NAT that forgets an idle mapping within 120 s).
+- An authenticated Init, a verified response, or a valid WireGuard initiation from the peer starts the retry backoff over.
+- PSK and session ages count time asleep: they are the larger of the monotonic and the wall-clock difference. On wake, on a network change, or on a peer's handshake, overdue work is done at once.
+- Failing closed also ends the peer's WireGuard sessions (finding #46).
+
+### WireGuard device, userspace (§2; #48, #57, #99, P4, P6, P11, W1, W3)
+- Tunnel MTU is **1280** on every platform (1420 before), and transport padding never grows a packet past it: a full packet is one datagram through a relay and over an IPv6 underlay.
+- Timers fire when something is due; there is no periodic tick. A keepalive is sent 10 s after data that nothing answered; a received keepalive is not answered. A timer re-key within 2 s of a due PSK rotation waits up to 3 s for the rotation's handshake instead of handshaking twice.
+- Only initiations with a valid mac1 count towards cookie mode. A cookie reply is answered by resending the same initiation with mac2, once.
+- A packet from a relay address is accepted, and moves the endpoint, only for the peer that address stands for. Handshake answers through a relay: 3, then one a second per peer.
+- A session past 180 s by either clock is ended and its keys overwritten.
+- A packet for a mesh address no peer has is answered with an ICMP host or address unreachable (up to 10 a second) instead of being dropped silently.
+- After 8 failed socket or TUN reads in a row the daemon is told and restarts the session; reads back off up to 1 s.
+- WireGuard persistent keepalive (25 s) goes only to peers that may open connections to a node without a public address.
+
+### Userspace filter and kernel rules (§4; #61, P5)
+- TCP lifetimes in the userspace filter: 24 h once packets went both ways, 15 min unanswered, and 30 s after each packet this node sends once a FIN was seen. The remote side alone cannot extend a flow.
+- The userspace datapath drops this node's own packets on a connection the rules stopped allowing.
+- The kernel datapath replaces its nftables table when its contents change or another program changed the ruleset, not on every map.
+
+### Mesh DNS and the client on its host (§0, §1a; #53, #54, #63, #64, #110, #113, P9, W2)
+- The stub listens on TCP as well as UDP on each address, or not at all; no DNS hook is installed for an address it could not bind both on.
+- Resolvers in a list are raced: the next is asked when the one before fails or after 250 ms, and the list gets its timeout once (1.5 s for the fallbacks, 3 s for the system's own). A resolver that does not answer is left out and probed with a query of the stub's own at once and after each 30 s pause.
+- At most 256 forwarded UDP queries and 64 TCP connections are in progress.
+- While failed closed, the short names the last map made resolvable answer NXDOMAIN.
+- A daemon that died holding the system's DNS has it restored by the next daemon process and by `subspace uninstall`. On macOS a network service that no longer exists is dropped from the saved state, one whose DNS was changed since is left alone, and the tools run only when the system's network preferences changed.
+- OS tools run by absolute path or from the system directories, never through `PATH`. `trust install` on macOS trusts the root for TLS and the basic policy only.
+- The state file is synced before and after its rename. The macOS log is 0640 (root, group `admin`) and rotated at 16 MiB (`subspace daemon -log FILE`). CLI output escapes control, C1, bidi and format characters. `cert issue` refuses an output directory other users can write to unless it is the caller's own. `update` and `install` sync the binary before the swap.
+- The Linux unit keeps its capabilities: the two this spec names in §1a are not enough for the stub's port, systemd-resolved's file and the CLI socket's group.
+
+### Coordinator: store, sign-in, listeners (§3, §3a, §3d; #41–#44, #65–#69, #86, #92, #106, #123)
+- No store call takes the state lock a second time: `Watch`, `Seq` and journal reads are lock-free, so a commit can no longer freeze the coordinator between two nested reads (finding #92). `/healthz` answers 503 when the store does not answer within 2 s, refuses commits, or the coordinator reports a problem of its own.
+- A failed snapshot does not fail the commit: the store logs it, `hyperspace status` shows it, and it retries after a minute, doubling to an hour.
+- **Backups** carry their store sequence and snapshot time in a sealed header and are named after the snapshot time. `hyperspace restore` prints both and, with `-newer-than`, refuses an older backup unless `-allow-older` is given. v0.5.7 cannot restore backups made by v0.5.8; older backups still restore. `hyperspace backup` keeps the newest 30 backups in its directory (`-keep N`, 0 for all), and publishing keeps the newest three releases and always the one on offer.
+- **Sign-in.** A user holds at most 10 keys and adds at most 5 in 24 hours. Issuing a registration link voids the user's earlier unused ones. Suspending a user deletes their sessions and voids their links. A step-up replaces the session and its cookie. Expired sessions and used or expired links are deleted hourly. The decoy credentials of unknown usernames stay the same across restarts.
+- **Limits.** Without a session: 6 ceremony starts at once per new address, one more every 2 s up to 30, and four times that per /24 or /48. Pending ceremonies: 16 per address, 64 per network, 8 per signed-in user; one younger than a minute is never dropped for room. Per user: 30 changes, then one per 30 s. All answer 429 and reset at restart.
+- **Listeners.** TLS 1.3 only. At most 1024 connections per listener and 64 per client address (`-max-conns`, `-max-conns-per-client`). API request bodies have 15 s to arrive.
+- **Startup.** `hyperspace serve` refuses to start unless the KEK is mode 0400 and owned by the user it runs as, and `.env` is owned by root or that user and not writable by group or others. It warns when the clock looks unsynchronised.
+- A v0.5.7 coordinator refuses a store written by v0.5.8 (new tables): rolling back means restoring a backup from before the upgrade.
+
+### Coordinator: enrollment, policy, host commands (§3c, §5; #55, #74, #85, #86, #89, #126)
+- Approval gives one generic refusal for an unknown tranche, a tranche not permitted, or a name held by another user. `enroll/start` refuses a request whose Origin is not the coordinator's. A user owns at most 100 nodes.
+- Nothing opens out of a gate tranche but a route. Nodes cannot be moved out of a gate tranche, and a route's target cannot be moved to a non-routable tranche.
+- The audit actor of a host command is the control socket's peer, not what the client claims.
+- `ssh_as` and requested principals must be POSIX login names. `hyperspace node restrict` sets `restrict_scope` (`self`, `user:`, `group:`, `node:`, `tranche:` targets; only the empty scope means unrestricted).
+- Route rate, jail and methods are checked when a route is stored; an active route whose stored rules don't parse is left out of the gate configuration and shown as NOT SERVED.
+- New host commands: `hyperspace node reauthorize <node> [-days N]`, `hyperspace node restrict`, `hyperspace backup -keep N`, `hyperspace restore -newer-than … [-allow-older]`.
+
+### SSH (§7; #51, #107)
+- A touch approval is one key ceremony bound to the request (id, source, target, principal). A session, however fresh, approves nothing, and an approval creates no session.
+- If the store cannot record an SSH certificate, the certificate is still issued, its full record goes to the process log at error level, and the coordinator reports itself unhealthy until restarted.
+- `setup-host` checks `sshd -T -C` for each local login user.
+
+### Gate configuration and releases (§3e, §8; G3, G4)
+- Gate configuration is a long-poll when the request names the version and lease held: answered on a change or at half that lease, 204 at the deadline; one poll per gate node. `GateConfig.Version` is a digest: compare for equality only.
+- Routes gain `cross_origin` and `compress` (public routes only).
+- Release binaries are also stored gzip-compressed and served that way to clients that accept it; hashes are over the decoded bytes. The download has its own timeout.
+
+### The client daemon (§1a, §5; #40, #90, #93, #109, #111, #112, P1, W1)
+- **Enrollment.** While an enrollment waits for approval, `subspace up` with no arguments returns it; with the same arguments it returns it after comparing a given fingerprint with the one shown; with other arguments it ends that request and starts a new one. An empty `--fingerprint` is an error. Status sent to callers that aren't root omits the pending code and URL.
+- **The CLI socket** reads at most 64 KiB per request, allows 10 s to send it and 30 s per call, and serves 16 root, 32 group and 8 gate connections at a time.
+- **Sync never ends.** On 401 the node fails closed and asks again: at once if the state holds another certificate, otherwise after 30 s doubling to 15 minutes. On 409 it renews, then asks again. A "no change" answered within 5 s counts as a failure, and syncs start at least 1 s apart.
+- **Renewal** runs 3 days before the certificate's end (or at half its life if shorter), one at a time; failed renewals retry after 1 minute doubling to an hour.
+- **A restarted node is re-keyed by its peers.** Each daemon session sends a random token (`instance`) with its report. The coordinator passes it to the peers that may open connections to the node; when it changes, they replace the PQ PSK at once. A node that may only answer a peer has no address to start that exchange from, so without this the pair had no tunnel until the next rotation.
+  - **The peer also starts the WireGuard handshake.** When the new PSK is installed, the peer that saw the restart drops its old session with the node (kernel WireGuard keeps sending into it otherwise) and sends one datagram to the node's mesh address, UDP port 9, so that its WireGuard handshakes at once. The restarted node has no address to handshake to, so a connection on which only it has something to say would otherwise wait for the peer to speak. Nothing listens on that port, and the node's filter drops the datagram unless its policy admits it.
+  - **An update counts as a restart.** A token seen for the first time says nothing (the peer's own session may be the new one), so a node updated from a client that sent no token (before v0.5.8) is recognized by its client version, which the same maps carry: another version than the one before means its daemon started over.
+  - **A v0.5.7 node sends no token and acts on none.** That is why its pairs keep the full entries (see "Reply-only peers" above): it starts the exchange itself, as before. With `-withhold-from-old-clients` set while v0.5.7 nodes are still present, such a pair can be without a tunnel for minutes after either node restarts.
+- **Leases.** A lease is over when the wall clock reaches its end, or when the time it had left on arrival has passed on the monotonic clock, whichever is first.
+- **Mesh ranges** must be canonical, /8 or narrower, and private from first address to last; peer and self addresses outside them are ignored and named in the status error. Fallback resolvers that are loopback or inside the mesh are refused.
+- **Applying a map.** Each step reports failure; what failed is shown in status and retried after 2 s doubling to 5 minutes. A tunnel that failed to start is retried after 1 s doubling to 5 minutes.
+- **Sleep and network change.** The daemon notices a sleep (the wall clock ran 10 s or more ahead of the monotonic clock) and a change of its addresses or default route, from the routing socket on macOS and rtnetlink on Linux, with a look once a minute as fallback. Either starts over what a pause breaks: a new control connection and a sync, relay registration, the direct-path search, due PQ exchanges, WireGuard sessions past their time, and a lease that ran out meanwhile.
+- **No fixed tickers.** Maintenance sleeps until its next deadline. The path loop looks every second only while data passes, a peer is being tried or a kick is recent, and otherwise every 30 s (5 s on kernel WireGuard, where the daemon sees nothing as it happens); not at all with no peers. sshd is reconciled when it exits or a setting changes; the DNS hook is checked when the system reports a change and every 5 minutes.
+- **Status** gains `route_errors`, `guard_error` and `key_warning` (from 30 days before the node's keys end). On Linux the managed sshd is not started while the mesh address is not shielded from other interfaces; on macOS the guard error is shown and sshd runs.
+- **Updates.** `subspace update` orders versions with `release.Order`: the offered version must be a release, and a running version that can't be placed is refused unless the daemon was started with `-allow-dev-update`.
+- **The gate socket** holds a call that names the configuration version the daemon last handed out until the coordinator has another, and answers `unchanged` otherwise.
+
+### zeropoint (§3e; #39, #72–#75, #88, #91, #114–#116, P8, G8)
+- **Limits are per route and per client**, never across routes: rate, in-flight cap, strikes and jail. A client is an IPv4 address or an IPv6 /64; an IPv6 client also counts toward its /56 and /48, which get 4 and 16 times the route's allowance. A route serves at most twice its burst (at least 16) requests of one client at a time; streams and WebSockets hold a slot while open.
+- A strike is a path or method the route doesn't serve, a non-canonical path, or an oversize body. Being over the rate or the in-flight cap is one strike per jail window. A request the browser marks as sent by another site's or another route's page (`Sec-Fetch-Site: cross-site` or `same-site`) is refused as usual but is never a strike, so a web page can no longer get its visitors jailed.
+- A route whose rate or jail can't be parsed answers 503 and is logged once (it used to fall back to the defaults). A route whose host is not one label directly under the gate domain is not a route. `zeropoint routes` lists both with the reason.
+- A request body may stall 60 s between reads and a response 60 s in a write. A body whose declared length exceeds the limit gets 413 before the upstream is contacted; one without a declared length is cut at the limit and gets 413. Both are strikes.
+- Stripped from client requests: client-address aliases (`X-Real-IP`, `True-Client-IP`, `CF-Connecting-IP` and their kin), method-override headers, and `X-Original-URL` / `X-Rewrite-URL`. A decoded path must be valid UTF-8 and may not contain control characters, `;`, `\`, `%`, or Unicode look-alikes of dot, slash, backslash, percent or semicolon.
+- **Cross-site writes (finding #39).** On `user` and `mesh` routes a state-changing request or a WebSocket upgrade is refused with 403 unless `Sec-Fetch-Site` is `same-origin` or `none`, or, when that header is absent, `Origin` is absent or the route's own. `cross_origin` on the route opts out. The sign-in callback is exempt.
+- The `Cookie` header reaches the upstream byte for byte minus cookies in the `__Host-zp_` namespace; upstream cookies in that namespace are dropped. Of an upstream's `Clear-Site-Data`, only origin-scoped directives pass.
+- Each sign-in on a `user` route writes one log line: user, route, client address, auth strength, expiry.
+- An upgraded connection ends with the session that admitted it (15 minutes at most), with the gate's lease, or when its route is removed or changed.
+- A route keeps its upstream connections across configuration refreshes while target, scheme, certificate name, mesh root and revoked serials are unchanged. Upstream TLS sessions are resumed, with chain, validity, revocation and name checked on resumed sessions too.
+- With `compress` on a `public` route, the gate gzips text, JSON, JavaScript and XML responses of at least 1 KiB when the client accepts gzip and the upstream sent no `Content-Encoding`. `user` and `mesh` routes are never compressed (BREACH).
+- The gate tells the local daemon the configuration version it holds; the daemon may hold the call and answer "unchanged". Only a full configuration renews the lease.
+- A certificate is requested only for names in the route table and for the gate domain, and renewal stops when a route is removed. A TLS server name that is not a DNS name is refused before any lookup and is never written to a log unquoted. All names share one ACME account. Renewal starts at the smaller of 30 days and a third of the lifetime before expiry.
+
+### Releases and scripts (§8; #71, #77, #96, #124)
+- `scripts/publish.sh` uploads with `subspace ssh ec2-user@coordinator` (a security-key touch) into a `mktemp -d` directory; `--instance-connect` is the break-glass path. Until v0.5.7 the upload opened a root shell through Instance Connect with a session that had no MFA.
+- `EXTRA_BINARIES` entries are `<os>-<arch>=<file>@<sha256>`, and the file is added only if it has that hash. Every platform's hash is printed and checked before any signature is asked for. The script warns loudly when HEAD is not the commit tagged with the version.
+- A build described as `vX.Y.Z-N-g<commit>` is newer than `vX.Y.Z` and older than the next release. `subspace update` refuses to act on a version it cannot place.
+- `scripts/release.sh` also builds zeropoint. `scripts/test.sh remote` works in a `mktemp -d` directory whose owner it checks before anything runs as root.
+
+### AWS (§3d; #117–#123, G1, G7)
+Only changes that update in place are in the templates; nothing that replaces an instance. `docs/deploy-aws.md` has the order for the first update and the steps kept for the next rebuild (masking the Systems Manager agent at first boot, a retained data volume, a pinned AMI).
+- The operator and restore roles need an MFA sign-in no older than `AccessMfaMaxAge` (one hour), like the release role.
+- Both instances have termination protection.
+- A backup expires 365 days after it was written; trail logs after 400 days. Backup versions can be deleted by nobody.
+- Alerts also cover Systems Manager use and stop or terminate on every instance, backup copies, queries and deletes, batch secret reads, and the alert topic's data protection policy. An alert that can't be delivered waits in a dead-letter queue, and an alarm reports it. A daily message proves the alert path.
+- Alarms report surplus CPU credit charges on the coordinator and the relay, and the relay's outbound bytes.
+- Alert subscriptions are confirmed with `--authenticate-on-unsubscribe`, so the unsubscribe link in an alert email does nothing without credentials.
+- This deployment reaches the coordinator host as a mesh node of its own tranche with `subspace ssh`, with Instance Connect as break-glass. §3d above still says the coordinator is never a mesh node; that text is not changed here.
 

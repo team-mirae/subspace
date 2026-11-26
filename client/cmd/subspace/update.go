@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/client/daemon"
+	"github.com/team-mirae/subspace/client/oshook"
 	"github.com/team-mirae/subspace/core/release"
 )
 
@@ -38,8 +39,15 @@ func cmdUpdate(args []string) error {
 	if r.Error != "" {
 		return errors.New(r.Error)
 	}
-	running, offered := r.Release.Running, r.Release.Offered
-	cmp := release.Compare(offered, running)
+	// Version strings from the daemon and the coordinator are printed below.
+	running, offered := clean(r.Release.Running), clean(r.Release.Offered)
+	// A running version that can't be placed among the releases is no
+	// reason to take whatever is offered for an upgrade (finding #71): the
+	// update is refused, unless the daemon was started to allow it.
+	cmp, err := daemon.UpgradeOrder(running, offered, r.Release.DevUpdate)
+	if err != nil {
+		return err
+	}
 	switch {
 	case *check && cmp > 0:
 		fmt.Printf("update available: %s -> %s (sudo subspace update)\n", running, offered)
@@ -84,7 +92,7 @@ func cmdUpdate(args []string) error {
 	}
 	// The no-downgrade check above saw the first fetch's manifest; this is
 	// the one being installed, and it may differ.
-	if err := daemon.CheckUpgrade(running, m.Version, *force); err != nil {
+	if err := daemon.CheckUpgrade(running, m.Version, *force, r.Release.DevUpdate); err != nil {
 		os.Remove(r.Release.Staged)
 		return err
 	}
@@ -104,32 +112,8 @@ func cmdUpdate(args []string) error {
 		return err
 	}
 
-	// Install: new file next to the target, keep the old one as .prev,
-	// rename into place (atomic; the running daemon keeps its inode).
-	dir := filepath.Dir(target)
-	tmp, err := os.CreateTemp(dir, ".subspace-update-")
+	prev, err := installBinary(staged, target)
 	if err != nil {
-		return err
-	}
-	_, err = io.Copy(tmp, staged)
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Chmod(tmp.Name(), 0o755)
-	}
-	if err != nil {
-		os.Remove(tmp.Name())
-		return err
-	}
-	prev := target + ".prev"
-	os.Remove(prev)
-	if err := os.Link(target, prev); err != nil {
-		os.Remove(tmp.Name())
-		return fmt.Errorf("keep the previous binary: %w", err)
-	}
-	if err := os.Rename(tmp.Name(), target); err != nil {
-		os.Remove(tmp.Name())
 		return err
 	}
 	os.Remove(r.Release.Staged)
@@ -148,10 +132,10 @@ func cmdUpdate(args []string) error {
 		restart = systemdRestartAndWait
 	}
 	if err := restart(*socket, m.Version, *timeout); err != nil {
-		fmt.Fprintf(os.Stderr, "the new version didn't come up (%v); rolling back to %s\n", err, running)
+		fmt.Fprintf(os.Stderr, "the new version didn't come up (%s); rolling back to %s\n", clean(err.Error()), running)
 		err = rollback(*socket, prev, target, m.Version, running, *timeout)
 		if len(own) > 0 {
-			fmt.Fprintln(os.Stderr, "subspace:", err)
+			fmt.Fprintln(os.Stderr, "subspace:", clean(err.Error()))
 			endOwnSSH(own, bye)
 			os.Exit(1)
 		}
@@ -176,9 +160,29 @@ func cmdUpdate(args []string) error {
 	if st.Running {
 		state = fmt.Sprintf("tunnel up, %d peers (%d live)", len(st.Peers), live)
 	}
-	fmt.Printf("updated %s -> %s; %s\n", running, m.Version, state)
+	fmt.Printf("updated %s -> %s; %s\n", running, clean(m.Version), state)
 	endOwnSSH(own, bye)
 	return nil
+}
+
+// installBinary puts the new binary at target and keeps the one that was
+// there as target.prev (its path is returned, for a rollback). The new one
+// is written beside the target, synced, and renamed into place, and the
+// directory is synced: the running daemon keeps its inode, and a crash or
+// power loss right after leaves the old binary or the whole new one. It
+// used to be renamed without a sync, which on XFS (Amazon Linux's root
+// file system) can leave a zero-length binary, on a node nobody can reach
+// any more (finding #76).
+func installBinary(src io.Reader, target string) (prev string, err error) {
+	prev = target + ".prev"
+	os.Remove(prev)
+	if err := os.Link(target, prev); err != nil {
+		return "", fmt.Errorf("keep the previous binary: %w", err)
+	}
+	if err := replaceWith(target, src, 0o755); err != nil {
+		return "", err
+	}
+	return prev, nil
 }
 
 // rollback puts the previous binary back and restarts the daemon with it.
@@ -229,7 +233,7 @@ func reexecAndWait(socket, want string, timeout time.Duration) error {
 // waits like reexecAndWait.
 func systemdRestartAndWait(socket, want string, timeout time.Duration) error {
 	before, _ := call(socket, daemon.Request{Cmd: "status"})
-	if err := exec.Command("systemctl", "restart", "subspace").Run(); err != nil {
+	if err := exec.Command(oshook.SystemTool("systemctl"), "restart", "subspace").Run(); err != nil {
 		return err
 	}
 	deadline := time.Now().Add(timeout)

@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,6 +50,17 @@ type world struct {
 	alice             model.User
 	key, adminKey     *webauthntest.Key
 	core, cloud, edge model.Tranche
+	// storeClock is the store's clock when set (setClock); the wall clock
+	// otherwise.
+	storeClock *atomic.Pointer[func() time.Time]
+}
+
+// setClock sets the clock of the coordinator and of its store. (Assigning
+// w.c.Now alone moves the coordinator's only: what it writes, and the
+// certificates it issues, are then still dated by the wall clock.)
+func (w *world) setClock(now func() time.Time) {
+	w.c.Now = now
+	w.storeClock.Store(&now)
 }
 
 func setup(t *testing.T) *world { t.Helper(); return setupWith(t, true) }
@@ -58,7 +70,13 @@ func setup(t *testing.T) *world { t.Helper(); return setupWith(t, true) }
 // milestone 8.
 func setupWith(t *testing.T, relay bool) *world {
 	t.Helper()
-	s, _, err := store.Open(t.TempDir(), db.Schema, store.Options{})
+	clock := &atomic.Pointer[func() time.Time]{}
+	s, _, err := store.Open(t.TempDir(), db.Schema, store.Options{Now: func() time.Time {
+		if f := clock.Load(); f != nil {
+			return (*f)()
+		}
+		return time.Now()
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +97,10 @@ func setupWith(t *testing.T, relay bool) *world {
 	he, _ := hostenv.FromVars(nil)
 	a := auth.New(s, &webauthn.Config{RPID: rp, Origin: "https://" + rp, RequireUV: true}, he, "https://"+rp)
 	c := coord.New(s, a, authority, kek, d, "https://"+rp, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	w := &world{t: t, c: c}
+	// Tests ask for "the current map" (version 0) again and again, and are
+	// never just restarted: the limits on both get their own tests.
+	c.StartHold, c.ResendEvery = 0, 0
+	w := &world{t: t, c: c, storeClock: clock}
 	if relay {
 		if err := c.EnsureRelay(host); err != nil {
 			t.Fatal(err)
@@ -108,12 +129,64 @@ func setupWith(t *testing.T, relay bool) *world {
 
 	mux := http.NewServeMux()
 	c.Register(mux)
-	w.srv = httptest.NewUnstartedServer(mux)
+	w.srv = httptest.NewUnstartedServer(testRemote(mux))
 	w.srv.TLS = &tls.Config{}
 	c.TLSClientAuth(w.srv.TLS)
 	w.srv.StartTLS()
 	t.Cleanup(w.srv.Close)
 	return w
+}
+
+// testRemote lets a test choose the address a request comes from (every
+// test client is on 127.0.0.1): the Test-Remote-Addr header replaces it.
+func testRemote(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if a := r.Header.Get("Test-Remote-Addr"); a != "" {
+			r.RemoteAddr = a
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+type fromAddr struct {
+	rt   http.RoundTripper
+	addr string
+}
+
+func (f fromAddr) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Test-Remote-Addr", f.addr)
+	return f.rt.RoundTrip(r)
+}
+
+// from makes the coordinator see n's requests come from addr (ip:port),
+// as if n were behind that public address.
+func (w *world) from(n *node, addr string) {
+	rt := n.client.Transport
+	if f, ok := rt.(fromAddr); ok {
+		rt = f.rt // moved: the new address in place of the old one
+	}
+	n.client = &http.Client{Transport: fromAddr{rt, addr}, Timeout: n.client.Timeout}
+}
+
+// restart stands for a restart of the coordinator: a new one on the same
+// store, with nothing of what the old one kept in memory, served at a new
+// address. Nodes keep their certificates and clients.
+func (w *world) restart() *world {
+	w.t.Helper()
+	c := coord.New(w.c.Store, w.c.Auth, w.c.CA, w.c.KEK, w.c.Deploy, w.c.Origin, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c.Now, c.LongPoll, c.ReleaseDir, c.ReleaseKeys = w.c.Now, w.c.LongPoll, w.c.ReleaseDir, w.c.ReleaseKeys
+	c.StartHold, c.ResendEvery = 0, 0
+	mux := http.NewServeMux()
+	c.Register(mux)
+	srv := httptest.NewUnstartedServer(testRemote(mux))
+	srv.TLS = &tls.Config{}
+	c.TLSClientAuth(srv.TLS)
+	srv.StartTLS()
+	w.t.Cleanup(srv.Close)
+	w2 := *w
+	w2.c, w2.srv = c, srv
+	return &w2
 }
 
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
@@ -320,10 +393,17 @@ func TestEnrollAndNetMaps(t *testing.T) {
 		t.Fatalf("mac peers: %s", got)
 	}
 	for _, m := range []*api.NetMap{vm, wm} {
+		var sees bool
 		for _, p := range m.Peers {
-			if p.Name == "mac" && p.MayOpen {
-				t.Fatalf("%s may open connections to core", m.Self.Name)
+			if p.NodeID == mac.result.NodeID {
+				sees = true
+				if p.MayOpen {
+					t.Fatalf("%s may open connections to core", m.Self.Name)
+				}
 			}
+		}
+		if !sees {
+			t.Fatalf("%s has no peer entry for mac: it couldn't answer mac's connections", m.Self.Name)
 		}
 	}
 	// web (edge) sees mac only as reply-only, and can't resolve its name.
@@ -348,13 +428,14 @@ func TestEnrollAndNetMaps(t *testing.T) {
 		}
 	}
 	// The map tells each node the public address it's seen from, and that
-	// address is among its peers' candidates for it (same-NAT detection).
-	if !mm.Self.PublicAddr.IsValid() {
+	// address is among the candidates of the peers that may connect to it
+	// (same-NAT detection).
+	if !vm.Self.PublicAddr.IsValid() {
 		t.Fatal("netmap has no self public address")
 	}
-	for _, p := range vm.Peers {
-		if p.Name == "mac" && !slices.ContainsFunc(p.Endpoints, func(e netip.AddrPort) bool { return e.Addr() == mm.Self.PublicAddr }) {
-			t.Fatalf("mac's public address %v missing from its candidates %v", mm.Self.PublicAddr, p.Endpoints)
+	for _, p := range mm.Peers {
+		if p.Name == "vps" && !slices.ContainsFunc(p.Endpoints, func(e netip.AddrPort) bool { return e.Addr() == vm.Self.PublicAddr }) {
+			t.Fatalf("vps's public address %v missing from its candidates %v", vm.Self.PublicAddr, p.Endpoints)
 		}
 	}
 
@@ -402,18 +483,26 @@ func TestNodeAuthAndRenew(t *testing.T) {
 	if code := post(t, mac.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, nil); code != http.StatusTooManyRequests {
 		t.Fatalf("early renew: %d", code)
 	}
-	w.c.Now = func() time.Time { return time.Now().Add(4 * 24 * time.Hour) }
-	// Renew: new serial, the old cert stops working.
+	base := time.Now().Add(4 * 24 * time.Hour)
+	w.c.Now = func() time.Time { return base }
+	// Renew: a new serial. The old certificate is all the node holds until
+	// the answer has arrived: it works until the new one is first used
+	// (TestRenewAnswerLost), and a minute longer.
 	var cr api.CertResponse
 	if code := post(t, mac.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, &cr); code != 200 {
 		t.Fatalf("renew: %d", code)
 	}
-	if code := post(t, mac.client, w.srv.URL+api.PathSync, api.SyncRequest{}, nil); code != http.StatusUnauthorized {
-		t.Fatalf("old cert after renew: %d", code)
+	old := mac.client
+	if code := post(t, old, w.srv.URL+api.PathSync, api.SyncRequest{}, nil); code != http.StatusOK {
+		t.Fatalf("old cert before the new one is used: %d", code)
 	}
 	mac.client = w.mtls(cr.CertChain, mac.key)
 	if _, code := w.sync(mac, 0); code != 200 {
 		t.Fatalf("new cert: %d", code)
+	}
+	w.c.Now = func() time.Time { return base.Add(2 * time.Minute) }
+	if code := post(t, old, w.srv.URL+api.PathSync, api.SyncRequest{}, nil); code != http.StatusConflict {
+		t.Fatalf("old cert once the new one is in use: %d, want 409", code)
 	}
 	// Service certificate for its own name only.
 	sk, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -454,9 +543,9 @@ func TestEnrollmentRules(t *testing.T) {
 		t.Fatal("tampered request accepted")
 	}
 	bad := base
-	bad.Tranche = "nope"
+	bad.Tranche = "No Such Tranche"
 	if _, err := w.c.StartEnrollment(sign(bad), "x"); err == nil {
-		t.Fatal("unknown tranche accepted")
+		t.Fatal("a tranche that isn't a name was accepted")
 	}
 	// What the node says about itself is printed by node list: no
 	// terminal escapes or other junk.
@@ -497,6 +586,106 @@ func TestEnrollmentRules(t *testing.T) {
 	w.c.DenyEnrollment(resp.UserCode)
 	if _, err := w.c.PollEnrollment(resp.DeviceCode); err != coord.ErrEnrollDenied {
 		t.Fatalf("denied: %v", err)
+	}
+}
+
+// Enrollment doesn't tell which tranches and node names exist (finding #85).
+// Starting one is unauthenticated: it answers alike for a tranche that
+// exists and one that doesn't. Approving one is any signed-in member's: a
+// tranche that doesn't exist, one the member may not enroll into and a name
+// that another user's node holds get one answer.
+func TestEnrollmentDoesNotEnumerate(t *testing.T) {
+	w := setup(t)
+	bob := model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleMember},
+		EnrollTranches: []string{w.edge.ID}, CreatedAt: time.Now()}
+	w.c.Store.Update(host, "user.add", func(tx *store.Tx) error { return store.Insert(tx, db.Users, bob) })
+	bobKey := w.registerKey("bob")
+	w.enroll("mac", "core") // alice's
+
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	start := func(name, tranche string) (api.EnrollStartResponse, int) {
+		wg := make([]byte, 32)
+		rand.Read(wg)
+		req := api.EnrollStart{Name: name, Tranche: tranche, OS: "linux", Arch: "arm64", WGPublicKey: wg,
+			MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}
+		h := sha256.Sum256(req.SigningBytes())
+		req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
+		var resp api.EnrollStartResponse
+		code := post(t, w.srv.Client(), w.srv.URL+api.PathEnrollStart, req, &resp)
+		return resp, code
+	}
+	approve := func(code string) error {
+		sess, u := w.sessionAs("bob", bobKey)
+		_, err := w.c.ApproveEnrollment(sess, u, code)
+		return err
+	}
+	// The refusal with the names the request itself carried taken out.
+	shape := func(err error, name, tranche string) string {
+		if err == nil {
+			return "approved"
+		}
+		return strings.NewReplacer(`"`+name+`"`, "NAME", `"`+tranche+`"`, "TRANCHE").Replace(err.Error())
+	}
+	var shapes []string
+	for _, c := range []struct{ what, name, tranche string }{
+		{"a tranche that doesn't exist", "box1", "nosuch"},
+		{"a tranche bob may not enroll into", "box2", "core"},
+		{"a name another user's node holds", "mac", "edge"},
+	} {
+		resp, code := start(c.name, c.tranche)
+		if code != http.StatusOK || resp.UserCode == "" {
+			t.Fatalf("starting an enrollment for %s: %d (an unauthenticated caller can tell it from one that would work)", c.what, code)
+		}
+		s := shape(approve(resp.UserCode), c.name, c.tranche)
+		if s == "approved" {
+			t.Fatalf("%s: approved", c.what)
+		}
+		for _, leak := range []string{"already exists", "no tranche", "unknown"} {
+			if strings.Contains(s, leak) {
+				t.Errorf("%s: the refusal says %q: %s", c.what, leak, s)
+			}
+		}
+		shapes = append(shapes, s)
+	}
+	if shapes[0] != shapes[1] || shapes[1] != shapes[2] {
+		t.Fatalf("three different refusals:\n%s\n%s\n%s", shapes[0], shapes[1], shapes[2])
+	}
+	// What works still works, and a user is told when the name is taken by
+	// a node of their own.
+	resp, _ := start("box", "edge")
+	if err := approve(resp.UserCode); err != nil {
+		t.Fatalf("bob enrolling into edge: %v", err)
+	}
+	resp, _ = start("box", "edge")
+	if err := approve(resp.UserCode); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("bob re-using his own node's name: %v", err)
+	}
+}
+
+// A page on another site can't start an enrollment through a visitor's
+// browser; devices (no Origin header) and the coordinator's own pages can.
+func TestEnrollStartRefusesCrossSite(t *testing.T) {
+	w := setup(t)
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	req := signed(k, api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
+		MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix})
+	body, _ := json.Marshal(req)
+	for origin, want := range map[string]int{"": 200, "https://" + rp: 200, "https://evil.example": 403, "null": 403, "https://" + rp + ".evil.example": 403} {
+		hr, _ := http.NewRequest("POST", w.srv.URL+api.PathEnrollStart, bytes.NewReader(body))
+		hr.Header.Set("Content-Type", "text/plain") // what a cross-site form or fetch can send without a preflight
+		if origin != "" {
+			hr.Header.Set("Origin", origin)
+		}
+		resp, err := w.srv.Client().Do(hr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("enroll/start with Origin %q: %d, want %d", origin, resp.StatusCode, want)
+		}
 	}
 }
 
@@ -593,5 +782,92 @@ func TestManagedSSHPort(t *testing.T) {
 	report(vps, 0)
 	if r, code := sshCert(); code != 200 || r.Port != 0 {
 		t.Fatalf("ssh cert after sshd stopped: %d port %d", code, r.Port)
+	}
+}
+
+// A name freed by deleting its node can be enrolled again, also by a
+// request that was already waiting while the name was held. Either way the
+// coordinator certifies the key that request proved it holds and records
+// that request's WireGuard and ML-KEM keys in a new node record: nothing of
+// the deleted node is reused. (On 2026-11-26 macbook-neo re-enrolled under
+// its old name and got a certificate that wasn't for its identity key; this
+// is the coordinator's half of that flow. The stale key came from the
+// client: client/daemon TestLogoutEndsPendingEnrollment.)
+func TestReenrollSameName(t *testing.T) {
+	w := setup(t)
+	old := w.enroll("laptop", "core")
+	if _, code := w.sync(old, 0); code != 200 {
+		t.Fatalf("first node's sync: %d", code)
+	}
+
+	// A second device asks for the same name.
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	wg, kem := make([]byte, 32), make([]byte, model.MLKEM768PublicKeySize)
+	rand.Read(wg)
+	rand.Read(kem)
+	req := api.EnrollStart{Name: "laptop", Tranche: "core", OS: "darwin", Arch: "arm64", WGPublicKey: wg, MLKEMStatic: kem, IdentityKey: pkix}
+	h := sha256.Sum256(req.SigningBytes())
+	req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
+	plain := w.srv.Client()
+	var start api.EnrollStartResponse
+	if code := post(t, plain, w.srv.URL+api.PathEnrollStart, req, &start); code != 200 {
+		t.Fatalf("enroll start: %d", code)
+	}
+	approve := func() (model.Node, error) {
+		sess, u := w.session()
+		return w.c.ApproveEnrollment(sess, u, start.UserCode)
+	}
+	// While a node holds the name, it can't be approved ...
+	if _, err := approve(); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("approval while the name is held: %v", err)
+	}
+	// ... until that node is deleted (hyperspace node delete) ...
+	if err := w.c.Store.Update(host, "node.delete", func(tx *store.Tx) error {
+		n := store.Filter(tx, db.Nodes, func(n *model.Node) bool { return n.Name == "laptop" })[0]
+		if err := coord.RetireNodeCerts(tx, n); err != nil {
+			return err
+		}
+		return store.Delete(tx, db.Nodes, n.ID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, code := w.sync(old, 0); code != http.StatusUnauthorized {
+		t.Fatalf("deleted node's sync: %d, want 401", code)
+	}
+	// ... and then the same request goes through.
+	if _, err := approve(); err != nil {
+		t.Fatalf("approval after the name was freed: %v", err)
+	}
+	var res api.EnrollResult
+	if code := post(t, plain, w.srv.URL+api.PathEnrollPoll, api.EnrollPoll{DeviceCode: start.DeviceCode}, &res); code != 200 {
+		t.Fatalf("poll after approval: %d", code)
+	}
+
+	leaf, err := x509.ParseCertificate(res.CertChain[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !k.PublicKey.Equal(leaf.PublicKey) {
+		t.Fatal("the certificate is not for the key the enrollment request proved")
+	}
+	if old.key.PublicKey.Equal(leaf.PublicKey) || res.NodeID == old.result.NodeID {
+		t.Fatal("the new enrollment reused the deleted node's key or record")
+	}
+	var rec model.Node
+	w.c.Store.View(func(v *store.View) error {
+		rec, _ = store.Get(v, db.Nodes, res.NodeID)
+		return nil
+	})
+	if !bytes.Equal(rec.WGPublicKey, wg) || !bytes.Equal(rec.MLKEMStatic, kem) || rec.CertSerial != leaf.SerialNumber.Text(16) {
+		t.Fatal("the node record doesn't hold the new request's WireGuard key, ML-KEM key and certificate")
+	}
+	n := &node{name: "laptop", key: k, result: &res, client: w.mtls(res.CertChain, k)}
+	m, code := w.sync(n, 0)
+	if code != 200 || m.Self.NodeID != res.NodeID || m.Self.Name != "laptop" {
+		t.Fatalf("re-enrolled node's sync: %d %+v", code, m)
+	}
+	if _, code := w.sync(old, 0); code != http.StatusUnauthorized {
+		t.Fatalf("deleted node's sync after the re-enrollment: %d, want 401", code)
 	}
 }

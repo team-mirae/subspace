@@ -3,9 +3,13 @@
 package coord
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -45,59 +49,138 @@ func (c *Coordinator) RouteHost(r model.Route) string { return r.Host + "." + c.
 
 // handleGateConfig returns the routes a gate node serves (spec §3e). Only
 // nodes in gate tranches may call it.
+//
+// With the version and the lease of the configuration it holds
+// (api.GateConfigRequest) the caller long-polls: it is answered at once
+// when the configuration is another, or when that lease is half over, and
+// with 204 at the poll's deadline otherwise. zeropoint used to fetch the
+// whole configuration every 30 seconds, changed or not (finding G4); now a
+// route change reaches it at once and an idle gate costs a request a
+// minute. Without both, as from clients before v0.5.8, the answer comes at
+// once every time.
+//
+// What the node holds is what it says it holds, not what it was last sent:
+// an answer that never arrived can't be told from one that did, and going
+// by the lease last sent, a gate that lost a refresh was kept waiting until
+// the lease it really held had run out, when zeropoint refuses everything.
+// Nothing is remembered here, so a restart changes nothing either.
 func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 	an := callerNode(r)
 	if !an.strict {
 		apiErr(w, http.StatusConflict, errors.New("node identity changed; renew first"))
 		return
 	}
-	key := c.CA.RouteKey()
-	if key == nil {
+	if c.CA.RouteKey() == nil {
 		apiErr(w, http.StatusServiceUnavailable, errors.New("route assertion key not ready"))
 		return
 	}
-	root, _ := c.CA.Root()
-	now := c.Now().UTC()
-	var cfg api.GateConfig
-	var forbidden bool
-	c.Store.View(func(v *store.View) error {
-		self, t, ok := nodeAndTranche(v, an.id.NodeID)
-		if !ok || !t.Gate { // before the snapshot: any node can call this (#27)
-			forbidden = true
-			return nil
-		}
-		snap := Snapshot(v, now)
-		if !snap.Active(&self) {
-			forbidden = true
-			return nil
-		}
-		ver, _, _ := c.version()
-		cfg = api.GateConfig{Version: ver, Issued: now, LeaseExpires: now.Add(GateLease), GateDomain: c.Deploy.GateDomain,
-			SignInURL: c.Origin + "/zp/authorize", AssertionKey: key.Public().(ed25519.PublicKey), MeshRoot: root.Raw, Routes: []api.GateRoute{},
-			RevokedSerials: revokedSerials(snap, now)}
-		for _, rt := range store.List(v, db.Routes) {
-			if rt.Status != model.RouteActive || !now.Before(rt.ReviewAt) {
-				continue
-			}
-			if rt.GateNodeID != self.ID && rt.GateTrancheID != self.TrancheID {
-				continue
-			}
-			tn, tt, ok := nodeAndTranche(v, rt.TargetNodeID)
-			if !ok || !snap.Active(&tn) {
-				continue // target gone or inactive: route fails closed (spec §3 Lifecycle)
-			}
-			cfg.Routes = append(cfg.Routes, api.GateRoute{ID: rt.ID, Host: c.RouteHost(rt), TargetFQDN: c.FQDN(tn, tt),
-				TargetIP: tn.MeshIP4, TargetPort: rt.TargetPort, UpstreamScheme: rt.UpstreamScheme, Access: rt.Access,
-				Paths: rt.Paths, Methods: rt.Methods, BodyLimit: rt.BodyLimit, Rate: rt.Rate, Jail: rt.Jail, Geo: rt.Geo,
-				DenyAnonymizer: rt.DenyAnonymizer, ReviewAt: rt.ReviewAt})
-		}
-		return nil
-	})
-	if forbidden {
-		apiErr(w, http.StatusForbidden, errors.New("only active nodes in a gate tranche get route configuration"))
+	var req api.GateConfigRequest
+	body, err := readBody(w, r)
+	if err == nil && len(bytes.TrimSpace(body)) != 0 { // no body at all is a request without a version
+		err = json.Unmarshal(body, &req)
+	}
+	if err != nil {
+		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
-	writeJSON(w, http.StatusOK, cfg)
+	id := an.id.NodeID
+	polling := req.KnownVersion != 0 && !req.LeaseExpires.IsZero()
+	slot := &syncSlot{}
+	if polling {
+		// One waiting poll per gate node, as for sync: the newer one wins.
+		slot = c.gatePolls.enter(id)
+		defer c.gatePolls.leave(id, slot)
+	}
+	deadline := time.NewTimer(c.LongPoll)
+	defer deadline.Stop()
+	for {
+		_, changed := c.Store.Watch()
+		expired := c.expiredCh()
+		now := c.Now().UTC()
+		cfg, ok := c.gateConfig(c.mesh(), id, now)
+		if !ok {
+			apiErr(w, http.StatusForbidden, errors.New("only active nodes in a gate tranche get route configuration"))
+			return
+		}
+		// The node holds this configuration, under a lease with more than
+		// half its time left: nothing to send. (A lease that ends later
+		// than one given now is not one of this coordinator's.)
+		half := req.LeaseExpires.Add(-GateLease / 2)
+		if !polling || cfg.Version != req.KnownVersion || !now.Before(half) || req.LeaseExpires.After(cfg.LeaseExpires) {
+			writeJSON(w, http.StatusOK, cfg)
+			return
+		}
+		// (At least a moment: a clock that stands still, as in a test, must
+		// not make this a busy loop.)
+		refresh := time.NewTimer(max(half.Sub(now), 100*time.Millisecond))
+		select {
+		case <-changed:
+		case <-expired: // a route's review date or a node's keys ran out
+		case <-refresh.C:
+		case <-deadline.C:
+			refresh.Stop()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case <-slot.replaced:
+			refresh.Stop()
+			w.Header().Set("Retry-After", "1")
+			apiErr(w, http.StatusTooManyRequests, errors.New("replaced by a newer poll from this node"))
+			return
+		case <-r.Context().Done():
+			refresh.Stop()
+			return
+		}
+		refresh.Stop()
+	}
+}
+
+// gateConfig is the configuration of one gate node: ok is false unless the
+// node is an active node in a gate tranche.
+func (c *Coordinator) gateConfig(mv *meshView, nodeID string, now time.Time) (api.GateConfig, bool) {
+	snap := mv.snap
+	self, ok := snap.Nodes[nodeID]
+	if !ok || !snap.Tranches[self.TrancheID].Gate || !snap.Active(&self) {
+		return api.GateConfig{}, false
+	}
+	root, _ := c.CA.Root()
+	cfg := api.GateConfig{Issued: now, LeaseExpires: now.Add(GateLease), GateDomain: c.Deploy.GateDomain,
+		SignInURL: c.Origin + "/zp/authorize", AssertionKey: c.CA.RouteKey().Public().(ed25519.PublicKey), MeshRoot: root.Raw, Routes: []api.GateRoute{},
+		RevokedSerials: mv.revoked}
+	for _, rt := range snap.Routes {
+		if rt.Status != model.RouteActive || !now.Before(rt.ReviewAt) {
+			continue
+		}
+		if rt.GateNodeID != self.ID && rt.GateTrancheID != self.TrancheID {
+			continue
+		}
+		if rt.CheckRules() != nil {
+			// A rate, jail or method zeropoint can't read (stored before
+			// they were checked): zeropoint would fall back to a default
+			// or drop the rule, so the route isn't served until it is
+			// corrected (finding #74; `hyperspace status` says which).
+			continue
+		}
+		tn, ok := snap.Nodes[rt.TargetNodeID]
+		if !ok || !snap.Active(&tn) {
+			continue // target gone or inactive: route fails closed (spec §3 Lifecycle)
+		}
+		cfg.Routes = append(cfg.Routes, api.GateRoute{ID: rt.ID, Host: c.RouteHost(rt), TargetFQDN: c.FQDN(tn, snap.Tranches[tn.TrancheID]),
+			TargetIP: tn.MeshIP4, TargetPort: rt.TargetPort, UpstreamScheme: rt.UpstreamScheme, Access: rt.Access,
+			Paths: rt.Paths, Methods: rt.Methods, BodyLimit: rt.BodyLimit, Rate: rt.Rate, Jail: rt.Jail, Geo: rt.Geo,
+			DenyAnonymizer: rt.DenyAnonymizer, ReviewAt: rt.ReviewAt,
+			// Compress never leaves the coordinator for a route that isn't
+			// public, whatever the stored row says.
+			CrossOrigin: rt.CrossOrigin, Compress: rt.Compress && rt.Access == model.AccessPublic})
+	}
+	// The version is a digest of everything but the times: the same
+	// configuration has the same version whenever it is built, on any
+	// coordinator process, and another configuration another one.
+	undated := cfg
+	undated.Issued, undated.LeaseExpires = time.Time{}, time.Time{}
+	b, _ := json.Marshal(&undated)
+	sum := sha256.Sum256(b)
+	cfg.Version = max(binary.BigEndian.Uint64(sum[:8]), 1)
+	return cfg, true
 }
 
 // RouteAuthorization checks that user may use the route at host and signs

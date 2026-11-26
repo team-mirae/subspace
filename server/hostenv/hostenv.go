@@ -92,18 +92,70 @@ func ParseSunset(s string) (time.Time, error) {
 // ClassicalAllowed reports whether classical credentials may be used at now.
 func (e *Env) ClassicalAllowed(now time.Time) bool { return now.Before(e.Cutoff) }
 
+// clockSlack is how far the clock may read behind the newest record
+// without ClockProblem calling it wrong (the record's own clock, a step
+// by the time daemon).
+const clockSlack = 2 * time.Minute
+
+// ClockProblem returns what looks wrong with the host clock at startup, or
+// "" if nothing does. now is the clock's reading; lastRecord is the time of
+// the newest commit in the store (zero: none), and a clock that reads
+// earlier than what it wrote itself has gone backwards. synced and known
+// are ClockSynchronized's answer.
+func ClockProblem(now, lastRecord time.Time, synced, known bool) string {
+	if !lastRecord.IsZero() && now.Before(lastRecord.Add(-clockSlack)) {
+		return fmt.Sprintf("the clock reads %s, before the store's newest record (%s): it has gone backwards",
+			now.UTC().Format(time.RFC3339), lastRecord.UTC().Format(time.RFC3339))
+	}
+	if known && !synced {
+		return "the kernel reports the clock as not synchronized (is chronyd or systemd-timesyncd running?)"
+	}
+	return ""
+}
+
 // CheckKEKFile verifies the key-encryption key file is mode 0400 and owned
-// by the current (service) user, as spec §0 requires.
+// by the current (service) user, as spec §0 requires. hyperspace serve
+// refuses to start otherwise: a KEK that others can read, or that another
+// user can replace, protects nothing it seals.
 func (e *Env) CheckKEKFile() error {
 	st, err := os.Stat(e.KEKFile)
 	if err != nil {
 		return err
 	}
-	if st.Mode().Perm() != 0o400 {
-		return fmt.Errorf("%s has mode %v; must be 0400", e.KEKFile, st.Mode().Perm())
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", e.KEKFile)
 	}
-	if uid, ok := fileUID(st); ok && uid != os.Getuid() {
-		return fmt.Errorf("%s is owned by uid %d, not the service user (uid %d)", e.KEKFile, uid, os.Getuid())
+	if st.Mode().Perm() != 0o400 {
+		return fmt.Errorf("%s has mode %04o; it must be 0400 (chmod 0400 %s)", e.KEKFile, st.Mode().Perm(), e.KEKFile)
+	}
+	if uid, ok := fileUID(st); ok && uid != os.Geteuid() {
+		return fmt.Errorf("%s is owned by uid %d, not by the user hyperspace runs as (uid %d)", e.KEKFile, uid, os.Geteuid())
+	}
+	return nil
+}
+
+// CheckFile verifies that the .env file at path can be changed only by root
+// or by the user hyperspace runs as: it must be a regular file owned by one
+// of them and writable by nobody else. Its settings (the sunset date, where
+// the KEK is) are host-level on purpose (spec §0); a file any local user
+// can edit hands them to that user at the next start. A missing file is
+// fine: every setting has a default.
+func CheckFile(path string) error {
+	st, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	if st.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%s has mode %04o: group or others may write to it; it must be writable by its owner only (chmod 0644 %s)", path, st.Mode().Perm(), path)
+	}
+	if uid, ok := fileUID(st); ok && uid != 0 && uid != os.Geteuid() {
+		return fmt.Errorf("%s is owned by uid %d: it must belong to root or to the user hyperspace runs as (uid %d)", path, uid, os.Geteuid())
 	}
 	return nil
 }

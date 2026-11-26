@@ -6,8 +6,8 @@
 // Each relay gets a mutually authenticated TLS connection (node cert ↔
 // relay cert, both from the mesh CA) carrying the registration and, when UDP
 // doesn't work, the frames themselves. Over UDP the node binds its source
-// address to the session, keeps the NAT mapping alive and echoes to learn
-// its public mapping; frames then go over UDP with a per-session MAC.
+// address to the session, keeps the NAT mapping alive and learns its public
+// mapping; frames then go over UDP with a per-session MAC.
 package relaynet
 
 import (
@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -36,8 +37,9 @@ import (
 // Timing.
 const (
 	keepaliveEvery = 20 * time.Second
-	udpFresh       = 60 * time.Second // UDP path counts as working this long after an echo reply
+	udpFresh       = 60 * time.Second // UDP path counts as working this long after an echo reply or BindAck
 	dialTimeout    = 10 * time.Second
+	maxDialAddrs   = 4 // addresses of a relay tried per attempt
 	maxBackoff     = 60 * time.Second
 	unreachableFor = 5 * time.Second // after NotRegistered/Denied for a destination
 	// A NotRegistered/Denied is believed only for a destination a frame went
@@ -45,6 +47,9 @@ const (
 	// than maxTracked destinations marked or remembered at once.
 	statusWindow = 10 * time.Second
 	maxTracked   = 4096
+	// heardFor is how long it is remembered that a relay delivered a frame
+	// from a peer or answered for it (the path selector asks, see via).
+	heardFor = 2 * time.Minute
 	// maxExhausted bounds how long a LimitReached keeps a relay unused,
 	// whatever resume time it names (cap days are 24 h, plus slack).
 	maxExhausted = 25 * time.Hour
@@ -57,11 +62,31 @@ const (
 	stallHold    = time.Minute
 	maxStallHold = 15 * time.Minute
 	stallForget  = time.Hour
+	// maxRebinds is how many more BindChecks a beat sends at once when the
+	// relay says the last one confirmed nothing (the first of a session,
+	// a new address, a lost BindAck).
+	maxRebinds = 3
 )
 
 // writeTimeout bounds one frame's write to a relay's TLS stream (a
 // variable for tests).
 var writeTimeout = 5 * time.Second
+
+// A relay decides when a registration ends (RelayRegistered.Expires) and
+// can end a connection at any time. Neither makes the node come back faster
+// than this: a registration is renewed for its expiry at most once per
+// minReregister, and a connection that didn't last minSession counts as a
+// failed attempt, so the retries after it back off (finding #84).
+const (
+	minReregister = time.Minute
+	minSession    = time.Minute
+	firstBackoff  = 2 * time.Second // the first wait after a registration ended or failed
+)
+
+// pace is those three for one Manager (tests shorten them).
+type pace struct {
+	minReregister, minSession, firstBackoff time.Duration
+}
 
 // Config wires a Manager into the daemon.
 type Config struct {
@@ -87,14 +112,15 @@ type Config struct {
 
 // Manager runs all relay connections.
 type Manager struct {
-	cfg Config
-	own *net.UDPConn // when cfg.SendUDP is nil
+	cfg  Config
+	own  *net.UDPConn // when cfg.SendUDP is nil
+	pace pace
 
-	mu      sync.Mutex
-	relays  map[string]*relay
-	tickets *api.SignedTickets
-	closed  bool
-	echoes  map[[relayproto.TxIDLen]byte]echoWait
+	mu       sync.Mutex
+	relays   map[string]*relay
+	tranches map[Key]string // peers' tranche names (SetPeerTranches)
+	closed   bool
+	echoes   map[[relayproto.TxIDLen]byte]echoWait
 }
 
 type echoWait struct {
@@ -103,21 +129,33 @@ type echoWait struct {
 }
 
 type relay struct {
-	m    *Manager
-	info api.Relay
-
+	m      *Manager
+	name   string
+	ident  string              // the name its certificate must carry
+	eps    []api.RelayEndpoint // where it listens
 	cancel context.CancelFunc
-	rereg  chan struct{} // new tickets to register (cap 1)
+	rereg  chan struct{} // register again now (cap 1)
 
-	mu             sync.Mutex
-	tickets        *api.SignedTickets
-	conn           *tls.Conn
-	sendq          chan []byte // frames for conn's writer (see serve)
-	session        [relayproto.SessionLen]byte
-	key            []byte
-	tx             uint64            // counter of the last UDP frame sent on this session
-	rx             relayproto.Replay // counters of UDP frames from the relay
-	registered     time.Time
+	mu         sync.Mutex
+	force      bool // Reregister asked: register again whatever the tickets
+	prio       uint32
+	serves     []string // tranche names it carries (empty: all)
+	want       bundle   // the newest ticket bundle for this relay
+	reg        bundle   // the one the current registration was made with
+	conn       *tls.Conn
+	sendq      chan []byte // frames for conn's writer (see serve)
+	session    [relayproto.SessionLen]byte
+	key        []byte
+	tx         uint64            // counter of the last UDP frame sent on this session
+	rx         relayproto.Replay // counters of UDP frames from the relay
+	registered time.Time
+	// With a session that confirms bindings (api.RelayCapBindCheck): the
+	// nonce of the relay's last BindAck, when the last BindCheck went out,
+	// and how many this beat sent beyond its first.
+	bindCheck      bool
+	nonce          [relayproto.NonceLen]byte
+	bindSent       time.Time
+	rebinds        int
 	udpAddr        netip.AddrPort
 	udpOK          time.Time
 	rtt            time.Duration
@@ -125,6 +163,7 @@ type relay struct {
 	exhaustedUntil time.Time
 	unreachable    map[[relayproto.KeyLen]byte]time.Time
 	sentTo         map[[relayproto.KeyLen]byte]time.Time // destinations of recent frames
+	heard          map[[relayproto.KeyLen]byte]time.Time // peers it delivered from or answered for
 	stalledUntil   time.Time                             // tried after the other relays until then
 	stalledFor     time.Duration                         // the current hold (see stallHold)
 	lastErr        string
@@ -143,7 +182,8 @@ func New(cfg Config) (*Manager, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		}
 	}
-	m := &Manager{cfg: cfg, relays: map[string]*relay{}, echoes: map[[relayproto.TxIDLen]byte]echoWait{}}
+	m := &Manager{cfg: cfg, relays: map[string]*relay{}, echoes: map[[relayproto.TxIDLen]byte]echoWait{},
+		pace: pace{minReregister, minSession, firstBackoff}}
 	if cfg.SendUDP == nil {
 		c, err := net.ListenUDP("udp", nil)
 		if err != nil {
@@ -187,39 +227,58 @@ func (m *Manager) Close() {
 }
 
 // Update applies the relays and tickets of a new map. Relays whose
-// configuration changed reconnect. New tickets (every map carries freshly
-// signed ones) are registered over a second connection before the first
-// is closed, so relayed traffic keeps flowing across map updates.
+// address or identity changed reconnect. New tickets are registered over a
+// second connection before the first is closed, so relayed traffic keeps
+// flowing across map updates; tickets that say what the registered ones say
+// are only kept for later (see setTickets).
 func (m *Manager) Update(relays []api.Relay, tickets *api.SignedTickets) {
+	m.UpdateTickets(relays, tickets, nil)
+}
+
+// UpdateTickets is Update for a map that also carries a ticket bundle per
+// relay (api.NetMap.RelayTickets, by relay name). A relay registers with
+// its own bundle when there is one, else with tickets: a relay's own bundle
+// names only the peers it serves, so it learns no more of this node's
+// peers than it may carry (finding #38). A relay with neither is dropped.
+func (m *Manager) UpdateTickets(relays []api.Relay, tickets *api.SignedTickets, perRelay map[string]*api.SignedTickets) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return
 	}
-	ticketsChanged := !sameTickets(m.tickets, tickets)
-	m.tickets = tickets
+	bundleFor := func(name string) *api.SignedTickets {
+		if t := perRelay[name]; t != nil {
+			return t
+		}
+		return tickets
+	}
 	want := map[string]api.Relay{}
 	for _, r := range relays {
 		want[r.Name] = r
 	}
 	for name, r := range m.relays {
 		w, ok := want[name]
-		if !ok || !sameRelay(r.info, w) || tickets == nil {
+		t := bundleFor(name)
+		if !ok || !r.sameConn(w) || t == nil {
 			r.stop()
 			delete(m.relays, name)
-		} else if ticketsChanged {
-			r.setTickets(tickets)
-		}
-	}
-	if tickets == nil {
-		return
-	}
-	for name, info := range want {
-		if _, ok := m.relays[name]; ok {
 			continue
 		}
-		r := &relay{m: m, info: info, tickets: tickets, rereg: make(chan struct{}, 1),
-			unreachable: map[[relayproto.KeyLen]byte]time.Time{}, sentTo: map[[relayproto.KeyLen]byte]time.Time{}}
+		// Priority and served tranches only steer the choice of relay.
+		r.mu.Lock()
+		r.prio, r.serves = w.Priority, slices.Clone(w.Serves)
+		r.mu.Unlock()
+		r.setTickets(t)
+	}
+	for name, info := range want {
+		t := bundleFor(name)
+		if _, ok := m.relays[name]; ok || t == nil {
+			continue
+		}
+		r := &relay{m: m, name: name, ident: info.Identity, eps: slices.Clone(info.Endpoints), prio: info.Priority,
+			serves: slices.Clone(info.Serves), want: readBundle(t), rereg: make(chan struct{}, 1),
+			unreachable: map[[relayproto.KeyLen]byte]time.Time{}, sentTo: map[[relayproto.KeyLen]byte]time.Time{},
+			heard: map[[relayproto.KeyLen]byte]time.Time{}}
 		ctx, cancel := context.WithCancel(context.Background())
 		r.cancel = cancel
 		m.relays[name] = r
@@ -227,17 +286,85 @@ func (m *Manager) Update(relays []api.Relay, tickets *api.SignedTickets) {
 	}
 }
 
+// SetPeerTranches tells the Manager each peer's tranche (api.Peer.Tranche,
+// a name). A relay that lists the tranches it serves (api.Relay.Serves) is
+// then used only for peers in one of them; a peer whose tranche isn't known
+// is sent through any relay, as before the list existed.
+func (m *Manager) SetPeerTranches(t map[Key]string) {
+	c := make(map[Key]string, len(t))
+	for k, v := range t {
+		c[k] = v
+	}
+	m.mu.Lock()
+	m.tranches = c
+	m.mu.Unlock()
+}
+
+// sameConn reports whether info describes the relay r is connected to: a
+// change of name, identity or address needs a new connection.
+func (r *relay) sameConn(info api.Relay) bool {
+	return r.name == info.Name && r.ident == info.Identity && slices.Equal(r.eps, info.Endpoints)
+}
+
+// ---- ticket bundles ----
+
+// bundle is a ticket bundle and what it says. The signature isn't checked:
+// the bundle came in a map this node verified, and the node only compares
+// bundles with each other (the relay checks them).
+type bundle struct {
+	raw     *api.SignedTickets
+	ok      bool // the payload was read
+	src     string
+	srcKey  string
+	relay   string
+	dsts    map[Key]struct{}
+	issued  time.Time
+	expires time.Time
+}
+
+func readBundle(t *api.SignedTickets) bundle {
+	b := bundle{raw: t}
+	var tk api.Tickets
+	if t == nil || json.Unmarshal(t.Payload, &tk) != nil || tk.Expires.IsZero() {
+		return b
+	}
+	b.ok, b.src, b.srcKey, b.relay, b.issued, b.expires = true, tk.SrcNode, string(tk.SrcKey), tk.Relay, tk.Issued, tk.Expires
+	b.dsts = make(map[Key]struct{}, len(tk.Dsts))
+	for _, d := range tk.Dsts {
+		if len(d) == relayproto.KeyLen {
+			b.dsts[Key(d)] = struct{}{}
+		}
+	}
+	return b
+}
+
+// says reports whether o allows what b allows: the same holder, the same
+// relay and the same destinations. Only the times differ then.
+func (b bundle) says(o bundle) bool {
+	if !b.ok || !o.ok || b.src != o.src || b.srcKey != o.srcKey || b.relay != o.relay || len(b.dsts) != len(o.dsts) {
+		return false
+	}
+	for k := range b.dsts {
+		if _, ok := o.dsts[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// half is when half of the bundle's life is over (zero if not known).
+func (b bundle) half() time.Time {
+	if !b.ok || b.issued.IsZero() || !b.expires.After(b.issued) {
+		return time.Time{}
+	}
+	return b.issued.Add(b.expires.Sub(b.issued) / 2)
+}
+
 func sameTickets(a, b *api.SignedTickets) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
 	return string(a.Payload) == string(b.Payload)
-}
-
-func sameRelay(a, b api.Relay) bool {
-	x, _ := json.Marshal(a)
-	y, _ := json.Marshal(b)
-	return string(x) == string(y)
 }
 
 // ---- per relay ----
@@ -256,7 +383,7 @@ func (r *relay) stop() {
 func hangUp(conn *tls.Conn) { conn.NetConn().Close() }
 
 func (r *relay) endpoint(transport string) (api.RelayEndpoint, bool) {
-	for _, e := range r.info.Endpoints {
+	for _, e := range r.eps {
 		if e.Transport == transport {
 			return e, true
 		}
@@ -268,7 +395,7 @@ func (r *relay) setErr(err error) {
 	r.mu.Lock()
 	r.lastErr = err.Error()
 	r.mu.Unlock()
-	r.m.cfg.Log.Debug("relay", "relay", r.info.Name, "err", err)
+	r.m.cfg.Log.Debug("relay", "relay", r.name, "err", err)
 }
 
 // Reregister makes every relay register again over a new connection
@@ -278,28 +405,46 @@ func (m *Manager) Reregister() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, r := range m.relays {
-		select {
-		case r.rereg <- struct{}{}:
-		default:
-		}
+		r.mu.Lock()
+		r.force = true // even with the tickets it is registered with
+		r.mu.Unlock()
+		r.again()
 	}
 }
 
-// setTickets hands a running relay new tickets to register.
-func (r *relay) setTickets(t *api.SignedTickets) {
-	r.mu.Lock()
-	r.tickets = t
-	r.mu.Unlock()
+func (r *relay) again() {
 	select {
 	case r.rereg <- struct{}{}:
 	default:
 	}
 }
 
+// setTickets hands a running relay the bundle of a new map. Every map
+// carries freshly signed tickets, and registering each cost a TLS
+// connection and a mutual handshake with every relay, per map. A
+// registration made with a bundle that allows the same (holder, relay and
+// destinations) and has more than half its life left is kept instead; the
+// newer bundle is registered when that half is over, or the registration
+// ends (W7).
+func (r *relay) setTickets(t *api.SignedTickets) {
+	nb := readBundle(t)
+	now := time.Now()
+	r.mu.Lock()
+	changed := !sameTickets(r.want.raw, t)
+	r.want = nb
+	keep := !r.registered.IsZero() && r.reg.says(nb) && now.Before(r.reg.half())
+	r.mu.Unlock()
+	if changed && !keep {
+		r.again()
+	}
+}
+
 // run keeps the TLS registration up until ctx ends.
 func (r *relay) run(ctx context.Context) {
-	backoff := 2 * time.Second
+	pace := r.m.pace
+	backoff := pace.firstBackoff
 	for ctx.Err() == nil {
+		start := time.Now()
 		registered, err := r.session1(ctx)
 		if ctx.Err() != nil {
 			return
@@ -307,91 +452,169 @@ func (r *relay) run(ctx context.Context) {
 		if err != nil {
 			r.setErr(err)
 		}
-		if registered {
-			backoff = 2 * time.Second
+		// Only a registration that held starts the retries over: a relay
+		// that takes registrations and hangs up would otherwise have the
+		// node back every two seconds, a handshake each time.
+		if registered && time.Since(start) >= pace.minSession {
+			backoff = pace.firstBackoff
 		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-r.rereg: // new tickets, a new certificate: worth a try now
 		case <-time.After(backoff):
 		}
 		backoff = min(backoff*2, maxBackoff)
 	}
 }
 
-// register dials the relay and registers the current tickets.
-func (r *relay) register(ctx context.Context) (*tls.Conn, *bufio.Reader, api.RelayRegistered, error) {
+// register dials the relay and registers the newest tickets; it returns
+// the bundle it used.
+func (r *relay) register(ctx context.Context) (*tls.Conn, *bufio.Reader, api.RelayRegistered, bundle, error) {
 	var rr api.RelayRegistered
 	r.mu.Lock()
-	tickets := r.tickets
+	used := r.want
+	r.force = false // this registration takes the certificate as it is now
 	r.mu.Unlock()
+	fail := func(err error) (*tls.Conn, *bufio.Reader, api.RelayRegistered, bundle, error) {
+		return nil, nil, rr, bundle{}, err
+	}
 	ep, ok := r.endpoint("tls")
 	if !ok {
-		return nil, nil, rr, errors.New("relay has no TLS endpoint")
+		return fail(errors.New("relay has no TLS endpoint"))
 	}
 	cert, err := r.m.cfg.Cert()
 	if err != nil {
-		return nil, nil, rr, err
+		return fail(err)
 	}
-	dctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	deadline := time.Now().Add(dialTimeout)
+	dctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	addrs, err := r.m.cfg.Resolve(dctx, ep.Host)
 	if err != nil || len(addrs) == 0 {
-		return nil, nil, rr, fmt.Errorf("resolve %s: %v", ep.Host, err)
+		return fail(fmt.Errorf("resolve %s: %v", ep.Host, err))
 	}
-	if u, ok := r.endpoint("udp"); ok {
-		if ua, err := r.m.cfg.Resolve(dctx, u.Host); err == nil && len(ua) > 0 {
-			r.mu.Lock()
-			r.udpAddr = netip.AddrPortFrom(ua[0].Unmap(), u.Port)
-			r.mu.Unlock()
+	var udpAddrs []netip.Addr
+	u, hasUDP := r.endpoint("udp")
+	if hasUDP {
+		udpAddrs, _ = r.m.cfg.Resolve(dctx, u.Host)
+	}
+	if len(udpAddrs) > 0 {
+		// Until a connection shows which of the relay's addresses this
+		// node reaches, the first one (echoes go out even unregistered).
+		r.mu.Lock()
+		if !r.udpAddr.IsValid() {
+			r.udpAddr = netip.AddrPortFrom(udpAddrs[0].Unmap(), u.Port)
+		}
+		r.mu.Unlock()
+	}
+	d := tls.Dialer{
+		// One probe after 45 s of silence instead of Go's every 15 s (W4).
+		NetDialer: &net.Dialer{KeepAliveConfig: relayproto.TCPKeepAlive},
+		Config: &tls.Config{
+			MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{*cert}, RootCAs: r.m.cfg.Roots,
+			// After the normal chain and name checks: refuse a revoked relay
+			// certificate (the map's RevokedSerials).
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				if len(cs.PeerCertificates) > 0 && r.m.cfg.Revoked != nil && r.m.cfg.Revoked().Has(cs.PeerCertificates[0]) {
+					return errors.New("relay certificate is revoked")
+				}
+				return nil
+			},
+			ServerName: r.ident,
+		}}
+	// Every address the name resolves to gets its turn, sharing what is
+	// left of the timeout: only the first used to be dialled, so a relay
+	// with an IPv6 address was out of reach from a network without IPv6
+	// (finding #126).
+	if len(addrs) > maxDialAddrs {
+		addrs = addrs[:maxDialAddrs]
+	}
+	var conn *tls.Conn
+	for i, a := range addrs {
+		actx, acancel := context.WithTimeout(dctx, time.Until(deadline)/time.Duration(len(addrs)-i))
+		c, derr := d.DialContext(actx, "tcp", net.JoinHostPort(a.Unmap().String(), strconv.Itoa(int(ep.Port))))
+		acancel()
+		if derr == nil {
+			conn = c.(*tls.Conn)
+			break
+		}
+		err = derr
+		if dctx.Err() != nil {
+			break
 		}
 	}
-	d := tls.Dialer{Config: &tls.Config{
-		MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{*cert}, RootCAs: r.m.cfg.Roots,
-		// After the normal chain and name checks: refuse a revoked relay
-		// certificate (the map's RevokedSerials).
-		VerifyConnection: func(cs tls.ConnectionState) error {
-			if len(cs.PeerCertificates) > 0 && r.m.cfg.Revoked != nil && r.m.cfg.Revoked().Has(cs.PeerCertificates[0]) {
-				return errors.New("relay certificate is revoked")
-			}
-			return nil
-		},
-		ServerName: r.info.Identity,
-	}}
-	c, err := d.DialContext(dctx, "tcp", net.JoinHostPort(addrs[0].String(), strconv.Itoa(int(ep.Port))))
-	if err != nil {
-		return nil, nil, rr, fmt.Errorf("dial %s: %w", r.info.Name, err)
+	if conn == nil {
+		return fail(fmt.Errorf("dial %s: %w", r.name, err))
 	}
-	conn := c.(*tls.Conn)
-	fail := func(err error) (*tls.Conn, *bufio.Reader, api.RelayRegistered, error) {
+	if ta, ok := conn.NetConn().RemoteAddr().(*net.TCPAddr); ok && len(udpAddrs) > 0 {
+		r.setUDPAddr(netip.AddrPortFrom(pickUDP(udpAddrs, ta.AddrPort().Addr().Unmap()), u.Port))
+	}
+	closing := func(err error) (*tls.Conn, *bufio.Reader, api.RelayRegistered, bundle, error) {
 		conn.Close()
-		return nil, nil, rr, err
-	}
-	reg, _ := json.Marshal(api.RelayRegister{Tickets: *tickets})
-	conn.SetDeadline(time.Now().Add(dialTimeout))
-	if _, err := conn.Write(relayproto.AppendStream(nil, reg)); err != nil {
 		return fail(err)
+	}
+	if used.raw == nil {
+		return closing(errors.New("no tickets"))
+	}
+	reg, _ := json.Marshal(api.RelayRegister{Tickets: *used.raw, Caps: []string{api.RelayCapBindCheck}})
+	// A bundle too large for one frame (well over a thousand peers) is an
+	// error here, not a frame cut short that the relay can't read.
+	msg, err := relayproto.AppendStream(nil, reg)
+	if err != nil {
+		return closing(fmt.Errorf("register: %d-byte registration: %w", len(reg), err))
+	}
+	conn.SetDeadline(time.Now().Add(dialTimeout))
+	if _, err := conn.Write(msg); err != nil {
+		return closing(err)
 	}
 	br := bufio.NewReader(conn)
 	resp, err := readStream(br)
 	if err != nil {
-		return fail(fmt.Errorf("register: %w", err))
+		return closing(fmt.Errorf("register: %w", err))
 	}
 	if err := json.Unmarshal(resp, &rr); err != nil {
-		return fail(fmt.Errorf("register: %w", err))
+		return closing(fmt.Errorf("register: %w", err))
 	}
 	if rr.Error != "" {
-		return fail(fmt.Errorf("register refused: %s", rr.Error))
+		return closing(fmt.Errorf("register refused: %s", rr.Error))
 	}
 	if len(rr.Session) != relayproto.SessionLen || len(rr.Key) != 32 {
-		return fail(errors.New("register: malformed answer"))
+		return closing(errors.New("register: malformed answer"))
 	}
 	conn.SetDeadline(time.Time{})
-	return conn, br, rr, nil
+	return conn, br, rr, used, nil
+}
+
+// pickUDP chooses the relay's UDP address to go with a TLS connection to
+// tcp: the same address if the UDP name has it, else one of the same
+// family (the one this node just proved it can reach), else the first.
+func pickUDP(cands []netip.Addr, tcp netip.Addr) netip.Addr {
+	for _, a := range cands {
+		if a.Unmap() == tcp {
+			return tcp
+		}
+	}
+	for _, a := range cands {
+		if a.Unmap().Is4() == tcp.Is4() {
+			return a.Unmap()
+		}
+	}
+	return cands[0].Unmap()
+}
+
+// setUDPAddr makes addr the relay's UDP address; what was learned about
+// another one (that it answers, the mapping it saw) doesn't carry over.
+func (r *relay) setUDPAddr(addr netip.AddrPort) {
+	r.mu.Lock()
+	if r.udpAddr != addr {
+		r.udpAddr, r.udpOK, r.mapped, r.rtt = addr, time.Time{}, netip.AddrPort{}, 0
+	}
+	r.mu.Unlock()
 }
 
 // install makes conn the relay's registration and returns its send queue.
-func (r *relay) install(conn *tls.Conn, rr api.RelayRegistered) chan []byte {
+func (r *relay) install(conn *tls.Conn, rr api.RelayRegistered, used bundle) chan []byte {
 	q := make(chan []byte, sendQueue)
 	r.mu.Lock()
 	r.conn, r.sendq = conn, q
@@ -399,9 +622,14 @@ func (r *relay) install(conn *tls.Conn, rr api.RelayRegistered) chan []byte {
 	r.key = rr.Key
 	r.tx, r.rx = 0, relayproto.Replay{}
 	r.registered = time.Now()
+	r.reg = used
+	// The relay names the capabilities it uses with this session; one
+	// from before v0.5.8 names none, and gets Bind and Echo as before.
+	r.bindCheck = slices.Contains(rr.Caps, api.RelayCapBindCheck)
+	r.nonce, r.bindSent, r.rebinds = [relayproto.NonceLen]byte{}, time.Time{}, 0
 	r.lastErr = ""
 	r.mu.Unlock()
-	r.m.cfg.Log.Debug("relay registered", "relay", r.info.Name, "until", rr.Expires)
+	r.m.cfg.Log.Debug("relay registered", "relay", r.name, "until", rr.Expires, "caps", rr.Caps)
 	return q
 }
 
@@ -469,8 +697,40 @@ func (r *relay) writeFailed(conn *tls.Conn, err error) {
 	r.mu.Unlock()
 	hangUp(conn)
 	if stalled {
-		r.m.cfg.Log.Warn("relay stopped reading its stream", "relay", r.info.Name)
+		r.m.cfg.Log.Warn("relay stopped reading its stream", "relay", r.name)
 	}
+}
+
+// renewIn is how long the registration made at since, good until expires,
+// is left alone: until 30 s before it ends, or until half the life of its
+// tickets is over, when a newer bundle may be waiting (see setTickets). A
+// relay that names an early end doesn't get the node back sooner than
+// minReregister after it registered.
+func (r *relay) renewIn(expires, since time.Time) time.Duration {
+	now := time.Now()
+	at := expires.Add(-30 * time.Second)
+	r.mu.Lock()
+	if h := r.reg.half(); now.Before(h) && h.Before(at) {
+		at = h
+	}
+	r.mu.Unlock()
+	if floor := since.Add(r.m.pace.minReregister); at.Before(floor) {
+		at = floor
+	}
+	return max(at.Sub(now), time.Second)
+}
+
+// renewDue reports whether there is a reason to register again now: the
+// registration is about to end, or a newer bundle is waiting and the
+// registered one is past half its life.
+func (r *relay) renewDue(expires time.Time) bool {
+	now := time.Now()
+	if !now.Before(expires.Add(-30 * time.Second)) {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !sameTickets(r.want.raw, r.reg.raw) && !now.Before(r.reg.half())
 }
 
 // session1 registers and serves one registration until its connection
@@ -479,21 +739,23 @@ func (r *relay) writeFailed(conn *tls.Conn, err error) {
 // old one (the newest registration for a key wins), so nothing is lost
 // in between. registered reports whether the relay accepted us at all.
 func (r *relay) session1(ctx context.Context) (registered bool, err error) {
-	conn, br, rr, err := r.register(ctx)
+	conn, br, rr, used, err := r.register(ctx)
 	if err != nil {
 		return false, err
 	}
-	q := r.install(conn, rr)
-	r.m.cfg.Log.Info("relay registered", "relay", r.info.Name, "until", rr.Expires)
+	q := r.install(conn, rr, used)
+	since := time.Now()
+	r.m.cfg.Log.Info("relay registered", "relay", r.name, "until", rr.Expires)
 	r.udpTick() // bind + echo right away
 	readErr := r.serve(conn, br, q)
 	retry := time.Duration(0) // after a failed re-registration
 	for {
-		wait := time.Until(rr.Expires) - 30*time.Second
+		wait := r.renewIn(rr.Expires, since)
 		if retry > 0 {
-			wait = min(wait, retry)
+			wait = retry
 		}
-		t := time.NewTimer(max(wait, time.Second))
+		t := time.NewTimer(wait)
+		asked := false
 		select {
 		case <-ctx.Done():
 			t.Stop()
@@ -504,24 +766,36 @@ func (r *relay) session1(ctx context.Context) (registered bool, err error) {
 			t.Stop()
 			r.uninstall(conn)
 			conn.Close()
-			return true, fmt.Errorf("relay %s connection: %w", r.info.Name, err)
+			return true, fmt.Errorf("relay %s connection: %w", r.name, err)
 		case <-r.rereg:
 			t.Stop()
+			asked = true
 		case <-t.C:
 		}
-		nconn, nbr, nrr, err := r.register(ctx)
+		if asked {
+			// Asked for tickets that a registration made meanwhile already
+			// used: nothing to do, unless it is the certificate that is new.
+			r.mu.Lock()
+			asked = r.force || !sameTickets(r.want.raw, r.reg.raw)
+			r.mu.Unlock()
+		}
+		if !asked && retry == 0 && !r.renewDue(rr.Expires) {
+			continue // half-time, and nothing newer to register
+		}
+		nconn, nbr, nrr, nused, err := r.register(ctx)
 		if err != nil {
-			// Keep serving on the current registration; try again soon.
+			// Keep serving on the current registration; try again, a
+			// little later each time.
 			r.setErr(err)
-			retry = 5 * time.Second
+			retry = min(max(2*retry, 5*time.Second), maxBackoff)
 			continue
 		}
 		retry = 0
-		nq := r.install(nconn, nrr)
+		nq := r.install(nconn, nrr, nused)
 		nreadErr := r.serve(nconn, nbr, nq)
 		conn.Close()
 		<-readErr
-		conn, rr, readErr = nconn, nrr, nreadErr
+		conn, rr, readErr, since = nconn, nrr, nreadErr, time.Now()
 		r.udpTick() // bind the new session
 	}
 }
@@ -549,17 +823,30 @@ func readStream(br *bufio.Reader) ([]byte, error) {
 	return b, err
 }
 
-// udpTick binds/keeps alive the UDP path and echoes for the mapping.
+// udpTick is one beat towards the relay's UDP address: it keeps the NAT
+// mapping and the binding alive and learns the mapping. With a session
+// that confirms bindings that is one BindCheck, whose BindAck is the
+// mapping check too (two datagrams). Otherwise a Bind and an Echo with its
+// reply (three), as before v0.5.8.
 func (r *relay) udpTick() {
+	now := time.Now()
 	r.mu.Lock()
 	addr, key, s, ok := r.udpAddr, r.key, r.session, !r.registered.IsZero()
+	check, nonce := ok && r.bindCheck, r.nonce
 	var ctr uint64
-	if ok {
+	if ok && addr.IsValid() {
 		r.tx++
 		ctr = r.tx
 	}
+	if check {
+		r.bindSent, r.rebinds = now, 0
+	}
 	r.mu.Unlock()
 	if !addr.IsValid() {
+		return
+	}
+	if check {
+		r.m.cfg.SendUDP(relayproto.BindCheck(s, key, ctr, nonce), addr)
 		return
 	}
 	if ok {
@@ -568,9 +855,39 @@ func (r *relay) udpTick() {
 	var tx [relayproto.TxIDLen]byte
 	rand.Read(tx[:])
 	r.m.mu.Lock()
-	r.m.echoes[tx] = echoWait{r: r, sent: time.Now()}
+	r.m.echoes[tx] = echoWait{r: r, sent: now}
 	r.m.mu.Unlock()
 	r.m.cfg.SendUDP(relayproto.Echo(tx), addr)
+}
+
+// bindAck takes the relay's answer to a BindCheck, authenticated with key:
+// the next nonce, proof that UDP works both ways, and this node's mapping
+// as the relay saw it. If the BindCheck confirmed nothing (the first of a
+// session, a new address, an answer that got lost), the next one follows
+// at once, a few times at most per beat.
+func (r *relay) bindAck(key []byte, flags byte, nonce [relayproto.NonceLen]byte, observed netip.AddrPort) {
+	now := time.Now()
+	var again []byte
+	r.mu.Lock()
+	if string(r.key) != string(key) || !r.bindCheck || r.registered.IsZero() {
+		r.mu.Unlock()
+		return
+	}
+	r.nonce, r.udpOK, r.mapped = nonce, now, observed
+	if !r.bindSent.IsZero() {
+		r.rtt = max(now.Sub(r.bindSent), time.Microsecond)
+	}
+	addr := r.udpAddr
+	if flags&relayproto.BindConfirmed == 0 && r.rebinds < maxRebinds {
+		r.rebinds++
+		r.tx++
+		r.bindSent = now
+		again = relayproto.BindCheck(r.session, r.key, r.tx, nonce)
+	}
+	r.mu.Unlock()
+	if again != nil {
+		r.m.cfg.SendUDP(again, addr)
+	}
 }
 
 func (m *Manager) ticker() {
@@ -602,6 +919,12 @@ func (m *Manager) ticker() {
 	}
 }
 
+// sameAddr compares two addresses of a dual-stack socket, where an IPv4
+// sender can show up as ::ffff:a.b.c.d.
+func sameAddr(a, b netip.AddrPort) bool {
+	return a.Port() == b.Port() && a.Addr().Unmap() == b.Addr().Unmap()
+}
+
 // HandleUDP processes a relay datagram that arrived on the shared socket.
 // It returns false if b isn't a relay frame (the caller handles it).
 func (m *Manager) HandleUDP(b []byte, from netip.AddrPort) bool {
@@ -616,21 +939,30 @@ func (m *Manager) HandleUDP(b []byte, from netip.AddrPort) bool {
 		}
 		m.mu.Lock()
 		w, ok := m.echoes[tx]
-		delete(m.echoes, tx)
-		m.mu.Unlock()
 		if ok {
 			w.r.mu.Lock()
-			w.r.udpOK, w.r.rtt, w.r.mapped = time.Now(), time.Since(w.sent), obs
+			// An EchoReply carries no MAC: at least it must come from the
+			// relay the echo went to, and where the session has BindAcks,
+			// which nobody else can make up, it tells this node nothing
+			// (finding #36).
+			ok = sameAddr(w.r.udpAddr, from)
+			if ok && !(w.r.bindCheck && !w.r.registered.IsZero()) {
+				w.r.udpOK, w.r.rtt, w.r.mapped = time.Now(), time.Since(w.sent), obs
+			}
 			w.r.mu.Unlock()
 		}
+		if ok {
+			delete(m.echoes, tx)
+		}
+		m.mu.Unlock()
 		return true
-	case relayproto.TypeDeliver, relayproto.TypeStatus:
+	case relayproto.TypeDeliver, relayproto.TypeStatus, relayproto.TypeBindAck:
 		if r := m.relayAt(from); r != nil {
 			m.handleFrame(r, b, true)
 		}
 		return true
 	}
-	return relayproto.Type(b) != relayproto.TypePunch && relayproto.Type(b) != relayproto.TypePunchAck
+	return relayproto.Type(b) != relayproto.TypePunch && relayproto.Type(b) != relayproto.TypePunchAck && relayproto.Type(b) != relayproto.TypePunch2
 }
 
 func (m *Manager) relayAt(from netip.AddrPort) *relay {
@@ -640,17 +972,18 @@ func (m *Manager) relayAt(from netip.AddrPort) *relay {
 		r.mu.Lock()
 		a := r.udpAddr
 		r.mu.Unlock()
-		if a == from || (a.Addr().Unmap() == from.Addr().Unmap() && a.Port() == from.Port()) {
+		if sameAddr(a, from) {
 			return r
 		}
 	}
 	return nil
 }
 
-// handleFrame handles a Deliver or Status from r. Over UDP (udp) the frame
-// must carry a valid MAC with r's current session key and a fresh counter,
-// else it is dropped: anyone can send us datagrams from the relay's
-// address. On the TLS stream the connection authenticates it.
+// handleFrame handles a Deliver, Status or BindAck from r. Over UDP (udp)
+// the frame must carry a valid MAC with r's current session key and a fresh
+// counter, else it is dropped: anyone can send us datagrams from the
+// relay's address. On the TLS stream the connection authenticates it.
+// A frame type this node doesn't know is ignored.
 func (m *Manager) handleFrame(r *relay, f []byte, udp bool) {
 	if !relayproto.IsFrame(f) {
 		return
@@ -671,6 +1004,7 @@ func (m *Manager) handleFrame(r *relay, f []byte, udp bool) {
 			return
 		}
 		if m.cfg.Deliver != nil && m.cfg.IsPeer != nil && m.cfg.IsPeer(src) {
+			r.hears(src, time.Now())
 			m.cfg.Deliver(src, ch, payload)
 		}
 	case relayproto.TypeStatus:
@@ -684,6 +1018,15 @@ func (m *Manager) handleFrame(r *relay, f []byte, udp bool) {
 			return
 		}
 		r.status(code, dst, resume, time.Now())
+	case relayproto.TypeBindAck:
+		if !udp {
+			return // a binding is a UDP matter
+		}
+		ctr, flags, nonce, observed, err := relayproto.ParseBindAck(f, key)
+		if err != nil || !r.accept(key, ctr) {
+			return
+		}
+		r.bindAck(key, flags, nonce, observed)
 	}
 }
 
@@ -722,6 +1065,7 @@ func (r *relay) status(code byte, dst [relayproto.KeyLen]byte, resume, now time.
 			}
 		}
 		r.unreachable[dst] = now.Add(unreachableFor)
+		r.hearsLocked(dst, now) // an answer: the relay isn't swallowing frames for dst
 	case relayproto.StatusBadSession:
 		r.udpOK = time.Time{} // fall back to TLS until re-bound
 		if conn := r.conn; conn != nil {
@@ -744,6 +1088,11 @@ func (r *relay) prune(now time.Time) {
 			delete(r.sentTo, k)
 		}
 	}
+	for k, t := range r.heard {
+		if now.Sub(t) > heardFor {
+			delete(r.heard, k)
+		}
+	}
 }
 
 // sent notes that a frame for dst goes to the relay now. r.mu must be held.
@@ -758,6 +1107,60 @@ func (r *relay) sent(dst [relayproto.KeyLen]byte, now time.Time) {
 		}
 	}
 	r.sentTo[dst] = now
+}
+
+// hears notes that the relay delivered a frame from peer, or answered for
+// it: it does carry that pair's frames.
+func (r *relay) hears(peer [relayproto.KeyLen]byte, now time.Time) {
+	r.mu.Lock()
+	r.hearsLocked(peer, now)
+	r.mu.Unlock()
+}
+
+func (r *relay) hearsLocked(peer [relayproto.KeyLen]byte, now time.Time) {
+	t, ok := r.heard[peer]
+	if ok && now.Sub(t) < time.Second {
+		return // fresh enough: this runs per packet
+	}
+	if !ok && len(r.heard) >= maxTracked {
+		if r.prune(now); len(r.heard) >= maxTracked {
+			return
+		}
+	}
+	r.heard[peer] = now
+}
+
+// via reports when a frame for peer last went to the named relay and when
+// that relay last delivered one from peer or answered for it, as far back
+// as that is remembered (zero: not within the last seconds, or minutes).
+func (m *Manager) via(name string, peer Key) (sent, heard time.Time) {
+	m.mu.Lock()
+	r := m.relays[name]
+	m.mu.Unlock()
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.sentTo[peer], r.heard[peer]
+}
+
+// udpWorks reports whether UDP gets through to any relay. Where it
+// doesn't (a network that lets only TCP out), no direct path to a peer
+// will work either.
+func (m *Manager) udpWorks() bool {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range m.relays {
+		r.mu.Lock()
+		ok := now.Sub(r.udpOK) < udpFresh
+		r.mu.Unlock()
+		if ok {
+			return true
+		}
+	}
+	return false
 }
 
 // ErrNoRelay means the relay isn't connected or can't reach dst now.
@@ -795,8 +1198,12 @@ func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, p
 	if q == nil {
 		return ErrNoRelay
 	}
+	f, err := relayproto.AppendStream(nil, relayproto.Data(s, nil, 0, dst, channel, payload))
+	if err != nil {
+		return err
+	}
 	select {
-	case q <- relayproto.AppendStream(nil, relayproto.Data(s, nil, 0, dst, channel, payload)):
+	case q <- f:
 		return nil
 	default:
 		return errQueueFull
@@ -806,10 +1213,13 @@ func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, p
 // ---- choice and state ----
 
 // Usable lists relays that can carry traffic to dst now, best first:
-// priority ascending, then measured RTT, then name. Exhausted relays (cap
-// reached) and those that reported dst unreachable are left out until their
-// time is up; a relay that just stopped reading its stream (see
-// writeFailed) comes after all others until its hold is over.
+// priority ascending, then measured RTT, then name. Left out are relays
+// that don't serve dst's tranche or whose registered tickets don't name
+// dst (the relay would refuse every frame, having learned whom this node
+// talks to), exhausted relays (cap reached) and those that reported dst
+// unreachable, until their time is up. A relay that just stopped reading
+// its stream (see writeFailed) comes after all others until its hold is
+// over.
 func (m *Manager) Usable(dst [relayproto.KeyLen]byte) []string {
 	type cand struct {
 		name    string
@@ -820,17 +1230,24 @@ func (m *Manager) Usable(dst [relayproto.KeyLen]byte) []string {
 	var cs []cand
 	now := time.Now()
 	m.mu.Lock()
+	tranche := m.tranches[dst]
 	for _, r := range m.relays {
 		r.mu.Lock()
 		ok := !r.registered.IsZero() && now.After(r.exhaustedUntil) && now.After(r.unreachable[dst])
+		if ok && tranche != "" && len(r.serves) > 0 && !slices.Contains(r.serves, tranche) {
+			ok = false
+		}
+		if ok && r.reg.ok {
+			_, ok = r.reg.dsts[dst]
+		}
 		stalled := now.Before(r.stalledUntil)
-		rtt := r.rtt
+		rtt, prio := r.rtt, r.prio
 		if rtt == 0 {
 			rtt = time.Hour
 		}
 		r.mu.Unlock()
 		if ok {
-			cs = append(cs, cand{r.info.Name, r.info.Priority, rtt, stalled})
+			cs = append(cs, cand{r.name, prio, rtt, stalled})
 		}
 	}
 	m.mu.Unlock()
@@ -871,7 +1288,7 @@ func (m *Manager) States() []RelayState {
 	var out []RelayState
 	for _, r := range m.relays {
 		r.mu.Lock()
-		s := RelayState{Name: r.info.Name, Priority: r.info.Priority, Registered: !r.registered.IsZero(),
+		s := RelayState{Name: r.name, Priority: r.prio, Registered: !r.registered.IsZero(),
 			UDP: time.Since(r.udpOK) < udpFresh, RTT: r.rtt, Error: r.lastErr}
 		if r.mapped.IsValid() {
 			s.Mapped = r.mapped.String()

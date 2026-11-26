@@ -172,18 +172,32 @@ func (p *Peer) SetPresharedKey(k PresharedKey) {
 }
 
 // aeadSeal and aeadOpen use key with the all-zero nonce, as every
-// handshake AEAD does (each key is used once).
+// handshake AEAD does (each key is used once). dst is the field the result
+// goes into and must be exactly its size: Seal and Open append, so a field
+// of the wrong size would get a new slice and stay unfilled, with no error.
+// The key copy lives on the stack and is wiped.
 func aeadSeal(dst []byte, key *[32]byte, plaintext, ad []byte) {
-	a, _ := chacha20poly1305.New(key[:])
+	var k chacha20poly1305.Key
+	k.SetKey(key)
 	var nonce [chacha20poly1305.NonceSize]byte
-	a.Seal(dst[:0], nonce[:], plaintext, ad)
+	out := k.Seal(dst[:0], &nonce, plaintext, ad)
+	k.Wipe()
+	if len(out) != len(dst) || &out[0] != &dst[0] {
+		panic("wireguard: handshake field of the wrong size")
+	}
 }
 
 func aeadOpen(dst []byte, key *[32]byte, ciphertext, ad []byte) error {
-	a, _ := chacha20poly1305.New(key[:])
+	var k chacha20poly1305.Key
+	k.SetKey(key)
 	var nonce [chacha20poly1305.NonceSize]byte
-	if _, err := a.Open(dst[:0], nonce[:], ciphertext, ad); err != nil {
+	out, err := k.Open(dst[:0], &nonce, ciphertext, ad)
+	k.Wipe()
+	if err != nil {
 		return ErrDecrypt
+	}
+	if len(out) != len(dst) || (len(out) > 0 && &out[0] != &dst[0]) {
+		return ErrBadMessage
 	}
 	return nil
 }
@@ -357,9 +371,10 @@ func (p *Peer) CreateResponse(localIndex uint32) ([]byte, *Keypair, error) {
 
 	p.addMACs(msg, respMAC1)
 
-	// Responder: receive with T_send_i, send with T_recv_i.
+	// Responder: receive with T_send_i, send with T_recv_i. (newKeypair
+	// overwrites ti and tr.)
 	ti, tr := kdf2(c[:], nil)
-	kp := newKeypair(tr, ti, false, localIndex, p.remoteIdx, l.Now())
+	kp := newKeypair(&tr, &ti, false, localIndex, p.remoteIdx, l.Now())
 	clear(c[:])
 	p.reset()
 	return msg, kp, nil
@@ -405,20 +420,25 @@ func (p *Peer) ConsumeResponse(msg []byte) (*Keypair, error) {
 	var tau, key [32]byte
 	c, tau, key = kdf3(c[:], p.psk[:])
 	mixHash(&h, tau[:])
-	if err := aeadOpen(nil, &key, msg[respEmpty:respMAC1], h[:]); err != nil {
-		return nil, err
-	}
+	err = aeadOpen(nil, &key, msg[respEmpty:respMAC1], h[:])
 	clear(tau[:])
 	clear(key[:])
+	if err != nil {
+		clear(c[:])
+		return nil, err
+	}
 
 	ti, tr := kdf2(c[:], nil)
-	kp := newKeypair(ti, tr, true, p.localIndex, binary.LittleEndian.Uint32(msg[4:8]), l.Now())
+	kp := newKeypair(&ti, &tr, true, p.localIndex, binary.LittleEndian.Uint32(msg[4:8]), l.Now())
 	clear(c[:])
 	p.reset()
 	return kp, nil
 }
 
-// reset wipes the in-progress handshake. Caller holds p.mu.
+// reset wipes the in-progress handshake: the hash, the chaining key and the
+// peer's ephemeral key are overwritten. Our own ephemeral key is a
+// crypto/ecdh value, which can only be dropped for the garbage collector
+// (spec §2, zeroization caveat). Caller holds p.mu.
 func (p *Peer) reset() {
 	p.state = hsZeroed
 	clear(p.hash[:])
@@ -444,6 +464,27 @@ func (l *Local) checkMAC1(msg []byte, off int) bool {
 	return subtle.ConstantTimeCompare(want[:], msg[off:off+16]) == 1
 }
 
+// CheckMAC1 reports whether msg is a handshake message with a valid mac1:
+// its sender knows our public key. Callers count only such messages when
+// they decide whether they are under load; anyone can send bytes that
+// merely look like an initiation (findings #99).
+func (l *Local) CheckMAC1(msg []byte) bool {
+	off := macOffset(msg)
+	return off >= 0 && l.checkMAC1(msg, off)
+}
+
+// CheckMAC2 reports whether msg, whose mac1 the caller has checked, carries
+// a valid mac2 for src (the cookie we would hand that address).
+func (l *Local) CheckMAC2(msg, src []byte) bool {
+	off := macOffset(msg)
+	if off < 0 {
+		return false
+	}
+	tau := l.cookieFor(src)
+	want := macOf(tau[:], msg[:off+16])
+	return subtle.ConstantTimeCompare(want[:], msg[off+16:off+32]) == 1
+}
+
 // macOffset returns the mac1 offset for a handshake message, or -1.
 func macOffset(msg []byte) int {
 	switch {
@@ -464,12 +505,7 @@ func (l *Local) CheckMACs(msg, src []byte, underLoad bool) (ok, needCookie bool)
 	if off < 0 || !l.checkMAC1(msg, off) {
 		return false, false
 	}
-	if !underLoad {
-		return true, false
-	}
-	tau := l.cookieFor(src)
-	want := macOf(tau[:], msg[:off+16])
-	if subtle.ConstantTimeCompare(want[:], msg[off+16:off+32]) == 1 {
+	if !underLoad || l.CheckMAC2(msg, src) {
 		return true, false
 	}
 	return false, true
@@ -528,4 +564,30 @@ func (p *Peer) ConsumeCookieReply(msg []byte) error {
 	p.cookie = cookie
 	p.cookieAt = p.local.Now()
 	return nil
+}
+
+// AddMAC2 fills msg, the initiation p made last and still waits for an
+// answer to, with a mac2 from the cookie p holds, and reports whether it
+// did: msg can then be sent again as it is. The MACs are outside what the
+// handshake hashes, so it stays the same handshake, and a response to
+// either copy completes it. A caller that answered a cookie reply with a
+// new initiation instead would abandon the state the first one's response
+// needs, and a cookie reply can be made by anyone who saw the initiation
+// and knows the responder's public key.
+func (p *Peer) AddMAC2(msg []byte) bool {
+	if len(msg) != MessageInitiationSize || msg[0] != MessageInitiationType {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state != hsInitiationCreated || binary.LittleEndian.Uint32(msg[4:8]) != p.localIndex ||
+		!p.hasLastMAC || subtle.ConstantTimeCompare(msg[initMAC1:initMAC2], p.lastMAC1[:]) != 1 {
+		return false // not the initiation in flight
+	}
+	if p.cookieAt.IsZero() || p.local.Now().Sub(p.cookieAt) >= CookieRefreshTime {
+		return false
+	}
+	m2 := macOf(p.cookie[:], msg[:initMAC2])
+	copy(msg[initMAC2:], m2[:])
+	return true
 }

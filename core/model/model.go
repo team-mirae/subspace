@@ -9,9 +9,11 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -327,6 +329,9 @@ const (
 	DatapathUserspace = "userspace"
 )
 
+// MaxNodesPerUser is the most nodes one user may own.
+const MaxNodesPerUser = 100
+
 // Node is an enrolled machine.
 type Node struct {
 	ID          string `json:"id"`
@@ -346,15 +351,30 @@ type Node struct {
 	CertSerial    string     `json:"node_cert_serial,omitempty"`
 	// CertNotAfter is when the certificate CertSerial expires.
 	CertNotAfter time.Time `json:"node_cert_not_after,omitzero"`
-	// ServiceCerts are the unexpired service certificates issued to the
-	// node, so they can be revoked with it. RevokedCerts are certificates
-	// of this node retired before they expire (issued for an owner or
-	// tranche it no longer has). Both are pruned once expired.
+	// PrevCertSerial is the certificate the last renewal was asked with
+	// (normally the one CertSerial replaced), and PrevCertNotAfter when it
+	// expires. Until PrevCertUntil it authenticates the node like the
+	// current one: the node holds only that one until the renewal's answer
+	// has arrived and been saved. After that, and for RenewGrace after it
+	// expired, it is still good for renewing (finding #93).
+	PrevCertSerial   string    `json:"prev_cert_serial,omitempty"`
+	PrevCertNotAfter time.Time `json:"prev_cert_not_after,omitzero"`
+	PrevCertUntil    time.Time `json:"prev_cert_until,omitzero"`
+	// NodeCerts are the unexpired node certificates issued to the node, the
+	// current one included, so all of them are revoked with it and not
+	// only the newest (finding #49). ServiceCerts are the unexpired service
+	// certificates issued to it. RevokedCerts are certificates of this
+	// node retired before they expire (issued for an owner, tranche or
+	// name it no longer has). All are pruned once expired.
+	NodeCerts    []IssuedCert `json:"node_certs,omitempty"`
 	ServiceCerts []IssuedCert `json:"service_certs,omitempty"`
 	RevokedCerts []IssuedCert `json:"revoked_certs,omitempty"`
 	// RestrictScope optionally narrows what the node may reach; it can
-	// never widen the owner's scope. Its format is defined with policy
-	// (milestone 7); an empty value means no extra restriction.
+	// never widen the owner's scope. It lists policy targets by id,
+	// comma-separated (self, user:<id>, group:<id>, node:<id>,
+	// tranche:<id>): the node opens connections only to nodes one of them
+	// matches. Empty means no extra restriction. Set with `hyperspace node
+	// restrict`.
 	RestrictScope string    `json:"restrict_scope,omitempty"`
 	KeyExpiresAt  time.Time `json:"key_expires_at"`
 	LastSeen      time.Time `json:"last_seen,omitzero"`
@@ -376,32 +396,70 @@ type IssuedCert struct {
 	NotAfter time.Time `json:"not_after"`
 }
 
-// PruneCerts drops expired entries from ServiceCerts and RevokedCerts.
+// RenewGrace is how long after it expired a node certificate can still be
+// renewed: a node that was off, or cut off from the coordinator, for longer
+// than a certificate lasts comes back by itself (finding #93).
+const RenewGrace = 30 * 24 * time.Hour
+
+// PruneCerts drops expired entries from NodeCerts, ServiceCerts and
+// RevokedCerts, and the previous certificate once it is past renewing.
 func (n *Node) PruneCerts(now time.Time) {
-	keep := func(c IssuedCert) bool { return now.After(c.NotAfter) }
-	n.ServiceCerts = slices.DeleteFunc(n.ServiceCerts, keep)
-	n.RevokedCerts = slices.DeleteFunc(n.RevokedCerts, keep)
+	expired := func(c IssuedCert) bool { return now.After(c.NotAfter) }
+	n.NodeCerts = slices.DeleteFunc(n.NodeCerts, expired)
+	n.ServiceCerts = slices.DeleteFunc(n.ServiceCerts, expired)
+	n.RevokedCerts = slices.DeleteFunc(n.RevokedCerts, expired)
+	if len(n.NodeCerts) == 0 {
+		n.NodeCerts = nil
+	}
 	if len(n.ServiceCerts) == 0 {
 		n.ServiceCerts = nil
 	}
 	if len(n.RevokedCerts) == 0 {
 		n.RevokedCerts = nil
 	}
+	if n.PrevCertSerial != "" && now.After(n.PrevCertNotAfter.Add(RenewGrace)) {
+		n.PrevCertSerial, n.PrevCertNotAfter, n.PrevCertUntil = "", time.Time{}, time.Time{}
+	}
 }
 
-// RetireCerts revokes the node's current certificate and its service
-// certificates (its owner or tranche is changing; the node renews into the
-// new identity). certNotAfter is used when CertNotAfter is unknown.
+// LiveCerts lists the unexpired certificates issued to the node that are
+// on record: its node certificates (current, previous and any other still
+// valid) and its service certificates. certNotAfter stands in for the
+// current certificate's expiry on rows from before it was recorded.
+func (n *Node) LiveCerts(now, certNotAfter time.Time) []IssuedCert {
+	var out []IssuedCert
+	add := func(c IssuedCert) {
+		if c.Serial != "" && now.Before(c.NotAfter) && !slices.ContainsFunc(out, func(x IssuedCert) bool { return x.Serial == c.Serial }) {
+			out = append(out, c)
+		}
+	}
+	na := n.CertNotAfter
+	if na.IsZero() {
+		na = certNotAfter
+	}
+	add(IssuedCert{Serial: n.CertSerial, NotAfter: na})
+	add(IssuedCert{Serial: n.PrevCertSerial, NotAfter: n.PrevCertNotAfter})
+	for _, c := range n.NodeCerts {
+		add(c)
+	}
+	for _, c := range n.ServiceCerts {
+		add(c)
+	}
+	return out
+}
+
+// RetireCerts revokes every certificate issued to the node that is still
+// valid: its node certificates, superseded ones included, and its service
+// certificates (its owner, tranche or name is changing; the node renews
+// into the new identity). certNotAfter is used when CertNotAfter is
+// unknown.
 func (n *Node) RetireCerts(now, certNotAfter time.Time) {
 	n.PruneCerts(now)
-	if n.CertSerial != "" && !slices.ContainsFunc(n.RevokedCerts, func(c IssuedCert) bool { return c.Serial == n.CertSerial }) {
-		na := n.CertNotAfter
-		if na.IsZero() {
-			na = certNotAfter
+	for _, c := range n.LiveCerts(now, certNotAfter) {
+		if !slices.ContainsFunc(n.RevokedCerts, func(x IssuedCert) bool { return x.Serial == c.Serial }) {
+			n.RevokedCerts = append(n.RevokedCerts, c)
 		}
-		n.RevokedCerts = append(n.RevokedCerts, IssuedCert{Serial: n.CertSerial, NotAfter: na})
 	}
-	n.RevokedCerts = append(n.RevokedCerts, n.ServiceCerts...)
 	n.ServiceCerts = nil
 }
 
@@ -439,7 +497,28 @@ func (n *Node) Validate() error {
 	default:
 		return fmt.Errorf("datapath %q: want kernel or userspace", n.Datapath)
 	}
+	for _, ref := range RestrictScopeTargets(n.RestrictScope) {
+		kind, id, ok := strings.Cut(ref, ":")
+		if ref != "self" && (!ok || id == "" || !slices.Contains([]string{"user", "group", "node", "tranche"}, kind)) {
+			return fmt.Errorf("restrict_scope entry %q: want self, user:<id>, group:<id>, node:<id> or tranche:<id>", ref)
+		}
+	}
 	return nil
+}
+
+// RestrictScopeTargets splits a node's restrict_scope into its targets
+// (policy target references, comma-separated); nil for no restriction,
+// which is the empty string and nothing else: a scope of blanks is one
+// target that matches nothing, as it always was, not a restriction lifted.
+func RestrictScopeTargets(scope string) []string {
+	if scope == "" {
+		return nil
+	}
+	out := strings.Split(scope, ",")
+	for i := range out {
+		out[i] = strings.TrimSpace(out[i])
+	}
+	return out
 }
 
 // PortRange is an inclusive range of ports for one protocol.
@@ -524,26 +603,35 @@ const (
 
 // Route publishes one mesh service through zeropoint (spec §3e).
 type Route struct {
-	ID             string    `json:"id"`
-	Host           string    `json:"host"`                      // label under gate_domain
-	GateNodeID     string    `json:"gate_node_id,omitempty"`    // exactly one of
-	GateTrancheID  string    `json:"gate_tranche_id,omitempty"` // these two
-	TargetNodeID   string    `json:"target_node_id"`
-	TargetPort     uint16    `json:"target_port"`
-	UpstreamScheme string    `json:"upstream_scheme"` // http | https
-	Access         string    `json:"access"`
-	AllowedUsers   []string  `json:"allowed_users,omitempty"`
-	AllowedGroups  []string  `json:"allowed_groups,omitempty"`
-	Paths          []string  `json:"paths"`
-	Methods        []string  `json:"methods,omitempty"`
-	BodyLimit      int64     `json:"body_limit,omitempty"`
-	Rate           string    `json:"rate,omitempty"`
-	Jail           string    `json:"jail,omitempty"`
-	Geo            string    `json:"geo,omitempty"`
-	DenyAnonymizer bool      `json:"deny_anonymizers,omitempty"`
-	ReviewAt       time.Time `json:"review_at"`
-	CreatedBy      string    `json:"created_by"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID             string   `json:"id"`
+	Host           string   `json:"host"`                      // label under gate_domain
+	GateNodeID     string   `json:"gate_node_id,omitempty"`    // exactly one of
+	GateTrancheID  string   `json:"gate_tranche_id,omitempty"` // these two
+	TargetNodeID   string   `json:"target_node_id"`
+	TargetPort     uint16   `json:"target_port"`
+	UpstreamScheme string   `json:"upstream_scheme"` // http | https
+	Access         string   `json:"access"`
+	AllowedUsers   []string `json:"allowed_users,omitempty"`
+	AllowedGroups  []string `json:"allowed_groups,omitempty"`
+	Paths          []string `json:"paths"`
+	Methods        []string `json:"methods,omitempty"`
+	BodyLimit      int64    `json:"body_limit,omitempty"`
+	Rate           string   `json:"rate,omitempty"`
+	Jail           string   `json:"jail,omitempty"`
+	Geo            string   `json:"geo,omitempty"`
+	DenyAnonymizer bool     `json:"deny_anonymizers,omitempty"`
+	// CrossOrigin lets other sites' pages send state-changing requests and
+	// WebSocket upgrades to a user or mesh route (v0.5.8). Off by default:
+	// zeropoint refuses them unless the browser marks them same-origin
+	// (finding #39), which a real cross-origin API has to opt out of.
+	CrossOrigin bool `json:"cross_origin,omitempty"`
+	// Compress makes zeropoint gzip compressible responses the upstream
+	// sent uncompressed (v0.5.8). Only for public routes: compressing
+	// pages that mix secrets with reflected input leaks them (BREACH).
+	Compress  bool      `json:"compress,omitempty"`
+	ReviewAt  time.Time `json:"review_at"`
+	CreatedBy string    `json:"created_by"`
+	CreatedAt time.Time `json:"created_at"`
 	// RenewedAt is set by each renewal; the 180-day limit counts from the
 	// later of CreatedAt and RenewedAt.
 	RenewedAt time.Time `json:"renewed_at,omitzero"`
@@ -587,14 +675,91 @@ func (r *Route) Validate() error {
 	if r.BodyLimit < 0 {
 		return errors.New("body_limit must not be negative")
 	}
+	if r.Compress && r.Access != AccessPublic {
+		return errors.New("compress is for public routes only: compressing pages that mix secrets with reflected input leaks them")
+	}
 	if r.Status != RouteActive && r.Status != RouteDisabled {
 		return fmt.Errorf("status %q: want active or disabled", r.Status)
+	}
+	// A disabled route serves nothing, so its rules are checked when it is
+	// enabled: a route with a rule from before these checks existed can
+	// always be disabled.
+	if r.Status == RouteActive {
+		if err := r.CheckRules(); err != nil {
+			return err
+		}
 	}
 	review := r.ReviewAt.Sub(later(r.CreatedAt, r.RenewedAt))
 	if review <= 0 || review > MaxRouteReview {
 		return fmt.Errorf("route review date %v after creation or renewal: must be positive and at most 180 days", review)
 	}
 	return noDuplicates("allowed_users", r.AllowedUsers)
+}
+
+// RouteMethods are the HTTP methods a route may allow.
+var RouteMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+
+// CheckRules checks the rules zeropoint parses for itself: rate, jail and
+// methods. A value zeropoint couldn't read used to fall back to the default
+// or switch the rule off (`5/min` became 20/s, `NaN/s` never limited), so a
+// typo weakened a route instead of failing (finding #74). The coordinator
+// refuses such a route, and leaves one that is already stored out of the
+// gate configuration until it is corrected.
+func (r *Route) CheckRules() error {
+	if err := CheckRate(r.Rate); err != nil {
+		return err
+	}
+	if err := CheckJail(r.Jail); err != nil {
+		return err
+	}
+	for _, m := range r.Methods {
+		// In any case: zeropoint compares methods that way, and routes
+		// stored with "get" keep working.
+		if !slices.ContainsFunc(RouteMethods, func(known string) bool { return strings.EqualFold(known, m) }) {
+			return fmt.Errorf("method %q: want one of %s", m, strings.Join(RouteMethods, ", "))
+		}
+	}
+	return nil
+}
+
+// decimal parses a plain decimal number: digits with at most one point, no
+// sign, exponent, "Inf" or "NaN".
+func decimal(s string) (float64, bool) {
+	if s == "" || strings.Count(s, ".") > 1 || strings.Trim(s, "0123456789.") != "" || s == "." {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	return v, err == nil && !math.IsInf(v, 0) && !math.IsNaN(v)
+}
+
+// CheckRate checks a route's rate: "" (zeropoint's default), or N/s, N/m or
+// N/h with N a positive decimal number of requests per client.
+func CheckRate(s string) error {
+	if s == "" {
+		return nil
+	}
+	n, unit, ok := strings.Cut(s, "/")
+	v, num := decimal(n)
+	if !ok || !num || v <= 0 || (unit != "s" && unit != "m" && unit != "h") {
+		return fmt.Errorf("rate %q: want N/s, N/m or N/h with N above 0, e.g. 10/s or 600/h", s)
+	}
+	return nil
+}
+
+// CheckJail checks a route's jail: "" (zeropoint's default), or N/D: N
+// strikes within the duration D jail a client for D. N is a positive whole
+// number and D a positive duration in h, m and s.
+func CheckJail(s string) error {
+	if s == "" {
+		return nil
+	}
+	n, d, ok := strings.Cut(s, "/")
+	v, err1 := strconv.Atoi(n)
+	dur, err2 := time.ParseDuration(d)
+	if !ok || err1 != nil || strings.Trim(n, "0123456789") != "" || v <= 0 || err2 != nil || dur <= 0 {
+		return fmt.Errorf("jail %q: want N/D with N strikes above 0 and D a duration above 0 in h, m and s, e.g. 20/10m or 5/24h", s)
+	}
+	return nil
 }
 
 func later(a, b time.Time) time.Time {

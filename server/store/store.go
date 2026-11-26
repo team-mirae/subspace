@@ -18,10 +18,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -46,6 +48,10 @@ type Options struct {
 	JournalSegment int64
 	JournalKeep    int
 	JournalCache   int
+	// Log receives what the store deals with by itself and no caller can
+	// act on: a snapshot that failed, and when one works again (default:
+	// nowhere).
+	Log *slog.Logger
 }
 
 // OpenReport describes what Open found, for logging by the caller.
@@ -60,6 +66,9 @@ type OpenReport struct {
 	// Migrated counts journal-table rows (audit, ssh log) moved out of an
 	// older snapshot into the journal.
 	Migrated int
+	// LastTime is the time of the newest commit or snapshot found (zero in
+	// a new store). A host clock that reads earlier than it is wrong.
+	LastTime time.Time
 }
 
 // Store is an open datastore. All methods are safe for concurrent use;
@@ -69,28 +78,56 @@ type Store struct {
 	schema *Schema
 	opts   Options
 	lock   *os.File
+	log    *slog.Logger
 
-	wmu sync.Mutex // serializes writers (Update, Snapshot, Close)
+	// wmu serializes writers (Update, Snapshot, Close); Backup holds it only
+	// long enough to pin one moment. What only a writer touches (wal, the
+	// snapshot retry state) is guarded by it alone.
+	wmu sync.Mutex
 
-	mu     sync.RWMutex // guards the fields below for readers
-	seq    uint64
+	// mu guards tables and vers. View holds it for reading; a commit holds
+	// it for writing only while it applies its changes in memory. Nothing
+	// else takes it, and Seq, Watch and ReadJournal must never: sync.RWMutex
+	// makes new readers wait once a writer waits, so a reader that took mu
+	// again inside a View would wait for the commit that waits for its
+	// View, for good (finding #92: that froze the whole coordinator).
+	mu     sync.RWMutex
 	tables map[string]map[string][]byte // table -> id -> canonical JSON
-	wal    *walFile
-	jnl    *journal
-	// stateSeq is the seq of the last commit that changed a non-journal
-	// table; Watch reports it, so log-only commits wake nobody.
-	stateSeq uint64
-	since    int   // commits since the last snapshot
-	broken   error // set after an I/O failure; all writes then fail
-	closed   bool
-	// changed is closed and replaced on every commit, so long-polling
-	// readers can wait for the next change (Watch).
-	changed chan struct{}
+	vers   map[string]uint64            // table -> seq of the last commit that changed it
+
+	// Read without mu (see above) and written while mu is held for writing:
+	// inside a View they don't move, and agree with what the View shows.
+	seq atomic.Uint64
+	// watch is replaced by every commit that changes a watched table: Watch
+	// returns its seq, and its channel is closed when the next one lands.
+	watch  atomic.Pointer[watchState]
+	closed atomic.Bool
+
+	wal   *walFile
+	jnl   *journal
+	since atomic.Int64 // commits since the last snapshot
+
+	hmu    sync.Mutex // guards health
+	health Health
+	// Automatic snapshots after a failure (writer only): none before
+	// snapRetry, and none at all once snapStopped.
+	snapRetry   time.Time
+	snapStopped bool
+
+	viewProbe, writeProbe probe // Check
+	nest                  nesting
 
 	// Filled by replay for Open: journal rows found in the snapshot (an
 	// older store) and journal records from log records after it.
 	migrateJ []journalRecord
 	pendingJ []journalRecord
+}
+
+// watchState is what Watch returns: the seq of the last commit that changed
+// a watched table, and a channel that the next such commit closes.
+type watchState struct {
+	seq     uint64
+	changed chan struct{}
 }
 
 // record is one commit in the log.
@@ -133,6 +170,9 @@ func Open(dir string, schema *Schema, opts Options) (*Store, *OpenReport, error)
 	if opts.JournalCache <= 0 {
 		opts.JournalCache = defaultCache
 	}
+	if opts.Log == nil {
+		opts.Log = slog.New(slog.DiscardHandler)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, nil, err
 	}
@@ -144,12 +184,9 @@ func Open(dir string, schema *Schema, opts Options) (*Store, *OpenReport, error)
 		lock.Close()
 		return nil, nil, fmt.Errorf("store: %s is in use by another process: %w", dir, err)
 	}
-	s := &Store{dir: dir, schema: schema, opts: opts, lock: lock, tables: map[string]map[string][]byte{}, changed: make(chan struct{})}
-	for name, def := range schema.tables {
-		if !def.journal() {
-			s.tables[name] = map[string][]byte{}
-		}
-	}
+	s := newStore(schema)
+	s.dir, s.opts, s.lock, s.log = dir, opts, lock, opts.Log
+	s.nest.on = underTest()
 	rep, walEnd, err := s.load()
 	if err != nil {
 		lock.Close()
@@ -159,7 +196,12 @@ func Open(dir string, schema *Schema, opts Options) (*Store, *OpenReport, error)
 		lock.Close()
 		return nil, nil, err
 	}
-	s.stateSeq = s.seq
+	// Every table starts at the version the store was opened at; a commit
+	// moves the tables it changes to its own seq, which is higher.
+	for name := range s.tables {
+		s.vers[name] = s.seq.Load()
+	}
+	s.watch.Store(&watchState{seq: s.seq.Load(), changed: make(chan struct{})})
 	if err := s.openJournal(rep); err != nil {
 		s.wal.close()
 		lock.Close()
@@ -172,6 +214,19 @@ func Open(dir string, schema *Schema, opts Options) (*Store, *OpenReport, error)
 		}
 	}
 	return s, rep, nil
+}
+
+// newStore returns a store with an empty table for every state table of
+// schema and nothing on disk (Open fills in the rest).
+func newStore(schema *Schema) *Store {
+	s := &Store{schema: schema, tables: map[string]map[string][]byte{}, vers: map[string]uint64{}}
+	for name, def := range schema.tables {
+		if !def.journal() {
+			s.tables[name] = map[string][]byte{}
+		}
+	}
+	s.watch.Store(&watchState{changed: make(chan struct{})})
+	return s
 }
 
 // openJournal opens the journal, moves journal rows out of an older
@@ -246,6 +301,8 @@ func (s *Store) load() (*OpenReport, int64, error) {
 // I/O.
 func (s *Store) replay(snapBytes, walBytes []byte) (*OpenReport, int64, error) {
 	rep := &OpenReport{}
+	seq := uint64(0)
+	defer func() { s.seq.Store(seq) }()
 	if len(snapBytes) > 0 {
 		payload, n, res := readFrame(snapBytes)
 		if res != frameOK || n != len(snapBytes) {
@@ -274,7 +331,7 @@ func (s *Store) replay(snapBytes, walBytes []byte) (*OpenReport, int64, error) {
 				t[id] = []byte(v)
 			}
 		}
-		s.seq, rep.SnapshotSeq = snap.Seq, snap.Seq
+		seq, rep.SnapshotSeq, rep.LastTime = snap.Seq, snap.Seq, snap.Time
 	}
 
 	off := 0
@@ -282,15 +339,15 @@ func (s *Store) replay(snapBytes, walBytes []byte) (*OpenReport, int64, error) {
 		payload, n, res := readFrame(walBytes[off:])
 		switch res {
 		case frameEOF:
-			rep.Seq = s.seq
+			rep.Seq = seq
 			return rep, int64(off), nil
 		case frameTorn:
-			rep.TornTail, rep.TornBytes, rep.Seq = true, len(walBytes)-off, s.seq
+			rep.TornTail, rep.TornBytes, rep.Seq = true, len(walBytes)-off, seq
 			return rep, int64(off), nil
 		case frameBad:
 			if allZero(walBytes[off:]) {
 				// File extended with zeros by a crash (delayed allocation).
-				rep.TornTail, rep.TornBytes, rep.Seq = true, len(walBytes)-off, s.seq
+				rep.TornTail, rep.TornBytes, rep.Seq = true, len(walBytes)-off, seq
 				return rep, int64(off), nil
 			}
 			return nil, 0, fmt.Errorf("%w: log damaged at byte %d", ErrCorrupt, off)
@@ -303,8 +360,8 @@ func (s *Store) replay(snapBytes, walBytes []byte) (*OpenReport, int64, error) {
 		if rec.Seq <= rep.SnapshotSeq {
 			continue // already in the snapshot (crash between snapshot and log reset)
 		}
-		if rec.Seq != s.seq+1 {
-			return nil, 0, fmt.Errorf("%w: log sequence jumps from %d to %d", ErrCorrupt, s.seq, rec.Seq)
+		if rec.Seq != seq+1 {
+			return nil, 0, fmt.Errorf("%w: log sequence jumps from %d to %d", ErrCorrupt, seq, rec.Seq)
 		}
 		jr := journalRecord{Seq: rec.Seq}
 		for _, o := range rec.Ops {
@@ -327,7 +384,10 @@ func (s *Store) replay(snapBytes, walBytes []byte) (*OpenReport, int64, error) {
 		if len(jr.Ops) > 0 {
 			s.pendingJ = append(s.pendingJ, jr)
 		}
-		s.seq = rec.Seq
+		seq = rec.Seq
+		if rec.Time.After(rep.LastTime) {
+			rep.LastTime = rec.Time
+		}
 		rep.Replayed++
 	}
 }
@@ -365,35 +425,36 @@ func allZero(b []byte) bool {
 	return true
 }
 
-// Seq returns the last committed sequence number.
-func (s *Store) Seq() uint64 {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.seq
-}
+// Seq returns the last committed sequence number. It takes no lock: it may
+// be called anywhere, a View included, where it is the seq the View shows.
+func (s *Store) Seq() uint64 { return s.seq.Load() }
 
-// Watch returns the sequence number of the last commit that changed state
-// (any table but a journal table) and a channel that is closed at the next
-// such commit. Commits that only append to the journal (logs) don't count.
+// Watch returns the sequence number of the last commit that changed a
+// watched table, and a channel that is closed at the next such commit.
+// Commits that touch only journal tables (logs) or tables marked
+// Table.Unwatched don't count: they advance Seq and leave Watch alone.
+//
+// It takes no lock, so it may be called anywhere. Inside a View its seq is
+// the one of the state the View shows; outside, call it before the View
+// that reads the state, so a commit in between is noticed, not missed.
 func (s *Store) Watch() (uint64, <-chan struct{}) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.stateSeq, s.changed
+	w := s.watch.Load()
+	return w.seq, w.changed
 }
 
 // Close takes a final snapshot and releases the store.
 func (s *Store) Close() error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return nil
 	}
 	var err error
-	if s.broken == nil && s.since > 0 {
+	if s.Health().Broken == nil && s.since.Load() > 0 {
 		err = s.snapshotLocked()
 	}
-	s.mu.Lock()
-	s.closed = true
+	s.mu.Lock() // Views in progress finish first
+	s.closed.Store(true)
 	s.mu.Unlock()
 	if cerr := s.wal.close(); err == nil {
 		err = cerr
@@ -408,11 +469,16 @@ func (s *Store) Close() error {
 // ErrClosed is returned by operations on a closed store.
 var ErrClosed = errors.New("store: closed")
 
-// View runs fn with a consistent read-only view.
+// View runs fn with a consistent read-only view: no commit becomes visible
+// while fn runs. fn may call Seq, Watch and ReadJournal, which take no lock.
+// It must not call View, Update, Snapshot or Backup on this store: each
+// waits for a lock that a commit arriving meanwhile will not let it have.
+// In test binaries such a call panics (nesting.go).
 func (s *Store) View(fn func(v *View) error) error {
+	defer s.nest.enterView()()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed {
+	if s.closed.Load() {
 		return ErrClosed
 	}
 	return fn(&View{s: s})
@@ -433,6 +499,10 @@ func (a Actor) valid() bool { return a.UserID != "" || a.Host != "" }
 // Update runs fn in a read-write transaction. If fn returns nil and every
 // constraint holds, the changes and their audit row are written to the log,
 // fsynced, and made visible atomically. Otherwise nothing changes.
+//
+// A nil result means the commit is durable. Housekeeping that follows a
+// commit (the periodic snapshot) can fail without failing it: the store
+// logs that, reports it in Health and tries again later.
 func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error {
 	if !actor.valid() {
 		return errors.New("store: every change needs an actor (user or host)")
@@ -440,15 +510,13 @@ func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error 
 	if action == "" {
 		return errors.New("store: every change needs an action name")
 	}
+	s.nest.mustBeOutsideView("Update")
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	s.mu.RLock()
-	closed, broken := s.closed, s.broken
-	s.mu.RUnlock()
-	if closed {
+	if s.closed.Load() {
 		return ErrClosed
 	}
-	if broken != nil {
+	if broken := s.Health().Broken; broken != nil {
 		return fmt.Errorf("store: unusable after earlier I/O failure: %w", broken)
 	}
 
@@ -465,7 +533,7 @@ func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error 
 		return err
 	}
 
-	seq := s.seq + 1
+	seq := s.seq.Load() + 1
 	audit := AuditEntry{Seq: seq, Time: now, Actor: actor, Action: action}
 	ops := make([]op, 0, len(tx.order)+1)
 	for _, k := range tx.order {
@@ -500,58 +568,54 @@ func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error 
 		return fmt.Errorf("%w: commit %q is %d bytes", ErrTooLarge, action, len(payload))
 	}
 	if err := s.wal.append(payload); err != nil {
-		s.mu.Lock()
-		s.broken = err
-		s.mu.Unlock()
+		s.setBroken(err)
 		return err
 	}
 
 	jr := journalRecord{Seq: seq}
-	stateChanged := false
+	watched := false
 	s.mu.Lock()
 	for _, o := range ops {
-		if s.schema.tables[o.Table].journal() {
+		def := s.schema.tables[o.Table]
+		if def.journal() {
 			jr.Ops = append(jr.Ops, o)
 			continue
 		}
-		stateChanged = true
+		if !def.unwatched() {
+			watched = true
+		}
+		s.vers[o.Table] = seq
 		if o.Value == nil {
 			delete(s.tables[o.Table], o.ID)
 		} else {
 			s.tables[o.Table][o.ID] = []byte(o.Value)
 		}
 	}
-	s.seq = seq
-	s.since++
-	if stateChanged {
-		s.stateSeq = seq
-		close(s.changed)
-		s.changed = make(chan struct{})
+	s.seq.Store(seq)
+	if watched {
+		// Inside mu, so a View never sees new rows under the old watch seq
+		// or the other way round.
+		close(s.watch.Swap(&watchState{seq: seq, changed: make(chan struct{})}).changed)
 	}
 	s.mu.Unlock()
-	// After mu is released (ReadJournal callers may hold mu for reading
-	// while they wait for the journal lock).
+	s.since.Add(1)
 	if err := s.jnl.append(jr); err != nil {
 		// The commit is durable in the log; the journal can't be trusted
 		// until the store is reopened (which re-appends from the log).
-		s.mu.Lock()
-		s.broken = err
-		s.mu.Unlock()
+		s.setBroken(err)
 		return err
 	}
 
-	if s.since >= s.opts.SnapshotEvery {
-		if err := s.snapshotLocked(); err != nil {
-			// The commit itself is durable; a failed snapshot is retried on
-			// the next commit. Report it without failing the commit.
-			return &SnapshotError{Err: err}
-		}
+	if int(s.since.Load()) >= s.opts.SnapshotEvery {
+		s.autoSnapshot(now)
 	}
 	return nil
 }
 
-// SnapshotError reports that a commit succeeded but the snapshot after it
-// failed.
+// SnapshotError was what Update returned when a commit succeeded and the
+// snapshot after it failed. Update no longer returns it (finding #65: every
+// caller took it for a failed commit); a failed snapshot is in Health. The
+// type stays for code that still checks for it.
 type SnapshotError struct{ Err error }
 
 func (e *SnapshotError) Error() string { return "store: commit ok, snapshot failed: " + e.Err.Error() }
@@ -559,34 +623,42 @@ func (e *SnapshotError) Unwrap() error { return e.Err }
 
 // Snapshot writes the full state and resets the log.
 func (s *Store) Snapshot() error {
+	s.nest.mustBeOutsideView("Snapshot")
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return ErrClosed
 	}
-	return s.snapshotLocked()
+	err := s.snapshotLocked()
+	s.noteSnapshot(s.opts.Now(), err)
+	return err
 }
 
-// snapshotLocked writes the snapshot atomically, then replaces the log with
-// an empty one. A crash in between leaves old records in the log, which
-// replay skips by sequence number. Caller holds wmu.
-func (s *Store) snapshotLocked() error {
-	s.mu.RLock()
-	snap := snapshot{Format: 1, Seq: s.seq, Time: s.opts.Now().UTC(), Tables: map[string]map[string]json.RawMessage{}}
+// rowsLocked copies the table maps (not the rows, which are never modified
+// in place) for a snapshot. Caller holds wmu, so no commit is in progress.
+func (s *Store) rowsLocked(withEmpty bool) map[string]map[string]json.RawMessage {
+	out := map[string]map[string]json.RawMessage{}
 	for name, rows := range s.tables {
-		// Empty tables are left out (Open creates every schema table), so
-		// adding a table doesn't stop an older binary opening the store
-		// until the table holds rows.
-		if len(rows) == 0 {
+		if len(rows) == 0 && !withEmpty {
 			continue
 		}
 		m := make(map[string]json.RawMessage, len(rows))
 		for id, v := range rows {
 			m[id] = v
 		}
-		snap.Tables[name] = m
+		out[name] = m
 	}
-	s.mu.RUnlock()
+	return out
+}
+
+// snapshotLocked writes the snapshot atomically, then replaces the log with
+// an empty one. A crash in between leaves old records in the log, which
+// replay skips by sequence number. Caller holds wmu.
+func (s *Store) snapshotLocked() error {
+	// Empty tables are left out (Open creates every schema table), so
+	// adding a table doesn't stop an older binary opening the store until
+	// the table holds rows.
+	snap := snapshot{Format: 1, Seq: s.seq.Load(), Time: s.opts.Now().UTC(), Tables: s.rowsLocked(false)}
 	payload, err := json.Marshal(snap)
 	if err != nil {
 		return err
@@ -601,20 +673,24 @@ func (s *Store) snapshotLocked() error {
 	if err := writeFileAtomic(filepath.Join(s.dir, snapshotName), appendFrame(nil, payload)); err != nil {
 		return err
 	}
+	// From here on the snapshot is in place. A failure below leaves it
+	// unknown whether "log" is still the file this store appends to, and a
+	// commit acknowledged into a file that is no longer the log would be
+	// lost at the next start: stop writing. Reopening sorts it out (replay
+	// skips whatever the snapshot already holds).
 	if err := writeFileAtomic(filepath.Join(s.dir, walName), nil); err != nil {
+		s.setBroken(err)
 		return err
 	}
 	w, err := openWAL(filepath.Join(s.dir, walName), 0)
 	if err != nil {
-		s.mu.Lock()
-		s.broken = err
-		s.mu.Unlock()
+		s.setBroken(err)
 		return err
 	}
 	old := s.wal
 	s.wal = w
 	old.close()
-	s.since = 0
+	s.since.Store(0)
 	return nil
 }
 
@@ -631,36 +707,78 @@ func sortedIDs(m map[string][]byte) []string {
 	return ids
 }
 
+// BackupInfo says what a backup holds: the sequence number of its snapshot
+// and when the snapshot was taken.
+type BackupInfo struct {
+	Seq  uint64
+	Time time.Time
+}
+
 // Backup returns a consistent copy of the whole store without touching the
 // log: a framed snapshot (the same format as the snapshot file) followed by
 // the newest journal frames (the audit and SSH logs), up to 64 MiB of them.
 // Older rotated journal segments are only in the store directory.
-func (s *Store) Backup() ([]byte, uint64, error) {
-	// Writers are held off so the journal matches the snapshot.
+func (s *Store) Backup() ([]byte, BackupInfo, error) {
+	// Writers are held off only while one moment is pinned (the rows as
+	// they are, and the journal files open at their present length), so the
+	// journal matches the snapshot. Encoding the snapshot and reading up to
+	// 64 MiB of journal happen after the lock is released: commits don't
+	// wait for a backup.
+	s.nest.mustBeOutsideView("Backup")
 	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	s.mu.RLock()
-	snap := snapshot{Format: 1, Seq: s.seq, Time: s.opts.Now().UTC(), Tables: map[string]map[string]json.RawMessage{}}
-	for name, rows := range s.tables {
-		m := make(map[string]json.RawMessage, len(rows))
-		for id, v := range rows {
-			m[id] = v
-		}
-		snap.Tables[name] = m
+	if s.closed.Load() {
+		s.wmu.Unlock()
+		return nil, BackupInfo{}, ErrClosed
 	}
-	s.mu.RUnlock()
+	snap := snapshot{Format: 1, Seq: s.seq.Load(), Time: s.opts.Now().UTC(), Tables: s.rowsLocked(true)}
+	files, err := s.jnl.pin(backupJournalMax)
+	s.wmu.Unlock()
+	defer closePinned(files)
+	if err != nil {
+		return nil, BackupInfo{}, err
+	}
+	if testHookBackupPinned != nil {
+		testHookBackupPinned()
+	}
 	payload, err := json.Marshal(snap)
 	if err != nil {
-		return nil, 0, err
+		return nil, BackupInfo{}, err
 	}
 	if len(payload) > maxFramePayload {
-		return nil, 0, fmt.Errorf("%w: snapshot is %d bytes", ErrTooLarge, len(payload))
+		return nil, BackupInfo{}, fmt.Errorf("%w: snapshot is %d bytes", ErrTooLarge, len(payload))
 	}
-	jb, err := s.jnl.backupBytes()
-	if err != nil {
-		return nil, 0, err
+	out := appendFrame(nil, payload)
+	for k := len(files) - 1; k >= 0; k-- { // oldest first
+		b, err := files[k].read()
+		if err != nil {
+			return nil, BackupInfo{}, err
+		}
+		out = append(out, b...)
 	}
-	return append(appendFrame(nil, payload), jb...), snap.Seq, nil
+	return out, BackupInfo{Seq: snap.Seq, Time: snap.Time}, nil
+}
+
+// testHookBackupPinned, if set, runs in Backup once the moment is pinned and
+// the writer lock released (tests commit from it).
+var testHookBackupPinned func()
+
+// ReadBackupInfo returns what a backup (from Backup) holds, after checking
+// the snapshot's checksum. It writes nothing.
+func ReadBackupInfo(data []byte) (BackupInfo, error) {
+	payload, _, res := readFrame(data)
+	if res != frameOK {
+		return BackupInfo{}, fmt.Errorf("%w: backup fails its checksum", ErrCorrupt)
+	}
+	// The tables (possibly hundreds of MiB) are skipped, not decoded.
+	var head struct {
+		Format int       `json:"format"`
+		Seq    uint64    `json:"seq"`
+		Time   time.Time `json:"time"`
+	}
+	if err := json.Unmarshal(payload, &head); err != nil || head.Format != 1 {
+		return BackupInfo{}, fmt.Errorf("%w: backup is not readable", ErrCorrupt)
+	}
+	return BackupInfo{Seq: head.Seq, Time: head.Time}, nil
 }
 
 // RestoreSnapshot writes a backup (from Backup) as the snapshot of a new,

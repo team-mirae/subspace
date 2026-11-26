@@ -168,8 +168,12 @@ func cmdRelayShow(e *env, _ *flag.FlagSet, a []string) error {
 			return err
 		}
 		t, _ := store.Get(v, db.Tranches, n.TrancheID)
+		expires := n.KeyExpiresAt.Format("2006-01-02")
+		if note := keyExpiry(n.KeyExpiresAt, now); note != "" {
+			expires += " (" + note + "; hyperspace node reauthorize " + n.Name + ")"
+		}
 		e.printf("relay %s\n  identity: %s\n  node id: %s\n  node status: %s, keys expire %s\n  status: %s\n  priority: %d\n  serves: %s\n",
-			n.Name, e.c.FQDN(n, t), n.ID, n.Status, n.KeyExpiresAt.Format("2006-01-02"), rl.Status, rl.Priority, trancheNames(v, rl.Serves))
+			n.Name, e.c.FQDN(n, t), n.ID, n.Status, expires, rl.Status, rl.Priority, trancheNames(v, rl.Serves))
 		for _, ep := range rl.Endpoints {
 			e.printf("  endpoint: %s\n", formatEndpoints([]model.RelayEndpoint{ep}))
 		}

@@ -20,6 +20,7 @@ import (
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/policy"
 	"github.com/team-mirae/subspace/core/sshcert"
+	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/db"
 	"github.com/team-mirae/subspace/server/store"
@@ -66,12 +67,11 @@ func randSerial() uint64 {
 	return binary.BigEndian.Uint64(b[:])
 }
 
-func (c *Coordinator) findTarget(r store.Reader, target string) (model.Node, bool) {
+func (c *Coordinator) findTarget(mv *meshView, target string) (model.Node, bool) {
 	target = strings.TrimSuffix(strings.ToLower(target), ".")
 	ip, ipErr := netip.ParseAddr(target)
-	for _, n := range store.List(r, db.Nodes) {
-		t, _ := store.Get(r, db.Tranches, n.TrancheID)
-		if n.Name == target || c.FQDN(n, t) == target || (ipErr == nil && n.MeshIP4 == ip) {
+	for _, n := range mv.snap.Nodes {
+		if n.Name == target || c.FQDN(n, mv.snap.Tranches[n.TrancheID]) == target || (ipErr == nil && n.MeshIP4 == ip) {
 			return n, true
 		}
 	}
@@ -89,7 +89,7 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req SSHCertRequest
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
@@ -98,13 +98,21 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusBadRequest, errors.New("bad SSH public key"))
 		return
 	}
-	var src, dst model.Node
+	// Whatever a policy stored before logins were checked may hold: no
+	// certificate for a login that isn't a login name (finding #89).
+	if err := validate.LoginName(req.Principal); err != nil {
+		apiErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var dst model.Node
 	var dstT model.Tranche
 	var grant policy.SSHGrant
 	var owner model.User
-	err = c.Store.View(func(v *store.View) error {
-		var ok bool
-		if src, ok = store.Get(v, db.Nodes, an.id.NodeID); !ok {
+	mv := c.mesh()
+	snap := mv.snap
+	src, ok := snap.Nodes[an.id.NodeID]
+	err = func() error {
+		if !ok {
 			return errors.New("node not found")
 		}
 		// One answer for "no such node" and for a node this caller isn't
@@ -112,17 +120,14 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		// connection is refused names the target's tranche, level and
 		// status, and a node must not learn those about nodes it can't see
 		// (spec §3c), by name or by sweeping mesh addresses.
-		snap := Snapshot(v, c.Now())
-		dst, ok = c.findTarget(v, req.Target)
-		if !ok || snap.Grants(&src, &dst).Empty() && snap.Grants(&dst, &src).Empty() {
+		if dst, ok = c.findTarget(mv, req.Target); !ok || snap.Grants(&src, &dst).Empty() && snap.Grants(&dst, &src).Empty() {
 			return fmt.Errorf("no node %q that this node can reach", req.Target)
 		}
-		dstT, _ = store.Get(v, db.Tranches, dst.TrancheID)
-		owner, _ = store.Get(v, db.Users, src.OwnerUserID)
+		dstT, owner = snap.Tranches[dst.TrancheID], snap.Users[src.OwnerUserID]
 		var perr error
 		grant, perr = snap.SSHAccess(&src, &dst)
 		return perr
-	})
+	}()
 	principals, touch := grant.Principals, grant.Touch
 	if err != nil {
 		apiErr(w, http.StatusForbidden, err)
@@ -214,24 +219,55 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 	if touch {
 		actor = approver
 	}
-	c.Store.Update(actor, "ssh.cert", func(tx *store.Tx) error {
-		if touch && approver.CredentialID != "" {
-			if n, ok := store.Get(tx, db.Nodes, src.ID); ok {
-				n.LastCredentialID, n.LastCredentialAt = approver.CredentialID, tx.Now()
-				if err := store.Put(tx, db.Nodes, n); err != nil {
-					return err
+	c.recordSSH(actor, "ssh.cert", db.SSHLogRow{ID: reqID, Kind: "user", NodeID: src.ID, TargetID: dst.ID,
+		Principals: certPrincipals, KeyID: cert.KeyID, Touch: touch, Issued: now, Expires: now.Add(SSHUserCertLifetime)},
+		func(tx *store.Tx) error {
+			if touch && approver.CredentialID != "" {
+				if n, ok := store.Get(tx, db.Nodes, src.ID); ok {
+					n.LastCredentialID, n.LastCredentialAt = approver.CredentialID, tx.Now()
+					return store.Put(tx, db.Nodes, n)
 				}
 			}
-		}
-		return store.Insert(tx, db.SSHLogs, db.SSHLogRow{ID: reqID, Kind: "user", NodeID: src.ID, TargetID: dst.ID,
-			Principals: certPrincipals, KeyID: cert.KeyID, Touch: touch, Issued: now, Expires: now.Add(SSHUserCertLifetime)})
-	})
+			return nil
+		})
 	resp := SSHCertResponse{Certificate: strings.TrimSpace(string(line)), KnownHosts: kh,
 		FQDN: fqdn, Address: dst.MeshIP4.String(), ValidBefore: now.Add(SSHUserCertLifetime)}
 	if haveState {
 		resp.Port = ds.SSHPort
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// recordSSH writes the record of an SSH certificate that has just been
+// signed (spec §7: every issuance is logged), with whatever else belongs
+// in the same commit. No certificate leaves without a durable record: when
+// the store can't take it (a full disk, an I/O error; until v0.5.7 the
+// result was dropped and certificates went out unrecorded), the whole
+// record goes to the process log at error level, which the host's journal
+// keeps, and the coordinator reports itself unhealthy until it is
+// restarted. The certificate is still issued: mesh SSH is how the hosts
+// are repaired while the store is down.
+func (c *Coordinator) recordSSH(actor store.Actor, action string, row db.SSHLogRow, also func(tx *store.Tx) error) {
+	err := c.sshRecordErr
+	if err == nil {
+		err = c.Store.Update(actor, action, func(tx *store.Tx) error {
+			if also != nil {
+				if err := also(tx); err != nil {
+					return err
+				}
+			}
+			return store.Insert(tx, db.SSHLogs, row)
+		})
+	}
+	var snapErr *store.SnapshotError
+	if err == nil || errors.As(err, &snapErr) {
+		return // committed (a snapshot that failed after it is another matter)
+	}
+	c.Log.Error("SSH CERTIFICATE ISSUED WITHOUT A STORE RECORD: this line is its record", "err", err,
+		"action", action, "id", row.ID, "kind", row.Kind, "node", row.NodeID, "target", row.TargetID, "principals", row.Principals,
+		"key_id", row.KeyID, "touch", row.Touch, "issued", row.Issued, "expires", row.Expires,
+		"actor_user", actor.UserID, "actor_credential", actor.CredentialID, "actor_auth", actor.AuthClass, "actor_host", actor.Host)
+	c.raise("ssh-log", "SSH certificates are being issued without a store record (their records are in the process log): "+err.Error())
 }
 
 // sourceAddress is the source-address critical option for certificates
@@ -256,7 +292,7 @@ func (c *Coordinator) handleSSHHostCert(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req SSHHostRequest
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
@@ -271,7 +307,7 @@ func (c *Coordinator) handleSSHHostCert(w http.ResponseWriter, r *http.Request) 
 	c.Store.View(func(v *store.View) error {
 		var ok bool
 		n, t, ok = nodeAndTranche(v, an.id.NodeID)
-		active = ok && Snapshot(v, c.Now()).Active(&n)
+		active = ok && nodeActive(v, &n, c.Now())
 		return nil
 	})
 	if !active {
@@ -297,10 +333,8 @@ func (c *Coordinator) handleSSHHostCert(w http.ResponseWriter, r *http.Request) 
 	}
 	line, _ := cert.Marshal()
 	ua, _ := sshcert.TrustedUserCAKeysLine(userCA.Public().(ed25519.PublicKey), "subspace "+t.Name+" user CA")
-	c.Store.Update(nodeActor(an), "ssh.host-cert", func(tx *store.Tx) error {
-		return store.Insert(tx, db.SSHLogs, db.SSHLogRow{ID: randID(), Kind: "host", NodeID: n.ID, Principals: cert.ValidPrincipals,
-			KeyID: cert.KeyID, Issued: now, Expires: now.Add(SSHHostCertLifetime)})
-	})
+	c.recordSSH(nodeActor(an), "ssh.host-cert", db.SSHLogRow{ID: randID(), Kind: "host", NodeID: n.ID, Principals: cert.ValidPrincipals,
+		KeyID: cert.KeyID, Issued: now, Expires: now.Add(SSHHostCertLifetime)}, nil)
 	writeJSON(w, http.StatusOK, SSHHostResponse{Certificate: strings.TrimSpace(string(line)), UserCA: ua, ValidBefore: now.Add(SSHHostCertLifetime), FQDN: fqdn})
 }
 
@@ -327,19 +361,71 @@ func (c *Coordinator) LookupSSHApproval(id string, user model.User) (SSHApproval
 	return SSHApprovalInfo{ID: id, Source: src.Name, Target: dst.Name, Principal: t.principal, Expires: t.expires}, true
 }
 
-// ApproveSSH approves a touch request with a fresh key ceremony by the
-// source node's owner.
-func (c *Coordinator) ApproveSSH(sess model.Session, user model.User, id string) error {
-	if !c.Auth.Fresh(sess) {
-		return auth.ErrNotFresh
+// sshApprovePurpose names the key ceremony that approves a touch request
+// (auth.BeginBound).
+const sshApprovePurpose = "ssh-approve"
+
+var errNoSSHApproval = errors.New("unknown or expired SSH approval")
+
+// binding is what a key assertion must commit to in order to approve this
+// request: its id and everything it would allow (who logs in from where to
+// where). Each part is preceded by its length, so no two requests encode
+// alike.
+func (t *sshTouch) binding(id string) []byte {
+	var b []byte
+	for _, part := range []string{id, t.srcNode, t.dstNode, t.principal} {
+		b = binary.BigEndian.AppendUint32(b, uint32(len(part)))
+		b = append(b, part...)
 	}
+	return b
+}
+
+// pendingSSH returns owner's pending touch request id and its binding.
+func (c *Coordinator) pendingSSH(id string, owner model.User) (*sshTouch, []byte, bool) {
 	c.ssh.mu.Lock()
 	defer c.ssh.mu.Unlock()
 	t, ok := c.ssh.m[id]
-	if !ok || t.owner != user.ID || c.Now().After(t.expires) {
-		return errors.New("unknown or expired SSH approval")
+	if !ok || t.owner != owner.ID || c.Now().After(t.expires) {
+		return nil, nil, false
+	}
+	return t, t.binding(id), true
+}
+
+// BeginSSHApproval starts the key ceremony that approves touch request id.
+// Its challenge commits to that request, so the assertion it yields
+// approves this login and nothing else.
+func (c *Coordinator) BeginSSHApproval(sess model.Session, user model.User, id string) (string, auth.RequestOptions, error) {
+	_, binding, ok := c.pendingSSH(id, user)
+	if !ok {
+		return "", auth.RequestOptions{}, errNoSSHApproval
+	}
+	return c.Auth.BeginBound(sess, user, sshApprovePurpose, binding)
+}
+
+// ApproveSSH approves a touch request on a key assertion by the source
+// node's owner, made for this request (BeginSSHApproval).
+//
+// Until v0.5.7 any session from the last five minutes approved any pending
+// request, and "one touch per approval" was the page's own doing: a touch
+// that the user meant for a sign-in, or for another login, approved
+// whatever a compromised node of theirs had asked for (finding #51). The
+// touch now signs a challenge that names the request.
+func (c *Coordinator) ApproveSSH(sess model.Session, user model.User, id, ceremony string, resp auth.AssertionResponse) error {
+	t, binding, ok := c.pendingSSH(id, user)
+	if !ok {
+		return errNoSSHApproval
+	}
+	// Verified without the lock: it reads the store and commits the use.
+	approver, err := c.Auth.FinishBound(sess, ceremony, resp, sshApprovePurpose, binding)
+	if err != nil {
+		return err
+	}
+	c.ssh.mu.Lock()
+	defer c.ssh.mu.Unlock()
+	if cur, ok := c.ssh.m[id]; !ok || cur != t || c.Now().After(t.expires) {
+		return errNoSSHApproval
 	}
 	t.approved = true
-	t.approvedBy = store.Actor{UserID: user.ID, CredentialID: sess.CredentialID, AuthClass: sess.AuthClass}
+	t.approvedBy = approver
 	return nil
 }

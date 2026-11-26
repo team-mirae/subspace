@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 )
 
 // KeySize is the size of Curve25519 keys and of the pre-shared key.
@@ -79,7 +80,19 @@ func isZero(b []byte) bool {
 func (k PublicKey) String() string { return base64.StdEncoding.EncodeToString(k[:]) }
 
 // String hides the key; use Base64 when the encoding is really needed.
-func (k PrivateKey) String() string { return "(private key)" }
+// Format does the same for every fmt verb (%d and %#v would print the
+// bytes), LogValue for log/slog (whose JSON handler would).
+func (k PrivateKey) String() string             { return "(private key)" }
+func (k PrivateKey) Format(f fmt.State, _ rune) { io.WriteString(f, k.String()) }
+func (k PrivateKey) LogValue() slog.Value       { return slog.StringValue(k.String()) }
+
+// String hides the key: a PresharedKey is the post-quantum PSK, and a %v
+// or a log line on one, or on a struct that holds one in an exported field
+// (a peer configuration, a finished PQ exchange), would print it in full
+// (findings #83). Format and LogValue as for PrivateKey.
+func (k PresharedKey) String() string             { return "(preshared key)" }
+func (k PresharedKey) Format(f fmt.State, _ rune) { io.WriteString(f, k.String()) }
+func (k PresharedKey) LogValue() slog.Value       { return slog.StringValue(k.String()) }
 
 // Base64 returns the wg(8) base64 encoding of the private key.
 func (k PrivateKey) Base64() string { return base64.StdEncoding.EncodeToString(k[:]) }

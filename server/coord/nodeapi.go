@@ -4,8 +4,6 @@ package coord
 
 import (
 	"cmp"
-	"context"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -22,7 +20,6 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/validate"
-	"github.com/team-mirae/subspace/server/ca"
 	"github.com/team-mirae/subspace/server/db"
 	"github.com/team-mirae/subspace/server/ratelimit"
 	"github.com/team-mirae/subspace/server/store"
@@ -38,7 +35,7 @@ func (c *Coordinator) Register(mux *http.ServeMux) {
 	// sign or commit (#13), and the ones that read the store or the disk
 	// (#27), which a node could otherwise repeat as fast as it likes.
 	mux.HandleFunc("POST "+api.PathSync, c.nodeAuth(c.limited(limitSync, c.handleSync)))
-	mux.HandleFunc("POST "+api.PathRenew, c.nodeAuth(c.limited(limitRenew, c.handleRenew)))
+	mux.HandleFunc("POST "+api.PathRenew, c.renewAuth(c.limited(limitRenew, c.handleRenew)))
 	mux.HandleFunc("POST "+api.PathServiceCert, c.nodeAuth(c.limited(limitServiceCert, c.handleServiceCert)))
 	mux.HandleFunc("POST "+api.PathSSHCert, c.nodeAuth(c.limited(limitSSHCert, c.handleSSHCert)))
 	mux.HandleFunc("POST "+api.PathSSHHostCert, c.nodeAuth(c.limited(limitHostCert, c.handleSSHHostCert)))
@@ -58,12 +55,38 @@ func apiErr(w http.ResponseWriter, code int, err error) {
 	writeJSON(w, code, api.Error{Error: err.Error()})
 }
 
-func readJSON(r *http.Request, v any) error {
-	b, err := io.ReadAll(io.LimitReader(r.Body, api.MaxRequestBody))
+// bodyReadTimeout bounds how long a request body may take to arrive. The
+// server's own timeouts cover the headers only, and can't cover the whole
+// request: a long-poll is held for a minute by design. (A variable for
+// tests.)
+var bodyReadTimeout = 15 * time.Second
+
+// readJSON reads a request body of at most api.MaxRequestBody bytes, which
+// must arrive within bodyReadTimeout: a client that sends its headers and
+// then nothing, or a byte now and then, no longer holds a handler (and the
+// node's rate-limit token and sync slot) for as long as it likes.
+func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
+	b, err := readBody(w, r)
 	if err != nil {
 		return err
 	}
 	return json.Unmarshal(b, v)
+}
+
+// readBody is readJSON without the decoding.
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	rc := http.NewResponseController(w)
+	rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
+	b, err := io.ReadAll(io.LimitReader(r.Body, api.MaxRequestBody))
+	if err != nil {
+		// The deadline stays: the server reads what is left of the body
+		// before it answers, and would wait for it without one.
+		return nil, err
+	}
+	// Cleared again: the deadline would otherwise end a long-poll, whose
+	// connection the server keeps reading to notice the client leaving.
+	rc.SetReadDeadline(time.Time{})
+	return b, nil
 }
 
 func (c *Coordinator) handleRoot(w http.ResponseWriter, _ *http.Request) {
@@ -73,11 +96,19 @@ func (c *Coordinator) handleRoot(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (c *Coordinator) handleEnrollStart(w http.ResponseWriter, r *http.Request) {
+	// Devices start enrollments, pages don't. A page on another site could
+	// otherwise have a visitor's browser post one, from the visitor's
+	// address: it would look local on that visitor's approval page and
+	// count against the address's pending requests.
+	if o := r.Header.Get("Origin"); o != "" && o != c.Origin {
+		apiErr(w, http.StatusForbidden, errors.New("enrollment can't be started from another site's page"))
+		return
+	}
 	if !c.allow(w, limitEnrollStart, ratelimit.ClientKey(r.RemoteAddr)) {
 		return
 	}
 	var req api.EnrollStart
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
@@ -97,7 +128,7 @@ func (c *Coordinator) handleEnrollStart(w http.ResponseWriter, r *http.Request) 
 
 func (c *Coordinator) handleEnrollPoll(w http.ResponseWriter, r *http.Request) {
 	var req api.EnrollPoll
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
@@ -115,48 +146,6 @@ func (c *Coordinator) handleEnrollPoll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, res)
 	}
 }
-
-type nodeCtxKey struct{}
-
-// authedNode is the verified caller of a node endpoint.
-type authedNode struct {
-	id     api.NodeIdentity
-	leaf   *x509.Certificate
-	strict bool // identity matches the store exactly
-}
-
-// nodeAuth verifies the client certificate chain against the root and the
-// identity against the store: the node must exist, and the certificate
-// serial must be the one issued last (re-enrollment or renewal retires
-// older ones).
-func (c *Coordinator) nodeAuth(h http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-			apiErr(w, http.StatusUnauthorized, errors.New("node certificate required"))
-			return
-		}
-		id, leaf, err := c.CA.VerifyNode(r.TLS.PeerCertificates, c.Now())
-		if err != nil {
-			apiErr(w, http.StatusUnauthorized, errors.New("node certificate not valid"))
-			return
-		}
-		an := &authedNode{id: id, leaf: leaf}
-		var ok bool
-		c.Store.View(func(v *store.View) error {
-			n, found := store.Get(v, db.Nodes, id.NodeID)
-			ok = found && n.CertSerial == leaf.SerialNumber.Text(16)
-			an.strict = ok && n.OwnerUserID == id.OwnerID && n.TrancheID == id.TrancheID
-			return nil
-		})
-		if !ok {
-			apiErr(w, http.StatusUnauthorized, errors.New("node certificate revoked or node deleted"))
-			return
-		}
-		h(w, r.WithContext(context.WithValue(r.Context(), nodeCtxKey{}, an)))
-	}
-}
-
-func callerNode(r *http.Request) *authedNode { return r.Context().Value(nodeCtxKey{}).(*authedNode) }
 
 // limited rate limits h per calling node (after nodeAuth).
 func (c *Coordinator) limited(class limitClass, h http.HandlerFunc) http.HandlerFunc {
@@ -176,27 +165,217 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusConflict, errors.New("node identity changed; renew the node certificate"))
 		return
 	}
+	// What this coordinator can do, for clients to rely on (a client sends
+	// its report by hash only to a coordinator that says it reads one).
+	w.Header().Set(api.HeaderSyncCaps, api.SyncCapKEMHash+", "+api.SyncCapReportHash)
 	var req api.SyncRequest
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
+	id := an.id.NodeID
+	kemByHash := api.HasCap(req.Caps, api.SyncCapKEMHash)
+	// Whether the caller is a relay, and active: two rows, where this used
+	// to decode every table (finding P7).
 	var isRelay, active bool
 	c.Store.View(func(v *store.View) error {
-		n, t, ok := nodeAndTranche(v, an.id.NodeID)
+		n, t, ok := nodeAndTranche(v, id)
 		isRelay = ok && t.Relay
-		active = ok && Snapshot(v, c.Now()).Active(&n)
+		active = ok && nodeActive(v, &n, c.Now())
 		return nil
 	})
 	if isRelay {
 		apiErr(w, http.StatusForbidden, errors.New("relays are not mesh peers; use "+api.PathRelaySync))
 		return
 	}
-	st := nodeState{WGPort: req.WGPort, PQPort: req.PQPort, SSHPort: req.SSHPort, LastSeen: c.Now(), Version: cleanVersion(req.ClientVersion),
-		SSHHostLegacy: req.SSHHostLegacy, Datapath: cleanDatapath(req.Datapath), NAT: cleanNAT(req.NAT)}
+	// The node's report: in full, or by the hash of the one it last sent
+	// when nothing in it changed (finding G5: an idle node sent the same
+	// report, with one observation per peer, every 55 seconds).
+	var st nodeState
+	if len(req.ReportHash) != 0 {
+		var ok bool
+		if st, ok = c.reportByHash(id, req.ReportHash); !ok {
+			// None on record under this hash (this coordinator restarted, or
+			// reads the report otherwise): the node sends it in full.
+			apiErr(w, api.SyncReportNeeded, errors.New("no report on record under this hash; send the report in full"))
+			return
+		}
+	} else {
+		st = c.reportedState(&req, id)
+		c.saveReport(id, api.ReportDigest(req), st)
+	}
+	st.LastSeen = c.Now()
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		st.Public = ap.Addr().Unmap()
+	}
+	c.updateState(id, st, !active)
+
+	// One sync per node at a time: this one ends the node's previous one,
+	// which answers 429 without building anything.
+	slot := c.syncs.enter(id)
+	defer c.syncs.leave(id, slot)
+	replaced := func() {
+		w.Header().Set("Retry-After", "1")
+		apiErr(w, http.StatusTooManyRequests, errors.New("replaced by a newer sync from this node"))
+	}
+	deadline := time.NewTimer(c.LongPoll)
+	defer deadline.Stop()
+	// pause waits for d and reports whether the request goes on: it ends
+	// (answered, where there is something to answer) at the poll's deadline,
+	// when a newer sync replaces it, and when the client leaves.
+	pause := func(d time.Duration) bool {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			return true
+		case <-deadline.C:
+			w.WriteHeader(http.StatusNoContent)
+		case <-slot.replaced:
+			replaced()
+		case <-r.Context().Done():
+		}
+		return false
+	}
+
+	// Just started: a node that holds a map waits until the others have
+	// had time to report in, and then gets one map instead of one for each
+	// of them (StartHold). A node without a map is not kept waiting.
+	if left := c.StartHold - time.Since(c.started); left > 0 && req.KnownVersion != 0 {
+		if !pause(left) {
+			return
+		}
+	}
+
+	// known is the version the node is up to date with: the one it holds,
+	// or a later one that changed nothing for it.
+	known := req.KnownVersion
+	// granted: this request waited out the map pacing and may build once.
+	granted := false
+	// limited: the node says it doesn't hold the map it was last sent, and
+	// has been sent that map again already; resend fires when it may be
+	// once more.
+	limited := false
+	var resend <-chan time.Time
+	for {
+		ver, storeCh, dynCh := c.version()
+		// holds: the node has the map this coordinator last sent it. Then
+		// a version that leaves its map as it is isn't sent (sentMaps),
+		// until the lease of the one it holds is half over. Without a
+		// record of what it holds (a restart here, or there) it gets one.
+		last, have := c.sent.get(id)
+		holds := have && last.version == req.KnownVersion
+		stale := holds && !c.Now().Before(last.lease.Add(-api.NetMapLeaseValid/2))
+		// lost: the node says it doesn't hold the map it was last sent, or
+		// not all of the keys that map named by hash; or it doesn't read
+		// hashes, and the map came with some. (A daemon put back to a build
+		// from before v0.5.8 starts from the map it has stored and asks with
+		// that map's version: told that nothing had changed, it went without
+		// its peers' keys until its map next changed.)
+		lost := !holds || req.NeedKEM || (last.hashed && !kemByHash)
+		// Any difference, not just newer: a node holding a version from
+		// before a restart must still get the current map.
+		if ver != known || ((lost || stale) && !limited) {
+			// Pace what one node makes the coordinator build, not only what
+			// it is sent (finding #104): every commit and every change of
+			// any node's live state wakes every waiting sync, and each wake
+			// used to build at once. Without a token the request waits for
+			// one, then builds the map that is current by then.
+			if !granted {
+				if ok, d := c.take(limitSyncMap, id); !ok {
+					if !pause(d) {
+						return
+					}
+					// The token this waited for. (None if the clock stands
+					// still; the wait was real either way.)
+					c.take(limitSyncMap, id)
+					granted = true
+					continue
+				}
+			}
+			granted = false
+			select {
+			case <-slot.replaced:
+				replaced()
+				return
+			default:
+			}
+			now := c.Now().UTC()
+			mv := c.mesh()
+			m, plan, err := c.buildNetMap(mv, id, ver, now)
+			if err != nil {
+				apiErr(w, http.StatusInternalServerError, err)
+				return
+			}
+			digest := mapDigest(m, plan)
+			same := have && digest == last.digest
+			switch {
+			case same && !lost && !stale:
+				known = ver // nothing new for this node: keep waiting
+			case same && lost && last.resent && now.Sub(last.sentAt) < c.ResendEvery:
+				// The node says it doesn't hold the map it was sent last,
+				// and was sent it again already: once more only when
+				// ResendEvery has passed (finding #105). A node could
+				// otherwise have a full signed map every few seconds for as
+				// long as it asked.
+				known, limited = ver, true
+				// (At least a moment: a clock that stands still, as in a
+				// test, must not make this a busy loop.)
+				t := time.NewTimer(max(c.ResendEvery-now.Sub(last.sentAt), 100*time.Millisecond))
+				defer t.Stop()
+				resend = t.C
+			default:
+				// Only now: most builds end above, and tickets and the map
+				// each cost a signature. The ML-KEM keys go in here too: by
+				// hash for the peers whose keys the node was sent in the map
+				// it holds, if it can take that and hasn't said it lacks one.
+				hashed := fillKEM(m, mv, func(peer string) bool {
+					_, held := last.peers[peer]
+					return held && kemByHash && !lost
+				})
+				if err := c.signTickets(m, plan); err != nil {
+					apiErr(w, http.StatusInternalServerError, err)
+					return
+				}
+				sm, err := c.CA.SignNetMap(m)
+				if err != nil {
+					apiErr(w, http.StatusInternalServerError, err)
+					return
+				}
+				peers := make(map[string]struct{}, len(m.Peers))
+				for _, p := range m.Peers {
+					peers[p.NodeID] = struct{}{}
+				}
+				c.sent.put(id, sentMap{version: ver, digest: digest, lease: m.LeaseExpires, sentAt: now, resent: same && lost, peers: peers, hashed: hashed != 0})
+				writeJSON(w, http.StatusOK, sm)
+				return
+			}
+		}
+		select {
+		case <-storeCh:
+		case <-dynCh:
+		case <-resend:
+			limited, resend = false, nil
+		case <-deadline.C:
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case <-slot.replaced:
+			replaced()
+			return
+		case <-r.Context().Done():
+			return
+		}
+	}
+}
+
+// reportedState is the live state a sync request reports for its node,
+// with what nobody could use left out.
+func (c *Coordinator) reportedState(req *api.SyncRequest, nodeID string) nodeState {
+	st := nodeState{WGPort: req.WGPort, PQPort: req.PQPort, SSHPort: req.SSHPort, Version: cleanVersion(req.ClientVersion),
+		SSHHostLegacy: req.SSHHostLegacy, Datapath: cleanDatapath(req.Datapath), NAT: cleanNAT(req.NAT), Instance: cleanInstance(req.Instance)}
 	// Candidates are kept in the node's order (default-route address
-	// first); BuildNetMap appends peer observations and the public address
-	// we see (with its WireGuard port; correct behind 1:1 NAT such as EC2
+	// first); map building appends its mappings and the public address we
+	// see (with its WireGuard port; correct behind 1:1 NAT such as EC2
 	// public IPs). No sorting: the order is the node's preference.
 	for _, e := range req.Endpoints {
 		e = netip.AddrPortFrom(e.Addr().Unmap(), e.Port())
@@ -206,7 +385,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, o := range req.Observed {
 		o.Addr = netip.AddrPortFrom(o.Addr.Addr().Unmap(), o.Addr.Port())
-		if o.Peer == "" || o.Peer == an.id.NodeID || !c.usableAddr(o.Addr) || slices.Contains(st.Observed, o) || len(st.Observed) >= maxObservedReport {
+		if o.Peer == "" || o.Peer == nodeID || !c.usableAddr(o.Addr) || slices.Contains(st.Observed, o) || len(st.Observed) >= maxObservedReport {
 			continue
 		}
 		st.Observed = append(st.Observed, o)
@@ -222,103 +401,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 			st.Mapped = append(st.Mapped, e)
 		}
 	}
-	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
-		st.Public = ap.Addr().Unmap()
-	}
-	c.updateState(an.id.NodeID, st, !active)
-
-	// One sync per node at a time: this one ends the node's previous one,
-	// which answers 429 without building anything.
-	slot := c.syncs.enter(an.id.NodeID)
-	defer c.syncs.leave(an.id.NodeID, slot)
-	replaced := func() {
-		w.Header().Set("Retry-After", "1")
-		apiErr(w, http.StatusTooManyRequests, errors.New("replaced by a newer sync from this node"))
-	}
-
-	deadline := time.NewTimer(c.LongPoll)
-	defer deadline.Stop()
-	paced := false
-	// known is the version the node is up to date with: the one it holds,
-	// or a later one that changed nothing for it.
-	known := req.KnownVersion
-	for {
-		ver, storeCh, dynCh := c.version()
-		// holds: the node has the map this coordinator last sent it. Then
-		// a version that leaves its map as it is isn't sent (sentMaps),
-		// until the lease of the one it holds is half over. Without a
-		// record of what it holds (a restart here, or there) it gets one.
-		last, holds := c.sent.get(an.id.NodeID)
-		holds = holds && last.version == req.KnownVersion
-		refresh := !holds || !c.Now().Before(last.lease.Add(-api.NetMapLeaseValid/2))
-		// Any difference, not just newer: a node holding a version from
-		// before a restart must still get the current map.
-		if ver != known || refresh {
-			// Pace the maps one node is sent: whatever makes live state
-			// churn, each node gets a bounded number of signed maps. After
-			// the wait the node gets the then-current map. With one sync
-			// per node, waiting once per request is also one map per wait.
-			if ok, wait := c.take(limitSyncMap, an.id.NodeID); !ok && !paced {
-				paced = true // wait once: the delay is bounded whatever the clock does
-				pace := time.NewTimer(wait)
-				select {
-				case <-pace.C:
-					continue
-				case <-slot.replaced:
-					pace.Stop()
-					replaced()
-					return
-				case <-r.Context().Done():
-					pace.Stop()
-					return
-				}
-			}
-			select {
-			case <-slot.replaced:
-				replaced()
-				return
-			default:
-			}
-			var sm api.SignedNetMap
-			var m *api.NetMap
-			var digest [sha256.Size]byte
-			var err error
-			unchanged := false
-			c.Store.View(func(v *store.View) error {
-				if m, err = c.BuildNetMap(v, an.id.NodeID, ver); err != nil {
-					return nil
-				}
-				if digest = mapDigest(m); !refresh && digest == last.digest {
-					unchanged = true
-					return nil
-				}
-				sm, err = c.CA.SignNetMap(m)
-				return nil
-			})
-			if err != nil {
-				apiErr(w, http.StatusInternalServerError, err)
-				return
-			}
-			if !unchanged {
-				c.sent.put(an.id.NodeID, sentMap{version: ver, digest: digest, lease: m.LeaseExpires})
-				writeJSON(w, http.StatusOK, sm)
-				return
-			}
-			known = ver // nothing new for this node: keep waiting
-		}
-		select {
-		case <-storeCh:
-		case <-dynCh:
-		case <-deadline.C:
-			w.WriteHeader(http.StatusNoContent)
-			return
-		case <-slot.replaced:
-			replaced()
-			return
-		case <-r.Context().Done():
-			return
-		}
-	}
+	return st
 }
 
 // usableAddr reports whether an address can be a WireGuard endpoint
@@ -349,67 +432,6 @@ func cleanNAT(s string) string {
 	return ""
 }
 
-// handleRenew issues a fresh node certificate for the same identity key,
-// with the node's current owner, tranche and name. A certificate with more
-// than half its lifetime left is not renewed (429) unless the node's
-// identity or name changed: every renewal is a commit and a new map for
-// every peer.
-func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
-	an := callerNode(r)
-	var fqdn string
-	c.Store.View(func(v *store.View) error {
-		if n, t, ok := nodeAndTranche(v, an.id.NodeID); ok {
-			fqdn = c.FQDN(n, t)
-		}
-		return nil
-	})
-	sameName := len(an.leaf.DNSNames) == 1 && an.leaf.DNSNames[0] == fqdn
-	if due := an.leaf.NotAfter.Add(-ca.LeafLifetime / 2); an.strict && sameName && c.Now().Before(due) {
-		secs := int(due.Sub(c.Now()).Seconds()) + 1
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		apiErr(w, http.StatusTooManyRequests, fmt.Errorf("the node certificate is not due for renewal until %s", due.UTC().Format(time.RFC3339)))
-		return
-	}
-	var resp api.CertResponse
-	err := c.Store.Update(nodeActor(an), "node.renew", func(tx *store.Tx) error {
-		n, t, ok := nodeAndTranche(tx, an.id.NodeID)
-		if !ok {
-			return errors.New("node not found")
-		}
-		if !Snapshot(tx, tx.Now()).Active(&n) {
-			return errors.New("node is not active")
-		}
-		if !an.strict || !sameName {
-			// Renewing into a new owner or tranche: what was issued for
-			// the old identity is revoked (hostctl already does this for
-			// demote and transfer; this covers any other path). After a
-			// rename, the node certificate and service certificates name
-			// the old FQDN, which another node may take: revoke them too.
-			// A plain renewal (same key, identity and name) revokes
-			// nothing: whoever could use the old certificate can use the
-			// new one.
-			n.RetireCerts(tx.Now(), an.leaf.NotAfter)
-		}
-		n.PruneCerts(tx.Now())
-		chain, leaf, err := c.CA.IssueNode(api.NodeIdentity{NodeID: n.ID, OwnerID: n.OwnerUserID, TrancheID: n.TrancheID}, c.FQDN(n, t), an.leaf.PublicKey, tx.Now())
-		if err != nil {
-			return err
-		}
-		n.CertSerial, n.CertNotAfter = leaf.SerialNumber.Text(16), leaf.NotAfter
-		resp = api.CertResponse{CertChain: chain, NotAfter: leaf.NotAfter}
-		return store.Put(tx, db.Nodes, n)
-	})
-	if err != nil {
-		apiErr(w, http.StatusForbidden, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func nodeActor(an *authedNode) store.Actor {
-	return store.Actor{UserID: an.id.OwnerID, Host: "node:" + an.id.NodeID}
-}
-
 // maxServiceCerts bounds the unexpired service certificates per node.
 const maxServiceCerts = 64
 
@@ -421,7 +443,7 @@ func (c *Coordinator) handleServiceCert(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req api.ServiceCertRequest
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
@@ -439,7 +461,7 @@ func (c *Coordinator) handleServiceCert(w http.ResponseWriter, r *http.Request) 
 	var resp api.CertResponse
 	err = c.Store.Update(nodeActor(an), "node.service-cert", func(tx *store.Tx) error {
 		n, t, ok := nodeAndTranche(tx, an.id.NodeID)
-		if !ok || !Snapshot(tx, tx.Now()).Active(&n) {
+		if !ok || !nodeActive(tx, &n, tx.Now()) {
 			return errors.New("node is not active")
 		}
 		if t.Relay {

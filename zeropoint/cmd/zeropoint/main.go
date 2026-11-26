@@ -14,12 +14,16 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	stdlog "log"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"text/tabwriter"
@@ -28,6 +32,7 @@ import (
 	"github.com/team-mirae/subspace/core"
 	"github.com/team-mirae/subspace/core/acme"
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/zeropoint/gate"
 )
 
@@ -42,7 +47,7 @@ func usage() {
 	fmt.Fprint(os.Stderr, `usage: zeropoint <command> [flags]
 
   serve      run the public listener (needs a local subspace daemon in the gate tranche)
-  routes     show the route table the daemon returns
+  routes     show the route table the daemon returns, and which routes this version won't serve
   version
 `)
 	os.Exit(2)
@@ -69,35 +74,72 @@ func main() {
 	}
 }
 
+// How long the daemon may take to answer: at once when asked for the whole
+// configuration, and up to about a minute when it holds the call until the
+// configuration changes (heldCall leaves room for that minute and for the
+// coordinator's own answer).
+const (
+	promptCall = 30 * time.Second
+	heldCall   = 100 * time.Second
+)
+
+// gateRequest is what zeropoint sends on the daemon's gate socket, and
+// gateAnswer what comes back, one JSON object each.
+//
+// known_version (v0.5.8) is the version of the configuration zeropoint
+// holds; it is left out when zeropoint wants the configuration whatever its
+// version. A daemon that knows the field may hold the call until the
+// coordinator has another version and answers {"unchanged": true} when it
+// gives up waiting. A daemon from before v0.5.8 ignores the field and
+// answers with the configuration at once, which is always a valid answer.
+type gateRequest struct {
+	Cmd          string `json:"cmd"`
+	KnownVersion uint64 `json:"known_version,omitempty"`
+}
+
+type gateAnswer struct {
+	Gate      *api.GateConfig `json:"gate"`
+	Unchanged bool            `json:"unchanged"`
+	Error     string          `json:"error"`
+}
+
 // daemonSource asks the local subspace daemon for the gate config over its
 // socket (the daemon authenticates to the coordinator with the node's
 // identity; zeropoint never holds that key).
 func daemonSource(socket string) gate.ConfigSource {
-	return func(ctx context.Context) (*api.GateConfig, error) {
+	return func(ctx context.Context, known uint64) (*api.GateConfig, error) {
 		var d net.Dialer
 		c, err := d.DialContext(ctx, "unix", socket)
 		if err != nil {
 			return nil, fmt.Errorf("subspace daemon socket %s: %w (is zeropoint's user in the zeropoint group?)", socket, err)
 		}
 		defer c.Close()
-		c.SetDeadline(time.Now().Add(30 * time.Second))
-		if err := json.NewEncoder(c).Encode(map[string]string{"cmd": "gate"}); err != nil {
+		// A held call must not outlive the process's wish to stop.
+		defer context.AfterFunc(ctx, func() { c.Close() })()
+		timeout := promptCall
+		if known != 0 {
+			timeout = heldCall
+		}
+		c.SetDeadline(time.Now().Add(timeout))
+		if err := json.NewEncoder(c).Encode(gateRequest{Cmd: "gate", KnownVersion: known}); err != nil {
 			return nil, err
 		}
-		var resp struct {
-			Gate  *api.GateConfig `json:"gate"`
-			Error string          `json:"error"`
-		}
+		var resp gateAnswer
 		if err := json.NewDecoder(bufio.NewReader(c)).Decode(&resp); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
-		if resp.Error != "" {
+		switch {
+		case resp.Error != "":
 			return nil, errors.New(resp.Error)
+		case resp.Gate != nil:
+			return resp.Gate, nil
+		case resp.Unchanged:
+			return nil, gate.ErrUnchanged
 		}
-		if resp.Gate == nil {
-			return nil, errors.New("daemon returned no gate configuration")
-		}
-		return resp.Gate, nil
+		return nil, errors.New("daemon returned no gate configuration")
 	}
 }
 
@@ -105,17 +147,33 @@ func routes(args []string) error {
 	fs := flag.NewFlagSet("routes", flag.ExitOnError)
 	socket := fs.String("socket", defaultSocket, "subspace daemon gate socket")
 	fs.Parse(args)
-	cfg, err := daemonSource(*socket)(context.Background())
+	cfg, err := daemonSource(*socket)(context.Background(), 0)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("version %d, lease until %s\n", cfg.Version, cfg.LeaseExpires.Local().Format(time.DateTime))
-	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	return printRoutes(os.Stdout, cfg)
+}
+
+// printRoutes writes the route table, and after it the routes this version
+// of the gate does not serve, with the reason. A rule that can't be read
+// closes its route instead of falling back to a default, so this is where
+// to look before starting a gate on a table written for an older one.
+func printRoutes(w io.Writer, cfg *api.GateConfig) error {
+	fmt.Fprintf(w, "version %d, lease until %s\n", cfg.Version, cfg.LeaseExpires.Local().Format(time.DateTime))
+	tw := tabwriter.NewWriter(w, 2, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "HOST\tTARGET\tACCESS\tPATHS\tREVIEW BY")
 	for _, r := range cfg.Routes {
 		fmt.Fprintf(tw, "%s\t%s://%s:%d\t%s\t%v\t%s\n", r.Host, r.UpstreamScheme, r.TargetFQDN, r.TargetPort, r.Access, r.Paths, r.ReviewAt.Format(time.DateOnly))
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	for _, r := range cfg.Routes {
+		if why := gate.Unserved(r, cfg.GateDomain); why != "" {
+			fmt.Fprintf(w, "not served: %q: %s\n", r.Host, why)
+		}
+	}
+	return nil
 }
 
 func serve(args []string) error {
@@ -127,7 +185,7 @@ func serve(args []string) error {
 	acmeDir := fs.String("acme-directory", letsEncrypt, "ACME directory URL")
 	certFile := fs.String("tls-cert", "", "static certificate (e.g. a wildcard for the gate domain) instead of ACME")
 	keyFile := fs.String("tls-key", "", "static certificate key")
-	refresh := fs.Duration("refresh", 30*time.Second, "how often to fetch routes")
+	refresh := fs.Duration("refresh", 30*time.Second, "how often to fetch routes at most; a daemon that waits for changes is asked again as soon as it answers")
 	fs.Parse(args)
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -140,7 +198,6 @@ func serve(args []string) error {
 	if err := g.Refresh(ctx); err != nil {
 		log.Warn("no gate configuration yet; refusing all requests until it arrives", "err", err)
 	}
-	go g.Run(ctx, *refresh)
 
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}}
 	if *certFile != "" {
@@ -156,29 +213,29 @@ func serve(args []string) error {
 		certs := newCertManager(ctx, *acmeDir, filepath.Join(*data, "acme"), log)
 		cfg.NextProtos = append(cfg.NextProtos, acme.ALPNProto)
 		cfg.GetCertificate = certs.get
-		go func() {
-			for {
-				names := g.Hosts()
-				if c := g.Config(); c != nil {
-					names = append(names, c.GateDomain)
-				}
-				certs.ensure(names)
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(*refresh):
-				}
-			}
-		}()
+		// The names with a certificate follow the route table: a route's is
+		// requested when the route arrives and no longer renewed once it is
+		// gone. The gate domain itself has one for the landing page.
+		follow := func() { certs.ensure(append(g.Hosts(), g.Domain())) }
+		g.OnConfig(follow)
+		follow()
 	}
-	srv := &http.Server{Handler: g, TLSConfig: cfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	go g.Run(ctx, *refresh)
+	// No ReadTimeout or WriteTimeout: they would end every long download,
+	// upload and stream. The gate sets a deadline for each read of a request
+	// body and each write of a response instead (gate.ReadIdle, WriteIdle);
+	// on HTTP/2 those are per stream, and WriteByteTimeout is the same rule
+	// for the connection underneath, when the client stops reading at all.
+	srv := &http.Server{Handler: g, TLSConfig: cfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
+		HTTP2: &http.HTTP2Config{WriteByteTimeout: gate.WriteIdle}, ErrorLog: errorLog(log)}
 	ln, err := tls.Listen("tcp", *listen, cfg)
 	if err != nil {
 		return err
 	}
 	if *httpListen != "" {
 		redir := &http.Server{Addr: *httpListen, Handler: g.RedirectHandler(), ReadHeaderTimeout: 5 * time.Second,
-			ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
+			ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
+			ErrorLog: errorLog(log)}
 		go func() {
 			if err := redir.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Warn("http redirect listener failed", "err", err)
@@ -199,44 +256,86 @@ func serve(args []string) error {
 	}
 }
 
+// errorLog is the logger for what net/http itself reports about a server:
+// failed handshakes mostly, with the error text of whoever caused them. It
+// writes through the structured handler, which quotes a message with
+// control bytes in it, so a hostile name or header can't start a new line
+// in the journal (finding #115).
+func errorLog(log *slog.Logger) *stdlog.Logger {
+	return slog.NewLogLogger(log.Handler(), slog.LevelInfo)
+}
+
+// certManager keeps one ACME certificate per route name.
 type certManager struct {
 	ctx     context.Context
 	dir     string
 	storage acme.DirStorage
 	alpn    *acme.TLSALPN01Solver
+	account *acme.SharedAccount // one account for every name, registered once
 	log     *slog.Logger
 
 	mu       sync.RWMutex
-	managers map[string]*acme.Manager
+	managers map[string]*managed
+}
+
+// managed is one name's manager; stop ends its renewals, and done is closed
+// when they have ended.
+type managed struct {
+	*acme.Manager
+	stop context.CancelFunc
+	done chan struct{}
 }
 
 func newCertManager(ctx context.Context, dir, storage string, log *slog.Logger) *certManager {
-	return &certManager{ctx: ctx, dir: dir, storage: acme.DirStorage(storage), alpn: &acme.TLSALPN01Solver{}, log: log, managers: map[string]*acme.Manager{}}
+	return &certManager{ctx: ctx, dir: dir, storage: acme.DirStorage(storage), alpn: &acme.TLSALPN01Solver{}, account: &acme.SharedAccount{},
+		log: log, managers: map[string]*managed{}}
 }
 
+// ensure makes names the names with a certificate: a manager is started for
+// each new one and stopped for each that is gone (its stored certificate
+// stays, and is used again should the route come back).
 func (c *certManager) ensure(names []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for n, m := range c.managers {
+		if !slices.Contains(names, n) {
+			m.stop()
+			delete(c.managers, n)
+			c.log.Info("acme: route gone; its certificate is no longer renewed", "name", n)
+		}
+	}
 	for _, n := range names {
 		if _, ok := c.managers[n]; ok || n == "" {
 			continue
 		}
-		m := &acme.Manager{DirectoryURL: c.dir, Names: []string{n}, Storage: c.storage, TLSALPN: c.alpn,
-			Logf: func(f string, a ...any) { c.log.Info("acme: " + fmt.Sprintf(f, a...)) }}
+		ctx, stop := context.WithCancel(c.ctx)
+		m := &managed{stop: stop, done: make(chan struct{}), Manager: &acme.Manager{DirectoryURL: c.dir, Names: []string{n},
+			Storage: c.storage, TLSALPN: c.alpn, Account: c.account,
+			Logf: func(f string, a ...any) { c.log.Info("acme: " + fmt.Sprintf(f, a...)) }}}
 		c.managers[n] = m
-		go m.Run(c.ctx)
+		go func() {
+			defer close(m.done)
+			m.Run(ctx)
+		}()
 	}
 }
 
 func (c *certManager) get(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	// The server name is the client's to choose. Only a host name can be a
+	// route, so anything else is refused before it is looked up anywhere,
+	// and without repeating it.
+	name := strings.ToLower(hello.ServerName)
+	if validate.Domain(name) != nil {
+		return nil, errors.New("server name is not a host name")
+	}
 	if acme.IsALPNChallenge(hello) {
 		return c.alpn.GetCertificate(hello)
 	}
 	c.mu.RLock()
-	m := c.managers[hello.ServerName]
+	m := c.managers[name]
 	c.mu.RUnlock()
 	if m == nil {
-		return nil, fmt.Errorf("no route %q", hello.ServerName)
+		return nil, fmt.Errorf("no route %q", name)
 	}
 	return m.GetCertificate(hello)
 }

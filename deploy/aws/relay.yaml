@@ -16,6 +16,11 @@ Metadata:
       - Only the relay UDP port and TLS port are open to the internet.
       - SSH only from the coordinator stack's Instance Connect Endpoint.
       - The instance role grants nothing.
+    updating: >-
+      An update must not replace RelayInstance by accident: no change to RelayLaunchTemplate
+      (user data, block devices, credit specification), ImageId or SubnetId. What needs a
+      new instance (masking the SSM agent at first boot, a pinned AMI) is in
+      docs/deploy-aws.md under "At the next rebuild".
 
 Parameters:
   VpcId:
@@ -46,7 +51,20 @@ Parameters:
   AlarmTopicArn:
     Type: String
     Default: ""
-    Description: Optional SNS topic for the CPU alarm (e.g. the hyperspace AlertTopic).
+    Description: >-
+      Optional SNS topic for the alarms: the hyperspace stack's AlertTopicArn output, whose
+      policy lets CloudWatch alarms of this account publish. Without a topic the alarms only
+      show in the console.
+  EgressAlarmBytesPerHour:
+    Type: Number
+    Default: 2000000000
+    MinValue: 1000000
+    Description: >-
+      Alarm when the relay sends more than this many bytes in an hour. The default is twice
+      the default daily cap (RELAY_DAILY_CAP=1GB) in one hour: the cap counts relayed
+      packets only, so traffic the relay answers by itself (refusals, handshakes, echoes) can
+      pass it without limit, and outbound bytes are what this instance is billed for. Raise
+      it together with the cap.
 
 Conditions:
   HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, ""]]
@@ -133,6 +151,14 @@ Resources:
       LaunchTemplate:
         LaunchTemplateId: !Ref RelayLaunchTemplate
         Version: !GetAtt RelayLaunchTemplate.LatestVersionNumber
+      # Termination protection: a TerminateInstances call fails until someone turns this
+      # off. The relay holds little (its identity and state are re-made by enrolling again),
+      # but losing it by accident is an outage for every node that needs it. Updates in
+      # place (an instance attribute, no restart). To replace the instance on purpose, set
+      # this to false in an update of its own first. The update that brings this property
+      # can't protect from itself: turn the protection on by hand before it and pin the
+      # image (docs/deploy-aws.md, "Updating the stack later").
+      DisableApiTermination: true
       Tags:
         - { Key: Name, Value: !Sub "${AWS::StackName}" }
 
@@ -154,6 +180,41 @@ Resources:
       EvaluationPeriods: 3
       Threshold: 60
       ComparisonOperator: GreaterThanThreshold
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+
+  # The alarm above fires at 60% CPU, but a t4g.small earns credits for 20% only: load
+  # between the two is spent from surplus credits without a word. This metric is the bill
+  # itself: it is above zero once the surplus exceeds what the instance earns in a day and
+  # is being charged. A new resource; creating it changes nothing that exists.
+  SurplusCreditsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: subspace relay aws - surplus CPU credits are being charged (sustained load above the 20% baseline)
+      Namespace: AWS/EC2
+      MetricName: CPUSurplusCreditsCharged
+      Dimensions: [{ Name: InstanceId, Value: !Ref RelayInstance }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+
+  # Nothing watched what the relay sends, and it is billed per byte. A new resource.
+  EgressAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: subspace relay aws - more outbound traffic in an hour than EgressAlarmBytesPerHour (the daily cap doesn't count everything the relay sends)
+      Namespace: AWS/EC2
+      MetricName: NetworkOut
+      Dimensions: [{ Name: InstanceId, Value: !Ref RelayInstance }]
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: !Ref EgressAlarmBytesPerHour
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
       AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
 
 Outputs:

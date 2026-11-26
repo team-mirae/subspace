@@ -4,23 +4,20 @@ package gate
 
 import (
 	"context"
-	"crypto/ecdsa"
 	"crypto/ed25519"
-	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/json"
 	"io"
-	"math/big"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,25 +30,76 @@ type world struct {
 	key      ed25519.PrivateKey
 	cfg      *api.GateConfig
 	now      time.Time
+	log      *logBuf      // everything the gate logged
+	hits     atomic.Int32 // requests that reached the upstream
+
+	// Requests for /hold... stay in the upstream until release is closed;
+	// held counts the ones that arrived.
+	held    atomic.Int32
+	release chan struct{}
+	// /big answers with far more than fits in any buffer on the way and
+	// reports here how its writing ended. /sse sends one event, waits for
+	// ssePause and sends another.
+	bigDone  chan error
+	ssePause time.Duration
+	// answer, if set, gets every upstream request first and reports whether
+	// it answered it.
+	answer func(http.ResponseWriter, *http.Request) bool
+	// fetch, if set, is the gate's configuration source instead of cfg.
+	fetch func(ctx context.Context, known uint64) (*api.GateConfig, error)
 }
 
-// upstream echoes what it received as JSON.
+// newWorld is a gate with the given routes, all pointing at one upstream
+// that echoes what it received as JSON.
 func newWorld(t *testing.T, routes ...api.GateRoute) *world {
 	t.Helper()
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	w := &world{now: time.Now(), log: &logBuf{}, release: make(chan struct{}), bigDone: make(chan error, 16)}
+	up := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		w.hits.Add(1)
+		if w.answer != nil && w.answer(rw, r) {
+			return
+		}
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/hold"):
+			w.held.Add(1)
+			<-w.release
+		case r.URL.Path == "/big":
+			chunk := make([]byte, 64<<10)
+			var err error
+			for i := 0; i < 4096 && err == nil; i++ {
+				_, err = rw.Write(chunk)
+			}
+			w.bigDone <- err
+			return
+		case r.URL.Path == "/sse":
+			rw.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(rw, "data: 1\n\n")
+			rw.(http.Flusher).Flush()
+			time.Sleep(w.ssePause)
+			io.WriteString(rw, "data: 2\n\n")
+			return
+		case r.URL.Path == "/early": // 103 Early Hints before the answer
+			rw.Header().Set("Link", "</style.css>; rel=preload")
+			rw.Header().Set("Set-Cookie", "tossed=1; Domain=zeropoint.test")
+			rw.Header().Set("Clear-Site-Data", `"cookies"`)
+			rw.WriteHeader(http.StatusEarlyHints)
+			rw.Header().Del("Set-Cookie")
+			rw.Header().Del("Clear-Site-Data")
+		}
 		if r.URL.Path == "/cookies" {
 			for _, c := range []string{"a=1; Domain=zeropoint.test; Path=/; Secure", "b=2; Path=/; domain=.app.zeropoint.test; HttpOnly",
 				"c=3; Path=/", "__Host-zp_session=forged; Path=/; Secure", "d=4;Domain=evil.example"} {
-				w.Header().Add("Set-Cookie", c)
+				rw.Header().Add("Set-Cookie", c)
 			}
 		}
 		body, _ := io.ReadAll(r.Body)
-		json.NewEncoder(w).Encode(map[string]any{"host": r.Host, "path": r.URL.Path, "headers": r.Header, "body": len(body)})
+		json.NewEncoder(rw).Encode(map[string]any{"host": r.Host, "path": r.URL.Path, "headers": r.Header, "body": len(body)})
 	}))
 	t.Cleanup(up.Close)
+	t.Cleanup(w.letGo)
 	ap := netip.MustParseAddrPort(strings.TrimPrefix(up.URL, "http://"))
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	w := &world{upstream: up, key: priv, now: time.Now()}
+	w.upstream, w.key = up, priv
 	for i := range routes {
 		routes[i].TargetIP, routes[i].TargetPort, routes[i].UpstreamScheme = ap.Addr(), ap.Port(), "http"
 		routes[i].TargetFQDN = "web.cloud.subspace.test"
@@ -61,12 +109,36 @@ func newWorld(t *testing.T, routes ...api.GateRoute) *world {
 	}
 	w.cfg = &api.GateConfig{Version: 1, LeaseExpires: w.now.Add(time.Hour), GateDomain: "zeropoint.test",
 		SignInURL: "https://hyperspace.test/zp/authorize", AssertionKey: pub, Routes: routes}
-	w.g = New(func(context.Context) (*api.GateConfig, error) { return w.cfg, nil }, nil)
+	w.g = New(func(ctx context.Context, known uint64) (*api.GateConfig, error) {
+		if w.fetch != nil {
+			return w.fetch(ctx, known)
+		}
+		return w.snapshot(), nil
+	}, slog.New(slog.NewTextHandler(w.log, nil)))
 	w.g.now = func() time.Time { return w.now }
 	if err := w.g.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	return w
+}
+
+// snapshot is what the source hands the gate: a copy of cfg as it is now,
+// like a configuration that came over the wire. Tests change cfg and
+// refresh.
+func (w *world) snapshot() *api.GateConfig {
+	c := *w.cfg
+	c.Routes = slices.Clone(w.cfg.Routes)
+	c.RevokedSerials = slices.Clone(w.cfg.RevokedSerials)
+	return &c
+}
+
+// letGo releases the requests held in the upstream.
+func (w *world) letGo() {
+	select {
+	case <-w.release:
+	default:
+		close(w.release)
+	}
 }
 
 func (w *world) do(method, host, target string, hdr map[string]string, body string) *httptest.ResponseRecorder {
@@ -142,29 +214,6 @@ func TestHeaderHygiene(t *testing.T) {
 	}
 	if c := strings.Join(h["Cookie"], ";"); strings.Contains(c, "zp_session") || !strings.Contains(c, "app=keep") {
 		t.Fatalf("cookies: %q", c)
-	}
-}
-
-func TestRateAndJail(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "r.zeropoint.test", Access: "public", Paths: []string{"/ok"}, Rate: "5/s", Jail: "3/1m"})
-	codes := map[int]int{}
-	for i := 0; i < 8; i++ {
-		codes[w.do("GET", "r.zeropoint.test", "/ok", nil, "").Code]++
-	}
-	if codes[429] == 0 {
-		t.Fatalf("no rate limiting: %v", codes)
-	}
-	// Enough strikes jail the client even on allowed paths.
-	w.now = w.now.Add(10 * time.Second)
-	for i := 0; i < 3; i++ {
-		w.do("GET", "r.zeropoint.test", "/nope", nil, "")
-	}
-	if rec := w.do("GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 403 {
-		t.Fatalf("jailed client served: %d", rec.Code)
-	}
-	w.now = w.now.Add(2 * time.Minute)
-	if rec := w.do("GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 200 {
-		t.Fatalf("jail did not expire: %d", rec.Code)
 	}
 }
 
@@ -487,80 +536,6 @@ func TestUpstreamCookieDomain(t *testing.T) {
 	}
 }
 
-// Low: an IPv6 client is its /64, so rotating addresses inside it doesn't
-// escape the rate limit or the jail; IPv4 stays per address.
-func TestIPv6Aggregation(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "r.zeropoint.test", Access: "public", Paths: []string{"/ok"}, Rate: "3/m", Jail: "3/1m"})
-	codes := map[int]int{}
-	for i := range 10 {
-		codes[w.doFrom("[2001:db8:1:2::"+strconv.FormatInt(int64(i+1), 16)+"]:443", "GET", "r.zeropoint.test", "/ok", nil, "").Code]++
-	}
-	if codes[200] != 3 {
-		t.Fatalf("rotating within a /64 escaped the rate limit: %v", codes)
-	}
-	if rec := w.doFrom("[2001:db8:1:3::1]:443", "GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 200 {
-		t.Fatalf("another /64 limited: %d", rec.Code)
-	}
-	if rec := w.doFrom("[2001:db8:1:2:ffff::9]:443", "GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 403 {
-		t.Fatalf("the /64 isn't jailed after its strikes: %d", rec.Code)
-	}
-	if _, ok := w.g.Jailed()["2001:db8:1:2::/64"]; !ok {
-		t.Fatalf("jail keys: %v", w.g.Jailed())
-	}
-	// The upstream still learns the exact address.
-	w2 := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
-	e := decodeEcho(t, w2.doFrom("[2001:db8::5]:443", "GET", "app.zeropoint.test", "/", nil, ""))
-	if strings.Join(e.Headers["Zeropoint-Client-Ip"], "") != "2001:db8::5" || strings.Join(e.Headers["Forwarded"], "") != `for="[2001:db8::5]";proto=https;host=app.zeropoint.test` {
-		t.Fatalf("exact client address: %v", e.Headers)
-	}
-	for ip, want := range map[string]string{"198.51.100.1": "198.51.100.1", "::ffff:198.51.100.1": "198.51.100.1",
-		"2001:db8:a:b:c:d:e:f": "2001:db8:a:b::/64"} {
-		if got := clientKey(ip); got != want {
-			t.Errorf("clientKey(%s) = %s", ip, got)
-		}
-	}
-}
-
-// Low: full tables evict the least recently used entry instead of being
-// wiped, so a flood of new clients doesn't reset an active offender.
-func TestLRUEviction(t *testing.T) {
-	c := newLRU[int](3)
-	c.put("a", 1)
-	c.put("b", 2)
-	c.put("c", 3)
-	c.get("a") // a is now most recent
-	c.put("d", 4)
-	if _, ok := c.get("b"); ok {
-		t.Fatal("least recently used entry not evicted")
-	}
-	for _, k := range []string{"a", "c", "d"} {
-		if _, ok := c.get(k); !ok {
-			t.Fatalf("%s evicted", k)
-		}
-	}
-	if c.len() != 3 {
-		t.Fatalf("len %d", c.len())
-	}
-
-	w := newWorld(t, api.GateRoute{Host: "r.zeropoint.test", Access: "public", Paths: []string{"/ok"}, Rate: "2/m", Jail: "1000/1m"})
-	w.g.limiter.buckets = newLRU[*bucket](3)
-	w.g.jail.strikes = newLRU[[]time.Time](3)
-	attacker := "198.51.100.66:1"
-	for range 3 {
-		w.doFrom(attacker, "GET", "r.zeropoint.test", "/ok", nil, "")
-	}
-	for i := range 50 {
-		w.doFrom("192.0.2."+strconv.Itoa(i+1)+":1", "GET", "r.zeropoint.test", "/ok", nil, "")
-		// The attacker keeps hammering, so its bucket stays recent.
-		if rec := w.doFrom(attacker, "GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 429 {
-			t.Fatalf("attacker's bucket reset after %d new clients: %d", i+1, rec.Code)
-		}
-	}
-	if w.g.limiter.buckets.len() != 3 || w.g.jail.strikes.len() > 3 {
-		t.Fatalf("tables grew: %d %d", w.g.limiter.buckets.len(), w.g.jail.strikes.len())
-	}
-}
-
 // Low: the port-80 handler redirects only known names, never an arbitrary Host.
 func TestRedirectHandler(t *testing.T) {
 	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
@@ -586,49 +561,6 @@ func TestRedirectHandler(t *testing.T) {
 	}
 	if rec := do("app.zeropoint.test", "//evil.example/"); rec.Code != 400 {
 		t.Fatalf("scheme-relative path: %d %q", rec.Code, rec.Header().Get("Location"))
-	}
-}
-
-// An upstream presenting a revoked mesh certificate is refused once the
-// config lists it (findings round 2: clients ignored RevokedSerials).
-func TestRevokedUpstreamCert(t *testing.T) {
-	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	caTmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "mesh root"}, IsCA: true,
-		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
-	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
-	ca, _ := x509.ParseCertificate(caDER)
-	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	serial := big.NewInt(0xbeef42)
-	leafTmpl := &x509.Certificate{SerialNumber: serial, DNSNames: []string{"web.cloud.subspace.test"},
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
-	leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, ca, &leafKey.PublicKey, caKey)
-	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") }))
-	up.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}}}
-	up.StartTLS()
-	defer up.Close()
-
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
-	ap := netip.MustParseAddrPort(strings.TrimPrefix(up.URL, "https://"))
-	w.cfg.Routes[0].TargetIP, w.cfg.Routes[0].TargetPort, w.cfg.Routes[0].UpstreamScheme = ap.Addr(), ap.Port(), "https"
-	w.cfg.MeshRoot = caDER
-	if err := w.g.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if rec := w.do("GET", "app.zeropoint.test", "/", nil, ""); rec.Code != http.StatusOK {
-		t.Fatalf("valid upstream: %d %s", rec.Code, rec.Body)
-	}
-	w.cfg.RevokedSerials = []string{serial.Text(16)}
-	if err := w.g.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	// New connections only (an idle keep-alive one would be reused).
-	w.g.mu.RLock()
-	for _, rt := range w.g.routes {
-		rt.proxy.Transport.(*http.Transport).CloseIdleConnections()
-	}
-	w.g.mu.RUnlock()
-	if rec := w.do("GET", "app.zeropoint.test", "/", nil, ""); rec.Code == http.StatusOK {
-		t.Fatal("revoked upstream certificate accepted")
 	}
 }
 

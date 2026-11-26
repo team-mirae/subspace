@@ -47,7 +47,8 @@ func usage() {
            enroll this relay into the mesh's relay tranche (device code)
   serve    [--state DIR] [--udp :41900] [--tls :443]
            run the relay (env RELAY_DAILY_CAP, RELAY_NODE_SHARE,
-           RELAY_DAY_UTC_OFFSET, RELAY_UDP, RELAY_TLS, RELAY_STATE)
+           RELAY_DAY_UTC_OFFSET, RELAY_UDP, RELAY_TLS, RELAY_STATE,
+           RELAY_REQUIRE_BIND_CHECK)
   status   [--state DIR] [--json]
            cap usage, registrations, ticket key, last coordinator sync
   install  [--bin /usr/local/bin/relay] (Linux, root)
@@ -213,6 +214,12 @@ func runServe(parent context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("RELAY_DAY_UTC_OFFSET: %w", err)
 	}
+	// Off unless asked for: nodes before v0.5.8 can't confirm a binding,
+	// and with this they are served over their TLS stream only.
+	requireBind, err := strconv.ParseBool(envOr("RELAY_REQUIRE_BIND_CHECK", "false"))
+	if err != nil {
+		return fmt.Errorf("RELAY_REQUIRE_BIND_CHECK: want true or false: %w", err)
+	}
 	var id state.Identity
 	if err := state.Load(*dir, state.IdentityFile, &id); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -239,7 +246,8 @@ func runServe(parent context.Context, args []string) error {
 	var current atomic.Pointer[tls.Certificate]
 	current.Store(cert)
 	r := engine.New(engine.Options{Cert: cert, Roots: roots, Cap: capBytes, NodeShare: share, DayOffset: offset, Usage: usage, Config: cfg,
-		SaveUsage: func(u state.Usage) error { return state.Save(*dir, state.UsageFile, u) }, Log: log})
+		RequireBindCheck: requireBind,
+		SaveUsage:        func(u state.Usage) error { return state.Save(*dir, state.UsageFile, u) }, Log: log})
 	// Enrolled: the coordinator is authenticated by the pinned mesh root
 	// only (finding #11); id.CAFile was for first contact.
 	client, err := coordclient.NewPinned(id.Server, id.RootCA, current.Load)
@@ -262,7 +270,7 @@ func runServe(parent context.Context, args []string) error {
 	}
 	log.Info("relay serving", "relay", id.FQDN, "version", core.Version, "udp", uc.LocalAddr().String(),
 		"tls", tl.Addr().String(), "cap_bytes", capBytes, "day_offset", offStr,
-		"ticket_key_cached", len(cfg.TicketKey) > 0, "enabled", cfg.Enabled)
+		"ticket_key_cached", len(cfg.TicketKey) > 0, "enabled", cfg.Enabled, "require_bind_check", requireBind)
 
 	ctx, stop := context.WithCancel(parent)
 	defer stop()
@@ -465,6 +473,9 @@ func status(args []string) error {
 		en = "DISABLED (data refused, echo still answered)"
 	}
 	fmt.Printf("relaying:      %s; %d denylisted keys\n", en, s.Denylisted)
+	if len(s.Serves) > 0 {
+		fmt.Printf("serves:        nodes of %d tranches only (%s)\n", len(s.Serves), strings.Join(s.Serves, ", "))
+	}
 	if s.TicketKeyKnown {
 		fmt.Printf("ticket key:    known, since %s (%s)\n", s.TicketKeySince.Local().Format(time.DateTime), ago(s.TicketKeySince))
 	} else {

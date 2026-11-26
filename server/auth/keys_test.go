@@ -33,7 +33,7 @@ func (e *env) addKey(sess model.Session, k *webauthntest.Key, nickname string) (
 
 func (e *env) keys(userID string) []model.Credential {
 	var ks []model.Credential
-	e.a.Store.View(func(v *store.View) error { ks = auth.Keys(v, userID); return nil })
+	e.a.Store.View(func(v *store.View) error { ks = e.a.Keys(v, userID); return nil })
 	return ks
 }
 

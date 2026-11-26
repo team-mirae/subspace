@@ -3,12 +3,15 @@
 package coord_test
 
 import (
+	"bufio"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -106,6 +109,40 @@ func TestNodeReadLimits(t *testing.T) {
 	}
 	if _, code := w.sync(vps, 0); code != http.StatusOK {
 		t.Fatalf("other node limited: %d", code)
+	}
+}
+
+// A request whose body doesn't arrive is given up on: a client could send
+// its headers and then nothing (or a byte now and then) and hold a handler
+// for as long as it liked. The deadline is for the body only: a long-poll
+// outlasts it.
+func TestRequestBodyDeadline(t *testing.T) {
+	defer coord.SetBodyReadTimeout(200 * time.Millisecond)()
+	w := setup(t)
+	conn, err := tls.Dial("tcp", w.srv.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true}) // the test server's own certificate
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// 100 bytes announced, 10 sent.
+	fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"device_c", api.PathEnrollPoll)
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	start := time.Now()
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("no answer to a request whose body stalled (after %v): %v", time.Since(start), err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || time.Since(start) > 3*time.Second {
+		t.Fatalf("stalled body: %d after %v, want 400 after about 200ms", resp.StatusCode, time.Since(start))
+	}
+
+	mac := w.enroll("mac", "core")
+	m, _ := w.sync(mac, 0)
+	w.c.LongPoll = 600 * time.Millisecond
+	start = time.Now()
+	if _, code := w.sync(mac, m.Version); code != http.StatusNoContent || time.Since(start) < 500*time.Millisecond {
+		t.Fatalf("long-poll: %d after %v, want 204 after 600ms", code, time.Since(start))
 	}
 }
 

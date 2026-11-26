@@ -60,7 +60,10 @@ func PinnedCoordinatorTLS(rootDER []byte) (*tls.Config, error) {
 	}
 	pool := x509.NewCertPool()
 	pool.AddCert(root)
-	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool, ServerName: CoordinatorServerName(mesh)}, nil
+	// TLS 1.3 only: the coordinator is this project's own server, which has
+	// always offered it, and 1.2 would send the node certificate (the
+	// node's name, owner and tranche) in clear.
+	return &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool, ServerName: CoordinatorServerName(mesh)}, nil
 }
 
 // ErrNoFingerprint is the refusal to enroll with a coordinator that sends

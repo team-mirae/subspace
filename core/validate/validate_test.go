@@ -21,6 +21,19 @@ func TestLabel(t *testing.T) {
 	}
 }
 
+func TestLoginName(t *testing.T) {
+	for _, ok := range []string{"root", "ec2-user", "first.last", "_svc", "Administrator", "u1", "9front", strings.Repeat("a", 32)} {
+		if err := LoginName(ok); err != nil {
+			t.Errorf("%q rejected: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "-x", "a@b", "a b", "a\tb", "a\n", "a/b", "a:b", "a,b", "é", "a\x00", "a\x1b[2J", strings.Repeat("a", 33)} {
+		if LoginName(bad) == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
 func current() Deployment {
 	return Deployment{
 		ControlHost: "hyperspace.teammirae.dev",

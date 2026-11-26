@@ -254,4 +254,16 @@ func TestValidate(t *testing.T) {
 			t.Errorf("accepted %+v", bad)
 		}
 	}
+	// ssh_as is a POSIX login name (finding #89): the certificate principal
+	// is login@fqdn, so "root@mac.core" or "root x" must not be a login.
+	ok := Rule{From: "*", To: "self", Ports: AllPorts, SSHAs: []string{"root", "ec2-user", "first.last", "_svc", "Administrator", "u1"}}
+	if err := (Policy{Rules: []Rule{ok}}).Validate(); err != nil {
+		t.Fatalf("login names refused: %v", err)
+	}
+	for _, login := range []string{"", "root@mac.core.subspace.teammirae.dev", "root x", "root\n", "-rf", "ro/ot", "naïve", "a,b", strings.Repeat("a", 33), "root\x00"} {
+		bad := Rule{From: "*", To: "self", Ports: AllPorts, SSHAs: []string{"root", login}}
+		if err := (Policy{Rules: []Rule{bad}}).Validate(); err == nil {
+			t.Errorf("ssh_as %q accepted", login)
+		}
+	}
 }

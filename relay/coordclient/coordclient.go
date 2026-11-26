@@ -17,12 +17,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"sync"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/relayproto"
 )
 
 // Client talks to one coordinator.
@@ -101,9 +103,13 @@ func newClient(server string, cfg *tls.Config, cert func() *tls.Certificate) *Cl
 			return &tls.Certificate{}, nil
 		}
 	}
+	// The long-poll exchanges data every 55 s; one keep-alive probe in
+	// between still finds a dead connection, where Go's default sends one
+	// every 15 s for nothing (W4).
+	d := &net.Dialer{Timeout: 30 * time.Second, KeepAliveConfig: relayproto.TCPKeepAlive}
 	dial := func() *http.Client {
 		tr := &http.Transport{TLSClientConfig: cfg.Clone(), ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second,
-			ResponseHeaderTimeout: api.DefaultLongPoll + 15*time.Second}
+			ResponseHeaderTimeout: api.DefaultLongPoll + 15*time.Second, DialContext: d.DialContext}
 		return &http.Client{Transport: tr, Timeout: api.DefaultLongPoll + 20*time.Second}
 	}
 	return &Client{Server: server, http: dial(), dial: dial}

@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package gate
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// A request may take as long as it likes, but not while standing still: a
+// client that stops sending its body, or stops reading the response, is cut
+// off after these (finding #73). They are per read and per write, not for
+// the whole exchange, so downloads, streams and uploads of any length are
+// unaffected as long as bytes move.
+const (
+	// ReadIdle is how long the next bytes of a request body may take.
+	ReadIdle = 30 * time.Second
+	// WriteIdle is how long a write of response bytes may be stuck.
+	WriteIdle = 60 * time.Second
+)
+
+const hsts = "max-age=63072000"
+
+// exchange is one request being served. It is the ResponseWriter everything
+// in the gate writes to, so that each write gets a deadline, and it carries
+// what the proxy needs to know about the request: the accepted TCP peer and
+// the signed-in user, never anything the client sent.
+type exchange struct {
+	g  *Gate
+	w  http.ResponseWriter // the server's own
+	rc *http.ResponseController
+	// On HTTP/2 a deadline belongs to the stream and resets it when it
+	// passes, written to or not, so it is taken off again after every
+	// write. On HTTP/1 it is the connection's and only fails writes that
+	// are late, so it can stay.
+	h2 bool
+
+	rt   *route
+	ip   string   // the client's address
+	user string   // the signed-in user, on user routes
+	keys []string // what the client is counted as on rt (limitKeys)
+
+	armed    time.Time // when the write deadline was last set
+	hijacked bool      // the connection was handed to the proxy (a WebSocket)
+	// The writer has no deadlines to set (a test recorder): don't keep asking.
+	noWriteDeadline, noReadDeadline bool
+
+	// The request body is read by the upstream transport's goroutine, which
+	// can still be in a Read when the handler returns. After that the
+	// writer must not be touched (on HTTP/2 that panics; on HTTP/1 the
+	// connection is already serving the next request), so mu guards closed
+	// and every use of the read deadline.
+	mu       sync.Mutex
+	closed   bool
+	slowBody atomic.Bool // a body read ran into its deadline
+}
+
+type exchangeKey struct{}
+
+// exchangeOf returns the exchange a proxied request belongs to.
+func exchangeOf(r *http.Request) *exchange {
+	x, _ := r.Context().Value(exchangeKey{}).(*exchange)
+	return x
+}
+
+func (g *Gate) newExchange(w http.ResponseWriter, r *http.Request) *exchange {
+	x := &exchange{g: g, w: w, rc: http.NewResponseController(w), h2: r.ProtoMajor >= 2, ip: clientIP(r)}
+	x.armWrite()
+	w.Header().Set("Strict-Transport-Security", hsts)
+	return x
+}
+
+func (x *exchange) Header() http.Header { return x.w.Header() }
+
+// Unwrap lets http.ResponseController reach what the server's writer can do
+// and this one doesn't override.
+func (x *exchange) Unwrap() http.ResponseWriter { return x.w }
+
+func (x *exchange) WriteHeader(code int) {
+	h := x.w.Header()
+	if code >= 200 {
+		// An upstream's 1xx response made the proxy clear the header map
+		// since this was set.
+		h.Set("Strict-Transport-Security", hsts)
+	} else {
+		// Informational responses pass the proxy's response filter by, and
+		// browsers act on some of their headers.
+		h.Del("Set-Cookie")
+		h.Del("Clear-Site-Data")
+	}
+	x.armWrite()
+	x.w.WriteHeader(code)
+	x.disarmWrite()
+}
+
+func (x *exchange) Write(p []byte) (int, error) {
+	x.armWrite()
+	n, err := x.w.Write(p)
+	x.disarmWrite()
+	return n, err
+}
+
+// FlushError is what http.ResponseController calls to flush.
+func (x *exchange) FlushError() error {
+	x.armWrite()
+	err := x.rc.Flush()
+	x.disarmWrite()
+	return err
+}
+
+// Hijack hands the connection to the proxy for an upgraded (WebSocket)
+// connection. The server clears the connection's deadlines; nothing here
+// sets one again.
+func (x *exchange) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	c, brw, err := x.rc.Hijack()
+	if err == nil {
+		x.mu.Lock()
+		x.closed = true
+		x.mu.Unlock()
+		x.hijacked = true
+	}
+	return c, brw, err
+}
+
+func (x *exchange) armWrite() {
+	d := x.g.writeIdle
+	if d <= 0 || x.hijacked || x.noWriteDeadline {
+		return
+	}
+	now := time.Now()
+	// On HTTP/1 the deadline stays set, so a stream of small writes renews
+	// it only now and then.
+	if !x.h2 && now.Sub(x.armed) < d/8 {
+		return
+	}
+	x.armed = now
+	if err := x.rc.SetWriteDeadline(now.Add(d)); errors.Is(err, http.ErrNotSupported) {
+		x.noWriteDeadline = true
+	}
+}
+
+func (x *exchange) disarmWrite() {
+	if x.h2 && x.g.writeIdle > 0 && !x.hijacked && !x.noWriteDeadline {
+		x.rc.SetWriteDeadline(time.Time{})
+	}
+}
+
+// finish ends the exchange when the handler returns.
+func (x *exchange) finish() {
+	x.mu.Lock()
+	x.closed = true
+	x.mu.Unlock()
+	if x.h2 || x.hijacked {
+		return
+	}
+	// What the server still does on this connection for the request is
+	// bounded too: it flushes the response, and it reads what is left of an
+	// unread body before the next request. It sets its own deadlines after.
+	if d := x.g.writeIdle; d > 0 && !x.noWriteDeadline {
+		x.rc.SetWriteDeadline(time.Now().Add(d))
+	}
+	if d := x.g.readIdle; d > 0 && !x.noReadDeadline {
+		x.rc.SetReadDeadline(time.Now().Add(d))
+	}
+}
+
+// guardBody makes every read of the request body subject to the read
+// deadline. limit, if positive, is the most the body may hold.
+func (x *exchange) guardBody(r *http.Request, limit int64) {
+	if r.Body == nil || r.Body == http.NoBody {
+		return
+	}
+	src := r.Body
+	if limit > 0 {
+		// The server's own writer: MaxBytesReader tells it to close the
+		// connection after an oversize body.
+		src = http.MaxBytesReader(x.w, src, limit)
+	}
+	r.Body = &guardedBody{x: x, src: src}
+}
+
+// guardedBody is a request body whose reads each have a deadline.
+type guardedBody struct {
+	x    *exchange
+	src  io.ReadCloser
+	done bool // a read failed or reached the end
+}
+
+func (b *guardedBody) Read(p []byte) (int, error) {
+	if b.done {
+		return b.src.Read(p)
+	}
+	armed := b.x.readDeadline(true)
+	n, err := b.src.Read(p)
+	if armed {
+		b.x.readDeadline(false)
+	}
+	if err != nil {
+		b.done = true
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			b.x.slowBody.Store(true)
+		}
+	}
+	return n, err
+}
+
+func (b *guardedBody) Close() error { return b.src.Close() }
+
+// readDeadline sets (or clears) the deadline for one read of the body and
+// reports whether it did.
+func (x *exchange) readDeadline(set bool) bool {
+	d := x.g.readIdle
+	if d <= 0 {
+		return false
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.closed || x.noReadDeadline {
+		return false
+	}
+	var t time.Time
+	if set {
+		t = time.Now().Add(d)
+	}
+	if err := x.rc.SetReadDeadline(t); errors.Is(err, http.ErrNotSupported) {
+		x.noReadDeadline = true
+		return false
+	}
+	return true
+}
+
+// proxy forwards the request to the route's upstream.
+func (x *exchange) proxy(r *http.Request) {
+	x.rt.proxy.ServeHTTP(x, r.WithContext(context.WithValue(r.Context(), exchangeKey{}, x)))
+}

@@ -41,17 +41,45 @@ type world struct {
 	// held counts the ones that arrived.
 	held    atomic.Int32
 	release chan struct{}
+	// /big answers with far more than fits in any buffer on the way and
+	// reports here how its writing ended. /sse sends one event, waits for
+	// ssePause and sends another.
+	bigDone  chan error
+	ssePause time.Duration
 }
 
 // newWorld is a gate with the given routes, all pointing at one upstream
 // that echoes what it received as JSON.
 func newWorld(t *testing.T, routes ...api.GateRoute) *world {
 	t.Helper()
-	w := &world{now: time.Now(), log: &logBuf{}, release: make(chan struct{})}
+	w := &world{now: time.Now(), log: &logBuf{}, release: make(chan struct{}), bigDone: make(chan error, 16)}
 	up := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/hold") {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/hold"):
 			w.held.Add(1)
 			<-w.release
+		case r.URL.Path == "/big":
+			chunk := make([]byte, 64<<10)
+			var err error
+			for i := 0; i < 4096 && err == nil; i++ {
+				_, err = rw.Write(chunk)
+			}
+			w.bigDone <- err
+			return
+		case r.URL.Path == "/sse":
+			rw.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(rw, "data: 1\n\n")
+			rw.(http.Flusher).Flush()
+			time.Sleep(w.ssePause)
+			io.WriteString(rw, "data: 2\n\n")
+			return
+		case r.URL.Path == "/early": // 103 Early Hints before the answer
+			rw.Header().Set("Link", "</style.css>; rel=preload")
+			rw.Header().Set("Set-Cookie", "tossed=1; Domain=zeropoint.test")
+			rw.Header().Set("Clear-Site-Data", `"cookies"`)
+			rw.WriteHeader(http.StatusEarlyHints)
+			rw.Header().Del("Set-Cookie")
+			rw.Header().Del("Clear-Site-Data")
 		}
 		if r.URL.Path == "/cookies" {
 			for _, c := range []string{"a=1; Domain=zeropoint.test; Path=/; Secure", "b=2; Path=/; domain=.app.zeropoint.test; HttpOnly",

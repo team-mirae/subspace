@@ -171,7 +171,13 @@ func serve(args []string) error {
 			}
 		}()
 	}
-	srv := &http.Server{Handler: g, TLSConfig: cfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	// No ReadTimeout or WriteTimeout: they would end every long download,
+	// upload and stream. The gate sets a deadline for each read of a request
+	// body and each write of a response instead (gate.ReadIdle, WriteIdle);
+	// on HTTP/2 those are per stream, and WriteByteTimeout is the same rule
+	// for the connection underneath, when the client stops reading at all.
+	srv := &http.Server{Handler: g, TLSConfig: cfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
+		HTTP2: &http.HTTP2Config{WriteByteTimeout: gate.WriteIdle}}
 	ln, err := tls.Listen("tcp", *listen, cfg)
 	if err != nil {
 		return err

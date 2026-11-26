@@ -62,12 +62,18 @@ type Gate struct {
 	limits *limits
 	bufs   bufPool // the proxies' copy buffers
 
-	// refreshMu serializes Refresh. unserved, which only Refresh uses,
-	// remembers which refused routes were already reported (by route and
-	// reason), so a route that stays broken is one log line, not one per
-	// refresh.
+	upgrades upgrades // open upgraded connections (WebSockets)
+
+	// refreshMu serializes Refresh, the fetch included. installMu guards
+	// what installing a configuration touches besides the fields under mu:
+	// unserved remembers which refused routes were already reported (by
+	// route and reason), so a route that stays broken is one log line, not
+	// one per refresh; lease ends the upgraded connections with the
+	// configuration's lease.
 	refreshMu sync.Mutex
+	installMu sync.Mutex
 	unserved  map[string]bool
+	lease     *time.Timer
 }
 
 type route struct {
@@ -110,9 +116,10 @@ func (g *Gate) Refresh(ctx context.Context) error {
 	return nil
 }
 
-// install makes cfg the configuration requests are served from. Called
-// with refreshMu held.
+// install makes cfg the configuration requests are served from.
 func (g *Gate) install(cfg *api.GateConfig) {
+	g.installMu.Lock()
+	defer g.installMu.Unlock()
 	pool := x509.NewCertPool()
 	if root, err := x509.ParseCertificate(cfg.MeshRoot); err == nil {
 		pool.AddCert(root)
@@ -169,6 +176,8 @@ func (g *Gate) install(cfg *api.GateConfig) {
 			was.up.tr.CloseIdleConnections()
 		}
 	}
+	g.endRoutes(old, routes)
+	g.watchLease(cfg)
 }
 
 // routeHost checks that host is a route name of this gate: one DNS label
@@ -399,7 +408,7 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 			g.startSignIn(w, r, rt, cfg)
 			return
 		}
-		x.user = s.Name
+		x.user, x.until = s.Name, s.Exp
 	default: // "mesh" and anything unknown: fail closed
 		http.Error(w, "this route's access mode is not available", http.StatusForbidden)
 		return

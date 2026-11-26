@@ -44,16 +44,21 @@ type exchange struct {
 	// are late, so it can stay.
 	h2 bool
 
-	rt   *route
-	ip   string   // the client's address
-	user string   // the signed-in user, on user routes
-	keys []string // what the client is counted as on rt (limitKeys)
+	rt    *route
+	ip    string    // the client's address
+	user  string    // the signed-in user, on user routes
+	until time.Time // when that user's session ends
+	keys  []string  // what the client is counted as on rt (limitKeys)
 	// noStrike: the browser says another page made it send this request, so
 	// refusing it must not count against the visitor.
 	noStrike bool
 
 	armed    time.Time // when the write deadline was last set
 	hijacked bool      // the connection was handed to the proxy (a WebSocket)
+	// cancel ends the proxied request; for an upgraded connection that
+	// closes both of its ends. timer calls it when the session is over.
+	cancel context.CancelFunc
+	timer  *time.Timer
 	// The writer has no deadlines to set (a test recorder): don't keep asking.
 	noWriteDeadline, noReadDeadline bool
 
@@ -123,7 +128,8 @@ func (x *exchange) FlushError() error {
 
 // Hijack hands the connection to the proxy for an upgraded (WebSocket)
 // connection. The server clears the connection's deadlines; nothing here
-// sets one again.
+// sets one again. From here on the connection is one of the gate's open
+// upgraded connections (see upgrades).
 func (x *exchange) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	c, brw, err := x.rc.Hijack()
 	if err == nil {
@@ -131,6 +137,11 @@ func (x *exchange) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		x.closed = true
 		x.mu.Unlock()
 		x.hijacked = true
+		x.g.upgrades.add(x)
+		// The route may have ended between the checks and now.
+		if x.g.routeEnded(x.rt) {
+			x.cancel()
+		}
 	}
 	return c, brw, err
 }
@@ -163,6 +174,9 @@ func (x *exchange) finish() {
 	x.mu.Lock()
 	x.closed = true
 	x.mu.Unlock()
+	if x.hijacked {
+		x.g.upgrades.remove(x)
+	}
 	if x.h2 || x.hijacked {
 		return
 	}
@@ -250,7 +264,10 @@ func (x *exchange) readDeadline(set bool) bool {
 
 // proxy forwards the request to the route's upstream.
 func (x *exchange) proxy(r *http.Request) {
-	x.rt.proxy.ServeHTTP(x, r.WithContext(context.WithValue(r.Context(), exchangeKey{}, x)))
+	ctx, cancel := context.WithCancel(context.WithValue(r.Context(), exchangeKey{}, x))
+	defer cancel()
+	x.cancel = cancel
+	x.rt.proxy.ServeHTTP(x, r.WithContext(ctx))
 }
 
 // strike counts a violation against the client on the route (see

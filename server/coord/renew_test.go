@@ -4,6 +4,9 @@ package coord_test
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -251,6 +254,47 @@ func TestRenewExpiredCertificate(t *testing.T) {
 	clk.step(30 * day)
 	if code := postQuiet(vps, w.srv.URL+api.PathRenew, api.RenewRequest{}); code == http.StatusOK || code == http.StatusConflict {
 		t.Fatalf("renewal with a certificate expired 31 days ago: %d", code)
+	}
+}
+
+// A client certificate that doesn't chain to the mesh root is refused in
+// the TLS handshake, as it was when crypto/tls did the verifying, and one
+// that does but is not on record for its node gets 401, renewal included:
+// the grace for expired certificates is for the node's own.
+func TestForeignCertificatesRefused(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	// Self-signed, with the node's identity in its subject.
+	leaf, _ := x509.ParseCertificate(mac.result.CertChain[0])
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: leaf.SerialNumber, Subject: leaf.Subject, DNSNames: leaf.DNSNames, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := &node{name: "forged", client: w.mtls([][]byte{der}, k)}
+	for _, path := range []string{api.PathSync, api.PathRenew} {
+		if code := postQuiet(forged, w.srv.URL+path, struct{}{}); code != 0 && code != http.StatusUnauthorized {
+			t.Fatalf("%s with a self-signed certificate naming the node: %d", path, code)
+		}
+	}
+	// The node's own key and identity, but a certificate the coordinator
+	// has no record of (issued by the CA behind its back, as far as the
+	// record goes): not accepted, and not adopted without a restore.
+	chain, _, err := w.c.CA.IssueNode(api.NodeIdentity{NodeID: mac.result.NodeID, OwnerID: w.alice.ID, TrancheID: w.core.ID}, mac.result.FQDN, &mac.key.PublicKey, time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown := &node{name: "unknown", key: mac.key, client: w.mtls(chain, mac.key)}
+	w.c.Now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	for _, path := range []string{api.PathSync, api.PathRenew} {
+		if code := postQuiet(unknown, w.srv.URL+path, struct{}{}); code != http.StatusUnauthorized {
+			t.Fatalf("%s with a certificate that is not on record: %d, want 401", path, code)
+		}
+	}
+	if _, code := w.sync(mac, 0); code != http.StatusOK {
+		t.Fatalf("the node's own certificate: %d", code)
 	}
 }
 

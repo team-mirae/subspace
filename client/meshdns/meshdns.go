@@ -9,20 +9,23 @@
 // are answered from the map too, for the name and every name under it.
 // Everything else is forwarded unchanged: first to the network-wide
 // fallback resolvers from the map (in order), then to the system's own
-// resolvers.
+// resolvers. A mesh name is never forwarded.
 package meshdns
 
 import (
-	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
@@ -37,61 +40,132 @@ type Server struct {
 	tcp []*net.TCPListener
 	log *slog.Logger
 
+	// What local clients can make the daemon hold at once: forwarding has a
+	// slot per forwarded UDP query in progress, conns one per open TCP
+	// connection. Without them a flood of queries cost a goroutine, a
+	// socket and a 64 KiB buffer each (finding #64). Names the stub answers
+	// itself need no slot.
+	forwarding chan struct{}
+	conns      chan struct{}
+	dropped    atomic.Uint64 // queries and connections refused for lack of a slot
+	dropSaid   atomic.Int64  // when that was last logged (Unix seconds)
+
+	limits // how long resolvers get
+
 	mu       sync.RWMutex
 	domain   string
 	records  map[string][]netip.Addr
 	search   []string
+	closed   map[string]bool         // SetClosedNames
 	fallback []netip.AddrPort        // network-wide resolvers, tried first
 	own      func() []netip.AddrPort // the system's own resolvers, tried last
-	// fallbackDownUntil skips the fallback resolvers for a while after they
-	// all failed (a captive portal, a network that blocks them), so every
-	// query doesn't wait for their timeouts first.
-	fallbackDownUntil time.Time
+
+	// health holds the resolvers that are not answering (hmu).
+	hmu    sync.Mutex
+	health map[netip.AddrPort]*health
+}
+
+// health is a resolver that has not been answering.
+type health struct {
+	strikes int       // queries in a row that a later resolver answered first
+	paused  time.Time // not asked before this (zero: not paused)
+	probing bool      // a probe of the stub's own is on its way
 }
 
 // TTL for mesh answers: short, so changes in the map show up quickly.
 const TTL = 30
 
-// Timeouts per upstream attempt, and how long the fallbacks are skipped
-// after they all failed.
+// How resolvers are asked. The resolvers of a list are raced, not queued:
+// the next one is asked as well when the one before has failed or has not
+// answered within raceDelay. In sequence, with each given its whole
+// timeout, a network that drops queries to four public resolvers made a
+// lookup take six seconds (P9).
 const (
+	raceDelay       = 250 * time.Millisecond
 	fallbackTimeout = 1500 * time.Millisecond
 	ownTimeout      = 3 * time.Second
-	fallbackPause   = 30 * time.Second
+	// fallbackPause is how long a resolver that didn't answer is left out.
+	// The stub asks it a question of its own, at once and again after each
+	// pause, and uses it again only once one is answered: no client waits
+	// for a resolver that was silent the last time. (Until v0.5.7 all the
+	// fallbacks were skipped for this long once none had answered, and the
+	// first query after that waited for every one of them again.)
+	fallbackPause = 30 * time.Second
+	// strikeOut: a resolver that this many queries in a row found slower
+	// than raceDelay, while a later one answered, is paused too.
+	strikeOut = 2
+
+	maxForwarding = 256 // forwarded UDP queries in progress
+	maxConns      = 64  // TCP connections
+	maxFallback   = 8   // fallback resolvers used from a map
+	tcpIdle       = 10 * time.Second
 )
 
-// Listen starts the stub on addr (e.g. 127.0.0.1:53530), UDP and TCP. A
-// TCP port that can't be bound is logged, not fatal.
+// limits are a server's bounds and timings (tests make them small).
+type limits struct {
+	queries, tcpConns                                     int // forwarded UDP queries in progress, open TCP connections
+	raceDelay, fallbackTimeout, ownTimeout, fallbackPause time.Duration
+}
+
+var defaultLimits = limits{maxForwarding, maxConns, raceDelay, fallbackTimeout, ownTimeout, fallbackPause}
+
+// bufPool holds the buffers answers from resolvers are read into: a UDP
+// answer may be as large as the client's EDNS size allows, so each read
+// needs 64 KiB, which used to be allocated per query (P9).
+var bufPool = sync.Pool{New: func() any { b := make([]byte, 65535); return &b }}
+
+// Listen starts the stub on addr (e.g. 127.0.0.1:53530), on UDP and on TCP.
+// Both or neither: see AddListener.
 func Listen(addr netip.AddrPort, log *slog.Logger) (*Server, error) {
+	return listen(addr, log, defaultLimits)
+}
+
+func listen(addr netip.AddrPort, log *slog.Logger, l limits) (*Server, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	s := &Server{log: log, records: map[string][]netip.Addr{}}
+	s := &Server{log: log, records: map[string][]netip.Addr{}, health: map[netip.AddrPort]*health{},
+		forwarding: make(chan struct{}, l.queries), conns: make(chan struct{}, l.tcpConns), limits: l}
 	if err := s.AddListener(addr); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-// AddListener also answers on addr (UDP, and TCP when it can be bound).
+// AddListener also answers on addr, on UDP and on TCP. If either can't be
+// bound it listens on neither and returns the error: the stub's addresses
+// are unprivileged, so a local user could hold the TCP port the stub
+// didn't get, and clients that retry a truncated answer over TCP (or ask
+// over TCP to begin with) would be asking that user (finding #64). The
+// daemon installs no DNS hook for an address AddListener refused.
 func (s *Server) AddListener(addr netip.AddrPort) error {
-	u, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(addr))
+	// With port 0 the port UDP got may be taken on TCP: try another.
+	tries := 1
+	if addr.Port() == 0 {
+		tries = 8
+	}
+	var u *net.UDPConn
+	var t *net.TCPListener
+	var err error
+	for range tries {
+		if u, err = net.ListenUDP("udp", net.UDPAddrFromAddrPort(addr)); err != nil {
+			return err
+		}
+		bound := u.LocalAddr().(*net.UDPAddr).AddrPort()
+		if t, err = net.ListenTCP("tcp", net.TCPAddrFromAddrPort(bound)); err == nil {
+			break
+		}
+		u.Close()
+		err = fmt.Errorf("mesh DNS needs %v on TCP as well as on UDP: %w", bound, err)
+	}
 	if err != nil {
 		return err
 	}
 	s.mu.Lock()
-	s.udp = append(s.udp, u)
+	s.udp, s.tcp = append(s.udp, u), append(s.tcp, t)
 	s.mu.Unlock()
 	go s.serveUDP(u)
-	addr = u.LocalAddr().(*net.UDPAddr).AddrPort() // the same port for TCP when addr asked for any
-	if t, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(addr)); err != nil {
-		s.log.Warn("mesh DNS: no TCP listener", "addr", addr, "err", err)
-	} else {
-		s.mu.Lock()
-		s.tcp = append(s.tcp, t)
-		s.mu.Unlock()
-		go s.serveTCP(t)
-	}
+	go s.serveTCP(t)
 	return nil
 }
 
@@ -133,7 +207,8 @@ func (s *Server) SetUpstreams(ups []netip.AddrPort) {
 }
 
 // SetUpstreamSource sets where the system's own resolvers come from; it is
-// called per query (the source caches if lookups are costly).
+// called for each query that needs them (the source caches if lookups are
+// costly).
 func (s *Server) SetUpstreamSource(f func() []netip.AddrPort) {
 	s.mu.Lock()
 	s.own = f
@@ -143,11 +218,20 @@ func (s *Server) SetUpstreamSource(f func() []netip.AddrPort) {
 // SetFallback sets the network-wide resolvers non-mesh queries go to first,
 // in order (the coordinator's dns upstreams); nil: the system's own only.
 func (s *Server) SetFallback(ups []netip.AddrPort) {
+	if len(ups) > maxFallback {
+		ups = ups[:maxFallback]
+	}
 	s.mu.Lock()
-	if !slices.Equal(s.fallback, ups) {
-		s.fallback, s.fallbackDownUntil = slices.Clone(ups), time.Time{}
+	changed := !slices.Equal(s.fallback, ups)
+	if changed {
+		s.fallback = slices.Clone(ups)
 	}
 	s.mu.Unlock()
+	if changed { // a new list starts fresh
+		s.hmu.Lock()
+		s.health = map[netip.AddrPort]*health{}
+		s.hmu.Unlock()
+	}
 }
 
 // Update loads the records and search domains from a network map.
@@ -162,18 +246,86 @@ func (s *Server) Update(m *api.NetMap) {
 	s.mu.Unlock()
 }
 
+// SetClosedNames sets the single-label names that are answered NXDOMAIN
+// instead of being forwarded; nil clears them. The daemon sets them while
+// the node has failed closed (the map lease ran out, the node is
+// quarantined or rejected), to the short names its last map made
+// resolvable (ShortNames), and clears them with the next live map.
+//
+// Failed closed, the stub keeps the mesh domain and has no names in it, so
+// "db.core.<mesh>" is NXDOMAIN. Where the OS resolver has the mesh's zones
+// as search domains (Linux), it then tries the bare "db", which the stub
+// forwards to the system's own resolvers like any single-label name:
+// whoever answers for the local network could give it an address of their
+// own, and what was meant for a mesh peer would go there in clear
+// (finding #111).
+func (s *Server) SetClosedNames(names []string) {
+	var closed map[string]bool
+	for _, n := range names {
+		if n = strings.ToLower(strings.TrimSuffix(n, ".")); n != "" && !strings.Contains(n, ".") {
+			if closed == nil {
+				closed = map[string]bool{}
+			}
+			closed[n] = true
+		}
+	}
+	s.mu.Lock()
+	s.closed = closed
+	s.mu.Unlock()
+}
+
+// ShortNames returns the single-label names that m's search domains make
+// resolvable: the first label of every record that sits right under one of
+// them. Sorted, without duplicates.
+func ShortNames(m *api.NetMap) []string {
+	var out []string
+	for _, r := range m.DNS {
+		label, zone, ok := strings.Cut(strings.ToLower(strings.TrimSuffix(r.Name, ".")), ".")
+		if !ok || label == "" {
+			continue
+		}
+		for _, sd := range m.SearchDomains {
+			if zone == strings.ToLower(strings.TrimSuffix(sd, ".")) {
+				out = append(out, label)
+				break
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 func (s *Server) serveUDP(c *net.UDPConn) {
 	buf := make([]byte, 4096)
 	for {
 		n, from, err := c.ReadFromUDPAddrPort(buf)
-		if err != nil {
+		if errors.Is(err, net.ErrClosed) {
 			return
 		}
-		pkt := append([]byte(nil), buf[:n]...)
+		if err != nil {
+			time.Sleep(10 * time.Millisecond) // not a reason to stop answering, nor to spin
+			continue
+		}
+		q, err := dns.ParseQuery(buf[:n])
+		if err != nil {
+			continue
+		}
+		if resp, ok := s.local(q); ok {
+			c.WriteToUDPAddrPort(resp, from)
+			continue
+		}
+		select {
+		case s.forwarding <- struct{}{}:
+		default:
+			// No answer rather than SERVFAIL: the client asks again in a
+			// moment, when there may be room.
+			s.refused("mesh DNS: too many forwarded queries in progress; dropping new ones")
+			continue
+		}
+		pkt := slices.Clone(buf[:n])
 		go func() {
-			if resp := s.answer(pkt, false); resp != nil {
-				c.WriteToUDPAddrPort(resp, from)
-			}
+			defer func() { <-s.forwarding }()
+			c.WriteToUDPAddrPort(s.forward(q, pkt, false), from)
 		}()
 	}
 }
@@ -181,24 +333,49 @@ func (s *Server) serveUDP(c *net.UDPConn) {
 func (s *Server) serveTCP(l *net.TCPListener) {
 	for {
 		c, err := l.Accept()
-		if err != nil {
+		if errors.Is(err, net.ErrClosed) {
 			return
 		}
+		if err != nil {
+			time.Sleep(10 * time.Millisecond) // e.g. out of descriptors: later connections may fare better
+			continue
+		}
+		select {
+		case s.conns <- struct{}{}:
+		default:
+			c.Close()
+			s.refused("mesh DNS: too many TCP connections; refusing new ones")
+			continue
+		}
 		go func() {
-			defer c.Close()
+			defer func() { c.Close(); <-s.conns }()
 			// A client may send several queries on one connection.
 			for {
-				c.SetDeadline(time.Now().Add(10 * time.Second))
+				c.SetDeadline(time.Now().Add(tcpIdle))
 				pkt, err := readTCPMessage(c)
 				if err != nil {
 					return
 				}
 				resp := s.answer(pkt, true)
-				if resp == nil || writeTCPMessage(c, resp) != nil {
+				if resp == nil {
+					return
+				}
+				c.SetDeadline(time.Now().Add(tcpIdle)) // forwarding may have used up the first
+				if writeTCPMessage(c, resp) != nil {
 					return
 				}
 			}
 		}()
+	}
+}
+
+// refused counts a query or connection turned away for lack of a slot and
+// says so at most once a minute.
+func (s *Server) refused(msg string) {
+	n := s.dropped.Add(1)
+	now := time.Now().Unix()
+	if last := s.dropSaid.Load(); now-last >= 60 && s.dropSaid.CompareAndSwap(last, now) {
+		s.log.Warn(msg, "refused_so_far", n)
 	}
 }
 
@@ -222,102 +399,107 @@ func inDomain(name, domain string) bool {
 	return domain != "" && (name == domain || strings.HasSuffix(name, "."+domain))
 }
 
-// answer handles one query: mesh names from the map, everything else
-// forwarded. nil: drop it (unparseable).
+// answer handles one query: names the stub answers itself from the map,
+// everything else forwarded. nil: drop it (unparseable).
 func (s *Server) answer(pkt []byte, tcp bool) []byte {
 	q, err := dns.ParseQuery(pkt)
 	if err != nil {
 		return nil
 	}
-	s.mu.RLock()
-	domain := s.domain
-	addrs, known := s.records[q.Name]
-	if !known {
-		// Service names (spec §0): <service>.<node>.<tranche>.<mesh> resolve
-		// to the node, for nodes this one may reach.
-		if _, parent, ok := strings.Cut(q.Name, "."); ok {
-			addrs, known = s.records[parent]
-		}
+	if resp, ok := s.local(q); ok {
+		return resp
 	}
-	fallback, own, skip := s.fallback, s.own, time.Now().Before(s.fallbackDownUntil)
-	s.mu.RUnlock()
-	if inDomain(q.Name, domain) {
+	return s.forward(q, pkt, tcp)
+}
+
+// local answers a query the stub answers itself, without any resolver:
+// a name under the mesh domain (from the map, or NXDOMAIN), an outside
+// name the map overrides, or a short name closed while the node has failed
+// closed. ok is false for every other name: those are forwarded.
+func (s *Server) local(q *dns.Query) (resp []byte, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	matching := func(addrs []netip.Addr) []netip.Addr {
 		var answer []netip.Addr
 		for _, a := range addrs {
 			if q.Type == dns.TypeA && a.Is4() || q.Type == dns.TypeAAAA && a.Is6() {
 				answer = append(answer, a)
+			}
+		}
+		return answer
+	}
+	if inDomain(q.Name, s.domain) {
+		addrs, known := s.records[q.Name]
+		if !known {
+			// Service names (spec §0): <service>.<node>.<tranche>.<mesh> resolve
+			// to the node, for nodes this one may reach.
+			if _, parent, ok := strings.Cut(q.Name, "."); ok {
+				addrs, known = s.records[parent]
 			}
 		}
 		rcode := dns.RcodeSuccess
 		if !known {
 			rcode = dns.RcodeNXDomain
 		}
-		return q.Reply(rcode, TTL, answer)
+		return q.Reply(rcode, TTL, matching(addrs)), true
 	}
-	if addrs, ok := s.override(q.Name); ok {
-		var answer []netip.Addr
-		for _, a := range addrs {
-			if q.Type == dns.TypeA && a.Is4() || q.Type == dns.TypeAAAA && a.Is6() {
-				answer = append(answer, a)
-			}
+	// An override: the map's record for an outside name, for the name
+	// itself or its nearest enclosing name that has one. Other types (and
+	// the family it has no address for) get an empty answer, so nothing
+	// falls through to a real resolver.
+	for n := q.Name; n != ""; {
+		if addrs, ok := s.records[n]; ok && !inDomain(n, s.domain) {
+			return q.Reply(dns.RcodeSuccess, TTL, matching(addrs)), true
 		}
-		// Other types (and the family it has no address for) get an empty
-		// answer, so nothing falls through to a real resolver.
-		return q.Reply(dns.RcodeSuccess, TTL, answer)
+		_, n, _ = strings.Cut(n, ".")
 	}
-	var ups []netip.AddrPort
-	if own != nil {
-		ups = own()
+	if s.closed[q.Name] {
+		return q.Reply(dns.RcodeNXDomain, TTL, nil), true
+	}
+	return nil, false
+}
+
+// forward answers a query for an outside name: from the fallback resolvers
+// that are answering, then from the system's own.
+func (s *Server) forward(q *dns.Query, pkt []byte, tcp bool) []byte {
+	s.mu.RLock()
+	fallback, ownSource := s.fallback, s.own
+	s.mu.RUnlock()
+	// The system's own resolvers are the last resort: if none of them has
+	// been answering, they are all asked anyway.
+	own := func() ([]byte, bool) {
+		if ownSource == nil {
+			return nil, false
+		}
+		return s.race(pkt, s.usable(ownSource(), true), s.ownTimeout, tcp)
 	}
 	var resp []byte
-	if len(fallback) > 0 && !skip && !LocalOnly(q.Name) {
-		r, ok, reached := forward(pkt, fallback, fallbackTimeout, tcp)
-		if ok && rcode(r) != dns.RcodeNXDomain {
-			return r
-		}
-		// SERVFAIL/REFUSED, or a name the public resolvers don't know (a
-		// LAN or company-internal name): the system's own may know better.
-		resp = r
-		if !reached {
-			// None answered at all: skip them for a while.
-			s.mu.Lock()
-			if slices.Equal(s.fallback, fallback) {
-				s.fallbackDownUntil = time.Now().Add(fallbackPause)
+	if !LocalOnly(q.Name) {
+		if live := s.usable(fallback, false); len(live) > 0 {
+			r, ok := s.race(pkt, live, s.fallbackTimeout, tcp)
+			if ok && rcode(r) != dns.RcodeNXDomain {
+				return r
 			}
-			s.mu.Unlock()
-			s.log.Debug("mesh DNS: fallback resolvers unreachable; using the system's own for a while", "fallback", fallback)
-		}
-		if ok {
-			// NXDOMAIN from the fallbacks: keep it unless the system's own
-			// resolvers have the name.
-			if r2, ok2, _ := forward(pkt, ups, ownTimeout, tcp); ok2 && rcode(r2) == dns.RcodeSuccess {
-				return r2
+			// SERVFAIL/REFUSED, or a name the public resolvers don't know (a
+			// LAN or company-internal name): the system's own may know better.
+			resp = r
+			if ok {
+				// NXDOMAIN from the fallbacks: keep it unless the system's own
+				// resolvers have the name.
+				if r2, ok2 := own(); ok2 && rcode(r2) == dns.RcodeSuccess {
+					return r2
+				}
+				return resp
 			}
-			return resp
 		}
 	}
-	if r, ok, _ := forward(pkt, ups, ownTimeout, tcp); ok || r != nil {
+	if r, ok := own(); ok || r != nil {
 		resp = r
 	}
 	if resp == nil {
 		resp = q.Reply(dns.RcodeServFail, 0, nil)
 	}
 	return resp
-}
-
-// override finds the map's record for an outside name: the name itself or
-// its nearest enclosing name that has one. Mesh names never match (they
-// are answered above), so this only sees operator overrides.
-func (s *Server) override(name string) ([]netip.Addr, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for n := name; n != ""; {
-		if addrs, ok := s.records[n]; ok && !inDomain(n, s.domain) {
-			return addrs, true
-		}
-		_, n, _ = strings.Cut(n, ".")
-	}
-	return nil, false
 }
 
 func rcode(r []byte) int { return int(r[3] & 0x0f) }
@@ -355,54 +537,232 @@ func LocalOnly(name string) bool {
 	return false
 }
 
-// forward tries ups in order and returns the first usable answer (ok). An
-// answer of SERVFAIL or REFUSED counts as a failure (the next resolver may
-// do better) but is returned if nothing better comes. reached reports
-// whether any resolver answered at all.
-func forward(pkt []byte, ups []netip.AddrPort, timeout time.Duration, tcp bool) (resp []byte, ok, reached bool) {
-	for _, u := range ups {
-		r := exchange(pkt, u, timeout, tcp)
-		if len(r) < 4 || !bytes.Equal(r[:2], pkt[:2]) {
-			continue
-		}
-		reached = true
-		if rc := int(r[3] & 0x0f); rc == dns.RcodeServFail || rc == dns.RcodeRefused {
-			resp = r
-			continue
-		}
-		return r, true, true
+// ---- resolvers that don't answer ----
+
+// usable returns the resolvers of a list to ask, in order: those that are
+// not paused. One whose pause is over is still left out, and asked a
+// question of the stub's own in the background instead (probe). With must
+// (the last list there is), a list whose resolvers are all paused is
+// returned whole.
+func (s *Server) usable(ups []netip.AddrPort, must bool) []netip.AddrPort {
+	s.hmu.Lock()
+	defer s.hmu.Unlock()
+	if len(s.health) == 0 {
+		return ups
 	}
-	return resp, false, reached
+	now := time.Now()
+	live := make([]netip.AddrPort, 0, len(ups))
+	for _, u := range ups {
+		h := s.health[u]
+		switch {
+		case h == nil || h.paused.IsZero():
+			live = append(live, u)
+		case !h.probing && !now.Before(h.paused):
+			h.probing = true
+			go s.probe(u)
+		}
+	}
+	if must && len(live) == 0 {
+		return ups
+	}
+	return live
 }
 
-func exchange(pkt []byte, u netip.AddrPort, timeout time.Duration, tcp bool) []byte {
-	network := "udp"
-	if tcp {
-		network = "tcp"
+// answered: the resolver is fine (again).
+func (s *Server) answered(u netip.AddrPort) {
+	s.hmu.Lock()
+	delete(s.health, u)
+	s.hmu.Unlock()
+}
+
+// unwell returns u's entry, making one if there is none. The system's own
+// resolvers change with the network, so entries of resolvers that are no
+// longer asked (their pause long over, no probe out) are dropped when the
+// table has grown. s.hmu is held.
+func (s *Server) unwell(u netip.AddrPort) *health {
+	h := s.health[u]
+	if h != nil {
+		return h
 	}
-	c, err := net.DialTimeout(network, u.String(), timeout)
+	if len(s.health) >= 64 {
+		for k, old := range s.health {
+			if !old.probing && time.Since(old.paused) > 10*s.fallbackPause {
+				delete(s.health, k)
+			}
+		}
+	}
+	h = &health{}
+	s.health[u] = h
+	return h
+}
+
+// silent pauses a resolver that was given its whole timeout and didn't
+// answer, or couldn't be reached at all, and probes it at once: a resolver
+// that only took too long over one name is back with the probe's answer.
+func (s *Server) silent(u netip.AddrPort) {
+	s.hmu.Lock()
+	h := s.unwell(u)
+	h.paused = time.Now().Add(s.fallbackPause)
+	probe := !h.probing
+	h.probing = true
+	s.hmu.Unlock()
+	if probe {
+		go s.probe(u)
+	}
+}
+
+// slow counts a query that a later resolver answered while this one, asked
+// at least raceDelay before, had not; strikeOut of them in a row pause it.
+func (s *Server) slow(u netip.AddrPort) {
+	s.hmu.Lock()
+	h := s.unwell(u)
+	h.strikes++
+	out := h.strikes >= strikeOut && h.paused.IsZero()
+	if out {
+		h.paused = time.Now().Add(s.fallbackPause)
+	}
+	s.hmu.Unlock()
+	if out {
+		s.log.Debug("mesh DNS: resolver slower than the next one; leaving it out for a while", "resolver", u)
+	}
+}
+
+// probe asks a paused resolver for the root's name servers (every resolver
+// has that answer, and it says nothing about what this node looks up). An
+// answer of any kind puts the resolver back in use; none pauses it again.
+func (s *Server) probe(u netip.AddrPort) {
+	r := exchange(context.Background(), dns.BuildQuery(uint16(rand.Uint32()), "", dns.TypeNS), u, s.fallbackTimeout, false)
+	s.hmu.Lock()
+	h := s.health[u]
+	switch {
+	case h == nil: // the list changed meanwhile
+	case r != nil:
+		delete(s.health, u)
+	default:
+		h.probing, h.paused = false, time.Now().Add(s.fallbackPause)
+	}
+	s.hmu.Unlock()
+	if h != nil && r == nil {
+		s.log.Debug("mesh DNS: resolver not answering; leaving it out until it does", "resolver", u)
+	}
+}
+
+// ---- asking resolvers ----
+
+// race asks ups in order and returns the first usable answer (ok). The
+// next resolver is asked as soon as the one before has failed, or when it
+// has not answered within raceDelay; all that were asked stay in the race
+// until their own timeout. An answer of SERVFAIL or REFUSED counts as a
+// failure (the next resolver may do better) but is returned if nothing
+// better comes. What each resolver did is remembered (answered, silent,
+// slow) for the queries that follow.
+func (s *Server) race(pkt []byte, ups []netip.AddrPort, timeout time.Duration, tcp bool) (resp []byte, ok bool) {
+	if len(ups) == 0 {
+		return nil, false
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel() // the losers stop waiting
+	type result struct {
+		i int
+		r []byte
+	}
+	results := make(chan result, len(ups))
+	asked := make([]time.Time, len(ups))
+	done := make([]bool, len(ups))
+	next, pending := 0, 0
+	ask := func() {
+		i := next
+		next, pending = next+1, pending+1
+		asked[i] = time.Now()
+		go func() { results <- result{i, exchange(ctx, pkt, ups[i], timeout, tcp)} }()
+	}
+	ask()
+	timer := time.NewTimer(s.raceDelay)
+	defer timer.Stop()
+	for pending > 0 {
+		select {
+		case res := <-results:
+			pending--
+			done[res.i] = true
+			if res.r != nil {
+				s.answered(ups[res.i])
+				if rc := rcode(res.r); rc != dns.RcodeServFail && rc != dns.RcodeRefused {
+					for j := range next {
+						if !done[j] && time.Since(asked[j]) >= s.raceDelay {
+							s.slow(ups[j])
+						}
+					}
+					return res.r, true
+				}
+				if resp == nil {
+					resp = res.r
+				}
+			} else {
+				s.silent(ups[res.i])
+			}
+			// This one is out: the next needn't wait for the delay.
+			if next < len(ups) {
+				ask()
+				timer.Reset(s.raceDelay)
+			}
+		case <-timer.C:
+			if next < len(ups) {
+				ask()
+				timer.Reset(s.raceDelay)
+			}
+		}
+	}
+	return resp, false
+}
+
+// exchange sends a query to one resolver and returns its answer, or nil if
+// none came before the timeout or ctx's end. Only an answer to this query
+// counts (dns.AnswersQuery): a datagram with another id or question used
+// to end the wait and count as the resolver's failure, although the real
+// answer was a moment behind (finding #126).
+func exchange(ctx context.Context, pkt []byte, u netip.AddrPort, timeout time.Duration, tcp bool) []byte {
+	if tcp {
+		return exchangeTCP(ctx, pkt, u, timeout)
+	}
+	// A connected socket: only this resolver's datagrams arrive on it, and
+	// an ICMP error from it ends the wait at once.
+	c, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(u))
 	if err != nil {
 		return nil
 	}
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(timeout))
-	if tcp {
-		if writeTCPMessage(c, pkt) != nil {
-			return nil
-		}
-		r, err := readTCPMessage(c)
-		if err != nil {
-			return nil
-		}
-		return r
-	}
+	defer context.AfterFunc(ctx, func() { c.SetDeadline(time.Unix(1, 0)) })()
 	if _, err := c.Write(pkt); err != nil {
 		return nil
 	}
-	buf := make([]byte, 65535)
-	n, err := c.Read(buf)
+	bp := bufPool.Get().(*[]byte)
+	defer bufPool.Put(bp)
+	for {
+		n, err := c.Read(*bp)
+		if err != nil {
+			return nil
+		}
+		if dns.AnswersQuery((*bp)[:n], pkt) {
+			return slices.Clone((*bp)[:n])
+		}
+	}
+}
+
+func exchangeTCP(ctx context.Context, pkt []byte, u netip.AddrPort, timeout time.Duration) []byte {
+	c, err := (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", u.String())
 	if err != nil {
 		return nil
 	}
-	return buf[:n]
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(timeout))
+	defer context.AfterFunc(ctx, func() { c.SetDeadline(time.Unix(1, 0)) })()
+	if writeTCPMessage(c, pkt) != nil {
+		return nil
+	}
+	r, err := readTCPMessage(c)
+	if err != nil || !dns.AnswersQuery(r, pkt) {
+		return nil
+	}
+	return r
 }

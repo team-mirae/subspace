@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"io"
 	"log/slog"
@@ -58,7 +59,11 @@ func newCoordHarness(t *testing.T) (*harness, *coord.Coordinator) {
 	}
 	h := &harness{t: t}
 	var handler http.Handler
-	h.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.ServeHTTP(w, r) }))
+	// As hyperspace serve sets it up: client certificates are asked for and
+	// checked if given, so nodes can call the node API on the same server.
+	h.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.ServeHTTP(w, r) }))
+	h.srv.TLS = &tls.Config{ClientAuth: tls.VerifyClientCertIfGiven, ClientCAs: authority.RootPool()}
+	h.srv.StartTLS()
 	t.Cleanup(h.srv.Close)
 	h.origin = h.srv.URL
 	he, _ := hostenv.FromVars(nil)

@@ -674,7 +674,9 @@ Resources:
           key, so a topic encrypted with it drops every alert (the rules only show
           FailedInvocations). The messages are CloudTrail summaries that leave by plain email
           anyway. If at-rest encryption is wanted, use a customer managed key whose policy
-          lets events.amazonaws.com call kms:GenerateDataKey* and kms:Decrypt.
+          lets events.amazonaws.com call kms:GenerateDataKey* and kms:Decrypt, and
+          cloudwatch.amazonaws.com too: the alarms publish here as well, and can't use the
+          AWS managed key either.
     Properties:
       DisplayName: hyperspace security alerts
 

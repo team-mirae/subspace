@@ -95,11 +95,51 @@ type Daemon struct {
 	// enrollCancel ends the wait for enroll's approval (cancelEnrollLocked).
 	enrollCancel context.CancelFunc
 	lastErr      string
+	// The tunnel should be up and isn't: startTimer tries again after
+	// startWait, which doubles with each failure (startLocked). sessSince is
+	// when sess was started. closed: Run is over, nothing starts any more.
+	startTimer *time.Timer
+	startWait  time.Duration
+	startTimes startTimes
+	sessSince  time.Time
+	closed     bool
 
 	// callers counts the socket connections being served, per kind of
 	// caller (enter, leave).
 	callMu  sync.Mutex
 	callers [callerKinds]int
+}
+
+// restoreDNS undoes what an earlier daemon process left of the system's DNS
+// configuration (a variable so that no test touches the system's).
+var restoreDNS = oshook.RestoreDNS
+
+// A tunnel that can't be brought up is tried again after startRetryMin,
+// then after twice as long each time, up to startRetryMax. A session that
+// lasted startHeld has shown that starting works: the waits begin again.
+const (
+	startRetryMin = time.Second
+	startRetryMax = 5 * time.Minute
+	startHeld     = time.Minute
+)
+
+// startTimes are those three for one daemon (tests shorten them; a zero
+// value is the constant).
+type startTimes struct {
+	first, most, held time.Duration
+}
+
+func (t startTimes) orDefault() startTimes {
+	if t.first <= 0 {
+		t.first = startRetryMin
+	}
+	if t.most <= 0 {
+		t.most = startRetryMax
+	}
+	if t.held <= 0 {
+		t.held = startHeld
+	}
+	return t
 }
 
 // enrollArgs are the arguments of an up that enrolls, as the request was
@@ -136,6 +176,14 @@ func New(cfg Config) (*Daemon, error) {
 // Run serves the CLI socket and, if the node is enrolled and was up,
 // brings the tunnel up. It returns when ctx is done.
 func (d *Daemon) Run(ctx context.Context) error {
+	// First of all: a process before this one may have ended (a crash, a
+	// kill, a power cut) with the system's DNS pointing at its stub. Until
+	// that is undone nothing on the machine resolves, the coordinator's
+	// name included, and it used to be undone only deep inside a tunnel
+	// start that succeeded (finding #110).
+	if err := restoreDNS(d.cfg.StateDir); err != nil {
+		d.log.Warn("restoring the system's DNS settings left by an earlier run", "err", err)
+	}
 	l, err := listenSocket(d.cfg.Socket, cliGroup())
 	if err != nil {
 		return err
@@ -157,6 +205,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.mu.Unlock()
 	<-ctx.Done()
 	d.mu.Lock()
+	d.closed = true
 	d.stopLocked()
 	d.mu.Unlock()
 	return nil
@@ -216,7 +265,7 @@ type session struct {
 	fwd   *relaynet.Forwarder            // kernel datapath: loopback endpoints for relayed peers
 	byKey map[wireguard.PublicKey]string // peer WireGuard key -> node id (current map)
 
-	ssh     *sshd.Manager
+	ssh     sshServer
 	sshPoke chan struct{} // reconcile the managed sshd now
 	resync  chan struct{} // cut the current long-poll short (e.g. the SSH port changed)
 
@@ -228,16 +277,38 @@ type session struct {
 	err    string
 }
 
+// sshServer is the managed sshd as the session drives it (*sshd.Manager;
+// tests put another in its place).
+type sshServer interface {
+	Reconcile(ctx context.Context, w sshd.Want)
+	Port() uint16
+	Info() sshd.Info
+	Stop()
+	Exited() <-chan struct{}
+	Next() time.Time
+}
+
 // flowFile is where the userspace filter's connections wait for the next
 // daemon process (datapath.Options.FlowFile).
 func (d *Daemon) flowFile() string { return filepath.Join(d.cfg.StateDir, "flows.json") }
 
+// startLocked brings the tunnel up. If that fails it is tried again, after
+// a wait that doubles each time: it used to be tried once, and a start that
+// failed for a reason that passes (the port still held by the process being
+// replaced, no utun to be had for a moment, the network not there yet at
+// boot) left the node down until someone ran subspace up (findings #110,
+// P9).
 func (d *Daemon) startLocked() {
-	if d.sess != nil {
+	if d.sess != nil || d.closed {
 		return
 	}
+	if d.startTimer != nil {
+		d.startTimer.Stop()
+		d.startTimer = nil
+	}
 	// No coordinator call can succeed with a certificate for another key
-	// (each fails in the TLS handshake): say what is wrong instead.
+	// (each fails in the TLS handshake): say what is wrong instead. Trying
+	// again changes nothing about it.
 	if err := d.certForOwnKey(d.st.CertChain); err != nil {
 		d.lastErr = err.Error() + "; run subspace logout, have the node deleted on the coordinator (hyperspace node delete), then run subspace up again"
 		d.log.Error("cannot bring the tunnel up", "err", d.lastErr)
@@ -250,31 +321,77 @@ func (d *Daemon) startLocked() {
 	s, err := open()
 	if err != nil {
 		d.lastErr = err.Error()
-		d.log.Error("cannot bring the tunnel up", "err", err)
+		d.retryStartLocked("cannot bring the tunnel up", err)
 		return
 	}
-	d.sess, d.lastErr = s, ""
+	d.sess, d.sessSince, d.lastErr = s, time.Now(), ""
 }
 
+// retryStartLocked sets the tunnel's next start after one that failed (or
+// after the session ended by itself), a longer wait each time.
+func (d *Daemon) retryStartLocked(what string, err error) {
+	times := d.startTimes.orDefault()
+	d.startWait = min(max(2*d.startWait, times.first), times.most)
+	d.log.Error(what+"; trying again", "err", err, "in", d.startWait)
+	if d.startTimer != nil {
+		d.startTimer.Stop()
+	}
+	d.startTimer = time.AfterFunc(d.startWait, func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		// (Down, logout or the daemon's end may have come first.)
+		if d.sess == nil && d.st.Enrolled && d.st.Up {
+			d.startLocked()
+		}
+	})
+}
+
+// stopLocked takes the tunnel down, and ends the wait for another start
+// of it.
 func (d *Daemon) stopLocked() {
+	if d.startTimer != nil {
+		d.startTimer.Stop()
+		d.startTimer = nil
+	}
 	if d.sess == nil {
 		return
 	}
-	d.sess.cancel()
-	d.sess.rel.Close()
-	if d.sess.fwd != nil {
-		d.sess.fwd.Close()
+	if time.Since(d.sessSince) >= d.startTimes.orDefault().held {
+		d.startWait = 0
 	}
-	d.sess.pq.Close()
-	d.sess.ssh.Stop()
-	if d.sess.dns != nil {
-		if err := d.sess.dnsHook.Remove(); err != nil {
-			d.log.Warn("removing the DNS hook", "err", err)
-		}
-		d.sess.dns.Close()
-	}
-	d.sess.dp.Close()
+	d.sess.close()
 	d.sess = nil
+}
+
+// close ends the session and takes its interface, routes, DNS hook and
+// sshd away.
+func (s *session) close() {
+	s.cancel()
+	if s.rel != nil {
+		s.rel.Close()
+	}
+	if s.fwd != nil {
+		s.fwd.Close()
+	}
+	if s.pq != nil {
+		s.pq.Close()
+	}
+	if s.ssh != nil {
+		s.ssh.Stop()
+	}
+	if s.dnsHook != nil {
+		// Also when the stub never came up: what an earlier process left
+		// is this hook's to undo too.
+		if err := s.dnsHook.Remove(); err != nil {
+			s.d.log.Warn("removing the DNS hook", "err", err)
+		}
+	}
+	if s.dns != nil {
+		s.dns.Close()
+	}
+	if s.dp != nil {
+		s.dp.Close()
+	}
 }
 
 func (d *Daemon) newSession() (*session, error) {
@@ -998,6 +1115,7 @@ func (d *Daemon) Up(server, caFile, tranche, name, fingerprint string) (Status, 
 		}
 		d.st.Up = true
 		d.st.Save()
+		d.startWait = 0 // asked for by hand: now, and the waits begin again
 		d.startLocked()
 		return d.statusLocked(), nil
 	}
@@ -1177,6 +1295,15 @@ func (d *Daemon) waitApproval(ctx context.Context, c *control.Client, resp *api.
 func (d *Daemon) Down() Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.sess == nil {
+		// Nothing to stop, so nothing that would put the system's DNS
+		// back: a tunnel that didn't come up, or a process before this one,
+		// may have left it pointing at a stub that isn't there (finding
+		// #110). down is what an operator runs to get out of that.
+		if err := restoreDNS(d.cfg.StateDir); err != nil {
+			d.log.Warn("restoring the system's DNS settings", "err", err)
+		}
+	}
 	d.stopLocked()
 	os.Remove(d.flowFile()) // taken down on purpose: nothing carries over
 	d.st.Up = false

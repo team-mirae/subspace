@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/team-mirae/subspace/client/control"
 	"github.com/team-mirae/subspace/core"
 	"github.com/team-mirae/subspace/core/release"
 )
@@ -33,7 +34,7 @@ const maxBinary = 256 << 20
 // platform's binary into the state directory and checks it against the
 // signed manifest. Installing is the (root) CLI's job.
 func (d *Daemon) FetchRelease(checkOnly bool) (*ReleaseInfo, error) {
-	c, err := d.client()
+	s, err := d.session()
 	if err != nil {
 		return nil, err
 	}
@@ -43,7 +44,11 @@ func (d *Daemon) FetchRelease(checkOnly bool) (*ReleaseInfo, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	signed, err := c.Release(ctx)
+	var signed *release.Signed
+	err = s.call(ctx, func(c *control.Client) (err error) {
+		signed, err = c.Release(ctx)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("coordinator: %w", err)
 	}
@@ -75,7 +80,9 @@ func (d *Daemon) FetchRelease(checkOnly bool) (*ReleaseInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	err = c.DownloadRelease(ctx, m.Version, f.OS+"-"+f.Arch, f.Name, out, maxBinary)
+	// (Not through call: what a first try wrote would stay in the file. The
+	// manifest was just fetched with this certificate.)
+	err = s.currentClient().DownloadRelease(ctx, m.Version, f.OS+"-"+f.Arch, f.Name, out, maxBinary)
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}

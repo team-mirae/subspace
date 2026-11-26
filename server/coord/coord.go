@@ -83,6 +83,12 @@ type Coordinator struct {
 	// Counters, for tests and benchmarks: views decoded and maps built.
 	meshBuilds, mapBuilds atomic.Uint64
 
+	healthMu sync.Mutex
+	problems map[string]*problem // what Health reports, by kind
+	// sshRecordErr, when set, stands for a store that can't commit SSH
+	// issuance records (tests).
+	sshRecordErr error
+
 	// relayMu guards relays. It is taken inside store views (RelayUsages),
 	// so nothing may call the store while holding it.
 	relayMu sync.Mutex
@@ -149,6 +155,43 @@ func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, 
 		// restarts (nodes ask for "newer than what I have").
 		dynVersion: uint64(time.Now().UnixMilli()),
 		relays:     map[string]*relayState{}}
+}
+
+// problem is something wrong with the running coordinator that an operator
+// has to look at (Health).
+type problem struct {
+	msg   string
+	since time.Time
+	count int
+}
+
+// raise records a problem of one kind; it stays until the process ends.
+func (c *Coordinator) raise(kind, msg string) {
+	c.healthMu.Lock()
+	defer c.healthMu.Unlock()
+	if c.problems == nil {
+		c.problems = map[string]*problem{}
+	}
+	p := c.problems[kind]
+	if p == nil {
+		p = &problem{since: c.Now().UTC()}
+		c.problems[kind] = p
+	}
+	p.msg, p.count = msg, p.count+1
+}
+
+// Health lists what is wrong with the running coordinator, nothing when
+// all is well: for `hyperspace status` and a health endpoint. A problem
+// stays listed until the process is restarted.
+func (c *Coordinator) Health() []string {
+	c.healthMu.Lock()
+	defer c.healthMu.Unlock()
+	var out []string
+	for _, p := range c.problems {
+		out = append(out, fmt.Sprintf("%s (%d times since %s)", p.msg, p.count, p.since.Format(time.RFC3339)))
+	}
+	slices.Sort(out)
+	return out
 }
 
 // InitPKI creates the root CA, the coordinator identity key and the default

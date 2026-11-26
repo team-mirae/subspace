@@ -517,15 +517,18 @@ type CertResponse struct {
 
 // RenewRequest renews the node certificate for the same identity key.
 //
-// Since v0.5.8 a renewal can be asked again: until the new certificate has
-// been used, the coordinator answers with the chain it issued the first
-// time, and the certificate the renewal was asked with keeps working for
-// every call. A node's current or previous certificate also renews for 30
-// days after it expired. A certificate that is good for renewing only
-// (expired, or superseded by one already in use) gets HTTP 409 on every
-// other call: renew, then repeat the call. 401 means the certificate will
-// never be accepted (the node was deleted, or the certificate is not on
-// record for it).
+// Since v0.5.8 a renewal can be asked again: with the certificate it was
+// asked with, the coordinator answers with the chain it issued the first
+// time, for as long as that is the node's current certificate. Until the
+// new certificate has been used (and a minute longer), the one the renewal
+// was asked with keeps working for every call. A node's current or
+// previous certificate also renews for 30 days after it expired, and any
+// other unexpired certificate issued to the node renews too. A certificate
+// that is good for renewing only (expired, superseded by one already in
+// use, or retired because the node's owner, tranche or name changed) gets
+// HTTP 409 on every other call: renew, then repeat the call. 401 means the
+// certificate will never be accepted (the node was deleted, or the
+// certificate is not on record for it).
 type RenewRequest struct{}
 
 // Error is the JSON error body.

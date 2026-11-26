@@ -380,8 +380,9 @@ func (k *KEMKeys) Keys() map[string][]byte {
 
 // Renew gets a new node certificate for the same identity key. It is safe
 // to repeat: a coordinator from v0.5.8 on answers a renewal asked again
-// with the certificate it issued the first time, until the new certificate
-// has been used. Calls answered 409 mean "renew first", whatever the call.
+// with the certificate it issued the first time, for as long as that is the
+// node's current one. Calls answered 409 mean "renew first", whatever the
+// call.
 func (c *Client) Renew(ctx context.Context) (*api.CertResponse, error) {
 	var out api.CertResponse
 	if _, err := c.post(ctx, api.PathRenew, api.RenewRequest{}, &out); err != nil {

@@ -16,13 +16,15 @@ import (
 	"github.com/team-mirae/subspace/server/store"
 )
 
-// backupRef is what restore -newer-than compares a backup against: a time,
-// a store sequence, or both.
+// backupRef is what restore -newer-than compares a backup against: a store
+// sequence (seq:N), a time, or a backup's file name, which carries both.
 type backupRef struct {
 	text    string
 	time    time.Time // zero: not given
-	seq     uint64
+	seq     uint64    // seq:N
 	haveSeq bool
+	nameSeq uint64 // the sequence in a file name
+	isName  bool
 }
 
 // backupName is how `hyperspace backup` names its files: the snapshot's
@@ -44,14 +46,12 @@ func parseBackupRef(s string) (backupRef, error) {
 		return ref, nil
 	}
 	if m := backupName.FindStringSubmatch(filepath.Base(s)); m != nil {
-		// The time alone: after a restore from an older backup the store's
-		// sequence starts again from an earlier number, so a later backup
-		// can carry a lower one.
-		t, err := time.Parse("20060102T150405Z", m[1])
-		if err != nil {
-			return ref, fmt.Errorf("-newer-than %q: the time in the name is not a time", s)
+		t, err1 := time.Parse("20060102T150405Z", m[1])
+		seq, err2 := strconv.ParseUint(m[2], 10, 64)
+		if err1 != nil || err2 != nil {
+			return ref, fmt.Errorf("-newer-than %q: the time or sequence in the name can't be read", s)
 		}
-		ref.time = t
+		ref.time, ref.nameSeq, ref.isName = t, seq, true
 		return ref, nil
 	}
 	for _, layout := range []string{time.RFC3339, time.DateOnly} {
@@ -70,11 +70,23 @@ func parseBackupRef(s string) (backupRef, error) {
 const backupSlack = time.Minute
 
 // olderThan reports whether a backup is older than the reference.
+//
+// Against a file name it is the time that decides, not the sequence: after
+// a restore from an older backup the store's sequence starts again from an
+// earlier number, so a later backup can carry a lower one. The sequence
+// only settles what the time can't: two backups taken within the slack of
+// each other, where the lower sequence is the older one.
 func (r backupRef) olderThan(info store.BackupInfo) bool {
-	if r.haveSeq && info.Seq < r.seq {
+	switch {
+	case r.haveSeq:
+		return info.Seq < r.seq
+	case r.time.IsZero():
+		return false
+	case info.Time.Before(r.time.Add(-backupSlack)):
 		return true
 	}
-	return !r.time.IsZero() && info.Time.Before(r.time.Add(-backupSlack))
+	// A name's time is cut to the second.
+	return r.isName && info.Seq < r.nameSeq && info.Time.Before(r.time.Add(time.Second))
 }
 
 // openBackup decrypts a backup file and says which backup it is: the store

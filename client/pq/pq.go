@@ -421,6 +421,16 @@ func (st *peerState) dropExchanges() {
 	st.lastResp, st.dupFrom, st.respTo = nil, nil, nil
 }
 
+// forgetAcked drops the finished exchanges whose InitConf can no longer be
+// a retransmission worth acknowledging. m.mu is held.
+func (st *peerState) forgetAcked(m *Manager, now time.Time) {
+	for sid, a := range st.acked {
+		if m.since(now, a.at) >= confirmTTL {
+			delete(st.acked, sid)
+		}
+	}
+}
+
 // Established reports when the current PSK with a peer was set up.
 func (m *Manager) Established(peer wireguard.PublicKey) time.Time {
 	m.mu.Lock()
@@ -643,6 +653,7 @@ func (m *Manager) tick() {
 		authKey []byte
 		eps     []netip.AddrPort
 		large   bool
+		gen     uint64
 	}
 	var jobs []job
 	type resend struct {
@@ -679,13 +690,9 @@ func (m *Manager) tick() {
 				delete(st.awaiting, sid)
 			}
 		}
-		// (Nothing wakes for these: they hold no secret, and go the next
-		// time something else is due.)
-		for sid, a := range st.acked {
-			if m.since(now, a.at) >= confirmTTL {
-				delete(st.acked, sid)
-			}
-		}
+		// (Nothing wakes for these: they hold no secret, and go here or
+		// when the next exchange is acknowledged.)
+		st.forgetAcked(m, now)
 		if c := st.confirming; c != nil && m.since(now, st.confSent) >= confResend {
 			if st.confCount >= confTries {
 				c.Wipe()
@@ -708,7 +715,7 @@ func (m *Manager) tick() {
 		st.tries++
 		st.sinceOK++
 		if len(eps) > 0 { // else: only a relay, and too much went through it lately
-			jobs = append(jobs, job{st: st, wg: st.WG, spk: st.SPK, authKey: st.authKey, eps: eps, large: st.LargeFragments})
+			jobs = append(jobs, job{st: st, wg: st.WG, spk: st.SPK, authKey: st.authKey, eps: eps, large: st.LargeFragments, gen: st.gen})
 		}
 	}
 	m.schedule()
@@ -731,6 +738,13 @@ func (m *Manager) tick() {
 		}
 		msg := m.sealInit(j.authKey, init)
 		m.mu.Lock()
+		if m.peers[j.wg] != j.st || j.st.gen != j.gen {
+			// The peer went, or its static key changed, while the Init was
+			// made: it was made for the old key.
+			m.mu.Unlock()
+			pend.Wipe()
+			continue
+		}
 		old := j.st.pending
 		j.st.pending, j.st.pendingAt, j.st.pendingMsg, j.st.pendingTo = pend, now, msg, nil
 		m.schedule()
@@ -1064,6 +1078,9 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 	st.confirming, st.confResp, st.confTo = nil, nil, nil
 	m.heardAt(st, from, relayed)
 	m.completed(st, now)
+	// Older ones go now: on a pair that rotates on time nothing else
+	// would ever come due for this side, and they would pile up.
+	st.forgetAcked(m, now)
 	if st.acked == nil {
 		st.acked = map[[8]byte]*ackedConf{}
 	}

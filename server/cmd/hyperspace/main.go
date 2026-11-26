@@ -236,8 +236,13 @@ func open(data, envPath string) (*coord.Coordinator, *store.Store, *hostenv.Env,
 		return nil, nil, nil, nil, err
 	}
 	origin := "https://" + d.ControlHost
-	a := auth.New(s, &webauthn.Config{RPID: d.RPID, Origin: origin, RequireUV: true}, env, origin)
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	a := auth.New(s, &webauthn.Config{RPID: d.RPID, Origin: origin, RequireUV: true}, env, origin)
+	a.Log = log
+	// The made-up credentials shown for unknown usernames must not change
+	// when the server restarts (real ones don't): their key comes from the
+	// KEK, which is the same at every start and after a restore.
+	a.SetDecoyKey(kek.Derive("sign-in decoys"))
 	c := coord.New(s, a, authority, kek, d, origin, log)
 	c.BackupDir = filepath.Join(data, "backups")
 	c.ReleaseDir = filepath.Join(data, "releases")
@@ -323,6 +328,7 @@ func cmdServe(args []string) error {
 	defer stop()
 	go c.RunMaintenance(ctx.Done())
 	go c.RunExpiries(ctx.Done())
+	go c.Auth.RunMaintenance(ctx.Done()) // expired sessions, spent links
 
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	var ln net.Listener

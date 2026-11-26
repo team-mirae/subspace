@@ -746,6 +746,13 @@ func setUserStatus(e *env, a []string, status string) error {
 			return err
 		}
 		u.Status = status
+		if status == model.UserSuspended {
+			// Their sessions and unused registration links end here, for
+			// good: resuming the user must not revive them (finding #67).
+			if err := auth.EndUserAccess(tx, u.ID); err != nil {
+				return err
+			}
+		}
 		return store.Put(tx, db.Users, u)
 	})
 }

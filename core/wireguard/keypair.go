@@ -87,9 +87,8 @@ func (k *Keypair) Seal(dst, packet []byte) ([]byte, error) { return k.SealMTU(ds
 
 // SealMTU is Seal for a tunnel interface with the given MTU (0: unknown):
 // the padding never grows a packet past the MTU, as in the Linux and Go
-// implementations of WireGuard. Padding a full 1420-byte packet to 1424
-// made a 1504-byte datagram on an IPv6 path (findings P4). A packet that is
-// already longer than the MTU gets no padding.
+// implementations of WireGuard (see PaddedSize). Padding a full 1420-byte
+// packet to 1424 made a 1504-byte datagram on an IPv6 path (findings P4).
 //
 // dst may be a buffer the caller reuses (dst[:0]); nothing is allocated
 // when it has room for the message. It must not overlap packet.
@@ -127,13 +126,19 @@ func (k *Keypair) SealMTU(dst, packet []byte, mtu int) ([]byte, error) {
 
 // PaddedSize is the plaintext size of a transport message carrying a packet
 // of n bytes on a tunnel with the given MTU (0: unknown): n rounded up to a
-// multiple of 16, but not past the MTU.
+// multiple of 16, but not past the MTU. It is the rule of the Linux and Go
+// implementations, including for a packet that is itself longer than the
+// MTU (an interface set larger than the device was told): what is beyond
+// the last whole MTU is rounded up the same way.
 func PaddedSize(n, mtu int) int {
-	padded := (n + 15) &^ 15
-	if mtu > 0 && padded > mtu {
-		padded = max(n, mtu)
+	if mtu <= 0 {
+		return (n + 15) &^ 15
 	}
-	return padded
+	last := n
+	if last > mtu {
+		last %= mtu
+	}
+	return n - last + min((last+15)&^15, mtu)
 }
 
 // Open decrypts a transport message addressed to this session (the caller

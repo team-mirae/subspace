@@ -30,8 +30,12 @@ func TestPaddingStopsAtTheMTU(t *testing.T) {
 		{1420, 1420, 1420},
 		{1409, 1420, 1420},
 		{1408, 1420, 1408},
-		{1281, 1280, 1281}, // already too long: nothing is added
-		{1420, 1280, 1420},
+		// Longer than the MTU (the interface is set larger than the device
+		// was told): what is past the MTU is rounded up, as the Linux and
+		// Go implementations do.
+		{1281, 1280, 1296},
+		{1420, 1280, 1424},
+		{2560, 1280, 2560},
 		{1420, 0, 1424}, // MTU unknown: the whitepaper's plain rounding
 		{1419, 0, 1424},
 	} {

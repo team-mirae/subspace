@@ -14,6 +14,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	stdlog "log"
 	"log/slog"
 	"net"
@@ -46,7 +47,7 @@ func usage() {
 	fmt.Fprint(os.Stderr, `usage: zeropoint <command> [flags]
 
   serve      run the public listener (needs a local subspace daemon in the gate tranche)
-  routes     show the route table the daemon returns
+  routes     show the route table the daemon returns, and which routes this version won't serve
   version
 `)
 	os.Exit(2)
@@ -150,13 +151,29 @@ func routes(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("version %d, lease until %s\n", cfg.Version, cfg.LeaseExpires.Local().Format(time.DateTime))
-	tw := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
+	return printRoutes(os.Stdout, cfg)
+}
+
+// printRoutes writes the route table, and after it the routes this version
+// of the gate does not serve, with the reason. A rule that can't be read
+// closes its route instead of falling back to a default, so this is where
+// to look before starting a gate on a table written for an older one.
+func printRoutes(w io.Writer, cfg *api.GateConfig) error {
+	fmt.Fprintf(w, "version %d, lease until %s\n", cfg.Version, cfg.LeaseExpires.Local().Format(time.DateTime))
+	tw := tabwriter.NewWriter(w, 2, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "HOST\tTARGET\tACCESS\tPATHS\tREVIEW BY")
 	for _, r := range cfg.Routes {
 		fmt.Fprintf(tw, "%s\t%s://%s:%d\t%s\t%v\t%s\n", r.Host, r.UpstreamScheme, r.TargetFQDN, r.TargetPort, r.Access, r.Paths, r.ReviewAt.Format(time.DateOnly))
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	for _, r := range cfg.Routes {
+		if why := gate.Unserved(r, cfg.GateDomain); why != "" {
+			fmt.Fprintf(w, "not served: %q: %s\n", r.Host, why)
+		}
+	}
+	return nil
 }
 
 func serve(args []string) error {

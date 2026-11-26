@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -61,6 +62,9 @@ func TestRouteRulesMustParse(t *testing.T) {
 	if rec := w.do("GET", "ok.zeropoint.test", "/", nil, ""); rec.Code != 200 {
 		t.Fatalf("good route: %d %s", rec.Code, rec.Body)
 	}
+	if why := Unserved(routes[0], "zeropoint.test"); why != "" {
+		t.Errorf("Unserved says of a route that is served: %s", why)
+	}
 	for _, r := range bad {
 		// Several requests: a route that fell back to "no limit" or to the
 		// default would serve them.
@@ -71,6 +75,12 @@ func TestRouteRulesMustParse(t *testing.T) {
 		}
 		if n := strings.Count(log.String(), "route="+r.Host+" "); n != 1 {
 			t.Errorf("%s reported %d times in three refreshes:\n%s", r.Host, n, log)
+		}
+		// What `zeropoint routes` would have said beforehand is what the
+		// gate then reports.
+		why := Unserved(r, "zeropoint.test")
+		if why == "" || !strings.Contains(log.String(), "why="+strconv.Quote(why)) {
+			t.Errorf("%s: Unserved says %q, the gate's report differs:\n%s", r.Host, why, log)
 		}
 	}
 	// Once fixed, the route is served; broken again, it is reported again.
@@ -121,6 +131,17 @@ func TestRouteHostUnderGateDomain(t *testing.T) {
 	}
 	if n := strings.Count(log.String(), "route not served"); n != len(foreign) {
 		t.Errorf("%d reports for %d foreign routes:\n%s", n, len(foreign), log)
+	}
+	if why := Unserved(routes[0], "zeropoint.test"); why != "" {
+		t.Errorf("Unserved says of a route that is served: %s", why)
+	}
+	for _, r := range routes[1:] {
+		if Unserved(r, "zeropoint.test") == "" {
+			t.Errorf("Unserved has nothing to say about %q, which the gate doesn't serve", r.Host)
+		}
+	}
+	if Unserved(routes[0], "zeropoint.test/x") == "" {
+		t.Error("Unserved accepts a gate domain that isn't a domain")
 	}
 	if rec := w.do("GET", "evil.example", "/", nil, ""); rec.Code != 404 {
 		t.Errorf("foreign host served: %d", rec.Code)

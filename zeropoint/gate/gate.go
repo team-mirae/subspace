@@ -262,6 +262,25 @@ func (g *Gate) install(cfg *api.GateConfig) {
 	g.watchLease(cfg)
 }
 
+// Unserved reports why a gate whose gate domain is gateDomain does not
+// serve route r, or "" if it does: its name is not directly under the gate
+// domain, or its rate or jail can't be read (the same checks, in the same
+// order, as install). `zeropoint routes` prints it, so that a rule which
+// closes a route is seen, and put right on the coordinator, before a gate
+// is started on it.
+func Unserved(r api.GateRoute, gateDomain string) string {
+	if err := routeHost(r.Host, gateDomain); err != nil {
+		return err.Error()
+	}
+	if _, err := parseRate(r.Rate); err != nil {
+		return err.Error()
+	}
+	if _, err := parseJail(r.Jail); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
 // routeHost checks that host is a route name of this gate: one DNS label
 // directly under the gate domain, in the lowercase form the listener
 // compares Host and SNI against.

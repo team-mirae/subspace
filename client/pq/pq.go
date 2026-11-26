@@ -58,6 +58,14 @@ const (
 	confResend      = time.Second      // initiator: resend InitConf until acked
 	confTries       = 5
 	minInitInterval = time.Second // responder: at most one Init per peer per second
+	// answerWait is how long an exchange of our own waits after we took an
+	// Init of the peer's: as long as the peer goes on sending the InitConf
+	// that completes its exchange (see attemptIn).
+	answerWait = (confTries - 1) * confResend
+	// kickWait is how far a kicked attempt keeps from the one before it:
+	// more than minInitInterval, or it could reach the peer a moment inside
+	// the second and be refused.
+	kickWait = 1500 * time.Millisecond
 	// maxTargets is how many addresses one attempt goes to, maxConfTargets
 	// how many the InitConf goes to (every path the response came by).
 	maxTargets     = 4
@@ -65,16 +73,22 @@ const (
 	// maxCopies is how many other paths a copy of one Init is answered on,
 	// each once (see answerCopy and crossed).
 	maxCopies = 8
+	// maxUnlisted is how many of those places, in each list, addresses may
+	// take that the peer is not known at (see admit).
+	maxUnlisted = 2
 	// maxReAcks is how often the Ack of a finished exchange is sent again
-	// for a retransmitted InitConf.
-	maxReAcks = 8
+	// for a retransmitted InitConf from where the first came from, and
+	// maxOtherReAcks how often for one from anywhere else.
+	maxReAcks      = 8
+	maxOtherReAcks = 2
 	// What goes through a relay is charged to this node's share of the
 	// relay's daily cap, and a peer chooses how often it makes us answer.
 	// Per peer, a burst and then one every relayEvery: for the responses
-	// to its Inits, and for our own Inits (which its messages can bring
-	// forward). An honest pair needs one of each per rotation (findings
-	// #101).
+	// to its Inits, for the Acks of its InitConfs, and for our own Inits
+	// (which its messages can bring forward). An honest pair needs one of
+	// each per rotation (findings #101).
 	relayRespBurst = 3
+	relayAckBurst  = 3
 	relayInitBurst = 4
 	relayEvery     = 10 * time.Second
 )
@@ -116,18 +130,21 @@ type Manager struct {
 
 	// timer wakes the loop when the next thing is due (see schedule), and
 	// not otherwise: with no peer nothing ever wakes. ticks counts its
-	// firings, for tests; manual (tests that move the clock themselves)
-	// keeps the timer from being set at all.
+	// firings, for tests. manual (tests that move the clock themselves)
+	// keeps the timer from being set at all: such a test reads due, when
+	// the timer would fire (zero: never), and runs the pass itself then.
 	timer  *time.Timer
 	ticks  atomic.Uint64
 	manual bool
+	due    time.Time
 
 	mu           sync.Mutex
 	via          func(to netip.AddrPort, frame []byte) bool
 	isRelay      func(netip.AddrPort) bool
 	onFatal      func(error)
 	onFailClosed func(wireguard.PublicKey)
-	fatal        bool // onFatal was called
+	fatalErr     error // the socket keeps failing (nil again once a read works)
+	fatal        bool  // onFatal was called
 	peers        map[wireguard.PublicKey]*peerState
 	// auth and known are what openInit reads to find an Init's sender; see
 	// reindex.
@@ -140,6 +157,7 @@ type Manager struct {
 	wgPriv    *ecdh.PrivateKey // our WireGuard key, for Init authentication
 	installMu sync.Mutex       // serializes check-and-install (see installIfCurrent)
 	closed    chan struct{}
+	closeOnce sync.Once
 	wg        sync.WaitGroup
 }
 
@@ -197,7 +215,7 @@ type peerState struct {
 	skewLogged time.Time        // when this peer's clock was last reported as off
 
 	// What we may still send this peer through a relay (see relayEvery).
-	relayResp, relayInit bucket
+	relayResp, relayAck, relayReAck, relayInit bucket
 
 	// seq numbers PSK decisions; an install happens only if no newer
 	// decision was made meanwhile (a fresh PSK is never overwritten by a
@@ -217,10 +235,12 @@ type awaitConf struct {
 // ackedConf is a finished exchange, kept to acknowledge its InitConf again
 // if the Ack was lost.
 type ackedConf struct {
-	conf   []byte // the InitConf that was accepted
-	ack    []byte
-	at     time.Time
-	resent int
+	conf []byte         // the InitConf that was accepted
+	from netip.AddrPort // and where it came from
+	ack  []byte
+	at   time.Time
+	// How often the Ack was sent again: to from, and to anywhere else.
+	resent, resentOther int
 }
 
 // New starts a manager listening on listen.
@@ -256,15 +276,14 @@ func (m *Manager) since(now, then time.Time) time.Duration { return wireguard.El
 // Port returns the UDP port.
 func (m *Manager) Port() uint16 { return uint16(m.conn.LocalAddr().(*net.UDPAddr).Port) }
 
-// Close stops the manager.
+// Close stops the manager. It may be called more than once, and from more
+// than one goroutine: the owner's own Close and the one it makes from
+// OnFatal can come together.
 func (m *Manager) Close() {
-	select {
-	case <-m.closed:
-		return
-	default:
-	}
-	close(m.closed)
-	m.conn.Close()
+	m.closeOnce.Do(func() {
+		close(m.closed)
+		m.conn.Close()
+	})
 	m.wg.Wait()
 	// Nothing reads the exchanges in progress any more: wipe their secrets.
 	m.mu.Lock()
@@ -363,18 +382,40 @@ func (m *Manager) SetOnFailClosed(f func(peer wireguard.PublicKey)) {
 
 // SetOnFatal sets what is called, once and on its own goroutine, when the
 // manager's socket keeps failing: PSKs can no longer rotate, and the owner
-// should start over with a new manager (it may close this one from f).
+// should start over with a new manager (it may close this one from f). If
+// the socket is failing already, f is called now.
 func (m *Manager) SetOnFatal(f func(error)) {
 	m.mu.Lock()
 	m.onFatal = f
+	err, tell := m.fatalErr, m.tellFatal()
 	m.mu.Unlock()
+	if tell != nil {
+		go tell(err)
+	}
+}
+
+// tellFatal returns the function to tell that the socket keeps failing, if
+// it is failing, there is one, and it wasn't told. m.mu is held.
+func (m *Manager) tellFatal() func(error) {
+	if m.fatalErr == nil || m.onFatal == nil || m.fatal {
+		return nil
+	}
+	m.fatal = true
+	return m.onFatal
 }
 
 // Kick makes the next exchange with a peer start as soon as it is due,
 // whatever the retry backoff had reached: for when the caller has reason
 // to think the path is back (the system woke, the network changed). An
 // exchange is due when there is no PSK or the PSK is at its rotation
-// time; a fresh PSK is left alone. Attempts stay a second apart.
+// time; a fresh PSK is left alone. Attempts stay kickWait apart.
+//
+// A caller that notices the system woke should call KickAll. PSK ages
+// count the time asleep, but the manager wakes on a timer that doesn't.
+// Left alone it sees how old its PSKs are when the datapath next shows a
+// peer at work (Seen, RotationDue), and failing that only when the timer
+// set before the sleep runs down: up to two minutes after waking, or five
+// if it had backed off (findings P1).
 func (m *Manager) Kick(peer wireguard.PublicKey) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -401,12 +442,21 @@ func (m *Manager) KickAll() {
 // instead of at the next step of a backoff that had reached minutes. It
 // can't make attempts more frequent than RetryEvery, however often it is
 // called: a peer chooses when its initiations arrive.
+//
+// It is also a moment to look at the clock: if this node slept, what is
+// due for the peer is done now and not when the timer set before the sleep
+// runs down (see nudge).
 func (m *Manager) Seen(peer wireguard.PublicKey) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if st := m.peers[peer]; st != nil && st.tries != 0 {
+	st := m.peers[peer]
+	switch {
+	case st == nil:
+	case st.tries != 0:
 		st.tries = 0
 		m.schedule()
+	default:
+		m.nudge(st, m.now())
 	}
 }
 
@@ -467,6 +517,9 @@ func (m *Manager) RotationDue(peer wireguard.PublicKey) time.Time {
 		return time.Time{}
 	}
 	now := m.now()
+	// The datapath asks when a session of its own is due to be replaced: if
+	// this node slept, the rotation is overdue and the timer doesn't know.
+	m.nudge(st, now)
 	return now.Add(Rotate - m.since(now, st.pskAt))
 }
 
@@ -499,6 +552,38 @@ func (m *Manager) ownWins(st *peerState) bool {
 // relayed reports whether a is a relay address of st's peer. m.mu is held.
 func (m *Manager) relayed(st *peerState, a netip.AddrPort) bool {
 	return a.IsValid() && (a == st.viaRelay || (m.isRelay != nil && m.isRelay(a)))
+}
+
+// listed reports whether a is an address the peer is known at: one of the
+// map's, where it last answered directly, its relay address, or where a
+// message of its own (not a copy of one) came from since the last
+// completed exchange. m.mu is held.
+func (st *peerState) listed(a netip.AddrPort) bool {
+	return a.IsValid() && (a == st.lastDirect || a == st.viaRelay || a == st.heard || slices.Contains(st.Endpoints, a))
+}
+
+// admit reports whether from may join list, the addresses one message of an
+// exchange went to (a response, a confirmation, our own Init again): each
+// once, the addresses the peer is known at up to max, and any others up to
+// maxUnlisted. A copy of a message can be sent from anywhere by whoever saw
+// it. While every place went to whichever source came first, four copies
+// from addresses that mean nothing used them up, and the copy that came by
+// the path that works drew no answer. m.mu is held.
+func (m *Manager) admit(st *peerState, list []netip.AddrPort, from netip.AddrPort, max int) bool {
+	if slices.Contains(list, from) {
+		return false
+	}
+	known := st.listed(from)
+	n := 0
+	for _, a := range list {
+		if st.listed(a) == known {
+			n++
+		}
+	}
+	if known {
+		return n < max
+	}
+	return n < maxUnlisted
 }
 
 // targets is where the next attempt for st goes. m.mu is held.
@@ -539,8 +624,16 @@ func (m *Manager) targets(st *peerState) []netip.AddrPort {
 }
 
 // heardAt records where an authenticated message of the peer's came from.
-// m.mu is held.
-func (m *Manager) heardAt(st *peerState, from netip.AddrPort, relayed bool) {
+// copy: it is one we had already (the same Init or response by another
+// path). Whoever saw a message can send it again from any address while it
+// still counts as a copy, so a copy teaches no new address: it only says
+// which of the addresses the peer is known at carries its messages now.
+// (A recorded Init, sent again from an address of the sender's choosing,
+// used to become where the next rotation's only Init went.) m.mu is held.
+func (m *Manager) heardAt(st *peerState, from netip.AddrPort, relayed, copy bool) {
+	if copy && from != st.lastDirect && from != st.viaRelay && !slices.Contains(st.Endpoints, from) {
+		return
+	}
 	if !relayed {
 		st.heard = from
 		return
@@ -583,7 +676,7 @@ func (m *Manager) loop() {
 func (m *Manager) retryIn(st *peerState, now time.Time) time.Duration {
 	wait := retryWait(st.tries)
 	if st.kicked {
-		wait = minInitInterval
+		wait = kickWait
 	}
 	return wait - m.since(now, st.lastAttempt)
 }
@@ -603,17 +696,55 @@ func (m *Manager) attemptIn(st *peerState, now time.Time) (time.Duration, bool) 
 	default:
 		due = Rotate + lateStart - m.since(now, st.pskAt)
 	}
-	return max(due, m.retryIn(st, now)), true
+	wait := max(due, m.retryIn(st, now))
+	// The peer started an exchange a moment ago, which we are answering or
+	// have answered: it is about to complete, and one of our own started
+	// now would cross it, to be thrown away or to throw the peer's away.
+	// (An Init is often what makes ours due: it shows the peer is back, and
+	// may be the first we hear of where it is. With a timer that fires the
+	// moment something is due, ours went out while the answer was being
+	// made.) Not if the exchange the peer started before that one is still
+	// waiting for its InitConf: then the peer's don't complete, and ours
+	// may.
+	if hold := answerWait - m.since(now, st.lastInit); hold > 0 && !st.lastInit.IsZero() && !m.ownWins(st) {
+		stalled := false
+		for _, a := range st.awaiting {
+			stalled = stalled || m.since(now, a.at) >= answerWait
+		}
+		if !stalled {
+			wait = max(wait, hold)
+		}
+	}
+	return wait, true
 }
 
 // schedule sets the timer for the earliest thing tick has to do, or stops
 // it when there is nothing. It is called whenever that may have changed.
 // m.mu is held.
 func (m *Manager) schedule() {
-	if m.manual {
+	now := m.now()
+	next, any := time.Duration(0), len(m.failClose) > 0
+	for _, st := range m.peers {
+		if d, ok := m.dueIn(st, now); ok && (!any || d < next) {
+			next, any = d, true
+		}
+	}
+	if !any {
+		m.due = time.Time{}
+		if !m.manual {
+			m.timer.Stop()
+		}
 		return
 	}
-	now := m.now()
+	m.due = now.Add(next)
+	if !m.manual {
+		m.timer.Reset(next)
+	}
+}
+
+// dueIn is how long until tick has something to do for st (zero: now), and
+// whether it will have at all as things stand. m.mu is held.
+func (m *Manager) dueIn(st *peerState, now time.Time) (time.Duration, bool) {
 	const none = time.Duration(-1)
 	next := none
 	want := func(d time.Duration) {
@@ -621,31 +752,36 @@ func (m *Manager) schedule() {
 			next = d
 		}
 	}
-	if len(m.failClose) > 0 {
-		want(0)
+	if !st.pskAt.IsZero() {
+		want(MaxPSKAge - m.since(now, st.pskAt))
 	}
-	for _, st := range m.peers {
-		if !st.pskAt.IsZero() {
-			want(MaxPSKAge - m.since(now, st.pskAt))
-		}
-		if st.pending != nil {
-			want(pendingTTL - m.since(now, st.pendingAt))
-		}
-		for _, a := range st.awaiting {
-			want(confirmTTL - m.since(now, a.at))
-		}
-		if st.confirming != nil {
-			want(confResend - m.since(now, st.confSent))
-		}
-		if d, ok := m.attemptIn(st, now); ok {
-			want(d)
-		}
+	if st.pending != nil {
+		want(pendingTTL - m.since(now, st.pendingAt))
 	}
-	if next == none {
-		m.timer.Stop()
-		return
+	for _, a := range st.awaiting {
+		want(confirmTTL - m.since(now, a.at))
 	}
-	m.timer.Reset(next)
+	if st.confirming != nil {
+		want(confResend - m.since(now, st.confSent))
+	}
+	if d, ok := m.attemptIn(st, now); ok {
+		want(d)
+	}
+	return next, next != none
+}
+
+// nudge sets the timer anew if something is due for st sooner than the
+// timer is set for. That can't be while the system is awake, but the timer
+// counts the time awake and ages count the time asleep as well: after a
+// sleep a PSK can be past its rotation, or its end, while the timer set
+// before the sleep has minutes to run. Whatever shows the peer or the
+// datapath at work (Seen, RotationDue) is a moment to look. m.mu is held.
+func (m *Manager) nudge(st *peerState, now time.Time) {
+	// (By more than a second: the two clocks never agree to the microsecond
+	// on how long ago something was.)
+	if d, ok := m.dueIn(st, now); ok && (m.due.IsZero() || m.due.Sub(now.Add(d)) > time.Second) {
+		m.schedule()
+	}
 }
 
 // tick does what is due and sets the timer for what comes next.
@@ -827,14 +963,15 @@ func (m *Manager) read() {
 			}
 			fails++
 			if fails == readFailuresFatal {
+				ferr := fmt.Errorf("pq: reading the socket: %w", err)
 				m.mu.Lock()
-				f, told := m.onFatal, m.fatal
-				m.fatal = true
+				m.fatalErr = ferr
+				tell := m.tellFatal()
 				m.mu.Unlock()
 				m.log.Error("PQ socket keeps failing; PSKs can't rotate", "err", err)
-				if f != nil && !told {
+				if tell != nil {
 					// On its own goroutine: Close waits for this reader.
-					go f(fmt.Errorf("pq: reading the socket: %w", err))
+					go tell(ferr)
 				}
 			}
 			select {
@@ -843,6 +980,11 @@ func (m *Manager) read() {
 			case <-time.After(min(readPause<<min(fails-1, 10), maxReadPause)):
 			}
 			continue
+		}
+		if fails >= readFailuresFatal {
+			m.mu.Lock()
+			m.fatalErr = nil // it works again: an owner that asks later isn't told of this
+			m.mu.Unlock()
 		}
 		fails = 0
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
@@ -893,12 +1035,12 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort, relayed, large bool) {
 // and answers it, and both ends end with our exchange's PSK, as the
 // tie-break wants.
 func (m *Manager) crossed(st *peerState, from netip.AddrPort, now time.Time) (again [][]byte) {
-	if st.pending != nil && st.pendingMsg != nil && len(st.pendingTo) < maxCopies && !slices.Contains(st.pendingTo, from) &&
+	if st.pending != nil && st.pendingMsg != nil && m.admit(st, st.pendingTo, from, maxCopies) &&
 		(!m.relayed(st, from) || st.relayInit.take(now, 1/relayEvery.Seconds(), relayInitBurst)) {
 		st.pendingTo = append(st.pendingTo, from)
 		again = append(again, st.pendingMsg)
 	}
-	if st.confirming != nil && len(st.confTo) < maxConfTargets && !slices.Contains(st.confTo, from) {
+	if st.confirming != nil && m.admit(st, st.confTo, from, maxConfTargets) {
 		st.confTo = append(st.confTo, from)
 		again = append(again, st.confirming.InitConf())
 	}
@@ -917,7 +1059,7 @@ func (m *Manager) answerCopy(peer wireguard.PublicKey, from netip.AddrPort, rela
 		m.mu.Unlock()
 		return
 	}
-	m.heardAt(st, from, relayed)
+	m.heardAt(st, from, relayed, true)
 	if m.ownWins(st) {
 		again := m.crossed(st, from, now)
 		ours := st.pendingLarge
@@ -931,10 +1073,10 @@ func (m *Manager) answerCopy(peer wireguard.PublicKey, from netip.AddrPort, rela
 	switch {
 	case resp == nil:
 		// The response is still being made: answered once it exists.
-		if len(st.dupFrom) < maxCopies && !slices.Contains(st.dupFrom, from) {
+		if m.admit(st, st.dupFrom, from, maxCopies) {
 			st.dupFrom = append(st.dupFrom, from)
 		}
-	case m.since(now, st.lastRespAt) >= confirmTTL, len(st.respTo) >= maxCopies, slices.Contains(st.respTo, from):
+	case m.since(now, st.lastRespAt) >= confirmTTL, !m.admit(st, st.respTo, from, maxCopies):
 		resp = nil
 	default:
 		st.respTo = append(st.respTo, from)
@@ -964,7 +1106,7 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool)
 		return
 	}
 	st.tries = 0 // the peer is there
-	m.heardAt(st, from, relayed)
+	m.heardAt(st, from, relayed, false)
 	ours := st.pendingLarge // the form of our own Init, for crossed
 	// Both sides initiated at once: the lower key's exchange wins, for
 	// as long as it is in flight (Init sent, or InitConf sent and not
@@ -980,6 +1122,7 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool)
 		return
 	}
 	spk, gen := st.SPK, st.gen
+	m.schedule() // the backoff started over, whatever comes of this Init
 	m.mu.Unlock()
 
 	// openInit identified the sender by its MAC; the encrypted identity
@@ -1047,6 +1190,14 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 		return
 	}
 	now := m.now()
+	// What goes back through a relay is limited, the Ack like the response
+	// before it: a peer that sent its Inits directly and its InitConfs
+	// through the relay drew nine Acks a second there (findings #101). An
+	// exchange's first Ack and the repeats count apart, so that repeats
+	// can't use up what the next exchange needs.
+	mayAck := func(b *bucket) bool {
+		return !relayed || b.take(now, 1/relayEvery.Seconds(), relayAckBurst)
+	}
 	m.mu.Lock()
 	var st *peerState
 	var a *awaitConf
@@ -1061,10 +1212,18 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 		}
 		// A retransmission of the InitConf of a finished exchange: its Ack
 		// was lost, so it is sent again. Only for that very InitConf, and
-		// not without end (findings #79).
-		if x, ok := s.acked[sid]; ok && x.resent < maxReAcks && subtle.ConstantTimeCompare(x.conf, msg) == 1 {
-			x.resent++
-			again = x.ack
+		// not without end (findings #79). Copies from addresses the peer is
+		// not known at have a count of their own, which they can't use up
+		// for the peer's.
+		if x, ok := s.acked[sid]; ok && subtle.ConstantTimeCompare(x.conf, msg) == 1 {
+			n, limit := &x.resentOther, maxOtherReAcks
+			if from == x.from || s.listed(from) {
+				n, limit = &x.resent, maxReAcks
+			}
+			if *n < limit && mayAck(&s.relayReAck) {
+				*n++
+				again = x.ack
+			}
 		}
 	}
 	if a == nil {
@@ -1092,7 +1251,7 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 		st.confirming.Wipe()
 	}
 	st.confirming, st.confResp, st.confTo = nil, nil, nil
-	m.heardAt(st, from, relayed)
+	m.heardAt(st, from, relayed, false)
 	m.completed(st, now)
 	// Older ones go now: on a pair that rotates on time nothing else
 	// would ever come due for this side, and they would pile up.
@@ -1101,7 +1260,8 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 		st.acked = map[[8]byte]*ackedConf{}
 	}
 	ack := a.c.Ack()
-	st.acked[sid] = &ackedConf{conf: bytes.Clone(msg), ack: ack, at: now}
+	st.acked[sid] = &ackedConf{conf: bytes.Clone(msg), from: from, ack: ack, at: now}
+	sendAck := mayAck(&st.relayAck)
 	in := m.decide(st, a.c.PSK, false, false)
 	a.c.Wipe()
 	m.schedule()
@@ -1110,7 +1270,9 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 		lost.Wipe()
 	}
 	m.installIfCurrent(in)
-	m.send(ack, from, false)
+	if sendAck {
+		m.send(ack, from, false)
+	}
 	m.log.Debug("PQ PSK established (responder)", "peer", in.peer.String())
 }
 
@@ -1132,9 +1294,9 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool) {
 		// response only, and a relay that was faster than the direct path
 		// and then dropped the InitConf held the exchange up.
 		if s.confirming != nil && s.confirming.SessionID == sid && bytes.Equal(msg, s.confResp) {
-			m.heardAt(s, from, relayed)
+			m.heardAt(s, from, relayed, true)
 			var conf []byte
-			if len(s.confTo) < maxConfTargets && !slices.Contains(s.confTo, from) {
+			if m.admit(s, s.confTo, from, maxConfTargets) {
 				s.confTo = append(s.confTo, from)
 				conf = s.confirming.InitConf()
 			}
@@ -1174,10 +1336,16 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool) {
 	}
 	st.confirming, st.confResp, st.confTo = c, bytes.Clone(msg), []netip.AddrPort{from}
 	st.confSent, st.confCount = m.now(), 1
-	// (The retry count is not set back here: only a completed exchange
-	// does that. A response alone used to, which is how a relay that
-	// passed responses and dropped confirmations kept every attempt.)
-	m.heardAt(st, from, relayed)
+	// The peer answered, so it is there: should this exchange not finish
+	// (its Ack lost), the next attempt needn't wait out a backoff that grew
+	// while the peer was away. Without this a pair whose first exchange
+	// after an outage half finished held different PSKs for minutes, the
+	// initiator at one attempt per five minutes and the peer, its PSK
+	// fresh, with no reason to start. Where attempts go is not decided by
+	// this count (see targets): a relay that passes responses and drops
+	// confirmations no longer gets the attempts to itself by it.
+	st.tries = 0
+	m.heardAt(st, from, relayed, false)
 	conf := c.InitConf()
 	m.schedule()
 	m.mu.Unlock()
@@ -1208,7 +1376,7 @@ func (m *Manager) handleAck(msg []byte, from netip.AddrPort, relayed bool) {
 		a.c.Wipe()
 		delete(st.awaiting, sid)
 	}
-	m.heardAt(st, from, relayed)
+	m.heardAt(st, from, relayed, false)
 	m.completed(st, m.now())
 	in := m.decide(st, c.PSK, true, false)
 	c.Wipe()

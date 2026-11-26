@@ -274,16 +274,14 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool) (opene
 	if p == nil {
 		return opened{}, false // removed meanwhile
 	}
-	if t == p.lastTS && hmac.Equal(mac, p.lastMAC) {
-		return opened{peer: who, dup: true}, true
-	}
 	if d := now.Sub(time.Unix(0, t)); d > maxInitSkew || d < -maxInitSkew {
 		// The message is the peer's own, and its time isn't ours: with the
 		// two clocks more than two minutes apart no exchange can succeed,
-		// and until this line nothing said why (findings #126). Anyone who
-		// recorded an old Init can send it again, so the line doesn't
-		// repeat within the hour.
-		if p.skewLogged.IsZero() || m.since(now, p.skewLogged) >= skewLogEvery {
+		// and until this line nothing said why (findings #126). Not for a
+		// message no newer than one we took: that is an old one sent again
+		// by whoever recorded it, and says nothing of the peer's clock. And
+		// not more than once an hour.
+		if t > p.lastTS && (p.skewLogged.IsZero() || m.since(now, p.skewLogged) >= skewLogEvery) {
 			p.skewLogged = now
 			off := d.Round(time.Second).String() + " behind this node's"
 			if d < 0 {
@@ -294,11 +292,17 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool) (opene
 		}
 		return opened{}, false
 	}
+	// Another copy of the Init we took last, while the exchange it started
+	// can still complete. After that it is a replay like any other: it used
+	// to count as a copy for as long as the peer sent no newer Init, which
+	// for a peer that never starts the exchange is for ever.
+	if t == p.lastTS && hmac.Equal(mac, p.lastMAC) && m.since(now, p.lastInit) < confirmTTL {
+		return opened{peer: who, dup: true}, true
+	}
 	if t <= p.lastTS || m.since(now, p.lastInit) < minInitInterval {
 		return opened{}, false // replay, or more than one per second
 	}
 	p.lastTS, p.lastInit, p.lastMAC = t, now, append([]byte(nil), mac...)
 	p.lastResp, p.dupFrom, p.respTo = nil, nil, nil
-	p.skewLogged = time.Time{}
 	return opened{peer: who, inner: inner}, true
 }

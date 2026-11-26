@@ -583,15 +583,31 @@ type crossing struct {
 	qLo, qHi       *outq
 	aLo, aHi       netip.AddrPort
 	peerLo, peerHi Peer // each as the other side lists it, with its endpoint
+
+	// The clock both managers read: it stands still unless a test moves it.
+	clockMu sync.Mutex
+	clock   time.Time
+}
+
+// advance moves the clock. (Timers already set don't see it; whatever sets
+// one next does.)
+func (c *crossing) advance(d time.Duration) {
+	c.clockMu.Lock()
+	c.clock = c.clock.Add(d)
+	c.clockMu.Unlock()
 }
 
 func newCrossing(t *testing.T) *crossing {
-	frozen := time.Now()
-	clock := func() time.Time { return frozen }
+	c := &crossing{qLo: &outq{}, qHi: &outq{}, clock: time.Now(),
+		aLo: netip.MustParseAddrPort("192.0.2.1:1001"), aHi: netip.MustParseAddrPort("192.0.2.2:1001")}
+	clock := func() time.Time {
+		c.clockMu.Lock()
+		defer c.clockMu.Unlock()
+		return c.clock
+	}
 	a, sa, ka := manager(t, clock)
 	b, sb, kb := manager(t, clock)
-	c := &crossing{lo: a, sLo: sa, kLo: ka, hi: b, sHi: sb, kHi: kb, qLo: &outq{}, qHi: &outq{},
-		aLo: netip.MustParseAddrPort("192.0.2.1:1001"), aHi: netip.MustParseAddrPort("192.0.2.2:1001")}
+	c.lo, c.sLo, c.kLo, c.hi, c.sHi, c.kHi = a, sa, ka, b, sb, kb
 	if bytes.Compare(sa.WG[:], sb.WG[:]) > 0 {
 		c.lo, c.sLo, c.kLo, c.hi, c.sHi, c.kHi = b, sb, kb, a, sa, ka
 	}
@@ -661,10 +677,18 @@ func TestLateOwnExchangeWins(t *testing.T) {
 	c.lo.SetPeers([]Peer{{WG: c.sHi.WG, SPK: c.sHi.Public()}}) // no endpoint yet: lo doesn't initiate
 	waitFor(t, func() bool { return c.qHi.n() == 3 })
 	respHi := c.toLo(c.qHi.drain()) // lo answers hi's Init
-	if len(respHi) == 0 {
-		t.Fatal("the lower side didn't answer with no exchange of its own")
+	if len(respHi) != 3 {
+		t.Fatalf("the lower side, with no exchange of its own, sent %d frames for an Init, want its response", len(respHi))
 	}
-	c.lo.SetPeers([]Peer{c.peerHi}) // now lo starts its own
+	// lo gives hi's exchange time to complete before it starts one of its
+	// own; hi's InitConf is slower than that.
+	c.lo.SetPeers([]Peer{c.peerHi})
+	time.Sleep(100 * time.Millisecond)
+	if n := c.qLo.n(); n != 0 {
+		t.Fatalf("the lower side started its own exchange (%d frames) while the one it had just answered could still complete", n)
+	}
+	c.advance(answerWait)
+	c.lo.SetPeers([]Peer{c.peerHi}) // (sets the timer by the clock as it is now)
 	waitFor(t, func() bool { return c.qLo.n() == 3 })
 	respLo := c.toHi(c.qLo.drain())
 	confHi := c.toHi(respHi)

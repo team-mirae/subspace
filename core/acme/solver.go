@@ -13,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"strings"
@@ -91,13 +92,41 @@ func (s *TLSALPN01Solver) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certi
 	if !IsALPNChallenge(hello) {
 		return nil, errors.New("acme: not a tls-alpn-01 connection")
 	}
+	// The server name is whatever bytes the client sent, and this error
+	// ends up in the server's log: a name with a newline in it used to
+	// write lines of the sender's choosing there. Only a host name can have
+	// a challenge pending, so nothing else is looked up, and the name is
+	// quoted where it is mentioned.
+	if !hostname(hello.ServerName) {
+		return nil, errors.New("acme: tls-alpn-01 connection for a server name that is not a DNS name")
+	}
 	s.mu.Lock()
 	cert := s.certs[strings.ToLower(hello.ServerName)]
 	s.mu.Unlock()
 	if cert == nil {
-		return nil, errors.New("acme: no tls-alpn-01 challenge pending for " + hello.ServerName)
+		return nil, fmt.Errorf("acme: no tls-alpn-01 challenge pending for %q", hello.ServerName)
 	}
 	return cert, nil
+}
+
+// hostname reports whether s is a DNS host name: at most 253 bytes of
+// dot-separated labels of 1-63 letters, digits and inner hyphens.
+func hostname(s string) bool {
+	if len(s) == 0 || len(s) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(s, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // tlsALPN01Cert builds the self-signed validation certificate of RFC 8737

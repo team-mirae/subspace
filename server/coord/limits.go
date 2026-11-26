@@ -48,7 +48,7 @@ var limitSpecs = [numLimits]struct {
 	limitServiceCert: {5 * time.Minute, 10},  // per service, weekly
 	limitSSHCert:     {2 * time.Second, 30},  // interactive logins and scripts
 	limitEnrollStart: {time.Minute, 10},      // per client address
-	limitSyncMap:     {3 * time.Second, 30},  // network maps sent to one node; paced, never refused
+	limitSyncMap:     {3 * time.Second, 30},  // network maps built for one node; paced, never refused
 	// Changes to what a node reports about itself (endpoints, ports,
 	// observations): each one re-sends every node's map. Past the burst a
 	// change is held back until the node's next sync, never refused.
@@ -106,6 +106,10 @@ type sentMap struct {
 	version uint64
 	digest  [sha256.Size]byte
 	lease   time.Time
+	sentAt  time.Time
+	// resent: this was the same map again, for a node that said it didn't
+	// hold the one it had been sent.
+	resent bool
 }
 
 func (s *sentMaps) get(nodeID string) (sentMap, bool) {

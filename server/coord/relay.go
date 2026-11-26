@@ -158,17 +158,19 @@ func (c *Coordinator) recordRelayUsage(an *authedNode, req api.RelaySyncRequest)
 	}
 }
 
-// relayConfig computes a relay's configuration from a consistent view; ok
-// is false if the caller is not an active relay-tranche node.
-func (c *Coordinator) relayConfig(r store.Reader, nodeID string) (api.RelaySyncResponse, bool) {
-	snap := Snapshot(r, c.Now().UTC())
+// relayConfig computes a relay's configuration from a view; ok is false if
+// the caller is not an active relay-tranche node.
+func (c *Coordinator) relayConfig(mv *meshView, nodeID string) (api.RelaySyncResponse, bool) {
+	snap := mv.snap
 	self, ok := snap.Nodes[nodeID]
 	if !ok || !snap.IsRelay(&self) || !snap.Active(&self) {
 		return api.RelaySyncResponse{}, false
 	}
-	resp := api.RelaySyncResponse{TicketKey: c.CA.TicketKey().Public().(ed25519.PublicKey), Denylist: [][]byte{}}
-	if rl, ok := store.Get(r, db.Relays, nodeID); ok {
-		resp.Enabled = rl.Status == model.RelayActive
+	resp := api.RelaySyncResponse{TicketKey: c.CA.TicketKey().Public().(ed25519.PublicKey), Denylist: [][]byte{}, RevokedSerials: mv.revoked}
+	for _, rl := range mv.relays {
+		if rl.NodeID == nodeID {
+			resp.Enabled = rl.Status == model.RelayActive
+		}
 	}
 	for _, n := range snap.Nodes {
 		if !snap.Active(&n) && !snap.IsRelay(&n) {
@@ -176,7 +178,6 @@ func (c *Coordinator) relayConfig(r store.Reader, nodeID string) (api.RelaySyncR
 		}
 	}
 	slices.SortFunc(resp.Denylist, bytes.Compare)
-	resp.RevokedSerials = revokedSerials(snap, c.Now().UTC())
 	resp.Version = relayConfigVersion(&resp)
 	return resp, true
 }
@@ -229,12 +230,7 @@ func (c *Coordinator) handleRelaySync(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
-	var ok bool
-	c.Store.View(func(v *store.View) error {
-		_, ok = c.relayConfig(v, an.id.NodeID)
-		return nil
-	})
-	if !ok {
+	if _, ok := c.relayConfig(c.mesh(), an.id.NodeID); !ok {
 		apiErr(w, http.StatusForbidden, errors.New("only active relays may sync as relays"))
 		return
 	}
@@ -250,11 +246,7 @@ func (c *Coordinator) handleRelaySync(w http.ResponseWriter, r *http.Request) {
 	defer deadline.Stop()
 	for {
 		_, changed := c.Store.Watch()
-		var resp api.RelaySyncResponse
-		c.Store.View(func(v *store.View) error {
-			resp, ok = c.relayConfig(v, an.id.NodeID)
-			return nil
-		})
+		resp, ok := c.relayConfig(c.mesh(), an.id.NodeID)
 		if !ok {
 			apiErr(w, http.StatusForbidden, errors.New("relay is no longer active"))
 			return

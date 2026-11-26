@@ -158,6 +158,7 @@ func BenchmarkSync(b *testing.B) {
 					}
 					_ = mapDigest(m, plan)
 					if send {
+						fillKEM(m, c.mesh(), nil)
 						if err := c.signTickets(m, plan); err != nil {
 							b.Fatal(err)
 						}

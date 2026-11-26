@@ -6,6 +6,7 @@
 package coord
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -74,6 +75,10 @@ type Coordinator struct {
 	dynVersion uint64                // counts changes to what maps carry; part of the map version
 	dynGen     uint64                // counts every change to what dyn holds for maps (the view cache's key)
 	dynChanged chan struct{}
+	// reports holds each node's last report as it came (api.ReportDigest)
+	// and as it was read, for the syncs that name it by hash instead of
+	// sending it again.
+	reports map[string]savedReport
 
 	// meshMu guards meshCur, the shared view (mesh.go). It is held while a
 	// view is built, which reads the store: never take it inside a store
@@ -150,6 +155,7 @@ func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, 
 	return &Coordinator{Store: s, Auth: a, CA: authority, KEK: kek, Deploy: d, Origin: origin, Log: log, Now: time.Now, LongPoll: api.DefaultLongPoll,
 		StartHold: DefaultStartHold, ResendEvery: DefaultResendEvery, started: time.Now(),
 		dyn: map[string]*nodeState{}, dynChanged: make(chan struct{}), enroll: enrollments{pending: map[string]*pending{}},
+		reports: map[string]savedReport{},
 		// Map versions are store seq + dynVersion, and dynVersion lives in
 		// memory: start it at the clock (ms) so versions keep growing across
 		// restarts (nodes ask for "newer than what I have").
@@ -496,6 +502,30 @@ func (c *Coordinator) updateState(nodeID string, st nodeState, quiet bool) {
 		close(c.dynChanged)
 		c.dynChanged = make(chan struct{})
 	}
+}
+
+// savedReport is a node's last report: its digest and what it said.
+type savedReport struct {
+	digest []byte
+	st     nodeState
+}
+
+// saveReport keeps a node's report for the syncs that will name it by hash.
+func (c *Coordinator) saveReport(nodeID string, digest []byte, st nodeState) {
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	c.reports[nodeID] = savedReport{digest: digest, st: st}
+}
+
+// reportByHash returns the node's last report if hash names it.
+func (c *Coordinator) reportByHash(nodeID string, hash []byte) (nodeState, bool) {
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	r, ok := c.reports[nodeID]
+	if !ok || !bytes.Equal(r.digest, hash) {
+		return nodeState{}, false
+	}
+	return r.st, true
 }
 
 func (c *Coordinator) state(nodeID string) (nodeState, bool) {

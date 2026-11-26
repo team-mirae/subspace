@@ -507,9 +507,11 @@ func (n *Node) Validate() error {
 }
 
 // RestrictScopeTargets splits a node's restrict_scope into its targets
-// (policy target references, comma-separated); nil for no restriction.
+// (policy target references, comma-separated); nil for no restriction,
+// which is the empty string and nothing else: a scope of blanks is one
+// target that matches nothing, as it always was, not a restriction lifted.
 func RestrictScopeTargets(scope string) []string {
-	if strings.TrimSpace(scope) == "" {
+	if scope == "" {
 		return nil
 	}
 	out := strings.Split(scope, ",")

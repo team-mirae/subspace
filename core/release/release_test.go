@@ -103,10 +103,58 @@ func TestCompare(t *testing.T) {
 		want int
 	}{
 		{"v0.1.4", "v0.1.5", -1}, {"v0.1.10", "v0.1.9", 1}, {"v1.0.0", "v1.0.0", 0},
-		{"dev", "v0.0.1", -1}, {"v0.1.4-dirty", "v0.1.4", -1}, {"v2.0.0", "v10.0.0", -1},
+		{"dev", "v0.0.1", -1}, {"v2.0.0", "v10.0.0", -1},
+		// Findings round 3, #71: what `git describe` prints for a build made
+		// after a release is newer than that release, not older than all.
+		{"v0.1.4-57-g8f16cec", "v0.1.4", 1}, {"v0.1.4-57-g8f16cec", "v0.1.3", 1}, {"v0.1.4-57-g8f16cec", "v0.1.5", -1},
+		{"v0.1.4-57-g8f16cec", "v0.1.4-58-g0123abc", -1}, {"v0.1.4-57-g8f16cec", "v0.1.4-57-g8f16cec", 0},
+		{"v0.1.4-dirty", "v0.1.4", 1}, {"v0.1.4-dirty", "v0.1.5", -1}, {"v0.1.4-1-gabcdef0", "v0.1.4-dirty", 1},
+		{"v0.1.4-3-gabcdef0-dirty", "v0.1.4-3-gabcdef0", 1}, {"v0.5.7", "v0.5.7-3-gabc1234", -1},
+		// What can't be ordered still sorts below everything here.
+		{"8f16cec", "v0.0.1", -1}, {"v0.0.1", "8f16cec-dirty", 1}, {"dev", "8f16cec", 0}, {"", "v0.0.1", -1},
 	} {
 		if got := Compare(c.a, c.b); got != c.want {
 			t.Errorf("Compare(%s, %s) = %d, want %d", c.a, c.b, got, c.want)
+		}
+		// Order agrees wherever it has an answer, and is antisymmetric.
+		got, err := Order(c.a, c.b)
+		back, _ := Order(c.b, c.a)
+		if err == nil && (got != c.want || back != -c.want) {
+			t.Errorf("Order(%s, %s) = %d and back %d, want %d", c.a, c.b, got, back, c.want)
+		}
+	}
+}
+
+// Order tells the caller when a version can't be placed, instead of placing
+// it below every release: a build that doesn't know what it is must not
+// take the oldest signed release for an upgrade without anyone deciding so.
+func TestOrderRefusesWhatItCantPlace(t *testing.T) {
+	for _, v := range []string{"dev", "", "8f16cec", "8f16cec-dirty", "v1.2", "1.2.3", "v1.2.3-rc1", "v1.2.3-4", "v1.2.3-4-gXYZ", "v1.2.3-4-g12",
+		"v1.2.3+meta", " v1.2.3", "v1.2.3\n", "v1.2.3-dirty-dirty", "v1.2.3--dirty", "v99999999999.0.0", "v1.2.3-99999999999-gabcdef0", "V1.2.3"} {
+		for _, pair := range [][2]string{{v, "v0.5.7"}, {"v0.5.7", v}, {v, v}} {
+			c, err := Order(pair[0], pair[1])
+			if !errors.Is(err, ErrUnordered) || c != 0 {
+				t.Errorf("Order(%q, %q) = %d, %v; want 0 and ErrUnordered", pair[0], pair[1], c, err)
+			}
+		}
+		if _, err := ParseBuild(v); !errors.Is(err, ErrUnordered) {
+			t.Errorf("ParseBuild(%q): %v", v, err)
+		}
+	}
+	for v, want := range map[string]Build{
+		"v0.5.7":             {Release: [3]int{0, 5, 7}},
+		"v0.5.7-dirty":       {Release: [3]int{0, 5, 7}, Dirty: true},
+		"v0.1.4-57-g8f16cec": {Release: [3]int{0, 1, 4}, Commits: 57},
+		"v10.20.30-1-g0123456789abcdef0123456789abcdef01234567-dirty": {Release: [3]int{10, 20, 30}, Commits: 1, Dirty: true},
+	} {
+		if got, err := ParseBuild(v); err != nil || got != want {
+			t.Errorf("ParseBuild(%q) = %+v, %v", v, got, err)
+		}
+	}
+	// A manifest still names a release and nothing else.
+	for _, v := range []string{"v0.1.4-57-g8f16cec", "v0.1.4-dirty", "dev"} {
+		if _, err := ParseVersion(v); err == nil {
+			t.Errorf("ParseVersion(%q) accepted", v)
 		}
 	}
 }

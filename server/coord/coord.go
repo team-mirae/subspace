@@ -125,6 +125,9 @@ type nodeState struct {
 	// SSHHostLegacy: the system sshd still expects plain login principals
 	// (api.SyncRequest.SSHHostLegacy).
 	SSHHostLegacy bool
+	// Instance is the token of the node's current daemon session
+	// (api.SyncRequest.Instance): a new one means the node started over.
+	Instance string
 }
 
 // mappedCandidates returns the relay-observed mappings peers can use on
@@ -487,7 +490,7 @@ func AllocIP4(tx *store.Tx, t model.Tranche) (netip.Addr, error) {
 func (s *nodeState) sameForMaps(o *nodeState) bool {
 	// NAT reaches maps only through what it makes of Mapped; Mapped itself
 	// also as what a peer's observation may confirm.
-	return s.Version == o.Version && slices.Equal(s.Endpoints, o.Endpoints) && s.Public == o.Public && s.WGPort == o.WGPort && s.PQPort == o.PQPort && s.SSHPort == o.SSHPort &&
+	return s.Version == o.Version && s.Instance == o.Instance && slices.Equal(s.Endpoints, o.Endpoints) && s.Public == o.Public && s.WGPort == o.WGPort && s.PQPort == o.PQPort && s.SSHPort == o.SSHPort &&
 		slices.Equal(s.Observed, o.Observed) && slices.Equal(s.Mapped, o.Mapped) && slices.Equal(s.mappedCandidates(), o.mappedCandidates())
 }
 

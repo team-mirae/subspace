@@ -18,7 +18,8 @@
 # default mini-companion), PUBLIC (ssh host, default public).
 #
 # Everything is built on this machine; remote hosts only receive binaries
-# and test data in a temporary directory that is removed afterwards.
+# and test data in a directory made there by mktemp -d, private to the user
+# that runs them, and removed afterwards.
 set -eu
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
@@ -134,6 +135,53 @@ build_tests() {
 	cp core/xref/interop/kernel.sh "$out/"
 }
 
+# remote_unpack is what the remote host runs to receive the tests (a tarball
+# on standard input): it makes the work directory with mktemp -d and prints
+# its name. The directory used to be /tmp/subspace-test-<pid of this script>,
+# made with mkdir -p: a name another user of that host could create first
+# and so own, along with the files that sudo then runs from it (findings
+# round 3, #77).
+remote_unpack='umask 077 && d=$(mktemp -d /tmp/subspace-test.XXXXXXXXXX) && tar -xzf - -C "$d" && echo "$d"'
+
+# remote_dir_ok NAME: NAME, which came back from the remote host and goes
+# into the commands sent there next, is what mktemp made of the template in
+# remote_unpack and nothing else.
+remote_dir_ok() {
+	case $1 in
+	/tmp/subspace-test.*[!A-Za-z0-9]*) return 1 ;;
+	/tmp/subspace-test.??????????) return 0 ;;
+	esac
+	return 1
+}
+
+# remote_run DIR EXTRA prints what the remote host runs in work directory
+# DIR: a check that the directory is this user's alone, before anything in
+# it is run (by sudo least of all); every test binary; EXTRA; and the
+# removal of the directory, whatever happened.
+remote_run() {
+	cat <<EOF
+set -e
+trap 'rm -rf $1' EXIT
+if [ ! -d $1 ] || [ -L $1 ] || [ ! -O $1 ] || [ "\$(stat -c %a $1)" != 700 ]; then
+	echo "remote: $1 is not a private directory of \$(id -un); nothing was run" >&2
+	trap - EXIT
+	exit 1
+fi
+cd $1/src; uname -srm
+fail=0
+for t in \$(find . -name pkg.test | sort); do
+	d=\$(dirname \$t)
+	if (cd \$d && ./pkg.test -test.count=1 >$1/test.out 2>&1); then
+		echo "  ok    \${d#./}"
+	else
+		echo "  FAIL  \${d#./}"; tail -30 $1/test.out; fail=1
+	fi
+done
+$2
+exit \$fail
+EOF
+}
+
 # run_remote HOST GOARCH EXTRA: copy, run every test binary, run EXTRA (where
 # @DIR@ is the remote work directory), clean up.
 run_remote() {
@@ -141,23 +189,11 @@ run_remote() {
 	log "remote: $host (linux/$arch)"
 	out=$(mktemp -d)
 	build_tests "$arch" "$out"
-	dir=/tmp/subspace-test-$$
-	extra=$(printf '%s' "$extra" | sed "s|@DIR@|$dir|g")
-	COPYFILE_DISABLE=1 tar --no-xattrs -C "$out" -czf - . | ssh -o BatchMode=yes "$host" "mkdir -p $dir && tar -xzf - -C $dir"
+	dir=$(COPYFILE_DISABLE=1 tar --no-xattrs -C "$out" -czf - . | ssh -o BatchMode=yes "$host" "$remote_unpack")
 	rm -rf "$out"
-	ssh -o BatchMode=yes "$host" "set -e; trap 'rm -rf $dir' EXIT; cd $dir/src; uname -srm
-		fail=0
-		for t in \$(find . -name pkg.test | sort); do
-			d=\$(dirname \$t)
-			if (cd \$d && ./pkg.test -test.count=1 >/tmp/subspace-test-$$.out 2>&1); then
-				echo \"  ok    \${d#./}\"
-			else
-				echo \"  FAIL  \${d#./}\"; tail -30 /tmp/subspace-test-$$.out; fail=1
-			fi
-		done
-		rm -f /tmp/subspace-test-$$.out
-		$extra
-		exit \$fail"
+	remote_dir_ok "$dir" || { echo "FAIL: $host returned an unexpected work directory: '$dir'"; exit 1; }
+	extra=$(printf '%s' "$extra" | sed "s|@DIR@|$dir|g")
+	ssh -o BatchMode=yes "$host" "$(remote_run "$dir" "$extra")"
 	note "remote $host (linux/$arch): unit tests${extra:+ + extra}"
 }
 

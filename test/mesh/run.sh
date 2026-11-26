@@ -333,9 +333,12 @@ for _ in $(seq 20); do [ "$(zcurl /allowed)" != 200 ] && break; sleep 0.5; done
 echo "ok  disabled route stops serving ($(zcurl /allowed))"
 
 log "mixed versions: the previous release (v0.5.7) next to new ones"
-# n5: v0.5.7 in the lowest tranche. The coordinator's map gives it the keys
-# and mesh addresses of the nodes above it and nothing else (finding #37):
-# no name, no address, no PQ port. So it is they that start the exchange.
+# n5: v0.5.7 in the lowest tranche. It sends no session token, so the
+# coordinator tells it of the nodes above it what v0.5.7 did, addresses
+# included (only two nodes that both send one get the bare entries of
+# finding #37): it starts the key exchange itself where it holds the lower
+# key. Without the addresses that exchange went nowhere and kept the other
+# node's from being answered, for minutes.
 SSBIN=/w/subspace-prev enroll n5 edge
 for _ in $(seq 40); do [ -n "$(ip n5)" ] && break; sleep 0.25; done
 ip5=$(ip n5)
@@ -344,8 +347,7 @@ wait_ping n2 $ip5 || fail "new n2 (cloud) can't reach v0.5.7 n5 (edge)"
 echo "ok  new n1 (core) and n2 (cloud) -> v0.5.7 n5 (edge)"
 ping_ok n5 $ip1 && fail "v0.5.7 n5 (edge) opened a connection to core"
 echo "ok  v0.5.7 n5 (edge) -/-> n1 (core)"
-# n7: v0.5.7 in the highest tranche, above new nodes that have no address
-# for it, and above the v0.5.7 node, which has none either.
+# n7: v0.5.7 in the highest tranche, above new nodes and the v0.5.7 one.
 SSBIN=/w/subspace-prev enroll n7 core
 for _ in $(seq 40); do [ -n "$(ip n7)" ] && break; sleep 0.25; done
 ip7=$(ip n7)

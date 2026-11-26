@@ -272,7 +272,7 @@ func TestUnauthenticatedInitRefused(t *testing.T) {
 	sender := newCapture(t)
 	sendTo(t, sender.conn, ep(r), init)
 	// The same Init handed straight to the handler gets no further.
-	r.handle(init, sender.addr(), false)
+	r.handle(init, sender.addr(), false, false)
 	time.Sleep(300 * time.Millisecond)
 	r.mu.Lock()
 	st := r.peers[si.WG]
@@ -339,7 +339,7 @@ func TestFragmentFloodDoesNotBlockOthers(t *testing.T) {
 	now := time.Now()
 	flood := netip.MustParseAddrPort("192.0.2.66:4000")
 	for n := 0; n < 1000; n++ {
-		m.frags.add(junkFirst(n), flood, false, now)
+		m.frags.assemble(junkFirst(n), flood, false, now)
 	}
 	if _, perSrc := m.frags.size(flood.Addr()); perSrc > maxFragsPerSrc {
 		t.Fatalf("one source holds %d reassemblies", perSrc)
@@ -349,7 +349,7 @@ func TestFragmentFloodDoesNotBlockOthers(t *testing.T) {
 	honest := netip.MustParseAddrPort("192.0.2.7:4000")
 	var got []byte
 	for _, f := range frames(msg) {
-		if out := m.frags.add(f, honest, false, now); out != nil {
+		if out := m.frags.assemble(f, honest, false, now); out != nil {
 			got = out
 		}
 	}
@@ -363,13 +363,13 @@ func TestFragmentFloodDoesNotBlockOthers(t *testing.T) {
 		if bad[frameHeader] = pqpsk.TypeInitConf; len(bad) > 0 {
 			bad[8] = 3
 		}
-		if m.frags.add(bad, honest, false, now) != nil {
+		if m.frags.assemble(bad, honest, false, now) != nil {
 			t.Fatal("wrong fragment count accepted")
 		}
 	}
 	one := junkFirst(3)
 	one[8] = 1
-	if m.frags.add(one, honest, false, now) != nil {
+	if m.frags.assemble(one, honest, false, now) != nil {
 		t.Fatal("an Init in one fragment accepted")
 	}
 	if total, _ := m.frags.size(honest.Addr()); total > maxFragsPerSrc {
@@ -388,15 +388,15 @@ func TestOneHostCannotFillReassembly(t *testing.T) {
 	msg[0] = TypeInitAuth
 	peer := netip.MustParseAddrPort("192.0.2.7:41821")
 	parts := frames(msg)
-	if m.frags.add(parts[0], peer, false, now) != nil {
+	if m.frags.assemble(parts[0], peer, false, now) != nil {
 		t.Fatal("complete after one fragment")
 	}
 	// One IPv4 host from 2000 ports, one IPv6 /64 from 2000 addresses.
 	for n := 0; n < 2000; n++ {
-		m.frags.add(junkFirst(n), netip.AddrPortFrom(netip.MustParseAddr("203.0.113.9"), uint16(1024+n)), false, now)
+		m.frags.assemble(junkFirst(n), netip.AddrPortFrom(netip.MustParseAddr("203.0.113.9"), uint16(1024+n)), false, now)
 		a := netip.MustParseAddr("2001:db8:1:2::").As16()
 		a[14], a[15] = byte(n>>8), byte(n)
-		m.frags.add(junkFirst(n), netip.AddrPortFrom(netip.AddrFrom16(a), 4000), false, now)
+		m.frags.assemble(junkFirst(n), netip.AddrPortFrom(netip.AddrFrom16(a), 4000), false, now)
 	}
 	total, v4 := m.frags.size(netip.MustParseAddr("203.0.113.9"))
 	_, v6 := m.frags.size(netip.MustParseAddr("2001:db8:1:2::"))
@@ -406,7 +406,7 @@ func TestOneHostCannotFillReassembly(t *testing.T) {
 	// The peer's message, started before the flood, still completes.
 	var got []byte
 	for _, f := range parts[1:] {
-		if out := m.frags.add(f, peer, false, now); out != nil {
+		if out := m.frags.assemble(f, peer, false, now); out != nil {
 			got = out
 		}
 	}
@@ -420,15 +420,15 @@ func TestOneHostCannotFillReassembly(t *testing.T) {
 		a[15] = byte(i)
 		return netip.AddrPortFrom(netip.AddrFrom16(a), 2)
 	}
-	if m.frags.add(parts[0], virt(1), true, now) != nil {
+	if m.frags.assemble(parts[0], virt(1), true, now) != nil {
 		t.Fatal("complete after one fragment")
 	}
 	for n := 0; n < 100; n++ {
-		m.frags.add(junkFirst(5000+n), virt(2), true, now)
+		m.frags.assemble(junkFirst(5000+n), virt(2), true, now)
 	}
 	got = nil
 	for _, f := range parts[1:] {
-		if out := m.frags.add(f, virt(1), true, now); out != nil {
+		if out := m.frags.assemble(f, virt(1), true, now); out != nil {
 			got = out
 		}
 	}
@@ -436,7 +436,7 @@ func TestOneHostCannotFillReassembly(t *testing.T) {
 		t.Fatal("one relayed peer pushed another's message out of assembly")
 	}
 	// What is left expires.
-	m.frags.add(junkFirst(9999), peer, false, now.Add(reassemblyTTL+time.Second))
+	m.frags.assemble(junkFirst(9999), peer, false, now.Add(reassemblyTTL+time.Second))
 	if total, _ := m.frags.size(peer.Addr()); total != 1 {
 		t.Fatalf("%d messages in assembly after their time", total)
 	}
@@ -451,7 +451,7 @@ func BenchmarkJunkFragment(b *testing.B) {
 		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{203, 0, byte(i >> 8), byte(i)}), 4000)
 	}
 	for i := 0; i < 2*maxFrags; i++ {
-		tab.add(junkFirst(i), from(i), false, now)
+		tab.assemble(junkFirst(i), from(i), false, now)
 	}
 	f := junkFirst(0)
 	b.ReportAllocs()
@@ -459,7 +459,7 @@ func BenchmarkJunkFragment(b *testing.B) {
 	for b.Loop() {
 		i++
 		f[3], f[4], f[5] = byte(i), byte(i>>8), byte(i>>16)
-		tab.add(f, from(i%4096), false, now)
+		tab.assemble(f, from(i%4096), false, now)
 	}
 }
 

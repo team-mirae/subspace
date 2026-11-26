@@ -70,8 +70,8 @@ func newSim(t *testing.T) *sim {
 
 // arrive takes a frame as the socket would (not through a relay).
 func (n *simNode) arrive(frame []byte, from netip.AddrPort) {
-	if msg := n.m.frags.add(frame, from, false, n.now()); msg != nil {
-		n.m.handle(msg, from, false)
+	if msg, large := n.m.frags.add(frame, from, false, n.now()); msg != nil {
+		n.m.handle(msg, from, false, large)
 	}
 }
 

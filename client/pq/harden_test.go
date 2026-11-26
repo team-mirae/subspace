@@ -47,7 +47,7 @@ func TestTrialMACBudget(t *testing.T) {
 	// One host floods: it gets its own few scans and no more.
 	flooder := netip.MustParseAddrPort("203.0.113.5:999")
 	for n := 0; n < 500; n++ {
-		r.handle(junkInit(now, n), netip.AddrPortFrom(flooder.Addr(), uint16(1000+n)), false)
+		r.handle(junkInit(now, n), netip.AddrPortFrom(flooder.Addr(), uint16(1000+n)), false, false)
 	}
 	if r.trials.allow(flooder.Addr(), now) {
 		t.Fatal("a source that sent 500 junk Inits still has scans left")
@@ -55,7 +55,7 @@ func TestTrialMACBudget(t *testing.T) {
 	// It used up only its own: an Init of the peer's from an address
 	// nobody listed (a new NAT mapping) is still found.
 	sealed := sealedInit(t, i, sr)
-	r.handle(sealed, netip.MustParseAddrPort("192.0.2.200:5555"), false)
+	r.handle(sealed, netip.MustParseAddrPort("192.0.2.200:5555"), false, false)
 	first := accepted()
 	if first == 0 {
 		t.Fatal("one flooding host kept a real Init from an unlisted address from being found")
@@ -64,14 +64,14 @@ func TestTrialMACBudget(t *testing.T) {
 	// A flood from forged addresses, each new: the budget for all sources
 	// runs out, and unlisted addresses wait.
 	for n := 0; n < 4*trialTotalBurst; n++ {
-		r.handle(junkInit(now, n), netip.AddrPortFrom(netip.AddrFrom4([4]byte{100, 64, byte(n >> 8), byte(n)}), 4000), false)
+		r.handle(junkInit(now, n), netip.AddrPortFrom(netip.AddrFrom4([4]byte{100, 64, byte(n >> 8), byte(n)}), 4000), false, false)
 	}
 	if r.trials.allow(netip.MustParseAddr("192.0.2.201"), now) {
 		t.Fatal("scans left after a flood from forged sources: nothing bounds the work")
 	}
 	// The peer at its listed address needs no scan, so it is not held up.
 	time.Sleep(time.Second + 100*time.Millisecond) // one Init per peer per second
-	r.handle(sealedInit(t, i, sr), home, false)
+	r.handle(sealedInit(t, i, sr), home, false, false)
 	if accepted() == first {
 		t.Fatal("a flood of junk Inits kept a peer at its listed address from being answered")
 	}
@@ -81,7 +81,7 @@ func TestTrialMACBudget(t *testing.T) {
 	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), Endpoints: []netip.AddrPort{virt}}})
 	time.Sleep(time.Second + 100*time.Millisecond)
 	before := accepted()
-	r.handle(sealedInit(t, i, sr), virt, true)
+	r.handle(sealedInit(t, i, sr), virt, true, false)
 	if accepted() == before {
 		t.Fatal("a flood of junk Inits kept a relayed peer from being answered")
 	}
@@ -163,7 +163,7 @@ func TestClockSkewIsReported(t *testing.T) {
 	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), Endpoints: []netip.AddrPort{from}}})
 	const line = "PQ exchange refused"
 	for range 3 {
-		r.handle(sealedInit(t, i, sr), from, false)
+		r.handle(sealedInit(t, i, sr), from, false, false)
 	}
 	if n := out.count(line); n != 1 {
 		t.Fatalf("%d lines about the peer's clock after three refused Inits, want 1:\n%s", n, out.buf.String())
@@ -179,7 +179,7 @@ func TestClockSkewIsReported(t *testing.T) {
 	}
 	// Junk with a far-off time is nobody's: no line.
 	old := junkInit(base.Add(-time.Hour), 1)
-	r.handle(old, from, false)
+	r.handle(old, from, false, false)
 	if n := out.count(line); n != 1 {
 		t.Fatalf("junk with an old time was reported as a peer's clock (%d lines)", n)
 	}
@@ -187,8 +187,8 @@ func TestClockSkewIsReported(t *testing.T) {
 	mu.Lock()
 	offset = skewLogEvery + time.Minute
 	mu.Unlock()
-	r.handle(sealedInit(t, i, sr), from, false)
-	r.handle(sealedInit(t, i, sr), from, false)
+	r.handle(sealedInit(t, i, sr), from, false, false)
+	r.handle(sealedInit(t, i, sr), from, false, false)
 	if n := out.count(line); n != 2 {
 		t.Fatalf("%d lines after an hour, want 2", n)
 	}
@@ -226,7 +226,7 @@ func TestPendingWipedWhileChecked(t *testing.T) {
 			case <-stop:
 				return
 			default:
-				a.handle(forged, nowhere, false)
+				a.handle(forged, nowhere, false, false)
 			}
 		}
 	}()
@@ -249,7 +249,7 @@ func exchangeTo(t *testing.T, i *Manager, si *pqpsk.Static, r *Manager, sr *pqps
 	i.mu.Lock()
 	key := i.initKey(sr.WG)
 	i.mu.Unlock()
-	r.handle(i.sealInit(key, init), from, false)
+	r.handle(i.sealInit(key, init), from, false, false)
 	r.mu.Lock()
 	a := r.peers[si.WG].awaiting[pend.SessionID]
 	resp := r.peers[si.WG].lastResp
@@ -290,7 +290,7 @@ func TestInitConfFindsItsPeerAmongSameSessionIDs(t *testing.T) {
 			r.peers[s.WG].awaiting = map[[8]byte]*awaitConf{sid: {c: c, at: time.Now()}}
 		}
 		r.mu.Unlock()
-		r.handle(conf, from, false)
+		r.handle(conf, from, false, false)
 		if _, n := kr.last(sa.WG); n != 1 {
 			t.Fatalf("round %d: the InitConf missed its peer among others holding the same session id", round)
 		}
@@ -324,28 +324,28 @@ func TestRetransmissionAnswersAreBounded(t *testing.T) {
 	i.mu.Unlock()
 	sealed := i.sealInit(key, init)
 	respFrames := fragCount(pqpsk.RespSize, fragPayload)
-	r.handle(sealed, from, false)
+	r.handle(sealed, from, false, false)
 	if n := sent(); n != respFrames {
 		t.Fatalf("the Init was answered with %d frames, want %d", n, respFrames)
 	}
 	// The same Init again from the same source: not answered again.
-	r.handle(sealed, from, false)
-	r.handle(sealed, from, false)
+	r.handle(sealed, from, false, false)
+	r.handle(sealed, from, false, false)
 	if n := sent(); n != 0 {
 		t.Fatalf("a second copy from the same source drew %d frames", n)
 	}
 	// A copy that came by another path is answered there, once.
-	r.handle(sealed, elsewhere, false)
+	r.handle(sealed, elsewhere, false, false)
 	if n := sent(); n != respFrames {
 		t.Fatalf("a copy from another path drew %d frames, want %d", n, respFrames)
 	}
-	r.handle(sealed, elsewhere, false)
+	r.handle(sealed, elsewhere, false, false)
 	if n := sent(); n != 0 {
 		t.Fatal("the second copy from the other path was answered again")
 	}
 	// No more than a few paths in all.
 	for n := 0; n < 3*maxCopies; n++ {
-		r.handle(sealed, netip.AddrPortFrom(elsewhere.Addr(), uint16(2000+n)), false)
+		r.handle(sealed, netip.AddrPortFrom(elsewhere.Addr(), uint16(2000+n)), false, false)
 	}
 	if n := sent(); n > (maxCopies-2)*respFrames {
 		t.Fatalf("copies from %d sources drew %d frames", 3*maxCopies, n)
@@ -360,7 +360,7 @@ func TestRetransmissionAnswersAreBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	conf := c.InitConf()
-	r.handle(conf, from, false)
+	r.handle(conf, from, false, false)
 	if n := sent(); n != 1 {
 		t.Fatalf("the InitConf drew %d frames, want the Ack", n)
 	}
@@ -371,7 +371,7 @@ func TestRetransmissionAnswersAreBounded(t *testing.T) {
 	// it claims to come from.
 	forged := bytes.Clone(conf)
 	forged[len(forged)-1] ^= 1
-	r.handle(forged, elsewhere, false)
+	r.handle(forged, elsewhere, false, false)
 	if n := sent(); n != 0 {
 		t.Fatal("an Ack was sent for an InitConf that doesn't verify")
 	}
@@ -379,7 +379,7 @@ func TestRetransmissionAnswersAreBounded(t *testing.T) {
 	// but not for ever.
 	acks := 0
 	for range 3 * maxReAcks {
-		r.handle(conf, from, false)
+		r.handle(conf, from, false, false)
 		acks += sent()
 	}
 	if acks != maxReAcks {

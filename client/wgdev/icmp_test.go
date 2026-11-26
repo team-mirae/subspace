@@ -131,6 +131,19 @@ func TestUnreachableIsAnswered(t *testing.T) {
 		quiet["an ICMPv6 error"] = v6(a6, n6, protoICMPv6, []byte{1, 0, 0, 0, 0, 0, 0, 0})
 		quiet["a neighbour solicitation"] = v6(a6, n6, protoICMPv6, []byte{135, 0, 0, 0, 0, 0, 0, 0})
 		quiet["a truncated packet"] = udpPacket(ipA, nowhere, nil)[:24]
+		// IPv6 extension headers: next header, length in 8-byte units past
+		// the first, six bytes of padding; a fragment header's offset is in
+		// its third and fourth bytes.
+		ext := func(next byte, payload ...byte) []byte { return append([]byte{next, 0, 1, 4, 0, 0, 0, 0}, payload...) }
+		fragment := func(next byte, offset uint16, payload ...byte) []byte {
+			return append([]byte{next, 0, byte(offset >> 5), byte(offset<<3) | 1, 0, 0, 0, 7}, payload...)
+		}
+		quiet["an ICMPv6 error behind a hop-by-hop header"] = v6(a6, n6, 0, ext(protoICMPv6, 1, 0, 0, 0, 0, 0, 0, 0))
+		quiet["an ICMPv6 error behind two headers"] = v6(a6, n6, 0, ext(60, ext(protoICMPv6, 3, 0, 0, 0, 0, 0, 0, 0)...))
+		quiet["a later IPv6 fragment"] = v6(a6, n6, 44, fragment(17, 185, make([]byte, 8)...))
+		quiet["an ICMPv6 error in a first fragment"] = v6(a6, n6, 44, fragment(protoICMPv6, 0, 1, 0, 0, 0, 0, 0, 0, 0))
+		quiet["an IPv6 packet that ends in its extension headers"] = v6(a6, n6, 0, []byte{17, 5, 1, 4, 0, 0, 0, 0})
+		quiet["an IPv6 packet of nothing but extension headers"] = v6(a6, n6, 0, bytes.Repeat(ext(0), 12))
 		for name, p := range quiet {
 			a.tun.in <- p
 			synctest.Wait()
@@ -138,13 +151,24 @@ func TestUnreachableIsAnswered(t *testing.T) {
 				t.Errorf("%s was answered with an ICMP error", name)
 			}
 		}
+		time.Sleep(10 * time.Second)
 		echo := udpPacket(ipA, nowhere, make([]byte, 40))
 		echo[9], echo[20] = protoICMP, 8
-		a.tun.in <- echo
-		a.tun.in <- v6(a6, n6, protoICMPv6, []byte{128, 0, 0, 0, 0, 0, 0, 0})
-		synctest.Wait()
-		if a.tun.got() == nil || a.tun.got() == nil {
-			t.Error("an echo request to a missing address got no error")
+		answered := map[string][]byte{
+			"an echo request":                             echo,
+			"an ICMPv6 echo request":                      v6(a6, n6, protoICMPv6, []byte{128, 0, 0, 0, 0, 0, 0, 0}),
+			"an ICMPv6 echo request behind a header":      v6(a6, n6, 60, ext(protoICMPv6, 128, 0, 0, 0, 0, 0, 0, 0)),
+			"a first IPv6 fragment":                       v6(a6, n6, 44, fragment(17, 0, make([]byte, 8)...)),
+			"UDP behind hop-by-hop and routing headers":   v6(a6, n6, 0, ext(43, ext(17, make([]byte, 8)...)...)),
+			"UDP behind an authentication header":         v6(a6, n6, 51, append([]byte{17, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, make([]byte, 8)...)),
+			"TCP to a missing address, as any connect is": v6(a6, n6, 6, make([]byte, 20)),
+		}
+		for name, p := range answered {
+			a.tun.in <- p
+			synctest.Wait()
+			if a.tun.got() == nil {
+				t.Errorf("%s to a missing address got no error", name)
+			}
 		}
 	})
 }

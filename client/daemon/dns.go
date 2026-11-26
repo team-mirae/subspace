@@ -70,9 +70,9 @@ func (s *session) watchDNS(ctx context.Context) {
 		case <-s.dnsHook.Changes():
 		case <-t.C:
 		}
-		s.dnsRuns.Add(1)
 		s.listenDNS()
 		s.checkDNS(time.Since(start) < time.Minute)
+		s.dnsRuns.Add(1)
 	}
 }
 
@@ -133,7 +133,8 @@ func (s *session) listenDNS() {
 func (s *session) checkDNS(settling bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.dns == nil || s.dnsKey == "" || s.dnsHook.Intact() {
+	// (Not once the session is over: close removes the hook, for good.)
+	if s.ctx.Err() != nil || s.dns == nil || s.dnsKey == "" || s.dnsHook.Intact() {
 		return
 	}
 	if settling {

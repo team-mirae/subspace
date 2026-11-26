@@ -234,6 +234,7 @@ func (d *Daemon) newSession() (*session, error) {
 	go s.maintain(s.ctx)
 	go s.pathLoop(s.ctx)
 	go s.sshLoop(s.ctx)
+	go s.watchNetwork(s.ctx)
 	l.bind(d, s)
 	return s, nil
 }

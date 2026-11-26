@@ -69,35 +69,72 @@ func main() {
 	}
 }
 
+// How long the daemon may take to answer: at once when asked for the whole
+// configuration, and up to about a minute when it holds the call until the
+// configuration changes (heldCall leaves room for that minute and for the
+// coordinator's own answer).
+const (
+	promptCall = 30 * time.Second
+	heldCall   = 100 * time.Second
+)
+
+// gateRequest is what zeropoint sends on the daemon's gate socket, and
+// gateAnswer what comes back, one JSON object each.
+//
+// known_version (v0.5.8) is the version of the configuration zeropoint
+// holds; it is left out when zeropoint wants the configuration whatever its
+// version. A daemon that knows the field may hold the call until the
+// coordinator has another version and answers {"unchanged": true} when it
+// gives up waiting. A daemon from before v0.5.8 ignores the field and
+// answers with the configuration at once, which is always a valid answer.
+type gateRequest struct {
+	Cmd          string `json:"cmd"`
+	KnownVersion uint64 `json:"known_version,omitempty"`
+}
+
+type gateAnswer struct {
+	Gate      *api.GateConfig `json:"gate"`
+	Unchanged bool            `json:"unchanged"`
+	Error     string          `json:"error"`
+}
+
 // daemonSource asks the local subspace daemon for the gate config over its
 // socket (the daemon authenticates to the coordinator with the node's
 // identity; zeropoint never holds that key).
 func daemonSource(socket string) gate.ConfigSource {
-	return func(ctx context.Context) (*api.GateConfig, error) {
+	return func(ctx context.Context, known uint64) (*api.GateConfig, error) {
 		var d net.Dialer
 		c, err := d.DialContext(ctx, "unix", socket)
 		if err != nil {
 			return nil, fmt.Errorf("subspace daemon socket %s: %w (is zeropoint's user in the zeropoint group?)", socket, err)
 		}
 		defer c.Close()
-		c.SetDeadline(time.Now().Add(30 * time.Second))
-		if err := json.NewEncoder(c).Encode(map[string]string{"cmd": "gate"}); err != nil {
+		// A held call must not outlive the process's wish to stop.
+		defer context.AfterFunc(ctx, func() { c.Close() })()
+		timeout := promptCall
+		if known != 0 {
+			timeout = heldCall
+		}
+		c.SetDeadline(time.Now().Add(timeout))
+		if err := json.NewEncoder(c).Encode(gateRequest{Cmd: "gate", KnownVersion: known}); err != nil {
 			return nil, err
 		}
-		var resp struct {
-			Gate  *api.GateConfig `json:"gate"`
-			Error string          `json:"error"`
-		}
+		var resp gateAnswer
 		if err := json.NewDecoder(bufio.NewReader(c)).Decode(&resp); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
-		if resp.Error != "" {
+		switch {
+		case resp.Error != "":
 			return nil, errors.New(resp.Error)
+		case resp.Gate != nil:
+			return resp.Gate, nil
+		case resp.Unchanged:
+			return nil, gate.ErrUnchanged
 		}
-		if resp.Gate == nil {
-			return nil, errors.New("daemon returned no gate configuration")
-		}
-		return resp.Gate, nil
+		return nil, errors.New("daemon returned no gate configuration")
 	}
 }
 
@@ -105,7 +142,7 @@ func routes(args []string) error {
 	fs := flag.NewFlagSet("routes", flag.ExitOnError)
 	socket := fs.String("socket", defaultSocket, "subspace daemon gate socket")
 	fs.Parse(args)
-	cfg, err := daemonSource(*socket)(context.Background())
+	cfg, err := daemonSource(*socket)(context.Background(), 0)
 	if err != nil {
 		return err
 	}
@@ -127,7 +164,7 @@ func serve(args []string) error {
 	acmeDir := fs.String("acme-directory", letsEncrypt, "ACME directory URL")
 	certFile := fs.String("tls-cert", "", "static certificate (e.g. a wildcard for the gate domain) instead of ACME")
 	keyFile := fs.String("tls-key", "", "static certificate key")
-	refresh := fs.Duration("refresh", 30*time.Second, "how often to fetch routes")
+	refresh := fs.Duration("refresh", 30*time.Second, "how often to fetch routes at most; a daemon that waits for changes is asked again as soon as it answers")
 	fs.Parse(args)
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))

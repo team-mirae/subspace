@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -44,6 +45,8 @@ type world struct {
 	// answer, if set, gets every upstream request first and reports whether
 	// it answered it.
 	answer func(http.ResponseWriter, *http.Request) bool
+	// fetch, if set, is the gate's configuration source instead of cfg.
+	fetch func(ctx context.Context, known uint64) (*api.GateConfig, error)
 }
 
 // newWorld is a gate with the given routes, all pointing at one upstream
@@ -106,12 +109,27 @@ func newWorld(t *testing.T, routes ...api.GateRoute) *world {
 	}
 	w.cfg = &api.GateConfig{Version: 1, LeaseExpires: w.now.Add(time.Hour), GateDomain: "zeropoint.test",
 		SignInURL: "https://hyperspace.test/zp/authorize", AssertionKey: pub, Routes: routes}
-	w.g = New(func(context.Context) (*api.GateConfig, error) { return w.cfg, nil }, slog.New(slog.NewTextHandler(w.log, nil)))
+	w.g = New(func(ctx context.Context, known uint64) (*api.GateConfig, error) {
+		if w.fetch != nil {
+			return w.fetch(ctx, known)
+		}
+		return w.snapshot(), nil
+	}, slog.New(slog.NewTextHandler(w.log, nil)))
 	w.g.now = func() time.Time { return w.now }
 	if err := w.g.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	return w
+}
+
+// snapshot is what the source hands the gate: a copy of cfg as it is now,
+// like a configuration that came over the wire. Tests change cfg and
+// refresh.
+func (w *world) snapshot() *api.GateConfig {
+	c := *w.cfg
+	c.Routes = slices.Clone(w.cfg.Routes)
+	c.RevokedSerials = slices.Clone(w.cfg.RevokedSerials)
+	return &c
 }
 
 // letGo releases the requests held in the upstream.

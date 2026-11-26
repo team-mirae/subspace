@@ -2,47 +2,85 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Publish a client release for `subspace update` (spec §8):
-#   1. build (scripts/release.sh), 2. write the manifest,
+#   1. build (scripts/release.sh), 2. write the manifest and show every
+#      platform's SHA-256, which is what gets signed,
 #   3. sign it with both KMS release keys (Ed25519 + ML-DSA-65) as the MFA-gated
 #      release role, 4. verify locally,
-#   5. upload to the coordinator over EC2 Instance Connect and publish
+#   5. upload to the coordinator over the mesh (subspace ssh) and publish
 #      (hyperspace re-verifies everything before offering it to nodes).
 #
-# Usage: scripts/publish.sh vX.Y.Z [--no-upload | --manifest-only | --signed]
-#   --no-upload      build, sign and verify; leave the release in dist/release/vX.Y.Z
-#   --manifest-only  build and write the manifest, then print how to sign it in the
-#                    console (for operators whose only MFA is a security key or passkey)
-#   --signed         don't build: verify dist/release/vX.Y.Z as signed that way, upload it
+# Usage: scripts/publish.sh vX.Y.Z [--no-upload | --manifest-only | --signed] [--instance-connect]
+#   --no-upload         build, sign and verify; leave the release in dist/release/vX.Y.Z
+#   --manifest-only     build and write the manifest, then print how to sign it in the
+#                       console (for operators whose only MFA is a security key or passkey)
+#   --signed            don't build: verify dist/release/vX.Y.Z as signed that way, upload it
+#   --instance-connect  break-glass: upload through EC2 Instance Connect instead of the mesh
+#
+# The version should be a tag: the script says so loudly when HEAD isn't the commit tagged
+# vX.Y.Z, because nothing else ties the version nodes will run to a commit.
 #
 # Who signs. The release keys let only the stack's ReleaseRole sign, and that role can only
 # be assumed with MFA (deploy/aws/hyperspace.yaml). The script picks, in this order:
 #   RELEASE_PROFILE=name   an AWS CLI profile that assumes the role with mfa_serial; the
-#                          CLI asks for the code itself and caches the session.
+#                          CLI asks for the code itself, after the hashes are shown, and
+#                          caches the session.
 #   the current session    the script assumes the role with it. This works only when the
 #                          session is MFA-authenticated; `aws login` sessions are not.
 #   the current identity   only when the stack has no ReleaseRoleArn output yet (a stack
 #                          from before the release role): it signs directly, as before.
-# The script never asks for, prints or stores a credential or an MFA code. Uploading
-# always uses the current session, which the release role can't do.
+# The script never asks for, prints or stores a credential or an MFA code.
+#
+# Who uploads. The coordinator host is a mesh node, and the upload is one `subspace ssh`
+# login to it as HYPERSPACE_SSH_USER@HYPERSPACE_NODE: it needs this machine's subspace
+# daemon to be up, a policy that lets you log in there, and your security-key touch on the
+# link the login prints. No AWS session is involved, so one that was stolen opens no shell
+# on the coordinator. --instance-connect is for when the mesh can't be used (the coordinator
+# is what is being repaired): it pushes a throwaway key with EC2 Instance Connect, as
+# OPERATOR_PROFILE if that is set (a profile for the stack's MFA-gated OperatorRole) and
+# with the current session otherwise, and sends an AlertInstanceConnect email.
 #
 # Clients built elsewhere from the interface contract join the same manifest:
-#   EXTRA_BINARIES="windows-amd64=/path/to/subspace.exe"   (space-separated <os>-<arch>=<file>
-#                          entries; no spaces in paths). Each is stored as <os>-<arch>/subspace,
-#                          the name nodes ask for. A platform this repo builds can't be replaced.
+#   EXTRA_BINARIES="windows-amd64=/path/to/subspace.exe@<sha256>"
+#                          space-separated <os>-<arch>=<file>@<sha256 in hex> entries; no
+#                          spaces in paths. The hash is the one the build that made the file
+#                          reported: the file is only added if it has it. Each is stored as
+#                          <os>-<arch>/subspace, the name nodes ask for. A platform this
+#                          repo builds can't be replaced.
 # Re-publishing a version (to add such a binary) replaces its manifest on the coordinator;
 # nodes already on that version don't install it again.
 #
 # Environment: RELEASE_PROFILE, RELEASE_ROLE_ARN (skips the stack lookup),
-# HYPERSPACE_STACK (default hyperspace), HYPERSPACE_INSTANCE, EXTRA_BINARIES.
+# HYPERSPACE_STACK (default hyperspace), EXTRA_BINARIES, HYPERSPACE_NODE (default
+# coordinator), HYPERSPACE_SSH_USER (default ec2-user); for --instance-connect also
+# HYPERSPACE_INSTANCE and OPERATOR_PROFILE.
 set -eu
 cd "$(dirname "$0")/.."
-usage="usage: scripts/publish.sh vX.Y.Z [--no-upload | --manifest-only | --signed]"
+usage="usage: scripts/publish.sh vX.Y.Z [--no-upload | --manifest-only | --signed] [--instance-connect]"
 version=${1:?$usage}
-mode=${2:-}
-case $mode in "" | --no-upload | --manifest-only | --signed) ;; *) echo "$usage" >&2; exit 2 ;; esac
+shift
+mode="" via=mesh
+for a in "$@"; do
+	case $a in
+	--no-upload | --manifest-only | --signed)
+		[ -z "$mode" ] || { echo "$usage" >&2; exit 2; }
+		mode=$a
+		;;
+	--instance-connect) via=instance-connect ;;
+	*) echo "$usage" >&2; exit 2 ;;
+	esac
+done
+# The version becomes a directory name here and part of a command run as root on the
+# coordinator: it is vX.Y.Z and nothing else.
+case $version in
+*[!v0-9.]* | "") version_ok=no ;;
+*) version_ok=$(printf '%s\n' "$version" | grep -Ecx 'v[0-9]+\.[0-9]+\.[0-9]+' || true) ;;
+esac
+[ "$version_ok" = 1 ] || { echo "publish: '$version' is not a version (vX.Y.Z)" >&2; echo "$usage" >&2; exit 2; }
 region=ap-northeast-2
 instance=${HYPERSPACE_INSTANCE:-i-02554f910b7fd4bf2}
 stack=${HYPERSPACE_STACK:-hyperspace}
+node=${HYPERSPACE_NODE:-coordinator}
+ssh_user=${HYPERSPACE_SSH_USER:-ec2-user}
 out=dist/release/$version
 
 # sign_args KEY-ALIAS ALGORITHM MANIFEST: the `aws kms sign` arguments, one per line.
@@ -95,15 +133,15 @@ one. Two ways to sign:
 EOF
 }
 
-# How to sign: profile, role (credentials in k/s/t, never exported) or direct.
+# How to sign: profile, role (credentials in k/s/t, never exported) or direct. Decided
+# before the build, so a session without MFA is found out at once; nothing is asked of the
+# operator and nothing is signed until the hashes have been shown (confirm_signer, sign).
 signer=direct k="" s="" t=""
 pick_signer() {
 	if [ -n "${RELEASE_PROFILE:-}" ]; then
 		signer=profile
-		# Ask for the MFA code now instead of after the build.
-		who=$(aws sts get-caller-identity --profile "$RELEASE_PROFILE" --query Arn --output text) ||
-			{ echo "publish: no credentials from RELEASE_PROFILE=$RELEASE_PROFILE" >&2; exit 1; }
-		echo "signing as $who"
+		aws configure get role_arn --profile "$RELEASE_PROFILE" >/dev/null 2>&1 ||
+			{ echo "publish: RELEASE_PROFILE=$RELEASE_PROFILE is not an AWS CLI profile with a role_arn; nothing was built or signed" >&2; exit 1; }
 		return
 	fi
 	find_role
@@ -118,13 +156,25 @@ pick_signer() {
 		rm -f "$errf"
 		set -- $creds
 		k=$1 s=$2 t=$3 signer=role
-		echo "signing as $role_arn"
 		return
 	fi
 	err=$(tr '\n' ' ' <"$errf")
 	rm -f "$errf"
 	mfa_help "$err"
 	exit 1
+}
+
+# confirm_signer says who is about to sign what was just shown. With a profile this is
+# where the AWS CLI asks for the MFA code: entering it is the operator's go-ahead.
+confirm_signer() {
+	case $signer in
+	profile)
+		who=$(aws sts get-caller-identity --profile "$RELEASE_PROFILE" --query Arn --output text) ||
+			{ echo "publish: no credentials from RELEASE_PROFILE=$RELEASE_PROFILE; nothing was signed" >&2; exit 1; }
+		echo "signing as $who"
+		;;
+	role) echo "signing as $role_arn" ;;
+	esac
 }
 
 sign() { # key-alias algorithm out
@@ -141,12 +191,103 @@ sign() { # key-alias algorithm out
 	printf %s "$sig" | base64 -d >"$f"
 }
 
+# check_tag warns when what is being built isn't the commit tagged $version. Only a
+# warning: a first release of a version is often built before its tag is pushed. But a
+# version is all a node knows about what it runs, so the operator should know too.
+check_tag() {
+	head=$(git rev-parse HEAD)
+	tagged=$(git rev-parse -q --verify "refs/tags/$version^{commit}" 2>/dev/null || true)
+	[ "$tagged" != "$head" ] || return 0
+	if [ -n "$tagged" ]; then
+		tagline="tag $version is at $(git rev-parse --short "$tagged"), another commit"
+		advice="To publish what the tag names, check it out first: git checkout $version"
+	else
+		tagline="there is no tag $version"
+		advice="Tag this commit first: git tag $version && git push origin $version"
+	fi
+	cat >&2 <<EOF
+
+publish: ########################################################################
+publish: WARNING: HEAD is not the tag being published.
+publish:   publishing as   $version
+publish:   building        $(git rev-parse --short HEAD)  ($(git describe --tags --always --dirty 2>/dev/null || echo "no description"))
+publish:   but             $tagline
+publish: Nodes will run this commit under the name $version, and nothing ties the
+publish: name to it. $advice
+publish: ########################################################################
+
+EOF
+}
+
+# remote_script prints what runs on the coordinator, as $ssh_user, with the release
+# tarball on its standard input. The tarball is never written to a shared directory: it is
+# unpacked, as the hyperspace user, straight into a directory that mktemp -d makes under
+# hyperspace's own incoming directory, and that goes away again whatever happens.
+remote_script() {
+	cat <<EOF
+set -eu
+incoming=/var/lib/hyperspace/incoming
+sudo install -d -o hyperspace -g hyperspace -m 0750 "\$incoming"
+dir=\$(sudo -u hyperspace mktemp -d "\$incoming/publish.XXXXXXXX")
+case \$dir in "\$incoming"/publish.????????) ;; *) echo "publish: unexpected staging directory '\$dir'" >&2; exit 1 ;; esac
+trap 'sudo rm -rf "\$dir"' EXIT
+sudo -u hyperspace tar -xzf - -C "\$dir"
+sudo hyperspace release publish "\$dir/$version"
+sudo hyperspace release list
+EOF
+}
+
+upload_mesh() {
+	echo "uploading to $ssh_user@$node over the mesh; approve the login with your security key when subspace asks"
+	subspace ssh "$ssh_user@$node" -- "$(remote_script)" <"$work/release.tgz"
+}
+
+# upload_instance_connect is the break-glass path. The host key of a host reached this way
+# can't be known in advance, so the first one seen through the tunnel is accepted; the
+# tunnel itself ends at the instance AWS was asked for.
+upload_instance_connect() {
+	as="with the current AWS session, which carries no MFA"
+	[ -z "${OPERATOR_PROFILE:-}" ] || as="as profile $OPERATOR_PROFILE"
+	cat >&2 <<EOF
+publish: BREAK-GLASS: uploading through EC2 Instance Connect, not over the mesh
+publish: ($as; this sends an AlertInstanceConnect email).
+EOF
+	ssh-keygen -q -t ed25519 -N '' -f "$work/k"
+	aws ${OPERATOR_PROFILE:+--profile "$OPERATOR_PROFILE"} ec2-instance-connect send-ssh-public-key --region "$region" \
+		--instance-id "$instance" --instance-os-user "$ssh_user" --ssh-public-key "file://$work/k.pub" --output text >/dev/null
+	proxy="aws ${OPERATOR_PROFILE:+--profile $OPERATOR_PROFILE} ec2-instance-connect open-tunnel --region $region --instance-id $instance"
+	ssh -i "$work/k" -o IdentitiesOnly=yes -o UserKnownHostsFile="$work/kh" -o StrictHostKeyChecking=accept-new \
+		-o ProxyCommand="$proxy" "$ssh_user@$instance" "$(remote_script)" <"$work/release.tgz"
+}
+
+# Whatever can't work is said before the build, not after it.
+case $mode in
+"" | --signed)
+	if [ "$via" = mesh ]; then
+		command -v subspace >/dev/null || {
+			cat >&2 <<EOF
+publish: the upload goes over the mesh and needs the subspace CLI on this machine
+publish: (subspace ssh $ssh_user@$node). Without it: --no-upload stops after signing and
+publish: leaves the release in $out; --instance-connect is the break-glass path.
+EOF
+			exit 1
+		}
+	else
+		# These two end up in a command line that ssh hands to a shell.
+		case $instance in i-*[!0-9a-f]* | i- | [!i]* | i[!-]* | "") echo "publish: HYPERSPACE_INSTANCE '$instance' is not an instance id" >&2; exit 2 ;; esac
+		case ${OPERATOR_PROFILE:-x} in *[!A-Za-z0-9_.-]*) echo "publish: OPERATOR_PROFILE may hold letters, digits, '_', '.' and '-' only" >&2; exit 2 ;; esac
+	fi
+	;;
+esac
+
 if [ "$mode" = --signed ]; then
 	for f in manifest.json manifest.sig.ed25519 manifest.sig.mldsa65; do
 		[ -s "$out/$f" ] || { echo "publish: $out/$f is missing; run --manifest-only first and sign the manifest" >&2; exit 1; }
 	done
 else
-	[ -z "$(git status --porcelain -- core client server)" ] || { echo "uncommitted changes in core/client/server; commit first"; exit 1; }
+	[ -z "$(git status --porcelain -- core client server go.mod scripts/release.sh scripts/releasetool)" ] ||
+		{ echo "uncommitted changes in what the release is built from (core, client, server, go.mod, the release scripts); commit first"; exit 1; }
+	check_tag
 	[ "$mode" = --manifest-only ] || pick_signer
 
 	scripts/release.sh "$version" >/dev/null
@@ -157,20 +298,19 @@ else
 		mkdir -p "$out/$plat" && cp "$d/subspace" "$out/$plat/subspace"
 	done
 	for e in ${EXTRA_BINARIES:-}; do
-		plat=${e%%=*} src=${e#*=}
-		case $plat in
-		*[!a-z0-9-]* | -* | *- | *-*-*) plat="" ;;
-		*-*) ;;
-		*) plat="" ;;
-		esac
-		[ -n "$plat" ] && [ "$src" != "$e" ] || { echo "publish: EXTRA_BINARIES entry '$e' is not <os>-<arch>=<file>" >&2; exit 2; }
-		[ -f "$src" ] || { echo "publish: $src: no such file" >&2; exit 1; }
-		[ ! -e "$out/$plat" ] || { echo "publish: $plat is built from this repository; not replacing it with $src" >&2; exit 1; }
-		mkdir -p "$out/$plat" && cp "$src" "$out/$plat/subspace"
-		echo "added $plat from $src"
+		go run ./scripts/releasetool add "$out" "$e" || {
+			echo "publish: EXTRA_BINARIES entries are <os>-<arch>=<file>@<sha256>; the hash is the one the file's own build reported" >&2
+			exit 1
+		}
 	done
 	go run ./scripts/releasetool manifest "$version" "$out"
 fi
+
+# What is about to be signed (or, with --signed, was signed in the console): every
+# platform's hash, checked against the files, before any signature is asked for.
+echo
+go run ./scripts/releasetool show "$out"
+echo
 
 if [ "$mode" = --manifest-only ]; then
 	find_role
@@ -182,7 +322,7 @@ if [ "$mode" = --manifest-only ]; then
 	cat <<EOF
 manifest written: $out/manifest.json
 
-Sign it in the console as the release role:
+Sign it in the console as the release role, if the hashes above are the ones you expect:
   1. Sign in with your security key (a fresh sign-in: the role refuses an old one), then
      switch role: $where
   2. Open CloudShell in $region, upload manifest.json (Actions > Upload file), and run:
@@ -197,6 +337,7 @@ EOF
 fi
 
 if [ "$mode" != --signed ]; then
+	confirm_signer
 	sign subspace-release-ed25519 ED25519_SHA_512 manifest.sig.ed25519
 	sign subspace-release-mldsa65 ML_DSA_SHAKE_256 manifest.sig.mldsa65
 fi
@@ -205,19 +346,8 @@ go run ./scripts/releasetool verify "$out"
 [ "$mode" = --no-upload ] && { echo "signed release in $out (not uploaded)"; exit 0; }
 
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-ssh-keygen -q -t ed25519 -N '' -f "$work/k"
 COPYFILE_DISABLE=1 tar --no-xattrs -C dist/release -czf "$work/release.tgz" "$version"
-aws ec2-instance-connect send-ssh-public-key --region $region --instance-id "$instance" \
-	--instance-os-user ec2-user --ssh-public-key "file://$work/k.pub" --output text >/dev/null
-proxy="aws ec2-instance-connect open-tunnel --region $region --instance-id $instance"
-opts="-i $work/k -o IdentitiesOnly=yes -o UserKnownHostsFile=$work/kh -o StrictHostKeyChecking=accept-new"
-scp $opts -o ProxyCommand="$proxy" "$work/release.tgz" ec2-user@"$instance":/tmp/subspace-release.tgz
-ssh $opts -o ProxyCommand="$proxy" ec2-user@"$instance" "set -e
-sudo install -d -o hyperspace -g hyperspace -m 0750 /var/lib/hyperspace/incoming
-sudo rm -rf /var/lib/hyperspace/incoming/$version
-sudo tar -xzf /tmp/subspace-release.tgz -C /var/lib/hyperspace/incoming
-sudo chown -R hyperspace:hyperspace /var/lib/hyperspace/incoming/$version
-rm -f /tmp/subspace-release.tgz
-sudo hyperspace release publish /var/lib/hyperspace/incoming/$version
-sudo rm -rf /var/lib/hyperspace/incoming/$version
-sudo hyperspace release list"
+case $via in
+mesh) upload_mesh ;;
+*) upload_instance_connect ;;
+esac

@@ -16,9 +16,18 @@ Metadata:
       open a shell on the coordinator controls every tranche. The template therefore makes
       every path to the instance, the KEK and the backups MFA-gated and alerting.
     must:
-      - The instance must not be enrolled as a mesh node or host other workloads.
+      - The instance hosts nothing but the coordinator. It is a mesh node of a tranche of its
+        own only so that operators reach it with subspace ssh (a security-key touch per login);
+        it is never an edge box, a relay or a zeropoint host.
       - Only 443 and 80 may be open to the internet; SSH only from the Instance Connect Endpoint.
       - The instance role must stay write-only to the backup prefix (no read of backups or the KEK).
+    updating: >-
+      The coordinator's only disk dies with its instance, so an update must never replace
+      Instance: no change to LaunchTemplate (user data, block devices, metadata options),
+      ImageId, SubnetId or anything else CloudFormation can only apply to a new instance.
+      Everything below that was added after the first deployment says how it updates. What
+      needs a new instance (masking the SSM agent at first boot, a retained data volume, a
+      pinned AMI) is in docs/deploy-aws.md under "At the next rebuild".
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label: { default: Network }
@@ -26,7 +35,7 @@ Metadata:
       - Label: { default: Instance }
         Parameters: [InstanceType, ImageId]
       - Label: { default: Access and alerts }
-        Parameters: [OperatorPrincipalArn, ReleaseMfaMaxAge, AlertEmail, EipAllocationId]
+        Parameters: [OperatorPrincipalArn, AccessMfaMaxAge, ReleaseMfaMaxAge, AlertEmail, EipAllocationId]
 
 Conditions:
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
@@ -51,6 +60,16 @@ Parameters:
     Type: String
     AllowedPattern: "^arn:aws:iam::[0-9]{12}:(user|role)/.+$"
     Description: IAM user or role allowed to assume the operator, restore and release roles (with MFA).
+  AccessMfaMaxAge:
+    Type: Number
+    Default: 3600
+    MinValue: 300
+    MaxValue: 43200
+    Description: >-
+      How old (in seconds) the MFA sign-in may be when the operator or the restore role is
+      assumed. A code passed to AssumeRole itself always counts as fresh. An MFA session lasts
+      12 to 36 hours; without this bound a copy of it reaches the coordinator's shell, the KEK
+      and the backups for all that time.
   ReleaseMfaMaxAge:
     Type: Number
     Default: 3600
@@ -94,11 +113,25 @@ Resources:
       VersioningConfiguration: { Status: Enabled }
       OwnershipControls:
         Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      # Every backup has a key of its own, so nothing here was ever "an old version": the
+      # bucket only grew. A backup now expires a year after it was written (it becomes a
+      # noncurrent version, and is gone for good 90 days later), and the parts of an upload
+      # that never completed are dropped after a week instead of being billed for ever.
+      # Updates in place (lifecycle is a bucket setting). It applies to what is already
+      # there: backups older than a year start expiring within a day or two of the update.
+      # The update itself sends one AlertBucketChange email (PutBucketLifecycle).
       LifecycleConfiguration:
         Rules:
           - Id: expire-old-versions
             Status: Enabled
             NoncurrentVersionExpiration: { NoncurrentDays: 90 }
+          - Id: expire-old-backups
+            Status: Enabled
+            Prefix: backups/
+            ExpirationInDays: 365
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 }
 
   BackupBucketPolicy:
     Type: AWS::S3::BucketPolicy
@@ -120,6 +153,18 @@ Resources:
             Principal: "*"
             Action: "s3:GetObject*"
             Resource: !Sub "${BackupBucket.Arn}/*"
+            Condition:
+              ArnNotEquals: { "aws:PrincipalArn": !GetAtt RestoreRole.Arn }
+          # Versioning keeps a deleted or overwritten backup as an old version; deleting the
+          # version is what destroys it. Nobody but the restore role may, whatever their IAM
+          # policy says (and the restore role's own policy doesn't allow it either, so today
+          # that is nobody: add the permission there for a deliberate clean-up). The lifecycle
+          # rules above are S3's own doing and are not affected. Updates in place.
+          - Sid: OnlyRestoreRoleDeletesBackupVersions
+            Effect: Deny
+            Principal: "*"
+            Action: s3:DeleteObjectVersion
+            Resource: !Sub "${BackupBucket.Arn}/backups/*"
             Condition:
               ArnNotEquals: { "aws:PrincipalArn": !GetAtt RestoreRole.Arn }
 
@@ -400,7 +445,9 @@ Resources:
     Type: AWS::EC2::Instance
     Metadata:
       com.aws.cloudformation.Context:
-        why: The dedicated coordinator (spec 3d). Never a mesh node, edge box or zeropoint host.
+        why: >-
+          The dedicated coordinator (spec 3d). Never an edge box, a relay or a zeropoint host;
+          a mesh node of its own tranche only for subspace ssh.
     Properties:
       ImageId: !Ref ImageId
       InstanceType: !Ref InstanceType
@@ -410,6 +457,20 @@ Resources:
       LaunchTemplate:
         LaunchTemplateId: !Ref LaunchTemplate
         Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      # Termination protection: one TerminateInstances call (a mistyped instance id, a
+      # clean-up script) was all it took to delete the coordinator's only disk. Now the call
+      # fails until someone turns the protection off, which AlertInstanceTamper reports
+      # (ModifyInstanceAttribute). It also turns a stack update that would replace the
+      # instance from a silent loss into a failed clean-up: CloudFormation still builds the
+      # new instance and moves the address to it, but can't delete the old one, so its disk
+      # is still there. Updates in place (an instance attribute, no restart). To replace or
+      # delete the instance on purpose, set this to false in an update of its own first.
+      #
+      # Needs care once: the update that brings this property can't protect from itself. If
+      # that same update replaced the instance (ImageId is the "latest" alias), the old one,
+      # which never got the attribute, would be deleted. Turn the protection on by hand
+      # before that update and pin the image: docs/deploy-aws.md, "Updating the stack later".
+      DisableApiTermination: true
       Tags:
         - { Key: Name, Value: !Sub "${AWS::StackName}-hyperspace" }
 
@@ -427,9 +488,14 @@ Resources:
     Type: AWS::IAM::Role
     Metadata:
       com.aws.cloudformation.Context:
-        why: The only way to a shell on the coordinator (spec 3d "Instance Connect").
+        why: >-
+          The break-glass way to a shell on the coordinator (spec 3d "Instance Connect"), for
+          when the mesh can't be used; day to day it is subspace ssh with a key touch. Nothing
+          in this stack stops another principal of the account that has
+          ec2-instance-connect permissions of its own from doing the same without MFA: keep
+          such permissions out of every other policy (AlertInstanceConnect reports each use).
         must:
-          - Assumable only with MFA by OperatorPrincipalArn.
+          - Assumable only with recent MFA by OperatorPrincipalArn.
     Properties:
       MaxSessionDuration: 3600
       AssumeRolePolicyDocument:
@@ -438,7 +504,11 @@ Resources:
           - Effect: Allow
             Principal: { AWS: !Ref OperatorPrincipalArn }
             Action: sts:AssumeRole
-            Condition: { Bool: { "aws:MultiFactorAuthPresent": "true" } }
+            # The same form as ReleaseRole below: MFA, and not older than AccessMfaMaxAge.
+            # Updates in place (a trust policy); sessions already assumed run out their hour.
+            Condition:
+              Bool: { "aws:MultiFactorAuthPresent": "true" }
+              NumericLessThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
       Policies:
         - PolicyName: instance-connect-to-coordinator
           PolicyDocument:
@@ -462,7 +532,7 @@ Resources:
       com.aws.cloudformation.Context:
         why: Provisioning and disaster recovery - the only reader of the KEK and the backups.
         must:
-          - Assumable only with MFA; the instance role must never get these permissions.
+          - Assumable only with recent MFA; the instance role must never get these permissions.
     Properties:
       MaxSessionDuration: 3600
       AssumeRolePolicyDocument:
@@ -471,7 +541,11 @@ Resources:
           - Effect: Allow
             Principal: { AWS: !Ref OperatorPrincipalArn }
             Action: sts:AssumeRole
-            Condition: { Bool: { "aws:MultiFactorAuthPresent": "true" } }
+            # As for OperatorRole. During a recovery this means signing in with MFA again if
+            # the session is older than AccessMfaMaxAge. Updates in place.
+            Condition:
+              Bool: { "aws:MultiFactorAuthPresent": "true" }
+              NumericLessThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
       Policies:
         - PolicyName: kek-and-backups
           PolicyDocument:
@@ -530,6 +604,19 @@ Resources:
       VersioningConfiguration: { Status: Enabled }
       OwnershipControls:
         Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      # Trail logs were kept for ever. They now expire after 400 days (a year of history
+      # and a month to notice), old versions 30 days after that. Updates in place; logs
+      # older than 400 days start expiring within a day or two of the update, and the update
+      # sends one AlertBucketChange email.
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-logs
+            Status: Enabled
+            ExpirationInDays: 400
+            NoncurrentVersionExpiration: { NoncurrentDays: 30 }
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 }
 
   TrailBucketPolicy:
     Type: AWS::S3::BucketPolicy
@@ -592,7 +679,9 @@ Resources:
           key, so a topic encrypted with it drops every alert (the rules only show
           FailedInvocations). The messages are CloudTrail summaries that leave by plain email
           anyway. If at-rest encryption is wanted, use a customer managed key whose policy
-          lets events.amazonaws.com call kms:GenerateDataKey* and kms:Decrypt.
+          lets events.amazonaws.com call kms:GenerateDataKey* and kms:Decrypt, and
+          cloudwatch.amazonaws.com too: the alarms publish here as well, and can't use the
+          AWS managed key either.
     Properties:
       DisplayName: hyperspace security alerts
 
@@ -618,12 +707,107 @@ Resources:
             Resource: !Ref AlertTopic
             Condition:
               StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+          # CloudWatch alarms of this account and region (the ones below, and the relay
+          # stack's when it is given this topic). Without this statement an alarm's action
+          # fails and the alarm only changes colour in the console. Updates in place.
+          - Sid: CloudWatchAlarmsPublish
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*" }
           - Sid: DenyInsecureTransport
             Effect: Deny
             Principal: "*"
             Action: sns:Publish
             Resource: !Ref AlertTopic
             Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  # Where an alert goes that EventBridge could not hand to the topic: every rule target
+  # below names this queue as its dead-letter queue. Two things end up here. An event whose
+  # rewritten text came out broken (the targets insert fields such as the caller's ARN
+  # unescaped, and an IAM path may hold a quote or a backslash): without the queue that
+  # alert was simply lost, by the very caller it was about. And any event from a time when
+  # the topic refused or was gone. The queue holds the original event for 14 days;
+  # AlertUndelivered says that something is in it.
+  #
+  # New resources: creating them changes nothing that exists. Adding DeadLetterConfig to
+  # the rules updates each rule in place (and sends one AlertRuleTamper email per rule).
+  # Untested against the account: whether a broken rewrite really arrives here (the
+  # documented error code is INVALID_JSON) has to be tried once, see docs/deploy-aws.md.
+  AlertDeadLetters:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  AlertDeadLettersPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref AlertDeadLetters]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # The alert rules are told from others by their generated names, which start with
+          # the stack's name and "-Alert" (AlertRuleTamper relies on the same). A rule with a
+          # Name of its own, a logical id that doesn't start with Alert, or a stack name so
+          # long that CloudFormation shortens it in the rule names would not be let in, and
+          # EventBridge says so only in the rule's InvocationsFailedToBeSentToDlq metric.
+          - Sid: AlertRulesDeadLetters
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt AlertDeadLetters.Arn
+            Condition:
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${AWS::StackName}-Alert*" }
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "sqs:*"
+            Resource: !GetAtt AlertDeadLetters.Arn
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  AlertUndelivered:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        hyperspace - an alert could not be delivered and is waiting in the dead-letter queue.
+        Read it (aws sqs receive-message --queue-url <AlertDeadLettersUrl output>
+        --message-attribute-names All): the body is the event, ERROR_CODE says why it was not
+        delivered. Then purge the queue, or this alarm stays on and says nothing new.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt AlertDeadLetters.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  # Unlimited CPU credits mean the coordinator is never throttled, and that sustained load
+  # is billed: surplus credits beyond what the instance earns in a day are charged. This is
+  # the metric that says the charging has started (a new resource; nothing existing changes).
+  SurplusCreditsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        hyperspace - the coordinator is being charged for surplus CPU credits: it has run
+        above its baseline for long enough to use up a day's worth. Find what is busy
+        (a flood of node or page requests, a stuck job) before it adds up.
+      Namespace: AWS/EC2
+      MetricName: CPUSurplusCreditsCharged
+      Dimensions: [{ Name: InstanceId, Value: !Ref Instance }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
 
   # Every rule below matches "AWS API Call via CloudTrail" events and publishes to AlertTopic.
   #
@@ -642,8 +826,14 @@ Resources:
   # Each target rewrites the event into a few readable lines (InputTransformer): what was
   # called, on what, by whom, MFA or not, from where, when, the error code. Only structured
   # fields are used: EventBridge doesn't escape what it inserts, so free text (errorMessage,
-  # userAgent) could break the message, and a broken message is an alert that never
-  # arrives. The full record is in CloudTrail under the event id. Missing fields stay empty.
+  # userAgent) could break the message. A structured field can too (an IAM path may hold a
+  # quote), so every target has a dead-letter queue: an event that couldn't be delivered,
+  # for that or any other reason, waits there and sets off AlertUndelivered. Delivery is
+  # retried for an hour at most before that. The full record is in CloudTrail under the
+  # event id. Missing fields stay empty; a list is inserted without its quotes.
+  #
+  # Everything that changes in these rules updates in place (a pattern, a description, a
+  # target), and each rule that changes sends one AlertRuleTamper email during the update.
   AlertInstanceConnect:
     Type: AWS::Events::Rule
     Properties:
@@ -657,6 +847,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceId, b: $.detail.requestParameters.instanceOSUser }
             InputTemplate: |
@@ -674,46 +866,44 @@ Resources:
   AlertKekRead:
     Type: AWS::Events::Rule
     Properties:
-      Description: hyperspace - the KEK secret was read, changed, replicated, or its resource policy changed
+      Description: hyperspace - the KEK secret was read, changed, replicated, or its resource policy changed, or secrets were read in a batch
       State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
       EventPattern:
         source: [aws.secretsmanager]
         detail-type: [AWS API Call via CloudTrail]
         detail:
           eventSource: [secretsmanager.amazonaws.com]
-          eventName:
-            - GetSecretValue
-            - PutSecretValue
-            - UpdateSecret
-            - UpdateSecretVersionStage
-            - DeleteSecret
-            - RestoreSecret
-            - PutResourcePolicy
-            - DeleteResourcePolicy
-            - ReplicateSecretToRegions
           # secretId is whatever the caller passed: the name, the ARN or a partial ARN. The
           # name is the ARN's last field without its random suffix, so both prefixes below
           # are built from that field's first word ("KekSecret" for a generated name). Writes
           # also carry the ARN in the response (CloudTrail spells the field either way).
+          # BatchGetSecretValue names its secrets in a list or by a filter, so there is no
+          # one place to look: every call of it is reported, whatever it asked for.
           $or:
-            - requestParameters:
+            - eventName: [BatchGetSecretValue]
+            - eventName: [GetSecretValue, PutSecretValue, UpdateSecret, UpdateSecretVersionStage, DeleteSecret, RestoreSecret, PutResourcePolicy, DeleteResourcePolicy, ReplicateSecretToRegions]
+              requestParameters:
                 secretId:
                   - !Ref KekSecret
                   - prefix: !Join ["", [!Select [0, !Split ["-", !Select [6, !Split [":", !Ref KekSecret]]]], "-"]]
                   - prefix: !Sub
                       - "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Word}-"
                       - Word: !Select [0, !Split ["-", !Select [6, !Split [":", !Ref KekSecret]]]]
-            - responseElements:
+            - eventName: [GetSecretValue, PutSecretValue, UpdateSecret, UpdateSecretVersionStage, DeleteSecret, RestoreSecret, PutResourcePolicy, DeleteResourcePolicy, ReplicateSecretToRegions]
+              responseElements:
                 arn: [!Ref KekSecret]
-            - responseElements:
+            - eventName: [GetSecretValue, PutSecretValue, UpdateSecret, UpdateSecretVersionStage, DeleteSecret, RestoreSecret, PutResourcePolicy, DeleteResourcePolicy, ReplicateSecretToRegions]
+              responseElements:
                 aRN: [!Ref KekSecret]
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.secretId }
             InputTemplate: |
-              "hyperspace alert: the KEK secret was read or changed"
+              "hyperspace alert: the KEK secret was read or changed (a BatchGetSecretValue names no single secret: check what it read)"
               "What:  <name> (<src>)"
               "On:    secret <a>"
               "Who:   <who>"
@@ -726,25 +916,79 @@ Resources:
 
   AlertBackupRead:
     Type: AWS::Events::Rule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          A backup can be read without GetObject: copied to another bucket (CopyObject,
+          UploadPartCopy) or queried (SelectObjectContent). All need s3:GetObject, which the
+          bucket policy denies to everyone but the restore role, so for anyone else this
+          reports the attempt. A copy is logged with the destination as its bucket and the
+          backup as one of its resources, hence the second branch. From the documentation,
+          not tried on the account: test it with a copy that the policy refuses.
     Properties:
-      Description: hyperspace - a backup object was read
+      Description: hyperspace - a backup object was read, copied or queried
       State: ENABLED
       EventPattern:
         source: [aws.s3]
         detail-type: [AWS API Call via CloudTrail]
         detail:
-          eventName: [GetObject]
+          eventName: [GetObject, CopyObject, UploadPartCopy, SelectObjectContent]
+          $or:
+            - requestParameters:
+                bucketName: [!Ref BackupBucket]
+            - resources:
+                ARN: [{ prefix: !Sub "${BackupBucket.Arn}/" }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.bucketName, b: $.detail.requestParameters.key, c: $.detail.requestParameters.x-amz-copy-source }
+            InputTemplate: |
+              "hyperspace alert: a coordinator backup was read, copied or queried"
+              "What:  <name> (<src>)"
+              "On:    s3://<a>/<b> (for a copy this is where it went, from <c>)"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  AlertBackupDelete:
+    Type: AWS::Events::Rule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          Deleting a backup leaves a delete marker and the backup as an old version, which
+          the lifecycle then removes for good after 90 days; deleting a version removes it at
+          once (the bucket policy denies that). Either way someone is removing restore
+          points. The lifecycle's own expirations are not API calls and don't show up here. A
+          new rule: creating it changes nothing that exists. Test it by deleting a test object
+          under backups/.
+    Properties:
+      Description: hyperspace - a backup object or one of its versions was deleted
+      State: ENABLED
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName: [DeleteObject, DeleteObjects]
           requestParameters:
             bucketName: [!Ref BackupBucket]
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
-            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.bucketName, b: $.detail.requestParameters.key }
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.bucketName, b: $.detail.requestParameters.key, c: $.detail.requestParameters.versionId }
             InputTemplate: |
-              "hyperspace alert: a coordinator backup was read"
+              "hyperspace alert: a coordinator backup was deleted"
               "What:  <name> (<src>)"
-              "On:    s3://<a>/<b>"
+              "On:    s3://<a>/<b> version <c> (no version: a delete marker; the backup is gone for good in 90 days)"
               "Who:   <who>"
               "MFA:   <mfa> (empty: no MFA)"
               "Via:   <via> from <ip>"
@@ -772,12 +1016,15 @@ Resources:
             - PutBucketReplication
             - PutBucketVersioning
             - PutBucketLifecycle
+            - DeleteBucketLifecycle
             - DeleteBucket
           requestParameters:
             bucketName: [!Ref BackupBucket, !Ref TrailBucket]
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.bucketName }
             InputTemplate: |
@@ -820,6 +1067,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.keyId }
             InputTemplate: |
@@ -845,9 +1094,12 @@ Resources:
           the Elastic IP is here too: whoever holds control_host's address can get a public
           certificate for it. Unfiltered: several of these name a volume, an address or an
           association, not the instance, so the rule covers every instance in this region.
-          Narrow it if that proves noisy.
+          Narrow it if that proves noisy. Stopping or terminating an instance is here as
+          well: terminating the coordinator deletes its only disk (the call is refused while
+          termination protection is on, and the refusal is reported too), and a stopped
+          coordinator, relay or gate is an outage someone caused.
     Properties:
-      Description: hyperspace - an instance's disk was copied, or its attributes, metadata options, instance profile, serial console or Elastic IP changed (check whether it is the coordinator)
+      Description: hyperspace - an instance was stopped or terminated, its disk was copied, or its attributes, metadata options, instance profile, serial console or Elastic IP changed (check whether it is the coordinator)
       State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
       EventPattern:
         source: [aws.ec2]
@@ -868,15 +1120,19 @@ Resources:
             - EnableSerialConsoleAccess
             - AssociateAddress
             - DisassociateAddress
+            - TerminateInstances
+            - StopInstances
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
-            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceId, b: $.detail.requestParameters.volumeId, c: $.detail.requestParameters.allocationId }
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceId, b: $.detail.requestParameters.volumeId, c: $.detail.requestParameters.allocationId, d: $.detail.requestParameters.instancesSet.items }
             InputTemplate: |
-              "hyperspace alert: an instance's disk, attributes, profile, serial console or address was changed (is it the coordinator?)"
+              "hyperspace alert: an instance was stopped or terminated, or its disk, attributes, profile, serial console or address was changed (is it the coordinator?)"
               "What:  <name> (<src>)"
-              "On:    instance <a> volume <b> address <c>"
+              "On:    instance <a> <d> volume <b> address <c>"
               "Who:   <who>"
               "MFA:   <mfa> (empty: no MFA)"
               "Via:   <via> from <ip>"
@@ -891,38 +1147,49 @@ Resources:
       com.aws.cloudformation.Context:
         why: >-
           Systems Manager runs commands as root (spec 3d). This rule only reports it; it
-          blocks nothing. Commands and sessions that name another instance are left out;
-          anything that picks its targets another way (tags, resource groups, automation,
-          associations) is reported because it may include the coordinator.
+          blocks nothing. It used to report commands and sessions on the coordinator's
+          instance id only. The relay and the gate host are root on a mesh node too, and a
+          rebuilt coordinator has another id, so every instance in the region is covered
+          now, by every way of getting a command onto one: directly, through an automation
+          or a change request, an association, or a maintenance window task. Changing a
+          service setting is here because that is how Default Host Management, which gives
+          every instance in the region an agent that answers, is switched on. Expect an email
+          for routine use on other hosts; that is the price of not missing one on these.
+          The agent is masked on the coordinator and the gate host (docs/deploy-aws.md).
     Properties:
-      Description: hyperspace - Systems Manager ran a command or opened a session on the coordinator, or started an automation or association
+      Description: hyperspace - Systems Manager ran a command or opened a session on an instance, started an automation, change request, association or maintenance window task, or a service setting changed
       State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
       EventPattern:
         source: [aws.ssm]
         detail-type: [AWS API Call via CloudTrail]
         detail:
           eventSource: [ssm.amazonaws.com]
-          $or:
-            - eventName: [SendCommand]
-              requestParameters:
-                instanceIds: [!Ref Instance]
-            - eventName: [SendCommand]
-              requestParameters:
-                targets:
-                  key: [{ exists: true }]
-            - eventName: [StartSession]
-              requestParameters:
-                target: [!Ref Instance]
-            - eventName: [ResumeSession, StartAutomationExecution, CreateAssociation, CreateAssociationBatch, UpdateAssociation]
+          eventName:
+            - SendCommand
+            - StartSession
+            - ResumeSession
+            - StartAutomationExecution
+            - StartChangeRequestExecution
+            - CreateAssociation
+            - CreateAssociationBatch
+            - UpdateAssociation
+            - RegisterTaskWithMaintenanceWindow
+            - RegisterTargetWithMaintenanceWindow
+            - UpdateMaintenanceWindowTask
+            - UpdateMaintenanceWindowTarget
+            - UpdateServiceSetting
+            - ResetServiceSetting
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
-            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceIds, b: $.detail.requestParameters.target, c: $.detail.requestParameters.documentName }
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceIds, b: $.detail.requestParameters.target, c: $.detail.requestParameters.documentName, d: $.detail.requestParameters.settingId }
             InputTemplate: |
-              "hyperspace alert: Systems Manager was used on the coordinator"
+              "hyperspace alert: Systems Manager was used on an instance, or set up to be (the coordinator, the relay and the gate host should never see it)"
               "What:  <name> (<src>)"
-              "On:    instances <a> <b>, document <c>"
+              "On:    instances <a> <b>, document <c>, setting <d>"
               "Who:   <who>"
               "MFA:   <mfa> (empty: no MFA)"
               "Via:   <via> from <ip>"
@@ -945,6 +1212,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.name }
             InputTemplate: |
@@ -979,6 +1248,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.name, b: $.detail.requestParameters.rule }
             InputTemplate: |
@@ -999,30 +1270,39 @@ Resources:
       com.aws.cloudformation.Context:
         why: >-
           Reaches whoever is still subscribed: removing the only subscription, or the topic,
-          silences this alert with the rest. Keep a second subscription to be told.
+          silences this alert with the rest. Keep a second subscription to be told. An
+          unsubscribe through the link in an alert email is not an API call anyone signed,
+          so it never shows up here: confirm subscriptions so that the link doesn't work
+          (docs/deploy-aws.md), and miss the daily AlertAlive message when it stops. A data
+          protection policy can drop or mask messages, which silences alerts as well; it
+          names the topic as resourceArn.
     Properties:
-      Description: hyperspace - the alert topic lost a subscription, was deleted, or its policy or attributes changed
+      Description: hyperspace - the alert topic lost a subscription, was deleted, or its policy, data protection policy or attributes changed
       State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
       EventPattern:
         source: [aws.sns]
         detail-type: [AWS API Call via CloudTrail]
         detail:
           eventSource: [sns.amazonaws.com]
-          eventName: [Unsubscribe, DeleteTopic, SetTopicAttributes, SetSubscriptionAttributes, AddPermission, RemovePermission]
+          eventName: [Unsubscribe, DeleteTopic, SetTopicAttributes, SetSubscriptionAttributes, AddPermission, RemovePermission, PutDataProtectionPolicy]
           $or:
             - requestParameters:
                 topicArn: [!Ref AlertTopic]
             - requestParameters:
                 subscriptionArn: [{ prefix: !Sub "${AlertTopic}:" }]
+            - requestParameters:
+                resourceArn: [!Ref AlertTopic]
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
-            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.topicArn, b: $.detail.requestParameters.subscriptionArn }
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.topicArn, b: $.detail.requestParameters.subscriptionArn, c: $.detail.requestParameters.resourceArn }
             InputTemplate: |
               "hyperspace alert: the alert topic, its policy or a subscription was changed"
               "What:  <name> (<src>)"
-              "On:    <a> <b>"
+              "On:    <a> <b> <c>"
               "Who:   <who>"
               "MFA:   <mfa> (empty: no MFA)"
               "Via:   <via> from <ip>"
@@ -1051,6 +1331,8 @@ Resources:
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
             InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.roleName, b: $.detail.requestParameters.userName, c: $.detail.requestParameters.policyArn }
             InputTemplate: |
@@ -1065,7 +1347,44 @@ Resources:
               "Event: <id> (CloudTrail event ID)"
               "Rule:  <aws.events.rule-name>"
 
+  AlertAlive:
+    Type: AWS::Events::Rule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          A quiet day and a broken alert path look the same. Above all, an email subscription
+          confirmed by clicking the link can be removed by anyone who sees one alert (every
+          email carries an unsubscribe link, and a mail scanner that follows links is
+          enough), and SNS records nothing when that happens. This message comes once a day
+          through the same rule engine, topic and subscription as the alerts: the day it
+          doesn't come, something on that path is gone. A new rule on a schedule: creating it
+          changes nothing that exists. Its name starts with the stack's "-Alert" prefix, so
+          AlertRuleTamper reports changes to it like to the others.
+    Properties:
+      Description: hyperspace - daily message that proves alerts still arrive (00:00 UTC)
+      State: ENABLED
+      ScheduleExpression: "cron(0 0 * * ? *)"
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { time: $.time }
+            InputTemplate: |
+              "hyperspace alerts alive: the daily test of the alert path (rule, topic, subscription)"
+              "Nothing happened; this message is the point. If a day passes without it, alerts are not reaching you either."
+              "Check the topic's subscriptions first (docs/deploy-aws.md, section 1)."
+              "Sent:  <time>"
+              "Rule:  <aws.events.rule-name>"
+
 Outputs:
+  AlertTopicArn:
+    Description: The alert topic (the relay stack's AlarmTopicArn parameter).
+    Value: !Ref AlertTopic
+  AlertDeadLettersUrl:
+    Description: Queue of alerts that could not be delivered (aws sqs receive-message --queue-url ...).
+    Value: !Ref AlertDeadLetters
   EipAllocation:
     Description: The Elastic IP control_host points at (allocated outside the stack).
     Value: !Ref EipAllocationId

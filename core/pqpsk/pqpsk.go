@@ -141,7 +141,7 @@ func (c *Confirmed) CheckInitConf(msg []byte) bool {
 // CheckAck verifies an Ack for this exchange (initiator side).
 func (c *Confirmed) CheckAck(msg []byte) bool { return checkConf(msg, TypeAck, c.SessionID, c.ack) }
 
-// Wipe drops the PSK copy.
+// Wipe overwrites the PSK copy.
 func (c *Confirmed) Wipe() { clear(c.PSK[:]) }
 
 func confMsg(t byte, sid [sidSize]byte, tag []byte) []byte {
@@ -169,8 +169,10 @@ func ConfSession(msg []byte) ([sidSize]byte, bool) {
 // PeerWG returns the responder this exchange is with.
 func (p *Pending) PeerWG() wireguard.PublicKey { return p.peerWG }
 
-// Wipe drops secret state: the exchange can no longer be finished. It waits
-// for a Finish2 that is running on p.
+// Wipe ends the exchange: it can no longer be finished. The shared secret
+// is overwritten; the ephemeral key is a crypto/mlkem value, which can only
+// be dropped for the garbage collector (spec §2, zeroization caveat). It
+// waits for a Finish2 that is running on p.
 func (p *Pending) Wipe() {
 	p.mu.Lock()
 	p.wipe()

@@ -22,6 +22,7 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/subtle"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -355,9 +356,9 @@ func (m *Manager) SetOnFailClosed(f func(peer wireguard.PublicKey)) {
 	m.mu.Unlock()
 }
 
-// SetOnFatal sets what is called, once, when the manager's socket keeps
-// failing: PSKs can no longer rotate, and the owner should start over with
-// a new manager.
+// SetOnFatal sets what is called, once and on its own goroutine, when the
+// manager's socket keeps failing: PSKs can no longer rotate, and the owner
+// should start over with a new manager (it may close this one from f).
 func (m *Manager) SetOnFatal(f func(error)) {
 	m.mu.Lock()
 	m.onFatal = f
@@ -807,7 +808,8 @@ func (m *Manager) read() {
 				m.mu.Unlock()
 				m.log.Error("PQ socket keeps failing; PSKs can't rotate", "err", err)
 				if f != nil && !told {
-					f(err)
+					// On its own goroutine: Close waits for this reader.
+					go f(fmt.Errorf("pq: reading the socket: %w", err))
 				}
 			}
 			select {

@@ -125,8 +125,8 @@ type Local struct {
 // The zero value is a peer on any release whose datapath answers probes.
 type PeerInfo struct {
 	// NoPunch: the peer can't answer punch probes (kernel WireGuard owns
-	// its socket). It is never probed; a direct path is looked for when it
-	// is idle instead.
+	// its socket), so it is sent none. A direct path to it is still looked
+	// for, by other means (see relayFor and start).
 	NoPunch bool
 	// Punch2: the peer is on v0.5.8 or later. Probes to it carry a
 	// per-pair tag instead of this node's WireGuard key, and its probes of
@@ -185,17 +185,24 @@ type pathPeer struct {
 	lastRx, lastTx   time.Time        // the latest sign of an answer, of a send
 	prevTx           time.Time        // the send before lastTx
 	good             netip.AddrPort   // the endpoint that last answered
+	goodRelay        bool             // ... is the relay endpoint
 	streakAt         time.Time        // first unanswered send to the endpoint; zero: none
 	streakN          int              // unanswered sends since
 	plan             []netip.AddrPort // endpoints of the attempt in progress, in order
 	pos              int
 	trial            bool // the endpoint is a direct path being tried from a relay
 
-	// Looking for a direct path while relayed: punch rounds, and tries
-	// at idle for peers that can't be punched.
+	// Looking for a direct path while relayed: punch rounds; on a node
+	// with a Sock, datagrams copied to a direct candidate (relayFor); on
+	// one without, tries at idle (start).
 	probeAt   time.Time // the next round is due (zero: now)
 	probeLast time.Time // the last round
 	probeStep int
+	copyAt    time.Time      // the next try by copies is due (zero: now)
+	copyStep  int            // which of probeSteps follows
+	copyTo    netip.AddrPort // the candidate of the try in progress
+	copyUntil time.Time      // datagrams are copied to it until then
+	copyN     int            // tries so far (each takes the next candidate)
 	retryAt   time.Time
 	retryStep int
 }
@@ -325,6 +332,7 @@ func (p *Paths) Kick() {
 
 func (pp *pathPeer) searchAgain() {
 	pp.probeAt, pp.probeStep, pp.retryAt, pp.retryStep = time.Time{}, 0, time.Time{}, 0
+	pp.copyAt, pp.copyStep, pp.copyUntil = time.Time{}, 0, time.Time{}
 }
 
 // arrangeLocked works out pp's walk and probe lists from its candidates.
@@ -343,9 +351,9 @@ func (p *Paths) arrangeLocked(pp *pathPeer) {
 		pp.idx = 0
 	}
 	// The address that last answered is only where the next attempt starts
-	// while the map still lists it (the relay endpoint, virtual or on
-	// loopback, is no address of the peer's).
-	if pp.good.IsValid() && !IsVirtual(pp.good) && !pp.good.Addr().IsLoopback() && !slices.Contains(pp.raw, pp.good) {
+	// while the map still lists it (the relay endpoint is no address of
+	// the peer's, and stays).
+	if pp.good.IsValid() && !pp.goodRelay && !slices.Contains(pp.raw, pp.good) {
 		pp.good = netip.AddrPort{}
 	}
 	pp.trial = false
@@ -517,7 +525,7 @@ func (p *Paths) Evaluate(stats map[Key]PeerStats, now time.Time) map[Key]netip.A
 			if pp.mode != ModePunched {
 				pp.mode = ModeDirect
 			}
-			pp.endpoint = st.Endpoint
+			pp.endpoint, pp.copyStep = st.Endpoint, 0
 		case pp.mode == ModeDirect || pp.mode == ModePunched:
 			if now.Sub(pp.since) < tryDirectFor {
 				break
@@ -651,13 +659,16 @@ func (p *Paths) byTraffic(k Key, pp *pathPeer, st PeerStats, relayEP netip.AddrP
 	}
 	sent, answered := p.evidence(pp, st, relayEP, now)
 	if answered {
-		// (A loopback endpoint that isn't this peer's relay endpoint is one
-		// an earlier process left in the kernel: nothing to go back to.)
-		if st.Endpoint.IsValid() && (isRelay(st.Endpoint) || !st.Endpoint.Addr().IsLoopback()) {
-			pp.good = st.Endpoint
-			if !isRelay(st.Endpoint) {
-				pp.why, pp.retryStep = "", 0
-			}
+		// (Where the relay endpoint is a loopback socket of this process,
+		// the kernel datapath, another loopback endpoint is one an earlier
+		// process left in the kernel: nothing to go back to.)
+		switch {
+		case !st.Endpoint.IsValid():
+		case isRelay(st.Endpoint):
+			pp.good, pp.goodRelay = st.Endpoint, true
+		case !(st.Endpoint.Addr().IsLoopback() && relayEP.Addr().IsLoopback()):
+			pp.good, pp.goodRelay = st.Endpoint, false
+			pp.why, pp.retryStep, pp.copyStep = "", 0, 0
 		}
 		pp.streakAt, pp.streakN, pp.plan, pp.trial = time.Time{}, 0, nil, false
 	}
@@ -784,11 +795,17 @@ func (p *Paths) evidence(pp *pathPeer, st PeerStats, relayEP netip.AddrPort, now
 
 // start is where an idle peer's endpoint rests, for its next attempt to
 // begin there: the endpoint that last answered, else the best candidate,
-// else the relay. A peer that last answered through a relay and can't be
-// found by punch probes starts on its best direct candidate now and then
-// instead (trial): otherwise nothing ever takes it off the relay.
+// else the relay.
+//
+// On a node without a Sock (kernel WireGuard owns the socket: no punch
+// probes, no copies to a direct candidate), nothing would ever take a peer
+// off a relay it last answered through. There the endpoint of such a peer
+// rests on its best direct candidate now and then instead (trial), with
+// the waits of probeSteps in between, if UDP gets out of this network at
+// all: the next packets try the direct path, and go back to the relay
+// within answerWait if nothing answers.
 func (p *Paths) start(k Key, pp *pathPeer, relayEP netip.AddrPort, now time.Time) (ep netip.AddrPort, trial bool) {
-	relayed := pp.good.IsValid() && (pp.good == relayEP || IsVirtual(pp.good))
+	relayed := pp.good.IsValid() && pp.goodRelay
 	switch {
 	case pp.good.IsValid() && !relayed:
 		return pp.good, false
@@ -796,7 +813,7 @@ func (p *Paths) start(k Key, pp *pathPeer, relayEP netip.AddrPort, now time.Time
 		if pp.trial && pp.endpoint.IsValid() && pp.endpoint != relayEP {
 			return pp.endpoint, true // a try that waits for traffic
 		}
-		if len(pp.cands) > 0 && (p.info[k].NoPunch || !p.punches) && !now.Before(pp.retryAt) && p.rel.udpWorks() {
+		if len(pp.cands) > 0 && !p.punches && !now.Before(pp.retryAt) && p.rel.udpWorks() {
 			pp.retryAt = now.Add(probeSteps[min(pp.retryStep, len(probeSteps)-1)])
 			pp.retryStep++
 			return pp.cands[0], true
@@ -859,18 +876,40 @@ func (p *Paths) pruneSent(now time.Time) {
 
 // RelayFor returns the relay to send through for peer: the best usable one
 // not passed over for it (see passOver), or the best usable when all are.
-func (p *Paths) RelayFor(peer Key) (string, bool) { return p.relayFor(peer, false) }
+func (p *Paths) RelayFor(peer Key) (string, bool) {
+	name, _, ok := p.relayFor(peer, false)
+	return name, ok
+}
+
+// copyFor is how long a relayed peer's datagrams also go to a direct
+// candidate when it is tried directly (see relayFor): long enough for the
+// peer's answer to come back and for what it had sent through the relay
+// before to arrive.
+const copyFor = time.Second
 
 // relayFor is RelayFor; wg says the frame is a WireGuard datagram, which
 // counts as a send for path selection (a PQ exchange message doesn't: it
 // goes to every address a peer has).
-func (p *Paths) relayFor(peer Key, wg bool) (string, bool) {
+//
+// For a WireGuard datagram on a node with a Sock, also may name a direct
+// candidate to send a copy to. That is how a relayed peer gets tried
+// directly without a packet lost for it: now and then (the waits of
+// probeSteps) its datagrams go both ways for copyFor. If the direct copy
+// arrives first, the peer's WireGuard takes it (the relayed one is then a
+// replay), roams to where it came from and answers there; this node's
+// WireGuard roams when that answer arrives, and from then on writes to the
+// direct address. If no copy arrives, nothing happened. Every datagram of
+// that second is copied, not a few: one that went through the relay alone
+// would take the peer back there before its answer got here. Punch probes
+// can't do this for a peer whose datapath owns its socket (kernel
+// WireGuard), which otherwise stays on the relay for good.
+func (p *Paths) relayFor(peer Key, wg bool) (name string, also netip.AddrPort, ok bool) {
 	us := p.rel.Usable(peer)
 	if len(us) == 0 {
-		return "", false
+		return "", also, false
 	}
 	now := time.Now()
-	name := us[0]
+	name = us[0]
 	p.mu.Lock()
 	if pp := p.peers[peer]; pp != nil {
 		if n := pp.pick(us, now); n != "" {
@@ -883,9 +922,22 @@ func (p *Paths) relayFor(peer Key, wg bool) (string, bool) {
 		if wg {
 			pp.wgAsk = now
 		}
+		switch {
+		case !wg || !p.punches || len(pp.cands) == 0:
+		case now.Before(pp.copyUntil):
+			also = pp.copyTo
+		case !now.Before(pp.copyAt) && p.rel.udpWorks():
+			// A try: each takes the next candidate in turn.
+			pp.copyTo = pp.cands[pp.copyN%len(pp.cands)]
+			pp.copyN++
+			pp.copyUntil = now.Add(copyFor)
+			pp.copyAt = now.Add(probeSteps[min(pp.copyStep, len(probeSteps)-1)])
+			pp.copyStep++
+			also = pp.copyTo
+		}
 	}
 	p.mu.Unlock()
-	return name, true
+	return name, also, true
 }
 
 // Has reports whether peer is a current peer (in the last SetPeers). Relay

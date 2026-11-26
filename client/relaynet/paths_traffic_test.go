@@ -214,6 +214,39 @@ func TestAttemptStartsWhereItLastWorked(t *testing.T) {
 	}
 }
 
+// On the kernel datapath the relay endpoint is a loopback socket of this
+// process. An endpoint on loopback that isn't it was left in the kernel by
+// an earlier process (a relayed peer, before a restart): it answers
+// nothing, and is not where the next attempt starts.
+func TestStaleForwarderEndpointForgotten(t *testing.T) {
+	m := managerWith(t, "aws")
+	fwd := ap("127.0.0.1:40001") // this process's forwarder socket for the peer
+	p := NewPaths(m, func(Key) netip.AddrPort { return fwd })
+	var k Key
+	k[0] = 1
+	pub := ap("203.0.113.7:41820")
+	p.SetPeers(map[Key][]netip.AddrPort{k: {pub}})
+	now := time.Unix(1_800_000_000, 0)
+	// The kernel still holds the old process's socket and a handshake made
+	// through it a minute ago.
+	st := PeerStats{Endpoint: ap("127.0.0.1:39999"), LastHandshake: now.Add(-time.Minute), RxBytes: 900, TxBytes: 900}
+	ch := p.Evaluate(map[Key]PeerStats{k: st}, now)
+	if pp := p.peers[k]; pp.good.IsValid() {
+		t.Fatalf("a stale loopback endpoint is remembered as good: %v", pp.good)
+	}
+	// Idle, so the endpoint goes where an attempt should start.
+	if ch[k] != pub {
+		t.Fatalf("endpoint changes %v, want the peer's candidate", ch)
+	}
+	// The process's own forwarder socket is the relay endpoint, and is
+	// remembered when the peer answers through it.
+	st = PeerStats{Endpoint: fwd, LastHandshake: now.Add(time.Second), RxBytes: 1000, TxBytes: 1000}
+	p.Evaluate(map[Key]PeerStats{k: st}, now.Add(2*time.Second))
+	if pp := p.peers[k]; pp.good != fwd || !pp.goodRelay || pp.mode != ModeRelay {
+		t.Fatalf("answered through the forwarder: good %v, mode %s", pp.good, pp.mode)
+	}
+}
+
 // A path that carried a session is given up when what is sent gets no
 // answer for 20 s: its packets, then WireGuard's own new handshake. The
 // relay takes over at once; it took 30 to 170 s (P3).
@@ -555,15 +588,15 @@ func TestProbeRoundsBackOff(t *testing.T) {
 	}
 }
 
-// A relayed peer that punch probes can't find (kernel WireGuard on either
-// side) would stay on the relay for good. When it is idle, its endpoint is
-// put on the best direct candidate now and then: the next packets try it,
-// and go back to the relay within seconds if nothing answers (P3).
+// On a node whose datapath owns the socket (kernel WireGuard: no punch
+// probes from here), a relayed peer would stay on the relay for good. When
+// it is idle, its endpoint is put on the best direct candidate now and
+// then: the next packets try it, and go back to the relay within seconds
+// if nothing answers (P3).
 func TestRelayedPeerTriesDirectWhenIdle(t *testing.T) {
 	c := aps("203.0.113.7:41820", "198.51.100.9:41820")
 	s := newSim(t, c, "aws")
 	s.m.relays["aws"].udpOK = time.Now() // UDP gets out of this network
-	s.p.SetPeerInfo(map[Key]PeerInfo{s.k: {NoPunch: true}})
 	// A session through the relay (the direct candidates didn't answer
 	// while it was set up).
 	for s.st.Endpoint != s.virt() {
@@ -634,14 +667,15 @@ func TestRelayedPeerTriesDirectWhenIdle(t *testing.T) {
 		t.Fatalf("after an answered try: endpoint %v, mode %s", s.st.Endpoint, pp.mode)
 	}
 
-	// A peer punch probes can find doesn't need this, and where UDP doesn't
-	// get out at all a direct path can't work: no tries.
+	// A node with a Sock looks for direct paths while packets flow (punch
+	// probes, copies to a candidate) and doesn't need this; and where UDP
+	// doesn't get out at all a direct path can't work: no tries.
 	for name, setup := range map[string]func(*sim){
-		"punchable": func(s *sim) {
+		"with a Sock": func(s *sim) {
 			s.m.relays["aws"].udpOK = time.Now()
 			s.p.punches = true
 		},
-		"no UDP": func(s *sim) { s.p.SetPeerInfo(map[Key]PeerInfo{s.k: {NoPunch: true}}) },
+		"no UDP": func(*sim) {},
 	} {
 		s := newSim(t, c, "aws")
 		setup(s)

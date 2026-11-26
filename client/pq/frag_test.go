@@ -3,6 +3,7 @@
 package pq
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net/netip"
 	"testing"
@@ -26,8 +27,9 @@ func framesAt(msg []byte, size int) [][]byte {
 
 // Findings G9: an Init and a response each took three datagrams, the
 // response's third carrying one byte. With 1200-byte fragments they take
-// two. Clients before v0.5.8 accept exactly three, so the larger size goes
-// only to peers the caller marks; either form is accepted from anyone.
+// two. Clients before v0.5.8 accept exactly three, so an Init goes in the
+// larger size only to a peer the caller marks, and a response in the size
+// its Init came in; either form is accepted from anyone.
 func TestFragmentSizes(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -38,24 +40,36 @@ func TestFragmentSizes(t *testing.T) {
 	}{
 		{"both before v0.5.8, or unknown", false, false, 3, 3, fragPayload},
 		{"both from v0.5.8", true, true, 2, 2, largeFragPayload},
-		{"only the initiator knows", true, false, 2, 3, largeFragPayload},
-		{"only the responder knows", false, true, 3, 2, largeFragPayload},
+		// The Init shows what its sender takes, whatever the map says.
+		{"only the initiator knows", true, false, 2, 2, largeFragPayload},
+		{"only the responder knows", false, true, 3, 3, fragPayload},
 	} {
 		c := newCrossing(t)
-		peerHi, peerLo := c.peerHi, c.peerLo
-		peerHi.LargeFragments, peerLo.LargeFragments = tc.loLarge, tc.hiLarge
+		peerHi := c.peerHi
+		peerHi.LargeFragments = tc.loLarge
 		c.hi.SetPeers([]Peer{{WG: c.sLo.WG, SPK: c.sLo.Public(), LargeFragments: tc.hiLarge}}) // no endpoint: hi doesn't initiate
 		c.lo.SetPeers([]Peer{peerHi})
 		waitFor(t, func() bool { return c.qLo.n() >= tc.inits })
 		largest := 0
+		// count is the number of frames of the message of type typ in fr.
 		count := func(fr [][]byte, typ byte) int {
-			if len(fr) == 0 || frameType(fr[0]) != typ {
-				t.Fatalf("%s: got %d frames, the first of type %d, want type %d", tc.name, len(fr), frameType(fr[0]), typ)
-			}
+			var id []byte
 			for _, f := range fr {
-				largest = max(largest, len(f)-frameHeader)
+				if frameType(f) == typ && id == nil {
+					id = f[3:7]
+				}
 			}
-			return len(fr)
+			if id == nil {
+				t.Fatalf("%s: no message of type %d among %d frames", tc.name, typ, len(fr))
+			}
+			n := 0
+			for _, f := range fr {
+				if bytes.Equal(f[3:7], id) {
+					n++
+					largest = max(largest, len(f)-frameHeader)
+				}
+			}
+			return n
 		}
 		init := c.qLo.drain()
 		if n := count(init, TypeInitAuth); n != tc.inits {
@@ -90,6 +104,65 @@ func TestFragmentSizes(t *testing.T) {
 	}
 }
 
+// The mark can be wrong: the map's version of a peer is behind a rollback
+// to v0.5.7. Such a peer drops the larger fragments. Only the first attempt
+// of an exchange uses them; the retry goes in the size every client takes,
+// so the pair still rotates, a retry late.
+func TestRetryFallsBackToTheOldFragmentSize(t *testing.T) {
+	s := newSim(t)
+	s.lo.m.SetPeers([]Peer{{WG: s.hi.st.WG, SPK: s.hi.st.Public(), Endpoints: []netip.AddrPort{s.hi.addr}, LargeFragments: true}})
+	dropped := 0
+	// deliver is sim.pump with hi taking three-fragment messages only, as a
+	// v0.5.7 client does.
+	deliver := func() {
+		for range 50 {
+			fl, fh := s.lo.q.drain(), s.hi.q.drain()
+			if len(fl) == 0 && len(fh) == 0 {
+				return
+			}
+			for _, f := range fl {
+				if f[8] == 2 {
+					dropped++
+					continue
+				}
+				s.hi.arrive(f, s.lo.addr)
+			}
+			for _, f := range fh {
+				s.lo.arrive(f, s.hi.addr)
+			}
+		}
+	}
+	oldest := time.Duration(0)
+	for el := 0; el < 20*60; el++ {
+		s.tick()
+		deliver()
+		if el > 30 {
+			for _, x := range [][2]*simNode{{s.lo, s.hi}, {s.hi, s.lo}} {
+				if x[0].m.FailedClosed(x[1].st.WG) {
+					t.Fatalf("failed closed after %d s", el)
+				}
+				oldest = max(oldest, x[0].now().Sub(x[0].m.Established(x[1].st.WG)))
+			}
+		}
+		s.advance(time.Second)
+	}
+	if !s.agreed() {
+		t.Fatal("no common PSK")
+	}
+	if dropped == 0 {
+		t.Fatal("no Init went out in the larger fragments: the mark was not used")
+	}
+	if oldest > Rotate+2*RetryEvery {
+		t.Fatalf("a PSK got %v old: the retry in the old size did not complete the rotation", oldest)
+	}
+	// hi answered in the form lo's Inits arrived in: three fragments.
+	for _, f := range s.hi.q.drain() {
+		if f[8] == 2 {
+			t.Fatal("a response in the larger fragments to an Init that came in the old size")
+		}
+	}
+}
+
 // Either cut is taken on receipt; nothing else is.
 func TestFragmentCountsAccepted(t *testing.T) {
 	var tab fragTable
@@ -98,7 +171,7 @@ func TestFragmentCountsAccepted(t *testing.T) {
 	feed := func(fr [][]byte) []byte {
 		var got []byte
 		for _, f := range fr {
-			if out := tab.add(f, from, false, now); out != nil {
+			if out := tab.assemble(f, from, false, now); out != nil {
 				got = out
 			}
 		}

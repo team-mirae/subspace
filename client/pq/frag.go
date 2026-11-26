@@ -92,8 +92,15 @@ func sourceOf(from netip.AddrPort, relayed bool) netip.Addr {
 	return p.Addr()
 }
 
-// add takes one frame and returns the message it completes, or nil.
-func (t *fragTable) add(f []byte, from netip.AddrPort, relayed bool, now time.Time) []byte {
+// add takes one frame and returns the message it completes, or nil. large:
+// the message came in fewer fragments than the old size makes of it, so
+// its sender cuts at the larger size (and takes it).
+func (t *fragTable) add(f []byte, from netip.AddrPort, relayed bool, now time.Time) (msg []byte, large bool) {
+	msg = t.assemble(f, from, relayed, now)
+	return msg, msg != nil && int(f[8]) < fragCount(len(msg), fragPayload)
+}
+
+func (t *fragTable) assemble(f []byte, from netip.AddrPort, relayed bool, now time.Time) []byte {
 	if len(f) < frameHeader || f[0] != 'S' || f[1] != 'Q' || f[2] != 1 {
 		return nil
 	}

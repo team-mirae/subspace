@@ -155,7 +155,9 @@ Resources:
       # off. The relay holds little (its identity and state are re-made by enrolling again),
       # but losing it by accident is an outage for every node that needs it. Updates in
       # place (an instance attribute, no restart). To replace the instance on purpose, set
-      # this to false in an update of its own first.
+      # this to false in an update of its own first. The update that brings this property
+      # can't protect from itself: turn the protection on by hand before it and pin the
+      # image (docs/deploy-aws.md, "Updating the stack later").
       DisableApiTermination: true
       Tags:
         - { Key: Name, Value: !Sub "${AWS::StackName}" }

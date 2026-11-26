@@ -156,24 +156,42 @@ aws cloudformation execute-change-set --stack-name hyperspace --region REGION --
 **Do not execute it if `Instance` shows `Replacement: True`.** `ImageId` names the "latest
 Amazon Linux" parameter, and CloudFormation resolves it again on every update, even with
 `UsePreviousValue`: once a newer image is out, an unrelated update replaces the coordinator,
-and the coordinator's only disk goes with its instance. To keep the running instance, pin its
-image in a parameter of your own and pass that name instead (do this before the next update
-of any kind; it changes nothing as long as the value is the image the instance already runs):
+and the coordinator's only disk goes with its instance. Amazon publishes a new image every
+few weeks, so whenever the last update was a while ago, the next one is in that position.
+So, **before the first update of any kind**, on the coordinator and on the relay instance:
 
-```sh
-ami=$(aws ec2 describe-instances --instance-ids i-... --query 'Reservations[0].Instances[0].ImageId' --output text)
-aws ssm put-parameter --name /hyperspace/ami --type String --data-type aws:ec2:image --value "$ami"
-# then: ParameterKey=ImageId,ParameterValue=/hyperspace/ami
-```
+1. Turn termination protection on by hand. The template sets it too, but the update that
+   brings it can't protect from itself: if that update replaced the instance, the old one,
+   which never got the attribute, would be deleted with its disk. (Each of these sends an
+   `AlertInstanceTamper` email.)
 
-The same goes for `Remove` or `Replacement: True` on the KEK secret, a bucket or a release key,
-and for `RelayInstance` in the relay stack. Parameters added by a newer template
-(`AccessMfaMaxAge`) take their defaults when the command doesn't name them.
+   ```sh
+   aws ec2 modify-instance-attribute --region REGION --instance-id i-... --disable-api-termination
+   aws ec2 describe-instance-attribute --region REGION --instance-id i-... --attribute disableApiTermination
+   ```
 
-The instances have termination protection. It doesn't stop CloudFormation from building a
-replacement: the new instance is created and the Elastic IP moves to it, and only then does
-deleting the old one fail. The old instance and its disk are still there, which is the point,
-but the mesh is down until the address is moved back
+2. Pin the image the instance runs in a parameter of your own, and pass that name instead of
+   the alias. It changes nothing as long as the value is the image the instance already has:
+
+   ```sh
+   ami=$(aws ec2 describe-instances --region REGION --instance-ids i-... --query 'Reservations[0].Instances[0].ImageId' --output text)
+   aws ssm put-parameter --region REGION --name /hyperspace/ami --type String --data-type aws:ec2:image --value "$ami"
+   # then, in the change set: ParameterKey=ImageId,ParameterValue=/hyperspace/ami
+   ```
+
+   (`/hyperspace/relay-ami` for the relay stack, the same way.)
+
+3. Make the change set and check that `Instance` (or `RelayInstance`) is `Modify` with
+   `Replacement: False`.
+
+The same goes for `Remove` or `Replacement: True` on the KEK secret, a bucket or a release key.
+Parameters added by a newer template (`AccessMfaMaxAge`) take their defaults when the command
+doesn't name them.
+
+Termination protection doesn't stop CloudFormation from building a replacement: the new
+instance is created and the Elastic IP moves to it, and only then does deleting the old one
+fail. The old instance and its disk are still there, which is the point, but the mesh is down
+until the address is moved back
 (`aws ec2 associate-address --allocation-id eipalloc-... --instance-id <old instance>`). So
 the rule above stands: read the change set. To replace or delete an instance on purpose, set
 `DisableApiTermination` to `false` in an update of its own first.

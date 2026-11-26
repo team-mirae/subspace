@@ -57,6 +57,10 @@ type Gate struct {
 	secret []byte // session HMAC key (sessions don't survive restarts)
 	port   string // the public listener's port, the only one accepted in Host
 
+	// How long a read of a request body, and a write of a response, may
+	// stand still (ReadIdle, WriteIdle).
+	readIdle, writeIdle time.Duration
+
 	mu     sync.RWMutex
 	cfg    *api.GateConfig
 	rev    api.RevokedSet    // revoked certificate serials, from cfg
@@ -92,7 +96,7 @@ func New(source ConfigSource, log *slog.Logger) *Gate {
 	sec := make([]byte, 32)
 	rand.Read(sec)
 	return &Gate{source: source, log: log, now: time.Now, secret: sec, port: "443", routes: map[string]*route{}, jtis: map[string]time.Time{},
-		limits: newLimits(), unserved: map[string]bool{}}
+		readIdle: ReadIdle, writeIdle: WriteIdle, limits: newLimits(), unserved: map[string]bool{}}
 }
 
 // SetPort sets the public listener's port (default 443). Call it before
@@ -267,14 +271,19 @@ func (g *Gate) newProxy(rt *route, roots *x509.CertPool) *httputil.ReverseProxy 
 			// ReverseProxy has already removed Forwarded, X-Forwarded-* and
 			// any header the client named in Connection, so the trusted
 			// headers are set here, where the client can't strip them.
-			fi, _ := pr.In.Context().Value(fwdKey{}).(fwdInfo)
-			setTrusted(pr.Out.Header, rt.Host, fi)
+			x := exchangeOf(pr.In)
+			setTrusted(pr.Out.Header, rt.Host, x.ip, x.user)
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			hostOnlyCookies(resp.Header)
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if x := exchangeOf(r); x != nil && x.slowBody.Load() {
+				g.log.Info("request body stalled", "route", rt.Host, "client", x.ip)
+				http.Error(w, "request timeout", http.StatusRequestTimeout)
+				return
+			}
 			g.log.Info("upstream error", "route", rt.Host, "err", err)
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		},
@@ -331,8 +340,10 @@ func hasCtl(s string) bool {
 }
 
 // ServeHTTP is the public handler.
-func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Strict-Transport-Security", "max-age=63072000")
+func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	x := g.newExchange(rw, r)
+	defer x.finish()
+	var w http.ResponseWriter = x
 	host, ok := g.hostName(r.Host)
 	if !ok {
 		http.Error(w, "bad host", http.StatusBadRequest)
@@ -358,8 +369,9 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "route misconfigured", http.StatusServiceUnavailable) // fail closed
 		return
 	}
-	ip := clientIP(r)
-	keys := rt.limitKeys(ip)
+	x.rt = rt
+	keys := rt.limitKeys(x.ip)
+	x.keys = keys
 	// A page on another site can make a visitor's browser send any number
 	// of requests here (thirty <img> tags are enough). The browser marks
 	// those, and they are refused like any other but never count as
@@ -397,6 +409,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == callbackPath && rt.Access == "user" {
+		x.guardBody(r, 16<<10)
 		g.callback(w, r, rt)
 		return
 	}
@@ -405,7 +418,6 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	user := ""
 	switch rt.Access {
 	case "public":
 	case "user":
@@ -414,17 +426,14 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			g.startSignIn(w, r, rt, cfg)
 			return
 		}
-		user = s.Name
+		x.user = s.Name
 	default: // "mesh" and anything unknown: fail closed
 		http.Error(w, "this route's access mode is not available", http.StatusForbidden)
 		return
 	}
-	if rt.BodyLimit > 0 {
-		r.Body = http.MaxBytesReader(w, r.Body, rt.BodyLimit)
-	}
+	x.guardBody(r, rt.BodyLimit)
 	sanitize(r)
-	r = r.WithContext(context.WithValue(r.Context(), fwdKey{}, fwdInfo{ip: ip, user: user}))
-	rt.proxy.ServeHTTP(w, r)
+	x.proxy(r)
 }
 
 // RedirectHandler answers plain HTTP: a redirect to HTTPS for the gate
@@ -465,12 +474,6 @@ func methodAllowed(methods []string, m string) bool {
 	}
 	return slices.ContainsFunc(methods, func(x string) bool { return strings.EqualFold(x, m) })
 }
-
-type fwdKey struct{}
-
-// fwdInfo is what the trusted headers are built from: the accepted TCP
-// peer and the signed-in user, never anything the client sent.
-type fwdInfo struct{ ip, user string }
 
 // sanitize removes client-controlled forwarding and zeropoint headers and
 // cookies, and every header whose name contains "_" (CGI, WSGI and PHP fold
@@ -521,20 +524,21 @@ func plainUnlessWebSocket(r *http.Request) {
 }
 
 // setTrusted sets what the upstream may trust (only from zeropoint's mesh
-// address, which the destination filter guarantees).
-func setTrusted(h http.Header, host string, fi fwdInfo) {
-	fwdFor := fi.ip
-	if strings.Contains(fi.ip, ":") {
-		fwdFor = `"[` + fi.ip + `]"`
+// address, which the destination filter guarantees): ip is the accepted
+// TCP peer and user the signed-in user, never anything the client sent.
+func setTrusted(h http.Header, host, ip, user string) {
+	fwdFor := ip
+	if strings.Contains(ip, ":") {
+		fwdFor = `"[` + ip + `]"`
 	}
 	h.Set("Forwarded", "for="+fwdFor+";proto=https;host="+host)
-	h.Set("X-Forwarded-For", fi.ip)
+	h.Set("X-Forwarded-For", ip)
 	h.Set("X-Forwarded-Host", host)
 	h.Set("X-Forwarded-Proto", "https")
-	h.Set("Zeropoint-Client-IP", fi.ip)
+	h.Set("Zeropoint-Client-IP", ip)
 	h.Del("Zeropoint-User")
-	if fi.user != "" {
-		h.Set("Zeropoint-User", fi.user)
+	if user != "" {
+		h.Set("Zeropoint-User", user)
 	}
 }
 
@@ -652,8 +656,7 @@ func (g *Gate) callback(w http.ResponseWriter, r *http.Request, rt *route) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
-	if err := r.ParseForm(); err != nil {
+	if err := r.ParseForm(); err != nil { // the body is limited by the caller
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}

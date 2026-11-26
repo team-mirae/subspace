@@ -375,9 +375,10 @@ type RelaySyncResponse struct {
 	// in other tranches (the tranche id is in the node certificate) and
 	// ticket bundles made for another relay (finding #103).
 	Serves []string `json:"serves,omitempty"`
-	// Version of this configuration (ticket key, denylist, enabled): it
-	// grows whenever any of them changes, never 0. Send it back as
-	// KnownVersion.
+	// Version of this configuration (ticket key, denylist, revoked serials,
+	// enabled, serves): another value whenever any of them changes, never
+	// 0. Send it back as KnownVersion. It is a digest of the content since
+	// v0.5.8 (until then a counter): compare it for equality only.
 	Version uint64 `json:"version"`
 }
 

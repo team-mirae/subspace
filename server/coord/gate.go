@@ -58,6 +58,10 @@ func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	root, _ := c.CA.Root()
 	now := c.Now().UTC()
+	// Read before the view, never inside it: version() takes the store's
+	// read lock, and taking it twice deadlocks with a commit that arrives
+	// in between (finding #92).
+	ver, _, _ := c.version()
 	var cfg api.GateConfig
 	var forbidden bool
 	c.Store.View(func(v *store.View) error {
@@ -71,7 +75,6 @@ func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 			forbidden = true
 			return nil
 		}
-		ver, _, _ := c.version()
 		cfg = api.GateConfig{Version: ver, Issued: now, LeaseExpires: now.Add(GateLease), GateDomain: c.Deploy.GateDomain,
 			SignInURL: c.Origin + "/zp/authorize", AssertionKey: key.Public().(ed25519.PublicKey), MeshRoot: root.Raw, Routes: []api.GateRoute{},
 			RevokedSerials: revokedSerials(snap, now)}

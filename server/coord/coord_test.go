@@ -116,6 +116,25 @@ func setupWith(t *testing.T, relay bool) *world {
 	return w
 }
 
+// restart stands for a restart of the coordinator: a new one on the same
+// store, with nothing of what the old one kept in memory, served at a new
+// address. Nodes keep their certificates and clients.
+func (w *world) restart() *world {
+	w.t.Helper()
+	c := coord.New(w.c.Store, w.c.Auth, w.c.CA, w.c.KEK, w.c.Deploy, w.c.Origin, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c.Now, c.LongPoll, c.ReleaseDir, c.ReleaseKeys = w.c.Now, w.c.LongPoll, w.c.ReleaseDir, w.c.ReleaseKeys
+	mux := http.NewServeMux()
+	c.Register(mux)
+	srv := httptest.NewUnstartedServer(mux)
+	srv.TLS = &tls.Config{}
+	c.TLSClientAuth(srv.TLS)
+	srv.StartTLS()
+	w.t.Cleanup(srv.Close)
+	w2 := *w
+	w2.c, w2.srv = c, srv
+	return &w2
+}
+
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 func unb64(s string) []byte {
 	b, _ := base64.RawURLEncoding.DecodeString(s)

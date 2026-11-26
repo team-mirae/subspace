@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -320,7 +321,7 @@ func TestRelaySync(t *testing.T) {
 	got := <-done
 	vpsKey := w.nodeRow(vps.result.NodeID).WGPublicKey
 	macKey := w.nodeRow(mac.result.NodeID).WGPublicKey
-	if got.took > 5*time.Second || got.r.Version <= resp.Version || len(got.r.Denylist) != 1 || !bytes.Equal(got.r.Denylist[0], vpsKey) {
+	if got.took > 5*time.Second || got.r.Version == resp.Version || len(got.r.Denylist) != 1 || !bytes.Equal(got.r.Denylist[0], vpsKey) {
 		t.Fatalf("woken relay poll: took %v, %+v", got.took, got.r)
 	}
 	// Suspending a user denies all their nodes; enabling the relay shows.
@@ -340,6 +341,65 @@ func TestRelaySync(t *testing.T) {
 	w.setNodeStatus(aws.result.NodeID, model.NodeDisabled)
 	if _, code := w.relaySync(aws, report); code != http.StatusForbidden {
 		t.Fatalf("disabled relay sync: %d", code)
+	}
+}
+
+// A relay's configuration version is a digest of the configuration: the
+// same after a coordinator restart when nothing changed, and another when
+// something did. As a counter restarted from the store sequence (until
+// v0.5.7) it could come out equal to the one a relay held for an earlier
+// configuration: here two keys expire with no commit, which put the counter
+// two ahead of the store, and the quarantine after the restart then landed
+// on the held number. The relay was told "unchanged" and kept forwarding
+// for the quarantined node (finding #108).
+func TestRelayConfigVersionAcrossRestart(t *testing.T) {
+	w := setup(t)
+	a, b, x := w.enroll("a", "cloud"), w.enroll("b", "cloud"), w.enroll("x", "cloud")
+	aws := w.enrollRelay("aws")
+	var mu sync.Mutex
+	now := time.Now()
+	w.c.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	step := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+	if err := w.c.Store.Update(host, "test.expiry", func(tx *store.Tx) error {
+		for i, n := range []*node{a, b} {
+			r, _ := store.Get(tx, db.Nodes, n.result.NodeID)
+			r.KeyExpiresAt = now.Add(time.Duration(i+1) * 10 * time.Minute)
+			if err := store.Put(tx, db.Nodes, r); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w.c.LongPoll = 100 * time.Millisecond
+	rep := api.RelaySyncRequest{Day: "2026-11-26", Version: "v0.5.7"}
+	cfg, code := w.relaySync(aws, rep)
+	if code != http.StatusOK || len(cfg.Denylist) != 0 {
+		t.Fatalf("first relay sync: %d, %d keys denied", code, len(cfg.Denylist))
+	}
+	for i := range 2 {
+		step(11 * time.Minute)
+		rep.KnownVersion = cfg.Version
+		if cfg, code = w.relaySync(aws, rep); code != http.StatusOK || len(cfg.Denylist) != i+1 || cfg.Version == rep.KnownVersion {
+			t.Fatalf("after key expiry %d: %d, %d keys denied, version %d (was %d)", i+1, code, len(cfg.Denylist), cfg.Version, rep.KnownVersion)
+		}
+	}
+	rep.KnownVersion = cfg.Version
+
+	// The coordinator restarts. Nothing changed: the relay holds the
+	// current configuration, and is told so.
+	w2 := w.restart()
+	if _, code := w2.relaySync(aws, rep); code != http.StatusNoContent {
+		t.Fatalf("unchanged configuration after a restart: %d, want 204", code)
+	}
+	// Now x is quarantined: one commit, as many as the version counter was
+	// ahead of the store.
+	w2.setNodeStatus(x.result.NodeID, model.NodeQuarantined)
+	got, code := w2.relaySync(aws, rep)
+	if code != http.StatusOK || len(got.Denylist) != 3 || got.Version == rep.KnownVersion {
+		t.Fatalf("after a restart and a quarantine: %d, %d keys denied, version %d (the relay holds %d); the relay must get the new denylist",
+			code, len(got.Denylist), got.Version, rep.KnownVersion)
 	}
 }
 

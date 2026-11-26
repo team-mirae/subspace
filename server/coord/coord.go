@@ -59,9 +59,10 @@ type Coordinator struct {
 	dynVersion uint64
 	dynChanged chan struct{}
 
-	relayMu  sync.Mutex
-	relays   map[string]*relayState     // relay node id -> live state
-	relayCfg map[string]relayCfgVersion // relay node id -> config version
+	// relayMu guards relays. It is taken inside store views (RelayUsages),
+	// so nothing may call the store while holding it.
+	relayMu sync.Mutex
+	relays  map[string]*relayState // relay node id -> live state
 }
 
 // nodeState is what a node reports on each sync; kept in memory, not in the
@@ -103,7 +104,7 @@ func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, 
 		// memory: start it at the clock (ms) so versions keep growing across
 		// restarts (nodes ask for "newer than what I have").
 		dynVersion: uint64(time.Now().UnixMilli()),
-		relays:     map[string]*relayState{}, relayCfg: map[string]relayCfgVersion{}}
+		relays:     map[string]*relayState{}}
 }
 
 // InitPKI creates the root CA, the coordinator identity key and the default

@@ -13,10 +13,13 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/validate"
+	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/ca"
 	"github.com/team-mirae/subspace/server/coord"
 	"github.com/team-mirae/subspace/server/db"
+	"github.com/team-mirae/subspace/server/hostenv"
 	"github.com/team-mirae/subspace/server/store"
+	"github.com/team-mirae/subspace/server/webauthn"
 )
 
 var hostActor = store.Actor{Host: "host:test"}
@@ -43,7 +46,9 @@ func relayWorld(t *testing.T) (*coord.Coordinator, model.Node) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := coord.New(s, nil, authority, kek, d, "https://hyperspace.teammirae.dev", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	he, _ := hostenv.FromVars(nil)
+	a := auth.New(s, &webauthn.Config{RPID: d.RPID, Origin: "https://" + d.ControlHost, RequireUV: true}, he, "https://"+d.ControlHost)
+	c := coord.New(s, a, authority, kek, d, "https://hyperspace.teammirae.dev", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err := c.EnsureRelay(hostActor); err != nil {
 		t.Fatal(err)
 	}

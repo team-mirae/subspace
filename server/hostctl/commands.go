@@ -541,12 +541,14 @@ var commands = map[string]command{
 		return nil
 	}},
 	"route add": {
-		usage: "<label> -to NODE:PORT [-https] -access public|user|mesh [-users a,b] [-groups g] -paths /p,/q [-methods GET,POST] [-body-limit 1048576] [-rate 10/s] [-jail 20/10m] [-review 180d] [-gate-node NODE]",
+		usage: "<label> -to NODE:PORT [-https] -access public|user|mesh [-users a,b] [-groups g] -paths /p,/q [-methods GET,POST] [-body-limit 1048576] [-rate 10/s] [-jail 20/10m] [-cross-origin] [-compress] [-review 180d] [-gate-node NODE]",
 		flags: func(fs *flag.FlagSet) {
 			for _, f := range []string{"to", "access", "users", "groups", "paths", "methods", "rate", "jail", "gate-node"} {
 				fs.String(f, "", "")
 			}
 			fs.Bool("https", false, "")
+			fs.Bool("cross-origin", false, "")
+			fs.Bool("compress", false, "")
 			fs.Int64("body-limit", 1<<20, "")
 			fs.String("review", "180d", "")
 		},
@@ -579,11 +581,13 @@ var commands = map[string]command{
 				if err != nil {
 					return err
 				}
+				flagOn := func(n string) bool { return fs.Lookup(n).Value.(flag.Getter).Get().(bool) }
 				rt := model.Route{ID: db.NewID(), Host: a[0], TargetNodeID: target.ID, TargetPort: uint16(port), UpstreamScheme: "http",
-					Access: get("access"), Paths: split(get("paths")), Methods: split(get("methods")),
+					Access: get("access"), Paths: split(get("paths")), Methods: split(strings.ToUpper(get("methods"))),
 					BodyLimit: fs.Lookup("body-limit").Value.(flag.Getter).Get().(int64), Rate: get("rate"), Jail: get("jail"),
+					CrossOrigin: flagOn("cross-origin"), Compress: flagOn("compress"),
 					ReviewAt: tx.Now().Add(review), CreatedBy: creator, CreatedAt: tx.Now(), Status: model.RouteActive}
-				if fs.Lookup("https").Value.(flag.Getter).Get().(bool) {
+				if flagOn("https") {
 					rt.UpstreamScheme = "https"
 				}
 				for _, un := range split(get("users")) {
@@ -632,13 +636,29 @@ var commands = map[string]command{
 		e.c.Store.View(func(v *store.View) error {
 			for _, r := range store.List(v, db.Routes) {
 				t, _ := store.Get(v, db.Nodes, r.TargetNodeID)
-				rows = append(rows, []string{r.Host + "." + e.c.Deploy.GateDomain, fmt.Sprintf("%s:%d", t.Name, r.TargetPort), r.Access, strings.Join(r.Paths, ","), r.Status, r.ReviewAt.Format(time.DateOnly)})
+				status := r.Status
+				if r.Status == model.RouteActive && r.CheckRules() != nil {
+					status = "not served (rules; see status)"
+				}
+				rows = append(rows, []string{r.Host + "." + e.c.Deploy.GateDomain, fmt.Sprintf("%s:%d", t.Name, r.TargetPort), r.Access, strings.Join(r.Paths, ","), routeRules(r), status, r.ReviewAt.Format(time.DateOnly)})
 			}
 			return nil
 		})
-		e.table("ROUTE\tTARGET\tACCESS\tPATHS\tSTATUS\tREVIEW BY", rows)
+		e.table("ROUTE\tTARGET\tACCESS\tPATHS\tRULES\tSTATUS\tREVIEW BY", rows)
 		return nil
 	}},
+	"route edit": {
+		usage: "<label> [-paths /p,/q] [-methods GET,POST] [-body-limit N] [-rate 10/s] [-jail 20/10m] [-cross-origin=true|false] [-compress=true|false]   change the rules given; \"\" for a default",
+		flags: func(fs *flag.FlagSet) {
+			for _, f := range []string{"paths", "methods", "rate", "jail"} {
+				fs.String(f, "", "")
+			}
+			fs.Bool("cross-origin", false, "")
+			fs.Bool("compress", false, "")
+			fs.Int64("body-limit", 1<<20, "")
+		},
+		run: cmdRouteEdit,
+	},
 	"route disable": {usage: "<label>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "disable") }},
 	"route enable":  {usage: "<label>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "enable") }},
 	"route renew":   {usage: "<label>   push the review date 180 days out (a fresh decision)", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRoute(e, a, "renew") }},
@@ -817,6 +837,9 @@ func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {
 			if r.Status == model.RouteActive && r.ReviewAt.Sub(now) < 30*24*time.Hour {
 				e.printf("route %s review due %s\n", r.Host, r.ReviewAt.Format("2006-01-02"))
 			}
+			if err := r.CheckRules(); r.Status == model.RouteActive && err != nil {
+				e.printf("route %s is NOT SERVED: %v (correct it with: hyperspace route edit %s ...)\n", r.Host, err, r.Host)
+			}
 		}
 		e.printf("%d users, %d tranches, %d nodes\n", len(store.List(v, db.Users)), len(store.List(v, db.Tranches)), len(store.List(v, db.Nodes)))
 		return nil
@@ -858,20 +881,101 @@ func cmdNodeList(e *env, _ *flag.FlagSet, _ []string) error {
 	return nil
 }
 
+// routeRules summarizes a route's rules for route list.
+func routeRules(r model.Route) string {
+	var out []string
+	if len(r.Methods) > 0 {
+		out = append(out, strings.Join(r.Methods, "+"))
+	}
+	if r.Rate != "" {
+		out = append(out, "rate "+r.Rate)
+	}
+	if r.Jail != "" {
+		out = append(out, "jail "+r.Jail)
+	}
+	if r.CrossOrigin {
+		out = append(out, "cross-origin")
+	}
+	if r.Compress {
+		out = append(out, "compress")
+	}
+	if len(out) == 0 {
+		return "-"
+	}
+	return strings.Join(out, " ")
+}
+
+func routeByLabel(r store.Reader, label string) (model.Route, error) {
+	for _, rt := range store.List(r, db.Routes) {
+		if rt.Host == label {
+			return rt, nil
+		}
+	}
+	return model.Route{}, fmt.Errorf("no route %q", label)
+}
+
+// cmdRouteEdit changes the rules given on the command line and leaves the
+// others as they are.
+func cmdRouteEdit(e *env, fs *flag.FlagSet, a []string) error {
+	if err := need(a, 1, "route edit <label> [-paths ...] [-methods ...] [-body-limit N] [-rate ...] [-jail ...] [-cross-origin=BOOL] [-compress=BOOL]"); err != nil {
+		return err
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if len(set) == 0 {
+		return errors.New("nothing to change; give at least one rule")
+	}
+	str := func(n string) string { return fs.Lookup(n).Value.String() }
+	list := func(v string) []string {
+		if v == "" {
+			return nil
+		}
+		return strings.Split(v, ",")
+	}
+	return e.update("route.edit", func(tx *store.Tx) error {
+		rt, err := routeByLabel(tx, a[0])
+		if err != nil {
+			return err
+		}
+		if set["paths"] {
+			rt.Paths = list(str("paths"))
+		}
+		if set["methods"] {
+			rt.Methods = list(strings.ToUpper(str("methods")))
+		}
+		if set["rate"] {
+			rt.Rate = str("rate")
+		}
+		if set["jail"] {
+			rt.Jail = str("jail")
+		}
+		if set["body-limit"] {
+			rt.BodyLimit = fs.Lookup("body-limit").Value.(flag.Getter).Get().(int64)
+		}
+		if set["cross-origin"] {
+			rt.CrossOrigin = fs.Lookup("cross-origin").Value.(flag.Getter).Get().(bool)
+		}
+		if set["compress"] {
+			rt.Compress = fs.Lookup("compress").Value.(flag.Getter).Get().(bool)
+		}
+		// Checked here whatever the status, so a typo isn't found only when
+		// the route is enabled.
+		if err := rt.CheckRules(); err != nil {
+			return err
+		}
+		e.printf("route %s: paths %s, rules %s (%s)\n", rt.Host, strings.Join(rt.Paths, ","), routeRules(rt), rt.Status)
+		return store.Put(tx, db.Routes, rt)
+	})
+}
+
 func setRoute(e *env, a []string, op string) error {
 	if err := need(a, 1, "route "+op+" <label>"); err != nil {
 		return err
 	}
 	return e.update("route."+op, func(tx *store.Tx) error {
-		var rt model.Route
-		var found bool
-		for _, r := range store.List(tx, db.Routes) {
-			if r.Host == a[0] {
-				rt, found = r, true
-			}
-		}
-		if !found {
-			return fmt.Errorf("no route %q", a[0])
+		rt, err := routeByLabel(tx, a[0])
+		if err != nil {
+			return err
 		}
 		switch op {
 		case "delete":

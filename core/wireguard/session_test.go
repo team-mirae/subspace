@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/team-mirae/subspace/core/crypto/chacha20poly1305"
 )
@@ -163,13 +164,44 @@ func TestTransportDoesNotAllocate(t *testing.T) {
 	}
 }
 
-// Elapsed is the larger of the two clocks' answers: when either time has no
-// monotonic reading only the wall clock speaks, and with both it is never
-// less than the monotonic difference.
+// wallShifted returns t with its wall clock reading moved by d (whole
+// seconds) and its monotonic reading untouched: what time.Now gives after
+// the system slept for d, or after the wall clock was set. Only the OS
+// sets the two apart, so the wall reading is changed in place (a time.Time
+// from time.Now keeps it in its first word, seconds above bit 30); ok is
+// false if this Go's time.Time is laid out differently.
+func wallShifted(t time.Time, d time.Duration) (shifted time.Time, ok bool) {
+	shifted = t
+	(*struct {
+		wall uint64
+		ext  int64
+		loc  *time.Location
+	})(unsafe.Pointer(&shifted)).wall += uint64(d/time.Second) << 30
+	return shifted, shifted.Sub(t) == 0 && shifted.Round(0).Sub(t.Round(0)) == d
+}
+
+// Elapsed is the larger of the two clocks' answers (findings P1): a sleep,
+// which only the wall clock counts, makes a key older; a wall clock set
+// back can't make one younger than the monotonic clock says.
 func TestElapsed(t *testing.T) {
 	now := time.Now()
 	if d := Elapsed(now.Add(90*time.Second), now); d != 90*time.Second {
 		t.Fatalf("90 s later: %v", d)
+	}
+	created := now.Add(-time.Minute) // a key made a minute ago
+	if woke, ok := wallShifted(now, 8*time.Hour); !ok {
+		t.Log("time.Time is not laid out as wallShifted assumes: the two clocks can't be set apart here")
+	} else {
+		if d := woke.Sub(created); d != time.Minute {
+			t.Fatalf("the monotonic clock counted the sleep: %v", d)
+		}
+		if d := Elapsed(woke, created); d != 8*time.Hour+time.Minute {
+			t.Fatalf("a key made a minute before an 8 h sleep is %v old on waking, want 8h1m", d)
+		}
+		back, _ := wallShifted(now, -8*time.Hour) // the wall clock was set back
+		if d := Elapsed(back, created); d != time.Minute {
+			t.Fatalf("a wall clock set back made a minute-old key %v old", d)
+		}
 	}
 	// A time read back from storage (no monotonic reading) is judged by the
 	// wall clock.

@@ -133,6 +133,7 @@ func (m *Manager) SetIdentity(priv wireguard.PrivateKey) error {
 		st.authKey = m.initKey(wg)
 	}
 	m.reindex()
+	m.schedule()
 	m.mu.Unlock()
 	return nil
 }

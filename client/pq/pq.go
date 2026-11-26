@@ -26,6 +26,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/team-mirae/subspace/core/pqpsk"
@@ -83,9 +84,17 @@ type Manager struct {
 	frags  fragTable   // messages in assembly (its own lock)
 	trials trialBudget // scans for an Init's sender (its own lock)
 
-	mu    sync.Mutex
-	via   func(to netip.AddrPort, frame []byte) bool
-	peers map[wireguard.PublicKey]*peerState
+	// timer wakes the loop when the next thing is due (see schedule), and
+	// not otherwise: with no peer nothing ever wakes. ticks counts its
+	// firings, for tests.
+	timer *time.Timer
+	ticks atomic.Uint64
+
+	mu      sync.Mutex
+	via     func(to netip.AddrPort, frame []byte) bool
+	onFatal func(error)
+	fatal   bool // onFatal was called
+	peers   map[wireguard.PublicKey]*peerState
 	// auth and known are what openInit reads to find an Init's sender; see
 	// reindex.
 	auth  []authKey
@@ -105,10 +114,12 @@ type peerState struct {
 	pskAt       time.Time // when the current PSK was established (zero = none)
 	pending     *pqpsk.Pending
 	lastAttempt time.Time
-	tries       int            // attempts since the peer last showed itself (retryWait)
-	lastFrom    netip.AddrPort // where the peer last reached us (authenticated exchanges only)
-	failedAt    time.Time      // the PSK expired without renewal (failed closed); zero once renewed
-	pendingAt   time.Time      // when pending was sent
+	tries       int // attempts since the peer last showed itself (retryWait)
+	// kicked: the next attempt needn't wait out the backoff (Kick).
+	kicked    bool
+	lastFrom  netip.AddrPort // where the peer last reached us (authenticated exchanges only)
+	failedAt  time.Time      // the PSK expired without renewal (failed closed); zero once renewed
+	pendingAt time.Time      // when pending was sent
 
 	// v2 initiator: Resp2 checked, InitConf sent, waiting for the Ack.
 	confirming *pqpsk.Confirmed
@@ -168,14 +179,20 @@ func newManager(static *pqpsk.Static, listen netip.AddrPort, install Installer, 
 	}
 	m := &Manager{static: static, conn: conn, install: install, log: log, now: now,
 		peers: map[wireguard.PublicKey]*peerState{}, closed: make(chan struct{})}
+	m.timer = time.NewTimer(time.Hour)
+	m.timer.Stop() // nothing is due until there are peers
 	m.wg.Add(2)
 	go m.read()
 	go m.loop()
 	return m, nil
 }
 
-// since is how long ago then was, as of now.
-func (m *Manager) since(now, then time.Time) time.Duration { return now.Sub(then) }
+// since is how long ago then was, as of now: by the wall clock too, so
+// that a node that slept sees its PSKs as old as they are. On the
+// monotonic clock alone, which stops during a sleep, a laptop woke
+// believing its keys as fresh as when the lid closed, while its peers had
+// failed closed long before and backed off (findings P1).
+func (m *Manager) since(now, then time.Time) time.Duration { return wireguard.Elapsed(now, then) }
 
 // Port returns the UDP port.
 func (m *Manager) Port() uint16 { return uint16(m.conn.LocalAddr().(*net.UDPAddr).Port) }
@@ -193,6 +210,7 @@ func (m *Manager) Close() {
 	// Nothing reads the exchanges in progress any more: wipe their secrets.
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.timer.Stop()
 	for _, st := range m.peers {
 		if st.pending != nil {
 			st.pending.Wipe()
@@ -241,11 +259,61 @@ func (m *Manager) SetPeers(peers []Peer) {
 		}
 	}
 	m.reindex()
+	m.schedule() // new peers and new addresses are tried at once
 	m.mu.Unlock()
 	// Outside the lock: wiping waits for a response being checked.
 	for _, p := range wipe {
 		p.Wipe()
 	}
+}
+
+// Kick makes the next exchange with a peer start as soon as it is due,
+// whatever the retry backoff had reached: for when the caller has reason
+// to think the path is back (the system woke, the network changed). An
+// exchange is due when there is no PSK or the PSK is at its rotation
+// time; a fresh PSK is left alone. Attempts stay a second apart.
+func (m *Manager) Kick(peer wireguard.PublicKey) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if st := m.peers[peer]; st != nil {
+		st.tries, st.kicked = 0, true
+		m.schedule()
+	}
+}
+
+// KickAll is Kick for every peer.
+func (m *Manager) KickAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, st := range m.peers {
+		st.tries, st.kicked = 0, true
+	}
+	m.schedule()
+}
+
+// Seen tells the manager the datapath saw the peer alive: a valid
+// WireGuard handshake initiation arrived from it. The retry backoff starts
+// over, as it does for the peer's own PQ messages, so a peer that was
+// switched off or asleep is tried again within RetryEvery of coming back
+// instead of at the next step of a backoff that had reached minutes. It
+// can't make attempts more frequent than RetryEvery, however often it is
+// called: a peer chooses when its initiations arrive.
+func (m *Manager) Seen(peer wireguard.PublicKey) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if st := m.peers[peer]; st != nil && st.tries != 0 {
+		st.tries = 0
+		m.schedule()
+	}
+}
+
+// SetOnFatal sets what is called, once, when the manager's socket keeps
+// failing: PSKs can no longer rotate, and the owner should start over with
+// a new manager.
+func (m *Manager) SetOnFatal(f func(error)) {
+	m.mu.Lock()
+	m.onFatal = f
+	m.mu.Unlock()
 }
 
 // dropExchanges forgets every exchange in progress with the peer, wiping
@@ -300,20 +368,88 @@ func (m *Manager) ownWins(st *peerState) bool {
 	return (st.pending != nil || st.confirming != nil) && m.designated(st.WG)
 }
 
+// loop runs tick when something is due. It used to run it every second,
+// peers or not (findings W1).
 func (m *Manager) loop() {
 	defer m.wg.Done()
-	t := time.NewTicker(time.Second)
-	defer t.Stop()
 	for {
-		m.tick()
 		select {
 		case <-m.closed:
 			return
-		case <-t.C:
+		case <-m.timer.C:
 		}
+		m.ticks.Add(1)
+		m.tick()
 	}
 }
 
+// retryIn is how long until the next attempt may follow the last one.
+func (m *Manager) retryIn(st *peerState, now time.Time) time.Duration {
+	wait := retryWait(st.tries)
+	if st.kicked {
+		wait = minInitInterval
+	}
+	return wait - m.since(now, st.lastAttempt)
+}
+
+// attemptIn reports how long until an exchange with st is to be started
+// (zero or less: now), and whether one is to be started at all as things
+// stand. m.mu is held.
+func (m *Manager) attemptIn(st *peerState, now time.Time) (time.Duration, bool) {
+	if st.confirming != nil || st.authKey == nil || (len(st.Endpoints) == 0 && !st.lastFrom.IsValid()) {
+		return 0, false
+	}
+	var due time.Duration // until the PSK wants renewing
+	switch {
+	case st.pskAt.IsZero():
+	case m.designated(st.WG):
+		due = Rotate - m.since(now, st.pskAt)
+	default:
+		return 0, false
+	}
+	return max(due, m.retryIn(st, now)), true
+}
+
+// schedule sets the timer for the earliest thing tick has to do, or stops
+// it when there is nothing. It is called whenever that may have changed.
+// m.mu is held.
+func (m *Manager) schedule() {
+	now := m.now()
+	const none = time.Duration(-1)
+	next := none
+	want := func(d time.Duration) {
+		if d = max(d, 0); next == none || d < next {
+			next = d
+		}
+	}
+	if len(m.failClose) > 0 {
+		want(0)
+	}
+	for _, st := range m.peers {
+		if !st.pskAt.IsZero() {
+			want(MaxPSKAge - m.since(now, st.pskAt))
+		}
+		if st.pending != nil {
+			want(pendingTTL - m.since(now, st.pendingAt))
+		}
+		for _, a := range st.awaiting {
+			want(confirmTTL - m.since(now, a.at))
+		}
+		if st.confirming != nil {
+			want(confResend - m.since(now, st.confSent))
+		}
+		if d, ok := m.attemptIn(st, now); ok {
+			want(d)
+		}
+	}
+	if next == none {
+		m.timer.Stop()
+		return
+	}
+	m.timer.Reset(next)
+}
+
+// tick does what is due and sets the timer for what comes next.
 func (m *Manager) tick() {
 	now := m.now()
 	type job struct {
@@ -341,23 +477,27 @@ func (m *Manager) tick() {
 	}
 	m.failClose = nil
 	for k, st := range m.peers {
-		if !st.pskAt.IsZero() && m.since(now, st.pskAt) > MaxPSKAge {
+		// Every comparison here is "at or past" what schedule set the
+		// timer for, so a wake at exactly that time does the work.
+		if !st.pskAt.IsZero() && m.since(now, st.pskAt) >= MaxPSKAge {
 			st.pskAt, st.failedAt = time.Time{}, now
 			m.log.Warn("PQ PSK expired without renewal; failing closed", "peer", k.String())
 			installs = append(installs, m.decide(st, randomPSK(), false))
 		}
-		if st.pending != nil && m.since(now, st.pendingAt) > pendingTTL {
+		if st.pending != nil && m.since(now, st.pendingAt) >= pendingTTL {
 			wipe = append(wipe, st.pending)
 			st.pending = nil
 		}
 		for sid, a := range st.awaiting {
-			if m.since(now, a.at) > confirmTTL {
+			if m.since(now, a.at) >= confirmTTL {
 				a.c.Wipe()
 				delete(st.awaiting, sid)
 			}
 		}
+		// (Nothing wakes for these: they hold no secret, and go the next
+		// time something else is due.)
 		for sid, a := range st.acked {
-			if m.since(now, a.at) > confirmTTL {
+			if m.since(now, a.at) >= confirmTTL {
 				delete(st.acked, sid)
 			}
 		}
@@ -370,8 +510,7 @@ func (m *Manager) tick() {
 				resends = append(resends, resend{c.InitConf(), st.confTo})
 			}
 		}
-		due := st.pskAt.IsZero() || (m.designated(k) && m.since(now, st.pskAt) >= Rotate)
-		if !due || st.confirming != nil || st.authKey == nil || m.since(now, st.lastAttempt) < retryWait(st.tries) {
+		if d, ok := m.attemptIn(st, now); !ok || d > 0 {
 			continue
 		}
 		eps := st.Endpoints
@@ -383,13 +522,11 @@ func (m *Manager) tick() {
 				eps = eps[:1]
 			}
 		}
-		if len(eps) == 0 {
-			continue
-		}
-		st.lastAttempt = now
+		st.lastAttempt, st.kicked = now, false
 		st.tries++
 		jobs = append(jobs, job{st: st, wg: st.WG, spk: st.SPK, authKey: st.authKey, eps: eps})
 	}
+	m.schedule()
 	m.mu.Unlock()
 	for _, p := range wipe {
 		p.Wipe()
@@ -409,6 +546,7 @@ func (m *Manager) tick() {
 		m.mu.Lock()
 		old := j.st.pending
 		j.st.pending, j.st.pendingAt = pend, now
+		m.schedule()
 		m.mu.Unlock()
 		if old != nil {
 			old.Wipe()
@@ -469,9 +607,20 @@ func (m *Manager) send(msg []byte, to netip.AddrPort) {
 	}
 }
 
+// A read that fails is tried again after a pause that doubles up to a
+// second, and after readFailuresFatal in a row the owner is told. It used
+// to be tried again at once: a socket that failed for good spun a core and
+// nobody learned of it (findings P11).
+const (
+	readPause         = 10 * time.Millisecond
+	maxReadPause      = time.Second
+	readFailuresFatal = 8
+)
+
 func (m *Manager) read() {
 	defer m.wg.Done()
 	buf := make([]byte, 2048)
+	fails := 0
 	for {
 		n, from, err := m.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
@@ -479,9 +628,26 @@ func (m *Manager) read() {
 			case <-m.closed:
 				return
 			default:
-				continue
 			}
+			fails++
+			if fails == readFailuresFatal {
+				m.mu.Lock()
+				f, told := m.onFatal, m.fatal
+				m.fatal = true
+				m.mu.Unlock()
+				m.log.Error("PQ socket keeps failing; PSKs can't rotate", "err", err)
+				if f != nil && !told {
+					f(err)
+				}
+			}
+			select {
+			case <-m.closed:
+				return
+			case <-time.After(min(readPause<<min(fails-1, 10), maxReadPause)):
+			}
+			continue
 		}
+		fails = 0
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
 		if msg := m.frags.add(buf[:n], from, false, m.now()); msg != nil {
 			m.handle(msg, from, false)
@@ -586,6 +752,7 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort) {
 	// yet acked). Answering the other side's Init in the second half
 	// let both exchanges finish, in a different order at each end.
 	if m.ownWins(st) {
+		m.schedule()
 		m.mu.Unlock()
 		c.Wipe()
 		return
@@ -611,6 +778,7 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort) {
 		}
 	}
 	st.dupFrom, st.respTo = nil, to
+	m.schedule()
 	m.mu.Unlock()
 	// Nothing changes until the initiator proves the key (InitConf).
 	for _, a := range to {
@@ -657,6 +825,7 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort) {
 		// wins, so this one must not install here either (the peer gets
 		// no Ack and takes ours).
 		a.c.Wipe()
+		m.schedule()
 		m.mu.Unlock()
 		return
 	}
@@ -677,6 +846,7 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort) {
 	st.acked[sid] = &ackedConf{conf: bytes.Clone(msg), ack: ack, at: now}
 	in := m.decide(st, a.c.PSK, false)
 	a.c.Wipe()
+	m.schedule()
 	m.mu.Unlock()
 	if lost != nil {
 		lost.Wipe()
@@ -729,6 +899,7 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort) {
 	st.tries = 0
 	m.heardFrom(st, from)
 	conf := c.InitConf()
+	m.schedule()
 	m.mu.Unlock()
 	m.send(conf, from)
 }
@@ -761,6 +932,7 @@ func (m *Manager) handleAck(msg []byte, from netip.AddrPort) {
 	m.heardFrom(st, from)
 	in := m.decide(st, c.PSK, true)
 	c.Wipe()
+	m.schedule()
 	m.mu.Unlock()
 	m.installIfCurrent(in)
 	m.log.Debug("PQ PSK established (initiator)", "peer", in.peer.String())

@@ -235,13 +235,6 @@ type device struct {
 	LastKeyAt                         time.Time
 }
 
-// maxSignIns is how many recent sign-ins the account page lists, found
-// among the newest signInScan audit entries.
-const (
-	maxSignIns = 10
-	signInScan = 2000
-)
-
 func (s *Server) render(w http.ResponseWriter, name string, d pageData, code int) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(code)
@@ -268,8 +261,9 @@ func (s *Server) signInPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, dest, http.StatusSeeOther)
 		return
 	}
-	st := s.Auth.SunsetStatus()
-	s.render(w, "signin.html", pageData{Title: "Sign in", Sunset: st, Next: safeNext(r.URL.Query().Get("next"))}, http.StatusOK)
+	// The countdown only (the clock decides it): nothing a visitor without
+	// a session loads may cost a walk over the users (finding #106).
+	s.render(w, "signin.html", pageData{Title: "Sign in", Sunset: s.Auth.Countdown(), Next: safeNext(r.URL.Query().Get("next"))}, http.StatusOK)
 }
 
 func (s *Server) registerPage(w http.ResponseWriter, r *http.Request) {
@@ -284,7 +278,7 @@ func (s *Server) registerPage(w http.ResponseWriter, r *http.Request) {
 		s.render(w, "error.html", pageData{Title: "Registration", Error: err.Error()}, http.StatusNotFound)
 		return
 	}
-	s.render(w, "register.html", pageData{Title: "Register a security key", Token: tok, Username: name, Sunset: s.Auth.SunsetStatus()}, http.StatusOK)
+	s.render(w, "register.html", pageData{Title: "Register a security key", Token: tok, Username: name, Sunset: s.Auth.Countdown()}, http.StatusOK)
 }
 
 func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
@@ -293,46 +287,24 @@ func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	d := pageData{Title: "Account", User: &u, Sunset: s.Auth.SunsetStatus(), Fresh: s.Auth.Fresh(sess)}
-	// The journal is read before the View, never inside it (finding #92:
-	// both took the store's read lock, and a commit arriving in between
-	// froze the coordinator). Keys are named afterwards, in the View.
-	type entry struct {
-		at  time.Time
-		key string
-	}
-	var recent []entry
-	// Recent journal entries only (served from memory).
-	store.ReadJournal(s.Auth.Store, store.Audit, signInScan, func(a store.AuditEntry) bool {
-		if a.Action == "auth.login" && a.Actor.UserID == u.ID {
-			recent = append(recent, entry{a.Time, a.Actor.CredentialID})
-		}
-		return len(recent) < maxSignIns
-	})
+	d := pageData{Title: "Account", User: &u, Sunset: s.Auth.Countdown(), Fresh: s.Auth.Fresh(sess)}
+	// The user's latest sign-ins are kept in memory. The page used to find
+	// them among the newest 2,000 audit entries on every load, inside the
+	// View below (findings #92, P7); it reads no journal now. Keys are
+	// named in the View.
+	recent := s.Auth.RecentSignIns(u.ID)
 	s.Auth.Store.View(func(v *store.View) error {
-		d.Keys = auth.Keys(v, u.ID)
-		label := func(id string) string {
-			if id == "" {
-				return ""
-			}
-			k, ok := store.Get(v, db.Credentials, id)
-			switch {
-			case !ok || k.UserID != u.ID:
-				return model.CredentialLabel(id, "") + " (removed)"
-			case k.Status == model.CredentialRemoved:
-				return k.Label() + " (removed)"
-			}
-			return k.Label()
-		}
-		for _, e := range recent {
-			d.SignIns = append(d.SignIns, signIn{Time: e.at, Key: label(e.key)})
+		d.Keys = s.Auth.Keys(v, u.ID)
+		label := func(id string) string { return s.Auth.KeyLabel(v, u.ID, id) }
+		for _, in := range recent {
+			d.SignIns = append(d.SignIns, signIn{Time: in.Time, Key: label(in.CredentialID)})
 		}
 		for _, n := range store.Filter(v, db.Nodes, func(n *model.Node) bool { return n.OwnerUserID == u.ID }) {
 			t, _ := store.Get(v, db.Tranches, n.TrancheID)
 			d.Devices = append(d.Devices, device{Name: n.Name, Tranche: t.Name, EnrollKey: label(n.EnrollCredentialID),
 				LastKey: label(n.LastCredentialID), LastKeyAt: n.LastCredentialAt})
 		}
-		if !auth.HasPQ(v, u.ID) {
+		if !s.Auth.HasPQ(v, u.ID) {
 			d.WarnPQ = auth.WarnLevel(d.Sunset.DaysLeft)
 		}
 		return nil
@@ -376,10 +348,12 @@ func (s *Server) api(fn func(w http.ResponseWriter, r *http.Request, body []byte
 				code = http.StatusUnauthorized
 			case errors.Is(err, auth.ErrNoKey):
 				code = http.StatusNotFound
-			case errors.Is(err, auth.ErrLastKey), errors.Is(err, auth.ErrKeysChanged):
+			case errors.Is(err, auth.ErrLastKey), errors.Is(err, auth.ErrKeysChanged), errors.Is(err, auth.ErrTooManyKeys):
 				code = http.StatusConflict
 			case errors.Is(err, auth.ErrSignInFailed), errors.Is(err, auth.ErrFlagged), errors.Is(err, auth.ErrClassicalSunset):
 				code = http.StatusForbidden
+			case errors.Is(err, auth.ErrBusy), errors.Is(err, auth.ErrTooMany), errors.Is(err, auth.ErrKeysToday):
+				code = http.StatusTooManyRequests
 			}
 			s.Log.Info("api", "path", r.URL.Path, "status", code, "err", err)
 			writeJSON(w, code, map[string]string{"error": userMessage(err)})
@@ -397,7 +371,7 @@ func userMessage(err error) string {
 		return "this enrollment code is unknown or has expired"
 	}
 	for _, e := range []error{auth.ErrLinkInvalid, auth.ErrSignInFailed, auth.ErrClassicalSunset, auth.ErrFlagged, auth.ErrNotFresh, auth.ErrNoSession, auth.ErrBadRequest,
-		auth.ErrNoKey, auth.ErrBadNickname, auth.ErrLastKey, auth.ErrKeysChanged} {
+		auth.ErrNoKey, auth.ErrBadNickname, auth.ErrLastKey, auth.ErrKeysChanged, auth.ErrTooManyKeys, auth.ErrKeysToday, auth.ErrBusy, auth.ErrTooMany} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}
@@ -440,7 +414,7 @@ func (s *Server) registerBegin(_ http.ResponseWriter, r *http.Request, body []by
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
-	id, opts, err := s.Auth.BeginRegistration(in.Token)
+	id, opts, err := s.Auth.BeginRegistrationFrom(auth.ClientAt(r.RemoteAddr), in.Token)
 	if err != nil {
 		return nil, err
 	}
@@ -465,6 +439,14 @@ func (s *Server) registerFinish(_ http.ResponseWriter, _ *http.Request, body []b
 }
 
 func (s *Server) loginBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	// A signed-in user stepping up is counted as that user; everyone else
+	// by where they come from. So a flood of begins from outside (or from
+	// a neighbour behind the same address) fills its own share of the
+	// pending ceremonies and not a signed-in user's (finding #42).
+	by := auth.ClientAt(r.RemoteAddr)
+	if _, u, ok := s.session(r); ok {
+		by = auth.Client{UserID: u.ID}
+	}
 	if err := s.limitBegin(r); err != nil {
 		return nil, err
 	}
@@ -474,14 +456,14 @@ func (s *Server) loginBegin(_ http.ResponseWriter, r *http.Request, body []byte)
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
-	id, opts, err := s.Auth.BeginLogin(strings.TrimSpace(in.Username))
+	id, opts, err := s.Auth.BeginLoginFrom(by, strings.TrimSpace(in.Username))
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"ceremony": id, "publicKey": opts}, nil
 }
 
-func (s *Server) loginFinish(w http.ResponseWriter, _ *http.Request, body []byte) (any, error) {
+func (s *Server) loginFinish(w http.ResponseWriter, r *http.Request, body []byte) (any, error) {
 	var in struct {
 		Ceremony   string                 `json:"ceremony"`
 		Credential auth.AssertionResponse `json:"credential"`
@@ -489,7 +471,13 @@ func (s *Server) loginFinish(w http.ResponseWriter, _ *http.Request, body []byte
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
-	tok, sess, u, err := s.Auth.FinishLogin(in.Ceremony, in.Credential)
+	// A browser that is signed in already is stepping up: the session its
+	// cookie names gives way to the new one (finding #67).
+	var old string
+	if c, err := r.Cookie(SessionCookie); err == nil {
+		old = c.Value
+	}
+	tok, sess, u, err := s.Auth.FinishLoginReplacing(in.Ceremony, in.Credential, old)
 	if err != nil {
 		return nil, err
 	}

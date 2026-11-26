@@ -4,7 +4,9 @@ package auth
 
 import (
 	"math"
+	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/team-mirae/subspace/core/model"
@@ -53,37 +55,69 @@ func WarnLevel(daysLeft int) int {
 	return level
 }
 
-// SunsetStatus computes the current countdown and readiness.
-func (s *Service) SunsetStatus() SunsetStatus {
+// Countdown is the part of SunsetStatus that the clock alone decides: the
+// date, the days left and whether it has passed. Who is ready is left out
+// (the lists are empty). Pages show only this, and it reads nothing from
+// the store: the sign-in page, which anyone can load as often as they
+// like, used to work out every user's readiness on each load (finding
+// #106: 29 ms at 100 users).
+func (s *Service) Countdown() SunsetStatus {
 	now := s.Now()
-	st := SunsetStatus{
+	return SunsetStatus{
 		Sunset: s.Env.Sunset, Cutoff: s.Env.Cutoff, Defaulted: s.Env.SunsetDefaulted,
 		DaysLeft: DaysLeft(now, s.Env.Cutoff), Passed: !s.Env.ClassicalAllowed(now),
 		UsersWithoutPQ: []string{}, AdminsWithoutPQ: []string{},
 	}
+}
+
+// sunsetCache holds who lacks a PQ credential, as of one version of the
+// user and credential tables.
+type sunsetCache struct {
+	mu             sync.Mutex
+	ok             bool
+	users, creds   uint64
+	without, admin []string
+}
+
+// SunsetStatus computes the current countdown and readiness. Readiness is
+// worked out once per change to the users or their credentials.
+func (s *Service) SunsetStatus() SunsetStatus {
+	st := s.Countdown()
 	s.Store.View(func(v *store.View) error {
-		for _, u := range store.List(v, db.Users) {
-			if u.Status != model.UserActive || HasPQ(v, u.ID) {
-				continue
+		uv, _ := store.TableVersion(v, db.Users)
+		cv, _ := store.TableVersion(v, db.Credentials)
+		c := &s.sunset
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !c.ok || c.users != uv || c.creds != cv {
+			c.without, c.admin = nil, nil
+			for _, u := range s.userIndex(v).all {
+				if u.Status != model.UserActive || s.HasPQ(v, u.ID) {
+					continue
+				}
+				c.without = append(c.without, u.Username)
+				if u.HasRole(model.RoleAdmin) {
+					c.admin = append(c.admin, u.Username)
+				}
 			}
-			st.UsersWithoutPQ = append(st.UsersWithoutPQ, u.Username)
-			if u.HasRole(model.RoleAdmin) {
-				st.AdminsWithoutPQ = append(st.AdminsWithoutPQ, u.Username)
-			}
+			sort.Strings(c.without)
+			sort.Strings(c.admin)
+			c.ok, c.users, c.creds = true, uv, cv
 		}
+		st.UsersWithoutPQ = append(st.UsersWithoutPQ, c.without...)
+		st.AdminsWithoutPQ = append(st.AdminsWithoutPQ, c.admin...)
 		return nil
 	})
-	sort.Strings(st.UsersWithoutPQ)
-	sort.Strings(st.AdminsWithoutPQ)
+	st.UsersWithoutPQ, st.AdminsWithoutPQ = slices.Clip(st.UsersWithoutPQ), slices.Clip(st.AdminsWithoutPQ)
 	st.AllAdminsReady = len(st.AdminsWithoutPQ) == 0
 	st.LockoutRisk = !st.AllAdminsReady && st.DaysLeft <= 30
 	return st
 }
 
 // HasPQ reports whether a user has an active post-quantum credential.
-func HasPQ(r store.Reader, userID string) bool {
-	for _, c := range credentialsOf(r, userID) {
-		if c.PQ() {
+func (s *Service) HasPQ(r store.Reader, userID string) bool {
+	for _, c := range s.credIndex(r).byUser[userID] {
+		if c.Status == model.CredentialActive && c.PQ() {
 			return true
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/webauthn/webauthntest"
 )
 
@@ -26,7 +27,8 @@ func TestNextRedirectStaysOnOrigin(t *testing.T) {
 	}
 }
 
-// Finding #21: ceremony starts are limited per client address.
+// Findings #21 and #42: ceremony starts are limited per client address,
+// and so are the ceremonies one address may have pending.
 func TestBeginRateLimit(t *testing.T) {
 	h := newHarness(t)
 	codes := map[int]int{}
@@ -34,8 +36,8 @@ func TestBeginRateLimit(t *testing.T) {
 		resp, _ := h.post("/api/login/begin", map[string]string{"username": "admin"}, nil)
 		codes[resp.StatusCode]++
 	}
-	if codes[http.StatusOK] != 30 || codes[http.StatusTooManyRequests] != 10 {
-		t.Fatalf("login/begin statuses %v, want 30 ok then 429", codes)
+	if codes[http.StatusOK] != auth.MaxPendingPerHost || codes[http.StatusTooManyRequests] != 40-auth.MaxPendingPerHost {
+		t.Fatalf("login/begin statuses %v, want %d ok (the pending ceremonies of one address) then 429", codes, auth.MaxPendingPerHost)
 	}
 	if resp, _ := h.post("/api/register/begin", map[string]string{"token": "x"}, nil); resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("register/begin shares the limit: %d", resp.StatusCode)

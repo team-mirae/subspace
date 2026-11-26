@@ -95,6 +95,11 @@ type Daemon struct {
 	// enrollCancel ends the wait for enroll's approval (cancelEnrollLocked).
 	enrollCancel context.CancelFunc
 	lastErr      string
+
+	// callers counts the socket connections being served, per kind of
+	// caller (enter, leave).
+	callMu  sync.Mutex
+	callers [callerKinds]int
 }
 
 // enrollArgs are the arguments of an up that enrolls, as the request was

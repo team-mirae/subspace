@@ -83,8 +83,24 @@ func (s *session) maintainOnce(ctx context.Context, now time.Time) time.Time {
 		s.reapply()
 	}
 
+	s.mu.Lock()
+	save := s.saveRetryAt
+	s.mu.Unlock()
+	if !save.IsZero() && !now.Before(save) {
+		// A renewed certificate that couldn't be saved (renew).
+		s.d.mu.Lock()
+		err := s.d.st.Save()
+		s.d.mu.Unlock()
+		s.mu.Lock()
+		if s.saveRetryAt = (time.Time{}); err != nil {
+			s.saveRetryAt = time.Now().Add(s.renewTimes.orDefault().first)
+			s.d.log.Error("the node's state, with its renewed certificate, still can't be saved", "err", err)
+		}
+		s.mu.Unlock()
+	}
+
 	if at, ok := s.renewAt(); ok && !now.Before(at) {
-		err := s.renew(ctx)
+		err := s.renew(ctx, nil)
 		if err == nil {
 			// Still due at once: the new certificate doesn't carry the name
 			// the map has for this node either. Without this it would be
@@ -119,6 +135,7 @@ func (s *session) maintainOnce(ctx context.Context, now time.Time) time.Time {
 		sooner(s.leaseEndLocked(now))
 	}
 	sooner(s.applyRetryAt)
+	sooner(s.saveRetryAt)
 	s.mu.Unlock()
 	if at, ok := s.renewAt(); ok {
 		sooner(at)

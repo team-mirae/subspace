@@ -99,12 +99,18 @@ func newMeshPKI(t *testing.T) *meshPKI {
 // returns it with its serial (hex, as the coordinator lists serials).
 func (p *meshPKI) issue(name string, pub any, notAfter time.Time) ([]byte, string) {
 	p.t.Helper()
+	return p.issueFrom(name, pub, time.Now().Add(-5*time.Minute), notAfter)
+}
+
+// issueFrom is issue for a certificate that began at notBefore.
+func (p *meshPKI) issueFrom(name string, pub any, notBefore, notAfter time.Time) ([]byte, string) {
+	p.t.Helper()
 	p.mu.Lock()
 	p.serial++
 	serial := big.NewInt(p.serial)
 	p.mu.Unlock()
 	leaf := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
-		NotBefore: time.Now().Add(-5 * time.Minute), NotAfter: notAfter,
+		NotBefore: notBefore, NotAfter: notAfter,
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, leaf, p.root, pub, p.rootKey)
 	if err != nil {
@@ -141,7 +147,9 @@ func (p *meshPKI) enroll(d *Daemon, server, name string, notAfter time.Time) str
 		p.t.Fatal(err)
 	}
 	fqdn := name + ".core." + meshDomain
-	der, serial := p.issue(fqdn, &id.PublicKey, notAfter)
+	// A week's certificate, like the coordinator's: one with a day left is
+	// six days old.
+	der, serial := p.issueFrom(fqdn, &id.PublicKey, notAfter.Add(-7*24*time.Hour), notAfter)
 	d.st.Server, d.st.NodeID, d.st.FQDN, d.st.Name, d.st.Tranche = server, "node-"+name, fqdn, name, "core"
 	d.st.CertChain, d.st.RootCA, d.st.CoordinatorKey = [][]byte{der}, p.rootDER, p.pub
 	d.st.Enrolled, d.st.Up = true, true

@@ -281,12 +281,20 @@ type session struct {
 	// How long failed steps wait for their next try (tests shorten these).
 	applyTimes applyTimes
 	renewTimes renewTimes
+	syncTimes  syncTimes
 	// maintRuns counts the maintenance loop's passes, for tests.
 	maintRuns atomic.Uint64
+	// renewing is held by the renewal under way (renew); the sync loop
+	// waits for it before each sync.
+	renewing gate
 
-	mu     sync.Mutex
-	client *control.Client
-	netmap *api.NetMap
+	mu sync.Mutex
+	// client is the control client for every call to the coordinator, and
+	// clientLeaf the node certificate it was made with. A renewal replaces
+	// both, and so does anything that wants new connections (newClient).
+	client     *control.Client
+	clientLeaf []byte
+	netmap     *api.NetMap
 	// The lease of netmap: leaseLeft is how long it had to run when the map
 	// became the session's, at leaseAt (leaseValidLocked). lapsed: the map
 	// was last applied with its lease over.
@@ -307,6 +315,9 @@ type session struct {
 	// A renewal that failed: how often in a row, and when it is tried again.
 	renewTries   int
 	renewRetryAt time.Time
+	// saveRetryAt: the state couldn't be saved after a renewal; when that
+	// is tried again (zero: nothing is owed).
+	saveRetryAt time.Time
 }
 
 // errLocked is what status shows as the session's error: the first of its
@@ -463,12 +474,7 @@ func (d *Daemon) newSession() (*session, error) {
 	// Under systemd (INVOCATION_ID is set for services), sshd runs as its
 	// own unit, outside this service's sandbox.
 	underSystemd := runtime.GOOS == "linux" && os.Getenv("INVOCATION_ID") != ""
-	s.ssh = &sshd.Manager{Dir: filepath.Join(d.cfg.StateDir, "sshd"), Log: d.log, Systemd: underSystemd, HostCert: func(ctx context.Context, pub string) (*api.SSHHostResponse, error) {
-		s.mu.Lock()
-		c := s.client
-		s.mu.Unlock()
-		return c.SSHHostCert(ctx, pub)
-	}}
+	s.ssh = &sshd.Manager{Dir: filepath.Join(d.cfg.StateDir, "sshd"), Log: d.log, Systemd: underSystemd, HostCert: s.hostCert}
 	s.pq, err = pq.New(static, netip.AddrPortFrom(netip.IPv6Unspecified(), dp.Port()+1), s.installPSK, d.log)
 	if err != nil {
 		cancel()
@@ -487,7 +493,7 @@ func (d *Daemon) newSession() (*session, error) {
 		dp.Close()
 		return nil, fmt.Errorf("relays: %w", err)
 	}
-	if err := s.newClient(); err != nil {
+	if err := s.newClientLocked(); err != nil { // (the daemon's lock is held: startLocked)
 		cancel()
 		s.pq.Close()
 		dp.Close()
@@ -534,24 +540,6 @@ func (s *session) applyStored(sm *api.SignedNetMap) {
 	s.apply(m)
 }
 
-func (s *session) newClient() error {
-	key, err := s.d.st.Identity()
-	if err != nil {
-		return err
-	}
-	// Enrolled: the coordinator is authenticated by the pinned mesh root
-	// only, never the public web PKI (finding #11; CAFile is first contact
-	// only).
-	c, err := control.NewPinned(s.d.st.Server, s.d.st.RootCA, &tls.Certificate{Certificate: s.d.st.CertChain, PrivateKey: key})
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.client = c
-	s.mu.Unlock()
-	return nil
-}
-
 func (s *session) installPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) {
 	s.mu.Lock()
 	s.psks[peer] = psk
@@ -571,106 +559,6 @@ func (s *session) pskFor(peer wireguard.PublicKey) wireguard.PresharedKey {
 	rand.Read(r[:])
 	s.psks[peer] = r
 	return r
-}
-
-func (s *session) syncLoop(ctx context.Context) {
-	backoff := time.Second
-	for ctx.Err() == nil {
-		s.mu.Lock()
-		known := uint64(0)
-		if s.netmap != nil {
-			known = s.netmap.Version
-		}
-		c := s.client
-		s.mu.Unlock()
-		req := api.SyncRequest{KnownVersion: known, Endpoints: localEndpoints(s.dp.Port()), WGPort: s.dp.Port(), PQPort: s.dp.Port() + 1,
-			SSHPort: s.ssh.Port(), Observed: s.observed(), ClientVersion: core.Version, SSHHostLegacy: sshd.SystemDropInLegacy(), Datapath: s.dp.Kind(), OS: runtime.GOOS, Arch: runtime.GOARCH}
-		if s.sock != nil {
-			req.Mapped, req.NAT = s.rel.Mapped()
-		}
-		rctx, rcancel := context.WithCancel(ctx)
-		go func() {
-			select {
-			case <-s.resync:
-				rcancel()
-			case <-rctx.Done():
-			}
-		}()
-		sm, err := c.Sync(rctx, req)
-		cut := rctx.Err() != nil && ctx.Err() == nil
-		rcancel()
-		switch {
-		case err != nil && cut: // resync requested: report the new state now
-			continue
-		case err == nil:
-			m, verr := sm.Verify(s.key)
-			var rejected string
-			if verr != nil || m.Self.NodeID != s.d.st.NodeID {
-				rejected = "received a network map not signed by the pinned coordinator key; ignoring it"
-			} else {
-				s.mu.Lock()
-				held := s.netmap
-				s.mu.Unlock()
-				if !newerMap(held, m, time.Now()) {
-					rejected = fmt.Sprintf("received a network map issued %s, older than the current one (%s); ignoring it (is the coordinator's clock wrong?)",
-						m.Issued.UTC().Format(time.RFC3339), held.Issued.UTC().Format(time.RFC3339))
-				}
-			}
-			if rejected != "" {
-				// The coordinator answers at once while our version differs
-				// from its own, so retrying at once would spin: back off.
-				s.setErr(rejected)
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(backoff):
-				}
-				backoff = min(backoff*2, time.Minute)
-				continue
-			}
-			backoff = time.Second
-			s.apply(m)
-			s.d.mu.Lock()
-			s.d.st.NetMap = sm
-			s.d.st.Save()
-			s.d.mu.Unlock()
-			continue
-		case errors.Is(err, control.ErrNoChange):
-			backoff = time.Second
-			continue
-		}
-		var he *control.HTTPError
-		if errors.As(err, &he) {
-			switch he.Status {
-			case 409: // identity changed (demotion/transfer): renew into it
-				rerr := s.renew(ctx)
-				if rerr == nil {
-					continue
-				}
-				// Back off: the renewal is rate limited (429) or failing, and
-				// the next sync would get the same 409 at once.
-				s.setErr("renew after identity change: " + rerr.Error())
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(backoff):
-				}
-				backoff = min(backoff*2, time.Minute)
-				continue
-			case 401:
-				s.failClosed()
-				s.setErr("the coordinator rejected this node (revoked or deleted); run subspace up again to re-enroll")
-				return
-			}
-		}
-		s.setErr("sync: " + err.Error())
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(backoff):
-		}
-		backoff = min(backoff*2, time.Minute)
-	}
 }
 
 // dnsWant identifies the DNS installation a map asks for, so an unchanged
@@ -748,31 +636,6 @@ func (s *session) dnsDomains(m *api.NetMap) (string, []string) {
 		}
 	}
 	return domain, search
-}
-
-// mapClockSlack is how far a map's issue time may be from this node's
-// clock and still count as fresh.
-const mapClockSlack = 5 * time.Minute
-
-// newerMap decides whether a verified map m may replace the held one.
-// Never go back: a correctly signed but older map (a replay within its
-// lease) could undo a quarantine or revocation. One exception: a held map
-// issued in the future by this node's clock came from a coordinator whose
-// clock ran ahead; once it is corrected, a map that is fresh by this
-// node's clock replaces it (a replay can't be fresher than its original),
-// rather than every map being refused until the future time arrives.
-func newerMap(held, m *api.NetMap, now time.Time) bool {
-	if held == nil || !m.Issued.Before(held.Issued) {
-		return true
-	}
-	return held.Issued.After(now.Add(mapClockSlack)) && m.Issued.After(now.Add(-mapClockSlack)) && !m.Issued.After(now.Add(mapClockSlack))
-}
-
-func (s *session) setErr(msg string) {
-	s.d.log.Warn(msg)
-	s.mu.Lock()
-	s.err = msg
-	s.mu.Unlock()
 }
 
 // closedMap is what a node applies when it fails closed (the lease held ran
@@ -989,51 +852,6 @@ func (d *Daemon) SetSSHServer(on bool) (Status, error) {
 		poke(d.sess.sshPoke)
 	}
 	return d.statusLocked(), nil
-}
-
-func (s *session) renew(ctx context.Context) error {
-	s.mu.Lock()
-	c := s.client
-	s.mu.Unlock()
-	cr, err := c.Renew(ctx)
-	if err != nil {
-		return err
-	}
-	if len(cr.CertChain) == 0 {
-		return errors.New("renewal returned no certificate")
-	}
-	leaf, err := x509.ParseCertificate(cr.CertChain[0])
-	if err != nil {
-		return err
-	}
-	// The renewed certificate must be for this node's key: a wrong one
-	// would lock the node out of the coordinator at the next restart.
-	if old, err := s.d.st.Leaf(); err == nil && !samePublicKey(old.PublicKey, leaf.PublicKey) {
-		return errors.New("renewal returned a certificate for another key")
-	}
-	s.d.mu.Lock()
-	s.d.st.CertChain = cr.CertChain
-	if len(leaf.DNSNames) > 0 {
-		s.d.st.FQDN = leaf.DNSNames[0]
-	}
-	err = s.d.st.Save()
-	s.d.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	s.d.log.Info("node certificate renewed", "not_after", cr.NotAfter)
-	if err := s.newClient(); err != nil {
-		return err
-	}
-	// Relays drop registrations made with a certificate the coordinator
-	// retires (a rename or identity change): register with the new one now.
-	s.mu.Lock()
-	rel := s.rel
-	s.mu.Unlock()
-	if rel != nil {
-		rel.Reregister()
-	}
-	return nil
 }
 
 // ---- enrollment ----
@@ -1480,23 +1298,22 @@ func (d *Daemon) RootPEM() ([]byte, string, error) {
 // ServiceCert issues <name>.<node fqdn> with a fresh key and returns the
 // chain and key as PEM.
 func (d *Daemon) ServiceCert(name string) (certPEM, keyPEM []byte, fqdn string, err error) {
-	d.mu.Lock()
-	s := d.sess
-	d.mu.Unlock()
-	if s == nil {
-		return nil, nil, "", errors.New("the tunnel is down (subspace up)")
+	s, err := d.session()
+	if err != nil {
+		return nil, nil, "", err
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, "", err
 	}
 	pub, _ := x509.MarshalPKIXPublicKey(&key.PublicKey)
-	s.mu.Lock()
-	c := s.client
-	s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cr, err := c.ServiceCert(ctx, name, pub)
+	var cr *api.CertResponse
+	err = s.call(ctx, func(c *control.Client) (err error) {
+		cr, err = c.ServiceCert(ctx, name, pub)
+		return err
+	})
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -1524,49 +1341,66 @@ func samePublicKey(a, b any) bool {
 	return ok && k.Equal(b)
 }
 
-func (d *Daemon) client() (*control.Client, error) {
+// session returns the tunnel's session, through which every call to the
+// coordinator goes (session.call), or an error while the tunnel is down.
+func (d *Daemon) session() (*session, error) {
 	d.mu.Lock()
-	s := d.sess
-	d.mu.Unlock()
-	if s == nil {
+	defer d.mu.Unlock()
+	if d.sess == nil {
 		return nil, errors.New("the tunnel is down (subspace up)")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.client, nil
+	return d.sess, nil
 }
 
 // SSHCert asks the coordinator for an SSH user certificate.
-func (d *Daemon) SSHCert(req api.SSHCertRequest) (*api.SSHCertResponse, error) {
-	c, err := d.client()
+func (d *Daemon) SSHCert(req api.SSHCertRequest) (resp *api.SSHCertResponse, err error) {
+	s, err := d.session()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	return c.SSHCert(ctx, req)
+	err = s.call(ctx, func(c *control.Client) (err error) {
+		resp, err = c.SSHCert(ctx, req)
+		return err
+	})
+	return resp, err
 }
 
 // SSHHostCert asks the coordinator for a host certificate.
-func (d *Daemon) SSHHostCert(pub string) (*api.SSHHostResponse, error) {
-	c, err := d.client()
+func (d *Daemon) SSHHostCert(pub string) (resp *api.SSHHostResponse, err error) {
+	s, err := d.session()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	return c.SSHHostCert(ctx, pub)
+	return s.hostCert(ctx, pub)
+}
+
+// hostCert asks the coordinator for a host certificate for the sshd key
+// pub (the managed sshd's, or the system's for setup-host).
+func (s *session) hostCert(ctx context.Context, pub string) (resp *api.SSHHostResponse, err error) {
+	err = s.call(ctx, func(c *control.Client) (err error) {
+		resp, err = c.SSHHostCert(ctx, pub)
+		return err
+	})
+	return resp, err
 }
 
 // GateConfig fetches this gate node's routes for the local zeropoint.
-func (d *Daemon) GateConfig() (*api.GateConfig, error) {
-	c, err := d.client()
+func (d *Daemon) GateConfig() (cfg *api.GateConfig, err error) {
+	s, err := d.session()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	return c.GateConfig(ctx)
+	err = s.call(ctx, func(c *control.Client) (err error) {
+		cfg, err = c.GateConfig(ctx)
+		return err
+	})
+	return cfg, err
 }
 
 // setupRelays creates the relay manager, the path selector and, per

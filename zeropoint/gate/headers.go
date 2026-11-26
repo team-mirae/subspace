@@ -38,15 +38,63 @@ func sanitize(r *http.Request) {
 			r.Header.Del(k)
 		}
 	}
-	if cs := r.Cookies(); len(cs) > 0 {
-		r.Header.Del("Cookie")
-		for _, c := range cs {
-			if !strings.HasPrefix(c.Name, cookiePrefix) {
-				r.AddCookie(c)
-			}
+	forwardCookies(r.Header)
+	plainUnlessWebSocket(r)
+}
+
+// forwardCookies takes zeropoint's own cookies out of the Cookie header and
+// leaves every other byte as the client sent it. (Parsing the cookies and
+// writing them out again dropped every value with a quote, a space or a
+// non-ASCII byte in it before the upstream saw it: JSON in a cookie, a
+// name in Korean.)
+func forwardCookies(h http.Header) {
+	lines := h["Cookie"]
+	kept := lines[:0]
+	for _, line := range lines {
+		if line = withoutOwnCookies(line); line != "" {
+			kept = append(kept, line)
 		}
 	}
-	plainUnlessWebSocket(r)
+	if len(kept) == 0 {
+		h.Del("Cookie")
+	} else {
+		h["Cookie"] = kept
+	}
+}
+
+func withoutOwnCookies(line string) string {
+	own := false
+	for pair := range strings.SplitSeq(line, ";") {
+		own = own || ownCookie(pair)
+	}
+	if !own {
+		return line
+	}
+	var b strings.Builder
+	for pair := range strings.SplitSeq(line, ";") {
+		if ownCookie(pair) {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte(';')
+		}
+		b.WriteString(pair)
+	}
+	return strings.TrimLeft(b.String(), " \t")
+}
+
+// ownCookie reports whether a cookie pair ("name=value", as in a Cookie
+// header or at the start of a Set-Cookie) is in zeropoint's namespace: its
+// name starts with cookiePrefix in any case, or it has no name and its
+// value starts so. A nameless cookie is sent back as its bare value, so
+// "=__Host-zp_session=x" comes back as a cookie named __Host-zp_session
+// without the browser ever applying the __Host- rules to it.
+func ownCookie(pair string) bool {
+	name, value, named := strings.Cut(pair, "=")
+	if name = strings.Trim(name, " \t"); name == "" && named {
+		name = strings.Trim(value, " \t")
+	}
+	return len(name) >= len(cookiePrefix) && strings.EqualFold(name[:len(cookiePrefix)], cookiePrefix)
 }
 
 // plainUnlessWebSocket lets only a WebSocket upgrade through. The proxy
@@ -98,7 +146,7 @@ func setTrusted(h http.Header, host, ip, user string) {
 // hostOnlyCookies drops the Domain attribute from upstream cookies, so a
 // route can set cookies only for its own host and never for the gate domain
 // (which every other route shares), and drops cookies in zeropoint's own
-// namespace.
+// namespace (ownCookie).
 func hostOnlyCookies(h http.Header) {
 	in := h.Values("Set-Cookie")
 	if len(in) == 0 {
@@ -107,8 +155,7 @@ func hostOnlyCookies(h http.Header) {
 	var out []string
 	for _, sc := range in {
 		parts := strings.Split(sc, ";")
-		name, _, _ := strings.Cut(parts[0], "=")
-		if strings.HasPrefix(strings.TrimSpace(name), cookiePrefix) {
+		if ownCookie(parts[0]) {
 			continue
 		}
 		kept := parts[:1]
@@ -166,4 +213,36 @@ func wantsWebSocket(r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+// clearSiteDataKept are the Clear-Site-Data directives that concern only
+// the origin that sends them. "cookies" clears the cookies of the whole
+// registrable domain, and "*" includes it: from any route's upstream it
+// would sign the visitor out of every route and of the coordinator
+// (finding #116). Those two, and anything not known to be origin-only, are
+// not passed on.
+var clearSiteDataKept = map[string]bool{
+	`"cache"`: true, `"storage"`: true, `"executionContexts"`: true,
+	`"clientHints"`: true, `"prefetchCache"`: true, `"prerenderCache"`: true,
+}
+
+// originOnlyClearSiteData keeps of an upstream's Clear-Site-Data only the
+// directives in clearSiteDataKept.
+func originOnlyClearSiteData(h http.Header) {
+	in := h.Values("Clear-Site-Data")
+	if len(in) == 0 {
+		return
+	}
+	var kept []string
+	for _, v := range in {
+		for d := range strings.SplitSeq(v, ",") {
+			if d = strings.Trim(d, " \t"); clearSiteDataKept[d] {
+				kept = append(kept, d)
+			}
+		}
+	}
+	h.Del("Clear-Site-Data")
+	if len(kept) > 0 {
+		h.Set("Clear-Site-Data", strings.Join(kept, ", "))
+	}
 }

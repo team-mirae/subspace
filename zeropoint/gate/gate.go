@@ -20,13 +20,9 @@ package gate
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -277,6 +273,7 @@ func (g *Gate) newProxy(rt *route, roots *x509.CertPool) *httputil.ReverseProxy 
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			hostOnlyCookies(resp.Header)
+			originOnlyClearSiteData(resp.Header)
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -299,13 +296,6 @@ func (g *Gate) newProxy(rt *route, roots *x509.CertPool) *httputil.ReverseProxy 
 }
 
 // ---- request handling ----
-
-const (
-	sessionCookie = "__Host-zp_session"
-	stateCookie   = "__Host-zp_state"
-	cookiePrefix  = "__Host-zp_"
-	callbackPath  = "/_zp/callback"
-)
 
 // origin is the web origin of a route (or of the gate domain).
 func (g *Gate) origin(host string) string {
@@ -381,10 +371,6 @@ func pathRuneRefused(r rune) bool {
 	return false
 }
 
-func hasCtl(s string) bool {
-	return strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f })
-}
-
 // ServeHTTP is the public handler.
 func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	x := g.newExchange(rw, r)
@@ -451,7 +437,7 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == callbackPath && rt.Access == "user" {
 		x.guardBody(r, 16<<10)
-		g.callback(w, r, rt)
+		g.callback(x, r)
 		return
 	}
 	if !pathAllowed(rt.Paths, r.URL.Path) || !methodAllowed(rt.Methods, r.Method) {
@@ -530,131 +516,4 @@ func methodAllowed(methods []string, m string) bool {
 		return m == http.MethodGet || m == http.MethodHead
 	}
 	return slices.ContainsFunc(methods, func(x string) bool { return strings.EqualFold(x, m) })
-}
-
-// ---- user access ----
-
-type session struct {
-	Sub  string    `json:"sub"`
-	Name string    `json:"name"`
-	Aud  string    `json:"aud"`
-	Exp  time.Time `json:"exp"`
-}
-
-func (g *Gate) signSession(s session) string {
-	b, _ := json.Marshal(s)
-	m := hmac.New(sha256.New, g.secret)
-	m.Write(b)
-	return base64.RawURLEncoding.EncodeToString(b) + "." + base64.RawURLEncoding.EncodeToString(m.Sum(nil))
-}
-
-func (g *Gate) session(r *http.Request, host string) (session, bool) {
-	c, err := r.Cookie(sessionCookie)
-	if err != nil {
-		return session{}, false
-	}
-	p, sig, ok := strings.Cut(c.Value, ".")
-	b, err1 := base64.RawURLEncoding.DecodeString(p)
-	want, err2 := base64.RawURLEncoding.DecodeString(sig)
-	if !ok || err1 != nil || err2 != nil {
-		return session{}, false
-	}
-	m := hmac.New(sha256.New, g.secret)
-	m.Write(b)
-	if !hmac.Equal(m.Sum(nil), want) {
-		return session{}, false
-	}
-	var s session
-	if json.Unmarshal(b, &s) != nil || s.Aud != host || !g.now().Before(s.Exp) {
-		return session{}, false
-	}
-	return s, true
-}
-
-func randToken() string {
-	b := make([]byte, 24)
-	rand.Read(b)
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-// startSignIn sends top-level navigations to the coordinator's sign-in; other
-// requests get 401 (spec §3e).
-func (g *Gate) startSignIn(w http.ResponseWriter, r *http.Request, rt *route, cfg *api.GateConfig) {
-	nav := r.Method == http.MethodGet && (r.Header.Get("Sec-Fetch-Mode") == "navigate" || strings.Contains(r.Header.Get("Accept"), "text/html"))
-	if !nav {
-		http.Error(w, "sign-in required", http.StatusUnauthorized)
-		return
-	}
-	state := randToken()
-	http.SetCookie(w, &http.Cookie{Name: stateCookie, Value: state, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteNoneMode, MaxAge: 600})
-	ret := r.URL.RequestURI()
-	u := cfg.SignInURL + "?" + url.Values{"host": {rt.Host}, "state": {state}, "return": {ret}}.Encode()
-	http.Redirect(w, r, u, http.StatusFound)
-}
-
-// safeReturn reports whether ret is a same-origin path to redirect to after
-// sign-in: it starts with a single "/", has no control bytes or backslashes
-// (browsers drop tabs and newlines and read "\" as "/", so "/\t/evil.com"
-// and "/\evil.com" become "//evil.com"), not even percent-encoded ones, and
-// parses as a path with no scheme or host.
-func safeReturn(ret string) bool {
-	if !strings.HasPrefix(ret, "/") || strings.HasPrefix(ret, "//") || strings.ContainsRune(ret, '\\') || hasCtl(ret) {
-		return false
-	}
-	dec, err := url.PathUnescape(ret)
-	if err != nil || strings.ContainsRune(dec, '\\') || hasCtl(dec) || strings.HasPrefix(dec, "//") {
-		return false
-	}
-	u, err := url.Parse(ret)
-	return err == nil && u.Scheme == "" && u.Host == "" && u.User == nil && u.Opaque == "" && strings.HasPrefix(u.Path, "/")
-}
-
-func (g *Gate) callback(w http.ResponseWriter, r *http.Request, rt *route) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if err := r.ParseForm(); err != nil { // the body is limited by the caller
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-	c, err := r.Cookie(stateCookie)
-	if err != nil || r.PostForm.Get("state") == "" || !hmac.Equal([]byte(c.Value), []byte(r.PostForm.Get("state"))) {
-		http.Error(w, "sign-in state mismatch; start again", http.StatusForbidden)
-		return
-	}
-	g.mu.RLock()
-	key := g.cfg.AssertionKey
-	g.mu.RUnlock()
-	a, err := api.VerifyAssertion(key, r.PostForm.Get("assertion"), rt.Host, g.now())
-	if err != nil || a.Nonce != c.Value {
-		g.log.Info("assertion rejected", "route", rt.Host, "err", err)
-		http.Error(w, "sign-in failed", http.StatusForbidden)
-		return
-	}
-	g.mu.Lock()
-	for j, exp := range g.jtis {
-		if g.now().After(exp) {
-			delete(g.jtis, j)
-		}
-	}
-	_, replay := g.jtis[a.JTI]
-	g.jtis[a.JTI] = a.EXP.Add(time.Minute)
-	g.mu.Unlock()
-	if replay {
-		http.Error(w, "sign-in failed (replayed)", http.StatusForbidden)
-		return
-	}
-	exp := a.SessionMax
-	if exp.IsZero() || exp.After(g.now().Add(15*time.Minute)) {
-		exp = g.now().Add(15 * time.Minute)
-	}
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: g.signSession(session{Sub: a.Sub, Name: a.Name, Aud: rt.Host, Exp: exp}),
-		Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode, Expires: exp})
-	http.SetCookie(w, &http.Cookie{Name: stateCookie, Value: "", Path: "/", MaxAge: -1, Secure: true, HttpOnly: true})
-	ret := r.PostForm.Get("return")
-	if !safeReturn(ret) {
-		ret = "/"
-	}
-	http.Redirect(w, r, ret, http.StatusSeeOther)
 }

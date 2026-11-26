@@ -47,6 +47,9 @@ type world struct {
 	// ssePause and sends another.
 	bigDone  chan error
 	ssePause time.Duration
+	// answer, if set, gets every upstream request first and reports whether
+	// it answered it.
+	answer func(http.ResponseWriter, *http.Request) bool
 }
 
 // newWorld is a gate with the given routes, all pointing at one upstream
@@ -56,6 +59,9 @@ func newWorld(t *testing.T, routes ...api.GateRoute) *world {
 	w := &world{now: time.Now(), log: &logBuf{}, release: make(chan struct{}), bigDone: make(chan error, 16)}
 	up := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		w.hits.Add(1)
+		if w.answer != nil && w.answer(rw, r) {
+			return
+		}
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/hold"):
 			w.held.Add(1)

@@ -728,6 +728,15 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 	if ownerChanged && !slices.Contains(owner.EnrollTranches, new.TrancheID) {
 		return fmt.Errorf("user %q may not own nodes in tranche %q", owner.Username, t.Name)
 	}
+	if ownerChanged {
+		// Every node is in the map of each of its owner's other nodes, and
+		// every member may enroll: without a bound one member could grow the
+		// store and every map without limit.
+		owned := store.Filter(r, Nodes, func(n *model.Node) bool { return n.OwnerUserID == new.OwnerUserID })
+		if len(owned) > model.MaxNodesPerUser {
+			return fmt.Errorf("user %q already owns %d nodes, the most one user may; delete one first", owner.Username, model.MaxNodesPerUser)
+		}
+	}
 	if old == nil {
 		return nil
 	}

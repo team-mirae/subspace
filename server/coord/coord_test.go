@@ -473,9 +473,9 @@ func TestEnrollmentRules(t *testing.T) {
 		t.Fatal("tampered request accepted")
 	}
 	bad := base
-	bad.Tranche = "nope"
+	bad.Tranche = "No Such Tranche"
 	if _, err := w.c.StartEnrollment(sign(bad), "x"); err == nil {
-		t.Fatal("unknown tranche accepted")
+		t.Fatal("a tranche that isn't a name was accepted")
 	}
 	// What the node says about itself is printed by node list: no
 	// terminal escapes or other junk.
@@ -516,6 +516,106 @@ func TestEnrollmentRules(t *testing.T) {
 	w.c.DenyEnrollment(resp.UserCode)
 	if _, err := w.c.PollEnrollment(resp.DeviceCode); err != coord.ErrEnrollDenied {
 		t.Fatalf("denied: %v", err)
+	}
+}
+
+// Enrollment doesn't tell which tranches and node names exist (finding #85).
+// Starting one is unauthenticated: it answers alike for a tranche that
+// exists and one that doesn't. Approving one is any signed-in member's: a
+// tranche that doesn't exist, one the member may not enroll into and a name
+// that another user's node holds get one answer.
+func TestEnrollmentDoesNotEnumerate(t *testing.T) {
+	w := setup(t)
+	bob := model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleMember},
+		EnrollTranches: []string{w.edge.ID}, CreatedAt: time.Now()}
+	w.c.Store.Update(host, "user.add", func(tx *store.Tx) error { return store.Insert(tx, db.Users, bob) })
+	bobKey := w.registerKey("bob")
+	w.enroll("mac", "core") // alice's
+
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	start := func(name, tranche string) (api.EnrollStartResponse, int) {
+		wg := make([]byte, 32)
+		rand.Read(wg)
+		req := api.EnrollStart{Name: name, Tranche: tranche, OS: "linux", Arch: "arm64", WGPublicKey: wg,
+			MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}
+		h := sha256.Sum256(req.SigningBytes())
+		req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
+		var resp api.EnrollStartResponse
+		code := post(t, w.srv.Client(), w.srv.URL+api.PathEnrollStart, req, &resp)
+		return resp, code
+	}
+	approve := func(code string) error {
+		sess, u := w.sessionAs("bob", bobKey)
+		_, err := w.c.ApproveEnrollment(sess, u, code)
+		return err
+	}
+	// The refusal with the names the request itself carried taken out.
+	shape := func(err error, name, tranche string) string {
+		if err == nil {
+			return "approved"
+		}
+		return strings.NewReplacer(`"`+name+`"`, "NAME", `"`+tranche+`"`, "TRANCHE").Replace(err.Error())
+	}
+	var shapes []string
+	for _, c := range []struct{ what, name, tranche string }{
+		{"a tranche that doesn't exist", "box1", "nosuch"},
+		{"a tranche bob may not enroll into", "box2", "core"},
+		{"a name another user's node holds", "mac", "edge"},
+	} {
+		resp, code := start(c.name, c.tranche)
+		if code != http.StatusOK || resp.UserCode == "" {
+			t.Fatalf("starting an enrollment for %s: %d (an unauthenticated caller can tell it from one that would work)", c.what, code)
+		}
+		s := shape(approve(resp.UserCode), c.name, c.tranche)
+		if s == "approved" {
+			t.Fatalf("%s: approved", c.what)
+		}
+		for _, leak := range []string{"already exists", "no tranche", "unknown"} {
+			if strings.Contains(s, leak) {
+				t.Errorf("%s: the refusal says %q: %s", c.what, leak, s)
+			}
+		}
+		shapes = append(shapes, s)
+	}
+	if shapes[0] != shapes[1] || shapes[1] != shapes[2] {
+		t.Fatalf("three different refusals:\n%s\n%s\n%s", shapes[0], shapes[1], shapes[2])
+	}
+	// What works still works, and a user is told when the name is taken by
+	// a node of their own.
+	resp, _ := start("box", "edge")
+	if err := approve(resp.UserCode); err != nil {
+		t.Fatalf("bob enrolling into edge: %v", err)
+	}
+	resp, _ = start("box", "edge")
+	if err := approve(resp.UserCode); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("bob re-using his own node's name: %v", err)
+	}
+}
+
+// A page on another site can't start an enrollment through a visitor's
+// browser; devices (no Origin header) and the coordinator's own pages can.
+func TestEnrollStartRefusesCrossSite(t *testing.T) {
+	w := setup(t)
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	req := signed(k, api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
+		MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix})
+	body, _ := json.Marshal(req)
+	for origin, want := range map[string]int{"": 200, "https://" + rp: 200, "https://evil.example": 403, "null": 403, "https://" + rp + ".evil.example": 403} {
+		hr, _ := http.NewRequest("POST", w.srv.URL+api.PathEnrollStart, bytes.NewReader(body))
+		hr.Header.Set("Content-Type", "text/plain") // what a cross-site form or fetch can send without a preflight
+		if origin != "" {
+			hr.Header.Set("Origin", origin)
+		}
+		resp, err := w.srv.Client().Do(hr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("enroll/start with Origin %q: %d, want %d", origin, resp.StatusCode, want)
+		}
 	}
 }
 

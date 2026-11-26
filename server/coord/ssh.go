@@ -90,7 +90,7 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req SSHCertRequest
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
@@ -263,7 +263,7 @@ func (c *Coordinator) handleSSHHostCert(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req SSHHostRequest
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}

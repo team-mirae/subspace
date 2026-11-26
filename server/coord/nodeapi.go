@@ -58,11 +58,28 @@ func apiErr(w http.ResponseWriter, code int, err error) {
 	writeJSON(w, code, api.Error{Error: err.Error()})
 }
 
-func readJSON(r *http.Request, v any) error {
+// bodyReadTimeout bounds how long a request body may take to arrive. The
+// server's own timeouts cover the headers only, and can't cover the whole
+// request: a long-poll is held for a minute by design. (A variable for
+// tests.)
+var bodyReadTimeout = 15 * time.Second
+
+// readJSON reads a request body of at most api.MaxRequestBody bytes, which
+// must arrive within bodyReadTimeout: a client that sends its headers and
+// then nothing, or a byte now and then, no longer holds a handler (and the
+// node's rate-limit token and sync slot) for as long as it likes.
+func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
+	rc := http.NewResponseController(w)
+	rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
 	b, err := io.ReadAll(io.LimitReader(r.Body, api.MaxRequestBody))
 	if err != nil {
+		// The deadline stays: the server reads what is left of the body
+		// before it answers, and would wait for it without one.
 		return err
 	}
+	// Cleared again: the deadline would otherwise end a long-poll, whose
+	// connection the server keeps reading to notice the client leaving.
+	rc.SetReadDeadline(time.Time{})
 	return json.Unmarshal(b, v)
 }
 
@@ -73,11 +90,19 @@ func (c *Coordinator) handleRoot(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (c *Coordinator) handleEnrollStart(w http.ResponseWriter, r *http.Request) {
+	// Devices start enrollments, pages don't. A page on another site could
+	// otherwise have a visitor's browser post one, from the visitor's
+	// address: it would look local on that visitor's approval page and
+	// count against the address's pending requests.
+	if o := r.Header.Get("Origin"); o != "" && o != c.Origin {
+		apiErr(w, http.StatusForbidden, errors.New("enrollment can't be started from another site's page"))
+		return
+	}
 	if !c.allow(w, limitEnrollStart, ratelimit.ClientKey(r.RemoteAddr)) {
 		return
 	}
 	var req api.EnrollStart
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
@@ -97,7 +122,7 @@ func (c *Coordinator) handleEnrollStart(w http.ResponseWriter, r *http.Request) 
 
 func (c *Coordinator) handleEnrollPoll(w http.ResponseWriter, r *http.Request) {
 	var req api.EnrollPoll
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
@@ -177,7 +202,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req api.SyncRequest
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
@@ -426,7 +451,7 @@ func (c *Coordinator) handleServiceCert(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req api.ServiceCertRequest
-	if err := readJSON(r, &req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}

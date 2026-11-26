@@ -162,13 +162,13 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	if !ecdsa.VerifyASN1(ek, h[:], req.Sig) {
 		return api.EnrollStartResponse{}, errors.New("identity key proof-of-possession failed")
 	}
-	var trancheOK bool
-	c.Store.View(func(v *store.View) error {
-		trancheOK = len(store.Filter(v, db.Tranches, func(t *model.Tranche) bool { return t.Name == req.Tranche })) == 1
-		return nil
-	})
-	if !trancheOK {
-		return api.EnrollStartResponse{}, fmt.Errorf("no tranche %q", req.Tranche)
+	// The tranche is checked for its form only. Whether it exists is the
+	// approver's to learn, at approval: this call is unauthenticated, and
+	// "no tranche X" told anyone which tranche names exist (finding #85).
+	if req.Tranche != model.RelayTrancheName {
+		if err := validate.Label(req.Tranche); err != nil {
+			return api.EnrollStartResponse{}, errors.New("bad tranche name")
+		}
 	}
 
 	now := c.Now()
@@ -278,18 +278,26 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 	var node model.Node
 	var result api.EnrollResult
 	actor := store.Actor{UserID: user.ID, CredentialID: sess.CredentialID, AuthClass: sess.AuthClass}
+	// One answer for a tranche that doesn't exist, one the user may not
+	// enroll into, and a name another user's node holds: the approver is
+	// any signed-in member, and the separate answers ("no tranche X", "a
+	// node named Y already exists") let one map every tranche and node name
+	// in the mesh (finding #85).
+	refused := fmt.Errorf("this enrollment can't be approved: you may not enroll nodes into tranche %q, or the name %q is taken; "+
+		"pick another name (subspace up --name) or ask an admin", req.Tranche, req.Name)
 	err := c.Store.Update(actor, "node.enroll", func(tx *store.Tx) error {
+		u, _ := store.Get(tx, db.Users, user.ID)
 		ts := store.Filter(tx, db.Tranches, func(t *model.Tranche) bool { return t.Name == req.Tranche })
 		if len(ts) != 1 {
-			return fmt.Errorf("no tranche %q", req.Tranche)
+			return refused
 		}
 		t := ts[0]
-		u, _ := store.Get(tx, db.Users, user.ID)
 		owner := user.ID
 		var ip netip.Addr
 		if t.Relay {
 			// Relays (docs/relay.md): only admins approve them; they are
 			// owned by svc-relay, have no mesh address, and start disabled.
+			// (The relay tranche is built in: saying so reveals nothing.)
 			if !u.HasRole(model.RoleAdmin) {
 				return errors.New("only admins may approve relay enrollments")
 			}
@@ -299,9 +307,12 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 			}
 			owner = svc.ID
 		} else if !slices.Contains(u.EnrollTranches, t.ID) {
-			return fmt.Errorf("you may not enroll nodes into tranche %q; ask an admin", t.Name)
+			return refused
 		}
-		if len(store.Filter(tx, db.Nodes, func(n *model.Node) bool { return n.Name == req.Name })) > 0 {
+		if held := store.Filter(tx, db.Nodes, func(n *model.Node) bool { return n.Name == req.Name }); len(held) > 0 {
+			if held[0].OwnerUserID != user.ID {
+				return refused
+			}
 			return fmt.Errorf("a node named %q already exists; pick another name (subspace up --name)", req.Name)
 		}
 		if !t.Relay {

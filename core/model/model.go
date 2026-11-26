@@ -329,6 +329,9 @@ const (
 	DatapathUserspace = "userspace"
 )
 
+// MaxNodesPerUser is the most nodes one user may own.
+const MaxNodesPerUser = 100
+
 // Node is an enrolled machine.
 type Node struct {
 	ID          string `json:"id"`

@@ -14,10 +14,20 @@ import (
 // Framing: "SQ" | version 1 | msg id (4) | index | count | payload.
 const (
 	frameHeader = 9
+	// fragPayload is the fragment size every client accepts. An Init (2354
+	// bytes with its MAC) and a response (2201) take three such fragments,
+	// the response's third carrying one byte.
 	fragPayload = 1100
+	// largeFragPayload makes them two fragments each (findings G9): one
+	// datagram less, each way, per rotation. Clients before v0.5.8 expect
+	// exactly three and drop anything else, so it is used only towards
+	// peers the caller marks (Peer.LargeFragments); both forms are accepted
+	// from anyone. A frame of it is 1257 bytes on IPv6, 1334 through a
+	// relay.
+	largeFragPayload = 1200
 	// maxFragPayload is the most payload a fragment of a message in several
 	// fragments may carry; a longer one is not ours.
-	maxFragPayload = 1200
+	maxFragPayload = largeFragPayload
 
 	reassemblyTTL = 10 * time.Second
 	// maxFragsPerSrc is how many messages one source may have in assembly.
@@ -94,7 +104,7 @@ func (t *fragTable) add(f []byte, from netip.AddrPort, relayed bool, now time.Ti
 	}
 	// The first fragment's first payload byte is the message type: its
 	// fragment count is fixed.
-	if idx == 0 && expectedCount(payload[0]) != count {
+	if idx == 0 && !countOK(payload[0], count) {
 		return nil
 	}
 	if count == 1 {
@@ -175,7 +185,7 @@ func (t *fragTable) add(f []byte, from netip.AddrPort, relayed bool, now time.Ti
 	}
 	t.remove(r)
 	msg := bytes.Join(r.parts, nil)
-	if expectedCount(msg[0]) != count {
+	if !countOK(msg[0], count) {
 		return nil
 	}
 	return msg
@@ -223,20 +233,26 @@ func (t *fragTable) size(src netip.Addr) (total, ofSrc int) {
 	return len(t.byKey), t.bySrc[src].n
 }
 
-func fragCount(size int) int { return (size + fragPayload - 1) / fragPayload }
+func fragCount(size, payload int) int { return (size + payload - 1) / payload }
 
-func expectedCount(t byte) int {
+// countOK reports whether a message of type t may come in count fragments:
+// what it makes cut at either fragment size.
+func countOK(t byte, count int) bool {
+	var size int
 	switch t {
 	case pqpsk.TypeResp2:
-		return fragCount(pqpsk.RespSize)
+		size = pqpsk.RespSize
 	case pqpsk.TypeInitConf, pqpsk.TypeAck:
-		return fragCount(pqpsk.ConfSize)
+		size = pqpsk.ConfSize
 	case TypeInitAuth:
-		return fragCount(pqpsk.InitSize + initAuthExtra)
+		size = pqpsk.InitSize + initAuthExtra
+	default:
+		return false
 	}
-	return -1
+	return count == fragCount(size, fragPayload) || count == fragCount(size, largeFragPayload)
 }
 
+// validCount: the fragment counts any message can have.
 func validCount(n int) bool {
-	return n == fragCount(pqpsk.RespSize) || n == fragCount(pqpsk.ConfSize) || n == fragCount(pqpsk.InitSize+initAuthExtra)
+	return n >= 1 && n <= fragCount(pqpsk.InitSize+initAuthExtra, fragPayload)
 }

@@ -206,6 +206,11 @@ func (s *session) leaseEndLocked(now time.Time) time.Time {
 // up to half a lease away, and a failed-closed map whose peers couldn't be
 // removed left them in place (finding #112).
 func (s *session) applyLocked(m *api.NetMap) {
+	if s.ctx.Err() != nil {
+		// The session is over (close): a map that arrives now, or a retry
+		// that comes due, must not put back what close takes away.
+		return
+	}
 	now := time.Now()
 	if m != s.netmap {
 		// Another map: its lease runs from now, by both clocks.

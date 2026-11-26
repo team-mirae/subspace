@@ -315,10 +315,18 @@ type session struct {
 	syncTimes  syncTimes
 	pathTimes  pathTimes
 	dnsTimes   dnsTimes
+	netTimes   netTimes
 	// maintRuns, sshRuns, dnsRuns and pathLooks count the passes of the
 	// maintenance loop, the ssh loop and the DNS watch, and the path loop's
-	// looks, for tests.
-	maintRuns, sshRuns, dnsRuns, pathLooks atomic.Uint64
+	// looks; kicks, the times the session was told of a sleep or another
+	// network (kick). For tests.
+	maintRuns, sshRuns, dnsRuns, pathLooks, kicks atomic.Uint64
+	// netEvents, netSig and netNow, if set, stand in for the kernel's
+	// announcements of network changes, for what says where the machine is,
+	// and for the clock that shows a sleep (tests; see watchNetwork).
+	netEvents func(done <-chan struct{}) <-chan struct{}
+	netSig    func() string
+	netNow    func() time.Time
 	// renewing is held by the renewal under way (renew); the sync loop
 	// waits for it before each sync.
 	renewing gate
@@ -470,6 +478,15 @@ func (d *Daemon) stopLocked() {
 // sshd away.
 func (s *session) close() {
 	s.cancel()
+	// Whoever is applying a map just now finishes first, and nothing is
+	// applied after this: with the session over, applyLocked configures
+	// nothing, so what is taken away below stays away (a DNS hook installed
+	// again after its removal would point the system at a stub that is
+	// gone). The stub is read here for the same reason: watchDNS may be
+	// starting it, and closes its own once it sees the session over.
+	s.mu.Lock()
+	stub := s.dns
+	s.mu.Unlock()
 	if s.rel != nil {
 		s.rel.Close()
 	}
@@ -489,11 +506,6 @@ func (s *session) close() {
 			s.d.log.Warn("removing the DNS hook", "err", err)
 		}
 	}
-	// (Under the lock: watchDNS may be starting the stub just now, and
-	// closes its own once it sees the session over.)
-	s.mu.Lock()
-	stub := s.dns
-	s.mu.Unlock()
 	if stub != nil {
 		stub.Close()
 	}
@@ -804,7 +816,6 @@ func (s *session) sshLoop(ctx context.Context) {
 	t := time.NewTimer(time.Hour)
 	defer t.Stop()
 	for {
-		s.sshRuns.Add(1)
 		s.reconcileSSH(ctx)
 		if next := s.ssh.Next(); next.IsZero() {
 			t.Stop() // sshd is off: nothing to wait for but a change
@@ -815,6 +826,7 @@ func (s *session) sshLoop(ctx context.Context) {
 			// stops while the machine sleeps, and the certificate's doesn't.)
 			t.Reset(min(max(time.Until(next), time.Second), maintainMax))
 		}
+		s.sshRuns.Add(1)
 		select {
 		case <-ctx.Done():
 			s.ssh.Stop()

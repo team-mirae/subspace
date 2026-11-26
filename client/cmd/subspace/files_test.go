@@ -4,12 +4,110 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/team-mirae/subspace/client/daemon"
 )
+
+// fakeDaemon answers the CLI socket's "cert" command with a fixed key and
+// certificate, and counts the requests.
+func fakeDaemon(t *testing.T) (socket string, requests *atomic.Int32) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "ss") // a short path: socket names are limited
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	socket = filepath.Join(dir, "s")
+	l, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	requests = new(atomic.Int32)
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			var req daemon.Request
+			if json.NewDecoder(c).Decode(&req) == nil && req.Cmd == "cert" {
+				requests.Add(1)
+				json.NewEncoder(c).Encode(daemon.Response{Name: req.Name + ".n.core.mesh.test",
+					CertPEM: []byte("-----BEGIN CERTIFICATE-----\n"), KeyPEM: []byte("-----BEGIN PRIVATE KEY-----\n")})
+			}
+			c.Close()
+		}
+	}()
+	return socket, requests
+}
+
+// `subspace cert issue`, run as root in a directory someone else prepared
+// (finding #54): a link under the key's name is replaced, not followed,
+// and a directory others can write to is refused before a key is even
+// asked for.
+func TestCertIssueWritesSafely(t *testing.T) {
+	socket, requests := fakeDaemon(t)
+	out := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim")
+	os.WriteFile(victim, []byte("precious\n"), 0o600)
+	os.Symlink(victim, filepath.Join(out, "grafana.key"))
+	os.WriteFile(filepath.Join(out, "grafana.crt"), []byte("stale\n"), 0o666)
+
+	shown := captureStdout(t, func() {
+		if err := cmdCert([]string{"issue", "grafana", "--socket", socket, "--out", out}); err != nil {
+			t.Error(err)
+		}
+	})
+	if !strings.Contains(shown, "Issued grafana.n.core.mesh.test") {
+		t.Fatalf("output:\n%s", shown)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "precious\n" {
+		t.Fatalf("the key was written through a link: %q", b)
+	}
+	key, err := os.Lstat(filepath.Join(out, "grafana.key"))
+	if err != nil || !key.Mode().IsRegular() || key.Mode().Perm() != 0o600 {
+		t.Fatalf("key file: %v %v", key, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(out, "grafana.key")); string(b) != "-----BEGIN PRIVATE KEY-----\n" {
+		t.Fatalf("key contents %q", b)
+	}
+	if crt, _ := os.Stat(filepath.Join(out, "grafana.crt")); crt.Mode().Perm() != 0o644 {
+		t.Fatalf("certificate mode %v", crt.Mode())
+	}
+
+	// The shared temporary directory (anyone can write there, and it is not
+	// the caller's own): refused before a key is issued. Nothing is written
+	// to it either way.
+	before := requests.Load()
+	t.Setenv("SUDO_UID", "") // whoever runs the tests is the calling user
+	if fi, serr := os.Stat("/tmp"); serr == nil && fi.Mode().Perm()&0o002 != 0 {
+		err = cmdCert([]string{"issue", "grafana", "--socket", socket, "--out", "/tmp"})
+		if err == nil || !strings.Contains(err.Error(), "other users") {
+			t.Fatalf("/tmp was accepted for a private key: %v", err)
+		}
+	}
+	if requests.Load() != before {
+		t.Fatal("a key was issued although there was nowhere safe to put it")
+	}
+	// A name that is a path is not a service name.
+	for _, name := range []string{"../grafana", "a/b", ".hidden"} {
+		if err := cmdCert([]string{"issue", name, "--socket", socket, "--out", out}); err == nil {
+			t.Fatalf("%q was accepted as a service name", name)
+		}
+	}
+	if requests.Load() != before {
+		t.Fatal("a key was issued for a name that is a path")
+	}
+}
 
 // recordSyncs records what is synced and renamed, in order, with what the
 // target held at each sync.

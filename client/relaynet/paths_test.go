@@ -12,9 +12,8 @@ import (
 func managerWith(t *testing.T, names ...string) *Manager {
 	m := &Manager{relays: map[string]*relay{}, echoes: map[[12]byte]echoWait{}}
 	for i, n := range names {
-		r := &relay{m: m, unreachable: map[Key]time.Time{}, sentTo: map[Key]time.Time{}, registered: time.Now()}
-		r.info.Name, r.info.Priority = n, uint32(i*10)
-		m.relays[n] = r
+		m.relays[n] = &relay{m: m, name: n, prio: uint32(i * 10), unreachable: map[Key]time.Time{}, sentTo: map[Key]time.Time{},
+			heard: map[Key]time.Time{}, registered: time.Now()}
 	}
 	return m
 }

@@ -797,6 +797,9 @@ func parseDays(s string) (time.Duration, error) {
 func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {
 	st := e.c.Auth.SunsetStatus()
 	e.printf("store seq %d\n", e.c.Store.Seq())
+	if h := e.c.Store.Health(); !h.OK() {
+		e.printf("  STORE %s\n", h)
+	}
 	e.printf("classical-auth sunset: last day %s UTC (cutoff %s)", st.Sunset, st.Cutoff.Format(time.RFC3339))
 	if st.Defaulted {
 		e.printf(" [default]")

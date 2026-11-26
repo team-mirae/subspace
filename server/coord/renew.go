@@ -264,6 +264,18 @@ func (c *Coordinator) renewalStands(row *db.RenewalRow, n *model.Node, fqdn stri
 	return err == nil && id.NodeID == n.ID && id.OwnerID == n.OwnerUserID && id.TrancheID == n.TrancheID && len(leaf.DNSNames) == 1 && leaf.DNSNames[0] == fqdn
 }
 
+// renewedAlready returns the answer to a renewal that was answered before:
+// the node asks with the certificate it asked with then, the certificate
+// issued then is still the current one, unexpired, and names the node as
+// the record does now.
+func (c *Coordinator) renewedAlready(r store.Reader, n *model.Node, serial, fqdn string, now time.Time) *api.CertResponse {
+	row, ok := store.Get(r, db.Renewals, n.ID)
+	if !ok || row.From != serial || row.Serial != n.CertSerial || !now.Before(row.NotAfter) || !c.renewalStands(&row, n, fqdn) {
+		return nil
+	}
+	return &api.CertResponse{CertChain: row.Chain, NotAfter: row.NotAfter}
+}
+
 // handleRenew issues a fresh node certificate for the same identity key,
 // with the node's current owner, tranche and name. A certificate with more
 // than half its lifetime left is not renewed (429) unless the node's
@@ -275,7 +287,7 @@ func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 	serial := an.leaf.SerialNumber.Text(16)
 	now := c.Now()
 	var fqdn string
-	var current bool
+	var current, adopting bool
 	var again *api.CertResponse
 	c.Store.View(func(v *store.View) error {
 		n, t, ok := nodeAndTranche(v, an.id.NodeID)
@@ -284,9 +296,9 @@ func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 		}
 		fqdn = c.FQDN(n, t)
 		current = serial == n.CertSerial
-		if row, ok := store.Get(v, db.Renewals, n.ID); ok && row.From == serial && row.Serial == n.CertSerial && now.Before(row.NotAfter) &&
-			c.renewalStands(&row, &n, fqdn) && nodeActive(v, &n, now) {
-			again = &api.CertResponse{CertChain: row.Chain, NotAfter: row.NotAfter}
+		_, adopting = c.standing(v, &n, an, now)
+		if nodeActive(v, &n, now) {
+			again = c.renewedAlready(v, &n, serial, fqdn, now)
 		}
 		return nil
 	})
@@ -303,7 +315,11 @@ func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 	}
 	var resp api.CertResponse
 	var adopted bool
-	err := c.Store.Update(nodeActor(an), "node.renew", func(tx *store.Tx) error {
+	action := "node.renew"
+	if adopting {
+		action = "node.renew.adopt" // the audit log tells an adoption apart
+	}
+	err := c.Store.Update(nodeActor(an), action, func(tx *store.Tx) error {
 		n, t, ok := nodeAndTranche(tx, an.id.NodeID)
 		if !ok {
 			return errors.New("node not found")
@@ -317,6 +333,15 @@ func (c *Coordinator) handleRenew(w http.ResponseWriter, r *http.Request) {
 			return errors.New("node certificate revoked or superseded")
 		}
 		fqdn := c.FQDN(n, t)
+		// Renewals that cross each other get one certificate: the daemon
+		// renews from two places, and a second request that passed the
+		// check above before the first one committed must not be issued a
+		// certificate of its own (the node could save the one that is then
+		// neither current nor previous here, and be refused from then on).
+		if again := c.renewedAlready(tx, &n, serial, fqdn, now); again != nil {
+			resp = *again
+			return nil
+		}
 		strict := n.OwnerUserID == an.id.OwnerID && n.TrancheID == an.id.TrancheID
 		sameName := len(an.leaf.DNSNames) == 1 && an.leaf.DNSNames[0] == fqdn
 		n.PruneCerts(tx.Now())

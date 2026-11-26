@@ -3,8 +3,10 @@
 package coord_test
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -146,6 +148,58 @@ func TestRenewAnswerLost(t *testing.T) {
 		}
 		if code := works(w, w.with(n, third)); code != http.StatusOK {
 			t.Fatalf("%s: the certificate from that renewal: %d", n.name, code)
+		}
+	}
+}
+
+// Renewals of one node that cross each other get one certificate. The
+// daemon renews from two places (when the certificate is due, and when a
+// call is answered 409), so two requests with the same certificate can be
+// under way at once. If each were issued its own, the node could save the
+// one the coordinator no longer takes for current or previous, and be
+// refused from then on.
+func TestRenewConcurrent(t *testing.T) {
+	w := setup(t)
+	clk := w.fakeClock()
+	var nodes []*node
+	for _, name := range []string{"n1", "n2", "n3", "n4", "n5", "n6"} {
+		nodes = append(nodes, w.enroll(name, "core"))
+	}
+	clk.step(4 * day)
+	for _, n := range nodes {
+		const once = 3 // the renewal limit lets three through at once
+		serials := make([]string, once)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := range once {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				var cr api.CertResponse
+				b, _ := json.Marshal(api.RenewRequest{})
+				resp, err := n.client.Post(w.srv.URL+api.PathRenew, "application/json", bytes.NewReader(b))
+				if err != nil {
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&cr) == nil && len(cr.CertChain) > 0 {
+					if leaf, err := x509.ParseCertificate(cr.CertChain[0]); err == nil {
+						serials[i] = leaf.SerialNumber.Text(16)
+					}
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		row := w.nodeRow(n.result.NodeID)
+		for i, s := range serials {
+			if s != row.CertSerial {
+				t.Fatalf("%s: renewal %d of %d at once was answered with certificate %q; the node's current one is %q (all answers: %q)", n.name, i+1, once, s, row.CertSerial, serials)
+			}
+		}
+		if len(row.NodeCerts) != 2 {
+			t.Fatalf("%s: %d certificates on record after one renewal asked %d times at once, want 2", n.name, len(row.NodeCerts), once)
 		}
 	}
 }

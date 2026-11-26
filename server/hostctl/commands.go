@@ -689,14 +689,14 @@ var commands = map[string]command{
 			if dir == "" {
 				dir = e.c.BackupDir
 			}
-			data, seq, err := e.c.Store.Backup()
+			data, info, err := e.c.Store.Backup()
 			if err != nil {
 				return err
 			}
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return err
 			}
-			name := filepath.Join(dir, fmt.Sprintf("hyperspace-%s-seq%d.ssbk", e.c.Now().UTC().Format("20060102T150405Z"), seq))
+			name := filepath.Join(dir, fmt.Sprintf("hyperspace-%s-seq%d.ssbk", e.c.Now().UTC().Format("20060102T150405Z"), info.Seq))
 			if err := os.WriteFile(name, e.c.KEK.SealBackup(data), 0o600); err != nil {
 				return err
 			}

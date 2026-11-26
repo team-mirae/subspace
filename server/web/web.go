@@ -264,6 +264,16 @@ func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "unhealthy", http.StatusServiceUnavailable)
 		return
 	}
+	// What the coordinator itself reports (an SSH certificate whose record
+	// could not be committed, finding #107): the same answer, so one probe
+	// covers both.
+	if s.Coord != nil {
+		if problems := s.Coord.Health(); len(problems) > 0 {
+			s.Log.Error("healthz", "problems", problems)
+			http.Error(w, "unhealthy", http.StatusServiceUnavailable)
+			return
+		}
+	}
 	io.WriteString(w, "ok\n")
 }
 

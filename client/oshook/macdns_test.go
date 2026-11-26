@@ -460,11 +460,15 @@ func TestMacIntactRunsToolsOnlyAfterAChange(t *testing.T) {
 	if len(f.ran) != ran {
 		t.Fatalf("an unchanged verdict ran tools: %q", f.ran[ran:])
 	}
-	// The daemon re-applies.
+	// The daemon re-applies: only the service that was changed is set.
+	sets := f.count(networksetup + " -setdnsservers")
 	if err := r.Install("utun7", meshDomain, nil, true); err != nil {
 		t.Fatal(err)
 	}
 	f.want("Wi-Fi", macStub)
+	if n := f.count(networksetup+" -setdnsservers") - sets; n != 1 {
+		t.Fatalf("re-applying set %d services, want only the changed one", n)
+	}
 	if !r.Intact() {
 		t.Fatal("not intact after re-applying")
 	}

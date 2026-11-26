@@ -354,20 +354,27 @@ func macTakeDNS(state string) error {
 	}
 	var take []string
 	for _, svc := range svcs {
+		cur, err := macGetDNS(svc)
+		if serviceGone(err) {
+			continue // removed while we were looking
+		}
+		taken := err == nil && slices.Equal(cur, []string{macStub})
 		if _, ok := saved.Services[svc]; !ok {
-			cur, err := macGetDNS(svc)
-			if serviceGone(err) {
-				continue // removed while we were looking
-			}
 			if err != nil {
 				return err
 			}
-			if slices.Equal(cur, []string{macStub}) {
+			if taken {
 				cur = nil // ours from an earlier run whose state is gone: fall back to DHCP
 			}
 			saved.Services[svc] = cur
 		}
-		take = append(take, svc)
+		// A service that points at the stub already is left alone: when
+		// one service was changed behind the hook's back, only that one is
+		// set again (each set is a commit of the system's preferences, and
+		// those are what made bringing the tunnel up take seconds).
+		if !taken {
+			take = append(take, svc)
+		}
 	}
 	// What was there is on disk before anything is changed, and only
 	// services whose settings were saved are changed.

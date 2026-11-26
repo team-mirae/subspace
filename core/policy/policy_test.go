@@ -191,6 +191,18 @@ func TestInactiveAndRestriction(t *testing.T) {
 	if !s.Check(n["mac"], n["web"], "tcp", 22).Allow {
 		t.Fatal("restriction should allow its own target")
 	}
+	// A scope that names nothing usable restricts to nothing; only the
+	// empty one is no restriction. "*" is not a way to lift one.
+	for _, scope := range []string{" ", ",", "*", "nonsense", "tranche:"} {
+		n["mac"].RestrictScope = scope
+		if d := s.Check(n["mac"], n["web"], "tcp", 22); d.Allow || d.Step != "restriction" {
+			t.Fatalf("restrict_scope %q: %+v, want everything refused", scope, d)
+		}
+		if g := s.Grants(n["mac"], n["web"]); !g.Empty() {
+			t.Fatalf("restrict_scope %q grants %v", scope, g.Ranges())
+		}
+	}
+	n["mac"].RestrictScope = "tranche:edge"
 	s.Users["alice"] = model.User{ID: "alice", Status: model.UserSuspended}
 	if s.Check(n["mac"], n["web"], "tcp", 22).Allow {
 		t.Fatal("suspended owner's node allowed")

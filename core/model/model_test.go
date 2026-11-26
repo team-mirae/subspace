@@ -65,6 +65,21 @@ func TestRouteRules(t *testing.T) {
 }
 
 // Compression is for public routes only.
+// Only the empty restrict_scope is no restriction.
+func TestRestrictScopeTargets(t *testing.T) {
+	if got := RestrictScopeTargets(""); got != nil {
+		t.Fatalf("empty scope: %q", got)
+	}
+	for scope, want := range map[string]int{" ": 1, ",": 2, "self": 1, "self, user:u1": 2} {
+		if got := RestrictScopeTargets(scope); len(got) != want {
+			t.Fatalf("scope %q: %q, want %d targets", scope, got, want)
+		}
+	}
+	if got := RestrictScopeTargets(" self , node:n1 "); got[0] != "self" || got[1] != "node:n1" {
+		t.Fatalf("targets not trimmed: %q", got)
+	}
+}
+
 func TestRouteCompressPublicOnly(t *testing.T) {
 	r := testRoute()
 	r.Compress, r.CrossOrigin = true, true

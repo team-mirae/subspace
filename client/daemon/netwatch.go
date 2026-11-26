@@ -189,5 +189,9 @@ func (s *session) kick(why string) {
 	s.mu.Unlock()
 	poke(s.maintPoke)
 	poke(s.sshPoke)
+	// The path loop looks now, and closely for a while (as after traffic):
+	// the relays come back one by one in the next moments, and where an
+	// idle peer's endpoint rests follows them.
+	s.links.noteTraffic()
 	poke(s.pathPoke)
 }

@@ -328,7 +328,18 @@ func printPeers(st daemon.Status) {
 		if p.PQFailed {
 			pq = "failed closed"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n", p.Name, p.Tranche, p.MeshIP, mayOpen, path, p.Endpoint,
+		// A column is never empty: whoever splits this on spaces would
+		// take the next one for it. (A peer this node may not open
+		// connections to has no tranche in the map, and no endpoint until
+		// its handshake.)
+		tranche, endpoint := p.Tranche, p.Endpoint
+		if tranche == "" {
+			tranche = "-"
+		}
+		if endpoint == "" {
+			endpoint = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d/%d\n", p.Name, tranche, p.MeshIP, mayOpen, path, endpoint,
 			ago(p.LastHandshake), pq, p.RxBytes, p.TxBytes)
 	}
 	tw.Flush()

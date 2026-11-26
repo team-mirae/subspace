@@ -13,6 +13,7 @@ import (
 	"github.com/team-mirae/subspace/client/pq"
 	"github.com/team-mirae/subspace/client/relaynet"
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/release"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -43,6 +44,94 @@ func (t applyTimes) orDefault() applyTimes {
 		t.closed = applyRetryClosed
 	}
 	return t
+}
+
+// natKeepalive is WireGuard's persistent keepalive toward a peer that may
+// open connections to this node while it is behind NAT.
+const natKeepalive = 25 * time.Second
+
+// natted reports whether this host is behind NAT: none of its addresses is
+// public.
+func (s *session) natted() bool {
+	if s.behindNAT != nil {
+		return s.behindNAT()
+	}
+	return behindNAT(localEndpoints(s.dp.Port()))
+}
+
+// opensHere reports, for the peers of a map, whether the map lets a peer
+// open connections to this node: an inbound rule names it, or has one of
+// its mesh addresses among its sources.
+func opensHere(m *api.NetMap) func(p *api.Peer) bool {
+	ids := map[string]bool{}
+	single := map[netip.Addr]bool{}
+	var wide []netip.Prefix
+	for _, r := range m.Inbound {
+		if r.Peer != "" {
+			ids[r.Peer] = true
+		}
+		for _, src := range r.Sources {
+			if src.IsSingleIP() {
+				single[src.Addr()] = true
+			} else if src.IsValid() {
+				wide = append(wide, src)
+			}
+		}
+	}
+	return func(p *api.Peer) bool {
+		if ids[p.NodeID] {
+			return true
+		}
+		for _, a := range []netip.Addr{p.MeshIP4, p.MeshIP6} {
+			if a.IsValid() && (single[a] || slices.ContainsFunc(wide, func(w netip.Prefix) bool { return w.Contains(a) })) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// peerSince reports whether a peer's client is a release from since on,
+// going by the version the map has for it. What a release brought is used
+// with a peer only then: a version that is unknown (not reported since the
+// coordinator started; never sent for a peer this node may not open
+// connections to) or not a release (a dev build) gets the form every
+// client takes.
+func peerSince(version, since string) bool {
+	if _, err := release.ParseVersion(version); err != nil {
+		return false
+	}
+	return release.Compare(version, since) >= 0
+}
+
+// pqEndpoints is where the PQ exchange may reach a peer: the addresses of
+// its WireGuard candidates at its PQ port, and then the path through a
+// relay (the peer's virtual address). The manager is told which addresses
+// are relay paths (wirePQ) and never leaves an exchange to those alone
+// while the peer has addresses of its own. The relay path used to be put
+// first here, and one relay that carried half an exchange kept every later
+// attempt to itself (findings #38, #97). A peer without a PQ port in the
+// map (one this node may not open connections to) has the relay path only,
+// until its own messages show where it is.
+func pqEndpoints(cands []netip.AddrPort, pqPort uint16, relay netip.AddrPort) []netip.AddrPort {
+	var out []netip.AddrPort
+	if pqPort != 0 {
+		for _, c := range cands {
+			if a := netip.AddrPortFrom(c.Addr(), pqPort); !slices.Contains(out, a) {
+				out = append(out, a)
+			}
+		}
+	}
+	return append(out, relay)
+}
+
+// retryApplyNow has the maintenance loop apply the session's map again at
+// once: something that the map configured was undone.
+func (s *session) retryApplyNow() {
+	s.mu.Lock()
+	s.applyRetryAt = time.Now()
+	s.mu.Unlock()
+	poke(s.maintPoke)
 }
 
 // apply makes m, a verified map, the session's map and configures the
@@ -161,16 +250,37 @@ func (s *session) applyLocked(m *api.NetMap) {
 	keep := map[wireguard.PublicKey]bool{}
 	cands := map[relaynet.Key][]netip.AddrPort{}
 	byKey := map[wireguard.PublicKey]string{}
-	// Behind NAT (no public address on this host), keep mappings open so
-	// peers can keep reaching us (spec §8 NAT traversal).
-	var keepalive time.Duration
-	if behindNAT(localEndpoints(s.dp.Port())) {
-		keepalive = 25 * time.Second
+	info := map[relaynet.Key]relaynet.PeerInfo{}
+	tranches := map[relaynet.Key]string{}
+	// Where this node is, for the order a peer's addresses are tried in:
+	// the subnets it is on, and the addresses others see it at (the
+	// coordinator's view, and the mappings relays saw).
+	here := relaynet.Local{Subnets: localPrefixes()}
+	if m.Self.PublicAddr.IsValid() {
+		here.Public = append(here.Public, m.Self.PublicAddr.Unmap())
 	}
+	if s.sock != nil {
+		mapped, _ := s.rel.Mapped()
+		for _, a := range mapped {
+			if ip := a.Addr().Unmap(); !slices.Contains(here.Public, ip) {
+				here.Public = append(here.Public, ip)
+			}
+		}
+	}
+	// A persistent keepalive holds this node's NAT mapping open for a peer
+	// that may open a connection here at any time. So: only behind NAT (no
+	// public address on this host), and only toward the peers the map lets
+	// open connections to this node. A peer this node only ever opens
+	// connections to is reached when there is something to send; every
+	// peer used to get a packet every 25 seconds (findings W3).
+	natted := s.natted()
+	opens := opensHere(m)
 	if open {
-		for _, p := range m.Peers {
+		for i := range m.Peers {
+			p := &m.Peers[i]
 			var pk wireguard.PublicKey
 			copy(pk[:], p.WGPublicKey)
+			key := relaynet.Key(pk)
 			var allowed []netip.Prefix
 			for _, a := range []netip.Addr{p.MeshIP4, p.MeshIP6} {
 				switch {
@@ -186,19 +296,26 @@ func (s *session) applyLocked(m *api.NetMap) {
 			}
 			keep[pk] = true
 			byKey[pk] = p.NodeID
+			// A peer this node may not open connections to comes with its
+			// keys and mesh addresses and nothing else (v0.5.8): no
+			// candidates, so its endpoint is the relay path until its own
+			// handshake shows where it is; no tranche, so any relay may
+			// carry it; no version, so it is spoken to in the old forms.
 			eps := usableEndpoints(p.Endpoints, ranges)
-			best := pickEndpoint(eps, m.Self.PublicAddr, localPrefixes())
-			cands[relaynet.Key(pk)] = append([]netip.AddrPort{best}, eps...)
-			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), AllowedIPs: allowed, Keepalive: keepalive})
-			// The relay path for PQ messages first: it works whenever a relay
-			// does; direct addresses follow.
-			pqEps := []netip.AddrPort{s.paths.Virtual(relaynet.Key(pk), relaynet.VirtualPQPort)}
-			for _, e := range eps {
-				if p.PQPort != 0 {
-					pqEps = append(pqEps, netip.AddrPortFrom(e.Addr(), p.PQPort))
-				}
+			cands[key] = eps
+			newer := peerSince(p.ClientVersion, "v0.5.8")
+			info[key] = relaynet.PeerInfo{Punch2: newer}
+			if p.Tranche != "" {
+				tranches[key] = p.Tranche
 			}
-			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, Endpoints: pqEps, AuthInit: pqAuthInit(p.ClientVersion)})
+			var keepalive time.Duration
+			if natted && opens(p) {
+				keepalive = natKeepalive
+			}
+			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), AllowedIPs: allowed, Keepalive: keepalive})
+			// The larger PQ fragments only to a peer known to take them.
+			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, LargeFragments: newer,
+				Endpoints: pqEndpoints(eps, p.PQPort, s.paths.Virtual(key, relaynet.VirtualPQPort))})
 		}
 	}
 	for k := range s.psks {
@@ -207,21 +324,27 @@ func (s *session) applyLocked(m *api.NetMap) {
 		}
 	}
 	s.byKey = byKey
+	s.paths.SetLocal(here)
+	s.paths.SetPeerInfo(info)
 	s.paths.SetPeers(cands)
 	for i := range peers {
 		peers[i].Endpoint = s.paths.Initial(relaynet.Key(peers[i].PublicKey))
 	}
+	// Each relay registers with its own ticket bundle when the map has one
+	// (it names only the peers that relay serves), and is used only for
+	// peers in the tranches it serves (findings #38, #103).
+	s.rel.SetPeerTranches(tranches)
 	if open {
-		s.rel.Update(m.Relays, m.Tickets)
+		s.rel.UpdateTickets(m.Relays, m.Tickets, m.RelayTickets)
 	} else {
-		s.rel.Update(nil, nil)
+		s.rel.UpdateTickets(nil, nil, nil)
 	}
-	if s.fwd != nil {
+	if f := s.fwd.Load(); f != nil {
 		fk := map[relaynet.Key]bool{}
 		for k := range keep {
 			fk[relaynet.Key(k)] = true
 		}
-		s.fwd.Retain(fk)
+		f.Retain(fk)
 	}
 	if err := s.dp.SetPeers(peers); err != nil {
 		fail("configuring the peers", err)

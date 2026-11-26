@@ -63,9 +63,8 @@ type Coordinator struct {
 	limits  limits
 	syncs   syncSlots
 	sent    sentMaps
-	// gatePolls and gateSent are the same for gate configuration polls.
+	// gatePolls is the same for gate configuration polls.
 	gatePolls syncSlots
-	gateSent  gateSends
 	started   time.Time // wall clock: the hold is real time, whatever Now says
 
 	relMu    sync.Mutex

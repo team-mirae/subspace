@@ -5,6 +5,7 @@ package coord_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -33,9 +34,14 @@ func (w *world) gatePost(n *node, body string) (*api.GateConfig, int) {
 	return &cfg, resp.StatusCode
 }
 
-func (w *world) gatePoll(n *node, known uint64) (*api.GateConfig, int) {
+// gatePoll asks as a gate node that holds held does (nil: nothing).
+func (w *world) gatePoll(n *node, held *api.GateConfig) (*api.GateConfig, int) {
 	w.t.Helper()
-	b, _ := json.Marshal(api.GateConfigRequest{KnownVersion: known})
+	var req api.GateConfigRequest
+	if held != nil {
+		req.KnownVersion, req.LeaseExpires = held.Version, held.LeaseExpires
+	}
+	b, _ := json.Marshal(req)
 	return w.gatePost(n, string(b))
 }
 
@@ -59,9 +65,9 @@ func (w *world) addRoute(label string, gate model.Tranche, target *node, f func(
 
 // The gate configuration long-poll (finding G4). zeropoint fetched its
 // whole configuration every 30 seconds, changed or not. With the version
-// it holds, a gate node is now answered at once only when the
-// configuration is another or its lease is half over; a request without a
-// version, as zeropoint and the daemon before v0.5.8 send, is answered at
+// and the lease it holds, a gate node is now answered at once only when the
+// configuration is another or that lease is half over; a request without
+// them, as zeropoint and the daemon before v0.5.8 send, is answered at
 // once as it always was.
 func TestGateConfigLongPoll(t *testing.T) {
 	w := setup(t)
@@ -79,24 +85,26 @@ func TestGateConfigLongPoll(t *testing.T) {
 	if r := old.Routes[0]; !r.CrossOrigin || !r.Compress || r.Rate != "10/s" || r.Host != "calendar.zeropoint.teammirae.dev" {
 		t.Fatalf("route in the gate config: %+v", r)
 	}
-	for _, body := range []string{"{}", "", "{\"known_version\":0}"} {
+	// (A version alone is no poll either: without the lease the node holds
+	// there is no telling when it needs the next one.)
+	for _, body := range []string{"{}", "", "{\"known_version\":0}", fmt.Sprintf("{\"known_version\":%d}", old.Version)} {
 		start := time.Now()
 		if again, code := w.gatePost(zp, body); code != http.StatusOK || again.Version != old.Version || time.Since(start) > 3*time.Second {
-			t.Fatalf("a request without a version (%q): %d after %v", body, code, time.Since(start))
+			t.Fatalf("a request without a version and a lease (%q): %d after %v", body, code, time.Since(start))
 		}
 	}
 	if _, code := w.gatePost(zp, "{not json"); code != http.StatusBadRequest {
 		t.Fatalf("malformed request: %d", code)
 	}
 	// Not for other nodes.
-	if _, code := w.gatePoll(mac, 0); code != http.StatusForbidden {
+	if _, code := w.gatePoll(mac, nil); code != http.StatusForbidden {
 		t.Fatalf("a node outside gate: %d", code)
 	}
 
 	// Holding the current version: held until the deadline, then 204.
 	w.c.LongPoll = 300 * time.Millisecond
 	start := time.Now()
-	if _, code := w.gatePoll(zp, old.Version); code != http.StatusNoContent || time.Since(start) < 250*time.Millisecond {
+	if _, code := w.gatePoll(zp, old); code != http.StatusNoContent || time.Since(start) < 250*time.Millisecond {
 		t.Fatalf("an unchanged long-poll: %d after %v", code, time.Since(start))
 	}
 	// Commits that change nothing for the gate, and nodes reporting in,
@@ -107,17 +115,17 @@ func TestGateConfigLongPoll(t *testing.T) {
 		code int
 		took time.Duration
 	}
-	poll := func(known uint64) chan res {
+	poll := func(held *api.GateConfig) chan res {
 		ch := make(chan res, 1)
 		go func() {
 			start := time.Now()
-			cfg, code := w.gatePoll(zp, known)
+			cfg, code := w.gatePoll(zp, held)
 			ch <- res{cfg, code, time.Since(start)}
 		}()
 		time.Sleep(150 * time.Millisecond) // let it start waiting
 		return ch
 	}
-	waiting := poll(old.Version)
+	waiting := poll(old)
 	w.touch(1)
 	w.sync(vps, 0)
 	select {
@@ -133,13 +141,13 @@ func TestGateConfigLongPoll(t *testing.T) {
 	}
 	cur := r.cfg
 	// So does a target that stops being active.
-	waiting = poll(cur.Version)
+	waiting = poll(cur)
 	w.setNodeStatus(vps.result.NodeID, model.NodeQuarantined)
 	if r := <-waiting; r.code != http.StatusOK || len(r.cfg.Routes) != 0 {
 		t.Fatalf("after the routes' target was quarantined: %d, %d routes", r.code, len(r.cfg.Routes))
 	}
 	w.setNodeStatus(vps.result.NodeID, model.NodeActive)
-	cur, _ = w.gatePoll(zp, 0)
+	cur, _ = w.gatePoll(zp, nil)
 	if cur.Version != r.cfg.Version {
 		t.Fatalf("the same configuration has version %d now and %d before", cur.Version, r.cfg.Version)
 	}
@@ -148,27 +156,48 @@ func TestGateConfigLongPoll(t *testing.T) {
 	// configuration again with a new lease, without asking differently.
 	w.c.LongPoll = 300 * time.Millisecond
 	clk.step(4 * time.Minute)
-	if _, code := w.gatePoll(zp, cur.Version); code != http.StatusNoContent {
+	if _, code := w.gatePoll(zp, cur); code != http.StatusNoContent {
 		t.Fatalf("4 minutes into a 10-minute lease: %d, want 204", code)
 	}
 	clk.step(90 * time.Second)
-	fresh, code := w.gatePoll(zp, cur.Version)
+	fresh, code := w.gatePoll(zp, cur)
 	if code != http.StatusOK || fresh.Version != cur.Version || !fresh.LeaseExpires.After(cur.LeaseExpires.Add(5*time.Minute)) {
 		t.Fatalf("past half the lease: %d", code)
 	}
-	if _, code := w.gatePoll(zp, cur.Version); code != http.StatusNoContent {
+	if _, code := w.gatePoll(zp, fresh); code != http.StatusNoContent {
 		t.Fatalf("right after the fresh lease: %d, want 204", code)
 	}
-
-	// A restarted coordinator doesn't know which lease the node holds: it
-	// sends one. The version of an unchanged configuration is the same.
-	w2 := w.restart()
-	again, code := w2.gatePoll(zp, cur.Version)
-	if code != http.StatusOK || again.Version != cur.Version {
-		t.Fatalf("first poll after a coordinator restart: %d", code)
+	// That answer never arrived: the node asks again with the lease it
+	// still has. The coordinator went by the lease it had last sent, and
+	// kept the node waiting until the one it really held had run out, when
+	// zeropoint refuses everything. Now it is answered every time, with as
+	// much of its lease left as when it first asked or with seconds left.
+	for _, later := range []time.Duration{time.Second, 2 * time.Minute, 2*time.Minute + 20*time.Second} {
+		clk.step(later)
+		left := cur.LeaseExpires.Sub(clk.Now())
+		again, code := w.gatePoll(zp, cur)
+		if code != http.StatusOK || !again.LeaseExpires.After(clk.Now().Add(9*time.Minute)) {
+			t.Fatalf("a node whose fresh lease was lost, with %v of its lease left: %d, want the configuration again", left, code)
+		}
+		fresh = again
 	}
-	if _, code := w2.gatePoll(zp, cur.Version); code != http.StatusNoContent {
-		t.Fatalf("second poll after a coordinator restart: %d, want 204", code)
+	// A lease no coordinator gave (the clock was set back since, or the
+	// node made it up) holds nothing.
+	far := *fresh
+	far.LeaseExpires = clk.Now().Add(11 * time.Minute)
+	if _, code := w.gatePoll(zp, &far); code != http.StatusOK {
+		t.Fatalf("a poll naming a lease later than any given now: %d, want 200", code)
+	}
+
+	// A restarted coordinator needs no memory of what it sent: the node
+	// says what it holds. The version of an unchanged configuration is the
+	// same.
+	w2 := w.restart()
+	if _, code := w2.gatePoll(zp, fresh); code != http.StatusNoContent {
+		t.Fatalf("a poll with a fresh lease after a coordinator restart: %d, want 204", code)
+	}
+	if again, code := w2.gatePoll(zp, cur); code != http.StatusOK || again.Version != cur.Version {
+		t.Fatalf("a poll with a lease that is nearly over, after a coordinator restart: %d", code)
 	}
 }
 
@@ -176,13 +205,13 @@ func TestGateConfigLongPoll(t *testing.T) {
 func TestGateConfigOnePollPerNode(t *testing.T) {
 	w := setup(t)
 	zp, _ := w.enrollGate("zp")
-	cfg, _ := w.gatePoll(zp, 0)
+	cfg, _ := w.gatePoll(zp, nil)
 	w.c.LongPoll = 5 * time.Second
 	first := make(chan int, 1)
-	go func() { _, code := w.gatePoll(zp, cfg.Version); first <- code }()
+	go func() { _, code := w.gatePoll(zp, cfg); first <- code }()
 	time.Sleep(150 * time.Millisecond)
 	second := make(chan int, 1)
-	go func() { _, code := w.gatePoll(zp, cfg.Version); second <- code }()
+	go func() { _, code := w.gatePoll(zp, cfg); second <- code }()
 	select {
 	case code := <-first:
 		if code != http.StatusTooManyRequests {

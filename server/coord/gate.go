@@ -13,7 +13,6 @@ import (
 	"errors"
 	"net/http"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
@@ -48,46 +47,23 @@ func (c *Coordinator) EnsureRouteKey(actor store.Actor) error {
 // RouteHost is a route's public name.
 func (c *Coordinator) RouteHost(r model.Route) string { return r.Host + "." + c.Deploy.GateDomain }
 
-// gateSends remembers the configuration each gate node was last sent and
-// the lease it came with, so a long-poll knows when the node needs a fresh
-// one.
-type gateSends struct {
-	mu sync.Mutex
-	m  map[string]gateSent
-}
-
-type gateSent struct {
-	version uint64
-	lease   time.Time
-}
-
-func (g *gateSends) get(nodeID string) (gateSent, bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	s, ok := g.m[nodeID]
-	return s, ok
-}
-
-func (g *gateSends) put(nodeID string, s gateSent) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.m == nil {
-		g.m = map[string]gateSent{}
-	}
-	g.m[nodeID] = s
-}
-
 // handleGateConfig returns the routes a gate node serves (spec §3e). Only
 // nodes in gate tranches may call it.
 //
-// With the version it holds (api.GateConfigRequest.KnownVersion) the caller
-// long-polls: it is answered at once when the configuration is another, or
-// when the lease of the one it was sent is half over, and with 204 at the
-// poll's deadline otherwise. zeropoint used to fetch the whole
-// configuration every 30 seconds, changed or not (finding G4); now a route
-// change reaches it at once and an idle gate costs a request a minute.
-// Without a version, as from clients before v0.5.8, the answer comes at
+// With the version and the lease of the configuration it holds
+// (api.GateConfigRequest) the caller long-polls: it is answered at once
+// when the configuration is another, or when that lease is half over, and
+// with 204 at the poll's deadline otherwise. zeropoint used to fetch the
+// whole configuration every 30 seconds, changed or not (finding G4); now a
+// route change reaches it at once and an idle gate costs a request a
+// minute. Without both, as from clients before v0.5.8, the answer comes at
 // once every time.
+//
+// What the node holds is what it says it holds, not what it was last sent:
+// an answer that never arrived can't be told from one that did, and going
+// by the lease last sent, a gate that lost a refresh was kept waiting until
+// the lease it really held had run out, when zeropoint refuses everything.
+// Nothing is remembered here, so a restart changes nothing either.
 func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 	an := callerNode(r)
 	if !an.strict {
@@ -108,8 +84,9 @@ func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := an.id.NodeID
+	polling := req.KnownVersion != 0 && !req.LeaseExpires.IsZero()
 	slot := &syncSlot{}
-	if req.KnownVersion != 0 {
+	if polling {
 		// One waiting poll per gate node, as for sync: the newer one wins.
 		slot = c.gatePolls.enter(id)
 		defer c.gatePolls.leave(id, slot)
@@ -125,13 +102,11 @@ func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 			apiErr(w, http.StatusForbidden, errors.New("only active nodes in a gate tranche get route configuration"))
 			return
 		}
-		// The node holds what it was last sent, and its lease has more
-		// than half its time left: nothing to send. Without a record of
-		// that (a restart here) it gets a new lease now.
-		last, have := c.gateSent.get(id)
-		half := last.lease.Add(-GateLease / 2)
-		if req.KnownVersion == 0 || cfg.Version != req.KnownVersion || !have || last.version != cfg.Version || !now.Before(half) {
-			c.gateSent.put(id, gateSent{version: cfg.Version, lease: cfg.LeaseExpires})
+		// The node holds this configuration, under a lease with more than
+		// half its time left: nothing to send. (A lease that ends later
+		// than one given now is not one of this coordinator's.)
+		half := req.LeaseExpires.Add(-GateLease / 2)
+		if !polling || cfg.Version != req.KnownVersion || !now.Before(half) || req.LeaseExpires.After(cfg.LeaseExpires) {
 			writeJSON(w, http.StatusOK, cfg)
 			return
 		}

@@ -98,8 +98,9 @@ Then:
   ```
 
   This leaves the test object behind as an old version under a delete marker (and
-  `alert-test-2` was never written). Nobody but the restore role can remove it; the
-  lifecycle does, 90 days later.
+  `alert-test-2` was never written). Removing a version is refused to everyone, which was
+  the last test, so both stay until the lifecycle takes them: the old version after 90 days,
+  the marker once it is a year old.
 
   The alarms are tested by setting their state by hand, which also proves that CloudWatch may
   publish to the topic, and the dead-letter queue by putting a message into it:

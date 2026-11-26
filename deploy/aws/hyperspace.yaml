@@ -743,6 +743,11 @@ Resources:
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
+          # The alert rules are told from others by their generated names, which start with
+          # the stack's name and "-Alert" (AlertRuleTamper relies on the same). A rule with a
+          # Name of its own, a logical id that doesn't start with Alert, or a stack name so
+          # long that CloudFormation shortens it in the rule names would not be let in, and
+          # EventBridge says so only in the rule's InvocationsFailedToBeSentToDlq metric.
           - Sid: AlertRulesDeadLetters
             Effect: Allow
             Principal: { Service: events.amazonaws.com }

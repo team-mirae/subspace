@@ -42,22 +42,32 @@ func meshServer(t *testing.T, h http.Handler) (*httptest.Server, *Client, *pki) 
 
 // The report by hash (finding G5): SyncReport sends the full report first
 // and whenever it changed, its hash while it stands, the full report again
-// when the coordinator asks, and never a bare hash to a coordinator that
-// hasn't said it reads them.
+// when the coordinator asks or a sync fails, and never a bare hash to a
+// coordinator that hasn't said it reads them.
 func TestSyncReport(t *testing.T) {
 	var mu sync.Mutex
 	var got []api.SyncRequest
 	var onRecord []byte // the digest the coordinator holds
-	advertise, forget := true, false
+	// advertise: the coordinator is v0.5.8 (it lists what it can do and
+	// reads hashes); forget: it never finds a report under a hash; down: it
+	// fails the next request.
+	advertise, forget, down := true, false, false
 	_, c, _ := meshServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		var req api.SyncRequest
 		json.NewDecoder(r.Body).Decode(&req)
 		got = append(got, req)
-		if advertise {
-			w.Header().Set(api.HeaderSyncCaps, api.SyncCapKEMHash+", "+api.SyncCapReportHash)
+		if down {
+			down = false
+			w.WriteHeader(http.StatusBadGateway)
+			return
 		}
+		if !advertise {
+			w.WriteHeader(http.StatusNoContent) // before v0.5.8: whatever it was sent
+			return
+		}
+		w.Header().Set(api.HeaderSyncCaps, api.SyncCapKEMHash+", "+api.SyncCapReportHash)
 		if len(req.ReportHash) != 0 {
 			if forget || !bytes.Equal(req.ReportHash, onRecord) {
 				w.WriteHeader(api.SyncReportNeeded)
@@ -130,8 +140,21 @@ func TestSyncReport(t *testing.T) {
 	if s := sent(); s != "hash full hash" {
 		t.Fatalf("after the coordinator lost the report: sent %q, want the hash, then the report, then the hash again", s)
 	}
+	// A sync that fails says nothing about what the coordinator holds, or
+	// which coordinator it is by now: the next report goes in full.
+	mu.Lock()
+	down = true
+	mu.Unlock()
+	if _, err := c.SyncReport(ctx, report); err == nil || errors.Is(err, ErrNoChange) {
+		t.Fatalf("a failed sync: %v", err)
+	}
+	sync(report)
+	sync(report)
+	if s := sent(); s != "hash full hash" {
+		t.Fatalf("around a failed sync: sent %q, want the report in full after it", s)
+	}
 	// A coordinator that never finds the hash (it computes another): two
-	// refusals in a row, and the client stops sending hashes.
+	// refusals in a row, and the client stops sending hashes for a while.
 	mu.Lock()
 	forget = true
 	mu.Unlock()
@@ -145,12 +168,59 @@ func TestSyncReport(t *testing.T) {
 	mu.Lock()
 	forget = false
 	mu.Unlock()
+	// Not for good: two restarts of the coordinator in a row look the same
+	// from here, and a client runs for months.
+	c.mu.Lock()
+	pause := time.Until(c.fullUntil)
+	c.fullUntil = time.Now().Add(-time.Second) // the wait is over
+	c.mu.Unlock()
+	if pause < hashRetry/2 || pause > hashRetry {
+		t.Fatalf("after two refusals in a row hashes are held back for %v, want about %v", pause, hashRetry)
+	}
+	sync(report)
+	sync(report)
+	if s := sent(); s != "hash hash" {
+		t.Fatalf("after the wait: sent %q, want hashes again", s)
+	}
 
-	// A coordinator that doesn't say it reads hashes (before v0.5.8) never
-	// gets one: it would take it for a report with nothing in it.
+	// The coordinator is put back to a version from before v0.5.8, which
+	// lists nothing and would take a bare hash for a report with nothing in
+	// it. The sync that was waiting fails with the restart, so the next
+	// report goes in full, and from its answer on the client knows.
+	mu.Lock()
+	advertise, down = false, true
+	mu.Unlock()
+	c.SyncReport(ctx, report)
+	sync(report)
+	sync(report)
+	sync(report)
+	if s := sent(); s != "hash full full full" {
+		t.Fatalf("after the coordinator was put back to an old version: sent %q, want full reports only after the failed sync", s)
+	}
+	// And forward again: the report once more, then hashes.
+	mu.Lock()
+	advertise = true
+	mu.Unlock()
+	sync(report)
+	sync(report)
+	if s := sent(); s != "full hash" {
+		t.Fatalf("after the coordinator was upgraded again: sent %q", s)
+	}
+	// Even put back without the client seeing a request fail, an old
+	// coordinator gets one hash at most.
 	mu.Lock()
 	advertise = false
 	mu.Unlock()
+	sync(report)
+	sync(report)
+	sync(report)
+	if s := sent(); s != "hash full full" {
+		t.Fatalf("an old coordinator in place of a new one, unnoticed: sent %q", s)
+	}
+
+	// A coordinator that doesn't say it reads hashes (before v0.5.8) never
+	// gets one from a new client: it would take it for a report with
+	// nothing in it.
 	_, old, _ := meshServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()

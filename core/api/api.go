@@ -167,9 +167,10 @@ const SyncReportNeeded = 428
 // HeaderSyncCaps is the response header in which a coordinator lists the
 // sync capabilities (SyncCap*) it implements, comma-separated, on every
 // answer to a sync (v0.5.8). A client sends ReportHash in place of its
-// report only to a coordinator that has listed SyncCapReportHash: an older
-// one ignores the field and would take the request as a report with
-// nothing in it.
+// report only when its sync before this one was answered (200 or 204) with
+// SyncCapReportHash listed: a coordinator from before v0.5.8 ignores the
+// field and would take the request as a report with nothing in it, and
+// after a sync that failed the coordinator may be another one by now.
 const HeaderSyncCaps = "Subspace-Sync-Caps"
 
 // HasCap reports whether a capability list (SyncRequest.Caps, or the

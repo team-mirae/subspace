@@ -254,7 +254,7 @@ var commands = map[string]command{
 				return err
 			}
 			e.printf("deleted %s\n", n.Name)
-			if err := coord.RetireNodeCerts(tx, n); err != nil {
+			if err := coord.RetireNode(tx, n); err != nil {
 				return err
 			}
 			if _, ok := store.Get(tx, db.Relays, n.ID); ok {

@@ -38,6 +38,7 @@ type meshView struct {
 	snap     *policy.Snapshot // Now is at; its answers hold until `until`
 	peers    []string         // ids of the nodes that can be peers (all but relays), sorted
 	relays   []model.Relay
+	tombs    []db.TombstoneRow // of deleted nodes, still in force at `at`
 	dyn      map[string]nodeState
 	observed map[string][]netip.AddrPort // node id -> where peers confirm it
 	revoked  []string                    // revokedSerials, for every map and config
@@ -64,8 +65,17 @@ func (c *Coordinator) newMeshView(r store.Reader, now time.Time) *meshView {
 	if next, ok := mv.snap.NextExpiry(); ok {
 		mv.expiry, mv.until = next, next
 	}
-	if !certEnd.IsZero() && (mv.until.IsZero() || certEnd.Before(mv.until)) {
-		mv.until = certEnd
+	sooner := func(t time.Time) {
+		if !t.IsZero() && (mv.until.IsZero() || t.Before(mv.until)) {
+			mv.until = t
+		}
+	}
+	sooner(certEnd)
+	for _, tb := range store.List(r, db.Tombstones) {
+		if now.Before(tb.Until) {
+			mv.tombs = append(mv.tombs, tb)
+			sooner(tb.Until)
+		}
 	}
 	return mv
 }

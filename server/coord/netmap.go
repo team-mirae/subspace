@@ -54,16 +54,43 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 type ticketPlan struct {
 	src  model.Node
 	dsts [][]byte // exactly the map's WireGuard peer set, reply-only peers included
+	// relays: one bundle for each relay in the map, with the peers that
+	// relay serves.
+	relays []relayBundle
 }
 
-// signTickets signs a map's tickets, valid no longer than the map.
+type relayBundle struct {
+	name, nodeID string
+	dsts         [][]byte
+}
+
+// signTickets signs a map's tickets, valid no longer than the map: one
+// bundle per relay, made for that relay and listing only the peers it
+// serves (RelayTickets), and the bundle for any relay with every peer
+// (Tickets), which relays and clients from before v0.5.8 use. A relay
+// shown the first learns only the peers it may carry traffic for, and the
+// bundle is of no use at another relay (findings #38, #103).
 func (c *Coordinator) signTickets(m *api.NetMap, plan *ticketPlan) error {
 	if plan == nil || c.CA.TicketKey() == nil {
 		return nil
 	}
+	t := api.Tickets{SrcNode: plan.src.ID, SrcKey: plan.src.WGPublicKey, Dsts: plan.dsts, Issued: m.Issued, Expires: m.LeaseExpires}
 	var err error
-	m.Tickets, err = c.CA.SignTickets(&api.Tickets{SrcNode: plan.src.ID, SrcKey: plan.src.WGPublicKey, Dsts: plan.dsts, Issued: m.Issued, Expires: m.LeaseExpires})
-	return err
+	if m.Tickets, err = c.CA.SignTickets(&t); err != nil {
+		return err
+	}
+	for _, rb := range plan.relays {
+		t.Relay, t.Dsts = rb.nodeID, rb.dsts
+		st, err := c.CA.SignTickets(&t)
+		if err != nil {
+			return err
+		}
+		if m.RelayTickets == nil {
+			m.RelayTickets = map[string]*api.SignedTickets{}
+		}
+		m.RelayTickets[rb.name] = st
+	}
+	return nil
 }
 
 // buildNetMap computes the network map for one node from a view, without
@@ -104,6 +131,7 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 		return m, nil, nil // no peers, no relays, no tickets
 	}
 	selfSSH := dyn[self.ID].SSHPort
+	var peerTranches []string               // tranche id of each of m.Peers
 	reach := map[string]bool{self.ID: true} // nodes this node may open connections to
 	for _, id := range mv.peers {
 		if id == self.ID {
@@ -135,6 +163,7 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 			}
 		}
 		m.Peers = append(m.Peers, p)
+		peerTranches = append(peerTranches, other.TrancheID)
 		if !in.Empty() {
 			src := []netip.Prefix{netip.PrefixFrom(other.MeshIP4, 32)}
 			if other.MeshIP6.IsValid() {
@@ -158,21 +187,13 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 	}
 	sort.Strings(m.SearchDomains)
 
-	m.Relays = c.relaysFor(mv, &self)
 	// Tickets: exactly the WireGuard peer set above, reply-only peers
-	// included, valid no longer than the map.
+	// included, valid no longer than the map; and for each relay, the peers
+	// in the tranches it serves.
 	plan := &ticketPlan{src: self, dsts: [][]byte{}}
 	for _, p := range m.Peers {
 		plan.dsts = append(plan.dsts, p.WGPublicKey)
 	}
-	return m, plan, nil
-}
-
-// relaysFor lists the active relays serving a node's tranche, by priority
-// then name.
-func (c *Coordinator) relaysFor(mv *meshView, self *model.Node) []api.Relay {
-	snap := mv.snap
-	var out []api.Relay
 	for _, rl := range mv.relays {
 		n, ok := snap.Nodes[rl.NodeID]
 		if !ok || rl.Status != model.RelayActive || !snap.Active(&n) {
@@ -185,15 +206,27 @@ func (c *Coordinator) relaysFor(mv *meshView, self *model.Node) []api.Relay {
 		for _, e := range rl.Endpoints {
 			ar.Endpoints = append(ar.Endpoints, api.RelayEndpoint{Transport: e.Transport, Host: e.Host, Port: e.Port})
 		}
-		out = append(out, ar)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Priority != out[j].Priority {
-			return out[i].Priority < out[j].Priority
+		for _, tid := range rl.Serves {
+			ar.Serves = append(ar.Serves, snap.Tranches[tid].Name)
 		}
-		return out[i].Name < out[j].Name
+		sort.Strings(ar.Serves)
+		m.Relays = append(m.Relays, ar)
+		rb := relayBundle{name: n.Name, nodeID: n.ID, dsts: [][]byte{}}
+		for i, p := range m.Peers {
+			if len(rl.Serves) == 0 || slices.Contains(rl.Serves, peerTranches[i]) {
+				rb.dsts = append(rb.dsts, p.WGPublicKey)
+			}
+		}
+		plan.relays = append(plan.relays, rb)
+	}
+	// By priority then name.
+	sort.Slice(m.Relays, func(i, j int) bool {
+		if m.Relays[i].Priority != m.Relays[j].Priority {
+			return m.Relays[i].Priority < m.Relays[j].Priority
+		}
+		return m.Relays[i].Name < m.Relays[j].Name
 	})
-	return out
+	return m, plan, nil
 }
 
 // observedIndex collects, per node, the addresses other nodes see it at
@@ -370,6 +403,29 @@ func revokedSerials(snap *policy.Snapshot, now time.Time) (serials []string, end
 	}
 	sort.Strings(out)
 	return slices.Compact(out), ends
+}
+
+// RetireNode records what must outlive a node about to be deleted: its
+// unexpired certificates, revoked until they expire (RetireNodeCerts), and
+// its WireGuard key, denylisted at relays until the tickets it was last
+// issued have expired. Tombstones past their end are pruned.
+func RetireNode(tx *store.Tx, n model.Node) error {
+	if err := RetireNodeCerts(tx, n); err != nil {
+		return err
+	}
+	now := tx.Now()
+	for _, tb := range store.List(tx, db.Tombstones) {
+		if !now.Before(tb.Until) {
+			if err := store.Delete(tx, db.Tombstones, tb.NodeID); err != nil {
+				return err
+			}
+		}
+	}
+	if t, ok := store.Get(tx, db.Tranches, n.TrancheID); ok && t.Relay {
+		return nil // a relay's WireGuard key is a placeholder: it registers nowhere
+	}
+	return store.Put(tx, db.Tombstones, db.TombstoneRow{NodeID: n.ID, NodeName: n.Name, WGPublicKey: n.WGPublicKey,
+		DeletedAt: now, Until: now.Add(api.NetMapLeaseValid)})
 }
 
 // RetireNodeCerts records the unexpired certificates of a node about to be

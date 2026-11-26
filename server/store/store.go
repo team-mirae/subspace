@@ -115,6 +115,7 @@ type Store struct {
 	snapStopped bool
 
 	viewProbe, writeProbe probe // Check
+	nest                  nesting
 
 	// Filled by replay for Open: journal rows found in the snapshot (an
 	// older store) and journal records from log records after it.
@@ -185,6 +186,7 @@ func Open(dir string, schema *Schema, opts Options) (*Store, *OpenReport, error)
 	}
 	s := newStore(schema)
 	s.dir, s.opts, s.lock, s.log = dir, opts, lock, opts.Log
+	s.nest.on = underTest()
 	rep, walEnd, err := s.load()
 	if err != nil {
 		lock.Close()
@@ -471,7 +473,9 @@ var ErrClosed = errors.New("store: closed")
 // while fn runs. fn may call Seq, Watch and ReadJournal, which take no lock.
 // It must not call View, Update, Snapshot or Backup on this store: each
 // waits for a lock that a commit arriving meanwhile will not let it have.
+// In test binaries such a call panics (nesting.go).
 func (s *Store) View(fn func(v *View) error) error {
+	defer s.nest.enterView()()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed.Load() {
@@ -506,6 +510,7 @@ func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error 
 	if action == "" {
 		return errors.New("store: every change needs an action name")
 	}
+	s.nest.mustBeOutsideView("Update")
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	if s.closed.Load() {
@@ -618,6 +623,7 @@ func (e *SnapshotError) Unwrap() error { return e.Err }
 
 // Snapshot writes the full state and resets the log.
 func (s *Store) Snapshot() error {
+	s.nest.mustBeOutsideView("Snapshot")
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	if s.closed.Load() {
@@ -718,6 +724,7 @@ func (s *Store) Backup() ([]byte, BackupInfo, error) {
 	// journal matches the snapshot. Encoding the snapshot and reading up to
 	// 64 MiB of journal happen after the lock is released: commits don't
 	// wait for a backup.
+	s.nest.mustBeOutsideView("Backup")
 	s.wmu.Lock()
 	if s.closed.Load() {
 		s.wmu.Unlock()

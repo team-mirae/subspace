@@ -151,6 +151,52 @@ func TestDaemonSource(t *testing.T) {
 	}
 }
 
+// `zeropoint routes` says which routes this version of the gate will not
+// serve and why (findings #74, #91), so that a rule an older gate read as a
+// default is found before the new one closes its route.
+func TestRoutesSaysWhatIsNotServed(t *testing.T) {
+	route := func(host, rate, jail string) api.GateRoute {
+		return api.GateRoute{Host: host, UpstreamScheme: "http", TargetFQDN: "web.cloud.subspace.test", TargetPort: 8080,
+			Access: "public", Paths: []string{"/"}, Rate: rate, Jail: jail}
+	}
+	cfg := &api.GateConfig{Version: 12, GateDomain: "zeropoint.test", LeaseExpires: time.Now().Add(10 * time.Minute), Routes: []api.GateRoute{
+		route("app.zeropoint.test", "", ""),
+		route("api.zeropoint.test", "5/m", "3/1h"),
+		route("slow.zeropoint.test", "5/min", ""),
+		route("strict.zeropoint.test", "", "5/1d"),
+		route("evil.example\n", "", ""),
+	}}
+	var out bytes.Buffer
+	if err := printRoutes(&out, cfg); err != nil {
+		t.Fatal(err)
+	}
+	var notServed []string
+	for _, l := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(l, "not served: ") {
+			notServed = append(notServed, l)
+		}
+	}
+	if len(notServed) != 3 {
+		t.Fatalf("%d routes reported as not served, want 3:\n%s", len(notServed), &out)
+	}
+	for i, want := range []string{`"slow.zeropoint.test": bad rate "5/min"`, `"strict.zeropoint.test": bad jail "5/1d"`, `"evil.example\n": host "evil.example\n" is not a name`} {
+		if !strings.Contains(notServed[i], want) {
+			t.Errorf("line %d is %q, want it to say %s", i, notServed[i], want)
+		}
+	}
+	for _, served := range []string{"app.zeropoint.test", "api.zeropoint.test"} {
+		if !strings.Contains(out.String(), served) || strings.Contains(strings.Join(notServed, "\n"), served) {
+			t.Errorf("%s should be in the table and not among the unserved:\n%s", served, &out)
+		}
+	}
+	// A table with nothing wrong prints as it always did.
+	cfg.Routes = cfg.Routes[:2]
+	out.Reset()
+	if err := printRoutes(&out, cfg); err != nil || strings.Contains(out.String(), "not served") {
+		t.Fatalf("a table with nothing wrong: %v\n%s", err, &out)
+	}
+}
+
 // syncBuf is a log sink.
 type syncBuf struct {
 	mu sync.Mutex

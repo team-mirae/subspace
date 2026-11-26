@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -45,6 +46,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/validate"
 )
 
 // ConfigSource returns the current gate configuration.
@@ -65,6 +67,13 @@ type Gate struct {
 	jtis    map[string]time.Time
 	limiter limiter
 	jail    jail
+
+	// refreshMu serializes Refresh. unserved, which only Refresh uses,
+	// remembers which refused routes were already reported (by route and
+	// reason), so a route that stays broken is one log line, not one per
+	// refresh.
+	refreshMu sync.Mutex
+	unserved  map[string]bool
 }
 
 type route struct {
@@ -72,6 +81,10 @@ type route struct {
 	proxy *httputil.ReverseProxy
 	rate  rateSpec
 	jail  jailSpec
+	// broken is why the route is not served ("" when it is). A rule that
+	// doesn't parse closes the route: falling back to a default would turn
+	// an operator's typo into a weaker rule than the one they asked for.
+	broken string
 }
 
 // maxTracked bounds each client table (rate buckets, strikes, jail); the
@@ -86,8 +99,9 @@ func New(source ConfigSource, log *slog.Logger) *Gate {
 	sec := make([]byte, 32)
 	rand.Read(sec)
 	return &Gate{source: source, log: log, now: time.Now, secret: sec, port: "443", routes: map[string]*route{}, jtis: map[string]time.Time{},
-		limiter: limiter{buckets: newLRU[*bucket](maxTracked)},
-		jail:    jail{strikes: newLRU[[]time.Time](maxTracked), until: newLRU[time.Time](maxTracked)}}
+		limiter:  limiter{buckets: newLRU[*bucket](maxTracked)},
+		jail:     jail{strikes: newLRU[[]time.Time](maxTracked), until: newLRU[time.Time](maxTracked)},
+		unserved: map[string]bool{}}
 }
 
 // SetPort sets the public listener's port (default 443). Call it before
@@ -96,6 +110,8 @@ func (g *Gate) SetPort(port string) { g.port = port }
 
 // Refresh fetches the configuration once.
 func (g *Gate) Refresh(ctx context.Context) error {
+	g.refreshMu.Lock()
+	defer g.refreshMu.Unlock()
 	cfg, err := g.source(ctx)
 	if err != nil {
 		return err
@@ -105,17 +121,67 @@ func (g *Gate) Refresh(ctx context.Context) error {
 		pool.AddCert(root)
 	}
 	routes := map[string]*route{}
-	for _, r := range cfg.Routes {
-		rt := &route{GateRoute: r}
-		rt.rate, _ = parseRate(r.Rate)
-		rt.jail, _ = parseJail(r.Jail)
-		rt.proxy = g.newProxy(rt, pool)
-		routes[strings.ToLower(r.Host)] = rt
+	reported := map[string]bool{}
+	report := func(r api.GateRoute, why string) {
+		k := r.ID + "\x00" + r.Host + "\x00" + why
+		if reported[k] = true; !g.unserved[k] {
+			g.log.Error("route not served", "route", r.Host, "id", r.ID, "why", why)
+		}
 	}
+	for _, r := range cfg.Routes {
+		// A name outside the gate domain is not a route of this gate: it
+		// gets no certificate and no listener entry (finding #91).
+		if err := routeHost(r.Host, cfg.GateDomain); err != nil {
+			report(r, err.Error())
+			continue
+		}
+		rt := &route{GateRoute: r}
+		var err error
+		if rt.rate, err = parseRate(r.Rate); err != nil {
+			rt.broken = err.Error()
+		} else if rt.jail, err = parseJail(r.Jail); err != nil {
+			rt.broken = err.Error()
+		}
+		if rt.broken != "" {
+			report(r, rt.broken)
+		}
+		rt.proxy = g.newProxy(rt, pool)
+		routes[r.Host] = rt
+	}
+	g.unserved = reported
 	g.mu.Lock()
 	g.cfg, g.routes, g.rev = cfg, routes, api.NewRevokedSet(cfg.RevokedSerials)
 	g.mu.Unlock()
 	return nil
+}
+
+// routeHost checks that host is a route name of this gate: one DNS label
+// directly under the gate domain, in the lowercase form the listener
+// compares Host and SNI against.
+func routeHost(host, gateDomain string) error {
+	if err := validate.Domain(gateDomain); err != nil {
+		return fmt.Errorf("gate domain: %w", err)
+	}
+	label, ok := strings.CutSuffix(host, "."+gateDomain)
+	if !ok || !dnsLabel(label) {
+		return fmt.Errorf("host %q is not a name directly under the gate domain %s", host, gateDomain)
+	}
+	return nil
+}
+
+// dnsLabel reports whether s is one hostname label: 1-63 lowercase letters,
+// digits and inner hyphens.
+func dnsLabel(s string) bool {
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' && i > 0 && i < len(s)-1) {
+			return false
+		}
+	}
+	return true
 }
 
 // revoked returns the current revoked-certificate set.
@@ -317,6 +383,10 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.NotFound(w, r)
+		return
+	}
+	if rt.broken != "" {
+		http.Error(w, "route misconfigured", http.StatusServiceUnavailable) // fail closed
 		return
 	}
 	ip := clientIP(r)
@@ -699,19 +769,21 @@ type rateSpec struct {
 	burst float64
 }
 
-// parseRate reads "N/s", "N/m" or "N/h" (empty = 20/s).
+// parseRate reads "N/s", "N/m" or "N/h" (empty = 20/s). N is a positive,
+// finite number; anything else is an error, never a default (finding #74:
+// "5/min" used to mean 20/s, and "NaN/s" no limit at all).
 func parseRate(s string) (rateSpec, error) {
 	if s == "" {
 		return rateSpec{per: 20, burst: 40}, nil
 	}
 	n, unit, ok := strings.Cut(s, "/")
 	v, err := strconv.ParseFloat(n, 64)
-	if !ok || err != nil || v <= 0 {
-		return rateSpec{per: 20, burst: 40}, fmt.Errorf("bad rate %q", s)
+	if !ok || err != nil || !(v > 0) || math.IsInf(v, 0) {
+		return rateSpec{}, fmt.Errorf("bad rate %q (want N/s, N/m or N/h)", s)
 	}
 	d := map[string]float64{"s": 1, "m": 60, "h": 3600}[unit]
 	if d == 0 {
-		return rateSpec{per: 20, burst: 40}, fmt.Errorf("bad rate unit %q", s)
+		return rateSpec{}, fmt.Errorf("bad rate %q (want N/s, N/m or N/h)", s)
 	}
 	return rateSpec{per: v / d, burst: max(v, 1)}, nil
 }
@@ -749,7 +821,9 @@ type jailSpec struct {
 }
 
 // parseJail reads "N/duration" (N strikes within duration jail the client
-// for that duration; empty = 30/10m).
+// for that duration; empty = 30/10m). N and the duration must be positive;
+// anything else is an error, never a default ("5/1d" used to mean 30/10m,
+// and "5/0s" no jail at all).
 func parseJail(s string) (jailSpec, error) {
 	if s == "" {
 		return jailSpec{30, 10 * time.Minute}, nil
@@ -757,8 +831,8 @@ func parseJail(s string) (jailSpec, error) {
 	n, d, ok := strings.Cut(s, "/")
 	v, err1 := strconv.Atoi(n)
 	dur, err2 := time.ParseDuration(d)
-	if !ok || err1 != nil || err2 != nil || v <= 0 {
-		return jailSpec{30, 10 * time.Minute}, fmt.Errorf("bad jail %q", s)
+	if !ok || err1 != nil || err2 != nil || v <= 0 || dur <= 0 {
+		return jailSpec{}, fmt.Errorf("bad jail %q (want N/duration, like 30/10m)", s)
 	}
 	return jailSpec{v, dur}, nil
 }

@@ -13,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -33,6 +34,7 @@ type world struct {
 	key      ed25519.PrivateKey
 	cfg      *api.GateConfig
 	now      time.Time
+	log      *logBuf // everything the gate logged
 }
 
 // upstream echoes what it received as JSON.
@@ -51,7 +53,7 @@ func newWorld(t *testing.T, routes ...api.GateRoute) *world {
 	t.Cleanup(up.Close)
 	ap := netip.MustParseAddrPort(strings.TrimPrefix(up.URL, "http://"))
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	w := &world{upstream: up, key: priv, now: time.Now()}
+	w := &world{upstream: up, key: priv, now: time.Now(), log: &logBuf{}}
 	for i := range routes {
 		routes[i].TargetIP, routes[i].TargetPort, routes[i].UpstreamScheme = ap.Addr(), ap.Port(), "http"
 		routes[i].TargetFQDN = "web.cloud.subspace.test"
@@ -61,7 +63,7 @@ func newWorld(t *testing.T, routes ...api.GateRoute) *world {
 	}
 	w.cfg = &api.GateConfig{Version: 1, LeaseExpires: w.now.Add(time.Hour), GateDomain: "zeropoint.test",
 		SignInURL: "https://hyperspace.test/zp/authorize", AssertionKey: pub, Routes: routes}
-	w.g = New(func(context.Context) (*api.GateConfig, error) { return w.cfg, nil }, nil)
+	w.g = New(func(context.Context) (*api.GateConfig, error) { return w.cfg, nil }, slog.New(slog.NewTextHandler(w.log, nil)))
 	w.g.now = func() time.Time { return w.now }
 	if err := w.g.Refresh(context.Background()); err != nil {
 		t.Fatal(err)

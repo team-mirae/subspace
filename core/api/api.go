@@ -14,6 +14,7 @@
 package api
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
@@ -162,6 +163,27 @@ const (
 // with the full report.
 const SyncReportNeeded = 428
 
+// HeaderSyncCaps is the response header in which a coordinator lists the
+// sync capabilities (SyncCap*) it implements, comma-separated, on every
+// answer to a sync (v0.5.8). A client sends ReportHash in place of its
+// report only to a coordinator that has listed SyncCapReportHash: an older
+// one ignores the field and would take the request as a report with
+// nothing in it.
+const HeaderSyncCaps = "Subspace-Sync-Caps"
+
+// HasCap reports whether a capability list (SyncRequest.Caps, or the
+// value of HeaderSyncCaps) names c.
+func HasCap(list []string, c string) bool {
+	for _, l := range list {
+		for _, x := range strings.Split(l, ",") {
+			if strings.TrimSpace(x) == c {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ReportDigest is the hash a client sends as ReportHash for the report in
 // r: SHA-256 over the JSON of r with KnownVersion, ReportHash and NeedKEM
 // cleared.
@@ -170,6 +192,33 @@ func ReportDigest(r SyncRequest) []byte {
 	b, _ := json.Marshal(r)
 	h := sha256.Sum256(b)
 	return h[:]
+}
+
+// KEMHash is how a map names an ML-KEM key it doesn't repeat
+// (Peer.MLKEMHash): the SHA-256 of the key.
+func KEMHash(key []byte) []byte {
+	h := sha256.Sum256(key)
+	return h[:]
+}
+
+// ResolveKEM fills in the ML-KEM keys that a map names by hash, from the
+// keys the client keeps: held returns the key kept for a node id, or nil.
+// A kept key is used only if it has the named hash. missing lists the node
+// ids of the peers that are still without a key afterwards: the client
+// then leaves the map it holds in place and syncs again with NeedKEM.
+func (m *NetMap) ResolveKEM(held func(nodeID string) []byte) (missing []string) {
+	for i := range m.Peers {
+		p := &m.Peers[i]
+		if len(p.MLKEMStatic) != 0 || len(p.MLKEMHash) == 0 {
+			continue
+		}
+		if key := held(p.NodeID); len(key) != 0 && bytes.Equal(KEMHash(key), p.MLKEMHash) {
+			p.MLKEMStatic = key
+			continue
+		}
+		missing = append(missing, p.NodeID)
+	}
+	return missing
 }
 
 // SignedNetMap carries a NetMap and the coordinator's signature over it.

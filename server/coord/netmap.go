@@ -41,11 +41,28 @@ func (c *Coordinator) FQDN(n model.Node, t model.Tranche) string {
 // node API builds from the shared view (mesh.go).
 func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64) (*api.NetMap, error) {
 	now := c.Now().UTC()
-	m, plan, err := c.buildNetMap(c.newMeshView(r, now), nodeID, version, now)
+	mv := c.newMeshView(r, now)
+	m, plan, err := c.buildNetMap(mv, nodeID, version, now)
 	if err != nil {
 		return nil, err
 	}
+	fillKEM(m, mv, nil)
 	return m, c.signTickets(m, plan)
+}
+
+// fillKEM puts the peers' ML-KEM keys into a built map, which names them
+// by hash: the key itself, except for the peers byHash selects, whose keys
+// the receiving node holds already. An ML-KEM-768 key is 1184 bytes, most
+// of a peer's entry and about two thirds of a map, and it never changes
+// for a node id: sent once, a hash stands for it (finding G2).
+func fillKEM(m *api.NetMap, mv *meshView, byHash func(nodeID string) bool) {
+	for i := range m.Peers {
+		p := &m.Peers[i]
+		if byHash != nil && byHash(p.NodeID) && len(p.MLKEMHash) != 0 {
+			continue
+		}
+		p.MLKEMStatic, p.MLKEMHash = mv.snap.Nodes[p.NodeID].MLKEMStatic, nil
+	}
 }
 
 // ticketPlan is what a map's relay tickets will say. Signing them is put
@@ -94,7 +111,10 @@ func (c *Coordinator) signTickets(m *api.NetMap, plan *ticketPlan) error {
 }
 
 // buildNetMap computes the network map for one node from a view, without
-// its relay tickets (plan is nil when it gets none: a quarantined node).
+// its relay tickets (plan is nil when it gets none: a quarantined node) and
+// with its peers' ML-KEM keys named by hash (fillKEM puts the keys in). In
+// that form it is digested: a map is built far more often than sent, and
+// the keys are most of it.
 func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, now time.Time) (*api.NetMap, *ticketPlan, error) {
 	c.mapBuilds.Add(1)
 	snap, dyn := mv.snap, mv.dyn
@@ -153,7 +173,7 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 		// are called and what they run, kept current as they roam (finding
 		// #37). The peer's own handshake brings its address, and relays
 		// cover two nodes that are both behind NAT.
-		p := api.Peer{NodeID: other.ID, WGPublicKey: other.WGPublicKey, MLKEMStatic: other.MLKEMStatic,
+		p := api.Peer{NodeID: other.ID, WGPublicKey: other.WGPublicKey, MLKEMHash: mv.kemHash[other.ID],
 			MeshIP4: other.MeshIP4, MeshIP6: other.MeshIP6, MayOpen: !out.Empty()}
 		if p.MayOpen {
 			p.Name, p.FQDN, p.Tranche, p.Ports = other.Name, c.FQDN(other, ot), ot.Name, out.Ranges()

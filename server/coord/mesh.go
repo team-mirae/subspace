@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/policy"
 	"github.com/team-mirae/subspace/server/db"
@@ -35,8 +36,9 @@ type meshView struct {
 	// policy allows (Snapshot.NextExpiry; zero: none). New maps go out then.
 	expiry time.Time
 
-	snap     *policy.Snapshot // Now is at; its answers hold until `until`
-	peers    []string         // ids of the nodes that can be peers (all but relays), sorted
+	snap     *policy.Snapshot  // Now is at; its answers hold until `until`
+	peers    []string          // ids of the nodes that can be peers (all but relays), sorted
+	kemHash  map[string][]byte // their ML-KEM keys' hashes (api.KEMHash)
 	relays   []model.Relay
 	tombs    []db.TombstoneRow // of deleted nodes, still in force at `at`
 	dyn      map[string]nodeState
@@ -53,9 +55,11 @@ func (mv *meshView) holdsAt(now time.Time) bool {
 func (c *Coordinator) newMeshView(r store.Reader, now time.Time) *meshView {
 	c.meshBuilds.Add(1)
 	mv := &meshView{at: now, snap: Snapshot(r, now), relays: store.List(r, db.Relays), dyn: c.dynSnapshot()}
+	mv.kemHash = make(map[string][]byte, len(mv.snap.Nodes))
 	for id, n := range mv.snap.Nodes {
 		if !mv.snap.IsRelay(&n) { // relays are never peers (docs/relay.md)
 			mv.peers = append(mv.peers, id)
+			mv.kemHash[id] = api.KEMHash(n.MLKEMStatic)
 		}
 	}
 	sort.Strings(mv.peers)

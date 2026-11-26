@@ -156,12 +156,16 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusConflict, errors.New("node identity changed; renew the node certificate"))
 		return
 	}
+	// What this coordinator can do, for clients to rely on (a client sends
+	// its report by hash only to a coordinator that says it reads one).
+	w.Header().Set(api.HeaderSyncCaps, api.SyncCapKEMHash+", "+api.SyncCapReportHash)
 	var req api.SyncRequest
 	if err := readJSON(w, r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
 	id := an.id.NodeID
+	kemByHash := api.HasCap(req.Caps, api.SyncCapKEMHash)
 	// Whether the caller is a relay, and active: two rows, where this used
 	// to decode every table (finding P7).
 	var isRelay, active bool
@@ -175,7 +179,22 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusForbidden, errors.New("relays are not mesh peers; use "+api.PathRelaySync))
 		return
 	}
-	st := c.reportedState(&req, id)
+	// The node's report: in full, or by the hash of the one it last sent
+	// when nothing in it changed (finding G5: an idle node sent the same
+	// report, with one observation per peer, every 55 seconds).
+	var st nodeState
+	if len(req.ReportHash) != 0 {
+		var ok bool
+		if st, ok = c.reportByHash(id, req.ReportHash); !ok {
+			// None on record under this hash (this coordinator restarted, or
+			// reads the report otherwise): the node sends it in full.
+			apiErr(w, api.SyncReportNeeded, errors.New("no report on record under this hash; send the report in full"))
+			return
+		}
+	} else {
+		st = c.reportedState(&req, id)
+		c.saveReport(id, api.ReportDigest(req), st)
+	}
 	st.LastSeen = c.Now()
 	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
 		st.Public = ap.Addr().Unmap()
@@ -238,9 +257,12 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		last, have := c.sent.get(id)
 		holds := have && last.version == req.KnownVersion
 		stale := holds && !c.Now().Before(last.lease.Add(-api.NetMapLeaseValid/2))
+		// lost: the node says it doesn't hold the map it was last sent, or
+		// not all of the keys that map named by hash.
+		lost := !holds || req.NeedKEM
 		// Any difference, not just newer: a node holding a version from
 		// before a restart must still get the current map.
-		if ver != known || ((!holds || stale) && !limited) {
+		if ver != known || ((lost || stale) && !limited) {
 			// Pace what one node makes the coordinator build, not only what
 			// it is sent (finding #104): every commit and every change of
 			// any node's live state wakes every waiting sync, and each wake
@@ -266,7 +288,8 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 			default:
 			}
 			now := c.Now().UTC()
-			m, plan, err := c.buildNetMap(c.mesh(), id, ver, now)
+			mv := c.mesh()
+			m, plan, err := c.buildNetMap(mv, id, ver, now)
 			if err != nil {
 				apiErr(w, http.StatusInternalServerError, err)
 				return
@@ -274,9 +297,9 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 			digest := mapDigest(m, plan)
 			same := have && digest == last.digest
 			switch {
-			case same && holds && !stale:
+			case same && !lost && !stale:
 				known = ver // nothing new for this node: keep waiting
-			case same && !holds && last.resent && now.Sub(last.sentAt) < c.ResendEvery:
+			case same && lost && last.resent && now.Sub(last.sentAt) < c.ResendEvery:
 				// The node says it doesn't hold the map it was sent last,
 				// and was sent it again already: once more only when
 				// ResendEvery has passed (finding #105). A node could
@@ -290,7 +313,13 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 				resend = t.C
 			default:
 				// Only now: most builds end above, and tickets and the map
-				// each cost a signature.
+				// each cost a signature. The ML-KEM keys go in here too: by
+				// hash for the peers whose keys the node was sent in the map
+				// it holds, if it can take that and hasn't said it lacks one.
+				fillKEM(m, mv, func(peer string) bool {
+					_, held := last.peers[peer]
+					return held && kemByHash && !lost
+				})
 				if err := c.signTickets(m, plan); err != nil {
 					apiErr(w, http.StatusInternalServerError, err)
 					return
@@ -300,7 +329,11 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 					apiErr(w, http.StatusInternalServerError, err)
 					return
 				}
-				c.sent.put(id, sentMap{version: ver, digest: digest, lease: m.LeaseExpires, sentAt: now, resent: same && !holds})
+				peers := make(map[string]struct{}, len(m.Peers))
+				for _, p := range m.Peers {
+					peers[p.NodeID] = struct{}{}
+				}
+				c.sent.put(id, sentMap{version: ver, digest: digest, lease: m.LeaseExpires, sentAt: now, resent: same && lost, peers: peers})
 				writeJSON(w, http.StatusOK, sm)
 				return
 			}

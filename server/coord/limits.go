@@ -111,6 +111,9 @@ type sentMap struct {
 	// resent: this was the same map again, for a node that said it didn't
 	// hold the one it had been sent.
 	resent bool
+	// peers are the node ids of the map's peers: a node that holds this
+	// map holds their ML-KEM keys.
+	peers map[string]struct{}
 }
 
 func (s *sentMaps) get(nodeID string) (sentMap, bool) {

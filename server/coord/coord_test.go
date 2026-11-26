@@ -162,7 +162,11 @@ func (f fromAddr) RoundTrip(r *http.Request) (*http.Response, error) {
 // from makes the coordinator see n's requests come from addr (ip:port),
 // as if n were behind that public address.
 func (w *world) from(n *node, addr string) {
-	n.client = &http.Client{Transport: fromAddr{n.client.Transport, addr}, Timeout: n.client.Timeout}
+	rt := n.client.Transport
+	if f, ok := rt.(fromAddr); ok {
+		rt = f.rt // moved: the new address in place of the old one
+	}
+	n.client = &http.Client{Transport: fromAddr{rt, addr}, Timeout: n.client.Timeout}
 }
 
 // restart stands for a restart of the coordinator: a new one on the same

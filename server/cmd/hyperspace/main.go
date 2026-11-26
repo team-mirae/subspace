@@ -260,6 +260,7 @@ func cmdServe(args []string) error {
 	acmeEmail := fs.String("acme-email", "", "contact email for the ACME account (optional)")
 	dev := fs.String("dev", "", "development mode: plain HTTP on this loopback address (e.g. 127.0.0.1:8080), RP ID localhost")
 	meshOnly := fs.Bool("node-api-mesh-only", false, "refuse node and relay API requests that don't use the mesh TLS name (turn on once every node and relay pins the mesh root)")
+	withholdOld := fs.Bool("withhold-from-old-clients", false, "tell clients older than v0.5.8 no more of the peers they may only answer than newer ones are told: keys and mesh addresses (turn on once every node runs v0.5.8 or later; an older node can be without a tunnel for minutes after it starts)")
 	maxConns := fs.Int("max-conns", 1024, "connections served at once, per listener")
 	maxConnsPerClient := fs.Int("max-conns-per-client", 64, "connections served at once from one client address (IPv4 address or IPv6 /64; a /56 gets twice as many, a /48 or an IPv4 /24 four times); every node behind one address needs one")
 	fs.Parse(args)
@@ -276,6 +277,12 @@ func cmdServe(args []string) error {
 	}
 	defer s.Close()
 	log := c.Log
+	// Finding #37 is in force for every node only with this: until then a
+	// pair with a client older than v0.5.8 in it is told what it was.
+	c.WithholdFromOldClients = *withholdOld
+	if !*withholdOld {
+		log.Info("clients older than v0.5.8 are told the names and addresses of the peers they may only answer, as before; start with -withhold-from-old-clients once every node runs v0.5.8 or later")
+	}
 	if env.SunsetDefaulted {
 		log.Warn("classical-auth sunset not set in .env; using the default", "var", hostenv.VarSunset, "sunset", env.Sunset)
 	}

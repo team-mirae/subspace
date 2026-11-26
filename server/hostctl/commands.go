@@ -1031,6 +1031,7 @@ func keyExpiry(exp, now time.Time) string {
 func cmdNodeList(e *env, _ *flag.FlagSet, _ []string) error {
 	seen := e.c.LastSeen()
 	nat := e.c.NAT()
+	clients := e.c.ClientVersions()
 	now := e.c.Now()
 	var rows [][]string
 	e.c.Store.View(func(v *store.View) error {
@@ -1047,6 +1048,12 @@ func cmdNodeList(e *env, _ *flag.FlagSet, _ []string) error {
 			if n.MeshIP4.IsValid() {
 				addr = n.MeshIP4.String()
 			}
+			// What the node's client last said it is (relays say nothing;
+			// "-" also for a node not heard from since the server started).
+			client := clients[n.ID]
+			if client == "" {
+				client = "-"
+			}
 			if ni := nat[n.ID]; ni.NAT != "" {
 				natType = ni.NAT
 			}
@@ -1057,12 +1064,12 @@ func cmdNodeList(e *env, _ *flag.FlagSet, _ []string) error {
 			if note := keyExpiry(n.KeyExpiresAt, now); note != "" {
 				expires += " (" + note + ")"
 			}
-			rows = append(rows, []string{n.Name, t.Name, addr, u.Username, n.Status, n.OS + "/" + n.Arch, natType, ago(lastSeen, now), expires,
+			rows = append(rows, []string{n.Name, t.Name, addr, u.Username, n.Status, n.OS + "/" + n.Arch, client, natType, ago(lastSeen, now), expires,
 				keys.of(n.EnrollCredentialID), last})
 		}
 		return nil
 	})
-	e.table("NODE\tTRANCHE\tADDRESS\tOWNER\tSTATUS\tOS\tNAT\tLAST SEEN\tKEYS EXPIRE\tENROLLED WITH\tLAST KEY", rows)
+	e.table("NODE\tTRANCHE\tADDRESS\tOWNER\tSTATUS\tOS\tCLIENT\tNAT\tLAST SEEN\tKEYS EXPIRE\tENROLLED WITH\tLAST KEY", rows)
 	return nil
 }
 

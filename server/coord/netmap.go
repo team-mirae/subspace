@@ -140,8 +140,12 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 		Peers: []api.Peer{}, Inbound: []api.InboundRule{}, DNS: []api.DNSRecord{}, SearchDomains: []string{},
 		MeshRanges: c.Deploy.MeshCIDR,
 	}
+	// selfToken: this node's session sends a token (v0.5.8), so it copes
+	// with peers that come as keys and mesh addresses only (see below).
+	selfToken := false
 	if ds, ok := dyn[self.ID]; ok {
 		m.Self.PublicAddr = ds.Public
+		selfToken = ds.Instance != ""
 	}
 	m.DNS = append(m.DNS, api.DNSRecord{Name: m.Self.FQDN, Addr: self.MeshIP4})
 	zones := map[string]bool{st.Name + "." + c.Deploy.MeshDomain: true}
@@ -176,16 +180,30 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 		// are called and what they run, kept current as they roam (finding
 		// #37). The peer's own handshake brings its address, and relays
 		// cover two nodes that are both behind NAT.
+		//
+		// That takes two nodes that both send a session token (v0.5.8): a
+		// node without the peer's address can't start the key exchange
+		// after it starts over, and it is the token that has the peer
+		// start it. A client before v0.5.8 neither sends one nor acts on
+		// one, and one that holds the lower key keeps an exchange of its
+		// own waiting that it can send nowhere, and answers no other
+		// while it waits: such a pair had no tunnel for minutes. So a pair
+		// with an older client in it gets the entry as before, until
+		// WithholdFromOldClients says no such client is left.
+		ods, live := dyn[other.ID]
+		bare := c.WithholdFromOldClients || (selfToken && live && ods.Instance != "")
 		p := api.Peer{NodeID: other.ID, WGPublicKey: other.WGPublicKey, MLKEMHash: mv.kemHash[other.ID],
 			MeshIP4: other.MeshIP4, MeshIP6: other.MeshIP6, MayOpen: !out.Empty()}
-		if p.MayOpen {
+		if p.MayOpen || !bare {
 			p.Name, p.FQDN, p.Tranche, p.Ports = other.Name, c.FQDN(other, ot), ot.Name, out.Ranges()
-			if ds, ok := dyn[other.ID]; ok {
-				p.Endpoints, p.PQPort, p.SSHPort = candidates(ds, mv.observed[other.ID]), ds.PQPort, ds.SSHPort
-				p.ClientVersion = ds.Version
+			if live {
+				p.Endpoints, p.PQPort, p.SSHPort = candidates(ods, mv.observed[other.ID]), ods.PQPort, ods.SSHPort
+				p.ClientVersion = ods.Version
 				// The peer can't tell this node that it started over (it
 				// may have no address for it): its token does.
-				p.Instance = ds.Instance
+				if p.MayOpen {
+					p.Instance = ods.Instance
+				}
 			}
 		}
 		m.Peers = append(m.Peers, p)

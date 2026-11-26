@@ -89,9 +89,18 @@ type Daemon struct {
 	st     *state.State
 	sess   *session
 	enroll *EnrollInfo
+	// enrollArgs is what enroll was asked for: a later up that asks for
+	// something else replaces it.
+	enrollArgs enrollArgs
 	// enrollCancel ends the wait for enroll's approval (cancelEnrollLocked).
 	enrollCancel context.CancelFunc
 	lastErr      string
+}
+
+// enrollArgs are the arguments of an up that enrolls, as the request was
+// made with them (the name after its default).
+type enrollArgs struct {
+	server, caFile, tranche, name string
 }
 
 // EnrollInfo is shown while waiting for approval.
@@ -961,6 +970,14 @@ func (s *session) renew(ctx context.Context) error {
 // Up enrolls the node if needed and brings the tunnel up.
 // fingerprint, if set, is the coordinator fingerprint the operator expects
 // (api.CheckShownFingerprint).
+//
+// While an enrollment waits for approval, an up without arguments returns
+// it. One with arguments is compared with it: the same ones return it too,
+// after checking the fingerprint given now against the one it was shown;
+// other ones end it and start a new request. It used to be returned
+// whatever the arguments were, so an up repeated with --fingerprint, or for
+// another coordinator, succeeded and showed the first attempt's code and
+// fingerprint, compared with nothing (finding #109).
 func (d *Daemon) Up(server, caFile, tranche, name, fingerprint string) (Status, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -968,20 +985,43 @@ func (d *Daemon) Up(server, caFile, tranche, name, fingerprint string) (Status, 
 		if server != "" && server != d.st.Server {
 			return d.statusLocked(), fmt.Errorf("already enrolled with %s; run subspace logout first", d.st.Server)
 		}
+		// A fingerprint names the coordinator to enroll with: on an enrolled
+		// node it can only be the one that was pinned.
+		if pinned := api.CoordinatorFingerprint(d.st.RootCA, d.st.CoordinatorKey); fingerprint != "" &&
+			api.NormalizeFingerprint(fingerprint) != api.NormalizeFingerprint(pinned) {
+			return d.statusLocked(), fmt.Errorf("already enrolled with the coordinator whose fingerprint is %s, not %s; run subspace logout first", pinned, fingerprint)
+		}
 		d.st.Up = true
 		d.st.Save()
 		d.startLocked()
 		return d.statusLocked(), nil
 	}
-	if d.enroll != nil && time.Now().Before(d.enroll.ExpiresAt) {
-		return d.statusLocked(), nil // already waiting for approval
-	}
-	if server == "" || tranche == "" {
+	pending := d.enroll != nil && time.Now().Before(d.enroll.ExpiresAt)
+	bare := server == "" && caFile == "" && tranche == "" && name == ""
+	if !(pending && bare) && (server == "" || tranche == "") {
+		// (Before a request that waits is touched: an up that can't enroll
+		// replaces nothing.)
 		return d.statusLocked(), errors.New("not enrolled: give --server and --tranche")
 	}
 	if name == "" {
 		name = defaultName()
 	}
+	args := enrollArgs{server, caFile, tranche, name}
+	if pending && (bare || args == d.enrollArgs) {
+		// The request that waits is the one asked for. It was shown a
+		// fingerprint when it was made: one given now must be that one, or
+		// the code on the screen is for a coordinator the operator doesn't
+		// mean, and must not be approved.
+		if err := api.CheckShownFingerprint(d.enroll.Fingerprint, fingerprint); err != nil {
+			d.cancelEnrollLocked()
+			d.lastErr = "enrollment: " + err.Error()
+			return d.statusLocked(), err
+		}
+		return d.statusLocked(), nil
+	}
+	// Another server, CA, tranche or name than the request that waits (or
+	// that one has expired): its wait is over, whatever becomes of this one.
+	d.cancelEnrollLocked()
 	d.st.Server, d.st.CAFile, d.st.Tranche, d.st.Name = server, caFile, tranche, name
 	c, err := control.New(server, caFile, nil)
 	if err != nil {
@@ -1014,11 +1054,10 @@ func (d *Daemon) Up(server, caFile, tranche, name, fingerprint string) (Status, 
 	if err := api.CheckShownFingerprint(resp.Fingerprint, fingerprint); err != nil {
 		return d.statusLocked(), err
 	}
-	d.cancelEnrollLocked() // an expired one: its wait is over too
 	info := &EnrollInfo{UserCode: resp.UserCode, VerificationURL: resp.VerificationURL, ExpiresAt: resp.ExpiresAt,
 		Fingerprint: resp.Fingerprint}
 	wctx, wcancel := context.WithDeadline(context.Background(), resp.ExpiresAt)
-	d.enroll, d.enrollCancel = info, wcancel
+	d.enroll, d.enrollArgs, d.enrollCancel = info, args, wcancel
 	d.lastErr = ""
 	go d.waitApproval(wctx, c, resp, info)
 	return d.statusLocked(), nil
@@ -1031,7 +1070,7 @@ func (d *Daemon) cancelEnrollLocked() {
 	if d.enrollCancel != nil {
 		d.enrollCancel()
 	}
-	d.enroll, d.enrollCancel = nil, nil
+	d.enroll, d.enrollArgs, d.enrollCancel = nil, enrollArgs{}, nil
 }
 
 // certForOwnKey checks that chain's leaf certifies this node's identity

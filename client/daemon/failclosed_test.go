@@ -51,6 +51,17 @@ func TestMeshRanges(t *testing.T) {
 	if got := meshRanges(in); !slices.Equal(got, want) {
 		t.Fatalf("mesh ranges: got %v, want %v", got, want)
 	}
+	// Private from the first address to the last, not only at the first
+	// (finding #111): 192.168.0.0/13 ends at 192.175.255.255.
+	for s, ok := range map[string]bool{
+		"10.0.0.0/8": true, "172.16.0.0/12": true, "172.20.0.0/14": true, "192.168.0.0/16": true, "192.168.7.0/24": true, "fd00::/8": true,
+		"192.168.0.0/13": false, "192.168.0.0/14": false, "192.168.0.0/15": false, "172.16.0.0/11": false, "172.0.0.0/8": false,
+		"fc00::/7": false, "f800::/5": false, "100.64.0.0/10": false, "169.254.0.0/16": false, "::ffff:10.96.0.0/108": false,
+	} {
+		if got := len(meshRanges([]netip.Prefix{pfx(s)})) == 1; got != ok {
+			t.Errorf("mesh range %s: accepted %v, want %v", s, got, ok)
+		}
+	}
 }
 
 // Candidates a node can't dial never reach the datapath (finding #30): one

@@ -351,15 +351,16 @@ func (f *fakeSSH) reconciles() (int, sshd.Want) {
 
 // fakeHook is a DNS hook that changes nothing on the system.
 type fakeHook struct {
-	mu       sync.Mutex
-	listen   netip.AddrPort
-	installs int
-	removes  int
-	domain   string
-	all      bool
-	broken   bool // Intact says no
-	fail     error
-	changes  chan struct{}
+	mu        sync.Mutex
+	listen    netip.AddrPort
+	installs  int
+	removes   int
+	domain    string
+	all       bool
+	broken    bool // Intact says no
+	fail      error
+	changes   chan struct{}
+	upstreams []netip.AddrPort // the system's own resolvers
 }
 
 func newFakeHook() *fakeHook {
@@ -369,8 +370,13 @@ func newFakeHook() *fakeHook {
 func (h *fakeHook) Name() string                  { return "test hook" }
 func (h *fakeHook) Listen() netip.AddrPort        { return h.listen }
 func (h *fakeHook) CaptureListen() netip.AddrPort { return netip.AddrPort{} }
-func (h *fakeHook) Upstreams() []netip.AddrPort   { return nil }
 func (h *fakeHook) Recover() error                { return nil }
+
+func (h *fakeHook) Upstreams() []netip.AddrPort {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.upstreams
+}
 
 func (h *fakeHook) Changes() <-chan struct{} {
 	h.mu.Lock()
@@ -474,6 +480,22 @@ func wgKey(p api.Peer) wireguard.PublicKey {
 	var k wireguard.PublicKey
 	copy(k[:], p.WGPublicKey)
 	return k
+}
+
+// The test mesh's ranges and this node's address in it.
+var (
+	testRanges = []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12"), netip.MustParsePrefix("fd7a:5ab::/48")}
+	testAddr   = netip.MustParseAddr("10.96.0.5")
+)
+
+// testMap is a live map for the node pki.enroll makes of a daemon as
+// "laptop", with the given peers.
+func testMap(version uint64, peers ...api.Peer) *api.NetMap {
+	now := time.Now()
+	return &api.NetMap{Version: version, Issued: now, LeaseExpires: now.Add(time.Hour), MeshDomain: meshDomain,
+		Self: api.Self{NodeID: "node-laptop", Name: "laptop", FQDN: "laptop.core." + meshDomain, Tranche: "core", Owner: "tester",
+			MeshIP4: testAddr, KeyExpiresAt: now.Add(100 * 24 * time.Hour)},
+		MeshRanges: testRanges, SearchDomains: []string{"core." + meshDomain}, Peers: peers}
 }
 
 // eventually waits for cond to hold.

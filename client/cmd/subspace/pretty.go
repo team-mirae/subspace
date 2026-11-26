@@ -227,6 +227,15 @@ func writeStatus(w io.Writer, st daemon.Status, l look, now time.Time) {
 				row("", l.dim("then this system's own: none found"))
 			}
 		}
+		// Mesh addresses that don't go into the tunnel go wherever the
+		// system's other routes send them.
+		for i, e := range st.RouteErrors {
+			label := ""
+			if i == 0 {
+				label = "routes"
+			}
+			row(label, l.paint(roleBad, l.cross()+" "+e))
+		}
 	}
 	if st.Error != "" {
 		fmt.Fprintf(w, "%s %s\n", l.paint(roleBad, l.cross()+" error"), st.Error)

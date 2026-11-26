@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package coord_test
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/server/auth"
+	"github.com/team-mirae/subspace/server/ca"
+	"github.com/team-mirae/subspace/server/coord"
+	"github.com/team-mirae/subspace/server/db"
+	"github.com/team-mirae/subspace/server/hostctl"
+	"github.com/team-mirae/subspace/server/hostenv"
+	"github.com/team-mirae/subspace/server/store"
+	"github.com/team-mirae/subspace/server/webauthn"
+)
+
+// fakeClock is a clock a test moves by hand.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+
+func (c *fakeClock) step(d time.Duration) { c.mu.Lock(); c.t = c.t.Add(d); c.mu.Unlock() }
+
+// fakeClock puts the coordinator and its store on a clock that starts now
+// and moves only when the test says so.
+func (w *world) fakeClock() *fakeClock {
+	c := &fakeClock{t: time.Now()}
+	w.setClock(c.Now)
+	return c
+}
+
+const day = 24 * time.Hour
+
+func (w *world) renew(n *node) (api.CertResponse, int) {
+	w.t.Helper()
+	var cr api.CertResponse
+	return cr, post(w.t, n.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, &cr)
+}
+
+// with returns the node as it is after saving a renewed chain.
+func (w *world) with(n *node, cr api.CertResponse) *node {
+	return &node{name: n.name, key: n.key, result: n.result, client: w.mtls(cr.CertChain, n.key)}
+}
+
+func serialOf(t *testing.T, chain [][]byte) string {
+	t.Helper()
+	leaf, err := x509.ParseCertificate(chain[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return leaf.SerialNumber.Text(16)
+}
+
+// A renewal whose answer never reaches the node (finding #93: the
+// connection dropped after the commit, the laptop slept, the daemon was
+// killed before it saved). The node holds only its old certificate, which
+// the coordinator refused from then on, on every call including renewal:
+// locked out until someone deleted it and enrolled it again. Now the old
+// certificate keeps working until the new one is first used, and asking
+// again returns the certificate already issued: never 401, never a third
+// certificate.
+func TestRenewAnswerLost(t *testing.T) {
+	w := setup(t)
+	clk := w.fakeClock()
+	mac, aws := w.enroll("mac", "core"), w.enrollRelay("aws")
+	clk.step(4 * day) // renewal is due
+	works := func(w *world, n *node) int {
+		if n.name == "aws" {
+			_, code := w.relaySync(n, api.RelaySyncRequest{})
+			return code
+		}
+		_, code := w.sync(n, 0)
+		return code
+	}
+	for _, n := range []*node{mac, aws} {
+		first, code := w.renew(n)
+		if code != http.StatusOK {
+			t.Fatalf("%s: renew: %d", n.name, code)
+		}
+		// The answer is lost. Everything goes on with the old certificate.
+		if code := works(w, n); code != http.StatusOK {
+			t.Fatalf("%s: a call with the old certificate after the renewal: %d, want 200", n.name, code)
+		}
+		seq := w.c.Store.Seq()
+		for i := range 2 {
+			again, code := w.renew(n)
+			if code != http.StatusOK || !slices.EqualFunc(again.CertChain, first.CertChain, func(a, b []byte) bool { return string(a) == string(b) }) {
+				t.Fatalf("%s: renewal asked again (%d): %d, another chain: %v", n.name, i+1, code, code == http.StatusOK)
+			}
+		}
+		if w.c.Store.Seq() != seq {
+			t.Fatalf("%s: asking again made %d commits", n.name, w.c.Store.Seq()-seq)
+		}
+		// The same from a coordinator that restarted in between.
+		w2 := w.restart()
+		if again, code := w2.renew(n); code != http.StatusOK || serialOf(t, again.CertChain) != serialOf(t, first.CertChain) {
+			t.Fatalf("%s: renewal asked again after a coordinator restart: %d", n.name, code)
+		}
+		if row := w.nodeRow(n.result.NodeID); row.CertSerial != serialOf(t, first.CertChain) || len(row.NodeCerts) != 2 {
+			t.Fatalf("%s: record after the repeated renewal: current %s, %d certificates on record, want the first renewal's and 2", n.name, row.CertSerial, len(row.NodeCerts))
+		}
+
+		// The node gets and saves it at last, and uses it.
+		renewed := w.with(n, first)
+		if code := works(w, renewed); code != http.StatusOK {
+			t.Fatalf("%s: first call with the new certificate: %d", n.name, code)
+		}
+		// Requests already on their way with the old one still pass, for a
+		// minute. Then it is good for renewing only: 409, which clients
+		// answer by renewing, not 401, which they take as final.
+		if code := works(w, n); code != http.StatusOK {
+			t.Fatalf("%s: the old certificate right after the new one was first used: %d", n.name, code)
+		}
+		clk.step(3 * time.Hour) // (and the renewal rate limit has refilled)
+		if code := works(w, n); code != http.StatusConflict {
+			t.Fatalf("%s: the old certificate once the new one is in use: %d, want 409", n.name, code)
+		}
+		if code := works(w, renewed); code != http.StatusOK {
+			t.Fatalf("%s: the new certificate: %d", n.name, code)
+		}
+		// The new one isn't due. The old one still renews, for a node that
+		// went back to it (a state file from before the renewal): that is a
+		// new certificate.
+		if _, code := w.renew(renewed); code != http.StatusTooManyRequests {
+			t.Fatalf("%s: renewing a certificate that isn't due: %d", n.name, code)
+		}
+		third, code := w.renew(n)
+		if code != http.StatusOK || serialOf(t, third.CertChain) == serialOf(t, first.CertChain) {
+			t.Fatalf("%s: renewing with the superseded certificate: %d", n.name, code)
+		}
+		if code := works(w, w.with(n, third)); code != http.StatusOK {
+			t.Fatalf("%s: the certificate from that renewal: %d", n.name, code)
+		}
+	}
+}
+
+// A node that was off, or cut off, for longer than its certificate lasts
+// comes back by itself (finding #93): the expired certificate, up to 30
+// days past its end, is good for renewing and nothing else. Before, the TLS
+// handshake refused it and the node retried forever.
+func TestRenewExpiredCertificate(t *testing.T) {
+	w := setup(t)
+	clk := w.fakeClock()
+	mac, vps := w.enroll("mac", "core"), w.enroll("vps", "cloud")
+	w.sync(mac, 0)
+	clk.step(8 * day) // the certificates (7 days) ended a day ago
+	if _, code := w.sync(mac, 0); code != http.StatusConflict {
+		t.Fatalf("sync with an expired certificate: %d, want 409 (renew)", code)
+	}
+	if code := post(t, mac.client, w.srv.URL+api.PathRelease, struct{}{}, nil); code != http.StatusConflict {
+		t.Fatalf("another call with an expired certificate: %d, want 409", code)
+	}
+	// A node that isn't active doesn't get back in this way.
+	w.setNodeStatus(vps.result.NodeID, model.NodeQuarantined)
+	if _, code := w.renew(vps); code != http.StatusForbidden {
+		t.Fatalf("renewal for a quarantined node with an expired certificate: %d, want 403", code)
+	}
+	w.setNodeStatus(vps.result.NodeID, model.NodeActive)
+
+	cr, code := w.renew(mac)
+	if code != http.StatusOK {
+		t.Fatalf("renewal with a certificate expired a day ago: %d", code)
+	}
+	leaf, _ := x509.ParseCertificate(cr.CertChain[0])
+	if !leaf.NotAfter.After(clk.Now().Add(6 * day)) {
+		t.Fatalf("the renewed certificate ends %v", leaf.NotAfter)
+	}
+	// The expired one doesn't come back to life while the answer is on its
+	// way; the new one works.
+	if _, code := w.sync(mac, 0); code != http.StatusConflict {
+		t.Fatalf("sync with the expired certificate after the renewal: %d, want 409", code)
+	}
+	if again, code := w.renew(mac); code != http.StatusOK || serialOf(t, again.CertChain) != serialOf(t, cr.CertChain) {
+		t.Fatalf("the renewal asked again: %d", code)
+	}
+	mac = w.with(mac, cr)
+	if _, code := w.sync(mac, 0); code != http.StatusOK {
+		t.Fatalf("sync with the renewed certificate: %d", code)
+	}
+	// Past the grace, nothing: vps's certificate ended 31 days ago.
+	clk.step(30 * day)
+	if code := postQuiet(vps, w.srv.URL+api.PathRenew, api.RenewRequest{}); code == http.StatusOK || code == http.StatusConflict {
+		t.Fatalf("renewal with a certificate expired 31 days ago: %d", code)
+	}
+}
+
+// restoreFrom stands for disaster recovery: a new coordinator on a store
+// restored from backup, as `hyperspace restore` leaves it (stamp) or as it
+// did before the restore was recorded.
+func (w *world) restoreFrom(backup []byte, seq uint64, stamp bool) *world {
+	w.t.Helper()
+	dir := filepath.Join(w.t.TempDir(), "restored")
+	if _, err := store.RestoreSnapshot(dir, db.Schema, backup); err != nil {
+		w.t.Fatal(err)
+	}
+	clock := w.storeClock
+	s, _, err := store.Open(dir, db.Schema, store.Options{Now: func() time.Time {
+		if f := clock.Load(); f != nil {
+			return (*f)()
+		}
+		return time.Now()
+	}})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	w.t.Cleanup(func() { s.Close() })
+	if stamp {
+		if err := db.MarkRestored(s, host, seq); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+	kek, _ := ca.NewKEK(make([]byte, 32))
+	authority, err := coord.LoadAuthority(s, kek)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	he, _ := hostenv.FromVars(nil)
+	a := auth.New(s, &webauthn.Config{RPID: rp, Origin: "https://" + rp, RequireUV: true}, he, "https://"+rp)
+	c := coord.New(s, a, authority, kek, w.c.Deploy, w.c.Origin, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c.Now, c.StartHold, c.ResendEvery = w.c.Now, 0, 0
+	mux := http.NewServeMux()
+	c.Register(mux)
+	srv := httptest.NewUnstartedServer(testRemote(mux))
+	srv.TLS = &tls.Config{}
+	c.TLSClientAuth(srv.TLS)
+	srv.StartTLS()
+	w.t.Cleanup(srv.Close)
+	w2 := *w
+	w2.c, w2.srv = c, srv
+	return &w2
+}
+
+// A coordinator restored from a backup knows nothing of the certificates
+// issued since (finding #93): about a quarter of the nodes per day of the
+// backup's age, each refused on every call and locked out for good. For 7
+// days after a restore such a certificate is adopted when its node renews
+// with it.
+func TestRenewAfterRestore(t *testing.T) {
+	w := setup(t)
+	clk := w.fakeClock()
+	mac, vps, pi, old := w.enroll("mac", "core"), w.enroll("vps", "cloud"), w.enroll("pi", "core"), w.enroll("old", "core")
+	backup, seq, err := w.c.Store.Backup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Since the backup: mac and vps renewed, old was renamed and renewed.
+	clk.step(4 * day)
+	fresh := func(n *node) *node {
+		t.Helper()
+		cr, code := w.renew(n)
+		if code != http.StatusOK {
+			t.Fatalf("%s: renew: %d", n.name, code)
+		}
+		n = w.with(n, cr)
+		if _, code := w.sync(n, 0); code != http.StatusOK {
+			t.Fatalf("%s: sync with the renewed certificate: %d", n.name, code)
+		}
+		return n
+	}
+	mac, vps = fresh(mac), fresh(vps)
+	if out := hostctl.Execute(w.c, hostctl.Request{Cmd: "node rename", Args: []string{"old", "studio"}, Caller: "test"}); out.Error != "" {
+		t.Fatal(out.Error)
+	}
+	old = fresh(old)
+
+	// Without the stamp (a store restored before it existed): refused, as
+	// it always was.
+	bare := w.restoreFrom(backup, seq, false)
+	if _, code := bare.sync(mac, 0); code != http.StatusUnauthorized {
+		t.Fatalf("no restore on record: sync with a certificate the store doesn't know: %d, want 401", code)
+	}
+	if _, code := bare.renew(mac); code != http.StatusUnauthorized {
+		t.Fatalf("no restore on record: renewal with a certificate the store doesn't know: %d, want 401", code)
+	}
+
+	r := w.restoreFrom(backup, seq, true)
+	// The node that didn't renew notices nothing.
+	if _, code := r.sync(pi, 0); code != http.StatusOK {
+		t.Fatalf("a node whose certificate is the one in the backup: %d", code)
+	}
+	// One that did is told to renew, and its certificate is adopted then.
+	if _, code := r.sync(mac, 0); code != http.StatusConflict {
+		t.Fatalf("sync with a certificate issued after the backup: %d, want 409 (renew)", code)
+	}
+	held := serialOf(t, mac.result.CertChain) // what the backup has on record
+	cr, code := r.renew(mac)
+	if code != http.StatusOK {
+		t.Fatalf("renewal with a certificate issued after the backup: %d", code)
+	}
+	row := r.nodeRow(mac.result.NodeID)
+	presented := w.nodeRow(mac.result.NodeID).CertSerial // the one mac holds, from the lost coordinator
+	if row.CertSerial != serialOf(t, cr.CertChain) || row.PrevCertSerial != presented || row.CertSerial == held ||
+		!slices.ContainsFunc(row.NodeCerts, func(c model.IssuedCert) bool { return c.Serial == presented }) {
+		t.Fatalf("record after adoption: current %s, previous %s, on record %v; the adopted certificate is %s", row.CertSerial, row.PrevCertSerial, row.NodeCerts, presented)
+	}
+	if _, code := r.sync(r.with(mac, cr), 0); code != http.StatusOK {
+		t.Fatalf("sync after the adopting renewal: %d", code)
+	}
+	// Not adopted: a certificate that names the node otherwise than the
+	// restored record does. old was renamed after the backup; putting it
+	// back under its old name is an admin's decision.
+	if _, code := r.renew(old); code != http.StatusUnauthorized {
+		t.Fatalf("renewal with a certificate for a name the restored record doesn't have: %d, want 401", code)
+	}
+	// A week on, the window is closed: vps never came back in time. (Its
+	// certificate is also a day past its end: that alone would be 409.)
+	clk.step(8 * day)
+	if _, code := r.renew(vps); code != http.StatusUnauthorized {
+		t.Fatalf("adoption 8 days after the restore: %d, want 401", code)
+	}
+}
+
+// Revoking a node's certificates revokes all of them (finding #49): the
+// ones a renewal superseded are on record too and no longer stay valid,
+// unlisted, until they expire; and a rename revokes at once instead of
+// waiting for the node to renew.
+func TestSupersededCertificatesRevoked(t *testing.T) {
+	w := setup(t)
+	clk := w.fakeClock()
+	web, mac, gone, other := w.enroll("web", "core"), w.enroll("mac", "core"), w.enroll("gone", "cloud"), w.enroll("other", "edge")
+	run := func(cmd string, args ...string) {
+		t.Helper()
+		if out := hostctl.Execute(w.c, hostctl.Request{Cmd: cmd, Args: args, Caller: "test"}); out.Error != "" {
+			t.Fatalf("%s %v: %s", cmd, args, out.Error)
+		}
+	}
+	revoked := func(serials ...string) (missing []string) {
+		t.Helper()
+		m, code := w.sync(other, 0)
+		if code != http.StatusOK {
+			t.Fatalf("sync: %d", code)
+		}
+		for _, s := range serials {
+			if !slices.Contains(m.RevokedSerials, s) {
+				missing = append(missing, s)
+			}
+		}
+		return missing
+	}
+	first := func(n *node) string { return serialOf(t, n.result.CertChain) }
+	// web and gone each renew once: two valid certificates each.
+	clk.step(4 * day)
+	renewed := map[*node]string{}
+	for _, n := range []*node{web, gone} {
+		cr, code := w.renew(n)
+		if code != http.StatusOK {
+			t.Fatalf("%s: renew: %d", n.name, code)
+		}
+		renewed[n] = serialOf(t, cr.CertChain)
+		w.sync(w.with(n, cr), 0)
+	}
+	if got := revoked(first(web), renewed[web], first(gone), renewed[gone], first(mac)); len(got) != 5 {
+		t.Fatal("certificates of active nodes are listed as revoked")
+	}
+	// Demotion: both of web's, not only the newest.
+	run("node demote", "web", "edge")
+	if missing := revoked(first(web), renewed[web]); len(missing) != 0 {
+		t.Fatalf("after a demotion these certificates of the node are still valid and unlisted: %v", missing)
+	}
+	// Deletion: both of gone's.
+	run("node delete", "gone")
+	if missing := revoked(first(gone), renewed[gone]); len(missing) != 0 {
+		t.Fatalf("after a deletion these certificates of the node are still valid and unlisted: %v", missing)
+	}
+	// A rename: at once, before the node has renewed. The old name is free
+	// for another node from that moment.
+	run("node rename", "mac", "studio")
+	if missing := revoked(first(mac)); len(missing) != 0 {
+		t.Fatal("after a rename the certificate naming the old name is not revoked until the node renews")
+	}
+	// The node itself still gets in with it, to renew into the new name.
+	cr, code := w.renew(mac)
+	if code != http.StatusOK {
+		t.Fatalf("renewal after a rename: %d", code)
+	}
+	if leaf, _ := x509.ParseCertificate(cr.CertChain[0]); leaf.DNSNames[0] != "studio.core.subspace.teammirae.dev" {
+		t.Fatalf("renewed into %v", leaf.DNSNames)
+	}
+	if got := revoked(serialOf(t, cr.CertChain)); len(got) != 1 {
+		t.Fatal("the certificate for the new name is revoked")
+	}
+	// Quarantine: everything on record for the node.
+	w.setNodeStatus(mac.result.NodeID, model.NodeQuarantined)
+	if missing := revoked(first(mac), serialOf(t, cr.CertChain)); len(missing) != 0 {
+		t.Fatalf("a quarantined node's certificates not revoked: %v", missing)
+	}
+}

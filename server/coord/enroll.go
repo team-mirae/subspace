@@ -348,6 +348,7 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 			return errors.New("the issued certificate is not for the enrolling node's key")
 		}
 		node.CertSerial, node.CertNotAfter = leaf.SerialNumber.Text(16), leaf.NotAfter
+		node.NodeCerts = []model.IssuedCert{{Serial: node.CertSerial, NotAfter: leaf.NotAfter}}
 		root, _ := c.CA.Root()
 		result = api.EnrollResult{NodeID: node.ID, FQDN: fqdn, CertChain: chain, RootCA: root.Raw,
 			CoordinatorKey: c.CA.IdentityPublic(), KeyExpiresAt: node.KeyExpiresAt}

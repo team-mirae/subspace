@@ -507,8 +507,18 @@ func cmdRestore(args []string) error {
 		return fmt.Errorf("restored data does not open: %w", err)
 	}
 	root, _ := c.CA.Root()
+	// Nodes that renewed since the backup hold certificates this store has
+	// never heard of: the stamp lets them renew with those for a week.
+	err = db.MarkRestored(s, store.Actor{Host: "host:" + caller()}, seq)
 	s.Close()
-	fmt.Printf("Restored %s at store seq %d. Root CA %q (unchanged), coordinator identity unchanged: nodes reconnect without re-enrolling.\nStart the server: systemctl start hyperspace\n", *data, seq, root.Subject.CommonName)
+	if err != nil {
+		return fmt.Errorf("recording the restore: %w", err)
+	}
+	fmt.Printf("Restored %s at store seq %d. Root CA %q (unchanged), coordinator identity unchanged.\n"+
+		"Nodes reconnect without re-enrolling: one that renewed its certificate since this backup renews again on first contact, for the next 7 days; "+
+		"one that stays away longer must be deleted and enrolled again.\n"+
+		"What was changed after the backup (enrollments, deletions, demotions, quarantines, policy, routes) is gone: redo it.\n"+
+		"Start the server: systemctl start hyperspace\n", *data, seq, root.Subject.CommonName)
 	return nil
 }
 

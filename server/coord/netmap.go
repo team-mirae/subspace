@@ -385,12 +385,11 @@ func revokedSerials(snap *policy.Snapshot, now time.Time) (serials []string, end
 	}
 	for _, n := range snap.Nodes {
 		if !snap.Active(&n) {
-			if n.CertSerial != "" {
-				// Whatever its recorded expiry: rows from before
-				// node_cert_not_after was kept have none.
-				out = append(out, n.CertSerial)
-			}
-			for _, c := range n.ServiceCerts {
+			// Every certificate on record, superseded node certificates
+			// included (finding #49); the current one whatever its
+			// recorded expiry (rows from before node_cert_not_after was
+			// kept have none).
+			for _, c := range n.LiveCerts(now, now.Add(ca.LeafLifetime)) {
 				add(c)
 			}
 		}
@@ -421,6 +420,11 @@ func RetireNode(tx *store.Tx, n model.Node) error {
 			}
 		}
 	}
+	if _, ok := store.Get(tx, db.Renewals, n.ID); ok {
+		if err := store.Delete(tx, db.Renewals, n.ID); err != nil {
+			return err
+		}
+	}
 	if t, ok := store.Get(tx, db.Tranches, n.TrancheID); ok && t.Relay {
 		return nil // a relay's WireGuard key is a placeholder: it registers nowhere
 	}
@@ -429,10 +433,9 @@ func RetireNode(tx *store.Tx, n model.Node) error {
 }
 
 // RetireNodeCerts records the unexpired certificates of a node about to be
-// deleted (its node certificate, service certificates and those already
-// retired), so revokedSerials keeps listing them until they expire, and
-// prunes rows whose certificates have expired. Node records from before
-// node_cert_not_after was kept get the longest node certificate lifetime.
+// deleted (its node certificates, superseded ones included, its service
+// certificates and those already retired), so revokedSerials keeps listing
+// them until they expire, and prunes rows whose certificates have expired.
 func RetireNodeCerts(tx *store.Tx, n model.Node) error {
 	now := tx.Now()
 	for _, r := range store.List(tx, db.RetiredCerts) {
@@ -442,14 +445,9 @@ func RetireNodeCerts(tx *store.Tx, n model.Node) error {
 			}
 		}
 	}
-	certs := slices.Concat(n.ServiceCerts, n.RevokedCerts)
-	if n.CertSerial != "" {
-		na := n.CertNotAfter
-		if na.IsZero() {
-			na = now.Add(ca.LeafLifetime)
-		}
-		certs = append(certs, model.IssuedCert{Serial: n.CertSerial, NotAfter: na})
-	}
+	// Node records from before node_cert_not_after was kept get the
+	// longest node certificate lifetime.
+	certs := slices.Concat(n.LiveCerts(now, now.Add(ca.LeafLifetime)), n.RevokedCerts)
 	for _, c := range certs {
 		if c.Serial == "" || !now.Before(c.NotAfter) {
 			continue

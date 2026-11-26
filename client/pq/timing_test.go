@@ -96,16 +96,30 @@ func (s *sim) pump() {
 	s.t.Fatal("messages still in flight after 50 rounds")
 }
 
-// tick runs the timer pass of the given nodes (both if none is given). A
-// manager sleeps until something is due by its clock; a simulation that
-// moves the clock runs the pass itself.
+// tick runs the timer pass of the given nodes (both if none is given), for
+// each whose timer would have fired by now. A manager sleeps until
+// something is due, on a timer that counts the time awake only, as the
+// real one does: nothing wakes a node early because its wall clock moved.
 func (s *sim) tick(nodes ...*simNode) {
 	if len(nodes) == 0 {
 		nodes = []*simNode{s.lo, s.hi}
 	}
 	for _, n := range nodes {
-		n.m.tick()
+		if n.timerFired() {
+			n.m.tick()
+		}
 	}
+}
+
+// timerFired reports whether the manager's timer, had the simulation not
+// taken its place, would have fired by now.
+func (n *simNode) timerFired() bool {
+	n.m.mu.Lock()
+	due := n.m.due
+	n.m.mu.Unlock()
+	// Sub is by the monotonic readings, which the simulated sleep leaves
+	// alone.
+	return !due.IsZero() && n.now().Sub(due) >= 0
 }
 
 func (s *sim) advance(d time.Duration) {
@@ -156,7 +170,7 @@ func (s *sim) sleep(n *simNode, d time.Duration) {
 		other = s.lo
 	}
 	for el := time.Duration(0); el < d; el += time.Second {
-		other.m.tick()
+		s.tick(other)
 		other.q.drain()
 		other.mu.Lock()
 		other.awake += time.Second
@@ -172,31 +186,50 @@ func (s *sim) sleep(n *simNode, d time.Duration) {
 // as young as when the lid closed (Go's monotonic clock stops in a sleep),
 // while its peer had failed closed and backed off. Recovery took up to two
 // minutes when the sleeper is the designated side and up to five when the
-// peer is. Ages count the sleep now, so at its first timer pass the
-// sleeper sees the PSK expired and starts an exchange.
+// peer is. Ages count the sleep now. The manager's timer does not: it
+// counts time awake, like the clock it replaced, so the manager looks at
+// those ages when it is told to, and on its own only when the timer set
+// before the sleep runs down.
+//
+//   - Told by the caller that saw the wake (KickAll): at once.
+//   - Told that the peer is back (Seen, from the handshake the sleeper's
+//     first packet starts): the peer that stayed awake starts over at once.
+//   - Told nothing: within the time the timer had left, which is at most
+//     the rotation time, where it used to be up to five minutes.
 func TestWakeFromSleep(t *testing.T) {
 	for _, sleeperIsLower := range []bool{true, false} {
 		for _, slept := range []time.Duration{11 * time.Minute, 2 * time.Hour} {
-			s := newSim(t)
-			s.establish()
-			s.run(60*time.Second, nil) // a PSK a minute old on both
-			laptop, server := s.lo, s.hi
-			if !sleeperIsLower {
-				laptop, server = s.hi, s.lo
-			}
-			s.sleep(laptop, slept)
-			if !server.m.FailedClosed(laptop.st.WG) {
-				t.Fatal("the node that stayed awake did not fail closed")
-			}
-			// On waking, the sleeper's monotonic clock says its PSK is a
-			// minute old.
-			if mono := laptop.now().Sub(laptop.m.Established(server.st.WG)); mono > 2*time.Minute {
-				t.Fatalf("the simulated monotonic clock counted the sleep: %v", mono)
-			}
-			took, ok := s.run(time.Minute, s.agreed)
-			if !ok || took > 2*RetryEvery {
-				t.Errorf("sleeper holds the lower key=%v, asleep %v: PSKs agree %v after waking (ok=%v), want within %v",
-					sleeperIsLower, slept, took, ok, 2*RetryEvery)
+			for _, told := range []string{"KickAll on the sleeper", "Seen on its peer", "nothing"} {
+				s := newSim(t)
+				s.establish()
+				s.run(60*time.Second, nil) // a PSK a minute old on both
+				laptop, server := s.lo, s.hi
+				if !sleeperIsLower {
+					laptop, server = s.hi, s.lo
+				}
+				s.sleep(laptop, slept)
+				if !server.m.FailedClosed(laptop.st.WG) {
+					t.Fatal("the node that stayed awake did not fail closed")
+				}
+				// On waking, the sleeper's monotonic clock says its PSK is a
+				// minute old.
+				if mono := laptop.now().Sub(laptop.m.Established(server.st.WG)); mono > 2*time.Minute {
+					t.Fatalf("the simulated monotonic clock counted the sleep: %v", mono)
+				}
+				limit := 2 * RetryEvery
+				switch told {
+				case "KickAll on the sleeper":
+					laptop.m.KickAll()
+				case "Seen on its peer":
+					server.m.Seen(laptop.st.WG)
+				default:
+					limit = Rotate + lateStart + 2*RetryEvery
+				}
+				took, ok := s.run(limit+time.Minute, s.agreed)
+				if !ok || took > limit {
+					t.Errorf("sleeper holds the lower key=%v, asleep %v, told %s: PSKs agree %v after waking (ok=%v), want within %v",
+						sleeperIsLower, slept, told, took, ok, limit)
+				}
 			}
 		}
 	}
@@ -213,6 +246,7 @@ func TestShortSleepKeepsThePSK(t *testing.T) {
 	if s.lo.m.FailedClosed(s.hi.st.WG) || s.hi.m.FailedClosed(s.lo.st.WG) {
 		t.Fatal("failed closed after a sleep shorter than a PSK lives")
 	}
+	s.lo.m.KickAll() // the caller saw the wake
 	took, ok := s.run(time.Minute, func() bool { p, _ := s.lo.sink.last(s.hi.st.WG); return s.agreed() && p != before })
 	if !ok || took > 2*RetryEvery {
 		t.Fatalf("the rotation that came due during the sleep took %v after waking (ok=%v)", took, ok)

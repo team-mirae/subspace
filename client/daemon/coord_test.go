@@ -55,7 +55,11 @@ type testCoord struct {
 
 	syncs  []syncCall
 	renews []string // the serial each renewal was asked with
-	gates  []api.GateConfigRequest
+	// reports are the reports held, by their hash; kemSent the nodes whose
+	// ML-KEM key was sent in full.
+	reports map[string]api.SyncRequest
+	kemSent map[string]bool
+	gates   []api.GateConfigRequest
 	// gate answers gate calls (nil: 403).
 	gate func(n int, req api.GateConfigRequest, r *http.Request) *answer
 }
@@ -63,8 +67,32 @@ type testCoord struct {
 // syncCall is one sync as the coordinator got it.
 type syncCall struct {
 	req    api.SyncRequest
-	serial string // of the certificate it came with
+	report api.SyncRequest // the report it stands for: req, or the one its hash names
+	byHash bool            // the report came as its hash
+	serial string          // of the certificate it came with
 	at     time.Time
+}
+
+// withKEM is m as it goes to the caller: as a coordinator from v0.5.8, with
+// the ML-KEM keys this node was sent before named by their hash, if the
+// caller reads hashes and didn't ask for the keys.
+func (tc *testCoord) withKEM(call syncCall, m *api.NetMap) *api.NetMap {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	out := *m
+	out.Peers = append([]api.Peer(nil), m.Peers...)
+	byHash := tc.caps && api.HasCap(call.req.Caps, api.SyncCapKEMHash) && !call.req.NeedKEM
+	if tc.kemSent == nil {
+		tc.kemSent = map[string]bool{}
+	}
+	for i := range out.Peers {
+		p := &out.Peers[i]
+		if byHash && tc.kemSent[p.NodeID] {
+			p.MLKEMHash, p.MLKEMStatic = api.KEMHash(p.MLKEMStatic), nil
+		}
+		tc.kemSent[p.NodeID] = true
+	}
+	return &out
 }
 
 // answer is an HTTP answer: a status, and a JSON body unless it is nil.
@@ -165,8 +193,20 @@ func (tc *testCoord) handleSync(w http.ResponseWriter, r *http.Request) {
 		apiError(http.StatusBadRequest, "malformed request").write(w)
 		return
 	}
-	call := syncCall{req: req, serial: serialOf(r), at: time.Now()}
+	call := syncCall{req: req, report: req, serial: serialOf(r), at: time.Now()}
 	tc.mu.Lock()
+	// The report: in full, or by the hash of one this coordinator holds
+	// (one from before v0.5.8 doesn't read the hash at all).
+	needed := false
+	if tc.caps && len(req.ReportHash) != 0 {
+		call.report, call.byHash = tc.reports[string(req.ReportHash)]
+		needed = !call.byHash
+	} else if tc.caps {
+		if tc.reports == nil {
+			tc.reports = map[string]api.SyncRequest{}
+		}
+		tc.reports[string(api.ReportDigest(req))] = req
+	}
 	tc.syncs = append(tc.syncs, call)
 	n, hook, caps, hold := len(tc.syncs), tc.onSync, tc.caps, tc.hold
 	tc.mu.Unlock()
@@ -176,6 +216,10 @@ func (tc *testCoord) handleSync(w http.ResponseWriter, r *http.Request) {
 	}
 	if caps {
 		w.Header().Set(api.HeaderSyncCaps, api.SyncCapKEMHash+", "+api.SyncCapReportHash)
+	}
+	if needed {
+		apiError(api.SyncReportNeeded, "no report on record under this hash; send the report in full").write(w)
+		return
 	}
 	if hook != nil {
 		if a := hook(n, call); a != nil {
@@ -190,6 +234,7 @@ func (tc *testCoord) handleSync(w http.ResponseWriter, r *http.Request) {
 		m, changed, sent := tc.current, tc.changed, tc.sent
 		tc.mu.Unlock()
 		if m != nil && (m.Version != req.KnownVersion || req.NeedKEM) {
+			m = tc.withKEM(call, m)
 			if sent != nil {
 				m = sent(call, m)
 			}

@@ -440,15 +440,15 @@ func newTestSession(t *testing.T, d *Daemon) *testSession {
 	d.mu.Lock()
 	static, err := d.st.Static()
 	self := d.st.WGKey().Public()
-	key := d.st.CoordinatorKey
 	d.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ts := &testSession{dp: newFakeDP(), ssh: newFakeSSH(), hook: newFakeHook(), ctx: ctx}
-	s := &session{d: d, cancel: cancel, dp: ts.dp, static: static, key: key, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
-		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1)}
+	d.mu.Lock()
+	s := d.bareSession(ts.dp, static, cancel)
+	d.mu.Unlock()
 	s.ssh, s.dnsHook = ts.ssh, ts.hook
 	if s.pq, err = pq.New(static, netip.MustParseAddrPort("127.0.0.1:0"), s.installPSK, nil); err != nil {
 		t.Fatal(err)

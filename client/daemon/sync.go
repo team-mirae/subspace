@@ -145,8 +145,11 @@ func (s *session) setErr(msg string) {
 	s.mu.Unlock()
 }
 
-// syncRequest is the node's report for the next sync.
-func (s *session) syncRequest() api.SyncRequest {
+// syncRequest is the next sync's request: the version of the map held, and
+// the node's report in full (the control client sends its hash instead
+// while the coordinator holds it: control.Client.SyncReport). needKEM asks
+// for every peer's ML-KEM key in full.
+func (s *session) syncRequest(needKEM bool) api.SyncRequest {
 	s.mu.Lock()
 	known := uint64(0)
 	if s.netmap != nil {
@@ -154,7 +157,10 @@ func (s *session) syncRequest() api.SyncRequest {
 	}
 	s.mu.Unlock()
 	req := api.SyncRequest{KnownVersion: known, Endpoints: localEndpoints(s.dp.Port()), WGPort: s.dp.Port(), PQPort: s.dp.Port() + 1,
-		SSHPort: s.ssh.Port(), Observed: s.observed(), ClientVersion: core.Version, SSHHostLegacy: sshd.SystemDropInLegacy(), Datapath: s.dp.Kind(), OS: runtime.GOOS, Arch: runtime.GOARCH}
+		SSHPort: s.ssh.Port(), Observed: s.observed(), ClientVersion: core.Version, SSHHostLegacy: sshd.SystemDropInLegacy(), Datapath: s.dp.Kind(), OS: runtime.GOOS, Arch: runtime.GOARCH,
+		// This client keeps its peers' ML-KEM keys (s.kem), so a map may
+		// name by its hash a key it was sent before.
+		Caps: []string{api.SyncCapKEMHash}, NeedKEM: needKEM}
 	if s.sock != nil {
 		req.Mapped, req.NAT = s.rel.Mapped()
 	}
@@ -175,6 +181,7 @@ func (s *session) syncLoop(ctx context.Context) {
 		backoff time.Duration // the last wait after a failure
 		reject  time.Duration // the last wait after a refused certificate
 		again   bool          // the last 401 was answered with another certificate, at once
+		needKEM bool          // the last map named ML-KEM keys this node doesn't hold
 	)
 	failed := func() {
 		backoff = min(max(2*backoff, times.retryMin), times.retryMax)
@@ -202,7 +209,7 @@ func (s *session) syncLoop(ctx context.Context) {
 		case <-s.resync:
 		default:
 		}
-		req := s.syncRequest()
+		req := s.syncRequest(needKEM)
 		rctx, rcancel := context.WithCancel(ctx)
 		go func() {
 			select {
@@ -212,7 +219,10 @@ func (s *session) syncLoop(ctx context.Context) {
 			}
 		}()
 		start := time.Now()
-		sm, err := c.Sync(rctx, req)
+		// The report in full, or by its hash when it is the one the
+		// coordinator took last (finding G5): the client keeps track, and is
+		// the same one from sync to sync for that.
+		sm, err := c.SyncReport(rctx, req)
 		cut := rctx.Err() != nil && ctx.Err() == nil
 		rcancel()
 		took := time.Since(start)
@@ -222,14 +232,25 @@ func (s *session) syncLoop(ctx context.Context) {
 			return
 		case err != nil && cut: // resync requested: report the new state now
 		case err == nil:
-			if refused := s.takeMap(sm); refused != "" {
+			refused, missing := s.takeMap(sm)
+			switch {
+			case refused != "":
 				// The coordinator answers at once while our version differs
 				// from its own, so asking again at once would spin.
 				s.setErr(refused)
 				failed()
-				break
+			case missing > 0 && needKEM:
+				// Asked for every key, and still sent a map without them.
+				s.setErr(fmt.Sprintf("the coordinator's network map names %d ML-KEM keys by a hash this node holds no key for, also when asked for the keys; keeping the map held", missing))
+				failed()
+			case missing > 0:
+				// Not applied, not stored: the map held stays, and the next
+				// sync asks for the keys, with the version actually held.
+				needKEM = true
+			default:
+				needKEM = false
+				backoff, reject, again = 0, 0, false
 			}
-			backoff, reject, again = 0, 0, false
 		case errors.Is(err, control.ErrNoChange):
 			s.mu.Lock()
 			s.err = ""
@@ -285,35 +306,47 @@ func (s *session) syncLoop(ctx context.Context) {
 }
 
 // takeMap checks a map the coordinator sent and, if it may replace the one
-// held, applies and stores it. Otherwise it says why not.
-func (s *session) takeMap(sm *api.SignedNetMap) (refused string) {
+// held, applies and stores it. Otherwise it says why not (refused), or how
+// many of its peers' ML-KEM keys it names by a hash this node has no key
+// for (missing): such a map is neither applied nor stored.
+//
+// The keys kept (s.kem) complete the map and are stored beside it: the
+// signed map on disk names by hash what the coordinator had sent before.
+func (s *session) takeMap(sm *api.SignedNetMap) (refused string, missing int) {
 	s.d.mu.Lock()
 	nodeID := s.d.st.NodeID
 	s.d.mu.Unlock()
 	m, err := sm.Verify(s.key)
 	if err != nil || m.Self.NodeID != nodeID {
-		return "received a network map not signed by the pinned coordinator key; ignoring it"
+		return "received a network map not signed by the pinned coordinator key; ignoring it", 0
 	}
 	s.mu.Lock()
 	held := s.netmap
 	s.mu.Unlock()
 	if !newerMap(held, m, time.Now()) {
 		return fmt.Sprintf("received a network map issued %s, older than the current one (%s); ignoring it (is the coordinator's clock wrong?)",
-			m.Issued.UTC().Format(time.RFC3339), held.Issued.UTC().Format(time.RFC3339))
+			m.Issued.UTC().Format(time.RFC3339), held.Issued.UTC().Format(time.RFC3339)), 0
+	}
+	// (Only for a map that is taken: resolving one in full also forgets
+	// the keys of nodes it doesn't list.)
+	if lacking := s.kem.Resolve(m); len(lacking) > 0 {
+		s.d.log.Info("the network map names ML-KEM keys this node doesn't hold; asking for them", "peers", len(lacking))
+		return "", len(lacking)
 	}
 	s.apply(m)
+	keys := s.kem.Keys()
 	s.d.mu.Lock()
-	s.d.st.NetMap = sm
+	s.d.st.NetMap, s.d.st.KEMKeys = sm, keys
 	err = s.d.st.Save()
 	s.d.mu.Unlock()
 	if err != nil {
 		s.d.log.Warn("saving the network map", "err", err)
-		return ""
+		return "", 0
 	}
 	s.mu.Lock()
 	s.saveRetryAt = time.Time{} // whatever was owed is on disk with it
 	s.mu.Unlock()
-	return ""
+	return "", 0
 }
 
 // mapClockSlack is how far a map's issue time may be from this node's

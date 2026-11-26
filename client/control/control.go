@@ -228,8 +228,20 @@ func (c *Client) SSHHostCert(ctx context.Context, pubLine string) (*api.SSHHostR
 
 // GateConfig fetches the route table for a gate node (zeropoint host).
 func (c *Client) GateConfig(ctx context.Context) (*api.GateConfig, error) {
+	return c.GateConfigPoll(ctx, 0)
+}
+
+// GateConfigPoll long-polls for a gate node's route table. known is the
+// Version of the configuration the caller holds (0: none, answered at
+// once). A coordinator from v0.5.8 on holds the request until the
+// configuration is another or the lease it sent is half over, and answers
+// ErrNoChange when neither happens within the poll: the caller keeps what
+// it has, lease included, and polls again. An older coordinator answers
+// with the whole configuration every time, so a caller that gets answers
+// at once with the version it sent should wait before it asks again.
+func (c *Client) GateConfigPoll(ctx context.Context, known uint64) (*api.GateConfig, error) {
 	var out api.GateConfig
-	if _, err := c.post(ctx, api.PathGateConfig, struct{}{}, &out); err != nil {
+	if _, err := c.post(ctx, api.PathGateConfig, api.GateConfigRequest{KnownVersion: known}, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

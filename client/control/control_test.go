@@ -12,6 +12,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -126,5 +128,45 @@ func TestPinnedClientTrustsOnlyMeshRoot(t *testing.T) {
 	// No pinned root: refuse to build a client rather than fall back.
 	if _, err := NewPinned(mesh.URL, nil, nil); err == nil {
 		t.Fatal("NewPinned without a root succeeded")
+	}
+}
+
+// The gate configuration poll: without a version the body is what clients
+// before v0.5.8 sent, and "unchanged" comes back as ErrNoChange.
+func TestGateConfigPoll(t *testing.T) {
+	p := newPKI(t)
+	var bodies []string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, r.URL.Path+" "+string(b))
+		var req api.GateConfigRequest
+		json.Unmarshal(b, &req)
+		if req.KnownVersion == 7 {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		json.NewEncoder(w).Encode(api.GateConfig{Version: 7, GateDomain: "zeropoint.test"})
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{p.meshCert}}
+	srv.StartTLS()
+	defer srv.Close()
+	c, err := NewPinned(srv.URL, p.meshRoot.Raw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	cfg, err := c.GateConfig(ctx)
+	if err != nil || cfg.Version != 7 {
+		t.Fatalf("GateConfig: %v %+v", err, cfg)
+	}
+	if cfg, err = c.GateConfigPoll(ctx, 3); err != nil || cfg.Version != 7 {
+		t.Fatalf("poll holding another version: %v", err)
+	}
+	if _, err = c.GateConfigPoll(ctx, 7); !errors.Is(err, ErrNoChange) {
+		t.Fatalf("poll holding the current version: %v, want ErrNoChange", err)
+	}
+	want := []string{api.PathGateConfig + " {}", api.PathGateConfig + ` {"known_version":3}`, api.PathGateConfig + ` {"known_version":7}`}
+	if strings.Join(bodies, "|") != strings.Join(want, "|") {
+		t.Fatalf("requests %q, want %q", bodies, want)
 	}
 }

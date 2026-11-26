@@ -63,7 +63,10 @@ type Coordinator struct {
 	limits  limits
 	syncs   syncSlots
 	sent    sentMaps
-	started time.Time // wall clock: the hold is real time, whatever Now says
+	// gatePolls and gateSent are the same for gate configuration polls.
+	gatePolls syncSlots
+	gateSent  gateSends
+	started   time.Time // wall clock: the hold is real time, whatever Now says
 
 	relMu    sync.Mutex
 	relCache *releaseCache
@@ -75,6 +78,11 @@ type Coordinator struct {
 	dynVersion uint64                // counts changes to what maps carry; part of the map version
 	dynGen     uint64                // counts every change to what dyn holds for maps (the view cache's key)
 	dynChanged chan struct{}
+	// expired is closed (and replaced) when an expiry instant passes
+	// (RunExpiries): what waits for configurations that carry no live
+	// state, the gates' and the relays', wakes on it and not on every
+	// node's report.
+	expired chan struct{}
 	// reports holds each node's last report as it came (api.ReportDigest)
 	// and as it was read, for the syncs that name it by hash instead of
 	// sending it again.
@@ -155,7 +163,7 @@ func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, 
 	return &Coordinator{Store: s, Auth: a, CA: authority, KEK: kek, Deploy: d, Origin: origin, Log: log, Now: time.Now, LongPoll: api.DefaultLongPoll,
 		StartHold: DefaultStartHold, ResendEvery: DefaultResendEvery, started: time.Now(),
 		dyn: map[string]*nodeState{}, dynChanged: make(chan struct{}), enroll: enrollments{pending: map[string]*pending{}},
-		reports: map[string]savedReport{},
+		reports: map[string]savedReport{}, expired: make(chan struct{}),
 		// Map versions are store seq + dynVersion, and dynVersion lives in
 		// memory: start it at the clock (ms) so versions keep growing across
 		// restarts (nodes ask for "newer than what I have").
@@ -386,10 +394,19 @@ func (c *Coordinator) RunExpiries(stop <-chan struct{}) {
 				c.dynVersion++
 				close(c.dynChanged)
 				c.dynChanged = make(chan struct{})
+				close(c.expired)
+				c.expired = make(chan struct{})
 				c.dynMu.Unlock()
 			}
 		}
 	}
+}
+
+// expiredCh returns the channel that is closed at the next expiry instant.
+func (c *Coordinator) expiredCh() <-chan struct{} {
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	return c.expired
 }
 
 // Snapshot builds the policy evaluation input from a consistent view.

@@ -267,6 +267,7 @@ func (c *Coordinator) handleRelaySync(w http.ResponseWriter, r *http.Request) {
 	defer deadline.Stop()
 	for {
 		_, changed := c.Store.Watch()
+		expired := c.expiredCh()
 		resp, ok := c.relayConfig(c.mesh(), an.id.NodeID)
 		if !ok {
 			apiErr(w, http.StatusForbidden, errors.New("relay is no longer active"))
@@ -278,6 +279,7 @@ func (c *Coordinator) handleRelaySync(w http.ResponseWriter, r *http.Request) {
 		}
 		select {
 		case <-changed:
+		case <-expired: // a node's keys ran out: its key joins the denylist
 		case <-deadline.C:
 			w.WriteHeader(http.StatusNoContent) // unchanged; the relay polls again
 			return

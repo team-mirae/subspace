@@ -4,9 +4,11 @@ package pq
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,8 +37,14 @@ func (s *sink) last(k wireguard.PublicKey) (wireguard.PresharedKey, int) {
 	return l[len(l)-1], len(l)
 }
 
+// manager starts a manager with a new identity (its WireGuard key
+// authenticates its Inits).
 func manager(t *testing.T, clock ...func() time.Time) (*Manager, *pqpsk.Static, *sink) {
 	k, _ := wireguard.GeneratePrivateKey(nil)
+	return managerFor(t, k, clock...)
+}
+
+func managerFor(t *testing.T, k wireguard.PrivateKey, clock ...func() time.Time) (*Manager, *pqpsk.Static, *sink) {
 	st, _ := pqpsk.GenerateStatic(k.Public())
 	s := &sink{psks: map[wireguard.PublicKey][]wireguard.PresharedKey{}}
 	now := time.Now
@@ -48,7 +56,23 @@ func manager(t *testing.T, clock ...func() time.Time) (*Manager, *pqpsk.Static, 
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
+	if err := m.SetIdentity(k); err != nil {
+		t.Fatal(err)
+	}
 	return m, st, s
+}
+
+// sealedInit is a fresh authenticated Init from i for r, as i would send it.
+func sealedInit(t *testing.T, i *Manager, r *pqpsk.Static) []byte {
+	t.Helper()
+	init, _, err := i.static.Initiate2(r.WG, r.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.mu.Lock()
+	key := i.initKey(r.WG)
+	i.mu.Unlock()
+	return i.sealInit(key, init)
 }
 
 func ep(m *Manager) netip.AddrPort {
@@ -108,10 +132,14 @@ func TestRotationAndExpiry(t *testing.T) {
 	b.SetPeers([]Peer{{WG: sa.WG, SPK: sa.Public(), Endpoints: []netip.AddrPort{ep(a)}}})
 	waitFor(t, func() bool { _, n := ka.last(sb.WG); return n > 0 })
 	first, n0 := ka.last(sb.WG)
-	// After the rotation interval the designated initiator rekeys.
+	// After the rotation interval the designated initiator rekeys. (The
+	// managers sleep until something is due by the clock they were given;
+	// a test that moves that clock runs their timer pass itself.)
 	mu.Lock()
 	clock = clock.Add(Rotate + RetryEvery)
 	mu.Unlock()
+	a.tick()
+	b.tick()
 	waitFor(t, func() bool { p, n := ka.last(sb.WG); return n > n0 && p != first })
 
 	// b goes away: after MaxPSKAge a installs a random PSK (fail closed).
@@ -120,6 +148,7 @@ func TestRotationAndExpiry(t *testing.T) {
 	mu.Lock()
 	clock = clock.Add(MaxPSKAge + time.Minute)
 	mu.Unlock()
+	a.tick()
 	waitFor(t, func() bool { _, n := ka.last(sb.WG); return n > n1 })
 	if !a.Established(sb.WG).IsZero() {
 		t.Fatal("expired PSK still marked established")
@@ -171,9 +200,12 @@ func newCapture(t *testing.T) *capture {
 
 func (c *capture) addr() netip.AddrPort { return c.conn.LocalAddr().(*net.UDPAddr).AddrPort() }
 
-// frames splits msg into PQ frames as Manager.send does.
+var frameID atomic.Uint32
+
+// frames splits msg into PQ frames as Manager.send does, with a message id
+// of its own.
 func frames(msg []byte) [][]byte {
-	id := []byte{9, 9, 9, 9}
+	id := binary.BigEndian.AppendUint32(nil, 0x09000000+frameID.Add(1))
 	count := (len(msg) + fragPayload - 1) / fragPayload
 	var out [][]byte
 	for i := 0; i < count; i++ {
@@ -192,17 +224,13 @@ func sendTo(t *testing.T, from *net.UDPConn, to netip.AddrPort, msg []byte) {
 	}
 }
 
-// Finding 1: a replayed (or forged) Init must not change the responder's
-// PSK: v2 installs only after the initiator's InitConf.
+// Finding 1: a replayed Init must not change the responder's PSK: v2
+// installs only after the initiator's InitConf.
 func TestReplayedInitChangesNothing(t *testing.T) {
 	r, sr, kr := manager(t)
 	i, si, _ := manager(t)
-	_ = i
 	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public()}}) // no endpoints: r won't initiate
-	init, _, err := si.Initiate2(sr.WG, sr.Public())
-	if err != nil {
-		t.Fatal(err)
-	}
+	init := sealedInit(t, i, sr)
 	attacker := newCapture(t)
 	for n := 0; n < 3; n++ {
 		sendTo(t, attacker.conn, ep(r), init) // replay, from anywhere
@@ -214,13 +242,53 @@ func TestReplayedInitChangesNothing(t *testing.T) {
 	if !r.Established(si.WG).IsZero() {
 		t.Fatal("replayed Init marked the peer established")
 	}
+	r.mu.Lock()
+	awaiting := len(r.peers[si.WG].awaiting)
+	r.mu.Unlock()
+	if awaiting != 1 {
+		t.Fatalf("a replayed Init was answered anew: %d exchanges pending", awaiting)
+	}
 	// The removed v1 Init (type 1) is not an Init any more.
-	v1 := bytes.Clone(init)
+	v1 := bytes.Clone(init[initAuthExtra:])
 	v1[0] = 1
 	sendTo(t, attacker.conn, ep(r), v1)
 	time.Sleep(300 * time.Millisecond)
 	if _, n := kr.last(si.WG); n != 0 {
 		t.Fatal("a v1 Init installed a PSK")
+	}
+}
+
+// Findings #47: an Init without the MAC, which clients older than v0.3.0
+// sent, is not answered: whatever the caller says about the peer's version.
+// Anyone could send one, and each cost ML-KEM work and the peer's slot.
+func TestUnauthenticatedInitRefused(t *testing.T) {
+	r, sr, kr := manager(t)
+	_, si, _ := manager(t)
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), AuthInit: false}})
+	init, _, err := si.Initiate2(sr.WG, sr.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := newCapture(t)
+	sendTo(t, sender.conn, ep(r), init)
+	// The same Init handed straight to the handler gets no further.
+	r.handle(init, sender.addr(), false, false)
+	time.Sleep(300 * time.Millisecond)
+	r.mu.Lock()
+	st := r.peers[si.WG]
+	awaiting, lastInit := len(st.awaiting), st.lastInit
+	r.mu.Unlock()
+	if awaiting != 0 || !lastInit.IsZero() {
+		t.Fatalf("an unauthenticated Init was processed (%d exchanges pending, slot used: %v)", awaiting, !lastInit.IsZero())
+	}
+	sender.mu.Lock()
+	answers := len(sender.got)
+	sender.mu.Unlock()
+	if answers != 0 {
+		t.Fatalf("an unauthenticated Init was answered with %d frames", answers)
+	}
+	if _, n := kr.last(si.WG); n != 0 {
+		t.Fatal("an unauthenticated Init installed a PSK")
 	}
 }
 
@@ -254,46 +322,144 @@ func TestForgedResponseDoesNotCancel(t *testing.T) {
 	}
 }
 
+// junkFirst is the first fragment of an Init that will never be completed,
+// with message id n.
+func junkFirst(n int) []byte {
+	msg := make([]byte, pqpsk.InitSize+initAuthExtra)
+	msg[0] = TypeInitAuth
+	f := frames(msg)[0]
+	f[3], f[4], f[5] = byte(n), byte(n>>8), byte(n>>16)
+	return f
+}
+
 // Finding 3: a flood of first fragments from one source can't block
 // reassembly for others.
 func TestFragmentFloodDoesNotBlockOthers(t *testing.T) {
 	m, _, _ := manager(t)
+	now := time.Now()
 	flood := netip.MustParseAddrPort("192.0.2.66:4000")
 	for n := 0; n < 1000; n++ {
-		f := frames(make([]byte, pqpsk.InitSize))[0]
-		f[3], f[4] = byte(n), byte(n>>8)
-		f[9] = pqpsk.TypeInit2
-		m.reassemble(f, flood)
+		m.frags.assemble(junkFirst(n), flood, false, now)
 	}
-	m.mu.Lock()
-	perSrc := 0
-	for _, r := range m.frags {
-		if r.src == flood {
-			perSrc++
-		}
-	}
-	m.mu.Unlock()
-	if perSrc > maxFragsPerSrc {
+	if _, perSrc := m.frags.size(flood.Addr()); perSrc > maxFragsPerSrc {
 		t.Fatalf("one source holds %d reassemblies", perSrc)
 	}
-	msg := make([]byte, pqpsk.InitSize)
-	msg[0] = pqpsk.TypeInit2
+	msg := make([]byte, pqpsk.InitSize+initAuthExtra)
+	msg[0] = TypeInitAuth
 	honest := netip.MustParseAddrPort("192.0.2.7:4000")
 	var got []byte
 	for _, f := range frames(msg) {
-		if out := m.reassemble(f, honest); out != nil {
+		if out := m.frags.assemble(f, honest, false, now); out != nil {
 			got = out
 		}
 	}
-	if len(got) != pqpsk.InitSize {
+	if len(got) != len(msg) {
 		t.Fatal("an honest message didn't reassemble")
 	}
-	// A wrong fragment count for the type is refused.
-	bad := frames(make([]byte, pqpsk.InitSize))[0]
-	bad[8] = 2
-	bad[9] = pqpsk.TypeInit2
-	if m.reassemble(bad, honest) != nil {
-		t.Fatal("wrong fragment count accepted")
+	// A wrong fragment count for the type is refused (an Init comes in
+	// three fragments or two, an InitConf in one).
+	for _, bad := range [][]byte{junkFirst(1), junkFirst(2)} {
+		bad[8] = 1
+		if bad[frameHeader] = pqpsk.TypeInitConf; len(bad) > 0 {
+			bad[8] = 3
+		}
+		if m.frags.assemble(bad, honest, false, now) != nil {
+			t.Fatal("wrong fragment count accepted")
+		}
+	}
+	one := junkFirst(3)
+	one[8] = 1
+	if m.frags.assemble(one, honest, false, now) != nil {
+		t.Fatal("an Init in one fragment accepted")
+	}
+	if total, _ := m.frags.size(honest.Addr()); total > maxFragsPerSrc {
+		t.Fatalf("a refused fragment was kept: %d in assembly", total)
+	}
+}
+
+// Findings #98: the per-source limit counted address and port, so one host
+// filled the whole table from changing ports, and a real peer's message
+// was pushed out between its fragments. A source is an address now (an
+// IPv6 /64), and each relayed peer counts for itself.
+func TestOneHostCannotFillReassembly(t *testing.T) {
+	m, _, _ := manager(t)
+	now := time.Now()
+	msg := make([]byte, pqpsk.InitSize+initAuthExtra)
+	msg[0] = TypeInitAuth
+	peer := netip.MustParseAddrPort("192.0.2.7:41821")
+	parts := frames(msg)
+	if m.frags.assemble(parts[0], peer, false, now) != nil {
+		t.Fatal("complete after one fragment")
+	}
+	// One IPv4 host from 2000 ports, one IPv6 /64 from 2000 addresses.
+	for n := 0; n < 2000; n++ {
+		m.frags.assemble(junkFirst(n), netip.AddrPortFrom(netip.MustParseAddr("203.0.113.9"), uint16(1024+n)), false, now)
+		a := netip.MustParseAddr("2001:db8:1:2::").As16()
+		a[14], a[15] = byte(n>>8), byte(n)
+		m.frags.assemble(junkFirst(n), netip.AddrPortFrom(netip.AddrFrom16(a), 4000), false, now)
+	}
+	total, v4 := m.frags.size(netip.MustParseAddr("203.0.113.9"))
+	_, v6 := m.frags.size(netip.MustParseAddr("2001:db8:1:2::"))
+	if v4 > maxFragsPerSrc || v6 > maxFragsPerSrc || total > 1+2*maxFragsPerSrc {
+		t.Fatalf("in assembly: %d for the IPv4 host, %d for the IPv6 /64, %d in all", v4, v6, total)
+	}
+	// The peer's message, started before the flood, still completes.
+	var got []byte
+	for _, f := range parts[1:] {
+		if out := m.frags.assemble(f, peer, false, now); out != nil {
+			got = out
+		}
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatal("a peer's message was pushed out of assembly by one flooding host")
+	}
+	// Relayed peers come from virtual addresses in one /64: each counts on
+	// its own, so one of them can't push the others out.
+	virt := func(i int) netip.AddrPort {
+		a := netip.MustParseAddr("fd73:7562:7370::").As16()
+		a[15] = byte(i)
+		return netip.AddrPortFrom(netip.AddrFrom16(a), 2)
+	}
+	if m.frags.assemble(parts[0], virt(1), true, now) != nil {
+		t.Fatal("complete after one fragment")
+	}
+	for n := 0; n < 100; n++ {
+		m.frags.assemble(junkFirst(5000+n), virt(2), true, now)
+	}
+	got = nil
+	for _, f := range parts[1:] {
+		if out := m.frags.assemble(f, virt(1), true, now); out != nil {
+			got = out
+		}
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatal("one relayed peer pushed another's message out of assembly")
+	}
+	// What is left expires.
+	m.frags.assemble(junkFirst(9999), peer, false, now.Add(reassemblyTTL+time.Second))
+	if total, _ := m.frags.size(peer.Addr()); total != 1 {
+		t.Fatalf("%d messages in assembly after their time", total)
+	}
+}
+
+// A flood of junk fragments allocates nothing once the table is full (the
+// entry it pushes out is used again), and takes no walk of the table.
+func BenchmarkJunkFragment(b *testing.B) {
+	var tab fragTable
+	now := time.Now()
+	from := func(i int) netip.AddrPort {
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte{203, 0, byte(i >> 8), byte(i)}), 4000)
+	}
+	for i := 0; i < 2*maxFrags; i++ {
+		tab.assemble(junkFirst(i), from(i), false, now)
+	}
+	f := junkFirst(0)
+	b.ReportAllocs()
+	i := 0
+	for b.Loop() {
+		i++
+		f[3], f[4], f[5] = byte(i), byte(i>>8), byte(i>>16)
+		tab.assemble(f, from(i%4096), false, now)
 	}
 }
 
@@ -313,19 +479,10 @@ func TestKeyChangeFailsClosed(t *testing.T) {
 	}
 }
 
-// managerWithIdentity is manager() with Init authentication enabled.
+// managerWithIdentity is manager() that also returns the WireGuard key.
 func managerWithIdentity(t *testing.T) (*Manager, *pqpsk.Static, *sink, wireguard.PrivateKey) {
 	k, _ := wireguard.GeneratePrivateKey(nil)
-	st, _ := pqpsk.GenerateStatic(k.Public())
-	s := &sink{psks: map[wireguard.PublicKey][]wireguard.PresharedKey{}}
-	m, err := newManager(st, netip.MustParseAddrPort("127.0.0.1:0"), s.install, nil, time.Now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(m.Close)
-	if err := m.SetIdentity(k); err != nil {
-		t.Fatal(err)
-	}
+	m, st, s := managerFor(t, k)
 	return m, st, s, k
 }
 
@@ -594,10 +751,12 @@ func TestRetryBackoff(t *testing.T) {
 		t.Fatalf("still retrying every RetryEvery after an hour: %d -> %d", hour, n)
 	}
 	before := got()
-	// ... until a map brings new addresses for the peer.
+	// ... until a map brings new addresses for the peer: then at once (the
+	// last attempt being RetryEvery ago), with no wait for a timer.
+	step(RetryEvery)
 	other := netip.AddrPortFrom(dst.Addr(), dst.Port()) // the same socket, listed with another candidate
 	a.SetPeers([]Peer{{WG: peer.WG, SPK: peer.Public(), Endpoints: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:9"), other}}})
-	step(RetryEvery)
+	waitFor(t, func() bool { return got() > before })
 	a.tick()
 	if n := got(); n != before+1 {
 		t.Fatalf("new addresses for the peer: %d Inits, want one at once (had %d)", n, before)

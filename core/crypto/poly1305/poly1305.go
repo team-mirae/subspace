@@ -41,20 +41,30 @@ type MAC struct {
 
 	buf [blockSize]byte
 	n   int // bytes buffered in buf
+	// keyed is set by New and cleared by Sum, which erases the key. A MAC
+	// without its key would give the all-zero tag for every message, so
+	// Write and Sum panic instead.
+	keyed bool
 }
+
+const unkeyed = "poly1305: MAC used after Sum, or not made with New"
 
 // New returns a MAC keyed with a 32-byte one-time key.
 func New(key *[KeySize]byte) *MAC {
 	return &MAC{
-		r0: binary.LittleEndian.Uint64(key[0:8]) & rMask0,
-		r1: binary.LittleEndian.Uint64(key[8:16]) & rMask1,
-		s0: binary.LittleEndian.Uint64(key[16:24]),
-		s1: binary.LittleEndian.Uint64(key[24:32]),
+		r0:    binary.LittleEndian.Uint64(key[0:8]) & rMask0,
+		r1:    binary.LittleEndian.Uint64(key[8:16]) & rMask1,
+		s0:    binary.LittleEndian.Uint64(key[16:24]),
+		s1:    binary.LittleEndian.Uint64(key[24:32]),
+		keyed: true,
 	}
 }
 
-// Write absorbs p. It never returns an error.
+// Write absorbs p. It never returns an error. It panics after Sum.
 func (m *MAC) Write(p []byte) (int, error) {
+	if !m.keyed {
+		panic(unkeyed)
+	}
 	n := len(p)
 	if m.n > 0 {
 		k := copy(m.buf[m.n:], p)
@@ -121,8 +131,12 @@ func (m *MAC) block(b []byte, hibit uint64) {
 	m.h0, m.h1, m.h2 = h0, h1, h2
 }
 
-// Sum writes the tag to out. The MAC must not be used afterwards.
+// Sum writes the tag to out and erases the key: a one-time key must not
+// authenticate a second message. Using the MAC afterwards panics.
 func (m *MAC) Sum(out *[TagSize]byte) {
+	if !m.keyed {
+		panic(unkeyed)
+	}
 	if m.n > 0 {
 		// Final partial block: append 0x01, pad with zeros, no 2^128 bit.
 		var b [blockSize]byte

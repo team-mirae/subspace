@@ -17,7 +17,7 @@ net=subspace-mesh-$rid
 arch=$(docker info --format '{{.Architecture}}'); case $arch in aarch64|arm64) goarch=arm64;; *) goarch=amd64;; esac
 log() { printf '\n== %s\n' "$*"; }
 fail() { echo "FAIL: $*"; echo "--- hyperspace log"; docker logs hs$rid 2>&1 | tail -30; for n in n1 n2 n3; do echo "--- $n daemon"; docker exec ss$rid-$n tail -20 /tmp/daemon.log 2>/dev/null; done; exit 1; }
-cleanup() { docker rm -f hs$rid ss$rid-n1 ss$rid-n2 ss$rid-n3 ss$rid-n4 ss$rid-n5 ss$rid-n6 >/dev/null 2>&1 || true; docker network rm $net >/dev/null 2>&1 || true; rm -rf "$work"; }
+cleanup() { docker rm -f hs$rid ss$rid-n1 ss$rid-n2 ss$rid-n3 ss$rid-n4 ss$rid-n5 ss$rid-n6 ss$rid-n7 ss$rid-n8 >/dev/null 2>&1 || true; docker network rm $net >/dev/null 2>&1 || true; rm -rf "$work"; }
 trap cleanup EXIT
 
 log "build (linux/$goarch)"
@@ -27,13 +27,19 @@ relkeys=$(cd "$root" && go run ./scripts/releasetool testkeys "$work/relkeys.jso
 relflag="-X github.com/team-mirae/subspace/core/release.testKeys=$relkeys"
 (cd "$root" && for c in server/cmd/hyperspace client/cmd/subspace zeropoint/cmd/zeropoint test/mesh/meshtool; do
 	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "$relflag" -o "$work/$(basename $c)" ./$c; done)
-# An old client for the mixed-version checks: v0.2.0, the oldest that still
-# connects (commit dc6b6d4, the first with PQ exchange v2; its Inits are
-# unauthenticated and its sshd predates target-bound certificates). Clients
-# before it spoke only the v1 exchange, removed in v0.5.5.
-git -C "$root" worktree add -q --detach "$work/old-src" dc6b6d4 2>/dev/null || fail "commit dc6b6d4 (v0.2.0) not found to build the old client from"
-(cd "$work/old-src" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "-X github.com/team-mirae/subspace/core.Version=v0.2.0" -o "$work/subspace-old" ./client/cmd/subspace)
-git -C "$root" worktree remove --force "$work/old-src"
+# Older clients for the mixed-version checks, built from their commits:
+#   subspace-prev  v0.5.7 (a622154), the release before this one: it must
+#                  keep working next to new nodes and a new coordinator.
+#   subspace-old   v0.2.0 (dc6b6d4), the first with PQ exchange v2. Its
+#                  Inits are unauthenticated, which nothing answers any
+#                  more (finding #47): it enrolls and gets no PSK.
+oldclient() { # commit version output
+	git -C "$root" worktree add -q --detach "$work/old-src" "$1" 2>/dev/null || fail "commit $1 ($2) not found to build the old client from"
+	(cd "$work/old-src" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "-X github.com/team-mirae/subspace/core.Version=$2" -o "$work/$3" ./client/cmd/subspace)
+	git -C "$root" worktree remove --force "$work/old-src"
+}
+oldclient a622154 v0.5.7 subspace-prev
+oldclient dc6b6d4 v0.2.0 subspace-old
 docker build -q -t subspace-mesh "$here" >/dev/null
 docker network create $net >/dev/null
 
@@ -197,8 +203,11 @@ hs dns upstream default >/dev/null
 hs dns delete db >/dev/null
 
 log "service certificate + trust install"
-docker exec ss$rid-n2 sh -c 'cd /tmp && /w/subspace cert issue web -socket /tmp/ss.sock' | sed 's/^/  /'
-docker exec -d ss$rid-n2 sh -c 'cd /tmp && openssl s_server -quiet -cert web.crt -cert_chain web.crt -key web.key -accept 8443 -www >/dev/null 2>&1'
+# cert issue refuses a directory other users can write to (finding #54), so
+# not /tmp: a directory of root's own.
+docker exec ss$rid-n2 sh -c 'cd /tmp && /w/subspace cert issue web -socket /tmp/ss.sock' >/dev/null 2>&1 && fail "cert issue wrote a private key into /tmp"
+docker exec ss$rid-n2 sh -c 'install -d -m 0700 /srv/web && cd /srv/web && /w/subspace cert issue web -socket /tmp/ss.sock' | sed 's/^/  /'
+docker exec -d ss$rid-n2 sh -c 'cd /srv/web && openssl s_server -quiet -cert web.crt -cert_chain web.crt -key web.key -accept 8443 -www >/dev/null 2>&1'
 docker exec ss$rid-n1 /w/subspace trust install -socket /tmp/ss.sock | head -1 | sed 's/^/  /'
 sleep 0.5
 docker exec ss$rid-n1 curl -fsS --max-time 5 -o /dev/null https://web.n2.cloud.subspace.test:8443/ || fail "curl with system trust failed"
@@ -323,24 +332,51 @@ for _ in $(seq 20); do [ "$(zcurl /allowed)" != 200 ] && break; sleep 0.5; done
 [ "$(zcurl /allowed)" = 200 ] && fail "disabled route still served"
 echo "ok  disabled route stops serving ($(zcurl /allowed))"
 
-log "mixed versions: an old (v0.2.0) client next to new ones"
-SSBIN=/w/subspace-old enroll n5 core
+log "mixed versions: the previous release (v0.5.7) next to new ones"
+# n5: v0.5.7 in the lowest tranche. The coordinator's map gives it the keys
+# and mesh addresses of the nodes above it and nothing else (finding #37):
+# no name, no address, no PQ port. So it is they that start the exchange.
+SSBIN=/w/subspace-prev enroll n5 edge
 for _ in $(seq 40); do [ -n "$(ip n5)" ] && break; sleep 0.25; done
 ip5=$(ip n5)
-wait_ping n1 $ip5 || fail "new n1 can't reach old n5: $(docker exec ss$rid-n1 /w/subspace peers -socket /tmp/ss.sock)"
-wait_ping n5 $ip1 || fail "old n5 can't reach new n1"
-echo "ok  new n1 <-> old n5 (PQ exchange with a pre-v0.3.0 peer: unauthenticated Init)"
-# Its managed sshd predates target binding and matches the plain login,
-# which certificates no longer carry (finding #31: such a certificate
-# opened every old host in the tranche). The login is refused until the
-# node is updated.
-docker exec ss$rid-n5 sh -c 'id tester >/dev/null 2>&1 || useradd -m -s /bin/sh tester'
-for _ in $(seq 50); do docker exec ss$rid-n5 /w/subspace-old status -socket /tmp/ss.sock | grep -q '^ssh server on' && break; sleep 0.2; done
-if out=$(docker exec ss$rid-n1 /w/subspace ssh --socket /tmp/ss.sock tester@n5 -o BatchMode=yes -- 'echo old-ok' 2>&1); then
-	fail "ssh n1 -> old n5 worked: a plain-login certificate was issued: $out"
-fi
-echo "$out" | grep -q 'Permission denied' || fail "ssh n1 -> old n5 failed for another reason: $out"
-echo "ok  n1 -> old n5 ssh refused (no plain-login certificates for old hosts)"
+wait_ping n1 $ip5 || fail "new n1 (core) can't reach v0.5.7 n5 (edge): $(docker exec ss$rid-n1 /w/subspace peers -socket /tmp/ss.sock) / n5: $(docker exec ss$rid-n5 tail -20 /tmp/daemon.log)"
+wait_ping n2 $ip5 || fail "new n2 (cloud) can't reach v0.5.7 n5 (edge)"
+echo "ok  new n1 (core) and n2 (cloud) -> v0.5.7 n5 (edge)"
+ping_ok n5 $ip1 && fail "v0.5.7 n5 (edge) opened a connection to core"
+echo "ok  v0.5.7 n5 (edge) -/-> n1 (core)"
+# n7: v0.5.7 in the highest tranche, above new nodes that have no address
+# for it, and above the v0.5.7 node, which has none either.
+SSBIN=/w/subspace-prev enroll n7 core
+for _ in $(seq 40); do [ -n "$(ip n7)" ] && break; sleep 0.25; done
+ip7=$(ip n7)
+wait_ping n7 $ip2 || fail "v0.5.7 n7 (core) can't reach new n2 (cloud): $(docker exec ss$rid-n7 /w/subspace-prev peers -socket /tmp/ss.sock) / n7: $(docker exec ss$rid-n7 tail -20 /tmp/daemon.log)"
+wait_ping n7 $ip3 || fail "v0.5.7 n7 (core) can't reach new n3 (edge, userspace): $(docker exec ss$rid-n7 /w/subspace-prev peers -socket /tmp/ss.sock)"
+echo "ok  v0.5.7 n7 (core) -> new n2 (cloud) and n3 (edge, userspace)"
+wait_ping n7 $ip1 || fail "v0.5.7 n7 can't reach new n1 (both core)"
+wait_ping n1 $ip7 || fail "new n1 can't reach v0.5.7 n7 (both core)"
+echo "ok  new n1 <-> v0.5.7 n7 (both core)"
+wait_ping n7 $ip5 || fail "v0.5.7 n7 (core) can't reach v0.5.7 n5 (edge) with the new coordinator's maps: $(docker exec ss$rid-n7 /w/subspace-prev peers -socket /tmp/ss.sock)"
+echo "ok  v0.5.7 n7 (core) -> v0.5.7 n5 (edge), with the new coordinator's maps"
+# Logins both ways: its client against a new node's sshd, and a new client
+# against its built-in sshd (target-bound certificates since v0.3.0).
+out=$(docker exec ss$rid-n7 /w/subspace-prev ssh --socket /tmp/ss.sock tester@n2 -o BatchMode=yes -- 'echo new-ok' 2>&1) || fail "ssh v0.5.7 n7 -> new n2: $out"
+echo "ok  v0.5.7 n7 -> new n2 ssh"
+docker exec ss$rid-n7 sh -c 'id tester >/dev/null 2>&1 || useradd -m -s /bin/sh tester'
+for _ in $(seq 50); do docker exec ss$rid-n7 /w/subspace-prev status -socket /tmp/ss.sock | grep -q '^ssh server on' && break; sleep 0.2; done
+out=$(docker exec ss$rid-n1 /w/subspace ssh --socket /tmp/ss.sock tester@n7 -o BatchMode=yes -- 'echo prev-ok' 2>&1) || fail "ssh n1 -> v0.5.7 n7: $out"
+echo "ok  new n1 -> v0.5.7 n7 ssh (its built-in sshd)"
+docker rm -f ss$rid-n7 >/dev/null
+
+log "mixed versions: a client from before v0.3.0 gets no PSK"
+SSBIN=/w/subspace-old enroll n8 core
+for _ in $(seq 40); do [ -n "$(ip n8)" ] && break; sleep 0.25; done
+ip8=$(ip n8)
+sleep 6 # several of its Inits, and of n1's, which it can't read
+row=$(docker exec ss$rid-n1 /w/subspace peers -socket /tmp/ss.sock | grep '^n8 ') || fail "n1 doesn't list n8"
+echo "$row" | grep -Eq ' never +never ' || fail "n1 has a handshake or a PSK with the v0.2.0 client: $row"
+ping_ok n1 $ip8 && fail "n1 reached the v0.2.0 client"
+echo "ok  v0.2.0 n8 enrolls and gets no PSK (unauthenticated Inits are not answered)"
+docker rm -f ss$rid-n8 >/dev/null
 
 log "a coordinator restart doesn't stall the maps"
 docker exec hs$rid sh -c 'pkill -f "[h]yperspace serve"; for i in $(seq 50); do pgrep -f "[h]yperspace serve" >/dev/null || exit 0; sleep 0.1; done; pkill -9 -f "[h]yperspace serve"; sleep 0.5; ! pgrep -f "[h]yperspace serve" >/dev/null' || fail "coordinator didn't stop"

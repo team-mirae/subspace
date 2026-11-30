@@ -448,8 +448,18 @@ Signing is MFA-gated. The release keys' own policies let only the stack's releas
 (an IAM policy can't widen that, and grants are refused), and the role can only be assumed by
 `OperatorPrincipalArn` with an MFA sign-in no older than `ReleaseMfaMaxAge` (one hour by
 default). An `aws login` or access-key session carries no MFA, so the script stops before
-building and prints these two ways:
+building and prints the ways to sign:
 
+- **YubiKeys (the usual way).** Once, with every YubiKey you want to sign with at hand:
+  `scripts/release-mfa.sh`. It creates a TOTP MFA device on your IAM user, loads its secret
+  into each key's OATH application with touch required (the secret goes to `ykman` on
+  standard input, is never printed, and is deleted at the end), activates the device with
+  two codes and writes the CLI profile `subspace-release`. From then on a release is one
+  command, `scripts/publish.sh vX.Y.Z`: after the hashes are shown the key blinks, and the
+  touch is the go-ahead; its code goes straight to `sts assume-role`. The secret can't be
+  loaded onto another key later; `scripts/release-mfa.sh --replace` sets up a new device for
+  a new set of keys. A TOTP code is phishable where a passkey isn't; touch-only codes from a
+  key keep that to a code you meant to make.
 - **Authenticator-app (TOTP) device.** Once: a CLI profile with `role_arn` = the
   `ReleaseRoleArn` output, `source_profile` = your usual profile and `mfa_serial` = the
   device's ARN. Then `RELEASE_PROFILE=<profile> scripts/publish.sh vX.Y.Z`; the AWS CLI asks

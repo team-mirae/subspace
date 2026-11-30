@@ -24,6 +24,12 @@
 #   RELEASE_PROFILE=name   an AWS CLI profile that assumes the role with mfa_serial; the
 #                          CLI asks for the code itself, after the hashes are shown, and
 #                          caches the session.
+#   a YubiKey              when profile subspace-release (RELEASE_YUBIKEY_PROFILE) has an
+#                          mfa_serial and ykman finds the OATH account on an inserted key:
+#                          scripts/release-mfa.sh sets both up once. After the hashes are
+#                          shown, the key blinks; the touch is the go-ahead, its code goes
+#                          straight to sts assume-role (never printed or stored).
+#                          RELEASE_YUBIKEY=no skips this.
 #   the current session    the script assumes the role with it. This works only when the
 #                          session is MFA-authenticated; `aws login` sessions are not.
 #   the current identity   only when the stack has no ReleaseRoleArn output yet (a stack
@@ -49,7 +55,8 @@
 # Re-publishing a version (to add such a binary) replaces its manifest on the coordinator;
 # nodes already on that version don't install it again.
 #
-# Environment: RELEASE_PROFILE, RELEASE_ROLE_ARN (skips the stack lookup),
+# Environment: RELEASE_PROFILE, RELEASE_YUBIKEY, RELEASE_YUBIKEY_PROFILE, RELEASE_OATH_ACCOUNT
+# (default subspace-release), RELEASE_ROLE_ARN (skips the stack lookup),
 # HYPERSPACE_STACK (default hyperspace), EXTRA_BINARIES, HYPERSPACE_NODE (default
 # coordinator), HYPERSPACE_SSH_USER (default ec2-user); for --instance-connect also
 # HYPERSPACE_INSTANCE and OPERATOR_PROFILE.
@@ -136,8 +143,33 @@ EOF
 # How to sign: profile, role (credentials in k/s/t, never exported) or direct. Decided
 # before the build, so a session without MFA is found out at once; nothing is asked of the
 # operator and nothing is signed until the hashes have been shown (confirm_signer, sign).
-signer=direct k="" s="" t=""
+signer=direct k="" s="" t="" yk_serial="" yk_dev=""
+yk_profile=${RELEASE_YUBIKEY_PROFILE:-subspace-release}
+yk_account=${RELEASE_OATH_ACCOUNT:-subspace-release}
+
+# find_yubikey: the YubiKey path is usable when the profile names an MFA device and an
+# inserted YubiKey holds the account (listing it needs no touch).
+find_yubikey() {
+	[ "${RELEASE_YUBIKEY:-yes}" != no ] && command -v ykman >/dev/null || return 1
+	yk_serial=$(aws configure get mfa_serial --profile "$yk_profile" 2>/dev/null) || return 1
+	case $yk_serial in arn:*:mfa/*) ;; *) return 1 ;; esac
+	for d in $(ykman list --serials 2>/dev/null); do
+		# A key with an OATH password that this Mac doesn't remember asks for it here.
+		if ykman --device "$d" oath accounts list 2>/dev/null | grep -q ":$yk_account\$"; then
+			yk_dev=$d
+			return 0
+		fi
+	done
+	echo "publish: profile $yk_profile signs with a YubiKey, but no inserted YubiKey holds '$yk_account'; insert one, or RELEASE_YUBIKEY=no for the other ways" >&2
+	exit 1
+}
+
 pick_signer() {
+	if [ -z "${RELEASE_PROFILE:-}" ] && find_yubikey; then
+		role_arn=$(aws configure get role_arn --profile "$yk_profile")
+		signer=yubikey
+		return
+	fi
 	if [ -n "${RELEASE_PROFILE:-}" ]; then
 		signer=profile
 		aws configure get role_arn --profile "$RELEASE_PROFILE" >/dev/null 2>&1 ||
@@ -174,6 +206,28 @@ confirm_signer() {
 		echo "signing as $who"
 		;;
 	role) echo "signing as $role_arn" ;;
+	yubikey)
+		echo "To sign the release above as $role_arn, touch YubiKey $yk_dev when it blinks (Ctrl-C to stop)."
+		code=$(ykman --device "$yk_dev" oath accounts code --single "$yk_account") ||
+			{ echo "publish: no code from the YubiKey; nothing was signed" >&2; exit 1; }
+		errf=$(mktemp)
+		if creds=$(aws sts assume-role --role-arn "$role_arn" --duration-seconds 900 \
+			--serial-number "$yk_serial" --token-code "$code" \
+			--role-session-name "publish-$(printf %s "$version" | tr -c 'A-Za-z0-9.-' _)" \
+			--query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text 2>"$errf"); then
+			rm -f "$errf"
+			code=""
+			set -- $creds
+			k=$1 s=$2 t=$3 signer=role
+			echo "signing as $role_arn"
+		else
+			code=""
+			err=$(tr '\n' ' ' <"$errf")
+			rm -f "$errf"
+			echo "publish: the release role refused the YubiKey's code, so nothing was signed: $err" >&2
+			exit 1
+		fi
+		;;
 	esac
 }
 

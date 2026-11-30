@@ -216,15 +216,18 @@ func RestoredAt(r store.Reader) (time.Time, bool) {
 
 // SSHLogRow records one SSH certificate issuance (spec §7 "Audit").
 type SSHLogRow struct {
-	ID         string    `json:"id"`
-	Kind       string    `json:"kind"` // user | host
-	NodeID     string    `json:"node_id"`
-	TargetID   string    `json:"target_id,omitempty"`
-	Principals []string  `json:"principals"`
-	KeyID      string    `json:"key_id"`
-	Touch      bool      `json:"touch,omitempty"`
-	Issued     time.Time `json:"issued"`
-	Expires    time.Time `json:"expires"`
+	ID         string   `json:"id"`
+	Kind       string   `json:"kind"` // user | host
+	NodeID     string   `json:"node_id"`
+	TargetID   string   `json:"target_id,omitempty"`
+	Principals []string `json:"principals"`
+	KeyID      string   `json:"key_id"`
+	Touch      bool     `json:"touch,omitempty"`
+	// TouchWindow: no touch for this certificate itself; an earlier one
+	// for the same login covered it (the record's actor is that touch).
+	TouchWindow bool      `json:"touch_window,omitempty"`
+	Issued      time.Time `json:"issued"`
+	Expires     time.Time `json:"expires"`
 }
 
 // PolicyRow holds the access policy (spec §3 "policy"). There is one row.

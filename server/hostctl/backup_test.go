@@ -57,8 +57,10 @@ func TestBackupKeepsTheNewest(t *testing.T) {
 	if !slices.Contains(got, "notes.txt") || !slices.Contains(got, "other.ssbk") {
 		t.Fatalf("files that aren't this command's backups were removed: %v", got)
 	}
-	if !strings.Contains(out, "removed") {
-		t.Fatalf("the command doesn't say what it removed: %q", out)
+	// The output is one line, the new file's path: the backup unit hands
+	// all of it to the upload hook as a path.
+	if lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n"); len(lines) != 1 || !strings.HasPrefix(filepath.Base(lines[0]), "hyperspace-") {
+		t.Fatalf("backup printed %q, want the new file's path alone", out)
 	}
 	if _, err := run(t, c, "backup", "-dir", dir, "-keep", "-1"); err == nil {
 		t.Fatal("-keep -1 accepted")

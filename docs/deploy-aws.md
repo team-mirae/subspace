@@ -274,6 +274,7 @@ EOF
 ```sh
 sudo hyperspace init -chown hyperspace -data /var/lib/hyperspace -env /etc/hyperspace/.env \
   -control-host CONTROL_HOST -mesh-cidr MESH_CIDR -admin ADMIN
+sudo systemctl enable chrony-wait.service   # hyperspace starts once the clock is synchronized
 sudo systemctl enable --now hyperspace hyperspace-backup.timer
 sudo journalctl -u hyperspace -f        # watch ACME obtain the certificate for CONTROL_HOST
 ```

@@ -571,8 +571,11 @@ func cmdRestore(args []string) error {
 
 const unitText = `[Unit]
 Description=hyperspace (subspace coordinator)
-After=network-online.target
-Wants=network-online.target
+# Started after the clock is synchronized (where a unit such as
+# chrony-wait.service orders itself before time-sync.target): the server
+# judges sessions, certificates and leases by it, and checks it at start.
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
 
 [Service]
 User=hyperspace

@@ -31,6 +31,12 @@ const (
 	SSHUserCertLifetime = 5 * time.Minute
 	SSHHostCertLifetime = 30 * 24 * time.Hour
 	sshTouchTTL         = 3 * time.Minute
+	// A touch also covers the same login again (same source node, target
+	// and principal) for sshTouchWindow after the last certificate issued
+	// on it, and never longer than sshTouchWindowMax after the touch: a
+	// node taken over after one touch can't keep the window open forever.
+	sshTouchWindow    = 10 * time.Minute
+	sshTouchWindowMax = time.Hour
 	// maxSSHTouchesPerNode bounds a node's pending touch approvals.
 	maxSSHTouchesPerNode = 16
 )
@@ -53,6 +59,73 @@ type sshTouch struct {
 type sshTouches struct {
 	mu sync.Mutex
 	m  map[string]*sshTouch
+	// window holds the logins a touch still covers, by sshWindowKey.
+	window map[string]*sshTouchWindowEntry
+}
+
+// sshTouchWindowEntry is a login covered by an earlier touch (it lives in
+// memory only: a restart ends every window).
+type sshTouchWindowEntry struct {
+	approvedBy   store.Actor
+	until, limit time.Time
+}
+
+func sshWindowKey(src, dst, principal string) string { return src + "\x00" + dst + "\x00" + principal }
+
+// touchWindow reports whether a touch still covers this login, and if so
+// extends the window and returns who approved it. The approving key must
+// still be an active, unflagged key of the source node's owner.
+func (c *Coordinator) touchWindow(src *model.Node, dst *model.Node, principal string) (store.Actor, bool) {
+	now := c.Now()
+	key := sshWindowKey(src.ID, dst.ID, principal)
+	c.ssh.mu.Lock()
+	w, ok := c.ssh.window[key]
+	if ok && (!now.Before(w.until) || !now.Before(w.limit)) {
+		delete(c.ssh.window, key)
+		ok = false
+	}
+	c.ssh.mu.Unlock()
+	if !ok || w.approvedBy.UserID != src.OwnerUserID || w.approvedBy.CredentialID == "" {
+		return store.Actor{}, false
+	}
+	usable := false
+	c.Store.View(func(v *store.View) error {
+		cred, ok := store.Get(v, db.Credentials, w.approvedBy.CredentialID)
+		user, uok := store.Get(v, db.Users, src.OwnerUserID)
+		usable = ok && cred.UserID == src.OwnerUserID && cred.Status == model.CredentialActive && cred.Flagged == "" &&
+			uok && user.Status == model.UserActive
+		return nil
+	})
+	c.ssh.mu.Lock()
+	defer c.ssh.mu.Unlock()
+	if cur, ok := c.ssh.window[key]; !ok || cur != w {
+		return store.Actor{}, false // ended or replaced meanwhile
+	}
+	if !usable {
+		delete(c.ssh.window, key)
+		return store.Actor{}, false
+	}
+	w.until = now.Add(sshTouchWindow)
+	if w.until.After(w.limit) {
+		w.until = w.limit
+	}
+	return w.approvedBy, true
+}
+
+// openTouchWindow starts the window for a login just approved by a touch.
+// Called with c.ssh.mu held.
+func (c *Coordinator) openTouchWindowLocked(t *sshTouch) {
+	now := c.Now()
+	if c.ssh.window == nil {
+		c.ssh.window = map[string]*sshTouchWindowEntry{}
+	}
+	for k, w := range c.ssh.window {
+		if !now.Before(w.until) || !now.Before(w.limit) {
+			delete(c.ssh.window, k)
+		}
+	}
+	c.ssh.window[sshWindowKey(t.srcNode, t.dstNode, t.principal)] = &sshTouchWindowEntry{
+		approvedBy: t.approvedBy, until: now.Add(sshTouchWindow), limit: now.Add(sshTouchWindowMax)}
 }
 
 func randID() string {
@@ -138,7 +211,11 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var approver store.Actor
-	if touch {
+	windowed := false
+	if touch && req.Approval == "" {
+		approver, windowed = c.touchWindow(&src, &dst, req.Principal)
+	}
+	if touch && !windowed {
 		c.ssh.mu.Lock()
 		if c.ssh.m == nil {
 			c.ssh.m = map[string]*sshTouch{}
@@ -148,6 +225,7 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		if valid && t.approved {
 			delete(c.ssh.m, req.Approval)
 			approver = t.approvedBy
+			c.openTouchWindowLocked(t)
 			c.ssh.mu.Unlock()
 		} else {
 			id := req.Approval
@@ -220,7 +298,7 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		actor = approver
 	}
 	c.recordSSH(actor, "ssh.cert", db.SSHLogRow{ID: reqID, Kind: "user", NodeID: src.ID, TargetID: dst.ID,
-		Principals: certPrincipals, KeyID: cert.KeyID, Touch: touch, Issued: now, Expires: now.Add(SSHUserCertLifetime)},
+		Principals: certPrincipals, KeyID: cert.KeyID, Touch: touch, TouchWindow: windowed, Issued: now, Expires: now.Add(SSHUserCertLifetime)},
 		func(tx *store.Tx) error {
 			if touch && approver.CredentialID != "" {
 				if n, ok := store.Get(tx, db.Nodes, src.ID); ok {
@@ -265,7 +343,7 @@ func (c *Coordinator) recordSSH(actor store.Actor, action string, row db.SSHLogR
 	}
 	c.Log.Error("SSH CERTIFICATE ISSUED WITHOUT A STORE RECORD: this line is its record", "err", err,
 		"action", action, "id", row.ID, "kind", row.Kind, "node", row.NodeID, "target", row.TargetID, "principals", row.Principals,
-		"key_id", row.KeyID, "touch", row.Touch, "issued", row.Issued, "expires", row.Expires,
+		"key_id", row.KeyID, "touch", row.Touch, "touch_window", row.TouchWindow, "issued", row.Issued, "expires", row.Expires,
 		"actor_user", actor.UserID, "actor_credential", actor.CredentialID, "actor_auth", actor.AuthClass, "actor_host", actor.Host)
 	c.raise("ssh-log", "SSH certificates are being issued without a store record (their records are in the process log): "+err.Error())
 }

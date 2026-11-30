@@ -774,14 +774,17 @@ var commands = map[string]command{
 			if err := os.WriteFile(name, e.c.KEK.SealBackup(data, info.Seq, info.Time), 0o600); err != nil {
 				return err
 			}
+			// The output is the file's path and nothing else: the installed
+			// backup unit passes all of it to the upload hook as one path.
 			e.printf("%s\n", name)
 			// Each backup is a new file of up to 64 MiB of journal plus the
 			// state; kept forever, they fill the volume the store commits to
-			// (finding #123). The upload hook has its own copy of each.
+			// (finding #123). The upload hook has its own copy of each. What
+			// pruning did goes to the server's log, not to the output.
 			if removed, err := pruneBackups(dir, keep); err != nil {
-				e.printf("could not remove older backups: %v\n", err)
+				e.c.Log.Warn("could not remove older backups", "dir", dir, "err", err)
 			} else if removed > 0 {
-				e.printf("removed %d older backups (keeping the newest %d)\n", removed, keep)
+				e.c.Log.Info("removed older backups", "removed", removed, "kept", keep)
 			}
 			return nil
 		},

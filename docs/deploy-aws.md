@@ -338,7 +338,8 @@ subspace ssh ec2-user@coordinator        # prints a link; approve the login with
 
 from a device whose owner the policy lets log in there, with `require_touch` on that rule: a
 stolen AWS session opens no shell this way, and the coordinator records every certificate it
-issues for such a login. This is a deliberate departure from spec §3d, which says the
+issues for such a login. One touch also covers further `subspace ssh` logins as the same user
+from the same device for 10 minutes after the last one, an hour at most (spec §7). This is a deliberate departure from spec §3d, which says the
 coordinator is never a mesh node; the node hosts nothing else and nothing is routed to it.
 
 Instance Connect with the operator role (as at the top of this section) is the break-glass

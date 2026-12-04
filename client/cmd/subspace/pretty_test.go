@@ -26,7 +26,7 @@ func prettyStatus() daemon.Status {
 	return daemon.Status{
 		Enrolled: true, Up: true, Running: true,
 		FQDN: "mini.core.mesh.example", Tranche: "core", Owner: "alice", MeshIP: "10.96.0.5",
-		Datapath: "userspace", Interface: "utun0", Port: 41820,
+		Datapath: "userspace", Interface: "utun0", Port: 41820, PublicAddr: "203.0.113.64",
 		MapVersion: 42, MapLease: prettyNow.Add(3 * time.Hour),
 		CertExpires: prettyNow.Add(3*24*time.Hour + time.Hour), KeyExpires: prettyNow.Add(176*24*time.Hour + time.Hour),
 		SSHServer:   sshd.Info{State: "running", Port: 41822, Binary: "/usr/sbin/sshd", CertUntil: prettyNow.Add(26*24*time.Hour + time.Hour)},
@@ -34,8 +34,8 @@ func prettyStatus() daemon.Status {
 		DNSFallback: []string{"8.8.8.8:53", "1.1.1.1:5353"},
 		DNSOwn:      []string{"192.0.2.53:53"},
 		Relays: []relaynet.RelayState{
-			{Name: "aws", Priority: 0, Registered: true, UDP: true, RTT: 4 * time.Millisecond},
-			{Name: "cafe24", Priority: 10, Registered: true, UDP: true, RTT: 12 * time.Millisecond},
+			{Name: "aws", Priority: 0, Registered: true, UDP: true, RTT: 4 * time.Millisecond, Mapped: "203.0.113.64:41820"},
+			{Name: "cafe24", Priority: 10, Registered: true, UDP: true, RTT: 12 * time.Millisecond, Mapped: "203.0.113.64:41820"},
 		},
 		NAT: "endpoint-independent", Mapped: []string{"203.0.113.64:41820"},
 		Peers: []daemon.PeerInfo{
@@ -69,6 +69,7 @@ func TestWriteStatus(t *testing.T) {
 
   tranche  core · owner alice
   tunnel   up · userspace on utun0 · port 41820
+  public   203.0.113.64 · seen by coordinator, relay aws, relay cafe24
   map      v42 · lease until 21:00 (3h left)
   cert     until 2026-11-27 (3d left)
   keys     until 2027-05-19 (176d left)
@@ -109,6 +110,7 @@ func TestWriteStatusOtherStates(t *testing.T) {
 
   tranche  core, owner alice
   tunnel   up, userspace on utun0, port 41820
+  public   203.0.113.64, seen by coordinator, relay aws, relay cafe24
   map      v42, lease until 2026-11-24 17:48 (expired 12m ago)
   cert     until 2026-11-27 (3d left)
   keys     until 2026-11-26 (30h left)
@@ -127,6 +129,7 @@ func TestWritePeers(t *testing.T) {
 ○ air.core       10.96.0.4  none     relay                 28h    failed closed   2.9M  512B
 ○ thinkpad.core  10.96.0.2  none     relay                 never  never              0     0
 
+public  203.0.113.64 · seen by coordinator, relay aws, relay cafe24
 relays  ● aws     4ms · priority 0
         ● cafe24  12ms · priority 10
 nat     endpoint-independent · mapped 203.0.113.64:41820
@@ -159,12 +162,16 @@ func TestWritePeersDiffering(t *testing.T) {
 * edge.edge      10.98.0.1  tcp/*,udp/*   relay:aws  203.0.113.144:41820  1m     1m      43K  51K
 - thinkpad.core  10.96.0.2  replies only  none       relay                never  never     0    0
 
+public  203.0.113.64, seen by coordinator
 relays  * aws  TLS only, 4ms, priority 0
         x b    not registered: dial: refused, priority 5
         - c    daily cap reached, resumes 2026-11-25 09:00:00, priority 9
 `)
 
 	st.Peers, st.Relays = nil, nil
+	diff(t, render(func(b *bytes.Buffer) { writePeers(b, st, look{}, prettyNow) }), "no peers\n\npublic  203.0.113.64, seen by coordinator\n")
+	// A tunnel that is down has no peers and is seen nowhere.
+	st.Running = false
 	diff(t, render(func(b *bytes.Buffer) { writePeers(b, st, look{}, prettyNow) }), "no peers\n")
 }
 

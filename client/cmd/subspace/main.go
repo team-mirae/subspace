@@ -281,6 +281,7 @@ func printStatus(st daemon.Status) {
 		fmt.Printf("datapath %s on %s, port %d; map v%d, lease until %s\n", st.Datapath, st.Interface, st.Port, st.MapVersion, st.MapLease.Local().Format(time.DateTime))
 		fmt.Printf("certificate until %s; node keys until %s\n", st.CertExpires.Local().Format(time.DateOnly), st.KeyExpires.Local().Format(time.DateOnly))
 		fmt.Printf("coordinator %s, fingerprint %s\n", st.Server, st.Fingerprint)
+		fmt.Println(publicLine(st))
 		up := 0
 		for _, p := range st.Peers {
 			if !p.LastHandshake.IsZero() && time.Since(p.LastHandshake) < 3*time.Minute {
@@ -350,6 +351,9 @@ func printPeers(st daemon.Status) {
 			ago(p.LastHandshake), pq, p.RxBytes, p.TxBytes)
 	}
 	tw.Flush()
+	if st.Running {
+		fmt.Println(publicLine(st))
+	}
 	for _, r := range st.Relays {
 		state := "registered"
 		switch {

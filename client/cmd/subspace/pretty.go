@@ -197,6 +197,14 @@ func writeStatus(w io.Writer, st daemon.Status, l look, now time.Time) {
 		fmt.Fprintln(w)
 		row("tranche", st.Tranche+sep+l.dim("owner ")+st.Owner)
 		row("tunnel", l.paint(roleOK, "up")+sep+st.Datapath+" on "+st.Interface+sep+l.dim("port ")+fmt.Sprint(st.Port))
+		// Where others see this node, and who says so (public.go).
+		for i, body := range l.public(st) {
+			label := ""
+			if i == 0 {
+				label = "public"
+			}
+			row(label, body)
+		}
 		// The time alone is enough only when the lease ends today.
 		lease := "2006-01-02 15:04"
 		if ly, lm, ld := st.MapLease.Local().Date(); st.MapLease.After(now) {
@@ -392,8 +400,19 @@ func writePeers(w io.Writer, st daemon.Status, l look, now time.Time) {
 	}
 
 	foot := func(label, body string) { fmt.Fprintf(w, "%s%s\n", l.cell(roleDim, label).pad(8, false), body) }
-	if len(st.Relays) > 0 || st.NAT != "" || len(peers) > 0 {
+	if len(st.Relays) > 0 || st.NAT != "" || len(peers) > 0 || st.Running {
 		fmt.Fprintln(w)
+	}
+	// This node has no row in the table: where others see it is said
+	// here, next to its relays and its NAT.
+	if st.Running {
+		for i, body := range l.public(st) {
+			label := ""
+			if i == 0 {
+				label = "public"
+			}
+			foot(label, body)
+		}
 	}
 	nameW := 0
 	for _, r := range st.Relays {

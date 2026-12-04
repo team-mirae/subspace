@@ -4,11 +4,15 @@ package daemon
 
 import (
 	"bytes"
+	"encoding/json"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/team-mirae/subspace/core/api"
 )
 
 // The end of the node's keys is announced from 30 days before, more
@@ -123,5 +127,49 @@ func TestKeyExpiryInStatusAndLog(t *testing.T) {
 	}
 	if in(29 * day); warnings() != 5 {
 		t.Fatalf("near again after being extended: %d warnings in the log, want 5", warnings())
+	}
+}
+
+// The status carries the address the coordinator sees this node at, as the
+// map says it (self.public_addr), in canonical form; a map without one, or
+// with one that can be nobody's view of this node, leaves it out.
+func TestPublicAddrInStatus(t *testing.T) {
+	d, ts := enrolledSession(t)
+	ts.open(d)
+	d.mu.Lock()
+	d.startLocked()
+	d.mu.Unlock()
+	version := uint64(0)
+	with := func(a netip.Addr) string {
+		version++
+		m := testMap(version)
+		m.Self.PublicAddr = a
+		ts.apply(m)
+		return d.Status().PublicAddr
+	}
+	for _, c := range []struct{ in, want string }{
+		{"203.0.113.7", "203.0.113.7"},
+		{"2001:db8::7", "2001:db8::7"},
+		{"::ffff:203.0.113.7", "203.0.113.7"},
+		{"192.168.1.20", "192.168.1.20"}, // a coordinator on the LAN: the CLI says what it is
+		{"fe80::1%\x1b[2J", ""},          // a zone is free text
+		{"::ffff:203.0.113.7%\x1b[2J", ""},
+		{"0.0.0.0", ""}, {"::", ""}, {"224.0.0.1", ""}, {"ff02::1", ""},
+	} {
+		if got := with(netip.MustParseAddr(c.in)); got != c.want {
+			t.Errorf("self.public_addr %q: status has %q, want %q", c.in, got, c.want)
+		}
+	}
+	if got := with(netip.Addr{}); got != "" {
+		t.Errorf("a map with no public_addr: status has %q", got)
+	}
+	// As the coordinator sends it: the map's JSON, with a zone that would
+	// act on a terminal.
+	var m api.NetMap
+	if err := json.Unmarshal([]byte(`{"self":{"public_addr":"fe80::1%\u001b]0;owned\u0007"}}`), &m); err != nil {
+		t.Fatalf("the map's decoder refuses a zoned address (then so much the better; adjust this test): %v", err)
+	}
+	if got := with(m.Self.PublicAddr); got != "" {
+		t.Errorf("a zoned public_addr from the map's JSON: status has %q", got)
 	}
 }

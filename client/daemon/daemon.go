@@ -1236,6 +1236,10 @@ type Status struct {
 	// started while this is set.
 	GuardError string    `json:"guard_error,omitempty"`
 	SSHServer  sshd.Info `json:"ssh_server"`
+	// PublicAddr is the address the coordinator sees this node's syncs come
+	// from (the map's self.public_addr): the coordinator's claim, shown and
+	// nothing else. Empty until a map says one.
+	PublicAddr string `json:"public_addr,omitempty"`
 	// Relays, this node's public mapping(s) as relays see them, and the NAT
 	// type from comparing two relays (userspace datapath only).
 	Relays     []relaynet.RelayState `json:"relays,omitempty"`
@@ -1360,6 +1364,12 @@ func (st *Status) peersLocked(s *session, stats map[wireguard.PublicKey]datapath
 		st.Node, st.Tranche, st.Owner, st.MeshIP = m.Self.Name, m.Self.Tranche, m.Self.Owner, m.Self.MeshIP4.String()
 		if m.Self.MeshIP6.IsValid() {
 			st.MeshIP6 = m.Self.MeshIP6.String()
+		}
+		// The address as parsed, never the map's text. One with a zone is
+		// not an address the coordinator can have seen, and a zone is free
+		// text: left out.
+		if a := m.Self.PublicAddr.Unmap(); a.IsValid() && m.Self.PublicAddr.Zone() == "" && !a.IsUnspecified() && !a.IsMulticast() {
+			st.PublicAddr = a.String()
 		}
 		st.MapVersion, st.MapLease, st.Quarantined, st.KeyExpires = m.Version, m.LeaseExpires, m.Quarantined, m.Self.KeyExpiresAt
 		_, st.KeyWarning = keyExpiry(m.Self.Name, m.Self.KeyExpiresAt, now)

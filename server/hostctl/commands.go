@@ -620,6 +620,11 @@ var commands = map[string]command{
 			if _, err := fmt.Sscan(portStr, &port); !ok || err != nil || port < 1 || port > 65535 {
 				return errors.New("-to must be NODE:PORT")
 			}
+			// zeropoint proxies HTTP; a route to SSH would make the gate an
+			// SSH client of the target, which it must never be (spec §3e).
+			if port == 22 {
+				return errors.New("a route can't target port 22: routes carry HTTP, not SSH")
+			}
 			return e.update("route.add", func(tx *store.Tx) error {
 				target, err := nodeByName(tx, node)
 				if err != nil {

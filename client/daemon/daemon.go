@@ -372,6 +372,13 @@ type session struct {
 	// (the mesh address is not shielded; reconcileSSH). Empty: it is not
 	// being refused.
 	sshRefused string
+	// sysSSH keeps the system sshd that `subspace ssh setup-host`
+	// configured bound to this node's current name and tranche CA (nil:
+	// not here). After it failed, sysSSHRetry is when it is tried again,
+	// and sysSSHSaid what was last logged.
+	sysSSH      *sshd.SystemSync
+	sysSSHRetry time.Time
+	sysSSHSaid  string
 	// keyWarned: how close to their end the node's keys were when that was
 	// last logged (keyExpiry's level): each step is logged once.
 	keyWarned int
@@ -937,11 +944,53 @@ func (s *session) reconcileSSH(ctx context.Context) {
 		}
 	}
 	s.sshRefused = unguarded
+	var fqdn string
+	var meshAddr netip.Addr
+	if m != nil {
+		fqdn, meshAddr = m.Self.FQDN, m.Self.MeshIP4
+	}
 	s.mu.Unlock()
 	before := s.ssh.Port()
 	s.ssh.Reconcile(ctx, w)
 	if s.ssh.Port() != before {
 		poke(s.resync)
+	}
+	if fqdn != "" {
+		s.syncSystemSSH(ctx, fqdn, meshAddr)
+	}
+}
+
+// sysSSHRetryAfter is how long after a failure the system sshd's refresh
+// is tried again (it is disabled meanwhile).
+const sysSSHRetryAfter = 10 * time.Minute
+
+// syncSystemSSH brings the system sshd setup-host configured in line with
+// the node's name in the map (sshd.SystemSync): after a rename or a move
+// to another tranche it would go on accepting certificates for the old
+// name from the old tranche's CA, which another node can now hold.
+func (s *session) syncSystemSSH(ctx context.Context, fqdn string, addr netip.Addr) {
+	if s.sysSSH == nil || time.Now().Before(s.sysSSHRetry) {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	res, err := s.sysSSH.Sync(cctx, fqdn, addr)
+	cancel()
+	switch {
+	case err != nil:
+		s.sysSSHRetry = time.Now().Add(sysSSHRetryAfter)
+		if said := err.Error(); said != s.sysSSHSaid {
+			s.sysSSHSaid = said
+			msg := "system sshd (subspace ssh setup-host): could not check it against this node's current name; re-run sudo subspace ssh setup-host"
+			if res == sshd.SystemDisabled {
+				msg = "system sshd (subspace ssh setup-host): could not bind it to this node's current name, so it trusts no subspace user CA now; re-run sudo subspace ssh setup-host"
+			}
+			s.d.log.Error(msg, "fqdn", fqdn, "err", said)
+		}
+	case res == sshd.SystemRefreshed:
+		s.sysSSHRetry, s.sysSSHSaid = time.Time{}, ""
+		s.d.log.Warn("system sshd (subspace ssh setup-host): this node's name or tranche changed; host certificate, user CA and principals now follow it", "fqdn", fqdn)
+	default:
+		s.sysSSHRetry, s.sysSSHSaid = time.Time{}, ""
 	}
 }
 

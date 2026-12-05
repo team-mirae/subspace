@@ -104,6 +104,17 @@ func TestNodeRestrict(t *testing.T) {
 	}
 }
 
+// A route carries HTTP for zeropoint and is never a way to a target's SSH
+// (round-6 #184): port 22 is refused, other ports still work.
+func TestRouteRefusesSSHPort(t *testing.T) {
+	c := meshWorld(t)
+	mustRefuse(t, c, "port 22", "route add", "shell", "-to", "web:22", "-access", "public", "-paths", "/")
+	if r := routeRow(t, c, "shell"); r.ID != "" {
+		t.Fatalf("route to port 22 stored: %+v", r)
+	}
+	mustRun(t, c, "route add", "app", "-to", "web:2222", "-access", "public", "-paths", "/")
+}
+
 // Finding #74: route rules zeropoint can't read are refused when the route
 // is written, not weakened when it is served; the cross-origin and compress
 // switches; route edit.

@@ -41,7 +41,10 @@ StateDirectory=subspace
 StateDirectoryMode=0700
 # /etc/resolv.conf: the direct DNS method (hosts without systemd-resolved);
 # "-" because it may not exist.
-ReadWritePaths=/run /var/run -/etc/resolv.conf
+# /etc/ssh: the system sshd's drop-in, user CA and host certificate that
+# subspace ssh setup-host wrote, kept bound to the node's current name and
+# tranche (or emptied when they can't be).
+ReadWritePaths=/run /var/run -/etc/resolv.conf -/etc/ssh
 
 [Install]
 WantedBy=multi-user.target

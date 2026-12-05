@@ -359,6 +359,12 @@ func (s *Snapshot) Grants(src, dst *model.Node) PortSet {
 
 // Check evaluates one connection and explains the result.
 func (s *Snapshot) Check(src, dst *model.Node, proto string, port uint16) Decision {
+	return s.check(src, dst, proto, port, true)
+}
+
+// check is Check; with withRoutes false, gate routes don't count. SSH uses
+// that: a route lets zeropoint proxy HTTP to its target and nothing more.
+func (s *Snapshot) check(src, dst *model.Node, proto string, port uint16, withRoutes bool) Decision {
 	if src.ID == dst.ID {
 		return Decision{Step: "inactive", Reason: "source and destination are the same node"}
 	}
@@ -373,6 +379,9 @@ func (s *Snapshot) Check(src, dst *model.Node, proto string, port uint16) Decisi
 		}
 	}
 	pin, route := s.exceptions(src, dst)
+	if !withRoutes {
+		route = PortSet{}
+	}
 	open, why := s.ceilingOpen(src, dst)
 	if !open {
 		if pin.Contains(proto, port) {
@@ -411,8 +420,16 @@ func (s *Snapshot) SSHPrincipals(src, dst *model.Node) ([]string, bool, error) {
 }
 
 // SSHAccess is SSHPrincipals with the forwarding grants.
+//
+// A node in a gate tranche gets nothing, and routes don't count: a
+// compromised zeropoint is an HTTP client on its routed ports and no more
+// (spec §3e), never the holder of a user certificate from another
+// tranche's CA, even where a route reaches tcp/22.
 func (s *Snapshot) SSHAccess(src, dst *model.Node) (SSHGrant, error) {
-	if d := s.Check(src, dst, "tcp", 22); !d.Allow {
+	if s.Tranches[src.TrancheID].Gate {
+		return SSHGrant{}, fmt.Errorf("node %q is in a gate tranche; gate nodes get no SSH access", src.Name)
+	}
+	if d := s.check(src, dst, "tcp", 22, false); !d.Allow {
 		return SSHGrant{}, errors.New(d.Reason)
 	}
 	var g SSHGrant

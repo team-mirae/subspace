@@ -230,6 +230,13 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return errors.New("node not found")
 		}
+		// A gate node (zeropoint) is an HTTP client on its routed ports and
+		// nothing more (spec §3e): no user certificate from any tranche's
+		// CA, whatever its routes or its owner's rules. SSHAccess refuses
+		// it too; this keeps the refusal ahead of every other check.
+		if snap.Tranches[src.TrancheID].Gate {
+			return errors.New("gate nodes get no SSH certificates")
+		}
 		// One answer for "no such node" and for a node this caller isn't
 		// shown in its map (no grant in either direction): the reason a
 		// connection is refused names the target's tranche, level and

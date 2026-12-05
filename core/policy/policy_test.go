@@ -233,6 +233,39 @@ func TestSSHPrincipals(t *testing.T) {
 	}
 }
 
+// A route is an HTTP path for zeropoint, never SSH: even with a route on
+// tcp/22 and a rule granting the gate node's owner ssh_as everywhere, a
+// gate node gets no principals on the target (round-6 #184).
+func TestGateRouteGrantsNoSSH(t *testing.T) {
+	s, n := world()
+	s.Policy.Rules = append(s.Policy.Rules, Rule{From: "user:svc", To: "*", Ports: []model.PortRange{tcp(22)}, SSHAs: []string{"root"}})
+	for _, rt := range []model.Route{
+		{ID: "r", GateNodeID: "zp", TargetNodeID: "vps", TargetPort: 22, Status: model.RouteActive, ReviewAt: now.Add(time.Hour)},
+		{ID: "r", GateTrancheID: "gate", TargetNodeID: "vps", TargetPort: 22, Status: model.RouteActive, ReviewAt: now.Add(time.Hour)},
+	} {
+		s.Routes = []model.Route{rt}
+		if !s.Check(n["zp"], n["vps"], "tcp", 22).Allow {
+			t.Fatal("the route itself should still open tcp/22 for proxying")
+		}
+		if g, err := s.SSHAccess(n["zp"], n["vps"]); err == nil || len(g.Principals) != 0 {
+			t.Fatalf("gate node got SSH access through a route: %+v", g)
+		}
+		if d := s.check(n["zp"], n["vps"], "tcp", 22, false); d.Allow || d.Step != "ceiling" {
+			t.Fatalf("route counted with routes left out: %+v", d)
+		}
+	}
+	// A gate node gets nothing even where policy would otherwise allow it.
+	s.Routes = nil
+	if _, err := s.SSHAccess(n["zp"], n["zp2"]); err == nil {
+		t.Fatal("gate node got SSH access")
+	}
+	s.Policy.Rules = append(s.Policy.Rules, Rule{From: "user:alice", To: "self", Ports: []model.PortRange{tcp(22)}, SSHAs: []string{"root"}})
+	// Other nodes still may.
+	if g, err := s.SSHAccess(n["mac"], n["vps"]); err != nil || len(g.Principals) == 0 {
+		t.Fatalf("ordinary SSH refused: %+v %v", g, err)
+	}
+}
+
 func TestPortSet(t *testing.T) {
 	var a PortSet
 	a.Add(tcp(10), tcp(11), model.PortRange{Proto: "tcp", From: 5, To: 9}, model.PortRange{Proto: "udp", From: 53, To: 53})

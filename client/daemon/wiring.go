@@ -199,6 +199,7 @@ func (d *Daemon) newSession() (*session, error) {
 	// own unit, outside this service's sandbox.
 	underSystemd := runtime.GOOS == "linux" && os.Getenv("INVOCATION_ID") != ""
 	s.ssh = &sshd.Manager{Dir: filepath.Join(d.cfg.StateDir, "sshd"), Log: d.log, Systemd: underSystemd, HostCert: s.hostCert}
+	s.sysSSH = &sshd.SystemSync{DropIn: sshd.SystemDropIn, HostCert: s.hostCert}
 	m, err := pq.New(static, netip.AddrPortFrom(netip.IPv6Unspecified(), dp.Port()+1), s.installPSK, d.log)
 	if err != nil {
 		return fail(fmt.Errorf("PQ exchange port: %w", err))

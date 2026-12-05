@@ -11,10 +11,10 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
-	"os/exec"
 	"os/signal"
 	"os/user"
 	"path/filepath"
@@ -261,8 +261,10 @@ func cmdServe(args []string) error {
 	dev := fs.String("dev", "", "development mode: plain HTTP on this loopback address (e.g. 127.0.0.1:8080), RP ID localhost")
 	meshOnly := fs.Bool("node-api-mesh-only", false, "refuse node and relay API requests that don't use the mesh TLS name (turn on once every node and relay pins the mesh root)")
 	withholdOld := fs.Bool("withhold-from-old-clients", false, "tell clients older than v0.5.8 no more of the peers they may only answer than newer ones are told: keys and mesh addresses (turn on once every node runs v0.5.8 or later; an older node can be without a tunnel for minutes after it starts)")
-	maxConns := fs.Int("max-conns", 1024, "connections served at once, per listener")
-	maxConnsPerClient := fs.Int("max-conns-per-client", 64, "connections served at once from one client address (IPv4 address or IPv6 /64; a /56 gets twice as many, a /48 or an IPv4 /24 four times); every node behind one address needs one")
+	maxConns := fs.Int("max-conns", 1024, "connections with a node certificate served at once, per listener (anonymous connections can't take these)")
+	maxConnsPerClient := fs.Int("max-conns-per-client", 64, "connections with a node certificate served at once from one client address (IPv4 address or IPv6 /64; a /56 gets twice as many, a /48 or an IPv4 /24 four times); every node behind one address needs one")
+	maxAnon := fs.Int("max-anon-conns", 1024, "connections without a node certificate (browsers, enrollment) served at once, per listener; when full, the longest-idle one makes room")
+	maxAnonPerClient := fs.Int("max-anon-conns-per-client", 8, "connections without a node certificate served at once from one client address (scaled for wider prefixes as -max-conns-per-client)")
 	fs.Parse(args)
 
 	// Before anything is opened: the server does not start on a KEK or a
@@ -352,10 +354,13 @@ func cmdServe(args []string) error {
 	if *dev != "" {
 		listen443 = *dev
 	}
-	ln, err := listenPublic(ctx, listen443, *maxConnsPerClient, *maxConns, log)
+	lim := connLimits{nodeTotal: *maxConns, nodePerClient: *maxConnsPerClient, anonTotal: *maxAnon, anonPerClient: *maxAnonPerClient}.limits()
+	pools, err := listenPublic(ctx, listen443, lim, log)
 	if err != nil {
 		return err
 	}
+	srv.ConnState = pools.ConnState
+	var ln net.Listener = pools
 	var plain *http.Server
 	if *dev == "" {
 		// The node API is served under two certificates, chosen by SNI: the
@@ -408,10 +413,11 @@ func cmdServe(args []string) error {
 					http.Redirect(w, r, "https://"+c.Deploy.ControlHost+r.URL.RequestURI(), http.StatusMovedPermanently)
 				})
 				plain = redirectServer(mux, log)
-				ln80, err := listenPublic(ctx, *httpListen, *maxConnsPerClient, *maxConns, log)
+				ln80, err := listenPublic(ctx, *httpListen, lim, log)
 				if err != nil {
 					return err
 				}
+				plain.ConnState = ln80.ConnState
 				go func() {
 					if err := plain.Serve(ln80); err != nil && !errors.Is(err, http.ErrServerClosed) {
 						log.Error("http listener", "err", err)
@@ -438,23 +444,6 @@ func cmdServe(args []string) error {
 	case err := <-errc:
 		return err
 	}
-}
-
-// checkHostFiles refuses a .env or a KEK file whose owner or mode lets
-// someone other than root or the service user change (or, for the KEK,
-// read) it. See hostenv.CheckFile and Env.CheckKEKFile.
-func checkHostFiles(envPath string) error {
-	if err := hostenv.CheckFile(envPath); err != nil {
-		return fmt.Errorf("refusing to start: %w", err)
-	}
-	env, err := hostenv.Load(envPath)
-	if err != nil {
-		return err
-	}
-	if err := env.CheckKEKFile(); err != nil {
-		return fmt.Errorf("refusing to start: KEK file: %w", err)
-	}
-	return nil
 }
 
 // cmdHost runs a host command through the running server's control socket,
@@ -495,6 +484,14 @@ func cmdHost(argv []string) error {
 	req := hostctl.Request{Cmd: name, Args: args, Caller: caller()}
 	resp, err := hostctl.Call(filepath.Join(data, socketName), req)
 	if errors.Is(err, hostctl.ErrNoServer) {
+		// Run by root (sudo hyperspace ...): continue as the store's owner,
+		// as the server would have.
+		if err := asStoreOwner(data); err != nil {
+			return err
+		}
+		if err := checkHostFiles(envPath); err != nil {
+			return err
+		}
 		c, s, _, _, err := open(data, envPath)
 		if err != nil {
 			return err
@@ -566,106 +563,5 @@ func cmdRestore(args []string) error {
 		"one that stays away longer must be deleted and enrolled again.\n"+
 		"What was changed after the backup (enrollments, deletions, demotions, quarantines, policy, routes) is gone: redo it.\n"+
 		"Start the server: systemctl start hyperspace\n", *data, seq, root.Subject.CommonName)
-	return nil
-}
-
-const unitText = `[Unit]
-Description=hyperspace (subspace coordinator)
-# Started after the clock is synchronized (where a unit such as
-# chrony-wait.service orders itself before time-sync.target): the server
-# judges sessions, certificates and leases by it, and checks it at start.
-After=network-online.target time-sync.target
-Wants=network-online.target time-sync.target
-
-[Service]
-User=hyperspace
-Group=hyperspace
-ExecStart=/usr/local/bin/hyperspace serve -data /var/lib/hyperspace -env /etc/hyperspace/.env
-Restart=always
-RestartSec=2
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-NoNewPrivileges=true
-LimitCORE=0
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-ReadWritePaths=/var/lib/hyperspace
-ReadOnlyPaths=/etc/hyperspace
-
-[Install]
-WantedBy=multi-user.target
-`
-
-const backupServiceText = `[Unit]
-Description=hyperspace encrypted backup (upload is configured in /etc/hyperspace/backup-upload)
-
-[Service]
-Type=oneshot
-User=hyperspace
-ExecStart=/bin/sh -c 'f=$(/usr/local/bin/hyperspace backup -data /var/lib/hyperspace -env /etc/hyperspace/.env) && echo "backup: $f" && if [ -x /etc/hyperspace/backup-upload ]; then /etc/hyperspace/backup-upload "$f"; fi'
-`
-
-const backupTimerText = `[Unit]
-Description=daily hyperspace backup
-
-[Timer]
-OnCalendar=daily
-RandomizedDelaySec=1h
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-`
-
-func cmdInstall(args []string) error {
-	if os.Geteuid() != 0 {
-		return errors.New("install needs root")
-	}
-	self, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	if self != "/usr/local/bin/hyperspace" {
-		b, err := os.ReadFile(self)
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile("/usr/local/bin/hyperspace.new", b, 0o755); err != nil {
-			return err
-		}
-		if err := os.Rename("/usr/local/bin/hyperspace.new", "/usr/local/bin/hyperspace"); err != nil {
-			return err
-		}
-	}
-	steps := [][]string{
-		{"sh", "-c", "id hyperspace >/dev/null 2>&1 || useradd --system --home-dir /var/lib/hyperspace --shell /sbin/nologin hyperspace"},
-		{"install", "-d", "-o", "hyperspace", "-g", "hyperspace", "-m", "0700", "/var/lib/hyperspace"},
-		{"install", "-d", "-o", "root", "-g", "hyperspace", "-m", "0750", "/etc/hyperspace"},
-	}
-	for _, st := range steps {
-		if out, err := exec.Command(st[0], st[1:]...).CombinedOutput(); err != nil {
-			return fmt.Errorf("%v: %v: %s", st, err, out)
-		}
-	}
-	for path, text := range map[string]string{
-		"/etc/systemd/system/hyperspace.service":        unitText,
-		"/etc/systemd/system/hyperspace-backup.service": backupServiceText,
-		"/etc/systemd/system/hyperspace-backup.timer":   backupTimerText,
-	} {
-		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
-			return err
-		}
-	}
-	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
-		return fmt.Errorf("daemon-reload: %s", out)
-	}
-	fmt.Print(`Installed /usr/local/bin/hyperspace, the hyperspace user, hyperspace.service and a daily backup timer.
-
-Next:
-  hyperspace init -chown hyperspace -data /var/lib/hyperspace -env /etc/hyperspace/.env -admin <you> -mesh-cidr <cidr>
-  systemctl enable --now hyperspace hyperspace-backup.timer
-See docs/deploy-aws.md for the full runbook (KEK escrow, backups to S3, DNS).
-`)
 	return nil
 }

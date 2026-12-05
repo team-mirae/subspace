@@ -3,7 +3,7 @@
 // Package ratelimit bounds what one client can ask of the coordinator: an
 // in-memory token bucket per key (a node id, a user id or a client
 // address) with a bounded number of keys, the same per address prefix
-// (Tiered), connection caps for a listener (LimitListener) and a deadline
+// (Tiered), connection pools for a listener (NewListener) and a deadline
 // for a request body (ReadBody).
 package ratelimit
 

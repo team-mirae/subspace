@@ -219,7 +219,7 @@ func cmdSSHSetupHost(args []string) error {
 	if err := os.WriteFile(certFile, []byte(r.SSHHost.Certificate+"\n"), 0o644); err != nil {
 		return err
 	}
-	caFile := "/etc/ssh/subspace_user_ca.pub"
+	caFile := sshd.SystemCAFile
 	if err := os.WriteFile(caFile, []byte(r.SSHHost.UserCA+"\n"), 0o644); err != nil {
 		return err
 	}
@@ -229,15 +229,19 @@ func cmdSSHSetupHost(args []string) error {
 	if !sshd.ValidFQDN(fqdn) {
 		return fmt.Errorf("coordinator returned a bad host name %q", fqdn)
 	}
+	// The daemon keeps this drop-in bound to the node's current name and
+	// tranche CA (sshd.SystemSync), so it is written in the form that
+	// reads back: sshd.SystemDropInContent.
 	want := sshd.SystemDirectives(certFile, caFile, fqdn)
-	conf := "# Managed by subspace (subspace ssh setup-host)\n" + strings.Join(want, "\n") + "\n"
 	st, serr := call(*socket, daemon.Request{Cmd: "status"})
+	listen := ""
 	if *meshOnly {
 		if serr != nil || st.MeshIP == "" {
 			return errors.New("--mesh-only needs the tunnel up")
 		}
-		conf += "ListenAddress " + st.MeshIP + "\n"
+		listen = st.MeshIP
 	}
+	conf := sshd.SystemDropInContent(certFile, caFile, fqdn, listen)
 	// The system's sshd, by its path: this runs as root, and PATH may be
 	// the calling user's.
 	sshdBin, err := sshd.Find()

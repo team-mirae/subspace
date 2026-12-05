@@ -154,7 +154,8 @@ Everything here is optional and negotiated: a v0.5.8 relay still serves v0.5.7 n
 ### Tickets, serves and registration (findings #38, #103, #50)
 - The coordinator sends each relay its `serves` (tranche ids) and each node a ticket bundle per relay in `relay_tickets` (by relay name), whose `relay` field is that relay's node id and whose destinations are only peers in tranches the relay serves. The legacy `tickets` bundle is still sent.
 - The relay refuses a bundle whose `relay` is set and isn't its own node id. With a non-empty serves list it refuses, and drops, nodes whose certificate tranche id isn't listed.
-- A node offers a relay for a peer only if the relay's `serves` (tranche names, in the map) is empty or holds the peer's tranche, and the bundle it registered there names the peer.
+- A node offers a relay for a peer only if the relay's `serves` (tranche names, in the map) is empty or holds the peer's tranche, and the bundle it registered there names the peer. The map's `serves` lists only tranches the node sees (its own and its named peers'); the relay's own configuration has the full list.
+- No node's report may name a relay path (`fd73:7562:7370::/48`) as its endpoint: the coordinator drops such addresses.
 - A registration is kept while a new bundle has the same source, relay and destination set and less than half of the registered bundle's lifetime has passed; the newer bundle is registered at that midpoint or 30 s before expiry. Until v0.5.7 every map meant a new TLS registration with every relay.
 - The relay configuration's version is a digest of its content (compare for equality only). Its denylist includes the keys of deleted nodes for 24 hours.
 

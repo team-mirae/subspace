@@ -146,7 +146,7 @@ func show(w io.Writer, dir string) error {
 			return err
 		}
 	}
-	fmt.Fprintf(w, "release %s (manifest of %s, %d bytes), SHA-256 of each client:\n", m.Version, m.Created.Format(time.RFC3339), len(b))
+	fmt.Fprintf(w, "release %s (manifest of %s, sequence %d, current until %s, %d bytes), SHA-256 of each client:\n", m.Version, m.Created.Format(time.RFC3339), m.Sequence, m.Expires.Format(time.DateOnly), len(b))
 	for _, f := range m.Files {
 		fmt.Fprintf(w, "  %-16s %s  %9d bytes\n", f.OS+"-"+f.Arch, f.SHA256, f.Size)
 	}
@@ -157,7 +157,10 @@ func manifest(version, dir string) error {
 	if _, err := release.ParseVersion(version); err != nil {
 		return err
 	}
-	m := release.Manifest{Version: version, Created: time.Now().UTC().Truncate(time.Second)}
+	// Sequence: the signing time, which grows with every manifest; Expires:
+	// when nodes start warning that nothing newer has been offered.
+	now := time.Now().UTC().Truncate(time.Second)
+	m := release.Manifest{Version: version, Created: now, Expires: now.Add(release.DefaultManifestLife), Sequence: uint64(now.Unix())}
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return err

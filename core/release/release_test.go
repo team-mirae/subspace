@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -94,6 +95,56 @@ func TestVerify(t *testing.T) {
 	}
 	if _, err := Verify(s.sign(t, []byte(`{"version":"v1.0.0","files":[{"os":"../x","arch":"a","name":"n","sha256":"`+hex.EncodeToString(make([]byte, 32))+`","size":1}]}`)), s.keys); err == nil {
 		t.Error("path-like platform accepted")
+	}
+}
+
+// A manifest's expiry and sequence are signed with it and checked: an
+// expired one, or one older than a node was offered before, is warned
+// about; an old-format one is accepted with a warning until the cutoff and
+// refused after.
+func TestManifestFreshness(t *testing.T) {
+	s := newSigner(t)
+	created := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	mk := func(expires time.Time, seq uint64) *Manifest {
+		t.Helper()
+		b, _ := json.Marshal(Manifest{Version: "v0.5.11", Created: created, Expires: expires, Sequence: seq,
+			Files: []File{{OS: "linux", Arch: "arm64", Name: "subspace", SHA256: hex.EncodeToString(make([]byte, 32)), Size: 1}}})
+		m, err := Verify(s.sign(t, b), s.keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	m := mk(created.Add(DefaultManifestLife), 100)
+	if m.Sequence != 100 || !m.Expires.Equal(created.Add(DefaultManifestLife)) {
+		t.Fatalf("fields not read: %+v", m)
+	}
+	if w, err := m.Freshness(created.Add(time.Hour), 0); err != nil || len(w) != 0 {
+		t.Fatalf("current manifest: %q %v", w, err)
+	}
+	if w, err := m.Freshness(created.Add(DefaultManifestLife), 0); err != nil || len(w) != 1 || !strings.Contains(w[0], "expired") {
+		t.Fatalf("expired manifest: %q %v", w, err)
+	}
+	if w, _ := m.Freshness(created.Add(time.Hour), 101); len(w) != 1 || !strings.Contains(w[0], "older") {
+		t.Fatalf("lower sequence: %q", w)
+	}
+	if w, _ := m.Freshness(created.Add(time.Hour), 100); len(w) != 0 {
+		t.Fatalf("same sequence: %q", w)
+	}
+
+	legacy := mk(time.Time{}, 0)
+	if w, err := legacy.Freshness(LegacyManifestCutoff.Add(-time.Hour), 0); err != nil || len(w) != 1 {
+		t.Fatalf("old format before the cutoff: %q %v", w, err)
+	}
+	if _, err := legacy.Freshness(LegacyManifestCutoff, 0); err == nil {
+		t.Fatal("old format accepted after the cutoff")
+	}
+
+	// An expiry before creation is malformed.
+	b, _ := json.Marshal(Manifest{Version: "v0.5.11", Created: created, Expires: created.Add(-time.Hour), Sequence: 1,
+		Files: []File{{OS: "linux", Arch: "arm64", Name: "subspace", SHA256: hex.EncodeToString(make([]byte, 32)), Size: 1}}})
+	if _, err := Verify(s.sign(t, b), s.keys); err == nil {
+		t.Fatal("expiry before creation accepted")
 	}
 }
 

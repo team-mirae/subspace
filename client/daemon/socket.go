@@ -121,12 +121,21 @@ func authorize(req Request, privileged, enrolled, gateOnly bool) error {
 // privileged reports whether the peer of c is root or the daemon's own
 // user. Failing to read the credentials counts as unprivileged.
 func (d *Daemon) privileged(c net.Conn) bool {
+	uid := d.callerUID(c)
+	return uid >= 0 && (uid == 0 || uid == os.Geteuid())
+}
+
+// callerUID is the uid of c's peer, or -1 when it can't be read.
+func (d *Daemon) callerUID(c net.Conn) int {
 	f := d.peerUID
 	if f == nil {
 		f = peerUID
 	}
 	uid, err := f(c)
-	return err == nil && uid >= 0 && (uid == 0 || uid == os.Geteuid())
+	if err != nil || uid < 0 {
+		return -1
+	}
+	return uid
 }
 
 func (d *Daemon) enrolled() bool {
@@ -196,7 +205,8 @@ func (d *Daemon) leave(kind int) {
 
 func (d *Daemon) serveConn(c net.Conn, gateOnly bool) {
 	defer c.Close()
-	privileged := d.privileged(c)
+	uid := d.callerUID(c)
+	privileged := uid >= 0 && (uid == 0 || uid == os.Geteuid())
 	kind := callerGroup
 	switch {
 	case gateOnly:
@@ -229,7 +239,7 @@ func (d *Daemon) serveConn(c net.Conn, gateOnly bool) {
 		case req.Cmd == "gate" && req.KnownVersion != 0:
 			c.SetDeadline(time.Now().Add(gateCallWait)) // it may be held for a change
 		}
-		resp = d.handle(req)
+		resp = d.handleFrom(req, uid)
 	}
 	if !privileged {
 		resp.Status.Enroll = resp.Status.Enroll.withoutCode()
@@ -249,8 +259,12 @@ func (e *EnrollInfo) withoutCode() *EnrollInfo {
 	return &EnrollInfo{ExpiresAt: e.ExpiresAt, Fingerprint: e.Fingerprint}
 }
 
-// handle runs an authorized request.
-func (d *Daemon) handle(req Request) Response {
+// handle runs an authorized request from an unknown local caller.
+func (d *Daemon) handle(req Request) Response { return d.handleFrom(req, -1) }
+
+// handleFrom runs an authorized request from the local user uid (-1:
+// unknown).
+func (d *Daemon) handleFrom(req Request, uid int) Response {
 	var resp Response
 	var err error
 	switch req.Cmd {
@@ -275,7 +289,7 @@ func (d *Daemon) handle(req Request) Response {
 		if req.SSH == nil {
 			err = errors.New("missing request")
 		} else {
-			resp.SSH, err = d.SSHCert(*req.SSH)
+			resp.SSH, err = d.SSHCertFor(uid, *req.SSH)
 		}
 	case "gate":
 		resp.Gate, resp.Unchanged, err = d.GateConfig(req.KnownVersion)

@@ -587,6 +587,76 @@ Resources:
               # checked. MultiFactorAuthPresent above is required either way.
               NumericLessThanIfExists: { "aws:MultiFactorAuthAge": !Ref ReleaseMfaMaxAge }
 
+  OperatorIamGuard:
+    Type: AWS::IAM::ManagedPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          The three roles above trust OperatorPrincipalArn with any MFA, and IAM has no
+          condition for which MFA device. A user may add MFA devices to itself without MFA,
+          so whoever holds that identity's everyday session (an aws login cache, access keys)
+          could enrol a TOTP device of their own and assume all three roles. Attached to that
+          identity, this policy refuses MFA-device and IAM changes to any session without
+          MFA, its own detachment included. The stack can't attach it: the identity may be a
+          user or a role, outside this stack (docs/deploy-aws.md, section 1).
+        must:
+          - Stay attached to OperatorPrincipalArn (the OperatorIamGuardArn output).
+          - Deny only; never add an Allow here.
+    Properties:
+      Description: hyperspace - no MFA-device, IAM user, role or policy changes without MFA (attach to the operator's everyday identity)
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: NoMfaDeviceChangesWithoutMfa
+            Effect: Deny
+            Action:
+              - iam:CreateVirtualMFADevice
+              - iam:EnableMFADevice
+              - iam:ResyncMFADevice
+              - iam:DeactivateMFADevice
+              - iam:DeleteVirtualMFADevice
+            Resource: "*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoIamChangesWithoutMfa
+            Effect: Deny
+            Action:
+              - iam:Attach*Policy
+              - iam:Detach*Policy
+              - iam:Put*Policy
+              - iam:Delete*Policy
+              - iam:CreatePolicy*
+              - iam:DeletePolicyVersion
+              - iam:SetDefaultPolicyVersion
+              - iam:UpdateAssumeRolePolicy
+              - iam:Put*PermissionsBoundary
+              - iam:Delete*PermissionsBoundary
+              - iam:CreateRole
+              - iam:DeleteRole
+              - iam:UpdateRole
+              - iam:UpdateRoleDescription
+              - iam:CreateUser
+              - iam:DeleteUser
+              - iam:UpdateUser
+              - iam:CreateGroup
+              - iam:DeleteGroup
+              - iam:UpdateGroup
+              - iam:AddUserToGroup
+              - iam:RemoveUserFromGroup
+              - iam:CreateAccessKey
+              - iam:UpdateAccessKey
+              - iam:CreateLoginProfile
+              - iam:UpdateLoginProfile
+              - iam:DeleteLoginProfile
+              - iam:AddRoleToInstanceProfile
+              - iam:RemoveRoleFromInstanceProfile
+              - iam:CreateServiceLinkedRole
+              - iam:UploadSSHPublicKey
+              - iam:CreateServiceSpecificCredential
+            Resource: "*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+
   # ---------------------------------------------------------------- audit and alerts
   TrailBucket:
     Type: AWS::S3::Bucket
@@ -1317,8 +1387,9 @@ Resources:
       com.aws.cloudformation.Context:
         why: >-
           IAM is a global service: its CloudTrail events reach EventBridge only in us-east-1.
-          In other regions this rule never fires; deploy a copy of it in us-east-1. Changes
-          to the release, operator, restore and instance roles are only seen there.
+          In other regions this rule never fires; deploy deploy/aws/iam-alerts.yaml in
+          us-east-1 (docs/deploy-aws.md, section 1). Changes to the release, operator,
+          restore and instance roles, and new MFA devices, are only seen there.
     Properties:
       Description: hyperspace - an IAM change happened in this account
       State: ENABLED
@@ -1409,6 +1480,9 @@ Outputs:
   ReleaseRoleArn:
     Description: Assume (with MFA) to sign a client release (scripts/publish.sh).
     Value: !GetAtt ReleaseRole.Arn
+  OperatorIamGuardArn:
+    Description: Attach to OperatorPrincipalArn (docs/deploy-aws.md, section 1) so that its sessions without MFA can't add MFA devices or change IAM.
+    Value: !Ref OperatorIamGuard
   ReleaseKeyEd25519Arn:
     Description: Release signing key, Ed25519 half (scripts/publish.sh).
     Value: !GetAtt ReleaseKeyEd25519.Arn

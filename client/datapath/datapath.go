@@ -29,6 +29,10 @@ type Peer struct {
 	AllowedIPs []netip.Prefix
 	// Keepalive keeps NAT mappings open (0 = off).
 	Keepalive time.Duration
+	// Candidates are the addresses the map says the peer may send from.
+	// The userspace datapath keeps their handshake initiations apart from
+	// strangers' under load; the kernel datapath ignores them.
+	Candidates []netip.AddrPort
 }
 
 // Stats is a peer's live state.

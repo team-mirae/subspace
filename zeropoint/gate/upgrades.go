@@ -3,6 +3,7 @@
 package gate
 
 import (
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -21,6 +22,32 @@ import (
 type upgrades struct {
 	mu   sync.Mutex
 	open map[*exchange]struct{}
+	// bySite counts the upgrade requests being served (from before the
+	// upstream answers until the connection ends), by site.
+	bySite map[netip.Addr]int
+}
+
+// reserve counts an upgrade request from site in, unless the site has max
+// being served already.
+func (u *upgrades) reserve(site netip.Addr, max int) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.bySite[site] >= max {
+		return false
+	}
+	if u.bySite == nil {
+		u.bySite = map[netip.Addr]int{}
+	}
+	u.bySite[site]++
+	return true
+}
+
+func (u *upgrades) unreserve(site netip.Addr) {
+	u.mu.Lock()
+	if u.bySite[site]--; u.bySite[site] <= 0 {
+		delete(u.bySite, site)
+	}
+	u.mu.Unlock()
 }
 
 // add registers an upgraded connection and starts its session's clock.

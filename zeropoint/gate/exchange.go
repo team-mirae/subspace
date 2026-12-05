@@ -34,6 +34,24 @@ const (
 	WriteIdle = 60 * time.Second
 )
 
+// Nor may it crawl. A client that reads a large response, or sends a large
+// body, a few bytes just before each deadline would hold its connection
+// for as long as it likes at almost no cost, and enough such connections
+// fill the listener (round-6 #180). So the time the gate spends waiting on
+// a client, in the writes of one response or the reads of one body, may
+// not exceed ProgressGrace plus one second for every MinRate bytes moved
+// so far. Time spent waiting on the upstream (a long poll, a quiet stream)
+// is not counted, and a phone that stalls for a while and then carries on
+// has earned the stall with what it moved before.
+const (
+	// MinRate is the slowest average a transfer may keep up, in bytes a
+	// second of waiting on the client.
+	MinRate = 2048
+	// ProgressGrace is the waiting every transfer is allowed before it has
+	// moved anything.
+	ProgressGrace = 60 * time.Second
+)
+
 const hsts = "max-age=63072000"
 
 // exchange is one request being served. It is the ResponseWriter everything
@@ -61,6 +79,10 @@ type exchange struct {
 
 	armed    time.Time // when the write deadline was last set
 	hijacked bool      // the connection was handed to the proxy (a WebSocket)
+	// wrote is the response bytes written so far, and writeWait the time
+	// spent in writing them (waiting on the client): see MinRate.
+	wrote     int64
+	writeWait time.Duration
 	// cancel ends the proxied request; for an upgraded connection that
 	// closes both of its ends. timer calls it when the session is over.
 	cancel context.CancelFunc
@@ -112,23 +134,23 @@ func (x *exchange) WriteHeader(code int) {
 		h.Del("Set-Cookie")
 		h.Del("Clear-Site-Data")
 	}
-	x.armWrite()
+	start := x.armWrite()
 	x.w.WriteHeader(code)
-	x.disarmWrite()
+	x.disarmWrite(start, 0)
 }
 
 func (x *exchange) Write(p []byte) (int, error) {
-	x.armWrite()
+	start := x.armWrite()
 	n, err := x.w.Write(p)
-	x.disarmWrite()
+	x.disarmWrite(start, n)
 	return n, err
 }
 
 // FlushError is what http.ResponseController calls to flush.
 func (x *exchange) FlushError() error {
-	x.armWrite()
+	start := x.armWrite()
 	err := x.rc.Flush()
-	x.disarmWrite()
+	x.disarmWrite(start, 0)
 	return err
 }
 
@@ -152,27 +174,56 @@ func (x *exchange) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return c, brw, err
 }
 
-func (x *exchange) armWrite() {
+// armWrite sets the deadline for a write about to start, and returns when
+// it starts.
+func (x *exchange) armWrite() time.Time {
+	now := time.Now()
 	d := x.g.writeIdle
 	if d <= 0 || x.hijacked || x.noWriteDeadline {
-		return
+		return now
 	}
-	now := time.Now()
+	if left, ok := x.g.progressLeft(x.wrote, x.writeWait); ok && left < d && x.writeWait > 0 {
+		// The client is close to the slowest it may be (the deadline set
+		// when the exchange starts, before any write, is the plain one):
+		// the deadline is set for every write, from what is left.
+		x.armed = time.Time{}
+		x.setWriteDeadline(now.Add(max(left, 0)))
+		return now
+	}
 	// On HTTP/1 the deadline stays set, so a stream of small writes renews
 	// it only now and then.
 	if !x.h2 && now.Sub(x.armed) < d/8 {
-		return
+		return now
 	}
 	x.armed = now
-	if err := x.rc.SetWriteDeadline(now.Add(d)); errors.Is(err, http.ErrNotSupported) {
+	x.setWriteDeadline(now.Add(d))
+	return now
+}
+
+func (x *exchange) setWriteDeadline(t time.Time) {
+	if err := x.rc.SetWriteDeadline(t); errors.Is(err, http.ErrNotSupported) {
 		x.noWriteDeadline = true
 	}
 }
 
-func (x *exchange) disarmWrite() {
+// disarmWrite ends a write that started at start and moved n bytes.
+func (x *exchange) disarmWrite(start time.Time, n int) {
+	x.wrote += int64(n)
+	x.writeWait += time.Since(start)
 	if x.h2 && x.g.writeIdle > 0 && !x.hijacked && !x.noWriteDeadline {
 		x.rc.SetWriteDeadline(time.Time{})
 	}
+}
+
+// progressLeft is how much longer a transfer that moved moved bytes, and
+// waited on the client for waited, may still wait on it (see MinRate); ok
+// is false when there is no such limit.
+func (g *Gate) progressLeft(moved int64, waited time.Duration) (left time.Duration, ok bool) {
+	if g.minRate <= 0 {
+		return 0, false
+	}
+	earned := time.Duration(moved/g.minRate)*time.Second + time.Duration(moved%g.minRate)*time.Second/time.Duration(g.minRate)
+	return g.progressGrace + earned - waited, true
 }
 
 // finish ends the exchange when the handler returns.
@@ -189,7 +240,13 @@ func (x *exchange) finish() {
 	// make room in the stream, and this last deadline ends with the stream.
 	// On HTTP/1 it also reads what is left of an unread body before the
 	// next request, and sets its own deadlines after.
+	// On HTTP/1 the flush is held to the response's rate as well; on HTTP/2
+	// the deadline also bounds the stream while the client may still be
+	// sending a body nobody reads, which is not the response's to pay for.
 	if d := x.g.writeIdle; d > 0 && !x.noWriteDeadline {
+		if left, ok := x.g.progressLeft(x.wrote, x.writeWait); ok && !x.h2 {
+			d = min(d, max(left, 0))
+		}
 		x.rc.SetWriteDeadline(time.Now().Add(d))
 	}
 	if d := x.g.readIdle; d > 0 && !x.noReadDeadline && !x.h2 {
@@ -212,22 +269,34 @@ func (x *exchange) guardBody(r *http.Request, limit int64) {
 	r.Body = &guardedBody{x: x, src: src}
 }
 
-// guardedBody is a request body whose reads each have a deadline.
+// guardedBody is a request body whose reads each have a deadline, and
+// which must keep up MinRate.
 type guardedBody struct {
 	x    *exchange
 	src  io.ReadCloser
 	done bool // a read failed or reached the end
+	// got is the bytes read so far, and wait the time spent in reading
+	// them (waiting on the client).
+	got  int64
+	wait time.Duration
 }
 
 func (b *guardedBody) Read(p []byte) (int, error) {
 	if b.done {
 		return b.src.Read(p)
 	}
-	armed := b.x.readDeadline(true)
+	start := time.Now()
+	d := b.x.g.readIdle
+	if left, ok := b.x.g.progressLeft(b.got, b.wait); ok {
+		d = min(d, max(left, 0))
+	}
+	armed := b.x.readDeadline(start.Add(d))
 	n, err := b.src.Read(p)
 	if armed {
-		b.x.readDeadline(false)
+		b.x.readDeadline(time.Time{})
 	}
+	b.got += int64(n)
+	b.wait += time.Since(start)
 	if err != nil {
 		b.done = true
 		// The transport wraps what a body read returns in errors that hide
@@ -245,21 +314,16 @@ func (b *guardedBody) Read(p []byte) (int, error) {
 
 func (b *guardedBody) Close() error { return b.src.Close() }
 
-// readDeadline sets (or clears) the deadline for one read of the body and
-// reports whether it did.
-func (x *exchange) readDeadline(set bool) bool {
-	d := x.g.readIdle
-	if d <= 0 {
+// readDeadline sets the deadline for one read of the body (or clears it,
+// with the zero time) and reports whether it did.
+func (x *exchange) readDeadline(t time.Time) bool {
+	if x.g.readIdle <= 0 {
 		return false
 	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if x.closed || x.noReadDeadline {
 		return false
-	}
-	var t time.Time
-	if set {
-		t = time.Now().Add(d)
 	}
 	if err := x.rc.SetReadDeadline(t); errors.Is(err, http.ErrNotSupported) {
 		x.noReadDeadline = true

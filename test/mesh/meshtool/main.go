@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -29,7 +30,6 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
-	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/server/webauthn/webauthntest"
 )
 
@@ -105,8 +105,12 @@ func (c *client) post(path string, in any) map[string]any {
 func enrollStart(origin, name, tranche string) {
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	pk, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	kem, err := mlkem.GenerateKey768()
+	if err != nil {
+		die("ML-KEM key: %v", err)
+	}
 	req := api.EnrollStart{Name: name, Tranche: tranche, OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
-		MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pk}
+		MLKEMStatic: kem.EncapsulationKey().Bytes(), IdentityKey: pk}
 	rand.Read(req.WGPublicKey)
 	h := sha256.Sum256(req.SigningBytes())
 	req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])

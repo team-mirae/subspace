@@ -163,11 +163,14 @@ type RetiredCertRow struct {
 // relay for up to a map lease after the deletion (finding #50). Rows are
 // pruned once Until has passed.
 type TombstoneRow struct {
-	NodeID      string    `json:"node_id"`
-	NodeName    string    `json:"node_name"`
-	WGPublicKey []byte    `json:"wg_pubkey"`
-	DeletedAt   time.Time `json:"deleted_at"`
-	Until       time.Time `json:"until"`
+	NodeID      string `json:"node_id"`
+	NodeName    string `json:"node_name"`
+	WGPublicKey []byte `json:"wg_pubkey"`
+	// TrancheID is the tranche the node was in (since v0.5.11): only relays
+	// serving it are sent the key. Empty in older rows: every relay.
+	TrancheID string    `json:"tranche_id,omitempty"`
+	DeletedAt time.Time `json:"deleted_at"`
+	Until     time.Time `json:"until"`
 }
 
 // RenewalRow is a node's last certificate renewal: the chain that was
@@ -796,6 +799,14 @@ func checkTranche(r store.Reader, old, new *model.Tranche) error {
 	if err != nil {
 		return err
 	}
+	if old == nil {
+		// A node named like the tranche would answer for "<tranche>" short
+		// names, and "<x>.<tranche>" partial ones, through the search domains
+		// of every node that may reach it.
+		if len(store.Filter(r, Nodes, func(n *model.Node) bool { return n.Name == new.Name })) > 0 {
+			return fmt.Errorf("a node is named %q; a tranche can't take a node's name", new.Name)
+		}
+	}
 	if new.Relay {
 		return nil // no subnet (model.Tranche.Validate); one per mesh by its unique name
 	}
@@ -820,6 +831,16 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 	t, ok := store.Get(r, Tranches, new.TrancheID)
 	if !ok {
 		return nil // reported as a foreign-key error
+	}
+	if old == nil || old.Name != new.Name {
+		// Checked for new names only: a node that holds a name reserved
+		// since keeps it.
+		if err := validate.NodeName(new.Name); err != nil {
+			return err
+		}
+		if len(store.Filter(r, Tranches, func(o *model.Tranche) bool { return o.Name == new.Name })) > 0 {
+			return fmt.Errorf("node name %q is a tranche's name", new.Name)
+		}
 	}
 	if old == nil || old.Name != new.Name || old.TrancheID != new.TrancheID {
 		if d, err := deployment(r); err == nil {

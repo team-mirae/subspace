@@ -68,10 +68,11 @@ func newCA(t testing.TB) *testCA {
 }
 
 // issue mints a node certificate; subject nil means a node identity for
-// nodeID in tranche t1, eku nil means client+server auth.
+// nodeID (owned by owner-<nodeID>) in tranche t1, eku nil means
+// client+server auth.
 func (ca *testCA) issue(t testing.TB, nodeID string, subject *pkix.Name, eku []x509.ExtKeyUsage) tls.Certificate {
 	fqdn := nodeID + ".test"
-	sub := api.NodeIdentity{NodeID: nodeID, OwnerID: "u1", TrancheID: "t1"}.Subject(fqdn)
+	sub := api.NodeIdentity{NodeID: nodeID, OwnerID: "owner-" + nodeID, TrancheID: "t1"}.Subject(fqdn)
 	if subject != nil {
 		sub = *subject
 	}

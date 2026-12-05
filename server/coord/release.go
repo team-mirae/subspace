@@ -3,6 +3,7 @@
 package coord
 
 import (
+	"bytes"
 	"compress/gzip"
 	"errors"
 	"fmt"
@@ -43,21 +44,42 @@ func (c *Coordinator) releaseKeys() (release.Keys, error) {
 }
 
 func readSigned(dir string) (release.Signed, error) {
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return release.Signed{}, err
+	}
+	defer r.Close()
+	return readSignedIn(r)
+}
+
+// readSignedIn reads a release's manifest and signatures from r, which
+// nothing they link to outside of r is read through.
+func readSignedIn(r *os.Root) (release.Signed, error) {
 	var s release.Signed
 	var err error
-	if s.Manifest, err = os.ReadFile(filepath.Join(dir, manifestFile)); err != nil {
+	if s.Manifest, err = r.ReadFile(manifestFile); err != nil {
 		return s, err
 	}
-	if s.Ed25519, err = os.ReadFile(filepath.Join(dir, sigEdFile)); err != nil {
+	if s.Ed25519, err = r.ReadFile(sigEdFile); err != nil {
 		return s, err
 	}
-	s.MLDSA, err = os.ReadFile(filepath.Join(dir, sigMLFile))
+	s.MLDSA, err = r.ReadFile(sigMLFile)
 	return s, err
 }
+
+// testHookPublishVerified, if set, runs in PublishRelease once the source
+// has been verified, before anything is copied.
+var testHookPublishVerified func()
 
 // PublishRelease verifies a release directory (manifest, both signatures,
 // every binary's size and hash) and, only if all of it checks out, copies
 // it into ReleaseDir and makes it current.
+//
+// What is published is what was verified: the manifest and signatures are
+// written from the bytes that were checked, never read from src again, and
+// each binary is checked again in the copy. Nothing is read through a link
+// out of src, and the copy is built in a new directory that only this
+// process created.
 func (c *Coordinator) PublishRelease(src string) (*release.Manifest, error) {
 	if c.ReleaseDir == "" {
 		return nil, errors.New("no release directory configured")
@@ -66,7 +88,12 @@ func (c *Coordinator) PublishRelease(src string) (*release.Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	signed, err := readSigned(src)
+	in, err := os.OpenRoot(src)
+	if err != nil {
+		return nil, fmt.Errorf("read release: %w", err)
+	}
+	defer in.Close()
+	signed, err := readSignedIn(in)
 	if err != nil {
 		return nil, fmt.Errorf("read release: %w", err)
 	}
@@ -77,8 +104,11 @@ func (c *Coordinator) PublishRelease(src string) (*release.Manifest, error) {
 	if len(m.Files) == 0 {
 		return nil, errors.New("release lists no files")
 	}
+	if _, err := release.ParseVersion(m.Version); err != nil {
+		return nil, err
+	}
 	for _, f := range m.Files {
-		fh, err := os.Open(filepath.Join(src, f.OS+"-"+f.Arch, f.Name))
+		fh, err := in.Open(filepath.Join(f.OS+"-"+f.Arch, f.Name))
 		if err != nil {
 			return nil, err
 		}
@@ -88,56 +118,21 @@ func (c *Coordinator) PublishRelease(src string) (*release.Manifest, error) {
 			return nil, err
 		}
 	}
+	if testHookPublishVerified != nil {
+		testHookPublishVerified()
+	}
 	dst := filepath.Join(c.ReleaseDir, m.Version)
-	tmp := dst + ".tmp"
-	os.RemoveAll(tmp)
-	copyFile := func(rel string) error {
-		in, err := os.Open(filepath.Join(src, rel))
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(tmp, rel)), 0o755); err != nil {
-			return err
-		}
-		out, err := os.OpenFile(filepath.Join(tmp, rel), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(out, in); err != nil {
-			out.Close()
-			return err
-		}
-		return out.Close()
+	if err := os.MkdirAll(c.ReleaseDir, 0o755); err != nil { // the first release creates it
+		return nil, err
 	}
-	rels := []string{manifestFile, sigEdFile, sigMLFile}
-	for _, f := range m.Files {
-		rels = append(rels, filepath.Join(f.OS+"-"+f.Arch, f.Name))
+	tmp, err := os.MkdirTemp(c.ReleaseDir, "."+m.Version+".tmp-")
+	if err != nil {
+		return nil, err
 	}
-	for _, rel := range rels {
-		if err := copyFile(rel); err != nil {
-			os.RemoveAll(tmp)
-			return nil, err
-		}
-	}
-	// Re-verify the copy (what nodes will actually be served).
-	for _, f := range m.Files {
-		fh, err := os.Open(filepath.Join(tmp, f.OS+"-"+f.Arch, f.Name))
-		if err == nil {
-			err = f.Check(fh)
-			fh.Close()
-		}
-		// And keep a gzip copy of what nodes download, served to clients
-		// that take it: a release binary is about 60% smaller that way
-		// (finding G3). The node checks what it has decoded against the
-		// signed manifest either way.
-		if err == nil && f.Name == releaseBinary {
-			err = gzipCopy(filepath.Join(tmp, f.OS+"-"+f.Arch, f.Name), f)
-		}
-		if err != nil {
-			os.RemoveAll(tmp)
-			return nil, err
-		}
+	err = c.fillRelease(tmp, in, signed, m)
+	if err != nil {
+		os.RemoveAll(tmp)
+		return nil, err
 	}
 	os.RemoveAll(dst)
 	if err := os.Rename(tmp, dst); err != nil {
@@ -148,6 +143,69 @@ func (c *Coordinator) PublishRelease(src string) (*release.Manifest, error) {
 	}
 	c.pruneReleases()
 	return m, nil
+}
+
+// fillRelease writes a verified release into the new directory tmp: the
+// manifest and signatures from signed, each binary copied from in and
+// checked again, and a gzip copy of the one nodes download.
+func (c *Coordinator) fillRelease(tmp string, in *os.Root, signed release.Signed, m *release.Manifest) error {
+	if err := os.Chmod(tmp, 0o755); err != nil { // MkdirTemp makes it 0700
+		return err
+	}
+	out, err := os.OpenRoot(tmp)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	create := func(rel string, src io.Reader) error {
+		if err := out.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
+			return err
+		}
+		f, err := out.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(f, src); err != nil {
+			f.Close()
+			return err
+		}
+		return f.Close()
+	}
+	for rel, b := range map[string][]byte{manifestFile: signed.Manifest, sigEdFile: signed.Ed25519, sigMLFile: signed.MLDSA} {
+		if err := create(rel, bytes.NewReader(b)); err != nil {
+			return err
+		}
+	}
+	for _, f := range m.Files {
+		rel := filepath.Join(f.OS+"-"+f.Arch, f.Name)
+		src, err := in.Open(rel)
+		if err != nil {
+			return err
+		}
+		err = create(rel, src)
+		src.Close()
+		if err != nil {
+			return err
+		}
+		// Re-verify the copy (what nodes will actually be served).
+		fh, err := out.Open(rel)
+		if err != nil {
+			return err
+		}
+		err = f.Check(fh)
+		fh.Close()
+		// And keep a gzip copy of what nodes download, served to clients
+		// that take it: a release binary is about 60% smaller that way
+		// (finding G3). The node checks what it has decoded against the
+		// signed manifest either way.
+		if err == nil && f.Name == releaseBinary {
+			err = gzipCopy(out, rel, f)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // releasesKept is how many published versions stay on disk: the newest
@@ -177,15 +235,15 @@ func (c *Coordinator) pruneReleases() {
 // releaseBinary is the one file name nodes download.
 const releaseBinary = "subspace"
 
-// gzipCopy writes path+".gz" and checks that it decodes to the file the
-// manifest signs.
-func gzipCopy(path string, f release.File) error {
-	in, err := os.Open(path)
+// gzipCopy writes rel+".gz" in r and checks that it decodes to the file
+// the manifest signs.
+func gzipCopy(r *os.Root, rel string, f release.File) error {
+	in, err := r.Open(rel)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(path+".gz", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	out, err := r.OpenFile(rel+".gz", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
@@ -199,7 +257,7 @@ func gzipCopy(path string, f release.File) error {
 	if err != nil {
 		return err
 	}
-	gz, err := os.Open(path + ".gz")
+	gz, err := r.Open(rel + ".gz")
 	if err != nil {
 		return err
 	}
@@ -232,11 +290,24 @@ func (c *Coordinator) setCurrentRelease(v string) error {
 	if _, err := os.Stat(filepath.Join(c.ReleaseDir, v, manifestFile)); err != nil {
 		return fmt.Errorf("no published release %s", v)
 	}
-	tmp := filepath.Join(c.ReleaseDir, currentFile+".tmp")
-	if err := os.WriteFile(tmp, []byte(v+"\n"), 0o644); err != nil {
+	tmp, err := os.CreateTemp(c.ReleaseDir, "."+currentFile+".tmp-")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(c.ReleaseDir, currentFile))
+	_, err = tmp.WriteString(v + "\n")
+	if err == nil {
+		err = tmp.Chmod(0o644)
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), filepath.Join(c.ReleaseDir, currentFile))
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+	}
+	return err
 }
 
 // CurrentRelease returns the release nodes are offered.

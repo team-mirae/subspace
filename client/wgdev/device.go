@@ -149,6 +149,24 @@ type Device struct {
 	unreach     bucket // ICMP errors written to the TUN
 	relayCookie bucket // cookie replies through a relay nobody is named for
 
+	// Handshake messages are handled on their own goroutine, so the DH
+	// work they cost never holds up the transport packets that readUDP
+	// carries for every peer. hsq is that goroutine's queue; a message
+	// that finds it full is dropped, as a lost datagram would be.
+	hsq chan hsMsg
+	// Initiations with a valid mac2, under load: per source (IPv4
+	// address, IPv6 /64, relay address) and in all. hsSeen remembers
+	// initiations already worked on, so the same datagram from the same
+	// source is not worked on twice (see seenInitiation).
+	hsMu     sync.Mutex
+	hsSource map[netip.AddrPort]*bucket
+	hsAll    bucket
+	hsSeen   map[seenKey]struct{}
+	hsRing   []seenKey
+	hsNext   int
+	// hsWorked counts initiations that went on to the DH work (for tests).
+	hsWorked atomic.Uint64
+
 	fatalOnce sync.Once
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -158,6 +176,20 @@ type Device struct {
 type route struct {
 	prefix netip.Prefix
 	p      *peer
+}
+
+// hsMsg is a handshake message waiting for the handshake goroutine.
+type hsMsg struct {
+	n   int
+	b   [wireguard.MessageInitiationSize]byte
+	src netip.AddrPort
+}
+
+// seenKey names an initiation by its mac1, which covers the whole message
+// before it, and the address it came from.
+type seenKey struct {
+	mac [16]byte
+	src netip.AddrPort
 }
 
 const (
@@ -205,6 +237,22 @@ const (
 	// ICMP errors for packets to addresses no peer has, in all.
 	unreachBurst = 10
 	unreachRate  = 10.0
+
+	// Under load, initiations that carry a valid mac2 (whose source
+	// address answered a cookie reply), per source and in all. An honest
+	// peer sends one every few seconds at most; each costs a DH.
+	initSourceBurst = 5
+	initSourceRate  = 20.0
+	initAllBurst    = 100
+	initAllRate     = 1000.0
+	// maxInitSources bounds the per-source table. Once it is full, a
+	// new source is refused until idle entries can be let go.
+	maxInitSources = 4096
+	// seenInitiations is how many recent initiations are remembered.
+	seenInitiations = 4096
+	// hsQueue is how many handshake messages may wait for the handshake
+	// goroutine.
+	hsQueue = 1024
 
 	// A failed read of the socket or the TUN is tried again after a pause
 	// that doubles up to maxReadPause, and after readFailuresFatal in a row
@@ -337,16 +385,18 @@ func newDevice(priv wireguard.PrivateKey, conn PacketConn, tun TUN, o Options, n
 		o.jitter = jitter
 	}
 	d := &Device{local: l, conn: conn, tun: tun, log: o.Log, opt: o, mtu: o.MTU, now: now,
-		peers: map[wireguard.PublicKey]*peer{}, hosts: map[netip.Addr]*peer{}, byIndex: map[uint32]*peer{}, closed: make(chan struct{})}
+		peers: map[wireguard.PublicKey]*peer{}, hosts: map[netip.Addr]*peer{}, byIndex: map[uint32]*peer{}, closed: make(chan struct{}),
+		hsq: make(chan hsMsg, hsQueue), hsSource: map[netip.AddrPort]*bucket{}, hsSeen: map[seenKey]struct{}{}, hsRing: make([]seenKey, seenInitiations)}
 	if d.mtu <= 0 {
 		d.mtu = wireguard.DefaultMTU
 	}
 	d.timer = time.NewTimer(time.Hour)
 	d.timer.Stop() // nothing is due until there is a peer
-	d.wg.Add(3)
+	d.wg.Add(4)
 	go d.readUDP()
 	go d.readTUN()
 	go d.timers()
+	go d.handshakes()
 	return d, nil
 }
 
@@ -875,16 +925,114 @@ func (d *Device) readUDP() {
 		msg := buf[:n]
 		src = netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
 		switch msg[0] {
-		case wireguard.MessageInitiationType:
-			d.handleInitiation(msg, src)
-		case wireguard.MessageResponseType:
-			d.handleResponse(msg, src, w)
+		case wireguard.MessageInitiationType, wireguard.MessageResponseType:
+			d.queueHandshake(msg, src)
 		case wireguard.MessageCookieReplyType:
 			d.handleCookieReply(msg, w)
 		case wireguard.MessageTransportType:
 			d.handleTransport(msg, src, w)
 		}
 	}
+}
+
+// queueHandshake hands an initiation or a response to the handshake
+// goroutine, or drops it if that one is behind.
+func (d *Device) queueHandshake(msg []byte, src netip.AddrPort) {
+	if len(msg) != wireguard.MessageInitiationSize && len(msg) != wireguard.MessageResponseSize {
+		return
+	}
+	m := hsMsg{n: len(msg), src: src}
+	copy(m.b[:], msg)
+	select {
+	case d.hsq <- m:
+	default:
+	}
+}
+
+// handshakes works on queued handshake messages until the device closes.
+func (d *Device) handshakes() {
+	defer d.wg.Done()
+	w := &work{}
+	for {
+		select {
+		case <-d.closed:
+			return
+		case m := <-d.hsq:
+			msg := m.b[:m.n]
+			switch msg[0] {
+			case wireguard.MessageInitiationType:
+				d.handleInitiation(msg, m.src)
+			case wireguard.MessageResponseType:
+				d.handleResponse(msg, m.src, w)
+			}
+		}
+	}
+}
+
+// initSource is the key initiations from src are limited under: the
+// address for IPv4 and for relay addresses (each stands for one peer), the
+// /64 for other IPv6 addresses.
+func (d *Device) initSource(src netip.AddrPort) netip.AddrPort {
+	a := src.Addr()
+	if a.Is4() || d.isRelay(src) {
+		return netip.AddrPortFrom(a, 0)
+	}
+	p, _ := a.Prefix(64)
+	return netip.AddrPortFrom(p.Addr(), 0)
+}
+
+// allowInitiation reports whether one more initiation with a valid mac2
+// from src may be worked on, while under load.
+func (d *Device) allowInitiation(src netip.AddrPort, now time.Time) bool {
+	key := d.initSource(src)
+	d.hsMu.Lock()
+	defer d.hsMu.Unlock()
+	b := d.hsSource[key]
+	if b == nil {
+		if len(d.hsSource) >= maxInitSources {
+			// A source idle for as long as its bucket takes to fill
+			// again is no different from one never seen.
+			full := time.Duration(float64(time.Second) * initSourceBurst / initSourceRate)
+			for k, v := range d.hsSource {
+				if now.Sub(v.last) > full {
+					delete(d.hsSource, k)
+				}
+			}
+			if len(d.hsSource) >= maxInitSources {
+				return false
+			}
+		}
+		b = &bucket{}
+		d.hsSource[key] = b
+	}
+	if !b.take(now, initSourceRate, initSourceBurst) {
+		return false
+	}
+	return d.hsAll.take(now, initAllRate, initAllBurst)
+}
+
+// seenInitiation reports whether the same initiation already came from
+// src recently, and remembers it if not. A datagram repeated byte for byte
+// can only fail again (its timestamp is no longer new) or be refused as a
+// replay, and finding that out costs a DH; this costs a map lookup. An
+// honest peer's retransmission is a new initiation, but for the one it
+// sends again with a mac2 after a cookie reply, which the device had not
+// worked on: it is remembered only when it is worked on.
+func (d *Device) seenInitiation(msg []byte, src netip.AddrPort) bool {
+	k := seenKey{src: src}
+	copy(k.mac[:], msg[wireguard.MessageInitiationSize-32:])
+	d.hsMu.Lock()
+	defer d.hsMu.Unlock()
+	if _, ok := d.hsSeen[k]; ok {
+		return true
+	}
+	if old := d.hsRing[d.hsNext]; old != (seenKey{}) {
+		delete(d.hsSeen, old)
+	}
+	d.hsRing[d.hsNext] = k
+	d.hsNext = (d.hsNext + 1) % len(d.hsRing)
+	d.hsSeen[k] = struct{}{}
+	return false
 }
 
 func (d *Device) peerByIndex(idx uint32) *peer {
@@ -937,7 +1085,9 @@ func (d *Device) handleInitiation(msg []byte, src netip.AddrPort) {
 	// Under load (a burst of initiations, e.g. a flood from spoofed
 	// sources), demand a valid mac2: answer with a cookie reply bound to
 	// the source address instead of doing the handshake's DH work.
-	if srcb := cookieSource(src); d.underLoad(now) && !d.local.CheckMAC2(msg, srcb) {
+	srcb := cookieSource(src)
+	load := d.underLoad(now)
+	if load && !d.local.CheckMAC2(msg, srcb) {
 		if relay {
 			ok := false
 			if p := d.peer(named); isNamed && p != nil {
@@ -956,6 +1106,15 @@ func (d *Device) handleInitiation(msg []byte, src netip.AddrPort) {
 		}
 		return
 	}
+	// A valid mac2 shows the source address is real, not that its sender
+	// is honest: it gets a share of the DH work, not all of it.
+	if load && !d.allowInitiation(src, now) {
+		return
+	}
+	if d.seenInitiation(msg, src) {
+		return
+	}
+	d.hsWorked.Add(1)
 	var found *peer
 	hp, err := d.local.ConsumeInitiation(msg, func(k wireguard.PublicKey) *wireguard.Peer {
 		if isNamed && k != named {

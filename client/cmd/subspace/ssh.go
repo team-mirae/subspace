@@ -72,7 +72,7 @@ func cmdSSH(args []string) error {
 			break
 		}
 		if !prompted {
-			fmt.Fprintf(os.Stderr, "%s requires a security-key touch (one covers this same login for 10 minutes after its last use, an hour at most). Approve it here:\n\n  %s\n\nWaiting...\n", clean(target), clean(resp.ApproveURL))
+			fmt.Fprintf(os.Stderr, "%s requires a security-key touch (one also covers your own further logins as this user to this node for 10 minutes). Approve it here:\n\n  %s\n\nWaiting...\n", clean(target), clean(resp.ApproveURL))
 			prompted = true
 		}
 		req.Approval = resp.Approval
@@ -172,6 +172,11 @@ func sshArgv(keyFile, kh, login string, resp *api.SSHCertResponse, inv sshInvoca
 		argv = append(argv, "-p", fmt.Sprint(resp.Port)) // the target's built-in mesh sshd
 	}
 	argv = append(argv, inv.sshOpts...)
+	for _, d := range sshSafeDefaults {
+		if !inv.given[d.keyword] {
+			argv = append(argv, "-o", d.option)
+		}
+	}
 	// Keepalives keep the WireGuard session and any NAT or firewall state
 	// on the path warm while the session sits idle (a backgrounded terminal),
 	// and give a path that broke time to recover: ssh gives up only after
@@ -263,12 +268,19 @@ func cmdSSHSetupHost(args []string) error {
 	// it for some logins: check what is in effect, for a mesh login as
 	// each user who can log in.
 	passwd, _ := os.ReadFile("/etc/passwd")
-	users := loginUsers(string(passwd), os.Getenv("SUDO_USER"))
+	users, unchecked := loginUsers(string(passwd), os.Getenv("SUDO_USER"))
 	effective := func(args ...string) (string, error) {
 		out, err := exec.Command(sshdBin, args...).Output()
 		return string(out), err
 	}
-	who, miss, err := overriddenDirectives(effective, want, users, fqdn, st.MeshIP)
+	who, miss, err := overriddenDirectives(effective, want, users, fqdn, st.MeshIP, matchAddrs(st.Peers))
+	nsswitch, _ := os.ReadFile("/etc/nsswitch.conf")
+	if src := otherPasswdSources(string(nsswitch)); len(src) > 0 {
+		fmt.Fprintf(os.Stderr, "warning: accounts also come from %s; only those in /etc/passwd were checked for sshd Match blocks that override these settings\n", strings.Join(src, ", "))
+	}
+	if len(unchecked) > 0 {
+		fmt.Fprintf(os.Stderr, "warning: %d accounts were not checked for sshd Match blocks that override these settings: %s\n", len(unchecked), clean(strings.Join(unchecked, ", ")))
+	}
 	switch {
 	case err != nil:
 		fmt.Fprintf(os.Stderr, "warning: could not check the effective sshd configuration (%s)\n", clean(err.Error()))
@@ -288,21 +300,31 @@ func cmdSSHSetupHost(args []string) error {
 	return nil
 }
 
+// maxCheckedUsers bounds the users setup-host checks for Match blocks
+// (each is one run of sshd -T -C per address).
+const maxCheckedUsers = 128
+
 // loginUsers lists the users a Match block could single out: root, the
 // user who called sudo, and the accounts in passwd (the contents of
-// /etc/passwd) that have a login shell. At most 64, and only names that
-// are safe in a connection specification.
-func loginUsers(passwd, sudoUser string) []string {
-	users := []string{"root"}
+// /etc/passwd) that have a login shell, at most maxCheckedUsers. Only names
+// that are safe in a connection specification can be checked; unchecked
+// lists the login accounts left out, for either reason.
+func loginUsers(passwd, sudoUser string) (users, unchecked []string) {
+	users = []string{"root"}
 	add := func(name string) {
-		safe := name != "" && len(name) <= 64
+		if name == "" || slices.Contains(users, name) || slices.Contains(unchecked, name) {
+			return
+		}
+		safe := len(name) <= 64
 		for _, r := range name {
 			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.') {
 				safe = false
 			}
 		}
-		if safe && len(users) < 64 && !slices.Contains(users, name) {
+		if safe && len(users) < maxCheckedUsers {
 			users = append(users, name)
+		} else {
+			unchecked = append(unchecked, name)
 		}
 	}
 	add(sudoUser)
@@ -317,24 +339,71 @@ func loginUsers(passwd, sudoUser string) []string {
 		}
 		add(f[0])
 	}
-	return users
+	return users, unchecked
+}
+
+// otherPasswdSources returns the sources of accounts that nsswitch (the
+// contents of /etc/nsswitch.conf) names besides local files (sss, ldap,
+// winbind and the like): their users aren't in /etc/passwd, so loginUsers
+// doesn't list them.
+func otherPasswdSources(nsswitch string) []string {
+	var out []string
+	for _, l := range strings.Split(nsswitch, "\n") {
+		l, _, _ = strings.Cut(l, "#")
+		k, v, ok := strings.Cut(strings.TrimSpace(l), ":")
+		if !ok || strings.TrimSpace(k) != "passwd" {
+			continue
+		}
+		for _, s := range strings.Fields(v) {
+			if strings.HasPrefix(s, "[") {
+				continue // an action such as [NOTFOUND=return]
+			}
+			switch s {
+			case "files", "compat", "systemd", "altfiles", "cache", "nis_compat":
+			default:
+				if !slices.Contains(out, s) {
+					out = append(out, s)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// matchAddrs returns the source addresses to check Match Address blocks
+// with: a mesh login comes from a peer, so one peer address per tranche
+// (at most four).
+func matchAddrs(peers []daemon.PeerInfo) []string {
+	var addrs, tranches []string
+	for _, p := range peers {
+		if len(addrs) == 4 {
+			break
+		}
+		if ip, err := netip.ParseAddr(p.MeshIP); err != nil || ip.Zone() != "" || slices.Contains(tranches, p.Tranche) {
+			continue
+		}
+		tranches = append(tranches, p.Tranche)
+		addrs = append(addrs, p.MeshIP)
+	}
+	return addrs
 }
 
 // overriddenDirectives returns the lines of want that are not in effect in
 // the sshd configuration, and for whom: who is "" if they are missing for
-// every login (another file sets them first), else the first user for whom
-// a Match block changes them. `sshd -T` alone prints the configuration
-// outside every Match block, so a block such as
+// every login (another file sets them first), else the first user (and
+// source address) for whom a Match block changes them. `sshd -T` alone
+// prints the configuration outside every Match block, so a block such as
 //
 //	Match User alice
 //	    AuthorizedPrincipalsFile /etc/ssh/principals/%u
 //
 // went unnoticed, and alice's plain-login certificates were accepted again
 // (finding #31's hole, per user). With -C sshd applies the Match blocks
-// that fit a connection: here a login as each user from this node's mesh
-// address. effective runs sshd with the given arguments. An error means
-// the configuration could not be checked at all.
-func overriddenDirectives(effective func(args ...string) (string, error), want, users []string, fqdn, meshIP string) (who string, miss []string, err error) {
+// that fit a connection: here a login as each user, to this node's mesh
+// address (local), from each of addrs (peers' mesh addresses; local
+// itself when there are none). effective runs sshd with the given
+// arguments. An error means the configuration could not be checked at all.
+func overriddenDirectives(effective func(args ...string) (string, error), want, users []string, fqdn, local string, addrs []string) (who string, miss []string, err error) {
 	out, err := effective("-T")
 	if err != nil {
 		return "", nil, fmt.Errorf("sshd -T: %w", err)
@@ -342,17 +411,25 @@ func overriddenDirectives(effective func(args ...string) (string, error), want, 
 	if miss := sshd.MissingDirectives(out, want); len(miss) > 0 {
 		return "", miss, nil
 	}
-	if meshIP == "" {
-		meshIP = "127.0.0.1" // tunnel down: still evaluates User, Group and Host blocks
+	if local == "" {
+		local = "127.0.0.1" // tunnel down: still evaluates User, Group and Host blocks
+	}
+	if len(addrs) == 0 {
+		addrs = []string{local}
 	}
 	for _, u := range users {
-		spec := "user=" + u + ",host=" + fqdn + ",addr=" + meshIP + ",laddr=" + meshIP + ",lport=22"
-		out, err := effective("-T", "-C", spec)
-		if err != nil {
-			return "", nil, fmt.Errorf("sshd -T -C %s: %w", spec, err)
-		}
-		if miss := sshd.MissingDirectives(out, want); len(miss) > 0 {
-			return u, miss, nil
+		for _, a := range addrs {
+			spec := "user=" + u + ",host=" + fqdn + ",addr=" + a + ",laddr=" + local + ",lport=22"
+			out, err := effective("-T", "-C", spec)
+			if err != nil {
+				return "", nil, fmt.Errorf("sshd -T -C %s: %w", spec, err)
+			}
+			if miss := sshd.MissingDirectives(out, want); len(miss) > 0 {
+				if len(addrs) > 1 || a != local {
+					return u + " from " + a, miss, nil
+				}
+				return u, miss, nil
+			}
 		}
 	}
 	return "", nil, nil
@@ -405,6 +482,66 @@ type sshInvocation struct {
 	target  string
 	sshOpts []string // passed to ssh before the address
 	command []string // the remote command
+	// given holds what the caller's options set of sshSafeDefaults, by
+	// lower-case ssh_config keyword.
+	given map[string]bool
+}
+
+// sshFlagKeywords maps the ssh flags that set one of sshSafeDefaults'
+// keywords to that keyword.
+var sshFlagKeywords = map[byte][]string{
+	'A': {"forwardagent"}, 'a': {"forwardagent"},
+	'X': {"forwardx11"}, 'x': {"forwardx11"}, 'Y': {"forwardx11", "forwardx11trusted"},
+	'L': {"clearallforwardings"}, 'R': {"clearallforwardings"}, 'D': {"clearallforwardings"},
+	'K': {"gssapidelegatecredentials"}, 'k': {"gssapidelegatecredentials"},
+	'w': {"tunnel"},
+	'S': {"controlpath"}, 'M': {"controlpath"},
+}
+
+// sshOptionKeywords maps the ssh_config keywords a -o may give to the
+// keyword of sshSafeDefaults they decide.
+var sshOptionKeywords = map[string]string{
+	"forwardagent": "forwardagent", "forwardx11": "forwardx11", "forwardx11trusted": "forwardx11trusted",
+	"clearallforwardings": "clearallforwardings", "localforward": "clearallforwardings",
+	"remoteforward": "clearallforwardings", "dynamicforward": "clearallforwardings",
+	"gssapidelegatecredentials": "gssapidelegatecredentials", "tunnel": "tunnel", "tunneldevice": "tunnel",
+	"controlpath": "controlpath", "controlmaster": "controlpath", "controlpersist": "controlpath",
+}
+
+// note records what the ssh option opt (with its value v) decides of
+// sshSafeDefaults.
+func (inv *sshInvocation) note(opt byte, v string) {
+	if inv.given == nil {
+		inv.given = map[string]bool{}
+	}
+	for _, k := range sshFlagKeywords[opt] {
+		inv.given[k] = true
+	}
+	if opt == 'o' {
+		name := strings.TrimSpace(v)
+		if i := strings.IndexAny(name, "= \t"); i >= 0 {
+			name = name[:i]
+		}
+		if k, ok := sshOptionKeywords[strings.ToLower(name)]; ok {
+			inv.given[k] = true
+		}
+	}
+}
+
+// sshSafeDefaults are set unless the command line itself sets them. The
+// target may be a host that turns whatever it is handed against the user,
+// and a ForwardAgent or ForwardX11 in the user's ssh_config (often under
+// Host *) would hand it the user's agent or display. They come after the
+// caller's options: ssh keeps the first value it reads, and reads the
+// command line before any config file.
+var sshSafeDefaults = []struct{ keyword, option string }{
+	{"forwardagent", "ForwardAgent=no"},
+	{"forwardx11", "ForwardX11=no"},
+	{"forwardx11trusted", "ForwardX11Trusted=no"},
+	{"clearallforwardings", "ClearAllForwardings=yes"},
+	{"gssapidelegatecredentials", "GSSAPIDelegateCredentials=no"},
+	{"tunnel", "Tunnel=no"},
+	{"controlpath", "ControlPath=none"},
 }
 
 // sshValueOpts are ssh's options that take a value (ssh(1)).
@@ -471,19 +608,44 @@ func parseSSHArgs(args []string) (sshInvocation, error) {
 			if err := setLogin(strings.TrimPrefix(a, "--user=")); err != nil {
 				return inv, err
 			}
-		case strings.HasPrefix(a, "-l") && len(a) > 2:
-			if err := setLogin(a[2:]); err != nil {
-				return inv, err
+		case strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1:
+			// A bundle of short options, as getopt reads it: flags, then
+			// at most one option that takes a value, which is the rest of
+			// the word or else the next word (-vp 2222, -vp2222).
+			j := 1
+			for j < len(a) && !strings.ContainsRune(sshValueOpts, rune(a[j])) {
+				inv.note(a[j], "")
+				j++
+			}
+			if j == len(a) {
+				inv.sshOpts = append(inv.sshOpts, a)
+				break
+			}
+			opt, v := a[j], a[j+1:]
+			attached := v != ""
+			if !attached {
+				var err error
+				if v, err = next(); err != nil {
+					return inv, err
+				}
+			}
+			if opt == 'l' {
+				if j > 1 {
+					inv.sshOpts = append(inv.sshOpts, a[:j])
+				}
+				if err := setLogin(v); err != nil {
+					return inv, err
+				}
+				break
+			}
+			inv.note(opt, v)
+			if attached {
+				inv.sshOpts = append(inv.sshOpts, a)
+			} else {
+				inv.sshOpts = append(inv.sshOpts, a, v)
 			}
 		case strings.HasPrefix(a, "-") && len(a) > 1:
 			inv.sshOpts = append(inv.sshOpts, a)
-			if len(a) == 2 && strings.ContainsRune(sshValueOpts, rune(a[1])) {
-				v, err := next()
-				if err != nil {
-					return inv, err
-				}
-				inv.sshOpts = append(inv.sshOpts, v)
-			}
 		case inv.target == "":
 			inv.target = a
 		default: // first non-option after the node: the remote command

@@ -131,7 +131,7 @@ func (r *resolvConf) CaptureListen() netip.AddrPort { return netip.AddrPort{} }
 func managed(b []byte) bool { return bytes.HasPrefix(b, []byte(managedMarker)) }
 
 func (r *resolvConf) Install(_ string, _ string, search []string, _ bool) error {
-	cur, err := os.ReadFile(r.path)
+	target, cur, err := readResolved(r.path)
 	if err != nil {
 		return err
 	}
@@ -172,7 +172,7 @@ func (r *resolvConf) Install(_ string, _ string, search []string, _ bool) error 
 	if len(searchLine) > 0 {
 		out.WriteString("search " + strings.Join(searchLine, " ") + "\n")
 	}
-	if err := replaceFile(r.path, out.Bytes(), 0o644); err != nil {
+	if err := replaceResolved(target, out.Bytes(), 0o644); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -192,7 +192,7 @@ func (r *resolvConf) Changes() <-chan struct{} { return r.changes }
 func (r *resolvConf) Recover() error { return r.Remove() }
 
 func (r *resolvConf) Intact() bool {
-	b, err := os.ReadFile(r.path)
+	_, b, err := readResolved(r.path)
 	return err == nil && managed(b)
 }
 
@@ -210,8 +210,8 @@ func (r *resolvConf) Remove() error {
 	if err != nil {
 		return nil
 	}
-	if cur, _ := os.ReadFile(r.path); managed(cur) {
-		if err := replaceFile(r.path, b, 0o644); err != nil {
+	if target, cur, err := readResolved(r.path); err == nil && managed(cur) {
+		if err := replaceResolved(target, b, 0o644); err != nil {
 			return err // the backup stays for the next try
 		}
 	}

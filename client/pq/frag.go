@@ -35,9 +35,13 @@ const (
 	// host used to fill the whole table from changing ports (findings #98).
 	// Peers behind one NAT share it, hence 8 and not 4.
 	maxFragsPerSrc = 8
-	// maxFrags is how many messages are in assembly in total; the oldest
-	// gives way.
-	maxFrags = 256
+	// maxFrags is how many messages from sources a peer is known at are in
+	// assembly in total, maxUnknownFrags how many from any other source;
+	// when a pool is full, its oldest gives way. A source that is no peer's
+	// can push out only what other such sources started: however many
+	// addresses junk comes from, a peer's half-built message stays.
+	maxFrags        = 256
+	maxUnknownFrags = 128
 )
 
 // fragTable holds the messages being put together from fragments. It has
@@ -46,11 +50,23 @@ const (
 // lock, which every handler and the timer need, so a flood of them starved
 // the exchange until every peer failed closed (findings #98).
 type fragTable struct {
+	// known reports whether a source is one a peer is known at (nil: none
+	// is). It is called without t.mu held and must not block for long.
+	known func(from netip.AddrPort, relayed bool) bool
+
 	mu    sync.Mutex
 	byKey map[fragKey]*reassembly
 	bySrc map[netip.Addr]fragList // per source, oldest first
-	all   fragList                // every one, oldest first
+	pools [2]fragList             // per pool (unknown, known), oldest first
 }
+
+// Pools of the fragment table.
+const (
+	poolUnknown = 0
+	poolKnown   = 1
+)
+
+var poolCap = [2]int{poolUnknown: maxUnknownFrags, poolKnown: maxFrags}
 
 type fragKey struct {
 	from netip.AddrPort
@@ -62,11 +78,12 @@ type fragKey struct {
 type reassembly struct {
 	key     fragKey
 	src     netip.Addr // the source it counts against
+	pool    int        // and the pool
 	parts   [][]byte
 	got     int
 	expires time.Time
 
-	prev, next   *reassembly // in fragTable.all
+	prev, next   *reassembly // in fragTable.pools[pool]
 	sprev, snext *reassembly // in fragTable.bySrc[src]
 }
 
@@ -122,6 +139,10 @@ func (t *fragTable) assemble(f []byte, from netip.AddrPort, relayed bool, now ti
 	}
 	key := fragKey{from: from}
 	copy(key.id[:], f[3:7])
+	pool := poolUnknown
+	if t.known != nil && t.known(from, relayed) {
+		pool = poolKnown
+	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -129,22 +150,25 @@ func (t *fragTable) assemble(f []byte, from netip.AddrPort, relayed bool, now ti
 		t.byKey, t.bySrc = map[fragKey]*reassembly{}, map[netip.Addr]fragList{}
 	}
 	// Entries are in order of arrival, which is the order they expire in.
-	for t.all.head != nil && now.After(t.all.head.expires) {
-		t.remove(t.all.head)
+	for p := range t.pools {
+		for t.pools[p].head != nil && now.After(t.pools[p].head.expires) {
+			t.remove(t.pools[p].head)
+		}
 	}
 	r := t.byKey[key]
 	if r == nil {
 		// Make room by evicting the oldest, of this source first, so a
 		// flood of first fragments can't lock everyone out, and a source
-		// that floods only loses its own. The evicted entry and its
-		// buffers are used again: a flood on a full table allocates
-		// nothing.
+		// that floods only loses its own; then the oldest of the source's
+		// pool, so sources no peer is known at only push out each other.
+		// The evicted entry and its buffers are used again: a flood on a
+		// full table allocates nothing.
 		src := sourceOf(from, relayed)
 		var old *reassembly
 		if l := t.bySrc[src]; l.n >= maxFragsPerSrc {
 			old = l.head
-		} else if len(t.byKey) >= maxFrags {
-			old = t.all.head
+		} else if t.pools[pool].n >= poolCap[pool] {
+			old = t.pools[pool].head
 		}
 		if old != nil {
 			t.remove(old)
@@ -160,17 +184,18 @@ func (t *fragTable) assemble(f []byte, from netip.AddrPort, relayed bool, now ti
 		} else {
 			r = &reassembly{parts: make([][]byte, count)}
 		}
-		r.key, r.src, r.expires = key, src, now.Add(reassemblyTTL)
+		r.key, r.src, r.pool, r.expires = key, src, pool, now.Add(reassemblyTTL)
 		t.byKey[key] = r
 		// Append to both lists.
-		r.prev, r.next = t.all.tail, nil
-		if t.all.tail != nil {
-			t.all.tail.next = r
+		all := &t.pools[pool]
+		r.prev, r.next = all.tail, nil
+		if all.tail != nil {
+			all.tail.next = r
 		} else {
-			t.all.head = r
+			all.head = r
 		}
-		t.all.tail = r
-		t.all.n++
+		all.tail = r
+		all.n++
 		l := t.bySrc[src]
 		r.sprev, r.snext = l.tail, nil
 		if l.tail != nil {
@@ -201,17 +226,18 @@ func (t *fragTable) assemble(f []byte, from netip.AddrPort, relayed bool, now ti
 // remove takes r out of the table. t.mu is held.
 func (t *fragTable) remove(r *reassembly) {
 	delete(t.byKey, r.key)
+	all := &t.pools[r.pool]
 	if r.prev != nil {
 		r.prev.next = r.next
 	} else {
-		t.all.head = r.next
+		all.head = r.next
 	}
 	if r.next != nil {
 		r.next.prev = r.prev
 	} else {
-		t.all.tail = r.prev
+		all.tail = r.prev
 	}
-	t.all.n--
+	all.n--
 	l := t.bySrc[r.src]
 	if r.sprev != nil {
 		r.sprev.snext = r.snext

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/coord"
@@ -35,6 +36,11 @@ func init() {
 	}
 	commands["relay disable"] = command{usage: "<name>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRelayStatus(e, a, model.RelayDisabled) }}
 	commands["relay enable"] = command{usage: "<name>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setRelayStatus(e, a, model.RelayActive) }}
+	commands["relay rotate-ticket-key"] = command{
+		usage: "[--overlap 24h]   new ticket key; relays accept the old one for --overlap (0: refuse it at once)",
+		flags: func(fs *flag.FlagSet) { fs.Duration("overlap", api.NetMapLeaseValid, "") },
+		run:   cmdRelayRotateTicketKey,
+	}
 	commands["config show"] = command{usage: "   deployment variables", run: cmdConfigShow}
 	commands["config set"] = command{usage: "relay_domain <domain>   (the only variable that can change after init)", run: cmdConfigSet}
 }
@@ -259,6 +265,27 @@ func checkRelayHosts(eps []model.RelayEndpoint, relayDomain string) error {
 		if err := validate.RelayHost(ep.Host, relayDomain); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// cmdRelayRotateTicketKey makes a new relay ticket key. With the default
+// overlap (a map lease) no node loses its relays: every node is sent new
+// tickets at once, and the old ones expire within a lease. With 0, relays
+// drop every registration made with the old key at their next sync, and
+// nodes register again once their new map arrives: for a key that leaked.
+func cmdRelayRotateTicketKey(e *env, fs *flag.FlagSet, _ []string) error {
+	overlap := fs.Lookup("overlap").Value.(flag.Getter).Get().(time.Duration)
+	if overlap < 0 || overlap > api.NetMapLeaseValid {
+		return fmt.Errorf("--overlap must be between 0 and %v", api.NetMapLeaseValid)
+	}
+	if err := e.c.RotateTicketKey(e.actor(), overlap); err != nil {
+		return err
+	}
+	if overlap == 0 {
+		e.printf("relay ticket key rotated; relays refuse the old key from their next sync\n")
+	} else {
+		e.printf("relay ticket key rotated; relays accept the old key for %v more\n", overlap)
 	}
 	return nil
 }

@@ -1,0 +1,169 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  hyperspace IAM alerts (deploy in us-east-1). IAM is a global service: its CloudTrail events
+  reach EventBridge only in us-east-1, so the AlertIamChange rule of the hyperspace stack
+  (another region) never fires. This stack sends an email for every IAM change in the
+  account, MFA-device enrolment and removal named first. It needs the hyperspace stack's
+  multi-region trail (which logs global service events) to exist. See docs/deploy-aws.md,
+  section 1.
+
+Metadata:
+  com.aws.cloudformation.Context:
+    why: >-
+      The release, operator and restore roles trust the operator's identity with any MFA, so
+      a new MFA device on that identity is as good as a new key to all three. Its enrolment
+      must be seen at once, and only us-east-1 sees it.
+    must:
+      - Deploy in us-east-1 only (the template refuses other regions).
+
+Parameters:
+  AlertEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Address that receives the IAM alerts (confirm the SNS subscription email).
+
+Rules:
+  OnlyUsEast1:
+    Assertions:
+      - Assert: !Equals [!Ref AWS::Region, us-east-1]
+        AssertDescription: IAM events reach EventBridge only in us-east-1; deploy this stack there.
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          Not encrypted with alias/aws/sns: EventBridge can't use the AWS managed key, and a
+          topic encrypted with it drops every alert (see the hyperspace stack's AlertTopic).
+    Properties:
+      DisplayName: hyperspace IAM alerts
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EventBridgePublish
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  AlertDeadLetters:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  AlertDeadLettersPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref AlertDeadLetters]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AlertRulesDeadLetters
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt AlertDeadLetters.Arn
+            Condition:
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${AWS::StackName}-Alert*" }
+
+  AlertMfaDevice:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: hyperspace - an MFA device was created, enabled, resynced, deactivated or deleted
+      State: ENABLED
+      EventPattern:
+        source: [aws.iam]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [iam.amazonaws.com]
+          eventName:
+            - CreateVirtualMFADevice
+            - EnableMFADevice
+            - ResyncMFADevice
+            - DeactivateMFADevice
+            - DeleteVirtualMFADevice
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, u: $.detail.requestParameters.userName, s: $.detail.requestParameters.serialNumber, d: $.detail.requestParameters.virtualMFADeviceName }
+            InputTemplate: |
+              "hyperspace alert: an MFA device changed. A new device on the operator's identity can assume the release, operator and restore roles."
+              "What:  <name>"
+              "On:    user <u> device <s> <d>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "From:  <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID, us-east-1)"
+              "Rule:  <aws.events.rule-name>"
+
+  AlertIamChange:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: hyperspace - an IAM change happened in this account
+      State: ENABLED
+      EventPattern:
+        source: [aws.iam]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [iam.amazonaws.com]
+          readOnly: [false]
+          eventName:
+            - anything-but:
+                - CreateVirtualMFADevice
+                - EnableMFADevice
+                - ResyncMFADevice
+                - DeactivateMFADevice
+                - DeleteVirtualMFADevice
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.roleName, b: $.detail.requestParameters.userName, c: $.detail.requestParameters.policyArn }
+            InputTemplate: |
+              "hyperspace alert: an IAM change was made in this account"
+              "What:  <name>"
+              "On:    role <a> user <b> policy <c>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "From:  <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID, us-east-1)"
+              "Rule:  <aws.events.rule-name>"
+
+Outputs:
+  AlertTopicArn:
+    Description: The IAM alert topic (us-east-1).
+    Value: !Ref AlertTopic
+  AlertDeadLettersUrl:
+    Description: IAM alerts that could not be delivered (aws sqs receive-message --region us-east-1 --queue-url ...).
+    Value: !Ref AlertDeadLetters

@@ -203,6 +203,17 @@ func (f *fakeNL) Generation() (uint32, error) {
 	return f.gen, nil
 }
 
+func (f *fakeNL) Tables() ([]string, error) {
+	if err := f.call("Tables"); err != nil {
+		return nil, err
+	}
+	var out []string
+	for name := range f.tables {
+		out = append(out, name)
+	}
+	return out, nil
+}
+
 func (f *fakeNL) MarkConntrack(func(netlink.Flow) bool, uint32) (int, error) {
 	return 0, f.call("MarkConntrack")
 }

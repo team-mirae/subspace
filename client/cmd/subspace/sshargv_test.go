@@ -4,6 +4,7 @@ package main
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/team-mirae/subspace/client/daemon"
@@ -53,5 +54,51 @@ func TestSSHArgvKeepalive(t *testing.T) {
 	mine, ours := slices.Index(argv, "ServerAliveInterval=5"), slices.Index(argv, "ServerAliveInterval=20")
 	if mine < 0 || ours < 0 || mine > ours || ours > slices.Index(argv, "--") {
 		t.Fatalf("argv %q", argv)
+	}
+}
+
+// Agent, X11 and port forwarding, credential delegation, tunnels and
+// connection sharing are off unless the command line itself asks for them:
+// the user's ssh_config doesn't turn them on for a mesh target.
+func TestSSHArgvNoForwarding(t *testing.T) {
+	resp := &api.SSHCertResponse{Address: "10.96.1.2", FQDN: "n.cloud.mesh.test"}
+	argv := func(args string) []string {
+		inv, err := parseSSHArgs(strings.Fields(args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sshArgv("/tmp/k/id", "/tmp/k/kh", "root", resp, inv)
+	}
+	all := []string{"ForwardAgent=no", "ForwardX11=no", "ForwardX11Trusted=no", "ClearAllForwardings=yes",
+		"GSSAPIDelegateCredentials=no", "Tunnel=no", "ControlPath=none"}
+	a := argv("n")
+	for _, o := range all {
+		i := slices.Index(a, o)
+		if i < 1 || a[i-1] != "-o" || i > slices.Index(a, "--") {
+			t.Errorf("%s missing or misplaced: %q", o, a)
+		}
+	}
+	for args, dropped := range map[string]string{
+		"-A n":                            "ForwardAgent=no",
+		"-vA n":                           "ForwardAgent=no",
+		"-o ForwardAgent=yes n":           "ForwardAgent=no",
+		"-oforwardagent yes n":            "ForwardAgent=no",
+		"-X n":                            "ForwardX11=no",
+		"-L 8080:localhost:80 n":          "ClearAllForwardings=yes",
+		"-NL8080:localhost:80 n":          "ClearAllForwardings=yes",
+		"-o LocalForward=1:localhost:2 n": "ClearAllForwardings=yes",
+		"-D 1080 n":                       "ClearAllForwardings=yes",
+		"-S /tmp/ctl n":                   "ControlPath=none",
+	} {
+		a := argv(args)
+		if slices.Contains(a, dropped) {
+			t.Errorf("%q: %s still set although the command line decides it: %q", args, dropped, a)
+		}
+		if n := len(slices.DeleteFunc(slices.Clone(all), func(o string) bool { return !slices.Contains(a, o) })); n != len(all)-1 {
+			t.Errorf("%q: %d of the defaults set, want all but one: %q", args, n, a)
+		}
+	}
+	if a := argv("-Y n"); slices.Contains(a, "ForwardX11=no") || slices.Contains(a, "ForwardX11Trusted=no") || !slices.Contains(a, "ForwardAgent=no") {
+		t.Errorf("-Y: %q", a)
 	}
 }

@@ -5,6 +5,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -36,8 +37,10 @@ func ParseCap(s string) (uint64, error) {
 		}
 		return i * mult, nil
 	}
+	// (Written so that NaN fails too: it compares false with everything,
+	// and "NaN" and "Inf" parse.)
 	f, err := strconv.ParseFloat(s, 64)
-	if err != nil || f < 0 || f*float64(mult) > 1.8e19 {
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || !(f >= 0 && f*float64(mult) <= 1.8e19) {
 		return 0, fmt.Errorf("bad cap %q (want e.g. 1GB, 500MB, 0)", s)
 	}
 	return uint64(f * float64(mult)), nil
@@ -87,7 +90,15 @@ type meter struct {
 	onWarn      func(day string, bytes, cap uint64)
 	onReset     func(day string)
 	onBehind    func(clockDay, capDay string)
+	onAhead     func(clockDay, capDay string)
 }
+
+// maxAhead is how far the counter's day may be after the clock's and still
+// be believed: a clock stepped back across midnight is less than a day
+// behind. A day further ahead came from a clock that was wrong (a bad RTC,
+// a wrong NTP answer), and waiting for the clock to reach it would leave
+// one day's cap for the days, or years, until then.
+const maxAhead = 24 * time.Hour
 
 func newMeter(offset time.Duration, cap uint64, u state.Usage) *meter {
 	m := &meter{zone: time.FixedZone("relay-day", int(offset/time.Second)), cap: cap, u: u}
@@ -134,6 +145,14 @@ func (m *meter) roll(now time.Time) {
 	cur, ok := m.capDay()
 	switch {
 	case ok && d == m.u.Day:
+	case ok && cur.After(now) && cur.Sub(now) > maxAhead:
+		// Today's counter goes on from the bytes counted so far: they were
+		// sent, whatever day the clock said, so the cap doesn't start over.
+		if m.onAhead != nil {
+			m.onAhead(d, m.u.Day)
+		}
+		m.u.Day, m.dirty = d, true
+		cur, _ = m.capDay()
 	case ok && cur.After(now):
 		if !m.behind {
 			m.behind = true

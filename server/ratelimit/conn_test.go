@@ -3,6 +3,8 @@
 package ratelimit
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -16,10 +18,25 @@ import (
 	"time"
 )
 
-// fakeListener hands out connections with chosen remote addresses.
-type fakeListener struct{ conns chan net.Conn }
+// fakeListener hands out connections with chosen remote addresses. With
+// drain set, Accept returns errDrained instead of waiting when none is
+// queued.
+type fakeListener struct {
+	conns chan net.Conn
+	drain bool
+}
+
+var errDrained = errors.New("no connection queued")
 
 func (f *fakeListener) Accept() (net.Conn, error) {
+	if f.drain {
+		select {
+		case c := <-f.conns:
+			return c, nil
+		default:
+			return nil, errDrained
+		}
+	}
 	c, ok := <-f.conns
 	if !ok {
 		return nil, net.ErrClosed
@@ -48,89 +65,225 @@ func isClosed(c *fakeConn) bool {
 	}
 }
 
-// Finding #41: nothing bounded connections per address or in total, so a
-// few hundred idle or slow ones were enough to exhaust the coordinator.
-func TestLimitListener(t *testing.T) {
-	inner := &fakeListener{conns: make(chan net.Conn, 64)}
-	l := LimitListener(inner, 2, 7)
-	dial := func(addr string) *fakeConn {
-		c := &fakeConn{remote: net.TCPAddrFromAddrPort(mustAddrPort(addr)), closed: make(chan struct{})}
-		inner.conns <- c
-		return c
+// pools is a Listener over a fakeListener with a clock the test moves.
+type pools struct {
+	t     *testing.T
+	inner *fakeListener
+	l     *Listener
+	mu    sync.Mutex
+	now   time.Time
+}
+
+func newPools(t *testing.T, lim Limits) *pools {
+	p := &pools{t: t, inner: &fakeListener{conns: make(chan net.Conn, 1024), drain: true}, now: time.Unix(1e9, 0)}
+	p.l = newListener(p.inner, lim, p.clock)
+	t.Cleanup(func() { p.l.Close() })
+	return p
+}
+
+func (p *pools) clock() time.Time { p.mu.Lock(); defer p.mu.Unlock(); return p.now }
+func (p *pools) advance(d time.Duration) {
+	p.mu.Lock()
+	p.now = p.now.Add(d)
+	p.mu.Unlock()
+	p.l.expire(p.clock())
+}
+
+// conn is one client connection: what the client holds (fake) and what
+// the server was handed (server; nil if it was refused at the door).
+type conn struct {
+	fake   *fakeConn
+	server net.Conn
+}
+
+// dial offers the listener a connection from addr and accepts it.
+func (p *pools) dial(addr string) conn {
+	p.t.Helper()
+	c := &fakeConn{remote: net.TCPAddrFromAddrPort(mustAddrPort(addr)), closed: make(chan struct{})}
+	p.inner.conns <- c
+	got, err := p.l.Accept()
+	if errors.Is(err, errDrained) {
+		return conn{fake: c} // closed at the door
 	}
-	accept := func() net.Conn {
-		t.Helper()
-		c, err := l.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return c
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	return conn{fake: c, server: got}
+}
+
+// request is the start of a request on c: cert says whether its TLS
+// handshake ended with a client certificate.
+func (p *pools) request(c conn, cert bool) {
+	p.l.ConnState(&tlsLike{Conn: c.server, cert: cert}, http.StateActive)
+}
+
+func (p *pools) idle(c conn) { p.l.ConnState(&tlsLike{Conn: c.server}, http.StateIdle) }
+
+// tlsLike stands for the *tls.Conn the server wraps around a connection.
+type tlsLike struct {
+	net.Conn
+	cert bool
+}
+
+func (c *tlsLike) NetConn() net.Conn { return c.Conn }
+func (c *tlsLike) ConnectionState() tls.ConnectionState {
+	if c.cert {
+		return tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{{}}}
+	}
+	return tls.ConnectionState{HandshakeComplete: true}
+}
+
+func (p *pools) stats() Stats { return p.l.Stats() }
+
+// A client's extra connections displace its own oldest ones, not anyone
+// else's, and a /56 is bounded as a whole.
+func TestListenerPerClient(t *testing.T) {
+	p := newPools(t, Limits{Pending: 100, Total: 100, PerClient: 2})
+	a1, a2 := p.dial("192.0.2.1:1"), p.dial("192.0.2.1:2")
+	b1 := p.dial("198.51.100.7:1")
+	a3 := p.dial("192.0.2.1:3")
+	if a3.server == nil || !isClosed(a1.fake) || isClosed(a2.fake) || isClosed(b1.fake) {
+		t.Fatalf("third pending connection of one address: served %v, a1 closed %v, a2 %v, b1 %v", a3.server != nil, isClosed(a1.fake), isClosed(a2.fake), isClosed(b1.fake))
+	}
+	// Anonymous: the idle one goes first; active ones are not displaced.
+	p.request(a2, false)
+	p.request(a3, false)
+	p.idle(a2)
+	a4 := p.dial("192.0.2.1:4")
+	p.request(a4, false)
+	if !isClosed(a2.fake) || isClosed(a3.fake) || isClosed(a4.fake) {
+		t.Fatalf("anonymous at the per-client limit: a2 (idle) closed %v, a3 (active) %v, a4 %v", isClosed(a2.fake), isClosed(a3.fake), isClosed(a4.fake))
+	}
+	a5 := p.dial("192.0.2.1:5")
+	p.request(a5, false) // a3 and a4 active and young: no room
+	if !isClosed(a5.fake) || isClosed(a3.fake) || isClosed(a4.fake) || p.stats().Refused != 1 {
+		t.Fatalf("no idle connection to displace: a5 closed %v, refused %d", isClosed(a5.fake), p.stats().Refused)
+	}
+	// Closing frees the slot, however often Close is called.
+	a3.server.Close()
+	a3.server.Close()
+	a6 := p.dial("192.0.2.1:6")
+	p.request(a6, false)
+	if isClosed(a6.fake) || isClosed(a4.fake) {
+		t.Fatal("after a close the slot was not free")
 	}
 
-	// Two from one address are served; the third is closed unread and the
-	// listener goes on to the next client.
-	a1, a2, a3 := dial("192.0.2.1:1001"), dial("192.0.2.1:1002"), dial("192.0.2.1:1003")
-	b1 := dial("198.51.100.7:1")
-	c1, c2, c3 := accept(), accept(), accept()
-	if c1.RemoteAddr() != a1.remote || c2.RemoteAddr() != a2.remote || c3.RemoteAddr() != b1.remote {
-		t.Fatalf("accepted %v %v %v", c1.RemoteAddr(), c2.RemoteAddr(), c3.RemoteAddr())
+	// 256 /64s of one /56: never more than 6 (2 x 3) at once.
+	p2 := newPools(t, Limits{Pending: 1000, Total: 1000, PerClient: 3})
+	for i := range 256 {
+		p2.dial(fmt.Sprintf("[2001:db8:7:%x::1]:443", i))
 	}
-	if !isClosed(a3) || isClosed(a1) || isClosed(b1) || l.Refused() != 1 {
-		t.Fatalf("third connection of one address: closed %v, refused %d", isClosed(a3), l.Refused())
-	}
-	// Closing one frees its slot, once however often Close is called.
-	c1.Close()
-	c1.Close()
-	a4, a5 := dial("192.0.2.1:1004"), dial("192.0.2.1:1005")
-	b2 := dial("198.51.100.7:2")
-	c4 := accept()
-	if c4.RemoteAddr() != a4.remote || c4.RemoteAddr() == b2.remote {
-		t.Fatalf("after a close: accepted %v", c4.RemoteAddr())
-	}
-	c5 := accept() // a5 is over the cap again; b2 fits
-	if !isClosed(a5) || c5.RemoteAddr() != b2.remote {
-		t.Fatalf("a5 closed %v, accepted %v", isClosed(a5), c5.RemoteAddr())
-	}
-
-	// The /24 is bounded too (4 x 2 = 8), but the total of 7 comes first:
-	// 4 open now (a2, a4, b1, b2); three more fit, from anywhere.
-	var held []net.Conn
-	for i := range 3 {
-		dial(fmt.Sprintf("203.0.113.%d:9", i+1))
-		held = append(held, accept())
-	}
-	over := dial("203.0.113.200:9")
-	last := dial("192.0.2.99:9")
-	go func() { time.Sleep(50 * time.Millisecond); held[0].Close(); inner.conns <- last }()
-	// Both are refused while the listener is full; after a slot frees, the
-	// next one in is served.
-	got := accept()
-	if !isClosed(over) || got.RemoteAddr() != last.remote {
-		t.Fatalf("at the total: over closed %v, accepted %v", isClosed(over), got.RemoteAddr())
+	if st := p2.stats(); st.Pending != 6 {
+		t.Fatalf("one /56 holds %d connections; want 6", st.Pending)
 	}
 }
 
-// One network spread over many addresses can't take every slot.
-func TestLimitListenerBoundsAPrefix(t *testing.T) {
-	inner := &fakeListener{conns: make(chan net.Conn, 300)}
-	l := LimitListener(inner, 3, 1000)
-	var conns []*fakeConn
-	for i := range 256 {
-		c := &fakeConn{remote: net.TCPAddrFromAddrPort(mustAddrPort(fmt.Sprintf("[2001:db8:7:%x::1]:443", i))), closed: make(chan struct{})}
-		conns = append(conns, c)
-		inner.conns <- c
+// Anonymous connections everywhere, every one kept busy: nodes still get
+// in, into slots only they can take.
+func TestListenerKeepsNodeSlots(t *testing.T) {
+	p := newPools(t, Limits{Pending: 8, Total: 8, PerClient: 4, Idle: 15 * time.Second, MaxAge: time.Minute, HardAge: 5 * time.Minute,
+		NodeTotal: 4, NodePerClient: 4})
+	var anon []conn
+	for i := range 8 {
+		c := p.dial(fmt.Sprintf("198.51.%d.%d:1", 100+i/4, i%4+1))
+		p.request(c, false) // and keeps the request going
+		anon = append(anon, c)
 	}
-	close(inner.conns)
-	served := 0
-	for {
-		if _, err := l.Accept(); err != nil {
-			break
+	// A browser: no idle connection to displace, nothing old enough.
+	br := p.dial("203.0.113.9:1")
+	p.request(br, false)
+	if !isClosed(br.fake) {
+		t.Fatal("an anonymous connection got in with every anonymous slot busy")
+	}
+	// Nodes: their certificate puts them in the node pool.
+	var nodes []conn
+	for i := range 5 {
+		n := p.dial(fmt.Sprintf("203.0.113.%d:7", 20+i))
+		p.request(n, true)
+		nodes = append(nodes, n)
+	}
+	for _, n := range nodes[:4] {
+		if isClosed(n.fake) {
+			t.Fatal("a node was refused with free node slots")
 		}
-		served++
 	}
-	// 256 /64s of one /48: 6 per /56 (one /56 here) is the tightest.
-	if served != 6 || l.Refused() != 250 {
-		t.Fatalf("served %d of 256 addresses in one /56, refused %d; want 6", served, l.Refused())
+	// The fifth doesn't fit the node pool and is served as anonymous: here
+	// there is no room for that either.
+	if st := p.stats(); st.Nodes != 4 || st.NodeOverflow != 1 || !isClosed(nodes[4].fake) {
+		t.Fatalf("node pool: %+v, fifth closed %v", st, isClosed(nodes[4].fake))
+	}
+	// Past MaxAge an active anonymous connection gives way to a newcomer;
+	// past HardAge it is closed outright. Nodes stay.
+	p.advance(time.Minute)
+	br2 := p.dial("203.0.113.10:1")
+	p.request(br2, false)
+	gave := 0
+	for _, c := range anon {
+		if isClosed(c.fake) {
+			gave++
+		}
+	}
+	if isClosed(br2.fake) || gave != 1 {
+		t.Fatalf("past MaxAge: newcomer closed %v, %d busy connections gave way (want 1)", isClosed(br2.fake), gave)
+	}
+	p.advance(4 * time.Minute)
+	for i, c := range anon {
+		if !isClosed(c.fake) {
+			t.Fatalf("anonymous connection %d still open past HardAge", i)
+		}
+	}
+	for _, n := range nodes[:4] {
+		if isClosed(n.fake) {
+			t.Fatal("a node connection was expired")
+		}
+	}
+}
+
+// Idle and pending connections expire, and a full anonymous pool displaces
+// the connection idle longest.
+func TestListenerExpiresAndDisplaces(t *testing.T) {
+	p := newPools(t, Limits{Pending: 2, Total: 3, PerClient: 10, Idle: 15 * time.Second, MaxAge: time.Minute, HardAge: 5 * time.Minute})
+	stalled := p.dial("192.0.2.1:1") // never makes a request
+	p.advance(10 * time.Second)
+	a, b := p.dial("192.0.2.2:1"), p.dial("192.0.2.3:1")
+	if !isClosed(stalled.fake) {
+		t.Fatal("the pending pool did not displace its oldest connection")
+	}
+	p.request(a, false)
+	p.idle(a)
+	c := p.dial("192.0.2.4:1")
+	for _, x := range []conn{b, c} {
+		p.advance(time.Second)
+		p.request(x, false)
+		p.idle(x)
+	}
+	d := p.dial("192.0.2.5:1")
+	p.request(d, false)
+	if !isClosed(a.fake) || isClosed(b.fake) || isClosed(c.fake) || isClosed(d.fake) {
+		t.Fatal("a full anonymous pool did not displace the connection idle longest")
+	}
+	// Idle for Idle: closed. Busy every few seconds: closed at its first
+	// idle moment past MaxAge.
+	p.advance(15 * time.Second)
+	if !isClosed(b.fake) || !isClosed(c.fake) || isClosed(d.fake) {
+		t.Fatal("idle anonymous connections did not expire")
+	}
+	for range 4 {
+		p.idle(d)
+		p.advance(10 * time.Second)
+		p.request(d, false)
+	}
+	p.idle(d)
+	p.advance(time.Second)
+	if isClosed(d.fake) {
+		t.Fatal("closed before MaxAge")
+	}
+	p.advance(5 * time.Second)
+	if !isClosed(d.fake) {
+		t.Fatal("an anonymous connection kept busy outlived MaxAge")
+	}
+	if st := p.stats(); st.Expired != 3 || st.Evicted != 2 || st.Pending+st.Anonymous != 0 {
+		t.Fatalf("stats %+v", st)
 	}
 }
 

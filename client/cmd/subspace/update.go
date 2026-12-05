@@ -41,6 +41,9 @@ func cmdUpdate(args []string) error {
 	}
 	// Version strings from the daemon and the coordinator are printed below.
 	running, offered := clean(r.Release.Running), clean(r.Release.Offered)
+	for _, w := range r.Release.Warnings {
+		fmt.Fprintln(os.Stderr, "warning:", clean(w))
+	}
 	// A running version that can't be placed among the releases is no
 	// reason to take whatever is offered for an upgrade (finding #71): the
 	// update is refused, unless the daemon was started to allow it.
@@ -88,6 +91,10 @@ func cmdUpdate(args []string) error {
 	}
 	m, err := release.Verify(*r.Release.Signed, keys)
 	if err != nil {
+		return err
+	}
+	if _, err := m.Freshness(time.Now(), 0); err != nil {
+		os.Remove(r.Release.Staged)
 		return err
 	}
 	// The no-downgrade check above saw the first fetch's manifest; this is

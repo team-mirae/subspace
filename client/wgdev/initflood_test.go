@@ -3,6 +3,7 @@
 package wgdev
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
 	"sync/atomic"
@@ -129,5 +130,102 @@ func TestReplayFloodLeavesDataFlowing(t *testing.T) {
 	t.Logf("A->B packets in 1 s: %d before, %d during the flood", base, under)
 	if under < base/5 {
 		t.Fatalf("data fell from %d to %d packets during a replay flood", base, under)
+	}
+}
+
+// A stranger holding thousands of addresses that answer cookie replies, each
+// sending mac2-valid initiations, does not keep a peer from handshaking from
+// an address it is expected at (round-6 #181).
+func TestInitiationFloodLeavesPeersHandshaking(t *testing.T) {
+	if testing.Short() {
+		t.Skip("timing")
+	}
+	honestSrc := netip.MustParseAddrPort("198.51.100.20:51820")
+	for _, tc := range []struct {
+		name  string
+		setup func(p *pair)
+	}{
+		{"endpoint", func(p *pair) {
+			p.b.SetPeers([]PeerConfig{{PublicKey: p.ka.Public(), Endpoint: honestSrc, AllowedIPs: []netip.Prefix{netip.PrefixFrom(ipA, 32)}}})
+		}},
+		{"candidate", func(p *pair) {
+			p.b.SetPeers([]PeerConfig{{PublicKey: p.ka.Public(), Candidates: []netip.AddrPort{netip.AddrPortFrom(honestSrc.Addr(), 1)},
+				AllowedIPs: []netip.Prefix{netip.PrefixFrom(ipA, 32)}}})
+		}},
+		{"earlier handshake", func(p *pair) {
+			hp := mac2Initiator(t, p.b, p.ka, honestSrc)
+			msg, _ := hp.CreateInitiation(7)
+			p.b.handleInitiation(msg, honestSrc)
+			if p.b.hsWorked.Load() == 0 {
+				t.Fatal("the first handshake was refused")
+			}
+			// Path selection moved the endpoint elsewhere since.
+			p.b.SetEndpoint(p.ka.Public(), netip.MustParseAddrPort("203.0.113.9:51820"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPair(t, wireguard.PresharedKey{}, wireguard.PresharedKey{}, nil)
+			tc.setup(p)
+			ak, _ := wireguard.GeneratePrivateKey(nil) // knows only B's public key
+			n := maxInitSources
+			msgs := make([][]byte, n)
+			srcs := make([]netip.AddrPort, n)
+			for i := range n {
+				srcs[i] = netip.MustParseAddrPort(fmt.Sprintf("[2001:db8:%x:%x::1]:4000", i>>8, i&0xff))
+				msgs[i], _ = mac2Initiator(t, p.b, ak, srcs[i]).CreateInitiation(uint32(i + 1))
+			}
+			honest := mac2Initiator(t, p.b, p.ka, honestSrc)
+			ok, tries := 0, 0
+			for round := range 5 {
+				start := time.Now()
+				for i := range n {
+					p.b.handleInitiation(msgs[i], srcs[i])
+				}
+				msg, _ := honest.CreateInitiation(uint32(100000 + round))
+				before := p.b.hsWorked.Load()
+				p.b.handleInitiation(msg, honestSrc)
+				tries++
+				if p.b.hsWorked.Load() > before {
+					ok++
+				}
+				time.Sleep(150*time.Millisecond - time.Since(start))
+			}
+			if ok != tries {
+				t.Fatalf("the peer's initiations were worked on %d times out of %d during the flood", ok, tries)
+			}
+		})
+	}
+}
+
+// A new source is not refused because the per-source table is full, and a
+// refusal does not count as use, so a source that is only refused grows
+// idle (round-6 #181).
+func TestFullInitSourceTableTakesNewSource(t *testing.T) {
+	p := newPair(t, wireguard.PresharedKey{}, wireguard.PresharedKey{}, nil)
+	now := time.Now()
+	p.b.hsMu.Lock()
+	for i := range maxInitSources {
+		p.b.hsSource[netip.AddrPortFrom(netip.MustParseAddr(fmt.Sprintf("2001:db8:%x:%x::", i>>8, i&0xff)), 0)] = &bucket{tokens: 1, last: now}
+	}
+	p.b.hsMu.Unlock()
+	if !p.b.allowInitiation(netip.MustParseAddrPort("192.0.2.99:1"), now) {
+		t.Fatal("a new source was refused while the table was full")
+	}
+	if n := len(p.b.hsSource); n > maxInitSources {
+		t.Fatalf("table holds %d sources, more than %d", n, maxInitSources)
+	}
+
+	var b bucket
+	for b.take(now, 1, 2) {
+	}
+	last := b.last
+	if b.take(now.Add(time.Millisecond), 1, 2) {
+		t.Fatal("an empty bucket gave a token")
+	}
+	if b.last != last {
+		t.Fatal("a refusal moved the bucket's last use")
+	}
+	if !b.take(now.Add(time.Second), 1, 2) {
+		t.Fatal("the bucket did not refill")
 	}
 }

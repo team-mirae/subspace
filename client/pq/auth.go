@@ -242,6 +242,39 @@ type opened struct {
 	// already made, so the exchange completes over whichever path works
 	// both ways.
 	dup bool
+	// ts and mac are the Init's; was is the peer's state from before it was
+	// taken, put back by unopen if the Init is not answered after all.
+	ts  int64
+	mac []byte
+	was initState
+}
+
+// initState is what taking a fresh Init changes in a peer's state.
+type initState struct {
+	ts              int64
+	at              time.Time
+	mac, resp       []byte
+	dupFrom, respTo []netip.AddrPort
+}
+
+// unopen undoes openInit for a fresh Init that was not answered after all
+// (its peer's lane of the worker queue was full): if nothing came of it
+// since, the peer's state is put back. Left as it was, the Init counted as
+// taken, and other copies of it as copies of an Init being answered, which
+// were never answered (round-6 #186).
+func (m *Manager) unopen(o opened) {
+	if o.dup {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.peers[o.peer]
+	if p == nil || p.lastTS != o.ts || !hmac.Equal(p.lastMAC, o.mac) || p.lastResp != nil {
+		return
+	}
+	w := o.was
+	p.lastTS, p.lastInit, p.lastMAC = w.ts, w.at, w.mac
+	p.lastResp, p.dupFrom, p.respTo = w.resp, w.dupFrom, w.respTo
 }
 
 // openInit finds which peer sent an authenticated Init (a MAC per peer
@@ -318,7 +351,8 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool) (opene
 	if t <= p.lastTS || m.since(now, p.lastInit) < minInitInterval {
 		return opened{}, false // replay, or more than one per second
 	}
+	was := initState{ts: p.lastTS, at: p.lastInit, mac: p.lastMAC, resp: p.lastResp, dupFrom: p.dupFrom, respTo: p.respTo}
 	p.lastTS, p.lastInit, p.lastMAC = t, now, append([]byte(nil), mac...)
 	p.lastResp, p.dupFrom, p.respTo = nil, nil, nil
-	return opened{peer: who, inner: inner}, true
+	return opened{peer: who, inner: inner, ts: t, mac: p.lastMAC, was: was}, true
 }

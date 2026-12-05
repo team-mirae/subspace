@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/team-mirae/subspace/core/model"
@@ -58,6 +59,7 @@ type Server struct {
 	// the calls that commit (each is an fsync and an audit row), asks the
 	// ones that don't (a ceremony start, a code lookup).
 	changes, asks *ratelimit.Limiter
+	health        healthLog
 }
 
 // Without a session, per client address: beginStart ceremony starts at
@@ -260,7 +262,7 @@ var healthWithin = 2 * time.Second
 // endpoint can restart it.
 func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 	if err := s.Auth.Store.Check(healthWithin); err != nil {
-		s.Log.Error("healthz", "err", err)
+		s.noteHealth("store: " + err.Error())
 		http.Error(w, "unhealthy", http.StatusServiceUnavailable)
 		return
 	}
@@ -269,12 +271,44 @@ func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 	// covers both.
 	if s.Coord != nil {
 		if problems := s.Coord.Health(); len(problems) > 0 {
-			s.Log.Error("healthz", "problems", problems)
+			s.noteHealth("problems: " + strings.Join(problems, "; "))
 			http.Error(w, "unhealthy", http.StatusServiceUnavailable)
 			return
 		}
 	}
+	s.noteHealth("")
 	io.WriteString(w, "ok\n")
+}
+
+// healthLogEvery is how often /healthz logs an unhealthy state that has not
+// changed (a variable only so tests can shorten it).
+var healthLogEvery = time.Minute
+
+// healthLog is what /healthz last logged. Anyone may ask /healthz, as
+// often as they like: each answer is logged only when the state changes,
+// and an unchanged unhealthy state once every healthLogEvery.
+type healthLog struct {
+	mu   sync.Mutex
+	last string // "" while healthy
+	at   time.Time
+}
+
+// noteHealth logs what /healthz found, problem ("" for healthy), if the log
+// doesn't say so already.
+func (s *Server) noteHealth(problem string) {
+	h := &s.health
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now()
+	switch {
+	case problem == "" && h.last != "":
+		s.Log.Info("healthz: healthy again")
+	case problem != "" && (problem != h.last || now.Sub(h.at) >= healthLogEvery):
+		s.Log.Error("healthz: unhealthy", "problem", problem)
+	default:
+		return
+	}
+	h.last, h.at = problem, now
 }
 
 // ---- pages ----
@@ -401,6 +435,18 @@ type apiError struct {
 func (e *apiError) Error() string { return e.msg }
 
 func bad(msg string) error { return &apiError{http.StatusBadRequest, msg} }
+
+// isStoreError reports whether err comes from the store (a constraint, a
+// row that vanished, the store refusing commits) rather than being a
+// message the coordinator wrote for the user.
+func isStoreError(err error) bool {
+	for _, e := range []error{store.ErrConstraint, store.ErrNotFound, store.ErrStuck, store.ErrTooLarge, store.ErrClosed, store.ErrCorrupt} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return strings.HasPrefix(err.Error(), "store:")
+}
 
 // api wraps a JSON endpoint: same-origin check (CSRF), JSON body limits,
 // JSON responses, and error mapping.
@@ -750,6 +796,12 @@ func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []by
 	if err != nil {
 		if errors.Is(err, auth.ErrNotFresh) || errors.Is(err, coord.ErrUnknownCode) {
 			return nil, err
+		}
+		if isStoreError(err) {
+			// What the store says names rows and the values that clashed
+			// (another node's key and id, say): for the log only.
+			s.Log.Warn("device approval failed", "user", u.Username, "err", err)
+			return nil, bad("this enrollment could not be approved; start it again on the device (subspace up), or ask an admin")
 		}
 		return nil, bad(err.Error())
 	}

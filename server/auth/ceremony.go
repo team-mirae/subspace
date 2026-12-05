@@ -90,6 +90,9 @@ type ceremony struct {
 	created   time.Time
 	expires   time.Time
 	owners    []string
+	// counterSeq is where the signature counters stood when the challenge
+	// was issued (counterLog).
+	counterSeq uint64
 }
 
 // ceremonies is the table of pending ceremonies.

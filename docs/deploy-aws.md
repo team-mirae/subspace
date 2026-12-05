@@ -283,7 +283,8 @@ sudo journalctl -u hyperspace -f        # watch ACME obtain the certificate for 
 a **second** key (account page → Add another key).
 
 Create tranches and let yourself enroll into them (host commands run through the server's
-control socket, as root or the hyperspace user):
+control socket, as root or the hyperspace user; with the server stopped, a command run as root
+switches to the user that owns the store directory before it opens the store):
 
 ```sh
 sudo hyperspace tranche add core  -level 0

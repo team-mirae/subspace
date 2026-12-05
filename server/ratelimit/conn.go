@@ -79,6 +79,7 @@ type Listener struct {
 	mu    sync.Mutex
 	conns [numPools]map[*limitedConn]struct{}
 	by    [numPools]map[string]int // connections per prefix key (ClientPrefixes)
+	seq   uint64                   // orders accepts and idle moments (ties in time)
 
 	refused, evicted, expired, overflow atomic.Uint64
 
@@ -132,6 +133,8 @@ func (l *Listener) Accept() (net.Conn, error) {
 		now := l.now()
 		lc := &limitedConn{Conn: c, l: l, keys: ClientPrefixes(c.RemoteAddr().String()), accepted: now, idleSince: now}
 		l.mu.Lock()
+		l.seq++
+		lc.acceptSeq, lc.idleSeq = l.seq, l.seq
 		victims, ok := l.admitLocked(lc, poolPending, now)
 		l.mu.Unlock()
 		closeAll(victims)
@@ -229,15 +232,15 @@ func (l *Listener) victimLocked(p pool, key string, now time.Time) *limitedConn 
 		}
 		switch {
 		case p == poolPending:
-			if best == nil || c.accepted.Before(best.accepted) {
+			if best == nil || c.acceptSeq < best.acceptSeq {
 				best = c
 			}
 		case !c.active:
-			if best == nil || best.active || c.idleSince.Before(best.idleSince) {
+			if best == nil || best.active || c.idleSeq < best.idleSeq {
 				best = c
 			}
 		case l.lim.MaxAge > 0 && now.Sub(c.accepted) >= l.lim.MaxAge:
-			if best == nil || (best.active && c.accepted.Before(best.accepted)) {
+			if best == nil || (best.active && c.acceptSeq < best.acceptSeq) {
 				best = c
 			}
 		}
@@ -296,7 +299,8 @@ func (l *Listener) ConnState(nc net.Conn, st http.ConnState) {
 		case http.StateActive, http.StateHijacked:
 			c.active = true
 		case http.StateIdle:
-			c.active, c.idleSince = false, now
+			l.seq++
+			c.active, c.idleSince, c.idleSeq = false, now, l.seq
 		}
 		if c.pool == poolPending && (st == http.StateActive || st == http.StateIdle) {
 			l.removeLocked(c)
@@ -412,6 +416,7 @@ type limitedConn struct {
 	removed             bool
 	active              bool
 	accepted, idleSince time.Time
+	acceptSeq, idleSeq  uint64 // order of the accept and of the last idle moment
 }
 
 func (c *limitedConn) hasKey(k string) bool {

@@ -20,6 +20,28 @@ var reserved = []string{"www", "api", "relay", "_acme-challenge", "_zp", "hypers
 // IsReserved reports whether label is reserved.
 func IsReserved(label string) bool { return slices.Contains(reserved, strings.ToLower(label)) }
 
+// reservedNodeNames can't be taken by a new node (or by a rename), on top
+// of the reserved labels: names resolvers and browsers look up on their
+// own (proxy auto-discovery, ISATAP, mail auto-configuration) or that
+// hosts files give the machine itself. A node under such a name would
+// answer for it through the search domains of every node that may reach
+// it. Nodes that hold one already keep it: only new names are checked.
+var reservedNodeNames = []string{"wpad", "isatap", "autodiscover", "autoconfig", "local", "localdomain", "broadcasthost",
+	"ip6-localhost", "ip6-loopback", "ip6-localnet", "ip6-allnodes", "ip6-allrouters"}
+
+// NodeName checks the name of a new node, or a node's new name: a Label
+// that is none of the names resolvers look up by themselves. That it is no
+// tranche's name is for the store to check, which knows the tranches.
+func NodeName(s string) error {
+	if err := Label(s); err != nil {
+		return err
+	}
+	if slices.Contains(reservedNodeNames, s) {
+		return fmt.Errorf("name %q is reserved for nodes", s)
+	}
+	return nil
+}
+
 // Label checks a single DNS label used as a node, tranche, route or service
 // name: 1-63 characters of lowercase a-z, 0-9 and '-', not starting or ending
 // with '-', and not reserved.

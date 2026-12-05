@@ -121,7 +121,7 @@ func newBenchMesh(tb testing.TB, n, users int) *benchMesh {
 		tb.Fatal(err)
 	}
 	for i, nd := range w.nodes {
-		c.updateState(nd.ID, benchState(i), false)
+		c.updateState(nd.ID, nd.OwnerUserID, benchState(i), false)
 	}
 	return w
 }

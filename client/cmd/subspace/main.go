@@ -64,7 +64,9 @@ func main() {
 		err = cmdDaemon(args)
 	case "up":
 		err = cmdUp(args)
-	case "down", "logout":
+	case "logout":
+		err = cmdLogout(args)
+	case "down":
 		err = cmdSimple(cmd, args)
 	case "status":
 		err = cmdStatus(args, false)

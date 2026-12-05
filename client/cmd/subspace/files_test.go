@@ -210,8 +210,23 @@ func TestCheckOutDir(t *testing.T) {
 	if err := checkOutDir(private, me); err != nil {
 		t.Fatalf("a private directory: %v", err)
 	}
-	if err := checkOutDir(private, me+1); err != nil {
-		t.Fatalf("a directory only its owner can write, used by another user (root for them): %v", err)
+	// Another user's directory, however closed: its owner could replace
+	// what root writes there.
+	if me != 0 {
+		if err := checkOutDir(private, me+1); err == nil || !strings.Contains(err.Error(), "another user") {
+			t.Fatalf("a directory of another user was accepted: %v", err)
+		}
+		if err := checkOutDir(private, 0); err == nil {
+			t.Fatal("a non-root user's directory was accepted for root")
+		}
+	}
+	// A directory of root's that only root may write is fine for anyone.
+	if fi, err := os.Stat("/"); err == nil {
+		if owner, _ := fileOwner(fi); owner == 0 && fi.Mode().Perm()&0o022 == 0 {
+			if err := checkOutDir("/", me+1); err != nil {
+				t.Fatalf("root's own closed directory: %v", err)
+			}
+		}
 	}
 	open := filepath.Join(t.TempDir(), "shared")
 	if err := os.Mkdir(open, 0o777); err != nil {
@@ -225,7 +240,7 @@ func TestCheckOutDir(t *testing.T) {
 	}
 	// Someone else's open directory, and any open directory for root itself.
 	for _, invoker := range []int{me + 1, 0} {
-		if err := checkOutDir(open, invoker); err == nil || !strings.Contains(err.Error(), "other users") {
+		if err := checkOutDir(open, invoker); err == nil {
 			t.Fatalf("a directory others can write to was accepted for uid %d: %v", invoker, err)
 		}
 	}

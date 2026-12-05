@@ -66,6 +66,44 @@ func TestPickPortSkipsBusy(t *testing.T) {
 	}
 }
 
+// With every port from DefaultPort held (by a local user, say), the
+// fallback port is used rather than not starting at all.
+func TestPickPortFallback(t *testing.T) {
+	var held []net.Listener
+	defer func() {
+		for _, l := range held {
+			l.Close()
+		}
+	}()
+	for p := uint16(DefaultPort); p < DefaultPort+portTries; p++ {
+		l, err := net.Listen("tcp", netip.AddrPortFrom(loopback, p).String())
+		if err != nil {
+			t.Skipf("port %d busy on this machine: %v", p, err)
+		}
+		held = append(held, l)
+	}
+	free, err := net.Listen("tcp", netip.AddrPortFrom(loopback, 0).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb := uint16(free.Addr().(*net.TCPAddr).Port)
+	free.Close()
+	old := FallbackPort
+	FallbackPort = fb // a privileged port can't be bound in a test
+	t.Cleanup(func() { FallbackPort = old })
+	if p, err := pickPort(loopback, 0); err != nil || p != fb {
+		t.Fatalf("pickPort = %d, %v; want the fallback %d", p, err, fb)
+	}
+	l, err := net.Listen("tcp", netip.AddrPortFrom(loopback, fb).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	held = append(held, l)
+	if _, err := pickPort(loopback, 0); err == nil {
+		t.Fatal("a port was picked with all of them held")
+	}
+}
+
 // fakeSSHD installs a stand-in sshd: -t succeeds, -D runs until signalled.
 // It records its arguments so the test can see restarts.
 func fakeSSHD(t *testing.T) (log string) {

@@ -117,6 +117,9 @@ type Daemon struct {
 	// gate is what zeropoint was last given, and the long-poll for what
 	// comes after it (GateConfig).
 	gate gateState
+
+	// sshWin holds each local user's SSH touch-window tokens (SSHCertFor).
+	sshWin sshWindows
 }
 
 // restoreDNS undoes what an earlier daemon process left of the system's DNS
@@ -1192,6 +1195,7 @@ func (d *Daemon) Logout() Status {
 	d.gate.mu.Lock()
 	d.gate.held = nil
 	d.gate.mu.Unlock()
+	d.sshWin.clear()
 	d.st.Reset()
 	d.st.Save()
 	return d.statusLocked()

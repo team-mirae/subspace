@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -28,6 +29,33 @@ type ReleaseInfo struct {
 	// running version that can't be placed among the releases may be
 	// replaced by one (UpgradeOrder).
 	DevUpdate bool `json:"dev_update,omitempty"`
+	// Warnings about the offered manifest (release.Manifest.Freshness): an
+	// expired one, one older than offered before, an old-format one.
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// releaseSeqFile holds the highest manifest sequence this node was offered.
+func (d *Daemon) releaseSeqFile() string { return filepath.Join(d.cfg.StateDir, "release-sequence") }
+
+// releaseFreshness checks m's expiry and sequence (release.Manifest.Freshness)
+// against the highest sequence this node was offered before, and
+// remembers m's if it is higher.
+func (d *Daemon) releaseFreshness(m *release.Manifest, now time.Time) ([]string, error) {
+	var last uint64
+	if b, err := os.ReadFile(d.releaseSeqFile()); err == nil {
+		last, _ = strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	}
+	warnings, err := m.Freshness(now, last)
+	if err != nil {
+		return nil, err
+	}
+	if m.Sequence > last {
+		tmp := d.releaseSeqFile() + ".tmp"
+		if os.WriteFile(tmp, []byte(strconv.FormatUint(m.Sequence, 10)+"\n"), 0o644) == nil {
+			os.Rename(tmp, d.releaseSeqFile())
+		}
+	}
+	return warnings, nil
 }
 
 // maxBinary bounds a release download.
@@ -60,7 +88,11 @@ func (d *Daemon) FetchRelease(checkOnly bool) (*ReleaseInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	info := &ReleaseInfo{Running: core.Version, Offered: m.Version, Signed: signed, DevUpdate: d.cfg.AllowDevUpdate}
+	warnings, err := d.releaseFreshness(m, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	info := &ReleaseInfo{Running: core.Version, Offered: m.Version, Signed: signed, DevUpdate: d.cfg.AllowDevUpdate, Warnings: warnings}
 	if checkOnly {
 		return info, nil
 	}

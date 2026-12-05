@@ -127,6 +127,8 @@ type Manager struct {
 
 	frags  fragTable   // messages in assembly (its own lock)
 	trials trialBudget // scans for an Init's sender (its own lock)
+	// knownSrc is m.known, for readers that don't take m.mu (sourceKnown).
+	knownSrc atomic.Pointer[map[netip.Addr][]authKey]
 
 	// timer wakes the loop when the next thing is due (see schedule), and
 	// not otherwise: with no peer nothing ever wakes. ticks counts its
@@ -260,6 +262,7 @@ func newManager(static *pqpsk.Static, listen netip.AddrPort, install Installer, 
 	}
 	m := &Manager{static: static, conn: conn, install: install, log: log, now: now,
 		peers: map[wireguard.PublicKey]*peerState{}, closed: make(chan struct{})}
+	m.frags.known = m.sourceKnown
 	m.timer = time.NewTimer(time.Hour)
 	m.timer.Stop() // nothing is due until there are peers
 	m.wg.Add(2)

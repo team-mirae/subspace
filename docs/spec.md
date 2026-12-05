@@ -864,6 +864,7 @@ One release. Every wire change is optional and negotiated, so v0.5.7 nodes, rela
 - Approval gives one generic refusal for an unknown tranche, a tranche not permitted, or a name held by another user. `enroll/start` refuses a request whose Origin is not the coordinator's. A user owns at most 100 nodes.
 - Nothing opens out of a gate tranche but a route. Nodes cannot be moved out of a gate tranche, and a route's target cannot be moved to a non-routable tranche.
 - The audit actor of a host command is the control socket's peer, not what the client claims.
+- With the server stopped, a host command run as root continues as the owner of the store directory (and refuses if it can't switch), and checks `.env` and the KEK as `serve` does. `release publish` publishes the manifest and signature bytes it verified, reads nothing through a link out of the source directory, and builds the copy in a fresh directory.
 - `ssh_as` and requested principals must be POSIX login names. `hyperspace node restrict` sets `restrict_scope` (`self`, `user:`, `group:`, `node:`, `tranche:` targets; only the empty scope means unrestricted).
 - Route rate, jail and methods are checked when a route is stored; an active route whose stored rules don't parse is left out of the gate configuration and shown as NOT SERVED.
 - New host commands: `hyperspace node reauthorize <node> [-days N]`, `hyperspace node restrict`, `hyperspace backup -keep N`, `hyperspace restore -newer-than … [-allow-older]`.

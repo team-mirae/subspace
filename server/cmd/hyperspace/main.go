@@ -502,6 +502,14 @@ func cmdHost(argv []string) error {
 	req := hostctl.Request{Cmd: name, Args: args, Caller: caller()}
 	resp, err := hostctl.Call(filepath.Join(data, socketName), req)
 	if errors.Is(err, hostctl.ErrNoServer) {
+		// Run by root (sudo hyperspace ...): continue as the store's owner,
+		// as the server would have.
+		if err := asStoreOwner(data); err != nil {
+			return err
+		}
+		if err := checkHostFiles(envPath); err != nil {
+			return err
+		}
 		c, s, _, _, err := open(data, envPath)
 		if err != nil {
 			return err

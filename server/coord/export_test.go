@@ -24,3 +24,10 @@ func SetBodyReadTimeout(d time.Duration) (restore func()) {
 	bodyReadTimeout = d
 	return func() { bodyReadTimeout = old }
 }
+
+// SetPublishHook runs f in PublishRelease after the source is verified and
+// before it is copied; it returns a function that removes it.
+func SetPublishHook(f func()) (restore func()) {
+	testHookPublishVerified = f
+	return func() { testHookPublishVerified = nil }
+}

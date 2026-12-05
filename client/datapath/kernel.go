@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -41,6 +42,7 @@ type nlClient interface {
 	ApplyTable(name string, spec netlink.TableSpec) error
 	DeleteTable(name string) error
 	Generation() (uint32, error)
+	Tables() ([]string, error)
 	MarkConntrack(match func(netlink.Flow) bool, bits uint32) (int, error)
 	DeleteConntrack(match func(netlink.Flow) bool) (int, error)
 	Close() error
@@ -173,7 +175,22 @@ type kernel struct {
 	applied    *netlink.TableSpec
 	appliedGen uint32
 	tableErr   error
+	// restored counts the times the table was found removed by another
+	// program and installed again (checkTable); closed: Close was called.
+	restored int
+	closed   bool
+
+	stop     chan struct{} // closed by Close: the table watch ends
+	stopOnce sync.Once
+	watching sync.WaitGroup
 }
+
+// tableCheckEvery is how often the kernel datapath looks whether another
+// program changed the nftables ruleset since its own last commit, and
+// installs its table again if so (0: never). A flushed ruleset ("nft flush
+// ruleset", a reload of nftables.service) takes the table with it, and with
+// no table every peer reaches every port; the next map could be hours away.
+var tableCheckEvery = 3 * time.Second
 
 func newKernel(nl nlClient, o Options) (*kernel, error) {
 	if err := nl.CreateWireGuard(o.Interface); err != nil {
@@ -193,7 +210,7 @@ func newKernel(nl nlClient, o Options) (*kernel, error) {
 		return nil, err
 	}
 	k := &kernel{nl: nl, net: &linuxNet{nl: nl}, name: o.Interface, port: o.Port, log: o.Log,
-		configured: map[netlink.Key]bool{}, sources: map[netip.Prefix]bool{}}
+		configured: map[netlink.Key]bool{}, sources: map[netip.Prefix]bool{}, stop: make(chan struct{})}
 	if err := k.net.up(o.Interface); err != nil {
 		k.remove()
 		return nil, err
@@ -203,7 +220,60 @@ func newKernel(nl nlClient, o Options) (*kernel, error) {
 		k.remove()
 		return nil, fmt.Errorf("nftables: %w", err)
 	}
+	if tableCheckEvery > 0 {
+		k.watching.Add(1)
+		go k.watchTable(tableCheckEvery)
+	}
 	return k, nil
+}
+
+// watchTable runs checkTable every interval until Close.
+func (k *kernel) watchTable(every time.Duration) {
+	defer k.watching.Done()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-k.stop:
+			return
+		case <-t.C:
+			k.checkTable()
+		}
+	}
+}
+
+// checkTable installs the policy table again if the nftables ruleset
+// changed since this process last committed it, or the last attempt
+// failed. Most changes are other programs' commits to their own tables,
+// and installing an unchanged table again is harmless; a table that is
+// gone is logged, and counted for status.
+func (k *kernel) checkTable() {
+	k.fmu.Lock()
+	defer k.fmu.Unlock()
+	if k.closed {
+		return
+	}
+	gen, err := k.nl.Generation()
+	if err != nil || (k.applied != nil && gen == k.appliedGen && k.tableErr == nil) {
+		return
+	}
+	missing := false
+	if names, err := k.nl.Tables(); err == nil {
+		missing = !slices.Contains(names, TableName)
+	}
+	failed := k.tableErr != nil
+	if err := k.applyLocked(); err != nil {
+		if !failed && k.log != nil {
+			k.log.Error("the nftables ruleset changed and the policy table could not be installed again; peers may reach every port", "err", err)
+		}
+		return
+	}
+	if missing {
+		k.restored++
+		if k.log != nil {
+			k.log.Warn("another program removed the nftables policy table (a flushed ruleset?); it is installed again", "times", k.restored)
+		}
+	}
 }
 
 func (k *kernel) Kind() string      { return "kernel" }
@@ -232,13 +302,25 @@ func (k *kernel) SetAddress(ip netip.Addr) error {
 // GuardErr: the policy table holds the rule that keeps the mesh address
 // off the other interfaces, so the address is shielded while the table for
 // it is in place.
+//
+// The table is looked at again on every call (checkTable), so status never
+// reports a table another program removed as in place.
 func (k *kernel) GuardErr() error {
+	k.checkTable()
 	k.fmu.Lock()
 	defer k.fmu.Unlock()
 	if k.tableErr != nil {
 		return fmt.Errorf("the mesh address is reachable from other interfaces: the nftables table is not in place: %w", k.tableErr)
 	}
 	return nil
+}
+
+// TableRestored is how many times another program removed the policy
+// table and it was installed again.
+func (k *kernel) TableRestored() int {
+	k.fmu.Lock()
+	defer k.fmu.Unlock()
+	return k.restored
 }
 
 func (k *kernel) SetEndpoint(peer wireguard.PublicKey, ep netip.AddrPort) error {
@@ -574,6 +656,11 @@ func (k *kernel) remove() {
 }
 
 func (k *kernel) Close() error {
+	k.stopOnce.Do(func() { close(k.stop) })
+	k.watching.Wait()
+	k.fmu.Lock()
+	k.closed = true
+	k.fmu.Unlock()
 	k.remove()
 	k.nl.Close()
 	return nil

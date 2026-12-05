@@ -454,10 +454,11 @@ func cleanPQPort(pq, wg uint16) uint16 {
 	return 0
 }
 
-// cleanSSHPort keeps a reported managed-sshd port if it is 22 or an
-// unprivileged port; else 0 (no managed sshd).
+// cleanSSHPort keeps a reported managed-sshd port if it is 22, the managed
+// sshd's privileged fallback (822, used when its unprivileged ports are all
+// taken), or an unprivileged port; else 0 (no managed sshd).
 func cleanSSHPort(p uint16) uint16 {
-	if p == 22 || p >= 1024 {
+	if p == 22 || p == 822 || p >= 1024 {
 		return p
 	}
 	return 0

@@ -160,25 +160,53 @@ func cmdTrust(args []string) error {
 		return errors.New("changing the system trust store needs root (sudo subspace trust " + args[0] + ")")
 	}
 	resp, err := daemon.Call(*socket, daemon.Request{Cmd: "root"})
-	if err != nil {
-		return err
-	}
-	if resp.Error != "" {
-		return errors.New(resp.Error)
-	}
 	if args[0] == "install" {
-		if err := oshook.InstallTrust(resp.CertPEM); err != nil {
+		if err != nil {
 			return err
+		}
+		if resp.Error != "" {
+			return errors.New(resp.Error)
+		}
+		if err := installTrust(resp.CertPEM); err != nil {
+			return err
+		}
+		// Kept beside the state, which logout wipes: logout, uninstall
+		// and trust uninstall find the root through it afterwards.
+		if err := recordTrust(resp.CertPEM); err != nil {
+			fmt.Fprintln(os.Stderr, "warning: could not record the installed root (logout won't remove it by itself):", clean(err.Error()))
 		}
 		fmt.Printf("Trusted %q system-wide for TLS. It is name-constrained: it can only vouch for mesh names.\n", clean(resp.Name))
 		fmt.Println("Apps with their own trust stores (Firefox, Node.js, Java) are not changed; see `subspace doctor`.")
 		return nil
 	}
-	if err := oshook.RemoveTrust(resp.CertPEM, resp.Name); err != nil {
-		return err
+	// The daemon's root if it has one (an older install left no record);
+	// the recorded one in any case, also after logout.
+	var cur []byte
+	var curName string
+	if err == nil && resp.Error == "" {
+		cur, curName = resp.CertPEM, resp.Name
 	}
-	fmt.Printf("Removed %q from the system trust store.\n", clean(resp.Name))
-	return nil
+	_, _, haveRec := recordedTrust()
+	if cur == nil && !haveRec {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%s, and no installed root is on record", resp.Error)
+	}
+	if !haveRec {
+		// Asked for explicitly: remove it even where its presence can't be
+		// told.
+		if err := removeTrust(cur, curName); err != nil {
+			return err
+		}
+		fmt.Printf("Removed %q from the system trust store.\n", clean(curName))
+		return nil
+	}
+	names, err := untrustRoots(cur, curName)
+	for _, n := range names {
+		fmt.Printf("Removed %q from the system trust store.\n", clean(n))
+	}
+	return err
 }
 
 // subspace doctor

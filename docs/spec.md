@@ -199,7 +199,7 @@ macOS binaries are signed with **the project owner's Apple Developer account** a
 7. `subspace ssh` to a peer with no TOFU prompt.
 8. Survives reboot; macOS also survives sleep / wake and a Wi-Fi ↔ wired switch.
 9. Runs alongside the existing Tailscale client without breaking either.
-10. `subspace down` and uninstall leave no routes, DNS entries, nftables tables or keychain items behind (except the trusted root, which `trust uninstall` removes).
+10. `subspace down` and uninstall leave no routes, DNS entries, nftables tables or keychain items behind. `logout` and `uninstall` also remove the trusted root (`trust install` records it beside the state, so it is found after the state is reset) and what `ssh setup-host` gave the system sshd: its drop-in, the tranche user CA file and the host certificate, then reload sshd.
 
 ---
 
@@ -661,17 +661,19 @@ hyperspace recover                  # host shell only (via Instance Connect): br
 ### `subspace` (client daemon + CLI)
 ```
 subspace install                    # (root) install the launchd daemon / systemd unit and the CLI socket group; the macOS .pkg runs this
-subspace uninstall                  # (root) remove daemon, routes, DNS hook, nftables table; leaves the trusted root unless --trust
+subspace uninstall                  # (root) remove daemon, routes, DNS hook, nftables table, the trusted root and setup-host's sshd config
 subspace up --tranche <t> [--server hyperspace.teammirae.dev]
                                     # device-code enrollment → sign in with your key → node owned by you, in tranche t
 subspace down
+subspace logout                      # (root) discard the node's identity; also removes the trusted root and setup-host's sshd config
 subspace whoami                     # owner, roles, tranche, effective scope, node FQDN
 subspace status                     # control_host, tranche, datapath (kernel|userspace), peers, PQ PSK age, policy version, cert expiry
 subspace peers                      # grouped by tranche; one-way peers and zeropoint route peers marked
 subspace doctor                     # platform checks: OS / distro, WireGuard path, OS tools present, DNS hook active,
                                     #   other firewalls, Tailscale overlap, clock skew, macOS signature + Team ID
 subspace cert issue <name>          # → <name>.<node>.<tranche>.subspace.teammirae.dev, tranche CA
-subspace trust install|uninstall    # root CA (covers every tranche intermediate); per-OS method in §1a
+subspace trust install|uninstall    # root CA (covers every tranche intermediate); per-OS method in §1a. install records the
+                                    #   root beside the state (trusted-root.pem), so uninstall still finds it after logout
 subspace ssh [user@]node
 subspace daemon                     # foreground mode (launchd/systemd entrypoint)
 ```

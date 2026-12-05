@@ -15,6 +15,14 @@ scripts/release.sh v0.1.0          # dist/linux_*/{hyperspace,relay,zeropoint}, 
 scripts/test.sh all                # local tests (Docker, mini-companion, public)
 ```
 
+The build runs in an emptied environment with `GOFLAGS` empty, `GOENV=off` (settings made
+with `go env -w` don't apply), `GOWORK=off` and `GOTOOLCHAIN=local`, and checks `go env`
+before it starts, so nothing but the checked-out tree goes into the binaries.
+`scripts/publish.sh` also runs `releasetool` that way, and refuses a `go.work` and
+uncommitted changes to `go.mod` or `go.sum`. What it can't rule out is a modified Go
+toolchain on the build machine; rebuilding on a second machine and comparing the hashes
+covers that.
+
 ## 1. Stack
 
 `deploy/aws/hyperspace.yaml` creates the instance (t4g, AL2023 arm64, IMDSv2, encrypted EBS,
@@ -71,9 +79,39 @@ Then:
   topic and subscription as the alerts. Nothing else tells you that an email subscription
   was removed with the link, so treat a day without it as an alert: check
   `aws sns list-subscriptions-by-topic --topic-arn <AlertTopicArn>` first.
-- IAM events only reach EventBridge in `us-east-1`; if the stack is elsewhere, deploy the
-  `AlertIamChange` rule there too. Until then nothing reports a change to the release,
-  operator, restore or instance role.
+- **Attach the `OperatorIamGuardArn` output to `OperatorPrincipalArn`** (your everyday
+  identity), from a session with MFA (the console, signed in with your security key):
+
+  ```sh
+  aws iam attach-user-policy --user-name you --policy-arn <OperatorIamGuardArn output>   # or attach-role-policy
+  ```
+
+  The release, operator and restore roles accept that identity with *any* MFA, and IAM can't
+  name a device in a condition. Without the guard, a stolen everyday session (an `aws login`
+  cache, access keys) can add an MFA device of its own to your user without MFA and then
+  assume all three roles. With it, every session of that identity without MFA is refused MFA
+  device changes and IAM user, role, group and policy changes, its own detachment included.
+  So from then on stack updates that change IAM, `scripts/release-mfa.sh` and anything else
+  that changes IAM need an MFA session (the console, CloudShell, or a profile with
+  `mfa_serial`). If the identity reaches IAM through a CloudFormation service role, or is an
+  administrator in some other account path, an SCP is the only complete answer.
+- IAM events only reach EventBridge in `us-east-1`, so the stack's `AlertIamChange` rule
+  never fires elsewhere. Deploy `deploy/aws/iam-alerts.yaml` there (it needs the stack's
+  multi-region trail, which logs global service events), and confirm its subscription as
+  above. It mails every IAM change, MFA-device enrolment and removal first among them:
+
+  ```sh
+  cfn-lint deploy/aws/iam-alerts.yaml
+  aws cloudformation create-stack --stack-name hyperspace-iam-alerts --region us-east-1 \
+    --template-body file://deploy/aws/iam-alerts.yaml \
+    --parameters ParameterKey=AlertEmail,ParameterValue=you@example.com
+  ```
+
+  Test it with a change that is refused: `aws iam create-virtual-mfa-device
+  --virtual-mfa-device-name alert-test --outfile /dev/null --bootstrap-method QRCodePNG` from a
+  session without MFA (the guard refuses it; the refusal is mailed). Until this stack is up
+  nothing reports a new MFA device or a change to the release, operator, restore or instance
+  role.
 - Harden the account itself as spec §3d says: hardware-key MFA on the root user, no long-lived
   access keys. No other policy in the account may allow `ec2-instance-connect:*` or `ssm:*`
   on these hosts: the template can alert on such calls but can't forbid them (only an SCP can).
@@ -451,15 +489,32 @@ default). An `aws login` or access-key session carries no MFA, so the script sto
 building and prints the ways to sign:
 
 - **YubiKeys (the usual way).** Once, with every YubiKey you want to sign with at hand:
-  `scripts/release-mfa.sh`. It creates a TOTP MFA device on your IAM user, loads its secret
-  into each key's OATH application with touch required (the secret goes to `ykman` on
-  standard input, is never printed, and is deleted at the end), activates the device with
-  two codes and writes the CLI profile `subspace-release`. From then on a release is one
-  command, `scripts/publish.sh vX.Y.Z`: after the hashes are shown the key blinks, and the
-  touch is the go-ahead; its code goes straight to `sts assume-role`. The secret can't be
-  loaded onto another key later; `scripts/release-mfa.sh --replace` sets up a new device for
-  a new set of keys. A TOTP code is phishable where a passkey isn't; touch-only codes from a
-  key keep that to a code you meant to make.
+  `scripts/release-mfa.sh`. With the IAM guard attached (section 1), a session without MFA
+  may not add an MFA device, so the first device is made in the console, where your
+  security-key sign-in is the MFA: the script tells you what to click, reads the secret key
+  the console shows from the terminal (not echoed), loads it into each YubiKey's OATH
+  application with touch required, and prints two codes from a key for the console's
+  activation fields. It then writes the CLI profile `subspace-release`. From then on a
+  release is one command, `scripts/publish.sh vX.Y.Z`: after the hashes are shown the key
+  blinks, and the touch is the go-ahead; its code goes to `sts assume-role` in a private
+  temporary file, not on the command line. `scripts/release-mfa.sh --replace` sets up a new
+  device for a new set of keys (the secret can't be loaded onto another key later): it signs
+  in with a code from the current device where the AWS session allows that (long-term access
+  keys), makes and activates the new device from the CLI, checks that the new device's code
+  is accepted, and then deactivates and deletes the old device; with an `aws login` session
+  it goes through the console as the first time, and waits until you have removed the old
+  device there. `--keep-old` keeps it. `publish.sh` warns while your user has more than one
+  MFA device.
+
+  What this protects and what it doesn't: the secret is held in the script's memory and
+  passed to `ykman` through a pipe, and never written to a file, but it passes through the
+  console page and your clipboard if you copy it, and AWS keeps it too. A TOTP device is a
+  shared secret, not a key bound to the YubiKey: a copy taken during setup makes codes
+  without any YubiKey, so the secret is as safe as this machine and that browser at setup
+  time. The touch requirement means a code comes only with a touch, but not that it is the
+  code you meant: a process running as you can ask the key for a code while it blinks for
+  `publish.sh` (the OATH password is remembered on this Mac), and your one touch answers
+  whichever asked first. A TOTP code is also phishable where a passkey isn't.
 - **Authenticator-app (TOTP) device.** Once: a CLI profile with `role_arn` = the
   `ReleaseRoleArn` output, `source_profile` = your usual profile and `mfa_serial` = the
   device's ARN. Then `RELEASE_PROFILE=<profile> scripts/publish.sh vX.Y.Z`; the AWS CLI asks

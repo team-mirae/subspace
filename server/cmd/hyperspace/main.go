@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -261,8 +262,10 @@ func cmdServe(args []string) error {
 	dev := fs.String("dev", "", "development mode: plain HTTP on this loopback address (e.g. 127.0.0.1:8080), RP ID localhost")
 	meshOnly := fs.Bool("node-api-mesh-only", false, "refuse node and relay API requests that don't use the mesh TLS name (turn on once every node and relay pins the mesh root)")
 	withholdOld := fs.Bool("withhold-from-old-clients", false, "tell clients older than v0.5.8 no more of the peers they may only answer than newer ones are told: keys and mesh addresses (turn on once every node runs v0.5.8 or later; an older node can be without a tunnel for minutes after it starts)")
-	maxConns := fs.Int("max-conns", 1024, "connections served at once, per listener")
-	maxConnsPerClient := fs.Int("max-conns-per-client", 64, "connections served at once from one client address (IPv4 address or IPv6 /64; a /56 gets twice as many, a /48 or an IPv4 /24 four times); every node behind one address needs one")
+	maxConns := fs.Int("max-conns", 1024, "connections with a node certificate served at once, per listener (anonymous connections can't take these)")
+	maxConnsPerClient := fs.Int("max-conns-per-client", 64, "connections with a node certificate served at once from one client address (IPv4 address or IPv6 /64; a /56 gets twice as many, a /48 or an IPv4 /24 four times); every node behind one address needs one")
+	maxAnon := fs.Int("max-anon-conns", 1024, "connections without a node certificate (browsers, enrollment) served at once, per listener; when full, the longest-idle one makes room")
+	maxAnonPerClient := fs.Int("max-anon-conns-per-client", 8, "connections without a node certificate served at once from one client address (scaled for wider prefixes as -max-conns-per-client)")
 	fs.Parse(args)
 
 	// Before anything is opened: the server does not start on a KEK or a
@@ -352,10 +355,13 @@ func cmdServe(args []string) error {
 	if *dev != "" {
 		listen443 = *dev
 	}
-	ln, err := listenPublic(ctx, listen443, *maxConnsPerClient, *maxConns, log)
+	lim := connLimits{nodeTotal: *maxConns, nodePerClient: *maxConnsPerClient, anonTotal: *maxAnon, anonPerClient: *maxAnonPerClient}.limits()
+	pools, err := listenPublic(ctx, listen443, lim, log)
 	if err != nil {
 		return err
 	}
+	srv.ConnState = pools.ConnState
+	var ln net.Listener = pools
 	var plain *http.Server
 	if *dev == "" {
 		// The node API is served under two certificates, chosen by SNI: the
@@ -408,10 +414,11 @@ func cmdServe(args []string) error {
 					http.Redirect(w, r, "https://"+c.Deploy.ControlHost+r.URL.RequestURI(), http.StatusMovedPermanently)
 				})
 				plain = redirectServer(mux, log)
-				ln80, err := listenPublic(ctx, *httpListen, *maxConnsPerClient, *maxConns, log)
+				ln80, err := listenPublic(ctx, *httpListen, lim, log)
 				if err != nil {
 					return err
 				}
+				plain.ConnState = ln80.ConnState
 				go func() {
 					if err := plain.Serve(ln80); err != nil && !errors.Is(err, http.ErrServerClosed) {
 						log.Error("http listener", "err", err)

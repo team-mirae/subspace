@@ -17,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/team-mirae/subspace/server/ratelimit"
 )
 
 // syncBuffer is a log sink several goroutines write to.
@@ -206,13 +208,14 @@ func TestRedirectServerHasDeadlines(t *testing.T) {
 	}
 }
 
-// The listener bounds connections per client and in all (finding #41),
-// and the ones it turns away are closed before anything is read.
+// The listener bounds connections per client and in all: a client over
+// its limit displaces its own oldest connection that has made no request,
+// which is closed before anything is read from it.
 func TestListenPublicCapsConnections(t *testing.T) {
 	log, _ := testLog()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ln, err := listenPublic(ctx, "127.0.0.1:0", 2, 100, log)
+	ln, err := listenPublic(ctx, "127.0.0.1:0", ratelimit.Limits{Pending: 100, Total: 100, PerClient: 2}, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,25 +244,22 @@ func TestListenPublicCapsConnections(t *testing.T) {
 		_, err := c.Read(make([]byte, 1))
 		return errors.Is(err, io.EOF) || (err != nil && !errors.Is(err, context.DeadlineExceeded) && !isTimeout(err))
 	}
-	c1, c2 := dial(), dial()
-	s1, s2 := <-accepted, <-accepted
+	c1 := dial()
+	s1 := <-accepted
+	c2 := dial()
+	s2 := <-accepted
 	c3 := dial()
-	if !closed(c3) {
-		t.Fatal("a third connection from one address was served (limit 2)")
+	s3 := <-accepted
+	if !closed(c1) {
+		t.Fatal("a third connection from one address did not displace the first (limit 2)")
 	}
-	if closed(c1) || closed(c2) {
+	if closed(c2) || closed(c3) {
 		t.Fatal("a connection within the limit was closed")
 	}
-	// A slot frees when the server closes a connection.
-	s1.Close()
-	c4 := dial()
-	select {
-	case s := <-accepted:
-		defer s.Close()
-	case <-time.After(3 * time.Second):
-		t.Fatal("no connection was accepted after one was closed")
+	if st := ln.Stats(); st.Pending != 2 || st.Evicted != 1 {
+		t.Fatalf("stats %+v", st)
 	}
-	for _, c := range []net.Conn{c1, c2, c3, c4, s2} {
+	for _, c := range []net.Conn{c1, c2, c3, s1, s2, s3} {
 		c.Close()
 	}
 }

@@ -55,35 +55,72 @@ func publicTLS() *tls.Config {
 	return &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{"h2", "http/1.1"}}
 }
 
+// Anonymous connections (no node certificate: browsers, clients that
+// enroll, anyone) are closed after anonIdle without a request, at their
+// first idle moment after anonMaxAge, and after anonHardAge whatever they
+// are doing. A browser reconnects without its user noticing. Connections
+// with a node certificate keep the server's IdleTimeout.
+const (
+	anonIdle    = 15 * time.Second
+	anonMaxAge  = time.Minute
+	anonHardAge = 5 * time.Minute
+)
+
+// connLimits are the limits of one public listener (ratelimit.Limits).
+type connLimits struct {
+	nodeTotal, nodePerClient int // connections with a node certificate
+	anonTotal, anonPerClient int // every other one
+}
+
+// limits returns the listener limits for c. A quarter of the anonymous
+// total, at least 16, is the room for connections still in their TLS
+// handshake.
+func (c connLimits) limits() ratelimit.Limits {
+	return ratelimit.Limits{
+		Pending: max(c.anonTotal/4, 16), Total: c.anonTotal, PerClient: c.anonPerClient,
+		Idle: anonIdle, MaxAge: anonMaxAge, HardAge: anonHardAge,
+		NodeTotal: c.nodeTotal, NodePerClient: c.nodePerClient,
+	}
+}
+
 // listenPublic opens a listener for a public port: TCP keep-alive after
-// keepAlive of silence, and no more than total connections at once, nor
-// perClient from one client address (ratelimit.LimitListener; finding
-// #41). Connections it turns away are counted and logged once a minute,
-// until ctx ends.
-func listenPublic(ctx context.Context, addr string, perClient, total int, log *slog.Logger) (net.Listener, error) {
+// keepAlive of silence, and the connection pools of ratelimit.Listener
+// (its ConnState must be the server's). When a pool is full (connections
+// refused, displaced or served outside the node pool) it says so in the
+// log, once a minute, until ctx ends.
+func listenPublic(ctx context.Context, addr string, lim ratelimit.Limits, log *slog.Logger) (*ratelimit.Listener, error) {
 	lc := net.ListenConfig{KeepAlive: keepAlive}
 	tcp, err := lc.Listen(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	l := ratelimit.LimitListener(tcp, perClient, total)
+	l := ratelimit.NewListener(tcp, lim)
 	go func() {
 		tick := time.NewTicker(time.Minute)
 		defer tick.Stop()
-		var seen uint64
+		var seen ratelimit.Stats
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
 			}
-			if n := l.Refused(); n != seen {
-				log.Warn("connections closed on arrival: over the total or the per-client limit", "listener", addr, "in_the_last_minute", n-seen)
-				seen = n
+			if st := l.Stats(); saturated(seen, st) {
+				log.Warn("connection pool full", "listener", addr,
+					"refused", st.Refused-seen.Refused, "displaced", st.Evicted-seen.Evicted,
+					"node_pool_full", st.NodeOverflow-seen.NodeOverflow,
+					"pending", st.Pending, "anonymous", st.Anonymous, "nodes", st.Nodes)
+				seen = st
 			}
 		}
 	}()
 	return l, nil
+}
+
+// saturated reports whether a pool was full at some point between two
+// readings of a listener's stats.
+func saturated(old, cur ratelimit.Stats) bool {
+	return cur.Refused != old.Refused || cur.Evicted != old.Evicted || cur.NodeOverflow != old.NodeOverflow
 }
 
 // serverLog is an http.Server.ErrorLog that writes through log with

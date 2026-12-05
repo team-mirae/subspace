@@ -104,6 +104,33 @@ func peerSince(version, since string) bool {
 	return release.Compare(version, since) >= 0
 }
 
+// capsAware reports whether the map's coordinator states each peer's wire
+// forms (api.Peer.Caps, v0.5.11): any peer carrying one means it does, and
+// then a peer with none gets the old forms.
+func capsAware(m *api.NetMap) bool {
+	for i := range m.Peers {
+		if len(m.Peers[i].Caps) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// peerHas reports whether this node may use the v0.5.8 form cap with p:
+// by the coordinator's Caps when the map carries them (aware), otherwise
+// by the version the map has for the peer.
+func peerHas(p *api.Peer, aware bool, cap string) bool {
+	if aware {
+		for _, c := range p.Caps {
+			if c == cap {
+				return true
+			}
+		}
+		return false
+	}
+	return peerSince(p.ClientVersion, "v0.5.8")
+}
+
 // pqEndpoints is where the PQ exchange may reach a peer: the addresses of
 // its WireGuard candidates at its PQ port, and then the path through a
 // relay (the peer's virtual address). The manager is told which addresses
@@ -303,6 +330,7 @@ func (s *session) applyLocked(m *api.NetMap) {
 	}
 	var shared []string // peers left out for an address another node holds
 	if open {
+		aware := capsAware(m)
 		for i := range m.Peers {
 			p := &m.Peers[i]
 			var pk wireguard.PublicKey
@@ -358,8 +386,7 @@ func (s *session) applyLocked(m *api.NetMap) {
 			// carry it; no version, so it is spoken to in the old forms.
 			eps := usableEndpoints(p.Endpoints, ranges)
 			cands[key] = eps
-			newer := peerSince(p.ClientVersion, "v0.5.8")
-			info[key] = relaynet.PeerInfo{Punch2: newer}
+			info[key] = relaynet.PeerInfo{Punch2: peerHas(p, aware, api.PeerCapPunch2)}
 			if p.Tranche != "" {
 				tranches[key] = p.Tranche
 			}
@@ -369,7 +396,7 @@ func (s *session) applyLocked(m *api.NetMap) {
 			}
 			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), AllowedIPs: allowed, Keepalive: keepalive})
 			// The larger PQ fragments only to a peer known to take them.
-			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, LargeFragments: newer,
+			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, LargeFragments: peerHas(p, aware, api.PeerCapPQLargeFragments),
 				Endpoints: pqEndpoints(eps, p.PQPort, s.paths.Virtual(key, relaynet.VirtualPQPort))})
 		}
 	}

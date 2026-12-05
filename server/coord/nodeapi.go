@@ -21,7 +21,6 @@ import (
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/db"
-	"github.com/team-mirae/subspace/server/ratelimit"
 	"github.com/team-mirae/subspace/server/store"
 )
 
@@ -104,7 +103,7 @@ func (c *Coordinator) handleEnrollStart(w http.ResponseWriter, r *http.Request) 
 		apiErr(w, http.StatusForbidden, errors.New("enrollment can't be started from another site's page"))
 		return
 	}
-	if !c.allow(w, limitEnrollStart, ratelimit.ClientKey(r.RemoteAddr)) {
+	if !c.allowEnrollStart(w, r.RemoteAddr) {
 		return
 	}
 	var req api.EnrollStart
@@ -117,6 +116,10 @@ func (c *Coordinator) handleEnrollStart(w http.ResponseWriter, r *http.Request) 
 	if errors.Is(err, ErrEnrollBusy) {
 		w.Header().Set("Retry-After", strconv.Itoa(enrollPollEvery*10))
 		apiErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	if errors.Is(err, ErrEnrollReplay) {
+		apiErr(w, http.StatusConflict, err)
 		return
 	}
 	if err != nil {
@@ -141,7 +144,7 @@ func (c *Coordinator) handleEnrollPoll(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, ErrEnrollExpired), errors.Is(err, ErrUnknownCode):
 		apiErr(w, http.StatusGone, err)
 	case err != nil:
-		apiErr(w, http.StatusInternalServerError, err)
+		apiErr(w, http.StatusInternalServerError, c.publicErr("enrollment poll", err))
 	default:
 		writeJSON(w, http.StatusOK, res)
 	}
@@ -178,10 +181,12 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	// Whether the caller is a relay, and active: two rows, where this used
 	// to decode every table (finding P7).
 	var isRelay, active bool
+	var owner string
 	c.Store.View(func(v *store.View) error {
 		n, t, ok := nodeAndTranche(v, id)
 		isRelay = ok && t.Relay
 		active = ok && nodeActive(v, &n, c.Now())
+		owner = n.OwnerUserID
 		return nil
 	})
 	if isRelay {
@@ -208,7 +213,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
 		st.Public = ap.Addr().Unmap()
 	}
-	c.updateState(id, st, !active)
+	c.updateState(id, owner, st, !active)
 
 	// One sync per node at a time: this one ends the node's previous one,
 	// which answers 429 without building anything.
@@ -304,7 +309,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 			mv := c.mesh()
 			m, plan, err := c.buildNetMap(mv, id, ver, now)
 			if err != nil {
-				apiErr(w, http.StatusInternalServerError, err)
+				apiErr(w, http.StatusInternalServerError, c.publicErr("network map", err))
 				return
 			}
 			digest := mapDigest(m, plan)
@@ -334,12 +339,12 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 					return held && kemByHash && !lost
 				})
 				if err := c.signTickets(m, plan); err != nil {
-					apiErr(w, http.StatusInternalServerError, err)
+					apiErr(w, http.StatusInternalServerError, c.publicErr("relay tickets", err))
 					return
 				}
 				sm, err := c.CA.SignNetMap(m)
 				if err != nil {
-					apiErr(w, http.StatusInternalServerError, err)
+					apiErr(w, http.StatusInternalServerError, c.publicErr("network map", err))
 					return
 				}
 				peers := make(map[string]struct{}, len(m.Peers))
@@ -371,8 +376,9 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 // reportedState is the live state a sync request reports for its node,
 // with what nobody could use left out.
 func (c *Coordinator) reportedState(req *api.SyncRequest, nodeID string) nodeState {
-	st := nodeState{WGPort: req.WGPort, PQPort: req.PQPort, SSHPort: req.SSHPort, Version: cleanVersion(req.ClientVersion),
-		SSHHostLegacy: req.SSHHostLegacy, Datapath: cleanDatapath(req.Datapath), NAT: cleanNAT(req.NAT), Instance: cleanInstance(req.Instance)}
+	// (SSHHostLegacy is not kept: nothing acts on it.)
+	st := nodeState{WGPort: req.WGPort, PQPort: cleanPQPort(req.PQPort, req.WGPort), SSHPort: cleanSSHPort(req.SSHPort),
+		Version: cleanVersion(req.ClientVersion), Datapath: cleanDatapath(req.Datapath), NAT: cleanNAT(req.NAT), Instance: cleanInstance(req.Instance)}
 	// Candidates are kept in the node's order (default-route address
 	// first); map building appends its mappings and the public address we
 	// see (with its WireGuard port; correct behind 1:1 NAT such as EC2
@@ -397,6 +403,7 @@ func (c *Coordinator) reportedState(req *api.SyncRequest, nodeID string) nodeSta
 		return cmp.Or(strings.Compare(a.Peer, b.Peer), a.Addr.Compare(b.Addr))
 	})
 	for _, e := range req.Mapped {
+		e = netip.AddrPortFrom(e.Addr().Unmap(), e.Port())
 		if c.usableAddr(e) && !slices.Contains(st.Mapped, e) && len(st.Mapped) < 8 {
 			st.Mapped = append(st.Mapped, e)
 		}
@@ -405,13 +412,55 @@ func (c *Coordinator) reportedState(req *api.SyncRequest, nodeID string) nodeSta
 }
 
 // usableAddr reports whether an address can be a WireGuard endpoint
-// someone else dials: a plain unicast address outside the mesh. One with a
-// zone made kernel nodes refuse their whole peer update (finding #30), and
-// a mesh address is no underlay.
+// someone else dials: a plain unicast address outside the mesh, the relay
+// paths and the ranges no host is reached at (nonEndpoints), with a port.
+// One with a zone made kernel nodes refuse their whole peer update
+// (finding #30), and a mesh address is no underlay.
+//
+// Private addresses (10/8, 172.16/12, 192.168/16, fc00::/7 but the relay
+// paths) are kept: two peers on one LAN reach each other only there.
 func (c *Coordinator) usableAddr(a netip.AddrPort) bool {
-	ip := a.Addr()
-	return a.IsValid() && a.Port() != 0 && ip.Zone() == "" && !ip.IsUnspecified() && !ip.IsMulticast() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() &&
+	ip := a.Addr().Unmap()
+	return a.IsValid() && a.Port() != 0 && ip.Zone() == "" && !ip.IsUnspecified() && !ip.IsMulticast() && !ip.IsLoopback() &&
+		!ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() && !ip.IsInterfaceLocalMulticast() &&
+		!slices.ContainsFunc(nonEndpoints, func(p netip.Prefix) bool { return p.Contains(ip) }) &&
 		!slices.ContainsFunc(c.Deploy.MeshCIDR, func(p netip.Prefix) bool { return p.Contains(ip) })
+}
+
+// nonEndpoints are ranges no node is reached at, which a node's report
+// can't name as its endpoints: peers would send their handshakes, key
+// exchanges and probes there.
+var nonEndpoints = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),     // "this network"
+	netip.MustParsePrefix("100.64.0.0/10"), // carrier-grade NAT, and other overlays' addresses
+	netip.MustParsePrefix("192.0.0.0/24"),  // IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"), // benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),   // reserved, and the limited broadcast address
+	netip.MustParsePrefix("100::/64"),      // discard-only
+	netip.MustParsePrefix("2001:2::/48"),   // benchmarking
+	// The relay paths: as an endpoint, one would have peers send this
+	// node's traffic through a relay to another peer.
+	api.RelayPathPrefix,
+}
+
+// cleanPQPort keeps a reported PQ port if it is the one after the
+// WireGuard port (where clients put it) or an unprivileged port other than
+// the WireGuard port; else 0: the node's PQ messages then go through the
+// relay path until its own show where it is.
+func cleanPQPort(pq, wg uint16) uint16 {
+	if pq != 0 && (wg != 0 && pq == wg+1 || pq >= 1024 && pq != wg) {
+		return pq
+	}
+	return 0
+}
+
+// cleanSSHPort keeps a reported managed-sshd port if it is 22 or an
+// unprivileged port; else 0 (no managed sshd).
+func cleanSSHPort(p uint16) uint16 {
+	if p == 22 || p >= 1024 {
+		return p
+	}
+	return 0
 }
 
 // cleanDatapath keeps only the datapath kinds a node can report.
@@ -462,14 +511,14 @@ func (c *Coordinator) handleServiceCert(w http.ResponseWriter, r *http.Request) 
 	err = c.Store.Update(nodeActor(an), "node.service-cert", func(tx *store.Tx) error {
 		n, t, ok := nodeAndTranche(tx, an.id.NodeID)
 		if !ok || !nodeActive(tx, &n, tx.Now()) {
-			return errors.New("node is not active")
+			return refusal("node is not active")
 		}
 		if t.Relay {
-			return errors.New("relays get no service certificates")
+			return refusal("relays get no service certificates")
 		}
 		n.PruneCerts(tx.Now())
 		if len(n.ServiceCerts) >= maxServiceCerts {
-			return fmt.Errorf("the node already holds %d unexpired service certificates", len(n.ServiceCerts))
+			return refusal(fmt.Sprintf("the node already holds %d unexpired service certificates", len(n.ServiceCerts)))
 		}
 		chain, leaf, err := c.CA.IssueService(n.TrancheID, req.Name+"."+c.FQDN(n, t), pub, tx.Now())
 		if err != nil {
@@ -480,8 +529,41 @@ func (c *Coordinator) handleServiceCert(w http.ResponseWriter, r *http.Request) 
 		return store.Put(tx, db.Nodes, n)
 	})
 	if err != nil {
-		apiErr(w, http.StatusForbidden, err)
+		apiErr(w, http.StatusForbidden, c.publicErr("service certificate", err))
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// refusal is an error the coordinator words for the caller on purpose:
+// publicErr passes it on as it is.
+type refusal string
+
+func (r refusal) Error() string { return string(r) }
+
+// errInternal is what a caller is told of a failure that isn't its own:
+// the store's and the CA's error texts name rows, ids and keys, which are
+// not for nodes or approvers to read.
+var errInternal = errors.New("the coordinator could not complete this request; try again later")
+
+// publicErr returns err if it is the coordinator's own answer to the
+// caller, and otherwise logs it and returns errInternal: a store
+// constraint, a failed commit, a CA failure. A deliberate answer is a
+// refusal, or an error not from the store or the CA (their errors start
+// with "store:" and "ca:").
+func (c *Coordinator) publicErr(what string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var r refusal
+	if errors.As(err, &r) {
+		return err
+	}
+	msg := err.Error()
+	if errors.Is(err, store.ErrConstraint) || errors.Is(err, store.ErrClosed) || errors.Is(err, store.ErrTooLarge) ||
+		strings.HasPrefix(msg, "store:") || strings.HasPrefix(msg, "ca:") || strings.Contains(msg, ": store:") {
+		c.Log.Error(what+" failed", "err", err)
+		return errInternal
+	}
+	return err
 }

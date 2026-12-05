@@ -7,12 +7,14 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -99,7 +101,7 @@ func setupWith(t *testing.T, relay bool) *world {
 	c := coord.New(s, a, authority, kek, d, "https://"+rp, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	// Tests ask for "the current map" (version 0) again and again, and are
 	// never just restarted: the limits on both get their own tests.
-	c.StartHold, c.ResendEvery = 0, 0
+	c.StartHold, c.ResendEvery, c.ChangeDebounce = 0, 0, 0
 	w := &world{t: t, c: c, storeClock: clock}
 	if relay {
 		if err := c.EnsureRelay(host); err != nil {
@@ -176,7 +178,7 @@ func (w *world) restart() *world {
 	w.t.Helper()
 	c := coord.New(w.c.Store, w.c.Auth, w.c.CA, w.c.KEK, w.c.Deploy, w.c.Origin, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	c.Now, c.LongPoll, c.ReleaseDir, c.ReleaseKeys = w.c.Now, w.c.LongPoll, w.c.ReleaseDir, w.c.ReleaseKeys
-	c.StartHold, c.ResendEvery = 0, 0
+	c.StartHold, c.ResendEvery, c.ChangeDebounce = 0, 0, 0
 	mux := http.NewServeMux()
 	c.Register(mux)
 	srv := httptest.NewUnstartedServer(testRemote(mux))
@@ -259,14 +261,16 @@ func (w *world) enrollWith(name, tranche string, approve func(userCode string) e
 	wg := make([]byte, 32)
 	rand.Read(wg)
 	req := api.EnrollStart{Name: name, Tranche: tranche, OS: "linux", Arch: "arm64", WGPublicKey: wg,
-		MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}
+		MLKEMStatic: newKEMKey(), IdentityKey: pkix}
 	if tranche == model.RelayTrancheName {
 		req.Datapath = "relay" // as the relay binary sends it
 	}
 	h := sha256.Sum256(req.SigningBytes())
 	req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
 
-	plain := w.srv.Client()
+	// Each from an address of its own: enrollment starts are limited per
+	// address, and tests enroll many nodes from 127.0.0.1.
+	plain := &http.Client{Transport: fromAddr{w.srv.Client().Transport, nextEnrollAddr()}}
 	var start api.EnrollStartResponse
 	if code := post(w.t, plain, w.srv.URL+api.PathEnrollStart, req, &start); code != 200 {
 		w.t.Fatalf("enroll start: %d", code)
@@ -288,6 +292,24 @@ func (w *world) enrollWith(name, tranche string, approve func(userCode string) e
 		w.t.Fatal("enrollment result delivered twice")
 	}
 	return &node{name: name, key: k, result: &res, client: w.mtls(res.CertChain, k)}
+}
+
+// enrollAddrs numbers the addresses enrollWith starts enrollments from.
+var enrollAddrs atomic.Uint32
+
+func nextEnrollAddr() string {
+	n := enrollAddrs.Add(1)
+	return fmt.Sprintf("[2001:db8:%x::1]:4000", n&0xffff)
+}
+
+// newKEMKey returns a fresh ML-KEM-768 encapsulation key: enrollment takes
+// only keys that parse, and no node's another's.
+func newKEMKey() []byte {
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		panic(err)
+	}
+	return dk.EncapsulationKey().Bytes()
 }
 
 func (w *world) mtls(chain [][]byte, k *ecdsa.PrivateKey) *http.Client {
@@ -608,11 +630,11 @@ func TestEnrollmentDoesNotEnumerate(t *testing.T) {
 		wg := make([]byte, 32)
 		rand.Read(wg)
 		req := api.EnrollStart{Name: name, Tranche: tranche, OS: "linux", Arch: "arm64", WGPublicKey: wg,
-			MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}
+			MLKEMStatic: newKEMKey(), IdentityKey: pkix}
 		h := sha256.Sum256(req.SigningBytes())
 		req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
 		var resp api.EnrollStartResponse
-		code := post(t, w.srv.Client(), w.srv.URL+api.PathEnrollStart, req, &resp)
+		code := post(t, &http.Client{Transport: fromAddr{w.srv.Client().Transport, nextEnrollAddr()}}, w.srv.URL+api.PathEnrollStart, req, &resp)
 		return resp, code
 	}
 	approve := func(code string) error {
@@ -669,10 +691,11 @@ func TestEnrollStartRefusesCrossSite(t *testing.T) {
 	w := setup(t)
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
-	req := signed(k, api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
-		MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix})
-	body, _ := json.Marshal(req)
 	for origin, want := range map[string]int{"": 200, "https://" + rp: 200, "https://evil.example": 403, "null": 403, "https://" + rp + ".evil.example": 403} {
+		// Signed anew each time: the same signature twice is a copy.
+		req := signed(k, api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
+			MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix})
+		body, _ := json.Marshal(req)
 		hr, _ := http.NewRequest("POST", w.srv.URL+api.PathEnrollStart, bytes.NewReader(body))
 		hr.Header.Set("Content-Type", "text/plain") // what a cross-site form or fetch can send without a preflight
 		if origin != "" {
@@ -803,9 +826,8 @@ func TestReenrollSameName(t *testing.T) {
 	// A second device asks for the same name.
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
-	wg, kem := make([]byte, 32), make([]byte, model.MLKEM768PublicKeySize)
+	wg, kem := make([]byte, 32), newKEMKey()
 	rand.Read(wg)
-	rand.Read(kem)
 	req := api.EnrollStart{Name: "laptop", Tranche: "core", OS: "darwin", Arch: "arm64", WGPublicKey: wg, MLKEMStatic: kem, IdentityKey: pkix}
 	h := sha256.Sum256(req.SigningBytes())
 	req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])

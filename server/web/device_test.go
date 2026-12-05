@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
-	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/ca"
@@ -97,7 +96,7 @@ func startEnrollment(t *testing.T, c *coord.Coordinator, name, remote string) ap
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
 	req := api.EnrollStart{Name: name, Tranche: "core", OS: "linux", Arch: "arm64", WGPublicKey: make([]byte, 32),
-		MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}
+		MLKEMStatic: testKEMKey(), IdentityKey: pkix}
 	rand.Read(req.WGPublicKey)
 	hs := sha256.Sum256(req.SigningBytes())
 	req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, hs[:])

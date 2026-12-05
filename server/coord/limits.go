@@ -27,9 +27,10 @@ const (
 	limitHostCert
 	limitServiceCert
 	limitSSHCert
-	limitEnrollStart
 	limitSyncMap
 	limitSyncChange
+	limitSyncIdentity
+	limitSyncOwner
 	limitRelaySync
 	limitSync
 	limitGateConfig
@@ -48,13 +49,20 @@ var limitSpecs = [numLimits]struct {
 	limitHostCert:    {10 * time.Minute, 10}, // on daemon start and sshd changes
 	limitServiceCert: {5 * time.Minute, 10},  // per service, weekly
 	limitSSHCert:     {2 * time.Second, 30},  // interactive logins and scripts
-	limitEnrollStart: {time.Minute, 10},      // per client address
 	limitSyncMap:     {3 * time.Second, 30},  // network maps built for one node; paced, never refused
 	// Changes to what a node reports about itself (endpoints, ports,
 	// observations): each one re-sends every node's map. Past the burst a
 	// change is held back until the node's next sync, never refused.
 	limitSyncChange: {30 * time.Second, 20},
-	limitRelaySync:  {2 * time.Second, 30}, // a relay long-polls about once a minute
+	// Of those, a new session token or client version: each one has every
+	// peer that may open connections to the node start a new key exchange
+	// with it. A daemon restart or an update is one; past the burst the
+	// old values stay in maps until a token is free again.
+	limitSyncIdentity: {5 * time.Minute, 5},
+	// All changes of one owner's nodes together, on top of the per-node
+	// limit: a user's many nodes can't add up to a change every moment.
+	limitSyncOwner: {2 * time.Second, 100},
+	limitRelaySync: {2 * time.Second, 30}, // a relay long-polls about once a minute
 	// Sync requests of one node (finding #27): one per map it is sent
 	// (limitSyncMap) and one per long-poll that ends without one, so a node
 	// that behaves stays far below this. Refused, unlike the map pacing: each
@@ -173,17 +181,55 @@ func (s *syncSlots) leave(nodeID string, slot *syncSlot) {
 type limits struct {
 	once sync.Once
 	l    [numLimits]*ratelimit.Limiter
+	// enroll limits unauthenticated enrollment starts per client address
+	// and per network (/64, /56, /48; an IPv4 address and its /24), as web
+	// sign-in limits ceremony starts: a client address can be had for
+	// nothing, so a new one starts with a few tokens, not a full burst.
+	enroll *ratelimit.Tiered
+}
+
+// Enrollment starts per client address (an IPv4 address, an IPv6 /64):
+// enrollStartFirst at once from one not seen lately, one more every
+// enrollStartEvery, up to enrollStartBurst saved up. A /56 gets twice that,
+// a /48 or an IPv4 /24 four times, in all.
+const (
+	enrollStartEvery = 20 * time.Second
+	enrollStartBurst = 10
+	enrollStartFirst = 3
+)
+
+func (c *Coordinator) initLimits() {
+	c.limits.once.Do(func() {
+		for i, s := range limitSpecs {
+			c.limits.l[i] = ratelimit.New(s.every, s.burst, limitMaxKeys)
+		}
+		c.limits.enroll = ratelimit.NewTiered(enrollStartEvery, enrollStartBurst, enrollStartFirst, limitMaxKeys)
+	})
 }
 
 // take takes a token from class for key. When there is none, wait is how
 // long until the next one.
 func (c *Coordinator) take(class limitClass, key string) (ok bool, wait time.Duration) {
-	c.limits.once.Do(func() {
-		for i, s := range limitSpecs {
-			c.limits.l[i] = ratelimit.New(s.every, s.burst, limitMaxKeys)
-		}
-	})
+	c.initLimits()
 	return c.limits.l[class].Allow(key, c.Now())
+}
+
+// allowEnrollStart takes an enrollment-start token for a client address
+// (an http.Request.RemoteAddr). When there is none it answers 429 with
+// Retry-After and returns false.
+func (c *Coordinator) allowEnrollStart(w http.ResponseWriter, remoteAddr string) bool {
+	c.initLimits()
+	ok, wait := c.limits.enroll.Allow(remoteAddr, c.Now())
+	if !ok {
+		tooMany(w, wait)
+	}
+	return ok
+}
+
+func tooMany(w http.ResponseWriter, wait time.Duration) {
+	secs := max(int(math.Ceil(wait.Seconds())), 1)
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	apiErr(w, http.StatusTooManyRequests, fmt.Errorf("too many requests; try again in %ds", secs))
 }
 
 // allow takes a token from class for key. When there is none it answers
@@ -191,9 +237,7 @@ func (c *Coordinator) take(class limitClass, key string) (ok bool, wait time.Dur
 func (c *Coordinator) allow(w http.ResponseWriter, class limitClass, key string) bool {
 	ok, wait := c.take(class, key)
 	if !ok {
-		secs := int(math.Ceil(wait.Seconds()))
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		apiErr(w, http.StatusTooManyRequests, fmt.Errorf("too many requests; try again in %ds", secs))
+		tooMany(w, wait)
 	}
 	return ok
 }

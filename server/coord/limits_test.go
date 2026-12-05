@@ -233,17 +233,22 @@ func TestServiceCertsRevokedWithNode(t *testing.T) {
 	})
 }
 
-// The pending table can't be filled from one address, and when full the
-// oldest request goes, not the newest (finding #20).
+// The pending table can't be filled from one address, and a request is
+// pushed out for room only once it has waited enrollGrace (finding #20).
 func TestEnrollStartFlood(t *testing.T) {
 	w := setup(t)
-	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
-	req := signed(k, api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
-		MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix})
+	now := time.Now()
+	w.c.Now = func() time.Time { return now }
+	start := func(remote string) (api.EnrollStartResponse, error) {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+		return w.c.StartEnrollment(signed(k, api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64",
+			WGPublicKey: make([]byte, 32), MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}), remote)
+	}
 	var first, prev api.EnrollStartResponse
-	for i := range 11 {
-		resp, err := w.c.StartEnrollment(req, "198.51.100.7")
+	for i := range 10 {
+		now = now.Add(time.Second)
+		resp, err := start("198.51.100.7")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -252,24 +257,45 @@ func TestEnrollStartFlood(t *testing.T) {
 		}
 		prev = resp
 	}
+	// The address is at its cap and every request is fresh: the new one
+	// waits, none is dropped.
+	if _, err := start("198.51.100.7"); !errors.Is(err, coord.ErrEnrollBusy) {
+		t.Fatalf("an 11th request from one address: %v, want ErrEnrollBusy", err)
+	}
+	if _, err := w.c.PollEnrollment(first.DeviceCode); !errors.Is(err, coord.ErrEnrollPending) {
+		t.Fatalf("a fresh request was dropped for room: %v", err)
+	}
+	// Once the oldest has waited out the grace, it makes room.
+	now = now.Add(3 * time.Minute)
+	last, err := start("198.51.100.7")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := w.c.PollEnrollment(first.DeviceCode); !errors.Is(err, coord.ErrUnknownCode) {
 		t.Fatalf("oldest request from a flooding address kept: %v", err)
 	}
-	if _, err := w.c.PollEnrollment(prev.DeviceCode); !errors.Is(err, coord.ErrEnrollPending) {
-		t.Fatalf("newest request dropped: %v", err)
+	for _, r := range []api.EnrollStartResponse{prev, last} {
+		if _, err := w.c.PollEnrollment(r.DeviceCode); !errors.Is(err, coord.ErrEnrollPending) {
+			t.Fatalf("newer request dropped: %v", err)
+		}
 	}
 	// Another address is unaffected.
-	other, _ := w.c.StartEnrollment(req, "203.0.113.5")
+	other, _ := start("203.0.113.5")
 	if _, err := w.c.PollEnrollment(other.DeviceCode); !errors.Is(err, coord.ErrEnrollPending) {
 		t.Fatal(err)
 	}
-	// Over HTTP, starts are rate limited per client address.
+	// Over HTTP, starts are rate limited per client address, and a new
+	// address starts with a few tokens, not a full burst.
 	codes := map[int]int{}
-	for range 12 {
+	for range 6 {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+		req := signed(k, api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
+			MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix})
 		codes[post(t, w.srv.Client(), w.srv.URL+api.PathEnrollStart, req, nil)]++
 	}
-	if codes[http.StatusTooManyRequests] == 0 {
-		t.Fatalf("enroll/start not rate limited: %v", codes)
+	if codes[http.StatusOK] != 3 || codes[http.StatusTooManyRequests] != 3 {
+		t.Fatalf("enroll/start from a new address: %v, want 3 accepted, then 429", codes)
 	}
 }
 

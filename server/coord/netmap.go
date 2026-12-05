@@ -13,6 +13,7 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/policy"
+	"github.com/team-mirae/subspace/core/release"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/ca"
 	"github.com/team-mirae/subspace/server/db"
@@ -206,6 +207,7 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 				}
 			}
 		}
+		p.Caps = c.peerCaps(bare, ods, live)
 		m.Peers = append(m.Peers, p)
 		peerTranches = append(peerTranches, other.TrancheID)
 		if !in.Empty() {
@@ -229,14 +231,18 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 	for z := range zones {
 		m.SearchDomains = append(m.SearchDomains, z)
 	}
-	sort.Strings(m.SearchDomains)
+	m.SearchDomains = c.orderSearchDomains(m.SearchDomains, st, snap)
 
 	// Tickets: exactly the WireGuard peer set above, reply-only peers
 	// included, valid no longer than the map; and for each relay, the peers
 	// in the tranches it serves.
 	plan := &ticketPlan{src: self, dsts: [][]byte{}}
+	visible := map[string]bool{st.Name: true}
 	for _, p := range m.Peers {
 		plan.dsts = append(plan.dsts, p.WGPublicKey)
+		if p.Tranche != "" {
+			visible[p.Tranche] = true
+		}
 	}
 	for _, rl := range mv.relays {
 		n, ok := snap.Nodes[rl.NodeID]
@@ -250,8 +256,12 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 		for _, e := range rl.Endpoints {
 			ar.Endpoints = append(ar.Endpoints, api.RelayEndpoint{Transport: e.Transport, Host: e.Host, Port: e.Port})
 		}
+		// Only the tranches this node sees (its own, and its peers' as the
+		// map names them): the others are no business of this node's.
 		for _, tid := range rl.Serves {
-			ar.Serves = append(ar.Serves, snap.Tranches[tid].Name)
+			if name := snap.Tranches[tid].Name; visible[name] {
+				ar.Serves = append(ar.Serves, name)
+			}
 		}
 		sort.Strings(ar.Serves)
 		m.Relays = append(m.Relays, ar)
@@ -271,6 +281,66 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 		return m.Relays[i].Name < m.Relays[j].Name
 	})
 	return m, plan, nil
+}
+
+// orderSearchDomains orders a node's search domains as a resolver should
+// try them: the node's own tranche first, then the other tranches from the
+// most trusted level (0) down, by name within a level, and the mesh domain
+// itself last. Tried in name order, a short name could resolve in a less
+// trusted tranche that sorted first before the node's own.
+func (c *Coordinator) orderSearchDomains(zones []string, self model.Tranche, snap *policy.Snapshot) []string {
+	level := map[string]int{}
+	for _, t := range snap.Tranches {
+		level[t.Name+"."+c.Deploy.MeshDomain] = t.Level
+	}
+	own := self.Name + "." + c.Deploy.MeshDomain
+	rank := func(z string) (int, int) {
+		switch {
+		case z == own:
+			return 0, 0
+		case z == c.Deploy.MeshDomain:
+			return 2, 0
+		}
+		if l, ok := level[z]; ok {
+			return 1, l
+		}
+		return 2, 0
+	}
+	slices.SortFunc(zones, func(a, b string) int {
+		ra, la := rank(a)
+		rb, lb := rank(b)
+		if ra != rb {
+			return ra - rb
+		}
+		if la != lb {
+			return la - lb
+		}
+		return strings.Compare(a, b)
+	})
+	return zones
+}
+
+// peerCaps are the wire forms a node may use with a peer (api.Peer.Caps).
+// When the deployment declares that no client before v0.5.8 is left
+// (WithholdFromOldClients) every peer has every form. A bare entry (a
+// peer the node may only answer) is made only for two clients that both
+// send session tokens, which v0.5.8 brought: it has them too. Otherwise
+// they follow what the peer reports itself: what a peer claims changes
+// only the forms of its own pairs.
+func (c *Coordinator) peerCaps(bare bool, ds nodeState, live bool) []string {
+	if bare || (live && ds.Instance != "" && versionSince(ds.Version, "v0.5.8")) {
+		return []string{api.PeerCapPunch2, api.PeerCapPQLargeFragments}
+	}
+	return nil
+}
+
+// versionSince reports whether a reported client version is a release from
+// since on (not a dev build, not unknown).
+func versionSince(version, since string) bool {
+	if _, err := release.ParseVersion(version); err != nil {
+		return false
+	}
+	return release.Compare(version, since) >= 0
 }
 
 // observedIndex collects, per node, the addresses other nodes see it at

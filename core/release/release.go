@@ -29,7 +29,47 @@ import (
 type Manifest struct {
 	Version string    `json:"version"` // vX.Y.Z
 	Created time.Time `json:"created"`
-	Files   []File    `json:"files"`
+	// Expires is when this manifest stops counting as the current
+	// release: past it, a node that is still offered it warns that no
+	// newer signed release has been offered since (whoever serves releases
+	// may be withholding them). Sequence grows with every manifest signed;
+	// a node remembers the highest it was offered and warns when offered a
+	// lower one. Both are signed with the rest. Manifests made before
+	// v0.5.11 have neither: they are accepted, with a warning, until
+	// LegacyManifestCutoff.
+	Expires  time.Time `json:"expires,omitzero"`
+	Sequence uint64    `json:"sequence,omitempty"`
+	Files    []File    `json:"files"`
+}
+
+// DefaultManifestLife is how long a manifest stays current (Expires -
+// Created) unless the release tool is told otherwise.
+const DefaultManifestLife = 180 * 24 * time.Hour
+
+// LegacyManifestCutoff is when manifests without Expires and Sequence stop
+// being accepted.
+var LegacyManifestCutoff = time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC)
+
+// Freshness checks m's expiry at now. warning, if not empty, is for the
+// user (an old-format manifest before the cutoff, or one past its expiry);
+// err refuses an old-format manifest after the cutoff. lastSeq is the
+// highest sequence this node was offered before (0: none): a lower one is
+// warned about.
+func (m *Manifest) Freshness(now time.Time, lastSeq uint64) (warnings []string, err error) {
+	if m.Expires.IsZero() || m.Sequence == 0 {
+		if !now.Before(LegacyManifestCutoff) {
+			return nil, fmt.Errorf("release: the manifest of %s has no expiry or sequence, and such manifests are not accepted after %s", m.Version, LegacyManifestCutoff.Format(time.DateOnly))
+		}
+		warnings = append(warnings, fmt.Sprintf("the manifest of %s has no expiry or sequence (signed before v0.5.11); accepted until %s", m.Version, LegacyManifestCutoff.Format(time.DateOnly)))
+		return warnings, nil
+	}
+	if !now.Before(m.Expires) {
+		warnings = append(warnings, fmt.Sprintf("the offered release %s expired on %s: no newer signed release has been offered since, so updates may be withheld", m.Version, m.Expires.Format(time.DateOnly)))
+	}
+	if lastSeq != 0 && m.Sequence < lastSeq {
+		warnings = append(warnings, fmt.Sprintf("the offered release %s is older (sequence %d) than one offered to this node before (sequence %d): updates may be withheld", m.Version, m.Sequence, lastSeq))
+	}
+	return warnings, nil
 }
 
 // File is one binary of a release.
@@ -110,6 +150,9 @@ func Verify(s Signed, keys Keys) (*Manifest, error) {
 	}
 	if _, err := ParseVersion(m.Version); err != nil {
 		return nil, err
+	}
+	if !m.Expires.IsZero() && !m.Expires.After(m.Created) {
+		return nil, ErrManifest
 	}
 	for _, f := range m.Files {
 		if f.OS == "" || f.Arch == "" || f.Name == "" || len(f.SHA256) != 64 || f.Size <= 0 || strings.ContainsAny(f.OS+f.Arch+f.Name, "/\\.") {

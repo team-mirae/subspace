@@ -355,6 +355,7 @@ func cmdServe(args []string) error {
 		listen443 = *dev
 	}
 	lim := connLimits{nodeTotal: *maxConns, nodePerClient: *maxConnsPerClient, anonTotal: *maxAnon, anonPerClient: *maxAnonPerClient}.limits()
+	lim.Node = c.ConnNode // only a node's current certificate takes a node slot
 	pools, err := listenPublic(ctx, listen443, lim, log)
 	if err != nil {
 		return err

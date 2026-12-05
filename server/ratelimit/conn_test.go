@@ -56,6 +56,9 @@ type fakeConn struct {
 func (c *fakeConn) RemoteAddr() net.Addr { return c.remote }
 func (c *fakeConn) Close() error         { c.once.Do(func() { close(c.closed) }); return nil }
 
+// Read stands for the client's first bytes (its TLS ClientHello).
+func (c *fakeConn) Read(p []byte) (int, error) { return copy(p, "\x16"), nil }
+
 func isClosed(c *fakeConn) bool {
 	select {
 	case <-c.closed:
@@ -119,16 +122,24 @@ func (p *pools) request(c conn, cert bool) {
 
 func (p *pools) idle(c conn) { p.l.ConnState(&tlsLike{Conn: c.server}, http.StateIdle) }
 
+// requestAs is request with a client certificate whose subject is name.
+func (p *pools) requestAs(c conn, name string) {
+	p.l.ConnState(&tlsLike{Conn: c.server, cert: true, name: name}, http.StateActive)
+}
+
 // tlsLike stands for the *tls.Conn the server wraps around a connection.
 type tlsLike struct {
 	net.Conn
 	cert bool
+	name string // the certificate's subject
 }
 
 func (c *tlsLike) NetConn() net.Conn { return c.Conn }
 func (c *tlsLike) ConnectionState() tls.ConnectionState {
 	if c.cert {
-		return tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{{}}}
+		cert := &x509.Certificate{}
+		cert.Subject.CommonName = c.name
+		return tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{cert}}
 	}
 	return tls.ConnectionState{HandshakeComplete: true}
 }
@@ -284,6 +295,109 @@ func TestListenerExpiresAndDisplaces(t *testing.T) {
 	}
 	if st := p.stats(); st.Expired != 3 || st.Evicted != 2 || st.Pending+st.Anonymous != 0 {
 		t.Fatalf("stats %+v", st)
+	}
+}
+
+// coordLimits are the coordinator's default listener limits
+// (cmd/hyperspace), without the accept rate.
+func coordLimits() Limits {
+	return Limits{Pending: 256, Total: 1024, PerClient: 8, Idle: 15 * time.Second, MaxAge: time.Minute, HardAge: 5 * time.Minute,
+		NodeTotal: 1024, NodePerClient: 64}
+}
+
+// A full pending pool makes room in the network holding the most pending
+// slots, not by closing the oldest connection: new connections from many
+// networks, each under its limits, no longer push out a node still in its
+// handshake (round-6 #179).
+func TestListenerPendingChurnFromManyNetworks(t *testing.T) {
+	p := newPools(t, coordLimits())
+	addr := func(i int) string { return fmt.Sprintf("198.51.%d.%d:%d", i%16, (i/16)%4+1, 1000+i) }
+	for i := range 256 { // a full pool: 4 per address, 16 per /24
+		p.dial(addr(i))
+	}
+	node := p.dial("203.0.113.5:4242")
+	for i := range 2048 {
+		p.dial(addr(256 + i))
+	}
+	p.request(node, true)
+	if st := p.stats(); isClosed(node.fake) || st.Nodes != 1 || st.Pending != 255 {
+		t.Fatalf("node closed %v; stats %+v", isClosed(node.fake), st)
+	}
+}
+
+// The same from the node's own /24: the address with the most pending
+// connections in it gives way first, and within one address a connection
+// that has sent nothing goes before one in its handshake.
+func TestListenerPendingChurnFromOwnNetwork(t *testing.T) {
+	p := newPools(t, coordLimits())
+	node := p.dial("203.0.113.5:4242")
+	for j := range 512 {
+		p.dial(fmt.Sprintf("203.0.113.%d:%d", 100+j%8, 2000+j))
+	}
+	p.request(node, true)
+	if isClosed(node.fake) || p.stats().Nodes != 1 {
+		t.Fatalf("node in a busy /24 closed %v; stats %+v", isClosed(node.fake), p.stats())
+	}
+
+	p2 := newPools(t, coordLimits())
+	hello := p2.dial("192.0.2.1:1")
+	hello.server.Read(make([]byte, 1))
+	for j := range 64 {
+		p2.dial(fmt.Sprintf("192.0.2.1:%d", 100+j))
+	}
+	if isClosed(hello.fake) {
+		t.Fatal("a connection in its handshake gave way to ones that had sent nothing")
+	}
+}
+
+// New connections over a client's accept rate are closed on arrival; other
+// networks, and the same one later, are not affected.
+func TestListenerAcceptRate(t *testing.T) {
+	lim := coordLimits()
+	lim.AcceptEvery, lim.AcceptBurst = 100*time.Millisecond, 8
+	p := newPools(t, lim)
+	served := 0
+	for j := range 100 {
+		if c := p.dial(fmt.Sprintf("198.51.100.%d:%d", 1+j%4, 1000+j)); c.server != nil {
+			served++
+		}
+	}
+	if served == 100 || served < 4 || p.stats().Refused == 0 {
+		t.Fatalf("a burst of 100 from one /24: %d served, stats %+v", served, p.stats())
+	}
+	if c := p.dial("203.0.113.5:1"); c.server == nil {
+		t.Fatal("another network was refused")
+	}
+	if c := p.dial("198.51.100.1:2000"); c.server != nil {
+		t.Fatal("an address over its rate was served")
+	}
+	p.advance(time.Second)
+	if c := p.dial("198.51.100.1:2001"); c.server == nil {
+		t.Fatal("still refused after its rate refilled")
+	}
+}
+
+// Only a certificate that Limits.Node accepts takes a node slot, and one
+// node holds at most NodePerNode of them (round-6 #183).
+func TestListenerNodeCheck(t *testing.T) {
+	lim := coordLimits()
+	lim.NodePerNode = 2
+	lim.Node = func(cs tls.ConnectionState) (string, bool) {
+		name := cs.PeerCertificates[0].Subject.CommonName
+		return name, name != "revoked"
+	}
+	p := newPools(t, lim)
+	stale := p.dial("198.51.100.1:1")
+	p.requestAs(stale, "revoked")
+	if st := p.stats(); st.Nodes != 0 || st.Anonymous != 1 || st.NodeOverflow != 0 {
+		t.Fatalf("a certificate Node refuses took a node slot: %+v", st)
+	}
+	for i := range 3 {
+		p.requestAs(p.dial(fmt.Sprintf("198.51.100.%d:2", 10+i)), "n1")
+	}
+	p.requestAs(p.dial("198.51.100.20:2"), "n2")
+	if st := p.stats(); st.Nodes != 3 || st.Anonymous != 2 || st.NodeOverflow != 1 {
+		t.Fatalf("per-node cap: %+v", st)
 	}
 }
 

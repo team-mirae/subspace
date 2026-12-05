@@ -16,8 +16,9 @@ import (
 //
 // Every connection starts out pending: accepted, its handshake and first
 // request still to come. At its first request it is classified. One whose
-// TLS handshake ended with a client certificate goes to the node pool;
-// every other one (a browser, a client enrolling, anyone) is anonymous.
+// TLS handshake ended with a client certificate that Node accepts goes to
+// the node pool; every other one (a browser, a client enrolling, anyone) is
+// anonymous.
 //
 // Per-client limits count an IPv4 address or an IPv6 /64, with twice as
 // many for a /56 and four times as many for a /48 or an IPv4 /24, so one
@@ -40,13 +41,28 @@ type Limits struct {
 	// connections can't take these slots. A certificate connection that
 	// doesn't fit is served as an anonymous one.
 	NodeTotal, NodePerClient int
+	// NodePerNode bounds the node pool connections of one node (the id
+	// Node returns), wherever they come from.
+	NodePerNode int
+	// Node judges the client certificate of a connection at its first
+	// request: id is the node it authenticates as it stands now (not one
+	// revoked, deleted or good for renewing only), and ok whether it goes
+	// to the node pool at all. Nil takes every certificate, with no id.
+	Node func(tls.ConnectionState) (id string, ok bool)
+	// AcceptEvery and AcceptBurst rate-limit new connections per client
+	// address (Tiered: an IPv4 /24 or an IPv6 /48 gets four times as
+	// many): one closed on arrival over its rate takes no slot, and
+	// displaces nobody's. A zero AcceptEvery is no limit.
+	AcceptEvery time.Duration
+	AcceptBurst int
 }
 
 // Stats counts what a Listener did since it started, and what it holds.
 type Stats struct {
-	// Refused: closed on arrival or at classification, with no room to
-	// make. Evicted: closed to make room for a newcomer. Expired: closed by
-	// Idle, MaxAge or HardAge. NodeOverflow: certificate connections served
+	// Refused: closed on arrival (over the accept rate, or with no room
+	// to make) or at classification, with no room to make. Evicted: closed
+	// to make room for a newcomer. Expired: closed by Idle, MaxAge or
+	// HardAge. NodeOverflow: certificate connections served
 	// as anonymous ones because the node pool was full.
 	Refused, Evicted, Expired, NodeOverflow uint64
 	Pending, Anonymous, Nodes               int
@@ -76,10 +92,13 @@ type Listener struct {
 	lim Limits
 	now func() time.Time
 
-	mu    sync.Mutex
-	conns [numPools]map[*limitedConn]struct{}
-	by    [numPools]map[string]int // connections per prefix key (ClientPrefixes)
-	seq   uint64                   // orders accepts and idle moments (ties in time)
+	accept *Tiered // AcceptEvery; nil if none
+
+	mu     sync.Mutex
+	conns  [numPools]map[*limitedConn]struct{}
+	by     [numPools]map[string]int // connections per prefix key (ClientPrefixes)
+	byNode map[string]int           // node pool connections per node id
+	seq    uint64                   // orders accepts and idle moments (ties in time)
 
 	refused, evicted, expired, overflow atomic.Uint64
 
@@ -93,8 +112,18 @@ func NewListener(l net.Listener, lim Limits) *Listener {
 	return newListener(l, lim, time.Now)
 }
 
+// acceptKeys bounds the client prefixes the accept rate tracks, per prefix
+// length.
+const acceptKeys = 1 << 14
+
 func newListener(l net.Listener, lim Limits, now func() time.Time) *Listener {
-	ll := &Listener{Listener: l, lim: lim, now: now, stop: make(chan struct{})}
+	ll := &Listener{Listener: l, lim: lim, now: now, stop: make(chan struct{}), byNode: map[string]int{}}
+	if lim.AcceptEvery > 0 {
+		burst := max(lim.AcceptBurst, 1)
+		// New keys start full: after a restart every client is new, and
+		// the nodes behind one address all reconnect at once.
+		ll.accept = NewTiered(lim.AcceptEvery, burst, burst, acceptKeys)
+	}
 	for p := range numPools {
 		ll.conns[p] = map[*limitedConn]struct{}{}
 		ll.by[p] = map[string]int{}
@@ -131,6 +160,13 @@ func (l *Listener) Accept() (net.Conn, error) {
 			return nil, err
 		}
 		now := l.now()
+		if l.accept != nil {
+			if ok, _ := l.accept.Allow(c.RemoteAddr().String(), now); !ok {
+				l.refused.Add(1)
+				c.Close()
+				continue
+			}
+		}
 		lc := &limitedConn{Conn: c, l: l, keys: ClientPrefixes(c.RemoteAddr().String()), accepted: now, idleSince: now}
 		l.mu.Lock()
 		l.seq++
@@ -218,9 +254,10 @@ func (l *Listener) admitLocked(c *limitedConn, p pool, now time.Time) (victims [
 }
 
 // victimLocked picks the connection of pool p (with prefix key key, if not
-// "") to close for room: the pending one accepted first; the anonymous one
-// idle longest, or if none is idle, the oldest active one past MaxAge.
-// Node connections are never picked.
+// "") to close for room: a pending one of the network that holds the most
+// pending slots (pendingBefore); the anonymous one idle longest, or if none
+// is idle, the oldest active one past MaxAge. Node connections are never
+// picked.
 func (l *Listener) victimLocked(p pool, key string, now time.Time) *limitedConn {
 	if p == poolNode {
 		return nil
@@ -232,7 +269,7 @@ func (l *Listener) victimLocked(p pool, key string, now time.Time) *limitedConn 
 		}
 		switch {
 		case p == poolPending:
-			if best == nil || c.acceptSeq < best.acceptSeq {
+			if best == nil || l.pendingBefore(c, best) {
 				best = c
 			}
 		case !c.active:
@@ -248,11 +285,35 @@ func (l *Listener) victimLocked(p pool, key string, now time.Time) *limitedConn 
 	return best
 }
 
+// pendingBefore reports whether pending connection a is to be closed for
+// room before b. Oldest-first alone let anyone push out every connection
+// still in its handshake by opening enough new ones from elsewhere (round-6
+// #179). So it is the prefix holding the most pending connections that
+// gives way: the widest prefix first (a /24 or /48), then within it the
+// narrower ones; within one client address, a connection that has sent
+// nothing yet (not even a TLS ClientHello) before one that has; then the
+// oldest.
+func (l *Listener) pendingBefore(a, b *limitedConn) bool {
+	by := l.by[poolPending]
+	for i, j := len(a.keys)-1, len(b.keys)-1; i >= 0 && j >= 0; i, j = i-1, j-1 {
+		if na, nb := by[a.keys[i]], by[b.keys[j]]; na != nb {
+			return na > nb
+		}
+	}
+	if ha, hb := a.heard.Load(), b.heard.Load(); ha != hb {
+		return !ha
+	}
+	return a.acceptSeq < b.acceptSeq
+}
+
 func (l *Listener) addLocked(c *limitedConn, p pool) {
 	c.pool = p
 	l.conns[p][c] = struct{}{}
 	for _, k := range c.keys {
 		l.by[p][k]++
+	}
+	if p == poolNode && c.nodeID != "" {
+		l.byNode[c.nodeID]++
 	}
 }
 
@@ -268,26 +329,48 @@ func (l *Listener) removeLocked(c *limitedConn) {
 			delete(l.by[c.pool], k)
 		}
 	}
+	if c.pool == poolNode && c.nodeID != "" {
+		if l.byNode[c.nodeID]--; l.byNode[c.nodeID] <= 0 {
+			delete(l.byNode, c.nodeID)
+		}
+	}
+}
+
+// nodeFitsLocked reports whether node id may have one more connection in
+// the node pool.
+func (l *Listener) nodeFitsLocked(id string) bool {
+	return id == "" || l.lim.NodePerNode <= 0 || l.byNode[id] < l.lim.NodePerNode
 }
 
 // ConnState is an http.Server ConnState hook. At a connection's first
 // request it moves it out of the pending pool: to the node pool if its TLS
-// handshake ended with a client certificate and there is room, otherwise
-// to the anonymous pool (making room there, or closing it if there is
-// none). After that it tracks whether the connection is idle.
+// handshake ended with a client certificate that Limits.Node accepts and
+// there is room (in the pool, and for that node), otherwise to the
+// anonymous pool (making room there, or closing it if there is none).
+// After that it tracks whether the connection is idle.
 //
-// A client certificate counts only because the server's TLS configuration
-// refuses a handshake whose certificate does not verify (with
-// VerifyPeerCertificate, or ClientAuth VerifyClientCertIfGiven).
+// With a nil Limits.Node, a client certificate counts only because the
+// server's TLS configuration refuses a handshake whose certificate does
+// not verify (with VerifyPeerCertificate, or ClientAuth
+// VerifyClientCertIfGiven).
 func (l *Listener) ConnState(nc net.Conn, st http.ConnState) {
 	c := unwrap(nc)
 	if c == nil {
 		return
 	}
 	var cert bool
+	var nodeID string
 	if st == http.StateActive || st == http.StateIdle {
-		if t, ok := nc.(interface{ ConnectionState() tls.ConnectionState }); ok {
-			cert = len(t.ConnectionState().PeerCertificates) > 0
+		l.mu.Lock()
+		pending := c.pool == poolPending && !c.removed
+		l.mu.Unlock()
+		if t, ok := nc.(interface{ ConnectionState() tls.ConnectionState }); ok && pending {
+			if cs := t.ConnectionState(); len(cs.PeerCertificates) > 0 {
+				cert = true
+				if l.lim.Node != nil {
+					nodeID, cert = l.lim.Node(cs)
+				}
+			}
 		}
 	}
 	now := l.now()
@@ -305,7 +388,8 @@ func (l *Listener) ConnState(nc net.Conn, st http.ConnState) {
 		if c.pool == poolPending && (st == http.StateActive || st == http.StateIdle) {
 			l.removeLocked(c)
 			c.removed = false
-			if cert && l.fitsLocked(c, poolNode) {
+			if cert && l.fitsLocked(c, poolNode) && l.nodeFitsLocked(nodeID) {
+				c.nodeID = nodeID
 				l.addLocked(c, poolNode)
 			} else {
 				if cert {
@@ -411,7 +495,11 @@ type limitedConn struct {
 	l    *Listener
 	keys []string
 
+	// heard: the client has sent something (its TLS ClientHello).
+	heard atomic.Bool
+
 	// Guarded by l.mu.
+	nodeID              string // in the node pool: the node, if Limits.Node named it
 	pool                pool
 	removed             bool
 	active              bool
@@ -426,6 +514,14 @@ func (c *limitedConn) hasKey(k string) bool {
 		}
 	}
 	return false
+}
+
+func (c *limitedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && !c.heard.Load() {
+		c.heard.Store(true)
+	}
+	return n, err
 }
 
 func (c *limitedConn) Close() error {

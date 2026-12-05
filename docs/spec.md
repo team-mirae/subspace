@@ -833,7 +833,7 @@ One release. Every wire change is optional and negotiated, so v0.5.7 nodes, rela
 - WireGuard persistent keepalive (25 s) goes only to peers that may open connections to a node without a public address.
 
 ### Userspace filter and kernel rules (§4; #61, P5)
-- TCP lifetimes in the userspace filter: 24 h once packets went both ways, 15 min unanswered, and 30 s after each packet this node sends once a FIN was seen. The remote side alone cannot extend a flow.
+- TCP lifetimes in the userspace filter: 24 h once packets went both ways, 15 min unanswered, and 30 s after each packet this node sends once a FIN was seen. A connection the remote side opened is established only when it completes the handshake (sends something after this node's SYN-ACK); until then it lives 60 s past this node's last packet. The remote side alone cannot extend a flow.
 - The userspace datapath drops this node's own packets on a connection the rules stopped allowing.
 - The kernel datapath replaces its nftables table when its contents change or another program changed the ruleset, not on every map.
 

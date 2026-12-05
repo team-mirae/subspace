@@ -422,8 +422,17 @@ type RelaySyncRequest struct {
 
 // RelaySyncResponse configures a relay.
 type RelaySyncResponse struct {
-	TicketKey []byte   `json:"ticket_key"` // Ed25519 public key tickets are signed with
-	Denylist  [][]byte `json:"denylist"`   // WireGuard keys of quarantined/disabled/suspended nodes, and of nodes deleted less than a map lease ago
+	TicketKey []byte `json:"ticket_key"` // Ed25519 public key tickets are signed with
+	// PreviousTicketKeys are ticket keys the coordinator retired but still
+	// accepts while a rotation overlaps (v0.5.11): bundles signed with one
+	// register as before. A relay drops registrations whose bundle verifies
+	// under none of TicketKey and these. Relays before v0.5.11 ignore it and
+	// accept TicketKey only.
+	PreviousTicketKeys [][]byte `json:"previous_ticket_keys,omitempty"`
+	// Denylist: WireGuard keys of quarantined/disabled/suspended nodes, and
+	// of nodes deleted less than a map lease ago, in the tranches the relay
+	// serves (since v0.5.11; every tranche before).
+	Denylist [][]byte `json:"denylist"`
 	// RevokedSerials: node certificates (hex serials) to refuse at TLS
 	// registration, as in the network map.
 	RevokedSerials []string `json:"revoked_serials,omitempty"`

@@ -93,16 +93,24 @@ type srcBucket struct {
 
 // take takes n tokens at time t (unix nanoseconds), or reports false.
 func (b *srcBucket) take(rate, burst float64, t int64, n float64) bool {
-	if d := t - b.last; d > 0 {
-		b.debt = max(0, b.debt-float64(d)/1e9*rate)
-		b.last = t
-	}
-	if b.debt+n > burst {
+	if !b.has(rate, burst, t, n) {
 		return false
 	}
 	b.debt += n
 	return true
 }
+
+// has reports whether n tokens are there at time t, taking none.
+func (b *srcBucket) has(rate, burst float64, t int64, n float64) bool {
+	if d := t - b.last; d > 0 {
+		b.debt = max(0, b.debt-float64(d)/1e9*rate)
+		b.last = t
+	}
+	return b.debt+n <= burst
+}
+
+// give returns n tokens taken for something that didn't happen.
+func (b *srcBucket) give(n float64) { b.debt = max(0, b.debt-n) }
 
 func newSrcLimiter(rate, burst float64, size int) *srcLimiter {
 	return &srcLimiter{rate: rate, burst: burst, seed: maphash.MakeSeed(), b: make([]srcBucket, size)}

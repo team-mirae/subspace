@@ -24,6 +24,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -76,18 +77,26 @@ const (
 	acceptRate, acceptBurst         = 4, 32
 	acceptSiteRate, acceptSiteBurst = 16, 128
 
-	// DefaultNodeShare is the part of the daily cap one node may use.
+	// DefaultNodeShare is the part of the daily cap the nodes of one owner
+	// (the owner= of their certificates) may use together.
 	DefaultNodeShare = 0.25
 	// DefaultNodeRate is the egress rate (bytes per second) one node may
 	// cause, with nodeBurst of slack.
 	DefaultNodeRate = 12_500_000 // 100 Mbit/s
 	nodeBurst       = 2_000_000
 
-	// Per source address (IPv4 address or IPv6 /64): all datagrams, before
-	// any MAC is computed; and Echo, the only frame answered without
-	// authentication.
+	// Per source address (IPv4 address or IPv6 /64): datagrams that name
+	// no live session or fail its MAC, and Echo from addresses no node is
+	// bound to. Source addresses can be forged, so nothing a node sends
+	// with its session is charged here: a flood from a forged copy of a
+	// node's address would otherwise take the node's own frames away.
 	sourceRate, sourceBurst = 20_000, 20_000
-	echoRate, echoBurst     = 10, 20
+	// Per session: frames that name it and pass its MAC, and frames that
+	// name it and fail it. While a session's failures are over their pace,
+	// a frame naming it is checked only within its source's budget.
+	sessionRate, sessionBurst = 20_000, 20_000
+	failRate, failBurst       = 50, 100
+	echoRate, echoBurst       = 10, 20
 	// All Echo answers together, except those to an address a registered
 	// node is bound to: sources can be made up faster than any table of
 	// them fills, and each answer is egress nothing else counts.
@@ -124,7 +133,12 @@ type Options struct {
 	// holds only for nodes that ask for it (finding #100). For when no
 	// node older than v0.5.8 is left.
 	RequireBindCheck bool
-	Config           state.Config // cached coordinator configuration
+	// RefuseAnyRelayTickets refuses ticket bundles that name no relay
+	// (Tickets.Relay empty): the bundle coordinators before v0.5.8 made,
+	// and that later ones keep making for clients before v0.5.8. For when
+	// no such client is left.
+	RefuseAnyRelayTickets bool
+	Config                state.Config // cached coordinator configuration
 	// SaveUsage persists the counter (Flush calls it when it changed).
 	SaveUsage func(state.Usage) error
 	Now       func() time.Time
@@ -151,6 +165,7 @@ type Relay struct {
 
 	mu        sync.Mutex
 	ticketKey ed25519.PublicKey
+	prevKeys  []ed25519.PublicKey // retired keys still accepted while a rotation overlaps
 	keySince  time.Time
 	denylist  map[[relayproto.KeyLen]byte]bool
 	revoked   api.RevokedSet  // revoked node certificate serials
@@ -160,7 +175,10 @@ type Relay struct {
 	bySession map[[relayproto.SessionLen]byte]*reg
 	byAddr    map[netip.AddrPort]*reg // by UDP binding
 	meter     *meter
-	nodeBytes map[string]uint64 // today's egress per source node
+	nodeBytes map[string]uint64 // today's egress per owner of source nodes (shareKey)
+	// issued is, per WireGuard key, the newest ticket bundle registered
+	// with it (until that bundle expires): an older one is refused.
+	issued    map[[relayproto.KeyLen]byte]issuedAt
 	nodeRate  *limiter[string]
 	statusLim *limiter[string]
 	bindLim   *limiter[string]
@@ -197,13 +215,19 @@ func newIdentity(c *tls.Certificate) *identity {
 	return id
 }
 
+// issuedAt is when the newest bundle of a key was issued, and when it ends.
+type issuedAt struct{ issued, expires time.Time }
+
 // reg is one node registration, bound to its TLS connection.
 type reg struct {
 	nodeID    string
+	share     string // what its egress counts against (shareKey)
 	tranche   string // tranche id from the node certificate
 	serial    string // client certificate serial (hex, as api.RevokedSet)
 	key       [relayproto.KeyLen]byte
 	dsts      map[[relayproto.KeyLen]byte]bool
+	issued    time.Time         // when its ticket bundle was issued
+	signer    ed25519.PublicKey // the ticket key its bundle verified under
 	expires   time.Time
 	session   [relayproto.SessionLen]byte
 	mac       []byte
@@ -223,10 +247,21 @@ type reg struct {
 	udpAddr  netip.AddrPort    // where deliveries go (bind-check: once confirmed)
 	lastSeen time.Time
 	echo     srcBucket // Echo answers to udpAddr
+	pkt      srcBucket // UDP frames that passed the MAC
+	fail     srcBucket // UDP frames that named the session and failed it
 	// The address the last BindAck went to and the nonce it carried: a
 	// BindCheck from there with that nonce confirms the address.
 	pendAddr  netip.AddrPort
 	pendNonce [relayproto.NonceLen]byte
+}
+
+// shareKey is what the daily share is counted by: the owner, so that one
+// member's nodes together get one share, not one each.
+func shareKey(id api.NodeIdentity) string {
+	if id.OwnerID != "" {
+		return "owner:" + id.OwnerID
+	}
+	return "node:" + id.NodeID
 }
 
 func (g *reg) checkMAC(b []byte) bool {
@@ -243,10 +278,12 @@ func New(opt Options) *Relay {
 	if opt.Log == nil {
 		opt.Log = slog.New(slog.DiscardHandler)
 	}
-	if opt.NodeShare <= 0 {
+	// (Written so that NaN takes the default too: it compares false with
+	// everything. The command refuses such values before they get here.)
+	if !(opt.NodeShare > 0) || math.IsInf(opt.NodeShare, 0) {
 		opt.NodeShare = DefaultNodeShare
 	}
-	if opt.NodeRate <= 0 {
+	if !(opt.NodeRate > 0) || math.IsInf(opt.NodeRate, 0) {
 		opt.NodeRate = DefaultNodeRate
 	}
 	r := &Relay{opt: opt, now: opt.Now, log: opt.Log, conns: make(chan struct{}, maxConns),
@@ -254,7 +291,7 @@ func New(opt Options) *Relay {
 		acceptLim:  newSrcLimiter(acceptRate, acceptBurst, srcBuckets),
 		acceptSite: newSrcLimiter(acceptSiteRate, acceptSiteBurst, srcBuckets),
 		byKey:      map[[relayproto.KeyLen]byte]*reg{}, bySession: map[[relayproto.SessionLen]byte]*reg{},
-		byAddr: map[netip.AddrPort]*reg{}, nodeBytes: map[string]uint64{},
+		byAddr: map[netip.AddrPort]*reg{}, nodeBytes: map[string]uint64{}, issued: map[[relayproto.KeyLen]byte]issuedAt{},
 		nodeRate:  newLimiter[string](opt.NodeRate, max(nodeBurst, opt.NodeRate/4), maxLimited),
 		statusLim: newLimiter[string](statusRate, statusBurst, maxLimited),
 		bindLim:   newLimiter[string](bindRate, bindBurst, maxLimited),
@@ -275,8 +312,11 @@ func New(opt Options) *Relay {
 	r.meter.onBehind = func(clockDay, capDay string) {
 		r.log.Warn("the clock is before the cap day; counting against that day until the clock has passed it", "clock_day", clockDay, "cap_day", capDay)
 	}
+	r.meter.onAhead = func(clockDay, capDay string) {
+		r.log.Warn("the cap day is more than a day after the clock's; counting against the clock's day instead", "clock_day", clockDay, "cap_day", capDay)
+	}
 	r.meter.roll(r.now())
-	r.applyLocked(opt.Config.TicketKey, opt.Config.Denylist, opt.Config.RevokedSerials, opt.Config.Serves, opt.Config.Enabled)
+	r.applyLocked(opt.Config.TicketKey, opt.Config.PreviousTicketKeys, opt.Config.Denylist, opt.Config.RevokedSerials, opt.Config.Serves, opt.Config.Enabled)
 	if !opt.Config.TicketKeySince.IsZero() {
 		r.keySince = opt.Config.TicketKeySince
 	}
@@ -302,8 +342,12 @@ func (r *Relay) TLSConfig() *tls.Config {
 			// Only for a client that asks for this relay by its mesh name,
 			// as every node does: failing here ends the handshake before
 			// the certificate, or the request for the client's that names
-			// the mesh root, is sent, so a scanner of the port learns
-			// neither (finding #126).
+			// the mesh root, is sent, so a blind scan of the port learns
+			// neither (finding #126). The name is no secret: it is
+			// <name>.relay.<mesh_domain>, and someone who knows the
+			// deployment's naming can guess it. This keeps the relay out
+			// of indiscriminate scans; it is not access control (that is
+			// the node certificate and the tickets).
 			if !slices.Contains(id.names, strings.ToLower(strings.TrimSuffix(h.ServerName, "."))) {
 				return nil, errors.New("relay: not asked for by name")
 			}
@@ -321,7 +365,7 @@ func (r *Relay) TLSConfig() *tls.Config {
 func (r *Relay) Apply(c api.RelaySyncResponse) (state.Config, bool) {
 	r.mu.Lock()
 	before := r.configLocked()
-	closed := r.applyLocked(c.TicketKey, c.Denylist, c.RevokedSerials, c.Serves, c.Enabled)
+	closed := r.applyLocked(c.TicketKey, c.PreviousTicketKeys, c.Denylist, c.RevokedSerials, c.Serves, c.Enabled)
 	r.cfgVersion = c.Version
 	cfg := r.configLocked()
 	r.mu.Unlock()
@@ -333,13 +377,23 @@ func (r *Relay) Apply(c api.RelaySyncResponse) (state.Config, bool) {
 	return cfg, !bytes.Equal(b1, b2)
 }
 
-func (r *Relay) applyLocked(key []byte, deny [][]byte, revoked, serves []string, enabled bool) []*stream {
-	if len(key) == ed25519.PublicKeySize && !bytes.Equal(key, r.ticketKey) {
-		if r.ticketKey != nil {
-			r.log.Info("ticket key changed")
+func (r *Relay) applyLocked(key []byte, prev [][]byte, deny [][]byte, revoked, serves []string, enabled bool) []*stream {
+	if len(key) == ed25519.PublicKeySize {
+		if !bytes.Equal(key, r.ticketKey) {
+			if r.ticketKey != nil {
+				r.log.Info("ticket key changed")
+			}
+			r.ticketKey = bytes.Clone(key)
+			r.keySince = r.now()
 		}
-		r.ticketKey = bytes.Clone(key)
-		r.keySince = r.now()
+		// The keys a rotation still accepts: only with a current key, and
+		// never the current one again.
+		r.prevKeys = r.prevKeys[:0]
+		for _, k := range prev {
+			if len(k) == ed25519.PublicKeySize && !bytes.Equal(k, key) {
+				r.prevKeys = append(r.prevKeys, bytes.Clone(k))
+			}
+		}
 	}
 	if enabled != r.enabled {
 		r.log.Info("relay enabled flag changed", "enabled", enabled)
@@ -368,9 +422,28 @@ func (r *Relay) applyLocked(key []byte, deny [][]byte, revoked, serves []string,
 		case !r.servesLocked(g.tranche):
 			r.log.Info("dropping registration of a tranche no longer served", "node", g.nodeID, "tranche", g.tranche)
 			closed = append(closed, r.dropLocked(g))
+		case !r.acceptsKeyLocked(g.signer):
+			// Its bundle was signed with a key the coordinator no longer
+			// accepts: the node registers again with a newer one.
+			r.log.Info("dropping registration made under a retired ticket key", "node", g.nodeID)
+			closed = append(closed, r.dropLocked(g))
 		}
 	}
 	return closed
+}
+
+// acceptsKeyLocked reports whether bundles signed with k are accepted: k is
+// the current ticket key or one a rotation still overlaps with.
+func (r *Relay) acceptsKeyLocked(k ed25519.PublicKey) bool {
+	if bytes.Equal(k, r.ticketKey) {
+		return true
+	}
+	for _, p := range r.prevKeys {
+		if bytes.Equal(k, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // servesLocked reports whether this relay carries traffic for nodes of a
@@ -379,6 +452,9 @@ func (r *Relay) servesLocked(tranche string) bool { return len(r.serves) == 0 ||
 
 func (r *Relay) configLocked() state.Config {
 	c := state.Config{TicketKey: bytes.Clone(r.ticketKey), TicketKeySince: r.keySince, Enabled: r.enabled}
+	for _, k := range r.prevKeys {
+		c.PreviousTicketKeys = append(c.PreviousTicketKeys, bytes.Clone(k))
+	}
 	for k := range r.denylist {
 		c.Denylist = append(c.Denylist, bytes.Clone(k[:]))
 	}
@@ -458,6 +534,11 @@ func (r *Relay) Sweep() {
 			closed = append(closed, r.dropLocked(g))
 		}
 	}
+	for k, at := range r.issued {
+		if !now.Before(at.expires) {
+			delete(r.issued, k)
+		}
+	}
 	r.nodeRate.prune(now)
 	r.statusLim.prune(now)
 	r.bindLim.prune(now)
@@ -524,16 +605,25 @@ func (r *Relay) bindLocked(g *reg, addr netip.AddrPort, now time.Time) {
 func (r *Relay) register(id api.NodeIdentity, leaf *x509.Certificate, req api.RelayRegister, st *stream) (*reg, api.RelayRegistered, error) {
 	now := r.now()
 	r.mu.Lock()
-	key := r.ticketKey
+	keys := append([]ed25519.PublicKey{r.ticketKey}, r.prevKeys...)
 	r.mu.Unlock()
-	if key == nil {
+	if keys[0] == nil {
 		return nil, api.RelayRegistered{}, errors.New("relay has no ticket key yet")
 	}
 	self := ""
 	if ri := r.id.Load(); ri != nil {
 		self = ri.node
 	}
-	t, err := req.Tickets.Verify(key)
+	// The current key first; while a rotation overlaps, the one before it.
+	var t *api.Tickets
+	var signer ed25519.PublicKey
+	err := errors.New("no key")
+	for _, k := range keys {
+		if t, err = req.Tickets.Verify(k); err == nil {
+			signer = k
+			break
+		}
+	}
 	switch {
 	case err != nil:
 		return nil, api.RelayRegistered{}, errors.New("bad ticket signature")
@@ -544,12 +634,15 @@ func (r *Relay) register(id api.NodeIdentity, leaf *x509.Certificate, req api.Re
 		// take what a relay it is given lets it do to one it isn't (finding
 		// #103). Bundles from coordinators before v0.5.8 name no relay.
 		return nil, api.RelayRegistered{}, errors.New("tickets are for another relay")
+	case t.Relay == "" && r.opt.RefuseAnyRelayTickets:
+		return nil, api.RelayRegistered{}, errors.New("tickets name no relay; update the client")
 	case !now.Before(t.Expires):
 		return nil, api.RelayRegistered{}, errors.New("tickets expired")
 	case len(t.SrcKey) != relayproto.KeyLen:
 		return nil, api.RelayRegistered{}, errors.New("malformed tickets")
 	}
-	g := &reg{nodeID: id.NodeID, tranche: id.TrancheID, serial: leaf.SerialNumber.Text(16), key: [relayproto.KeyLen]byte(t.SrcKey), expires: t.Expires, stream: st,
+	g := &reg{nodeID: id.NodeID, share: shareKey(id), tranche: id.TrancheID, serial: leaf.SerialNumber.Text(16), key: [relayproto.KeyLen]byte(t.SrcKey),
+		issued: t.Issued, signer: signer, expires: t.Expires, stream: st,
 		dsts: make(map[[relayproto.KeyLen]byte]bool, len(t.Dsts)), mac: make([]byte, 32)}
 	for _, d := range t.Dsts {
 		if len(d) == relayproto.KeyLen {
@@ -578,6 +671,22 @@ func (r *Relay) register(id api.NodeIdentity, leaf *x509.Certificate, req api.Re
 	if !r.servesLocked(g.tranche) {
 		r.mu.Unlock()
 		return nil, api.RelayRegistered{}, errors.New("this relay doesn't serve the node's tranche")
+	}
+	if !r.acceptsKeyLocked(g.signer) { // the key was retired while this one verified
+		r.mu.Unlock()
+		return nil, api.RelayRegistered{}, errors.New("bad ticket signature")
+	}
+	// A bundle older than one this key has registered with is out of date:
+	// the coordinator has since issued another, which may allow less (a
+	// peer removed from the node's policy). Clients register a newer bundle
+	// as soon as it allows something else, and never go back to an older
+	// one.
+	if at, ok := r.issued[g.key]; ok && now.Before(at.expires) && g.issued.Before(at.issued) {
+		r.mu.Unlock()
+		return nil, api.RelayRegistered{}, errors.New("tickets are older than ones already registered; use the newest")
+	}
+	if at := r.issued[g.key]; !g.issued.Before(at.issued) || !now.Before(at.expires) {
+		r.issued[g.key] = issuedAt{issued: g.issued, expires: g.expires}
 	}
 	var old *stream
 	if prev := r.byKey[g.key]; prev != nil {
@@ -965,15 +1074,15 @@ func (r *Relay) handleUDP(b []byte, from netip.AddrPort) {
 		}
 		// Each source has its pace, and all of them together a budget.
 		// The address a registered node is bound to has a pace of its own
-		// and is outside the budget, so a flood of made-up sources can't
-		// take a node's answers away: it is known by its binding, which
-		// only its authenticated frames set.
+		// and is outside both, so a flood of made-up sources, its own
+		// address among them, can't take a node's answers away: it is
+		// known by its binding, which only its authenticated frames set.
 		r.mu.Lock()
-		ok := r.sourceLim.allow(src, now, 1)
+		var ok bool
 		if g := r.byAddr[from]; g != nil && now.Sub(g.lastSeen) < BindFresh {
-			ok = ok && g.echo.take(echoRate, echoBurst, now.UnixNano(), 1)
+			ok = g.echo.take(echoRate, echoBurst, now.UnixNano(), 1)
 		} else {
-			ok = ok && r.echoLim.allow(src, now, 1) && r.echoAll.allow(now, 1)
+			ok = r.sourceLim.allow(src, now, 1) && r.echoLim.allow(src, now, 1) && r.echoAll.allow(now, 1)
 		}
 		r.mu.Unlock()
 		if ok {
@@ -981,17 +1090,44 @@ func (r *Relay) handleUDP(b []byte, from netip.AddrPort) {
 		}
 		return
 	}
-	// Everything else names a session. One lock for the source's budget
-	// and the lookup; the MAC is checked outside it.
+	// Everything else names a session, which is looked up first: a frame
+	// naming a live one is paid for by that session, not by its source
+	// address, which anyone can forge. What names none costs only the
+	// lookup and is dropped. The MAC is checked outside the lock.
 	s, ctr, named := relayproto.SessionOf(b)
+	nano := now.UnixNano()
 	r.mu.Lock()
-	ok := r.sourceLim.allow(src, now, 1)
 	var g *reg
-	if ok && named {
+	if named {
 		g = r.bySession[s]
 	}
+	if g == nil || !now.Before(g.expires) {
+		r.sourceLim.allow(src, now, 1)
+		r.mu.Unlock()
+		return
+	}
+	// While the session's MAC failures are within their pace, its frames
+	// are checked; beyond it (someone who knows the session id sending
+	// junk with it), only within the budget of the address they come from.
+	ok, bySource := g.pkt.take(sessionRate, sessionBurst, nano, 1), false
+	if ok && !g.fail.has(failRate, failBurst, nano, 1) {
+		ok, bySource = r.sourceLim.allow(src, now, 1), true
+		if !ok {
+			g.pkt.give(1)
+		}
+	}
 	r.mu.Unlock()
-	if g == nil || !now.Before(g.expires) || !g.checkMAC(b) {
+	if !ok {
+		return
+	}
+	if !g.checkMAC(b) {
+		r.mu.Lock()
+		g.pkt.give(1)
+		g.fail.take(failRate, failBurst, nano, 1)
+		if !bySource {
+			r.sourceLim.allow(src, now, 1)
+		}
+		r.mu.Unlock()
 		return
 	}
 	switch t {
@@ -1098,6 +1234,13 @@ func (r *Relay) planLocked(now time.Time, src *reg, d relayproto.DataFrame) (del
 	if dst == nil || !now.Before(dst.expires) {
 		return delivery{}, relayproto.StatusNotRegistered, time.Time{}
 	}
+	// Peer sets are mutual: a node's bundle lists every node whose bundle
+	// lists it. When the destination registered a bundle issued after the
+	// sender's and that bundle doesn't list the sender, the pair is gone
+	// from the policy and the sender's bundle is out of date.
+	if dst.issued.After(src.issued) && !dst.dsts[src.key] {
+		return delivery{}, relayproto.StatusDenied, time.Time{}
+	}
 	dl := delivery{dst: dst}
 	if dst.udpAddr.IsValid() && now.Sub(dst.lastSeen) < BindFresh {
 		// Over UDP, authenticated for dst with its session key.
@@ -1156,9 +1299,10 @@ func (r *Relay) takeLocked(now time.Time, src *reg, n int) (byte, time.Time, boo
 		return 0, time.Time{}, false
 	}
 	r.meter.roll(now)
+	who := src.share
 	if r.opt.NodeShare < 1 {
 		share := uint64(float64(r.meter.cap) * r.opt.NodeShare)
-		if r.nodeBytes[src.nodeID]+uint64(n) > share {
+		if r.nodeBytes[who]+uint64(n) > share {
 			r.meter.u.CapReachedTotal++
 			r.meter.dirty = true
 			return relayproto.StatusLimitReached, r.meter.nextDay(now), false
@@ -1167,13 +1311,14 @@ func (r *Relay) takeLocked(now time.Time, src *reg, n int) (byte, time.Time, boo
 	if !r.meter.take(now, n) {
 		return relayproto.StatusLimitReached, r.meter.nextDay(now), false
 	}
-	r.nodeBytes[src.nodeID] += uint64(n)
+	r.nodeBytes[who] += uint64(n)
 	return 0, time.Time{}, true
 }
 
 func (r *Relay) refundLocked(src *reg, n int) {
 	r.meter.refund(n)
-	if b := r.nodeBytes[src.nodeID]; uint64(n) <= b {
-		r.nodeBytes[src.nodeID] = b - uint64(n)
+	who := src.share
+	if b := r.nodeBytes[who]; uint64(n) <= b {
+		r.nodeBytes[who] = b - uint64(n)
 	}
 }

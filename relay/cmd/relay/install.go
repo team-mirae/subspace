@@ -31,8 +31,8 @@ func unitFile(bin, dir string) string {
 [Unit]
 Description=subspace relay
 Documentation=https://github.com/team-mirae/subspace/blob/main/docs/relay.md
-After=network-online.target
-Wants=network-online.target
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
 
 [Service]
 Type=simple

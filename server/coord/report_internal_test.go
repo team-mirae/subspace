@@ -131,7 +131,7 @@ func TestCleanPorts(t *testing.T) {
 			t.Errorf("pq %d wg %d: %d, want %d", c.pq, c.wg, got, c.want)
 		}
 	}
-	for p, want := range map[uint16]uint16{0: 0, 7: 0, 22: 22, 1023: 0, 41822: 41822} {
+	for p, want := range map[uint16]uint16{0: 0, 7: 0, 22: 22, 821: 0, 822: 822, 823: 0, 1023: 0, 41822: 41822} {
 		if got := cleanSSHPort(p); got != want {
 			t.Errorf("ssh %d: %d, want %d", p, got, want)
 		}

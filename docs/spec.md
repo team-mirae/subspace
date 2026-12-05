@@ -825,6 +825,7 @@ One release. Every wire change is optional and negotiated, so v0.5.7 nodes, rela
 - Tunnel MTU is **1280** on every platform (1420 before), and transport padding never grows a packet past it: a full packet is one datagram through a relay and over an IPv6 underlay.
 - Timers fire when something is due; there is no periodic tick. A keepalive is sent 10 s after data that nothing answered; a received keepalive is not answered. A timer re-key within 2 s of a due PSK rotation waits up to 3 s for the rotation's handshake instead of handshaking twice.
 - Only initiations with a valid mac1 count towards cookie mode. A cookie reply is answered by resending the same initiation with mac2, once.
+- Handshake messages are handled on their own goroutine with a queue of 1024; transport packets never wait for a handshake's DH. In cookie mode, initiations with a valid mac2 are limited per source (IPv4 address, IPv6 /64, relay address) to 5, then 20 a second, and to 1000 a second in all. An initiation repeated byte for byte from the same source is dropped before any DH (the last 4096 are remembered); its timestamp can't be read without the DH.
 - A packet from a relay address is accepted, and moves the endpoint, only for the peer that address stands for. Handshake answers through a relay: 3, then one a second per peer.
 - A session past 180 s by either clock is ended and its keys overwritten.
 - A packet for a mesh address no peer has is answered with an ICMP host or address unreachable (up to 10 a second) instead of being dropped silently.

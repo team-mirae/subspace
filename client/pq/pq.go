@@ -127,6 +127,15 @@ type Manager struct {
 
 	frags  fragTable   // messages in assembly (its own lock)
 	trials trialBudget // scans for an Init's sender (its own lock)
+	// knownSrc is m.known, for readers that don't take m.mu (sourceKnown).
+	knownSrc atomic.Pointer[map[netip.Addr][]authKey]
+	// respSources: checks of responses from addresses their peer is not
+	// known at, per source and in all (see mayCheckResp). respChecks
+	// counts the checks made (tests).
+	respSources trialBudget
+	respChecks  atomic.Uint64
+	// work runs what the socket's reader hands over (see dispatch).
+	work workQueue
 
 	// timer wakes the loop when the next thing is due (see schedule), and
 	// not otherwise: with no peer nothing ever wakes. ticks counts its
@@ -150,6 +159,8 @@ type Manager struct {
 	// reindex.
 	auth  []authKey
 	known map[netip.Addr][]authKey
+	// sids finds the peers with an exchange under a session id (bySID).
+	sids map[[8]byte][]*peerState
 	// failClose lists peers whose static key changed: tick installs a
 	// random PSK for them (SetPeers runs under the daemon's lock, where
 	// installing would deadlock).
@@ -218,6 +229,10 @@ type peerState struct {
 
 	// What we may still send this peer through a relay (see relayEvery).
 	relayResp, relayAck, relayReAck, relayInit bucket
+	// How many responses to our Inits may still be checked (two ML-KEM
+	// decapsulations each): those from where the peer is known, and those
+	// from anywhere else (see mayCheckResp).
+	respListed, respOther bucket
 
 	// seq numbers PSK decisions; an install happens only if no newer
 	// decision was made meanwhile (a fresh PSK is never overwritten by a
@@ -260,11 +275,14 @@ func newManager(static *pqpsk.Static, listen netip.AddrPort, install Installer, 
 	}
 	m := &Manager{static: static, conn: conn, install: install, log: log, now: now,
 		peers: map[wireguard.PublicKey]*peerState{}, closed: make(chan struct{})}
+	m.frags.known = m.sourceKnown
+	m.work.wake = make(chan struct{}, 1)
 	m.timer = time.NewTimer(time.Hour)
 	m.timer.Stop() // nothing is due until there are peers
-	m.wg.Add(2)
+	m.wg.Add(3)
 	go m.read()
 	go m.loop()
+	go m.worker()
 	return m, nil
 }
 
@@ -884,6 +902,7 @@ func (m *Manager) tick() {
 			jobs = append(jobs, job{st: st, wg: st.WG, spk: st.SPK, authKey: st.authKey, eps: eps, large: large, gen: st.gen})
 		}
 	}
+	m.sweepSIDs() // ids of what ended above
 	m.schedule()
 	m.mu.Unlock()
 	for _, p := range wipe {
@@ -914,6 +933,7 @@ func (m *Manager) tick() {
 		old := j.st.pending
 		j.st.pending, j.st.pendingAt, j.st.pendingMsg, j.st.pendingTo = pend, now, msg, nil
 		j.st.pendingLarge = j.large
+		m.noteSID(pend.SessionID, j.st)
 		m.schedule()
 		m.mu.Unlock()
 		if old != nil {
@@ -1009,7 +1029,7 @@ func (m *Manager) read() {
 		fails = 0
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
 		if msg, large := m.frags.add(buf[:n], from, false, m.now()); msg != nil {
-			m.handle(msg, from, false, large)
+			m.dispatch(msg, from, large)
 		}
 	}
 }
@@ -1180,6 +1200,7 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool)
 		}
 	}
 	st.awaiting[c.SessionID] = &awaitConf{c: c, at: now}
+	m.noteSID(c.SessionID, st)
 	st.lastResp, st.lastRespAt, st.respLarge = resp, now, large
 	// Copies that came by other paths while the response was being made
 	// are answered too.
@@ -1224,8 +1245,10 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 	var again []byte
 	// Session ids travel in clear, so another peer can use one it saw:
 	// every peer waiting on this id is tried, not only the first found
-	// (which made the right peer's InitConf miss; findings #78).
-	for _, s := range m.peers {
+	// (which made the right peer's InitConf miss; findings #78). Only the
+	// peers that have an exchange under this id are looked at (bySID): a
+	// 25-byte message no longer walks every peer under the lock.
+	for _, s := range m.bySID(sid) {
 		if x, ok := s.awaiting[sid]; ok && x.c.CheckInitConf(msg) {
 			st, a = s, x
 			break
@@ -1301,9 +1324,10 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool) {
 	if !ok {
 		return
 	}
+	now := m.now()
 	m.mu.Lock()
 	var st *peerState
-	for _, s := range m.peers {
+	for _, s := range m.bySID(sid) {
 		if s.pending != nil && s.pending.SessionID == sid {
 			st = s
 		}
@@ -1327,7 +1351,7 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool) {
 			return
 		}
 	}
-	if st == nil {
+	if st == nil || !m.mayCheckResp(st, from, relayed, now) {
 		m.mu.Unlock()
 		return
 	}
@@ -1337,6 +1361,7 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool) {
 	// (the session id is visible on the wire) can't cancel it. It is
 	// checked without the manager's lock; the timer may wipe it meanwhile,
 	// which the pending state's own lock makes safe.
+	m.respChecks.Add(1)
 	c, err := m.static.Finish2(pend, msg)
 	if err != nil {
 		m.log.Debug("PQ response rejected", "from", from, "err", err)
@@ -1379,12 +1404,13 @@ func (m *Manager) handleAck(msg []byte, from netip.AddrPort, relayed bool) {
 	}
 	m.mu.Lock()
 	var st *peerState
-	for _, s := range m.peers {
-		if s.confirming != nil && s.confirming.SessionID == sid {
+	for _, s := range m.bySID(sid) {
+		if s.confirming != nil && s.confirming.SessionID == sid && s.confirming.CheckAck(msg) {
 			st = s
+			break
 		}
 	}
-	if st == nil || !st.confirming.CheckAck(msg) {
+	if st == nil {
 		m.mu.Unlock()
 		return
 	}

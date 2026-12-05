@@ -196,6 +196,22 @@ func (m *Manager) reindex() {
 		note(st.viaRelay)
 	}
 	m.auth, m.known = auth, known
+	m.knownSrc.Store(&known)
+}
+
+// sourceKnown reports whether from is where a peer is known to be: an
+// address of the map's, where a peer last answered directly, or a relay's
+// virtual address for a peer (relayed). Fragment reassembly keeps room for
+// such sources (fragTable.known). It takes no lock.
+func (m *Manager) sourceKnown(from netip.AddrPort, relayed bool) bool {
+	if relayed {
+		return true
+	}
+	k := m.knownSrc.Load()
+	if k == nil {
+		return false
+	}
+	return len((*k)[from.Addr().Unmap()]) > 0 || len((*k)[sourceOf(from, false)]) > 0
 }
 
 func initMAC(key []byte, sender wireguard.PublicKey, ts []byte, init []byte) []byte {

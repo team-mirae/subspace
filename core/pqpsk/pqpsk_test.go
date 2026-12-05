@@ -228,3 +228,59 @@ func TestFinishWhileWiping(t *testing.T) {
 		}
 	}
 }
+
+// Responses with the right session id and nothing else right are refused
+// without ending the exchange; a response with another id, or of the wrong
+// size or type, costs no ML-KEM work (it is refused before). What a
+// forged response does cost, two decapsulations, is BenchmarkForgedResp2;
+// the client budgets those checks (client/pq).
+func TestForgedResponsesKeepPending(t *testing.T) {
+	a, b := node(t), node(t)
+	init, pend, err := a.Initiate2(b.WG, b.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := make([]byte, RespSize)
+	forged[0] = TypeResp2
+	copy(forged[1:9], pend.SessionID[:])
+	for i := range 50 {
+		forged[100] = byte(i)
+		if _, err := a.Finish2(pend, forged); err != ErrDecrypt {
+			t.Fatalf("forged response: %v", err)
+		}
+	}
+	other := bytes.Clone(forged)
+	other[1] ^= 1
+	if _, err := a.Finish2(pend, other); err != ErrSession {
+		t.Fatalf("another session's response: %v", err)
+	}
+	if _, err := a.Finish2(pend, forged[:RespSize-1]); err != ErrMalformed {
+		t.Fatalf("short response: %v", err)
+	}
+	resp, _, err := b.Respond2(init, lookupOf(a))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Finish2(pend, resp); err != nil {
+		t.Fatalf("the real response after forgeries: %v", err)
+	}
+}
+
+func BenchmarkForgedResp2(b *testing.B) {
+	k1, _ := wireguard.GeneratePrivateKey(nil)
+	k2, _ := wireguard.GeneratePrivateKey(nil)
+	v, _ := GenerateStatic(k1.Public())
+	m, _ := GenerateStatic(k2.Public())
+	_, p, err := v.Initiate2(m.WG, m.Public())
+	if err != nil {
+		b.Fatal(err)
+	}
+	forged := make([]byte, RespSize)
+	forged[0] = TypeResp2
+	copy(forged[1:9], p.SessionID[:])
+	for b.Loop() {
+		if _, err := v.Finish2(p, forged); err != ErrDecrypt {
+			b.Fatal(err)
+		}
+	}
+}

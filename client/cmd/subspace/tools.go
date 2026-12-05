@@ -89,7 +89,10 @@ func invokingUID() int {
 // (finding #54: `sudo subspace cert issue` wrote into whatever was at
 // ./<name>.key, a world-readable file or a link to anywhere). The calling
 // user's own directory is fine whatever its mode: who may write there is
-// their decision. A shared directory such as /tmp is not.
+// their decision. A shared directory such as /tmp is not, and neither is
+// another user's directory, however closed: its owner can replace or
+// remove what root writes there. Root's own directories are fine when no
+// one else may write to them.
 func checkOutDir(dir string, invoker int) error {
 	fi, err := os.Stat(dir)
 	if err != nil {
@@ -98,10 +101,14 @@ func checkOutDir(dir string, invoker int) error {
 	if !fi.IsDir() {
 		return fmt.Errorf("%s is not a directory", dir)
 	}
-	if fi.Mode().Perm()&0o022 == 0 {
+	owner, ok := fileOwner(fi) // no owners to compare: the mode decides
+	if ok && owner == invoker && invoker != 0 {
 		return nil
 	}
-	if owner, ok := fileOwner(fi); ok && invoker != 0 && owner == invoker {
+	if ok && owner != 0 {
+		return fmt.Errorf("%s belongs to another user (uid %d): not putting a private key there (use --out with a directory that only you or root can write)", dir, owner)
+	}
+	if fi.Mode().Perm()&0o022 == 0 {
 		return nil
 	}
 	return fmt.Errorf("%s can be written by other users: not putting a private key there (use --out with a directory that only you can write)", dir)

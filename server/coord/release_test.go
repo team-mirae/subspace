@@ -296,3 +296,16 @@ func TestPublishCopiesWhatItVerified(t *testing.T) {
 		}
 	}
 }
+
+// The first release on a fresh coordinator creates the release directory.
+func TestPublishCreatesReleaseDir(t *testing.T) {
+	w := setup(t)
+	s := newTestSigner(t)
+	w.c.ReleaseDir, w.c.ReleaseKeys = filepath.Join(t.TempDir(), "releases"), &s.keys
+	if _, err := w.c.PublishRelease(s.writeRelease(t, "v0.3.0", []byte("bin"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := w.c.CurrentRelease(); err != nil {
+		t.Fatal(err)
+	}
+}

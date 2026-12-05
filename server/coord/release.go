@@ -122,6 +122,9 @@ func (c *Coordinator) PublishRelease(src string) (*release.Manifest, error) {
 		testHookPublishVerified()
 	}
 	dst := filepath.Join(c.ReleaseDir, m.Version)
+	if err := os.MkdirAll(c.ReleaseDir, 0o755); err != nil { // the first release creates it
+		return nil, err
+	}
 	tmp, err := os.MkdirTemp(c.ReleaseDir, "."+m.Version+".tmp-")
 	if err != nil {
 		return nil, err

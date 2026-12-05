@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -131,8 +132,13 @@ func newSlotsServer(t *testing.T, lim ratelimit.Limits) *slotsServer {
 	return s
 }
 
-// dial connects from the address from, with the node certificate if node.
+// dial connects from the address from, with the node certificate if node,
+// over HTTP/1.1.
 func (s *slotsServer) dial(from string, node bool) (*tls.Conn, error) {
+	return s.dialProto(from, node, "http/1.1")
+}
+
+func (s *slotsServer) dialProto(from string, node bool, proto string) (*tls.Conn, error) {
 	la, _ := net.ResolveTCPAddr("tcp", "127.0.0.1:0")
 	l, err := net.ListenTCP("tcp", la)
 	if err != nil {
@@ -148,7 +154,7 @@ func (s *slotsServer) dial(from string, node bool) (*tls.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}}
+	cfg := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{proto}}
 	if node {
 		cfg.Certificates = []tls.Certificate{s.nodeID}
 	}
@@ -319,6 +325,33 @@ func TestSlotsExpireWhileKeptBusy(t *testing.T) {
 		t.Fatalf("node connection: %v", err)
 	}
 	if st := s.pools.Stats(); st.Expired < 4 {
+		t.Fatalf("stats %+v", st)
+	}
+}
+
+// Over HTTP/2 too, a node's connection lands in the node pool and a
+// browser's in the anonymous one.
+func TestSlotsOverHTTP2(t *testing.T) {
+	s := newSlotsServer(t, connLimits{nodeTotal: 16, nodePerClient: 8, anonTotal: 16, anonPerClient: 8}.limits())
+	client := func(from string, node bool) *http.Client {
+		return &http.Client{Transport: &http.Transport{ForceAttemptHTTP2: true,
+			DialTLSContext: func(context.Context, string, string) (net.Conn, error) { return s.dialProto(from, node, "h2") }}}
+	}
+	for _, c := range []struct {
+		from string
+		node bool
+	}{{"198.51.100.1", true}, {"198.51.100.2", false}} {
+		resp, err := client(c.from, c.node).Get("https://x/healthz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.ProtoMajor != 2 {
+			t.Fatalf("protocol %s", resp.Proto)
+		}
+	}
+	if st := s.pools.Stats(); st.Nodes != 1 || st.Anonymous != 1 || st.Pending != 0 {
 		t.Fatalf("stats %+v", st)
 	}
 }

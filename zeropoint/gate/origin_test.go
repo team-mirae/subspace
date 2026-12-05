@@ -134,7 +134,7 @@ func TestCallbackIsCrossOriginByDesign(t *testing.T) {
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.Header.Set("Sec-Fetch-Site", "same-site")
 	r.Header.Set("Origin", "https://hyperspace.test")
-	r.AddCookie(&http.Cookie{Name: stateCookie, Value: "st"})
+	r.AddCookie(&http.Cookie{Name: stateCookie, Value: w.g.stateCookieValue(host, "st")})
 	r.RemoteAddr = "203.0.113.7:1"
 	rec := httptest.NewRecorder()
 	w.g.ServeHTTP(rec, r)

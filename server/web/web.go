@@ -928,5 +928,9 @@ func (s *Server) zpAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	// The form posts to the route's own origin; allow exactly that target.
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; form-action https://"+host+"; frame-ancestors 'none'; base-uri 'none'")
+	// The POST carries this origin in Origin (with no-referrer browsers
+	// send "null"), which the gate checks against GateConfig.CallbackOrigin.
+	// The Referer is the origin alone: no path or query.
+	w.Header().Set("Referrer-Policy", "origin")
 	s.render(w, "zp_post.html", pageData{Title: "Signing you in", PostURL: cb, PostTok: tok, PostState: state, PostReturn: ret}, http.StatusOK)
 }

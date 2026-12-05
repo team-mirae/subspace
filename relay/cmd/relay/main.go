@@ -48,7 +48,7 @@ func usage() {
   serve    [--state DIR] [--udp :41900] [--tls :443]
            run the relay (env RELAY_DAILY_CAP, RELAY_NODE_SHARE,
            RELAY_DAY_UTC_OFFSET, RELAY_UDP, RELAY_TLS, RELAY_STATE,
-           RELAY_REQUIRE_BIND_CHECK)
+           RELAY_REQUIRE_BIND_CHECK, RELAY_REFUSE_ANY_RELAY_TICKETS)
   status   [--state DIR] [--json]
            cap usage, registrations, ticket key, last coordinator sync
   install  [--bin /usr/local/bin/relay] (Linux, root)
@@ -220,6 +220,12 @@ func runServe(parent context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("RELAY_REQUIRE_BIND_CHECK: want true or false: %w", err)
 	}
+	// Off unless asked for: clients before v0.5.8 register with the bundle
+	// that names no relay (docs/relay.md, "Ticket bundles").
+	refuseAny, err := strconv.ParseBool(envOr("RELAY_REFUSE_ANY_RELAY_TICKETS", "false"))
+	if err != nil {
+		return fmt.Errorf("RELAY_REFUSE_ANY_RELAY_TICKETS: want true or false: %w", err)
+	}
 	var id state.Identity
 	if err := state.Load(*dir, state.IdentityFile, &id); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -246,8 +252,8 @@ func runServe(parent context.Context, args []string) error {
 	var current atomic.Pointer[tls.Certificate]
 	current.Store(cert)
 	r := engine.New(engine.Options{Cert: cert, Roots: roots, Cap: capBytes, NodeShare: share, DayOffset: offset, Usage: usage, Config: cfg,
-		RequireBindCheck: requireBind,
-		SaveUsage:        func(u state.Usage) error { return state.Save(*dir, state.UsageFile, u) }, Log: log})
+		RequireBindCheck: requireBind, RefuseAnyRelayTickets: refuseAny,
+		SaveUsage: func(u state.Usage) error { return state.Save(*dir, state.UsageFile, u) }, Log: log})
 	// Enrolled: the coordinator is authenticated by the pinned mesh root
 	// only (finding #11); id.CAFile was for first contact.
 	client, err := coordclient.NewPinned(id.Server, id.RootCA, current.Load)
@@ -513,8 +519,10 @@ func human(b uint64) string {
 	return fmt.Sprintf("%d B", b)
 }
 
-// parseShare parses RELAY_NODE_SHARE, the part of the daily cap one node
-// may use: a percentage ("25%", "100%") or a fraction ("0.25").
+// parseShare parses RELAY_NODE_SHARE, the part of the daily cap the nodes
+// of one owner may use together: a percentage ("25%", "100%") or a
+// fraction ("0.25"). (Written so that NaN, which "NaN" parses to and which
+// compares false with everything, is refused too.)
 func parseShare(s string) (float64, error) {
 	s = strings.TrimSpace(s)
 	pct := strings.HasSuffix(s, "%")
@@ -522,7 +530,7 @@ func parseShare(s string) (float64, error) {
 	if pct {
 		f /= 100
 	}
-	if err != nil || f <= 0 || f > 1 {
+	if err != nil || !(f > 0 && f <= 1) {
 		return 0, fmt.Errorf("bad share %q (want e.g. 25%% or 0.25)", s)
 	}
 	return f, nil

@@ -163,11 +163,14 @@ type RetiredCertRow struct {
 // relay for up to a map lease after the deletion (finding #50). Rows are
 // pruned once Until has passed.
 type TombstoneRow struct {
-	NodeID      string    `json:"node_id"`
-	NodeName    string    `json:"node_name"`
-	WGPublicKey []byte    `json:"wg_pubkey"`
-	DeletedAt   time.Time `json:"deleted_at"`
-	Until       time.Time `json:"until"`
+	NodeID      string `json:"node_id"`
+	NodeName    string `json:"node_name"`
+	WGPublicKey []byte `json:"wg_pubkey"`
+	// TrancheID is the tranche the node was in (since v0.5.11): only relays
+	// serving it are sent the key. Empty in older rows: every relay.
+	TrancheID string    `json:"tranche_id,omitempty"`
+	DeletedAt time.Time `json:"deleted_at"`
+	Until     time.Time `json:"until"`
 }
 
 // RenewalRow is a node's last certificate renewal: the chain that was

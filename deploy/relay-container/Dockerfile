@@ -21,6 +21,8 @@
 # Once no node older than v0.5.8 is left, add -e RELAY_REQUIRE_BIND_CHECK=true:
 # the relay then delivers over UDP only to addresses a node has confirmed it
 # receives at (older nodes can't, and would be served over TLS only).
+# Likewise -e RELAY_REFUSE_ANY_RELAY_TICKETS=true: the relay then refuses the
+# ticket bundle that names no relay, which only clients before v0.5.8 use.
 FROM debian:13-slim
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null \
       && rm -rf /var/lib/apt/lists/* \

@@ -266,6 +266,15 @@ func cmdDoctor(args []string) error {
 		if msg := unitOutdated(); msg != "" {
 			warn("%s", msg)
 		}
+		// The offered release's manifest: expired, older than offered
+		// before, or of the old format.
+		if r, err := daemon.CallTimeout(*socket, daemon.Request{Cmd: "release", Name: "check"}, daemon.LongCallTimeout); err == nil && r.Release != nil {
+			for _, w := range r.Release.Warnings {
+				warn("release: %s", w)
+			}
+		} else if err == nil && r.Error != "" && !strings.Contains(r.Error, "no release") {
+			warn("release check: %s", r.Error)
+		}
 		if st.NAT != "" {
 			ok("NAT: %s %v", st.NAT, st.Mapped)
 		}

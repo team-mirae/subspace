@@ -426,6 +426,7 @@ func (s *session) applyLocked(m *api.NetMap) {
 	s.paths.SetPeers(cands)
 	for i := range peers {
 		peers[i].Endpoint = s.paths.Initial(relaynet.Key(peers[i].PublicKey))
+		peers[i].Candidates = cands[relaynet.Key(peers[i].PublicKey)]
 	}
 	// Each relay registers with its own ticket bundle when the map has one
 	// (it names only the peers that relay serves), and is used only for

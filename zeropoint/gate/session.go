@@ -82,10 +82,44 @@ func (g *Gate) startSignIn(w http.ResponseWriter, r *http.Request, rt *route, cf
 		return
 	}
 	state := randToken()
-	http.SetCookie(w, &http.Cookie{Name: stateCookie, Value: state, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteNoneMode, MaxAge: 600})
+	http.SetCookie(w, &http.Cookie{Name: stateCookie, Value: g.stateCookieValue(rt.Host, state), Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteNoneMode, MaxAge: 600})
 	ret := r.URL.RequestURI()
 	u := cfg.SignInURL + "?" + url.Values{"host": {rt.Host}, "state": {state}, "return": {ret}}.Encode()
 	http.Redirect(w, r, u, http.StatusFound)
+}
+
+// stateCookieValue is what the state cookie holds: the state and a MAC
+// binding it to this gate and route, so that only a state this gate issued
+// for this route counts at its callback. A cookie planted from elsewhere
+// in the registrable domain (a nameless one, which older browsers send
+// back under this name) carries no MAC that verifies.
+func (g *Gate) stateCookieValue(host, state string) string {
+	return state + "." + g.stateMAC(host, state)
+}
+
+func (g *Gate) stateMAC(host, state string) string {
+	m := hmac.New(sha256.New, g.secret)
+	m.Write([]byte("zp-state\x00" + host + "\x00" + state))
+	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+}
+
+// callbackFromCoordinator reports whether a sign-in callback was posted by
+// the coordinator's sign-in page. A coordinator that names its origin
+// (CallbackOrigin) has its page send it, and nothing else is accepted.
+// One that doesn't has its page send "Origin: null" (its Referrer-Policy
+// is no-referrer): then null, no Origin (not a browser) or the origin of
+// SignInURL pass, and a page of any other origin, a route's among them,
+// doesn't.
+func callbackFromCoordinator(r *http.Request, cfg *api.GateConfig) bool {
+	o := r.Header.Get("Origin")
+	if cfg.CallbackOrigin != "" {
+		return strings.EqualFold(o, strings.TrimSuffix(cfg.CallbackOrigin, "/"))
+	}
+	if o == "" || o == "null" {
+		return true
+	}
+	u, err := url.Parse(cfg.SignInURL)
+	return err == nil && u.Host != "" && strings.EqualFold(o, u.Scheme+"://"+u.Host)
 }
 
 // safeReturn reports whether ret is a same-origin path to redirect to after
@@ -122,22 +156,30 @@ func (g *Gate) callback(x *exchange, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	// The state the form carries must be one this browser was given. As
-	// with the session, a planted cookie of the same name must not hide
-	// the real one.
+	g.mu.RLock()
+	cfg := g.cfg
+	g.mu.RUnlock()
+	if !callbackFromCoordinator(r, cfg) {
+		http.Error(w, "sign-in must come from the coordinator's page", http.StatusForbidden)
+		return
+	}
+	// The state the form carries must be one this browser was given, by
+	// this gate for this route. As with the session, a planted cookie of
+	// the same name must not hide the real one.
 	state, known := r.PostForm.Get("state"), false
-	for _, c := range r.CookiesNamed(stateCookie) {
-		if state != "" && hmac.Equal([]byte(c.Value), []byte(state)) {
-			known = true
+	if state != "" {
+		want := g.stateCookieValue(rt.Host, state)
+		for _, c := range r.CookiesNamed(stateCookie) {
+			if hmac.Equal([]byte(c.Value), []byte(want)) {
+				known = true
+			}
 		}
 	}
 	if !known {
 		http.Error(w, "sign-in state mismatch; start again", http.StatusForbidden)
 		return
 	}
-	g.mu.RLock()
-	key := g.cfg.AssertionKey
-	g.mu.RUnlock()
+	key := cfg.AssertionKey
 	a, err := api.VerifyAssertion(key, r.PostForm.Get("assertion"), rt.Host, g.now())
 	if err != nil || a.Nonce != state {
 		g.log.Info("assertion rejected", "route", rt.Host, "err", err)

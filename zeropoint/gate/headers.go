@@ -4,6 +4,7 @@ package gate
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -24,17 +25,38 @@ var impersonating = map[string]bool{
 	// The path: IIS-fronted and some PHP and Java applications route on
 	// these instead of the request line, past the route's path allowlist.
 	"x-original-url": true, "x-rewrite-url": true,
+	// Who the user is, as an authenticating proxy in front of an
+	// application says it (Apache's and nginx's auth modules, Grafana,
+	// Gitea, Jenkins, Kubernetes' front proxy, and others). zeropoint says
+	// that only in Zeropoint-User; an upstream configured to trust one of
+	// these would otherwise take the client's word for it.
+	"remote-user": true, "x-remote-user": true, "x-webauth-user": true, "x-auth-user": true,
+	"x-user": true, "x-username": true, "x-email": true, "x-user-email": true, "x-authenticated-user": true,
+	"x-authenticated-userid": true, "x-authenticated-groups": true, "x-credential-identifier": true,
+	"x-userinfo": true, "x-id-token": true, "x-access-token": true, "x-preferred-username": true,
+	"x-goog-iap-jwt-assertion": true, "x-ms-token-aad-id-token": true, "x-ms-token-aad-access-token": true,
+	"x-client-cert": true, "x-client-verify": true, "x-client-dn": true, "x-arr-clientcert": true,
 }
 
-// sanitize removes client-controlled forwarding and zeropoint headers and
-// cookies, the headers in impersonating, and every header whose name
-// contains "_" (CGI, WSGI and PHP fold "_" and "-" together, so
+// impersonatingPrefixes are the same for families of names (lower case):
+// whatever an authenticating proxy, or a TLS terminator passing on a client
+// certificate, sets under them.
+var impersonatingPrefixes = []string{
+	"x-forwarded-", "zeropoint-", "remote-", "x-remote-", "x-webauth-", "x-auth-request-", "x-authentik-",
+	"x-pomerium-", "x-goog-authenticated-user-", "x-ms-client-principal", "x-amzn-oidc-", "cf-access-",
+	"x-consumer-", "x-ssl-client", "ssl-client", "x-client-cert-",
+}
+
+// sanitize removes client-controlled forwarding, zeropoint and proxy
+// identity headers and zeropoint's cookies (impersonating and its
+// prefixes), and every header whose name contains "_" (CGI, WSGI and PHP
+// fold "_" and "-" together, so
 // Zeropoint_User would read as Zeropoint-User). A "_method" field in a form
 // body, which some frameworks honour too, can't be filtered here.
 func sanitize(r *http.Request) {
 	for k := range r.Header {
 		lk := strings.ToLower(k)
-		if strings.Contains(lk, "_") || impersonating[lk] || strings.HasPrefix(lk, "x-forwarded-") || strings.HasPrefix(lk, "zeropoint-") {
+		if strings.Contains(lk, "_") || impersonating[lk] || slices.ContainsFunc(impersonatingPrefixes, func(p string) bool { return strings.HasPrefix(lk, p) }) {
 			r.Header.Del(k)
 		}
 	}

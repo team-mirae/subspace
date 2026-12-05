@@ -698,6 +698,12 @@ type GateConfig struct {
 	// RevokedSerials are certificate serials (hex) upstreams must not
 	// present, as in the network map.
 	RevokedSerials []string `json:"revoked_serials,omitempty"`
+	// CallbackOrigin is the origin the coordinator's sign-in page posts
+	// assertions from (v0.5.11): its page sends that origin in the Origin
+	// header, and a gate refuses a sign-in callback from any other. Empty
+	// from older coordinators, whose page sends "Origin: null"; a gate then
+	// accepts null, no Origin, or the origin of SignInURL.
+	CallbackOrigin string `json:"callback_origin,omitempty"`
 }
 
 // RevokedSet indexes revoked serials (hex, as the coordinator lists them).

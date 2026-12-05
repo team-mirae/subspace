@@ -124,6 +124,12 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
   - Kernel datapath: relayed peer → kernel endpoint `127.0.0.1:<forwarder port>`; the forwarder
     wraps/unwraps relay frames. Direct: candidates incl. peer-observed mappings; WireGuard's own
     handshake retries act as simultaneous-open probes.
+    The forwarder hands the kernel a relayed datagram only if it is the named peer's: an
+    initiation must carry that peer's static key (one X25519 per relayed initiation, at most 10,
+    then 5 a second per peer), and a response, cookie reply or transport message must carry a
+    receiver index the kernel sent that peer through the forwarder (the last 48 per peer). A
+    session made over a direct path that moves to a relay passes again after the next handshake
+    through the relay, which WireGuard starts within 15 s of getting no answer.
 - PQ exchange messages to a relayed peer go through the same relay (channel PQ).
 - `subspace peers`: PATH column `direct` / `punched` / `relay:aws` / `none (…)`; `doctor`: NAT type,
   mapped addresses, relays with registration state and cap status.

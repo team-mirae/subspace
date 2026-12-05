@@ -281,6 +281,27 @@ func (s *session) applyLocked(m *api.NetMap) {
 	// peer used to get a packet every 25 seconds (findings W3).
 	natted := s.natted()
 	opens := opensHere(m)
+	// A mesh address belongs to one node. If the map gives one to two
+	// peers, or to a peer and this node, neither peer gets it: packets from
+	// it couldn't be told apart, and the datapaths would disagree on where
+	// packets to it go (the kernel's last peer, the userspace device's
+	// first).
+	holders := map[netip.Addr]int{}
+	for _, a := range []netip.Addr{m.Self.MeshIP4, m.Self.MeshIP6} {
+		if a.IsValid() {
+			holders[a] = 2
+		}
+	}
+	if open {
+		for i := range m.Peers {
+			for _, a := range []netip.Addr{m.Peers[i].MeshIP4, m.Peers[i].MeshIP6} {
+				if a.IsValid() {
+					holders[a]++
+				}
+			}
+		}
+	}
+	var shared []string // peers left out for an address another node holds
 	if open {
 		for i := range m.Peers {
 			p := &m.Peers[i]
@@ -299,6 +320,10 @@ func (s *session) applyLocked(m *api.NetMap) {
 			}
 			if len(allowed) == 0 {
 				continue // a peer with no address in the mesh is no peer
+			}
+			if i := slices.IndexFunc(allowed, func(a netip.Prefix) bool { return holders[a.Addr()] > 1 }); i >= 0 {
+				shared = append(shared, "peer "+p.NodeID+"'s address "+allowed[i].Addr().String())
+				continue
 			}
 			keep[pk] = true
 			byKey[pk] = p.NodeID
@@ -411,15 +436,25 @@ func (s *session) applyLocked(m *api.NetMap) {
 		s.pq.Renew(pk)
 	}
 	s.mapErr = ""
+	// Said once per set, and shown in status: a coordinator that sends such
+	// a map is broken, or not the coordinator.
+	said := strings.Join(outside, ", ") + "|" + strings.Join(shared, ", ")
 	if len(outside) > 0 {
-		// Said once per set, and shown in status: a coordinator that sends
-		// such a map is broken, or not the coordinator.
-		if said := strings.Join(outside, ", "); said != s.outsideSaid {
-			s.d.log.Error("the network map names addresses outside the mesh's private ranges; they are ignored", "ranges", ranges, "addresses", said)
-			s.outsideSaid = said
+		if said != s.outsideSaid {
+			s.d.log.Error("the network map names addresses outside the mesh's private ranges; they are ignored", "ranges", ranges, "addresses", strings.Join(outside, ", "))
 		}
 		s.mapErr = "the network map names addresses outside the mesh's private ranges, which are ignored: " + strings.Join(outside, ", ")
 	}
+	if len(shared) > 0 {
+		if said != s.outsideSaid {
+			s.d.log.Error("the network map gives one mesh address to more than one node; the peers holding it are left out", "peers", strings.Join(shared, ", "))
+		}
+		if s.mapErr != "" {
+			s.mapErr += "; "
+		}
+		s.mapErr += "the network map gives one mesh address to more than one node; left out: " + strings.Join(shared, ", ")
+	}
+	s.outsideSaid = said
 	// The names the mesh's search domains made resolvable are remembered
 	// from the last map that was live. Failed closed (the lease over, the
 	// node quarantined or rejected) they are answered NXDOMAIN by the stub

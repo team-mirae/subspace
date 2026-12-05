@@ -66,6 +66,21 @@ const (
 	anonHardAge = 5 * time.Minute
 )
 
+// New connections per client address (ratelimit.Limits.AcceptEvery): a
+// burst of acceptBurst, then one every acceptEvery; an IPv4 /24 or an
+// IPv6 /48 gets four times as many. The burst lets every node behind one
+// address (up to the default -max-conns-per-client) reconnect at once
+// after a restart; past it, a client can't churn the pending pool faster
+// than its handshakes complete.
+const (
+	acceptBurst = 64
+	acceptEvery = 125 * time.Millisecond
+)
+
+// nodePerNode bounds the node pool connections of one node. A node holds
+// one or two; one over is served as an anonymous connection.
+const nodePerNode = 8
+
 // connLimits are the limits of one public listener (ratelimit.Limits).
 type connLimits struct {
 	nodeTotal, nodePerClient int // connections with a node certificate
@@ -79,7 +94,8 @@ func (c connLimits) limits() ratelimit.Limits {
 	return ratelimit.Limits{
 		Pending: max(c.anonTotal/4, 16), Total: c.anonTotal, PerClient: c.anonPerClient,
 		Idle: anonIdle, MaxAge: anonMaxAge, HardAge: anonHardAge,
-		NodeTotal: c.nodeTotal, NodePerClient: c.nodePerClient,
+		NodeTotal: c.nodeTotal, NodePerClient: c.nodePerClient, NodePerNode: nodePerNode,
+		AcceptEvery: acceptEvery, AcceptBurst: acceptBurst,
 	}
 }
 

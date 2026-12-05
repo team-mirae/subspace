@@ -22,6 +22,7 @@ import (
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/release"
+	"github.com/team-mirae/subspace/server/coord"
 )
 
 type testSigner struct {
@@ -230,5 +231,68 @@ func TestOldReleasesAreRemoved(t *testing.T) {
 	}
 	if versions, current = w.c.Releases(); current != "v0.6.5" || !slices.Equal(versions, []string{"v0.6.5", "v0.6.4", "v0.6.3"}) {
 		t.Fatalf("after a sixth: %v, current %s", versions, current)
+	}
+}
+
+// What is published is what was verified: a source changed after its
+// check doesn't get through, and nothing is read through a link out of
+// the source directory.
+func TestPublishCopiesWhatItVerified(t *testing.T) {
+	w := setup(t)
+	s := newTestSigner(t)
+	w.c.ReleaseDir, w.c.ReleaseKeys = t.TempDir(), &s.keys
+
+	// The manifest and signatures swapped after the check: the verified
+	// ones are published.
+	src := s.writeRelease(t, "v0.3.0", []byte("bin"))
+	verified, _ := os.ReadFile(filepath.Join(src, "manifest.json"))
+	restore := coord.SetPublishHook(func() {
+		for _, f := range []string{"manifest.json", "manifest.sig.ed25519", "manifest.sig.mldsa65"} {
+			os.WriteFile(filepath.Join(src, f), []byte("swapped"), 0o644)
+		}
+	})
+	_, err := w.c.PublishRelease(src)
+	restore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(w.c.ReleaseDir, "v0.3.0", "manifest.json")); !bytes.Equal(got, verified) {
+		t.Fatalf("published manifest %q, not the one verified", got)
+	}
+	if _, _, err := w.c.CurrentRelease(); err != nil {
+		t.Fatalf("the published release doesn't verify: %v", err)
+	}
+
+	// A binary swapped after the check: refused, nothing left behind.
+	src = s.writeRelease(t, "v0.3.1", []byte("bin2"))
+	restore = coord.SetPublishHook(func() {
+		os.WriteFile(filepath.Join(src, "linux-arm64", "subspace"), []byte("evil"), 0o755)
+	})
+	_, err = w.c.PublishRelease(src)
+	restore()
+	if err == nil {
+		t.Fatal("published a binary changed after its check")
+	}
+
+	// A binary that is a link to a file outside the source directory, with
+	// the right content: refused all the same.
+	src = s.writeRelease(t, "v0.3.2", []byte("bin3"))
+	outside := filepath.Join(t.TempDir(), "elsewhere")
+	os.WriteFile(outside, []byte("bin3"), 0o644)
+	os.Remove(filepath.Join(src, "linux-arm64", "subspace"))
+	if err := os.Symlink(outside, filepath.Join(src, "linux-arm64", "subspace")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.c.PublishRelease(src); err == nil {
+		t.Fatal("published a binary read through a link out of the source")
+	}
+	if v, cur := w.c.Releases(); len(v) != 1 || cur != "v0.3.0" {
+		t.Fatalf("releases %v, current %q", v, cur)
+	}
+	ents, _ := os.ReadDir(w.c.ReleaseDir)
+	for _, e := range ents {
+		if e.Name() != "v0.3.0" && e.Name() != "current" {
+			t.Errorf("left behind in the release directory: %s", e.Name())
+		}
 	}
 }

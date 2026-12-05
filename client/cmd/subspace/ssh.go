@@ -172,6 +172,11 @@ func sshArgv(keyFile, kh, login string, resp *api.SSHCertResponse, inv sshInvoca
 		argv = append(argv, "-p", fmt.Sprint(resp.Port)) // the target's built-in mesh sshd
 	}
 	argv = append(argv, inv.sshOpts...)
+	for _, d := range sshSafeDefaults {
+		if !inv.given[d.keyword] {
+			argv = append(argv, "-o", d.option)
+		}
+	}
 	// Keepalives keep the WireGuard session and any NAT or firewall state
 	// on the path warm while the session sits idle (a backgrounded terminal),
 	// and give a path that broke time to recover: ssh gives up only after
@@ -405,6 +410,66 @@ type sshInvocation struct {
 	target  string
 	sshOpts []string // passed to ssh before the address
 	command []string // the remote command
+	// given holds what the caller's options set of sshSafeDefaults, by
+	// lower-case ssh_config keyword.
+	given map[string]bool
+}
+
+// sshFlagKeywords maps the ssh flags that set one of sshSafeDefaults'
+// keywords to that keyword.
+var sshFlagKeywords = map[byte][]string{
+	'A': {"forwardagent"}, 'a': {"forwardagent"},
+	'X': {"forwardx11"}, 'x': {"forwardx11"}, 'Y': {"forwardx11", "forwardx11trusted"},
+	'L': {"clearallforwardings"}, 'R': {"clearallforwardings"}, 'D': {"clearallforwardings"},
+	'K': {"gssapidelegatecredentials"}, 'k': {"gssapidelegatecredentials"},
+	'w': {"tunnel"},
+	'S': {"controlpath"}, 'M': {"controlpath"},
+}
+
+// sshOptionKeywords maps the ssh_config keywords a -o may give to the
+// keyword of sshSafeDefaults they decide.
+var sshOptionKeywords = map[string]string{
+	"forwardagent": "forwardagent", "forwardx11": "forwardx11", "forwardx11trusted": "forwardx11trusted",
+	"clearallforwardings": "clearallforwardings", "localforward": "clearallforwardings",
+	"remoteforward": "clearallforwardings", "dynamicforward": "clearallforwardings",
+	"gssapidelegatecredentials": "gssapidelegatecredentials", "tunnel": "tunnel", "tunneldevice": "tunnel",
+	"controlpath": "controlpath", "controlmaster": "controlpath", "controlpersist": "controlpath",
+}
+
+// note records what the ssh option opt (with its value v) decides of
+// sshSafeDefaults.
+func (inv *sshInvocation) note(opt byte, v string) {
+	if inv.given == nil {
+		inv.given = map[string]bool{}
+	}
+	for _, k := range sshFlagKeywords[opt] {
+		inv.given[k] = true
+	}
+	if opt == 'o' {
+		name := strings.TrimSpace(v)
+		if i := strings.IndexAny(name, "= \t"); i >= 0 {
+			name = name[:i]
+		}
+		if k, ok := sshOptionKeywords[strings.ToLower(name)]; ok {
+			inv.given[k] = true
+		}
+	}
+}
+
+// sshSafeDefaults are set unless the command line itself sets them. The
+// target may be a host that turns whatever it is handed against the user,
+// and a ForwardAgent or ForwardX11 in the user's ssh_config (often under
+// Host *) would hand it the user's agent or display. They come after the
+// caller's options: ssh keeps the first value it reads, and reads the
+// command line before any config file.
+var sshSafeDefaults = []struct{ keyword, option string }{
+	{"forwardagent", "ForwardAgent=no"},
+	{"forwardx11", "ForwardX11=no"},
+	{"forwardx11trusted", "ForwardX11Trusted=no"},
+	{"clearallforwardings", "ClearAllForwardings=yes"},
+	{"gssapidelegatecredentials", "GSSAPIDelegateCredentials=no"},
+	{"tunnel", "Tunnel=no"},
+	{"controlpath", "ControlPath=none"},
 }
 
 // sshValueOpts are ssh's options that take a value (ssh(1)).
@@ -471,19 +536,44 @@ func parseSSHArgs(args []string) (sshInvocation, error) {
 			if err := setLogin(strings.TrimPrefix(a, "--user=")); err != nil {
 				return inv, err
 			}
-		case strings.HasPrefix(a, "-l") && len(a) > 2:
-			if err := setLogin(a[2:]); err != nil {
-				return inv, err
+		case strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1:
+			// A bundle of short options, as getopt reads it: flags, then
+			// at most one option that takes a value, which is the rest of
+			// the word or else the next word (-vp 2222, -vp2222).
+			j := 1
+			for j < len(a) && !strings.ContainsRune(sshValueOpts, rune(a[j])) {
+				inv.note(a[j], "")
+				j++
+			}
+			if j == len(a) {
+				inv.sshOpts = append(inv.sshOpts, a)
+				break
+			}
+			opt, v := a[j], a[j+1:]
+			attached := v != ""
+			if !attached {
+				var err error
+				if v, err = next(); err != nil {
+					return inv, err
+				}
+			}
+			if opt == 'l' {
+				if j > 1 {
+					inv.sshOpts = append(inv.sshOpts, a[:j])
+				}
+				if err := setLogin(v); err != nil {
+					return inv, err
+				}
+				break
+			}
+			inv.note(opt, v)
+			if attached {
+				inv.sshOpts = append(inv.sshOpts, a)
+			} else {
+				inv.sshOpts = append(inv.sshOpts, a, v)
 			}
 		case strings.HasPrefix(a, "-") && len(a) > 1:
 			inv.sshOpts = append(inv.sshOpts, a)
-			if len(a) == 2 && strings.ContainsRune(sshValueOpts, rune(a[1])) {
-				v, err := next()
-				if err != nil {
-					return inv, err
-				}
-				inv.sshOpts = append(inv.sshOpts, v)
-			}
 		case inv.target == "":
 			inv.target = a
 		default: // first non-option after the node: the remote command

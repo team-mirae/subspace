@@ -518,8 +518,15 @@ func (m *Manager) hostKey() (string, error) {
 	return line, writeFile(p+".pub", line+"\n", 0o644)
 }
 
-// pickPort returns the first port from DefaultPort (or the previous port,
-// if still free) that can be bound on addr.
+// FallbackPort is the port tried on the mesh address when none from
+// DefaultPort is free. Ports from DefaultPort can be bound by any local
+// user, who could hold all of them (or take the one picked before sshd
+// binds it) to keep the managed sshd from starting; this one, below 1024,
+// only root can bind on Linux. (A variable for tests.)
+var FallbackPort uint16 = 822
+
+// pickPort returns the first port that can be bound on addr: the previous
+// port, then DefaultPort and those after it, then FallbackPort.
 func pickPort(addr netip.Addr, prev uint16) (uint16, error) {
 	try := []uint16{}
 	if prev != 0 {
@@ -528,6 +535,7 @@ func pickPort(addr netip.Addr, prev uint16) (uint16, error) {
 	for p := uint16(DefaultPort); p < DefaultPort+portTries; p++ {
 		try = append(try, p)
 	}
+	try = append(try, FallbackPort)
 	for _, p := range try {
 		l, err := net.Listen("tcp", netip.AddrPortFrom(addr, p).String())
 		if err == nil {
@@ -535,7 +543,7 @@ func pickPort(addr netip.Addr, prev uint16) (uint16, error) {
 			return p, nil
 		}
 	}
-	return 0, fmt.Errorf("no free port in %d-%d on %v", DefaultPort, DefaultPort+portTries-1, addr)
+	return 0, fmt.Errorf("no free port in %d-%d or %d on %v (another program, or a local user, holds them)", DefaultPort, DefaultPort+portTries-1, FallbackPort, addr)
 }
 
 // ConfigOptions are the inputs of Config.

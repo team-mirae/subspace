@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"os/exec"
 	"os/signal"
 	"os/user"
 	"path/filepath"
@@ -447,23 +446,6 @@ func cmdServe(args []string) error {
 	}
 }
 
-// checkHostFiles refuses a .env or a KEK file whose owner or mode lets
-// someone other than root or the service user change (or, for the KEK,
-// read) it. See hostenv.CheckFile and Env.CheckKEKFile.
-func checkHostFiles(envPath string) error {
-	if err := hostenv.CheckFile(envPath); err != nil {
-		return fmt.Errorf("refusing to start: %w", err)
-	}
-	env, err := hostenv.Load(envPath)
-	if err != nil {
-		return err
-	}
-	if err := env.CheckKEKFile(); err != nil {
-		return fmt.Errorf("refusing to start: KEK file: %w", err)
-	}
-	return nil
-}
-
 // cmdHost runs a host command through the running server's control socket,
 // or directly against the store when no server is running.
 func cmdHost(argv []string) error {
@@ -581,106 +563,5 @@ func cmdRestore(args []string) error {
 		"one that stays away longer must be deleted and enrolled again.\n"+
 		"What was changed after the backup (enrollments, deletions, demotions, quarantines, policy, routes) is gone: redo it.\n"+
 		"Start the server: systemctl start hyperspace\n", *data, seq, root.Subject.CommonName)
-	return nil
-}
-
-const unitText = `[Unit]
-Description=hyperspace (subspace coordinator)
-# Started after the clock is synchronized (where a unit such as
-# chrony-wait.service orders itself before time-sync.target): the server
-# judges sessions, certificates and leases by it, and checks it at start.
-After=network-online.target time-sync.target
-Wants=network-online.target time-sync.target
-
-[Service]
-User=hyperspace
-Group=hyperspace
-ExecStart=/usr/local/bin/hyperspace serve -data /var/lib/hyperspace -env /etc/hyperspace/.env
-Restart=always
-RestartSec=2
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-NoNewPrivileges=true
-LimitCORE=0
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-ReadWritePaths=/var/lib/hyperspace
-ReadOnlyPaths=/etc/hyperspace
-
-[Install]
-WantedBy=multi-user.target
-`
-
-const backupServiceText = `[Unit]
-Description=hyperspace encrypted backup (upload is configured in /etc/hyperspace/backup-upload)
-
-[Service]
-Type=oneshot
-User=hyperspace
-ExecStart=/bin/sh -c 'f=$(/usr/local/bin/hyperspace backup -data /var/lib/hyperspace -env /etc/hyperspace/.env) && echo "backup: $f" && if [ -x /etc/hyperspace/backup-upload ]; then /etc/hyperspace/backup-upload "$f"; fi'
-`
-
-const backupTimerText = `[Unit]
-Description=daily hyperspace backup
-
-[Timer]
-OnCalendar=daily
-RandomizedDelaySec=1h
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-`
-
-func cmdInstall(args []string) error {
-	if os.Geteuid() != 0 {
-		return errors.New("install needs root")
-	}
-	self, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	if self != "/usr/local/bin/hyperspace" {
-		b, err := os.ReadFile(self)
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile("/usr/local/bin/hyperspace.new", b, 0o755); err != nil {
-			return err
-		}
-		if err := os.Rename("/usr/local/bin/hyperspace.new", "/usr/local/bin/hyperspace"); err != nil {
-			return err
-		}
-	}
-	steps := [][]string{
-		{"sh", "-c", "id hyperspace >/dev/null 2>&1 || useradd --system --home-dir /var/lib/hyperspace --shell /sbin/nologin hyperspace"},
-		{"install", "-d", "-o", "hyperspace", "-g", "hyperspace", "-m", "0700", "/var/lib/hyperspace"},
-		{"install", "-d", "-o", "root", "-g", "hyperspace", "-m", "0750", "/etc/hyperspace"},
-	}
-	for _, st := range steps {
-		if out, err := exec.Command(st[0], st[1:]...).CombinedOutput(); err != nil {
-			return fmt.Errorf("%v: %v: %s", st, err, out)
-		}
-	}
-	for path, text := range map[string]string{
-		"/etc/systemd/system/hyperspace.service":        unitText,
-		"/etc/systemd/system/hyperspace-backup.service": backupServiceText,
-		"/etc/systemd/system/hyperspace-backup.timer":   backupTimerText,
-	} {
-		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
-			return err
-		}
-	}
-	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
-		return fmt.Errorf("daemon-reload: %s", out)
-	}
-	fmt.Print(`Installed /usr/local/bin/hyperspace, the hyperspace user, hyperspace.service and a daily backup timer.
-
-Next:
-  hyperspace init -chown hyperspace -data /var/lib/hyperspace -env /etc/hyperspace/.env -admin <you> -mesh-cidr <cidr>
-  systemctl enable --now hyperspace hyperspace-backup.timer
-See docs/deploy-aws.md for the full runbook (KEK escrow, backups to S3, DNS).
-`)
 	return nil
 }

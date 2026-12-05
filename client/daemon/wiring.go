@@ -285,6 +285,11 @@ func (s *session) setupRelays() error {
 		sock.SetRelay(rel, paths)
 	} else {
 		fwd := relaynet.NewForwarder(s.dp.Port(), rel, l.paths.Load)
+		// With the key it reads who sent a relayed initiation, so a relay
+		// can't hand one peer's to the kernel as another's.
+		if err := fwd.SetIdentity(d.st.WGKey()); err != nil {
+			return err
+		}
 		s.fwd.Store(fwd)
 		paths = relaynet.NewPaths(rel, fwd.Endpoint)
 	}

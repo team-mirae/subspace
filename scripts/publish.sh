@@ -28,19 +28,25 @@
 #                          mfa_serial and ykman finds the OATH account on an inserted key:
 #                          scripts/release-mfa.sh sets both up once. After the hashes are
 #                          shown, the key blinks; the touch is the go-ahead, its code goes
-#                          straight to sts assume-role (never printed or stored).
-#                          RELEASE_YUBIKEY=no skips this.
+#                          to sts assume-role in a private temporary file (never on a
+#                          command line, never printed), deleted after the call. It warns
+#                          while the user has more than one MFA device (each one can
+#                          assume the role). RELEASE_YUBIKEY=no skips this.
 #   the current session    the script assumes the role with it. This works only when the
 #                          session is MFA-authenticated; `aws login` sessions are not.
 #   the current identity   only when the stack has no ReleaseRoleArn output yet (a stack
 #                          from before the release role): it signs directly, as before.
-# The script never asks for, prints or stores a credential or an MFA code.
+# The script never asks for or prints a credential or an MFA code, and keeps a code only
+# for the one call it is for.
 #
 # Who uploads. The coordinator host is a mesh node, and the upload is one `subspace ssh`
 # login to it as HYPERSPACE_SSH_USER@HYPERSPACE_NODE: it needs this machine's subspace
 # daemon to be up, a policy that lets you log in there, and your security-key touch on the
-# link the login prints. No AWS session is involved, so one that was stolen opens no shell
-# on the coordinator. --instance-connect is for when the mesh can't be used (the coordinator
+# link the login prints. The upload needs no AWS session. That alone doesn't keep a stolen
+# AWS session off the coordinator: the MFA-gated OperatorRole's Instance Connect path takes
+# any MFA device of your identity, so attach the stack's OperatorIamGuard policy to it
+# (docs/deploy-aws.md, section 1), which refuses a session without MFA the enrolment of a
+# device of its own. --instance-connect is for when the mesh can't be used (the coordinator
 # is what is being repaired): it pushes a throwaway key with EC2 Instance Connect, as
 # OPERATOR_PROFILE if that is set (a profile for the stack's MFA-gated OperatorRole) and
 # with the current session otherwise, and sends an AlertInstanceConnect email.
@@ -89,6 +95,15 @@ stack=${HYPERSPACE_STACK:-hyperspace}
 node=${HYPERSPACE_NODE:-coordinator}
 ssh_user=${HYPERSPACE_SSH_USER:-ec2-user}
 out=dist/release/$version
+
+# releasetool writes and checks the manifest that gets signed: it runs in the same
+# emptied Go environment as the build (scripts/release.sh), so that GOFLAGS, `go env -w`
+# settings or a go.work can't swap its sources.
+releasetool() {
+	env -i PATH="$PATH" HOME="$HOME" ${TMPDIR:+TMPDIR="$TMPDIR"} \
+		GOFLAGS= GOENV=off GOWORK=off GOTOOLCHAIN=local CGO_ENABLED=0 \
+		go run ./scripts/releasetool "$@"
+}
 
 # sign_args KEY-ALIAS ALGORITHM MANIFEST: the `aws kms sign` arguments, one per line.
 sign_args() {
@@ -164,10 +179,21 @@ find_yubikey() {
 	exit 1
 }
 
+# warn_mfa_devices: every MFA device of the user can assume the release role, so one left
+# behind (a lost or retired YubiKey's) still signs.
+warn_mfa_devices() {
+	n=$(aws iam list-mfa-devices --query 'length(MFADevices)' --output text 2>/dev/null || true)
+	case $n in
+	'' | 0 | 1 | *[!0-9]*) ;;
+	*) echo "publish: WARNING: your IAM user has $n MFA devices, and each can assume the release role; remove the ones you no longer use (scripts/release-mfa.sh --replace removes the old one)" >&2 ;;
+	esac
+}
+
 pick_signer() {
 	if [ -z "${RELEASE_PROFILE:-}" ] && find_yubikey; then
 		role_arn=$(aws configure get role_arn --profile "$yk_profile")
 		signer=yubikey
+		warn_mfa_devices
 		return
 	fi
 	if [ -n "${RELEASE_PROFILE:-}" ]; then
@@ -210,20 +236,23 @@ confirm_signer() {
 		echo "To sign the release above as $role_arn, touch YubiKey $yk_dev when it blinks (Ctrl-C to stop)."
 		code=$(ykman --device "$yk_dev" oath accounts code --single "$yk_account") ||
 			{ echo "publish: no code from the YubiKey; nothing was signed" >&2; exit 1; }
-		errf=$(mktemp)
-		if creds=$(aws sts assume-role --role-arn "$role_arn" --duration-seconds 900 \
-			--serial-number "$yk_serial" --token-code "$code" \
-			--role-session-name "publish-$(printf %s "$version" | tr -c 'A-Za-z0-9.-' _)" \
+		# The code goes to the AWS CLI in a private file, not on its command line (where
+		# ps shows it); printf is a shell builtin.
+		cdir=$(mktemp -d)
+		chmod 700 "$cdir"
+		errf=$cdir/err
+		(umask 077 && printf '{"RoleArn":"%s","RoleSessionName":"publish-%s","DurationSeconds":900,"SerialNumber":"%s","TokenCode":"%s"}' \
+			"$role_arn" "$(printf %s "$version" | tr -c 'A-Za-z0-9.-' _)" "$yk_serial" "$code" >"$cdir/in.json")
+		code=""
+		if creds=$(aws sts assume-role --cli-input-json "file://$cdir/in.json" \
 			--query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text 2>"$errf"); then
-			rm -f "$errf"
-			code=""
+			rm -rf "$cdir"
 			set -- $creds
 			k=$1 s=$2 t=$3 signer=role
 			echo "signing as $role_arn"
 		else
-			code=""
 			err=$(tr '\n' ' ' <"$errf")
-			rm -f "$errf"
+			rm -rf "$cdir"
 			echo "publish: the release role refused the YubiKey's code, so nothing was signed: $err" >&2
 			exit 1
 		fi
@@ -339,8 +368,12 @@ if [ "$mode" = --signed ]; then
 		[ -s "$out/$f" ] || { echo "publish: $out/$f is missing; run --manifest-only first and sign the manifest" >&2; exit 1; }
 	done
 else
-	[ -z "$(git status --porcelain -- core client server go.mod scripts/release.sh scripts/releasetool)" ] ||
-		{ echo "uncommitted changes in what the release is built from (core, client, server, go.mod, the release scripts); commit first"; exit 1; }
+	[ -z "$(git status --porcelain -- core client server go.mod go.sum scripts/release.sh scripts/releasetool)" ] ||
+		{ echo "uncommitted changes in what the release is built from (core, client, server, go.mod, go.sum, the release scripts); commit first"; exit 1; }
+	[ ! -e go.work ] && [ ! -e go.work.sum ] ||
+		{ echo "publish: remove go.work: a release is built from this module alone"; exit 1; }
+	# The build itself runs with GOFLAGS, the user's go env file and any go.work switched
+	# off (scripts/release.sh), so nothing outside the tree swaps sources at build time.
 	check_tag
 	[ "$mode" = --manifest-only ] || pick_signer
 
@@ -352,18 +385,18 @@ else
 		mkdir -p "$out/$plat" && cp "$d/subspace" "$out/$plat/subspace"
 	done
 	for e in ${EXTRA_BINARIES:-}; do
-		go run ./scripts/releasetool add "$out" "$e" || {
+		releasetool add "$out" "$e" || {
 			echo "publish: EXTRA_BINARIES entries are <os>-<arch>=<file>@<sha256>; the hash is the one the file's own build reported" >&2
 			exit 1
 		}
 	done
-	go run ./scripts/releasetool manifest "$version" "$out"
+	releasetool manifest "$version" "$out"
 fi
 
 # What is about to be signed (or, with --signed, was signed in the console): every
 # platform's hash, checked against the files, before any signature is asked for.
 echo
-go run ./scripts/releasetool show "$out"
+releasetool show "$out"
 echo
 
 if [ "$mode" = --manifest-only ]; then
@@ -395,7 +428,7 @@ if [ "$mode" != --signed ]; then
 	sign subspace-release-ed25519 ED25519_SHA_512 manifest.sig.ed25519
 	sign subspace-release-mldsa65 ML_DSA_SHAKE_256 manifest.sig.mldsa65
 fi
-go run ./scripts/releasetool verify "$out"
+releasetool verify "$out"
 
 [ "$mode" = --no-upload ] && { echo "signed release in $out (not uploaded)"; exit 0; }
 

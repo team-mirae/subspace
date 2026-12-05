@@ -152,6 +152,7 @@ func mapDigest(m *api.NetMap, plan *ticketPlan) [sha256.Size]byte {
 				h.Write(k)
 			}
 		}
+		h.Write(plan.key) // a rotated ticket key makes the map new
 		list(plan.dsts)
 		for _, rb := range plan.relays {
 			h.Write([]byte(rb.nodeID))

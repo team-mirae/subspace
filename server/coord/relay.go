@@ -10,6 +10,8 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
@@ -95,6 +97,47 @@ func (c *Coordinator) EnsureRelay(actor store.Actor) error {
 	return c.CA.AddKey(inter)
 }
 
+// RotateTicketKey makes a new relay ticket key the one that signs. Relays
+// go on accepting the key before it for overlap (bundles signed with it
+// still register, and registrations made with them stay), so that every
+// node gets tickets under the new key first; with no overlap they drop
+// those registrations at their next sync and refuse such bundles, for a
+// key that must not be trusted any more. Every node is sent a new map at
+// once. Rotating again during an overlap ends it: only the newest key and
+// the one before it are ever accepted.
+func (c *Coordinator) RotateTicketKey(actor store.Actor, overlap time.Duration) error {
+	if c.CA.TicketKey() == nil {
+		return errors.New("there is no relay ticket key yet")
+	}
+	if overlap < 0 {
+		return errors.New("negative overlap")
+	}
+	now := c.Now().UTC()
+	k, err := ca.NewEd25519(c.KEK, db.NewID(), ca.PurposeRelayTicket, "", now)
+	if err != nil {
+		return err
+	}
+	k.NotBefore = now.Add(overlap) // when the previous key stops being accepted
+	if err := c.Store.Update(actor, "ca.relay-ticket-key.rotate", func(tx *store.Tx) error { return store.Insert(tx, db.Keys, *k) }); err != nil {
+		return err
+	}
+	if err := c.CA.AddKey(k); err != nil {
+		return err
+	}
+	// The commit may have woken syncs that built their maps with the old
+	// key and found nothing new: wake them again now that the new key
+	// signs, as an expiry does.
+	c.dynMu.Lock()
+	c.dynVersion++
+	close(c.dynChanged)
+	c.dynChanged = make(chan struct{})
+	close(c.expired)
+	c.expired = make(chan struct{})
+	c.dynMu.Unlock()
+	c.Log.Info("relay ticket key rotated", "overlap", overlap)
+	return nil
+}
+
 // ensureRelayServiceUser returns svc-relay, creating it (or letting it own
 // relays in the relay tranche) inside tx.
 func ensureRelayServiceUser(tx *store.Tx, relayTranche string) (model.User, error) {
@@ -158,15 +201,65 @@ func (c *Coordinator) recordRelayUsage(an *authedNode, req api.RelaySyncRequest)
 	}
 }
 
-// relayConfig computes a relay's configuration from a view; ok is false if
-// the caller is not an active relay-tranche node.
+// relayConfigs keeps the relay configurations computed from one view and
+// set of ticket keys: a relay's long-poll wakes on every commit, and
+// computing one walks every node and tombstone.
+type relayConfigs struct {
+	mu   sync.Mutex
+	mv   *meshView
+	keys string // the ticket keys they were made with
+	m    map[string]api.RelaySyncResponse
+	// builds counts configurations computed (tests).
+	builds atomic.Uint64
+}
+
+// relayConfig returns a relay's configuration for a view; ok is false if
+// the caller is not an active relay-tranche node. Nothing may modify what
+// it returns.
 func (c *Coordinator) relayConfig(mv *meshView, nodeID string) (api.RelaySyncResponse, bool) {
+	cur := c.CA.TicketKey().Public().(ed25519.PublicKey)
+	prev, _ := c.CA.PreviousTicketKey(c.Now())
+	keys := string(cur) + string(prev)
+	rc := &c.relayCfgs
+	rc.mu.Lock()
+	if rc.mv != mv || rc.keys != keys {
+		rc.mv, rc.keys, rc.m = mv, keys, map[string]api.RelaySyncResponse{}
+	}
+	resp, ok := rc.m[nodeID]
+	rc.mu.Unlock()
+	if ok {
+		return resp, true
+	}
+	rc.builds.Add(1)
+	resp, ok = buildRelayConfig(mv, nodeID, cur, prev)
+	if !ok {
+		return resp, false
+	}
+	rc.mu.Lock()
+	if rc.mv == mv && rc.keys == keys {
+		rc.m[nodeID] = resp
+	}
+	rc.mu.Unlock()
+	return resp, true
+}
+
+// buildRelayConfig computes a relay's configuration from a view.
+//
+// The denylist and the revoked serials name only nodes in the tranches the
+// relay serves (all of them when it serves all): a relay refuses the nodes
+// of other tranches anyway, and has no need to learn their keys. Revoked
+// certificates of nodes that moved and of deleted nodes go to every relay,
+// since the tranche they were issued in isn't recorded with them.
+func buildRelayConfig(mv *meshView, nodeID string, cur, prev ed25519.PublicKey) (api.RelaySyncResponse, bool) {
 	snap := mv.snap
 	self, ok := snap.Nodes[nodeID]
 	if !ok || !snap.IsRelay(&self) || !snap.Active(&self) {
 		return api.RelaySyncResponse{}, false
 	}
-	resp := api.RelaySyncResponse{TicketKey: c.CA.TicketKey().Public().(ed25519.PublicKey), Denylist: [][]byte{}, RevokedSerials: mv.revoked}
+	resp := api.RelaySyncResponse{TicketKey: cur, Denylist: [][]byte{}, RevokedSerials: mv.revoked}
+	if prev != nil {
+		resp.PreviousTicketKeys = [][]byte{prev}
+	}
 	for _, rl := range mv.relays {
 		if rl.NodeID == nodeID {
 			resp.Enabled = rl.Status == model.RelayActive
@@ -177,19 +270,42 @@ func (c *Coordinator) relayConfig(mv *meshView, nodeID string) (api.RelaySyncRes
 			resp.Serves = slices.Sorted(slices.Values(rl.Serves))
 		}
 	}
-	held := map[string]bool{} // keys of the nodes there are
+	served := func(tranche string) bool { return len(resp.Serves) == 0 || slices.Contains(resp.Serves, tranche) }
+	held := map[string]bool{}     // keys of the nodes there are
+	unserved := map[string]bool{} // live certificates of inactive nodes the relay doesn't serve
+	kept := map[string]bool{}     // revoked whatever the tranche
 	for _, n := range snap.Nodes {
 		held[string(n.WGPublicKey)] = true
-		if !snap.Active(&n) && !snap.IsRelay(&n) {
+		if !snap.Active(&n) && !snap.IsRelay(&n) && served(n.TrancheID) {
 			resp.Denylist = append(resp.Denylist, n.WGPublicKey)
+		}
+		if len(resp.Serves) == 0 {
+			continue
+		}
+		if !snap.Active(&n) && !served(n.TrancheID) {
+			for _, c := range n.LiveCerts(snap.Now, snap.Now.Add(ca.LeafLifetime)) {
+				unserved[c.Serial] = true
+			}
+		}
+		for _, c := range n.RevokedCerts {
+			kept[c.Serial] = true
+		}
+	}
+	if len(unserved) > 0 {
+		resp.RevokedSerials = make([]string, 0, len(mv.revoked))
+		for _, s := range mv.revoked {
+			if !unserved[s] || kept[s] {
+				resp.RevokedSerials = append(resp.RevokedSerials, s)
+			}
 		}
 	}
 	// Deleted nodes: their last tickets are good for up to a map lease, and
 	// their certificates until they expire or the relay learns they are
 	// revoked (finding #50). A key that a node holds again (enrolled anew,
-	// with a new approval) is that node's to answer for.
+	// with a new approval) is that node's to answer for. Tombstones from
+	// before they recorded the tranche go to every relay.
 	for _, tb := range mv.tombs {
-		if !held[string(tb.WGPublicKey)] {
+		if !held[string(tb.WGPublicKey)] && (tb.TrancheID == "" || served(tb.TrancheID)) {
 			resp.Denylist = append(resp.Denylist, tb.WGPublicKey)
 		}
 	}
@@ -227,6 +343,14 @@ func relayConfigVersion(resp *api.RelaySyncResponse) uint64 {
 	for _, s := range resp.Serves {
 		field([]byte(s))
 	}
+	// Last, and only when there are any: a configuration without them has
+	// the version it had before they existed.
+	if len(resp.PreviousTicketKeys) > 0 {
+		list(len(resp.PreviousTicketKeys))
+		for _, k := range resp.PreviousTicketKeys {
+			field(k)
+		}
+	}
 	return max(binary.BigEndian.Uint64(h.Sum(nil)), 1)
 }
 
@@ -263,6 +387,10 @@ func (c *Coordinator) handleRelaySync(w http.ResponseWriter, r *http.Request) {
 	}
 	c.recordRelayUsage(an, req)
 
+	// One waiting poll per relay, as for node sync and gate polls: a newer
+	// one ends the one before, which answers 429.
+	slot := c.relayPolls.enter(an.id.NodeID)
+	defer c.relayPolls.leave(an.id.NodeID, slot)
 	deadline := time.NewTimer(c.LongPoll)
 	defer deadline.Stop()
 	for {
@@ -282,6 +410,10 @@ func (c *Coordinator) handleRelaySync(w http.ResponseWriter, r *http.Request) {
 		case <-expired: // a node's keys ran out: its key joins the denylist
 		case <-deadline.C:
 			w.WriteHeader(http.StatusNoContent) // unchanged; the relay polls again
+			return
+		case <-slot.replaced:
+			w.Header().Set("Retry-After", "1")
+			apiErr(w, http.StatusTooManyRequests, errors.New("replaced by a newer sync from this relay"))
 			return
 		case <-r.Context().Done():
 			return

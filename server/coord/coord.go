@@ -111,6 +111,10 @@ type Coordinator struct {
 	// so nothing may call the store while holding it.
 	relayMu sync.Mutex
 	relays  map[string]*relayState // relay node id -> live state
+	// relayPolls holds each relay's one waiting configuration poll, and
+	// relayCfgs the configurations computed from the current view (relay.go).
+	relayPolls syncSlots
+	relayCfgs  relayConfigs
 }
 
 // nodeState is what a node reports on each sync; kept in memory, not in the

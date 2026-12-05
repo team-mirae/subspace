@@ -54,7 +54,9 @@ const (
 	PurposeIdentity     = "coordinator-identity"
 	PurposeRouteAssert  = "route-assertion"
 	// PurposeRelayTicket signs relay tickets (docs/relay.md); relays pin
-	// its public key.
+	// its public key. The newest (CreatedAt) signs; a newer one replaces
+	// it by rotation, and the key before the newest is still accepted by
+	// relays until the newest's NotBefore (zero: not at all).
 	PurposeRelayTicket = "relay-ticket"
 )
 
@@ -253,11 +255,28 @@ type Authority struct {
 	rootPool *x509.CertPool
 	identity ed25519.PrivateKey
 	route    ed25519.PrivateKey // signs zeropoint user assertions
-	ticket   ed25519.PrivateKey // signs relay tickets
+	ticket   ed25519.PrivateKey // signs relay tickets: the newest ticket key
+	tickets  []ticketKey        // every relay ticket key, newest first
 
 	mu    sync.RWMutex
 	inter map[string][]*intermediate // tranche id -> newest first
 	ssh   map[string]ed25519.PrivateKey
+}
+
+// ticketKey is a relay ticket key as rotation sees it.
+type ticketKey struct {
+	priv    ed25519.PrivateKey
+	created time.Time
+	// overlapEnds is when the key before this one stops being accepted
+	// (the stored key's NotBefore).
+	overlapEnds time.Time
+}
+
+// addTicketLocked adds a relay ticket key, keeping the newest one signing.
+func (a *Authority) addTicketLocked(key *Key, priv ed25519.PrivateKey) {
+	a.tickets = append(a.tickets, ticketKey{priv: priv, created: key.CreatedAt, overlapEnds: key.NotBefore})
+	sort.SliceStable(a.tickets, func(i, j int) bool { return a.tickets[i].created.After(a.tickets[j].created) })
+	a.ticket = a.tickets[0].priv
 }
 
 type intermediate struct {
@@ -301,7 +320,7 @@ func NewAuthority(k *KEK, keys []Key) (*Authority, error) {
 			if err != nil {
 				return nil, err
 			}
-			a.ticket = s.(ed25519.PrivateKey)
+			a.addTicketLocked(key, s.(ed25519.PrivateKey))
 		case PurposeSSHUserCA, PurposeSSHHostCA:
 			s, err := unsealSigner(k, key)
 			if err != nil {
@@ -343,7 +362,7 @@ func (a *Authority) AddKey(key *Key) error {
 			return err
 		}
 		a.mu.Lock()
-		a.ticket = s.(ed25519.PrivateKey)
+		a.addTicketLocked(key, s.(ed25519.PrivateKey))
 		a.mu.Unlock()
 	case PurposeRouteAssert:
 		s, err := unsealSigner(a.kek, key)
@@ -559,6 +578,18 @@ func (a *Authority) TicketKey() ed25519.PrivateKey {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.ticket
+}
+
+// PreviousTicketKey returns the ticket key before the current one while
+// relays still accept it (now is before the current key's NotBefore),
+// and when that ends; nil when there is none.
+func (a *Authority) PreviousTicketKey(now time.Time) (ed25519.PublicKey, time.Time) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if len(a.tickets) < 2 || !now.Before(a.tickets[0].overlapEnds) {
+		return nil, time.Time{}
+	}
+	return a.tickets[1].priv.Public().(ed25519.PublicKey), a.tickets[0].overlapEnds
 }
 
 // SignTickets signs a relay ticket bundle with the ticket key.

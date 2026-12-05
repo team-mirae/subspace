@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
-	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/ca"
@@ -105,7 +104,7 @@ func startEnrollmentWithKey(t *testing.T, c *coord.Coordinator, name, remote str
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
 	req := api.EnrollStart{Name: name, Tranche: "core", OS: "linux", Arch: "arm64", WGPublicKey: wg,
-		MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}
+		MLKEMStatic: testKEMKey(), IdentityKey: pkix}
 	hs := sha256.Sum256(req.SigningBytes())
 	req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, hs[:])
 	resp, err := c.StartEnrollment(req, remote)
@@ -212,7 +211,7 @@ func TestDeviceApprovalHidesStoreErrors(t *testing.T) {
 	}
 	r, out := h.post("/api/device/approve", map[string]string{"code": second.UserCode}, nil)
 	msg := fmt.Sprint(out)
-	if r.StatusCode != http.StatusBadRequest || !strings.Contains(msg, "could not be approved") {
+	if r.StatusCode != http.StatusBadRequest || !(strings.Contains(msg, "could not be approved") || strings.Contains(msg, "can't be approved")) {
 		t.Fatalf("approve with a key in use: %d %v", r.StatusCode, out)
 	}
 	var firstID string

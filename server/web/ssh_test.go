@@ -7,6 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -35,7 +36,7 @@ func (h *harness) enrollNode(c *coord.Coordinator, name, tranche string) *http.C
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
 	req := api.EnrollStart{Name: name, Tranche: tranche, OS: "linux", Arch: "arm64", WGPublicKey: make([]byte, 32),
-		MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}
+		MLKEMStatic: testKEMKey(), IdentityKey: pkix}
 	rand.Read(req.WGPublicKey)
 	hs := sha256.Sum256(req.SigningBytes())
 	req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, hs[:])
@@ -199,4 +200,14 @@ func TestSSHApprovalIsBoundToTheRequest(t *testing.T) {
 	if r, _ := h.post("/api/ssh/approve/begin", map[string]string{"id": dbLogin}, nil); r.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("begin without a session: %d", r.StatusCode)
 	}
+}
+
+// testKEMKey returns a fresh ML-KEM-768 encapsulation key: enrollment takes
+// only keys that parse, and none that another node holds.
+func testKEMKey() []byte {
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		panic(err)
+	}
+	return dk.EncapsulationKey().Bytes()
 }

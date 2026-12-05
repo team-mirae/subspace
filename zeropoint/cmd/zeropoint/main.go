@@ -186,6 +186,9 @@ func serve(args []string) error {
 	certFile := fs.String("tls-cert", "", "static certificate (e.g. a wildcard for the gate domain) instead of ACME")
 	keyFile := fs.String("tls-key", "", "static certificate key")
 	refresh := fs.Duration("refresh", 30*time.Second, "how often to fetch routes at most; a daemon that waits for changes is asked again as soon as it answers")
+	maxConns := fs.Int("max-conns", gate.DefaultMaxConns, "most connections the HTTPS listener holds (the HTTP one a quarter of it); when full, an idle one makes room")
+	maxPerIP := fs.Int("max-conns-per-ip", gate.DefaultMaxPerSource, "most connections of one client (IPv4 address or IPv6 /64)")
+	maxPerSite := fs.Int("max-conns-per-site", gate.DefaultMaxPerSite, "most connections of one IPv4 /24 or IPv6 /48")
 	fs.Parse(args)
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -226,18 +229,28 @@ func serve(args []string) error {
 	// body and each write of a response instead (gate.ReadIdle, WriteIdle);
 	// on HTTP/2 those are per stream, and WriteByteTimeout is the same rule
 	// for the connection underneath, when the client stops reading at all.
+	// Connections are bounded per client, per site and in all (see
+	// gate.ConnLimiter): the TLS layer goes on top, so a connection over a
+	// limit costs no handshake.
+	limit := gate.NewConnLimiter(*maxConns, *maxPerIP, *maxPerSite)
 	srv := &http.Server{Handler: g, TLSConfig: cfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
-		HTTP2: &http.HTTP2Config{WriteByteTimeout: gate.WriteIdle}, ErrorLog: errorLog(log)}
-	ln, err := tls.Listen("tcp", *listen, cfg)
+		HTTP2: &http.HTTP2Config{WriteByteTimeout: gate.WriteIdle}, ErrorLog: errorLog(log), ConnState: limit.ConnState}
+	tcp, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
 	}
+	ln := tls.NewListener(limit.Listener(tcp), cfg)
 	if *httpListen != "" {
-		redir := &http.Server{Addr: *httpListen, Handler: g.RedirectHandler(), ReadHeaderTimeout: 5 * time.Second,
+		redirLimit := gate.NewConnLimiter(max(*maxConns/4, 1), *maxPerIP, *maxPerSite)
+		redir := &http.Server{Handler: g.RedirectHandler(), ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
-			ErrorLog: errorLog(log)}
+			ErrorLog: errorLog(log), ConnState: redirLimit.ConnState}
 		go func() {
-			if err := redir.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			hl, err := net.Listen("tcp", *httpListen)
+			if err == nil {
+				err = redir.Serve(redirLimit.Listener(hl))
+			}
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Warn("http redirect listener failed", "err", err)
 			}
 		}()

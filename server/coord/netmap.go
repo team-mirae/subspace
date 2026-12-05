@@ -3,6 +3,7 @@
 package coord
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"net/netip"
 	"slices"
@@ -74,6 +75,9 @@ func fillKEM(m *api.NetMap, mv *meshView, byHash func(nodeID string) bool) (hash
 type ticketPlan struct {
 	src  model.Node
 	dsts [][]byte // exactly the map's WireGuard peer set, reply-only peers included
+	// key is the ticket key the bundles will be signed with: a new one
+	// (rotation) makes the map new for the node.
+	key []byte
 	// relays: one bundle for each relay in the map, with the peers that
 	// relay serves.
 	relays []relayBundle
@@ -235,6 +239,9 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 	// included, valid no longer than the map; and for each relay, the peers
 	// in the tranches it serves.
 	plan := &ticketPlan{src: self, dsts: [][]byte{}}
+	if k := c.CA.TicketKey(); k != nil {
+		plan.key = k.Public().(ed25519.PublicKey)
+	}
 	for _, p := range m.Peers {
 		plan.dsts = append(plan.dsts, p.WGPublicKey)
 	}
@@ -472,7 +479,7 @@ func RetireNode(tx *store.Tx, n model.Node) error {
 	if t, ok := store.Get(tx, db.Tranches, n.TrancheID); ok && t.Relay {
 		return nil // a relay's WireGuard key is a placeholder: it registers nowhere
 	}
-	return store.Put(tx, db.Tombstones, db.TombstoneRow{NodeID: n.ID, NodeName: n.Name, WGPublicKey: n.WGPublicKey,
+	return store.Put(tx, db.Tombstones, db.TombstoneRow{NodeID: n.ID, NodeName: n.Name, WGPublicKey: n.WGPublicKey, TrancheID: n.TrancheID,
 		DeletedAt: now, Until: now.Add(api.NetMapLeaseValid)})
 }
 

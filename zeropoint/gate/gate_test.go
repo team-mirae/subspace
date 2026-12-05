@@ -495,7 +495,7 @@ func TestCallbackReturnValidation(t *testing.T) {
 		form := url.Values{"assertion": {tok}, "state": {state}, "return": {ret}}
 		r := httptest.NewRequest("POST", "https://"+host+callbackPath, strings.NewReader(form.Encode()))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		r.AddCookie(&http.Cookie{Name: stateCookie, Value: state})
+		r.AddCookie(&http.Cookie{Name: stateCookie, Value: w.g.stateCookieValue(host, state)})
 		r.RemoteAddr = "203.0.113.7:1"
 		rr := httptest.NewRecorder()
 		w.g.ServeHTTP(rr, r)

@@ -310,7 +310,8 @@ sudo systemctl restart hyperspace
 ```
 
 Not before: a v0.5.7 node below another one can then be without a tunnel to it for minutes
-after either restarts. The relays have a switch of the same kind, `RELAY_REQUIRE_BIND_CHECK=true`
+after either restarts. The relays have switches of the same kind, `RELAY_REQUIRE_BIND_CHECK=true`
+and `RELAY_REFUSE_ANY_RELAY_TICKETS=true`
 (docs/relay.md).
 
 ### Backups to S3

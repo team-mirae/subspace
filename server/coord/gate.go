@@ -145,7 +145,7 @@ func (c *Coordinator) gateConfig(mv *meshView, nodeID string, now time.Time) (ap
 	root, _ := c.CA.Root()
 	cfg := api.GateConfig{Issued: now, LeaseExpires: now.Add(GateLease), GateDomain: c.Deploy.GateDomain,
 		SignInURL: c.Origin + "/zp/authorize", AssertionKey: c.CA.RouteKey().Public().(ed25519.PublicKey), MeshRoot: root.Raw, Routes: []api.GateRoute{},
-		RevokedSerials: mv.revoked}
+		RevokedSerials: mv.revoked, CallbackOrigin: c.Origin}
 	for _, rt := range snap.Routes {
 		if rt.Status != model.RouteActive || !now.Before(rt.ReviewAt) {
 			continue

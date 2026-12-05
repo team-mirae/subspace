@@ -722,7 +722,7 @@ func (s *session) installDNS(m *api.NetMap) error {
 // dnsDomains returns the map's mesh and search domains, cleaned for the
 // DNS hook; search domains it had to drop are logged once per map.
 func (s *session) dnsDomains(m *api.NetMap) (string, []string) {
-	domain, search, dropped := oshook.CleanDomains(m.MeshDomain, m.SearchDomains)
+	domain, search, dropped := oshook.CleanDomains(m.MeshDomain, meshdns.SearchOrder(m))
 	if len(dropped) > 0 {
 		said := "dropped " + strings.Join(dropped, " ")
 		if said != s.dnsDropSaid {

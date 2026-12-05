@@ -60,7 +60,9 @@ teammirae.dev
 ### Mesh naming
 - Node: `<node>.<tranche>.subspace.teammirae.dev`
 - Service: `<service>.<node>.<tranche>.subspace.teammirae.dev` (e.g. `grafana.companion.cloud.subspace.teammirae.dev`)
-- Short names still work: the resolver adds every tranche the node can see as a search domain, so `ssh companion` resolves as long as names are unique mesh-wide. Uniqueness is enforced at enrollment.
+- Short names still work: the resolver adds every tranche the node can see as a search domain, so `ssh companion` resolves as long as names are unique mesh-wide. Uniqueness is enforced at enrollment. The client puts its own tranche's zone first among its search domains (v0.5.11), then the others in the map's order.
+- Service names resolve only under a name of a node's shape (`<node>.<tranche>.<mesh>`) whose first label is not a tranche name: a node called `core` in tranche `edge` does not answer for `nas.core`, which the search domain `edge.<mesh>` turns into `nas.core.edge.<mesh>` (v0.5.11).
+- The stub never answers a mesh name whose first label is `wpad` or `isatap` (web proxy and ISATAP auto-discovery, which systems look up under every search domain), nor a service name under one: NXDOMAIN (v0.5.11).
 - Reserved labels that can't be used as node, tranche or route names: `www`, `api`, `relay`, `_acme-challenge`, `_zp`, and anything else the coordinator needs.
 - **Split-horizon DNS:**
   - On a mesh node, the `subspace` resolver answers `*.subspace.teammirae.dev` itself, and **only for nodes that node is allowed to reach** (§3c). Nodes in a low-trust tranche can't even look up the names of nodes in a higher one.
@@ -736,7 +738,7 @@ Goal: no long-lived SSH keys, no TOFU prompts, every session tied to a user, the
 **Likely required for a working mesh**
 - **NAT traversal**: STUN-style endpoint discovery and UDP hole punching. Without it, nodes behind NAT can't connect directly. Day-1 requirement in practice, since Macs are usually behind NAT.
 - **Relay fallback**: an encrypted relay (DERP-like) for when hole punching fails. It forwards WireGuard ciphertext only and can never decrypt it, and it is tranche-scoped (§3c).
-- **Mesh DNS**: a resolver in the daemon that answers `*.subspace.teammirae.dev`, but only with names that node may reach, hooked into the OS per §1a (macOS `/etc/resolver`; `resolvectl` where systemd-resolved runs; a managed `resolv.conf` block otherwise). Everything else, including `hyperspace.teammirae.dev` and `*.zeropoint.teammirae.dev`, is forwarded to normal DNS unchanged.
+- **Mesh DNS**: a resolver in the daemon that answers `*.subspace.teammirae.dev`, but only with names that node may reach, hooked into the OS per §1a (macOS `/etc/resolver`; `resolvectl` where systemd-resolved runs; a managed `resolv.conf` block otherwise). Everything else, including `hyperspace.teammirae.dev` and `*.zeropoint.teammirae.dev`, is forwarded to normal DNS unchanged. An answer that comes back naming a mesh name or an overridden name (the owner of any record in the answer, authority or additional section, or a CNAME or DNAME target), or that can't be parsed that far, is replaced by SERVFAIL (v0.5.11): mesh names come only from the map. Query names with a dot inside a label are dropped as malformed.
 - **Behaviour when the coordinator is down**: the datapath and PQ rotation keep running on cached peer, policy and cert state. Only enrollment, sign-in, policy and route changes, new zeropoint sessions and SSH cert issuance stop.
 
 **Recommended**

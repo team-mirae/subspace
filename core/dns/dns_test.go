@@ -3,7 +3,9 @@
 package dns
 
 import (
+	"encoding/binary"
 	"net/netip"
+	"slices"
 	"testing"
 )
 
@@ -80,5 +82,51 @@ func TestAnswersQuery(t *testing.T) {
 	}
 	if AnswersQuery(reply, reply[:8]) || AnswersQuery(reply, nil) {
 		t.Fatal("a truncated query matched")
+	}
+}
+
+// A label holding a dot would read as two labels: "\x07db.core\x04mesh" is
+// not db.core.mesh, and is refused rather than answered as that name.
+func TestDotInLabelRefused(t *testing.T) {
+	q := []byte{0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0}
+	q = append(q, 7, 'd', 'b', '.', 'c', 'o', 'r', 'e', 4, 'm', 'e', 's', 'h', 0, 0, TypeA, 0, ClassIN)
+	if parsed, err := ParseQuery(q); err == nil {
+		t.Fatalf("a label with a dot parsed as %q", parsed.Name)
+	}
+	if _, err := ParseQuery(BuildQuery(1, "db.core.mesh", TypeA)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rr appends a record with the given owner, type and rdata.
+func rr(b []byte, owner string, typ uint16, rdata []byte) []byte {
+	b = appendName(b, owner)
+	b = binary.BigEndian.AppendUint16(b, typ)
+	b = binary.BigEndian.AppendUint16(b, ClassIN)
+	b = binary.BigEndian.AppendUint32(b, 60)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(rdata)))
+	return append(b, rdata...)
+}
+
+func TestNames(t *testing.T) {
+	q, _ := ParseQuery(BuildQuery(9, "printer", TypeA))
+	resp := q.Reply(RcodeSuccess, 60, nil)
+	binary.BigEndian.PutUint16(resp[6:8], 2)  // answers
+	binary.BigEndian.PutUint16(resp[8:10], 1) // authority
+	binary.BigEndian.PutUint16(resp[10:12], 1)
+	resp = rr(resp, "printer", TypeCNAME, appendName(nil, "db.core.mesh"))
+	resp = rr(resp, "db.core.mesh", TypeA, []byte{203, 0, 113, 9})
+	resp = rr(resp, "example", TypeDNAME, []byte{0xc0, 12}) // compressed: the question's name
+	resp = rr(resp, "", 41, nil)                            // OPT
+	got, err := Names(resp)
+	want := []string{"printer", "db.core.mesh", "db.core.mesh", "example", "printer", ""}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("%q, %v; want %q", got, err, want)
+	}
+	if _, err := Names(resp[:len(resp)-3]); err == nil {
+		t.Fatal("a cut response parsed")
+	}
+	if _, err := Names(BuildQuery(1, "a", TypeA)); err == nil {
+		t.Fatal("a query parsed as a response")
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/team-mirae/subspace/core/model"
@@ -32,6 +33,25 @@ type harness struct {
 	origin string
 	a      *auth.Service
 	client *http.Client
+	logs   *logBuffer // what the web server logs (newHarness)
+}
+
+// logBuffer is a log sink several goroutines write to.
+type logBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
 
 func newHarness(t *testing.T) *harness {
@@ -46,7 +66,7 @@ func newHarness(t *testing.T) *harness {
 	if _, err := db.Init(s, store.Actor{Host: "test"}, d, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	h := &harness{t: t}
+	h := &harness{t: t, logs: &logBuffer{}}
 	// httptest.NewTLSServer: the session cookie is Secure.
 	var handler http.Handler
 	h.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.ServeHTTP(w, r) }))
@@ -54,7 +74,7 @@ func newHarness(t *testing.T) *harness {
 	h.origin = h.srv.URL
 	he, _ := hostenv.FromVars(nil)
 	h.a = auth.New(s, &webauthn.Config{RPID: "127.0.0.1", Origin: h.origin, RequireUV: true}, he, h.origin)
-	ws, err := web.New(h.a, h.origin, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ws, err := web.New(h.a, h.origin, slog.New(slog.NewTextHandler(h.logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,7 +1,7 @@
 # NAT traversal and relays (milestone 8, spec §3f)
 
-Status: being implemented (2026-11-20). Requirements: Terraform note "subspace: NAT traversal
-missing". This document fixes the contracts between the coordinator, relays and nodes. Wire
+Status: implemented; deployed with an AWS relay (`deploy/aws/relay.yaml`) and a container relay
+(`deploy/relay-container/`). Setting one up: [`setup.md` step 5](setup.md#step-5-relay). This document fixes the contracts between the coordinator, relays and nodes. Wire
 format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Tickets`,
 `SignedTickets`, `RelayRegister(ed)`, `RelaySync*`, `ObservedEndpoint`); model: `core/model`
 (`Tranche.Relay`, `Relay`, `RelayEndpoint`); naming: `core/validate` (`Deployment.RelayDomain`,

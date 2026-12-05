@@ -2,6 +2,9 @@
 
 This runbook takes a fresh AWS account to a working mesh: the coordinator on a dedicated
 Graviton instance (spec §3d), then nodes on Amazon Linux 2023, another Linux host, and a Mac.
+It is the detailed reference; for the step-by-step overview start with [`setup.md`](setup.md),
+for day-to-day upkeep see [`operations.md`](operations.md), and for prices
+[`cost-aws.md`](cost-aws.md).
 
 Placeholders: `CONTROL_HOST` (e.g. `hyperspace.teammirae.dev`), `MESH_CIDR` (must not overlap
 `100.64.0.0/10` or your LANs, e.g. `10.96.0.0/12`), `ADMIN` (your username), `REGION`.
@@ -604,7 +607,7 @@ were left out of the templates on purpose. Do them the next time an instance is 
 Termination protection (`DisableApiTermination`) is already in both templates and stays on
 the new instances.
 
-## 6. Shell access to the coordinator
+## 7. Shell access to the coordinator
 
 Two ways in, neither of them Systems Manager: the mesh for every day, and EC2 Instance
 Connect from the AWS console for when the mesh or hyperspace itself is down. Try both before

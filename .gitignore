@@ -5,3 +5,6 @@
 .env
 .DS_Store
 .claude/
+
+# Operator-specific and security-critical material (findings, handoffs, host notes). Never committed.
+/local/

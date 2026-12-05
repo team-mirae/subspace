@@ -676,6 +676,12 @@ func (m *Manager) heardAt(st *peerState, from netip.AddrPort, relayed, copy bool
 		st.heard = from
 		return
 	}
+	// A relay names the sender of what it delivers. Once the caller has
+	// listed the peer's own relay address, a message the relay attributed
+	// to another address (another peer's) doesn't move the peer's.
+	if m.isRelay != nil && slices.ContainsFunc(st.Endpoints, m.isRelay) && !slices.Contains(st.Endpoints, from) {
+		return
+	}
 	if st.viaRelay != from {
 		st.viaRelay = from
 		m.reindex() // its Inits are expected from there

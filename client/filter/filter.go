@@ -58,6 +58,10 @@ const (
 	// node still sends. Enough for the close handshake; a half-closed
 	// connection lives while this node keeps sending or acknowledging.
 	closingTimeout = 30 * time.Second
+	// openingTimeout is for a connection the remote side opened whose
+	// handshake has not completed: until the remote side sends something
+	// after this node's first answer (the final ACK).
+	openingTimeout = 60 * time.Second
 
 	maxFlows = 65536
 	// maxFlowsPerPeer caps one remote address's share of the table, so a
@@ -84,6 +88,10 @@ type flow struct {
 	// tuple (a server still answering) can't re-open it as an outbound
 	// flow; it lives while this node keeps sending.
 	revoked bool
+	// opening: a TCP connection the remote side opened, whose handshake
+	// it has not completed. It is not established however many packets
+	// this node sends on it.
+	opening bool
 	elem    *list.Element
 }
 
@@ -171,7 +179,7 @@ func (f *Filter) Save() []byte {
 	out := saved{At: now, Flows: []savedFlow{}}
 	for _, fl := range f.flows {
 		if now.Before(fl.exp) {
-			s := savedFlow{Proto: fl.key.proto, Remote: fl.key.remote, Local: fl.key.local, Exp: fl.exp, Inbound: fl.inbound, Closing: fl.closing, Est: fl.in && fl.out}
+			s := savedFlow{Proto: fl.key.proto, Remote: fl.key.remote, Local: fl.key.local, Exp: fl.exp, Inbound: fl.inbound, Closing: fl.closing, Est: fl.in && fl.out && !fl.opening}
 			if old := now.Add(tcpTimeout); s.Exp.After(old) {
 				s.Exp, s.Until = old, fl.exp
 			}
@@ -333,6 +341,8 @@ func lifetime(fl *flow) time.Duration {
 		return icmpTimeout
 	case fl.closing:
 		return closingTimeout
+	case fl.opening:
+		return openingTimeout
 	case fl.in && fl.out && !fl.revoked:
 		return tcpEstablishedTimeout
 	}
@@ -434,6 +444,7 @@ func (f *Filter) Inbound(pkt []byte) bool {
 		}
 		fl.closing, fl.revoked = false, false
 		fl.in, fl.out = true, false
+		fl.opening = true
 		f.touch(fl, false)
 		return true
 	case fl != nil:
@@ -446,6 +457,15 @@ func (f *Filter) Inbound(pkt []byte) bool {
 		// node sends gives it the long lifetime. Its first FIN starts the
 		// short one.
 		fl.in = true
+		if fl.opening && fl.out && !p.syn {
+			// The remote side answered this node's SYN-ACK: the handshake
+			// is complete, and the connection lives as long past this
+			// node's last packet as an established one does.
+			fl.opening = false
+			if !fl.closing {
+				fl.exp = fl.exp.Add(lifetime(fl) - openingTimeout)
+			}
+		}
 		if p.proto == protoTCP && p.fin && !fl.closing {
 			fl.closing = true
 			fl.exp = f.now().Add(closingTimeout)
@@ -454,6 +474,7 @@ func (f *Filter) Inbound(pkt []byte) bool {
 	case f.newAllowed(p):
 		fl = f.add(k, true)
 		fl.in = true
+		fl.opening = p.proto == protoTCP
 		f.touch(fl, false)
 		return true
 	}

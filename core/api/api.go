@@ -49,6 +49,12 @@ const (
 	NetMapLeaseValid = 24 * time.Hour
 )
 
+// RelayPathPrefix holds the addresses clients give their relay paths, one
+// per peer ("this peer, through a relay"; docs/relay.md). No node is
+// reached at one directly: the coordinator drops them from what nodes
+// report as their endpoints, and clients don't take them as candidates.
+var RelayPathPrefix = netip.MustParsePrefix("fd73:7562:7370::/48")
+
 // EnrollStart begins device-code enrollment. The node generates its keys
 // first and proves possession of the identity key with Sig.
 type EnrollStart struct {
@@ -126,8 +132,9 @@ type SyncRequest struct {
 	ClientVersion string           `json:"client_version"`
 	// SSHHostLegacy reports that the system sshd was set up by an older
 	// `subspace ssh setup-host` that accepts the plain login principal
-	// only. While it is (and no managed sshd runs), the coordinator adds
-	// the plain login to certificates for this node.
+	// only. It is diagnostic: the coordinator neither keeps nor acts on
+	// it, and certificates always carry "<login>@<fqdn>" only (v0.5.7).
+	// A host that still reports it needs setup-host run again.
 	SSHHostLegacy bool   `json:"ssh_host_legacy,omitempty"`
 	Datapath      string `json:"datapath"`
 	OS            string `json:"os"`
@@ -501,7 +508,24 @@ type Peer struct {
 	// Ports this node may open on the peer (informational; the peer
 	// enforces).
 	Ports []model.PortRange `json:"ports,omitempty"`
+	// Caps are the wire forms this node may use with the peer (PeerCap*;
+	// v0.5.11). A client that reads them chooses forms by them and not by
+	// ClientVersion; one that finds none falls back to ClientVersion.
+	// When the deployment declares that no client before v0.5.8 is left
+	// (hyperspace serve -withhold-from-old-clients) every peer gets every
+	// form, whatever it reports; otherwise they follow what the peer itself
+	// reports, so a peer that understates them affects only its own pairs.
+	Caps []string `json:"caps,omitempty"`
 }
+
+// Peer capabilities (Peer.Caps): forms a client takes from v0.5.8 on.
+const (
+	// PeerCapPunch2 is the authenticated, time-bound punch probe. With a
+	// peer that has it, the old Punch form is neither sent nor answered.
+	PeerCapPunch2 = "punch2"
+	// PeerCapPQLargeFragments is the two-fragment PQ message form.
+	PeerCapPQLargeFragments = "pq-large-fragments"
+)
 
 // InboundRule admits new connections from Sources to Ports.
 type InboundRule struct {

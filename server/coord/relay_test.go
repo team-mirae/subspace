@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -826,6 +827,10 @@ func TestRevokedSerialsShared(t *testing.T) {
 func TestRelaySyncCannotFloodTheStore(t *testing.T) {
 	w := setup(t)
 	w.c.LongPoll = 20 * time.Millisecond
+	// The clock moves by an offset: assigning Now while a connection's
+	// handshake reads it is a race.
+	var skew atomic.Int64
+	w.c.Now = func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
 	aws := w.enrollRelay("aws")
 	if _, code := w.relaySync(aws, api.RelaySyncRequest{Day: "2026-11-24"}); code != http.StatusOK {
 		t.Fatalf("first relay sync: %d", code)
@@ -845,15 +850,14 @@ func TestRelaySyncCannotFloodTheStore(t *testing.T) {
 		t.Fatalf("a day that isn't a date: %d, want 400", code)
 	}
 	// A minute later the new day is written, once.
-	now := time.Now()
-	w.c.Now = func() time.Time { return now.Add(61 * time.Second) }
+	skew.Store(int64(61 * time.Second))
 	w.relaySync(aws, api.RelaySyncRequest{Day: "2026-11-25", CapReached: 1})
 	w.relaySync(aws, api.RelaySyncRequest{Day: "2026-11-26", CapReached: 2})
 	if got := w.c.Store.Seq() - seq; got != 1 {
 		t.Fatalf("after a minute: %d commits, want 1", got)
 	}
 	// Past the burst the calls are refused.
-	w.c.Now = func() time.Time { return now.Add(2 * time.Hour) }
+	skew.Store(int64(2 * time.Hour))
 	refused := 0
 	for i := 0; i < 40; i++ {
 		if _, code := w.relaySync(aws, api.RelaySyncRequest{Day: "2026-11-26", CapReached: 2}); code == http.StatusTooManyRequests {

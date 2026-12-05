@@ -30,6 +30,7 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
 - Store: `relays` table (`model.Relay`), keyed by node id; relay tranche; `relay_domain`.
 - `hyperspace relay list|show <name>|set <name> --priority N [--serves t1,t2] [--endpoint udp:host:port] [--endpoint tls:host:port]|disable <name>|enable <name>` (host commands; `list` shows usage).
   `set` validates every endpoint host with `validate.RelayHost`. Relay name = node name.
+- `hyperspace relay rotate-ticket-key [--overlap 24h]`: see "Ticket key rotation" below.
 - Relay enrollment: the normal device-code enrollment with `--tranche relay`; approving it creates
   the node owned by `svc-relay` (created on demand, no credentials, can't sign in) and a disabled
   relay record until `relay set` gives it endpoints and a priority.
@@ -56,8 +57,10 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
   tranche (prints the approval link), keeps identity key + cert + pinned root/coordinator key in
   the state dir (0700/0600).
 - `relay serve --state DIR --udp :41900 --tls :443`: env `RELAY_DAILY_CAP` (e.g. `1GB`, `10GB`,
-  `0` = refuse all relaying; 1 GB = 10^9 B), `RELAY_NODE_SHARE` (part of the cap one node may use
-  per day, default `25%`), `RELAY_DAY_UTC_OFFSET` (default `+09:00`).
+  `0` = refuse all relaying; 1 GB = 10^9 B), `RELAY_NODE_SHARE` (part of the cap the nodes of one
+  owner may use together per day, default `25%`), `RELAY_DAY_UTC_OFFSET` (default `+09:00`),
+  `RELAY_REQUIRE_BIND_CHECK`, `RELAY_REFUSE_ANY_RELAY_TICKETS` (both `false` by default). A value
+  that doesn't parse, or is out of range, NaN or infinite, stops the relay at startup.
   - TLS listener: mutual TLS, server cert = relay identity, client cert required = node cert.
     First message: JSON `RelayRegister` (length-prefixed via `relayproto.AppendStream` framing
     with a JSON payload); reply `RelayRegistered{Session, Key, Expires}`. After that, the stream
@@ -80,16 +83,18 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
     `Status(NotRegistered)`, `Status(Denied)` to an authenticated frame (rate limited per node,
     never larger than the frame), `Status(BadSession)` on the TLS stream only. **Frames that fail
     authentication (unknown session, bad MAC, replayed or too old counter, malformed) get no answer.**
-  - Limits: per source address (IPv4 address or IPv6 /64) a packet budget checked before any MAC;
-    per node a share of the daily cap (`RELAY_NODE_SHARE`, reset with the cap day, in memory) and
-    an egress rate (100 Mbit/s, 2 MB burst; frames beyond it are dropped silently).
+  - Limits: per session a packet budget for frames that pass its MAC and a smaller one for frames
+    that name it and fail it; per source address (IPv4 address or IPv6 /64) a packet budget for
+    frames that name no live session or fail the MAC (see "Limits" under v0.5.11); per owner a
+    share of the daily cap (`RELAY_NODE_SHARE`, reset with the cap day, in memory); per node an
+    egress rate (100 Mbit/s, 2 MB burst; frames beyond it are dropped silently).
   - Cap: counts bytes sent in Deliver frames (whole datagram / stream frame) per day in the
     configured offset; persisted (day + counter) and fsynced at least every 10 s and on exit;
     at the cap answer LimitReached with the next day boundary; control traffic exempt.
   - Coordinator connection: `relay/sync` every 30 s (long-poll), reporting usage; applies
-    denylist (drops registrations of denylisted keys), revoked certificate serials (refuses
-    registrations with a revoked client certificate and drops live ones; cached with the config)
-    and enabled flag.
+    ticket keys (drops registrations made under a key no longer accepted), denylist (drops
+    registrations of denylisted keys), revoked certificate serials (refuses registrations with a
+    revoked client certificate and drops live ones; cached with the config) and enabled flag.
   - `relay status`: cap usage, registrations, ticket key age, coordinator reachability.
 - Deploy: AWS host `relay-aws` stack (`deploy/aws/relay.yaml`, systemd unit installed by
   `relay install`), Cafe24 box `deploy/relay-container/` (`--network host`, state volume).
@@ -163,7 +168,7 @@ Everything here is optional and negotiated: a v0.5.8 relay still serves v0.5.7 n
 - Echo: 10 a second, burst 20, per source, and 100 a second, burst 200, for the whole relay; a registered node's bound address has its own bucket. Per-source limits are a fixed hashed table that cannot fill.
 - Status: 20 a second per node, UDP and stream together. Until v0.5.7 Status answers on the stream were unlimited and uncounted.
 - A stream frame of 0 or more than 65,535 bytes is an error. A relay's `Expires` brings a node back at most once a minute.
-- The relay's certificate and its client-certificate request are sent only when the SNI is one of the certificate's DNS names. The accept loop survives transient errors. The cap day only moves forward.
+- The relay's certificate and its client-certificate request are sent only when the SNI is one of the certificate's DNS names. That name, `<name>.relay.<mesh_domain>`, is not secret and can be guessed from the relay's public name and the mesh domain: this keeps the relay out of indiscriminate scans and is not access control. The accept loop survives transient errors. The cap day only moves forward, except from a day more than one day ahead of the clock (v0.5.11).
 - TCP keep-alive is 45 s idle, 45 s interval, 4 probes on node ↔ relay and relay ↔ coordinator connections (Go's default is 15 s).
 
 ### Path selection on the node (findings P3, W6)
@@ -175,3 +180,36 @@ With traffic counters from the datapath (the daemon supplies them; without them 
 - **A relay is passed over** for a peer only after 3 rounds of 15 s in a row with frames going out through it and nothing delivered or answered. An offline peer does not move traffic to a lower-priority relay.
 - **Leaving a relay without a punch.** On a node with the userspace socket, a relayed peer's WireGuard datagrams are also sent to one direct candidate for 1 s, at 30 s, 1, 2, then 5 minute spacing while traffic flows. If the direct copy arrives first, both ends roam to the direct path with no packet lost; the duplicate is rejected by WireGuard's replay window. On a kernel-datapath node, an idle relayed peer's endpoint is parked on a direct candidate on the same schedule.
 
+
+## v0.5.11 additions
+
+As in v0.5.8, everything here works with older relays, nodes and coordinators: new fields are ignored by those that predate them.
+
+### Limits on UDP frames
+- A datagram is looked up by the session it names before anything is charged. A frame naming a live session is paid for by that session: 20,000 frames a second (burst 20,000) that pass its MAC, and 50 a second (burst 100) that fail it. Only frames that name no live session, are malformed, or fail the MAC take from the per-source budget (20,000 a second per IPv4 address or IPv6 /64). Junk sent from a forged copy of a node's address therefore no longer takes the node's own frames away.
+- While a session's MAC failures are over their pace, a frame naming it is checked only within the budget of the address it comes from: someone who knows a session id (on the path) can't make the relay compute MACs at any rate.
+- Echo from the address a registered node is bound to is paced by that binding alone (10 a second, burst 20); other Echo by the per-source, per-source Echo and whole-relay budgets as before.
+
+### Daily share per owner
+- `RELAY_NODE_SHARE` is counted per owner (the `owner=` of the node certificate), not per node: all nodes of one member share one part of the cap. The per-node egress rate is unchanged.
+- `RELAY_NODE_SHARE` and `RELAY_DAILY_CAP` refuse values that are NaN, infinite or out of range; the relay does not start with one.
+
+### Cap day and the clock
+- A persisted cap day at most one day after the clock's is believed (a clock stepped back across midnight) and counted against until the clock passes it, as before. A day further ahead came from a clock that was wrong: the counter goes on under the clock's day, with the bytes counted so far, and the relay logs it once.
+- The unit `relay install` writes starts after `time-sync.target` (and wants it).
+
+### Ticket bundles
+- A relay remembers, per WireGuard key, when the newest bundle it registered was issued (until that bundle expires) and refuses an older one. Clients register a newer bundle as soon as it allows something else, and never go back.
+- Peer sets are mutual, so a pair is relayed only if the newer of the two registered bundles lists it: when the destination registered a bundle issued after the sender's and it doesn't list the sender, the frame is answered `Status(Denied)`. A pair removed from the policy stops at a relay as soon as either side registers its new bundle, not when the other side's old one expires.
+- `RELAY_REFUSE_ANY_RELAY_TICKETS=true` refuses bundles that name no relay (the legacy `tickets` bundle). Clients since v0.5.8 register the per-relay bundle; turn this on once no older client is left. The coordinator keeps signing the legacy bundle until then; it is to be dropped, and the setting made the default, in v0.6.
+- Bundle lifetime stays the map lease (24 h): clients get new maps only at half-lease when nothing changes, so shorter bundles would need maps renewed as often.
+
+### Ticket key rotation
+- `hyperspace relay rotate-ticket-key [--overlap D]` (default and maximum: the map lease, 24 h) stores a new ticket key, which signs from then on. Every node is sent a map with tickets under it at once.
+- `RelaySyncResponse.previous_ticket_keys` lists the key before it until the overlap ends (the new key's `not_before`). A relay accepts bundles signed with the current key or a listed previous one, and drops registrations whose bundle verifies under neither as soon as it applies a configuration without that key. Relays before v0.5.11 accept the current key only.
+- `--overlap 0` is for a key that must not be trusted any more: relays drop registrations made under it at their next sync, and nodes register again with their new maps.
+
+### Relay sync on the coordinator
+- One waiting poll per relay: a newer one ends the older with 429 (Retry-After 1), as for node sync and gate polls.
+- Configurations are computed once per mesh view and set of ticket keys, not on every wake-up of every waiting poll.
+- The denylist and the revoked serials name only nodes in the tranches the relay serves (all tranches when it serves all). Revoked certificates of nodes that changed tranche, and of deleted nodes, go to every relay, since the tranche they were issued in is not recorded with them. Tombstones record the tranche; rows from before go to every relay.

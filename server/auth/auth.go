@@ -80,6 +80,7 @@ type Service struct {
 	sunset  sunsetCache
 	uses    *ratelimit.Limiter // verified key uses, per user
 	recent  recentSignIns
+	counted counterLog
 }
 
 // New returns a sign-in service.
@@ -142,6 +143,7 @@ func (s *Service) allowedAlgs() []int {
 }
 
 func (s *Service) addCeremony(c *ceremony, by Client) (string, error) {
+	c.counterSeq = s.counted.begin()
 	return s.pending.add(c, by.owners(), s.Now())
 }
 
@@ -627,52 +629,63 @@ func (s *Service) verifyAssertion(c *ceremony, resp AssertionResponse, action st
 		return cred, user, ErrTooMany
 	}
 	actor := store.Actor{UserID: user.ID, CredentialID: cred.ID, AuthClass: authClass(&cred)}
-	flag := func(seen uint32) {
-		// spec §3a: flag the credential and alert an admin; refuse the
-		// sign-in (fail closed).
-		s.Store.Update(actor, "credential.flag", func(tx *store.Tx) error {
-			cur, ok := store.Get(tx, db.Credentials, cred.ID)
-			if !ok {
-				return nil
-			}
-			cur.Flagged = fmt.Sprintf("signature counter %d did not increase past %d at %s", as.SignCount, seen, tx.Now().Format(time.RFC3339))
-			return store.Put(tx, db.Credentials, cur)
-		})
-	}
-	if as.CloneWarning {
-		flag(cred.SignCount)
-		return cred, user, ErrFlagged
-	}
 	if testHookBeforeUse != nil {
 		testHookBeforeUse()
 	}
-	raced := false
+	// The counter is judged here, in the commit, where nothing can come in
+	// between: the assertion was checked against the counter read above,
+	// and another assertion of the same key may have been recorded since
+	// (as.CloneWarning says only that this one is not past that reading).
+	// Writing a lower counter over a higher one would move it backwards,
+	// and the clone check with it.
+	var raced bool
+	var regressed uint32 // the counter this assertion did not get past
 	err = s.Store.Update(actor, action, func(tx *store.Tx) error {
 		cur, ok := store.Get(tx, db.Credentials, cred.ID)
 		if !ok || cur.Status != model.CredentialActive || cur.Flagged != "" {
 			return ErrSignInFailed
 		}
-		// The counter is compared again here, where nothing can come in
-		// between: the assertion was checked against the counter read
-		// above, and another assertion of the same key may have been
-		// recorded since. Writing this one's lower counter over it would
-		// move the counter backwards, and the clone check with it.
 		if (as.SignCount != 0 || cur.SignCount != 0) && as.SignCount <= cur.SignCount {
-			raced = true
-			return ErrSignInFailed
+			// Not past the stored counter. If it isn't past the counter
+			// stored when this ceremony's challenge was issued either, the
+			// key went backwards: spec §3a, flag the credential and alert
+			// an admin; refuse the sign-in (fail closed). Otherwise the key
+			// signed this assertion before another of its own that was
+			// recorded first (two tabs, a sign-in and an approval):
+			// refused, and no reason to call the key cloned.
+			then, known := s.counted.atBegin(cur.ID, c.counterSeq, cur.SignCount)
+			if !known || as.SignCount > then {
+				raced = true
+				return ErrSignInFailed
+			}
+			regressed = then
+			return errCounterRegressed
 		}
+		s.counted.record(cur.ID, cur.SignCount)
 		cur.SignCount, cur.LastUsedAt = as.SignCount, tx.Now()
 		cred = cur
 		return store.Put(tx, db.Credentials, cur)
 	})
-	if raced {
-		// Two assertions of one key arrived out of order. The key signed
-		// them in order, so this one is older than one already used:
-		// refused, and no reason to call the key cloned.
+	switch {
+	case raced:
 		return cred, user, ErrSignInFailed
+	case errors.Is(err, errCounterRegressed):
+		s.Store.Update(actor, "credential.flag", func(tx *store.Tx) error {
+			cur, ok := store.Get(tx, db.Credentials, cred.ID)
+			if !ok || cur.Flagged != "" {
+				return nil
+			}
+			cur.Flagged = fmt.Sprintf("signature counter %d did not increase past %d at %s", as.SignCount, regressed, tx.Now().Format(time.RFC3339))
+			return store.Put(tx, db.Credentials, cur)
+		})
+		return cred, user, ErrFlagged
 	}
 	return cred, user, err
 }
+
+// errCounterRegressed ends the commit of an assertion whose signature
+// counter went backwards; the flag is committed on its own.
+var errCounterRegressed = errors.New("signature counter went backwards")
 
 // ---- Sessions ----
 

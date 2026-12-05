@@ -268,14 +268,11 @@ func TestSignCounterNeverGoesBackwards(t *testing.T) {
 		t.Fatal(err)
 	}
 	// While this sign-in (counter 2) sits between its verification and its
-	// commit, a later assertion of the same key (counter 7) is recorded.
+	// commit, a later sign-in of the same key (counter 7) is recorded.
 	auth.SetHookBeforeUse(func() {
 		auth.SetHookBeforeUse(nil)
-		if err := e.a.Store.Update(host, "auth.login", func(tx *store.Tx) error {
-			c, _ := store.Get(tx, db.Credentials, cred.ID)
-			c.SignCount = 7
-			return store.Put(tx, db.Credentials, c)
-		}); err != nil {
+		k.Count = 6
+		if _, _, err := e.login("admin", k); err != nil {
 			t.Error(err)
 		}
 	})
@@ -290,8 +287,8 @@ func TestSignCounterNeverGoesBackwards(t *testing.T) {
 	if c.Flagged != "" {
 		t.Fatalf("two assertions arriving out of order flagged the key as cloned: %s", c.Flagged)
 	}
-	if len(e.sessions()) != 1 {
-		t.Fatalf("%d sessions: the refused sign-in made one", len(e.sessions()))
+	if len(e.sessions()) != 2 {
+		t.Fatalf("%d sessions: want the first and the later sign-in's, not the refused one's", len(e.sessions()))
 	}
 	// The key goes on working once its counter is past the recorded one,
 	// and a real regression is still caught.
@@ -392,4 +389,44 @@ func TestRecentSignIns(t *testing.T) {
 	}
 	want = append([]auth.SignIn{{Time: e.now, CredentialID: c1.ID}}, want...)[:auth.MaxRecentSignIns]
 	check(e.a, "a sign-in as the first act after a restart")
+}
+
+// Two sign-ins with one key whose assertions finish in the opposite order
+// from the one the key signed them in: the older one is refused, and the
+// key is not flagged as cloned (the stored counter had moved on after its
+// challenge was issued). A sign-in begun after that, with a counter that
+// isn't past it, is still a clone.
+func TestOutOfOrderAssertionsDontFlagKey(t *testing.T) {
+	e := setup(t)
+	k := webauthntest.New(rpID, origin, false)
+	cred, err := e.register("admin", k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idA, optsA, _ := e.a.BeginLogin("admin")
+	idB, optsB, _ := e.a.BeginLogin("admin")
+	a := assertion(k, optsA.Challenge, false) // counter 1 (tab A)
+	b := assertion(k, optsB.Challenge, false) // counter 2 (tab B)
+	if _, _, _, err := e.a.FinishLogin(idB, b); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := e.a.FinishLogin(idA, a); !errors.Is(err, auth.ErrSignInFailed) {
+		t.Fatalf("older assertion finished second: %v, want ErrSignInFailed", err)
+	}
+	if c := e.cred(cred.ID); c.Flagged != "" || c.SignCount != 2 {
+		t.Fatalf("after two sign-ins out of order: counter %d, flagged %q", c.SignCount, c.Flagged)
+	}
+	if _, _, err := e.login("admin", k); err != nil { // counter 3
+		t.Fatalf("the key's next sign-in: %v", err)
+	}
+
+	// A clone begins its sign-in after the counter reached 3, and signs 2.
+	id, opts, _ := e.a.BeginLogin("admin")
+	k.Count = 1
+	if _, _, _, err := e.a.FinishLogin(id, assertion(k, opts.Challenge, false)); !errors.Is(err, auth.ErrFlagged) {
+		t.Fatalf("counter 2 on a challenge issued after 3: %v, want ErrFlagged", err)
+	}
+	if c := e.cred(cred.ID); c.Flagged == "" {
+		t.Fatal("not flagged")
+	}
 }

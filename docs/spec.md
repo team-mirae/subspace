@@ -342,7 +342,7 @@ audit       append-only journal (not in snapshots): who, credential_id, auth_cla
 ### Key policy
 - **At least 2 registered keys per user** (primary + backup). The server warns until the second one is registered.
 - **Optional AAGUID allowlist** (e.g. only specific authenticator models), with attestation verified against vendor roots using `crypto/x509`.
-- `sign_count` regression is treated as a possible cloned key: the credential is flagged and an admin is alerted.
+- `sign_count` regression is treated as a possible cloned key: the credential is flagged and an admin is alerted. An assertion counts as a regression when its counter is not past the one stored when its challenge was issued. One that is past that but not past the counter stored since (the key signed it before another assertion that was recorded first, as with two tabs) is refused without flagging the key.
 - **Recovery:** if a user loses all keys, an admin issues a new registration link. If the last admin loses all keys, open a shell on the coordinator via AWS Instance Connect and run `hyperspace recover` (§3d). The AWS account is the final authority.
 
 ---

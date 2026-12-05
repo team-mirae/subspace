@@ -3,15 +3,19 @@
 package coord
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/netip"
 	"slices"
 	"strings"
@@ -23,16 +27,26 @@ import (
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/db"
+	"github.com/team-mirae/subspace/server/ratelimit"
 	"github.com/team-mirae/subspace/server/store"
 )
 
-// Enrollment limits. Starts are also rate limited per client address
-// (limits.go); when the table is full the oldest request is dropped.
+// Enrollment limits. Starts are also rate limited per client address and
+// network (limits.go). Requests waiting for approval are capped per client
+// address (an IPv4 address, an IPv6 /64), per network (an IPv4 /24, an
+// IPv6 /48) and in all. At a cap, the oldest waiting request of that
+// address, network or table makes room, but only once it is older than
+// enrollGrace: a request someone may be typing the code of right now is
+// never pushed out, and the new start is refused instead (ErrEnrollBusy).
+// A request being approved, or approved and not yet collected, is never
+// dropped.
 const (
-	EnrollTTL        = 10 * time.Minute
-	enrollPollEvery  = 3
-	maxPendingEnroll = 1000
-	maxPendingPerIP  = 10
+	EnrollTTL         = 10 * time.Minute
+	enrollPollEvery   = 3
+	maxPendingEnroll  = 1000
+	maxPendingPerHost = 10
+	maxPendingPerNet  = 40
+	enrollGrace       = 2 * time.Minute
 )
 
 // Errors shown to the enrolling user or node.
@@ -41,6 +55,12 @@ var (
 	ErrEnrollExpired = errors.New("enrollment request expired; run subspace up again")
 	ErrEnrollDenied  = errors.New("enrollment was denied")
 	ErrUnknownCode   = errors.New("unknown or expired code")
+	// ErrEnrollReplay: this signed request (or one of its signature's
+	// equivalent encodings) is waiting already. A device that starts over
+	// signs anew, and its new request replaces its old one.
+	ErrEnrollReplay = errors.New("this enrollment request was sent already")
+	// ErrApproving: another approval of this code is being committed.
+	ErrApproving = errors.New("this enrollment is being approved; wait a moment")
 )
 
 type enrollments struct {
@@ -52,11 +72,33 @@ type pending struct {
 	req      api.EnrollStart
 	userCode string
 	remote   string
+	// host and net are the client address keys the request counts under
+	// (the first and last of ratelimit.ClientPrefixes).
+	host, net string
+	// identity is the SHA-256 of the request's identity key, and sigR the
+	// r of its signature: one key has one request waiting, and the same r
+	// under that key is the same signature again (s and n-s both verify).
+	identity [sha256.Size]byte
+	sigR     string
 	created  time.Time
 	expires  time.Time
 	denied   bool
-	result   *api.EnrollResult
+	// approving: an approval holds this request and is committing it. It
+	// must not be dropped or expire under the approval, or the node would
+	// exist without its device ever learning its certificate.
+	approving bool
+	result    *api.EnrollResult
+	// approvedBy and node are the approval, kept until the request goes
+	// (collected stays set once the device took its result): an approval
+	// sent again is answered with the same node.
+	approvedBy string
+	node       model.Node
+	collected  bool
 }
+
+// waiting reports whether the request still waits for approval: it counts
+// against the caps and may be dropped for room.
+func (p *pending) waiting() bool { return !p.approving && p.result == nil && !p.collected }
 
 // PendingInfo is shown on the approval page.
 type PendingInfo struct {
@@ -148,16 +190,22 @@ func normalizeUserCode(s string) string {
 	return s
 }
 
-// StartEnrollment validates a node's request and returns the codes.
+// StartEnrollment validates a node's request and returns the codes. remote
+// is the client's address (host only).
 func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.EnrollStartResponse, error) {
-	if err := validate.Label(req.Name); err != nil {
+	if err := validate.NodeName(req.Name); err != nil {
 		return api.EnrollStartResponse{}, err
 	}
 	if err := checkPlatform(req); err != nil {
 		return api.EnrollStartResponse{}, err
 	}
-	if len(req.WGPublicKey) != 32 || len(req.MLKEMStatic) != model.MLKEM768PublicKeySize {
-		return api.EnrollStartResponse{}, errors.New("bad WireGuard or ML-KEM public key")
+	if len(req.WGPublicKey) != 32 {
+		return api.EnrollStartResponse{}, errors.New("bad WireGuard public key")
+	}
+	// Parsed, not only measured: a key that doesn't decode would fail
+	// every PQ exchange with this node, as late as its peers' first try.
+	if _, err := mlkem.NewEncapsulationKey768(req.MLKEMStatic); err != nil {
+		return api.EnrollStartResponse{}, errors.New("bad ML-KEM-768 public key")
 	}
 	pub, err := x509.ParsePKIXPublicKey(req.IdentityKey)
 	if err != nil {
@@ -171,6 +219,10 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	if !ecdsa.VerifyASN1(ek, h[:], req.Sig) {
 		return api.EnrollStartResponse{}, errors.New("identity key proof-of-possession failed")
 	}
+	sigR, ok := signatureR(req.Sig)
+	if !ok {
+		return api.EnrollStartResponse{}, errors.New("identity key proof-of-possession failed")
+	}
 	// The tranche is checked for its form only. Whether it exists is the
 	// approver's to learn, at approval: this call is unauthenticated, and
 	// "no tranche X" told anyone which tranche names exist (finding #85).
@@ -181,41 +233,90 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	}
 
 	now := c.Now()
+	prefixes := ratelimit.ClientPrefixes(remote)
+	p := &pending{req: req, userCode: newUserCode(), remote: remote, host: prefixes[0], net: prefixes[len(prefixes)-1],
+		identity: sha256.Sum256(req.IdentityKey), sigR: sigR, created: now, expires: now.Add(EnrollTTL)}
 	c.enroll.mu.Lock()
 	defer c.enroll.mu.Unlock()
-	fromHere := 0
-	for code, p := range c.enroll.pending {
-		if now.After(p.expires.Add(EnrollTTL)) {
-			delete(c.enroll.pending, code)
-		} else if p.remote == remote && p.result == nil {
-			fromHere++
+	e := &c.enroll
+	e.prune(now)
+	// One waiting request per identity key. The same signature again is a
+	// copy (anyone who saw the request could send it on and on, from as
+	// many addresses as they have), kept out for as long as the request it
+	// copies is held. A new signature is the device itself starting over:
+	// it replaces the device's request that waits. (One that is approved
+	// stays until it is collected or expires: its node exists.)
+	for code, o := range e.pending {
+		if o.identity != p.identity {
+			continue
+		}
+		if o.sigR == p.sigR {
+			return api.EnrollStartResponse{}, ErrEnrollReplay
+		}
+		if o.waiting() {
+			delete(e.pending, code)
 		}
 	}
-	// Full: drop the oldest request (from this address first), so a flood
-	// can't block enrollment, only push out what is oldest.
-	if fromHere >= maxPendingPerIP {
-		c.enroll.dropOldest(func(p *pending) bool { return p.remote == remote && p.result == nil })
+	old := func(o *pending) bool { return o.waiting() && now.Sub(o.created) >= enrollGrace }
+	var host, net int
+	for _, o := range e.pending {
+		if o.waiting() {
+			if o.host == p.host {
+				host++
+			}
+			if o.net == p.net {
+				net++
+			}
+		}
 	}
-	// Never drop an approved request whose device hasn't collected its
-	// result: the node exists by then and would be left orphaned. If only
-	// approved requests remain, refuse until devices collect them.
-	if len(c.enroll.pending) >= maxPendingEnroll && !c.enroll.dropOldest(func(p *pending) bool { return p.result == nil }) {
+	if host >= maxPendingPerHost && !e.dropOldest(func(o *pending) bool { return o.host == p.host && old(o) }) {
+		return api.EnrollStartResponse{}, ErrEnrollBusy
+	}
+	if net >= maxPendingPerNet && !e.dropOldest(func(o *pending) bool { return o.net == p.net && old(o) }) {
+		return api.EnrollStartResponse{}, ErrEnrollBusy
+	}
+	// Collected requests go first (they are kept only to answer an
+	// approval sent twice), then the oldest that waits.
+	if len(e.pending) >= maxPendingEnroll && !e.dropOldest(func(o *pending) bool { return o.collected }) && !e.dropOldest(old) {
 		return api.EnrollStartResponse{}, ErrEnrollBusy
 	}
 	dc := make([]byte, 32)
 	rand.Read(dc)
 	device := base64.RawURLEncoding.EncodeToString(dc)
-	p := &pending{req: req, userCode: newUserCode(), remote: remote, created: now, expires: now.Add(EnrollTTL)}
-	c.enroll.pending[device] = p
+	e.pending[device] = p
 	return api.EnrollStartResponse{
 		DeviceCode: device, UserCode: p.userCode, VerificationURL: c.Origin + api.PathDevicePage, // the user types the code (#20)
 		ExpiresAt: p.expires, Interval: enrollPollEvery, Fingerprint: c.Fingerprint(),
 	}, nil
 }
 
-// ErrEnrollBusy means the pending table holds only approved requests
-// waiting for their devices; a new request must wait.
-var ErrEnrollBusy = errors.New("too many approved enrollments waiting to be collected; try again shortly")
+// signatureR returns the r of an ASN.1 ECDSA signature: the same for every
+// encoding of one signature (r, s and r, n-s both verify), and new for each
+// signing.
+func signatureR(sig []byte) (string, bool) {
+	var rs struct{ R, S *big.Int }
+	rest, err := asn1.Unmarshal(sig, &rs)
+	if err != nil || len(rest) != 0 || rs.R == nil {
+		return "", false
+	}
+	return rs.R.Text(16), true
+}
+
+// ErrEnrollBusy means too many requests wait for approval, from the
+// client's address or network or in all, and none is old enough to make
+// room: a new request must wait.
+var ErrEnrollBusy = errors.New("too many enrollment requests are waiting for approval; try again in a minute")
+
+// prune removes requests that can't be used any more: expired a while ago
+// (an approval in progress excepted), or collected and expired. Caller
+// holds mu.
+func (e *enrollments) prune(now time.Time) {
+	for code, p := range e.pending {
+		if p.collected && now.After(p.expires) || !p.approving && now.After(p.expires.Add(EnrollTTL)) {
+			delete(e.pending, code)
+		}
+	}
+}
 
 // dropOldest removes the oldest pending request that match selects and
 // reports whether there was one. Caller holds mu.
@@ -233,10 +334,24 @@ func (e *enrollments) dropOldest(match func(*pending) bool) bool {
 	return true
 }
 
+// byUserCode finds the request waiting for approval under a user code.
+// Caller holds mu.
 func (c *Coordinator) byUserCode(code string) (*pending, bool) {
 	code = normalizeUserCode(code)
 	for _, p := range c.enroll.pending {
-		if p.userCode == code && c.Now().Before(p.expires) && !p.denied && p.result == nil {
+		if p.userCode == code && c.Now().Before(p.expires) && !p.denied && p.waiting() {
+			return p, true
+		}
+	}
+	return nil, false
+}
+
+// approvedByUserCode finds the request under a user code that user
+// approved or is approving. Caller holds mu.
+func (c *Coordinator) approvedByUserCode(code, userID string) (*pending, bool) {
+	code = normalizeUserCode(code)
+	for _, p := range c.enroll.pending {
+		if p.userCode == code && !p.waiting() && p.approvedBy == userID {
 			return p, true
 		}
 	}
@@ -274,14 +389,33 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 	}
 	c.enroll.mu.Lock()
 	p, ok := c.byUserCode(code)
-	var req api.EnrollStart
-	if ok {
-		req = p.req
-	}
-	c.enroll.mu.Unlock()
 	if !ok {
+		// The same approval again (a page sent it twice, or its answer was
+		// lost): the same node, not "a node named X already exists".
+		q, mine := c.approvedByUserCode(code, user.ID)
+		c.enroll.mu.Unlock()
+		switch {
+		case mine && q.approving:
+			return model.Node{}, ErrApproving
+		case mine:
+			return q.node, nil
+		}
 		return model.Node{}, ErrUnknownCode
 	}
+	// Held from here until the approval ends: the request can't be dropped
+	// for room, expire or be approved a second time while its node is
+	// committed, so the certificate always reaches it.
+	p.approving, p.approvedBy = true, user.ID
+	req := p.req
+	c.enroll.mu.Unlock()
+	approved := false
+	defer func() {
+		if !approved {
+			c.enroll.mu.Lock()
+			p.approving, p.approvedBy = false, ""
+			c.enroll.mu.Unlock()
+		}
+	}()
 	pub, _ := x509.ParsePKIXPublicKey(req.IdentityKey)
 
 	var node model.Node
@@ -323,6 +457,20 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 				return refused
 			}
 			return fmt.Errorf("a node named %q already exists; pick another name (subspace up --name)", req.Name)
+		}
+		// A node may not be named like a tranche: it would answer for the
+		// tranche's short and partial names in its peers' search domains.
+		// (The same answer as above: the approver learns no tranche names.)
+		if len(store.Filter(tx, db.Tranches, func(o *model.Tranche) bool { return o.Name == req.Name })) > 0 {
+			return refused
+		}
+		// Each node has keys of its own. The store holds WireGuard keys
+		// unique; ML-KEM keys are held so here. (Its answer would name the
+		// node that holds the key.)
+		if len(store.Filter(tx, db.Nodes, func(n *model.Node) bool {
+			return bytes.Equal(n.WGPublicKey, req.WGPublicKey) || bytes.Equal(n.MLKEMStatic, req.MLKEMStatic)
+		})) > 0 {
+			return errKeysInUse
 		}
 		if !t.Relay {
 			var err error
@@ -370,13 +518,18 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 		return nil
 	})
 	if err != nil {
-		return model.Node{}, err
+		return model.Node{}, c.publicErr("enrollment approval", err)
 	}
 	c.enroll.mu.Lock()
-	p.result = &result
+	p.approving, p.result, p.node = false, &result, node
+	approved = true
 	c.enroll.mu.Unlock()
 	return node, nil
 }
+
+// errKeysInUse refuses an enrollment whose keys another node holds.
+var errKeysInUse = errors.New("this enrollment can't be approved: the device's WireGuard or ML-KEM key is another node's; " +
+	"the device must make new keys (subspace logout, then subspace up)")
 
 // sameKey reports whether two parsed public keys are the same key.
 func sameKey(a, b any) bool {
@@ -390,11 +543,16 @@ func (c *Coordinator) PollEnrollment(device string) (*api.EnrollResult, error) {
 	defer c.enroll.mu.Unlock()
 	p, ok := c.enroll.pending[device]
 	switch {
-	case !ok:
+	case !ok, p.collected:
 		return nil, ErrUnknownCode
 	case p.result != nil:
-		delete(c.enroll.pending, device)
-		return p.result, nil
+		// Kept, without the result, for an approval sent again (until it
+		// expires or makes room).
+		res := p.result
+		p.result, p.collected = nil, true
+		return res, nil
+	case p.approving:
+		return nil, ErrEnrollPending // committing: the result is moments away
 	case p.denied:
 		delete(c.enroll.pending, device)
 		return nil, ErrEnrollDenied

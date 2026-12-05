@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"runtime"
 
+	"github.com/team-mirae/subspace/client/daemon"
 	"github.com/team-mirae/subspace/client/oshook"
 	"github.com/team-mirae/subspace/client/state"
 )
@@ -137,6 +138,9 @@ func cmdUninstall([]string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("uninstall needs root")
 	}
+	// What the node made the host trust goes with the service: asked of
+	// the daemon while it still runs, or from the record trust install kept.
+	cleanHostTrust(daemonRoot(daemon.DefaultSocket))
 	switch runtime.GOOS {
 	case "linux":
 		systemctl := oshook.SystemTool("systemctl")

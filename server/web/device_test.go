@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
-	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/server/auth"
 	"github.com/team-mirae/subspace/server/ca"
@@ -94,11 +93,18 @@ func newCoordHarness(t *testing.T) (*harness, *coord.Coordinator) {
 
 func startEnrollment(t *testing.T, c *coord.Coordinator, name, remote string) api.EnrollStartResponse {
 	t.Helper()
+	wg := make([]byte, 32)
+	rand.Read(wg)
+	return startEnrollmentWithKey(t, c, name, remote, wg)
+}
+
+// startEnrollmentWithKey is startEnrollment for a chosen WireGuard key.
+func startEnrollmentWithKey(t *testing.T, c *coord.Coordinator, name, remote string, wg []byte) api.EnrollStartResponse {
+	t.Helper()
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
-	req := api.EnrollStart{Name: name, Tranche: "core", OS: "linux", Arch: "arm64", WGPublicKey: make([]byte, 32),
-		MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}
-	rand.Read(req.WGPublicKey)
+	req := api.EnrollStart{Name: name, Tranche: "core", OS: "linux", Arch: "arm64", WGPublicKey: wg,
+		MLKEMStatic: testKEMKey(), IdentityKey: pkix}
 	hs := sha256.Sum256(req.SigningBytes())
 	req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, hs[:])
 	resp, err := c.StartEnrollment(req, remote)
@@ -187,5 +193,37 @@ func TestDeviceApprovalNeedsTypedCode(t *testing.T) {
 	h.client.Jar, _ = cookiejar.New(nil)
 	if r, _ := h.post("/api/device/lookup", map[string]string{"code": far.UserCode}, nil); r.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("signed-out lookup: %d", r.StatusCode)
+	}
+}
+
+// An approval the store refuses (here: a WireGuard key another node holds)
+// is answered with a generic message: what the store says names the other
+// node and the key.
+func TestDeviceApprovalHidesStoreErrors(t *testing.T) {
+	h, c := newCoordHarness(t)
+	h.signUp(webauthntest.New("127.0.0.1", h.origin, false), "")
+	wg := make([]byte, 32)
+	rand.Read(wg)
+	first := startEnrollmentWithKey(t, c, "first", "127.0.0.1", wg)
+	second := startEnrollmentWithKey(t, c, "second", "127.0.0.1", wg)
+	if r, out := h.post("/api/device/approve", map[string]string{"code": first.UserCode}, nil); r.StatusCode != 200 {
+		t.Fatalf("approve: %d %v", r.StatusCode, out)
+	}
+	r, out := h.post("/api/device/approve", map[string]string{"code": second.UserCode}, nil)
+	msg := fmt.Sprint(out)
+	if r.StatusCode != http.StatusBadRequest || !(strings.Contains(msg, "could not be approved") || strings.Contains(msg, "can't be approved")) {
+		t.Fatalf("approve with a key in use: %d %v", r.StatusCode, out)
+	}
+	var firstID string
+	c.Store.View(func(v *store.View) error {
+		for _, n := range store.List(v, db.Nodes) {
+			if n.Name == "first" {
+				firstID = n.ID
+			}
+		}
+		return nil
+	})
+	if firstID == "" || strings.Contains(msg, firstID) || strings.Contains(msg, "constraint") || strings.Contains(msg, "wg_pubkey") {
+		t.Fatalf("the answer passes on what the store said: %v", out)
 	}
 }

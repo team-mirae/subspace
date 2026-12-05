@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -185,5 +186,47 @@ func TestStalledRequestBodyIsCutOff(t *testing.T) {
 	// Requests that arrive whole are not affected.
 	if resp, out := h.post("/api/login/begin", map[string]string{"username": "admin"}, nil); resp.StatusCode != http.StatusOK {
 		t.Fatalf("an ordinary request afterwards: %d %v", resp.StatusCode, out)
+	}
+}
+
+// Anyone may ask /healthz as often as they like. While the coordinator is
+// unhealthy, that writes one error line, not one per request; recovery is
+// logged once.
+func TestHealthzLogsChangesNotRequests(t *testing.T) {
+	defer web.SetHealthWithin(50 * time.Millisecond)()
+	h := newHarness(t)
+	release, entered := make(chan struct{}), make(chan struct{})
+	finished := make(chan error, 1)
+	go func() {
+		finished <- h.a.Store.Update(store.Actor{Host: "test"}, "stuck", func(tx *store.Tx) error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	for range 10 {
+		if resp, _ := h.get("/healthz"); resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("with a stuck writer: %d", resp.StatusCode)
+		}
+	}
+	if n := strings.Count(h.logs.String(), "healthz: unhealthy"); n != 1 {
+		t.Fatalf("10 requests while unhealthy wrote %d error lines; want 1:\n%s", n, h.logs.String())
+	}
+	close(release)
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+	for try := 0; ; try++ {
+		if resp, _ := h.get("/healthz"); resp.StatusCode == http.StatusOK {
+			break
+		} else if try == 30 {
+			t.Fatalf("after the writer finished: %d", resp.StatusCode)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	h.get("/healthz")
+	if n := strings.Count(h.logs.String(), "healthz: healthy again"); n != 1 {
+		t.Fatalf("recovery logged %d times; want 1", n)
 	}
 }

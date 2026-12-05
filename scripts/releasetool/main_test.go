@@ -6,10 +6,13 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/team-mirae/subspace/core/release"
 )
 
 func sum(b []byte) string {
@@ -87,8 +90,14 @@ func TestShowListsWhatIsSigned(t *testing.T) {
 	if err := show(&out, rel); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "release v1.2.3 ") {
-		t.Errorf("the version isn't shown:\n%s", &out)
+	if !strings.Contains(out.String(), "release v1.2.3 ") || !strings.Contains(out.String(), "sequence ") {
+		t.Errorf("the version or sequence isn't shown:\n%s", &out)
+	}
+	// Every new manifest carries an expiry and a sequence.
+	mb, _ := os.ReadFile(filepath.Join(rel, "manifest.json"))
+	var m release.Manifest
+	if json.Unmarshal(mb, &m) != nil || m.Sequence == 0 || !m.Expires.After(m.Created) {
+		t.Errorf("manifest without expiry or sequence: %s", mb)
 	}
 	for plat, b := range bins {
 		var line string

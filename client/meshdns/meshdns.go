@@ -48,6 +48,7 @@ type Server struct {
 	forwarding chan struct{}
 	conns      chan struct{}
 	dropped    atomic.Uint64 // queries and connections refused for lack of a slot
+	foreign    atomic.Uint64 // outside answers refused for naming a mesh or overridden name
 	dropSaid   atomic.Int64  // when that was last logged (Unix seconds)
 
 	limits // how long resolvers get
@@ -56,6 +57,7 @@ type Server struct {
 	domain   string
 	records  map[string][]netip.Addr
 	search   []string
+	tranches map[string]bool         // tranche names the map shows (see nodeName)
 	closed   map[string]bool         // SetClosedNames
 	fallback []netip.AddrPort        // network-wide resolvers, tried first
 	own      func() []netip.AddrPort // the system's own resolvers, tried last
@@ -243,9 +245,82 @@ func (s *Server) Update(m *api.NetMap) {
 		n := strings.ToLower(r.Name)
 		recs[n] = append(recs[n], r.Addr)
 	}
+	domain := strings.ToLower(strings.TrimSuffix(m.MeshDomain, "."))
+	tranches := map[string]bool{}
+	if t := strings.ToLower(m.Self.Tranche); t != "" {
+		tranches[t] = true
+	}
+	for _, z := range m.SearchDomains {
+		if t, ok := zoneTranche(strings.ToLower(strings.TrimSuffix(z, ".")), domain); ok {
+			tranches[t] = true
+		}
+	}
+	for n := range recs {
+		if _, zone, ok := strings.Cut(n, "."); ok {
+			if t, ok := zoneTranche(zone, domain); ok {
+				tranches[t] = true
+			}
+		}
+	}
 	s.mu.Lock()
-	s.domain, s.records, s.search = strings.ToLower(m.MeshDomain), recs, m.SearchDomains
+	s.domain, s.records, s.search, s.tranches = domain, recs, m.SearchDomains, tranches
 	s.mu.Unlock()
+}
+
+// discoveryLabels are first labels that operating systems and browsers look
+// up by themselves, under each search domain, to configure the machine:
+// WPAD (the web proxy) and ISATAP (an IPv6 router). A mesh name never
+// answers them.
+var discoveryLabels = map[string]bool{"wpad": true, "isatap": true}
+
+// zoneTranche returns the tranche of a tranche zone, <tranche>.<domain>.
+func zoneTranche(zone, domain string) (string, bool) {
+	t, ok := strings.CutSuffix(zone, "."+domain)
+	if !ok || t == "" || strings.Contains(t, ".") {
+		return "", false
+	}
+	return t, true
+}
+
+// nodeName reports whether name is one service names sit under: a name in
+// the map with the shape of a node's, <node>.<tranche>.<mesh>, whose first
+// label is not itself a tranche's name. A node named after a tranche
+// ("core" in edge) would otherwise answer for every <x>.core that the
+// search domain of its own tranche turns into <x>.core.edge.<mesh>.
+// s.mu is held.
+func (s *Server) nodeName(name string) bool {
+	if _, ok := s.records[name]; !ok {
+		return false
+	}
+	node, zone, ok := strings.Cut(name, ".")
+	if !ok || s.tranches[node] {
+		return false
+	}
+	_, ok = zoneTranche(zone, s.domain)
+	return ok
+}
+
+// SearchOrder returns m's search domains in the order the system should try
+// them: this node's own tranche first, then the others as the map lists
+// them. A short name then resolves to a node of this node's own tranche
+// before one of the same name elsewhere.
+func SearchOrder(m *api.NetMap) []string {
+	own := ""
+	if m.Self.Tranche != "" {
+		own = strings.ToLower(m.Self.Tranche + "." + strings.TrimSuffix(m.MeshDomain, "."))
+	}
+	out := make([]string, 0, len(m.SearchDomains))
+	for _, sd := range m.SearchDomains {
+		if own != "" && strings.ToLower(strings.TrimSuffix(sd, ".")) == own {
+			out = append(out, sd)
+		}
+	}
+	for _, sd := range m.SearchDomains {
+		if own == "" || strings.ToLower(strings.TrimSuffix(sd, ".")) != own {
+			out = append(out, sd)
+		}
+	}
+	return out
 }
 
 // SetClosedNames sets the single-label names that are answered NXDOMAIN
@@ -431,11 +506,18 @@ func (s *Server) local(q *dns.Query) (resp []byte, ok bool) {
 		return answer
 	}
 	if inDomain(q.Name, s.domain) {
-		addrs, known := s.records[q.Name]
-		if !known {
-			// Service names (spec §0): <service>.<node>.<tranche>.<mesh> resolve
-			// to the node, for nodes this one may reach.
-			if _, parent, ok := strings.Cut(q.Name, "."); ok {
+		var addrs []netip.Addr
+		known := false
+		// Names that systems look up on their own, under every search domain,
+		// to configure themselves (a web proxy, an IPv6 transition router)
+		// are not answered from the mesh: whoever enrolled a node by that
+		// name would configure every node that can see it.
+		if first, parent, _ := strings.Cut(q.Name, "."); !discoveryLabels[first] {
+			addrs, known = s.records[q.Name]
+			// Service names (spec §0): <service>.<node>.<tranche>.<mesh>
+			// resolve to the node, for nodes this one may reach; only under a
+			// node's own name (see nodeName).
+			if !known && s.nodeName(parent) {
 				addrs, known = s.records[parent]
 			}
 		}
@@ -462,8 +544,56 @@ func (s *Server) local(q *dns.Query) (resp []byte, ok bool) {
 }
 
 // forward answers a query for an outside name: from the fallback resolvers
-// that are answering, then from the system's own.
+// that are answering, then from the system's own. An answer that names
+// anything the stub answers itself (a mesh name or an override, as the
+// owner of a record in any section or as a CNAME or DNAME target) is not
+// passed on: the client gets SERVFAIL instead. Mesh names come only from
+// the map, and a record for one from an outside resolver, passed on, could
+// be cached by the system's resolver and answer later lookups of that name.
 func (s *Server) forward(q *dns.Query, pkt []byte, tcp bool) []byte {
+	resp := s.forwarded(q, pkt, tcp)
+	if s.claimsLocal(resp) {
+		s.foreign.Add(1)
+		s.log.Debug("mesh DNS: an outside answer named a mesh or overridden name; answering SERVFAIL", "name", q.Name)
+		return q.Reply(dns.RcodeServFail, 0, nil)
+	}
+	return resp
+}
+
+// claimsLocal reports whether a resolver's answer names something the stub
+// answers itself, or can't be read well enough to tell.
+func (s *Server) claimsLocal(resp []byte) bool {
+	names, err := dns.Names(resp)
+	if err != nil {
+		return true
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, n := range names {
+		if s.ownsName(n) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownsName reports whether the stub answers name itself: it is under the
+// mesh domain, or the map overrides it or a name above it. s.mu is held.
+func (s *Server) ownsName(name string) bool {
+	if inDomain(name, s.domain) {
+		return true
+	}
+	for n := name; n != ""; {
+		if _, ok := s.records[n]; ok {
+			return true
+		}
+		_, n, _ = strings.Cut(n, ".")
+	}
+	return false
+}
+
+// forwarded is what the resolvers answered, as they answered it.
+func (s *Server) forwarded(q *dns.Query, pkt []byte, tcp bool) []byte {
 	s.mu.RLock()
 	fallback, ownSource := s.fallback, s.own
 	s.mu.RUnlock()

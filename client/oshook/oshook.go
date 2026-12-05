@@ -163,6 +163,26 @@ func InstallTrust(pem []byte) error {
 	return fmt.Errorf("don't know how to install a trusted root on %q (ID=%s ID_LIKE=%s)", d.Pretty, d.ID, d.Like)
 }
 
+// TrustPresent reports whether InstallTrust's root named commonName looks
+// installed in the OS trust store (false where that can't be told).
+func TrustPresent(commonName string) bool {
+	d := DetectDistro()
+	switch {
+	case d.ID == "macos":
+		return run("/usr/bin/security", "find-certificate", "-c", commonName, "/Library/Keychains/System.keychain") == nil
+	case d.Is("arch"):
+		out, err := output(SystemTool("trust"), "list", "--filter=ca-anchors")
+		return err == nil && strings.Contains(out, "label: "+commonName)
+	case d.Is("debian") || d.Is("ubuntu"):
+		_, err := os.Stat("/usr/local/share/ca-certificates/" + trustName + ".crt")
+		return err == nil
+	case d.Is("fedora") || d.Is("rhel") || d.Is("amzn") || d.ID == "amzn" || d.Is("centos"):
+		_, err := os.Stat("/etc/pki/ca-trust/source/anchors/" + trustName + ".pem")
+		return err == nil
+	}
+	return false
+}
+
 // RemoveTrust removes the mesh root CA from the OS trust store.
 func RemoveTrust(pem []byte, commonName string) error {
 	d := DetectDistro()

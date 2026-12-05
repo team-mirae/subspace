@@ -117,6 +117,9 @@ type Daemon struct {
 	// gate is what zeropoint was last given, and the long-poll for what
 	// comes after it (GateConfig).
 	gate gateState
+
+	// sshWin holds each local user's SSH touch-window tokens (SSHCertFor).
+	sshWin sshWindows
 }
 
 // restoreDNS undoes what an earlier daemon process left of the system's DNS
@@ -722,7 +725,7 @@ func (s *session) installDNS(m *api.NetMap) error {
 // dnsDomains returns the map's mesh and search domains, cleaned for the
 // DNS hook; search domains it had to drop are logged once per map.
 func (s *session) dnsDomains(m *api.NetMap) (string, []string) {
-	domain, search, dropped := oshook.CleanDomains(m.MeshDomain, m.SearchDomains)
+	domain, search, dropped := oshook.CleanDomains(m.MeshDomain, meshdns.SearchOrder(m))
 	if len(dropped) > 0 {
 		said := "dropped " + strings.Join(dropped, " ")
 		if said != s.dnsDropSaid {
@@ -771,7 +774,10 @@ func meshRanges(in []netip.Prefix) []netip.Prefix {
 // usableEndpoints keeps the candidates of a peer this node can send
 // WireGuard packets to (finding #30: one with a zone made the kernel refuse
 // the whole peer update). Addresses inside the mesh are no underlay
-// either: they would loop into the tunnel.
+// either: they would loop into the tunnel. Nor are the addresses that
+// stand for a peer through a relay (relaynet.IsVirtual), which a peer
+// could otherwise list to have this node send its traffic to another peer,
+// nor the IPv4 "this network" block and the broadcast address.
 func usableEndpoints(in []netip.AddrPort, mesh []netip.Prefix) []netip.AddrPort {
 	var out []netip.AddrPort
 	for _, e := range in {
@@ -780,16 +786,23 @@ func usableEndpoints(in []netip.AddrPort, mesh []netip.Prefix) []netip.AddrPort 
 			continue
 		}
 		ip = ip.Unmap()
+		e = netip.AddrPortFrom(ip, e.Port())
 		if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() || ip.IsLinkLocalUnicast() ||
+			relaynet.IsVirtual(e) || thisNetwork.Contains(ip) || ip == broadcast4 ||
 			slices.ContainsFunc(mesh, func(p netip.Prefix) bool { return p.Contains(ip) }) {
 			continue
 		}
-		if e = netip.AddrPortFrom(ip, e.Port()); !slices.Contains(out, e) {
+		if !slices.Contains(out, e) {
 			out = append(out, e)
 		}
 	}
 	return out
 }
+
+var (
+	thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
+	broadcast4  = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+)
 
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
 
@@ -1182,6 +1195,7 @@ func (d *Daemon) Logout() Status {
 	d.gate.mu.Lock()
 	d.gate.held = nil
 	d.gate.mu.Unlock()
+	d.sshWin.clear()
 	d.st.Reset()
 	d.st.Save()
 	return d.statusLocked()

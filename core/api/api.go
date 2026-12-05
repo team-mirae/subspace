@@ -49,6 +49,12 @@ const (
 	NetMapLeaseValid = 24 * time.Hour
 )
 
+// RelayPathPrefix holds the addresses clients give their relay paths, one
+// per peer ("this peer, through a relay"; docs/relay.md). No node is
+// reached at one directly: the coordinator drops them from what nodes
+// report as their endpoints, and clients don't take them as candidates.
+var RelayPathPrefix = netip.MustParsePrefix("fd73:7562:7370::/48")
+
 // EnrollStart begins device-code enrollment. The node generates its keys
 // first and proves possession of the identity key with Sig.
 type EnrollStart struct {
@@ -126,8 +132,9 @@ type SyncRequest struct {
 	ClientVersion string           `json:"client_version"`
 	// SSHHostLegacy reports that the system sshd was set up by an older
 	// `subspace ssh setup-host` that accepts the plain login principal
-	// only. While it is (and no managed sshd runs), the coordinator adds
-	// the plain login to certificates for this node.
+	// only. It is diagnostic: the coordinator neither keeps nor acts on
+	// it, and certificates always carry "<login>@<fqdn>" only (v0.5.7).
+	// A host that still reports it needs setup-host run again.
 	SSHHostLegacy bool   `json:"ssh_host_legacy,omitempty"`
 	Datapath      string `json:"datapath"`
 	OS            string `json:"os"`
@@ -422,8 +429,17 @@ type RelaySyncRequest struct {
 
 // RelaySyncResponse configures a relay.
 type RelaySyncResponse struct {
-	TicketKey []byte   `json:"ticket_key"` // Ed25519 public key tickets are signed with
-	Denylist  [][]byte `json:"denylist"`   // WireGuard keys of quarantined/disabled/suspended nodes, and of nodes deleted less than a map lease ago
+	TicketKey []byte `json:"ticket_key"` // Ed25519 public key tickets are signed with
+	// PreviousTicketKeys are ticket keys the coordinator retired but still
+	// accepts while a rotation overlaps (v0.5.11): bundles signed with one
+	// register as before. A relay drops registrations whose bundle verifies
+	// under none of TicketKey and these. Relays before v0.5.11 ignore it and
+	// accept TicketKey only.
+	PreviousTicketKeys [][]byte `json:"previous_ticket_keys,omitempty"`
+	// Denylist: WireGuard keys of quarantined/disabled/suspended nodes, and
+	// of nodes deleted less than a map lease ago, in the tranches the relay
+	// serves (since v0.5.11; every tranche before).
+	Denylist [][]byte `json:"denylist"`
 	// RevokedSerials: node certificates (hex serials) to refuse at TLS
 	// registration, as in the network map.
 	RevokedSerials []string `json:"revoked_serials,omitempty"`
@@ -501,7 +517,24 @@ type Peer struct {
 	// Ports this node may open on the peer (informational; the peer
 	// enforces).
 	Ports []model.PortRange `json:"ports,omitempty"`
+	// Caps are the wire forms this node may use with the peer (PeerCap*;
+	// v0.5.11). A client that reads them chooses forms by them and not by
+	// ClientVersion; one that finds none falls back to ClientVersion.
+	// When the deployment declares that no client before v0.5.8 is left
+	// (hyperspace serve -withhold-from-old-clients) every peer gets every
+	// form, whatever it reports; otherwise they follow what the peer itself
+	// reports, so a peer that understates them affects only its own pairs.
+	Caps []string `json:"caps,omitempty"`
 }
+
+// Peer capabilities (Peer.Caps): forms a client takes from v0.5.8 on.
+const (
+	// PeerCapPunch2 is the authenticated, time-bound punch probe. With a
+	// peer that has it, the old Punch form is neither sent nor answered.
+	PeerCapPunch2 = "punch2"
+	// PeerCapPQLargeFragments is the two-fragment PQ message form.
+	PeerCapPQLargeFragments = "pq-large-fragments"
+)
 
 // InboundRule admits new connections from Sources to Ports.
 type InboundRule struct {
@@ -594,6 +627,11 @@ type SSHCertRequest struct {
 	Principal string `json:"principal"`  // login name
 	PublicKey string `json:"public_key"` // authorized_keys line of the ephemeral key
 	Approval  string `json:"approval,omitempty"`
+	// WindowToken is the token an earlier touched certificate for this
+	// same login returned (SSHCertResponse.WindowToken): with it, the
+	// coordinator issues without a new touch until ten minutes after that
+	// touch. Without it (older clients) every certificate needs a touch.
+	WindowToken string `json:"window_token,omitempty"`
 }
 
 // SSHCertResponse returns the certificate, or a touch URL (HTTP 428).
@@ -606,6 +644,11 @@ type SSHCertResponse struct {
 	ValidBefore time.Time `json:"valid_before,omitzero"`
 	ApproveURL  string    `json:"approve_url,omitempty"`
 	Approval    string    `json:"approval,omitempty"`
+	// WindowToken comes with a certificate a touch approved: presented
+	// again in SSHCertRequest.WindowToken, it covers the same login without
+	// a touch until ten minutes after the touch. Whoever holds it can use
+	// that window, so it stays with the caller that asked.
+	WindowToken string `json:"window_token,omitempty"`
 }
 
 // SSHHostRequest asks for a host certificate for the caller's sshd key.
@@ -689,6 +732,12 @@ type GateConfig struct {
 	// RevokedSerials are certificate serials (hex) upstreams must not
 	// present, as in the network map.
 	RevokedSerials []string `json:"revoked_serials,omitempty"`
+	// CallbackOrigin is the origin the coordinator's sign-in page posts
+	// assertions from (v0.5.11): its page sends that origin in the Origin
+	// header, and a gate refuses a sign-in callback from any other. Empty
+	// from older coordinators, whose page sends "Origin: null"; a gate then
+	// accepts null, no Origin, or the origin of SignInURL.
+	CallbackOrigin string `json:"callback_origin,omitempty"`
 }
 
 // RevokedSet indexes revoked serials (hex, as the coordinator lists them).

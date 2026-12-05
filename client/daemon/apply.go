@@ -104,6 +104,33 @@ func peerSince(version, since string) bool {
 	return release.Compare(version, since) >= 0
 }
 
+// capsAware reports whether the map's coordinator states each peer's wire
+// forms (api.Peer.Caps, v0.5.11): any peer carrying one means it does, and
+// then a peer with none gets the old forms.
+func capsAware(m *api.NetMap) bool {
+	for i := range m.Peers {
+		if len(m.Peers[i].Caps) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// peerHas reports whether this node may use the v0.5.8 form cap with p:
+// by the coordinator's Caps when the map carries them (aware), otherwise
+// by the version the map has for the peer.
+func peerHas(p *api.Peer, aware bool, cap string) bool {
+	if aware {
+		for _, c := range p.Caps {
+			if c == cap {
+				return true
+			}
+		}
+		return false
+	}
+	return peerSince(p.ClientVersion, "v0.5.8")
+}
+
 // pqEndpoints is where the PQ exchange may reach a peer: the addresses of
 // its WireGuard candidates at its PQ port, and then the path through a
 // relay (the peer's virtual address). The manager is told which addresses
@@ -281,7 +308,29 @@ func (s *session) applyLocked(m *api.NetMap) {
 	// peer used to get a packet every 25 seconds (findings W3).
 	natted := s.natted()
 	opens := opensHere(m)
+	// A mesh address belongs to one node. If the map gives one to two
+	// peers, or to a peer and this node, neither peer gets it: packets from
+	// it couldn't be told apart, and the datapaths would disagree on where
+	// packets to it go (the kernel's last peer, the userspace device's
+	// first).
+	holders := map[netip.Addr]int{}
+	for _, a := range []netip.Addr{m.Self.MeshIP4, m.Self.MeshIP6} {
+		if a.IsValid() {
+			holders[a] = 2
+		}
+	}
 	if open {
+		for i := range m.Peers {
+			for _, a := range []netip.Addr{m.Peers[i].MeshIP4, m.Peers[i].MeshIP6} {
+				if a.IsValid() {
+					holders[a]++
+				}
+			}
+		}
+	}
+	var shared []string // peers left out for an address another node holds
+	if open {
+		aware := capsAware(m)
 		for i := range m.Peers {
 			p := &m.Peers[i]
 			var pk wireguard.PublicKey
@@ -299,6 +348,10 @@ func (s *session) applyLocked(m *api.NetMap) {
 			}
 			if len(allowed) == 0 {
 				continue // a peer with no address in the mesh is no peer
+			}
+			if i := slices.IndexFunc(allowed, func(a netip.Prefix) bool { return holders[a.Addr()] > 1 }); i >= 0 {
+				shared = append(shared, "peer "+p.NodeID+"'s address "+allowed[i].Addr().String())
+				continue
 			}
 			keep[pk] = true
 			byKey[pk] = p.NodeID
@@ -333,8 +386,7 @@ func (s *session) applyLocked(m *api.NetMap) {
 			// carry it; no version, so it is spoken to in the old forms.
 			eps := usableEndpoints(p.Endpoints, ranges)
 			cands[key] = eps
-			newer := peerSince(p.ClientVersion, "v0.5.8")
-			info[key] = relaynet.PeerInfo{Punch2: newer}
+			info[key] = relaynet.PeerInfo{Punch2: peerHas(p, aware, api.PeerCapPunch2)}
 			if p.Tranche != "" {
 				tranches[key] = p.Tranche
 			}
@@ -344,7 +396,7 @@ func (s *session) applyLocked(m *api.NetMap) {
 			}
 			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), AllowedIPs: allowed, Keepalive: keepalive})
 			// The larger PQ fragments only to a peer known to take them.
-			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, LargeFragments: newer,
+			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, LargeFragments: peerHas(p, aware, api.PeerCapPQLargeFragments),
 				Endpoints: pqEndpoints(eps, p.PQPort, s.paths.Virtual(key, relaynet.VirtualPQPort))})
 		}
 	}
@@ -411,15 +463,25 @@ func (s *session) applyLocked(m *api.NetMap) {
 		s.pq.Renew(pk)
 	}
 	s.mapErr = ""
+	// Said once per set, and shown in status: a coordinator that sends such
+	// a map is broken, or not the coordinator.
+	said := strings.Join(outside, ", ") + "|" + strings.Join(shared, ", ")
 	if len(outside) > 0 {
-		// Said once per set, and shown in status: a coordinator that sends
-		// such a map is broken, or not the coordinator.
-		if said := strings.Join(outside, ", "); said != s.outsideSaid {
-			s.d.log.Error("the network map names addresses outside the mesh's private ranges; they are ignored", "ranges", ranges, "addresses", said)
-			s.outsideSaid = said
+		if said != s.outsideSaid {
+			s.d.log.Error("the network map names addresses outside the mesh's private ranges; they are ignored", "ranges", ranges, "addresses", strings.Join(outside, ", "))
 		}
 		s.mapErr = "the network map names addresses outside the mesh's private ranges, which are ignored: " + strings.Join(outside, ", ")
 	}
+	if len(shared) > 0 {
+		if said != s.outsideSaid {
+			s.d.log.Error("the network map gives one mesh address to more than one node; the peers holding it are left out", "peers", strings.Join(shared, ", "))
+		}
+		if s.mapErr != "" {
+			s.mapErr += "; "
+		}
+		s.mapErr += "the network map gives one mesh address to more than one node; left out: " + strings.Join(shared, ", ")
+	}
+	s.outsideSaid = said
 	// The names the mesh's search domains made resolvable are remembered
 	// from the last map that was live. Failed closed (the lease over, the
 	// node quarantined or rejected) they are answered NXDOMAIN by the stub

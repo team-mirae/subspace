@@ -166,7 +166,7 @@ func TestPlantedCookiesDontShadow(t *testing.T) {
 	form := url.Values{"assertion": {tok}, "state": {"real-state"}, "return": {"/"}}
 	r := httptest.NewRequest("POST", "https://"+host+callbackPath, strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	r.Header.Set("Cookie", "__Host-zp_state=planted; __Host-zp_state=real-state")
+	r.Header.Set("Cookie", "__Host-zp_state=planted; __Host-zp_state="+w.g.stateCookieValue(host, "real-state"))
 	r.RemoteAddr = "203.0.113.7:1"
 	rec := httptest.NewRecorder()
 	w.g.ServeHTTP(rec, r)
@@ -180,7 +180,7 @@ func TestPlantedCookiesDontShadow(t *testing.T) {
 	form = url.Values{"assertion": {tok2}, "state": {"planted"}, "return": {"/"}}
 	r = httptest.NewRequest("POST", "https://"+host+callbackPath, strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	r.Header.Set("Cookie", "__Host-zp_state=planted; __Host-zp_state=real-state")
+	r.Header.Set("Cookie", "__Host-zp_state=planted; __Host-zp_state="+w.g.stateCookieValue(host, "real-state"))
 	r.RemoteAddr = "203.0.113.7:1"
 	rec = httptest.NewRecorder()
 	w.g.ServeHTTP(rec, r)
@@ -200,7 +200,7 @@ func TestSessionCreatedIsLogged(t *testing.T) {
 		form := url.Values{"assertion": {tok}, "state": {"state-secret"}, "return": {"/"}}
 		r := httptest.NewRequest("POST", "https://"+host+callbackPath, strings.NewReader(form.Encode()))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		r.AddCookie(&http.Cookie{Name: stateCookie, Value: "state-secret"})
+		r.AddCookie(&http.Cookie{Name: stateCookie, Value: w.g.stateCookieValue(host, "state-secret")})
 		r.RemoteAddr = "[2001:db8::7]:4711"
 		rec := httptest.NewRecorder()
 		w.g.ServeHTTP(rec, r)

@@ -482,6 +482,17 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad host", http.StatusBadRequest)
 		return
 	}
+	// The request is for the name the connection was opened for: one route's
+	// certificate doesn't carry requests for another (domain fronting past
+	// whatever filters or logs by server name). A browser that reused a
+	// connection across names (a wildcard certificate) retries on a new one
+	// when told so. (A connection without a server name gets no route's
+	// certificate where they come from ACME; with a static certificate it
+	// is served by Host alone, as before.)
+	if r.TLS != nil && r.TLS.ServerName != "" && !strings.EqualFold(strings.TrimSuffix(r.TLS.ServerName, "."), strings.TrimSuffix(host, ".")) {
+		http.Error(w, "misdirected request", http.StatusMisdirectedRequest)
+		return
+	}
 	g.mu.RLock()
 	cfg := g.cfg
 	rt := g.routes[host]

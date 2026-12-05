@@ -7,6 +7,7 @@
 package dns
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"net/netip"
@@ -15,10 +16,12 @@ import (
 
 // Record types and classes.
 const (
-	TypeA    = 1
-	TypeNS   = 2
-	TypeAAAA = 28
-	ClassIN  = 1
+	TypeA     = 1
+	TypeNS    = 2
+	TypeCNAME = 5
+	TypeAAAA  = 28
+	TypeDNAME = 39
+	ClassIN   = 1
 )
 
 // Response codes.
@@ -62,6 +65,10 @@ func ParseQuery(b []byte) (*Query, error) {
 	return q, nil
 }
 
+// readName reads a name at off and returns it in lower case, labels joined
+// with dots, and the offset after it. A label that contains a dot is
+// refused: joined, it would read as two labels, and the name would be
+// classified and answered as another one than the one asked.
 func readName(b []byte, off, depth int) (string, int, error) {
 	if depth > 8 {
 		return "", 0, errMalformed
@@ -102,7 +109,11 @@ func readName(b []byte, off, depth int) (string, int, error) {
 		if total > 255 {
 			return "", 0, errMalformed
 		}
-		labels = append(labels, string(b[off+1:off+1+l]))
+		label := b[off+1 : off+1+l]
+		if bytes.IndexByte(label, '.') >= 0 {
+			return "", 0, errMalformed
+		}
+		labels = append(labels, string(label))
 		off += 1 + l
 	}
 }
@@ -212,4 +223,48 @@ func ParseAnswers(b []byte) (int, []netip.Addr, error) {
 		off = o + 10 + l
 	}
 	return rcode, out, nil
+}
+
+// Names returns the names a response speaks of: the owner name of every
+// record in its answer, authority and additional sections, and the target
+// of every CNAME and DNAME among them. A forwarder checks them before it
+// passes an outside resolver's answer on, so that records for names it
+// answers itself never reach a client (or a cache in between).
+func Names(b []byte) ([]string, error) {
+	if len(b) < 12 || binary.BigEndian.Uint16(b[2:4])&0x8000 == 0 {
+		return nil, errMalformed
+	}
+	qd := int(binary.BigEndian.Uint16(b[4:6]))
+	rrs := int(binary.BigEndian.Uint16(b[6:8])) + int(binary.BigEndian.Uint16(b[8:10])) + int(binary.BigEndian.Uint16(b[10:12]))
+	off := 12
+	for i := 0; i < qd; i++ {
+		_, o, err := readName(b, off, 0)
+		if err != nil || o+4 > len(b) {
+			return nil, errMalformed
+		}
+		off = o + 4
+	}
+	var out []string
+	for i := 0; i < rrs; i++ {
+		name, o, err := readName(b, off, 0)
+		if err != nil || o+10 > len(b) {
+			return nil, errMalformed
+		}
+		typ := binary.BigEndian.Uint16(b[o : o+2])
+		l := int(binary.BigEndian.Uint16(b[o+8 : o+10]))
+		end := o + 10 + l
+		if end > len(b) {
+			return nil, errMalformed
+		}
+		out = append(out, name)
+		if typ == TypeCNAME || typ == TypeDNAME {
+			target, to, err := readName(b[:end], o+10, 0)
+			if err != nil || to != end {
+				return nil, errMalformed
+			}
+			out = append(out, target)
+		}
+		off = end
+	}
+	return out, nil
 }

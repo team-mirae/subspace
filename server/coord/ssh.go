@@ -5,6 +5,7 @@ package coord
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -32,13 +33,15 @@ const (
 	SSHHostCertLifetime = 30 * 24 * time.Hour
 	sshTouchTTL         = 3 * time.Minute
 	// A touch also covers the same login again (same source node, target
-	// and principal) for sshTouchWindow after the last certificate issued
-	// on it, and never longer than sshTouchWindowMax after the touch: a
-	// node taken over after one touch can't keep the window open forever.
-	sshTouchWindow    = 10 * time.Minute
-	sshTouchWindowMax = time.Hour
-	// maxSSHTouchesPerNode bounds a node's pending touch approvals.
+	// and principal) for sshTouchWindow after the touch, for the one
+	// caller that holds the window token the touched issuance returned. It
+	// does not slide: the window ends sshTouchWindow after the touch
+	// however often it is used.
+	sshTouchWindow = 10 * time.Minute
+	// maxSSHTouchesPerNode bounds a node's pending touch approvals, and
+	// maxSSHWindowsPerNode its open touch windows.
 	maxSSHTouchesPerNode = 16
+	maxSSHWindowsPerNode = 16
 )
 
 // Wire types live in core/api.
@@ -54,78 +57,117 @@ type sshTouch struct {
 	expires                            time.Time
 	approved                           bool
 	approvedBy                         store.Actor
+	approvedAt                         time.Time
 }
 
 type sshTouches struct {
 	mu sync.Mutex
 	m  map[string]*sshTouch
-	// window holds the logins a touch still covers, by sshWindowKey.
-	window map[string]*sshTouchWindowEntry
+	// window holds the logins a touch still covers, by the hash of the
+	// window token handed out with the touched certificate.
+	window map[[32]byte]*sshTouchWindowEntry
 }
 
-// sshTouchWindowEntry is a login covered by an earlier touch (it lives in
-// memory only: a restart ends every window).
+// sshTouchWindowEntry is a login covered by an earlier touch, for the
+// holder of its token (it lives in memory only: a restart ends every
+// window).
 type sshTouchWindowEntry struct {
-	approvedBy   store.Actor
-	until, limit time.Time
+	srcNode, dstNode, principal string
+	approvedBy                  store.Actor
+	until                       time.Time
 }
 
-func sshWindowKey(src, dst, principal string) string { return src + "\x00" + dst + "\x00" + principal }
+func windowTokenHash(tok string) [32]byte { return sha256.Sum256([]byte(tok)) }
 
-// touchWindow reports whether a touch still covers this login, and if so
-// extends the window and returns who approved it. The approving key must
-// still be an active, unflagged key of the source node's owner.
-func (c *Coordinator) touchWindow(src *model.Node, dst *model.Node, principal string) (store.Actor, bool) {
+// approverUsable reports whether a touch by approver may still issue a
+// certificate for a login from a node owned by ownerID: the key must be an
+// active, unflagged key of that owner, the owner an active user, and a
+// classical key must still be allowed (spec §3b: classical sign-ins end at
+// the cutoff, and so does what a classical touch approved).
+func (c *Coordinator) approverUsable(approver store.Actor, ownerID string, now time.Time) bool {
+	if approver.UserID != ownerID || approver.CredentialID == "" {
+		return false
+	}
+	usable := false
+	c.Store.View(func(v *store.View) error {
+		cred, ok := store.Get(v, db.Credentials, approver.CredentialID)
+		user, uok := store.Get(v, db.Users, ownerID)
+		usable = ok && cred.UserID == ownerID && cred.Status == model.CredentialActive && cred.Flagged == "" &&
+			(cred.PQ() || c.classicalAllowed(now)) &&
+			uok && user.Status == model.UserActive
+		return nil
+	})
+	return usable
+}
+
+func (c *Coordinator) classicalAllowed(now time.Time) bool {
+	return c.Auth == nil || c.Auth.Env == nil || c.Auth.Env.ClassicalAllowed(now)
+}
+
+// touchWindow reports whether the window token tok covers this login, and
+// if so returns who approved it. A window covers only the login it was
+// opened for, and only for the caller that holds its token.
+func (c *Coordinator) touchWindow(tok string, src *model.Node, dst *model.Node, principal string) (store.Actor, bool) {
+	if tok == "" {
+		return store.Actor{}, false // older clients: a touch every time
+	}
 	now := c.Now()
-	key := sshWindowKey(src.ID, dst.ID, principal)
+	key := windowTokenHash(tok)
 	c.ssh.mu.Lock()
 	w, ok := c.ssh.window[key]
-	if ok && (!now.Before(w.until) || !now.Before(w.limit)) {
+	if ok && !now.Before(w.until) {
 		delete(c.ssh.window, key)
 		ok = false
 	}
 	c.ssh.mu.Unlock()
-	if !ok || w.approvedBy.UserID != src.OwnerUserID || w.approvedBy.CredentialID == "" {
+	if !ok || w.srcNode != src.ID || w.dstNode != dst.ID || w.principal != principal {
 		return store.Actor{}, false
 	}
-	usable := false
-	c.Store.View(func(v *store.View) error {
-		cred, ok := store.Get(v, db.Credentials, w.approvedBy.CredentialID)
-		user, uok := store.Get(v, db.Users, src.OwnerUserID)
-		usable = ok && cred.UserID == src.OwnerUserID && cred.Status == model.CredentialActive && cred.Flagged == "" &&
-			uok && user.Status == model.UserActive
-		return nil
-	})
+	usable := c.approverUsable(w.approvedBy, src.OwnerUserID, now)
 	c.ssh.mu.Lock()
 	defer c.ssh.mu.Unlock()
 	if cur, ok := c.ssh.window[key]; !ok || cur != w {
-		return store.Actor{}, false // ended or replaced meanwhile
+		return store.Actor{}, false // ended meanwhile
 	}
 	if !usable {
 		delete(c.ssh.window, key)
 		return store.Actor{}, false
 	}
-	w.until = now.Add(sshTouchWindow)
-	if w.until.After(w.limit) {
-		w.until = w.limit
-	}
 	return w.approvedBy, true
 }
 
-// openTouchWindow starts the window for a login just approved by a touch.
-// Called with c.ssh.mu held.
-func (c *Coordinator) openTouchWindowLocked(t *sshTouch) {
+// openTouchWindowLocked starts the window for a login just approved by a
+// touch and returns its token. Called with c.ssh.mu held.
+func (c *Coordinator) openTouchWindowLocked(t *sshTouch) string {
 	now := c.Now()
 	if c.ssh.window == nil {
-		c.ssh.window = map[string]*sshTouchWindowEntry{}
+		c.ssh.window = map[[32]byte]*sshTouchWindowEntry{}
 	}
+	var mine int
+	var oldest [32]byte
 	for k, w := range c.ssh.window {
-		if !now.Before(w.until) || !now.Before(w.limit) {
+		if !now.Before(w.until) {
 			delete(c.ssh.window, k)
+		} else if w.srcNode == t.srcNode {
+			if mine == 0 || w.until.Before(c.ssh.window[oldest].until) {
+				oldest = k
+			}
+			mine++
 		}
 	}
-	c.ssh.window[sshWindowKey(t.srcNode, t.dstNode, t.principal)] = &sshTouchWindowEntry{
-		approvedBy: t.approvedBy, until: now.Add(sshTouchWindow), limit: now.Add(sshTouchWindowMax)}
+	if mine >= maxSSHWindowsPerNode {
+		delete(c.ssh.window, oldest)
+	}
+	start := t.approvedAt
+	if start.IsZero() || start.After(now) {
+		start = now
+	}
+	b := make([]byte, 32)
+	rand.Read(b)
+	tok := base64.RawURLEncoding.EncodeToString(b)
+	c.ssh.window[windowTokenHash(tok)] = &sshTouchWindowEntry{srcNode: t.srcNode, dstNode: t.dstNode, principal: t.principal,
+		approvedBy: t.approvedBy, until: start.Add(sshTouchWindow)}
+	return tok
 }
 
 func randID() string {
@@ -211,9 +253,10 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var approver store.Actor
+	var windowToken string
 	windowed := false
 	if touch && req.Approval == "" {
-		approver, windowed = c.touchWindow(&src, &dst, req.Principal)
+		approver, windowed = c.touchWindow(req.WindowToken, &src, &dst, req.Principal)
 	}
 	if touch && !windowed {
 		c.ssh.mu.Lock()
@@ -224,8 +267,16 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		valid := ok && t.srcNode == src.ID && t.dstNode == dst.ID && t.principal == req.Principal && c.Now().Before(t.expires)
 		if valid && t.approved {
 			delete(c.ssh.m, req.Approval)
+			c.ssh.mu.Unlock()
+			// The key that approved it may have been removed or flagged, or
+			// passed the classical cutoff, since the touch.
+			if !c.approverUsable(t.approvedBy, src.OwnerUserID, c.Now()) {
+				apiErr(w, http.StatusForbidden, errors.New("the key that approved this login may no longer approve it; ask again"))
+				return
+			}
 			approver = t.approvedBy
-			c.openTouchWindowLocked(t)
+			c.ssh.mu.Lock()
+			windowToken = c.openTouchWindowLocked(t)
 			c.ssh.mu.Unlock()
 		} else {
 			id := req.Approval
@@ -274,7 +325,7 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 	}
 	cert := &sshcert.Certificate{
 		Key: pub, Serial: randSerial(), Type: sshcert.UserCert,
-		KeyID:           fmt.Sprintf("user=%s node=%s tranche=%s target=%s req=%s", owner.Username, src.Name, dstT.Name, dst.Name, reqID),
+		KeyID:           sshUserKeyID(owner.Username, src.Name, dstT.Name, dst.Name, reqID, touch, windowed, approver.CredentialID),
 		ValidPrincipals: certPrincipals,
 		ValidAfter:      uint64(now.Add(-time.Minute).Unix()),
 		ValidBefore:     uint64(now.Add(SSHUserCertLifetime).Unix()),
@@ -293,14 +344,17 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 	hostCA, _ := c.CA.SSHCA("host", dst.TrancheID)
 	zone := dstT.Name + "." + c.Deploy.MeshDomain
 	kh, _ := sshcert.KnownHostsCALine("*."+zone+","+dst.MeshIP4.String(), hostCA.Public().(ed25519.PublicKey))
+	// The record's actor is whoever asked for this certificate: the
+	// approver for a touched one, the node for one that a touch window
+	// covered (its key ID and touch_window name the touch it rode on).
 	actor := nodeActor(an)
-	if touch {
+	if touch && !windowed {
 		actor = approver
 	}
 	c.recordSSH(actor, "ssh.cert", db.SSHLogRow{ID: reqID, Kind: "user", NodeID: src.ID, TargetID: dst.ID,
 		Principals: certPrincipals, KeyID: cert.KeyID, Touch: touch, TouchWindow: windowed, Issued: now, Expires: now.Add(SSHUserCertLifetime)},
 		func(tx *store.Tx) error {
-			if touch && approver.CredentialID != "" {
+			if touch && !windowed && approver.CredentialID != "" {
 				if n, ok := store.Get(tx, db.Nodes, src.ID); ok {
 					n.LastCredentialID, n.LastCredentialAt = approver.CredentialID, tx.Now()
 					return store.Put(tx, db.Nodes, n)
@@ -309,11 +363,26 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 			return nil
 		})
 	resp := SSHCertResponse{Certificate: strings.TrimSpace(string(line)), KnownHosts: kh,
-		FQDN: fqdn, Address: dst.MeshIP4.String(), ValidBefore: now.Add(SSHUserCertLifetime)}
+		FQDN: fqdn, Address: dst.MeshIP4.String(), ValidBefore: now.Add(SSHUserCertLifetime), WindowToken: windowToken}
 	if haveState {
 		resp.Port = ds.SSHPort
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// sshUserKeyID is a user certificate's key ID: who logs in, from which node,
+// to which, the request, and for a touch login the credential whose touch
+// approved it (with window=1 when a touch window covered it). Hosts log the
+// key ID with every login.
+func sshUserKeyID(user, src, tranche, dst, reqID string, touch, windowed bool, cred string) string {
+	id := fmt.Sprintf("user=%s node=%s tranche=%s target=%s req=%s", user, src, tranche, dst, reqID)
+	if touch && cred != "" {
+		id += " cred=" + cred
+		if windowed {
+			id += " window=1"
+		}
+	}
+	return id
 }
 
 // recordSSH writes the record of an SSH certificate that has just been
@@ -505,5 +574,6 @@ func (c *Coordinator) ApproveSSH(sess model.Session, user model.User, id, ceremo
 	}
 	t.approved = true
 	t.approvedBy = approver
+	t.approvedAt = c.Now()
 	return nil
 }

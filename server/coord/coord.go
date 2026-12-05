@@ -62,6 +62,10 @@ type Coordinator struct {
 	// was last sent is sent that map again, after one resend at once
 	// (DefaultResendEvery; 0: every time it asks).
 	ResendEvery time.Duration
+	// ChangeDebounce is how long a change of a node's live state may wait
+	// before it wakes the waiting syncs, so the changes made in that time
+	// wake them once (DefaultChangeDebounce; 0: at once).
+	ChangeDebounce time.Duration
 
 	enroll  enrollments
 	ssh     sshTouches
@@ -83,6 +87,8 @@ type Coordinator struct {
 	dynVersion uint64                // counts changes to what maps carry; part of the map version
 	dynGen     uint64                // counts every change to what dyn holds for maps (the view cache's key)
 	dynChanged chan struct{}
+	// dynNotifyPending: a debounced wake (ChangeDebounce) is scheduled.
+	dynNotifyPending bool
 	// expired is closed (and replaced) when an expiry instant passes
 	// (RunExpiries): what waits for configurations that carry no live
 	// state, the gates' and the relays', wakes on it and not on every
@@ -111,6 +117,10 @@ type Coordinator struct {
 	// so nothing may call the store while holding it.
 	relayMu sync.Mutex
 	relays  map[string]*relayState // relay node id -> live state
+	// relayPolls holds each relay's one waiting configuration poll, and
+	// relayCfgs the configurations computed from the current view (relay.go).
+	relayPolls syncSlots
+	relayCfgs  relayConfigs
 }
 
 // nodeState is what a node reports on each sync; kept in memory, not in the
@@ -128,9 +138,6 @@ type nodeState struct {
 	LastSeen time.Time
 	Version  string
 	Datapath string
-	// SSHHostLegacy: the system sshd still expects plain login principals
-	// (api.SyncRequest.SSHHostLegacy).
-	SSHHostLegacy bool
 	// Instance is the token of the node's current daemon session
 	// (api.SyncRequest.Instance): a new one means the node started over.
 	Instance string
@@ -144,16 +151,32 @@ type nodeState struct {
 // come from: what a relay's echo says is not authenticated, so a relay (or
 // whoever answers in its place) could otherwise name any host as the
 // node's mapping and have the node's peers send their handshakes there
-// (finding #36).
+// (finding #36). An IPv6 mapping must be in the /64 of the address the
+// syncs come from or of an address the node reports as its own: the node
+// could otherwise name any IPv6 host and port as its mapping.
 func (s *nodeState) mappedCandidates() []netip.AddrPort {
 	if s.NAT != "endpoint-independent" {
 		return nil
 	}
+	same64 := func(a, b netip.Addr) bool {
+		b = b.Unmap()
+		if !b.Is6() {
+			return false
+		}
+		p, _ := b.Prefix(64)
+		return p.Contains(a)
+	}
 	var out []netip.AddrPort
 	for _, m := range s.Mapped {
-		if a := m.Addr().Unmap(); a.Is6() || s.Public.IsValid() && a == s.Public.Unmap() {
-			out = append(out, m)
+		a := m.Addr().Unmap()
+		switch {
+		case a.Is4() && s.Public.IsValid() && a == s.Public.Unmap():
+		case a.Is6() && (s.Public.IsValid() && same64(a, s.Public) ||
+			slices.ContainsFunc(s.Endpoints, func(e netip.AddrPort) bool { return same64(a, e.Addr()) })):
+		default:
+			continue
 		}
+		out = append(out, m)
 	}
 	return out
 }
@@ -166,10 +189,14 @@ const DefaultStartHold = 5 * time.Second
 // DefaultResendEvery is Coordinator.ResendEvery's default.
 const DefaultResendEvery = time.Minute
 
+// DefaultChangeDebounce is Coordinator.ChangeDebounce's default: short
+// against the map pacing (limitSyncMap), long enough to gather a burst.
+const DefaultChangeDebounce = 500 * time.Millisecond
+
 // New builds a coordinator. The authority must already be unsealed.
 func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, d validate.Deployment, origin string, log *slog.Logger) *Coordinator {
 	return &Coordinator{Store: s, Auth: a, CA: authority, KEK: kek, Deploy: d, Origin: origin, Log: log, Now: time.Now, LongPoll: api.DefaultLongPoll,
-		StartHold: DefaultStartHold, ResendEvery: DefaultResendEvery, started: time.Now(),
+		StartHold: DefaultStartHold, ResendEvery: DefaultResendEvery, ChangeDebounce: DefaultChangeDebounce, started: time.Now(),
 		dyn: map[string]*nodeState{}, dynChanged: make(chan struct{}), enroll: enrollments{pending: map[string]*pending{}},
 		reports: map[string]savedReport{}, expired: make(chan struct{}),
 		// Map versions are store seq + dynVersion, and dynVersion lives in
@@ -502,16 +529,30 @@ func (s *nodeState) sameForMaps(o *nodeState) bool {
 
 // updateState records what a node reports about itself. A change to what
 // maps carry bumps the live-state version, which re-sends every node's
-// map, so a node gets only so many (limitSyncChange): past that the change
-// waits for the node's next sync. quiet (a node that is in nobody's map:
-// quarantined, suspended owner) records the state without a bump.
-func (c *Coordinator) updateState(nodeID string, st nodeState, quiet bool) {
+// map, so a node gets only so many (limitSyncChange), and all nodes of one
+// owner only so many together (limitSyncOwner): past that the change waits
+// for the node's next sync. A new session token or client version, which
+// has each peer that may open connections to the node start a new key
+// exchange with it, is limited further (limitSyncIdentity): past that the
+// old ones stay in maps, and the rest of the change goes through. quiet (a
+// node that is in nobody's map: quarantined, suspended owner) records the
+// state without a bump.
+func (c *Coordinator) updateState(nodeID, ownerID string, st nodeState, quiet bool) {
 	c.dynMu.Lock()
 	defer c.dynMu.Unlock()
 	old := c.dyn[nodeID]
+	if !quiet && old != nil && (st.Instance != old.Instance || st.Version != old.Version) {
+		if ok, _ := c.take(limitSyncIdentity, nodeID); !ok {
+			st.Instance, st.Version = old.Instance, old.Version
+		}
+	}
 	changed := old == nil || !old.sameForMaps(&st)
 	if changed && !quiet && old != nil {
-		if ok, _ := c.take(limitSyncChange, nodeID); !ok {
+		ok, _ := c.take(limitSyncChange, nodeID)
+		if ok && ownerID != "" {
+			ok, _ = c.take(limitSyncOwner, ownerID)
+		}
+		if !ok {
 			held := *old
 			held.LastSeen = st.LastSeen
 			c.dyn[nodeID] = &held
@@ -524,9 +565,35 @@ func (c *Coordinator) updateState(nodeID string, st nodeState, quiet bool) {
 	}
 	if changed && !quiet {
 		c.dynVersion++
+		c.notifyDynLocked()
+	}
+}
+
+// notifyDynLocked wakes what waits for live-state changes: at once, or with
+// ChangeDebounce set, once at the end of that window for every change made
+// in it, so a burst of reports wakes every waiting sync once and not once
+// per report. (The version counts every change at once: a sync woken for
+// another reason sees it.) Caller holds dynMu.
+func (c *Coordinator) notifyDynLocked() {
+	if c.ChangeDebounce <= 0 {
 		close(c.dynChanged)
 		c.dynChanged = make(chan struct{})
+		return
 	}
+	if c.dynNotifyPending {
+		return
+	}
+	c.dynNotifyPending = true
+	ch := c.dynChanged
+	time.AfterFunc(c.ChangeDebounce, func() {
+		c.dynMu.Lock()
+		defer c.dynMu.Unlock()
+		c.dynNotifyPending = false
+		if c.dynChanged == ch { // not woken since by an expiry
+			close(c.dynChanged)
+			c.dynChanged = make(chan struct{})
+		}
+	})
 }
 
 // savedReport is a node's last report: its digest and what it said.

@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package datapath
+
+import (
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
+)
+
+// The fake netlink client is not safe for concurrent use: the tests drive
+// the table check themselves (checkTable, GuardErr).
+func init() { tableCheckEvery = 0 }
+
+// Another program flushes the nftables ruleset ("nft flush ruleset", a
+// reload of nftables.service). The kernel datapath notices on its next look
+// (every few seconds, and whenever status asks) and installs its table
+// again, without waiting for the next map.
+func TestFlushedRulesetIsRestored(t *testing.T) {
+	k, nl := testKernel(t)
+	self := netip.MustParseAddr("10.97.0.1")
+	if err := k.SetAddress(self); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.SetPeers([]Peer{peer(2, "192.0.2.2:41820"), peer(3, "192.0.2.3:41820")}); err != nil {
+		t.Fatal(err)
+	}
+	rules := []api.InboundRule{{Sources: []netip.Prefix{netip.MustParsePrefix("10.96.0.2/32")},
+		Ports: []model.PortRange{{Proto: "tcp", From: 22, To: 22}}}}
+	if err := k.SetInbound(rules); err != nil {
+		t.Fatal(err)
+	}
+	want := nl.tables[TableName]
+
+	// Nothing changed: a look costs one generation read and installs nothing.
+	applies := nl.applies
+	k.checkTable()
+	if nl.applies != applies {
+		t.Fatal("an unchanged ruleset was installed again")
+	}
+
+	// The external flush: every table goes, the generation moves on.
+	delete(nl.tables, TableName)
+	nl.gen++
+	k.checkTable()
+	got, ok := nl.tables[TableName]
+	if !ok || got.Interface != want.Interface || len(got.Allow) != len(want.Allow) {
+		t.Fatalf("the table was not installed again: %+v", got)
+	}
+	if k.TableRestored() != 1 {
+		t.Fatalf("restored %d times, want 1", k.TableRestored())
+	}
+
+	// Status asks: the same check runs first, so a table that is gone and
+	// can't be put back is reported, never shown as in place.
+	delete(nl.tables, TableName)
+	nl.gen++
+	nl.fail["ApplyTable"] = errFakeClosed
+	if err := k.GuardErr(); err == nil {
+		t.Fatal("GuardErr reports the table in place while it is gone")
+	}
+	delete(nl.fail, "ApplyTable")
+	if err := k.GuardErr(); err != nil {
+		t.Fatalf("GuardErr after the table was installed again: %v", err)
+	}
+	if _, ok := nl.tables[TableName]; !ok || k.TableRestored() != 2 {
+		t.Fatalf("table present %v, restored %d times", ok, k.TableRestored())
+	}
+
+	// Another program's commit to its own table: installed again quietly.
+	nl.gen++
+	k.checkTable()
+	if k.TableRestored() != 2 {
+		t.Fatal("a commit to another table counted as a removal")
+	}
+}
+
+// The watch runs on its own and ends with Close.
+func TestTableWatchEndsWithClose(t *testing.T) {
+	tableCheckEvery = 5 * time.Millisecond
+	defer func() { tableCheckEvery = 0 }()
+	k, nl := testKernel(t)
+	time.Sleep(30 * time.Millisecond)
+	k.Close()
+	if nl.called("Generation") < 2 {
+		t.Fatal("the table was never looked at")
+	}
+}

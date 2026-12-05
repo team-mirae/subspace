@@ -102,6 +102,7 @@ func FuzzParse(f *testing.F) {
 			_ = q.Reply(0, 1, []netip.Addr{netip.MustParseAddr("10.0.0.1")})
 		}
 		dns.ParseAnswers(b)
+		dns.Names(b)
 	})
 }
 

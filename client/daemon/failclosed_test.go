@@ -81,6 +81,9 @@ func TestUsableEndpoints(t *testing.T) {
 		ap("203.0.113.7:41820"), // the same, unmapped
 		ap("192.168.1.10:41820"),
 		ap("[2001:db8::2]:41820"),
+		ap("[fd73:7562:7370::1]:51820"), // a relay path's virtual address
+		ap("0.1.2.3:41820"),             // "this network"
+		ap("255.255.255.255:41820"),     // broadcast
 		{},
 	}
 	want := []netip.AddrPort{ap("203.0.113.7:41820"), ap("192.168.1.10:41820"), ap("[2001:db8::2]:41820")}

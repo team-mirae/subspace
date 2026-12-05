@@ -225,8 +225,10 @@ func TestTCPLifecycle(t *testing.T) {
 	if f.Inbound(tcp(core, self, 40002, 22, ack)) {
 		t.Fatal("remote packets alone kept the flow alive")
 	}
-	// ...but this node's packets do.
+	// ...but this node's packets do, once the handshake is complete.
 	f.Inbound(tcp(core, self, 40003, 22, syn))
+	f.Outbound(tcp(self, core, 22, 40003, synack))
+	f.Inbound(tcp(core, self, 40003, 22, ack))
 	for range 20 {
 		now = now.Add(tcpTimeout / 10)
 		f.Outbound(tcp(self, core, 22, 40003, ack))
@@ -504,5 +506,40 @@ func TestICMPOnlyAnswersWhatWasSent(t *testing.T) {
 	f.Outbound(icmpEcho(self, edge, echoReply, 11))
 	if f.Inbound(icmpEcho(edge, self, echoReq, 11)) {
 		t.Fatal("an outbound echo reply opened a flow")
+	}
+}
+
+// A connection the remote side opened is established only once it
+// completes the handshake: a SYN answered by this node's SYN-ACK, and
+// nothing after, is half-open and ends after openingTimeout however long
+// this node keeps answering.
+func TestHalfOpenInboundExpiresSoon(t *testing.T) {
+	f := New()
+	f.SetLocal(self)
+	now := time.Unix(1000, 0)
+	f.now = func() time.Time { return now }
+	f.SetRules(rules)
+
+	if !f.Inbound(tcp(core, self, 41000, 22, syn)) {
+		t.Fatal("SYN dropped")
+	}
+	f.Outbound(tcp(self, core, 22, 41000, synack))
+	now = now.Add(openingTimeout + time.Second)
+	f.Outbound(tcp(self, core, 22, 41000, synack)) // retransmitted
+	now = now.Add(openingTimeout + time.Second)
+	if f.Inbound(tcp(core, self, 41000, 22, ack)) {
+		t.Fatal("a half-open connection outlived the opening timeout")
+	}
+
+	// Completed: the long lifetime from this node's next packet.
+	f.Inbound(tcp(core, self, 41001, 22, syn))
+	f.Outbound(tcp(self, core, 22, 41001, synack))
+	if !f.Inbound(tcp(core, self, 41001, 22, ack)) {
+		t.Fatal("final ACK dropped")
+	}
+	f.Outbound(tcp(self, core, 22, 41001, ack))
+	now = now.Add(tcpTimeout + time.Hour)
+	if !f.Inbound(tcp(core, self, 41001, 22, ack)) {
+		t.Fatal("an established connection expired early")
 	}
 }

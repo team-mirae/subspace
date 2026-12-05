@@ -375,10 +375,12 @@ func (p *Paths) arrangeLocked(pp *pathPeer) {
 	pp.searchAgain()
 }
 
+// dedupe drops repeats, and the virtual addresses that stand for a peer
+// through a relay: a candidate a peer reported is never one of them.
 func dedupe(c []netip.AddrPort) []netip.AddrPort {
 	var out []netip.AddrPort
 	for _, a := range c {
-		if a.IsValid() && !slices.Contains(out, a) {
+		if a.IsValid() && !IsVirtual(a) && !slices.Contains(out, a) {
 			out = append(out, a)
 		}
 	}

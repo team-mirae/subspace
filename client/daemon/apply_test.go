@@ -254,3 +254,32 @@ func TestStatusShowsFailedRoutes(t *testing.T) {
 		t.Fatalf("route errors %v, want the range that isn't routed and why", st.RouteErrors)
 	}
 }
+
+// A mesh address belongs to one node: peers that the map gives another
+// node's address (a peer's, or this node's own) are left out, and status
+// says so.
+func TestApplyLeavesOutSharedMeshAddresses(t *testing.T) {
+	d, ts := enrolledSession(t)
+	ts.open(d)
+	d.mu.Lock()
+	d.startLocked()
+	d.mu.Unlock()
+
+	ok := testPeer(t, "db", "10.96.0.9")
+	a, b := testPeer(t, "web", "10.97.3.1"), testPeer(t, "web2", "10.97.3.2")
+	b.MeshIP6 = netip.MustParseAddr("fd7a:5ab::3")
+	a.MeshIP6 = b.MeshIP6 // the IPv6 address shared
+	me := testPeer(t, "me", testAddr.String())
+	ts.apply(testMap(1, ok, a, b, me))
+
+	keys := ts.dp.peerKeys()
+	if len(keys) != 1 || keys[0] != wgKey(ok) {
+		t.Fatalf("configured peers %v, want only %v", keys, wgKey(ok))
+	}
+	st := d.Status()
+	for _, id := range []string{"web", "web2", "me"} {
+		if !strings.Contains(st.Error, "peer "+id+"'s address") {
+			t.Errorf("status error %q doesn't name peer %s", st.Error, id)
+		}
+	}
+}

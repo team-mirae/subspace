@@ -189,9 +189,21 @@ func TestParseShare(t *testing.T) {
 			t.Errorf("parseShare(%q) = %v, %v", s, got, err)
 		}
 	}
-	for _, s := range []string{"", "0", "0%", "150%", "-1", "x"} {
+	for _, s := range []string{"", "0", "0%", "150%", "-1", "x", "NaN", "nan%", "Inf", "+Inf%", "-Inf"} {
 		if _, err := parseShare(s); err == nil {
 			t.Errorf("parseShare(%q) accepted", s)
+		}
+	}
+}
+
+// The unit starts after the clock is synchronized: a cap day persisted from
+// a clock that was ahead outlived the correction (the relay also distrusts
+// a day too far ahead, see engine.TestCapDayFarAheadDistrusted).
+func TestUnitWaitsForTimeSync(t *testing.T) {
+	u := unitFile("/usr/local/bin/relay", "/var/lib/relay")
+	for _, want := range []string{"\nAfter=network-online.target time-sync.target\n", "\nWants=network-online.target time-sync.target\n"} {
+		if !strings.Contains(u, want) {
+			t.Errorf("unit lacks %q", strings.TrimSpace(want))
 		}
 	}
 }

@@ -98,11 +98,14 @@ type Usage struct {
 type Config struct {
 	TicketKey      []byte    `json:"ticket_key,omitempty"`
 	TicketKeySince time.Time `json:"ticket_key_since,omitzero"` // when this key was first seen
-	Denylist       [][]byte  `json:"denylist,omitempty"`
-	RevokedSerials []string  `json:"revoked_serials,omitempty"` // node certificates refused
-	Serves         []string  `json:"serves,omitempty"`          // tranche ids carried (empty: all)
-	Enabled        bool      `json:"enabled"`
-	SyncedAt       time.Time `json:"synced_at,omitzero"`
+	// PreviousTicketKeys are retired ticket keys still accepted while a
+	// rotation overlaps.
+	PreviousTicketKeys [][]byte  `json:"previous_ticket_keys,omitempty"`
+	Denylist           [][]byte  `json:"denylist,omitempty"`
+	RevokedSerials     []string  `json:"revoked_serials,omitempty"` // node certificates refused
+	Serves             []string  `json:"serves,omitempty"`          // tranche ids carried (empty: all)
+	Enabled            bool      `json:"enabled"`
+	SyncedAt           time.Time `json:"synced_at,omitzero"`
 }
 
 // Registration is one live registration as `relay status` shows it.

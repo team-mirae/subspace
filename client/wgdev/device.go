@@ -47,6 +47,12 @@ type PeerConfig struct {
 	Endpoint   netip.AddrPort // may be zero until learned
 	AllowedIPs []netip.Prefix
 	Keepalive  time.Duration // persistent keepalive, 0 = off
+	// Candidates are addresses the peer may send from (the map's
+	// candidate endpoints). Under a flood of initiations, those from a
+	// peer's addresses are limited apart from strangers' (see
+	// allowInitiation); its endpoint and the addresses its handshakes came
+	// from count without this.
+	Candidates []netip.AddrPort
 }
 
 // PeerStats reports a peer's state.
@@ -154,16 +160,24 @@ type Device struct {
 	// carries for every peer. hsq is that goroutine's queue; a message
 	// that finds it full is dropped, as a lost datagram would be.
 	hsq chan hsMsg
-	// Initiations with a valid mac2, under load: per source (IPv4
-	// address, IPv6 /64, relay address) and in all. hsSeen remembers
-	// initiations already worked on, so the same datagram from the same
-	// source is not worked on twice (see seenInitiation).
-	hsMu     sync.Mutex
-	hsSource map[netip.AddrPort]*bucket
-	hsAll    bucket
-	hsSeen   map[seenKey]struct{}
-	hsRing   []seenKey
-	hsNext   int
+	// Initiations with a valid mac2, under load, per source and in all,
+	// in two pools (see allowInitiation): sources a peer is expected at
+	// (hsPeer, hsPeers), and the rest (hsSource, keyed by IPv4 address or
+	// IPv6 /64, and hsAll). hsExpected is the addresses peers are expected
+	// at, as of hsExpectedAt; hsExpectedStale: they changed since.
+	// hsSeen remembers initiations already worked on, so the same datagram
+	// from the same source is not worked on twice (see seenInitiation).
+	hsMu            sync.Mutex
+	hsSource        map[netip.AddrPort]*bucket
+	hsAll           bucket
+	hsPeer          map[netip.AddrPort]*bucket
+	hsPeers         bucket
+	hsExpected      map[netip.Addr]struct{}
+	hsExpectedAt    time.Time
+	hsExpectedStale atomic.Bool
+	hsSeen          map[seenKey]struct{}
+	hsRing          []seenKey
+	hsNext          int
 	// hsWorked counts initiations that went on to the DH work (for tests).
 	hsWorked atomic.Uint64
 
@@ -245,9 +259,19 @@ const (
 	initSourceRate  = 20.0
 	initAllBurst    = 100
 	initAllRate     = 1000.0
-	// maxInitSources bounds the per-source table. Once it is full, a
-	// new source is refused until idle entries can be let go.
-	maxInitSources = 4096
+	// maxInitSources bounds the per-source table of sources no peer is
+	// expected at. A new source that finds it full takes the place of the
+	// least recently admitted of initEvictSample entries. It used to be
+	// refused, which let anyone with that many sources lock every other
+	// source out (round-6 #181).
+	maxInitSources  = 4096
+	initEvictSample = 8
+	// expectedRefresh is how old the list of addresses peers are expected
+	// at may grow before it is made again (for an endpoint that roamed).
+	expectedRefresh = time.Second
+	// fromHistory is how many addresses a peer's handshakes came from are
+	// remembered as addresses it is expected at.
+	fromHistory = 4
 	// seenInitiations is how many recent initiations are remembered.
 	seenInitiations = 4096
 	// hsQueue is how many handshake messages may wait for the handshake
@@ -307,6 +331,25 @@ type peer struct {
 	drops     uint64 // see dropCount
 	rx, tx    uint64
 	relayHS   bucket // answers that may still go through a relay
+	// from is the direct addresses the latest handshakes came from, newest
+	// first: the peer is expected there (see allowInitiation).
+	from [fromHistory]netip.Addr
+}
+
+// handshakeFrom remembers that a handshake with the peer came from src, a
+// direct address. p.mu is held.
+func (p *peer) handshakeFrom(src netip.AddrPort) {
+	a := src.Addr()
+	if p.from[0] == a {
+		return
+	}
+	i := slices.Index(p.from[:], a)
+	if i < 0 {
+		i = len(p.from) - 1
+		p.d.hsExpectedStale.Store(true)
+	}
+	copy(p.from[1:i+1], p.from[:i])
+	p.from[0] = a
 }
 
 // work is one goroutine's scratch space: packets are sealed into out and
@@ -322,19 +365,29 @@ type bucket struct {
 }
 
 // take takes one token from a bucket refilled at rate per second up to
-// burst, and reports whether there was one.
+// burst, and reports whether there was one. A refusal leaves the bucket as
+// it was (what it refilled to is worked out again next time), so last is
+// when a token was last taken: a source that is only ever refused grows
+// idle.
 func (b *bucket) take(now time.Time, rate, burst float64) bool {
-	if b.last.IsZero() {
-		b.tokens = burst
-	} else if d := now.Sub(b.last); d > 0 {
-		b.tokens = min(burst, b.tokens+d.Seconds()*rate)
+	tokens := burst
+	if !b.last.IsZero() {
+		tokens = b.tokens
+		if d := now.Sub(b.last); d > 0 {
+			tokens = min(burst, tokens+d.Seconds()*rate)
+		}
 	}
-	b.last = now
-	if b.tokens < 1 {
+	if tokens < 1 {
 		return false
 	}
-	b.tokens--
+	b.tokens, b.last = tokens-1, now
 	return true
+}
+
+// idle reports whether a bucket has refilled since it was last taken from,
+// so that dropping it loses nothing.
+func (b *bucket) idle(now time.Time, rate, burst float64) bool {
+	return now.Sub(b.last).Seconds()*rate >= burst
 }
 
 // PacketConn is the device's datagram socket. A plain *net.UDPConn works;
@@ -386,7 +439,7 @@ func newDevice(priv wireguard.PrivateKey, conn PacketConn, tun TUN, o Options, n
 	}
 	d := &Device{local: l, conn: conn, tun: tun, log: o.Log, opt: o, mtu: o.MTU, now: now,
 		peers: map[wireguard.PublicKey]*peer{}, hosts: map[netip.Addr]*peer{}, byIndex: map[uint32]*peer{}, closed: make(chan struct{}),
-		hsq: make(chan hsMsg, hsQueue), hsSource: map[netip.AddrPort]*bucket{}, hsSeen: map[seenKey]struct{}{}, hsRing: make([]seenKey, seenInitiations)}
+		hsq: make(chan hsMsg, hsQueue), hsSource: map[netip.AddrPort]*bucket{}, hsPeer: map[netip.AddrPort]*bucket{}, hsSeen: map[seenKey]struct{}{}, hsRing: make([]seenKey, seenInitiations)}
 	if d.mtu <= 0 {
 		d.mtu = wireguard.DefaultMTU
 	}
@@ -484,6 +537,7 @@ func (d *Device) SetPeers(cfgs []PeerConfig) {
 	slices.SortStableFunc(nets, func(a, b route) int { return b.prefix.Bits() - a.prefix.Bits() })
 	d.hosts, d.nets = hosts, nets
 	d.configured.Store(true)
+	d.hsExpectedStale.Store(true)
 	for k, p := range d.peers {
 		if !keep[k] {
 			p.mu.Lock()
@@ -983,24 +1037,30 @@ func (d *Device) initSource(src netip.AddrPort) netip.AddrPort {
 
 // allowInitiation reports whether one more initiation with a valid mac2
 // from src may be worked on, while under load.
+//
+// There are two pools. A source a peer is expected at (a relay address,
+// or a peer's endpoint, candidate or an address its handshakes came from)
+// is limited per address, and shares hsPeers with the other such sources
+// only. Every other source is limited per IPv4 address or IPv6 /64 and
+// shares hsAll. With one table and one budget for all, strangers holding a
+// few thousand addresses that answer cookie replies took every slot and
+// every token, and locked the peers out of handshakes (round-6 #181).
+// They can still crowd each other out, and a peer that roamed to an
+// address not known yet, but not the addresses peers are known at.
 func (d *Device) allowInitiation(src netip.AddrPort, now time.Time) bool {
+	if d.isRelay(src) {
+		return d.allowExpected(src, now)
+	}
+	if d.expectedAt(src.Addr(), now) {
+		return d.allowExpected(netip.AddrPortFrom(src.Addr(), 0), now)
+	}
 	key := d.initSource(src)
 	d.hsMu.Lock()
 	defer d.hsMu.Unlock()
 	b := d.hsSource[key]
 	if b == nil {
 		if len(d.hsSource) >= maxInitSources {
-			// A source idle for as long as its bucket takes to fill
-			// again is no different from one never seen.
-			full := time.Duration(float64(time.Second) * initSourceBurst / initSourceRate)
-			for k, v := range d.hsSource {
-				if now.Sub(v.last) > full {
-					delete(d.hsSource, k)
-				}
-			}
-			if len(d.hsSource) >= maxInitSources {
-				return false
-			}
+			d.evictInitSource()
 		}
 		b = &bucket{}
 		d.hsSource[key] = b
@@ -1009,6 +1069,83 @@ func (d *Device) allowInitiation(src netip.AddrPort, now time.Time) bool {
 		return false
 	}
 	return d.hsAll.take(now, initAllRate, initAllBurst)
+}
+
+// evictInitSource makes room in hsSource: of a few entries (map order is
+// random), the one least recently let through goes. hsMu is held.
+func (d *Device) evictInitSource() {
+	var victim netip.AddrPort
+	var oldest time.Time
+	n := 0
+	for k, v := range d.hsSource {
+		if n == 0 || v.last.Before(oldest) {
+			victim, oldest = k, v.last
+		}
+		if n++; n == initEvictSample {
+			break
+		}
+	}
+	delete(d.hsSource, victim)
+}
+
+// allowExpected is allowInitiation for a source a peer is expected at;
+// key is its address. (The table holds the peers' addresses and relay
+// addresses that were heard from lately: expectedAt drops idle entries.)
+func (d *Device) allowExpected(key netip.AddrPort, now time.Time) bool {
+	d.hsMu.Lock()
+	defer d.hsMu.Unlock()
+	b := d.hsPeer[key]
+	if b == nil {
+		b = &bucket{}
+		d.hsPeer[key] = b
+	}
+	if !b.take(now, initSourceRate, initSourceBurst) {
+		return false
+	}
+	return d.hsPeers.take(now, initAllRate, initAllBurst)
+}
+
+// expectedAt reports whether a peer is expected at a: its endpoint, one of
+// its candidates, or an address one of its recent handshakes came from.
+// The list is made again when the peers changed or it is a second old.
+func (d *Device) expectedAt(a netip.Addr, now time.Time) bool {
+	d.hsMu.Lock()
+	age := now.Sub(d.hsExpectedAt)
+	if d.hsExpected != nil && age >= 0 && age < expectedRefresh && !d.hsExpectedStale.Load() {
+		_, ok := d.hsExpected[a]
+		d.hsMu.Unlock()
+		return ok
+	}
+	d.hsMu.Unlock()
+	d.hsExpectedStale.Store(false)
+	set := map[netip.Addr]struct{}{}
+	d.mu.RLock()
+	for _, p := range d.peers {
+		p.mu.Lock()
+		if p.endpoint.IsValid() {
+			set[p.endpoint.Addr()] = struct{}{}
+		}
+		for _, c := range p.cfg.Candidates {
+			set[c.Addr().Unmap()] = struct{}{}
+		}
+		for _, f := range p.from {
+			if f.IsValid() {
+				set[f] = struct{}{}
+			}
+		}
+		p.mu.Unlock()
+	}
+	d.mu.RUnlock()
+	d.hsMu.Lock()
+	defer d.hsMu.Unlock()
+	d.hsExpected, d.hsExpectedAt = set, now
+	for k, b := range d.hsPeer {
+		if b.idle(now, initSourceRate, initSourceBurst) {
+			delete(d.hsPeer, k)
+		}
+	}
+	_, ok := set[a]
+	return ok
 }
 
 // seenInitiation reports whether the same initiation already came from
@@ -1156,6 +1293,9 @@ func (d *Device) handleInitiation(msg []byte, src netip.AddrPort) {
 	}
 	p.next = kp
 	p.endpoint = src // roaming: answer where the initiation came from
+	if !relay {
+		p.handshakeFrom(src)
+	}
 	p.lastSent, p.unanswered = now, time.Time{}
 	// The unconfirmed session's end, and whatever waited for the peer to
 	// have an endpoint if this is its first.
@@ -1186,6 +1326,7 @@ func (d *Device) handleResponse(msg []byte, src netip.AddrPort, w *work) {
 // the peer's dropCount from before the response was looked at.
 func (d *Device) sessionMade(p *peer, kp *wireguard.Keypair, drops uint64, src netip.AddrPort, w *work) {
 	now := d.now()
+	direct := !d.isRelay(src)
 	p.mu.Lock()
 	if p.gone || p.drops != drops {
 		// (The handshake goes on being tried, under the PSK there is now.)
@@ -1199,6 +1340,9 @@ func (d *Device) sessionMade(p *peer, kp *wireguard.Keypair, drops uint64, src n
 	p.handshakeStarted, p.cookieRetried = time.Time{}, false
 	p.lastHandshake = now
 	p.endpoint = src
+	if direct {
+		p.handshakeFrom(src)
+	}
 	queue := p.queue
 	p.queue = nil
 	next := p.deadline(now)

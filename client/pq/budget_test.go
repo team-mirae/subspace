@@ -188,3 +188,43 @@ func TestWorkLanes(t *testing.T) {
 		t.Fatalf("%d dropped", q.dropped.Load())
 	}
 }
+
+// An Init dropped because its peer's lane of the worker queue was full
+// does not count as taken: another copy of it, arriving once there is
+// room, is answered instead of waiting for an answer that never comes
+// (round-6 #186).
+func TestInitDroppedFromFullLaneIsAnsweredLater(t *testing.T) {
+	r, sr, _, _ := managerWithIdentity(t)
+	i, si, _, _ := managerWithIdentity(t)
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), AuthInit: true}})
+	sealed := sealedInit(t, i, sr)
+
+	// Hold the worker in a job of the peer's, and fill the peer's lane.
+	started, release := make(chan struct{}), make(chan struct{})
+	r.work.add(si.WG, func() { close(started); <-release })
+	<-started
+	for range maxLaneJobs {
+		if !r.work.add(si.WG, func() {}) {
+			t.Fatal("the lane filled early")
+		}
+	}
+	from := netip.MustParseAddrPort("192.0.2.5:5001")
+	dropped := r.work.dropped.Load()
+	r.dispatch(sealed, from, false)
+	if r.work.dropped.Load() != dropped+1 {
+		t.Fatal("the Init was not dropped")
+	}
+	close(release)
+	waitFor(t, func() bool {
+		r.work.mu.Lock()
+		defer r.work.mu.Unlock()
+		return len(r.work.lanes[si.WG]) == 0
+	})
+
+	r.dispatch(sealed, netip.MustParseAddrPort("198.51.100.5:5001"), false)
+	waitFor(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.peers[si.WG].lastResp != nil
+	})
+}

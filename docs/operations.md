@@ -1,0 +1,264 @@
+# Operating a subspace network
+
+How to keep a running mesh healthy: routine checks, everyday admin tasks, upgrades, key and
+certificate lifecycles, recovery, and troubleshooting. Setup is in [`setup.md`](setup.md); the
+AWS details behind several steps are in [`deploy-aws.md`](deploy-aws.md).
+
+Host commands (`sudo hyperspace ...`) run on the coordinator. Reach it with
+`subspace ssh ec2-user@coordinator` (a key touch) from a core device; EC2 Instance Connect with
+the operator role is the break-glass path when the mesh or the coordinator is down.
+
+## Routine checklist
+
+### Daily (a minute, mostly passive)
+
+- [ ] The **"hyperspace alerts alive"** email arrived (00:00 UTC). A missing one is itself an
+      alert: check `aws sns list-subscriptions-by-topic --topic-arn <AlertTopicArn>` first.
+- [ ] Every other alert email has an explanation (your own Instance Connect session, a release
+      you signed, a stack update). An unexplained `AlertKekRead`, `AlertBackupRead`,
+      `AlertReleaseSign`, `AlertInstanceConnect`, `AlertSsm` or `AlertIamChange` is an incident:
+      see [Incident response](#incident-response).
+
+### Weekly
+
+- [ ] `sudo hyperspace status` — store, CA, listeners, sunset countdown, warnings.
+- [ ] `sudo hyperspace node list` — last-seen times, client versions, NAT types. Investigate nodes
+      silent for days; delete the ones that are gone (`node delete`).
+- [ ] `sudo hyperspace relay list` — every relay synced recently, usage against its daily cap.
+- [ ] `sudo hyperspace audit -n 50` — every change since last week is yours or expected.
+- [ ] `sudo hyperspace route list` (if you run a gate) — routes nearing their review date.
+- [ ] A backup from today in `s3://<BackupBucketName>/backups/`
+      (`sudo journalctl -u hyperspace-backup -n 5` on the coordinator).
+
+### Monthly
+
+- [ ] AWS bill matches [`cost-aws.md`](cost-aws.md); relay egress and surplus CPU credits are the
+      usual surprises.
+- [ ] `sudo hyperspace pinhole list` — revoke pinholes nobody needs any more.
+- [ ] `sudo hyperspace user list` — suspend users who left (`user suspend`); each still has two keys.
+- [ ] `sudo hyperspace ca status` — intermediates rotate automatically; nothing overdue.
+- [ ] Security updates on the coordinator and relay hosts:
+      `sudo dnf upgrade --security -y && sudo needs-restarting -r || sudo systemctl reboot`
+      (one host at a time; the mesh keeps working while the coordinator reboots, nodes keep
+      their maps until their lease runs out).
+- [ ] `systemctl is-enabled amazon-ssm-agent` is still `masked` on every AWS host.
+
+### Quarterly
+
+- [ ] **Disaster-recovery drill** ([below](#disaster-recovery)) — restore the latest backup on a
+      throwaway instance and see a node connect to it. An untested backup is not a backup.
+- [ ] Re-run the alert tests in [`deploy-aws.md` §1](deploy-aws.md#1-stack) (each rule must still
+      email).
+- [ ] Review the policy (`sudo hyperspace policy show`) and the tranche membership of every user
+      (`user list`).
+- [ ] Check the classical-auth sunset readiness (`hyperspace status` shows the countdown; see
+      [Sign-in keys and the 2027-06-30 sunset](#sign-in-keys-and-the-2027-06-30-sunset)).
+
+## Everyday tasks
+
+### People
+
+```sh
+sudo hyperspace user add bob -display "Bob Kim"          # prints a registration link (1 h; -ttl to change)
+sudo hyperspace user tranches bob +core +cloud           # which tranches bob may enroll devices into
+sudo hyperspace user register-link bob                   # new link, e.g. to add a key
+sudo hyperspace user suspend bob                         # immediate: their nodes leave every peer's map, certs denylisted, no SSH certs
+sudo hyperspace user resume bob
+sudo hyperspace recover ADMIN                            # break-glass: new key link for an admin who lost both keys
+```
+
+Every person should register two keys. `recover` is audited and should be rare.
+
+### Devices
+
+```sh
+sudo hyperspace node list
+sudo hyperspace node rename old-name new-name
+sudo hyperspace node transfer <node> <user>              # change the owner (e.g. to a service user)
+sudo hyperspace node demote <node> <tranche>             # toward less trusted, immediate
+sudo hyperspace node quarantine <node>                   # cut off now; keeps the record for forensics
+sudo hyperspace node release <node>
+sudo hyperspace node disable|enable <node>
+sudo hyperspace node delete <node>                       # gone for good; its keys are revoked at relays too
+sudo hyperspace node reauthorize <node> -days 30         # extend key lifetime (at most the tranche's)
+sudo hyperspace node restrict <node> tranche:edge,user:bob   # narrow what it may open; no targets: show
+```
+
+Moving a node to a **more** trusted tranche is not a command: delete it and enroll it again,
+so the move is approved with a key.
+
+On the device itself: `subspace down` / `subspace up` (stay enrolled), `sudo subspace logout`
+(leave and discard keys), `sudo subspace uninstall`.
+
+### Access
+
+```sh
+sudo hyperspace policy show > policy.json
+$EDITOR policy.json
+sudo hyperspace policy test <from> <to> tcp/443          # before and after
+sudo hyperspace policy set policy.json
+sudo hyperspace pinhole add web1 db1 tcp/5432 -reason "migration" -expires 1d   # one exception, time-boxed
+sudo hyperspace pinhole revoke <id-prefix>
+```
+
+Prefer pinholes with `-expires` over widening the policy for temporary needs.
+
+### DNS
+
+```sh
+sudo hyperspace dns set grafana web1 -comment "dashboards"     # grafana.MESH_DOMAIN → web1
+sudo hyperspace dns preview <node>                             # what a node actually sees
+sudo hyperspace dns upstream set 1.1.1.1,9.9.9.9               # resolvers every node uses first
+```
+
+### Relays
+
+```sh
+sudo hyperspace relay list
+sudo hyperspace relay set aws --priority 0 --serves all
+sudo hyperspace relay disable <name>                     # drains it: nodes move to the next relay
+sudo hyperspace relay rotate-ticket-key                  # yearly, or --overlap 0 if the key may be exposed
+```
+
+On a relay host: `relay status --state /var/lib/relay`; cap and other settings in
+`/etc/relay/relay.env`, then `systemctl restart relay`.
+
+### Routes (zeropoint)
+
+```sh
+sudo hyperspace route list
+sudo hyperspace route renew <label>                      # a fresh 180-day decision; do it before the date
+sudo hyperspace route disable|enable|delete <label>
+```
+
+A route that reaches its review date stops (fail closed). The coordinator warns 30, 7 and 1
+days ahead.
+
+## Upgrades
+
+Read the release notes and the "rollout cautions" for the version first; some versions have a
+required order (coordinator before relays before nodes, or the reverse).
+
+### Clients (nodes)
+
+1. Publish: `scripts/publish.sh vX.Y.Z` ([`deploy-aws.md` §4](deploy-aws.md#4-publishing-a-client-release-spec-8)).
+   It builds, shows the hashes, signs with both KMS release keys (MFA), and uploads over the mesh.
+2. `sudo hyperspace release list` shows the release offered to nodes.
+3. Nodes: `sudo subspace update` (or `--check` first). Do a canary node, then the rest.
+4. There is no rollback through the update channel: `hyperspace release offer` an older
+   version stops further nodes from taking the new one, but nodes never install a lower
+   version. Downgrade an affected node by hand (install the old binary, `systemctl restart subspace`).
+
+### Coordinator
+
+There is no automatic update for `hyperspace`, and no binary rollback (the store may be
+migrated on start). So:
+
+1. Take a backup first: `sudo systemctl start hyperspace-backup.service`, and check it reached S3.
+2. Copy the new `dist/linux_arm64/hyperspace` to the host, check its SHA-256.
+3. ```sh
+   sudo ./hyperspace install        # replaces /usr/local/bin/hyperspace and the units; drop-ins stay
+   sudo systemctl restart hyperspace
+   sudo journalctl -u hyperspace -n 50 && sudo hyperspace status
+   ```
+4. Watch `node list` for nodes reconnecting over the next minutes.
+
+### Relays
+
+Same as the coordinator: copy `dist/linux_<arch>/relay`, check the hash, `sudo ./relay install`,
+`sudo systemctl restart relay`, `relay status`. Relays restart in seconds; nodes fall back to
+another relay or a direct path meanwhile. For the container, rebuild the image and recreate
+the container with the same state volume.
+
+### Compatibility switches
+
+Some hardening only turns on once every node is new enough. When `node list` shows no client
+older than v0.5.8:
+
+- coordinator: add `-withhold-from-old-clients` to `ExecStart` in a `systemctl edit hyperspace`
+  drop-in ([`deploy-aws.md`](deploy-aws.md#once-every-node-runs-v058-or-later));
+- relays: `RELAY_REQUIRE_BIND_CHECK=true` and `RELAY_REFUSE_ANY_RELAY_TICKETS=true` in
+  `/etc/relay/relay.env`.
+
+### AWS stacks
+
+Always through a change set, and never execute one that shows `Replacement: True` (or
+`Conditional`) for `Instance`, `RelayInstance`, the KEK secret, a bucket or a release key.
+Pin the AMI first. Procedure: [`deploy-aws.md` "Updating the stack later"](deploy-aws.md#updating-the-stack-later).
+
+## Keys and certificates: what expires
+
+| What | Lifetime | Renewal |
+|---|---|---|
+| `CONTROL_HOST` TLS certificate (Let's Encrypt) | 90 days | automatic (ACME TLS-ALPN-01 on :443). Keep :443 reachable from the internet. |
+| zeropoint route certificates | 90 days | automatic while the route exists |
+| Tranche intermediates | per tranche | automatic (`hyperspace ca status`; `ca rotate` forces what is due) |
+| Node certificates / keys | per tranche (90 days in exposed tranches) | automatic renewal while the node is online; a node offline past its key lifetime has to be re-authorized (`node reauthorize`) or re-enrolled |
+| Mesh service certificates (`subspace cert issue`) | short-lived | re-issue on the node |
+| SSH certificates | 5 minutes | issued per login |
+| Relay ticket key | no expiry | rotate yearly, or at once if exposed (`relay rotate-ticket-key`) |
+| PQ PSK | 120 s | automatic |
+| Release signing keys (KMS) | no expiry | replacing one means shipping a client that trusts the new key first (`core/release/keys.go`) |
+| KEK | no expiry | not rotatable in place; protect the Secrets Manager secret |
+| Admin security keys | — | see below |
+
+### Sign-in keys and the 2027-06-30 sunset
+
+`HYPERSPACE_CLASSICAL_AUTH_SUNSET` in `/etc/hyperspace/.env` is the date after which classical
+(non-PQ) hardware-key credentials stop working (spec §3b). Before it every user needs a PQ
+credential registered. The review checkpoint is 2027-03-31: if PQ authenticators aren't
+available by then, decide deliberately whether to move the date; don't let it pass by accident.
+
+## Backups
+
+- `hyperspace-backup.timer` makes a KEK-sealed snapshot daily, keeps 30 locally and uploads each
+  to S3 via `/etc/hyperspace/backup-upload`.
+- S3 keeps a backup a year (365 days current + 90 as an old version). Only the restore role may
+  read or delete them; each read alerts.
+- The KEK is not in the backup. It lives in `/etc/hyperspace/kek` and in Secrets Manager. Losing
+  both means the backups are useless.
+- Ad hoc: `sudo hyperspace backup -dir /var/lib/hyperspace/backups`.
+
+## Disaster recovery
+
+When the coordinator instance or its disk is lost (or as the quarterly drill on a throwaway
+instance). Full steps: [`deploy-aws.md` §5](deploy-aws.md#5-disaster-recovery-drill-spec-3d).
+
+1. A fresh instance from the stack (termination protection off first if you replace it in place).
+2. As the restore role (fresh MFA sign-in): KEK into `/etc/hyperspace/kek`, latest
+   `.ssbk` from the bucket.
+3. `sudo hyperspace install && sudo -u hyperspace hyperspace restore <latest>.ssbk -data /var/lib/hyperspace -env /etc/hyperspace/.env`
+4. `sudo systemctl enable --now hyperspace`. The root CA and coordinator identity are unchanged,
+   so nodes reconnect without re-enrolling. Mask the SSM agent again.
+5. Re-enroll the host as the `coordinator` node (its node keys were on the old disk); until then
+   use Instance Connect, and `scripts/publish.sh --instance-connect`.
+
+Anything changed after the last backup (new nodes, policy edits) is lost and has to be redone.
+
+## Incident response
+
+| Event | Do at once |
+|---|---|
+| A device is lost or stolen | `node quarantine <node>`, then `node delete` once you are sure. If it held a security key, have the owner remove that key on the account page (or `user suspend` until they do). |
+| A user leaves | `user suspend`; transfer or delete their nodes. |
+| A node may be compromised | `node quarantine`; look at `audit -user <owner>` and the node's peers; re-enroll from a clean install. Its tranche bounds what it could reach. |
+| A relay host may be compromised | `relay disable <name>`, `relay rotate-ticket-key --overlap 0`, rebuild the host, enroll a new relay. Relays only ever see ciphertext. |
+| Unexpected `AlertKekRead` / `AlertBackupRead` | Treat the KEK and backups as exposed: find the caller in CloudTrail, revoke its credentials, rotate everything the account can rotate. A KEK exposure plus a backup copy exposes the CA keys: plan a new mesh root. |
+| Unexpected `AlertReleaseSign` | Someone signed with your release keys. Do not offer any release you didn't build; investigate the release role's sessions; consider replacing the keys. |
+| Unexpected `AlertInstanceConnect` / `AlertSsm` | Someone reached or tried to reach a host. Check CloudTrail, revoke the session's credentials, check the host. |
+| An admin lost both keys | Another admin: `user register-link`; if none, `hyperspace recover <admin>` on the host. |
+
+## Troubleshooting
+
+| Symptom | Look at |
+|---|---|
+| Node can't enroll | Clock (`subspace doctor`), `https://CONTROL_HOST/healthz` from the node, the user's tranche list (`user tranches`), the fingerprint matches. |
+| Peer missing from `subspace peers` | `hyperspace policy test A B tcp/PORT` (tranche ceiling or policy), quarantine, `node restrict`. Peers are only shown when policy allows traffic one way or the other. |
+| `PATH none` between two nodes | Both behind symmetric NAT and no relay reachable: `subspace doctor` (relays, registration, cap), `relay list` (cap exhausted?), the relay's UDP/TCP ports open. |
+| Slow path through a relay | `subspace ping <node>` shows the path; check `doctor` for NAT type. A firewall that blocks UDP outbound forces relay TLS. |
+| Mesh names don't resolve | `subspace doctor` DNS section; on macOS `/etc/resolver/MESH_DOMAIN`; on Linux `resolvectl status`. On the coordinator host DNS is intentionally not managed. |
+| `subspace ssh` refused | `ssh_as` in a rule for that user, target tranche (`exposed` needs a touch), the target's built-in sshd (`subspace ssh server status`). |
+| Coordinator won't start | `journalctl -u hyperspace`: KEK file mode/owner (0400 hyperspace), `.env` (root-owned), clock (`chrony-wait`), port 443 free. |
+| Certificate for `CONTROL_HOST` not renewing | :443 reachable from the internet, DNS still points at the EIP, `journalctl -u hyperspace | grep -i acme`. |
+| Surplus CPU credits alarm | The t4g ran above baseline for long; look for abuse in `relay status` or move to `t4g.medium`. |
+| Relay egress alarm | `relay status` per owner; lower `RELAY_DAILY_CAP` or `RELAY_NODE_SHARE`, or add a relay elsewhere. |

@@ -517,7 +517,8 @@ func (s *Server) local(q *dns.Query) (resp []byte, ok bool) {
 			// Service names (spec §0): <service>.<node>.<tranche>.<mesh>
 			// resolve to the node, for nodes this one may reach; only under a
 			// node's own name (see nodeName).
-			if !known && s.nodeName(parent) {
+			// Nor under a node named like those (one that already held it).
+			if node, _, _ := strings.Cut(parent, "."); !known && !discoveryLabels[node] && s.nodeName(parent) {
 				addrs, known = s.records[parent]
 			}
 		}

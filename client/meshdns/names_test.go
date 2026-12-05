@@ -141,6 +141,7 @@ func TestServiceNamesAndDiscovery(t *testing.T) {
 	for _, name := range []string{
 		"nas.core.edge.mesh.test", // "nas.core" under edge's search domain
 		"wpad.edge.mesh.test", "isatap.core.mesh.test", "wpad.db.core.mesh.test",
+		"svc.wpad.edge.mesh.test", "svc.isatap.core.mesh.test", // services of such a node
 		"x.top.mesh.test", // not a node's name
 	} {
 		if got, rc, _ := ask(t, s, name); rc != dns.RcodeNXDomain || got != "" {

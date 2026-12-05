@@ -85,6 +85,13 @@ type Gate struct {
 	// How long a read of a request body, and a write of a response, may
 	// stand still (ReadIdle, WriteIdle).
 	readIdle, writeIdle time.Duration
+	// The slowest a transfer may be (MinRate, ProgressGrace); none if
+	// minRate is 0.
+	minRate       int64
+	progressGrace time.Duration
+	// upgradesPerSite is how many WebSockets one site may have open
+	// (DefaultMaxUpgradesPerSite); no limit if 0.
+	upgradesPerSite int
 
 	mu     sync.RWMutex
 	cfg    *api.GateConfig
@@ -131,7 +138,8 @@ func New(source ConfigSource, log *slog.Logger) *Gate {
 	rand.Read(sec)
 	return &Gate{source: source, log: log, errLog: slog.NewLogLogger(log.Handler(), slog.LevelInfo), now: time.Now, secret: sec, port: "443",
 		routes: map[string]*route{}, jtis: map[string]time.Time{},
-		readIdle: ReadIdle, writeIdle: WriteIdle, limits: newLimits(), unserved: map[string]bool{}}
+		readIdle: ReadIdle, writeIdle: WriteIdle, minRate: MinRate, progressGrace: ProgressGrace,
+		upgradesPerSite: DefaultMaxUpgradesPerSite, limits: newLimits(), unserved: map[string]bool{}}
 }
 
 // OnConfig registers f to be called after every configuration the gate
@@ -141,6 +149,11 @@ func (g *Gate) OnConfig(f func()) { g.onConfig = f }
 // SetPort sets the public listener's port (default 443). Call it before
 // serving. A Host header may carry this port; any other port is refused.
 func (g *Gate) SetPort(port string) { g.port = port }
+
+// SetMaxUpgradesPerSite sets how many WebSockets one site (an IPv4 /24 or
+// an IPv6 /48) may have open at once (default DefaultMaxUpgradesPerSite;
+// below 1, no limit). Call it before serving.
+func (g *Gate) SetMaxUpgradesPerSite(n int) { g.upgradesPerSite = max(n, 0) }
 
 // Refresh asks the source for the configuration once. A source that waits
 // for changes (ErrUnchanged) can make this take as long as it waits;
@@ -588,6 +601,18 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	}
 	x.guardBody(r, rt.BodyLimit)
 	sanitize(r)
+	// A WebSocket holds its connection for as long as both ends like,
+	// moving nothing if they like, so no rate applies to it: one site may
+	// have only so many open (round-6 #180). Not a strike: a page with
+	// many tabs open is not misbehaving.
+	if wantsWebSocket(r) && g.upgradesPerSite > 0 {
+		site := siteOf(x.ip)
+		if !g.upgrades.reserve(site, g.upgradesPerSite) {
+			http.Error(w, "too many open WebSockets", http.StatusTooManyRequests)
+			return
+		}
+		defer g.upgrades.unreserve(site)
+	}
 	x.proxy(r)
 }
 

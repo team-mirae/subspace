@@ -23,6 +23,9 @@ const (
 	DefaultMaxConns     = 4096
 	DefaultMaxPerSource = 64
 	DefaultMaxPerSite   = 256
+	// DefaultMaxUpgradesPerSite bounds the WebSockets of a site, which no
+	// rate rule ends (see Gate.SetMaxUpgradesPerSite).
+	DefaultMaxUpgradesPerSite = 64
 )
 
 // ConnLimiter bounds the connections of a listener, per client, per site
@@ -31,8 +34,17 @@ const (
 // the longest-idle connection of whoever holds the most is closed to make
 // room (or, if they have none idle, the longest-idle one of anyone), so
 // that holding connections open can't lock everyone else out; a browser
-// whose idle connection goes opens another when it next needs one. Only
-// when no connection at all is idle is the new one refused.
+// whose idle connection goes opens another when it next needs one.
+//
+// When no connection is idle, a busy one is closed instead if the site
+// holding the most holds more than its fair share (the cap divided by the
+// number of sites, the newcomer's counted) and the newcomer's site holds
+// fewer: the one of that site that has been busy longest goes. Requests
+// may last as long as they like (a slow download, a long poll, a
+// WebSocket), so without this a few sites holding slow requests open
+// could fill the listener and keep everyone else out (round-6 #180).
+// Only a newcomer from a site that already holds as much as anyone is
+// refused.
 //
 // Set the server's ConnState to the limiter's, so it knows which
 // connections are idle.
@@ -95,7 +107,20 @@ func sourceOf(a net.Addr) (src, site netip.Addr) {
 	if !ok {
 		return netip.Addr{}, netip.Addr{}
 	}
-	ip := ta.AddrPort().Addr().Unmap()
+	return prefixes(ta.AddrPort().Addr().Unmap())
+}
+
+// siteOf is the site of an address in text (clientIP's form).
+func siteOf(ip string) netip.Addr {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return netip.Addr{}
+	}
+	_, site := prefixes(a.Unmap())
+	return site
+}
+
+func prefixes(ip netip.Addr) (src, site netip.Addr) {
 	bits, siteBits := 32, 24
 	if ip.Is6() {
 		bits, siteBits = 64, 48
@@ -113,7 +138,7 @@ func (l *ConnLimiter) admit(c *limitedConn) bool {
 		return false
 	}
 	if len(l.conns) >= l.max {
-		old := l.victimLocked()
+		old := l.victimLocked(c)
 		if old == nil {
 			return false
 		}
@@ -127,10 +152,11 @@ func (l *ConnLimiter) admit(c *limitedConn) bool {
 	return true
 }
 
-// victimLocked picks the connection to close for a new one: the
-// longest-idle of the source holding the most, else the longest-idle of
-// all; nil if none is idle.
-func (l *ConnLimiter) victimLocked() *limitedConn {
+// victimLocked picks the connection to close for c: the longest-idle of
+// the source holding the most, else the longest-idle of all, else (none
+// being idle) the longest-busy of the site holding the most, if that site
+// is over its fair share and c's holds fewer; nil if none of these.
+func (l *ConnLimiter) victimLocked(c *limitedConn) *limitedConn {
 	var top netip.Addr
 	most := 0
 	for src, n := range l.bySrc {
@@ -139,21 +165,46 @@ func (l *ConnLimiter) victimLocked() *limitedConn {
 		}
 	}
 	var mine, any *limitedConn
-	for c := range l.conns {
-		if !c.idle {
+	for o := range l.conns {
+		if !o.idle {
 			continue
 		}
-		if c.src == top && (mine == nil || c.since.Before(mine.since)) {
-			mine = c
+		if o.src == top && (mine == nil || o.since.Before(mine.since)) {
+			mine = o
 		}
-		if any == nil || c.since.Before(any.since) {
-			any = c
+		if any == nil || o.since.Before(any.since) {
+			any = o
 		}
 	}
 	if mine != nil {
 		return mine
 	}
-	return any
+	if any != nil {
+		return any
+	}
+	var site netip.Addr
+	most = 0
+	for s, n := range l.bySite {
+		if n > most {
+			site, most = s, n
+		}
+	}
+	sites := len(l.bySite)
+	if l.bySite[c.site] == 0 {
+		sites++
+	}
+	// After the swap c's site still holds fewer than the biggest held
+	// before it, so two sites can't take turns closing each other's.
+	if most <= l.max/sites || l.bySite[c.site]+1 >= most {
+		return nil
+	}
+	var busy *limitedConn
+	for o := range l.conns {
+		if o.site == site && (busy == nil || o.since.Before(busy.since)) {
+			busy = o
+		}
+	}
+	return busy
 }
 
 func (l *ConnLimiter) dropLocked(c *limitedConn) {

@@ -185,6 +185,7 @@ macOS binaries are signed with **the project owner's Apple Developer account** a
 - **Notarization:** `xcrun notarytool submit --wait` using a keychain profile (`notarytool store-credentials`, app-specific password or App Store Connect API key), then `xcrun stapler staple` on the `.pkg`.
 - **Where signing happens:** on the owner's Mac (Apple M6), from a release script in the repo (`scripts/release-macos.sh`). The Developer ID private keys stay in that Mac's login keychain and are **never** exported to CI or any server. CI cross-compiles the unsigned `darwin/arm64` binary (no cgo, so Linux CI can build it) and checks it reproducibly; the owner's Mac rebuilds, compares the hash, then signs and notarizes.
 - **Two independent signatures on every release:** the Apple signature (Gatekeeper / OS trust) and the project's own release key (verified by `subspace` self-update, §8). Self-update on macOS checks **both**, plus that the Developer ID Team ID matches the pinned one, so a stolen Apple cert alone can't push an update, and neither can a stolen release key alone.
+  - **Not built yet (2026-12):** there is no Developer ID signing or notarization pipeline (`scripts/release-macos.sh` doesn't exist), so `darwin/arm64` releases are unsigned and macOS self-update checks the two release-key signatures only (§8, "As built"). Until the pipeline and the Team ID check exist, a party holding both release keys can push a macOS update on its own.
 - **Team ID** is pinned in the client at build time (value recorded in the release runbook, not in this spec).
 - **Linux packages** carry only the project release-key signature (detached signature + checksums). Distro packaging (AUR, `.deb`, `.rpm`) is after day 1.
 
@@ -673,7 +674,7 @@ subspace whoami                     # owner, roles, tranche, effective scope, no
 subspace status                     # control_host, tranche, datapath (kernel|userspace), peers, PQ PSK age, policy version, cert expiry
 subspace peers                      # grouped by tranche; one-way peers and zeropoint route peers marked
 subspace doctor                     # platform checks: OS / distro, WireGuard path, OS tools present, DNS hook active,
-                                    #   other firewalls, Tailscale overlap, clock skew, macOS signature + Team ID
+                                    #   other firewalls, Tailscale overlap, clock skew (macOS signature + Team ID: planned, §1a)
 subspace cert issue <name>          # → <name>.<node>.<tranche>.subspace.teammirae.dev, tranche CA
 subspace trust install|uninstall    # root CA (covers every tranche intermediate); per-OS method in §1a. install records the
                                     #   root beside the state (trusted-root.pem), so uninstall still finds it after logout

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/wireguard"
 )
 
 // Fragments from many sources that are no peer's (an IPv6 /48 has 65,536
@@ -70,5 +71,120 @@ func TestSourceKnown(t *testing.T) {
 	}
 	if !i.sourceKnown(netip.MustParseAddrPort("[fd73:7562:7370::5]:2"), true) {
 		t.Fatal("a relayed source is not known")
+	}
+}
+
+// The peer an Init went to (or anyone who saw the Init) knows its session
+// id and can send responses with it from anywhere. Each costs two ML-KEM
+// decapsulations to refuse, so they are checked within a budget, per peer
+// and per source; the peer's own response still gets through.
+func TestForgedResponsesBudgeted(t *testing.T) {
+	c := newCrossing(t)
+	c.hi.SetPeers([]Peer{{WG: c.sLo.WG, SPK: c.sLo.Public()}}) // hi only answers
+	c.lo.SetPeers([]Peer{c.peerHi})
+	waitFor(t, func() bool { return c.qLo.n() == 3 })
+	init := c.qLo.drain()
+	c.lo.mu.Lock()
+	sid := c.lo.peers[c.sHi.WG].pending.SessionID
+	c.lo.mu.Unlock()
+	forged := make([]byte, pqpsk.RespSize)
+	forged[0] = pqpsk.TypeResp2
+	copy(forged[1:9], sid[:])
+	flood := func(from netip.AddrPort) {
+		for i := 0; i < 2000; i++ {
+			forged[100], forged[101] = byte(i), byte(i>>8)
+			c.lo.handle(bytes.Clone(forged), from, false, false)
+		}
+	}
+	// From an address the peer is not known at: a few, then nothing.
+	flood(netip.MustParseAddrPort("198.51.100.7:4444"))
+	if n := c.lo.respChecks.Load(); n == 0 || n > respOtherBurst {
+		t.Fatalf("%d of 2000 forged responses from elsewhere were checked", n)
+	}
+	// From the peer's own address: its own budget, a few more.
+	before := c.lo.respChecks.Load()
+	flood(c.aHi)
+	if n := c.lo.respChecks.Load() - before; n == 0 || n > respListedBurst {
+		t.Fatalf("%d of 2000 forged responses from the peer's address were checked", n)
+	}
+	// The budget refills, and the exchange was never cancelled: the real
+	// response completes it.
+	c.advance(time.Second)
+	conf := c.toLo(c.toHi(init))
+	if len(conf) == 0 {
+		t.Fatal("the real response drew no InitConf")
+	}
+	c.toLo(c.toHi(conf))
+	c.agree(t)
+	// Nothing is left under the exchange's id once it is over.
+	c.lo.mu.Lock()
+	c.lo.sweepSIDs()
+	left := len(c.lo.sids)
+	c.lo.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d session ids still indexed after the exchange", left)
+	}
+}
+
+// InitConf and Ack find their exchange by its session id, not by a walk
+// over every peer; the index forgets ids whose exchange is over.
+func TestSessionIndex(t *testing.T) {
+	m, _, _ := manager(t)
+	var peers []Peer
+	for i := 0; i < 50; i++ {
+		k, _ := wireguard.GeneratePrivateKey(nil)
+		s, _ := pqpsk.GenerateStatic(k.Public())
+		peers = append(peers, Peer{WG: k.Public(), SPK: s.Public()})
+	}
+	m.SetPeers(peers)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, b := m.peers[peers[3].WG], m.peers[peers[7].WG]
+	sid := [8]byte{1, 2, 3}
+	// Two peers under one id (one copied the other's): both are found.
+	a.awaiting = map[[8]byte]*awaitConf{sid: {c: &pqpsk.Confirmed{}}}
+	b.awaiting = map[[8]byte]*awaitConf{sid: {c: &pqpsk.Confirmed{}}}
+	m.noteSID(sid, a)
+	m.noteSID(sid, b)
+	m.noteSID(sid, a)
+	if got := m.bySID(sid); len(got) != 2 || got[0] != a || got[1] != b {
+		t.Fatalf("found %d peers", len(got))
+	}
+	if m.bySID([8]byte{9}) != nil {
+		t.Fatal("an unknown id found a peer")
+	}
+	delete(a.awaiting, sid)
+	if got := m.bySID(sid); len(got) != 1 || got[0] != b {
+		t.Fatal("a peer whose exchange ended is still found")
+	}
+	b.awaiting = nil
+	m.sweepSIDs()
+	if len(m.sids) != 0 {
+		t.Fatal("an id no exchange is under is still indexed")
+	}
+}
+
+// The reader's work goes to the worker in a lane per peer, served in turn:
+// one peer's messages can't hold up another's, and a peer that sends more
+// than the worker keeps up with loses only its own.
+func TestWorkLanes(t *testing.T) {
+	var q workQueue
+	q.wake = make(chan struct{}, 1)
+	var ran []string
+	job := func(s string) func() { return func() { ran = append(ran, s) } }
+	var a, b wireguard.PublicKey
+	b[0] = 1
+	for i := 0; i < 10; i++ {
+		q.add(a, job("a"))
+	}
+	q.add(b, job("b"))
+	for f, ok := q.next(); ok; f, ok = q.next() {
+		f()
+	}
+	if got := fmt.Sprint(ran); got != "[a b a]" {
+		t.Fatalf("ran %s", got)
+	}
+	if q.dropped.Load() != 8 {
+		t.Fatalf("%d dropped", q.dropped.Load())
 	}
 }

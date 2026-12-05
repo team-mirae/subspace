@@ -72,7 +72,7 @@ func cmdSSH(args []string) error {
 			break
 		}
 		if !prompted {
-			fmt.Fprintf(os.Stderr, "%s requires a security-key touch (one covers this same login for 10 minutes after its last use, an hour at most). Approve it here:\n\n  %s\n\nWaiting...\n", clean(target), clean(resp.ApproveURL))
+			fmt.Fprintf(os.Stderr, "%s requires a security-key touch (one also covers your own further logins as this user to this node for 10 minutes). Approve it here:\n\n  %s\n\nWaiting...\n", clean(target), clean(resp.ApproveURL))
 			prompted = true
 		}
 		req.Approval = resp.Approval

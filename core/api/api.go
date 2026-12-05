@@ -594,6 +594,11 @@ type SSHCertRequest struct {
 	Principal string `json:"principal"`  // login name
 	PublicKey string `json:"public_key"` // authorized_keys line of the ephemeral key
 	Approval  string `json:"approval,omitempty"`
+	// WindowToken is the token an earlier touched certificate for this
+	// same login returned (SSHCertResponse.WindowToken): with it, the
+	// coordinator issues without a new touch until ten minutes after that
+	// touch. Without it (older clients) every certificate needs a touch.
+	WindowToken string `json:"window_token,omitempty"`
 }
 
 // SSHCertResponse returns the certificate, or a touch URL (HTTP 428).
@@ -606,6 +611,11 @@ type SSHCertResponse struct {
 	ValidBefore time.Time `json:"valid_before,omitzero"`
 	ApproveURL  string    `json:"approve_url,omitempty"`
 	Approval    string    `json:"approval,omitempty"`
+	// WindowToken comes with a certificate a touch approved: presented
+	// again in SSHCertRequest.WindowToken, it covers the same login without
+	// a touch until ten minutes after the touch. Whoever holds it can use
+	// that window, so it stays with the caller that asked.
+	WindowToken string `json:"window_token,omitempty"`
 }
 
 // SSHHostRequest asks for a host certificate for the caller's sshd key.

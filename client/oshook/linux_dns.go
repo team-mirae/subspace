@@ -16,6 +16,16 @@ import (
 // The two Linux methods: systemd-resolved's per-link settings, and a
 // managed /etc/resolv.conf.
 
+// linuxStub is where the stub listens in both Linux methods: a loopback
+// address of its own on port 53, which only a process allowed to bind
+// privileged ports can take. It used to be 127.0.0.1:53530 with
+// systemd-resolved: on the kernel datapath the interface, and resolved's
+// per-link settings with it, outlive a daemon that died, and until the
+// service restarted it any local user who bound that port answered the
+// host's DNS (finding #64). resolved accepts any loopback server but its
+// own stubs (127.0.0.53, 127.0.0.54).
+const linuxStub = "127.77.0.53"
+
 // Linux with systemd-resolved: per-link DNS on the mesh interface. For all
 // queries the link also gets the routing domain "~." and the default route,
 // so resolved sends everything to the stub.
@@ -30,8 +40,10 @@ type resolved struct {
 // resolvedUplink lists the servers resolved itself uses on the other links.
 const resolvedUplink = "/run/systemd/resolve/resolv.conf"
 
-func (r *resolved) Name() string                  { return "systemd-resolved (resolvectl)" }
-func (r *resolved) Listen() netip.AddrPort        { return netip.MustParseAddrPort("127.0.0.1:53530") }
+func (r *resolved) Name() string { return "systemd-resolved (resolvectl)" }
+func (r *resolved) Listen() netip.AddrPort {
+	return netip.AddrPortFrom(netip.MustParseAddr(linuxStub), 53)
+}
 func (r *resolved) CaptureListen() netip.AddrPort { return netip.AddrPort{} }
 
 // Upstreams, for all queries: the servers resolved itself uses on the
@@ -58,7 +70,7 @@ func (r *resolved) Install(iface, domain string, search []string, all bool) erro
 	r.iface, r.all, r.upsSig = iface, all, ""
 	r.mu.Unlock()
 	resolvectl := SystemTool("resolvectl")
-	if err := run(resolvectl, "dns", iface, "127.0.0.1:53530"); err != nil {
+	if err := run(resolvectl, "dns", iface, linuxStub); err != nil {
 		return err
 	}
 	args := []string{"domain", iface}
@@ -78,7 +90,9 @@ func (r *resolved) Intact() bool { return true }
 // Changes: resolved keeps a link's settings until the link goes.
 func (r *resolved) Changes() <-chan struct{} { return nil }
 
-// Recover: per-link settings go away with the old interface.
+// Recover: per-link settings go away with the old interface. Until then
+// (a kernel datapath's interface outlives a daemon that died) they send
+// queries to linuxStub, where no unprivileged process can listen.
 func (r *resolved) Recover() error { return nil }
 
 func (r *resolved) Remove() error {
@@ -117,8 +131,10 @@ func newResolvConf(stateDir string) *resolvConf {
 	return &resolvConf{path: systemPaths.resolvConf, backup: filepath.Join(stateDir, "resolv.conf.orig"), changes: make(chan struct{}, 1)}
 }
 
-func (r *resolvConf) Name() string           { return "/etc/resolv.conf (managed block)" }
-func (r *resolvConf) Listen() netip.AddrPort { return netip.MustParseAddrPort("127.77.0.53:53") }
+func (r *resolvConf) Name() string { return "/etc/resolv.conf (managed block)" }
+func (r *resolvConf) Listen() netip.AddrPort {
+	return netip.AddrPortFrom(netip.MustParseAddr(linuxStub), 53)
+}
 func (r *resolvConf) Upstreams() []netip.AddrPort {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -146,7 +162,7 @@ func (r *resolvConf) Install(_ string, _ string, search []string, _ bool) error 
 		return err
 	}
 	var out bytes.Buffer
-	fmt.Fprintf(&out, "%s (restored on subspace down; original in %s)\nnameserver 127.77.0.53\n", managedMarker, r.backup)
+	fmt.Fprintf(&out, "%s (restored on subspace down; original in %s)\nnameserver %s\n", managedMarker, r.backup, linuxStub)
 	var upstreams []netip.AddrPort
 	var searchLine []string
 	searchLine = append(searchLine, search...)
@@ -159,7 +175,7 @@ func (r *resolvConf) Install(_ string, _ string, search []string, _ bool) error 
 		switch f[0] {
 		case "nameserver":
 			if len(f) > 1 {
-				if a, err := netip.ParseAddr(f[1]); err == nil && a.String() != "127.77.0.53" {
+				if a, err := netip.ParseAddr(f[1]); err == nil && a.String() != linuxStub {
 					upstreams = append(upstreams, netip.AddrPortFrom(a, 53))
 				}
 			}

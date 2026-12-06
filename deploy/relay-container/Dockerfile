@@ -24,9 +24,12 @@
 # Likewise -e RELAY_REFUSE_ANY_RELAY_TICKETS=true: the relay then refuses the
 # ticket bundle that names no relay, which only clients before v0.5.8 use.
 FROM debian:13-slim
+# The relay runs with --network host, so pick a uid no host account uses (990 is `nginx` on some
+# el8 hosts): docker build --build-arg RELAY_UID=64990 ...
+ARG RELAY_UID=990
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null \
       && rm -rf /var/lib/apt/lists/* \
-      && useradd --system --uid 990 --home-dir /var/lib/relay --shell /usr/sbin/nologin relay \
+      && useradd --system --uid ${RELAY_UID} --home-dir /var/lib/relay --shell /usr/sbin/nologin relay \
       && install -d -o relay -g relay -m 0700 /var/lib/relay
 COPY relay /usr/local/bin/relay
 USER relay

@@ -121,3 +121,44 @@ func TestEnrollNeighboursInsideAllocation(t *testing.T) {
 		}
 	}
 }
+
+// A start that makes room at its address's cap by dropping that address's
+// old request is counted without it at the allocation's cap: the counts
+// were taken once, before the drop, and the start was refused although
+// the allocation had room (round-8 #281 follow-up).
+func TestEnrollCountsAfterDrop(t *testing.T) {
+	w := setup(t)
+	var mu sync.Mutex
+	now := time.Now()
+	w.setClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+	step := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+	start := func(name, remote string) (string, error) {
+		t.Helper()
+		req, _ := signedStart(name)
+		resp, err := w.c.StartEnrollment(req, remote)
+		if err != nil && !errors.Is(err, coord.ErrEnrollBusy) {
+			t.Fatal(err)
+		}
+		return resp.UserCode, err
+	}
+	// One address at its cap of 10, one of them old; the rest of the
+	// /16's 160 young, one per /24.
+	oldCode, _ := start("h-old", "10.1.0.5")
+	step(3 * time.Minute)
+	for i := range 9 {
+		if _, err := start(fmt.Sprintf("h%d", i), "10.1.0.5"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 150 {
+		if _, err := start(fmt.Sprintf("o%d", i), fmt.Sprintf("10.1.%d.9", 1+i)); err != nil {
+			t.Fatalf("filling the /16: %v", err)
+		}
+	}
+	if _, err := start("h-new", "10.1.0.5"); err != nil {
+		t.Fatalf("a start that made room at its address's cap: %v", err)
+	}
+	if _, ok := w.c.LookupEnrollment(oldCode); ok {
+		t.Fatal("the address's old request is still there")
+	}
+}

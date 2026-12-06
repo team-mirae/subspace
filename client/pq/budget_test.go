@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -227,4 +228,47 @@ func TestInitDroppedFromFullLaneIsAnsweredLater(t *testing.T) {
 		defer r.mu.Unlock()
 		return r.peers[si.WG].lastResp != nil
 	})
+}
+
+// An Init answered after a newer one was taken leaves the newer one's
+// state alone: copies of the newer Init don't get the older one's
+// response, and unopen can still undo the newer one if it is dropped
+// (round-7 #201).
+func TestOlderInitAnsweredLateLeavesNewerOnesState(t *testing.T) {
+	var off atomic.Int64
+	clock := func() time.Time { return time.Now().Add(time.Duration(off.Load())) }
+	rk, _ := wireguard.GeneratePrivateKey(nil)
+	ik, _ := wireguard.GeneratePrivateKey(nil)
+	r, sr, _ := managerFor(t, rk, clock)
+	i, si, _ := managerFor(t, ik, clock)
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), AuthInit: true}})
+	from := netip.MustParseAddrPort("192.0.2.5:5001")
+
+	initA := sealedInit(t, i, sr)
+	oA, ok := r.openInit(initA, from, false)
+	if !ok || oA.dup {
+		t.Fatal("Init A was not taken")
+	}
+	off.Add(int64(2 * minInitInterval))
+	initB := sealedInit(t, i, sr)
+	oB, ok := r.openInit(initB, from, false)
+	if !ok || oB.dup {
+		t.Fatal("Init B was not taken")
+	}
+	// A's answer is made only now, while B waits to be (or was dropped).
+	r.handleInit(oA, from, false, false)
+	r.mu.Lock()
+	st := r.peers[si.WG]
+	gotResp := st.lastResp != nil
+	r.mu.Unlock()
+	if gotResp {
+		t.Fatal("Init A's response was kept as the one for copies of Init B")
+	}
+	// B was dropped after all: it is put back, so a copy of it is taken
+	// as a fresh Init and answered, not left waiting as a copy.
+	r.unopen(oB)
+	o, ok := r.openInit(initB, from, false)
+	if !ok || o.dup {
+		t.Fatalf("a copy of the dropped Init B was not taken afresh (ok %v, dup %v)", ok, o.dup)
+	}
 }

@@ -40,7 +40,7 @@ func usage() {
   trust install|uninstall                        (root) trust the mesh root CA system-wide
   doctor                                         check the platform, datapath, DNS, firewalls, clock
   ssh [-l user] [user@]node [ssh args]          log in with a 5-minute certificate (no TOFU)
-  ssh server on|off|status                       the built-in mesh sshd (on by default; on/off need root)
+  ssh server on|off|unguarded|status             the built-in mesh sshd (on by default; changes need root)
   ssh setup-host [--mesh-only]                   (root) use the system sshd instead (edits its config)
   evict-ssh [-n]                                 (root) end every ssh session that came in over the mesh (-n: list only)
   ping [ping options] node                       show the path to a peer and ping its mesh address

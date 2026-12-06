@@ -449,7 +449,7 @@ func cmdSSHServer(args []string) error {
 		case op == "" && !strings.HasPrefix(a, "-"):
 			op = a
 		default:
-			return errors.New("usage: subspace ssh server on|off|status [--socket PATH]")
+			return errors.New("usage: subspace ssh server on|off|unguarded|status [--socket PATH]")
 		}
 	}
 	socket := &sock
@@ -460,7 +460,7 @@ func cmdSSHServer(args []string) error {
 	// The daemon applies the change within a moment; show the settled state.
 	settled := func() bool {
 		switch op {
-		case "on":
+		case "on", "unguarded":
 			return !st.Running || st.SSHServer.State == "running" || st.SSHServer.Error != ""
 		case "off":
 			return st.SSHServer.Port == 0

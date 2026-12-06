@@ -299,12 +299,12 @@ func (d *Daemon) handleFrom(req Request, uid int) Response {
 		err = d.Reexec()
 	case "sshserver":
 		switch req.Name {
-		case "on", "off":
-			resp.Status, err = d.SetSSHServer(req.Name == "on")
+		case "on", "off", "unguarded":
+			resp.Status, err = d.SetSSHServer(req.Name != "off", req.Name == "unguarded")
 		case "", "status":
 			resp.Status = d.Status()
 		default:
-			err = errors.New("ssh server: want on, off or status")
+			err = errors.New("ssh server: want on, off, unguarded or status")
 		}
 	case "sshhost":
 		resp.SSHHost, err = d.SSHHostCert(req.Key)

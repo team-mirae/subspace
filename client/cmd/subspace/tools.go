@@ -263,6 +263,12 @@ func cmdDoctor(args []string) error {
 		if strings.HasPrefix(st.DNSMethod, "/etc/resolv.conf") && oshook.ResolvedAvailable() {
 			warn("systemd-resolved is installed but not in use; for mesh DNS nothing can overwrite: systemctl enable --now systemd-resolved && ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf")
 		}
+		if filepath.IsAbs(st.Executable) {
+			// Finding #90: whoever can replace it is root at its next start.
+			if why := writableBy(st.Executable); why != "" {
+				bad("%s: whoever can write there can replace the daemon, which runs as root", why)
+			}
+		}
 		if msg := unitOutdated(); msg != "" {
 			warn("%s", msg)
 		}

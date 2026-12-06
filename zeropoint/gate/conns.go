@@ -101,7 +101,8 @@ func (l *ConnLimiter) Conns() int {
 }
 
 // sourceOf is a client's unit (the IPv4 address or the IPv6 /64) and its
-// site's (the IPv4 /24 or the IPv6 /48).
+// site's (the IPv4 /24 or the IPv6 /48). A 6to4 or NAT64 address counts
+// as the IPv4 address it carries (embeddedIPv4).
 func sourceOf(a net.Addr) (src, site netip.Addr) {
 	ta, ok := a.(*net.TCPAddr)
 	if !ok {
@@ -121,6 +122,7 @@ func siteOf(ip string) netip.Addr {
 }
 
 func prefixes(ip netip.Addr) (src, site netip.Addr) {
+	ip = embeddedIPv4(ip.Unmap().WithZone(""))
 	bits, siteBits := 32, 24
 	if ip.Is6() {
 		bits, siteBits = 64, 48
@@ -128,6 +130,29 @@ func prefixes(ip netip.Addr) (src, site netip.Addr) {
 	p, _ := ip.Prefix(bits)
 	s, _ := ip.Prefix(siteBits)
 	return p.Addr(), s.Addr()
+}
+
+// nat64 is the well-known NAT64 prefix (RFC 6052).
+var nat64 = netip.MustParsePrefix("64:ff9b::/96")
+
+// embeddedIPv4 returns the IPv4 address a 6to4 (2002::/16, the address in
+// bits 16-47) or NAT64 (64:ff9b::/96, the last 32 bits) address stands
+// for, and any other address as it is. Each IPv4 address has a /48 of
+// 6to4 space of its own: counted as IPv6, one IPv4 address would be a
+// site with 65,536 clients, and 16 IPv4 /24s would be 4,096 sites. The
+// coordinator counts them the same way (server/ratelimit).
+func embeddedIPv4(a netip.Addr) netip.Addr {
+	if !a.Is6() {
+		return a
+	}
+	b := a.As16()
+	switch {
+	case b[0] == 0x20 && b[1] == 0x02:
+		return netip.AddrFrom4([4]byte(b[2:6]))
+	case nat64.Contains(a):
+		return netip.AddrFrom4([4]byte(b[12:16]))
+	}
+	return a
 }
 
 // admit counts c in, or reports false.

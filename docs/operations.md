@@ -172,6 +172,12 @@ required order (coordinator before relays before nodes, or the reverse).
    their guard already did: `subspace status` shows `not started: ...`. Turn forwarding off,
    or accept it on that node with `sudo subspace ssh server unguarded`. Do this before
    updating a Mac you reach only over mesh SSH.
+6. The round-8 release also changes the Linux systemd unit (an `ExecStopPost` that removes
+   what a killed daemon left: the kernel interface, its nftables table, the DNS settings).
+   `subspace update` refreshes the unit and restarts the service instead of re-executing the
+   daemon in place: one restart, as for any unit change. A node downgraded by hand keeps the
+   new unit; its `ExecStopPost` then names a command the older binary doesn't know, which is
+   harmless (it is allowed to fail) but leaves cleanup to the lease again.
 
 ### Coordinator
 
@@ -297,8 +303,8 @@ Anything changed after the last backup (new nodes, policy edits) is lost and has
 | `PATH none` between two nodes | Both behind symmetric NAT and no relay reachable: `subspace doctor` (relays, registration, cap), `relay list` (cap exhausted?), the relay's UDP/TCP ports open. |
 | Slow path through a relay | `subspace ping <node>` shows the path; check `doctor` for NAT type. A firewall that blocks UDP outbound forces relay TLS. |
 | Mesh names don't resolve | `subspace doctor` DNS section; on macOS `/etc/resolver/MESH_DOMAIN`; on Linux `resolvectl status`. On the coordinator host DNS is intentionally not managed. |
-| Linux node unreachable over the mesh after its daemon stopped | Expected: the kernel datapath's nftables table passes nothing once its 10-minute lease runs out without the daemon renewing it, and mesh addresses on the host hit unreachable routes instead of the default route. `systemctl status subspace` (a unit that gave up restarting), then start it; reach the host another way meanwhile. |
-| Mesh-range addresses unreachable on a host after its daemon stopped or `subspace` was removed | The unreachable routes beneath the mesh ranges stay until `subspace down` (with the daemon running) or a reboot: `ip route show type unreachable`, then `ip route del unreachable RANGE metric 2147483647`. |
+| Linux node unreachable over the mesh after its daemon stopped | Expected: the unit's `ExecStopPost` removes the kernel interface and its table as soon as the daemon stops (`journalctl -u subspace` shows `removed what the daemon left`); without it (a daemon run outside systemd) the table passes nothing once its 10-minute lease runs out without the daemon renewing it. Mesh addresses on the host hit unreachable routes instead of the default route. `systemctl status subspace` (a unit that gave up restarting), then start it; reach the host another way meanwhile. |
+| Mesh-range addresses unreachable on a host after its daemon stopped or `subspace` was removed | The unreachable routes beneath the mesh ranges stay until `subspace down` (with the daemon running), `subspace uninstall` or a reboot. A host where the service was removed by hand, or by an uninstall before round 8: `ip route show type unreachable`, then `ip route del unreachable RANGE metric 2147483647`. |
 | `subspace ssh` refused | `ssh_as` in a rule for that user, target tranche (`exposed` needs a touch), the target's built-in sshd (`subspace ssh server status`; `not started: the mesh address is reachable from other interfaces` means the guard is missing or, on macOS, forwarding is on: see Upgrades). |
 | `subspace install` refuses the binary path | `/usr/local/bin` (or the binary) is writable by a non-root user, e.g. Homebrew's on an Intel Mac. Make it root's, or `sudo subspace install --accept-writable-bin-dir` knowing that its owner can become root. |
 | Coordinator won't start | `journalctl -u hyperspace`: KEK file mode/owner (0400 hyperspace), `.env` (root-owned), clock (`chrony-wait`), port 443 free. |

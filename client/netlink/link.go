@@ -492,21 +492,46 @@ func (c *Client) Routes(name string) ([]Route, error) {
 	return parseRoutes(ms, l.Index)
 }
 
+// UnreachableRoutes lists the routes of type unreachable (those
+// AddUnreachableRoute adds, among others), in every table and of both
+// address families.
+func (c *Client) UnreachableRoutes() ([]Route, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.sock(protoRoute)
+	if err != nil {
+		return nil, err
+	}
+	ms, err := s.dump(request{typ: rtmGetRoute, data: make([]byte, rtmsgLen), op: "list routes"})
+	if err != nil {
+		return nil, err
+	}
+	return parseRoutesOf(ms, rtnUnreach, -1)
+}
+
 func parseRoutes(ms []message, index int) ([]Route, error) {
+	return parseRoutesOf(ms, rtnUnicast, index)
+}
+
+// parseRoutesOf picks the routes of type kind out of a route dump: those
+// through the interface with that index, or (index < 0) all of them. An
+// unreachable route belongs to no interface (the kernel reports IPv6 ones
+// on the loopback device).
+func parseRoutesOf(ms []message, kind uint8, index int) ([]Route, error) {
 	var out []Route
 	for _, m := range ms {
 		if m.typ != rtmNewRoute || len(m.data) < rtmsgLen {
 			continue
 		}
 		family, dstLen, table, typ := m.data[0], int(m.data[1]), uint32(m.data[4]), m.data[7]
-		if typ != rtnUnicast {
+		if typ != kind {
 			continue
 		}
 		am, err := attrMap(m.data[rtmsgLen:])
 		if err != nil {
 			return nil, err
 		}
-		if int(getU32(am, rtaOif)) != index {
+		if index >= 0 && int(getU32(am, rtaOif)) != index {
 			continue
 		}
 		if t, ok := am[rtaTable]; ok && len(t) == 4 {

@@ -83,7 +83,7 @@ func TestZPAuthorizeNeedsAClickFromElsewhere(t *testing.T) {
 		{"from this site (after signing in)", map[string]string{"Sec-Fetch-Site": "same-origin"}, true},
 		{"typed or bookmarked", map[string]string{"Sec-Fetch-Site": "none"}, true},
 		{"a browser without fetch metadata", nil, true},
-		{"from another route", map[string]string{"Sec-Fetch-Site": "same-site", "Referer": "https://other.zeropoint.teammirae.dev/"}, false},
+		{"from another route", map[string]string{"Sec-Fetch-Site": "same-site", "Referer": "https://" + strings.Replace(host, "wiki.", "other.", 1) + "/"}, false},
 		{"from another site", map[string]string{"Sec-Fetch-Site": "cross-site", "Referer": "https://evil.example/"}, false},
 		{"from another site, no Referer", map[string]string{"Sec-Fetch-Site": "cross-site"}, false},
 		{"Referer over plain HTTP", map[string]string{"Sec-Fetch-Site": "cross-site", "Referer": "http://" + host + "/"}, false},

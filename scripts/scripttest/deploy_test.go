@@ -332,8 +332,9 @@ func TestInstanceTemplates(t *testing.T) {
 		if !strings.Contains(hardened, "systemctl mask amazon-ssm-agent") || strings.Contains(legacy, "amazon-ssm-agent") {
 			t.Errorf("%s: only the hardened user data masks the agent", f)
 		}
-		// The mask is a cloud-config bootcmd, which runs before sysinit.target and so
-		// before the agent starts, not a user-data script, which runs in cloud-final.
+		// The mask is a cloud-config bootcmd, which runs in cloud-init's network stage,
+		// before network-online.target and so before the agent (After=network-online.target)
+		// starts, not a user-data script, which runs in cloud-final.
 		const in = "                "
 		boot := in + "bootcmd:\n" + in + "  - systemctl mask amazon-ssm-agent\n" +
 			in + "  - systemctl stop --no-block amazon-ssm-agent || true\n" + in + "runcmd:\n"

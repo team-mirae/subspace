@@ -943,8 +943,8 @@ it gives:
    itself, and with it anyone who may call `ssm:SendCommand` (or create an association) is
    root on the host. The user data is a cloud-config whose `bootcmd` masks it, instead of
    by hand after the install (section 2). `bootcmd` runs in cloud-init's network stage,
-   which systemd orders before `sysinit.target` and `network-online.target`, and the agent
-   is an ordinary service started after both, so it never gets to register (a user-data
+   which systemd orders before `network-online.target`, and the agent's unit starts only
+   after `network-online.target`, so it never gets to register (a user-data
    script would run in `cloud-final`, after the agent may already have registered and
    picked up an association that targets every instance). It runs again at every boot, so
    the agent stays masked. Not yet tried on an instance; check it after the rebuild:

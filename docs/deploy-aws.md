@@ -30,6 +30,15 @@ way, refuses a `go.work` and uncommitted changes to `go.mod` or `go.sum`, and us
 system directories for its own tools; only the AWS CLI, `ykman` and `subspace` are looked up
 on your `$PATH`, once, and called by the path found.
 
+macOS's `/bin/sh` is bash, which turns exported shell functions in its environment
+(`BASH_FUNC_name%%`) into functions that run in place of a tool or builtin of that name,
+whatever `$PATH` says. `scripts/release.sh` therefore starts itself again through
+`/usr/bin/env -i` before running anything a function could stand in for, and refuses an
+environment set up to look like that emptied one; `scripts/publish.sh`, which needs your AWS
+settings, refuses exported functions outright. Run both as `scripts/...` from a shell you
+trust (not through `bash`): no script can defend against a caller that sets the variables a
+shell acts on before its first line, such as bash's `SHELLOPTS` and `PS4`.
+
 The Go toolchain is never the first `go` on `$PATH`: it is `/usr/local/go/bin/go` (where the
 go.dev installer puts it), or the `GOROOT/bin/go` named in `SUBSPACE_RELEASE_GO`, and the
 build refuses it unless every file of it and every directory above it belongs to root and

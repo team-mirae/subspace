@@ -29,25 +29,72 @@
 #   - every other tool (mktemp, rm, find, shasum, git...) comes from the system's own
 #     directories, never from $PATH: a mktemp or rm planted in a directory the account can
 #     write (~/.local/bin, Homebrew's) could hand the build a cache prepared in advance, or a
-#     find could fake the ownership check.
+#     find could fake the ownership check;
+#   - nor does a shell function from the environment reach the build. macOS's /bin/sh is
+#     bash, which defines a function for every exported one it finds in its environment
+#     (BASH_FUNC_name%%), and a function named find, mktemp or [ runs in place of the tool
+#     or builtin even with PATH fixed. So the first thing the script does, before any
+#     command a function could stand in for, is to start itself again through
+#     /usr/bin/env -i, and the restarted script refuses an environment holding anything but
+#     its own variables before it runs anything else (which also refuses
+#     SUBSPACE_RELEASE_ENV=clean set from outside to skip the restart).
+# Start it as scripts/release.sh from a shell you trust, not through `bash`: no script can
+# defend against a caller that sets the variables a shell acts on before the script's
+# first line (bash's SHELLOPTS and PS4, for one), and bash started as bash rather than sh
+# lets a function stand in even for exec.
 set -eu
-PATH=/usr/bin:/bin:/usr/sbin:/sbin
-export PATH
-# The variables the emptied environment holds; anything else means it isn't one.
-clean_env='SUBSPACE_RELEASE_ENV PATH HOME TMPDIR SUBSPACE_RELEASE_GO SUBSPACE_RELEASE_GO_OWNER GOFLAGS GOENV GOWORK GOTOOLCHAIN GOPROXY CGO_ENABLED PWD OLDPWD SHLVL _'
-if [ "${SUBSPACE_RELEASE_ENV:-}" != clean ]; then
-	exec /usr/bin/env -i SUBSPACE_RELEASE_ENV=clean PATH="$PATH" HOME="$HOME" ${TMPDIR:+TMPDIR="$TMPDIR"} \
-		SUBSPACE_RELEASE_GO="${SUBSPACE_RELEASE_GO:-/usr/local/go/bin/go}" \
-		SUBSPACE_RELEASE_GO_OWNER="${SUBSPACE_RELEASE_GO_OWNER:-root}" \
+IFS='
+'
+# A reserved word (case) and a special builtin (exec), which no function replaces, and env
+# by its full path, which no function can have.
+case ${SUBSPACE_RELEASE_ENV-} in
+clean) ;;
+*)
+	exec /usr/bin/env -i SUBSPACE_RELEASE_ENV=clean PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+		"HOME=$HOME" ${TMPDIR:+"TMPDIR=$TMPDIR"} \
+		"SUBSPACE_RELEASE_GO=${SUBSPACE_RELEASE_GO:-/usr/local/go/bin/go}" \
+		"SUBSPACE_RELEASE_GO_OWNER=${SUBSPACE_RELEASE_GO_OWNER:-root}" \
 		GOFLAGS= GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 \
 		/bin/sh "$0" "$@"
-fi
+	;;
+esac
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+# The variables the emptied environment holds. Anything else means it isn't that one:
+# SUBSPACE_RELEASE_ENV=clean came from outside, and perhaps exported functions with it
+# (BASH_FUNC_...). Until this check has passed, only full paths, reserved words, special
+# builtins and the shell's own expansions run: /usr/bin/env (found at that path on macOS
+# and Linux alike, unlike sed and grep) lists the environment, one line per variable, and
+# each line's name is checked; a line that is not NAME=value (a value spanning lines) is
+# refused too, and so is a list without our own marker in it (no env to read).
+clean_env='SUBSPACE_RELEASE_ENV PATH HOME TMPDIR SUBSPACE_RELEASE_GO SUBSPACE_RELEASE_GO_OWNER GOFLAGS GOENV GOWORK GOTOOLCHAIN GOPROXY CGO_ENABLED PWD OLDPWD SHLVL _'
+seen=
+set -f
+IFS='
+'
+for v in $(/usr/bin/env); do
+	v=${v%%=*}
+	case $v in
+	'' | *[!A-Za-z0-9_]*) ;;
+	SUBSPACE_RELEASE_ENV)
+		seen=1
+		continue
+		;;
+	*) case " $clean_env " in *" $v "*) continue ;; esac ;;
+	esac
+	/bin/echo "release: $v is set: run scripts/release.sh without SUBSPACE_RELEASE_ENV, from a shell without exported functions" >&2
+	exit 1
+done
+IFS='
+'
+set +f
+case $seen in 1) ;; *)
+	/bin/echo "release: can't read the environment with /usr/bin/env" >&2
+	exit 1
+	;;
+esac
 cd "$(dirname "$0")/.."
 die() { echo "release: $*" >&2; exit 1; }
-# SUBSPACE_RELEASE_ENV=clean set from outside would skip emptying the environment.
-for v in $(env | sed -n 's/=.*//p'); do
-	case " $clean_env " in *" $v "*) ;; *) die "$v is set: run scripts/release.sh without SUBSPACE_RELEASE_ENV" ;; esac
-done
 
 # The toolchain: an absolute path to a go binary inside its own GOROOT.
 GO=$SUBSPACE_RELEASE_GO

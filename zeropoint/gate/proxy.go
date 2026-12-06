@@ -25,10 +25,11 @@ import (
 // upstream to start its answer once the request has been sent. A long poll
 // that holds back its headers until it has something to say is served for
 // that long; the minute it used to be cut long polls short (round-7 #206).
-// What bounds the requests of a client that wait on the upstream is the
-// route's in-flight cap (limits.go), not this: an upstream that sends its
-// headers first is waited on for as long as it likes. This only ends
-// requests to an upstream that has hung.
+// Past LongWaitAfter only so many requests of one site wait on (waits.go),
+// so this doesn't multiply how long a site's requests to a hung upstream
+// path hold their connections. An upstream that sends its headers first is
+// waited on for as long as it likes, bounded by the route's in-flight cap
+// (limits.go).
 const UpstreamHeaderTimeout = 5 * time.Minute
 
 // upstreamKey is what a route's connections to its target are: while it
@@ -226,6 +227,9 @@ func (g *Gate) newProxy(rt *route) *httputil.ReverseProxy {
 			setTrusted(pr.Out.Header, rt.Host, x.ip, x.user)
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			if x := exchangeOf(resp.Request); x != nil {
+				x.stopWait()
+			}
 			hostOnlyCookies(resp.Header)
 			originOnlyClearSiteData(resp.Header)
 			g.compress(rt, resp)
@@ -239,6 +243,9 @@ func (g *Gate) newProxy(rt *route) *httputil.ReverseProxy {
 				// now, and gets an aborted body instead of the rest.
 				x.strike(false)
 				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			case x != nil && x.waitCut.Load():
+				g.log.Info("upstream slow to answer; the site's long waits are taken", "route", rt.Host, "client", x.ip, "after", g.waitAfter)
+				http.Error(w, "upstream timeout", http.StatusGatewayTimeout)
 			case x != nil && x.slowBody.Load():
 				g.log.Info("request body stalled", "route", rt.Host, "client", x.ip)
 				http.Error(w, "request timeout", http.StatusRequestTimeout)

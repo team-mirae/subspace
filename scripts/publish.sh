@@ -68,6 +68,27 @@
 # HYPERSPACE_INSTANCE (default: the stack's InstanceId output) and OPERATOR_PROFILE; for
 # the build, SUBSPACE_RELEASE_GO and SUBSPACE_RELEASE_GO_OWNER (scripts/release.sh).
 set -eu
+# Nor a shell function from the environment: macOS's /bin/sh is bash, which defines a
+# function for every exported one it finds there (BASH_FUNC_name%%), and a function named
+# cp or [ runs in place of the tool or builtin whatever $PATH says. This script needs the
+# rest of your environment (AWS settings), so it refuses them rather than starting afresh,
+# checking with nothing a function could stand in for. Start it from a shell you trust:
+# no script can defend against a caller that sets the variables a shell acts on before
+# the script's first line (bash's SHELLOPTS and PS4, for one).
+# (/usr/bin/env, at that path on macOS and Linux alike, lists it; the shell matches.)
+case "
+$(/usr/bin/env)" in
+*"
+BASH_FUNC_"*)
+	/bin/echo "publish: the environment holds exported shell functions (BASH_FUNC_...); start scripts/publish.sh from a shell without them" >&2
+	exit 1
+	;;
+"
+") # nothing listed: no env to read
+	/bin/echo "publish: can't read the environment with /usr/bin/env" >&2
+	exit 1
+	;;
+esac
 # The system's own tools, not whatever a process running as you put first on $PATH: a cp,
 # tar, grep or git there could change what is built, shown, signed or uploaded. The AWS
 # CLI, ykman and subspace live elsewhere (Homebrew, ~/.local/bin, /usr/local/bin): each is

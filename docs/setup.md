@@ -123,13 +123,15 @@ Details and the reasons behind each item: [`deploy-aws.md` §1](deploy-aws.md#1-
    ```
    Save the outputs: `InstanceId`, `AlertTopicArn`, `BackupBucketName`, `KekSecretArn`,
    `OperatorRoleArn`, `RestoreRoleArn`, `ReleaseRoleArn`, `OperatorIamGuardArn`,
-   `OperatorInstanceGuardArn`. Run it as `OperatorPrincipalArn`, freshly signed in: only that
-   identity may use the root volume's key (`HardenedInstance=true`).
+   `OperatorInstanceGuardArn`, `OperatorDiskCopyGuardArn`. Run it as `OperatorPrincipalArn`,
+   freshly signed in: only that identity may use the root volume's key
+   (`HardenedInstance=true`).
 5. **Confirm the alert subscription from the CLI**, with `--authenticate-on-unsubscribe true`,
    not by clicking the link in the email ([why](deploy-aws.md#1-stack)). Add a second
    subscription the same way.
-6. **Attach both guards** (`OperatorIamGuardArn`, `OperatorInstanceGuardArn`) to your
-   identity, from a session whose MFA sign-in is less than an hour old (`AccessMfaMaxAge`).
+6. **Attach the three guards** (`OperatorIamGuardArn`, `OperatorInstanceGuardArn`,
+   `OperatorDiskCopyGuardArn`) to your identity, from a session whose MFA sign-in is less
+   than an hour old (`AccessMfaMaxAge`).
 7. **Deploy the IAM alert stack in `us-east-1`** (`deploy/aws/iam-alerts.yaml`) and confirm its
    subscription the same way. IAM events only reach EventBridge there. It sends its own daily
    "IAM alerts alive" message.

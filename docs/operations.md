@@ -46,10 +46,14 @@ the operator role is the break-glass path when the mesh or the coordinator is do
       (one host at a time; the mesh keeps working while the coordinator reboots, nodes keep
       their maps until their lease runs out).
 - [ ] `systemctl is-enabled amazon-ssm-agent` is still `masked` on every AWS host.
-- [ ] Both guards (`OperatorIamGuard`, `OperatorInstanceGuard`) are still attached to your
-      everyday identity (`aws iam list-attached-user-policies --user-name you`), and no
-      snapshot or image of the coordinator exists that you didn't make on purpose
-      (`aws ec2 describe-snapshots --owner-ids self`, `aws ec2 describe-images --owners self`).
+- [ ] The three guards (`OperatorIamGuard`, `OperatorInstanceGuard`, `OperatorDiskCopyGuard`)
+      are still attached to your everyday identity (`aws iam list-attached-user-policies
+      --user-name you`), and no snapshot or image of the coordinator exists that you didn't
+      make on purpose (`aws ec2 describe-snapshots --owner-ids self`, `aws ec2 describe-images
+      --owners self`). No lifecycle policy, backup plan or Recycle Bin rule has appeared that
+      could copy or keep its disk (`aws dlm get-lifecycle-policies`, `aws backup
+      list-backup-plans`, `aws rbin list-rules --resource-type EBS_SNAPSHOT`, and `EC2_IMAGE`,
+      `EBS_VOLUME`).
 
 ### Quarterly
 
@@ -227,13 +231,15 @@ Always through a change set, and never execute one that shows `Replacement: True
 `Conditional`) for `Instance`, `RelayInstance`, the KEK secret, a bucket or a release key, or
 that changes `LaunchTemplate` at all. `ImageId` is the image id the instance runs, and
 `HardenedInstance` keeps its value (`UsePreviousValue`); changing either rebuilds the
-instance. Run the update as your own identity, freshly signed in with MFA: both guards refuse
-most of what an update does to a session older than an hour. Procedure:
+instance. Run the update as your own identity, freshly signed in with MFA: the guards refuse
+most of what an update does to a session older than an hour, and the age keeps counting
+while CloudFormation works, so start right after signing in (an operation that runs past the
+hour has its guarded calls refused partway). Procedure:
 [`deploy-aws.md` "Updating the stack later"](deploy-aws.md#updating-the-stack-later); the
 first update to the version with `OperatorInstanceGuard` has its own steps, which only you
 can apply ("The instance guard and the image id": the `us-east-1` stack first, then the
-hyperspace stack, then attach the new guard; if that change set lists the instance, the
-guard comes from `deploy/aws/instance-guard.yaml` instead, as described there).
+hyperspace stack, then attach the two new guards; if that change set lists the instance,
+they come from `deploy/aws/instance-guard.yaml` instead, as described there).
 
 ## Keys and certificates: what expires
 
@@ -299,7 +305,7 @@ Anything changed after the last backup (new nodes, policy edits) is lost and has
 | Unexpected `AlertKekRead` / `AlertBackupRead` | Treat the KEK and backups as exposed: find the caller in CloudTrail, revoke its credentials, rotate everything the account can rotate. A KEK exposure plus a backup copy exposes the CA keys: plan a new mesh root. |
 | Unexpected `AlertReleaseSign` | Someone signed with your release keys. Do not offer any release you didn't build; investigate the release role's sessions; consider replacing the keys. |
 | Unexpected `AlertInstanceConnect` / `AlertSsm` | Someone reached or tried to reach a host. Check CloudTrail, revoke the session's credentials, check the host. |
-| Unexpected `AlertInstanceTamper` (snapshot, image, volume or clone, user data, stop/start, Elastic IP) or `AlertVolumeKey` | Someone copied or tried to copy a disk, or to change what a host boots with. Find the caller in CloudTrail and revoke its credentials; delete any snapshot, image or volume it made; on a non-hardened coordinator a disk copy is a KEK and CA-key exposure (as for `AlertKekRead`). An Elastic IP moved away from the coordinator: move it back (`aws ec2 associate-address`) and treat certificates for `control_host` issued meanwhile as someone else's. |
+| Unexpected `AlertInstanceTamper` (snapshot, image, volume or clone, image registration, Recycle Bin restore, user data, stop/start, Elastic IP) or `AlertVolumeKey` | Someone copied or tried to copy a disk, or to change what a host boots with. Find the caller in CloudTrail and revoke its credentials; delete any snapshot, image or volume it made or restored, and terminate any instance launched from it (`aws ec2 describe-instances --filters Name=image-id,Values=ami-...`); on a non-hardened coordinator a disk copy is a KEK and CA-key exposure (as for `AlertKekRead`). An Elastic IP moved away from the coordinator: move it back (`aws ec2 associate-address`) and treat certificates for `control_host` issued meanwhile as someone else's. |
 | Unexpected `AlertDiskShare` (a Resource Access Manager share, a new KMS key) | Someone may be taking a disk copy out of the account. Revoke the caller's credentials; delete the share (`aws ram delete-resource-share`) and check what it held and with whom (`aws ram list-resources`, `list-principals`); look for a volume clone or snapshot made shortly before (`AlertInstanceTamper`), and disable a key you didn't make. A copy that the other account already cloned is out of reach: treat it as the KEK and CA keys exposed. |
 | Unexpected `AlertPathTamper` or `AlertTopicTamper` | Someone is cutting the alert path itself: check the topic policy, subscriptions, alarms and dead-letter queue, put them back (a stack update does), and treat everything since as unreported: read CloudTrail directly. |
 | An admin lost both keys | Another admin: `user register-link`; if none, `hyperspace recover <admin>` on the host. |

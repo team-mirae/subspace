@@ -30,6 +30,15 @@ way, refuses a `go.work` and uncommitted changes to `go.mod` or `go.sum`, and us
 system directories for its own tools; only the AWS CLI, `ykman` and `subspace` are looked up
 on your `$PATH`, once, and called by the path found.
 
+macOS's `/bin/sh` is bash, which turns exported shell functions in its environment
+(`BASH_FUNC_name%%`) into functions that run in place of a tool or builtin of that name,
+whatever `$PATH` says. `scripts/release.sh` therefore starts itself again through
+`/usr/bin/env -i` before running anything a function could stand in for, and refuses an
+environment set up to look like that emptied one; `scripts/publish.sh`, which needs your AWS
+settings, refuses exported functions outright. Run both as `scripts/...` from a shell you
+trust (not through `bash`): no script can defend against a caller that sets the variables a
+shell acts on before its first line, such as bash's `SHELLOPTS` and `PS4`.
+
 The Go toolchain is never the first `go` on `$PATH`: it is `/usr/local/go/bin/go` (where the
 go.dev installer puts it), or the `GOROOT/bin/go` named in `SUBSPACE_RELEASE_GO`, and the
 build refuses it unless every file of it and every directory above it belongs to root and
@@ -110,14 +119,15 @@ Then:
   topic and subscription as the alerts. Nothing else tells you that an email subscription
   was removed with the link, so treat a day without it as an alert: check
   `aws sns list-subscriptions-by-topic --topic-arn <AlertTopicArn>` first.
-- **Attach the `OperatorIamGuardArn` and `OperatorInstanceGuardArn` outputs to
-  `OperatorPrincipalArn`** (your everyday identity), from a session whose MFA sign-in is
-  less than `AccessMfaMaxAge` (an hour) old (the console or CloudShell, freshly signed in
-  with your security key):
+- **Attach the `OperatorIamGuardArn`, `OperatorInstanceGuardArn` and
+  `OperatorDiskCopyGuardArn` outputs to `OperatorPrincipalArn`** (your everyday identity),
+  from a session whose MFA sign-in is less than `AccessMfaMaxAge` (an hour) old (the console
+  or CloudShell, freshly signed in with your security key):
 
   ```sh
   aws iam attach-user-policy --user-name you --policy-arn <OperatorIamGuardArn output>        # or attach-role-policy
   aws iam attach-user-policy --user-name you --policy-arn <OperatorInstanceGuardArn output>
+  aws iam attach-user-policy --user-name you --policy-arn <OperatorDiskCopyGuardArn output>
   ```
 
   The release, operator and restore roles accept that identity with *any* MFA, and IAM can't
@@ -169,6 +179,23 @@ Then:
     policies, attributes, purges and deletion;
   - the policy, disabling and deletion of the root volume key (`HardenedInstance=true`).
 
+  and `OperatorDiskCopyGuard` (a policy of its own only because a managed policy holds at
+  most 6144 characters), to the same sessions, the ways a copy of the disk could come into
+  being, or back, without any of the calls above, and be booted:
+
+  - registering an image (`RegisterImage`, from a snapshot), restoring an image from S3
+    (`CreateRestoreImageTask`), and restoring a snapshot, image or volume from the Recycle
+    Bin (`ec2:Restore*FromRecycleBin`);
+  - creating or changing what makes copies by itself: Recycle Bin rules, Data Lifecycle
+    Manager policies (`dlm:Create`/`UpdateLifecyclePolicy`: an existing policy aimed at the
+    coordinator's volume by a tag would snapshot it), AWS Backup plans and selections, and
+    starting a backup, copy or restore job;
+  - launching an instance from an image or snapshot this account owns (`RunInstances` on
+    `image/*` and `snapshot/*` with `ec2:Owner` the account id, as the image or as a block
+    device). Images of other owners stay open, so a rebuild from the stock Amazon Linux image
+    is unchanged; a launch from an image of your own needs a fresh MFA sign-in, CloudFormation's
+    included.
+
   Everything else (reading, `scripts/publish.sh`, uploads, assuming the roles with a code) is
   unchanged. The operator, restore and release roles are separate principals: the guards are
   not attached to them, and assuming one with a fresh code stays the break-glass path.
@@ -178,12 +205,35 @@ Then:
   dead-letter queue, and anything else above need a session whose MFA sign-in is less than
   an hour old: sign in to the console again (a tab open since the morning is too old) and use
   CloudShell from there, or `aws sts get-session-token --serial-number ... --token-code ...`
-  with access keys. A session without MFA (an `aws login` cache that carries none) is
-  refused all of it. If the identity reaches these through a CloudFormation service role,
+  with access keys. The age keeps counting while CloudFormation works: a stack operation
+  started from a fresh sign-in makes its calls with that session to the end, so one that
+  runs longer than `AccessMfaMaxAge` has its guarded calls refused partway. Start each
+  stack operation right after signing in. A session without MFA (an `aws login` cache that
+  carries none) is refused all of it. If the identity reaches these through a CloudFormation service role,
   can assume another role of the account that has no MFA condition, or is an administrator
   in some other account path, an SCP is the only complete answer. Snapshots and images of
   the coordinator made before the guard was attached are copies of its disk too: delete
   them (`aws ec2 describe-snapshots --owner-ids self`, `describe-images --owners self`).
+  First check that nothing in the account makes or keeps such copies by itself (a Recycle
+  Bin rule would keep what you delete); in every region you use, each of these should be
+  empty, or hold only what you set up on purpose and know doesn't reach the coordinator's
+  volume:
+
+  ```sh
+  aws dlm get-lifecycle-policies --region REGION                              # Data Lifecycle Manager
+  aws backup list-backup-plans --region REGION                                # AWS Backup
+  aws rbin list-rules --resource-type EBS_SNAPSHOT --region REGION            # Recycle Bin
+  aws rbin list-rules --resource-type EC2_IMAGE --region REGION
+  aws rbin list-rules --resource-type EBS_VOLUME --region REGION
+  aws ec2 list-snapshots-in-recycle-bin --region REGION                       # already in the bin
+  aws ec2 list-images-in-recycle-bin --region REGION
+  aws ec2 list-volumes-in-recycle-bin --region REGION
+  ```
+
+  Deleting such a policy, plan or rule isn't refused by the guards; creating or changing
+  one, or restoring from the bin, is. What is already in the Recycle Bin can't be deleted
+  early: it stays until its rule's retention period ends, restorable only from a fresh
+  sign-in.
 - IAM events only reach EventBridge in `us-east-1`, so the stack's `AlertIamChange` rule
   never fires elsewhere. Deploy `deploy/aws/iam-alerts.yaml` there (it needs the stack's
   multi-region trail, which logs global service events), and confirm its subscription as
@@ -231,6 +281,11 @@ Then:
   aws ec2 copy-volumes --source-volume-id vol-00000000000000000
                                                           # refused; AlertInstanceTamper
   aws ram create-resource-share --name alert-test         # refused; AlertDiskShare (no resources, no principals)
+  aws ec2 register-image --name alert-test --architecture arm64 --root-device-name /dev/xvda \
+    --block-device-mappings 'DeviceName=/dev/xvda,Ebs={SnapshotId=snap-00000000000000000}'
+                                                          # refused (OperatorDiskCopyGuard); AlertInstanceTamper
+  aws dlm update-lifecycle-policy --policy-id policy-00000000000000000 --state DISABLED
+                                                          # refused (OperatorDiskCopyGuard)
   aws ssm create-association --name AWS-RunShellScript \
     --targets Key=InstanceIds,Values=i-00000000000000000  # refused; AlertSsm
   aws secretsmanager replicate-secret-to-regions --secret-id KekSecret-alert-test \
@@ -238,9 +293,10 @@ Then:
                                                           # KEK's name starts "KekSecret-" like this one)
   ```
 
-  The `events`, `sns`, `ec2`, `ram` and `ssm` calls are harmless even if they go through (no
-  such target, label, volume or instance; an empty share, deleted again with `aws ram
-  delete-resource-share` from a fresh sign-in; the same name), but they must not: if one answers
+  The `events`, `sns`, `ec2`, `ram`, `dlm` and `ssm` calls are harmless even if they go
+  through (no such target, label, volume, snapshot, policy or instance; an empty share,
+  deleted again with `aws ram delete-resource-share` from a fresh sign-in; the same name),
+  but they must not: if one answers
   without an explicit deny, a guard isn't attached, or the session's MFA is fresher than you
   thought. The stale session is the test that matters: it is what a copy of an MFA session
   from earlier in the day can do. Purge the `us-east-1` queue afterwards from a fresh
@@ -463,8 +519,10 @@ it again at once; the guard then needs another form, so note it for the next rev
 
 This version adds `OperatorInstanceGuard` (section 1: disk copies and shares, new KMS keys,
 boot changes, Elastic IP moves, the other Systems Manager doors, `PassRole`, copies of the
-KEK, the alert alarms and queues), `AlertPathTamper` in both alert stacks and `AlertDiskShare`
-in this one, a `NoReplicas` statement in the KEK's resource policy,
+KEK, the alert alarms and queues) and `OperatorDiskCopyGuard` (image registration, launches
+from the account's own images and snapshots, Recycle Bin and backup restores, new or changed
+Recycle Bin rules, lifecycle policies and backup plans), `AlertPathTamper` in both alert
+stacks and `AlertDiskShare` in this one, a `NoReplicas` statement in the KEK's resource policy,
 `AddPermission`/`RemovePermission` on topics in `OperatorIamGuard`, a few more events in
 `AlertKekRead` and `AlertInstanceTamper`, and makes `ImageId` an image id. Only you can apply
 it, in this order, from one fresh console sign-in with your security key:
@@ -481,27 +539,34 @@ it, in this order, from one fresh console sign-in with your security key:
    aws ec2 describe-instances --region REGION --instance-ids i-... --query 'Reservations[0].Instances[0].ImageId' --output text
    ```
 
-   Expect `Add` for `OperatorInstanceGuard`, `AlertPathTamper` and `AlertDiskShare`, and
-   `Modify` without replacement for `OperatorIamGuard`, `KekSecretPolicy`, `AlertKekRead`
-   and `AlertInstanceTamper`. Nothing else: **if `Instance` or `LaunchTemplate` is in the
+   Expect `Add` for `OperatorInstanceGuard`, `OperatorDiskCopyGuard`, `AlertPathTamper` and
+   `AlertDiskShare`, and `Modify` without replacement for `OperatorIamGuard`,
+   `KekSecretPolicy`, `AlertKekRead` and `AlertInstanceTamper`. Nothing else: **if `Instance` or `LaunchTemplate` is in the
    list at all, don't execute it**; delete the change set and use the fallback below.
    Emails to expect: `AlertRuleTamper` for the two changed rules and the two new ones,
-   `AlertKekRead` for the resource policy, and in `us-east-1` `AlertIamChange` for the new
-   policy and the new version of the old one.
-3. Attach `OperatorInstanceGuardArn` to your identity (section 1). Until then nothing of it
-   applies.
+   `AlertKekRead` for the resource policy, and in `us-east-1` `AlertIamChange` for the two new
+   policies and the new version of the old one.
+3. Attach `OperatorInstanceGuardArn` and `OperatorDiskCopyGuardArn` to your identity
+   (section 1). Until then nothing of them applies.
 4. The relay stack: nothing in it changes for a running relay, so a change set says it
    contains no changes; that is fine. Pass the relay's image id the next time it is updated.
 5. Run the tests of section 1 again, the stale-session ones first.
-6. Delete snapshots and images of the coordinator that are left from before
-   (`aws ec2 describe-snapshots --owner-ids self`, `aws ec2 describe-images --owners self`):
-   each is a copy of the disk with the KEK on it, readable by any principal of the account
-   with EC2 rights.
+6. Check that no lifecycle policy, backup plan or Recycle Bin rule makes or keeps copies of
+   the coordinator's disk (the commands at the end of the guard item in section 1:
+   `aws dlm get-lifecycle-policies`, `aws backup list-backup-plans`, `aws rbin list-rules`
+   for each resource type, and what is already in the bin), in every region you use. Each
+   should be empty; remove or narrow what isn't, from a fresh sign-in, before the next
+   step (a Recycle Bin rule would keep what you delete). Then delete snapshots and images
+   of the coordinator that are left from before (`aws ec2 describe-snapshots --owner-ids
+   self`, `aws ec2 describe-images --owners self`): each is a copy of the disk with the KEK
+   on it, readable by any principal of the account with EC2 rights.
 
 From then on, stopping, starting, snapshotting or cloning a volume of an instance, changing
 its attributes (termination protection included), moving an Elastic IP, sharing anything
-through Resource Access Manager, creating a KMS key, purging a dead-letter queue or passing a
-role needs a fresh MFA sign-in, like the rest. The root volume key and a volume that
+through Resource Access Manager, creating a KMS key, purging a dead-letter queue, passing a
+role, registering an image, launching from an image or snapshot of your own, restoring from
+the Recycle Bin or a backup, or setting up a lifecycle policy, backup plan or Recycle Bin rule
+needs a fresh MFA sign-in, like the rest. The root volume key and a volume that
 outlives its instance come only with a rebuild (section 6).
 
 **Fallback: the change set lists `Instance` or `LaunchTemplate`.** Not tried against AWS:
@@ -509,9 +574,9 @@ whether CloudFormation counts the change of `ImageId` from an SSM parameter to a
 a change to `Instance` when the image is the same (it lists every resource that refers to a
 parameter whose value changed). If it does, don't execute that change set, and leave the
 running instance alone: the guard doesn't have to wait for the update.
-`deploy/aws/instance-guard.yaml` is the same `OperatorInstanceGuard` as a stack of its own
-(without the root volume key, which a stack in this position doesn't have), and creates
-nothing else:
+`deploy/aws/instance-guard.yaml` is the same `OperatorInstanceGuard` and
+`OperatorDiskCopyGuard` as a stack of its own (without the root volume key, which a stack in
+this position doesn't have), and creates nothing else:
 
 ```sh
 aws cloudformation describe-stacks --region REGION --stack-name hyperspace \
@@ -525,7 +590,8 @@ aws cloudformation describe-stacks --region REGION --stack-name hyperspace-insta
   --query 'Stacks[0].Outputs' --output text
 ```
 
-Attach its `OperatorInstanceGuardArn` output to your identity as in step 3, then do steps 4
+Attach its `OperatorInstanceGuardArn` and `OperatorDiskCopyGuardArn` outputs to your
+identity as in step 3, then do steps 4
 to 6. The rest of this version (`AlertDiskShare`, `AlertPathTamper` in this region, the
 `NoReplicas` statement, the topic permissions in `OperatorIamGuard`, the new events) waits
 for an update of the hyperspace stack whose change set leaves `Instance` alone. There are
@@ -539,13 +605,15 @@ two ways to get one:
 - Otherwise, at the next rebuild (section 6), which replaces the instance on purpose: the
   image id changes there anyway.
 
-Once the hyperspace stack has its own `OperatorInstanceGuard`, attach that one first, then
-detach the stand-alone one and delete its stack, from the same fresh sign-in (CloudFormation
-can't delete a policy that is still attached):
+Once the hyperspace stack has its own two guards, attach those first, then detach the
+stand-alone ones and delete their stack, from the same fresh sign-in (CloudFormation can't
+delete a policy that is still attached):
 
 ```sh
 aws iam attach-user-policy --user-name you --policy-arn <hyperspace OperatorInstanceGuardArn>
+aws iam attach-user-policy --user-name you --policy-arn <hyperspace OperatorDiskCopyGuardArn>
 aws iam detach-user-policy --user-name you --policy-arn <hyperspace-instance-guard OperatorInstanceGuardArn>
+aws iam detach-user-policy --user-name you --policy-arn <hyperspace-instance-guard OperatorDiskCopyGuardArn>
 aws cloudformation delete-stack --region REGION --stack-name hyperspace-instance-guard
 ```
 
@@ -875,8 +943,8 @@ it gives:
    itself, and with it anyone who may call `ssm:SendCommand` (or create an association) is
    root on the host. The user data is a cloud-config whose `bootcmd` masks it, instead of
    by hand after the install (section 2). `bootcmd` runs in cloud-init's network stage,
-   which systemd orders before `sysinit.target` and `network-online.target`, and the agent
-   is an ordinary service started after both, so it never gets to register (a user-data
+   which systemd orders before `network-online.target`, and the agent's unit starts only
+   after `network-online.target`, so it never gets to register (a user-data
    script would run in `cloud-final`, after the agent may already have registered and
    picked up an association that targets every instance). It runs again at every boot, so
    the agent stays masked. Not yet tried on an instance; check it after the rebuild:
@@ -906,7 +974,11 @@ it gives:
 The relay template's `HardenedInstance=true` masks its agent the same way (the relay holds
 no data worth keeping: it enrolls again).
 
-The steps, after reading section 5:
+The steps, after reading section 5. Start each stack operation right after a fresh sign-in:
+CloudFormation keeps using that session, whose MFA age goes on counting, so an operation
+that runs longer than `AccessMfaMaxAge` (an hour) has the guarded calls refused partway
+(moving the Elastic IP, a new KMS key, any other call of section 1), and its rollback can
+get stuck as in "Updating the stack later".
 
 ```sh
 ami=$(aws ssm get-parameter --region REGION --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 \

@@ -10,12 +10,14 @@ import (
 	"time"
 )
 
-// What a connection added to its network's history is taken back only
-// when its first request is answered or it goes to the node pool, and
-// only by as much as it was quicker than handshakeTime: taking it all
-// back at the first byte of a request let a network send one byte on each
-// connection it held, close it, and keep its count near nothing, and the
-// tie refusal was back (round-8 #209).
+// What a connection added to its network's history is taken back when it
+// leaves the pending pool by its first request, and only by as much as it
+// was quicker than handshakeTime: taking it all back at the first byte of
+// a request let a network send one byte on each connection it held, close
+// it, and keep its count near nothing, and the tie refusal was back
+// (round-8 #209). Where it goes from there makes no difference: waiting
+// for an idle moment after the answer counted a client that closes after
+// its answer ("Connection: close") in full.
 func TestListenerPendingRefund(t *testing.T) {
 	const network = "198.51.100.0/24"
 	answer := func(p *pools, c conn) { p.request(c, false); p.idle(c) }
@@ -26,8 +28,11 @@ func TestListenerPendingRefund(t *testing.T) {
 		want float64
 	}{
 		{"closed unused", 0, func(p *pools, c conn) {}, 1},
-		{"one byte of a request, unanswered", 0, func(p *pools, c conn) { p.request(c, false) }, 1},
+		{"closed unused after holding its slot", 2 * handshakeTime, func(p *pools, c conn) {}, 1},
+		{"one byte of a request at once, unanswered", 0, func(p *pools, c conn) { p.request(c, false) }, 0},
+		{"one byte of a request after holding its slot", 2 * handshakeTime, func(p *pools, c conn) { p.request(c, false) }, 1},
 		{"answered at once", 0, answer, 0},
+		{"answered at once and closed (Connection: close)", 0, func(p *pools, c conn) { p.request(c, false) }, 0},
 		{"answered after half of handshakeTime", handshakeTime / 2, answer, 0.5},
 		{"answered after holding its slot", 2 * handshakeTime, answer, 1},
 		{"node pool at once", 0, func(p *pools, c conn) { p.request(c, true) }, 0},

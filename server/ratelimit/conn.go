@@ -487,18 +487,23 @@ func (l *Listener) addHistoryLocked(key string, now time.Time) {
 }
 
 // refundHistoryLocked takes back part of the count of a connection of
-// network key that waited pending for waited and then had its first
-// request answered, or went to the node pool. What is to be counted is
-// slots held, not connections used, so that the nodes and browsers of one
-// busy network don't build it up by reconnecting. The part is the share of
-// handshakeTime the connection did not wait: one that is answered at once
-// is not counted, one that waited handshakeTime or longer is counted in
-// full. So a network that holds slots counts at least one connection per
-// handshakeTime per slot, whatever it does with its connections.
+// network key that waited pending for waited and then made its first
+// request. What is to be counted is slots held, not connections used, so
+// that the nodes and browsers of one busy network don't build it up by
+// reconnecting. The part is the share of handshakeTime the connection did
+// not wait: one that makes its request at once is not counted, one that
+// waited handshakeTime or longer is counted in full. So a network that
+// holds slots counts at least one connection per handshakeTime per slot,
+// whatever it does with its connections.
 //
 // The whole count used to be taken back at a connection's first byte of
 // a request, so a network that sent one byte on each connection it held
-// and closed it kept its count near nothing (round-8 #209).
+// and closed it kept its count near nothing (round-8 #209). Taking back
+// only at the first answer kept for later (an idle moment) counted every
+// client that closes after its answer (HTTP/1 "Connection: close"), and
+// every connection refused at the anonymous pool, in full: with the time
+// rule, when it is taken back makes no difference to what a holder is
+// counted.
 func (l *Listener) refundHistoryLocked(key string, waited time.Duration, now time.Time) {
 	part := 1 - float64(waited)/float64(handshakeTime)
 	e, ok := l.history[key]
@@ -725,11 +730,11 @@ func (l *Listener) nodeFitsLocked(id string) bool {
 // anonymous pool (making room there, or closing it if there is none).
 // After that it tracks whether the connection is idle.
 //
-// A connection that goes to the node pool, or that (anonymous) is idle
-// after its first answer, takes back part of what it added to its
-// network's history, by how much less than handshakeTime it waited
-// pending (refundHistoryLocked). One closed with its request unanswered,
-// or answered and closed, takes back nothing.
+// A connection that leaves the pending pool by its first request takes
+// back part of what it added to its network's history, by how much less
+// than handshakeTime it waited pending (refundHistoryLocked), wherever it
+// goes from there: to the node pool, to the anonymous pool, or (no room
+// there) closed. One closed while pending takes back nothing.
 //
 // With a nil Limits.Node, a client certificate counts only because the
 // server's TLS configuration refuses a handshake whose certificate does
@@ -767,15 +772,16 @@ func (l *Listener) ConnState(nc net.Conn, st http.ConnState) {
 			l.seq++
 			c.active, c.idleSince, c.idleSeq = false, now, l.seq
 		}
-		network := c.keys[len(c.keys)-1]
 		if c.pool == poolPending && (st == http.StateActive || st == http.StateIdle) {
-			waited := now.Sub(c.accepted)
 			l.removeLocked(c)
 			c.removed = false
+			// Out of the pending pool, by its first request: whatever
+			// comes next (a node slot, an anonymous one, or none), the
+			// slot it held is given back now.
+			l.refundHistoryLocked(c.keys[len(c.keys)-1], now.Sub(c.accepted), now)
 			if cert && l.fitsLocked(c, poolNode) && l.nodeFitsLocked(nodeID) {
 				c.nodeID, c.nodeOwner = nodeID, owner
 				l.addLocked(c, poolNode)
-				l.refundHistoryLocked(network, waited, now)
 				if l.lim.NodeReserve > 0 {
 					l.rememberNodeLocked(c.keys[0], nodeID, owner, now)
 				}
@@ -784,17 +790,10 @@ func (l *Listener) ConnState(nc net.Conn, st http.ConnState) {
 					l.overflow.Add(1)
 				}
 				var ok bool
-				victims, ok = l.admitLocked(c, poolAnon, now)
-				if ok {
-					c.refund, c.waited = true, waited
-				} else {
+				if victims, ok = l.admitLocked(c, poolAnon, now); !ok {
 					c.removed, refuse = true, true
 				}
 			}
-		}
-		if st == http.StateIdle && c.refund {
-			c.refund = false
-			l.refundHistoryLocked(network, c.waited, now)
 		}
 	}
 	l.mu.Unlock()
@@ -900,11 +899,6 @@ type limitedConn struct {
 	active              bool
 	accepted, idleSince time.Time
 	acceptSeq, idleSeq  uint64 // order of the accept and of the last idle moment
-	// refund: an anonymous connection that takes back part of what it
-	// added to its network's history at its first idle moment (after its
-	// first answer), as one that waited pending for waited.
-	refund bool
-	waited time.Duration
 }
 
 func (c *limitedConn) hasKey(k string) bool {

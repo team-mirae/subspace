@@ -186,7 +186,11 @@ func approver(origin, caFile, username, link string) {
 		if info["code"] != code {
 			die("lookup of %s returned %v", code, info["code"])
 		}
-		out := c.post("/api/device/approve", map[string]string{"code": code})
+		// The approval itself takes a touch made for this request (bound
+		// to its code and the device's identity key); the session alone
+		// approves nothing.
+		ab := c.post("/api/device/approve/begin", map[string]string{"code": code})
+		out := c.post("/api/device/approve", map[string]any{"code": code, "ceremony": ab["ceremony"], "credential": assert(ab)})
 		fmt.Printf("approved %s (%v from %v) -> %v %v\n", code, info["name"], info["remote"], out["node"], out["ip"])
 	}
 }

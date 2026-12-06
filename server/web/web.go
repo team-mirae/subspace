@@ -334,6 +334,8 @@ type pageData struct {
 	PostTok     string
 	PostState   string
 	PostReturn  string
+	PostHost    string
+	PostConfirm bool // the post waits for a click (zpAuthorize)
 }
 
 // signIn is one sign-in on the account page: when, and with which key.
@@ -965,7 +967,12 @@ func sshApprovalError(err error) error {
 
 // zpAuthorize is where zeropoint sends browsers for user-access routes
 // (spec §3e): after sign-in, it returns a signed assertion to the route by
-// an auto-submitting form POST (never in a URL).
+// a form POST (never in a URL). The form submits itself only when the
+// browser came from that route's own origin or from this site
+// (zpFromRoute); a navigation from anywhere else (another route, another
+// site) gets the form with a button, so nobody signs a user in to a route
+// they never asked for without a click on this page (round-8 #39, as the
+// gate does for its own sign-in).
 func (s *Server) zpAuthorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	host, state, ret := q.Get("host"), q.Get("state"), q.Get("return")
@@ -992,5 +999,24 @@ func (s *Server) zpAuthorize(w http.ResponseWriter, r *http.Request) {
 	// send "null"), which the gate checks against GateConfig.CallbackOrigin.
 	// The Referer is the origin alone: no path or query.
 	w.Header().Set("Referrer-Policy", "origin")
-	s.render(w, "zp_post.html", pageData{Title: "Signing you in", PostURL: cb, PostTok: tok, PostState: state, PostReturn: ret}, http.StatusOK)
+	w.Header().Set("Cache-Control", "no-store")
+	d := pageData{Title: "Signing you in", PostURL: cb, PostTok: tok, PostState: state, PostReturn: ret, PostHost: host, User: &u}
+	if !zpFromRoute(r, host) {
+		d.Title, d.PostConfirm = "Sign in to "+host, true
+	}
+	s.render(w, "zp_post.html", d, http.StatusOK)
+}
+
+// zpFromRoute reports whether a request for /zp/authorize is a navigation
+// from route host's own origin, or from this site: Sec-Fetch-Site says
+// this site (or the user typed the address), or the Referer is the
+// route's origin (which no other page can make a browser send). A browser
+// that sends neither header is taken at its word, as the gate does.
+func zpFromRoute(r *http.Request, host string) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "", "same-origin", "none":
+		return true
+	}
+	ref, err := url.Parse(r.Referer())
+	return err == nil && ref.Scheme == "https" && ref.User == nil && strings.EqualFold(ref.Host, host)
 }

@@ -100,19 +100,24 @@ func (g *Gate) startSignIn(w http.ResponseWriter, r *http.Request, rt *route, cf
 	http.SetCookie(w, &http.Cookie{Name: stateCookie, Value: g.stateCookieValue(rt.Host, state), Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteNoneMode, MaxAge: 600})
 	ret := r.URL.RequestURI()
 	u := cfg.SignInURL + "?" + url.Values{"host": {rt.Host}, "state": {state}, "return": {ret}}.Encode()
+	// The coordinator posts the assertion without a click only for a
+	// browser that comes from the route's own origin (its Referer, which
+	// is the origin alone, no path).
+	w.Header().Set("Referrer-Policy", "origin")
 	http.Redirect(w, r, u, http.StatusFound)
 }
 
 // signInPage asks the visitor to sign in to host with a click: following
 // its link is a navigation of the route's own origin, which startSignIn
-// sends on to the coordinator. It can't be framed.
+// sends on to the coordinator, with the route's origin (and nothing more)
+// as the Referer. It can't be framed.
 func signInPage(w http.ResponseWriter, host, target string) {
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
-	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Referrer-Policy", "origin")
 	h.Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusUnauthorized)
 	io.WriteString(w, `<!DOCTYPE html>

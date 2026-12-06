@@ -43,6 +43,9 @@ func TestCrossRouteSignInNeedsAClick(t *testing.T) {
 		if rec.Header().Get("X-Frame-Options") != "DENY" || !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
 			t.Fatalf("%s navigation: the page can be framed: %v", site, rec.Header())
 		}
+		if p := rec.Header().Get("Referrer-Policy"); p != "origin" {
+			t.Fatalf("%s navigation: Referrer-Policy %q; the click must reach the coordinator with the route's origin", site, p)
+		}
 		// A fetch with an HTML Accept header from another route's page.
 		rec = w.do("GET", host, "/", map[string]string{"Accept": "text/html", "Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Site": site}, "")
 		if rec.Header().Get("Location") != "" || stateSet(rec.Header()) {
@@ -57,6 +60,11 @@ func TestCrossRouteSignInNeedsAClick(t *testing.T) {
 		rec := w.do("GET", host, "/app", hdr, "")
 		if rec.Code != http.StatusFound || !strings.HasPrefix(rec.Header().Get("Location"), w.cfg.SignInURL+"?") || !stateSet(rec.Header()) {
 			t.Fatalf("navigation with Sec-Fetch-Site %q: %d to %q", site, rec.Code, rec.Header().Get("Location"))
+		}
+		// The coordinator learns that the browser comes from the route
+		// (and only its origin), and posts the assertion without a click.
+		if p := rec.Header().Get("Referrer-Policy"); p != "origin" {
+			t.Fatalf("navigation with Sec-Fetch-Site %q: Referrer-Policy %q", site, p)
 		}
 	}
 }

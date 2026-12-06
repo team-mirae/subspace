@@ -533,19 +533,52 @@ func (l *Listener) removeLocked(c *limitedConn) {
 // node that roams uses a few; one node's certificate presented from many
 // addresses made each of them a node address for an hour, and with 64 of
 // them an insider held the whole reserve (round-8 #209). One owner's nodes
-// together keep at most addrsPerOwner addresses: a user with sixteen
-// nodes, four addresses each, held it all the same.
+// together keep at most addrsPerOwnerLocked addresses: a user with
+// sixteen nodes, four addresses each, held it all the same.
 const (
 	nodeRecentKeys   = 1 << 14
 	nodeAddrsPerNode = 4
 )
 
-// addrsPerOwner is how many node addresses one owner's nodes keep at most:
-// a quarter of NodeReserve (at least nodeAddrsPerNode). An owner holding
-// more reserved slots than that holds more than one in some network,
-// and a newcomer from a network that holds fewer makes room there
-// (pendingYieldsLocked), so the rest of the reserve stays for others.
-func (l *Listener) addrsPerOwner() int { return max(l.lim.NodeReserve/4, nodeAddrsPerNode) }
+// addrsPerOwnerLocked is how many node addresses owner's nodes keep at
+// most: one for each of its nodes with a remembered address, up to half
+// of NodeReserve, and at least a quarter of it (and nodeAddrsPerNode).
+// An owner holding more reserved slots than its addresses holds more than
+// one in some network, and a newcomer from a network that holds fewer
+// makes room there (pendingYieldsLocked), so the rest of the reserve stays
+// for others. A flat quarter left an owner with more nodes than that (an
+// operator who owns every server, say) with only that many protected
+// after a restart (round-8 #209 follow-up).
+func (l *Listener) addrsPerOwnerLocked(owner string) int {
+	return max(l.lim.NodeReserve/4, nodeAddrsPerNode, min(len(l.ownerNodesLocked(owner)), l.lim.NodeReserve/2))
+}
+
+// ownerNodesLocked counts owner's remembered addresses per node.
+func (l *Listener) ownerNodesLocked(owner string) map[string]int {
+	n := map[string]int{}
+	for _, a := range l.ownerAddrs[owner] {
+		n[l.nodeRecent[a].id]++
+	}
+	return n
+}
+
+// ownerVictimLocked is the address owner gives up when it has more than
+// addrsPerOwnerLocked: the oldest of the node with the most addresses, so
+// a node that roams gives up its old ones before another node its only
+// one.
+func (l *Listener) ownerVictimLocked(owner string) string {
+	n := l.ownerNodesLocked(owner)
+	most := 0
+	for _, c := range n {
+		most = max(most, c)
+	}
+	for _, a := range l.ownerAddrs[owner] {
+		if n[l.nodeRecent[a].id] == most {
+			return a
+		}
+	}
+	return ""
+}
 
 // nodeSeen is when an address last held a node pool connection (took one
 // or left it), and of which node and owner ("" if Limits.Node named none).
@@ -557,8 +590,9 @@ type nodeSeen struct {
 // rememberNodeLocked notes that address key (ClientKey) held a node pool
 // connection of node id, owned by owner, at now. A node's oldest address
 // beyond nodeAddrsPerNode is forgotten, and an owner's beyond
-// addrsPerOwner, whether or not one of its connections is in the node pool
-// now; past nodeRecentKeys, the expired ones and then the oldest.
+// addrsPerOwnerLocked (ownerVictimLocked), whether or not one of its
+// connections is in the node pool now; past nodeRecentKeys, the expired
+// ones and then the oldest.
 func (l *Listener) rememberNodeLocked(key, id, owner string, now time.Time) {
 	l.forgetNodeAddrLocked(key)
 	if len(l.nodeRecent) >= nodeRecentKeys {
@@ -586,8 +620,8 @@ func (l *Listener) rememberNodeLocked(key, id, owner string, now time.Time) {
 	}
 	if owner != "" {
 		l.ownerAddrs[owner] = append(l.ownerAddrs[owner], key)
-		for len(l.ownerAddrs[owner]) > l.addrsPerOwner() {
-			l.forgetNodeAddrLocked(l.ownerAddrs[owner][0])
+		for len(l.ownerAddrs[owner]) > l.addrsPerOwnerLocked(owner) {
+			l.forgetNodeAddrLocked(l.ownerVictimLocked(owner))
 		}
 	}
 }

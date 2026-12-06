@@ -124,7 +124,7 @@ func TestListenerPendingSpreadRedialUsed(t *testing.T) {
 	}
 }
 
-// One owner's nodes keep at most addrsPerOwner node addresses between
+// One owner's nodes keep at most addrsPerOwnerLocked node addresses between
 // them, connected or not: a user with sixteen nodes, four addresses each,
 // had the whole reserve (round-8 #209). Other owners' addresses are kept,
 // and with the insider's addresses and 192 other /24s held, the
@@ -151,8 +151,8 @@ func TestListenerNodeAddrsPerOwner(t *testing.T) {
 	for _, a := range p.l.NodeAddrs() {
 		perOwner[a.Owner]++
 	}
-	if perOwner["insider"] != p.l.addrsPerOwner() || len(perOwner) != 21 {
-		t.Fatalf("node addresses per owner %v; want %d for the insider and one for each other", perOwner, p.l.addrsPerOwner())
+	if perOwner["insider"] != 16 || len(perOwner) != 21 {
+		t.Fatalf("node addresses per owner %v; want 16 for the insider and one for each other", perOwner)
 	}
 	if c := p.dial("10.0.0.1:2"); c.server == nil || c.server.(*limitedConn).nodeAddr {
 		t.Fatal("an insider's address beyond its owner's cap took a reserved slot while connected")

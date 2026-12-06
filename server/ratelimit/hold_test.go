@@ -234,6 +234,102 @@ func TestListenerRefusedAnonymousNotCounted(t *testing.T) {
 	}
 }
 
+// One owner's nodes keep a node address each, up to half of the reserve:
+// with a flat quarter, an operator with 30 servers had 16 of them back
+// after a restart under networks the history can't tell apart (round-8
+// #209 follow-up). Past half, the rest wait their turn like anyone.
+func TestListenerBigOwnerAfterRestart(t *testing.T) {
+	for _, nodes := range []int{30, 40} {
+		lim := reserveLimits()
+		lim.Node = certNode
+		name := func(i int) string { return fmt.Sprintf("srv%d/operator", i) }
+		at := func(i int) string { return fmt.Sprintf("198.51.100.%d:4242", i+1) }
+		var kept int
+		r := hold{k: 256, every: 4 * time.Second, addr: v6Nets(65536), lim: lim, run: 3 * time.Minute, restart: true,
+			nodes: nodes, nodeAt: at, node: func(p *pools, i int, c conn) { p.requestAs(c, name(i)) },
+			prime: func(p *pools) {
+				for i := range nodes {
+					c := p.dial(at(i))
+					p.requestAs(c, name(i))
+					c.server.Close()
+					p.advance(time.Second)
+				}
+				kept = len(p.l.NodeAddrs())
+			}}.play(t)
+		want := min(nodes, lim.NodeReserve/2)
+		if kept != want || r.in < want {
+			t.Errorf("one owner with %d nodes: %d addresses kept (want %d), %d back after a restart under 65,536 fresh /48s (want at least %d); %+v",
+				nodes, kept, want, r.in, want, r.st)
+		}
+	}
+}
+
+// An insider whose own nodes hold all the node addresses their owner may
+// keep, and who holds every slot it can besides (from 192 /24s, or from
+// fresh networks the history can't tell apart), still leaves the
+// remembered nodes of other owners room to get back in, with or without a
+// restart.
+func TestListenerInsiderHold(t *testing.T) {
+	honest := func(p *pools, i int, c conn) { p.requestAs(c, fmt.Sprintf("h%d/u%d", i, i)) }
+	prime := func(p *pools, nodes, addrsEach int) []string {
+		for i := range 20 {
+			c := p.dial(fmt.Sprintf("203.0.113.%d:4242", i+1))
+			honest(p, i, c)
+			c.server.Close()
+		}
+		for n := range nodes {
+			for a := range addrsEach {
+				c := p.dial(fmt.Sprintf("10.%d.%d.1:1", 200+(n*addrsEach+a)/250, (n*addrsEach+a)%250))
+				p.requestAs(c, fmt.Sprintf("evil%d/insider", n))
+				c.server.Close()
+				p.advance(time.Millisecond)
+			}
+		}
+		var addrs []string
+		for _, a := range p.l.NodeAddrs() {
+			if a.Owner == "insider" {
+				addrs = append(addrs, a.Addr)
+			}
+		}
+		return addrs
+	}
+	lim := reserveLimits()
+	lim.Node = certNode
+	// 16 nodes with 4 addresses each, and 192 /24s.
+	for _, u := range []use{usePlain, useOneByte, useAnswered} {
+		for _, restart := range []bool{false, true} {
+			var addrs []string
+			h := hold{k: 16 + 192, every: 4 * time.Second, use: u, lim: lim, warm: 2 * time.Minute, run: 3 * time.Minute, restart: restart, node: honest}
+			h.prime = func(p *pools) {
+				addrs = prime(p, 16, 4)
+				for i := range 192 {
+					addrs = append(addrs, fmt.Sprintf("10.%d.%d.2", 100+i/250, i%250))
+				}
+			}
+			h.addr = func(i int) string { return fmt.Sprintf("%s:%d", addrs[i%len(addrs)], 1000+i%60000) }
+			if r := h.play(t); r.in != 20 {
+				t.Errorf("insider, 16 nodes, %s, restart %v: %d of 20 other nodes back; %+v", u, restart, r.in, r.st)
+			}
+		}
+	}
+	// 64 nodes with an address each (their owner keeps half the reserve),
+	// four connections from each, and fresh /48s, after a restart.
+	var addrs []string
+	h := hold{every: 4 * time.Second, lim: lim, warm: 2 * time.Minute, run: 3 * time.Minute, restart: true, node: honest}
+	h.prime = func(p *pools) { addrs = prime(p, 64, 1) }
+	fresh := v6Nets(65536)
+	h.k = 4*lim.NodeReserve/2 + 256
+	h.addr = func(i int) string {
+		if j := i % h.k; j < 4*len(addrs) {
+			return fmt.Sprintf("%s:%d", addrs[j%len(addrs)], 1000+i%60000)
+		}
+		return fresh(i)
+	}
+	if r := h.play(t); r.in != 20 || len(addrs) != lim.NodeReserve/2 {
+		t.Errorf("insider, 64 nodes (%d addresses kept) and fresh /48s after a restart: %d of 20 other nodes back; %+v", len(addrs), r.in, r.st)
+	}
+}
+
 // Networks the history counts are told apart from newcomers from their
 // second connection on: 65,536 /48s, each used in turn, hold the general
 // slots against nodes and browsers only until each has been used once.

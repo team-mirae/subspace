@@ -186,8 +186,9 @@ the container with the same state volume.
 
 ### Compatibility switches
 
-Some hardening only turns on once every node is new enough. When `node list` shows no client
-older than v0.5.8:
+Some hardening only turns on once every node is new enough. `hyperspace status` names the nodes
+that still report a client older than v0.5.8 (clients built from an older interface contract
+count too). When it shows none:
 
 - coordinator: add `-withhold-from-old-clients` to `ExecStart` in a `systemctl edit hyperspace`
   drop-in ([`deploy-aws.md`](deploy-aws.md#once-every-node-runs-v058-or-later));

@@ -630,3 +630,46 @@ func TestMacChanges(t *testing.T) {
 		t.Fatal("a removed resolver file was not announced")
 	}
 }
+
+// What the DNS watchdog does when its daemon died with the system's DNS
+// taken (finding #64): the resolver files and the network services' DNS
+// servers go back, and the system's resolver cache is flushed, since it may
+// hold answers from whoever listened meanwhile. With nothing of ours left
+// (the daemon put it back itself) nothing is run.
+func TestWatchdogRestoreAfterDaemon(t *testing.T) {
+	f, r := newFakeMac(t)
+	f.add("Wi-Fi")
+	f.add("Ethernet", "8.8.8.8")
+	if err := r.Install("utun7", meshDomain, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	var flushed []string
+	fake := command
+	command = func(stdin, name string, args ...string) ([]byte, error) {
+		if name == "/usr/bin/dscacheutil" || name == "/usr/bin/killall" {
+			flushed = append(flushed, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+			return nil, nil
+		}
+		return fake(stdin, name, args...)
+	}
+	stateDir := filepath.Dir(r.state)
+	if err := restoreAfterDaemon("darwin", stateDir); err != nil {
+		t.Fatal(err)
+	}
+	f.want("Wi-Fi")
+	f.want("Ethernet", "8.8.8.8")
+	if fileExists(r.state) || fileExists(filepath.Join(r.dir, meshDomain)) {
+		t.Fatal("state or resolver file left after the watchdog's restore")
+	}
+	if !slices.Equal(flushed, []string{"/usr/bin/dscacheutil -flushcache", "/usr/bin/killall -HUP mDNSResponder"}) {
+		t.Fatalf("cache flush: ran %q", flushed)
+	}
+
+	flushed, f.ran = nil, nil
+	if err := restoreAfterDaemon("darwin", stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if len(flushed) != 0 || len(f.ran) != 0 {
+		t.Fatalf("with nothing to restore, ran %q and %q", f.ran, flushed)
+	}
+}

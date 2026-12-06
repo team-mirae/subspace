@@ -220,3 +220,27 @@ As in v0.5.8, everything here works with older relays, nodes and coordinators: n
 - One waiting poll per relay: a newer one ends the older with 429 (Retry-After 1), as for node sync and gate polls.
 - Configurations are computed once per mesh view and set of ticket keys, not on every wake-up of every waiting poll.
 - The denylist and the revoked serials name only nodes in the tranches the relay serves (all tranches when it serves all). Revoked certificates of nodes that changed tranche, and of deleted nodes, go to every relay, since the tranche they were issued in is not recorded with them. Tombstones record the tranche; rows from before go to every relay.
+
+## Planned: compact Data/Deliver header
+
+Not built yet; kept here so that the change stays compatible when it is.
+
+- **Today.** A UDP Data frame names the destination by its WireGuard key and a Deliver frame
+  names the source by its key (32 bytes each, in clear; the session id names the sender of a
+  Data frame). The payload is WireGuard ciphertext or a PQ exchange message, but the keys
+  themselves let an observer of the node ↔ relay hop link the two ends of a relayed pair.
+- **Design.** A new capability `compact` in `RelayRegister.caps` / `RelayRegistered.caps`.
+  In a session that negotiated it, the relay assigns a 4-byte peer index per (session, peer
+  key) and announces the mapping over the TLS stream (an authenticated `PeerIndex` frame: index,
+  key, ticket expiry); the node does the same for the peers it sends to by asking for an index
+  on the stream. New frame types `DataC` (0x23) and `DeliverC` (0x24) carry
+  `session | counter | index(4) | channel | payload | MAC` and
+  `counter | index(4) | channel | payload | MAC`, MACed as Data and Deliver are now. An index
+  is valid until the ticket that admitted the pair expires or the session ends; an unknown
+  index gets `Status(NotRegistered)` as an unknown key does today.
+- **Compatibility.** Without the capability on both ends nothing changes: v0.5.13 nodes and
+  relays keep the full frames, and a node uses the compact ones only with a relay that
+  confirmed `compact` for the session. The TLS stream keeps the full form (it is encrypted).
+- **Why not yet.** It touches `core/relayproto`, the relay engine's hot path and the node's
+  relay manager together, and needs relays updated before nodes can use it; it is scheduled
+  for a release that ships both, with interop tests against the previous relay and client.

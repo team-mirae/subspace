@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -81,6 +82,65 @@ func run(name string, args ...string) error {
 	return nil
 }
 
+// installFS is how writableBy sees the file system (tests replace it).
+var installFS = struct {
+	lstat, stat  func(string) (os.FileInfo, error)
+	evalSymlinks func(string) (string, error)
+}{os.Lstat, os.Stat, filepath.EvalSymlinks}
+
+// writableBy says why someone other than root could replace the file at
+// path, or a directory on the way to it: the service runs that file as
+// root, so whoever can replace it gets root without a password. On Intel
+// Macs with Homebrew, /usr/local/bin belongs to the admin user who
+// installed Homebrew (finding #90). A directory that isn't there yet is
+// skipped (the install fails on it anyway); one that is a link is checked
+// where it leads. Empty: only root can.
+func writableBy(path string) string {
+	check := func(p string, fi os.FileInfo) string {
+		uid, ok := fileOwner(fi)
+		if !ok {
+			return "" // no owners on this platform
+		}
+		gid, _ := fileGroup(fi)
+		switch perm := fi.Mode().Perm(); {
+		case uid != 0:
+			return fmt.Sprintf("%s belongs to uid %d, not root", p, uid)
+		case perm&0o002 != 0:
+			return fmt.Sprintf("%s can be written by every user", p)
+		case perm&0o020 != 0 && gid != 0:
+			return fmt.Sprintf("%s can be written by group %d", p, gid)
+		}
+		return ""
+	}
+	if fi, err := installFS.lstat(path); err == nil && fi.Mode().IsRegular() {
+		if why := check(path, fi); why != "" {
+			return why
+		}
+	}
+	dir := filepath.Dir(path)
+	if real, err := installFS.evalSymlinks(dir); err == nil {
+		dir = real
+	}
+	for {
+		if fi, err := installFS.stat(dir); err == nil {
+			if why := check(dir, fi); why != "" {
+				return why
+			}
+		}
+		up := filepath.Dir(dir)
+		if up == dir {
+			return ""
+		}
+		dir = up
+	}
+}
+
+// cliReach is what the install tells the operator about the CLI group: its
+// members act for the node, with its owner's SSH rights (finding #90).
+func cliReach(group string) string {
+	return fmt.Sprintf("Members of %s can use the CLI without sudo. They act for this node: subspace ssh logs them in, with the node owner's SSH rights, wherever the mesh policy lets the owner in (a touch where the policy asks for one).", group)
+}
+
 func cmdInstall(args []string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("install needs root (sudo subspace install)")
@@ -91,6 +151,21 @@ func cmdInstall(args []string) error {
 			fmt.Println("refreshed")
 		}
 		return err
+	}
+	acceptWritable := false
+	for _, a := range args {
+		switch a {
+		case "--accept-writable-bin-dir", "-accept-writable-bin-dir":
+			acceptWritable = true
+		default:
+			return errors.New("usage: sudo subspace install [--accept-writable-bin-dir]")
+		}
+	}
+	if why := writableBy(binPath); why != "" {
+		if !acceptWritable {
+			return fmt.Errorf("%s: whoever can write there can replace %s, which runs as root, and so become root without a password. Make it writable by root only, or install anyway with --accept-writable-bin-dir", why, binPath)
+		}
+		fmt.Fprintf(os.Stderr, "warning: %s: whoever can write there can replace %s, which runs as root (installing anyway: --accept-writable-bin-dir)\n", why, binPath)
 	}
 	self, err := os.Executable()
 	if err != nil {
@@ -122,7 +197,8 @@ func cmdInstall(args []string) error {
 		if err := run(systemctl, "enable", "--now", "subspace"); err != nil {
 			return err
 		}
-		fmt.Println("Installed and started subspace.service. Add users to the 'subspace' group to use the CLI without sudo.")
+		fmt.Println("Installed and started subspace.service.")
+		fmt.Println(cliReach("the 'subspace' group"))
 	case "darwin":
 		if err := os.WriteFile(launchdPlist, []byte(plistText), 0o644); err != nil {
 			return err
@@ -130,7 +206,8 @@ func cmdInstall(args []string) error {
 		if err := reloadLaunchd(); err != nil {
 			return err
 		}
-		fmt.Println("Installed and started the subspace launchd daemon. Admin users can use the CLI without sudo.")
+		fmt.Println("Installed and started the subspace launchd daemon.")
+		fmt.Println(cliReach("the admin group"))
 	default:
 		return errors.New("install is not supported on " + runtime.GOOS)
 	}

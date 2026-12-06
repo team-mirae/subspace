@@ -119,6 +119,9 @@ func cmdUpdate(args []string) error {
 		return err
 	}
 
+	if why := writableBy(target); why != "" {
+		fmt.Fprintln(os.Stderr, clean("warning: "+why+": whoever can write there can replace "+target+", which runs as root"))
+	}
 	prev, err := installBinary(staged, target)
 	if err != nil {
 		return err

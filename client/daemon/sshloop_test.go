@@ -55,22 +55,38 @@ func TestSSHLoopActsOnEvents(t *testing.T) {
 	never(t, 300*time.Millisecond, "the ssh loop went on reconciling after that time", func() bool { return runs() > 5 })
 }
 
-// On Linux the managed sshd is not started while the mesh address can be
-// reached from the machine's other networks, and status says why; on macOS
-// status says so and sshd runs (finding #62).
+// The managed sshd is not started while the mesh address can be reached
+// from the machine's other networks, and status says why: on Linux when the
+// nftables guard is missing, on macOS when IP forwarding is on (finding
+// #62; macOS used to only say so and run sshd). The operator can accept
+// that (ssh server unguarded): then sshd runs, and status still shows the
+// guard.
 func TestSSHNeedsGuardedAddress(t *testing.T) {
-	guard := errors.New("the mesh address is reachable from other interfaces: no nftables guard: operation not supported")
+	forwarding := errors.New("the mesh address is reachable from other interfaces: IPv4 forwarding is on (net.inet.ip.forwarding=1: Internet Sharing, or a virtual machine's shared network)")
 	for _, c := range []struct {
-		os        string
-		needGuard bool
-	}{{"linux", true}, {"darwin", false}} {
-		t.Run(c.os, func(t *testing.T) {
+		name      string
+		guard     error
+		unguarded bool // the operator ran ssh server unguarded
+	}{
+		{"linux", errors.New("the mesh address is reachable from other interfaces: no nftables guard: operation not supported"), false},
+		{"darwin", forwarding, false},
+		{"accepted", forwarding, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			guard := c.guard
 			d, ts := enrolledSession(t)
-			ts.sshNeedsGuard = c.needGuard
+			if !ts.sshNeedsGuard {
+				t.Fatal("a session doesn't need the guard for its sshd")
+			}
 			ts.open(d)
 			d.mu.Lock()
 			d.startLocked()
 			d.mu.Unlock()
+			if c.unguarded {
+				if _, err := d.SetSSHServer(true, true); err != nil {
+					t.Fatal(err)
+				}
+			}
 			ts.dp.mu.Lock()
 			ts.dp.guard = guard
 			ts.dp.mu.Unlock()
@@ -82,16 +98,16 @@ func TestSSHNeedsGuardedAddress(t *testing.T) {
 			if st.GuardError != guard.Error() {
 				t.Fatalf("status guard error %q, want %q", st.GuardError, guard)
 			}
-			if c.needGuard {
-				if n != 1 || w.On {
+			if !c.unguarded {
+				if n == 0 || w.On {
 					t.Fatalf("sshd wanted on (%+v) with the address unguarded", w)
 				}
-				if st.SSHServer.State != "error" || !strings.Contains(st.SSHServer.Error, "not started: "+guard.Error()) {
-					t.Fatalf("status of the ssh server: %+v, want an error that says why it is not started", st.SSHServer)
+				if st.SSHServer.State != "error" || !strings.Contains(st.SSHServer.Error, "not started: "+guard.Error()) || !strings.Contains(st.SSHServer.Error, "ssh server unguarded") {
+					t.Fatalf("status of the ssh server: %+v, want an error that says why it is not started and how to run it anyway", st.SSHServer)
 				}
 			} else {
-				if n != 1 || !w.On {
-					t.Fatalf("sshd not wanted on (%+v): the guard is only shown on this system", w)
+				if n == 0 || !w.On {
+					t.Fatalf("sshd not wanted on (%+v): the operator accepted the unguarded address", w)
 				}
 				if st.SSHServer.State != "running" || st.SSHServer.Error != "" {
 					t.Fatalf("status of the ssh server: %+v, want it running", st.SSHServer)
@@ -110,18 +126,27 @@ func TestSSHNeedsGuardedAddress(t *testing.T) {
 				t.Fatalf("status with the guard in place: guard %q, ssh server %+v", st.GuardError, st.SSHServer)
 			}
 
-			// Gone again while sshd runs: stopped where it is needed.
+			// Gone again while sshd runs: stopped, unless accepted.
 			ts.dp.mu.Lock()
 			ts.dp.guard = guard
 			ts.dp.mu.Unlock()
 			ts.reconcileSSH(ctx)
-			if _, w := ts.ssh.reconciles(); w.On == c.needGuard {
+			if _, w := ts.ssh.reconciles(); w.On != c.unguarded {
 				t.Fatalf("with the guard gone, sshd wanted on = %v", w.On)
+			}
+
+			// ssh server on takes the acceptance back.
+			if _, err := d.SetSSHServer(true, false); err != nil {
+				t.Fatal(err)
+			}
+			ts.reconcileSSH(ctx)
+			if _, w := ts.ssh.reconciles(); w.On {
+				t.Fatalf("sshd wanted on (%+v) unguarded after ssh server on", w)
 			}
 
 			// Turned off by the operator, it is not being refused: status
 			// says off, and still shows the guard.
-			if _, err := d.SetSSHServer(false); err != nil {
+			if _, err := d.SetSSHServer(false, false); err != nil {
 				t.Fatal(err)
 			}
 			ts.reconcileSSH(ctx)
@@ -130,4 +155,37 @@ func TestSSHNeedsGuardedAddress(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Forwarding turned on or off (macOS), a policy table removed and put
+// back (Linux): nothing pokes the ssh loop for that, so it watches the
+// guard itself, and reconciles when it changes.
+func TestSSHLoopWatchesTheGuard(t *testing.T) {
+	old := guardPoll
+	guardPoll = 20 * time.Millisecond
+	t.Cleanup(func() { guardPoll = old })
+	d, ts := enrolledSession(t)
+	ts.open(d)
+	d.mu.Lock()
+	d.startLocked()
+	d.mu.Unlock()
+	ts.apply(testMap(1))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go ts.sshLoop(ctx)
+	wantOn := func(on bool, what string) {
+		eventually(t, 5*time.Second, what, func() bool {
+			_, w := ts.ssh.reconciles()
+			return w.On == on
+		})
+	}
+	wantOn(true, "sshd on with the address guarded")
+	ts.dp.mu.Lock()
+	ts.dp.guard = errors.New("the mesh address is reachable from other interfaces: IPv4 forwarding is on")
+	ts.dp.mu.Unlock()
+	wantOn(false, "sshd stopped once forwarding was turned on")
+	ts.dp.mu.Lock()
+	ts.dp.guard = nil
+	ts.dp.mu.Unlock()
+	wantOn(true, "sshd started again once forwarding was turned off")
 }

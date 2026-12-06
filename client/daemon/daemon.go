@@ -551,7 +551,7 @@ func (d *Daemon) bareSession(dp datapath.Datapath, static *pqpsk.Static) *sessio
 	rand.Read(token[:])
 	return &session{d: d, ctx: ctx, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
 		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1), pathPoke: make(chan struct{}, 1),
-		kem: control.NewKEMKeys(d.st.KEMKeys), instance: hex.EncodeToString(token[:]), sshNeedsGuard: runtime.GOOS == "linux",
+		kem: control.NewKEMKeys(d.st.KEMKeys), instance: hex.EncodeToString(token[:]), sshNeedsGuard: true,
 		instances: map[wireguard.PublicKey]string{}, versions: map[wireguard.PublicKey]string{}, restarted: map[wireguard.PublicKey]bool{}}
 }
 
@@ -891,6 +891,7 @@ func poke(ch chan struct{}) {
 func (s *session) sshLoop(ctx context.Context) {
 	t := time.NewTimer(time.Hour)
 	defer t.Stop()
+	go s.watchGuard(ctx)
 	for {
 		s.reconcileSSH(ctx)
 		next := s.ssh.Next()
@@ -929,23 +930,52 @@ func (s *session) sshLoop(ctx context.Context) {
 	}
 }
 
+// guardPoll is how often watchGuard looks at the datapath's guard (a
+// variable for tests).
+var guardPoll = 5 * time.Second
+
+// watchGuard pokes the ssh loop when the mesh address becomes shielded or
+// stops being so (datapath.GuardErr). Nothing else says when: on macOS IP
+// forwarding is turned on and off by other programs, and on Linux the
+// datapath puts back a policy table another program removed.
+func (s *session) watchGuard(ctx context.Context) {
+	if !s.sshNeedsGuard {
+		return
+	}
+	t := time.NewTicker(guardPoll)
+	defer t.Stop()
+	was := datapath.GuardErr(s.dp) == nil
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if now := datapath.GuardErr(s.dp) == nil; now != was {
+			was = now
+			poke(s.sshPoke)
+		}
+	}
+}
+
 // reconcileSSH moves the managed sshd toward what is wanted: on (the node
 // setting) with a live, non-quarantined map and a mesh address that only
 // the tunnel reaches.
 //
 // sshd listens on the mesh address, and the mesh's policy is applied to
-// what arrives through the tunnel. On Linux, which answers for an address
-// on any interface, a rule of the datapath's keeps the address off the
-// others; while that rule is missing (datapath.GuardErr) hosts on the
-// machine's other networks would reach sshd past the policy, so it isn't
-// started (finding #62). On macOS the kernel's own check does that job, and
-// a missing guard there (forwarding is on) is shown in status only.
+// what arrives through the tunnel. While the address can be reached from
+// the machine's other networks too (datapath.GuardErr), hosts there would
+// reach sshd past the policy, so it isn't started, and one that runs is
+// stopped (finding #62). On Linux that is a rule of the datapath's that is
+// missing; on macOS, IP forwarding being on (Internet Sharing, a virtual
+// machine's shared network), which turns off the kernel's own check. The
+// operator may accept that and run it anyway (SSHServerUnguarded).
 func (s *session) reconcileSSH(ctx context.Context) {
 	s.d.mu.Lock()
-	on := !s.d.st.SSHServerOff
+	on, unguardedOK := !s.d.st.SSHServerOff, s.d.st.SSHServerUnguarded
 	s.d.mu.Unlock()
 	var unguarded string
-	if s.sshNeedsGuard {
+	if s.sshNeedsGuard && !unguardedOK {
 		if err := datapath.GuardErr(s.dp); err != nil {
 			unguarded = err.Error()
 		}
@@ -1056,10 +1086,13 @@ func (s *session) sysSSHNext() time.Time {
 }
 
 // SetSSHServer turns the managed sshd on or off and persists the choice.
-func (d *Daemon) SetSSHServer(on bool) (Status, error) {
+// unguarded (with on) runs it even while the mesh address can be reached
+// from the machine's other networks (reconcileSSH); on alone takes that
+// back.
+func (d *Daemon) SetSSHServer(on, unguarded bool) (Status, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.st.SSHServerOff = !on
+	d.st.SSHServerOff, d.st.SSHServerUnguarded = !on, on && unguarded
 	if err := d.st.Save(); err != nil {
 		return d.statusLocked(), err
 	}
@@ -1479,7 +1512,7 @@ func (d *Daemon) statusLocked() Status {
 	st.peersLocked(s, stats, now)
 	if s.sshRefused != "" && st.SSHServer.Port == 0 {
 		// On, and not started: say why (reconcileSSH).
-		st.SSHServer.State, st.SSHServer.Error = "error", "not started: "+s.sshRefused
+		st.SSHServer.State, st.SSHServer.Error = "error", "not started: "+s.sshRefused+" (sudo subspace ssh server unguarded runs it anyway)"
 	}
 	s.mu.Unlock()
 	if st.DNSAll {

@@ -749,7 +749,7 @@ Resources:
           - Never attach it to the operator, restore or release role; those are the
             break-glass path, assumed with fresh MFA, and their sessions need none of this.
           - A managed policy holds at most 6144 characters without whitespace (about 5200
-            now); new statements go to OperatorInstanceGuard.
+            now); new statements go to OperatorInstanceGuard or OperatorDiskCopyGuard.
     # Updates in place (a new version of the same policy, which stays attached). What is new
     # takes effect with the update: the stale-MFA statements, and everything but IAM. From
     # then on these calls, stack updates that make them included, need an MFA sign-in no
@@ -1158,6 +1158,98 @@ Resources:
               - !Sub "arn:${AWS::Partition}:sqs:*:${AWS::AccountId}:*-AlertDeadLetters-*"
               - !If [Hardened, !GetAtt VolumeKey.Arn, !Ref AWS::NoValue]
             Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+
+  OperatorDiskCopyGuard:
+    Type: AWS::IAM::ManagedPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          OperatorInstanceGuard refuses making a copy of a disk, but a copy can also come
+          into being, or back, without any of those calls: a snapshot, image or volume deleted
+          while a Recycle Bin rule held it, a lifecycle policy (DLM) or backup plan the account
+          already had, aimed at the coordinator's volume by a tag. Registering an image from
+          such a snapshot and launching it under a key pair of one's own would then boot a
+          copy of the coordinator's disk. This policy refuses, to the same sessions, the
+          calls that bring a copy back (Recycle Bin restores, backup restores), that make
+          or redirect such automation (Recycle Bin rules, lifecycle policies, backup plans
+          and selections), registering an image, and launching an instance from an image
+          or snapshot this account owns. Images and snapshots of other owners, Amazon's
+          Amazon Linux included, stay open to RunInstances, so a rebuild from a stock image
+          is unchanged.
+        must:
+          - Stay attached to OperatorPrincipalArn (the OperatorDiskCopyGuardArn output), next
+            to OperatorIamGuard and OperatorInstanceGuard; the same rules as there (deny
+            only, statements in pairs, never on the three roles, at most 6144 characters
+            without whitespace, TestGuardPolicySize). Its own policy because
+            OperatorInstanceGuard has no room left for it.
+          - deploy/aws/instance-guard.yaml holds the same policy (TestInstanceGuardStack);
+            change both.
+    # A new policy: creating it changes nothing until it is attached (docs/deploy-aws.md,
+    # section 1). From then on the calls below need an MFA sign-in no older than
+    # AccessMfaMaxAge, stack operations that make them included.
+    Properties:
+      Description: hyperspace - no image registration, launches from the account's own images or snapshots, Recycle Bin or backup restores, or new or changed Recycle Bin rules, lifecycle policies or backup plans without recent MFA (attach to the operator's everyday identity)
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: NoDiskCopyRecoveryWithoutMfa
+            Effect: Deny
+            Action:
+              - ec2:RegisterImage
+              - ec2:Restore*FromRecycleBin
+              - ec2:CreateRestoreImageTask
+              - rbin:CreateRule
+              - rbin:UpdateRule
+              - dlm:CreateLifecyclePolicy
+              - dlm:UpdateLifecyclePolicy
+              - backup:CreateBackupPlan
+              - backup:UpdateBackupPlan
+              - backup:CreateBackupSelection
+              - backup:StartBackupJob
+              - backup:StartCopyJob
+              - backup:StartRestoreJob
+            Resource: "*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoDiskCopyRecoveryWithStaleMfa
+            Effect: Deny
+            Action:
+              - ec2:RegisterImage
+              - ec2:Restore*FromRecycleBin
+              - ec2:CreateRestoreImageTask
+              - rbin:CreateRule
+              - rbin:UpdateRule
+              - dlm:CreateLifecyclePolicy
+              - dlm:UpdateLifecyclePolicy
+              - backup:CreateBackupPlan
+              - backup:UpdateBackupPlan
+              - backup:CreateBackupSelection
+              - backup:StartBackupJob
+              - backup:StartCopyJob
+              - backup:StartRestoreJob
+            Resource: "*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+          # Launching from an image or snapshot of this account's own (ec2:Owner is the
+          # account id; Amazon's images are "amazon"), by image or as a block device.
+          - Sid: NoOwnImageLaunchWithoutMfa
+            Effect: Deny
+            Action: ec2:RunInstances
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:*::image/*"
+              - !Sub "arn:${AWS::Partition}:ec2:*::snapshot/*"
+            Condition:
+              StringEquals: { "ec2:Owner": !Ref AWS::AccountId }
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoOwnImageLaunchWithStaleMfa
+            Effect: Deny
+            Action: ec2:RunInstances
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:*::image/*"
+              - !Sub "arn:${AWS::Partition}:ec2:*::snapshot/*"
+            Condition:
+              StringEquals: { "ec2:Owner": !Ref AWS::AccountId }
               NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
 
   # ---------------------------------------------------------------- audit and alerts
@@ -1674,9 +1766,11 @@ Resources:
           termination protection is on, and the refusal is reported too), and a stopped
           coordinator, relay or gate is an outage someone caused. Starting one is here because a
           changed user data runs at the next boot, and creating or attaching a volume because
-          that is how a copied disk is opened. All of these are also refused to a session
-          without fresh MFA once OperatorInstanceGuard is attached. Sharing a volume through
-          Resource Access Manager is in AlertDiskShare.
+          that is how a copied disk is opened; registering an image and restoring a snapshot,
+          image or volume from the Recycle Bin because that is how a copy comes back.
+          All of these are also refused to a session without fresh MFA once
+          OperatorInstanceGuard and OperatorDiskCopyGuard are attached. Sharing a volume
+          through Resource Access Manager is in AlertDiskShare.
     Properties:
       Description: hyperspace - an instance was stopped, started or terminated, a disk or image was copied, shared, created or attached, or an instance's attributes, metadata options, instance profile, serial console or Elastic IP changed (check whether it is the coordinator)
       State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
@@ -1696,6 +1790,10 @@ Resources:
             - ExportImage
             - CreateStoreImageTask
             - CreateInstanceExportTask
+            - RegisterImage
+            - RestoreSnapshotFromRecycleBin
+            - RestoreImageFromRecycleBin
+            - RestoreVolumeFromRecycleBin
             - CreateVolume
             - CopyVolumes
             - AttachVolume
@@ -2142,6 +2240,9 @@ Outputs:
   OperatorInstanceGuardArn:
     Description: Attach to OperatorPrincipalArn next to OperatorIamGuardArn (docs/deploy-aws.md, section 1) so that its sessions without recent MFA can't copy a disk or share it with another account, make a KMS key, change what an instance boots with, move an Elastic IP, run commands through Systems Manager associations or automations, pass a role, touch a copy of the KEK, or change the alert alarms and queues.
     Value: !Ref OperatorInstanceGuard
+  OperatorDiskCopyGuardArn:
+    Description: Attach to OperatorPrincipalArn next to the other two guards (docs/deploy-aws.md, section 1) so that its sessions without recent MFA can't register an image, launch from an image or snapshot of the account's own, restore from the Recycle Bin or a backup, or set up Recycle Bin rules, lifecycle policies or backup plans.
+    Value: !Ref OperatorDiskCopyGuard
   VolumeKeyArn:
     Condition: Hardened
     Description: The coordinator's root volume key (HardenedInstance=true).

@@ -1,10 +1,10 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  hyperspace OperatorInstanceGuard on its own (docs/deploy-aws.md, "The instance guard and the
-  image id"). Only for a hyperspace stack that can't be updated to the version with the guard
-  yet without its change set listing the instance: this stack creates the same managed policy
-  and touches nothing else. Once the hyperspace stack has its own OperatorInstanceGuard,
-  attach that one, detach this one and delete this stack.
+  hyperspace OperatorInstanceGuard and OperatorDiskCopyGuard on their own (docs/deploy-aws.md,
+  "The instance guard and the image id"). Only for a hyperspace stack that can't be updated to
+  the version with the guards yet without its change set listing the instance: this stack
+  creates the same two managed policies and touches nothing else. Once the hyperspace stack
+  has its own, attach those, detach these and delete this stack.
 
 Parameters:
   KekSecret:
@@ -197,7 +197,77 @@ Resources:
             Condition:
               NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
 
+  # The hyperspace stack's OperatorDiskCopyGuard, as it is there (TestInstanceGuardStack).
+  OperatorDiskCopyGuard:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: hyperspace (stand-alone) - no image registration, launches from the account's own images or snapshots, Recycle Bin or backup restores, or new or changed Recycle Bin rules, lifecycle policies or backup plans without recent MFA (attach to the operator's everyday identity)
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: NoDiskCopyRecoveryWithoutMfa
+            Effect: Deny
+            Action:
+              - ec2:RegisterImage
+              - ec2:Restore*FromRecycleBin
+              - ec2:CreateRestoreImageTask
+              - rbin:CreateRule
+              - rbin:UpdateRule
+              - dlm:CreateLifecyclePolicy
+              - dlm:UpdateLifecyclePolicy
+              - backup:CreateBackupPlan
+              - backup:UpdateBackupPlan
+              - backup:CreateBackupSelection
+              - backup:StartBackupJob
+              - backup:StartCopyJob
+              - backup:StartRestoreJob
+            Resource: "*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoDiskCopyRecoveryWithStaleMfa
+            Effect: Deny
+            Action:
+              - ec2:RegisterImage
+              - ec2:Restore*FromRecycleBin
+              - ec2:CreateRestoreImageTask
+              - rbin:CreateRule
+              - rbin:UpdateRule
+              - dlm:CreateLifecyclePolicy
+              - dlm:UpdateLifecyclePolicy
+              - backup:CreateBackupPlan
+              - backup:UpdateBackupPlan
+              - backup:CreateBackupSelection
+              - backup:StartBackupJob
+              - backup:StartCopyJob
+              - backup:StartRestoreJob
+            Resource: "*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+          # Launching from an image or snapshot of this account's own (ec2:Owner is the
+          # account id; Amazon's images are "amazon"), by image or as a block device.
+          - Sid: NoOwnImageLaunchWithoutMfa
+            Effect: Deny
+            Action: ec2:RunInstances
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:*::image/*"
+              - !Sub "arn:${AWS::Partition}:ec2:*::snapshot/*"
+            Condition:
+              StringEquals: { "ec2:Owner": !Ref AWS::AccountId }
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoOwnImageLaunchWithStaleMfa
+            Effect: Deny
+            Action: ec2:RunInstances
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:*::image/*"
+              - !Sub "arn:${AWS::Partition}:ec2:*::snapshot/*"
+            Condition:
+              StringEquals: { "ec2:Owner": !Ref AWS::AccountId }
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+
 Outputs:
   OperatorInstanceGuardArn:
     Description: Attach to the hyperspace stack's OperatorPrincipalArn next to its OperatorIamGuardArn (docs/deploy-aws.md, section 1).
     Value: !Ref OperatorInstanceGuard
+  OperatorDiskCopyGuardArn:
+    Description: Attach to the hyperspace stack's OperatorPrincipalArn next to OperatorInstanceGuardArn (docs/deploy-aws.md, section 1).
+    Value: !Ref OperatorDiskCopyGuard

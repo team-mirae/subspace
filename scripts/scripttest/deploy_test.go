@@ -57,6 +57,36 @@ func hasAction(stmt, action string) bool {
 		strings.Contains(stmt, "Action: "+action+"\n")
 }
 
+// checkPairs checks that each base names two Deny statements, one for a
+// session without MFA and one for MFA older than AccessMfaMaxAge, and that both
+// refuse every one of its actions.
+func checkPairs(t *testing.T, st map[string]string, pairs map[string][]string) {
+	t.Helper()
+	for base, actions := range pairs {
+		for _, variant := range []string{"WithoutMfa", "WithStaleMfa"} {
+			s, ok := st[base+variant]
+			if !ok {
+				t.Fatalf("no statement %s%s", base, variant)
+			}
+			if !strings.Contains(s, "Effect: Deny") || strings.Contains(s, "Effect: Allow") {
+				t.Errorf("%s%s is not a Deny", base, variant)
+			}
+			cond := `BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }`
+			if variant == "WithStaleMfa" {
+				cond = `NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }`
+			}
+			if !strings.Contains(s, cond) {
+				t.Errorf("%s%s: condition %s missing", base, variant, cond)
+			}
+			for _, a := range actions {
+				if !hasAction(s, a) {
+					t.Errorf("%s%s does not refuse %s", base, variant, a)
+				}
+			}
+		}
+	}
+}
+
 // Every way to root on an instance or to its disk, or to take a copy of the
 // disk out of the account, is refused to a session without fresh MFA, by both
 // statements of the pair, and so are the KEK's copies in any region, the alert
@@ -91,29 +121,7 @@ func TestOperatorInstanceGuard(t *testing.T) {
 			"kms:PutKeyPolicy", "kms:DisableKey", "kms:ScheduleKeyDeletion",
 		},
 	}
-	for base, actions := range pairs {
-		for _, variant := range []string{"WithoutMfa", "WithStaleMfa"} {
-			s, ok := st[base+variant]
-			if !ok {
-				t.Fatalf("no statement %s%s", base, variant)
-			}
-			if !strings.Contains(s, "Effect: Deny") || strings.Contains(s, "Effect: Allow") {
-				t.Errorf("%s%s is not a Deny", base, variant)
-			}
-			cond := `BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }`
-			if variant == "WithStaleMfa" {
-				cond = `NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }`
-			}
-			if !strings.Contains(s, cond) {
-				t.Errorf("%s%s: condition %s missing", base, variant, cond)
-			}
-			for _, a := range actions {
-				if !hasAction(s, a) {
-					t.Errorf("%s%s does not refuse %s", base, variant, a)
-				}
-			}
-		}
-	}
+	checkPairs(t, st, pairs)
 	esc := st["NoEscrowOrAlarmChangesWithoutMfa"]
 	for _, r := range []string{":secretsmanager:*:", ":cloudwatch:*:", ":sqs:*:", "VolumeKey.Arn"} {
 		if !strings.Contains(esc, r) {
@@ -122,6 +130,51 @@ func TestOperatorInstanceGuard(t *testing.T) {
 	}
 	if !strings.Contains(tmpl, "  OperatorInstanceGuardArn:\n") {
 		t.Error("no OperatorInstanceGuardArn output")
+	}
+}
+
+// A copy of a disk that comes into being, or back, without a copy call (a
+// Recycle Bin restore, a lifecycle policy or backup plan the account already
+// had) can't be registered as an image or launched by a session without fresh
+// MFA, and neither can the automation be set up or redirected. Launches from
+// images and snapshots of other owners (Amazon Linux) stay open.
+func TestOperatorDiskCopyGuard(t *testing.T) {
+	tmpl := readFile(t, "../../deploy/aws/hyperspace.yaml")
+	st := statements(t, resource(t, tmpl, "OperatorDiskCopyGuard"))
+	checkPairs(t, st, map[string][]string{
+		"NoDiskCopyRecovery": {
+			"ec2:RegisterImage", "ec2:Restore*FromRecycleBin", // snapshots, images and volumes
+			"ec2:CreateRestoreImageTask", "rbin:CreateRule", "rbin:UpdateRule",
+			"dlm:CreateLifecyclePolicy", "dlm:UpdateLifecyclePolicy",
+			"backup:CreateBackupPlan", "backup:UpdateBackupPlan", "backup:CreateBackupSelection",
+			"backup:StartBackupJob", "backup:StartCopyJob", "backup:StartRestoreJob",
+		},
+		"NoOwnImageLaunch": {"ec2:RunInstances"},
+	})
+	for _, sid := range []string{"NoDiskCopyRecoveryWithoutMfa", "NoDiskCopyRecoveryWithStaleMfa"} {
+		if !strings.Contains(st[sid], `Resource: "*"`) {
+			t.Errorf("%s is not on every resource", sid)
+		}
+	}
+	for _, sid := range []string{"NoOwnImageLaunchWithoutMfa", "NoOwnImageLaunchWithStaleMfa"} {
+		s := st[sid]
+		for _, want := range []string{
+			`- !Sub "arn:${AWS::Partition}:ec2:*::image/*"`,
+			`- !Sub "arn:${AWS::Partition}:ec2:*::snapshot/*"`,
+			`StringEquals: { "ec2:Owner": !Ref AWS::AccountId }`,
+		} {
+			if !strings.Contains(s, want) {
+				t.Errorf("%s: no %s", sid, want)
+			}
+		}
+		// Only images and snapshots: a deny on instance/*, subnet/* or "*" would stop
+		// every launch, Amazon Linux included.
+		if strings.Contains(s, `Resource: "*"`) || strings.Count(s, "              - !Sub ") != 2 {
+			t.Errorf("%s refuses more than launches from the account's own images and snapshots:\n%s", sid, s)
+		}
+	}
+	if !strings.Contains(tmpl, "  OperatorDiskCopyGuardArn:\n") {
+		t.Error("no OperatorDiskCopyGuardArn output")
 	}
 }
 
@@ -165,32 +218,39 @@ func policySize(block string) int {
 // an estimate that errs high; split one into a third policy before this fails.
 func TestGuardPolicySize(t *testing.T) {
 	tmpl := readFile(t, "../../deploy/aws/hyperspace.yaml")
-	for _, name := range []string{"OperatorIamGuard", "OperatorInstanceGuard"} {
+	for _, name := range []string{"OperatorIamGuard", "OperatorInstanceGuard", "OperatorDiskCopyGuard"} {
 		if n := policySize(policyBlock(t, tmpl, name)); n > 6144 {
 			t.Errorf("%s: about %d characters, over the 6144 of a managed policy", name, n)
 		}
 	}
 }
 
-// The stand-alone guard stack is the hyperspace stack's OperatorInstanceGuard,
-// statement for statement, but for the root volume key it has no use for.
+// The stand-alone guard stack is the hyperspace stack's OperatorInstanceGuard
+// and OperatorDiskCopyGuard, statement for statement, but for the root volume
+// key it has no use for.
 func TestInstanceGuardStack(t *testing.T) {
-	main := policyBlock(t, readFile(t, "../../deploy/aws/hyperspace.yaml"), "OperatorInstanceGuard")
-	var kept []string
-	for _, l := range strings.Split(main, "\n") {
-		if !strings.Contains(l, "VolumeKey") {
-			kept = append(kept, l)
+	tmpl := readFile(t, "../../deploy/aws/hyperspace.yaml")
+	alone := readFile(t, "../../deploy/aws/instance-guard.yaml")
+	for _, name := range []string{"OperatorInstanceGuard", "OperatorDiskCopyGuard"} {
+		var kept []string
+		for _, l := range strings.Split(policyBlock(t, tmpl, name), "\n") {
+			if !strings.Contains(l, "VolumeKey") {
+				kept = append(kept, l)
+			}
+		}
+		got := policyBlock(t, alone, name)
+		if got != strings.Join(kept, "\n") {
+			t.Errorf("deploy/aws/instance-guard.yaml's %s differs from hyperspace.yaml's:\n%s", name, got)
+		}
+		if n := policySize(got); n > 6144 {
+			t.Errorf("instance-guard.yaml %s: about %d characters, over the 6144 of a managed policy", name, n)
+		}
+		if !strings.Contains(alone, "  "+name+"Arn:\n") {
+			t.Errorf("no %sArn output", name)
 		}
 	}
-	alone := readFile(t, "../../deploy/aws/instance-guard.yaml")
-	if got := policyBlock(t, alone, "OperatorInstanceGuard"); got != strings.Join(kept, "\n") {
-		t.Errorf("deploy/aws/instance-guard.yaml's policy differs from hyperspace.yaml's OperatorInstanceGuard:\n%s", got)
-	}
-	if strings.Count(alone, "AWS::IAM::ManagedPolicy") != 1 || strings.Contains(alone, "AWS::EC2::") {
-		t.Error("the stand-alone guard stack must hold the policy and nothing else")
-	}
-	if !strings.Contains(alone, "  OperatorInstanceGuardArn:\n") {
-		t.Error("no OperatorInstanceGuardArn output")
+	if strings.Count(alone, "AWS::IAM::ManagedPolicy") != 2 || strings.Contains(alone, "AWS::EC2::") {
+		t.Error("the stand-alone guard stack must hold the two policies and nothing else")
 	}
 }
 
@@ -200,7 +260,8 @@ func TestDiskCopyAlerts(t *testing.T) {
 	tmpl := readFile(t, "../../deploy/aws/hyperspace.yaml")
 	tamper := resource(t, tmpl, "AlertInstanceTamper")
 	for _, e := range []string{"CopyVolumes", "CreateSnapshot", "CopySnapshot", "CopyImage", "ModifyImageAttribute",
-		"ExportImage", "AssociateAddress", "DisassociateAddress"} {
+		"ExportImage", "AssociateAddress", "DisassociateAddress",
+		"RegisterImage", "RestoreSnapshotFromRecycleBin", "RestoreImageFromRecycleBin", "RestoreVolumeFromRecycleBin"} {
 		if !strings.Contains(tamper, "            - "+e+"\n") {
 			t.Errorf("AlertInstanceTamper doesn't report %s", e)
 		}

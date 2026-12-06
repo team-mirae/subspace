@@ -568,6 +568,10 @@ func testSpec(dev string) TableSpec {
 	return TableSpec{
 		Interface: dev,
 		Local:     []netip.Addr{netip.MustParseAddr("10.253.0.1"), netip.MustParseAddr("fd00:253::1")},
+		Peers: []netip.Addr{netip.MustParseAddr("10.253.0.2"), netip.MustParseAddr("10.253.0.3"),
+			netip.MustParseAddr("fd00:253::2"), netip.MustParseAddr("fd00:253::3")},
+		PerSourceLimit: 64,
+		Expires:        time.Now().Add(time.Hour),
 		Sets: []Set{
 			{Name: "trusted4", Family: IPv4, Prefixes: []netip.Prefix{netip.MustParsePrefix("10.253.0.2/32"), netip.MustParsePrefix("10.96.0.0/16"), netip.MustParsePrefix("10.97.0.0/16"), netip.MustParsePrefix("10.96.4.0/24")}},
 			{Name: "trusted6", Family: IPv6, Prefixes: []netip.Prefix{netip.MustParsePrefix("fd00:253::2/128")}},
@@ -602,16 +606,37 @@ func TestIntegrationNFTables(t *testing.T) {
 	for _, want := range []string{
 		"set trusted4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { 10.96.0.0/15, 10.253.0.2 }",
 		"set trusted6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\telements = { fd00:253::2 }",
+		"set peers4 {\n\t\ttype ipv4_addr . ipv4_addr\n\t\telements = { 10.253.0.2 . 10.253.0.2,\n\t\t\t     10.253.0.3 . 10.253.0.3 }",
+		"set peers6 {\n\t\ttype ipv6_addr . ipv6_addr\n\t\telements = { fd00:253::2 . fd00:253::2,\n\t\t\t     fd00:253::3 . fd00:253::3 }",
+		"set newsrc4 {\n\t\ttype ipv4_addr\n\t\tsize 65536\n\t\tflags dynamic\n",
+		"set newsrc6 {\n\t\ttype ipv6_addr\n\t\tsize 65536\n\t\tflags dynamic\n",
 		"chain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tiifname \"nltest0\" jump mesh\n" +
 			"\t\tiifname != \"nltest0\" iifname != \"lo\" ip daddr 10.253.0.1 counter packets 0 bytes 0 drop\n" +
 			"\t\tiifname != \"nltest0\" iifname != \"lo\" ip6 daddr fd00:253::1 counter packets 0 bytes 0 drop\n\t}",
-		"chain output {\n\t\ttype filter hook output priority filter; policy accept;\n\t\toifname \"nltest0\" ct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n\t}",
-		"chain mesh {\n\t\tct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n\t\tct state established,related accept\n",
-		"chain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n\t\tiifname \"nltest0\" ct state established,related accept\n\t\tiifname \"nltest0\" counter packets 0 bytes 0 drop\n\t}",
-		"ip daddr 10.253.0.1 jump allow\n",
-		"ip6 daddr fd00:253::1 jump allow\n",
-		"ct state established,related accept\n",
-		"ct state invalid drop\n",
+		"set lease {\n\t\ttype time\n\t\tflags interval\n\t\telements = { \"1970-01-01 ",
+		"chain output {\n\t\ttype filter hook output priority filter; policy accept;\n" +
+			"\t\toifname \"nltest0\" meta time != @lease counter packets 0 bytes 0 drop\n" +
+			"\t\toifname \"nltest0\" ct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n\t}",
+		"chain mesh {\n\t\tmeta time != @lease counter packets 0 bytes 0 drop\n" +
+			"\t\tct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n\t\tct state established accept\n" +
+			"\t\tct state related ip daddr 10.253.0.1 ip saddr . ct original ip saddr @peers4 accept\n" +
+			"\t\tct state related ip daddr 10.253.0.1 ip saddr . ct original ip daddr @peers4 accept\n" +
+			"\t\tct state related ip6 daddr fd00:253::1 ip6 saddr . ct original ip6 saddr @peers6 accept\n" +
+			"\t\tct state related ip6 daddr fd00:253::1 ip6 saddr . ct original ip6 daddr @peers6 accept\n" +
+			"\t\tct state related counter packets 0 bytes 0 drop\n" +
+			"\t\tct state invalid drop\n" +
+			"\t\tct state new add @newsrc4 { ip saddr ct count over 64 } counter packets 0 bytes 0 drop\n" +
+			"\t\tct state new add @newsrc6 { ip6 saddr ct count over 64 } counter packets 0 bytes 0 drop\n" +
+			"\t\tip daddr 10.253.0.1 jump allow\n\t\tip6 daddr fd00:253::1 jump allow\n\t\tcounter packets 0 bytes 0 drop\n\t}",
+		"chain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n" +
+			"\t\tiifname \"nltest0\" meta time != @lease counter packets 0 bytes 0 drop\n" +
+			"\t\toifname \"nltest0\" meta time != @lease counter packets 0 bytes 0 drop\n" +
+			"\t\tiifname \"nltest0\" ct state established accept\n" +
+			"\t\tiifname \"nltest0\" ct state related ip saddr . ct original ip saddr @peers4 accept\n" +
+			"\t\tiifname \"nltest0\" ct state related ip saddr . ct original ip daddr @peers4 accept\n" +
+			"\t\tiifname \"nltest0\" ct state related ip6 saddr . ct original ip6 saddr @peers6 accept\n" +
+			"\t\tiifname \"nltest0\" ct state related ip6 saddr . ct original ip6 daddr @peers6 accept\n" +
+			"\t\tiifname \"nltest0\" counter packets 0 bytes 0 drop\n\t}",
 		"ip saddr @trusted4 tcp dport { 7001, 8000-8010 } accept\n",
 		"ip6 saddr @trusted6 tcp dport 7001 accept\n",
 		"ip saddr @trusted4 udp dport 5353 accept\n",
@@ -619,11 +644,13 @@ func TestIntegrationNFTables(t *testing.T) {
 		"icmpv6 type echo-request accept\n",
 		"icmpv6 type nd-neighbor-solicit accept\n",
 		"icmpv6 type nd-neighbor-advert accept\n",
-		"counter packets 0 bytes 0 drop\n",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("nft list lacks %q", want)
 		}
+	}
+	if strings.Contains(text, "established,related") {
+		t.Error("ICMP errors are accepted as related without a check on their source")
 	}
 	// Structured check through nft -j: the exact object inventory.
 	objs := nftJSON(t, testTable)
@@ -633,7 +660,7 @@ func TestIntegrationNFTables(t *testing.T) {
 			kinds[k]++
 		}
 	}
-	if kinds["table"] != 1 || kinds["chain"] != 5 || kinds["set"] != 2 || kinds["rule"] != 19 {
+	if kinds["table"] != 1 || kinds["chain"] != 5 || kinds["set"] != 7 || kinds["rule"] != 34 {
 		t.Fatalf("nft -j inventory %v", kinds)
 	}
 	tables, err := c.Tables()

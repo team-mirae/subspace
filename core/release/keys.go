@@ -5,11 +5,11 @@ package release
 import "encoding/base64"
 
 // productionKeys are the public halves of the release signing keys in AWS
-// KMS (stack "hyperspace", ap-northeast-2), as GetPublicKey returned them
-// (SubjectPublicKeyInfo DER) on 2026-11-20:
+// KMS (the hyperspace stack, deploy/aws/hyperspace.yaml), as GetPublicKey
+// returned them (SubjectPublicKeyInfo DER) on 2026-11-20:
 //
-//	alias/subspace-release-ed25519  key/11111111-2222-3333-4444-555555555555  ECC_NIST_EDWARDS25519
-//	alias/subspace-release-mldsa65  key/66666666-7777-8888-9999-000000000000  ML_DSA_65
+//	alias/subspace-release-ed25519  ECC_NIST_EDWARDS25519
+//	alias/subspace-release-mldsa65  ML_DSA_65
 //
 // Replacing a key means shipping (with the old keys) a client that trusts
 // the new one first.

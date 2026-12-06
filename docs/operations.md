@@ -168,10 +168,11 @@ required order (coordinator before relays before nodes, or the reverse).
    version stops further nodes from taking the new one, but nodes never install a lower
    version. Downgrade an affected node by hand (install the old binary, `systemctl restart subspace`).
 5. From the round-8 release, macOS nodes shield the mesh address with a pf anchor
-   (`com.apple/subspace`; `sudo pfctl -a com.apple/subspace -s rules` shows it), so a Mac
-   with IP forwarding on (Internet Sharing, a VM's shared network, Docker) keeps its built-in
-   sshd. If the anchor can't be installed there (pf unusable, or an `/etc/pf.conf` that no
-   longer evaluates `anchor "com.apple/*"`) the managed sshd is stopped, as on Linux nodes
+   (`com.apple/000.subspace`; `sudo pfctl -a com.apple/000.subspace -s rules` shows it), so a
+   Mac with IP forwarding on (Internet Sharing, a VM's shared network, Docker) keeps its
+   built-in sshd. If the anchor can't be installed there (pf unusable, an `/etc/pf.conf` that
+   no longer evaluates `anchor "com.apple/*"`, or one with `set skip` on an interface other
+   than `lo0`) the managed sshd is stopped, as on Linux nodes
    without their guard: `subspace status` shows `not started: ...`. Fix pf, turn forwarding
    off, or accept it with `sudo subspace ssh server unguarded` (round-8 CLI and daemon only;
    v0.5.13 has no `unguarded`). On a Mac you reach only over mesh SSH, check `subspace status`

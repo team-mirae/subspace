@@ -1,0 +1,203 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  hyperspace OperatorInstanceGuard on its own (docs/deploy-aws.md, "The instance guard and the
+  image id"). Only for a hyperspace stack that can't be updated to the version with the guard
+  yet without its change set listing the instance: this stack creates the same managed policy
+  and touches nothing else. Once the hyperspace stack has its own OperatorInstanceGuard,
+  attach that one, detach this one and delete this stack.
+
+Parameters:
+  KekSecret:
+    Type: String
+    AllowedPattern: "^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+$"
+    Description: The KekSecretArn output of the hyperspace stack.
+  AccessMfaMaxAge:
+    Type: Number
+    Default: 3600
+    MinValue: 300
+    MaxValue: 43200
+    Description: The hyperspace stack's AccessMfaMaxAge.
+
+Resources:
+  # The policy document is the hyperspace stack's OperatorInstanceGuard, without the root
+  # volume key (a stack that needs this one was not built hardened and has no such key).
+  # TestInstanceGuardStack keeps the two the same: change both or neither.
+  OperatorInstanceGuard:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: hyperspace (stand-alone) - no disk copies or shares, new KMS keys, instance boot changes, Elastic IP moves, indirect Systems Manager runs, role passing, KEK replicas or alert alarm and queue changes without recent MFA (attach to the operator's everyday identity)
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: NoInstanceOrDiskAccessWithoutMfa
+            Effect: Deny
+            Action:
+              - ec2:CreateSnapshot
+              - ec2:CreateSnapshots
+              - ec2:CopySnapshot
+              - ec2:ModifySnapshotAttribute
+              - ec2:CreateImage
+              - ec2:CopyImage
+              - ec2:ModifyImageAttribute
+              - ec2:ExportImage
+              - ec2:CreateStoreImageTask
+              - ec2:CreateInstanceExportTask
+              - ec2:CreateReplaceRootVolumeTask
+              - ec2:CreateVolume
+              - ec2:CopyVolumes
+              - ec2:AttachVolume
+              - ec2:DetachVolume
+              - ec2:DeleteVolume
+              - ec2:ModifyInstanceAttribute
+              - ec2:ModifyInstanceMetadataOptions
+              - ec2:AssociateIamInstanceProfile
+              - ec2:ReplaceIamInstanceProfileAssociation
+              - ec2:StopInstances
+              - ec2:StartInstances
+              - ec2:EnableSerialConsoleAccess
+              - ec2:AssociateAddress
+              - ec2:DisassociateAddress
+              - ebs:*
+              - ram:CreateResourceShare
+              - ram:AssociateResourceShare*
+              - ram:UpdateResourceShare
+              - ram:ReplacePermissionAssociations
+              - kms:CreateKey
+              - ssm:CreateAssociation
+              - ssm:CreateAssociationBatch
+              - ssm:UpdateAssociation
+              - ssm:StartAutomationExecution
+              - ssm:StartChangeRequestExecution
+              - ssm:CreateMaintenanceWindow
+              - ssm:RegisterTaskWithMaintenanceWindow
+              - ssm:UpdateMaintenanceWindowTask
+              - ssm:UpdateServiceSetting
+              - ssm:ResetServiceSetting
+              - ssm:ResumeSession
+              - iam:PassRole
+            Resource: "*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoInstanceOrDiskAccessWithStaleMfa
+            Effect: Deny
+            Action:
+              - ec2:CreateSnapshot
+              - ec2:CreateSnapshots
+              - ec2:CopySnapshot
+              - ec2:ModifySnapshotAttribute
+              - ec2:CreateImage
+              - ec2:CopyImage
+              - ec2:ModifyImageAttribute
+              - ec2:ExportImage
+              - ec2:CreateStoreImageTask
+              - ec2:CreateInstanceExportTask
+              - ec2:CreateReplaceRootVolumeTask
+              - ec2:CreateVolume
+              - ec2:CopyVolumes
+              - ec2:AttachVolume
+              - ec2:DetachVolume
+              - ec2:DeleteVolume
+              - ec2:ModifyInstanceAttribute
+              - ec2:ModifyInstanceMetadataOptions
+              - ec2:AssociateIamInstanceProfile
+              - ec2:ReplaceIamInstanceProfileAssociation
+              - ec2:StopInstances
+              - ec2:StartInstances
+              - ec2:EnableSerialConsoleAccess
+              - ec2:AssociateAddress
+              - ec2:DisassociateAddress
+              - ebs:*
+              - ram:CreateResourceShare
+              - ram:AssociateResourceShare*
+              - ram:UpdateResourceShare
+              - ram:ReplacePermissionAssociations
+              - kms:CreateKey
+              - ssm:CreateAssociation
+              - ssm:CreateAssociationBatch
+              - ssm:UpdateAssociation
+              - ssm:StartAutomationExecution
+              - ssm:StartChangeRequestExecution
+              - ssm:CreateMaintenanceWindow
+              - ssm:RegisterTaskWithMaintenanceWindow
+              - ssm:UpdateMaintenanceWindowTask
+              - ssm:UpdateServiceSetting
+              - ssm:ResetServiceSetting
+              - ssm:ResumeSession
+              - iam:PassRole
+            Resource: "*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+          # The KEK by any region (the secret's name is "<first word>-<random>", as in
+          # AlertKekRead), the alarms and dead-letter queues of this stack and of the
+          # us-east-1 one (generated names "<stack>-Alert..."), and the root volume key.
+          - Sid: NoEscrowOrAlarmChangesWithoutMfa
+            Effect: Deny
+            Action:
+              - secretsmanager:GetSecretValue
+              - secretsmanager:PutSecretValue
+              - secretsmanager:UpdateSecret
+              - secretsmanager:DeleteSecret
+              - secretsmanager:RotateSecret
+              - secretsmanager:PutResourcePolicy
+              - secretsmanager:DeleteResourcePolicy
+              - secretsmanager:ReplicateSecretToRegions
+              - secretsmanager:RemoveRegionsFromReplication
+              - secretsmanager:StopReplicationToReplica
+              - cloudwatch:PutMetricAlarm
+              - cloudwatch:DeleteAlarms
+              - cloudwatch:DisableAlarmActions
+              - cloudwatch:SetAlarmState
+              - sqs:SetQueueAttributes
+              - sqs:AddPermission
+              - sqs:RemovePermission
+              - sqs:PurgeQueue
+              - sqs:DeleteQueue
+              - kms:PutKeyPolicy
+              - kms:DisableKey
+              - kms:ScheduleKeyDeletion
+            Resource:
+              - !Sub
+                - "arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:${Word}-*"
+                - Word: !Select [0, !Split ["-", !Select [6, !Split [":", !Ref KekSecret]]]]
+              - !Sub "arn:${AWS::Partition}:cloudwatch:*:${AWS::AccountId}:alarm:*-Alert*"
+              - !Sub "arn:${AWS::Partition}:sqs:*:${AWS::AccountId}:*-AlertDeadLetters-*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoEscrowOrAlarmChangesWithStaleMfa
+            Effect: Deny
+            Action:
+              - secretsmanager:GetSecretValue
+              - secretsmanager:PutSecretValue
+              - secretsmanager:UpdateSecret
+              - secretsmanager:DeleteSecret
+              - secretsmanager:RotateSecret
+              - secretsmanager:PutResourcePolicy
+              - secretsmanager:DeleteResourcePolicy
+              - secretsmanager:ReplicateSecretToRegions
+              - secretsmanager:RemoveRegionsFromReplication
+              - secretsmanager:StopReplicationToReplica
+              - cloudwatch:PutMetricAlarm
+              - cloudwatch:DeleteAlarms
+              - cloudwatch:DisableAlarmActions
+              - cloudwatch:SetAlarmState
+              - sqs:SetQueueAttributes
+              - sqs:AddPermission
+              - sqs:RemovePermission
+              - sqs:PurgeQueue
+              - sqs:DeleteQueue
+              - kms:PutKeyPolicy
+              - kms:DisableKey
+              - kms:ScheduleKeyDeletion
+            Resource:
+              - !Sub
+                - "arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:${Word}-*"
+                - Word: !Select [0, !Split ["-", !Select [6, !Split [":", !Ref KekSecret]]]]
+              - !Sub "arn:${AWS::Partition}:cloudwatch:*:${AWS::AccountId}:alarm:*-Alert*"
+              - !Sub "arn:${AWS::Partition}:sqs:*:${AWS::AccountId}:*-AlertDeadLetters-*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+
+Outputs:
+  OperatorInstanceGuardArn:
+    Description: Attach to the hyperspace stack's OperatorPrincipalArn next to its OperatorIamGuardArn (docs/deploy-aws.md, section 1).
+    Value: !Ref OperatorInstanceGuard

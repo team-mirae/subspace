@@ -139,11 +139,18 @@ Then:
   and the relay and gate hosts are root on mesh nodes too):
 
   - copying or moving a disk: snapshots (`CreateSnapshot[s]`, `CopySnapshot`, sharing one),
-    images, image and instance exports, `CreateVolume`, `AttachVolume`, `DetachVolume`,
-    `DeleteVolume`, root-volume replacement, and the EBS direct APIs (`ebs:*`);
+    images (creating, copying, sharing, exporting), instance exports, `CreateVolume`, volume
+    clones (`CopyVolumes`, which can also re-encrypt the copy under another key),
+    `AttachVolume`, `DetachVolume`, `DeleteVolume`, root-volume replacement, and the EBS
+    direct APIs (`ebs:*`);
+  - taking a copy out of the account: creating or changing a Resource Access Manager share
+    (a volume shared that way can be cloned by the other account), and creating a KMS key
+    (`kms:CreateKey`: its policy could let another account use it);
   - changing what an instance boots with: user data and other attributes (termination
     protection included), metadata options, the instance profile, `StopInstances`,
     `StartInstances`, the serial console;
+  - moving an Elastic IP (`AssociateAddress`, `DisassociateAddress`): whoever holds the
+    coordinator's address can get a public certificate for `control_host`;
   - running a command through Systems Manager without `SendCommand`: associations,
     automations, change requests, maintenance windows and their tasks, service settings
     (Default Host Management), resuming a session;
@@ -215,6 +222,9 @@ Then:
   aws sqs purge-queue --region us-east-1 --queue-url <us-east-1 AlertDeadLettersUrl output>
                                                           # refused; AlertPathTamper (us-east-1)
   aws ec2 create-snapshot --volume-id vol-00000000000000000   # refused (OperatorInstanceGuard)
+  aws ec2 copy-volumes --source-volume-id vol-00000000000000000
+                                                          # refused; AlertInstanceTamper
+  aws ram create-resource-share --name alert-test         # refused; AlertDiskShare (no resources, no principals)
   aws ssm create-association --name AWS-RunShellScript \
     --targets Key=InstanceIds,Values=i-00000000000000000  # refused; AlertSsm
   aws secretsmanager replicate-secret-to-regions --secret-id KekSecret-alert-test \
@@ -222,8 +232,9 @@ Then:
                                                           # KEK's name starts "KekSecret-" like this one)
   ```
 
-  The `events`, `sns`, `ec2` and `ssm` calls are harmless even if they go through (no such
-  target, label, volume or instance; the same name), but they must not: if one answers
+  The `events`, `sns`, `ec2`, `ram` and `ssm` calls are harmless even if they go through (no
+  such target, label, volume or instance; an empty share, deleted again with `aws ram
+  delete-resource-share` from a fresh sign-in; the same name), but they must not: if one answers
   without an explicit deny, a guard isn't attached, or the session's MFA is fresher than you
   thought. The stale session is the test that matters: it is what a copy of an MFA session
   from earlier in the day can do. Purge the `us-east-1` queue afterwards from a fresh
@@ -286,9 +297,10 @@ KEK secret and its policy, and batch reads of secrets; backup reads, copies, que
 deletes; policy, replication, versioning or lifecycle changes on the two buckets; release
 signing and any change to the release keys, their policies, grants or aliases; grants on
 and changes to the root volume key (`HardenedInstance=true`; every start of the coordinator
-makes a grant); stops, starts, terminations, snapshots and their copies and sharing, images,
-exports, volume creation, attachment and detachment, user-data, metadata-option,
-instance-profile and Elastic IP changes on any instance in the region; Systems Manager
+makes a grant); stops, starts, terminations, snapshots and their copies and sharing, images
+and their copies, sharing and exports, volume creation, clones, attachment and detachment,
+user-data, metadata-option, instance-profile and Elastic IP changes on any instance in the
+region; Resource Access Manager shares and new KMS keys in the region (`AlertDiskShare`); Systems Manager
 commands, sessions, automations, change requests, associations, maintenance-window tasks and
 service-setting changes on any instance in the region; and changes to the trail, the alert
 rules, the alert topic, the stack's alarms and its dead-letter queue (`AlertPathTamper`).
@@ -443,23 +455,33 @@ it again at once; the guard then needs another form, so note it for the next rev
 
 ### The instance guard and the image id
 
-This version adds `OperatorInstanceGuard` (section 1: disk copies, boot changes, the other
-Systems Manager doors, `PassRole`, copies of the KEK, the alert alarms and queues),
-`AlertPathTamper` in both alert stacks, a `NoReplicas` statement in the KEK's resource
-policy, `AddPermission`/`RemovePermission` on topics in `OperatorIamGuard`, a few more
-events in `AlertKekRead` and `AlertInstanceTamper`, and makes `ImageId` an image id. Only you
-can apply it, in this order, from one fresh console sign-in with your security key:
+This version adds `OperatorInstanceGuard` (section 1: disk copies and shares, new KMS keys,
+boot changes, Elastic IP moves, the other Systems Manager doors, `PassRole`, copies of the
+KEK, the alert alarms and queues), `AlertPathTamper` in both alert stacks and `AlertDiskShare`
+in this one, a `NoReplicas` statement in the KEK's resource policy,
+`AddPermission`/`RemovePermission` on topics in `OperatorIamGuard`, a few more events in
+`AlertKekRead` and `AlertInstanceTamper`, and makes `ImageId` an image id. Only you can apply
+it, in this order, from one fresh console sign-in with your security key:
 
 1. The `us-east-1` stack, as above. Expect one change: `Add` for `AlertPathTamper`.
 2. The hyperspace stack, as in "Updating the stack later", with
    `ParameterKey=ImageId,ParameterValue=<the image id the coordinator runs>` and
-   `HardenedInstance` left out. Expect `Add` for `OperatorInstanceGuard` and
-   `AlertPathTamper`, and `Modify` without replacement for `OperatorIamGuard`,
-   `KekSecretPolicy`, `AlertKekRead` and `AlertInstanceTamper`. Nothing else: **if
-   `Instance` or `LaunchTemplate` is in the list at all, don't execute it.** Emails to
-   expect: `AlertRuleTamper` for the two changed rules and the new one, `AlertKekRead` for the
-   resource policy, and in `us-east-1` `AlertIamChange` for the new policy and the new
-   version of the old one.
+   `HardenedInstance` left out. Check first that the image id the stack last resolved is the
+   one the instance runs; if the two differ, stop (CloudFormation would see a new image):
+
+   ```sh
+   aws cloudformation describe-stacks --region REGION --stack-name hyperspace \
+     --query "Stacks[0].Parameters[?ParameterKey=='ImageId'].[ParameterValue,ResolvedValue]" --output text
+   aws ec2 describe-instances --region REGION --instance-ids i-... --query 'Reservations[0].Instances[0].ImageId' --output text
+   ```
+
+   Expect `Add` for `OperatorInstanceGuard`, `AlertPathTamper` and `AlertDiskShare`, and
+   `Modify` without replacement for `OperatorIamGuard`, `KekSecretPolicy`, `AlertKekRead`
+   and `AlertInstanceTamper`. Nothing else: **if `Instance` or `LaunchTemplate` is in the
+   list at all, don't execute it**; delete the change set and use the fallback below.
+   Emails to expect: `AlertRuleTamper` for the two changed rules and the two new ones,
+   `AlertKekRead` for the resource policy, and in `us-east-1` `AlertIamChange` for the new
+   policy and the new version of the old one.
 3. Attach `OperatorInstanceGuardArn` to your identity (section 1). Until then nothing of it
    applies.
 4. The relay stack: nothing in it changes for a running relay, so a change set says it
@@ -470,10 +492,56 @@ can apply it, in this order, from one fresh console sign-in with your security k
    each is a copy of the disk with the KEK on it, readable by any principal of the account
    with EC2 rights.
 
-From then on, stopping, starting or snapshotting an instance, changing its attributes
-(termination protection included), purging a dead-letter queue or passing a role needs a
-fresh MFA sign-in, like the rest. The root volume key and a volume that outlives its
-instance come only with a rebuild (section 6).
+From then on, stopping, starting, snapshotting or cloning a volume of an instance, changing
+its attributes (termination protection included), moving an Elastic IP, sharing anything
+through Resource Access Manager, creating a KMS key, purging a dead-letter queue or passing a
+role needs a fresh MFA sign-in, like the rest. The root volume key and a volume that
+outlives its instance come only with a rebuild (section 6).
+
+**Fallback: the change set lists `Instance` or `LaunchTemplate`.** Not tried against AWS:
+whether CloudFormation counts the change of `ImageId` from an SSM parameter to a plain id as
+a change to `Instance` when the image is the same (it lists every resource that refers to a
+parameter whose value changed). If it does, don't execute that change set, and leave the
+running instance alone: the guard doesn't have to wait for the update.
+`deploy/aws/instance-guard.yaml` is the same `OperatorInstanceGuard` as a stack of its own
+(without the root volume key, which a stack in this position doesn't have), and creates
+nothing else:
+
+```sh
+aws cloudformation describe-stacks --region REGION --stack-name hyperspace \
+  --query "Stacks[0].[Outputs[?OutputKey=='KekSecretArn'].OutputValue | [0], Parameters[?ParameterKey=='AccessMfaMaxAge'].ParameterValue | [0]]" --output text
+cfn-lint deploy/aws/instance-guard.yaml
+aws cloudformation create-stack --stack-name hyperspace-instance-guard --region REGION \
+  --template-body file://deploy/aws/instance-guard.yaml \
+  --parameters ParameterKey=KekSecret,ParameterValue=<KekSecretArn> \
+               ParameterKey=AccessMfaMaxAge,ParameterValue=<AccessMfaMaxAge, or leave out for 3600>
+aws cloudformation describe-stacks --region REGION --stack-name hyperspace-instance-guard \
+  --query 'Stacks[0].Outputs' --output text
+```
+
+Attach its `OperatorInstanceGuardArn` output to your identity as in step 3, then do steps 4
+to 6. The rest of this version (`AlertDiskShare`, `AlertPathTamper` in this region, the
+`NoReplicas` statement, the topic permissions in `OperatorIamGuard`, the new events) waits
+for an update of the hyperspace stack whose change set leaves `Instance` alone. There are
+two ways to get one:
+
+- If the stack's `ImageId` holds an SSM parameter of your own whose value doesn't change
+  (such as `/hyperspace/ami`), make a local copy of the template whose `ImageId` keeps its
+  old type, `AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>`, and update with
+  `ImageId,UsePreviousValue=true`. Read its change set the same way. The public "latest"
+  alias doesn't qualify: it moves.
+- Otherwise, at the next rebuild (section 6), which replaces the instance on purpose: the
+  image id changes there anyway.
+
+Once the hyperspace stack has its own `OperatorInstanceGuard`, attach that one first, then
+detach the stand-alone one and delete its stack, from the same fresh sign-in (CloudFormation
+can't delete a policy that is still attached):
+
+```sh
+aws iam attach-user-policy --user-name you --policy-arn <hyperspace OperatorInstanceGuardArn>
+aws iam detach-user-policy --user-name you --policy-arn <hyperspace-instance-guard OperatorInstanceGuardArn>
+aws cloudformation delete-stack --region REGION --stack-name hyperspace-instance-guard
+```
 
 ### The relay stack
 

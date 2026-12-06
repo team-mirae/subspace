@@ -17,7 +17,7 @@ the operator role is the break-glass path when the mesh or the coordinator is do
 - [ ] Every other alert email has an explanation (your own Instance Connect session, a release
       you signed, a stack update). An unexplained `AlertKekRead`, `AlertBackupRead`,
       `AlertReleaseSign`, `AlertInstanceConnect`, `AlertSsm`, `AlertInstanceTamper`,
-      `AlertPathTamper`, `AlertVolumeKey` or `AlertIamChange` is an incident:
+      `AlertDiskShare`, `AlertPathTamper`, `AlertVolumeKey` or `AlertIamChange` is an incident:
       see [Incident response](#incident-response).
 
 ### Weekly
@@ -218,7 +218,8 @@ most of what an update does to a session older than an hour. Procedure:
 [`deploy-aws.md` "Updating the stack later"](deploy-aws.md#updating-the-stack-later); the
 first update to the version with `OperatorInstanceGuard` has its own steps, which only you
 can apply ("The instance guard and the image id": the `us-east-1` stack first, then the
-hyperspace stack, then attach the new guard).
+hyperspace stack, then attach the new guard; if that change set lists the instance, the
+guard comes from `deploy/aws/instance-guard.yaml` instead, as described there).
 
 ## Keys and certificates: what expires
 
@@ -284,7 +285,8 @@ Anything changed after the last backup (new nodes, policy edits) is lost and has
 | Unexpected `AlertKekRead` / `AlertBackupRead` | Treat the KEK and backups as exposed: find the caller in CloudTrail, revoke its credentials, rotate everything the account can rotate. A KEK exposure plus a backup copy exposes the CA keys: plan a new mesh root. |
 | Unexpected `AlertReleaseSign` | Someone signed with your release keys. Do not offer any release you didn't build; investigate the release role's sessions; consider replacing the keys. |
 | Unexpected `AlertInstanceConnect` / `AlertSsm` | Someone reached or tried to reach a host. Check CloudTrail, revoke the session's credentials, check the host. |
-| Unexpected `AlertInstanceTamper` (snapshot, image, volume, user data, stop/start) or `AlertVolumeKey` | Someone copied or tried to copy a disk, or to change what a host boots with. Find the caller in CloudTrail and revoke its credentials; delete any snapshot, image or volume it made; on a non-hardened coordinator a disk copy is a KEK and CA-key exposure (as for `AlertKekRead`). |
+| Unexpected `AlertInstanceTamper` (snapshot, image, volume or clone, user data, stop/start, Elastic IP) or `AlertVolumeKey` | Someone copied or tried to copy a disk, or to change what a host boots with. Find the caller in CloudTrail and revoke its credentials; delete any snapshot, image or volume it made; on a non-hardened coordinator a disk copy is a KEK and CA-key exposure (as for `AlertKekRead`). An Elastic IP moved away from the coordinator: move it back (`aws ec2 associate-address`) and treat certificates for `control_host` issued meanwhile as someone else's. |
+| Unexpected `AlertDiskShare` (a Resource Access Manager share, a new KMS key) | Someone may be taking a disk copy out of the account. Revoke the caller's credentials; delete the share (`aws ram delete-resource-share`) and check what it held and with whom (`aws ram list-resources`, `list-principals`); look for a volume clone or snapshot made shortly before (`AlertInstanceTamper`), and disable a key you didn't make. A copy that the other account already cloned is out of reach: treat it as the KEK and CA keys exposed. |
 | Unexpected `AlertPathTamper` or `AlertTopicTamper` | Someone is cutting the alert path itself: check the topic policy, subscriptions, alarms and dead-letter queue, put them back (a stack update does), and treat everything since as unreported: read CloudTrail directly. |
 | An admin lost both keys | Another admin: `user register-link`; if none, `hyperspace recover <admin>` on the host. |
 

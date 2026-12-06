@@ -10,12 +10,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -126,7 +128,7 @@ func newSlotsServer(t *testing.T, lim ratelimit.Limits) *slotsServer {
 		io.WriteString(w, "ok\n")
 	}), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	srv.TLSConfig = cfg
-	srv.ConnState = s.pools.ConnState
+	usePools(srv, s.pools)
 	go srv.Serve(tls.NewListener(s.pools, cfg))
 	t.Cleanup(func() { srv.Close() })
 	return s
@@ -434,4 +436,91 @@ func firstErr(errs []error) error {
 		}
 	}
 	return nil
+}
+
+// zeroWindowGET is an HTTP/2 client on c that asks for GET / after telling
+// the server it may send no response data (SETTINGS_INITIAL_WINDOW_SIZE
+// 0): the stream stays open, and the connection active, with no more
+// traffic.
+func zeroWindowGET(c net.Conn) error {
+	frame := func(b []byte, typ, flags byte, stream uint32, payload ...byte) []byte {
+		n := len(payload)
+		b = append(b, byte(n>>16), byte(n>>8), byte(n), typ, flags, byte(stream>>24), byte(stream>>16), byte(stream>>8), byte(stream))
+		return append(b, payload...)
+	}
+	b := []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+	b = frame(b, 0x4, 0, 0, 0, 4, 0, 0, 0, 0)                 // SETTINGS: INITIAL_WINDOW_SIZE 0
+	b = frame(b, 0x4, 0x1, 0)                                 // SETTINGS ack
+	b = frame(b, 0x1, 0x5, 1, 0x82, 0x87, 0x84, 0x41, 1, 'x') // HEADERS GET https://x/, END_HEADERS|END_STREAM
+	_, err := c.Write(b)
+	return err
+}
+
+// Anonymous connections that each keep an HTTP/2 stream open by giving it
+// no flow-control window, from enough /24s to fill the anonymous pool,
+// kept browsers out (round-8 #209 follow-up). Now a browser gets in at
+// once, by the room the most crowded network makes, and the held
+// connections are closed after the write stall limit. A node's connection
+// is not.
+func TestSlotsZeroWindowHold(t *testing.T) {
+	lim := connLimits{nodeTotal: 64, nodePerClient: 8, anonTotal: 64, anonPerClient: 2}.limits()
+	lim.WriteStall = 500 * time.Millisecond
+	s := newSlotsServer(t, lim)
+	var held []*tls.Conn
+	for n := range 8 { // 8 per /24: 8 /24s fill the pool
+		for h := 1; h <= 4; h++ {
+			for range 2 {
+				c, err := s.dialProto(fmt.Sprintf("198.51.%d.%d", 100+n, h), false, "h2")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := zeroWindowGET(c); err != nil {
+					t.Fatal(err)
+				}
+				held = append(held, c)
+			}
+		}
+	}
+	node, err := s.dialProto("203.0.113.9", true, "h2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if err := zeroWindowGET(node); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); s.pools.Stats().Anonymous < 64; {
+		if time.Now().After(deadline) {
+			t.Fatalf("the hold: %+v", s.pools.Stats())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	start := time.Now()
+	browser, err := s.visit("203.0.113.7", false)
+	if err != nil {
+		t.Fatalf("a browser with the anonymous pool held: %v", err)
+	}
+	browser.Close()
+	if time.Since(start) >= lim.WriteStall {
+		t.Fatal("the browser got in only once the held connections were closed")
+	}
+	closed := make(chan struct{}, len(held))
+	for _, c := range held {
+		go func() {
+			c.SetReadDeadline(time.Now().Add(10 * lim.WriteStall))
+			io.Copy(io.Discard, c)
+			closed <- struct{}{}
+		}()
+	}
+	for range held {
+		<-closed
+	}
+	if st := s.pools.Stats(); st.Anonymous != 0 || st.Expired < uint64(len(held))-1 || st.Nodes != 1 {
+		t.Fatalf("held connections not closed after the write stall limit: %+v", st)
+	}
+	node.SetReadDeadline(time.Now().Add(2 * lim.WriteStall))
+	if _, err := io.Copy(io.Discard, node); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("a node's connection was closed: %v", err)
+	}
+	closeConns(held)
 }

@@ -276,12 +276,21 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 		}
 	}
 	old := func(o *pending) bool { return o.waiting() && now.Sub(o.created) >= enrollGrace }
+	// Counted again after each request dropped: the allocation's check
+	// counted one dropped at the address or network cap, and refused a
+	// start it had room for.
 	n := e.counts()
-	if n.host[p.host] >= maxPendingPerHost && !e.dropOldest(func(o *pending) bool { return o.host == p.host && old(o) }) {
-		return api.EnrollStartResponse{}, ErrEnrollBusy
+	if n.host[p.host] >= maxPendingPerHost {
+		if !e.dropOldest(func(o *pending) bool { return o.host == p.host && old(o) }) {
+			return api.EnrollStartResponse{}, ErrEnrollBusy
+		}
+		n = e.counts()
 	}
-	if n.net[p.net] >= maxPendingPerNet && !e.dropOldest(func(o *pending) bool { return o.net == p.net && old(o) }) {
-		return api.EnrollStartResponse{}, ErrEnrollBusy
+	if n.net[p.net] >= maxPendingPerNet {
+		if !e.dropOldest(func(o *pending) bool { return o.net == p.net && old(o) }) {
+			return api.EnrollStartResponse{}, ErrEnrollBusy
+		}
+		n = e.counts()
 	}
 	if n.wide[p.wide] >= maxPendingPerWide {
 		// Within the allocation, as in the whole table: the request of

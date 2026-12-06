@@ -10,12 +10,14 @@ import (
 	"time"
 )
 
-// What a connection added to its network's history is taken back only
-// when its first request is answered or it goes to the node pool, and
-// only by as much as it was quicker than handshakeTime: taking it all
-// back at the first byte of a request let a network send one byte on each
-// connection it held, close it, and keep its count near nothing, and the
-// tie refusal was back (round-8 #209).
+// What a connection added to its network's history is taken back when it
+// leaves the pending pool by its first request, and only by as much as it
+// was quicker than handshakeTime: taking it all back at the first byte of
+// a request let a network send one byte on each connection it held, close
+// it, and keep its count near nothing, and the tie refusal was back
+// (round-8 #209). Where it goes from there makes no difference: waiting
+// for an idle moment after the answer counted a client that closes after
+// its answer ("Connection: close") in full.
 func TestListenerPendingRefund(t *testing.T) {
 	const network = "198.51.100.0/24"
 	answer := func(p *pools, c conn) { p.request(c, false); p.idle(c) }
@@ -26,8 +28,11 @@ func TestListenerPendingRefund(t *testing.T) {
 		want float64
 	}{
 		{"closed unused", 0, func(p *pools, c conn) {}, 1},
-		{"one byte of a request, unanswered", 0, func(p *pools, c conn) { p.request(c, false) }, 1},
+		{"closed unused after holding its slot", 2 * handshakeTime, func(p *pools, c conn) {}, 1},
+		{"one byte of a request at once, unanswered", 0, func(p *pools, c conn) { p.request(c, false) }, 0},
+		{"one byte of a request after holding its slot", 2 * handshakeTime, func(p *pools, c conn) { p.request(c, false) }, 1},
 		{"answered at once", 0, answer, 0},
+		{"answered at once and closed (Connection: close)", 0, func(p *pools, c conn) { p.request(c, false) }, 0},
 		{"answered after half of handshakeTime", handshakeTime / 2, answer, 0.5},
 		{"answered after holding its slot", 2 * handshakeTime, answer, 1},
 		{"node pool at once", 0, func(p *pools, c conn) { p.request(c, true) }, 0},
@@ -119,7 +124,7 @@ func TestListenerPendingSpreadRedialUsed(t *testing.T) {
 	}
 }
 
-// One owner's nodes keep at most addrsPerOwner node addresses between
+// One owner's nodes keep at most addrsPerOwnerLocked node addresses between
 // them, connected or not: a user with sixteen nodes, four addresses each,
 // had the whole reserve (round-8 #209). Other owners' addresses are kept,
 // and with the insider's addresses and 192 other /24s held, the
@@ -146,8 +151,8 @@ func TestListenerNodeAddrsPerOwner(t *testing.T) {
 	for _, a := range p.l.NodeAddrs() {
 		perOwner[a.Owner]++
 	}
-	if perOwner["insider"] != p.l.addrsPerOwner() || len(perOwner) != 21 {
-		t.Fatalf("node addresses per owner %v; want %d for the insider and one for each other", perOwner, p.l.addrsPerOwner())
+	if perOwner["insider"] != 16 || len(perOwner) != 21 {
+		t.Fatalf("node addresses per owner %v; want 16 for the insider and one for each other", perOwner)
 	}
 	if c := p.dial("10.0.0.1:2"); c.server == nil || c.server.(*limitedConn).nodeAddr {
 		t.Fatal("an insider's address beyond its owner's cap took a reserved slot while connected")
@@ -223,8 +228,15 @@ func TestListenerHistoryFull(t *testing.T) {
 	}
 	p.l.addHistoryLocked(key(0), now.Add(time.Second)) // counted again: most recent
 	p.l.addHistoryLocked(key(historyKeys), now.Add(2*time.Second))
-	if len(p.l.history) != historyKeys || p.l.historyLRU.Len() != historyKeys {
-		t.Fatalf("%d networks counted (%d in order); want %d", len(p.l.history), p.l.historyLRU.Len(), historyKeys)
+	if n := p.l.history.len(); n != historyKeys || len(p.l.history.index) != historyKeys {
+		t.Fatalf("%d networks counted (%d indexed); want %d", n, len(p.l.history.index), historyKeys)
+	}
+	n := 0
+	for i := p.l.history.head; i >= 0; i = p.l.history.ents[i].next {
+		n++
+	}
+	if n != historyKeys {
+		t.Fatalf("%d networks in order; want %d", n, historyKeys)
 	}
 	h := func(i int) float64 { return p.l.historyLocked(key(i), now) }
 	if h(0) < 1.9 || h(1) != 0 || h(historyKeys) != 1 {

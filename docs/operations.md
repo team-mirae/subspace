@@ -305,7 +305,8 @@ Anything changed after the last backup (new nodes, policy edits) is lost and has
 
 | Symptom | Look at |
 |---|---|
-| Node can't enroll | Clock (`subspace doctor`), `https://CONTROL_HOST/healthz` from the node, the user's tranche list (`user tranches`), the fingerprint matches. |
+| Node can't enroll | Clock (`subspace doctor`), `https://CONTROL_HOST/healthz` from the node, the user's tranche list (`user tranches`), the fingerprint matches. A 503 "too many enrollment requests" with no load of your own: a crowd of requests from the node's provider (see `docs/spec.md`, enrollment); start again and approve within two minutes. |
+| `connection pool full` in the log, and nodes slow to come back after a restart | The pending pool is held. Nodes whose addresses were saved in `node-addrs.json` take the reserved slots: per owner one address for each node, up to 32 (half the reserve, a sixteenth of `-max-anon-conns`). An owner with more nodes has the rest wait their turn: put a large fleet under more than one owner, or raise `-max-anon-conns` (2048 keeps 64 per owner) in a `systemctl edit hyperspace` drop-in. |
 | Peer missing from `subspace peers` | `hyperspace policy test A B tcp/PORT` (tranche ceiling or policy), quarantine, `node restrict`. Peers are only shown when policy allows traffic one way or the other. |
 | `PATH none` between two nodes | Both behind symmetric NAT and no relay reachable: `subspace doctor` (relays, registration, cap), `relay list` (cap exhausted?), the relay's UDP/TCP ports open. |
 | Slow path through a relay | `subspace ping <node>` shows the path; check `doctor` for NAT type. A firewall that blocks UDP outbound forces relay TLS. |

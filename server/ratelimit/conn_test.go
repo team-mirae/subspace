@@ -196,11 +196,13 @@ func TestListenerKeepsNodeSlots(t *testing.T) {
 		NodeTotal: 4, NodePerClient: 4})
 	var anon []conn
 	for i := range 8 {
-		c := p.dial(fmt.Sprintf("198.51.%d.%d:1", 100+i/4, i%4+1))
-		p.request(c, false) // and keeps the request going
+		c := p.dial(fmt.Sprintf("198.51.%d.1:1", 100+i)) // a /24 each
+		p.request(c, false)                              // and keeps the request going
 		anon = append(anon, c)
 	}
-	// A browser: no idle connection to displace, nothing old enough.
+	// A browser: no idle connection to displace, nothing old enough, and
+	// no network holding more than its own would
+	// (TestListenerAnonymousCrowd).
 	br := p.dial("203.0.113.9:1")
 	p.request(br, false)
 	if !isClosed(br.fake) {

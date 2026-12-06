@@ -190,7 +190,11 @@ func serve(args []string) error {
 	maxPerIP := fs.Int("max-conns-per-ip", gate.DefaultMaxPerSource, "most connections of one client (IPv4 address or IPv6 /64)")
 	maxPerSite := fs.Int("max-conns-per-site", gate.DefaultMaxPerSite, "most connections of one IPv4 /24 or IPv6 /48")
 	maxWSPerSite := fs.Int("max-websockets-per-site", gate.DefaultMaxUpgradesPerSite, "most WebSockets one IPv4 /24 or IPv6 /48 may have open; 0 for no limit")
+	headerWait := fs.Duration("upstream-header-timeout", gate.UpstreamHeaderTimeout, "longest an upstream may take to start its answer (how long a long poll may hold back its headers); at least 1s")
 	fs.Parse(args)
+	if *headerWait < time.Second {
+		return fmt.Errorf("-upstream-header-timeout %s: at least 1s", *headerWait)
+	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	g := gate.New(daemonSource(*socket), log)
@@ -198,6 +202,7 @@ func serve(args []string) error {
 		g.SetPort(port) // a Host header may carry the listener's own port, no other
 	}
 	g.SetMaxUpgradesPerSite(*maxWSPerSite)
+	g.SetUpstreamHeaderTimeout(*headerWait)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := g.Refresh(ctx); err != nil {

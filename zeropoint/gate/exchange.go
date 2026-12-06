@@ -111,7 +111,14 @@ func exchangeOf(r *http.Request) *exchange {
 
 func (g *Gate) newExchange(w http.ResponseWriter, r *http.Request) *exchange {
 	x := &exchange{g: g, w: w, rc: http.NewResponseController(w), h2: r.ProtoMajor >= 2, ip: clientIP(r)}
-	x.armWrite()
+	// On HTTP/1 the connection's deadline only fails a write that is late,
+	// so it may be set before there is anything to write. On HTTP/2 it
+	// would reset the stream when it passes, written to or not: a long poll
+	// whose upstream holds back its headers for longer than WriteIdle was
+	// cut there (round-7 #206). The first write arms it.
+	if !x.h2 {
+		x.armWrite()
+	}
 	w.Header().Set("Strict-Transport-Security", hsts)
 	return x
 }

@@ -92,6 +92,9 @@ type Gate struct {
 	// upgradesPerSite is how many WebSockets one site may have open
 	// (DefaultMaxUpgradesPerSite); no limit if 0.
 	upgradesPerSite int
+	// headerWait is how long an upstream may take to start its answer
+	// (UpstreamHeaderTimeout).
+	headerWait time.Duration
 
 	mu     sync.RWMutex
 	cfg    *api.GateConfig
@@ -139,7 +142,7 @@ func New(source ConfigSource, log *slog.Logger) *Gate {
 	return &Gate{source: source, log: log, errLog: slog.NewLogLogger(log.Handler(), slog.LevelInfo), now: time.Now, secret: sec, port: "443",
 		routes: map[string]*route{}, jtis: map[string]time.Time{},
 		readIdle: ReadIdle, writeIdle: WriteIdle, minRate: MinRate, progressGrace: ProgressGrace,
-		upgradesPerSite: DefaultMaxUpgradesPerSite, limits: newLimits(), unserved: map[string]bool{}}
+		upgradesPerSite: DefaultMaxUpgradesPerSite, headerWait: UpstreamHeaderTimeout, limits: newLimits(), unserved: map[string]bool{}}
 }
 
 // OnConfig registers f to be called after every configuration the gate
@@ -154,6 +157,17 @@ func (g *Gate) SetPort(port string) { g.port = port }
 // an IPv6 /48) may have open at once (default DefaultMaxUpgradesPerSite;
 // below 1, no limit). Call it before serving.
 func (g *Gate) SetMaxUpgradesPerSite(n int) { g.upgradesPerSite = max(n, 0) }
+
+// SetUpstreamHeaderTimeout sets how long an upstream may take to start its
+// answer, the longest a long poll may hold back its headers (default
+// UpstreamHeaderTimeout; below 1 s, the default). Call it before the first
+// Refresh.
+func (g *Gate) SetUpstreamHeaderTimeout(d time.Duration) {
+	if d < time.Second {
+		d = UpstreamHeaderTimeout
+	}
+	g.headerWait = d
+}
 
 // Refresh asks the source for the configuration once. A source that waits
 // for changes (ErrUnchanged) can make this take as long as it waits;
@@ -250,12 +264,13 @@ func (g *Gate) install(cfg *api.GateConfig) {
 		}
 		rt.inflight = rt.rate.inFlight()
 		// The route keeps its transport, and the connections it holds, for
-		// as long as nothing they depend on changes.
-		key := upstreamKeyOf(r, rootKey, revKey)
-		if was := old[r.Host]; was != nil && was.up.key == key {
+		// as long as nothing they depend on changes: the same target and
+		// root, and no certificate they were opened with newly revoked.
+		key := upstreamKeyOf(r, rootKey)
+		if was := old[r.Host]; was != nil && was.up.key == key && was.up.admit(revoked, revKey) {
 			rt.up = was.up
 		} else {
-			rt.up = newUpstream(key, pool, revoked)
+			rt.up = newUpstream(key, pool, revoked, revKey, g.headerWait)
 		}
 		rt.proxy = g.newProxy(rt)
 		routes[r.Host] = rt

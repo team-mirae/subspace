@@ -21,35 +21,64 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 )
 
-// upstreamKey is everything a route's connections to its target depend on.
-// While it stays the same across config refreshes the route keeps its
-// transport, and with it its open connections; rebuilding every transport
-// at every refresh made the next request on each route dial again, for
-// https a full handshake over the mesh (finding P8).
+// UpstreamHeaderTimeout is how long the gate waits, by default, for an
+// upstream to start its answer once the request has been sent. A long poll
+// that holds back its headers until it has something to say is served for
+// that long; the minute it used to be cut long polls short (round-7 #206).
+// What bounds the requests of a client that wait on the upstream is the
+// route's in-flight cap (limits.go), not this: an upstream that sends its
+// headers first is waited on for as long as it likes. This only ends
+// requests to an upstream that has hung.
+const UpstreamHeaderTimeout = 5 * time.Minute
+
+// upstreamKey is what a route's connections to its target are: while it
+// stays the same across config refreshes the route keeps its transport, and
+// with it its open connections; rebuilding every transport at every refresh
+// made the next request on each route dial again, for https a full
+// handshake over the mesh (finding P8).
+//
+// The revoked serials are not part of it: a change of them that revokes no
+// certificate the transport accepted leaves its connections, and the
+// WebSockets on them, alone (round-7 #208). See upstream.admit.
 type upstreamKey struct {
 	scheme string
 	addr   netip.AddrPort
 	fqdn   string // the name the target's certificate must be for
-	// For https: the mesh root (DER) and the revoked serials the target's
-	// certificate was checked against. A change of either starts a new
-	// transport, so no connection accepted under the old ones takes a new
-	// request.
-	root, revoked string
+	// For https: the mesh root (DER) the target's certificate was checked
+	// against. A change of it starts a new transport.
+	root string
 }
+
+// maxAccepted is how many certificates an upstream remembers having
+// accepted. A target renews its certificate every few days, so this is
+// months of renewals; past it the transport is replaced at the next change
+// of the revoked serials, as if one of them had been revoked.
+const maxAccepted = 64
 
 // upstream is a route's transport to its target.
 type upstream struct {
 	key upstreamKey
 	tr  *http.Transport
+
+	// mu guards the revoked serials the target's certificate is checked
+	// against and the serials of the certificates the transport's
+	// connections were opened with. A handshake checks and records under
+	// it, and admit replaces and compares under it, so every connection is
+	// either recorded before admit looks or checked against the new
+	// serials.
+	mu       sync.Mutex
+	revoked  api.RevokedSet
+	revKey   string          // revokedKey of the list revoked was made from
+	accepted map[string]bool // serials, as api.RevokedSet holds them
+	overflow bool            // more than maxAccepted were accepted
 }
 
 // upstreamKeyOf is the key of a route's upstream under a configuration's
-// mesh root and revoked serials (as revokedKey writes them). A plain http
-// upstream depends on neither.
-func upstreamKeyOf(r api.GateRoute, root, revoked string) upstreamKey {
+// mesh root. A plain http upstream doesn't depend on it.
+func upstreamKeyOf(r api.GateRoute, root string) upstreamKey {
 	k := upstreamKey{scheme: r.UpstreamScheme, addr: netip.AddrPortFrom(r.TargetIP, r.TargetPort), fqdn: r.TargetFQDN}
 	if k.scheme == "https" {
-		k.root, k.revoked = root, revoked
+		k.root = root
 	}
 	return k
 }
@@ -58,8 +87,8 @@ func upstreamKeyOf(r api.GateRoute, root, revoked string) upstreamKey {
 // same for two lists exactly when api.NewRevokedSet makes the same set of
 // them: lower case, sorted, each once, and each with its length in front,
 // so that no two different sets can read the same whatever bytes a serial
-// holds. (Were two sets to share a key, a route would keep the transport
-// that checks against the older one.)
+// holds. (Were two sets to share a key, a transport would go on checking
+// against the older one.)
 func revokedKey(list []string) string {
 	serials := make([]string, len(list))
 	for i, s := range list {
@@ -75,13 +104,16 @@ func revokedKey(list []string) string {
 	return b.String()
 }
 
-// newUpstream builds the transport for key. roots and revoked are what an
-// https target's certificate is checked against (see verifyUpstream).
-func newUpstream(key upstreamKey, roots *x509.CertPool, revoked api.RevokedSet) *upstream {
-	return &upstream{key: key, tr: &http.Transport{
+// newUpstream builds the transport for key. roots and revoked (whose
+// revokedKey is revKey) are what an https target's certificate is checked
+// against (see verifyUpstream); headerWait is how long the target may take
+// to start an answer (UpstreamHeaderTimeout).
+func newUpstream(key upstreamKey, roots *x509.CertPool, revoked api.RevokedSet, revKey string, headerWait time.Duration) *upstream {
+	u := &upstream{key: key, revoked: revoked, revKey: revKey, accepted: map[string]bool{}}
+	u.tr = &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
+		ResponseHeaderTimeout: headerWait,
 		IdleConnTimeout:       90 * time.Second,
 		MaxIdleConnsPerHost:   16,
 		TLSClientConfig: &tls.Config{
@@ -96,10 +128,46 @@ func newUpstream(key upstreamKey, roots *x509.CertPool, revoked api.RevokedSet) 
 			// resumed, where the certificate is the remembered one.
 			InsecureSkipVerify: true,
 			VerifyConnection: func(cs tls.ConnectionState) error {
-				return verifyUpstream(cs, roots, revoked, key.fqdn)
+				u.mu.Lock()
+				defer u.mu.Unlock()
+				if err := verifyUpstream(cs, roots, u.revoked, key.fqdn); err != nil {
+					return err
+				}
+				if s := cs.PeerCertificates[0].SerialNumber.Text(16); u.accepted[s] || len(u.accepted) < maxAccepted {
+					u.accepted[s] = true
+				} else {
+					u.overflow = true
+				}
+				return nil
 			},
 		},
-	}}
+	}
+	return u
+}
+
+// admit makes revoked (whose revokedKey is revKey) the serials the
+// transport checks new connections against, and reports whether the
+// connections it already has may stay: none of them was opened with a
+// certificate among them. When they may not, the caller replaces the
+// transport, and the route's WebSockets end with it. The new serials apply
+// to the old transport all the same, so nothing it still dials for a
+// request in flight gets through with a revoked certificate.
+func (u *upstream) admit(revoked api.RevokedSet, revKey string) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if revKey == u.revKey {
+		return true
+	}
+	u.revoked, u.revKey = revoked, revKey
+	if u.overflow {
+		return false
+	}
+	for s := range u.accepted {
+		if revoked[s] {
+			return false
+		}
+	}
+	return true
 }
 
 // verifyUpstream checks an https target: it presents a mesh service

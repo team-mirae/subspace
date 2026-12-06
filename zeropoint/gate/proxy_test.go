@@ -188,10 +188,12 @@ func TestUpstreamReplacedWhenTargetChanges(t *testing.T) {
 }
 
 // An upstream presenting a revoked mesh certificate is refused as soon as
-// the config lists it, although its connection was kept: a change of the
-// revoked set starts new transports, so every route handshakes again and no
-// connection accepted before the change takes another request, not even one
-// that was busy when the change arrived.
+// the config lists it, although its connection was kept: a revocation of a
+// certificate a transport accepted starts a new transport, so the route
+// handshakes again and no connection accepted before the change takes
+// another request, not even one that was busy when the change arrived. A
+// revocation of some other certificate leaves the connections alone
+// (round-7 #208).
 func TestRevokedUpstreamCert(t *testing.T) {
 	ca := newMeshCA(t)
 	cert := ca.leaf(t, 0xbeef42, time.Now().Add(time.Hour), fqdn)
@@ -204,11 +206,18 @@ func TestRevokedUpstreamCert(t *testing.T) {
 	if code := get("/"); code != 200 {
 		t.Fatalf("valid upstream: %d", code)
 	}
-	// Another certificate is revoked: this one is checked again, and passes.
+	// Another certificate is revoked: the connection stays, and a new one
+	// is checked against the new list, and passes.
 	w.cfg.RevokedSerials = []string{"abc123"}
 	w.refresh(t)
+	if code := get("/"); code != 200 || tg.conns.Load() != 1 {
+		t.Fatalf("after an unrelated revocation: %d over %d connections, want the first one kept", code, tg.conns.Load())
+	}
+	w.g.mu.RLock()
+	w.g.routes["app.zeropoint.test"].up.tr.CloseIdleConnections()
+	w.g.mu.RUnlock()
 	if code := get("/"); code != 200 || tg.conns.Load() != 2 {
-		t.Fatalf("after an unrelated revocation: %d over %d connections, want a second handshake", code, tg.conns.Load())
+		t.Fatalf("a new connection after an unrelated revocation: %d over %d connections", code, tg.conns.Load())
 	}
 	// This one is revoked while a request is being served on its connection.
 	held := make(chan int)
@@ -267,17 +276,14 @@ func TestRevokedKey(t *testing.T) {
 			}
 		}
 	}
-	// The key is only part of an https upstream's: a plain one keeps its
-	// connections whatever is revoked.
+	// The mesh root is only part of an https upstream's key: a plain one
+	// keeps its connections whatever the root.
 	r := api.GateRoute{UpstreamScheme: "http", TargetIP: netip.MustParseAddr("10.9.0.7"), TargetPort: 8080, TargetFQDN: fqdn}
-	if upstreamKeyOf(r, "root", revokedKey([]string{"a"})) != upstreamKeyOf(r, "other root", revokedKey(nil)) {
-		t.Error("an http upstream's key depends on the root or the revoked serials")
+	if upstreamKeyOf(r, "root") != upstreamKeyOf(r, "other root") {
+		t.Error("an http upstream's key depends on the root")
 	}
 	r.UpstreamScheme = "https"
-	if upstreamKeyOf(r, "root", revokedKey([]string{"a"})) == upstreamKeyOf(r, "root", revokedKey(nil)) {
-		t.Error("an https upstream's key doesn't depend on the revoked serials")
-	}
-	if upstreamKeyOf(r, "root", "") == upstreamKeyOf(r, "other root", "") {
+	if upstreamKeyOf(r, "root") == upstreamKeyOf(r, "other root") {
 		t.Error("an https upstream's key doesn't depend on the root")
 	}
 }
@@ -345,7 +351,7 @@ func TestUpstreamSessionResumption(t *testing.T) {
 
 	// The same remembered session under a transport that knows the
 	// certificate as revoked: the handshake would resume, and is refused.
-	strict := newUpstream(up.key, ca.pool(), api.NewRevokedSet([]string{"77"}))
+	strict := newUpstream(up.key, ca.pool(), api.NewRevokedSet([]string{"77"}), revokedKey([]string{"77"}), UpstreamHeaderTimeout)
 	strict.tr.TLSClientConfig.ClientSessionCache = up.tr.TLSClientConfig.ClientSessionCache
 	verify, resumed := strict.tr.TLSClientConfig.VerifyConnection, false
 	strict.tr.TLSClientConfig.VerifyConnection = func(cs tls.ConnectionState) error {
@@ -398,5 +404,114 @@ func TestProxyErrorsAreStructured(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("the proxy's report isn't a record in the gate's log:\n%s", w.log)
+	}
+}
+
+// Round-7 #208: a transport keeps its connections through a change of the
+// revoked serials unless one of the certificates it accepted is among
+// them, or it accepted more than it remembers; either way it checks new
+// connections against the new serials.
+func TestUpstreamAdmit(t *testing.T) {
+	list := func(s ...string) (api.RevokedSet, string) { return api.NewRevokedSet(s), revokedKey(s) }
+	set, key := list("aa")
+	u := newUpstream(upstreamKey{scheme: "https"}, nil, set, key, UpstreamHeaderTimeout)
+	u.accepted["beef42"] = true
+	if set, key = list("AA"); !u.admit(set, key) {
+		t.Fatal("the same set, written otherwise")
+	}
+	if set, key = list("aa", "bb"); !u.admit(set, key) || !u.revoked["bb"] {
+		t.Fatalf("another certificate revoked: connections dropped, or not checking against the new list (%v)", u.revoked)
+	}
+	if set, key = list("bb", "BEEF42"); u.admit(set, key) || !u.revoked["beef42"] {
+		t.Fatalf("an accepted certificate revoked: checking against %v", u.revoked)
+	}
+	u = newUpstream(upstreamKey{scheme: "https"}, nil, nil, "", UpstreamHeaderTimeout)
+	u.overflow = true
+	if set, key = list("aa"); u.admit(set, key) {
+		t.Fatal("kept after accepting more certificates than it remembers")
+	}
+}
+
+// Round-7 #206: a long poll whose upstream holds back its headers until it
+// has something to say is served for as long as the upstream header wait
+// allows, however much longer that is than the gate's deadlines on the
+// client; past it the gate gives up on the upstream. The wait used to be a
+// minute, the same as those deadlines, and cut such polls at 60 s. Scaled
+// down here: client deadlines of 100 ms, a header wait of 1.5 s.
+func TestLongPollHoldingHeaders(t *testing.T) {
+	if UpstreamHeaderTimeout < 5*time.Minute {
+		t.Fatalf("default header wait %s: shorter than a long poll may hold", UpstreamHeaderTimeout)
+	}
+	g := New(nil, nil)
+	if g.headerWait != UpstreamHeaderTimeout {
+		t.Fatalf("a new gate waits %s for headers", g.headerWait)
+	}
+	if g.SetUpstreamHeaderTimeout(90 * time.Second); g.headerWait != 90*time.Second {
+		t.Fatalf("set to 90s: %s", g.headerWait)
+	}
+	if g.SetUpstreamHeaderTimeout(0); g.headerWait != UpstreamHeaderTimeout {
+		t.Fatalf("set to 0: %s, want the default", g.headerWait)
+	}
+
+	const host = "app.zeropoint.test"
+	for _, h2 := range []bool{false, true} {
+		t.Run(protoName(h2), func(t *testing.T) {
+			w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
+			w.answer = func(rw http.ResponseWriter, r *http.Request) bool {
+				var hold time.Duration
+				switch r.URL.Path {
+				case "/poll/short":
+					hold = 600 * time.Millisecond
+				case "/poll/long":
+					hold = 10 * time.Second
+				default:
+					return false
+				}
+				select {
+				case <-time.After(hold):
+					io.WriteString(rw, "event")
+				case <-r.Context().Done():
+				}
+				return true
+			}
+			w.g.writeIdle, w.g.readIdle, w.g.progressGrace = 100*time.Millisecond, 100*time.Millisecond, 100*time.Millisecond
+			w.g.SetUpstreamHeaderTimeout(1500 * time.Millisecond)
+			// The route's transport was built with the default: build it again.
+			routes := w.cfg.Routes
+			w.cfg.Routes = nil
+			w.refresh(t)
+			w.cfg.Routes = routes
+			w.refresh(t)
+			w.g.mu.RLock()
+			got := w.g.routes[host].up.tr.ResponseHeaderTimeout
+			w.g.mu.RUnlock()
+			if got != 1500*time.Millisecond {
+				t.Fatalf("the route's transport waits %s for headers", got)
+			}
+
+			srv, client := w.serve(t, h2)
+			resp, err := client.Do(w.request(t, srv, "GET", host, "/poll/short", nil))
+			if err != nil {
+				t.Fatalf("a poll answered within the header wait: %v", err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != 200 || err != nil || string(body) != "event" {
+				t.Fatalf("a poll answered within the header wait: %d %q %v", resp.StatusCode, body, err)
+			}
+
+			start := time.Now()
+			resp, err = client.Do(w.request(t, srv, "GET", host, "/poll/long", nil))
+			took := time.Since(start)
+			if err == nil {
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusBadGateway {
+					t.Fatalf("a poll past the header wait: %d", resp.StatusCode)
+				}
+			}
+			if took < 1400*time.Millisecond || took > 5*time.Second {
+				t.Fatalf("a poll past the header wait ended after %s, want about 1.5s", took)
+			}
+		})
 	}
 }

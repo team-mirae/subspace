@@ -210,6 +210,7 @@ Pin the AMI first. Procedure: [`deploy-aws.md` "Updating the stack later"](deplo
 | Node certificates / keys | per tranche (90 days in exposed tranches) | automatic renewal while the node is online; a node offline past its key lifetime has to be re-authorized (`node reauthorize`) or re-enrolled |
 | Mesh service certificates (`subspace cert issue`) | short-lived | re-issue on the node |
 | SSH certificates | 5 minutes | issued per login |
+| SSH user and host CAs (per tranche) | no expiry | not rotatable yet, and hosts get no `RevokedKeys` list: user certificates live 5 minutes, so a leaked one is spent by the time a list would reach the hosts. If a tranche's SSH CA key is exposed (the KEK and the store together), the remedy today is a new tranche and re-enrolling its nodes. Rotation with an overlap window needs the daemon to trust two CAs at once and is a client change, planned for a later release. |
 | Relay ticket key | no expiry | rotate yearly, or at once if exposed (`relay rotate-ticket-key`) |
 | PQ PSK | 120 s | automatic |
 | Release signing keys (KMS) | no expiry | replacing one means shipping a client that trusts the new key first (`core/release/keys.go`) |

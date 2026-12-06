@@ -172,6 +172,12 @@ type Options struct {
 	// Open), so a restart doesn't cut established connections. The kernel
 	// datapath needs none: conntrack outlives the daemon.
 	FlowFile string
+	// Lease is how long the kernel datapath's nftables policy goes on
+	// passing traffic through the interface without this process renewing
+	// it, which it does every minute while it runs: 0 means DefaultLease,
+	// a negative value no lease (the table passes traffic until it is
+	// removed, also after the process died).
+	Lease time.Duration
 	// NewDevice, if set, makes the userspace datapath's WireGuard device in
 	// place of wgdev.NewWithConn, from the same arguments: the socket
 	// (wrapped, if WrapConn is set), the TUN as the device must read it
@@ -197,6 +203,50 @@ type routes struct {
 	mu     sync.Mutex
 	have   map[netip.Prefix]bool
 	failed [routeKinds]map[netip.Prefix]*RouteError
+	// stops are the mesh ranges with a backstop (see backstop); warned,
+	// those whose backstop failed and was logged.
+	stops, warned map[netip.Prefix]bool
+}
+
+// backstopper is an osNet that can add a route which outlives the
+// interface (Linux).
+type backstopper interface {
+	addBackstop(p netip.Prefix) error
+}
+
+// backstop puts an unreachable route beneath the interface's route to
+// each mesh range of want: unused while the interface is there, it stays
+// when the interface goes. A daemon that exits, crashes or restarts takes
+// the interface, and its routes, with it; until the next one has routed
+// the ranges again, addresses in them used to follow the default route,
+// out in clear to whatever network the host was on (round 8). They are
+// never removed: they go with a reboot, or with "ip route del unreachable
+// RANGE". One that can't be added is logged once and tried again with the
+// next list; it is no route error (the interface's own route is what
+// status shows).
+func (r *routes) backstop(osn osNet, want []netip.Prefix, log *slog.Logger) {
+	b, ok := osn.(backstopper)
+	if !ok {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stops == nil {
+		r.stops, r.warned = map[netip.Prefix]bool{}, map[netip.Prefix]bool{}
+	}
+	for _, p := range want {
+		if r.stops[p] {
+			continue
+		}
+		if err := b.addBackstop(p); err != nil {
+			if !r.warned[p] && log != nil {
+				log.Warn("could not add the unreachable route beneath a mesh range; while the tunnel is down, addresses in it follow the other routes", "range", p, "err", err)
+			}
+			r.warned[p] = true
+			continue
+		}
+		r.stops[p] = true
+	}
 }
 
 // add routes to ifname every prefix of want (the whole current list of

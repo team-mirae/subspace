@@ -257,6 +257,8 @@ Anything changed after the last backup (new nodes, policy edits) is lost and has
 | `PATH none` between two nodes | Both behind symmetric NAT and no relay reachable: `subspace doctor` (relays, registration, cap), `relay list` (cap exhausted?), the relay's UDP/TCP ports open. |
 | Slow path through a relay | `subspace ping <node>` shows the path; check `doctor` for NAT type. A firewall that blocks UDP outbound forces relay TLS. |
 | Mesh names don't resolve | `subspace doctor` DNS section; on macOS `/etc/resolver/MESH_DOMAIN`; on Linux `resolvectl status`. On the coordinator host DNS is intentionally not managed. |
+| Linux node unreachable over the mesh after its daemon stopped | Expected: the kernel datapath's nftables table passes nothing once its 10-minute lease runs out without the daemon renewing it, and mesh addresses on the host hit unreachable routes instead of the default route. `systemctl status subspace` (a unit that gave up restarting), then start it; reach the host another way meanwhile. |
+| Mesh-range addresses unreachable on a host after `subspace` was removed | The unreachable routes beneath the mesh ranges stay until a reboot: `ip route show type unreachable`, then `ip route del unreachable RANGE metric 2147483647`. |
 | `subspace ssh` refused | `ssh_as` in a rule for that user, target tranche (`exposed` needs a touch), the target's built-in sshd (`subspace ssh server status`). |
 | Coordinator won't start | `journalctl -u hyperspace`: KEK file mode/owner (0400 hyperspace), `.env` (root-owned), clock (`chrony-wait`), port 443 free. |
 | Certificate for `CONTROL_HOST` not renewing | :443 reachable from the internet, DNS still points at the EIP, `journalctl -u hyperspace | grep -i acme`. |

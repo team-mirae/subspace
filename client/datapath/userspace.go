@@ -154,9 +154,12 @@ func (u *userspace) SetPeers(peers []Peer) error {
 }
 
 // SetMeshRanges adds routes to the TUN; the device drops what it has no
-// peer for.
+// peer for. On Linux, unreachable routes that outlive the TUN go beneath
+// them (routes.backstop).
 func (u *userspace) SetMeshRanges(ranges []netip.Prefix) error {
-	return u.routes.add(u.os, u.tun.Name(), rangeRoutes, ranges)
+	err := u.routes.add(u.os, u.tun.Name(), rangeRoutes, ranges)
+	u.routes.backstop(u.os, ranges, u.log)
+	return err
 }
 
 func (u *userspace) FailedRoutes() []*RouteError { return u.routes.failures() }

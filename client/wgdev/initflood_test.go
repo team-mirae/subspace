@@ -229,3 +229,173 @@ func TestFullInitSourceTableTakesNewSource(t *testing.T) {
 		t.Fatal("the bucket did not refill")
 	}
 }
+
+// maliciousPeers configures b with the honest peer a at honestSrc and n
+// more peers that list 16 candidate addresses each, in one IPv6 /64 per
+// peer, and returns those addresses.
+func maliciousPeers(t *testing.T, p *pair, honestSrc netip.AddrPort, n int) []netip.AddrPort {
+	t.Helper()
+	cfgs := []PeerConfig{{PublicKey: p.ka.Public(), Endpoint: honestSrc, AllowedIPs: []netip.Prefix{netip.PrefixFrom(ipA, 32)}}}
+	var srcs []netip.AddrPort
+	for i := range n {
+		mk, _ := wireguard.GeneratePrivateKey(nil)
+		var cands []netip.AddrPort
+		for j := range 16 {
+			a := netip.MustParseAddrPort(fmt.Sprintf("[2001:db8:bad:%x::%x]:41641", i, j+1))
+			cands = append(cands, a)
+			srcs = append(srcs, a)
+		}
+		cfgs = append(cfgs, PeerConfig{PublicKey: mk.Public(), Candidates: cands,
+			AllowedIPs: []netip.Prefix{netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 100, 0, byte(i + 10)}), 32)}})
+	}
+	p.b.SetPeers(cfgs)
+	return srcs
+}
+
+// Peers listing many candidate addresses each, every address sending
+// mac2-valid initiations at its full rate, are charged per peer: they
+// don't take the budget of an honest peer at the address it is expected
+// at (round-7 #200).
+func TestExpectedPoolIsChargedPerPeer(t *testing.T) {
+	honestSrc := netip.MustParseAddrPort("198.51.100.20:51820")
+	for _, n := range []int{4, 8, 12} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			p := newPair(t, wireguard.PresharedKey{}, wireguard.PresharedKey{}, nil)
+			srcs := maliciousPeers(t, p, honestSrc, n)
+			start := time.Now()
+			const span = 5 * time.Second
+			next := make([]time.Duration, len(srcs))
+			for i := range next { // each address at 20/s, staggered
+				next[i] = time.Duration(i) * 50 * time.Millisecond / time.Duration(len(srcs))
+			}
+			allowed, ok, tries := 0, 0, 0
+			for at := time.Duration(0); at < span; at += time.Millisecond {
+				now := start.Add(at)
+				for i, s := range srcs {
+					for next[i] <= at {
+						next[i] += 50 * time.Millisecond
+						if p.b.allowInitiation(s, now) {
+							allowed++
+						}
+					}
+				}
+				if at%(100*time.Millisecond) == 0 {
+					tries++
+					if p.b.allowInitiation(honestSrc, now) {
+						ok++
+					}
+				}
+			}
+			if ok*100 < tries*98 {
+				t.Fatalf("%d peers x 16 addresses: the honest peer was let through %d times out of %d", n, ok, tries)
+			}
+			// What the malicious peers got is at most their share each.
+			p.b.hsMu.Lock()
+			rate, burst := p.b.hsShareRate, p.b.hsShareBurst
+			p.b.hsMu.Unlock()
+			if limit := float64(n) * (burst + rate*span.Seconds()); float64(allowed) > limit+1 {
+				t.Fatalf("%d peers x 16 addresses were let through %d times in %v, more than %.0f", n, allowed, span, limit)
+			}
+		})
+	}
+}
+
+// The same, through the whole initiation path (round-7 #200).
+func TestExpectedPoolDrainLeavesPeerHandshaking(t *testing.T) {
+	if testing.Short() {
+		t.Skip("timing")
+	}
+	honestSrc := netip.MustParseAddrPort("198.51.100.20:51820")
+	for _, n := range []int{4, 12} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			p := newPair(t, wireguard.PresharedKey{}, wireguard.PresharedKey{}, nil)
+			srcs := maliciousPeers(t, p, honestSrc, n)
+			ak, _ := wireguard.GeneratePrivateKey(nil) // any key: the limit comes before the DH
+			msgs := make([][]byte, len(srcs))
+			for i := range srcs {
+				msgs[i], _ = mac2Initiator(t, p.b, ak, srcs[i]).CreateInitiation(uint32(i + 1))
+			}
+			honest := mac2Initiator(t, p.b, p.ka, honestSrc)
+			ok, tries := 0, 0
+			begin := time.Now()
+			next := make([]time.Time, len(srcs))
+			for i := range next {
+				next[i] = begin.Add(time.Duration(i) * 50 * time.Millisecond / time.Duration(len(srcs)))
+			}
+			var lastH time.Time
+			for time.Since(begin) < 3*time.Second {
+				now := time.Now()
+				for i := range srcs {
+					if now.Before(next[i]) {
+						continue
+					}
+					next[i] = next[i].Add(50 * time.Millisecond)
+					p.b.underLoad(p.b.now())
+					p.b.handleInitiation(msgs[i], srcs[i])
+				}
+				if time.Since(begin) > 500*time.Millisecond && time.Since(lastH) > 100*time.Millisecond {
+					lastH = time.Now()
+					msg, _ := honest.CreateInitiation(uint32(100000 + tries))
+					before := p.b.hsWorked.Load()
+					p.b.underLoad(p.b.now())
+					p.b.handleInitiation(msg, honestSrc)
+					tries++
+					if p.b.hsWorked.Load() > before {
+						ok++
+					}
+				}
+				time.Sleep(50 * time.Microsecond)
+			}
+			if tries == 0 || ok*100 < tries*95 {
+				t.Fatalf("%d peers x 16 addresses: the honest peer's initiations were worked on %d times out of %d", n, ok, tries)
+			}
+		})
+	}
+}
+
+// Each peer's relay address has its own budget: a flood through one peer's
+// relay address leaves another's, and the peer's own direct addresses,
+// alone (round-7 #200).
+func TestRelayAddressesAreChargedPerPeer(t *testing.T) {
+	r := newRelayRig(t)
+	d := r.b.dev
+	now := time.Now()
+	for i := range 1000 {
+		d.allowInitiation(r.vp, now.Add(time.Duration(i)*time.Millisecond))
+	}
+	at := now.Add(time.Second)
+	if d.allowInitiation(r.vp, at) {
+		t.Fatal("the flooded relay address was not limited")
+	}
+	if !d.allowInitiation(r.vq, at) {
+		t.Fatal("another peer's relay address was refused")
+	}
+	if !d.allowInitiation(r.p.conn.addr, at) {
+		t.Fatal("the flooding peer's direct address was refused")
+	}
+}
+
+// The peers' shares add up to no more than initAllRate and initAllBurst
+// can bear, however many peers there are.
+func TestExpectedSharesFitTheBudget(t *testing.T) {
+	p := newPair(t, wireguard.PresharedKey{}, wireguard.PresharedKey{}, nil)
+	for _, n := range []int{1, 10, 24, 25, 100, 1000} {
+		var cfgs []PeerConfig
+		for range n {
+			k, _ := wireguard.GeneratePrivateKey(nil)
+			cfgs = append(cfgs, PeerConfig{PublicKey: k.Public()})
+		}
+		p.b.SetPeers(cfgs)
+		p.b.allowInitiation(netip.MustParseAddrPort("192.0.2.1:1"), time.Now())
+		p.b.hsMu.Lock()
+		rate, burst := p.b.hsShareRate, p.b.hsShareBurst
+		p.b.hsMu.Unlock()
+		owners := float64(2*n + 1)
+		if rate <= 0 || rate > initSourceRate || rate*owners > initAllRate+1e-9 {
+			t.Fatalf("%d peers: share %.3f/s", n, rate)
+		}
+		if burst < 1 || burst > initSourceBurst || (burst > 1 && burst*owners > initAllBurst) {
+			t.Fatalf("%d peers: share burst %.0f", n, burst)
+		}
+	}
+}

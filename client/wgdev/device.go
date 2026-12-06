@@ -14,6 +14,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -160,19 +161,21 @@ type Device struct {
 	// carries for every peer. hsq is that goroutine's queue; a message
 	// that finds it full is dropped, as a lost datagram would be.
 	hsq chan hsMsg
-	// Initiations with a valid mac2, under load, per source and in all,
-	// in two pools (see allowInitiation): sources a peer is expected at
-	// (hsPeer, hsPeers), and the rest (hsSource, keyed by IPv4 address or
-	// IPv6 /64, and hsAll). hsExpected is the addresses peers are expected
-	// at, as of hsExpectedAt; hsExpectedStale: they changed since.
+	// Initiations with a valid mac2, under load, in two pools (see
+	// allowInitiation): sources a peer is expected at, charged to the peer
+	// (hsPeer, each refilled at hsShareRate up to hsShareBurst), and the
+	// rest (hsSource, keyed by IPv4 address or IPv6 /64, and hsAll).
+	// hsExpected is the addresses peers are expected at, with their
+	// owners, as of hsExpectedAt; hsExpectedStale: they changed since.
 	// hsSeen remembers initiations already worked on, so the same datagram
 	// from the same source is not worked on twice (see seenInitiation).
 	hsMu            sync.Mutex
 	hsSource        map[netip.AddrPort]*bucket
 	hsAll           bucket
-	hsPeer          map[netip.AddrPort]*bucket
-	hsPeers         bucket
-	hsExpected      map[netip.Addr]struct{}
+	hsPeer          map[hsOwner]*bucket
+	hsShareRate     float64
+	hsShareBurst    float64
+	hsExpected      map[netip.Addr][]hsOwner
 	hsExpectedAt    time.Time
 	hsExpectedStale atomic.Bool
 	hsSeen          map[seenKey]struct{}
@@ -439,7 +442,7 @@ func newDevice(priv wireguard.PrivateKey, conn PacketConn, tun TUN, o Options, n
 	}
 	d := &Device{local: l, conn: conn, tun: tun, log: o.Log, opt: o, mtu: o.MTU, now: now,
 		peers: map[wireguard.PublicKey]*peer{}, hosts: map[netip.Addr]*peer{}, byIndex: map[uint32]*peer{}, closed: make(chan struct{}),
-		hsq: make(chan hsMsg, hsQueue), hsSource: map[netip.AddrPort]*bucket{}, hsPeer: map[netip.AddrPort]*bucket{}, hsSeen: map[seenKey]struct{}{}, hsRing: make([]seenKey, seenInitiations)}
+		hsq: make(chan hsMsg, hsQueue), hsSource: map[netip.AddrPort]*bucket{}, hsPeer: map[hsOwner]*bucket{}, hsSeen: map[seenKey]struct{}{}, hsRing: make([]seenKey, seenInitiations)}
 	if d.mtu <= 0 {
 		d.mtu = wireguard.DefaultMTU
 	}
@@ -1023,12 +1026,11 @@ func (d *Device) handshakes() {
 	}
 }
 
-// initSource is the key initiations from src are limited under: the
-// address for IPv4 and for relay addresses (each stands for one peer), the
-// /64 for other IPv6 addresses.
+// initSource is the key initiations from src, a source no peer is
+// expected at, are limited under: the address for IPv4, the /64 for IPv6.
 func (d *Device) initSource(src netip.AddrPort) netip.AddrPort {
 	a := src.Addr()
-	if a.Is4() || d.isRelay(src) {
+	if a.Is4() {
 		return netip.AddrPortFrom(a, 0)
 	}
 	p, _ := a.Prefix(64)
@@ -1040,19 +1042,22 @@ func (d *Device) initSource(src netip.AddrPort) netip.AddrPort {
 //
 // There are two pools. A source a peer is expected at (a relay address,
 // or a peer's endpoint, candidate or an address its handshakes came from)
-// is limited per address, and shares hsPeers with the other such sources
-// only. Every other source is limited per IPv4 address or IPv6 /64 and
-// shares hsAll. With one table and one budget for all, strangers holding a
-// few thousand addresses that answer cookie replies took every slot and
-// every token, and locked the peers out of handshakes (round-6 #181).
-// They can still crowd each other out, and a peer that roamed to an
-// address not known yet, but not the addresses peers are known at.
+// is charged to that peer: each peer has one budget for all its direct
+// addresses and another for its relay address, and each budget is a
+// fixed share of initAllRate, so the peers' sources can't take more than
+// that between them and no peer's can take another's share. Every other
+// source is limited per IPv4 address or IPv6 /64 and shares hsAll. With
+// one table and one budget for all, strangers holding a few thousand
+// addresses that answer cookie replies took every slot and every token,
+// and locked the peers out of handshakes (round-6 #181). With a budget
+// per expected address sharing one pool, a few peers listing many
+// candidate addresses each did the same (round-7 #200). Strangers can
+// still crowd each other out, and a peer that roamed to an address not
+// known yet, but not the addresses peers are known at.
 func (d *Device) allowInitiation(src netip.AddrPort, now time.Time) bool {
-	if d.isRelay(src) {
-		return d.allowExpected(src, now)
-	}
-	if d.expectedAt(src.Addr(), now) {
-		return d.allowExpected(netip.AddrPortFrom(src.Addr(), 0), now)
+	owners := d.expectedOwners(src, now)
+	if owners != nil {
+		return d.allowExpected(owners, now)
 	}
 	key := d.initSource(src)
 	d.hsMu.Lock()
@@ -1088,64 +1093,107 @@ func (d *Device) evictInitSource() {
 	delete(d.hsSource, victim)
 }
 
-// allowExpected is allowInitiation for a source a peer is expected at;
-// key is its address. (The table holds the peers' addresses and relay
-// addresses that were heard from lately: expectedAt drops idle entries.)
-func (d *Device) allowExpected(key netip.AddrPort, now time.Time) bool {
-	d.hsMu.Lock()
-	defer d.hsMu.Unlock()
-	b := d.hsPeer[key]
-	if b == nil {
-		b = &bucket{}
-		d.hsPeer[key] = b
-	}
-	if !b.take(now, initSourceRate, initSourceBurst) {
-		return false
-	}
-	return d.hsPeers.take(now, initAllRate, initAllBurst)
+// hsOwner is what an initiation from a source a peer is expected at is
+// charged to: a peer's direct addresses, or its relay address (relay).
+// Relay addresses no peer is named for share the zero key.
+type hsOwner struct {
+	key   wireguard.PublicKey
+	relay bool
 }
 
-// expectedAt reports whether a peer is expected at a: its endpoint, one of
-// its candidates, or an address one of its recent handshakes came from.
-// The list is made again when the peers changed or it is a second old.
-func (d *Device) expectedAt(a netip.Addr, now time.Time) bool {
+// allowExpected is allowInitiation for a source a peer is expected at,
+// charged to the first of its owners with a token left. (An address more
+// than one peer is expected at, such as one NAT's, may draw on each of
+// their budgets.)
+func (d *Device) allowExpected(owners []hsOwner, now time.Time) bool {
+	d.hsMu.Lock()
+	defer d.hsMu.Unlock()
+	for _, o := range owners {
+		b := d.hsPeer[o]
+		if b == nil {
+			b = &bucket{}
+			d.hsPeer[o] = b
+		}
+		if b.take(now, d.hsShareRate, d.hsShareBurst) {
+			return true
+		}
+	}
+	return false
+}
+
+// expectedOwners returns what an initiation from src is charged to if a
+// peer is expected there, and nil if none is: for a relay address, the
+// peer it stands for; for a direct address, every peer whose endpoint or
+// candidate it is or one of whose recent handshakes came from it.
+func (d *Device) expectedOwners(src netip.AddrPort, now time.Time) []hsOwner {
+	if d.isRelay(src) {
+		d.refreshExpected(now)
+		o := hsOwner{relay: true}
+		if d.opt.PeerOfRelayed != nil {
+			o.key, _ = d.opt.PeerOfRelayed(src)
+		}
+		return []hsOwner{o}
+	}
+	set := d.refreshExpected(now)
+	return set[src.Addr()]
+}
+
+// refreshExpected returns the addresses peers are expected at, with the
+// owners of each, made again when the peers changed or the list is a
+// second old. Making it again also sets each owner's share of initAllRate
+// and drops budgets that are full again or whose peer left.
+func (d *Device) refreshExpected(now time.Time) map[netip.Addr][]hsOwner {
 	d.hsMu.Lock()
 	age := now.Sub(d.hsExpectedAt)
 	if d.hsExpected != nil && age >= 0 && age < expectedRefresh && !d.hsExpectedStale.Load() {
-		_, ok := d.hsExpected[a]
+		set := d.hsExpected
 		d.hsMu.Unlock()
-		return ok
+		return set
 	}
 	d.hsMu.Unlock()
 	d.hsExpectedStale.Store(false)
-	set := map[netip.Addr]struct{}{}
+	set := map[netip.Addr][]hsOwner{}
+	add := func(a netip.Addr, o hsOwner) {
+		if !slices.Contains(set[a], o) {
+			set[a] = append(set[a], o)
+		}
+	}
 	d.mu.RLock()
-	for _, p := range d.peers {
+	peers := map[wireguard.PublicKey]bool{}
+	for k, p := range d.peers {
+		peers[k] = true
+		o := hsOwner{key: k}
 		p.mu.Lock()
 		if p.endpoint.IsValid() {
-			set[p.endpoint.Addr()] = struct{}{}
+			add(p.endpoint.Addr(), o)
 		}
 		for _, c := range p.cfg.Candidates {
-			set[c.Addr().Unmap()] = struct{}{}
+			add(c.Addr().Unmap(), o)
 		}
 		for _, f := range p.from {
 			if f.IsValid() {
-				set[f] = struct{}{}
+				add(f, o)
 			}
 		}
 		p.mu.Unlock()
 	}
 	d.mu.RUnlock()
+	// Each peer has two budgets (direct and relay), and the relay addresses
+	// no peer is named for one between them: a share each of initAllRate
+	// and initAllBurst, up to what one source may have.
+	owners := float64(2*len(peers) + 1)
+	rate := min(initSourceRate, initAllRate/owners)
+	burst := min(initSourceBurst, max(1, math.Floor(initAllBurst/owners)))
 	d.hsMu.Lock()
 	defer d.hsMu.Unlock()
 	d.hsExpected, d.hsExpectedAt = set, now
-	for k, b := range d.hsPeer {
-		if b.idle(now, initSourceRate, initSourceBurst) {
-			delete(d.hsPeer, k)
+	d.hsShareRate, d.hsShareBurst = rate, burst
+	for o, b := range d.hsPeer {
+		if (o.key != (wireguard.PublicKey{}) && !peers[o.key]) || b.idle(now, rate, burst) {
+			delete(d.hsPeer, o)
 		}
 	}
-	_, ok := set[a]
-	return ok
+	return set
 }
 
 // seenInitiation reports whether the same initiation already came from

@@ -873,8 +873,21 @@ it gives:
 
 1. **The Systems Manager agent masked at first boot.** Amazon Linux 2023 starts the agent by
    itself, and with it anyone who may call `ssm:SendCommand` (or create an association) is
-   root on the host. The user data masks it before it registers, instead of by hand after
-   the install (section 2). Check again that Default Host Management is off for the region
+   root on the host. The user data is a cloud-config whose `bootcmd` masks it, instead of
+   by hand after the install (section 2). `bootcmd` runs in cloud-init's network stage,
+   which systemd orders before `sysinit.target` and `network-online.target`, and the agent
+   is an ordinary service started after both, so it never gets to register (a user-data
+   script would run in `cloud-final`, after the agent may already have registered and
+   picked up an association that targets every instance). It runs again at every boot, so
+   the agent stays masked. Not yet tried on an instance; check it after the rebuild:
+
+   ```sh
+   systemctl is-enabled amazon-ssm-agent                  # "masked"
+   journalctl -b -u amazon-ssm-agent --no-pager | head    # no "Started" line, this boot or the first
+   aws ssm describe-instance-information --region REGION \
+     --filters Key=InstanceIds,Values=i-...               # empty: it never registered
+   ```
+ Check again that Default Host Management is off for the region
    (section 7, "Then: switch Systems Manager off"): it decides whether any other instance
    answers. The gate host has no template here: mask it there by hand.
 2. **A root volume on a key of the stack's own.** `VolumeKey` may be used by

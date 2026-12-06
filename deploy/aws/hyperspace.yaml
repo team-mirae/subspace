@@ -535,7 +535,8 @@ Resources:
         # neither does Instance. With true, a new coordinator gets a root volume on VolumeKey
         # that outlives its instance (a terminated coordinator leaves its disk, KEK and store
         # behind, to be restored from or deleted on purpose), and its Systems Manager agent
-        # is masked before it ever registers (spec 3d: no root path without a key touch).
+        # is masked early in the first boot, before the network is up and so before the
+        # agent can start (spec 3d: no root path without a key touch).
         BlockDeviceMappings:
           - DeviceName: /dev/xvda
             Ebs: !If
@@ -547,15 +548,24 @@ Resources:
             Fn::If:
               - Hardened
               - |
-                #!/bin/sh
-                # Systems Manager runs commands as root: masked first, before it registers.
-                systemctl disable --now amazon-ssm-agent >/dev/null 2>&1 || true
-                systemctl mask amazon-ssm-agent >/dev/null 2>&1 || true
-                # Core dumps off (spec 3d); everything else is done by the operator (docs/deploy-aws.md).
-                echo '* hard core 0' > /etc/security/limits.d/90-nocore.conf
-                echo 'kernel.core_pattern=|/bin/false' > /etc/sysctl.d/90-nocore.conf
-                sysctl --system >/dev/null
-                dnf install -y -q ec2-instance-connect >/dev/null 2>&1 || true
+                #cloud-config
+                # Systems Manager runs commands as root (spec 3d). bootcmd runs in cloud-init's
+                # network stage, which systemd orders before sysinit.target and
+                # network-online.target; the agent, an ordinary service, starts after both, so
+                # it is masked (and its queued start cancelled) before it can register. bootcmd
+                # runs at every boot, so it stays masked; runcmd (cloud-final) checks once more.
+                bootcmd:
+                  - systemctl mask amazon-ssm-agent
+                  - systemctl stop --no-block amazon-ssm-agent || true
+                runcmd:
+                  - set -eu
+                  - systemctl disable --now amazon-ssm-agent >/dev/null 2>&1 || true
+                  - systemctl mask amazon-ssm-agent
+                  # Core dumps off (spec 3d); everything else is done by the operator (docs/deploy-aws.md).
+                  - echo '* hard core 0' > /etc/security/limits.d/90-nocore.conf
+                  - echo 'kernel.core_pattern=|/bin/false' > /etc/sysctl.d/90-nocore.conf
+                  - sysctl --system >/dev/null
+                  - dnf install -y -q ec2-instance-connect >/dev/null 2>&1 || true
               - |
                 #!/bin/sh
                 # Core dumps off (spec 3d); everything else is done by the operator (docs/deploy-aws.md).

@@ -271,6 +271,23 @@ func TestInstanceTemplates(t *testing.T) {
 		if !strings.Contains(hardened, "systemctl mask amazon-ssm-agent") || strings.Contains(legacy, "amazon-ssm-agent") {
 			t.Errorf("%s: only the hardened user data masks the agent", f)
 		}
+		// The mask is a cloud-config bootcmd, which runs before sysinit.target and so
+		// before the agent starts, not a user-data script, which runs in cloud-final.
+		const in = "                "
+		boot := in + "bootcmd:\n" + in + "  - systemctl mask amazon-ssm-agent\n" +
+			in + "  - systemctl stop --no-block amazon-ssm-agent || true\n" + in + "runcmd:\n"
+		if !strings.HasPrefix(hardened, in+"#cloud-config\n") || !strings.Contains(hardened, boot) {
+			t.Errorf("%s: the hardened user data doesn't mask the agent in bootcmd:\n%s", f, hardened)
+		}
+		for _, l := range strings.Split(strings.TrimRight(hardened, "\n"), "\n")[1:] {
+			if !strings.HasPrefix(l, in+"#") && !strings.HasPrefix(l, in+"bootcmd:") &&
+				!strings.HasPrefix(l, in+"runcmd:") && !strings.HasPrefix(l, in+"  - ") && !strings.HasPrefix(l, in+"  #") {
+				t.Errorf("%s: hardened user data line is not a comment, a section or a command: %q", f, l)
+			}
+			if c, ok := strings.CutPrefix(l, in+"  - "); ok && (strings.Contains(c, ": ") || strings.Contains(c, " #")) {
+				t.Errorf("%s: %q would not be a plain YAML string in the cloud-config", f, c)
+			}
+		}
 	}
 	lt := resource(t, readFile(t, "../../deploy/aws/hyperspace.yaml"), "LaunchTemplate")
 	if !strings.Contains(lt, "KmsKeyId: !GetAtt VolumeKey.Arn, DeleteOnTermination: false }") ||

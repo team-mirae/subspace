@@ -7,9 +7,12 @@ package daemon
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -66,5 +69,143 @@ func TestSystemSSHFollowsMap(t *testing.T) {
 	ts.reconcileSSH(ctx)
 	if calls != 2 {
 		t.Fatal("refreshed again with nothing changed")
+	}
+}
+
+// systemSSHWorld is a setup-host configuration in a temporary directory,
+// bound to the node's old name, --mesh-only on 10.96.0.4 if listen.
+type systemSSHWorld struct {
+	dropIn, ca string
+	mu         sync.Mutex
+	calls      int
+	fail       error
+	asked      []netip.Addr // what HasAddr was asked
+}
+
+func newSystemSSHWorld(t *testing.T, ts *testSession, listen bool) *systemSSHWorld {
+	t.Helper()
+	dir := t.TempDir()
+	os.Chmod(dir, 0o755)
+	w := &systemSSHWorld{dropIn: filepath.Join(dir, "50-subspace.conf"), ca: filepath.Join(dir, "ca.pub")}
+	key, cert := filepath.Join(dir, "host.pub"), filepath.Join(dir, "host-cert.pub")
+	la := ""
+	if listen {
+		la = "10.96.0.4"
+	}
+	for p, c := range map[string]string{
+		w.dropIn: sshd.SystemDropInContent(cert, w.ca, "old.core."+meshDomain, la),
+		w.ca:     "ssh-ed25519 OLDCA\n", key: "ssh-ed25519 KEY\n", cert: "OLDCERT\n",
+	} {
+		os.WriteFile(p, []byte(c), 0o644)
+		os.Chmod(p, 0o644)
+	}
+	ts.sysSSH = &sshd.SystemSync{DropIn: w.dropIn, Owner: os.Getuid(),
+		HostCert: func(context.Context, string) (*api.SSHHostResponse, error) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.calls++
+			if w.fail != nil {
+				return nil, w.fail
+			}
+			return &api.SSHHostResponse{Certificate: "NEWCERT", UserCA: "ssh-ed25519 NEWCA", FQDN: "laptop.core." + meshDomain}, nil
+		},
+		Check: func() error { return nil }, Reload: func() {},
+		HasAddr: func(a netip.Addr) bool {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.asked = append(w.asked, a)
+			return true
+		}}
+	return w
+}
+
+func (w *systemSSHWorld) state() (calls int, ca string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	b, _ := os.ReadFile(w.ca)
+	return w.calls, string(b)
+}
+
+// With the managed sshd off (the setup-host case), a failed refresh of the
+// system sshd is tried again by the clock, not only at the next change of
+// the map (round-7 #204): a quiet mesh left it trusting no CA.
+func TestSystemSSHRetriesWithoutMapChange(t *testing.T) {
+	_, ts := enrolledSession(t)
+	w := newSystemSSHWorld(t, ts, false)
+	w.fail = errors.New("coordinator unreachable")
+	ts.sysSSHWait = 300 * time.Millisecond
+	ts.apply(testMap(1))
+	<-ts.sshPoke
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go ts.sshLoop(ctx)
+	eventually(t, 5*time.Second, "the failed refresh", func() bool {
+		calls, ca := w.state()
+		return calls == 1 && strings.TrimSpace(ca) == ""
+	})
+	w.mu.Lock()
+	w.fail = nil
+	w.mu.Unlock()
+	eventually(t, 5*time.Second, "the retry, with nothing poked", func() bool {
+		calls, ca := w.state()
+		return calls == 2 && strings.Contains(ca, "NEWCA")
+	})
+	never(t, 500*time.Millisecond, "refreshed again with nothing changed", func() bool { calls, _ := w.state(); return calls > 2 })
+}
+
+// The system sshd is made to listen on the address configured on the
+// interface, not on the map's (round-7 #202): setting the map's may have
+// failed, and sshd exits at its reload on an address the host lacks.
+func TestSystemSSHListensOnConfiguredAddress(t *testing.T) {
+	_, ts := enrolledSession(t)
+	w := newSystemSSHWorld(t, ts, true)
+	ts.dp.setFail("address", errors.New("no such device"))
+	m := testMap(1)
+	ts.apply(m)
+	ts.mu.Lock()
+	addr := ts.addr
+	ts.mu.Unlock()
+	if addr == m.Self.MeshIP4 {
+		t.Fatalf("test setup: the map's address %v was set", addr)
+	}
+	ts.reconcileSSH(context.Background())
+	b, _ := os.ReadFile(w.dropIn)
+	w.mu.Lock()
+	asked := w.asked
+	w.mu.Unlock()
+	if strings.Contains(string(b), m.Self.MeshIP4.String()) {
+		t.Fatalf("drop-in names the map's address %v, which the interface doesn't have:\n%s", m.Self.MeshIP4, b)
+	}
+	for _, a := range asked {
+		if a == m.Self.MeshIP4 {
+			t.Fatalf("asked about the map's address: %v", asked)
+		}
+	}
+}
+
+// When the old user CA can't be removed, the log says so loudly, at every
+// try, rather than that it trusts no CA (round-7 #202).
+func TestSystemSSHStillTrustedLog(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root writes to a read-only directory")
+	}
+	d, ts := enrolledSession(t)
+	var logged lockedBuffer
+	d.log = slog.New(slog.NewTextHandler(&logged, nil))
+	w := newSystemSSHWorld(t, ts, false)
+	w.fail = errors.New("coordinator unreachable")
+	dir := filepath.Dir(w.ca)
+	os.Chmod(dir, 0o555)
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	ts.apply(testMap(1))
+	ctx := context.Background()
+	ts.reconcileSSH(ctx)
+	if logged.count("trusts no subspace user CA now") != 0 || logged.count("STILL TRUSTS") != 1 {
+		t.Fatalf("log:\n%s", logged.b.String())
+	}
+	ts.sysSSHRetry = time.Time{}
+	ts.reconcileSSH(ctx)
+	if logged.count("STILL TRUSTS") != 2 {
+		t.Fatalf("logged once only:\n%s", logged.b.String())
 	}
 }

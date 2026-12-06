@@ -22,6 +22,7 @@ type systemWorld struct {
 	dir, dropIn, ca, key, cert string
 	calls, checks, reloads     int
 	hostErr, checkErr          error
+	noAddr                     bool   // the host has no address at all
 	fqdn                       string // what the coordinator answers
 	sync                       *SystemSync
 }
@@ -57,8 +58,9 @@ func newSystemWorld(t *testing.T) *systemWorld {
 			}
 			return &api.SSHHostResponse{Certificate: "ssh-ed25519-cert-v01@openssh.com NEWCERT", UserCA: "ssh-ed25519 NEWCA subspace cloud user CA", FQDN: w.fqdn}, nil
 		},
-		Check:  func() error { w.checks++; return w.checkErr },
-		Reload: func() { w.reloads++ },
+		Check:   func() error { w.checks++; return w.checkErr },
+		Reload:  func() { w.reloads++ },
+		HasAddr: func(a netip.Addr) bool { return !w.noAddr },
 	}
 	return w
 }

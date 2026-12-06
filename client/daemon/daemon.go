@@ -322,7 +322,8 @@ type session struct {
 	// maintRuns, sshRuns, dnsRuns and pathLooks count the passes of the
 	// maintenance loop, the ssh loop and the DNS watch, and the path loop's
 	// looks; kicks, the times the session was told of a sleep or another
-	// network (kick). For tests.
+	// network (kick), which the sync loop also reads (a network change ends
+	// the wait after a sync that got no answer). The others are for tests.
 	maintRuns, sshRuns, dnsRuns, pathLooks, kicks atomic.Uint64
 	// netEvents, netSig and netNow, if set, stand in for the kernel's
 	// announcements of network changes, for what says where the machine is,
@@ -368,6 +369,11 @@ type session struct {
 	// renewErr with the certificate's renewal, applyErr with applying the
 	// map to this system, mapErr with the map itself.
 	err, renewErr, applyErr, mapErr string
+	// errLogged is the sync error last logged, at errLoggedAt; errRepeats
+	// counts the times it came again since without being logged (setErr).
+	errLogged   string
+	errLoggedAt time.Time
+	errRepeats  int
 	// sshRefused: why the managed sshd, which is wanted, is not started
 	// (the mesh address is not shielded; reconcileSSH). Empty: it is not
 	// being refused.
@@ -379,6 +385,8 @@ type session struct {
 	sysSSH      *sshd.SystemSync
 	sysSSHRetry time.Time
 	sysSSHSaid  string
+	// sysSSHWait, if set, replaces sysSSHRetryAfter (tests).
+	sysSSHWait time.Duration
 	// keyWarned: how close to their end the node's keys were when that was
 	// last logged (keyExpiry's level): each step is logged once.
 	keyWarned int
@@ -885,7 +893,22 @@ func (s *session) sshLoop(ctx context.Context) {
 	defer t.Stop()
 	for {
 		s.reconcileSSH(ctx)
-		if next := s.ssh.Next(); next.IsZero() {
+		next := s.ssh.Next()
+		// The system sshd's retry and renewal (setup-host), which is all
+		// there is by the clock when the managed sshd is off: its retry
+		// after a failure used to wait for the next map change, and a quiet
+		// mesh left it trusting no CA (round-7 #204). (A time already past,
+		// which Sync didn't act on, is a minute from now: it must not make
+		// this loop busy.)
+		if sys := s.sysSSHNext(); !sys.IsZero() {
+			if now := time.Now(); !sys.After(now) {
+				sys = now.Add(time.Minute)
+			}
+			if next.IsZero() || sys.Before(next) {
+				next = sys
+			}
+		}
+		if next.IsZero() {
 			t.Stop() // sshd is off: nothing to wait for but a change
 		} else {
 			// (No sooner than a second: a time that is already past must not
@@ -945,9 +968,8 @@ func (s *session) reconcileSSH(ctx context.Context) {
 	}
 	s.sshRefused = unguarded
 	var fqdn string
-	var meshAddr netip.Addr
 	if m != nil {
-		fqdn, meshAddr = m.Self.FQDN, m.Self.MeshIP4
+		fqdn = m.Self.FQDN
 	}
 	s.mu.Unlock()
 	before := s.ssh.Port()
@@ -956,7 +978,11 @@ func (s *session) reconcileSSH(ctx context.Context) {
 		poke(s.resync)
 	}
 	if fqdn != "" {
-		s.syncSystemSSH(ctx, fqdn, meshAddr)
+		// The address configured on the interface, not the map's: they
+		// differ while setting the map's failed (or it is outside the mesh's
+		// ranges), and sshd made to listen on an address the host lacks exits
+		// at its reload (round-7 #202).
+		s.syncSystemSSH(ctx, fqdn, addr)
 	}
 }
 
@@ -967,7 +993,9 @@ const sysSSHRetryAfter = 10 * time.Minute
 // syncSystemSSH brings the system sshd setup-host configured in line with
 // the node's name in the map (sshd.SystemSync): after a rename or a move
 // to another tranche it would go on accepting certificates for the old
-// name from the old tranche's CA, which another node can now hold.
+// name from the old tranche's CA, which another node can now hold. It also
+// renews that sshd's host certificate when due. addr is the mesh address
+// configured on the interface.
 func (s *session) syncSystemSSH(ctx context.Context, fqdn string, addr netip.Addr) {
 	if s.sysSSH == nil || time.Now().Before(s.sysSSHRetry) {
 		return
@@ -975,23 +1003,56 @@ func (s *session) syncSystemSSH(ctx context.Context, fqdn string, addr netip.Add
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	res, err := s.sysSSH.Sync(cctx, fqdn, addr)
 	cancel()
+	retryAfter := sysSSHRetryAfter
+	if s.sysSSHWait > 0 {
+		retryAfter = s.sysSSHWait
+	}
+	const sys = "system sshd (subspace ssh setup-host): "
 	switch {
+	case res == sshd.SystemStillTrusted:
+		// Logged at every try, not once: the old name's certificates are
+		// accepted there until someone acts (round-7 #202).
+		s.sysSSHRetry, s.sysSSHSaid = time.Now().Add(retryAfter), err.Error()
+		s.d.log.Error(sys+"could not bind it to this node's current name, and could NOT empty its subspace user CA file: "+
+			"it STILL TRUSTS the old user CA and accepts certificates for the node's old name, which another node may hold now. "+
+			"An administrator must act now: empty or remove the user CA file (TrustedUserCAKeys) and reload sshd, then re-run sudo subspace ssh setup-host",
+			"fqdn", fqdn, "err", err)
 	case err != nil:
-		s.sysSSHRetry = time.Now().Add(sysSSHRetryAfter)
+		s.sysSSHRetry = time.Now().Add(retryAfter)
 		if said := err.Error(); said != s.sysSSHSaid {
 			s.sysSSHSaid = said
-			msg := "system sshd (subspace ssh setup-host): could not check it against this node's current name; re-run sudo subspace ssh setup-host"
-			if res == sshd.SystemDisabled {
-				msg = "system sshd (subspace ssh setup-host): could not bind it to this node's current name, so it trusts no subspace user CA now; re-run sudo subspace ssh setup-host"
+			msg := sys + "could not check it against this node's current name; re-run sudo subspace ssh setup-host"
+			switch res {
+			case sshd.SystemDisabled:
+				msg = sys + "could not bind it to this node's current name, so it trusts no subspace user CA now; trying again in " +
+					retryAfter.String() + ", or re-run sudo subspace ssh setup-host"
+			case sshd.SystemCurrent:
+				msg = sys + "could not renew its host certificate; it keeps the one it has until that ends, and is tried again in " + retryAfter.String()
 			}
 			s.d.log.Error(msg, "fqdn", fqdn, "err", said)
 		}
 	case res == sshd.SystemRefreshed:
 		s.sysSSHRetry, s.sysSSHSaid = time.Time{}, ""
-		s.d.log.Warn("system sshd (subspace ssh setup-host): this node's name or tranche changed; host certificate, user CA and principals now follow it", "fqdn", fqdn)
+		s.d.log.Warn(sys+"this node's name or tranche changed; host certificate, user CA and principals now follow it", "fqdn", fqdn)
+	case res == sshd.SystemCertRenewed:
+		s.sysSSHRetry, s.sysSSHSaid = time.Time{}, ""
+		s.d.log.Info(sys+"host certificate renewed", "fqdn", fqdn, "next_renewal", s.sysSSH.Next())
 	default:
 		s.sysSSHRetry, s.sysSSHSaid = time.Time{}, ""
 	}
+}
+
+// sysSSHNext is when the ssh loop next looks at the system sshd by the
+// clock (zero: not until something changes): the retry after a failure,
+// else its host certificate's renewal.
+func (s *session) sysSSHNext() time.Time {
+	if s.sysSSH == nil {
+		return time.Time{}
+	}
+	if !s.sysSSHRetry.IsZero() {
+		return s.sysSSHRetry
+	}
+	return s.sysSSH.Next()
 }
 
 // SetSSHServer turns the managed sshd on or off and persists the choice.

@@ -303,21 +303,24 @@ func TestSyncSurvivesRefusal(t *testing.T) {
 	if strings.Contains(st.Error, "run subspace up again") {
 		t.Errorf("status error %q still says to run subspace up again, which does nothing on an enrolled node", st.Error)
 	}
-	// It keeps asking, with waits that grow: 50, 100, 200, 200 ms here.
+	// It keeps asking, with waits (jittered) from 50 to 200 ms here, that
+	// a resync doesn't cut short.
 	n := tc.syncCount()
+	for range 4 {
+		poke(ts.resync)
+		time.Sleep(10 * time.Millisecond)
+	}
 	eventually(t, 5*time.Second, "the node asked again after being refused", func() bool { return tc.syncCount() >= n+4 })
 	syncs, _ := tc.calls()
 	var gaps []time.Duration
 	for i := n; i < len(syncs); i++ {
 		gaps = append(gaps, syncs[i].at.Sub(syncs[i-1].at))
 	}
-	for i := 1; i < len(gaps) && i < 3; i++ {
-		if gaps[i] < gaps[i-1] {
-			t.Errorf("waits between refused syncs %v: not growing", gaps)
+	for _, g := range gaps {
+		if g < 40*time.Millisecond || g > time.Second {
+			t.Errorf("waits between refused syncs %v: want each from 50 to 200 ms", gaps)
+			break
 		}
-	}
-	if gaps[0] < 40*time.Millisecond {
-		t.Errorf("the first sync after a refusal came after %v, want the long wait", gaps[0])
 	}
 
 	// Put right on the coordinator: the node is back without a restart.
@@ -496,9 +499,9 @@ func TestSyncDoesNotSpin(t *testing.T) {
 	tc.setMap(testMap(1))
 	go ts.syncLoop(ts.ctx)
 	time.Sleep(700 * time.Millisecond)
-	// One for the map, then 204s after waits of 20, 40, 80, 80, ... ms.
-	if n := tc.syncCount(); n > 14 || n < 4 {
-		t.Fatalf("%d syncs in 700 ms against a coordinator that answers at once, want about ten", n)
+	// One for the map, then 204s after waits from 20 to 80 ms (jittered).
+	if n := tc.syncCount(); n > 30 || n < 4 {
+		t.Fatalf("%d syncs in 700 ms against a coordinator that answers at once, want about fifteen", n)
 	}
 	syncs, _ := tc.calls()
 	for i := 2; i < len(syncs); i++ {
@@ -523,9 +526,29 @@ func TestSyncDoesNotSpin(t *testing.T) {
 	}
 }
 
-// A sync that fails is tried again; a resync asked for meanwhile is not
-// held up by the wait.
+// A sync that fails is tried again after its wait, whatever asks for a
+// sync meanwhile (round-7 #203); only a change of network ends the wait
+// after a sync that got no answer at all.
 func TestSyncRetriesAndResyncs(t *testing.T) {
+	// The coordinator answered, with an error: waited out.
+	tc0 := newTestCoord(t)
+	_, ts0, _ := coordSession(t, tc0, time.Now().Add(week))
+	ts0.syncTimes.retryMin, ts0.syncTimes.retryMax = time.Hour, time.Hour
+	tc0.onSync = func(int, syncCall) *answer { return apiError(http.StatusInternalServerError, "store unavailable") }
+	go ts0.syncLoop(ts0.ctx)
+	eventually(t, 5*time.Second, "the failed sync shows in the session's error", func() bool {
+		ts0.mu.Lock()
+		defer ts0.mu.Unlock()
+		return strings.Contains(ts0.err, "store unavailable")
+	})
+	poke(ts0.resync)
+	time.Sleep(20 * time.Millisecond)
+	ts0.kicks.Add(1) // also a change of network
+	poke(ts0.resync)
+	never(t, 200*time.Millisecond, "a sync answered 500 was repeated before its wait was over", func() bool { return tc0.syncCount() > 1 })
+
+	// No answer: a resync is no reason to ask again, a change of network
+	// is.
 	tc := newTestCoord(t)
 	_, ts, _ := coordSession(t, tc, time.Now().Add(week))
 	ts.syncTimes.retryMin, ts.syncTimes.retryMax = time.Hour, time.Hour
@@ -535,7 +558,7 @@ func TestSyncRetriesAndResyncs(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		if fail {
-			return apiError(http.StatusInternalServerError, "store unavailable")
+			return dropAnswer
 		}
 		return nil
 	}
@@ -544,14 +567,16 @@ func TestSyncRetriesAndResyncs(t *testing.T) {
 	eventually(t, 5*time.Second, "the failed sync shows in the session's error", func() bool {
 		ts.mu.Lock()
 		defer ts.mu.Unlock()
-		return strings.Contains(ts.err, "store unavailable")
+		return strings.HasPrefix(ts.err, "sync: ")
 	})
-	never(t, 100*time.Millisecond, "a failed sync was repeated before its wait was over", func() bool { return tc.syncCount() > 1 })
+	poke(ts.resync) // the ssh port changed, say
+	never(t, 200*time.Millisecond, "a failed sync was repeated before its wait was over", func() bool { return tc.syncCount() > 1 })
 	mu.Lock()
 	fail = false
 	mu.Unlock()
-	poke(ts.resync) // the network changed, the ssh port did: now
-	eventually(t, 5*time.Second, "the resync brought the map", func() bool { return len(ts.dp.peerKeys()) == 1 })
+	ts.kicks.Add(1) // the network changed (kick): now
+	poke(ts.resync)
+	eventually(t, 5*time.Second, "the resync after a change of network brought the map", func() bool { return len(ts.dp.peerKeys()) == 1 })
 
 	// And a resync during a long-poll ends it and starts another.
 	n := tc.syncCount()

@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	mrand "math/rand/v2"
 	"net/http"
 	"runtime"
 	"sync"
@@ -23,13 +24,14 @@ import (
 // The sync loop's waits.
 const (
 	// A sync that fails, or brings a map that is refused, is followed by the
-	// next after syncRetryMin, then after twice as long each time, up to
-	// syncRetryMax.
+	// next after a wait from syncRetryMin up to syncRetryMax, longer each
+	// time on average and random (jittered), or after what the
+	// coordinator's Retry-After asked if that is longer.
 	syncRetryMin = time.Second
 	syncRetryMax = time.Minute
 	// A coordinator that refuses this node's certificate is asked again
-	// after rejectRetryMin, then after twice as long each time, up to
-	// rejectRetryMax, for as long as the tunnel is up.
+	// after a wait from rejectRetryMin up to rejectRetryMax, jittered the
+	// same way, for as long as the tunnel is up.
 	rejectRetryMin = 30 * time.Second
 	rejectRetryMax = 15 * time.Minute
 	// A "no change" that comes back within quickAnswer was not held by the
@@ -61,6 +63,19 @@ func (t syncTimes) orDefault() syncTimes {
 		}
 	}
 	return t
+}
+
+// jittered is the wait after another failure in a row, prev the wait after
+// the one before (zero: none): "decorrelated jitter", a random time from lo
+// to three times prev (three times lo, the first time), at most hi. Nodes
+// that failed together (a coordinator restarting, all of them behind one
+// address) come back spread out, not in lockstep each time (round-7 #205).
+func jittered(prev, lo, hi time.Duration) time.Duration {
+	up := min(3*max(prev, lo), hi)
+	if up <= lo {
+		return lo
+	}
+	return lo + mrand.N(up-lo+1)
 }
 
 // newClient makes the session's control client from the certificate in the
@@ -138,11 +153,34 @@ func (s *session) syncClient(ctx context.Context) (c *control.Client, leaf []byt
 	return c, leaf, true
 }
 
-func (s *session) setErr(msg string) {
-	s.d.log.Warn(msg)
+// errLogEvery is how often the same sync error is logged again while it
+// lasts.
+const errLogEvery = 5 * time.Minute
+
+// setErr shows msg as the session's error and logs it, with args. The same
+// msg again within errLogEvery of its last line is counted, not logged: a
+// loop that failed many times a second filled the log with one line
+// (round-7 #203).
+func (s *session) setErr(msg string, args ...any) {
+	now := time.Now()
 	s.mu.Lock()
 	s.err = msg
+	same := msg == s.errLogged
+	log := !same || now.Sub(s.errLoggedAt) >= errLogEvery
+	repeats := s.errRepeats
+	if log {
+		s.errLogged, s.errLoggedAt, s.errRepeats = msg, now, 0
+	} else {
+		s.errRepeats++
+	}
 	s.mu.Unlock()
+	if !log {
+		return
+	}
+	if same && repeats > 0 {
+		args = append(args, "repeated", repeats)
+	}
+	s.d.log.Warn(msg, args...)
 }
 
 // syncRequest is the next sync's request: the version of the map held, and
@@ -186,23 +224,51 @@ func (s *session) syncLoop(ctx context.Context) {
 		reject  time.Duration // the last wait after a refused certificate
 		again   bool          // the last 401 was answered with another certificate, at once
 		needKEM bool          // the last map named ML-KEM keys this node doesn't hold
+		// hold: wait follows a failure, and is waited out whatever asks
+		// for a sync meanwhile; except, when kickEnds, a change of network
+		// (a kick after the one counted in kicksAt).
+		hold     bool
+		kickEnds bool
+		kicksAt  uint64
 	)
-	failed := func() {
-		backoff = min(max(2*backoff, times.retryMin), times.retryMax)
-		wait = backoff
+	// failed sets the wait after a failure: the backoff, a longer one each
+	// time (jittered), or what the coordinator asked for (Retry-After) if
+	// that is longer. err is the failure (nil: the coordinator answered, and
+	// what it answered won't do): only one without an answer from the
+	// coordinator may be cut short by a change of network.
+	failed := func(err error) {
+		var he *control.HTTPError
+		answered := err == nil || errors.As(err, &he)
+		backoff = jittered(backoff, times.retryMin, times.retryMax)
+		wait = max(backoff, control.RetryAfter(err))
+		hold, kickEnds, kicksAt = true, !answered, s.kicks.Load()
 	}
 	for ctx.Err() == nil {
 		if wait > 0 {
 			t := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return
-			case <-s.resync: // something changed that the next sync may put right: now
-			case <-t.C:
+		waiting:
+			for {
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return
+				case <-s.resync:
+					// Something changed that the next sync may put right: now,
+					// unless this is the wait after a failure. That one is
+					// waited out: a renewal pokes for a sync, and when it was
+					// rate limited the loop, which skipped the wait for that,
+					// asked many times a second until the Retry-After was over
+					// (round-7 #203). The sync after the wait reports what
+					// changed all the same.
+					if !hold || (kickEnds && s.kicks.Load() != kicksAt) {
+						break waiting
+					}
+				case <-t.C:
+					break waiting
+				}
 			}
 			t.Stop()
-			wait = 0
+			wait, hold = 0, false
 		}
 		c, leaf, ok := s.syncClient(ctx)
 		if !ok {
@@ -242,11 +308,11 @@ func (s *session) syncLoop(ctx context.Context) {
 				// The coordinator answers at once while our version differs
 				// from its own, so asking again at once would spin.
 				s.setErr(refused)
-				failed()
+				failed(nil)
 			case missing > 0 && needKEM:
 				// Asked for every key, and still sent a map without them.
 				s.setErr(fmt.Sprintf("the coordinator's network map names %d ML-KEM keys by a hash this node holds no key for, also when asked for the keys; keeping the map held", missing))
-				failed()
+				failed(nil)
 			case missing > 0:
 				// Not applied, not stored: the map held stays, and the next
 				// sync asks for the keys, with the version actually held.
@@ -261,7 +327,7 @@ func (s *session) syncLoop(ctx context.Context) {
 			s.mu.Unlock()
 			reject, again = 0, false
 			if took < times.quick {
-				failed()
+				failed(nil)
 			} else {
 				backoff = 0
 			}
@@ -272,8 +338,8 @@ func (s *session) syncLoop(ctx context.Context) {
 			if rerr := s.renew(ctx, c); rerr != nil {
 				// The renewal is rate limited or failing, and the next sync
 				// would get the same 409 at once.
-				s.setErr("the coordinator wants the node certificate renewed, and the renewal failed: " + rerr.Error())
-				failed()
+				failed(rerr)
+				s.setErr("the coordinator wants the node certificate renewed, and the renewal failed: "+rerr.Error(), "again_in", wait.Round(time.Millisecond))
 			}
 		case errors.As(err, &he) && he.Status == http.StatusUnauthorized:
 			// Refused: the node fails closed, and asks again with a client
@@ -293,15 +359,18 @@ func (s *session) syncLoop(ctx context.Context) {
 				break
 			}
 			again = false
-			reject = min(max(2*reject, times.rejectMin), times.rejectMax)
-			wait = reject
+			reject = jittered(reject, times.rejectMin, times.rejectMax)
+			wait = max(reject, he.RetryAfter)
+			// (A network change may end this wait, as it did before: the
+			// control client is made anew then.)
+			hold, kickEnds, kicksAt = true, true, s.kicks.Load()
 			s.setErr(fmt.Sprintf("the coordinator refuses this node's certificate (%s): the node was deleted or revoked there, or the certificate is not the one on record. "+
-				"The node has no peers meanwhile and asks again every %s. If the node was deleted, or this doesn't pass: "+
+				"The node has no peers meanwhile and asks again, less often each time (at most every %s). If the node was deleted, or this doesn't pass: "+
 				"have it deleted on the coordinator (hyperspace node delete), then run subspace logout and subspace up --server ... --tranche ... to enroll it again",
-				he.Msg, wait.Round(time.Second)))
+				he.Msg, times.rejectMax.Round(time.Second)), "again_in", wait.Round(time.Second))
 		default:
-			s.setErr("sync: " + err.Error())
-			failed()
+			failed(err)
+			s.setErr("sync: "+err.Error(), "again_in", wait.Round(time.Millisecond))
 		}
 		if left := times.gap - time.Since(start); left > wait && !cut {
 			wait = left

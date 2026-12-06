@@ -7,6 +7,8 @@ import (
 	"errors"
 	"slices"
 	"time"
+
+	"github.com/team-mirae/subspace/client/control"
 )
 
 // renewBefore is how long before its end the node certificate is renewed.
@@ -112,7 +114,8 @@ func (s *session) maintainOnce(ctx context.Context, now time.Time) time.Time {
 		times := s.renewTimes.orDefault()
 		s.mu.Lock()
 		if err != nil && ctx.Err() == nil {
-			wait := min(times.first<<min(s.renewTries, 16), times.most)
+			// (Or as long as a coordinator that rate limits renewals asks.)
+			wait := max(min(times.first<<min(s.renewTries, 16), times.most), control.RetryAfter(err))
 			s.renewTries++
 			s.renewRetryAt = time.Now().Add(wait)
 			s.renewErr = "certificate renewal: " + err.Error()

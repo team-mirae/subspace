@@ -265,6 +265,8 @@ func cmdServe(args []string) error {
 	maxConnsPerClient := fs.Int("max-conns-per-client", 64, "connections with a node certificate served at once from one client address (IPv4 address or IPv6 /64; a /56 gets twice as many, a /48 or an IPv4 /24 four times); every node behind one address needs one")
 	maxAnon := fs.Int("max-anon-conns", 1024, "connections without a node certificate (browsers, enrollment) served at once, per listener; when full, the longest-idle one makes room")
 	maxAnonPerClient := fs.Int("max-anon-conns-per-client", 8, "connections without a node certificate served at once from one client address (scaled for wider prefixes as -max-conns-per-client)")
+	attRoots := fs.String("attestation-roots", "", "PEM file of authenticator attestation roots: new security keys must prove (packed attestation) that they chain to one (default: any key that verifies the user)")
+	attModels := fs.String("allowed-aaguids", "", "with -attestation-roots: comma-separated authenticator models (AAGUIDs) new keys must be")
 	fs.Parse(args)
 
 	// Before anything is opened: the server does not start on a KEK or a
@@ -326,6 +328,12 @@ func cmdServe(args []string) error {
 		c.Auth.WA = &webauthn.Config{RPID: "localhost", Origin: origin, RequireUV: true}
 		c.Auth.Origin = origin
 		log.Warn("DEVELOPMENT MODE: plain HTTP, RP ID localhost; no node API (needs TLS)", "origin", origin)
+	}
+	if err := attestationPolicy(*attRoots, *attModels, c.Auth.WA); err != nil {
+		return err
+	}
+	if c.Auth.WA.AttestationRoots != nil {
+		log.Info("new security keys need trusted attestation", "roots", *attRoots, "models", len(c.Auth.WA.AllowedAAGUIDs))
 	}
 	st := c.Auth.SunsetStatus()
 	log.Info("classical-auth sunset", "last_day", st.Sunset, "cutoff", st.Cutoff, "days_left", st.DaysLeft, "users_without_pq", len(st.UsersWithoutPQ))

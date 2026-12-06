@@ -72,6 +72,17 @@ sudo hyperspace recover ADMIN                            # break-glass: new key 
 
 Every person should register two keys. `recover` is audited and should be rare.
 
+Adding a key on the account page takes two touches: one of the keys the person already has
+approves, then the new key registers. Removing a key and approving a device each take a touch
+made for that one act.
+
+To accept only hardware keys of known models, start the coordinator with
+`-attestation-roots /etc/hyperspace/attestation-roots.pem` (the vendors' FIDO attestation root
+certificates, PEM) and optionally `-allowed-aaguids <uuid>,<uuid>` (in a `systemctl edit
+hyperspace` drop-in). Only keys registered after that are checked; the keys people have keep
+working. Synced passkeys (phones, password managers) give no trusted attestation and are refused
+from then on.
+
 ### Devices
 
 ```sh

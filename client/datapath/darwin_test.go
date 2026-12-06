@@ -355,7 +355,8 @@ func TestPFRuleParsing(t *testing.T) {
 	}
 	for rules, ok := range map[string]bool{
 		"scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n": true,
-		"anchor \"com.apple/*\"\n":                               true,
+		"anchor \"com.apple/*\"\n":                               false,
+		"anchor \"com.apple/*\" in on en0 all\n":                 false,
 		"scrub-anchor \"com.apple/*\" all fragment reassemble\n": false,
 		"anchor \"com.apple/000.subspace\" all\n":                false,
 		"pass all # anchor \"com.apple/*\"\n":                    false,

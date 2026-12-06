@@ -152,7 +152,9 @@ func pfEnabled() (bool, error) {
 // the anchor "com.apple/*" rule.
 func evaluatesComApple(rules string) bool {
 	for _, l := range strings.Split(rules, "\n") {
-		if f := strings.Fields(l); len(f) >= 2 && f[0] == "anchor" && f[1] == `"com.apple/*"` {
+		// Only the stock, unrestricted form: one limited to a direction or
+		// an interface would leave the others unguarded.
+		if f := strings.Fields(l); len(f) == 3 && f[0] == "anchor" && f[1] == `"com.apple/*"` && f[2] == "all" {
 			return true
 		}
 	}

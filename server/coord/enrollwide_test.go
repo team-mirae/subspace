@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package coord_test
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/team-mirae/subspace/server/coord"
+)
+
+// A flood spread over many networks, each under its caps, kept the table
+// full of requests younger than the grace period, and every other start
+// was refused (round-8 #281). Requests now count per allocation (an IPv4
+// /16, an IPv6 /32) too, and a full table makes room from the most
+// represented allocation for a newcomer whose own holds fewer.
+func TestEnrollFloodFromManyNetworks(t *testing.T) {
+	w := setup(t)
+	var mu sync.Mutex
+	now := time.Now()
+	w.setClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+	step := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+	start := func(name, remote string) (string, error) {
+		t.Helper()
+		req, _ := signedStart(name)
+		resp, err := w.c.StartEnrollment(req, remote)
+		if err != nil && !errors.Is(err, coord.ErrEnrollBusy) {
+			t.Fatal(err)
+		}
+		return resp.UserCode, err
+	}
+
+	// One IPv6 /32 (256 /48s of it): one allocation, held to 160.
+	accepted := 0
+	for i := range 1000 {
+		if _, err := start(fmt.Sprintf("v6-%d", i), fmt.Sprintf("2001:db8:%x:%x::1", 0x100+i%256, i/256)); err == nil {
+			accepted++
+		}
+	}
+	if accepted != 160 {
+		t.Fatalf("%d requests from one /32 wait, want 160", accepted)
+	}
+
+	// 100 IPv4 /16s, ten requests each from ten /24s, fill the rest.
+	for i := 0; accepted < 1000; i++ {
+		if _, err := start(fmt.Sprintf("v4-%d", i), fmt.Sprintf("10.%d.%d.%d", i%100, (i/100)%10, 1+i/1000)); err == nil {
+			accepted++
+		}
+	}
+	step(time.Second)
+	// A start from an allocation that holds nothing gets in at once, and
+	// stays: newcomers from the allocations holding the most can't push it
+	// out, young or old.
+	code, err := start("laptop", "192.0.2.7")
+	if err != nil {
+		t.Fatalf("a start from elsewhere with the table full: %v", err)
+	}
+	for round := range 3 {
+		for i := range 200 {
+			start(fmt.Sprintf("again-%d-%d", round, i), fmt.Sprintf("10.%d.%d.%d", i%100, 10+(i/100)%10, 100+round))
+		}
+		step(time.Minute)
+	}
+	if _, ok := w.c.LookupEnrollment(code); !ok {
+		t.Fatal("the flood pushed out a request from a network holding one")
+	}
+}

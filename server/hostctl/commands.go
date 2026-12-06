@@ -947,6 +947,15 @@ func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {
 	if !soonest.IsZero() {
 		e.printf("next intermediate expiry: %s\n", soonest.Format("2006-01-02"))
 	}
+	// Finding #37 is closed only with -withhold-from-old-clients; say what
+	// still stands in its way.
+	if !e.c.WithholdFromOldClients {
+		if old := e.c.OldClients(); len(old) > 0 {
+			e.printf("-withhold-from-old-clients is off; %d nodes report a client older than v0.5.8: %s\n", len(old), strings.Join(old, ", "))
+		} else {
+			e.printf("-withhold-from-old-clients is off, and no node reports a client older than v0.5.8: turn it on (docs/operations.md, Compatibility switches)\n")
+		}
+	}
 	e.c.Store.View(func(v *store.View) error {
 		now := e.c.Now()
 		for _, r := range store.List(v, db.Routes) {

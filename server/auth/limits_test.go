@@ -144,7 +144,7 @@ func TestSignedInCeremoniesHaveTheirOwnRoom(t *testing.T) {
 	if _, _, _, err := e.a.FinishLoginReplacing(id, assertion(k, opts.Challenge, false), tok); err != nil {
 		t.Fatalf("finishing the step-up: %v", err)
 	}
-	if _, _, err := e.a.BeginAddKey(sess, u); err != nil {
+	if _, _, _, _, err := e.a.BeginAddKey(sess, u); err != nil {
 		t.Fatalf("adding a key during a flood: %v", err)
 	}
 	// Per user: bounded as well.
@@ -154,8 +154,8 @@ func TestSignedInCeremoniesHaveTheirOwnRoom(t *testing.T) {
 			started++
 		}
 	}
-	if started != auth.MaxPendingPerUser-1 { // one is the pending added key
-		t.Fatalf("one user started %d more ceremonies, want %d", started, auth.MaxPendingPerUser-1)
+	if started != auth.MaxPendingPerUser-2 { // two are the pending added key and its approval
+		t.Fatalf("one user started %d more ceremonies, want %d", started, auth.MaxPendingPerUser-2)
 	}
 }
 
@@ -231,7 +231,7 @@ func TestKeyCaps(t *testing.T) {
 		t.Fatalf("key %d of the day: %v, want ErrKeysToday", auth.MaxKeysPerDay+1, err)
 	}
 	sess, u := fresh()
-	if _, _, err := e.a.BeginAddKey(sess, u); !errors.Is(err, auth.ErrKeysToday) {
+	if _, _, _, _, err := e.a.BeginAddKey(sess, u); !errors.Is(err, auth.ErrKeysToday) {
 		t.Fatalf("begin past the daily cap: %v (it should say so before the user touches a key)", err)
 	}
 	// In all.
@@ -256,7 +256,7 @@ func TestKeyCaps(t *testing.T) {
 	// Removing one makes room; removed keys keep their rows and still
 	// count toward the day they were added.
 	sess, _ = fresh()
-	if _, err := e.a.RemoveKey(sess, last.ID); err != nil {
+	if _, err := e.removeKey(sess, last.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := add(); err != nil {

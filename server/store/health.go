@@ -31,10 +31,19 @@ type Health struct {
 	SnapshotStopped bool
 	// Unsnapshotted counts commits held only by the log.
 	Unsnapshotted int
+	// JournalShortened is when the journal last deleted a segment whose
+	// newest record was younger than Options.JournalMinAge (it had reached
+	// JournalMaxKeep segments), and JournalKept how old that record was:
+	// audit history that recent is gone. Zero if it never happened since
+	// the store was opened.
+	JournalShortened time.Time
+	JournalKept      time.Duration
 }
 
 // OK reports whether nothing is wrong.
-func (h Health) OK() bool { return h.Broken == nil && h.SnapshotErr == nil }
+func (h Health) OK() bool {
+	return h.Broken == nil && h.SnapshotErr == nil && h.JournalShortened.IsZero()
+}
 
 // String is one line for an operator; empty when nothing is wrong.
 func (h Health) String() string {
@@ -46,8 +55,22 @@ func (h Health) String() string {
 	case h.SnapshotErr != nil:
 		return fmt.Sprintf("snapshot failing (%d in a row): %v; commits are still durable in the log (%d since the last snapshot); next try %s",
 			h.SnapshotFailures, h.SnapshotErr, h.Unsnapshotted, h.SnapshotRetry.UTC().Format(time.RFC3339))
+	case !h.JournalShortened.IsZero():
+		return fmt.Sprintf("audit journal rotating fast: at %s a segment whose newest record was %s old was deleted to stay within the size cap; "+
+			"find what is writing so much (hyperspace audit), and copy the journal.* files off the host if you need that history",
+			h.JournalShortened.UTC().Format(time.RFC3339), h.JournalKept.Round(time.Minute))
 	}
 	return ""
+}
+
+// journalShortened records that the journal deleted history younger than
+// its minimum age (journal.shortened).
+func (s *Store) journalShortened(age time.Duration) {
+	s.hmu.Lock()
+	s.health.JournalShortened, s.health.JournalKept = s.opts.Now(), age
+	s.hmu.Unlock()
+	s.log.Warn("store: audit journal rotating fast; deleted a segment younger than the minimum age", "newest_record_age", age.Round(time.Second),
+		"min_age", s.opts.JournalMinAge, "max_segments", s.opts.JournalMaxKeep)
 }
 
 // Health returns the store's condition. It takes no lock a commit holds for

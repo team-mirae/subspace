@@ -21,7 +21,10 @@ the operator role is the break-glass path when the mesh or the coordinator is do
 
 ### Weekly
 
-- [ ] `sudo hyperspace status` — store, CA, listeners, sunset countdown, warnings.
+- [ ] `sudo hyperspace status` — store, CA, listeners, sunset countdown, warnings. `audit journal
+      rotating fast` means audit history less than 30 days old was deleted to stay within the
+      journal's 1 GiB: look at `hyperspace audit` for what is committing so much, and copy the
+      `journal.*` files out of `/var/lib/hyperspace` if you need what is left.
 - [ ] `sudo hyperspace node list` — last-seen times, client versions, NAT types. Investigate nodes
       silent for days; delete the ones that are gone (`node delete`).
 - [ ] `sudo hyperspace relay list` — every relay synced recently, usage against its daily cap.
@@ -68,6 +71,17 @@ sudo hyperspace recover ADMIN                            # break-glass: new key 
 ```
 
 Every person should register two keys. `recover` is audited and should be rare.
+
+Adding a key on the account page takes two touches: one of the keys the person already has
+approves, then the new key registers. Removing a key and approving a device each take a touch
+made for that one act.
+
+To accept only hardware keys of known models, start the coordinator with
+`-attestation-roots /etc/hyperspace/attestation-roots.pem` (the vendors' FIDO attestation root
+certificates, PEM) and optionally `-allowed-aaguids <uuid>,<uuid>` (in a `systemctl edit
+hyperspace` drop-in). Only keys registered after that are checked; the keys people have keep
+working. Synced passkeys (phones, password managers) give no trusted attestation and are refused
+from then on.
 
 ### Devices
 
@@ -172,8 +186,9 @@ the container with the same state volume.
 
 ### Compatibility switches
 
-Some hardening only turns on once every node is new enough. When `node list` shows no client
-older than v0.5.8:
+Some hardening only turns on once every node is new enough. `hyperspace status` names the nodes
+that still report a client older than v0.5.8 (clients built from an older interface contract
+count too). When it shows none:
 
 - coordinator: add `-withhold-from-old-clients` to `ExecStart` in a `systemctl edit hyperspace`
   drop-in ([`deploy-aws.md`](deploy-aws.md#once-every-node-runs-v058-or-later));
@@ -196,6 +211,7 @@ Pin the AMI first. Procedure: [`deploy-aws.md` "Updating the stack later"](deplo
 | Node certificates / keys | per tranche (90 days in exposed tranches) | automatic renewal while the node is online; a node offline past its key lifetime has to be re-authorized (`node reauthorize`) or re-enrolled |
 | Mesh service certificates (`subspace cert issue`) | short-lived | re-issue on the node |
 | SSH certificates | 5 minutes | issued per login |
+| SSH user and host CAs (per tranche) | no expiry | not rotatable yet, and hosts get no `RevokedKeys` list: user certificates live 5 minutes, so a leaked one is spent by the time a list would reach the hosts. If a tranche's SSH CA key is exposed (the KEK and the store together), the remedy today is a new tranche and re-enrolling its nodes. Rotation with an overlap window needs the daemon to trust two CAs at once and is a client change, planned for a later release. |
 | Relay ticket key | no expiry | rotate yearly, or at once if exposed (`relay rotate-ticket-key`) |
 | PQ PSK | 120 s | automatic |
 | Release signing keys (KMS) | no expiry | replacing one means shipping a client that trusts the new key first (`core/release/keys.go`) |

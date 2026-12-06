@@ -186,7 +186,7 @@ func TestDeviceApprovalNeedsTypedCode(t *testing.T) {
 	if r, _ := h.post("/api/device/lookup", map[string]string{"code": "BCDF-GHJK"}, nil); r.StatusCode != http.StatusNotFound {
 		t.Fatalf("unknown code: %d", r.StatusCode)
 	}
-	if r, out := h.post("/api/device/approve", map[string]string{"code": near.UserCode}, nil); r.StatusCode != 200 || out["node"] != "laptop" {
+	if r, out := h.approveDevice(near.UserCode); r.StatusCode != 200 || out["node"] != "laptop" {
 		t.Fatalf("approve: %d %v", r.StatusCode, out)
 	}
 	// Signed out, lookup is refused.
@@ -206,10 +206,10 @@ func TestDeviceApprovalHidesStoreErrors(t *testing.T) {
 	rand.Read(wg)
 	first := startEnrollmentWithKey(t, c, "first", "127.0.0.1", wg)
 	second := startEnrollmentWithKey(t, c, "second", "127.0.0.1", wg)
-	if r, out := h.post("/api/device/approve", map[string]string{"code": first.UserCode}, nil); r.StatusCode != 200 {
+	if r, out := h.approveDevice(first.UserCode); r.StatusCode != 200 {
 		t.Fatalf("approve: %d %v", r.StatusCode, out)
 	}
-	r, out := h.post("/api/device/approve", map[string]string{"code": second.UserCode}, nil)
+	r, out := h.approveDevice(second.UserCode)
 	msg := fmt.Sprint(out)
 	if r.StatusCode != http.StatusBadRequest || !(strings.Contains(msg, "could not be approved") || strings.Contains(msg, "can't be approved")) {
 		t.Fatalf("approve with a key in use: %d %v", r.StatusCode, out)

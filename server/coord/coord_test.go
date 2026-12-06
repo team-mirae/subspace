@@ -14,6 +14,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -22,6 +23,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -55,6 +57,8 @@ type world struct {
 	// storeClock is the store's clock when set (setClock); the wall clock
 	// otherwise.
 	storeClock *atomic.Pointer[func() time.Time]
+	// keyOf is the key each session (by id) signed in with.
+	keyOf *sync.Map
 }
 
 // setClock sets the clock of the coordinator and of its store. (Assigning
@@ -102,7 +106,7 @@ func setupWith(t *testing.T, relay bool) *world {
 	// Tests ask for "the current map" (version 0) again and again, and are
 	// never just restarted: the limits on both get their own tests.
 	c.StartHold, c.ResendEvery, c.ChangeDebounce = 0, 0, 0
-	w := &world{t: t, c: c, storeClock: clock}
+	w := &world{t: t, c: c, storeClock: clock, keyOf: &sync.Map{}}
 	if relay {
 		if err := c.EnsureRelay(host); err != nil {
 			t.Fatal(err)
@@ -232,7 +236,25 @@ func (w *world) sessionAs(username string, key *webauthntest.Key) (model.Session
 	if err != nil {
 		w.t.Fatal(err)
 	}
+	w.keyOf.Store(sess.ID, key)
 	return sess, u
+}
+
+// approve approves the enrollment waiting under code as the user would
+// on the approval page: a key assertion made for that request, by the key
+// sess signed in with. (A code that is unknown, or approved already, is
+// sent without one, as a page would after a lost answer.)
+func (w *world) approve(sess model.Session, u model.User, code string) (model.Node, error) {
+	var ap auth.Approval
+	if id, opts, err := w.c.BeginEnrollApproval(sess, u, code); err == nil {
+		k, _ := w.keyOf.Load(sess.ID)
+		key := k.(*webauthntest.Key)
+		cd, ad, sig := key.Get(unb64(opts.Challenge))
+		ap.Ceremony = id
+		ap.Assertion.RawID, ap.Assertion.Type = b64(key.CredentialID), "public-key"
+		ap.Assertion.Response.ClientDataJSON, ap.Assertion.Response.AuthenticatorData, ap.Assertion.Response.Signature = b64(cd), b64(ad), b64(sig)
+	}
+	return w.c.ApproveEnrollment(sess, u, code, ap)
 }
 
 type node struct {
@@ -248,7 +270,7 @@ func (w *world) enroll(name, tranche string) *node {
 	w.t.Helper()
 	return w.enrollWith(name, tranche, func(code string) error {
 		sess, u := w.session()
-		_, err := w.c.ApproveEnrollment(sess, u, code)
+		_, err := w.approve(sess, u, code)
 		return err
 	})
 }
@@ -584,15 +606,44 @@ func TestEnrollmentRules(t *testing.T) {
 			t.Fatalf("bad platform fields accepted: %+v", r)
 		}
 	}
-	// A stale session can't approve.
+	// A session alone, however fresh, approves nothing, and nor does an
+	// assertion made for another request (round-8 #210).
 	resp, err := w.c.StartEnrollment(sign(base), "x")
 	if err != nil {
 		t.Fatal(err)
 	}
 	sess, u := w.session()
+	if _, err := w.c.ApproveEnrollment(sess, u, resp.UserCode, auth.Approval{}); !errors.Is(err, auth.ErrApprovalNeeded) {
+		t.Fatalf("a fresh session approved an enrollment: %v", err)
+	}
+	other := base
+	other.Name = "other"
+	k2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	other.IdentityKey, _ = x509.MarshalPKIXPublicKey(&k2.PublicKey)
+	h := sha256.Sum256(other.SigningBytes())
+	other.Sig, _ = ecdsa.SignASN1(rand.Reader, k2, h[:])
+	resp2, err := w.c.StartEnrollment(other, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, opts, err := w.c.BeginEnrollApproval(sess, u, resp2.UserCode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cd, ad, sig := w.key.Get(unb64(opts.Challenge))
+	ap := auth.Approval{Ceremony: id}
+	ap.Assertion.RawID, ap.Assertion.Type = b64(w.key.CredentialID), "public-key"
+	ap.Assertion.Response.ClientDataJSON, ap.Assertion.Response.AuthenticatorData, ap.Assertion.Response.Signature = b64(cd), b64(ad), b64(sig)
+	if _, err := w.c.ApproveEnrollment(sess, u, resp.UserCode, ap); !errors.Is(err, auth.ErrBoundMismatch) {
+		t.Fatalf("an assertion made for one request approved another: %v", err)
+	}
+	if _, ok := w.c.LookupEnrollment(resp.UserCode); !ok {
+		t.Fatal("a refused approval left the request held")
+	}
+	// A session past the step-up window approves with its assertion.
 	sess.IssuedAt = sess.IssuedAt.Add(-auth.StepUpWindow - time.Second)
-	if _, err := w.c.ApproveEnrollment(sess, u, resp.UserCode); err == nil {
-		t.Fatal("stale session approved an enrollment")
+	if n, err := w.approve(sess, u, resp2.UserCode); err != nil || n.Name != "other" {
+		t.Fatalf("approval with an assertion made for it: %v", err)
 	}
 	// Tranche outside the user's enroll_tranches.
 	w.c.Store.Update(host, "user.tranches", func(tx *store.Tx) error {
@@ -601,7 +652,7 @@ func TestEnrollmentRules(t *testing.T) {
 		return store.Put(tx, db.Users, u)
 	})
 	sess, u = w.session()
-	if _, err := w.c.ApproveEnrollment(sess, u, resp.UserCode); err == nil || !strings.Contains(err.Error(), "may not enroll") {
+	if _, err := w.approve(sess, u, resp.UserCode); err == nil || !strings.Contains(err.Error(), "may not enroll") {
 		t.Fatalf("enroll outside allowed tranches: %v", err)
 	}
 	// Denied requests report denial to the node.
@@ -639,7 +690,7 @@ func TestEnrollmentDoesNotEnumerate(t *testing.T) {
 	}
 	approve := func(code string) error {
 		sess, u := w.sessionAs("bob", bobKey)
-		_, err := w.c.ApproveEnrollment(sess, u, code)
+		_, err := w.approve(sess, u, code)
 		return err
 	}
 	// The refusal with the names the request itself carried taken out.
@@ -838,7 +889,7 @@ func TestReenrollSameName(t *testing.T) {
 	}
 	approve := func() (model.Node, error) {
 		sess, u := w.session()
-		return w.c.ApproveEnrollment(sess, u, start.UserCode)
+		return w.approve(sess, u, start.UserCode)
 	}
 	// While a node holds the name, it can't be approved ...
 	if _, err := approve(); err == nil || !strings.Contains(err.Error(), "already exists") {

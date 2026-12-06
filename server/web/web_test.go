@@ -33,7 +33,8 @@ type harness struct {
 	origin string
 	a      *auth.Service
 	client *http.Client
-	logs   *logBuffer // what the web server logs (newHarness)
+	logs   *logBuffer        // what the web server logs (newHarness)
+	key    *webauthntest.Key // the key this browser last signed in with
 }
 
 // logBuffer is a log sink several goroutines write to.
@@ -283,6 +284,7 @@ func (h *harness) signIn(k *webauthntest.Key) { h.t.Helper(); h.signInAs("admin"
 
 func (h *harness) signInAs(username string, k *webauthntest.Key) {
 	h.t.Helper()
+	h.key = k
 	_, out := h.post("/api/login/begin", map[string]string{"username": username}, nil)
 	cd, ad, sig := k.Get(unb64(out["publicKey"].(map[string]any)["challenge"].(string)))
 	if resp, out := h.post("/api/login/finish", map[string]any{
@@ -300,7 +302,7 @@ func (h *harness) addKey(k *webauthntest.Key, nickname string) string {
 	pk := out["publicKey"].(map[string]any)
 	cd, ao := k.Create(unb64(pk["challenge"].(string)), unb64(pk["user"].(map[string]any)["id"].(string)))
 	resp, out := h.post("/api/keys/finish", map[string]any{
-		"ceremony": out["ceremony"], "nickname": nickname,
+		"ceremony": out["ceremony"], "nickname": nickname, "approval": h.approval(out["approval"].(map[string]any)),
 		"credential": map[string]any{"rawId": b64(k.CredentialID), "type": "public-key",
 			"response": map[string]string{"clientDataJSON": b64(cd), "attestationObject": b64(ao)}},
 	}, nil)
@@ -308,6 +310,36 @@ func (h *harness) addKey(k *webauthntest.Key, nickname string) string {
 		h.t.Fatalf("add key: %d %v", resp.StatusCode, out)
 	}
 	return out["credential"].(string)
+}
+
+// approval is the key assertion, by the key this browser signed in with,
+// for the ceremony a begin call answered (as the page sends it).
+func (h *harness) approval(begin map[string]any) map[string]any {
+	h.t.Helper()
+	if begin["publicKey"] == nil {
+		return map[string]any{}
+	}
+	return map[string]any{"ceremony": begin["ceremony"], "credential": assert(h.key, begin)}
+}
+
+// removeKey removes key id as the account page does: an assertion made
+// for removing it, then the removal.
+func (h *harness) removeKey(id string) (*http.Response, map[string]any) {
+	h.t.Helper()
+	_, begin := h.post("/api/keys/remove/begin", map[string]string{"id": id}, nil)
+	in := h.approval(begin)
+	in["id"] = id
+	return h.post("/api/keys/remove", in, nil)
+}
+
+// approveDevice approves the enrollment under code as the device page
+// does: an assertion made for that request, then the approval.
+func (h *harness) approveDevice(code string) (*http.Response, map[string]any) {
+	h.t.Helper()
+	_, begin := h.post("/api/device/approve/begin", map[string]string{"code": code}, nil)
+	in := h.approval(begin)
+	in["code"] = code
+	return h.post("/api/device/approve", in, nil)
 }
 
 // keyIDs lists the key ids in the account page's keys table, in order.
@@ -359,7 +391,7 @@ func TestKeyManagementOverHTTP(t *testing.T) {
 	// Remove the key this session didn't sign in with: the session goes on,
 	// the key leaves the table, and the sign-in it made is labelled removed.
 	h.signIn(k2)
-	if resp, out := h.post("/api/keys/remove", map[string]string{"id": id1}, nil); resp.StatusCode != 200 || out["signedOut"] != false {
+	if resp, out := h.removeKey(id1); resp.StatusCode != 200 || out["signedOut"] != false {
 		t.Fatalf("remove: %d %v", resp.StatusCode, out)
 	}
 	resp, body := h.get("/home")
@@ -370,7 +402,7 @@ func TestKeyManagementOverHTTP(t *testing.T) {
 		t.Fatal("sign-in with the removed key isn't labelled removed")
 	}
 	// The last key can't be removed.
-	if resp, out := h.post("/api/keys/remove", map[string]string{"id": id2}, nil); resp.StatusCode != 409 || out["error"] != auth.ErrLastKey.Error() {
+	if resp, out := h.removeKey(id2); resp.StatusCode != 409 || out["error"] != auth.ErrLastKey.Error() {
 		t.Fatalf("remove last key: %d %v", resp.StatusCode, out)
 	}
 
@@ -378,7 +410,7 @@ func TestKeyManagementOverHTTP(t *testing.T) {
 	k3 := webauthntest.New("127.0.0.1", h.origin, false)
 	id3 := h.addKey(k3, "third")
 	h.signIn(k3)
-	resp, out := h.post("/api/keys/remove", map[string]string{"id": id3}, nil)
+	resp, out := h.removeKey(id3)
 	if resp.StatusCode != 200 || out["signedOut"] != true {
 		t.Fatalf("remove own key: %d %v", resp.StatusCode, out)
 	}

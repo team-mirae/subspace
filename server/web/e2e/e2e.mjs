@@ -57,11 +57,20 @@ try {
   assert.ok(cookie && cookie.httpOnly && cookie.secure && cookie.sameSite === "Strict", "session cookie flags");
   step("session cookie is HttpOnly, Secure, SameSite=Strict");
 
-  // 3. Add a backup key on a second authenticator (fresh session).
-  await cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId: a1 });
-  const a2 = await authenticator();
+  // 3. Add a backup key on a second authenticator: key 1 approves adding
+  // it (a touch bound to this registration), then the user unplugs key 1
+  // and plugs in key 2. The page's create() waits until the swap is done.
+  await page.evaluate(() => {
+    const create = navigator.credentials.create.bind(navigator.credentials);
+    window.__swapped = new Promise((resolve) => { window.__swapDone = resolve; });
+    navigator.credentials.create = async (o) => { await window.__swapped; return create(o); };
+  });
   await page.fill("#nickname", "virtual key 2");
   await page.click("#addkey-button");
+  await page.waitForFunction(() => document.getElementById("status").textContent.startsWith("Touch the new security key"));
+  await cdp.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId: a1 });
+  const a2 = await authenticator();
+  await page.evaluate(() => window.__swapDone());
   await page.waitForLoadState("load");
   await page.waitForFunction(() => document.querySelectorAll('[data-testid="keys"] tbody tr').length === 2);
   assert.equal(await page.getByTestId("backup-warning").count(), 0, "warning gone with two keys");
@@ -84,14 +93,21 @@ try {
   assert.ok(await page.locator('tr[data-key-label="backup key"] .key-up').isDisabled(), "first row can't move up");
   step("moved key 1 below the backup key");
 
-  // Removing confirms, then signs in again with a key that's present (step-up).
+  // Removing confirms, then a key that's present approves removing this one.
+  // (Sign in with key 2 first: removing the key a session signed in with
+  // ends that session.)
+  await page.click("#logout");
+  await page.waitForURL(base + "/");
+  await page.fill("#username", "admin");
+  await page.click("#signin-button");
+  await page.waitForURL(base + "/home");
   page.once("dialog", (d) => d.accept());
   await page.locator('tr[data-key-label="virtual key 1"] .key-remove').click();
   await page.waitForFunction(() => document.querySelectorAll('[data-testid="keys"] tbody tr').length === 1);
   assert.deepEqual(await labels(), ["backup key"]);
   assert.ok(await page.getByTestId("backup-warning").isVisible(), "backup warning is back with one key");
   assert.match(await page.getByTestId("signins").textContent(), /virtual key 1 \(removed\)/);
-  step("removed key 1 after a step-up; its sign-in is labelled removed");
+  step("removed key 1 on a touch bound to it; its sign-in is labelled removed");
 
   page.once("dialog", (d) => d.accept());
   await page.locator('tr[data-key-label="backup key"] .key-remove').click();

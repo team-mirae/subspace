@@ -341,6 +341,25 @@ func (c *Coordinator) peerCaps(bare bool, ds nodeState, live bool) []string {
 	return nil
 }
 
+// OldClients names the nodes (relays aside: they have no mesh address)
+// whose last reported client is a release before v0.5.8: what keeps
+// -withhold-from-old-clients from being turned on without leaving them
+// minutes without a tunnel after a restart (finding #37). Clients that
+// report no release (development builds) count as current, as in the map.
+func (c *Coordinator) OldClients() []string {
+	var out []string
+	c.Store.View(func(v *store.View) error {
+		for _, n := range store.List(v, db.Nodes) {
+			if _, err := release.ParseVersion(n.ClientVersion); err == nil && n.MeshIP4.IsValid() && !versionSince(n.ClientVersion, "v0.5.8") {
+				out = append(out, n.Name)
+			}
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out
+}
+
 // versionSince reports whether a reported client version is a release from
 // since on (not a dev build, not unknown).
 func versionSince(version, since string) bool {

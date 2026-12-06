@@ -189,7 +189,7 @@ func TestSSHCertDoesNotRevealHiddenNodes(t *testing.T) {
 	bobKey := w.registerKey("bob")
 	core := w.enrollWith("mac", "core", func(code string) error {
 		sess, u := w.sessionAs("bob", bobKey)
-		_, err := w.c.ApproveEnrollment(sess, u, code)
+		_, err := w.approve(sess, u, code)
 		return err
 	})
 	edge := w.enroll("box", "edge")

@@ -44,7 +44,7 @@ func (h *harness) enrollNode(c *coord.Coordinator, name, tranche string) *http.C
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	if r, out := h.post("/api/device/approve", map[string]string{"code": start.UserCode}, nil); r.StatusCode != 200 {
+	if r, out := h.approveDevice(start.UserCode); r.StatusCode != 200 {
 		h.t.Fatalf("approve %s: %d %v", name, r.StatusCode, out)
 	}
 	res, err := c.PollEnrollment(start.DeviceCode)

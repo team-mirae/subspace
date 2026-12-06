@@ -28,9 +28,9 @@ relflag="-X github.com/team-mirae/subspace/core/release.testKeys=$relkeys"
 (cd "$root" && for c in server/cmd/hyperspace client/cmd/subspace zeropoint/cmd/zeropoint test/mesh/meshtool; do
 	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "$relflag" -o "$work/$(basename $c)" ./$c; done)
 # Older clients for the mixed-version checks, built from their commits:
-#   subspace-prev  v0.5.7 (a622154), the release before this one: it must
+#   subspace-prev  v0.5.7 (a0ee92a), the release before this one: it must
 #                  keep working next to new nodes and a new coordinator.
-#   subspace-old   v0.2.0 (dc6b6d4), the first with PQ exchange v2. Its
+#   subspace-old   v0.2.0 (66fe28d), the first with PQ exchange v2. Its
 #                  Inits are unauthenticated, which nothing answers any
 #                  more (finding #47): it enrolls and gets no PSK.
 oldclient() { # commit version output
@@ -38,8 +38,8 @@ oldclient() { # commit version output
 	(cd "$work/old-src" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "-X github.com/team-mirae/subspace/core.Version=$2" -o "$work/$3" ./client/cmd/subspace)
 	git -C "$root" worktree remove --force "$work/old-src"
 }
-oldclient a622154 v0.5.7 subspace-prev
-oldclient dc6b6d4 v0.2.0 subspace-old
+oldclient a0ee92a v0.5.7 subspace-prev
+oldclient 66fe28d v0.2.0 subspace-old
 docker build -q -t subspace-mesh "$here" >/dev/null
 docker network create $net >/dev/null
 

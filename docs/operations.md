@@ -200,7 +200,8 @@ uid, give the state volume to it first (the `chown` in the Dockerfile header).
 
 Some hardening only turns on once every node is new enough. `hyperspace status` names the nodes
 that still report a client older than v0.5.8 (clients built from an older interface contract
-count too). When it shows none:
+count too); with the coordinator stopped it can't tell whether the flag is on (it is a flag
+of `hyperspace serve`) and says so. When it shows none:
 
 - coordinator: add `-withhold-from-old-clients` to `ExecStart` in a `systemctl edit hyperspace`
   drop-in ([`deploy-aws.md`](deploy-aws.md#once-every-node-runs-v058-or-later));

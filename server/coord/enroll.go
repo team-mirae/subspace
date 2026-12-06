@@ -38,7 +38,14 @@ import (
 // address, network or allocation cap, the oldest waiting request there
 // makes room, but only once it is older than enrollGrace: a request
 // someone may be typing the code of right now is never pushed out by its
-// own network, and the new start is refused instead (ErrEnrollBusy).
+// own network, and the new start is refused instead (ErrEnrollBusy). At
+// the allocation cap it is the oldest request of the network (then
+// address) there holding the most that makes room: at any age for a
+// newcomer from a network there that would hold fewer, otherwise once it
+// is past enrollGrace (failing that, the most-represented one past
+// enrollGrace). A few /24s (/48s) inside one /16 (/32), each under its
+// caps, kept the allocation's slots young and locked everyone else in it
+// out (round-8 #281 follow-up).
 //
 // The table as a whole is shared: a full one makes room from the
 // allocation (then network, then address) with the most waiting
@@ -276,8 +283,25 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	if n.net[p.net] >= maxPendingPerNet && !e.dropOldest(func(o *pending) bool { return o.net == p.net && old(o) }) {
 		return api.EnrollStartResponse{}, ErrEnrollBusy
 	}
-	if n.wide[p.wide] >= maxPendingPerWide && !e.dropOldest(func(o *pending) bool { return o.wide == p.wide && old(o) }) {
-		return api.EnrollStartResponse{}, ErrEnrollBusy
+	if n.wide[p.wide] >= maxPendingPerWide {
+		// Within the allocation, as in the whole table: the request of
+		// the network (then address) there holding the most makes room
+		// at any age for a newcomer whose own would hold fewer; failing
+		// that, the most-represented one past enrollGrace, if the
+		// newcomer's would hold no more. (A crowd that keeps its own
+		// requests young by replacing them must not push out the one
+		// request of another network as soon as it is old.)
+		v := e.victim(n, func(o *pending) bool { return o.wide == p.wide && o.waiting() })
+		if v == "" || !n.yields(e.pending[v], p, false) {
+			v = e.victim(n, func(o *pending) bool { return o.wide == p.wide && old(o) })
+			if v != "" && !n.yields(e.pending[v], p, true) {
+				v = ""
+			}
+		}
+		if v == "" {
+			return api.EnrollStartResponse{}, ErrEnrollBusy
+		}
+		delete(e.pending, v)
 	}
 	// Collected requests go first (they are kept only to answer an
 	// approval sent twice); then the most-represented waiting request, if
@@ -286,7 +310,7 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	if len(e.pending) >= maxPendingEnroll && !e.dropOldest(func(o *pending) bool { return o.collected }) {
 		n = e.counts()
 		v := e.victim(n, func(o *pending) bool { return o.waiting() })
-		if v == "" || !n.yields(e.pending[v], p) {
+		if v == "" || !n.yields(e.pending[v], p, false) {
 			v = e.victim(n, old)
 		}
 		if v == "" {
@@ -368,17 +392,19 @@ func (n enrollCounts) before(a, b *pending) bool {
 // any age: at the widest of allocation, network and address where the two
 // differ, p's would hold fewer than v's even with p counted. Two that
 // tie keep what they hold, so two crowds can't take turns pushing each
-// other's requests out.
-func (n enrollCounts) yields(v, p *pending) bool {
+// other's requests out. With orTie (v is past enrollGrace), p's may hold
+// as many.
+func (n enrollCounts) yields(v, p *pending, orTie bool) bool {
+	fewer := func(np, nv int) bool { return np+1 < nv || orTie && np+1 == nv }
 	switch {
 	case p.wide != v.wide:
-		return n.wide[p.wide]+1 < n.wide[v.wide]
+		return fewer(n.wide[p.wide], n.wide[v.wide])
 	case p.net != v.net:
-		return n.net[p.net]+1 < n.net[v.net]
+		return fewer(n.net[p.net], n.net[v.net])
 	case p.host != v.host:
-		return n.host[p.host]+1 < n.host[v.host]
+		return fewer(n.host[p.host], n.host[v.host])
 	}
-	return false
+	return orTie
 }
 
 // victim is the request match selects that makes room first (before);

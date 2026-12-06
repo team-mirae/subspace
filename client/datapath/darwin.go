@@ -24,7 +24,7 @@ func Open(o Options) (Datapath, error) {
 		o.Port = DefaultPort
 	}
 	o.Interface = "" // utun picks the next free unit
-	releaseStalePFToken()
+	pfStart(o.Log)
 	u, err := newUserspace(o, &darwinNet{log: o.Log})
 	if err != nil {
 		return nil, err // not a nil *userspace in a non-nil Datapath
@@ -46,6 +46,7 @@ type darwinNet struct {
 	addr4    netip.Addr
 	addr6    netip.Addr
 	pfErr    error  // why the guard is not in place; nil when it is
+	pfSaid   string // the last pfErr logged
 	pfToken  string // our reference on pf being enabled (pfctl -E)
 	restored int
 	stop     chan struct{}
@@ -100,7 +101,7 @@ func (d *darwinNet) setAddress(ifname string, ip netip.Addr) error {
 		}
 		d.ifname = ifname
 		if !d.closed {
-			d.applyPFLocked(true)
+			d.applyPFLocked()
 			if d.stop == nil && pfCheckEvery > 0 {
 				d.stop = make(chan struct{})
 				d.watching.Add(1)

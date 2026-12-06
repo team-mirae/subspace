@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
@@ -340,6 +341,43 @@ var ErrNoDaemon = errors.New("cannot reach the subspace daemon (is it running?)"
 // ErrNoAccess means the socket is there but this user may not open it:
 // the daemon may well be running.
 var ErrNoAccess = errors.New("no permission to talk to the subspace daemon: run this with sudo, or add your user to the " + cliGroup() + " group")
+
+// OtherDaemonError is why a daemon does not start: another one answers on
+// its socket.
+type OtherDaemonError struct {
+	Socket  string
+	Version string // what the other daemon reports
+}
+
+func (e *OtherDaemonError) Error() string {
+	v := ""
+	if e.Version != "" {
+		v = " (" + e.Version + ")"
+	}
+	return "another subspace daemon" + v + " answers on " + e.Socket + " (one run by hand, or the service); not starting a second one, which would take over its socket and fight it for the interface: stop that one first"
+}
+
+// OtherDaemonTimeout is how long a daemon that starts waits for an answer
+// from one that may already run (CheckNoOtherDaemon).
+const OtherDaemonTimeout = 5 * time.Second
+
+// CheckNoOtherDaemon returns an *OtherDaemonError if a daemon answers on
+// socket. A second daemon used to remove the first one's socket and listen
+// in its place, and the two then fought over the tunnel interface and the
+// system's DNS; the unit's ExecStopPost could no longer see the first
+// either. A socket file nobody listens on (a daemon that was killed) is no
+// daemon, nor is one that doesn't answer within timeout.
+func CheckNoOtherDaemon(socket string, timeout time.Duration) error {
+	resp, err := CallTimeout(socket, Request{Cmd: "status"}, timeout)
+	if err != nil {
+		return nil
+	}
+	v := resp.Status.Version
+	if len(v) > 64 || strings.Trim(v, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-+_") != "" {
+		v = ""
+	}
+	return &OtherDaemonError{Socket: socket, Version: v}
+}
 
 // LongCallTimeout bounds commands that download (release).
 const LongCallTimeout = 6 * time.Minute

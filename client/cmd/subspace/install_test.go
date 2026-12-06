@@ -5,12 +5,16 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/team-mirae/subspace/client/daemon"
 )
 
 // fakeInfo is a file as writableBy sees it: owner, group and mode.
@@ -121,6 +125,18 @@ func TestUnitCleansUpAfterTheDaemon(t *testing.T) {
 	}
 	if strings.Count(unitText, "ExecStopPost=") != 1 || !strings.Contains(unitText, "\nRestart=always\n") {
 		t.Fatalf("unit:\n%s", unitText)
+	}
+}
+
+// A daemon that finds another one answering on its socket exits with the
+// status the unit doesn't restart on; any other failure is restarted.
+func TestOtherDaemonIsNotRestarted(t *testing.T) {
+	if want := fmt.Sprintf("\nRestartPreventExitStatus=%d\n", exitOtherDaemon); !strings.Contains(unitText, want) {
+		t.Fatalf("unit lacks %q:\n%s", want, unitText)
+	}
+	other := fmt.Errorf("starting: %w", &daemon.OtherDaemonError{Socket: "/var/run/subspace.sock"})
+	if exitCode(other) != exitOtherDaemon || exitCode(errors.New("bind: address in use")) != 1 || exitOtherDaemon == 1 || exitOtherDaemon == 2 {
+		t.Fatalf("exit codes: other daemon %d, else %d", exitCode(other), exitCode(errors.New("x")))
 	}
 }
 

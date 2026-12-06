@@ -168,5 +168,93 @@ func TestSymmetricNATPortIsLearnedOnConfirmedHandshake(t *testing.T) {
 		if o := b.dev.expectedOwners(a.conn.addr, time.Now().Add(time.Hour)); len(o) != 1 || o[0].key != a.key.Public() {
 			t.Fatalf("after a confirmed handshake the peer's actual port is charged to %v", o)
 		}
+
+		// The NAT gives the peer another port for a while (a rebinding):
+		// its packets move the endpoint there. The handshake's own port
+		// stays one the peer is expected at: it was learned from the
+		// handshake, not from where the endpoint happens to be.
+		rebound := netip.MustParseAddrPort("192.0.2.1:50002")
+		n.via = func(from, to netip.AddrPort, _ []byte) (netip.AddrPort, netip.AddrPort, bool) {
+			switch {
+			case from == a.conn.addr:
+				from = rebound
+			case to == rebound:
+				to = a.conn.addr
+			}
+			return from, to, true
+		}
+		pkt = udpPacket(ipA, ipB, []byte("after the rebinding"))
+		a.tun.in <- pkt
+		synctest.Wait()
+		if got := b.tun.got(); !bytes.Equal(got, pkt) {
+			t.Fatalf("the packet after the rebinding was not delivered (got %d bytes)", len(got))
+		}
+		if ep := b.dev.Stats()[0].Endpoint; ep != rebound {
+			t.Fatalf("endpoint %v after the rebinding, want %v", ep, rebound)
+		}
+		if o := b.dev.expectedOwners(a.conn.addr, time.Now().Add(2*time.Hour)); len(o) != 1 || o[0].key != a.key.Public() {
+			t.Fatalf("the port the handshake came from is charged to %v once the endpoint moved", o)
+		}
+		p := b.dev.peer(a.key.Public())
+		p.mu.Lock()
+		from := p.from
+		p.mu.Unlock()
+		if from[0] != a.conn.addr || from[1].IsValid() {
+			t.Fatalf("handshake sources %v", from)
+		}
+	})
+}
+
+// The same on the side that initiated: the peer's response came from a
+// port its map entry doesn't name (the peer is the one behind the
+// symmetric NAT), and that port stays one the peer is expected at after
+// the endpoint moves on.
+func TestSymmetricNATPortIsLearnedFromResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newMemNet()
+		a := n.node(t, "192.0.2.1:41820", ipA, Options{})
+		b := n.node(t, "192.0.2.2:41820", ipB, Options{})
+		defer a.dev.Close()
+		defer b.dev.Close()
+		psk := wireguard.PresharedKey{7}
+		a.dev.SetPeers([]PeerConfig{b.peerOf(psk, true)}) // b's endpoint as the map has it
+		b.dev.SetPeers([]PeerConfig{a.peerOf(psk, false)})
+		natB := netip.MustParseAddrPort("192.0.2.2:50003")
+		nat := func(out netip.AddrPort) {
+			n.via = func(from, to netip.AddrPort, _ []byte) (netip.AddrPort, netip.AddrPort, bool) {
+				switch {
+				case from == b.conn.addr:
+					from = out
+				case to == out:
+					to = b.conn.addr
+				}
+				return from, to, true
+			}
+		}
+		nat(natB)
+		pkt := udpPacket(ipA, ipB, []byte("to behind the NAT"))
+		a.tun.in <- pkt
+		synctest.Wait()
+		if got := b.tun.got(); !bytes.Equal(got, pkt) {
+			t.Fatalf("the first packet was not delivered (got %d bytes)", len(got))
+		}
+		if ep := a.dev.Stats()[0].Endpoint; ep != natB {
+			t.Fatalf("endpoint %v after the response, want %v", ep, natB)
+		}
+
+		rebound := netip.MustParseAddrPort("192.0.2.2:50004")
+		nat(rebound)
+		pkt = udpPacket(ipB, ipA, []byte("after the rebinding"))
+		b.tun.in <- pkt
+		synctest.Wait()
+		if got := a.tun.got(); !bytes.Equal(got, pkt) {
+			t.Fatalf("the packet after the rebinding was not delivered (got %d bytes)", len(got))
+		}
+		if ep := a.dev.Stats()[0].Endpoint; ep != rebound {
+			t.Fatalf("endpoint %v after the rebinding, want %v", ep, rebound)
+		}
+		if o := a.dev.expectedOwners(natB, time.Now().Add(time.Hour)); len(o) != 1 || o[0].key != b.key.Public() {
+			t.Fatalf("the port the response came from is charged to %v once the endpoint moved", o)
+		}
 	})
 }

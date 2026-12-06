@@ -5,6 +5,7 @@ package datapath
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"syscall"
 
@@ -29,15 +30,19 @@ type leftoverNL interface {
 // kernel WireGuard interface iface, which keeps its peers and keys and goes
 // on carrying traffic, and subspace's nftables table, whose lease would
 // otherwise only end it ten minutes later (finding #112). That is what a
-// daemon that stops cleanly takes away itself. With backstops it also
-// removes the unreachable routes beneath the mesh ranges (routes.backstop),
-// which a clean stop keeps so that a restart leaks nothing; only for when
-// subspace goes for good (uninstall). It returns what it removed.
+// daemon that stops cleanly takes away itself. Given the mesh ranges
+// (backstops), it also removes the unreachable routes beneath them
+// (routes.backstop), which a clean stop keeps so that a restart leaks
+// nothing; only for when subspace goes for good (uninstall). It returns
+// what it removed.
 //
 // A link of another kind under the name is not touched: the userspace
 // datapath's TUN device goes with its process, and anything else is not
-// subspace's.
-func removeLeftovers(nl leftoverNL, iface string, backstops bool) ([]string, error) {
+// subspace's. Nor is an unreachable route to anything but one of the
+// ranges, in the main table at the backstop metric, as the daemon adds
+// them: one that only shares the metric is someone else's (every
+// unreachable route at that metric used to go).
+func removeLeftovers(nl leftoverNL, iface string, backstops []netip.Prefix) ([]string, error) {
 	var done []string
 	var errs []error
 	switch l, err := nl.LinkByName(iface); {
@@ -60,14 +65,15 @@ func removeLeftovers(nl leftoverNL, iface string, backstops bool) ([]string, err
 			done = append(done, "nftables table "+TableName)
 		}
 	}
-	if backstops {
+	if len(backstops) > 0 {
 		routes, err := nl.UnreachableRoutes()
 		if err != nil {
 			errs = append(errs, err)
 		}
 		for _, r := range routes {
-			// Only ours: in the main table, at the backstop metric.
-			if r.Table != 0 || r.Metric != backstopMetric {
+			// Only ours: to a mesh range, in the main table, at the
+			// backstop metric.
+			if r.Table != 0 || r.Metric != backstopMetric || !slices.Contains(backstops, r.Dst) {
 				continue
 			}
 			if err := nl.DeleteUnreachableRoute(netlink.Route{Dst: r.Dst, Metric: backstopMetric}); err != nil {

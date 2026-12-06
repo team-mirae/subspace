@@ -13,6 +13,7 @@ import (
 
 	"github.com/team-mirae/subspace/client/daemon"
 	"github.com/team-mirae/subspace/client/oshook"
+	"github.com/team-mirae/subspace/client/state"
 )
 
 const (
@@ -37,6 +38,9 @@ ExecStart=/usr/local/bin/subspace daemon
 ExecStopPost=-/usr/local/bin/subspace service-stopped
 Restart=always
 RestartSec=2
+# Exit status 3: another daemon answers on the socket (one run by hand).
+# Not started again until someone starts it, once that one has stopped.
+RestartPreventExitStatus=3
 # Drop to the capabilities the datapath needs once running as root.
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
@@ -243,8 +247,10 @@ func cmdUninstall([]string) error {
 	// start will: do it here (findings #110, #112). The unreachable routes
 	// beneath the mesh ranges outlive every stop, so that a restart leaks
 	// nothing; with subspace gone for good they go too (finding #111), or
-	// mesh addresses would stay unreachable until the next reboot.
-	if err := removeLeftovers(true); err != nil {
+	// mesh addresses would stay unreachable until the next reboot. Only
+	// those beneath the ranges of the map the node kept: an unreachable
+	// route elsewhere is someone else's, whatever its metric.
+	if err := removeLeftovers(daemon.SavedMeshRanges(state.DefaultDir())); err != nil {
 		fmt.Fprintln(os.Stderr, "warning:", clean(err.Error()))
 	}
 	fmt.Println(uninstalled(runtime.GOOS))

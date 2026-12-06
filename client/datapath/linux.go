@@ -4,7 +4,11 @@
 
 package datapath
 
-import "github.com/team-mirae/subspace/client/netlink"
+import (
+	"net/netip"
+
+	"github.com/team-mirae/subspace/client/netlink"
+)
 
 // Open picks kernel WireGuard when available, else the userspace device
 // (kernel.go has both).
@@ -29,10 +33,10 @@ func Open(o Options) (Datapath, error) {
 }
 
 // RemoveLeftovers removes what a datapath whose process ended without
-// closing it left on this host, and with backstops the unreachable routes
-// beneath the mesh ranges too (see removeLeftovers). It returns what it
-// removed.
-func RemoveLeftovers(backstops bool) ([]string, error) {
+// closing it left on this host, and the unreachable routes beneath the
+// mesh ranges given as backstops too (see removeLeftovers; none given:
+// they stay). It returns what it removed.
+func RemoveLeftovers(backstops []netip.Prefix) ([]string, error) {
 	nl, err := netlink.Open()
 	if err != nil {
 		return nil, err

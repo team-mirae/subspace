@@ -7,6 +7,7 @@ package datapath
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -25,6 +26,9 @@ type fakePF struct {
 	mainAnchor bool
 	anchors    map[string]string
 	loadFails  bool
+	ifaces     string // what pfctl -s Interfaces -v prints
+	enableErr  bool   // pfctl -E hands out a token but exits non-zero
+	enables    int
 }
 
 func (p *fakePF) run(stdin string, args ...string) ([]byte, error) {
@@ -40,9 +44,16 @@ func (p *fakePF) run(stdin string, args ...string) ([]byte, error) {
 		return []byte(p.anchors[args[1]]), nil // stdout; the real pfctl adds ALTQ notices on stderr
 	case len(args) == 1 && args[0] == "-E":
 		p.next++
+		p.enables++
 		tok := fmt.Sprint(1000 + p.next)
 		p.refs[tok], p.enabled = true, true
-		return []byte("pf enabled\nToken : " + tok + "\n"), nil
+		out := []byte("No ALTQ support in kernel\nALTQ related functions disabled\npf enabled\nToken : " + tok + "\n")
+		if p.enableErr {
+			return out, errors.New("exit status 1")
+		}
+		return out, nil
+	case len(args) == 3 && args[0] == "-s" && args[1] == "Interfaces" && args[2] == "-v":
+		return []byte(p.ifaces), nil
 	case len(args) == 2 && args[0] == "-X":
 		delete(p.refs, args[1])
 		if len(p.refs) == 0 {
@@ -75,7 +86,7 @@ func fakeTools(t *testing.T, sysctls map[string]uint32) *[]string {
 func fakeToolsPF(t *testing.T, sysctls map[string]uint32) (*[]string, *fakePF) {
 	t.Helper()
 	var ran []string
-	pf := &fakePF{refs: map[string]bool{}, mainAnchor: true, anchors: map[string]string{}}
+	pf := &fakePF{refs: map[string]bool{}, mainAnchor: true, anchors: map[string]string{}, ifaces: "all\nen0\nlo0\nutun9\n"}
 	oldCommand, oldQuery, oldIn, oldSysctl, oldEvery, oldFile := command, query, commandIn, sysctlUint32, pfCheckEvery, pfTokenFile
 	t.Cleanup(func() {
 		command, query, commandIn, sysctlUint32, pfCheckEvery, pfTokenFile = oldCommand, oldQuery, oldIn, oldSysctl, oldEvery, oldFile
@@ -301,14 +312,14 @@ func TestDarwinPFLeftovers(t *testing.T) {
 	if len(pf.refs) != 0 {
 		t.Fatalf("stale reference kept: %v", pf.refs)
 	}
-	done, err := RemoveLeftovers(true)
+	done, err := RemoveLeftovers(nil)
 	if err != nil || len(done) != 1 || !strings.Contains(done[0], PFAnchor) {
 		t.Fatalf("RemoveLeftovers: %v, %v", done, err)
 	}
 	if _, ok := pf.anchors[PFAnchor]; ok {
 		t.Fatal("anchor left")
 	}
-	if done, err := RemoveLeftovers(true); err != nil || len(done) != 0 {
+	if done, err := RemoveLeftovers(nil); err != nil || len(done) != 0 {
 		t.Fatalf("second RemoveLeftovers: %v, %v", done, err)
 	}
 	// A token file that isn't a number is removed, not passed to pfctl.
@@ -341,5 +352,183 @@ func TestPFRuleParsing(t *testing.T) {
 		if validIfname(name) {
 			t.Errorf("validIfname(%q)", name)
 		}
+	}
+	for rules, ok := range map[string]bool{
+		"scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n": true,
+		"anchor \"com.apple/*\"\n":                               true,
+		"scrub-anchor \"com.apple/*\" all fragment reassemble\n": false,
+		"anchor \"com.apple/000.subspace\" all\n":                false,
+		"pass all # anchor \"com.apple/*\"\n":                    false,
+	} {
+		if evaluatesComApple(rules) != ok {
+			t.Errorf("evaluatesComApple(%q) = %v", rules, !ok)
+		}
+	}
+	// pfctl -s Interfaces -v marks the interfaces pf skips.
+	out = "all\nbridge\nbridge100 (skip)\nen0\nlo (skip)\nlo0 (skip)\nutun9 (skip)\nutun3 (skip)\nvmenet0\n"
+	if got := pfSkipped(out, "utun9"); !slices.Equal(got, []string{"bridge100", "utun3"}) {
+		t.Errorf("skipped: %v", got)
+	}
+	if got := pfSkipped("all\nlo0 (skip)\nen0\n", "utun9"); got != nil {
+		t.Errorf("only loopback skipped: %v", got)
+	}
+}
+
+// The guard's anchor is evaluated before Apple's under com.apple/* (pf
+// goes through them in the order of their names, and a quick rule ends
+// the evaluation): a pass quick rule in one of them can't let a packet for
+// the mesh address in before the guard refuses it.
+func TestPFAnchorSortsFirst(t *testing.T) {
+	for _, apple := range []string{"com.apple/100.InternetSharing", "com.apple/200.AirDrop", "com.apple/250.ApplicationFirewall",
+		"com.apple/300.NetworkLinkConditioner", "com.apple/AirDrop", "com.apple/subspace"} {
+		if PFAnchor >= apple {
+			t.Errorf("%s sorts after %s", PFAnchor, apple)
+		}
+	}
+	if !strings.HasPrefix(PFAnchor, "com.apple/") || strings.Count(PFAnchor, "/") != 1 {
+		t.Errorf("%s is not directly under com.apple, which pf.conf evaluates", PFAnchor)
+	}
+}
+
+// A main ruleset that doesn't evaluate com.apple/*: pf is not enabled for
+// it (that would only switch on someone else's rules), and once the
+// ruleset is back, the guard is installed and pf enabled.
+func TestDarwinPFWithoutComApple(t *testing.T) {
+	_, pf := fakeToolsPF(t, map[string]uint32{"net.inet.ip.forwarding": 1})
+	pf.mainAnchor = false
+	d := &darwinNet{}
+	if err := d.setAddress("utun9", netip.MustParseAddr("10.96.0.5")); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(d.pfErr, errPFNoComApple) || pf.enabled || len(pf.refs) != 0 || d.pfToken != "" {
+		t.Fatalf("pf enabled %v, refs %v, token %q, err %v", pf.enabled, pf.refs, d.pfToken, d.pfErr)
+	}
+	if err := d.guardErr(); err == nil {
+		t.Fatal("no guard, forwarding on: no guard error")
+	}
+	pf.mainAnchor = true
+	d.checkPF()
+	if d.pfErr != nil || !pf.enabled || len(pf.refs) != 1 || d.guardErr() != nil {
+		t.Fatalf("after pf.conf came back: %v, enabled %v, refs %v", d.pfErr, pf.enabled, pf.refs)
+	}
+	d.close("utun9")
+	if pf.enabled || len(pf.refs) != 0 {
+		t.Fatalf("after close: enabled %v, refs %v", pf.enabled, pf.refs)
+	}
+}
+
+// pf disabled (pfctl -d, which drops every reference) while the guard was
+// already missing for another reason: pf is enabled again once that
+// reason is gone. The reference held from before used to be kept, and pf
+// stayed disabled for good.
+func TestDarwinPFDisabledWhileMissing(t *testing.T) {
+	_, pf := fakeToolsPF(t, map[string]uint32{"net.inet.ip.forwarding": 1})
+	d := &darwinNet{}
+	if err := d.setAddress("utun9", netip.MustParseAddr("10.96.0.5")); err != nil || d.pfErr != nil {
+		t.Fatal(err, d.pfErr)
+	}
+	pf.mainAnchor = false // someone loads a pf.conf of their own
+	d.checkPF()
+	if d.pfErr == nil {
+		t.Fatal("guard reported in place without com.apple/*")
+	}
+	pf.enabled, pf.refs = false, map[string]bool{} // ... and runs pfctl -d
+	pf.mainAnchor = true                           // ... and puts pf.conf back
+	d.checkPF()
+	if d.pfErr != nil || !pf.enabled || len(pf.refs) != 1 || d.guardErr() != nil {
+		t.Fatalf("pf enabled %v, refs %v, err %v", pf.enabled, pf.refs, d.pfErr)
+	}
+}
+
+// A token pfctl -E hands out is kept even if it exits non-zero, so it is
+// given back on close rather than holding pf enabled until a reboot.
+func TestDarwinPFTokenKeptOnEnableError(t *testing.T) {
+	_, pf := fakeToolsPF(t, nil)
+	pf.enableErr = true
+	d := &darwinNet{}
+	if err := d.setAddress("utun9", netip.MustParseAddr("10.96.0.5")); err != nil {
+		t.Fatal(err)
+	}
+	if d.pfToken == "" || len(pf.refs) != 1 {
+		t.Fatalf("token %q, refs %v", d.pfToken, pf.refs)
+	}
+	d.checkPF()
+	if pf.enables != 1 {
+		t.Fatalf("pf enabled %d times", pf.enables)
+	}
+	d.close("utun9")
+	if len(pf.refs) != 0 || pf.enabled {
+		t.Fatalf("after close: refs %v, enabled %v", pf.refs, pf.enabled)
+	}
+}
+
+// An interface pf skips (set skip in the main ruleset) sees no rule: the
+// guard is not in place there, but loopback and the utun may be skipped.
+func TestDarwinPFSkippedInterface(t *testing.T) {
+	sysctls := map[string]uint32{"net.inet.ip.forwarding": 1}
+	_, pf := fakeToolsPF(t, sysctls)
+	pf.ifaces = "all\nbridge100 (skip)\nen0\nlo0 (skip)\nutun9\n"
+	d := &darwinNet{}
+	if err := d.setAddress("utun9", netip.MustParseAddr("10.96.0.5")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.guardErr(); err == nil || !strings.Contains(err.Error(), "bridge100") {
+		t.Fatalf("bridge100 skipped, forwarding on: %v", err)
+	}
+	pf.ifaces = "all\nbridge100\nen0\nlo0 (skip)\nutun9 (skip)\n"
+	d.checkPF()
+	if err := d.guardErr(); err != nil {
+		t.Fatalf("only loopback and the utun skipped: %v", err)
+	}
+}
+
+// The guard that can't be installed is logged once, not at every check;
+// a new reason is logged again, and so is its coming back.
+func TestDarwinPFLogsOnce(t *testing.T) {
+	_, pf := fakeToolsPF(t, nil)
+	pf.mainAnchor = false
+	var logged strings.Builder
+	d := &darwinNet{log: slog.New(slog.NewTextHandler(&logged, nil))}
+	if err := d.setAddress("utun9", netip.MustParseAddr("10.96.0.5")); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		d.checkPF()
+	}
+	if n := strings.Count(logged.String(), "could not shield"); n != 1 {
+		t.Fatalf("logged %d times:\n%s", n, logged.String())
+	}
+	pf.mainAnchor, pf.loadFails = true, true
+	d.checkPF()
+	d.checkPF()
+	if n := strings.Count(logged.String(), "could not shield"); n != 2 {
+		t.Fatalf("a new reason: logged %d times:\n%s", n, logged.String())
+	}
+	pf.loadFails = false
+	d.checkPF()
+	if !strings.Contains(logged.String(), "installed again") || d.pfErr != nil {
+		t.Fatalf("back: %v\n%s", d.pfErr, logged.String())
+	}
+}
+
+// An older build's anchor (com.apple/subspace) that a killed daemon left
+// is emptied when a datapath opens and by RemoveLeftovers: it would keep
+// refusing the mesh address on the new utun.
+func TestDarwinPFOldAnchor(t *testing.T) {
+	_, pf := fakeToolsPF(t, nil)
+	old := "block drop in quick on ! utun4 inet from any to 10.96.0.5\n"
+	pf.anchors["com.apple/subspace"] = old
+	pfStart(nil)
+	if _, ok := pf.anchors["com.apple/subspace"]; ok {
+		t.Fatal("old anchor left at start")
+	}
+	pf.anchors["com.apple/subspace"] = old
+	pf.anchors[PFAnchor] = old
+	done, err := RemoveLeftovers(nil)
+	if err != nil || !slices.Equal(done, []string{"pf anchor " + PFAnchor, "pf anchor com.apple/subspace"}) {
+		t.Fatalf("RemoveLeftovers: %v, %v", done, err)
+	}
+	if len(pf.anchors) != 0 {
+		t.Fatalf("anchors left: %v", pf.anchors)
 	}
 }

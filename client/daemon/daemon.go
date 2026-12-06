@@ -188,7 +188,13 @@ func New(cfg Config) (*Daemon, error) {
 // Run serves the CLI socket and, if the node is enrolled and was up,
 // brings the tunnel up. It returns when ctx is done.
 func (d *Daemon) Run(ctx context.Context) error {
-	// First of all: a process before this one may have ended (a crash, a
+	// A daemon that answers on the socket is not this one's to replace:
+	// before anything here touches the system (the DNS settings below are
+	// that daemon's while it runs).
+	if err := CheckNoOtherDaemon(d.cfg.Socket, OtherDaemonTimeout); err != nil {
+		return err
+	}
+	// Then: a process before this one may have ended (a crash, a
 	// kill, a power cut) with the system's DNS pointing at its stub. Until
 	// that is undone nothing on the machine resolves, the coordinator's
 	// name included, and it used to be undone only deep inside a tunnel
@@ -784,6 +790,27 @@ func meshRanges(in []netip.Prefix) []netip.Prefix {
 		}
 	}
 	return out
+}
+
+// SavedMeshRanges are the mesh ranges of the network map saved in the
+// state in dir, as the daemon routes them (meshRanges): the ranges a
+// daemon that ran from that state put unreachable routes beneath. None
+// when the node is not enrolled, has no map, or the map is not signed by
+// the coordinator the node pinned. Uninstall removes those routes only,
+// with the daemon gone.
+func SavedMeshRanges(dir string) []netip.Prefix {
+	if _, err := os.Stat(filepath.Join(dir, "state.json")); err != nil {
+		return nil
+	}
+	st, err := state.Load(dir)
+	if err != nil || !st.Enrolled || st.NetMap == nil {
+		return nil
+	}
+	m, err := st.NetMap.Verify(st.CoordinatorKey)
+	if err != nil {
+		return nil
+	}
+	return meshRanges(m.MeshRanges)
 }
 
 // usableEndpoints keeps the candidates of a peer this node can send

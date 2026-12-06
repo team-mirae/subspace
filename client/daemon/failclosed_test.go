@@ -43,6 +43,45 @@ func TestClosedMap(t *testing.T) {
 	}
 }
 
+// Uninstall removes the unreachable routes beneath the ranges of the map
+// the node kept, and only those: none without an enrollment, a map, or a
+// map the pinned coordinator signed; a range the daemon wouldn't route is
+// not one.
+func TestSavedMeshRanges(t *testing.T) {
+	pfx := netip.MustParsePrefix
+	d := testDaemon(t)
+	dir := d.cfg.StateDir
+	if got := SavedMeshRanges(dir); got != nil {
+		t.Fatalf("no state: %v", got)
+	}
+	if got := SavedMeshRanges(t.TempDir() + "/missing"); got != nil {
+		t.Fatalf("no state directory: %v", got)
+	}
+	pki := newMeshPKI(t)
+	pki.enroll(d, "https://control.example", "n1", time.Now().Add(time.Hour))
+	if err := d.st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if got := SavedMeshRanges(dir); got != nil {
+		t.Fatalf("enrolled, no map: %v", got)
+	}
+	d.st.NetMap = pki.sign(&api.NetMap{MeshRanges: []netip.Prefix{pfx("10.251.0.0/16"), pfx("fd00:251::/48"), pfx("203.0.113.0/24")}})
+	if err := d.st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := SavedMeshRanges(dir), []netip.Prefix{pfx("10.251.0.0/16"), pfx("fd00:251::/48")}; !slices.Equal(got, want) {
+		t.Fatalf("saved map: %v, want %v", got, want)
+	}
+	other := newMeshPKI(t)
+	d.st.NetMap = other.sign(&api.NetMap{MeshRanges: []netip.Prefix{pfx("10.251.0.0/16")}})
+	if err := d.st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if got := SavedMeshRanges(dir); got != nil {
+		t.Fatalf("a map another key signed: %v", got)
+	}
+}
+
 func TestMeshRanges(t *testing.T) {
 	pfx := netip.MustParsePrefix
 	in := []netip.Prefix{pfx("10.96.0.0/12"), pfx("fd7a:5ab::/48"), pfx("0.0.0.0/0"), pfx("8.8.8.0/24"), pfx("10.0.0.0/7"),

@@ -167,12 +167,15 @@ required order (coordinator before relays before nodes, or the reverse).
 4. There is no rollback through the update channel: `hyperspace release offer` an older
    version stops further nodes from taking the new one, but nodes never install a lower
    version. Downgrade an affected node by hand (install the old binary, `systemctl restart subspace`).
-5. From the round-8 release, a macOS node with IP forwarding on (Internet Sharing, a VM's
-   shared network, Docker) stops its built-in sshd after the update, as Linux nodes without
-   their guard already did: `subspace status` shows `not started: ...`. Turn forwarding off,
-   or accept it on that node with `sudo subspace ssh server unguarded`. Do this before
-   updating a Mac you reach only over mesh SSH: the update ends its own mesh session as
-   always, and afterwards the managed sshd doesn't start again to let you back in.
+5. From the round-8 release, macOS nodes shield the mesh address with a pf anchor
+   (`com.apple/subspace`; `sudo pfctl -a com.apple/subspace -s rules` shows it), so a Mac
+   with IP forwarding on (Internet Sharing, a VM's shared network, Docker) keeps its built-in
+   sshd. If the anchor can't be installed there (pf unusable, or an `/etc/pf.conf` that no
+   longer evaluates `anchor "com.apple/*"`) the managed sshd is stopped, as on Linux nodes
+   without their guard: `subspace status` shows `not started: ...`. Fix pf, turn forwarding
+   off, or accept it with `sudo subspace ssh server unguarded` (round-8 CLI and daemon only;
+   v0.5.13 has no `unguarded`). On a Mac you reach only over mesh SSH, check `subspace status`
+   there after updating a canary Mac first.
 6. The round-8 release also changes the Linux systemd unit (an `ExecStopPost` that removes
    what a killed daemon left: the kernel interface, its nftables table, the DNS settings).
    `subspace update` refreshes the unit and restarts the service instead of re-executing the
@@ -309,7 +312,7 @@ Anything changed after the last backup (new nodes, policy edits) is lost and has
 | Mesh names don't resolve | `subspace doctor` DNS section; on macOS `/etc/resolver/MESH_DOMAIN`; on Linux `resolvectl status`. On the coordinator host DNS is intentionally not managed. |
 | Linux node unreachable over the mesh after its daemon stopped | Expected: the unit's `ExecStopPost` removes the kernel interface and its table as soon as the daemon stops (`journalctl -u subspace` shows `removed what the daemon left`); without it (a daemon run outside systemd) the table passes nothing once its 10-minute lease runs out without the daemon renewing it. Mesh addresses on the host hit unreachable routes instead of the default route. `systemctl status subspace` (a unit that gave up restarting), then start it; reach the host another way meanwhile. |
 | Mesh-range addresses unreachable on a host after its daemon stopped or `subspace` was removed | The unreachable routes beneath the mesh ranges stay until `subspace down` (with the daemon running), `subspace uninstall` or a reboot. A host where the service was removed by hand, or by an uninstall before round 8: `ip route show type unreachable`, then `ip route del unreachable RANGE metric 2147483647`. |
-| `subspace ssh` refused | `ssh_as` in a rule for that user, target tranche (`exposed` needs a touch), the target's built-in sshd (`subspace ssh server status`; `not started: the mesh address is reachable from other interfaces` means the guard is missing or, on macOS, forwarding is on: see Upgrades). |
+| `subspace ssh` refused | `ssh_as` in a rule for that user, target tranche (`exposed` needs a touch), the target's built-in sshd (`subspace ssh server status`; `not started: the mesh address is reachable from other interfaces` means the guard is missing: on Linux the nftables table, on macOS the pf anchor while forwarding is on; the daemon log says why: see Upgrades). |
 | `subspace install` refuses the binary path | `/usr/local/bin` (or the binary) is writable by a non-root user, e.g. Homebrew's on an Intel Mac. Make it root's, or `sudo subspace install --accept-writable-bin-dir` knowing that its owner can become root. |
 | Coordinator won't start | `journalctl -u hyperspace`: KEK file mode/owner (0400 hyperspace), `.env` (root-owned), clock (`chrony-wait`), port 443 free. |
 | Certificate for `CONTROL_HOST` not renewing | :443 reachable from the internet, DNS still points at the EIP, `journalctl -u hyperspace | grep -i acme`. |

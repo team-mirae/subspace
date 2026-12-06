@@ -936,8 +936,8 @@ var guardPoll = 5 * time.Second
 
 // watchGuard pokes the ssh loop when the mesh address becomes shielded or
 // stops being so (datapath.GuardErr). Nothing else says when: on macOS IP
-// forwarding is turned on and off by other programs, and on Linux the
-// datapath puts back a policy table another program removed.
+// forwarding is turned on and off by other programs and pf reloaded, and on
+// Linux the datapath puts back a policy table another program removed.
 func (s *session) watchGuard(ctx context.Context) {
 	if !s.sshNeedsGuard {
 		return
@@ -967,9 +967,10 @@ func (s *session) watchGuard(ctx context.Context) {
 // the machine's other networks too (datapath.GuardErr), hosts there would
 // reach sshd past the policy, so it isn't started, and one that runs is
 // stopped (finding #62). On Linux that is a rule of the datapath's that is
-// missing; on macOS, IP forwarding being on (Internet Sharing, a virtual
-// machine's shared network), which turns off the kernel's own check. The
-// operator may accept that and run it anyway (SSHServerUnguarded).
+// missing; on macOS, the datapath's pf anchor missing while IP forwarding is
+// on (Internet Sharing, a virtual machine's shared network), which turns off
+// the kernel's own check. The operator may accept that and run it anyway
+// (SSHServerUnguarded).
 func (s *session) reconcileSSH(ctx context.Context) {
 	s.d.mu.Lock()
 	on, unguardedOK := !s.d.st.SSHServerOff, s.d.st.SSHServerUnguarded

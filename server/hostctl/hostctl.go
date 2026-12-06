@@ -55,6 +55,9 @@ type env struct {
 	c      *coord.Coordinator
 	caller string
 	out    *bytes.Buffer
+	// offline: no server is running (ExecuteOffline), so c has none of
+	// the settings serve takes as flags.
+	offline bool
 }
 
 func (e *env) printf(format string, a ...any) { fmt.Fprintf(e.out, format, a...) }
@@ -81,8 +84,19 @@ func Commands() []string {
 // Known reports whether name is a command.
 func Known(name string) bool { _, ok := commands[name]; return ok }
 
-// Execute runs a command.
+// Execute runs a command in the server that serves c.
 func Execute(c *coord.Coordinator, req Request) Response {
+	return execute(c, req, false)
+}
+
+// ExecuteOffline runs a command on a store no server holds (c was opened
+// by the command itself). What only the server's own flags say, c doesn't
+// know, and commands say so rather than guess.
+func ExecuteOffline(c *coord.Coordinator, req Request) Response {
+	return execute(c, req, true)
+}
+
+func execute(c *coord.Coordinator, req Request, offline bool) Response {
 	cmd, ok := commands[req.Cmd]
 	if !ok {
 		return Response{Error: fmt.Sprintf("unknown command %q", req.Cmd)}
@@ -105,7 +119,7 @@ func Execute(c *coord.Coordinator, req Request) Response {
 			pos, args = append(pos, args[0]), args[1:]
 		}
 	}
-	e := &env{c: c, caller: req.Caller, out: &bytes.Buffer{}}
+	e := &env{c: c, caller: req.Caller, out: &bytes.Buffer{}, offline: offline}
 	if err := cmd.run(e, fs, pos); err != nil {
 		return Response{Output: e.out.String(), Error: err.Error()}
 	}

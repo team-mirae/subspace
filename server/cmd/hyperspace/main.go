@@ -514,7 +514,7 @@ func cmdHost(argv []string) error {
 			return err
 		}
 		defer s.Close()
-		resp = hostctl.Execute(c, req)
+		resp = hostctl.ExecuteOffline(c, req)
 	} else if err != nil {
 		return err
 	}

@@ -948,8 +948,17 @@ func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {
 		e.printf("next intermediate expiry: %s\n", soonest.Format("2006-01-02"))
 	}
 	// Finding #37 is closed only with -withhold-from-old-clients; say what
-	// still stands in its way.
-	if !e.c.WithholdFromOldClients {
+	// still stands in its way. With no server running, whether the flag is
+	// on is in the service's command line, not in the store.
+	if e.offline {
+		old := e.c.OldClients()
+		e.printf("-withhold-from-old-clients: unknown, no server is running (it is a flag of hyperspace serve); ")
+		if len(old) > 0 {
+			e.printf("%d nodes report a client older than v0.5.8: %s\n", len(old), strings.Join(old, ", "))
+		} else {
+			e.printf("no node reports a client older than v0.5.8\n")
+		}
+	} else if !e.c.WithholdFromOldClients {
 		if old := e.c.OldClients(); len(old) > 0 {
 			e.printf("-withhold-from-old-clients is off; %d nodes report a client older than v0.5.8: %s\n", len(old), strings.Join(old, ", "))
 		} else {

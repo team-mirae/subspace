@@ -16,7 +16,8 @@ the operator role is the break-glass path when the mesh or the coordinator is do
       alert: check `aws sns list-subscriptions-by-topic --topic-arn <AlertTopicArn>` first.
 - [ ] Every other alert email has an explanation (your own Instance Connect session, a release
       you signed, a stack update). An unexplained `AlertKekRead`, `AlertBackupRead`,
-      `AlertReleaseSign`, `AlertInstanceConnect`, `AlertSsm` or `AlertIamChange` is an incident:
+      `AlertReleaseSign`, `AlertInstanceConnect`, `AlertSsm`, `AlertInstanceTamper`,
+      `AlertPathTamper`, `AlertVolumeKey` or `AlertIamChange` is an incident:
       see [Incident response](#incident-response).
 
 ### Weekly
@@ -45,6 +46,10 @@ the operator role is the break-glass path when the mesh or the coordinator is do
       (one host at a time; the mesh keeps working while the coordinator reboots, nodes keep
       their maps until their lease runs out).
 - [ ] `systemctl is-enabled amazon-ssm-agent` is still `masked` on every AWS host.
+- [ ] Both guards (`OperatorIamGuard`, `OperatorInstanceGuard`) are still attached to your
+      everyday identity (`aws iam list-attached-user-policies --user-name you`), and no
+      snapshot or image of the coordinator exists that you didn't make on purpose
+      (`aws ec2 describe-snapshots --owner-ids self`, `aws ec2 describe-images --owners self`).
 
 ### Quarterly
 
@@ -186,8 +191,10 @@ migrated on start). So:
 
 Same as the coordinator: copy `dist/linux_<arch>/relay`, check the hash, `sudo ./relay install`,
 `sudo systemctl restart relay`, `relay status`. Relays restart in seconds; nodes fall back to
-another relay or a direct path meanwhile. For the container, rebuild the image and recreate
-the container with the same state volume.
+another relay or a direct path meanwhile. For the container, rebuild the image (with the same
+`--build-arg RELAY_UID=`: it has no default) and recreate the container with the same state
+volume. An image built before `RELAY_UID` was required ran as uid 990; to move to another
+uid, give the state volume to it first (the `chown` in the Dockerfile header).
 
 ### Compatibility switches
 
@@ -203,8 +210,15 @@ count too). When it shows none:
 ### AWS stacks
 
 Always through a change set, and never execute one that shows `Replacement: True` (or
-`Conditional`) for `Instance`, `RelayInstance`, the KEK secret, a bucket or a release key.
-Pin the AMI first. Procedure: [`deploy-aws.md` "Updating the stack later"](deploy-aws.md#updating-the-stack-later).
+`Conditional`) for `Instance`, `RelayInstance`, the KEK secret, a bucket or a release key, or
+that changes `LaunchTemplate` at all. `ImageId` is the image id the instance runs, and
+`HardenedInstance` keeps its value (`UsePreviousValue`); changing either rebuilds the
+instance. Run the update as your own identity, freshly signed in with MFA: both guards refuse
+most of what an update does to a session older than an hour. Procedure:
+[`deploy-aws.md` "Updating the stack later"](deploy-aws.md#updating-the-stack-later); the
+first update to the version with `OperatorInstanceGuard` has its own steps, which only you
+can apply ("The instance guard and the image id": the `us-east-1` stack first, then the
+hyperspace stack, then attach the new guard).
 
 ## Keys and certificates: what expires
 
@@ -245,7 +259,10 @@ available by then, decide deliberately whether to move the date; don't let it pa
 When the coordinator instance or its disk is lost (or as the quarterly drill on a throwaway
 instance). Full steps: [`deploy-aws.md` §5](deploy-aws.md#5-disaster-recovery-drill-spec-3d).
 
-1. A fresh instance from the stack (termination protection off first if you replace it in place).
+1. A fresh instance from the stack (termination protection off first if you replace it in
+   place), built with `HardenedInstance=true`. If the lost instance was built that way, its
+   root volume outlived it: copy `/etc/hyperspace` and `/var/lib/hyperspace` from it instead
+   of steps 2 and 3, then delete it on purpose.
 2. As the restore role (fresh MFA sign-in): KEK into `/etc/hyperspace/kek`, latest
    `.ssbk` from the bucket.
 3. `sudo hyperspace install && sudo -u hyperspace hyperspace restore <latest>.ssbk -data /var/lib/hyperspace -env /etc/hyperspace/.env`
@@ -267,6 +284,8 @@ Anything changed after the last backup (new nodes, policy edits) is lost and has
 | Unexpected `AlertKekRead` / `AlertBackupRead` | Treat the KEK and backups as exposed: find the caller in CloudTrail, revoke its credentials, rotate everything the account can rotate. A KEK exposure plus a backup copy exposes the CA keys: plan a new mesh root. |
 | Unexpected `AlertReleaseSign` | Someone signed with your release keys. Do not offer any release you didn't build; investigate the release role's sessions; consider replacing the keys. |
 | Unexpected `AlertInstanceConnect` / `AlertSsm` | Someone reached or tried to reach a host. Check CloudTrail, revoke the session's credentials, check the host. |
+| Unexpected `AlertInstanceTamper` (snapshot, image, volume, user data, stop/start) or `AlertVolumeKey` | Someone copied or tried to copy a disk, or to change what a host boots with. Find the caller in CloudTrail and revoke its credentials; delete any snapshot, image or volume it made; on a non-hardened coordinator a disk copy is a KEK and CA-key exposure (as for `AlertKekRead`). |
+| Unexpected `AlertPathTamper` or `AlertTopicTamper` | Someone is cutting the alert path itself: check the topic policy, subscriptions, alarms and dead-letter queue, put them back (a stack update does), and treat everything since as unreported: read CloudTrail directly. |
 | An admin lost both keys | Another admin: `user register-link`; if none, `hyperspace recover <admin>` on the host. |
 
 ## Troubleshooting

@@ -19,12 +19,21 @@ scripts/test.sh all                # local tests (Docker, mini-companion, public
 ```
 
 The build runs in an emptied environment with `GOFLAGS` empty, `GOENV=off` (settings made
-with `go env -w` don't apply), `GOWORK=off` and `GOTOOLCHAIN=local`, and checks `go env`
-before it starts, so nothing but the checked-out tree goes into the binaries.
-`scripts/publish.sh` also runs `releasetool` that way, and refuses a `go.work` and
-uncommitted changes to `go.mod` or `go.sum`. What it can't rule out is a modified Go
-toolchain on the build machine; rebuilding on a second machine and comparing the hashes
-covers that.
+with `go env -w` don't apply), `GOWORK=off`, `GOTOOLCHAIN=local` and `GOPROXY=off`, with a
+new, empty build cache that is removed afterwards (never the one under your home
+directory), and checks `go env` before it starts, so nothing but the checked-out tree goes
+into the binaries. `scripts/publish.sh` also runs `releasetool` that way, and refuses a
+`go.work` and uncommitted changes to `go.mod` or `go.sum`.
+
+The Go toolchain is never the first `go` on `$PATH`: it is `/usr/local/go/bin/go` (where the
+go.dev installer puts it), or the `GOROOT/bin/go` named in `SUBSPACE_RELEASE_GO`, and the
+build refuses it unless every file of it and every directory above it belongs to root and
+nobody else may write there. Homebrew's Go belongs to your own account, so a process running
+as you could change it; install the go.dev package for releases. To build with a toolchain
+of your own anyway, say so: `SUBSPACE_RELEASE_GO=$(go env GOROOT)/bin/go
+SUBSPACE_RELEASE_GO_OWNER=self scripts/release.sh ...` (it warns). Rebuilding on a second
+machine and comparing the hashes still covers a toolchain that was changed before it got
+there.
 
 ## 1. Stack
 
@@ -43,18 +52,31 @@ stack rebuilds, and point `CONTROL_HOST` at it now:
 aws ec2 allocate-address --domain vpc --tag-specifications 'ResourceType=elastic-ip,Tags=[{Key=Name,Value=hyperspace}]'
 ```
 
-Validate before deploying (needs `cfn-lint`, and `cfn-guard` for the security rules):
+Validate before deploying (needs `cfn-lint`, and `cfn-guard` for the security rules).
+`ImageId` is an image id, not the "latest" alias: look the current one up once and pass it.
+Create the stack as `OperatorPrincipalArn` itself, from a fresh MFA sign-in: with
+`HardenedInstance=true` the root volume's key lets only that identity launch or start the
+instance (anyone else's launch fails with a KMS error).
 
 ```sh
 cfn-lint deploy/aws/hyperspace.yaml
+ami=$(aws ssm get-parameter --region REGION --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 \
+  --query Parameter.Value --output text)
 aws cloudformation create-stack --stack-name hyperspace --region REGION \
   --template-body file://deploy/aws/hyperspace.yaml --capabilities CAPABILITY_IAM \
   --parameters ParameterKey=VpcId,ParameterValue=vpc-... ParameterKey=SubnetId,ParameterValue=subnet-... \
+               ParameterKey=ImageId,ParameterValue="$ami" ParameterKey=HardenedInstance,ParameterValue=true \
                ParameterKey=OperatorPrincipalArn,ParameterValue=arn:aws:iam::ACCOUNT:user/you \
                ParameterKey=AlertEmail,ParameterValue=you@example.com \
                ParameterKey=EipAllocationId,ParameterValue=eipalloc-...
 aws cloudformation describe-stacks --stack-name hyperspace --query 'Stacks[0].Outputs'
 ```
+
+`HardenedInstance=true` builds the coordinator with its root volume encrypted under a key of
+the stack's own (`VolumeKey`, which only `OperatorPrincipalArn` may use, and only through
+EC2), kept when the instance is terminated, and with the Systems Manager agent masked before
+it first starts. It is set when an instance is built and never changed on a running stack
+(that would replace the coordinator; section 6).
 
 Then:
 
@@ -82,12 +104,14 @@ Then:
   topic and subscription as the alerts. Nothing else tells you that an email subscription
   was removed with the link, so treat a day without it as an alert: check
   `aws sns list-subscriptions-by-topic --topic-arn <AlertTopicArn>` first.
-- **Attach the `OperatorIamGuardArn` output to `OperatorPrincipalArn`** (your everyday
-  identity), from a session whose MFA sign-in is less than `AccessMfaMaxAge` (an hour) old
-  (the console or CloudShell, freshly signed in with your security key):
+- **Attach the `OperatorIamGuardArn` and `OperatorInstanceGuardArn` outputs to
+  `OperatorPrincipalArn`** (your everyday identity), from a session whose MFA sign-in is
+  less than `AccessMfaMaxAge` (an hour) old (the console or CloudShell, freshly signed in
+  with your security key):
 
   ```sh
-  aws iam attach-user-policy --user-name you --policy-arn <OperatorIamGuardArn output>   # or attach-role-policy
+  aws iam attach-user-policy --user-name you --policy-arn <OperatorIamGuardArn output>        # or attach-role-policy
+  aws iam attach-user-policy --user-name you --policy-arn <OperatorInstanceGuardArn output>
   ```
 
   The release, operator and restore roles accept that identity with *any* MFA, and IAM can't
@@ -95,32 +119,58 @@ Then:
   cache, access keys) can add an MFA device of its own to your user without MFA and then
   assume all three roles. The roles also refuse an MFA sign-in older than `AccessMfaMaxAge`,
   so a stolen MFA session from this morning must not be able to make itself a fresh one
-  either. The guard refuses the following to every session of that identity that has no MFA,
-  **or whose MFA sign-in is older than `AccessMfaMaxAge`**:
+  either. `OperatorIamGuard` refuses the following to every session of that identity that
+  has no MFA, **or whose MFA sign-in is older than `AccessMfaMaxAge`**:
 
   - MFA-device changes; IAM user, role, group, policy, trust-policy, access-key, login-profile
     and instance-profile changes, the guard's own detachment included;
   - a shell on any instance: `ec2-instance-connect:*`, `ssm:SendCommand`, `ssm:StartSession`;
   - switching the alerts off before going around them: disabling, deleting or changing any
     EventBridge rule or its targets; unsubscribing, changing a subscription's or topic's
-    attributes, deleting a topic or giving it a data protection policy; stopping, deleting
-    or changing a trail or its event selectors (all in every region, so the `us-east-1`
-    stack's rules and topic too);
+    attributes or permissions (`AddPermission`, `RemovePermission`: the topic policy is
+    what lets EventBridge and the alarms publish), deleting a topic or giving it a data
+    protection policy; stopping, deleting or changing a trail or its event selectors (all in
+    every region, so the `us-east-1` stack's rules and topic too);
   - the key policy and grants of the two release keys, the KEK secret's resource policy, and
     the policy, versioning, lifecycle and replication of the backup and trail buckets.
 
+  and `OperatorInstanceGuard`, to the same sessions, every other way onto an instance or its
+  disk (in every region, on every instance and volume: a disk copy has no name in advance,
+  and the relay and gate hosts are root on mesh nodes too):
+
+  - copying or moving a disk: snapshots (`CreateSnapshot[s]`, `CopySnapshot`, sharing one),
+    images, image and instance exports, `CreateVolume`, `AttachVolume`, `DetachVolume`,
+    `DeleteVolume`, root-volume replacement, and the EBS direct APIs (`ebs:*`);
+  - changing what an instance boots with: user data and other attributes (termination
+    protection included), metadata options, the instance profile, `StopInstances`,
+    `StartInstances`, the serial console;
+  - running a command through Systems Manager without `SendCommand`: associations,
+    automations, change requests, maintenance windows and their tasks, service settings
+    (Default Host Management), resuming a session;
+  - `iam:PassRole` (a role handed to CloudFormation, EC2 or Lambda acts with its own rights);
+  - the KEK secret by its name in any region: reading it, changing or deleting it, its
+    resource policy, and replicating it or promoting a replica (the KEK's own policy also
+    refuses replication to everyone);
+  - the alarms (names `<stack>-Alert...`) and dead-letter queues of both alert stacks:
+    changing, disabling, deleting or setting the state of the alarms, and the queues'
+    policies, attributes, purges and deletion;
+  - the policy, disabling and deletion of the root volume key (`HardenedInstance=true`).
+
   Everything else (reading, `scripts/publish.sh`, uploads, assuming the roles with a code) is
-  unchanged. The operator, restore and release roles are separate principals: the guard is
+  unchanged. The operator, restore and release roles are separate principals: the guards are
   not attached to them, and assuming one with a fresh code stays the break-glass path.
 
   So from then on stack updates, `scripts/release-mfa.sh`, Systems Manager or Instance
-  Connect from your own identity, and anything else above need a session whose MFA sign-in
-  is less than an hour old: sign in to the console again (a tab open since the morning is too
-  old) and use CloudShell from there, or `aws sts get-session-token --serial-number ...
-  --token-code ...` with access keys. A session without MFA (an `aws login` cache that
-  carries none) is refused all of it. If the identity reaches these through a CloudFormation
-  service role, or is an administrator in some other account path, an SCP is the only
-  complete answer.
+  Connect from your own identity, stopping, starting or snapshotting any instance, purging a
+  dead-letter queue, and anything else above need a session whose MFA sign-in is less than
+  an hour old: sign in to the console again (a tab open since the morning is too old) and use
+  CloudShell from there, or `aws sts get-session-token --serial-number ... --token-code ...`
+  with access keys. A session without MFA (an `aws login` cache that carries none) is
+  refused all of it. If the identity reaches these through a CloudFormation service role,
+  can assume another role of the account that has no MFA condition, or is an administrator
+  in some other account path, an SCP is the only complete answer. Snapshots and images of
+  the coordinator made before the guard was attached are copies of its disk too: delete
+  them (`aws ec2 describe-snapshots --owner-ids self`, `describe-images --owners self`).
 - IAM events only reach EventBridge in `us-east-1`, so the stack's `AlertIamChange` rule
   never fires elsewhere. Deploy `deploy/aws/iam-alerts.yaml` there (it needs the stack's
   multi-region trail, which logs global service events), and confirm its subscription as
@@ -158,15 +208,26 @@ Then:
   aws sns set-topic-attributes --region us-east-1 --topic-arn <us-east-1 AlertTopicArn output> \
     --attribute-name DisplayName --attribute-value "hyperspace IAM alerts"
                                                           # refused; AlertTopicTamper (us-east-1)
+  aws sns remove-permission --region us-east-1 --topic-arn <us-east-1 AlertTopicArn output> \
+    --label no-such-label                                 # refused; AlertTopicTamper (us-east-1)
   aws sqs send-message --region us-east-1 --queue-url <us-east-1 AlertDeadLettersUrl output> \
     --message-body test                                   # AlertUndelivered (us-east-1), within 15 minutes
-  aws sqs purge-queue --region us-east-1 --queue-url <us-east-1 AlertDeadLettersUrl output>   # afterwards
+  aws sqs purge-queue --region us-east-1 --queue-url <us-east-1 AlertDeadLettersUrl output>
+                                                          # refused; AlertPathTamper (us-east-1)
+  aws ec2 create-snapshot --volume-id vol-00000000000000000   # refused (OperatorInstanceGuard)
+  aws ssm create-association --name AWS-RunShellScript \
+    --targets Key=InstanceIds,Values=i-00000000000000000  # refused; AlertSsm
+  aws secretsmanager replicate-secret-to-regions --secret-id KekSecret-alert-test \
+    --add-replica-regions Region=us-west-2                # refused; AlertKekRead (no such secret: the
+                                                          # KEK's name starts "KekSecret-" like this one)
   ```
 
-  The `events` and `sns` calls are harmless even if they go through (no such target; the
-  same name), but they must not: if either answers without an explicit deny, the guard isn't
-  attached, or the session's MFA is fresher than you thought. The stale session is the test
-  that matters: it is what a copy of an MFA session from earlier in the day can do.
+  The `events`, `sns`, `ec2` and `ssm` calls are harmless even if they go through (no such
+  target, label, volume or instance; the same name), but they must not: if one answers
+  without an explicit deny, a guard isn't attached, or the session's MFA is fresher than you
+  thought. The stale session is the test that matters: it is what a copy of an MFA session
+  from earlier in the day can do. Purge the `us-east-1` queue afterwards from a fresh
+  sign-in.
 - Harden the account itself as spec §3d says: hardware-key MFA on the root user, no long-lived
   access keys. No other policy in the account may allow `ec2-instance-connect:*` or `ssm:*`
   on these hosts: the template can alert on such calls but can't forbid them (only an SCP can).
@@ -196,13 +257,15 @@ Then:
   the marker once it is a year old.
 
   The alarms are tested by setting their state by hand, which also proves that CloudWatch may
-  publish to the topic, and the dead-letter queue by putting a message into it:
+  publish to the topic, and the dead-letter queue by putting a message into it. Setting the
+  state of an alert alarm and purging the queue need a fresh MFA sign-in once
+  `OperatorInstanceGuard` is attached, and each is reported by `AlertPathTamper`:
 
   ```sh
   aws cloudwatch describe-alarms --query 'MetricAlarms[].AlarmName' --output text   # the stack's and the relay's
-  aws cloudwatch set-alarm-state --alarm-name <name> --state-value ALARM --state-reason test
+  aws cloudwatch set-alarm-state --alarm-name <name> --state-value ALARM --state-reason test   # the alarm's email; AlertPathTamper
   aws sqs send-message --queue-url <AlertDeadLettersUrl output> --message-body test   # AlertUndelivered, within 15 minutes
-  aws sqs purge-queue --queue-url <AlertDeadLettersUrl output>                         # afterwards
+  aws sqs purge-queue --queue-url <AlertDeadLettersUrl output>                         # afterwards; AlertPathTamper
   ```
 
   If nothing arrives, look at the rule's `FailedInvocations` metric, the topic's policy and
@@ -221,15 +284,20 @@ Then:
 What the alerts cover: Instance Connect and the serial console; reads of and changes to the
 KEK secret and its policy, and batch reads of secrets; backup reads, copies, queries and
 deletes; policy, replication, versioning or lifecycle changes on the two buckets; release
-signing and any change to the release keys, their policies, grants or aliases; stops,
-terminations, snapshots, images, volume detaches, user-data, metadata-option,
+signing and any change to the release keys, their policies, grants or aliases; grants on
+and changes to the root volume key (`HardenedInstance=true`; every start of the coordinator
+makes a grant); stops, starts, terminations, snapshots and their copies and sharing, images,
+exports, volume creation, attachment and detachment, user-data, metadata-option,
 instance-profile and Elastic IP changes on any instance in the region; Systems Manager
 commands, sessions, automations, change requests, associations, maintenance-window tasks and
 service-setting changes on any instance in the region; and changes to the trail, the alert
-rules or the alert topic. In `us-east-1`: every IAM change, and changes to that stack's rules
-and topic. One account admin can still switch all of it off; only an SCP or a separate
-logging account prevents that (the guard makes your own everyday identity need a fresh MFA
-sign-in for it, nothing more). Changes to the alarms themselves are not reported.
+rules, the alert topic, the stack's alarms and its dead-letter queue (`AlertPathTamper`).
+In `us-east-1`: every IAM change, and changes to that stack's rules, topic, alarm and
+queue. One account admin can still switch all of it off; only an SCP or a separate logging
+account prevents that (the guards make your own everyday identity need a fresh MFA sign-in
+for it, nothing more). The EBS direct APIs (`ebs:*`) are data events, which the trail
+doesn't log: they are refused to your identity by `OperatorInstanceGuard`, and a hardened
+coordinator's volume key refuses them to everyone, but nothing reports them.
 
 ### Updating the stack later
 
@@ -241,6 +309,7 @@ aws cloudformation create-change-set --stack-name hyperspace --region REGION \
   --capabilities CAPABILITY_IAM \
   --parameters ParameterKey=VpcId,UsePreviousValue=true ParameterKey=SubnetId,UsePreviousValue=true \
                ParameterKey=InstanceType,UsePreviousValue=true ParameterKey=ImageId,UsePreviousValue=true \
+               ParameterKey=HardenedInstance,UsePreviousValue=true \
                ParameterKey=OperatorPrincipalArn,UsePreviousValue=true \
                ParameterKey=AccessMfaMaxAge,UsePreviousValue=true ParameterKey=ReleaseMfaMaxAge,UsePreviousValue=true \
                ParameterKey=AlertEmail,UsePreviousValue=true ParameterKey=EipAllocationId,UsePreviousValue=true
@@ -251,12 +320,15 @@ aws cloudformation execute-change-set --stack-name hyperspace --region REGION --
 ```
 
 **Do not execute it if `Instance` shows `Replacement: True` (`Conditional` counts as
-`True`).** `ImageId` names the "latest Amazon Linux" parameter, and CloudFormation resolves it
-again on every update, even with `UsePreviousValue`: once a newer image is out, an unrelated
-update replaces the coordinator, and the coordinator's only disk goes with its instance.
-Amazon publishes a new image every few weeks, so whenever the last update was a while ago,
-the next one is in that position. So, **before the first update of any kind**, on the
-coordinator and on the relay instance:
+`True`), or if `LaunchTemplate` is in the list at all.** Never change `HardenedInstance` or
+`ImageId` on a running stack: both rebuild the coordinator, and without
+`HardenedInstance=true` its only disk goes with its old instance. `ImageId` used to name the
+"latest Amazon Linux" parameter, which CloudFormation resolves again on every update, even
+with `UsePreviousValue`: once a newer image was out, an unrelated update replaced the
+coordinator. It is a plain image id now, so the template refuses that alias; a stack that
+still holds it (or a parameter of your own such as `/hyperspace/ami`) needs the image id
+passed once, in place of `UsePreviousValue`, by the first update to this version (below).
+**Before the first update of any kind**, on the coordinator and on the relay instance:
 
 1. Turn termination protection on by hand. The template sets it too, but the update that
    brings it can't protect from itself: if that update replaced the instance, the old one,
@@ -268,16 +340,18 @@ coordinator and on the relay instance:
    aws ec2 describe-instance-attribute --region REGION --instance-id i-... --attribute disableApiTermination
    ```
 
-2. Pin the image the instance runs in a parameter of your own, and pass that name instead of
-   the alias. It changes nothing as long as the value is the image the instance already has:
+2. Pass the image the instance runs, by id. It changes nothing as long as the value is the
+   image the instance already has:
 
    ```sh
    ami=$(aws ec2 describe-instances --region REGION --instance-ids i-... --query 'Reservations[0].Instances[0].ImageId' --output text)
-   aws ssm put-parameter --region REGION --name /hyperspace/ami --type String --data-type aws:ec2:image --value "$ami"
-   # then, in the change set: ParameterKey=ImageId,ParameterValue=/hyperspace/ami
+   # then, in the change set: ParameterKey=ImageId,ParameterValue=$ami
    ```
 
-   (`/hyperspace/relay-ami` for the relay stack, the same way.)
+   (The relay stack the same way, with the relay instance's id.) Later updates can use
+   `UsePreviousValue` again. `HardenedInstance` is new: leave it out of the first update (it
+   defaults to `false`, which is what a running stack was built with), and pass
+   `UsePreviousValue=true` from then on.
 
 3. Make the change set and check that `Instance` (or `RelayInstance`) is `Modify` with
    `Replacement: False`.
@@ -344,7 +418,7 @@ in CloudShell, within the hour; sign in again if it runs out.
    **Do not execute it if `AlertTopic` or `AlertSubscription` shows `Replacement` or
    `Remove`.**
 
-2. The hyperspace stack, as in "Updating the stack later" above (pinned image, termination
+2. The hyperspace stack, as in "Updating the stack later" above (image id, termination
    protection, `Instance` not replaced). From the previous version of this template, expect
    one change: `OperatorIamGuard`, `Modify`, no replacement. It becomes a new version of the
    same policy, which stays attached; nothing needs attaching again.
@@ -367,11 +441,46 @@ the way it reaches your own. If a change set fails with an explicit deny from
 session (`aws iam detach-user-policy`, or `detach-role-policy`), run the update, and attach
 it again at once; the guard then needs another form, so note it for the next review.
 
+### The instance guard and the image id
+
+This version adds `OperatorInstanceGuard` (section 1: disk copies, boot changes, the other
+Systems Manager doors, `PassRole`, copies of the KEK, the alert alarms and queues),
+`AlertPathTamper` in both alert stacks, a `NoReplicas` statement in the KEK's resource
+policy, `AddPermission`/`RemovePermission` on topics in `OperatorIamGuard`, a few more
+events in `AlertKekRead` and `AlertInstanceTamper`, and makes `ImageId` an image id. Only you
+can apply it, in this order, from one fresh console sign-in with your security key:
+
+1. The `us-east-1` stack, as above. Expect one change: `Add` for `AlertPathTamper`.
+2. The hyperspace stack, as in "Updating the stack later", with
+   `ParameterKey=ImageId,ParameterValue=<the image id the coordinator runs>` and
+   `HardenedInstance` left out. Expect `Add` for `OperatorInstanceGuard` and
+   `AlertPathTamper`, and `Modify` without replacement for `OperatorIamGuard`,
+   `KekSecretPolicy`, `AlertKekRead` and `AlertInstanceTamper`. Nothing else: **if
+   `Instance` or `LaunchTemplate` is in the list at all, don't execute it.** Emails to
+   expect: `AlertRuleTamper` for the two changed rules and the new one, `AlertKekRead` for the
+   resource policy, and in `us-east-1` `AlertIamChange` for the new policy and the new
+   version of the old one.
+3. Attach `OperatorInstanceGuardArn` to your identity (section 1). Until then nothing of it
+   applies.
+4. The relay stack: nothing in it changes for a running relay, so a change set says it
+   contains no changes; that is fine. Pass the relay's image id the next time it is updated.
+5. Run the tests of section 1 again, the stale-session ones first.
+6. Delete snapshots and images of the coordinator that are left from before
+   (`aws ec2 describe-snapshots --owner-ids self`, `aws ec2 describe-images --owners self`):
+   each is a copy of the disk with the KEK on it, readable by any principal of the account
+   with EC2 rights.
+
+From then on, stopping, starting or snapshotting an instance, changing its attributes
+(termination protection included), purging a dead-letter queue or passing a role needs a
+fresh MFA sign-in, like the rest. The root volume key and a volume that outlives its
+instance come only with a rebuild (section 6).
+
 ### The relay stack
 
 `deploy/aws/relay.yaml` is the AWS relay (`docs/relay.md`). It is updated the same way,
 through a change set, with the same rule for `RelayInstance` (its only new property,
-`DisableApiTermination`, is set in place). Give it the alert topic so that its alarms reach
+`DisableApiTermination`, is set in place). Pass the relay's image id as `ImageId` and keep
+`HardenedInstance` as it is, as for the coordinator. Give it the alert topic so that its alarms reach
 you, after the hyperspace stack has been updated (the topic's policy there is what lets
 CloudWatch alarms publish):
 
@@ -500,8 +609,9 @@ path, for when the mesh or the coordinator itself is what is broken. It needs an
 no older than `AccessMfaMaxAge` (an hour), and each use sends an `AlertInstanceConnect` email.
 
 Systems Manager must not reach these hosts at all: a command sent through it runs as root
-with no MFA. The agent is stopped and masked by hand on the coordinator and on the gate
-host, and has to be on every relay instance too:
+with no MFA. An instance built with `HardenedInstance=true` has it masked from the first
+boot (section 6); on older ones it is stopped and masked by hand, on the coordinator, on the
+gate host and on every relay instance:
 
 ```sh
 sudo systemctl mask --now amazon-ssm-agent     # on each host, once
@@ -657,13 +767,17 @@ login.
 throwaway SSH key with EC2 Instance Connect, as `OPERATOR_PROFILE` if that names a CLI
 profile for the MFA-gated operator role, and with the current AWS session otherwise (which
 is exactly the path a stolen session could use, so it says so, and sends an
-`AlertInstanceConnect` email).
+`AlertInstanceConnect` email). The instance is the stack's `InstanceId` output, or
+`HYPERSPACE_INSTANCE`; the script keeps no instance id of its own.
 
 ## 5. Disaster recovery drill (spec §3d)
 
 1. Launch a fresh instance from the same stack (or replace the instance; termination
-   protection has to be switched off first, see "Updating the stack later"). Apply
-   "At the next rebuild" below while you are at it: this is that rebuild.
+   protection has to be switched off first, see "Updating the stack later"). Build it with
+   `HardenedInstance=true` (section 6) while you are at it: this is that rebuild. If the old
+   coordinator was built that way, its root volume is still there, store and KEK included:
+   attach it to the new instance as a second disk and copy `/etc/hyperspace` and
+   `/var/lib/hyperspace` from it instead of steps 2 and 3, then delete it on purpose.
 2. As the restore role: put the KEK in `/etc/hyperspace/kek` (as above) and fetch the latest
    backup: `aws s3 cp s3://<bucket>/backups/<latest>.ssbk .` The role wants an MFA sign-in
    no older than `AccessMfaMaxAge` (an hour): sign in again rather than reuse the morning's
@@ -675,47 +789,54 @@ is exactly the path a stolen session could use, so it says so, and sends an
    Until it is enrolled again, the way in is Instance Connect with the operator role, and
    `scripts/publish.sh` needs `--instance-connect`.
 
-## 6. At the next rebuild (not in the templates yet)
+## 6. At the next rebuild: `HardenedInstance=true`
 
-**These three need a new instance.** CloudFormation can only apply them by replacing the
-coordinator (or the relay), and the coordinator's only disk goes with its instance, so they
-were left out of the templates on purpose. Do them the next time an instance is built anyway
-(a disaster recovery, a move to another subnet), and delete this section when they are in
-`deploy/aws/`.
+**This needs a new instance.** CloudFormation can only apply it by replacing the coordinator
+(or the relay), so a running stack keeps `HardenedInstance=false` and the launch template it
+was built with. Set it the next time an instance is built anyway (a disaster recovery, a move
+to another subnet, a new image), in the same update as the new `ImageId`. On the coordinator
+it gives:
 
-1. **Mask the Systems Manager agent at first boot.** Amazon Linux 2023 starts the agent by
-   itself, and with it anyone who may call `ssm:SendCommand` is root on the host without MFA.
-   Today it is masked by hand (section 2), which a rebuilt instance forgets. Add to the
-   `UserData` of both launch templates (`LaunchTemplate` in `hyperspace.yaml`,
-   `RelayLaunchTemplate` in `relay.yaml`), before anything else:
+1. **The Systems Manager agent masked at first boot.** Amazon Linux 2023 starts the agent by
+   itself, and with it anyone who may call `ssm:SendCommand` (or create an association) is
+   root on the host. The user data masks it before it registers, instead of by hand after
+   the install (section 2). Check again that Default Host Management is off for the region
+   (section 7, "Then: switch Systems Manager off"): it decides whether any other instance
+   answers. The gate host has no template here: mask it there by hand.
+2. **A root volume on a key of the stack's own.** `VolumeKey` may be used by
+   `OperatorPrincipalArn` only, and only through EC2. A snapshot or image of the volume is
+   then useless to every other principal of the account (with the AWS managed `aws/ebs` key,
+   anyone with EC2 rights could open one), and the EBS direct APIs can't read it at all.
+   Launching, starting and attaching need that identity, with a fresh MFA sign-in once
+   `OperatorInstanceGuard` is attached: create or update the stack as that identity.
+3. **A root volume that outlives its instance** (`DeleteOnTermination: false`). A
+   coordinator that is terminated, on purpose or by a stack update, leaves its disk with the
+   store and the KEK behind: attach it to the new instance as a second disk and copy them
+   over (section 5), instead of restoring the last daily backup. A retained volume nobody
+   uses any more holds the KEK and costs about $2 a month: delete it on purpose
+   (`aws ec2 delete-volume`, fresh MFA) once the new coordinator runs.
 
-   ```sh
-   systemctl mask --now amazon-ssm-agent
-   ```
+The relay template's `HardenedInstance=true` masks its agent the same way (the relay holds
+no data worth keeping: it enrolls again).
 
-   and check again that Default Host Management is off for the region (section 2,
-   "Reaching the coordinator afterwards"): until the agent is masked, that setting decides
-   whether a new instance answers. The same goes for the gate host, which has no template
-   here.
+The steps, after reading section 5:
 
-2. **Put the coordinator's data on a volume of its own that outlives the instance.** The
-   root volume is `DeleteOnTermination: true`, and everything since the last daily backup is
-   on it. Add an `AWS::EC2::Volume` (gp3, encrypted, the instance's availability zone,
-   `DeletionPolicy: Retain`) and an `AWS::EC2::VolumeAttachment`, and have `UserData` make a
-   file system on it if it has none and mount it at `/var/lib/hyperspace` by UUID before
-   `hyperspace install` runs. Replacing the instance then moves the volume instead of
-   restoring a backup: detach, attach to the new instance, start. A retained volume that
-   nobody uses any more costs about $1.80 a month until it is deleted by hand.
-   The KEK file stays on the root volume (`/etc/hyperspace/kek`) and is put back from
-   Secrets Manager by the restore role, as in a recovery.
+```sh
+ami=$(aws ssm get-parameter --region REGION --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 \
+  --query Parameter.Value --output text)
+# 1. an update of its own: DisableApiTermination false on Instance (or terminate the old
+#    instance yourself after the new one runs; its disk stays if it was built hardened)
+# 2. a change set with ParameterKey=ImageId,ParameterValue=$ami and
+#    ParameterKey=HardenedInstance,ParameterValue=true: Instance and LaunchTemplate are
+#    replaced, VolumeKey, VolumeKeyAlias and AlertVolumeKey are added; nothing else
+# 3. install the new coordinator as in section 2 and restore as in section 5
+```
 
-3. **Pin the AMI.** `ImageId` is the "latest Amazon Linux" alias, which changes under the
-   stack. Make the parameter's default a parameter of your own that holds one image id
-   (`/hyperspace/ami`, as in "Updating the stack later"), and change that value only when
-   you mean to rebuild. The relay template has the same alias.
-
-Termination protection (`DisableApiTermination`) is already in both templates and stays on
-the new instances.
+Termination protection (`DisableApiTermination`) is in both templates and stays on the new
+instances. Still not in the templates: a data volume of its own for `/var/lib/hyperspace`
+(an `AWS::EC2::Volume` with `DeletionPolicy: Retain` and an attachment), which would let a
+replaced instance take the store over without the root file system; the retained root
+volume above covers the same loss.
 
 ## 7. Shell access to the coordinator
 

@@ -65,7 +65,8 @@
 # (default subspace-release), RELEASE_ROLE_ARN (skips the stack lookup),
 # HYPERSPACE_STACK (default hyperspace), EXTRA_BINARIES, HYPERSPACE_NODE (default
 # coordinator), HYPERSPACE_SSH_USER (default ec2-user); for --instance-connect also
-# HYPERSPACE_INSTANCE and OPERATOR_PROFILE.
+# HYPERSPACE_INSTANCE (default: the stack's InstanceId output) and OPERATOR_PROFILE; for
+# the build, SUBSPACE_RELEASE_GO and SUBSPACE_RELEASE_GO_OWNER (scripts/release.sh).
 set -eu
 cd "$(dirname "$0")/.."
 usage="usage: scripts/publish.sh vX.Y.Z [--no-upload | --manifest-only | --signed] [--instance-connect]"
@@ -90,19 +91,18 @@ case $version in
 esac
 [ "$version_ok" = 1 ] || { echo "publish: '$version' is not a version (vX.Y.Z)" >&2; echo "$usage" >&2; exit 2; }
 region=ap-northeast-2
-instance=${HYPERSPACE_INSTANCE:-i-0123456789abcdef0}
+instance=${HYPERSPACE_INSTANCE:-}
 stack=${HYPERSPACE_STACK:-hyperspace}
 node=${HYPERSPACE_NODE:-coordinator}
 ssh_user=${HYPERSPACE_SSH_USER:-ec2-user}
 out=dist/release/$version
 
-# releasetool writes and checks the manifest that gets signed: it runs in the same
-# emptied Go environment as the build (scripts/release.sh), so that GOFLAGS, `go env -w`
-# settings or a go.work can't swap its sources.
+# releasetool writes and checks the manifest that gets signed: scripts/release.sh runs it
+# with the build's own toolchain, emptied Go environment and fresh cache, so that GOFLAGS,
+# `go env -w` settings, a go.work, a planted cache entry or another `go` on $PATH can't
+# swap its sources.
 releasetool() {
-	env -i PATH="$PATH" HOME="$HOME" ${TMPDIR:+TMPDIR="$TMPDIR"} \
-		GOFLAGS= GOENV=off GOWORK=off GOTOOLCHAIN=local CGO_ENABLED=0 \
-		go run ./scripts/releasetool "$@"
+	scripts/release.sh --releasetool "$@"
 }
 
 # sign_args KEY-ALIAS ALGORITHM MANIFEST: the `aws kms sign` arguments, one per line.
@@ -356,12 +356,17 @@ EOF
 			exit 1
 		}
 	else
+		# No built-in default: the coordinator is the stack's InstanceId output.
+		[ -n "$instance" ] || instance=$(aws cloudformation describe-stacks --region "$region" --stack-name "$stack" \
+			--query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue | [0]" --output text 2>/dev/null || true)
 		# These two end up in a command line that ssh hands to a shell.
-		case $instance in i-*[!0-9a-f]* | i- | [!i]* | i[!-]* | "") echo "publish: HYPERSPACE_INSTANCE '$instance' is not an instance id" >&2; exit 2 ;; esac
+		case $instance in i-*[!0-9a-f]* | i- | [!i]* | i[!-]* | "") echo "publish: no coordinator instance id: set HYPERSPACE_INSTANCE, or check the stack's InstanceId output (got '$instance')" >&2; exit 2 ;; esac
 		case ${OPERATOR_PROFILE:-x} in *[!A-Za-z0-9_.-]*) echo "publish: OPERATOR_PROFILE may hold letters, digits, '_', '.' and '-' only" >&2; exit 2 ;; esac
 	fi
 	;;
 esac
+# The toolchain that builds the release and runs releasetool (scripts/release.sh).
+scripts/release.sh --check-env >/dev/null
 
 if [ "$mode" = --signed ]; then
 	for f in manifest.json manifest.sig.ed25519 manifest.sig.mldsa65; do

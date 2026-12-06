@@ -60,7 +60,9 @@ its own tranche or to higher levels, never to a more trusted one.
 - **Two FIDO2 security keys** (or one key plus a passkey) per admin. Two is the minimum.
 - **A DNS zone** where you can create A records for `CONTROL_HOST` and the relays, and later a
   wildcard for `GATE_DOMAIN`.
-- **A build machine**: Go (the version in `go.mod`), Docker for `scripts/test.sh full`, the AWS
+- **A build machine**: Go (the version in `go.mod`; for releases the go.dev package in
+  `/usr/local/go`, since `scripts/release.sh` refuses a toolchain your own account can change,
+  see [`deploy-aws.md` §0](deploy-aws.md#0-build)), Docker for `scripts/test.sh full`, the AWS
   CLI v2, and optionally `cfn-lint` and `cfn-guard`.
 - **An email address** for alerts, ideally two.
 
@@ -74,9 +76,10 @@ needs its own build:
    `alias/subspace-release-mldsa65`.
 2. `aws kms get-public-key --key-id alias/subspace-release-ed25519 --query PublicKey --output text`
    (and the same for `mldsa65`); put both base64 values into `productionKeys` in
-   `core/release/keys.go`, with the key ids in the comment.
-3. In `scripts/publish.sh`, set `region`, and the defaults of `HYPERSPACE_INSTANCE` and
-   `HYPERSPACE_STACK` (or export them each time).
+   `core/release/keys.go`.
+3. In `scripts/publish.sh`, set `region` and the default of `HYPERSPACE_STACK` (or export
+   it each time). The coordinator's instance id is read from the stack's `InstanceId`
+   output (or `HYPERSPACE_INSTANCE`), never kept in the script.
 4. Build every binary from that tree (step 2 onward uses it).
 
 Without this, the mesh works but `subspace update` refuses every release, and nodes have to be
@@ -106,9 +109,12 @@ Details and the reasons behind each item: [`deploy-aws.md` §1](deploy-aws.md#1-
 4. **Create the stack**:
    ```sh
    cfn-lint deploy/aws/hyperspace.yaml
+   ami=$(aws ssm get-parameter --region REGION --query Parameter.Value --output text \
+     --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64)
    aws cloudformation create-stack --stack-name hyperspace --region REGION \
      --template-body file://deploy/aws/hyperspace.yaml --capabilities CAPABILITY_IAM \
      --parameters ParameterKey=VpcId,ParameterValue=vpc-... ParameterKey=SubnetId,ParameterValue=subnet-... \
+                  ParameterKey=ImageId,ParameterValue="$ami" ParameterKey=HardenedInstance,ParameterValue=true \
                   ParameterKey=OperatorPrincipalArn,ParameterValue=arn:aws:iam::ACCOUNT:user/you \
                   ParameterKey=AlertEmail,ParameterValue=you@example.com \
                   ParameterKey=EipAllocationId,ParameterValue=eipalloc-...
@@ -116,16 +122,18 @@ Details and the reasons behind each item: [`deploy-aws.md` §1](deploy-aws.md#1-
    aws cloudformation describe-stacks --stack-name hyperspace --region REGION --query 'Stacks[0].Outputs'
    ```
    Save the outputs: `InstanceId`, `AlertTopicArn`, `BackupBucketName`, `KekSecretArn`,
-   `OperatorRoleArn`, `RestoreRoleArn`, `ReleaseRoleArn`, `OperatorIamGuardArn`.
+   `OperatorRoleArn`, `RestoreRoleArn`, `ReleaseRoleArn`, `OperatorIamGuardArn`,
+   `OperatorInstanceGuardArn`. Run it as `OperatorPrincipalArn`, freshly signed in: only that
+   identity may use the root volume's key (`HardenedInstance=true`).
 5. **Confirm the alert subscription from the CLI**, with `--authenticate-on-unsubscribe true`,
    not by clicking the link in the email ([why](deploy-aws.md#1-stack)). Add a second
    subscription the same way.
-6. **Attach the IAM guard** (`OperatorIamGuardArn`) to your identity, from a session whose MFA
-   sign-in is less than an hour old (`AccessMfaMaxAge`).
+6. **Attach both guards** (`OperatorIamGuardArn`, `OperatorInstanceGuardArn`) to your
+   identity, from a session whose MFA sign-in is less than an hour old (`AccessMfaMaxAge`).
 7. **Deploy the IAM alert stack in `us-east-1`** (`deploy/aws/iam-alerts.yaml`) and confirm its
    subscription the same way. IAM events only reach EventBridge there. It sends its own daily
    "IAM alerts alive" message.
-8. **Pin the AMI and turn termination protection on by hand** before any later stack update
+8. **Pass the instance's image id and keep termination protection on** in every later stack update
    ([deploy-aws.md, "Updating the stack later"](deploy-aws.md#updating-the-stack-later)).
 9. **Test the alerts** with the harmless commands listed in deploy-aws.md §1. Each must produce
    an email within minutes. A rule that never fires looks exactly like a quiet day.
@@ -142,7 +150,7 @@ Details: [`deploy-aws.md` §2](deploy-aws.md#2-install-the-coordinator).
 2. Copy `dist/linux_arm64/hyperspace` over, check `sha256sum` against `SHA256SUMS`, then:
    ```sh
    sudo ./hyperspace install                     # binary, hyperspace user, systemd units, backup timer
-   sudo systemctl mask --now amazon-ssm-agent    # no root-without-MFA path through SSM
+   sudo systemctl mask --now amazon-ssm-agent    # no root-without-MFA path through SSM (already masked when hardened)
    ```
 3. **Put the KEK in place** as the restore role (the instance role can't read it, on purpose):
    ```sh
@@ -216,13 +224,14 @@ Details: [`relay.md`](relay.md).
    aws cloudformation create-stack --stack-name relay-aws --region REGION \
      --template-body file://deploy/aws/relay.yaml --capabilities CAPABILITY_IAM \
      --parameters ParameterKey=VpcId,ParameterValue=vpc-... ParameterKey=SubnetId,ParameterValue=subnet-... \
+                  ParameterKey=ImageId,ParameterValue="$ami" ParameterKey=HardenedInstance,ParameterValue=true \
                   ParameterKey=EipAllocationId,ParameterValue=eipalloc-... \
                   ParameterKey=EndpointSecurityGroupId,ParameterValue=sg-...   `# the coordinator stack's EndpointSecurityGroup` \
                   ParameterKey=AlarmTopicArn,ParameterValue=<AlertTopicArn>
    ```
 3. Connect through the same Instance Connect Endpoint, copy `dist/linux_arm64/relay`, check its hash, then:
    ```sh
-   sudo systemctl mask --now amazon-ssm-agent
+   sudo systemctl mask --now amazon-ssm-agent                  # already masked when hardened
    sudo ./relay install                                        # binary, systemd unit, /etc/relay/relay.env (user relay comes from the stack's user data)
    sudo -u relay relay enroll --server https://CONTROL_HOST --name aws --state /var/lib/relay
    ```
@@ -239,7 +248,8 @@ Details: [`relay.md`](relay.md).
    the main lever on cost ([`cost-aws.md`](cost-aws.md)).
 
 **Anywhere else with a public IP** (a second relay on another provider is good redundancy):
-see the header of `deploy/relay-container/Dockerfile` — build, `enroll`, then run with
+see the header of `deploy/relay-container/Dockerfile` — build (with `--build-arg RELAY_UID=`, a
+uid no account on the host has), `enroll`, then run with
 `--network host`, and register it with `hyperspace relay set <name> --priority 10 ...`.
 
 ## Step 6. Enroll nodes

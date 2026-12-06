@@ -1,11 +1,21 @@
-# subspace relay in a container (docs/relay.md), e.g. the Cafe24 box.
+# subspace relay in a container (docs/relay.md), e.g. on a rented Linux host.
 #
 # Build (from a release: dist/linux_<arch>/relay, static, CGO_ENABLED=0):
-#   cp dist/linux_amd64/relay deploy/relay-container/ && docker build -t subspace-relay deploy/relay-container
+#   cp dist/linux_amd64/relay deploy/relay-container/
+#   docker build --build-arg RELAY_UID=64990 -t subspace-relay deploy/relay-container
+#
+# RELAY_UID has no default: the relay runs as that uid on the host too (no user namespace),
+# and a host process with the same uid can read the relay's identity key through
+# /proc/<pid>/root. Pick one that no host account has and no package will allocate
+# (64990 is above every distribution's system and user ranges; check with getent passwd).
+# An image built before this had uid 990: to change it, stop the relay and give the state
+# volume to the new uid first:
+#   docker run --rm -u 0 -v relay-state:/var/lib/relay --entrypoint chown subspace-relay \
+#       -R 64990:64990 /var/lib/relay
 #
 # Enroll once (prints the approval link and code), then serve:
 #   docker run --rm -it -v relay-state:/var/lib/relay subspace-relay \
-#       enroll --server https://CONTROL_HOST --name cafe24
+#       enroll --server https://CONTROL_HOST --name NAME
 #   docker run -d --name relay --restart unless-stopped --network host \
 #       -v relay-state:/var/lib/relay -e RELAY_DAILY_CAP=1GB subspace-relay
 #   docker exec relay relay status
@@ -24,12 +34,13 @@
 # Likewise -e RELAY_REFUSE_ANY_RELAY_TICKETS=true: the relay then refuses the
 # ticket bundle that names no relay, which only clients before v0.5.8 use.
 FROM debian:13-slim
-# The relay runs with --network host, so pick a uid no host account uses (990 is `nginx` on some
-# el8 hosts): docker build --build-arg RELAY_UID=64990 ...
-ARG RELAY_UID=990
-RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null \
+# The uid is required (see the top): 990, the old default, is `nginx` on some el8 hosts.
+ARG RELAY_UID
+RUN case "${RELAY_UID}" in "" | 0 | *[!0-9]*) echo "build with --build-arg RELAY_UID=<a uid no host account uses, e.g. 64990>" >&2; exit 1 ;; esac \
+      && apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null \
       && rm -rf /var/lib/apt/lists/* \
-      && useradd --system --uid ${RELAY_UID} --home-dir /var/lib/relay --shell /usr/sbin/nologin relay \
+      && groupadd --system --gid ${RELAY_UID} relay \
+      && useradd --system --uid ${RELAY_UID} --gid relay --home-dir /var/lib/relay --shell /usr/sbin/nologin relay \
       && install -d -o relay -g relay -m 0700 /var/lib/relay
 COPY relay /usr/local/bin/relay
 USER relay

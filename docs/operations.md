@@ -171,7 +171,8 @@ required order (coordinator before relays before nodes, or the reverse).
    shared network, Docker) stops its built-in sshd after the update, as Linux nodes without
    their guard already did: `subspace status` shows `not started: ...`. Turn forwarding off,
    or accept it on that node with `sudo subspace ssh server unguarded`. Do this before
-   updating a Mac you reach only over mesh SSH.
+   updating a Mac you reach only over mesh SSH: the update ends its own mesh session as
+   always, and afterwards the managed sshd doesn't start again to let you back in.
 6. The round-8 release also changes the Linux systemd unit (an `ExecStopPost` that removes
    what a killed daemon left: the kernel interface, its nftables table, the DNS settings).
    `subspace update` refreshes the unit and restarts the service instead of re-executing the

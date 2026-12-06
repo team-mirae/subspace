@@ -4,12 +4,16 @@
 
 package datapath
 
-import "strings"
+import (
+	"net/netip"
+	"strings"
+)
 
 // RemoveLeftovers removes what a datapath whose process ended without
 // closing it left on this host: the utun goes with the process, but the pf
-// anchor and the process's reference on pf being enabled stay.
-func RemoveLeftovers(bool) ([]string, error) {
+// anchor and the process's reference on pf being enabled stay. There are
+// no backstop routes on macOS.
+func RemoveLeftovers([]netip.Prefix) ([]string, error) {
 	var done []string
 	releaseStalePFToken()
 	out, err := query(pfctl, "-a", pfAnchor, "-s", "rules")

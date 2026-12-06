@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -44,13 +45,13 @@ func cmdServiceStopped(args []string) error {
 		fmt.Println("a daemon answers on " + daemon.DefaultSocket + "; leaving its tunnel alone")
 		return nil
 	}
-	return removeLeftovers(false)
+	return removeLeftovers(nil)
 }
 
-// removeLeftovers removes the datapath's leftovers (with backstops, the
-// unreachable routes too: datapath.RemoveLeftovers) and puts the system's
-// DNS back.
-func removeLeftovers(backstops bool) error {
+// removeLeftovers removes the datapath's leftovers (with the mesh ranges
+// given as backstops, the unreachable routes beneath them too:
+// datapath.RemoveLeftovers) and puts the system's DNS back.
+func removeLeftovers(backstops []netip.Prefix) error {
 	done, err := datapath.RemoveLeftovers(backstops)
 	if len(done) > 0 {
 		fmt.Println("removed what the daemon left: " + strings.Join(done, ", "))

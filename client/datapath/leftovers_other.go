@@ -4,6 +4,8 @@
 
 package datapath
 
+import "net/netip"
+
 // RemoveLeftovers has nothing to do here: the userspace datapath's utun
 // device goes with its process, and there are no backstop routes.
-func RemoveLeftovers(bool) ([]string, error) { return nil, nil }
+func RemoveLeftovers([]netip.Prefix) ([]string, error) { return nil, nil }

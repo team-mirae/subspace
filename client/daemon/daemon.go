@@ -786,6 +786,27 @@ func meshRanges(in []netip.Prefix) []netip.Prefix {
 	return out
 }
 
+// SavedMeshRanges are the mesh ranges of the network map saved in the
+// state in dir, as the daemon routes them (meshRanges): the ranges a
+// daemon that ran from that state put unreachable routes beneath. None
+// when the node is not enrolled, has no map, or the map is not signed by
+// the coordinator the node pinned. Uninstall removes those routes only,
+// with the daemon gone.
+func SavedMeshRanges(dir string) []netip.Prefix {
+	if _, err := os.Stat(filepath.Join(dir, "state.json")); err != nil {
+		return nil
+	}
+	st, err := state.Load(dir)
+	if err != nil || !st.Enrolled || st.NetMap == nil {
+		return nil
+	}
+	m, err := st.NetMap.Verify(st.CoordinatorKey)
+	if err != nil {
+		return nil
+	}
+	return meshRanges(m.MeshRanges)
+}
+
 // usableEndpoints keeps the candidates of a peer this node can send
 // WireGuard packets to (finding #30: one with a zone made the kernel refuse
 // the whole peer update). Addresses inside the mesh are no underlay

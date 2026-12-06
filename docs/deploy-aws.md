@@ -22,13 +22,19 @@ The build runs in an emptied environment with `GOFLAGS` empty, `GOENV=off` (sett
 with `go env -w` don't apply), `GOWORK=off`, `GOTOOLCHAIN=local` and `GOPROXY=off`, with a
 new, empty build cache that is removed afterwards (never the one under your home
 directory), and checks `go env` before it starts, so nothing but the checked-out tree goes
-into the binaries. `scripts/publish.sh` also runs `releasetool` that way, and refuses a
-`go.work` and uncommitted changes to `go.mod` or `go.sum`.
+into the binaries. Every other tool it runs (`mktemp`, `rm`, `find`, `shasum`, `git`...)
+comes from `/usr/bin:/bin:/usr/sbin:/sbin`, never from your `$PATH`, whose first directories
+(`~/.local/bin`, Homebrew's) a process running as you can write: a planted `mktemp` could
+hand the build a cache filled in advance. `scripts/publish.sh` also runs `releasetool` that
+way, refuses a `go.work` and uncommitted changes to `go.mod` or `go.sum`, and uses the same
+system directories for its own tools; only the AWS CLI, `ykman` and `subspace` are looked up
+on your `$PATH`, once, and called by the path found.
 
 The Go toolchain is never the first `go` on `$PATH`: it is `/usr/local/go/bin/go` (where the
 go.dev installer puts it), or the `GOROOT/bin/go` named in `SUBSPACE_RELEASE_GO`, and the
 build refuses it unless every file of it and every directory above it belongs to root and
-nobody else may write there. Homebrew's Go belongs to your own account, so a process running
+nobody else may write there (a sticky directory such as `/tmp` may be writable by everyone,
+but must still belong to root). Homebrew's Go belongs to your own account, so a process running
 as you could change it; install the go.dev package for releases. To build with a toolchain
 of your own anyway, say so: `SUBSPACE_RELEASE_GO=$(go env GOROOT)/bin/go
 SUBSPACE_RELEASE_GO_OWNER=self scripts/release.sh ...` (it warns). Rebuilding on a second

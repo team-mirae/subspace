@@ -57,9 +57,10 @@ func hasAction(stmt, action string) bool {
 		strings.Contains(stmt, "Action: "+action+"\n")
 }
 
-// Every way to root on an instance or to its disk is refused to a session
-// without fresh MFA, by both statements of the pair, and so are the KEK's
-// copies in any region, the alert alarms and queues and the volume key.
+// Every way to root on an instance or to its disk, or to take a copy of the
+// disk out of the account, is refused to a session without fresh MFA, by both
+// statements of the pair, and so are the KEK's copies in any region, the alert
+// alarms and queues and the volume key.
 func TestOperatorInstanceGuard(t *testing.T) {
 	tmpl := readFile(t, "../../deploy/aws/hyperspace.yaml")
 	st := statements(t, resource(t, tmpl, "OperatorInstanceGuard"))
@@ -67,6 +68,12 @@ func TestOperatorInstanceGuard(t *testing.T) {
 		"NoInstanceOrDiskAccess": {
 			"ec2:CreateSnapshot", "ec2:CreateSnapshots", "ec2:CopySnapshot", "ec2:CreateImage",
 			"ec2:CreateVolume", "ec2:AttachVolume", "ec2:DetachVolume", "ec2:CreateReplaceRootVolumeTask",
+			// volume clones, which may re-encrypt under a key another account can use, and
+			// the shares and keys that take a copy out of the account
+			"ec2:CopyVolumes", "ram:CreateResourceShare", "ram:AssociateResourceShare*",
+			"ram:UpdateResourceShare", "ram:ReplacePermissionAssociations", "kms:CreateKey",
+			"ec2:CopyImage", "ec2:ModifyImageAttribute", "ec2:ExportImage",
+			"ec2:AssociateAddress", "ec2:DisassociateAddress",
 			"ec2:ModifyInstanceAttribute", "ec2:ModifyInstanceMetadataOptions",
 			"ec2:AssociateIamInstanceProfile", "ec2:ReplaceIamInstanceProfileAssociation",
 			"ec2:StopInstances", "ec2:StartInstances", "ec2:EnableSerialConsoleAccess", "ebs:*",
@@ -115,6 +122,101 @@ func TestOperatorInstanceGuard(t *testing.T) {
 	}
 	if !strings.Contains(tmpl, "  OperatorInstanceGuardArn:\n") {
 		t.Error("no OperatorInstanceGuardArn output")
+	}
+}
+
+// policyBlock returns the PolicyDocument of a managed policy resource.
+func policyBlock(t *testing.T, tmpl, name string) string {
+	t.Helper()
+	res := resource(t, tmpl, name)
+	i := strings.Index(res, "      PolicyDocument:\n")
+	if i < 0 {
+		t.Fatalf("%s has no PolicyDocument", name)
+	}
+	lines := strings.Split(res[i:], "\n")
+	for len(lines) > 0 && (lines[len(lines)-1] == "" || strings.HasPrefix(lines[len(lines)-1], "  #")) {
+		lines = lines[:len(lines)-1] // the blank lines and comments before the next resource
+	}
+	return strings.Join(lines, "\n")
+}
+
+// policySize over-estimates the size IAM counts for a policy document (JSON
+// without whitespace) from its YAML: every line gains quotes and a separator,
+// a resource reference becomes a long ARN, and a ${} a long account or region.
+func policySize(block string) int {
+	refs := regexp.MustCompile(`!(GetAtt|Ref)[A-Za-z0-9.:]+`)
+	subs := regexp.MustCompile(`\$\{[^}]*\}`)
+	ws := regexp.MustCompile(`\s`)
+	n := 0
+	for _, l := range strings.Split(block, "\n")[1:] {
+		l = ws.ReplaceAllString(l, "")
+		if l == "" || strings.HasPrefix(l, "#") {
+			continue
+		}
+		l = strings.NewReplacer("!RefAccessMfaMaxAge", "12345", "!RefAWS::NoValue", "").Replace(l)
+		l = refs.ReplaceAllString(l, strings.Repeat("x", 90))
+		l = subs.ReplaceAllString(l, strings.Repeat("x", 20))
+		n += len(l) + 3
+	}
+	return n
+}
+
+// Both guards stay under the 6144 characters IAM allows a managed policy, by
+// an estimate that errs high; split one into a third policy before this fails.
+func TestGuardPolicySize(t *testing.T) {
+	tmpl := readFile(t, "../../deploy/aws/hyperspace.yaml")
+	for _, name := range []string{"OperatorIamGuard", "OperatorInstanceGuard"} {
+		if n := policySize(policyBlock(t, tmpl, name)); n > 6144 {
+			t.Errorf("%s: about %d characters, over the 6144 of a managed policy", name, n)
+		}
+	}
+}
+
+// The stand-alone guard stack is the hyperspace stack's OperatorInstanceGuard,
+// statement for statement, but for the root volume key it has no use for.
+func TestInstanceGuardStack(t *testing.T) {
+	main := policyBlock(t, readFile(t, "../../deploy/aws/hyperspace.yaml"), "OperatorInstanceGuard")
+	var kept []string
+	for _, l := range strings.Split(main, "\n") {
+		if !strings.Contains(l, "VolumeKey") {
+			kept = append(kept, l)
+		}
+	}
+	alone := readFile(t, "../../deploy/aws/instance-guard.yaml")
+	if got := policyBlock(t, alone, "OperatorInstanceGuard"); got != strings.Join(kept, "\n") {
+		t.Errorf("deploy/aws/instance-guard.yaml's policy differs from hyperspace.yaml's OperatorInstanceGuard:\n%s", got)
+	}
+	if strings.Count(alone, "AWS::IAM::ManagedPolicy") != 1 || strings.Contains(alone, "AWS::EC2::") {
+		t.Error("the stand-alone guard stack must hold the policy and nothing else")
+	}
+	if !strings.Contains(alone, "  OperatorInstanceGuardArn:\n") {
+		t.Error("no OperatorInstanceGuardArn output")
+	}
+}
+
+// Volume clones and image copies are reported with the other disk copies, and
+// a resource share or a new KMS key by a rule of its own.
+func TestDiskCopyAlerts(t *testing.T) {
+	tmpl := readFile(t, "../../deploy/aws/hyperspace.yaml")
+	tamper := resource(t, tmpl, "AlertInstanceTamper")
+	for _, e := range []string{"CopyVolumes", "CreateSnapshot", "CopySnapshot", "CopyImage", "ModifyImageAttribute",
+		"ExportImage", "AssociateAddress", "DisassociateAddress"} {
+		if !strings.Contains(tamper, "            - "+e+"\n") {
+			t.Errorf("AlertInstanceTamper doesn't report %s", e)
+		}
+	}
+	share := resource(t, tmpl, "AlertDiskShare")
+	for _, want := range []string{"source: [aws.ram, aws.kms]", "eventSource: [ram.amazonaws.com, kms.amazonaws.com]",
+		"State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS", "DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }"} {
+		if !strings.Contains(share, want) {
+			t.Errorf("AlertDiskShare: no %q", want)
+		}
+	}
+	for _, e := range []string{"CreateResourceShare", "AssociateResourceShare", "AssociateResourceSharePermission",
+		"UpdateResourceShare", "ReplacePermissionAssociations", "CreateKey"} {
+		if !strings.Contains(share, "            - "+e+"\n") {
+			t.Errorf("AlertDiskShare doesn't report %s", e)
+		}
 	}
 }
 
@@ -169,6 +271,23 @@ func TestInstanceTemplates(t *testing.T) {
 		if !strings.Contains(hardened, "systemctl mask amazon-ssm-agent") || strings.Contains(legacy, "amazon-ssm-agent") {
 			t.Errorf("%s: only the hardened user data masks the agent", f)
 		}
+		// The mask is a cloud-config bootcmd, which runs before sysinit.target and so
+		// before the agent starts, not a user-data script, which runs in cloud-final.
+		const in = "                "
+		boot := in + "bootcmd:\n" + in + "  - systemctl mask amazon-ssm-agent\n" +
+			in + "  - systemctl stop --no-block amazon-ssm-agent || true\n" + in + "runcmd:\n"
+		if !strings.HasPrefix(hardened, in+"#cloud-config\n") || !strings.Contains(hardened, boot) {
+			t.Errorf("%s: the hardened user data doesn't mask the agent in bootcmd:\n%s", f, hardened)
+		}
+		for _, l := range strings.Split(strings.TrimRight(hardened, "\n"), "\n")[1:] {
+			if !strings.HasPrefix(l, in+"#") && !strings.HasPrefix(l, in+"bootcmd:") &&
+				!strings.HasPrefix(l, in+"runcmd:") && !strings.HasPrefix(l, in+"  - ") && !strings.HasPrefix(l, in+"  #") {
+				t.Errorf("%s: hardened user data line is not a comment, a section or a command: %q", f, l)
+			}
+			if c, ok := strings.CutPrefix(l, in+"  - "); ok && (strings.Contains(c, ": ") || strings.Contains(c, " #")) {
+				t.Errorf("%s: %q would not be a plain YAML string in the cloud-config", f, c)
+			}
+		}
 	}
 	lt := resource(t, readFile(t, "../../deploy/aws/hyperspace.yaml"), "LaunchTemplate")
 	if !strings.Contains(lt, "KmsKeyId: !GetAtt VolumeKey.Arn, DeleteOnTermination: false }") ||
@@ -198,7 +317,7 @@ func TestNoRealAwsIds(t *testing.T) {
 	ids := regexp.MustCompile(`\bi-[0-9a-f]{8,17}\b|\b[0-9]{12}\b|\beipalloc-[0-9a-f]{8,}\b|\bkey/[0-9a-f-]{36}\b`)
 	allowed := map[string]bool{"i-00000000000000000": true, "111122223333": true, "123456789012": true, "000000000000": true}
 	for _, f := range []string{"../publish.sh", "../release-mfa.sh", "../release.sh", "../../deploy/aws/hyperspace.yaml",
-		"../../deploy/aws/relay.yaml", "../../deploy/aws/iam-alerts.yaml", "../../deploy/relay-container/Dockerfile",
+		"../../deploy/aws/relay.yaml", "../../deploy/aws/iam-alerts.yaml", "../../deploy/aws/instance-guard.yaml", "../../deploy/relay-container/Dockerfile",
 		"../../core/release/keys.go"} {
 		for _, m := range ids.FindAllString(readFile(t, f), -1) {
 			if !allowed[m] {

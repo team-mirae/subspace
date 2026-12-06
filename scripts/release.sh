@@ -25,10 +25,18 @@
 #     writable by nobody else. Homebrew's Go belongs to the user and is refused: install
 #     the go.dev package, or name another root-owned toolchain. SUBSPACE_RELEASE_GO_OWNER=self
 #     accepts a toolchain the user owns, with a warning; then the build is only as safe as
-#     that account.
+#     that account;
+#   - every other tool (mktemp, rm, find, shasum, git...) comes from the system's own
+#     directories, never from $PATH: a mktemp or rm planted in a directory the account can
+#     write (~/.local/bin, Homebrew's) could hand the build a cache prepared in advance, or a
+#     find could fake the ownership check.
 set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+# The variables the emptied environment holds; anything else means it isn't one.
+clean_env='SUBSPACE_RELEASE_ENV PATH HOME TMPDIR SUBSPACE_RELEASE_GO SUBSPACE_RELEASE_GO_OWNER GOFLAGS GOENV GOWORK GOTOOLCHAIN GOPROXY CGO_ENABLED PWD OLDPWD SHLVL _'
 if [ "${SUBSPACE_RELEASE_ENV:-}" != clean ]; then
-	exec env -i SUBSPACE_RELEASE_ENV=clean PATH="$PATH" HOME="$HOME" ${TMPDIR:+TMPDIR="$TMPDIR"} \
+	exec /usr/bin/env -i SUBSPACE_RELEASE_ENV=clean PATH="$PATH" HOME="$HOME" ${TMPDIR:+TMPDIR="$TMPDIR"} \
 		SUBSPACE_RELEASE_GO="${SUBSPACE_RELEASE_GO:-/usr/local/go/bin/go}" \
 		SUBSPACE_RELEASE_GO_OWNER="${SUBSPACE_RELEASE_GO_OWNER:-root}" \
 		GOFLAGS= GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 \
@@ -36,6 +44,10 @@ if [ "${SUBSPACE_RELEASE_ENV:-}" != clean ]; then
 fi
 cd "$(dirname "$0")/.."
 die() { echo "release: $*" >&2; exit 1; }
+# SUBSPACE_RELEASE_ENV=clean set from outside would skip emptying the environment.
+for v in $(env | sed -n 's/=.*//p'); do
+	case " $clean_env " in *" $v "*) ;; *) die "$v is set: run scripts/release.sh without SUBSPACE_RELEASE_ENV" ;; esac
+done
 
 # The toolchain: an absolute path to a go binary inside its own GOROOT.
 GO=$SUBSPACE_RELEASE_GO
@@ -49,12 +61,14 @@ goroot=$(cd "$(dirname "$GO")/.." && pwd -P)
 case $SUBSPACE_RELEASE_GO_OWNER in
 root)
 	# Every file of the toolchain (symlinks only by their owner), then every directory
-	# above it: owned by root, and writable by no group and no one else.
+	# above it: owned by root, and writable by no group and no one else. A sticky
+	# directory (/tmp) may be writable by others, but it must still belong to root: its
+	# owner could move the toolchain away and put another in its place.
 	bad=$(find "$goroot" \( ! -user 0 -o \( ! -type l \( -perm -020 -o -perm -002 \) \) \) -print 2>&1 | head -n 1)
 	d=$goroot
 	while [ -z "$bad" ] && [ "$d" != / ]; do
 		d=$(dirname "$d")
-		bad=$(find "$d" -maxdepth 0 \( ! -user 0 -o -perm -020 -o -perm -002 \) ! -perm -1000 -print 2>&1)
+		bad=$(find "$d" -maxdepth 0 \( ! -user 0 -o \( \( -perm -020 -o -perm -002 \) ! -perm -1000 \) \) -print 2>&1)
 	done
 	[ -z "$bad" ] || die "the Go toolchain at $goroot can be changed by someone other than root ($bad);
 release: install Go from go.dev, set SUBSPACE_RELEASE_GO to a root-owned toolchain, or set
@@ -66,9 +80,13 @@ self)
 *) die "SUBSPACE_RELEASE_GO_OWNER is root or self, not '$SUBSPACE_RELEASE_GO_OWNER'" ;;
 esac
 
-# A fresh, private cache (and module cache: there are no dependencies to fetch).
+# A fresh, private cache (and module cache: there are no dependencies to fetch). It is
+# checked, not assumed: a new, empty directory of this user's that only this user may use.
 cache=$(mktemp -d "${TMPDIR:-/tmp}/subspace-release.XXXXXXXX")
 trap 'chmod -R u+w "$cache" 2>/dev/null; rm -rf "$cache"' EXIT
+[ -d "$cache" ] && [ ! -L "$cache" ] && [ -z "$(ls -A "$cache")" ] &&
+	[ -n "$(find "$cache" -maxdepth 0 -user "$(id -u)" ! -perm -010 ! -perm -001 ! -perm -020 ! -perm -002 -print)" ] ||
+	die "mktemp gave '$cache', which is not a new private directory"
 GOCACHE=$cache/build GOMODCACHE=$cache/mod GOPATH=$cache/gopath
 export GOCACHE GOMODCACHE GOPATH
 
@@ -87,7 +105,7 @@ for v in GOFLAGS GOENV GOWORK GOTOOLCHAIN GOPROXY CGO_ENABLED GOCACHE GOROOT; do
 done
 case ${1:-} in
 --check-env)
-	echo "release: build environment is clean ($("$GO" version), GOROOT $goroot, fresh GOCACHE)"
+	echo "release: build environment is clean ($("$GO" version), GOROOT $goroot, fresh GOCACHE, tools from $PATH)"
 	exit 0
 	;;
 --releasetool)

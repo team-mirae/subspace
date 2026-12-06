@@ -384,9 +384,9 @@ Resources:
   # other principal of the account can open a snapshot of the volume, and nobody can read
   # one with the EBS direct APIs (they are not EC2). The account keeps administration
   # (never use) so the key can't be locked out; a key policy change is alerted
-  # (AlertVolumeKey) and refused to a session without fresh MFA (OperatorIamGuard). A
-  # snapshot by OperatorPrincipalArn itself is refused by OperatorInstanceGuard unless its
-  # MFA is fresh. Only with HardenedInstance=true, and used only by an instance built with it.
+  # (AlertVolumeKey) and refused to a session without fresh MFA (OperatorInstanceGuard). A
+  # snapshot or clone by OperatorPrincipalArn itself is refused by OperatorInstanceGuard
+  # unless its MFA is fresh. Only with HardenedInstance=true, and used only by an instance built with it.
   VolumeKey:
     Type: AWS::KMS::Key
     Condition: Hardened
@@ -535,7 +535,8 @@ Resources:
         # neither does Instance. With true, a new coordinator gets a root volume on VolumeKey
         # that outlives its instance (a terminated coordinator leaves its disk, KEK and store
         # behind, to be restored from or deleted on purpose), and its Systems Manager agent
-        # is masked before it ever registers (spec 3d: no root path without a key touch).
+        # is masked early in the first boot, before the network is up and so before the
+        # agent can start (spec 3d: no root path without a key touch).
         BlockDeviceMappings:
           - DeviceName: /dev/xvda
             Ebs: !If
@@ -547,15 +548,24 @@ Resources:
             Fn::If:
               - Hardened
               - |
-                #!/bin/sh
-                # Systems Manager runs commands as root: masked first, before it registers.
-                systemctl disable --now amazon-ssm-agent >/dev/null 2>&1 || true
-                systemctl mask amazon-ssm-agent >/dev/null 2>&1 || true
-                # Core dumps off (spec 3d); everything else is done by the operator (docs/deploy-aws.md).
-                echo '* hard core 0' > /etc/security/limits.d/90-nocore.conf
-                echo 'kernel.core_pattern=|/bin/false' > /etc/sysctl.d/90-nocore.conf
-                sysctl --system >/dev/null
-                dnf install -y -q ec2-instance-connect >/dev/null 2>&1 || true
+                #cloud-config
+                # Systems Manager runs commands as root (spec 3d). bootcmd runs in cloud-init's
+                # network stage, which systemd orders before sysinit.target and
+                # network-online.target; the agent, an ordinary service, starts after both, so
+                # it is masked (and its queued start cancelled) before it can register. bootcmd
+                # runs at every boot, so it stays masked; runcmd (cloud-final) checks once more.
+                bootcmd:
+                  - systemctl mask amazon-ssm-agent
+                  - systemctl stop --no-block amazon-ssm-agent || true
+                runcmd:
+                  - set -eu
+                  - systemctl disable --now amazon-ssm-agent >/dev/null 2>&1 || true
+                  - systemctl mask amazon-ssm-agent
+                  # Core dumps off (spec 3d); everything else is done by the operator (docs/deploy-aws.md).
+                  - echo '* hard core 0' > /etc/security/limits.d/90-nocore.conf
+                  - echo 'kernel.core_pattern=|/bin/false' > /etc/sysctl.d/90-nocore.conf
+                  - sysctl --system >/dev/null
+                  - dnf install -y -q ec2-instance-connect >/dev/null 2>&1 || true
               - |
                 #!/bin/sh
                 # Core dumps off (spec 3d); everything else is done by the operator (docs/deploy-aws.md).
@@ -948,27 +958,35 @@ Resources:
           StartSession) to a session without fresh MFA, but they are not the only ways to root
           on an instance or to its disk, which holds the KEK and every sealed CA key. This
           policy refuses the others to the same sessions: copying or moving a disk (snapshot,
-          image, volume, export, replace-root, the EBS direct APIs), changing what an instance
-          boots with (user data, metadata options, instance profile, stop and start, the
-          serial console), running a command through Systems Manager by another door
-          (associations, automations, change requests, maintenance windows, service
-          settings), and passing a role to a service. Also: anything that would make or
+          image, volume, volume clone, export, replace-root, the EBS direct APIs) and taking
+          a copy out of the account (a Resource Access Manager share, which can hand a volume
+          to another account to clone; a new KMS key, whose policy may let another account
+          use it), changing what an instance boots with (user data, metadata options,
+          instance profile, stop and start, the serial console), moving an Elastic IP
+          (whoever holds control_host's address can get a public certificate for it),
+          running a command through Systems Manager by another door (associations,
+          automations, change requests, maintenance windows, service settings), and passing
+          a role to a service. Also: anything that would make or
           change a copy of the KEK secret in any region (a replica is outside the KEK's
           resource policy and the alerts), changes to the alert alarms and dead-letter
           queues of both alert stacks (they are the path that reports the rest), and the
-          policy, state and deletion of the root volume key. EC2, EBS and Systems Manager
-          actions are refused on every resource in every region, not only on these
-          instances: a disk or an instance has no name the policy could use before it
-          exists, and the relay and the gate host are root on mesh nodes too.
+          policy, state and deletion of the root volume key. EC2, EBS, Resource Access
+          Manager, Systems Manager and key-creation actions are refused on every resource in
+          every region, not only on these instances: a disk, a share or a key has no name
+          the policy could use before it exists, and the relay and the gate host are root
+          on mesh nodes too.
         must:
           - Stay attached to OperatorPrincipalArn (the OperatorInstanceGuardArn output), next
             to OperatorIamGuard; the same rules as there (deny only, statements in pairs,
-            never on the three roles, at most 6144 characters without whitespace).
+            never on the three roles, at most 6144 characters without whitespace; about 4700
+            now, TestGuardPolicySize).
+          - deploy/aws/instance-guard.yaml holds the same policy for a stack that can't take
+            this one yet (TestInstanceGuardStack); change both.
     # A new policy: creating it changes nothing until it is attached (docs/deploy-aws.md,
     # section 1). From then on the calls below need an MFA sign-in no older than
     # AccessMfaMaxAge, stack updates that make them included.
     Properties:
-      Description: hyperspace - no disk copies, instance boot changes, indirect Systems Manager runs, role passing, KEK replicas or alert alarm and queue changes without recent MFA (attach to the operator's everyday identity)
+      Description: hyperspace - no disk copies or shares, new KMS keys, instance boot changes, Elastic IP moves, indirect Systems Manager runs, role passing, KEK replicas or alert alarm and queue changes without recent MFA (attach to the operator's everyday identity)
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -980,10 +998,14 @@ Resources:
               - ec2:CopySnapshot
               - ec2:ModifySnapshotAttribute
               - ec2:CreateImage
+              - ec2:CopyImage
+              - ec2:ModifyImageAttribute
+              - ec2:ExportImage
               - ec2:CreateStoreImageTask
               - ec2:CreateInstanceExportTask
               - ec2:CreateReplaceRootVolumeTask
               - ec2:CreateVolume
+              - ec2:CopyVolumes
               - ec2:AttachVolume
               - ec2:DetachVolume
               - ec2:DeleteVolume
@@ -994,7 +1016,14 @@ Resources:
               - ec2:StopInstances
               - ec2:StartInstances
               - ec2:EnableSerialConsoleAccess
+              - ec2:AssociateAddress
+              - ec2:DisassociateAddress
               - ebs:*
+              - ram:CreateResourceShare
+              - ram:AssociateResourceShare*
+              - ram:UpdateResourceShare
+              - ram:ReplacePermissionAssociations
+              - kms:CreateKey
               - ssm:CreateAssociation
               - ssm:CreateAssociationBatch
               - ssm:UpdateAssociation
@@ -1018,10 +1047,14 @@ Resources:
               - ec2:CopySnapshot
               - ec2:ModifySnapshotAttribute
               - ec2:CreateImage
+              - ec2:CopyImage
+              - ec2:ModifyImageAttribute
+              - ec2:ExportImage
               - ec2:CreateStoreImageTask
               - ec2:CreateInstanceExportTask
               - ec2:CreateReplaceRootVolumeTask
               - ec2:CreateVolume
+              - ec2:CopyVolumes
               - ec2:AttachVolume
               - ec2:DetachVolume
               - ec2:DeleteVolume
@@ -1032,7 +1065,14 @@ Resources:
               - ec2:StopInstances
               - ec2:StartInstances
               - ec2:EnableSerialConsoleAccess
+              - ec2:AssociateAddress
+              - ec2:DisassociateAddress
               - ebs:*
+              - ram:CreateResourceShare
+              - ram:AssociateResourceShare*
+              - ram:UpdateResourceShare
+              - ram:ReplacePermissionAssociations
+              - kms:CreateKey
               - ssm:CreateAssociation
               - ssm:CreateAssociationBatch
               - ssm:UpdateAssociation
@@ -1624,8 +1664,8 @@ Resources:
       com.aws.cloudformation.Context:
         why: >-
           The ways to get the coordinator's disk or a root shell without logging in: copy the
-          volume (snapshot, image, detach, replace the root volume), change user data or the
-          metadata options, swap the instance profile, switch on the serial console. Moving
+          volume (snapshot, image, clone, detach, replace the root volume), copy, export or
+          share an image, change user data or the metadata options, swap the instance profile, switch on the serial console. Moving
           the Elastic IP is here too: whoever holds control_host's address can get a public
           certificate for it. Unfiltered: several of these name a volume, an address or an
           association, not the instance, so the rule covers every instance in this region.
@@ -1635,9 +1675,10 @@ Resources:
           coordinator, relay or gate is an outage someone caused. Starting one is here because a
           changed user data runs at the next boot, and creating or attaching a volume because
           that is how a copied disk is opened. All of these are also refused to a session
-          without fresh MFA once OperatorInstanceGuard is attached.
+          without fresh MFA once OperatorInstanceGuard is attached. Sharing a volume through
+          Resource Access Manager is in AlertDiskShare.
     Properties:
-      Description: hyperspace - an instance was stopped, started or terminated, a disk was copied, created or attached, or an instance's attributes, metadata options, instance profile, serial console or Elastic IP changed (check whether it is the coordinator)
+      Description: hyperspace - an instance was stopped, started or terminated, a disk or image was copied, shared, created or attached, or an instance's attributes, metadata options, instance profile, serial console or Elastic IP changed (check whether it is the coordinator)
       State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
       EventPattern:
         source: [aws.ec2]
@@ -1650,9 +1691,13 @@ Resources:
             - CopySnapshot
             - ModifySnapshotAttribute
             - CreateImage
+            - CopyImage
+            - ModifyImageAttribute
+            - ExportImage
             - CreateStoreImageTask
             - CreateInstanceExportTask
             - CreateVolume
+            - CopyVolumes
             - AttachVolume
             - DetachVolume
             - CreateReplaceRootVolumeTask
@@ -1673,11 +1718,59 @@ Resources:
           DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
           RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
-            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceId, b: $.detail.requestParameters.volumeId, c: $.detail.requestParameters.allocationId, d: $.detail.requestParameters.instancesSet.items }
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceId, b: $.detail.requestParameters.volumeId, c: $.detail.requestParameters.allocationId, d: $.detail.requestParameters.instancesSet.items, e: $.detail.requestParameters.sourceVolumeId, f: $.detail.requestParameters.imageId }
             InputTemplate: |
               "hyperspace alert: an instance was stopped, started or terminated, a disk was copied, created or attached, or an instance's attributes, profile, serial console or address was changed (is it the coordinator?)"
               "What:  <name> (<src>)"
-              "On:    instance <a> <d> volume <b> address <c>"
+              "On:    instance <a> <d> volume <b> <e> image <f> address <c>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  AlertDiskShare:
+    Type: AWS::Events::Rule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          The other half of taking a disk out of the account. A volume (an EBS volume clone,
+          or the coordinator's own) shared through Resource Access Manager can be cloned by
+          the other account, and a volume encrypted under a customer managed key can be
+          shared once that key's policy lets the other account use it; a new key can be made
+          with such a policy from the start. Sharing an AWS-managed-key volume is refused by
+          EC2, and VolumeKey's policy names no other account. Unfiltered: a share names its
+          resources in a list, and a new key has no name yet. Both are refused to a session
+          without fresh MFA once OperatorInstanceGuard is attached. A copy that already left
+          shows up only in the other account.
+    Properties:
+      Description: hyperspace - a Resource Access Manager share was created or changed, or a KMS key was created (a disk copy could leave the account this way)
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.ram, aws.kms]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ram.amazonaws.com, kms.amazonaws.com]
+          eventName:
+            - CreateResourceShare
+            - AssociateResourceShare
+            - AssociateResourceSharePermission
+            - UpdateResourceShare
+            - ReplacePermissionAssociations
+            - CreateKey
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.resourceArns, b: $.detail.requestParameters.principals, c: $.detail.requestParameters.resourceShareArn, d: $.detail.responseElements.keyMetadata.keyId }
+            InputTemplate: |
+              "hyperspace alert: something was shared with another account through Resource Access Manager, or a KMS key was made (could a disk copy leave the account?)"
+              "What:  <name> (<src>)"
+              "On:    resources <a> to <b>, share <c>, key <d>"
               "Who:   <who>"
               "MFA:   <mfa> (empty: no MFA)"
               "Via:   <via> from <ip>"
@@ -2047,7 +2140,7 @@ Outputs:
     Description: Attach to OperatorPrincipalArn (docs/deploy-aws.md, section 1) so that its sessions without recent MFA can't add MFA devices, change IAM, open a shell or switch the alerts off.
     Value: !Ref OperatorIamGuard
   OperatorInstanceGuardArn:
-    Description: Attach to OperatorPrincipalArn next to OperatorIamGuardArn (docs/deploy-aws.md, section 1) so that its sessions without recent MFA can't copy a disk, change what an instance boots with, run commands through Systems Manager associations or automations, pass a role, touch a copy of the KEK, or change the alert alarms and queues.
+    Description: Attach to OperatorPrincipalArn next to OperatorIamGuardArn (docs/deploy-aws.md, section 1) so that its sessions without recent MFA can't copy a disk or share it with another account, make a KMS key, change what an instance boots with, move an Elastic IP, run commands through Systems Manager associations or automations, pass a role, touch a copy of the KEK, or change the alert alarms and queues.
     Value: !Ref OperatorInstanceGuard
   VolumeKeyArn:
     Condition: Hardened

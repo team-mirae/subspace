@@ -68,6 +68,22 @@
 # HYPERSPACE_INSTANCE (default: the stack's InstanceId output) and OPERATOR_PROFILE; for
 # the build, SUBSPACE_RELEASE_GO and SUBSPACE_RELEASE_GO_OWNER (scripts/release.sh).
 set -eu
+# The system's own tools, not whatever a process running as you put first on $PATH: a cp,
+# tar, grep or git there could change what is built, shown, signed or uploaded. The AWS
+# CLI, ykman and subspace live elsewhere (Homebrew, ~/.local/bin, /usr/local/bin): each is
+# looked up once on your $PATH, here, and then called by that path. They are only as safe
+# as the directories they are in; the build itself (scripts/release.sh) uses none of them.
+user_path=$PATH
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+for tool in aws ykman subspace; do
+	found=$(PATH=$user_path; command -v "$tool" 2>/dev/null) || found=""
+	case $found in /*) ;; *) found="" ;; esac
+	eval "${tool}_bin=\$found"
+done
+aws() { "${aws_bin:?publish: no aws CLI on \$PATH}" "$@"; }
+ykman() { "${ykman_bin:?publish: no ykman on \$PATH}" "$@"; }
+subspace() { "${subspace_bin:?publish: no subspace CLI on \$PATH}" "$@"; }
 cd "$(dirname "$0")/.."
 usage="usage: scripts/publish.sh vX.Y.Z [--no-upload | --manifest-only | --signed] [--instance-connect]"
 version=${1:?$usage}
@@ -165,7 +181,7 @@ yk_account=${RELEASE_OATH_ACCOUNT:-subspace-release}
 # find_yubikey: the YubiKey path is usable when the profile names an MFA device and an
 # inserted YubiKey holds the account (listing it needs no touch).
 find_yubikey() {
-	[ "${RELEASE_YUBIKEY:-yes}" != no ] && command -v ykman >/dev/null || return 1
+	[ "${RELEASE_YUBIKEY:-yes}" != no ] && [ -n "$ykman_bin" ] || return 1
 	yk_serial=$(aws configure get mfa_serial --profile "$yk_profile" 2>/dev/null) || return 1
 	case $yk_serial in arn:*:mfa/*) ;; *) return 1 ;; esac
 	for d in $(ykman list --serials 2>/dev/null); do
@@ -265,7 +281,7 @@ sign() { # key-alias algorithm out
 	set -- $(sign_args "$1" "$2" "$out/manifest.json")
 	case $signer in
 	profile) sig=$(aws --profile "$RELEASE_PROFILE" "$@") ;;
-	role) sig=$(AWS_ACCESS_KEY_ID=$k AWS_SECRET_ACCESS_KEY=$s AWS_SESSION_TOKEN=$t aws "$@") ;;
+	role) sig=$(AWS_ACCESS_KEY_ID=$k AWS_SECRET_ACCESS_KEY=$s AWS_SESSION_TOKEN=$t "$aws_bin" "$@") ;;
 	*) sig=$(aws "$@") ;;
 	esac || {
 		echo "publish: signing failed (above). If the key policy refused it, the stack now requires the release role: see the header of this script." >&2
@@ -338,7 +354,9 @@ EOF
 	ssh-keygen -q -t ed25519 -N '' -f "$work/k"
 	aws ${OPERATOR_PROFILE:+--profile "$OPERATOR_PROFILE"} ec2-instance-connect send-ssh-public-key --region "$region" \
 		--instance-id "$instance" --instance-os-user "$ssh_user" --ssh-public-key "file://$work/k.pub" --output text >/dev/null
-	proxy="aws ${OPERATOR_PROFILE:+--profile $OPERATOR_PROFILE} ec2-instance-connect open-tunnel --region $region --instance-id $instance"
+	# ssh runs this through a shell: the CLI by the path found above, quoted.
+	case $aws_bin in *\'*) echo "publish: the aws CLI's path ($aws_bin) holds a quote" >&2; exit 1 ;; esac
+	proxy="'$aws_bin' ${OPERATOR_PROFILE:+--profile $OPERATOR_PROFILE} ec2-instance-connect open-tunnel --region $region --instance-id $instance"
 	ssh -i "$work/k" -o IdentitiesOnly=yes -o UserKnownHostsFile="$work/kh" -o StrictHostKeyChecking=accept-new \
 		-o ProxyCommand="$proxy" "$ssh_user@$instance" "$(remote_script)" <"$work/release.tgz"
 }
@@ -347,7 +365,7 @@ EOF
 case $mode in
 "" | --signed)
 	if [ "$via" = mesh ]; then
-		command -v subspace >/dev/null || {
+		[ -n "$subspace_bin" ] || {
 			cat >&2 <<EOF
 publish: the upload goes over the mesh and needs the subspace CLI on this machine
 publish: (subspace ssh $ssh_user@$node). Without it: --no-upload stops after signing and

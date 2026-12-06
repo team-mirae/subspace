@@ -596,14 +596,32 @@ Resources:
           condition for which MFA device. A user may add MFA devices to itself without MFA,
           so whoever holds that identity's everyday session (an aws login cache, access keys)
           could enrol a TOTP device of their own and assume all three roles. Attached to that
-          identity, this policy refuses MFA-device and IAM changes to any session without
-          MFA, its own detachment included. The stack can't attach it: the identity may be a
-          user or a role, outside this stack (docs/deploy-aws.md, section 1).
+          identity, this policy refuses MFA-device and IAM changes, its own detachment
+          included, to any session without MFA and to any session whose MFA sign-in is older
+          than AccessMfaMaxAge: the roles refuse such a session, so it must not be able to
+          make itself a fresh one (a device of its own, a new trust policy, an access key).
+          The same sessions are refused what would open a shell on an instance (Instance
+          Connect, Systems Manager) or switch the alerts off first to go around them unseen
+          (a rule, the topic, a subscription, the trail; the policies, versioning, lifecycle
+          and replication of the two buckets, the KEK secret and the release keys). The
+          stack can't attach it: the identity may be a user or a role, outside this stack
+          (docs/deploy-aws.md, section 1).
         must:
           - Stay attached to OperatorPrincipalArn (the OperatorIamGuardArn output).
           - Deny only; never add an Allow here.
+          - Every statement comes in two, one for no MFA (BoolIfExists) and one for MFA older
+            than AccessMfaMaxAge (NumericGreaterThanIfExists, which also matches no MFA).
+          - Never attach it to the operator, restore or release role; those are the
+            break-glass path, assumed with fresh MFA, and their sessions need none of this.
+          - A managed policy holds at most 6144 characters without whitespace (about 5000
+            now); past that, move statements to a second policy and a second output.
+    # Updates in place (a new version of the same policy, which stays attached). What is new
+    # takes effect with the update: the stale-MFA statements, and everything but IAM. From
+    # then on these calls, stack updates that make them included, need an MFA sign-in no
+    # older than AccessMfaMaxAge. Resources outside IAM are refused in every region, so the
+    # us-east-1 alert stack's rules and topic are covered too.
     Properties:
-      Description: hyperspace - no MFA-device, IAM user, role or policy changes without MFA (attach to the operator's everyday identity)
+      Description: hyperspace - no MFA-device, IAM, shell-access, alert, trail or resource-policy changes without recent MFA (attach to the operator's everyday identity)
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -618,6 +636,17 @@ Resources:
             Resource: "*"
             Condition:
               BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoMfaDeviceChangesWithStaleMfa
+            Effect: Deny
+            Action:
+              - iam:CreateVirtualMFADevice
+              - iam:EnableMFADevice
+              - iam:ResyncMFADevice
+              - iam:DeactivateMFADevice
+              - iam:DeleteVirtualMFADevice
+            Resource: "*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
           - Sid: NoIamChangesWithoutMfa
             Effect: Deny
             Action:
@@ -656,6 +685,130 @@ Resources:
             Resource: "*"
             Condition:
               BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoIamChangesWithStaleMfa
+            Effect: Deny
+            Action:
+              - iam:Attach*Policy
+              - iam:Detach*Policy
+              - iam:Put*Policy
+              - iam:Delete*Policy
+              - iam:CreatePolicy*
+              - iam:DeletePolicyVersion
+              - iam:SetDefaultPolicyVersion
+              - iam:UpdateAssumeRolePolicy
+              - iam:Put*PermissionsBoundary
+              - iam:Delete*PermissionsBoundary
+              - iam:CreateRole
+              - iam:DeleteRole
+              - iam:UpdateRole
+              - iam:UpdateRoleDescription
+              - iam:CreateUser
+              - iam:DeleteUser
+              - iam:UpdateUser
+              - iam:CreateGroup
+              - iam:DeleteGroup
+              - iam:UpdateGroup
+              - iam:AddUserToGroup
+              - iam:RemoveUserFromGroup
+              - iam:CreateAccessKey
+              - iam:UpdateAccessKey
+              - iam:CreateLoginProfile
+              - iam:UpdateLoginProfile
+              - iam:DeleteLoginProfile
+              - iam:AddRoleToInstanceProfile
+              - iam:RemoveRoleFromInstanceProfile
+              - iam:CreateServiceLinkedRole
+              - iam:UploadSSHPublicKey
+              - iam:CreateServiceSpecificCredential
+            Resource: "*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+          - Sid: NoTamperWithoutMfa
+            Effect: Deny
+            Action:
+              - kms:PutKeyPolicy
+              - kms:CreateGrant
+              - secretsmanager:PutResourcePolicy
+              - secretsmanager:DeleteResourcePolicy
+              - s3:PutBucketPolicy
+              - s3:DeleteBucketPolicy
+              - s3:PutBucketVersioning
+              - s3:PutLifecycleConfiguration
+              - s3:PutReplicationConfiguration
+            Resource:
+              - !GetAtt ReleaseKeyEd25519.Arn
+              - !GetAtt ReleaseKeyMLDSA.Arn
+              - !Ref KekSecret
+              - !GetAtt BackupBucket.Arn
+              - !GetAtt TrailBucket.Arn
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoTamperWithStaleMfa
+            Effect: Deny
+            Action:
+              - kms:PutKeyPolicy
+              - kms:CreateGrant
+              - secretsmanager:PutResourcePolicy
+              - secretsmanager:DeleteResourcePolicy
+              - s3:PutBucketPolicy
+              - s3:DeleteBucketPolicy
+              - s3:PutBucketVersioning
+              - s3:PutLifecycleConfiguration
+              - s3:PutReplicationConfiguration
+            Resource:
+              - !GetAtt ReleaseKeyEd25519.Arn
+              - !GetAtt ReleaseKeyMLDSA.Arn
+              - !Ref KekSecret
+              - !GetAtt BackupBucket.Arn
+              - !GetAtt TrailBucket.Arn
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+          - Sid: NoShellOrAlertChangesWithoutMfa
+            Effect: Deny
+            Action:
+              - ec2-instance-connect:*
+              - ssm:SendCommand
+              - ssm:StartSession
+              - events:DisableRule
+              - events:DeleteRule
+              - events:RemoveTargets
+              - events:PutRule
+              - events:PutTargets
+              - sns:Unsubscribe
+              - sns:SetSubscriptionAttributes
+              - sns:SetTopicAttributes
+              - sns:DeleteTopic
+              - sns:PutDataProtectionPolicy
+              - cloudtrail:StopLogging
+              - cloudtrail:DeleteTrail
+              - cloudtrail:UpdateTrail
+              - cloudtrail:PutEventSelectors
+            Resource: "*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoShellOrAlertChangesWithStaleMfa
+            Effect: Deny
+            Action:
+              - ec2-instance-connect:*
+              - ssm:SendCommand
+              - ssm:StartSession
+              - events:DisableRule
+              - events:DeleteRule
+              - events:RemoveTargets
+              - events:PutRule
+              - events:PutTargets
+              - sns:Unsubscribe
+              - sns:SetSubscriptionAttributes
+              - sns:SetTopicAttributes
+              - sns:DeleteTopic
+              - sns:PutDataProtectionPolicy
+              - cloudtrail:StopLogging
+              - cloudtrail:DeleteTrail
+              - cloudtrail:UpdateTrail
+              - cloudtrail:PutEventSelectors
+            Resource: "*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
 
   # ---------------------------------------------------------------- audit and alerts
   TrailBucket:
@@ -891,8 +1044,10 @@ Resources:
   # noisy alert gets narrowed, a silent one is never noticed. Test a rule by triggering it.
   #
   # Limits: one admin can still switch all of this off. Turning off the trail, a rule or the
-  # topic is itself alerted below, but only an SCP or a separate logging account makes that
-  # tamper-proof. IAM events exist only in us-east-1 (AlertIamChange).
+  # topic is itself alerted below, and refused to the operator's everyday identity without
+  # recent MFA (OperatorIamGuard), but only an SCP or a separate logging account makes that
+  # tamper-proof. IAM events exist only in us-east-1 (AlertIamChange; the us-east-1 stack
+  # has its own AlertRuleTamper, AlertTopicTamper and AlertAlive for its rules and topic).
   # Each target rewrites the event into a few readable lines (InputTransformer): what was
   # called, on what, by whom, MFA or not, from where, when, the error code. Only structured
   # fields are used: EventBridge doesn't escape what it inserts, so free text (errorMessage,
@@ -1481,7 +1636,7 @@ Outputs:
     Description: Assume (with MFA) to sign a client release (scripts/publish.sh).
     Value: !GetAtt ReleaseRole.Arn
   OperatorIamGuardArn:
-    Description: Attach to OperatorPrincipalArn (docs/deploy-aws.md, section 1) so that its sessions without MFA can't add MFA devices or change IAM.
+    Description: Attach to OperatorPrincipalArn (docs/deploy-aws.md, section 1) so that its sessions without recent MFA can't add MFA devices, change IAM, open a shell or switch the alerts off.
     Value: !Ref OperatorIamGuard
   ReleaseKeyEd25519Arn:
     Description: Release signing key, Ed25519 half (scripts/publish.sh).

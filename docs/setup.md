@@ -120,9 +120,11 @@ Details and the reasons behind each item: [`deploy-aws.md` §1](deploy-aws.md#1-
 5. **Confirm the alert subscription from the CLI**, with `--authenticate-on-unsubscribe true`,
    not by clicking the link in the email ([why](deploy-aws.md#1-stack)). Add a second
    subscription the same way.
-6. **Attach the IAM guard** (`OperatorIamGuardArn`) to your identity, from a session with MFA.
+6. **Attach the IAM guard** (`OperatorIamGuardArn`) to your identity, from a session whose MFA
+   sign-in is less than an hour old (`AccessMfaMaxAge`).
 7. **Deploy the IAM alert stack in `us-east-1`** (`deploy/aws/iam-alerts.yaml`) and confirm its
-   subscription the same way. IAM events only reach EventBridge there.
+   subscription the same way. IAM events only reach EventBridge there. It sends its own daily
+   "IAM alerts alive" message.
 8. **Pin the AMI and turn termination protection on by hand** before any later stack update
    ([deploy-aws.md, "Updating the stack later"](deploy-aws.md#updating-the-stack-later)).
 9. **Test the alerts** with the harmless commands listed in deploy-aws.md §1. Each must produce

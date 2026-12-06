@@ -64,7 +64,8 @@ AWS's free 100 GB/month of internet egress.
 
 ### IAM alerts stack (`iam-alerts.yaml`, `us-east-1`)
 
-EventBridge rules on AWS events, an SNS topic and an SQS queue: effectively $0.
+EventBridge rules on AWS events and a daily schedule, an SNS topic, an SQS queue and one
+CloudWatch alarm (the queue not being empty): about $0.10 a month.
 
 ## Data transfer: the variable part
 

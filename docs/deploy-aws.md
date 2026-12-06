@@ -83,7 +83,8 @@ Then:
   was removed with the link, so treat a day without it as an alert: check
   `aws sns list-subscriptions-by-topic --topic-arn <AlertTopicArn>` first.
 - **Attach the `OperatorIamGuardArn` output to `OperatorPrincipalArn`** (your everyday
-  identity), from a session with MFA (the console, signed in with your security key):
+  identity), from a session whose MFA sign-in is less than `AccessMfaMaxAge` (an hour) old
+  (the console or CloudShell, freshly signed in with your security key):
 
   ```sh
   aws iam attach-user-policy --user-name you --policy-arn <OperatorIamGuardArn output>   # or attach-role-policy
@@ -92,16 +93,43 @@ Then:
   The release, operator and restore roles accept that identity with *any* MFA, and IAM can't
   name a device in a condition. Without the guard, a stolen everyday session (an `aws login`
   cache, access keys) can add an MFA device of its own to your user without MFA and then
-  assume all three roles. With it, every session of that identity without MFA is refused MFA
-  device changes and IAM user, role, group and policy changes, its own detachment included.
-  So from then on stack updates that change IAM, `scripts/release-mfa.sh` and anything else
-  that changes IAM need an MFA session (the console, CloudShell, or a profile with
-  `mfa_serial`). If the identity reaches IAM through a CloudFormation service role, or is an
-  administrator in some other account path, an SCP is the only complete answer.
+  assume all three roles. The roles also refuse an MFA sign-in older than `AccessMfaMaxAge`,
+  so a stolen MFA session from this morning must not be able to make itself a fresh one
+  either. The guard refuses the following to every session of that identity that has no MFA,
+  **or whose MFA sign-in is older than `AccessMfaMaxAge`**:
+
+  - MFA-device changes; IAM user, role, group, policy, trust-policy, access-key, login-profile
+    and instance-profile changes, the guard's own detachment included;
+  - a shell on any instance: `ec2-instance-connect:*`, `ssm:SendCommand`, `ssm:StartSession`;
+  - switching the alerts off before going around them: disabling, deleting or changing any
+    EventBridge rule or its targets; unsubscribing, changing a subscription's or topic's
+    attributes, deleting a topic or giving it a data protection policy; stopping, deleting
+    or changing a trail or its event selectors (all in every region, so the `us-east-1`
+    stack's rules and topic too);
+  - the key policy and grants of the two release keys, the KEK secret's resource policy, and
+    the policy, versioning, lifecycle and replication of the backup and trail buckets.
+
+  Everything else (reading, `scripts/publish.sh`, uploads, assuming the roles with a code) is
+  unchanged. The operator, restore and release roles are separate principals: the guard is
+  not attached to them, and assuming one with a fresh code stays the break-glass path.
+
+  So from then on stack updates, `scripts/release-mfa.sh`, Systems Manager or Instance
+  Connect from your own identity, and anything else above need a session whose MFA sign-in
+  is less than an hour old: sign in to the console again (a tab open since the morning is too
+  old) and use CloudShell from there, or `aws sts get-session-token --serial-number ...
+  --token-code ...` with access keys. A session without MFA (an `aws login` cache that
+  carries none) is refused all of it. If the identity reaches these through a CloudFormation
+  service role, or is an administrator in some other account path, an SCP is the only
+  complete answer.
 - IAM events only reach EventBridge in `us-east-1`, so the stack's `AlertIamChange` rule
   never fires elsewhere. Deploy `deploy/aws/iam-alerts.yaml` there (it needs the stack's
   multi-region trail, which logs global service events), and confirm its subscription as
-  above. It mails every IAM change, MFA-device enrolment and removal first among them:
+  above. It mails every IAM change, MFA-device enrolment and removal first among them, any
+  change to its own rules (`AlertRuleTamper`) or topic and subscriptions (`AlertTopicTamper`),
+  and an alert it couldn't deliver (`AlertUndelivered`, from its own dead-letter queue). It
+  also sends its own "hyperspace IAM alerts alive" message every day at 00:00 UTC: EventBridge
+  rules only see their own region, so the main stack's tamper rules and daily message can't
+  vouch for this one. Treat a day without either daily message as an alert.
 
   ```sh
   cfn-lint deploy/aws/iam-alerts.yaml
@@ -115,6 +143,30 @@ Then:
   session without MFA (the guard refuses it; the refusal is mailed). Until this stack is up
   nothing reports a new MFA device or a change to the release, operator, restore or instance
   role.
+
+  Then test the guard and this stack's own rules from a session **without MFA, or whose MFA
+  sign-in is more than `AccessMfaMaxAge` old** (CloudShell in a console tab signed in over
+  an hour ago). Each is refused by the guard and must still send an email:
+
+  ```sh
+  aws iam create-virtual-mfa-device --virtual-mfa-device-name alert-test --outfile /dev/null \
+    --bootstrap-method QRCodePNG                          # refused; AlertMfaDevice (us-east-1)
+  aws events list-rules --region us-east-1 --name-prefix hyperspace-iam-alerts-AlertAlive \
+    --query 'Rules[].Name' --output text
+  aws events remove-targets --region us-east-1 --rule <that name> --ids no-such-target
+                                                          # refused; AlertRuleTamper (us-east-1)
+  aws sns set-topic-attributes --region us-east-1 --topic-arn <us-east-1 AlertTopicArn output> \
+    --attribute-name DisplayName --attribute-value "hyperspace IAM alerts"
+                                                          # refused; AlertTopicTamper (us-east-1)
+  aws sqs send-message --region us-east-1 --queue-url <us-east-1 AlertDeadLettersUrl output> \
+    --message-body test                                   # AlertUndelivered (us-east-1), within 15 minutes
+  aws sqs purge-queue --region us-east-1 --queue-url <us-east-1 AlertDeadLettersUrl output>   # afterwards
+  ```
+
+  The `events` and `sns` calls are harmless even if they go through (no such target; the
+  same name), but they must not: if either answers without an explicit deny, the guard isn't
+  attached, or the session's MFA is fresher than you thought. The stale session is the test
+  that matters: it is what a copy of an MFA session from earlier in the day can do.
 - Harden the account itself as spec §3d says: hardware-key MFA on the root user, no long-lived
   access keys. No other policy in the account may allow `ec2-instance-connect:*` or `ssm:*`
   on these hosts: the template can alert on such calls but can't forbid them (only an SCP can).
@@ -174,8 +226,10 @@ terminations, snapshots, images, volume detaches, user-data, metadata-option,
 instance-profile and Elastic IP changes on any instance in the region; Systems Manager
 commands, sessions, automations, change requests, associations, maintenance-window tasks and
 service-setting changes on any instance in the region; and changes to the trail, the alert
-rules or the alert topic. One account admin can still switch all of it off; only an SCP or a
-separate logging account prevents that. Changes to the two alarms themselves are not reported.
+rules or the alert topic. In `us-east-1`: every IAM change, and changes to that stack's rules
+and topic. One account admin can still switch all of it off; only an SCP or a separate
+logging account prevents that (the guard makes your own everyday identity need a fresh MFA
+sign-in for it, nothing more). Changes to the alarms themselves are not reported.
 
 ### Updating the stack later
 
@@ -188,6 +242,7 @@ aws cloudformation create-change-set --stack-name hyperspace --region REGION \
   --parameters ParameterKey=VpcId,UsePreviousValue=true ParameterKey=SubnetId,UsePreviousValue=true \
                ParameterKey=InstanceType,UsePreviousValue=true ParameterKey=ImageId,UsePreviousValue=true \
                ParameterKey=OperatorPrincipalArn,UsePreviousValue=true \
+               ParameterKey=AccessMfaMaxAge,UsePreviousValue=true ParameterKey=ReleaseMfaMaxAge,UsePreviousValue=true \
                ParameterKey=AlertEmail,UsePreviousValue=true ParameterKey=EipAllocationId,UsePreviousValue=true
 aws cloudformation describe-change-set --stack-name hyperspace --region REGION --change-set-name update-1 \
   --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output table
@@ -229,7 +284,14 @@ coordinator and on the relay instance:
 
 The same goes for `Remove` or `Replacement: True` on the KEK secret, a bucket or a release key.
 Parameters added by a newer template (`AccessMfaMaxAge`) take their defaults when the command
-doesn't name them.
+doesn't name them, and so does a parameter the stack has but the command leaves out (hence
+`UsePreviousValue=true` for each); drop `UsePreviousValue` for a parameter the stack doesn't
+have yet, or the change set is refused. Once the guard is attached, run the whole update
+from a session whose MFA sign-in is less than `AccessMfaMaxAge` old, and start right after
+signing in: CloudFormation makes its calls as you, and a guarded call made after your MFA
+has aged past the limit is refused. That fails the update and can leave the rollback stuck
+too (`UPDATE_ROLLBACK_FAILED`: sign in again, then `aws cloudformation
+continue-update-rollback`).
 
 Termination protection doesn't stop CloudFormation from building a replacement: the new
 instance is created and the Elastic IP moves to it, and only then does deleting the old one
@@ -256,6 +318,54 @@ per alert rule (its pattern, its target), `AlertBucketChange` twice (the two lif
 once more (the bucket policy), `AlertTopicTamper` (the topic policy), `AlertInstanceTamper`
 (the instance attribute, once per stack), and `AlertIamChange` for the two roles if that rule
 is deployed in `us-east-1`. Then run the tests of section 1 again: every rule changed.
+
+### The guard and the `us-east-1` stack (stale MFA, tamper rules)
+
+This version widens `OperatorIamGuard` (stale MFA sessions are refused as well, and the
+non-IAM actions listed in section 1) and adds the tamper rules, the daily message and an
+alarm to `iam-alerts.yaml`. Neither takes effect until both stacks are updated, each through
+a change set that you read first. Do both from one console sign-in with your security key,
+in CloudShell, within the hour; sign in again if it runs out.
+
+1. The `us-east-1` stack first, so that its new rules are there to report the second update:
+
+   ```sh
+   aws cloudformation create-change-set --stack-name hyperspace-iam-alerts --region us-east-1 \
+     --change-set-name guard-1 --template-body file://deploy/aws/iam-alerts.yaml \
+     --parameters ParameterKey=AlertEmail,UsePreviousValue=true
+   aws cloudformation describe-change-set --stack-name hyperspace-iam-alerts --region us-east-1 \
+     --change-set-name guard-1 --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output table
+   aws cloudformation execute-change-set --stack-name hyperspace-iam-alerts --region us-east-1 --change-set-name guard-1
+   ```
+
+   Expect `Add` for `AlertRuleTamper`, `AlertTopicTamper`, `AlertAlive` and
+   `AlertUndelivered`, and `Modify` without replacement for `AlertTopicPolicy` (CloudWatch
+   alarms may publish) and `AlertDeadLettersPolicy` (refuses plain HTTP). Nothing else.
+   **Do not execute it if `AlertTopic` or `AlertSubscription` shows `Replacement` or
+   `Remove`.**
+
+2. The hyperspace stack, as in "Updating the stack later" above (pinned image, termination
+   protection, `Instance` not replaced). From the previous version of this template, expect
+   one change: `OperatorIamGuard`, `Modify`, no replacement. It becomes a new version of the
+   same policy, which stays attached; nothing needs attaching again.
+
+Emails to expect, and nothing else: from the `us-east-1` stack, `AlertIamChange` for the
+guard's new policy version (`CreatePolicyVersion`, and `DeletePolicyVersion` when
+CloudFormation removes the old one), and possibly `AlertRuleTamper` or `AlertTopicTamper`
+during the first update itself, depending on the order in which CloudFormation creates the
+new rules and changes the topic policy. The main stack sends nothing (none of its rules
+change, and it can't see `us-east-1`). The first "hyperspace IAM alerts alive" message
+arrives at the next 00:00 UTC. Then run the guard and `us-east-1` tests in section 1.
+
+The guard now also refuses Systems Manager and Instance Connect to your everyday identity
+unless its MFA sign-in is fresh. If you reach the relay or other hosts with
+`aws ssm send-command` or `start-session`, sign in again first.
+
+Not tried against AWS: that the MFA age reaches the calls CloudFormation makes on your behalf
+the way it reaches your own. If a change set fails with an explicit deny from
+`OperatorIamGuard` although you signed in minutes ago, detach the guard from that same fresh
+session (`aws iam detach-user-policy`, or `detach-role-policy`), run the update, and attach
+it again at once; the guard then needs another form, so note it for the next review.
 
 ### The relay stack
 

@@ -97,7 +97,8 @@ format: `core/relayproto`; JSON types: `core/api` (`Relay`, `RelayEndpoint`, `Ti
     revoked client certificate and drops live ones; cached with the config) and enabled flag.
   - `relay status`: cap usage, registrations, ticket key age, coordinator reachability.
 - Deploy: AWS host `relay-aws` stack (`deploy/aws/relay.yaml`, systemd unit installed by
-  `relay install`), Cafe24 box `deploy/relay-container/` (`--network host`, state volume).
+  `relay install`), any other Linux host `deploy/relay-container/` (`--network host`, state volume, a uid of
+  its own chosen at build time: `RELAY_UID` has no default).
 
 ## Node (daemon)
 - Registers with every relay in its map over TLS; keeps UDP Bind + Keepalive every 20 s per relay.

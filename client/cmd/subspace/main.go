@@ -12,13 +12,16 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
 	"github.com/team-mirae/subspace/client/daemon"
+	"github.com/team-mirae/subspace/client/oshook"
 	"github.com/team-mirae/subspace/client/sshd"
 	"github.com/team-mirae/subspace/client/state"
 	"github.com/team-mirae/subspace/core"
@@ -62,6 +65,8 @@ func main() {
 		fmt.Println("subspace", core.Version)
 	case "daemon":
 		err = cmdDaemon(args)
+	case oshook.DNSWatchdogCmd:
+		err = cmdDNSWatchdog(args)
 	case "up":
 		err = cmdUp(args)
 	case "logout":
@@ -135,7 +140,41 @@ func cmdDaemon(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	log.Info("subspace daemon", "version", core.Version, "state", *dir, "socket", *socket)
+	if runtime.GOOS == "darwin" {
+		// Before Run puts back what an earlier process left: the watchdog
+		// is ready only once an earlier one's is done (finding #64).
+		if w := startDNSWatchdog(*dir, log); w != nil {
+			defer w.Close()
+		}
+	}
 	return d.Run(ctx)
+}
+
+// startDNSWatchdog starts the process that puts the system's DNS back when
+// this daemon ends without doing it itself (oshook.DNSWatchdog).
+func startDNSWatchdog(dir string, log *slog.Logger) *oshook.DNSWatchdog {
+	exe, err := os.Executable()
+	if err == nil {
+		var w *oshook.DNSWatchdog
+		w, err = oshook.StartDNSWatchdog(exe, dir, 10*time.Second)
+		if errors.Is(err, oshook.ErrWatchdogLate) {
+			log.Warn("DNS watchdog", "err", err)
+			return w
+		}
+		if err == nil {
+			return w
+		}
+	}
+	log.Warn("no DNS watchdog: if this daemon dies, the system's DNS points at its stub until it is started again", "err", err)
+	return nil
+}
+
+// cmdDNSWatchdog runs the watchdog (hidden: the daemon starts it).
+func cmdDNSWatchdog(args []string) error {
+	if len(args) != 1 || !filepath.IsAbs(args[0]) {
+		return errors.New("usage: subspace " + oshook.DNSWatchdogCmd + " STATE_DIR (started by the daemon)")
+	}
+	return oshook.RunDNSWatchdog(args[0], os.Stdin, os.Stdout)
 }
 
 // call sends a command to the daemon and returns its status, with every

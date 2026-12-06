@@ -219,11 +219,23 @@ func (r *resolverDir) Remove() error {
 // this program wrote (they start with managedMarker), except the one for
 // keep. Others' files (another VPN's) are left alone.
 func (r *resolverDir) removeResolverFiles(keep string) error {
+	var errs []error
+	for _, p := range r.ourResolverFiles(keep) {
+		if err := os.Remove(p); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// ourResolverFiles lists the files in the resolver directory that this
+// program wrote, except the one for keep.
+func (r *resolverDir) ourResolverFiles(keep string) []string {
 	entries, err := os.ReadDir(r.dir)
 	if err != nil {
 		return nil // no directory: nothing of ours
 	}
-	var errs []error
+	var ours []string
 	for _, e := range entries {
 		if e.Name() == keep || !e.Type().IsRegular() {
 			continue
@@ -237,12 +249,10 @@ func (r *resolverDir) removeResolverFiles(keep string) error {
 		n, _ := f.Read(head)
 		f.Close()
 		if string(head[:n]) == managedMarker {
-			if err := os.Remove(p); err != nil {
-				errs = append(errs, err)
-			}
+			ours = append(ours, p)
 		}
 	}
-	return errors.Join(errs...)
+	return ours
 }
 
 // macSaved is the state file: each service's DNS servers before the

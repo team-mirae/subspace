@@ -273,7 +273,12 @@ func (l *Listener) admitLocked(c *limitedConn, p pool, now time.Time) (victims [
 			if v == nil && p == poolAnon && key == "" {
 				v = l.anonCrowdedLocked(c)
 			}
-			if v == nil || (p == poolPending && !l.pendingYieldsLocked(v, c, now)) {
+			if v != nil && p == poolPending && !l.pendingYieldsLocked(v, c, now) {
+				// The best victim is young and ties: one that has been
+				// pending past Idle/3 still gives way to anyone.
+				v = l.agedPendingLocked(key, from, now)
+			}
+			if v == nil {
 				return false
 			}
 			l.removeLocked(v)
@@ -306,6 +311,30 @@ func (l *Listener) admitLocked(c *limitedConn, p pool, now time.Time) (victims [
 	}
 	l.addLocked(c, p)
 	return victims, true
+}
+
+// agedPendingLocked returns the oldest pending connection (with prefix key
+// key, if not "", and of class from) that has been pending for Idle/3 or
+// more, or nil. pendingBefore ranks a young connection from a network not
+// counted yet first, so without this the give-way of an old one was never
+// reached while such connections kept arriving.
+func (l *Listener) agedPendingLocked(key string, from class, now time.Time) *limitedConn {
+	if l.lim.Idle <= 0 {
+		return nil
+	}
+	var best *limitedConn
+	for c := range l.conns[poolPending] {
+		if key != "" && !c.hasKey(key) {
+			continue
+		}
+		if (from == generalClass && c.nodeAddr) || (from == reservedClass && !c.nodeAddr) {
+			continue
+		}
+		if now.Sub(c.accepted) >= l.lim.Idle/3 && (best == nil || c.acceptSeq < best.acceptSeq) {
+			best = c
+		}
+	}
+	return best
 }
 
 // class narrows the pending connections victimLocked may pick: any, only
@@ -487,7 +516,7 @@ func (l *Listener) pendingYieldsLocked(v, c *limitedConn, now time.Time) bool {
 // opens its next connection, so it counts one, as a newcomer does, and
 // ties are refused. With fewer, it holds the pool only until it has used
 // every network once (at the slowest redial that holds the general slots,
-// 192 every 5 s, about 40 networks a second): from then on each is still
+// 192 connections each held about 14 s, about 15 networks a second): from then on each is still
 // counted when it redials, at more than one, and a newcomer from a
 // network that opened nothing lately makes room. At about 50 bytes a
 // network (and nothing for the garbage collector to scan), 2^18 networks

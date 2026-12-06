@@ -147,3 +147,29 @@ func TestListenerRestoreNodeAddrs(t *testing.T) {
 		}
 	}
 }
+
+// A connection pending past Idle/3 gives way to anyone, also while young
+// connections from networks not counted yet keep arriving: those rank
+// first as victims and tie with a newcomer, which used to end the search
+// there (one young connection kept every aged one in place).
+func TestListenerPendingAgedGivesWay(t *testing.T) {
+	lim := reserveLimits()
+	p := newPools(t, lim)
+	general := lim.Pending - lim.NodeReserve
+	for i := range general {
+		heard(p.dial(fmt.Sprintf("10.8.%d.1:%d", i, 1000+i))) // one /24 each
+	}
+	p.advance(lim.Idle/3 + time.Second)
+	// Each newcomer admitted is itself young and from a network not
+	// counted yet: the next one ties with it.
+	ok := 0
+	for j := range 20 {
+		if c := p.dial(fmt.Sprintf("198.18.%d.1:%d", j, 5000+j)); c.server != nil { // one /24 each
+			heard(c)
+			ok++
+		}
+	}
+	if ok != 20 {
+		t.Fatalf("newcomers admitted %d/20 with the pool full of connections past Idle/3", ok)
+	}
+}

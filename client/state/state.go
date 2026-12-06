@@ -41,6 +41,11 @@ type State struct {
 	Up       bool   `json:"up"` // the user wants the tunnel up
 	// SSHServerOff turns off the managed mesh sshd (on by default).
 	SSHServerOff bool `json:"ssh_server_off,omitempty"`
+	// SSHServerUnguarded runs the managed sshd even while the mesh address
+	// can be reached from the machine's other networks (datapath.GuardErr:
+	// on macOS, IP forwarding on). The operator's choice (`subspace ssh
+	// server unguarded`); off by default, and not kept by a re-enrollment.
+	SSHServerUnguarded bool `json:"ssh_server_unguarded,omitempty"`
 
 	WGPrivate   []byte `json:"wg_private"`
 	MLKEMSeed   []byte `json:"mlkem_seed"`

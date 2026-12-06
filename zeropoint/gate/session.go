@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -74,18 +76,56 @@ func randToken() string {
 }
 
 // startSignIn sends top-level navigations to the coordinator's sign-in; other
-// requests get 401 (spec §3e).
+// requests get 401 (spec §3e). A navigation that another site's or another
+// route's page started (Sec-Fetch-Site cross-site or same-site) gets a page
+// with a link to sign in instead: the coordinator's sign-in page signs and
+// posts an assertion without a click while its session lasts, so a page on
+// one route could otherwise open a session on another route for its
+// visitor. Browsers that don't send Sec-Fetch-Site are sent on as before.
 func (g *Gate) startSignIn(w http.ResponseWriter, r *http.Request, rt *route, cfg *api.GateConfig) {
 	nav := r.Method == http.MethodGet && (r.Header.Get("Sec-Fetch-Mode") == "navigate" || strings.Contains(r.Header.Get("Accept"), "text/html"))
 	if !nav {
 		http.Error(w, "sign-in required", http.StatusUnauthorized)
 		return
 	}
+	if s := r.Header.Get("Sec-Fetch-Site"); s == "cross-site" || s == "same-site" {
+		target := r.URL.RequestURI()
+		if !safeReturn(target) {
+			target = "/"
+		}
+		signInPage(w, rt.Host, target)
+		return
+	}
 	state := randToken()
 	http.SetCookie(w, &http.Cookie{Name: stateCookie, Value: g.stateCookieValue(rt.Host, state), Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteNoneMode, MaxAge: 600})
 	ret := r.URL.RequestURI()
 	u := cfg.SignInURL + "?" + url.Values{"host": {rt.Host}, "state": {state}, "return": {ret}}.Encode()
+	// The coordinator posts the assertion without a click only for a
+	// browser that comes from the route's own origin (its Referer, which
+	// is the origin alone, no path).
+	w.Header().Set("Referrer-Policy", "origin")
 	http.Redirect(w, r, u, http.StatusFound)
+}
+
+// signInPage asks the visitor to sign in to host with a click: following
+// its link is a navigation of the route's own origin, which startSignIn
+// sends on to the coordinator, with the route's origin (and nothing more)
+// as the Referer. It can't be framed.
+func signInPage(w http.ResponseWriter, host, target string) {
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
+	h.Set("Referrer-Policy", "origin")
+	h.Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusUnauthorized)
+	io.WriteString(w, `<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Sign in</title>
+<style>body{font:16px system-ui,sans-serif;margin:4em auto;max-width:32em;padding:0 1em}a{font-weight:600}</style></head>
+<body><p><b>`+html.EscapeString(host)+`</b> needs you to sign in.</p>
+<p><a href="`+html.EscapeString(target)+`">Sign in to `+html.EscapeString(host)+`</a></p></body></html>
+`)
 }
 
 // stateCookieValue is what the state cookie holds: the state and a MAC

@@ -263,8 +263,10 @@ func cmdServe(args []string) error {
 	withholdOld := fs.Bool("withhold-from-old-clients", false, "tell clients older than v0.5.8 no more of the peers they may only answer than newer ones are told: keys and mesh addresses (turn on once every node runs v0.5.8 or later; an older node can be without a tunnel for minutes after it starts)")
 	maxConns := fs.Int("max-conns", 1024, "connections with a node certificate served at once, per listener (anonymous connections can't take these)")
 	maxConnsPerClient := fs.Int("max-conns-per-client", 64, "connections with a node certificate served at once from one client address (IPv4 address or IPv6 /64; a /56 gets twice as many, a /48 or an IPv4 /24 four times); every node behind one address needs one")
-	maxAnon := fs.Int("max-anon-conns", 1024, "connections without a node certificate (browsers, enrollment) served at once, per listener; when full, the longest-idle one makes room")
+	maxAnon := fs.Int("max-anon-conns", 1024, "connections without a node certificate (browsers, enrollment) served at once, per listener; when full, the longest-idle one makes room, or with none idle one of the network holding the most. A sixteenth of it is kept for TLS handshakes from addresses nodes connect from: per owner, an address for each node, up to half of that")
 	maxAnonPerClient := fs.Int("max-anon-conns-per-client", 8, "connections without a node certificate served at once from one client address (scaled for wider prefixes as -max-conns-per-client)")
+	attRoots := fs.String("attestation-roots", "", "PEM file of authenticator attestation roots: new security keys must prove (packed attestation) that they chain to one (default: any key that verifies the user)")
+	attModels := fs.String("allowed-aaguids", "", "with -attestation-roots: comma-separated authenticator models (AAGUIDs) new keys must be")
 	fs.Parse(args)
 
 	// Before anything is opened: the server does not start on a KEK or a
@@ -327,6 +329,12 @@ func cmdServe(args []string) error {
 		c.Auth.Origin = origin
 		log.Warn("DEVELOPMENT MODE: plain HTTP, RP ID localhost; no node API (needs TLS)", "origin", origin)
 	}
+	if err := attestationPolicy(*attRoots, *attModels, c.Auth.WA); err != nil {
+		return err
+	}
+	if c.Auth.WA.AttestationRoots != nil {
+		log.Info("new security keys need trusted attestation", "roots", *attRoots, "models", len(c.Auth.WA.AllowedAAGUIDs))
+	}
 	st := c.Auth.SunsetStatus()
 	log.Info("classical-auth sunset", "last_day", st.Sunset, "cutoff", st.Cutoff, "days_left", st.DaysLeft, "users_without_pq", len(st.UsersWithoutPQ))
 	if st.LockoutRisk {
@@ -355,11 +363,16 @@ func cmdServe(args []string) error {
 		listen443 = *dev
 	}
 	lim := connLimits{nodeTotal: *maxConns, nodePerClient: *maxConnsPerClient, anonTotal: *maxAnon, anonPerClient: *maxAnonPerClient}.limits()
+	lim.Node = c.ConnNode // only a node's current certificate takes a node slot
 	pools, err := listenPublic(ctx, listen443, lim, log)
 	if err != nil {
 		return err
 	}
-	srv.ConnState = pools.ConnState
+	// The addresses nodes connected from before this start keep their
+	// reserved pending slots (round-8 #209).
+	addrsFile := filepath.Join(*data, nodeAddrsName)
+	pools.RestoreNodeAddrs(loadNodeAddrs(addrsFile, log))
+	go keepNodeAddrs(ctx, pools, addrsFile, log)
 	var ln net.Listener = pools
 	var plain *http.Server
 	if *dev == "" {
@@ -428,6 +441,7 @@ func cmdServe(args []string) error {
 		srv.TLSConfig = cfg
 		ln = tls.NewListener(ln, cfg)
 	}
+	usePools(srv, pools) // the handler as it stands: every answer is timed
 	log.Info("serving", "addr", ln.Addr().String(), "origin", c.Origin, "version", core.Version)
 
 	errc := make(chan error, 1)
@@ -439,6 +453,9 @@ func cmdServe(args []string) error {
 		defer cancel()
 		if plain != nil {
 			plain.Shutdown(sctx)
+		}
+		if err := saveNodeAddrs(addrsFile, pools.NodeAddrs()); err != nil {
+			log.Warn("node addresses not saved", "file", addrsFile, "err", err)
 		}
 		return srv.Shutdown(sctx)
 	case err := <-errc:
@@ -497,7 +514,7 @@ func cmdHost(argv []string) error {
 			return err
 		}
 		defer s.Close()
-		resp = hostctl.Execute(c, req)
+		resp = hostctl.ExecuteOffline(c, req)
 	} else if err != nil {
 		return err
 	}

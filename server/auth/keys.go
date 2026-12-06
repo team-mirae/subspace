@@ -166,16 +166,24 @@ func (s *Service) ReorderKeys(sess model.Session, ids []string) error {
 	})
 }
 
+// BeginRemoveKey starts the key assertion that approves removing key id
+// (PurposeRemoveKey) and nothing else.
+func (s *Service) BeginRemoveKey(sess model.Session, user model.User, id string) (string, RequestOptions, error) {
+	return s.BeginBound(sess, user, PurposeRemoveKey, []byte(id))
+}
+
 // RemoveKey removes one of the session user's keys: it can no longer sign
 // in, and sessions it signed in end. The row stays, so audit records and
-// nodes that name the key still resolve. It needs a fresh session, and
+// nodes that name the key still resolve. It needs ap, an assertion by one
+// of the user's keys made for removing this key (BeginRemoveKey), and
 // refuses to remove the user's last usable key. signedOut reports whether
 // the session making the request was one of those ended.
-func (s *Service) RemoveKey(sess model.Session, id string) (signedOut bool, err error) {
-	if !s.Fresh(sess) {
-		return false, ErrNotFresh
+func (s *Service) RemoveKey(sess model.Session, id string, ap Approval) (signedOut bool, err error) {
+	approver, err := s.Approve(sess, ap, PurposeRemoveKey, []byte(id))
+	if err != nil {
+		return false, err
 	}
-	err = s.Store.Update(sessionActor(sess), "credential.remove", func(tx *store.Tx) error {
+	err = s.Store.Update(approver, "credential.remove", func(tx *store.Tx) error {
 		c, err := ownKey(tx, sess, id)
 		if err != nil {
 			return err

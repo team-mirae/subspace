@@ -41,14 +41,15 @@ func clientIP(r *http.Request) string {
 }
 
 // clientKeys returns what an address is counted as, narrowest first: the
-// address itself for IPv4, the /64, /56 and /48 for IPv6. The array's
-// first n entries are set.
+// address itself for IPv4, the /64, /56 and /48 for IPv6. A 6to4 or
+// NAT64 address counts as the IPv4 address it carries. The array's first
+// n entries are set.
 func clientKeys(ip string) (keys [3]string, n int) {
 	a, err := netip.ParseAddr(ip)
 	if err != nil {
 		return [3]string{ip}, 1
 	}
-	a = a.Unmap()
+	a = embeddedIPv4(a.Unmap().WithZone(""))
 	if !a.Is6() {
 		return [3]string{a.String()}, 1
 	}

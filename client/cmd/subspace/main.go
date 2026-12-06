@@ -12,13 +12,16 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
 	"github.com/team-mirae/subspace/client/daemon"
+	"github.com/team-mirae/subspace/client/oshook"
 	"github.com/team-mirae/subspace/client/sshd"
 	"github.com/team-mirae/subspace/client/state"
 	"github.com/team-mirae/subspace/core"
@@ -37,7 +40,7 @@ func usage() {
   trust install|uninstall                        (root) trust the mesh root CA system-wide
   doctor                                         check the platform, datapath, DNS, firewalls, clock
   ssh [-l user] [user@]node [ssh args]          log in with a 5-minute certificate (no TOFU)
-  ssh server on|off|status                       the built-in mesh sshd (on by default; on/off need root)
+  ssh server on|off|unguarded|status             the built-in mesh sshd (on by default; changes need root)
   ssh setup-host [--mesh-only]                   (root) use the system sshd instead (edits its config)
   evict-ssh [-n]                                 (root) end every ssh session that came in over the mesh (-n: list only)
   ping [ping options] node                       show the path to a peer and ping its mesh address
@@ -62,6 +65,10 @@ func main() {
 		fmt.Println("subspace", core.Version)
 	case "daemon":
 		err = cmdDaemon(args)
+	case oshook.DNSWatchdogCmd:
+		err = cmdDNSWatchdog(args)
+	case serviceStoppedCmd:
+		err = cmdServiceStopped(args)
 	case "up":
 		err = cmdUp(args)
 	case "logout":
@@ -96,8 +103,22 @@ func main() {
 	if err != nil {
 		// Errors quote what servers sent: never raw onto the terminal.
 		fmt.Fprintln(os.Stderr, "subspace:", clean(err.Error()))
-		os.Exit(1)
+		os.Exit(exitCode(err))
 	}
+}
+
+// exitOtherDaemon is the daemon's exit status when another daemon answers
+// on its socket (daemon.CheckNoOtherDaemon). The systemd unit doesn't
+// restart on it (RestartPreventExitStatus): the unit is failed, with the
+// reason in its log, rather than trying again every two seconds.
+const exitOtherDaemon = 3
+
+// exitCode is the process's exit status for err.
+func exitCode(err error) int {
+	if _, ok := errors.AsType[*daemon.OtherDaemonError](err); ok {
+		return exitOtherDaemon
+	}
+	return 1
 }
 
 func cmdDaemon(args []string) error {
@@ -127,6 +148,12 @@ func cmdDaemon(args []string) error {
 	if *userspace && *kernel {
 		return errors.New("-userspace and -kernel exclude each other")
 	}
+	// Before the DNS watchdog (macOS) as well as in Run: a second daemon's
+	// watchdog would put the system's DNS back under the first one when
+	// the second exits.
+	if err := daemon.CheckNoOtherDaemon(*socket, daemon.OtherDaemonTimeout); err != nil {
+		return err
+	}
 	d, err := daemon.New(daemon.Config{StateDir: *dir, Socket: *socket, Port: uint16(*port), ForceUserspace: *userspace, ForceKernel: *kernel, Log: log,
 		GateSocket: *gateSocket, GateGroup: *gateGroup, AllowDevUpdate: *allowDevUpdate})
 	if err != nil {
@@ -135,7 +162,41 @@ func cmdDaemon(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	log.Info("subspace daemon", "version", core.Version, "state", *dir, "socket", *socket)
+	if runtime.GOOS == "darwin" {
+		// Before Run puts back what an earlier process left: the watchdog
+		// is ready only once an earlier one's is done (finding #64).
+		if w := startDNSWatchdog(*dir, log); w != nil {
+			defer w.Close()
+		}
+	}
 	return d.Run(ctx)
+}
+
+// startDNSWatchdog starts the process that puts the system's DNS back when
+// this daemon ends without doing it itself (oshook.DNSWatchdog).
+func startDNSWatchdog(dir string, log *slog.Logger) *oshook.DNSWatchdog {
+	exe, err := os.Executable()
+	if err == nil {
+		var w *oshook.DNSWatchdog
+		w, err = oshook.StartDNSWatchdog(exe, dir, 10*time.Second)
+		if errors.Is(err, oshook.ErrWatchdogLate) {
+			log.Warn("DNS watchdog", "err", err)
+			return w
+		}
+		if err == nil {
+			return w
+		}
+	}
+	log.Warn("no DNS watchdog: if this daemon dies, the system's DNS points at its stub until it is started again", "err", err)
+	return nil
+}
+
+// cmdDNSWatchdog runs the watchdog (hidden: the daemon starts it).
+func cmdDNSWatchdog(args []string) error {
+	if len(args) != 1 || !filepath.IsAbs(args[0]) {
+		return errors.New("usage: subspace " + oshook.DNSWatchdogCmd + " STATE_DIR (started by the daemon)")
+	}
+	return oshook.RunDNSWatchdog(args[0], os.Stdin, os.Stdout)
 }
 
 // call sends a command to the daemon and returns its status, with every

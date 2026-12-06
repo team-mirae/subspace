@@ -204,7 +204,7 @@ func TestApprovalSurvivesFlood(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		n, err := w.c.ApproveEnrollment(sess, u, start.UserCode)
+		n, err := w.approve(sess, u, start.UserCode)
 		done <- result{n, err}
 	}()
 	// Wait until the approval holds the request (it no longer shows on the
@@ -245,7 +245,7 @@ func TestApprovalSurvivesFlood(t *testing.T) {
 		t.Fatal("certificate for another key")
 	}
 	// The approval again (its answer was lost): the same node.
-	n, err := w.c.ApproveEnrollment(sess, u, start.UserCode)
+	n, err := w.approve(sess, u, start.UserCode)
 	if err != nil || n.ID != r.n.ID {
 		t.Fatalf("approval sent again: %v %v, want the same node", n.ID, err)
 	}
@@ -283,7 +283,7 @@ func TestEnrollKeysChecked(t *testing.T) {
 			t.Fatal(err)
 		}
 		sess, u := w.session()
-		_, err = w.c.ApproveEnrollment(sess, u, start.UserCode)
+		_, err = w.approve(sess, u, start.UserCode)
 		if err == nil || !strings.Contains(err.Error(), "key is another node's") || strings.Contains(err.Error(), mac.result.NodeID) {
 			t.Fatalf("%s key of another node: %v", what, err)
 		}
@@ -306,7 +306,7 @@ func TestReservedNodeNames(t *testing.T) {
 		t.Fatal(err) // unauthenticated: tranche names aren't told
 	}
 	sess, u := w.session()
-	if _, err := w.c.ApproveEnrollment(sess, u, start.UserCode); err == nil || !strings.Contains(err.Error(), "can't be approved") {
+	if _, err := w.approve(sess, u, start.UserCode); err == nil || !strings.Contains(err.Error(), "can't be approved") {
 		t.Fatalf("a node named like a tranche: %v", err)
 	}
 	// Nor can a tranche take a node's name.

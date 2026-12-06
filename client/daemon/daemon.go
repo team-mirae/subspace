@@ -188,7 +188,13 @@ func New(cfg Config) (*Daemon, error) {
 // Run serves the CLI socket and, if the node is enrolled and was up,
 // brings the tunnel up. It returns when ctx is done.
 func (d *Daemon) Run(ctx context.Context) error {
-	// First of all: a process before this one may have ended (a crash, a
+	// A daemon that answers on the socket is not this one's to replace:
+	// before anything here touches the system (the DNS settings below are
+	// that daemon's while it runs).
+	if err := CheckNoOtherDaemon(d.cfg.Socket, OtherDaemonTimeout); err != nil {
+		return err
+	}
+	// Then: a process before this one may have ended (a crash, a
 	// kill, a power cut) with the system's DNS pointing at its stub. Until
 	// that is undone nothing on the machine resolves, the coordinator's
 	// name included, and it used to be undone only deep inside a tunnel
@@ -322,7 +328,8 @@ type session struct {
 	// maintRuns, sshRuns, dnsRuns and pathLooks count the passes of the
 	// maintenance loop, the ssh loop and the DNS watch, and the path loop's
 	// looks; kicks, the times the session was told of a sleep or another
-	// network (kick). For tests.
+	// network (kick), which the sync loop also reads (a network change ends
+	// the wait after a sync that got no answer). The others are for tests.
 	maintRuns, sshRuns, dnsRuns, pathLooks, kicks atomic.Uint64
 	// netEvents, netSig and netNow, if set, stand in for the kernel's
 	// announcements of network changes, for what says where the machine is,
@@ -368,10 +375,24 @@ type session struct {
 	// renewErr with the certificate's renewal, applyErr with applying the
 	// map to this system, mapErr with the map itself.
 	err, renewErr, applyErr, mapErr string
+	// errLogged is the sync error last logged, at errLoggedAt; errRepeats
+	// counts the times it came again since without being logged (setErr).
+	errLogged   string
+	errLoggedAt time.Time
+	errRepeats  int
 	// sshRefused: why the managed sshd, which is wanted, is not started
 	// (the mesh address is not shielded; reconcileSSH). Empty: it is not
 	// being refused.
 	sshRefused string
+	// sysSSH keeps the system sshd that `subspace ssh setup-host`
+	// configured bound to this node's current name and tranche CA (nil:
+	// not here). After it failed, sysSSHRetry is when it is tried again,
+	// and sysSSHSaid what was last logged.
+	sysSSH      *sshd.SystemSync
+	sysSSHRetry time.Time
+	sysSSHSaid  string
+	// sysSSHWait, if set, replaces sysSSHRetryAfter (tests).
+	sysSSHWait time.Duration
 	// keyWarned: how close to their end the node's keys were when that was
 	// last logged (keyExpiry's level): each step is logged once.
 	keyWarned int
@@ -536,7 +557,7 @@ func (d *Daemon) bareSession(dp datapath.Datapath, static *pqpsk.Static) *sessio
 	rand.Read(token[:])
 	return &session{d: d, ctx: ctx, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
 		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1), pathPoke: make(chan struct{}, 1),
-		kem: control.NewKEMKeys(d.st.KEMKeys), instance: hex.EncodeToString(token[:]), sshNeedsGuard: runtime.GOOS == "linux",
+		kem: control.NewKEMKeys(d.st.KEMKeys), instance: hex.EncodeToString(token[:]), sshNeedsGuard: true,
 		instances: map[wireguard.PublicKey]string{}, versions: map[wireguard.PublicKey]string{}, restarted: map[wireguard.PublicKey]bool{}}
 }
 
@@ -771,6 +792,27 @@ func meshRanges(in []netip.Prefix) []netip.Prefix {
 	return out
 }
 
+// SavedMeshRanges are the mesh ranges of the network map saved in the
+// state in dir, as the daemon routes them (meshRanges): the ranges a
+// daemon that ran from that state put unreachable routes beneath. None
+// when the node is not enrolled, has no map, or the map is not signed by
+// the coordinator the node pinned. Uninstall removes those routes only,
+// with the daemon gone.
+func SavedMeshRanges(dir string) []netip.Prefix {
+	if _, err := os.Stat(filepath.Join(dir, "state.json")); err != nil {
+		return nil
+	}
+	st, err := state.Load(dir)
+	if err != nil || !st.Enrolled || st.NetMap == nil {
+		return nil
+	}
+	m, err := st.NetMap.Verify(st.CoordinatorKey)
+	if err != nil {
+		return nil
+	}
+	return meshRanges(m.MeshRanges)
+}
+
 // usableEndpoints keeps the candidates of a peer this node can send
 // WireGuard packets to (finding #30: one with a zone made the kernel refuse
 // the whole peer update). Addresses inside the mesh are no underlay
@@ -876,9 +918,25 @@ func poke(ch chan struct{}) {
 func (s *session) sshLoop(ctx context.Context) {
 	t := time.NewTimer(time.Hour)
 	defer t.Stop()
+	go s.watchGuard(ctx)
 	for {
 		s.reconcileSSH(ctx)
-		if next := s.ssh.Next(); next.IsZero() {
+		next := s.ssh.Next()
+		// The system sshd's retry and renewal (setup-host), which is all
+		// there is by the clock when the managed sshd is off: its retry
+		// after a failure used to wait for the next map change, and a quiet
+		// mesh left it trusting no CA (round-7 #204). (A time already past,
+		// which Sync didn't act on, is a minute from now: it must not make
+		// this loop busy.)
+		if sys := s.sysSSHNext(); !sys.IsZero() {
+			if now := time.Now(); !sys.After(now) {
+				sys = now.Add(time.Minute)
+			}
+			if next.IsZero() || sys.Before(next) {
+				next = sys
+			}
+		}
+		if next.IsZero() {
 			t.Stop() // sshd is off: nothing to wait for but a change
 		} else {
 			// (No sooner than a second: a time that is already past must not
@@ -899,23 +957,53 @@ func (s *session) sshLoop(ctx context.Context) {
 	}
 }
 
+// guardPoll is how often watchGuard looks at the datapath's guard (a
+// variable for tests).
+var guardPoll = 5 * time.Second
+
+// watchGuard pokes the ssh loop when the mesh address becomes shielded or
+// stops being so (datapath.GuardErr). Nothing else says when: on macOS IP
+// forwarding is turned on and off by other programs and pf reloaded, and on
+// Linux the datapath puts back a policy table another program removed.
+func (s *session) watchGuard(ctx context.Context) {
+	if !s.sshNeedsGuard {
+		return
+	}
+	t := time.NewTicker(guardPoll)
+	defer t.Stop()
+	was := datapath.GuardErr(s.dp) == nil
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if now := datapath.GuardErr(s.dp) == nil; now != was {
+			was = now
+			poke(s.sshPoke)
+		}
+	}
+}
+
 // reconcileSSH moves the managed sshd toward what is wanted: on (the node
 // setting) with a live, non-quarantined map and a mesh address that only
 // the tunnel reaches.
 //
 // sshd listens on the mesh address, and the mesh's policy is applied to
-// what arrives through the tunnel. On Linux, which answers for an address
-// on any interface, a rule of the datapath's keeps the address off the
-// others; while that rule is missing (datapath.GuardErr) hosts on the
-// machine's other networks would reach sshd past the policy, so it isn't
-// started (finding #62). On macOS the kernel's own check does that job, and
-// a missing guard there (forwarding is on) is shown in status only.
+// what arrives through the tunnel. While the address can be reached from
+// the machine's other networks too (datapath.GuardErr), hosts there would
+// reach sshd past the policy, so it isn't started, and one that runs is
+// stopped (finding #62). On Linux that is a rule of the datapath's that is
+// missing; on macOS, the datapath's pf anchor missing while IP forwarding is
+// on (Internet Sharing, a virtual machine's shared network), which turns off
+// the kernel's own check. The operator may accept that and run it anyway
+// (SSHServerUnguarded).
 func (s *session) reconcileSSH(ctx context.Context) {
 	s.d.mu.Lock()
-	on := !s.d.st.SSHServerOff
+	on, unguardedOK := !s.d.st.SSHServerOff, s.d.st.SSHServerUnguarded
 	s.d.mu.Unlock()
 	var unguarded string
-	if s.sshNeedsGuard {
+	if s.sshNeedsGuard && !unguardedOK {
 		if err := datapath.GuardErr(s.dp); err != nil {
 			unguarded = err.Error()
 		}
@@ -937,19 +1025,102 @@ func (s *session) reconcileSSH(ctx context.Context) {
 		}
 	}
 	s.sshRefused = unguarded
+	var fqdn string
+	if m != nil {
+		fqdn = m.Self.FQDN
+	}
 	s.mu.Unlock()
 	before := s.ssh.Port()
 	s.ssh.Reconcile(ctx, w)
 	if s.ssh.Port() != before {
 		poke(s.resync)
 	}
+	if fqdn != "" {
+		// The address configured on the interface, not the map's: they
+		// differ while setting the map's failed (or it is outside the mesh's
+		// ranges), and sshd made to listen on an address the host lacks exits
+		// at its reload (round-7 #202).
+		s.syncSystemSSH(ctx, fqdn, addr)
+	}
+}
+
+// sysSSHRetryAfter is how long after a failure the system sshd's refresh
+// is tried again (it is disabled meanwhile).
+const sysSSHRetryAfter = 10 * time.Minute
+
+// syncSystemSSH brings the system sshd setup-host configured in line with
+// the node's name in the map (sshd.SystemSync): after a rename or a move
+// to another tranche it would go on accepting certificates for the old
+// name from the old tranche's CA, which another node can now hold. It also
+// renews that sshd's host certificate when due. addr is the mesh address
+// configured on the interface.
+func (s *session) syncSystemSSH(ctx context.Context, fqdn string, addr netip.Addr) {
+	if s.sysSSH == nil || time.Now().Before(s.sysSSHRetry) {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	res, err := s.sysSSH.Sync(cctx, fqdn, addr)
+	cancel()
+	retryAfter := sysSSHRetryAfter
+	if s.sysSSHWait > 0 {
+		retryAfter = s.sysSSHWait
+	}
+	const sys = "system sshd (subspace ssh setup-host): "
+	switch {
+	case res == sshd.SystemStillTrusted:
+		// Logged at every try, not once: the old name's certificates are
+		// accepted there until someone acts (round-7 #202).
+		s.sysSSHRetry, s.sysSSHSaid = time.Now().Add(retryAfter), err.Error()
+		s.d.log.Error(sys+"could not bind it to this node's current name, and could NOT empty its subspace user CA file: "+
+			"it STILL TRUSTS the old user CA and accepts certificates for the node's old name, which another node may hold now. "+
+			"An administrator must act now: empty or remove the user CA file (TrustedUserCAKeys) and reload sshd, then re-run sudo subspace ssh setup-host",
+			"fqdn", fqdn, "err", err)
+	case err != nil:
+		s.sysSSHRetry = time.Now().Add(retryAfter)
+		if said := err.Error(); said != s.sysSSHSaid {
+			s.sysSSHSaid = said
+			msg := sys + "could not check it against this node's current name; re-run sudo subspace ssh setup-host"
+			switch res {
+			case sshd.SystemDisabled:
+				msg = sys + "could not bind it to this node's current name, so it trusts no subspace user CA now; trying again in " +
+					retryAfter.String() + ", or re-run sudo subspace ssh setup-host"
+			case sshd.SystemCurrent:
+				msg = sys + "could not renew its host certificate; it keeps the one it has until that ends, and is tried again in " + retryAfter.String()
+			}
+			s.d.log.Error(msg, "fqdn", fqdn, "err", said)
+		}
+	case res == sshd.SystemRefreshed:
+		s.sysSSHRetry, s.sysSSHSaid = time.Time{}, ""
+		s.d.log.Warn(sys+"this node's name or tranche changed; host certificate, user CA and principals now follow it", "fqdn", fqdn)
+	case res == sshd.SystemCertRenewed:
+		s.sysSSHRetry, s.sysSSHSaid = time.Time{}, ""
+		s.d.log.Info(sys+"host certificate renewed", "fqdn", fqdn, "next_renewal", s.sysSSH.Next())
+	default:
+		s.sysSSHRetry, s.sysSSHSaid = time.Time{}, ""
+	}
+}
+
+// sysSSHNext is when the ssh loop next looks at the system sshd by the
+// clock (zero: not until something changes): the retry after a failure,
+// else its host certificate's renewal.
+func (s *session) sysSSHNext() time.Time {
+	if s.sysSSH == nil {
+		return time.Time{}
+	}
+	if !s.sysSSHRetry.IsZero() {
+		return s.sysSSHRetry
+	}
+	return s.sysSSH.Next()
 }
 
 // SetSSHServer turns the managed sshd on or off and persists the choice.
-func (d *Daemon) SetSSHServer(on bool) (Status, error) {
+// unguarded (with on) runs it even while the mesh address can be reached
+// from the machine's other networks (reconcileSSH); on alone takes that
+// back.
+func (d *Daemon) SetSSHServer(on, unguarded bool) (Status, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.st.SSHServerOff = !on
+	d.st.SSHServerOff, d.st.SSHServerUnguarded = !on, on && unguarded
 	if err := d.st.Save(); err != nil {
 		return d.statusLocked(), err
 	}
@@ -1176,6 +1347,7 @@ func (d *Daemon) Down() Status {
 			d.log.Warn("restoring the system's DNS settings", "err", err)
 		}
 	}
+	d.removeBackstopsLocked()
 	d.stopLocked()
 	os.Remove(d.flowFile()) // taken down on purpose: nothing carries over
 	d.st.Up = false
@@ -1183,10 +1355,24 @@ func (d *Daemon) Down() Status {
 	return d.statusLocked()
 }
 
+// removeBackstopsLocked takes away the unreachable routes the datapath put
+// beneath the mesh ranges, which outlive the tunnel on a restart or a
+// crash (datapath.RemoveBackstops): the tunnel is being taken down on
+// purpose. d.mu is held.
+func (d *Daemon) removeBackstopsLocked() {
+	if d.sess == nil || d.sess.dp == nil {
+		return
+	}
+	if err := datapath.RemoveBackstops(d.sess.dp); err != nil {
+		d.log.Warn("removing the unreachable routes beneath the mesh ranges", "err", err)
+	}
+}
+
 // Logout takes the tunnel down and forgets the enrollment and keys.
 func (d *Daemon) Logout() Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.removeBackstopsLocked()
 	d.stopLocked()
 	os.Remove(d.flowFile())
 	// A request still waiting for approval carries the keys discarded here.
@@ -1354,7 +1540,7 @@ func (d *Daemon) statusLocked() Status {
 	st.peersLocked(s, stats, now)
 	if s.sshRefused != "" && st.SSHServer.Port == 0 {
 		// On, and not started: say why (reconcileSSH).
-		st.SSHServer.State, st.SSHServer.Error = "error", "not started: "+s.sshRefused
+		st.SSHServer.State, st.SSHServer.Error = "error", "not started: "+s.sshRefused+" (sudo subspace ssh server unguarded runs it anyway)"
 	}
 	s.mu.Unlock()
 	if st.DNSAll {

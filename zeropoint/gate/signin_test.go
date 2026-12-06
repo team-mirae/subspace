@@ -196,12 +196,13 @@ func TestConnLimiter(t *testing.T) {
 	if !admit("192.0.2.1:1") || !raw[0].closed || l.Conns() != 6 {
 		t.Fatalf("full listener: new connection refused, or the wrong one closed (%v)", raw[0].closed)
 	}
-	// Busy connections are never closed for a newcomer.
+	// With every connection busy, a newcomer from the site holding the
+	// most can't make room (fair shares are TestConnLimiterFairShare's).
 	for _, c := range conns {
 		l.ConnState(c, http.StateActive)
 	}
-	if admit("192.0.2.2:1") {
-		t.Fatal("admitted with every connection busy")
+	if admit("198.51.100.3:1") {
+		t.Fatal("admitted with every connection busy, from the biggest site")
 	}
 	// Closing gives the slot back.
 	conns[1].Close()

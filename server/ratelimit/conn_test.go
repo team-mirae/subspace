@@ -56,6 +56,9 @@ type fakeConn struct {
 func (c *fakeConn) RemoteAddr() net.Addr { return c.remote }
 func (c *fakeConn) Close() error         { c.once.Do(func() { close(c.closed) }); return nil }
 
+// Read stands for the client's first bytes (its TLS ClientHello).
+func (c *fakeConn) Read(p []byte) (int, error) { return copy(p, "\x16"), nil }
+
 func isClosed(c *fakeConn) bool {
 	select {
 	case <-c.closed:
@@ -119,16 +122,24 @@ func (p *pools) request(c conn, cert bool) {
 
 func (p *pools) idle(c conn) { p.l.ConnState(&tlsLike{Conn: c.server}, http.StateIdle) }
 
+// requestAs is request with a client certificate whose subject is name.
+func (p *pools) requestAs(c conn, name string) {
+	p.l.ConnState(&tlsLike{Conn: c.server, cert: true, name: name}, http.StateActive)
+}
+
 // tlsLike stands for the *tls.Conn the server wraps around a connection.
 type tlsLike struct {
 	net.Conn
 	cert bool
+	name string // the certificate's subject
 }
 
 func (c *tlsLike) NetConn() net.Conn { return c.Conn }
 func (c *tlsLike) ConnectionState() tls.ConnectionState {
 	if c.cert {
-		return tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{{}}}
+		cert := &x509.Certificate{}
+		cert.Subject.CommonName = c.name
+		return tls.ConnectionState{HandshakeComplete: true, PeerCertificates: []*x509.Certificate{cert}}
 	}
 	return tls.ConnectionState{HandshakeComplete: true}
 }
@@ -185,11 +196,13 @@ func TestListenerKeepsNodeSlots(t *testing.T) {
 		NodeTotal: 4, NodePerClient: 4})
 	var anon []conn
 	for i := range 8 {
-		c := p.dial(fmt.Sprintf("198.51.%d.%d:1", 100+i/4, i%4+1))
-		p.request(c, false) // and keeps the request going
+		c := p.dial(fmt.Sprintf("198.51.%d.1:1", 100+i)) // a /24 each
+		p.request(c, false)                              // and keeps the request going
 		anon = append(anon, c)
 	}
-	// A browser: no idle connection to displace, nothing old enough.
+	// A browser: no idle connection to displace, nothing old enough, and
+	// no network holding more than its own would
+	// (TestListenerAnonymousCrowd).
 	br := p.dial("203.0.113.9:1")
 	p.request(br, false)
 	if !isClosed(br.fake) {
@@ -287,7 +300,268 @@ func TestListenerExpiresAndDisplaces(t *testing.T) {
 	}
 }
 
+// coordLimits are the coordinator's default listener limits
+// (cmd/hyperspace), without the accept rate.
+func coordLimits() Limits {
+	return Limits{Pending: 256, Total: 1024, PerClient: 8, Idle: 15 * time.Second, MaxAge: time.Minute, HardAge: 5 * time.Minute,
+		NodeTotal: 1024, NodePerClient: 64}
+}
+
+// A full pending pool makes room in the network holding the most pending
+// slots, not by closing the oldest connection: new connections from many
+// networks, each under its limits, no longer push out a node still in its
+// handshake (round-6 #179).
+func TestListenerPendingChurnFromManyNetworks(t *testing.T) {
+	p := newPools(t, coordLimits())
+	addr := func(i int) string { return fmt.Sprintf("198.51.%d.%d:%d", i%16, (i/16)%4+1, 1000+i) }
+	for i := range 256 { // a full pool: 4 per address, 16 per /24
+		p.dial(addr(i))
+	}
+	node := p.dial("203.0.113.5:4242")
+	for i := range 2048 {
+		p.dial(addr(256 + i))
+	}
+	p.request(node, true)
+	if st := p.stats(); isClosed(node.fake) || st.Nodes != 1 || st.Pending != 255 {
+		t.Fatalf("node closed %v; stats %+v", isClosed(node.fake), st)
+	}
+}
+
+// The same from the node's own /24: the address with the most pending
+// connections in it gives way first, and within one address a connection
+// that has sent nothing goes before one in its handshake.
+func TestListenerPendingChurnFromOwnNetwork(t *testing.T) {
+	p := newPools(t, coordLimits())
+	node := p.dial("203.0.113.5:4242")
+	for j := range 512 {
+		p.dial(fmt.Sprintf("203.0.113.%d:%d", 100+j%8, 2000+j))
+	}
+	p.request(node, true)
+	if isClosed(node.fake) || p.stats().Nodes != 1 {
+		t.Fatalf("node in a busy /24 closed %v; stats %+v", isClosed(node.fake), p.stats())
+	}
+
+	p2 := newPools(t, coordLimits())
+	hello := p2.dial("192.0.2.1:1")
+	hello.server.Read(make([]byte, 1))
+	for j := range 64 {
+		p2.dial(fmt.Sprintf("192.0.2.1:%d", 100+j))
+	}
+	if isClosed(hello.fake) {
+		t.Fatal("a connection in its handshake gave way to ones that had sent nothing")
+	}
+}
+
+// heard marks c as having sent its first bytes, as an attacker that wants
+// to look like a handshake in progress does.
+func heard(c conn) {
+	if c.server != nil {
+		c.server.Read(make([]byte, 1))
+	}
+}
+
+// The same with every connection alone in its own /24, so each network
+// holds one pending slot and ties with the node's on every count: the
+// ranking used to fall back to oldest-first and the node's handshake was
+// closed once the attacker had as many /24s as the pool has slots
+// (round-7 #187). A newcomer that ties is refused instead. (A node that
+// comes when the pool is already full that way is refused too, unless
+// its address holds a reserved slot: TestListenerPendingNodeReserve.)
+func TestListenerPendingChurnFromSpreadNetworks(t *testing.T) {
+	for _, k := range []int{128, 255, 256, 300} {
+		for _, n := range []int{256, 1000} {
+			p := newPools(t, coordLimits())
+			addr := func(i int) string { return fmt.Sprintf("10.%d.%d.1:%d", (i%k)/250, (i%k)%250, 1000+i) }
+			i := 0
+			for ; i < 255; i++ {
+				heard(p.dial(addr(i)))
+				p.advance(2 * time.Millisecond)
+			}
+			node := p.dial("203.0.113.5:4242")
+			heard(node)
+			for range n { // about 1000 a second
+				heard(p.dial(addr(i)))
+				i++
+				p.advance(time.Millisecond)
+			}
+			p.request(node, true)
+			if st := p.stats(); isClosed(node.fake) || st.Nodes != 1 {
+				t.Errorf("%d /24s, %d connections during the handshake: node closed %v; stats %+v", k, n, isClosed(node.fake), st)
+			}
+		}
+	}
+	// A connection held open past a third of Idle is no handshake in
+	// progress: it gives way to anyone.
+	p := newPools(t, coordLimits())
+	for i := range 256 {
+		heard(p.dial(fmt.Sprintf("10.0.%d.1:1", i)))
+	}
+	if c := p.dial("192.0.2.1:1"); c.server != nil {
+		t.Fatal("a newcomer displaced a network's only pending connection")
+	}
+	p.advance(5 * time.Second)
+	if c := p.dial("192.0.2.1:2"); c.server == nil {
+		t.Fatal("a pending connection held for 5 s did not give way")
+	}
+}
+
+// 6to4 addresses count as the IPv4 address they carry: the 6to4 /48s of
+// one IPv4 /24 are one network, held to its /24 limit, not 256 networks.
+func TestListenerPendingChurnFrom6to4(t *testing.T) {
+	p := newPools(t, coordLimits())
+	addr := func(i int) string { return fmt.Sprintf("[2002:c633:64%02x::1]:%d", i%256, 1000+i) }
+	i := 0
+	for ; i < 256; i++ {
+		heard(p.dial(addr(i)))
+		p.advance(2 * time.Millisecond)
+	}
+	if st := p.stats(); st.Pending != 32 {
+		t.Fatalf("one IPv4 /24 through 6to4 holds %d pending slots; want its /24 limit, 32", st.Pending)
+	}
+	node := p.dial("203.0.113.5:4242")
+	heard(node)
+	for range 1000 {
+		heard(p.dial(addr(i)))
+		i++
+		p.advance(time.Millisecond)
+	}
+	p.request(node, true)
+	if isClosed(node.fake) || p.stats().Nodes != 1 {
+		t.Fatalf("node closed %v; stats %+v", isClosed(node.fake), p.stats())
+	}
+}
+
+// reserveLimits are the coordinator's defaults as cmd/hyperspace sets
+// them: pending slots per client as many as node slots, and a quarter of
+// the pending pool kept for addresses nodes connect from.
+func reserveLimits() Limits {
+	lim := coordLimits()
+	lim.PendingPerClient, lim.NodeReserve, lim.NodeRecent = 64, 64, time.Hour
+	return lim
+}
+
+// With the pending pool full of connections that each hold their network's
+// only slot, nobody else gets in, but an address that recently held a
+// node slot does: part of the pool is kept for such addresses, and
+// nobody else's newcomers take those slots.
+func TestListenerPendingNodeReserve(t *testing.T) {
+	p := newPools(t, reserveLimits())
+	const home = "203.0.113.5"
+	n1 := p.dial(home + ":1")
+	p.request(n1, true)
+	n1.server.Close() // the node goes away, to come back later
+	p.advance(time.Second)
+
+	addr := func(i int) string { return fmt.Sprintf("10.%d.%d.1:%d", i/250, i%250, 1000+i) }
+	for i := range 1000 {
+		heard(p.dial(addr(i)))
+		p.advance(time.Millisecond)
+	}
+	if st := p.stats(); st.Pending != 256-64 || st.Refused == 0 {
+		t.Fatalf("others hold %d pending slots, want 192 (256 less the reserve); stats %+v", st.Pending, st)
+	}
+	if c := p.dial("192.0.2.77:1"); c.server != nil {
+		t.Fatal("a new network got in with every pending slot outside the reserve held by a network of its own")
+	}
+	// The node comes back, from where it was; and others behind the same
+	// address with it, as many as the reserve.
+	var back []conn
+	for j := range 64 {
+		c := p.dial(fmt.Sprintf("%s:%d", home, 100+j))
+		if c.server == nil {
+			t.Fatalf("connection %d from a node's address was refused", j)
+		}
+		heard(c)
+		back = append(back, c)
+	}
+	for i := range 500 {
+		heard(p.dial(addr(2000 + i)))
+		p.advance(time.Millisecond)
+	}
+	for j, c := range back {
+		if isClosed(c.fake) {
+			t.Fatalf("connection %d from a node's address was displaced", j)
+		}
+		p.request(c, true)
+	}
+	if st := p.stats(); st.Nodes != 64 {
+		t.Fatalf("stats %+v", st)
+	}
+
+	// An hour after its last node connection closed, the address is
+	// anyone's again.
+	for _, c := range back {
+		c.server.Close()
+	}
+	p.advance(time.Hour)
+	for i := range 1000 {
+		heard(p.dial(addr(3000 + i)))
+		p.advance(time.Millisecond)
+	}
+	if c := p.dial(home + ":2"); c.server != nil {
+		t.Fatal("an address took a reserved slot an hour after its last node connection")
+	}
+}
+
+// New connections over a client's accept rate are closed on arrival; other
+// networks, and the same one later, are not affected.
+func TestListenerAcceptRate(t *testing.T) {
+	lim := coordLimits()
+	lim.AcceptEvery, lim.AcceptBurst = 100*time.Millisecond, 8
+	p := newPools(t, lim)
+	served := 0
+	for j := range 100 {
+		if c := p.dial(fmt.Sprintf("198.51.100.%d:%d", 1+j%4, 1000+j)); c.server != nil {
+			served++
+		}
+	}
+	if served == 100 || served < 4 || p.stats().Refused == 0 {
+		t.Fatalf("a burst of 100 from one /24: %d served, stats %+v", served, p.stats())
+	}
+	if c := p.dial("203.0.113.5:1"); c.server == nil {
+		t.Fatal("another network was refused")
+	}
+	if c := p.dial("198.51.100.1:2000"); c.server != nil {
+		t.Fatal("an address over its rate was served")
+	}
+	p.advance(time.Second)
+	if c := p.dial("198.51.100.1:2001"); c.server == nil {
+		t.Fatal("still refused after its rate refilled")
+	}
+}
+
+// Only a certificate that Limits.Node accepts takes a node slot, and one
+// node holds at most NodePerNode of them (round-6 #183).
+func TestListenerNodeCheck(t *testing.T) {
+	lim := coordLimits()
+	lim.NodePerNode = 2
+	lim.Node = func(cs tls.ConnectionState) (string, string, bool) {
+		name := cs.PeerCertificates[0].Subject.CommonName
+		return name, "", name != "revoked"
+	}
+	p := newPools(t, lim)
+	stale := p.dial("198.51.100.1:1")
+	p.requestAs(stale, "revoked")
+	if st := p.stats(); st.Nodes != 0 || st.Anonymous != 1 || st.NodeOverflow != 0 {
+		t.Fatalf("a certificate Node refuses took a node slot: %+v", st)
+	}
+	for i := range 3 {
+		p.requestAs(p.dial(fmt.Sprintf("198.51.100.%d:2", 10+i)), "n1")
+	}
+	p.requestAs(p.dial("198.51.100.20:2"), "n2")
+	if st := p.stats(); st.Nodes != 3 || st.Anonymous != 2 || st.NodeOverflow != 1 {
+		t.Fatalf("per-node cap: %+v", st)
+	}
+}
+
 func mustAddrPort(s string) netip.AddrPort { return netip.MustParseAddrPort(s) }
+
+// certNode is a Limits.Node that takes every certificate as the node its
+// subject names; a subject "node/owner" names the node's owner too.
+func certNode(cs tls.ConnectionState) (id, owner string, ok bool) {
+	id, owner, _ = strings.Cut(cs.PeerCertificates[0].Subject.CommonName, "/")
+	return id, owner, true
+}
 
 // ReadBody: a client that sends its headers and then stalls is cut off at
 // the deadline, over HTTP/1.1 and HTTP/2, and a handler that waits after

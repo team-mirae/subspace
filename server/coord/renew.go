@@ -88,6 +88,36 @@ func (c *Coordinator) TLSClientAuth(cfg *tls.Config) {
 	}
 }
 
+// ConnNode is ratelimit.Limits.Node: it reports which node a connection's
+// client certificate authenticates as now, for the listener's node pool.
+// The handshake takes any certificate of a node's (TLSClientAuth), so that
+// one can still renew; the node pool takes only a node's current one,
+// unexpired, of a node that is still there. A revoked, deleted or retired
+// node's certificate, or one good for renewing only, held a slot nobody
+// could take back (round-6 #183); it is served as an anonymous connection.
+// owner is the node's owner, under whom the listener bounds the addresses
+// it keeps pending slots for (round-8 #209).
+func (c *Coordinator) ConnNode(cs tls.ConnectionState) (id, owner string, ok bool) {
+	if len(cs.PeerCertificates) == 0 {
+		return "", "", false
+	}
+	now := c.Now()
+	nid, leaf, err := c.CA.VerifyNode(cs.PeerCertificates, now)
+	if err != nil {
+		return "", "", false
+	}
+	an := &authedNode{id: nid, leaf: leaf}
+	st := certRefused
+	c.Store.View(func(v *store.View) error {
+		if n, found := store.Get(v, db.Nodes, nid.NodeID); found {
+			st, _ = c.standing(v, &n, an, now)
+			owner = n.OwnerUserID
+		}
+		return nil
+	})
+	return nid.NodeID, owner, st == certCurrent
+}
+
 // verifyNodeChain verifies a presented node certificate chain. expired
 // means it verifies only as of the end of its own validity, no longer than
 // model.RenewGrace ago: such a certificate is good for renewing only.

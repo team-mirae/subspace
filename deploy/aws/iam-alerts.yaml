@@ -3,18 +3,23 @@ Description: >-
   hyperspace IAM alerts (deploy in us-east-1). IAM is a global service: its CloudTrail events
   reach EventBridge only in us-east-1, so the AlertIamChange rule of the hyperspace stack
   (another region) never fires. This stack sends an email for every IAM change in the
-  account, MFA-device enrolment and removal named first. It needs the hyperspace stack's
-  multi-region trail (which logs global service events) to exist. See docs/deploy-aws.md,
-  section 1.
+  account, MFA-device enrolment and removal named first, reports changes to its own rules and
+  topic, and sends a daily "alive" message. It needs the hyperspace stack's multi-region trail
+  (which logs global service events) to exist. See docs/deploy-aws.md, section 1.
 
 Metadata:
   com.aws.cloudformation.Context:
     why: >-
       The release, operator and restore roles trust the operator's identity with any MFA, so
       a new MFA device on that identity is as good as a new key to all three. Its enrolment
-      must be seen at once, and only us-east-1 sees it.
+      must be seen at once, and only us-east-1 sees it. EventBridge rules see only their own
+      region, so the hyperspace stack's AlertRuleTamper, AlertTopicTamper and AlertAlive
+      can't watch this stack: it has its own, or its rules and topic could be switched off
+      unseen and the silence would look like a quiet day.
     must:
       - Deploy in us-east-1 only (the template refuses other regions).
+      - Alert rules keep logical ids starting with Alert and no Name of their own, since the
+        dead-letter queue policy and AlertRuleTamper find them by the "<stack>-Alert" prefix.
 
 Parameters:
   AlertEmail:
@@ -60,6 +65,15 @@ Resources:
             Resource: !Ref AlertTopic
             Condition:
               StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+          # AlertUndelivered below (as in the hyperspace stack). Updates in place.
+          - Sid: CloudWatchAlarmsPublish
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*" }
           - Sid: DenyInsecureTransport
             Effect: Deny
             Principal: "*"
@@ -87,6 +101,33 @@ Resources:
             Resource: !GetAtt AlertDeadLetters.Arn
             Condition:
               ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${AWS::StackName}-Alert*" }
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "sqs:*"
+            Resource: !GetAtt AlertDeadLetters.Arn
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  # The dead-letter queue used to fill up unseen. A new resource; nothing existing changes.
+  AlertUndelivered:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        hyperspace (us-east-1) - an IAM alert could not be delivered and is waiting in the
+        dead-letter queue. Read it (aws sqs receive-message --region us-east-1 --queue-url
+        <AlertDeadLettersUrl output> --message-attribute-names All): the body is the event,
+        ERROR_CODE says why it was not delivered. Then purge the queue, or this alarm stays
+        on and says nothing new.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt AlertDeadLetters.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
 
   AlertMfaDevice:
     Type: AWS::Events::Rule
@@ -158,6 +199,153 @@ Resources:
               "When:  <time>"
               "Error: <err> (empty: it succeeded)"
               "Event: <id> (CloudTrail event ID, us-east-1)"
+              "Rule:  <aws.events.rule-name>"
+
+  # The three below are the hyperspace stack's rules of the same names, for this stack's own
+  # rules and topic. New resources: creating them changes nothing that exists.
+  AlertRuleTamper:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: hyperspace (us-east-1) - one of the IAM alert rules was disabled, deleted or changed (stack updates trigger it too)
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.events]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [events.amazonaws.com]
+          eventName: [DisableRule, DeleteRule, PutRule, RemoveTargets, PutTargets]
+          # Rule names are generated as <stack>-<logical id>-<random>.
+          $or:
+            - requestParameters:
+                name: [{ prefix: !Sub "${AWS::StackName}-Alert" }]
+            - requestParameters:
+                rule: [{ prefix: !Sub "${AWS::StackName}-Alert" }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.name, b: $.detail.requestParameters.rule }
+            InputTemplate: |
+              "hyperspace alert: an IAM alert rule (us-east-1) was changed, disabled or deleted (a stack update does this too)"
+              "What:  <name>"
+              "On:    rule <a><b>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID, us-east-1)"
+              "Rule:  <aws.events.rule-name>"
+
+  AlertTopicTamper:
+    Type: AWS::Events::Rule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          As in the hyperspace stack: it reaches whoever is still subscribed, so keep a
+          second subscription, confirm subscriptions so that the unsubscribe link doesn't
+          work, and miss AlertAlive when it stops.
+    Properties:
+      Description: hyperspace (us-east-1) - the IAM alert topic lost a subscription, was deleted, or its policy, data protection policy or attributes changed
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.sns]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [sns.amazonaws.com]
+          eventName: [Unsubscribe, DeleteTopic, SetTopicAttributes, SetSubscriptionAttributes, AddPermission, RemovePermission, PutDataProtectionPolicy]
+          $or:
+            - requestParameters:
+                topicArn: [!Ref AlertTopic]
+            - requestParameters:
+                subscriptionArn: [{ prefix: !Sub "${AlertTopic}:" }]
+            - requestParameters:
+                resourceArn: [!Ref AlertTopic]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.topicArn, b: $.detail.requestParameters.subscriptionArn, c: $.detail.requestParameters.resourceArn }
+            InputTemplate: |
+              "hyperspace alert: the IAM alert topic (us-east-1), its policy or a subscription was changed"
+              "What:  <name>"
+              "On:    <a> <b> <c>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID, us-east-1)"
+              "Rule:  <aws.events.rule-name>"
+
+  # The hyperspace stack's rule of the same name, for this stack's alarm and dead-letter
+  # queue. A new rule: creating it changes nothing that exists.
+  AlertPathTamper:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: hyperspace (us-east-1) - the IAM alerts' alarm or dead-letter queue was changed, disabled, emptied or deleted
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.cloudwatch, aws.sqs]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName: [PutMetricAlarm, DeleteAlarms, DisableAlarmActions, SetAlarmState, SetQueueAttributes, AddPermission, RemovePermission, PurgeQueue, DeleteQueue]
+          $or:
+            - requestParameters:
+                alarmName: [{ prefix: !Sub "${AWS::StackName}-" }]
+            - requestParameters:
+                alarmNames: [{ prefix: !Sub "${AWS::StackName}-" }]
+            - requestParameters:
+                queueUrl: [!Ref AlertDeadLetters]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.alarmName, b: $.detail.requestParameters.alarmNames, c: $.detail.requestParameters.queueUrl }
+            InputTemplate: |
+              "hyperspace alert: the IAM alerts' alarm or dead-letter queue (us-east-1) was changed (a stack update does this too)"
+              "What:  <name>"
+              "On:    alarm <a><b> queue <c>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID, us-east-1)"
+              "Rule:  <aws.events.rule-name>"
+
+  AlertAlive:
+    Type: AWS::Events::Rule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          A quiet day and a broken alert path look the same, and an email subscription can be
+          removed with the link in any alert without a trace. This comes once a day through
+          the same rule engine, topic and subscription as the IAM alerts; the day it doesn't
+          come, something on that path is gone. Its name starts with "<stack>-Alert", so
+          AlertRuleTamper reports changes to it like to the others.
+    Properties:
+      Description: hyperspace (us-east-1) - daily message that proves IAM alerts still arrive (00:00 UTC)
+      State: ENABLED
+      ScheduleExpression: "cron(0 0 * * ? *)"
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { time: $.time }
+            InputTemplate: |
+              "hyperspace IAM alerts alive: the daily test of the us-east-1 alert path (rule, topic, subscription)"
+              "Nothing happened; this message is the point. If a day passes without it, IAM alerts are not reaching you either."
+              "Check the us-east-1 topic's subscriptions first (docs/deploy-aws.md, section 1)."
+              "Sent:  <time>"
               "Rule:  <aws.events.rule-name>"
 
 Outputs:

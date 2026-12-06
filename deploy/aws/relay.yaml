@@ -18,9 +18,11 @@ Metadata:
       - The instance role grants nothing.
     updating: >-
       An update must not replace RelayInstance by accident: no change to RelayLaunchTemplate
-      (user data, block devices, credit specification), ImageId or SubnetId. What needs a
-      new instance (masking the SSM agent at first boot, a pinned AMI) is in
-      docs/deploy-aws.md under "At the next rebuild".
+      (user data, block devices, credit specification), ImageId, SubnetId or
+      HardenedInstance. The SSM agent masked at first boot needs a new instance: it comes
+      with HardenedInstance=true, at a rebuild only (docs/deploy-aws.md, "At the next
+      rebuild"). ImageId is a fixed image id, never an alias that CloudFormation resolves
+      again on each update.
 
 Parameters:
   VpcId:
@@ -32,13 +34,26 @@ Parameters:
     Default: t4g.small
     AllowedValues: [t4g.small, t4g.medium]
     Description: t4g.small has about twice a micro's baseline network bandwidth.
+  # A fixed image id, as in the hyperspace stack: the "latest" alias was resolved again on
+  # every update and replaced the relay once a newer image was out.
   ImageId:
-    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
-    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Type: AWS::EC2::Image::Id
+    Description: >-
+      Amazon Linux 2023 arm64 image id (ami-...). On a new stack, the current one from aws ssm
+      get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64;
+      on an update, the one the instance runs (aws ec2 describe-instances).
+  HardenedInstance:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: >-
+      true masks the Systems Manager agent early in every boot (cloud-config bootcmd,
+      before the agent can start). Changing it replaces the instance
+      (the relay enrolls again): set it on a new stack or at a rebuild, never on a routine update.
   EipAllocationId:
     Type: String
     AllowedPattern: "^eipalloc-[0-9a-f]+$"
-    Description: Pre-allocated Elastic IP for aws.relay.teammirae.dev (outside the stack, survives rebuilds).
+    Description: Pre-allocated Elastic IP for the relay public name (outside the stack, survives rebuilds).
   EndpointSecurityGroupId:
     Type: AWS::EC2::SecurityGroup::Id
     Description: The coordinator stack's Instance Connect Endpoint security group (one endpoint per VPC).
@@ -68,6 +83,7 @@ Parameters:
 
 Conditions:
   HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, ""]]
+  Hardened: !Equals [!Ref HardenedInstance, "true"]
 
 Resources:
   RelaySecurityGroup:
@@ -127,18 +143,45 @@ Resources:
         BlockDeviceMappings:
           - DeviceName: /dev/xvda
             Ebs: { VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+        # With HardenedInstance=false (the default) the second branch, the user data this
+        # template always had: the launch template and RelayInstance don't change.
         UserData:
-          Fn::Base64: !Sub |
-            #!/bin/bash
-            set -eu
-            # The relay binary and its unit are installed after launch (relay install); here
-            # only the account, state directory and hardening.
-            useradd --system --home-dir /var/lib/relay --shell /sbin/nologin relay || true
-            install -d -o relay -g relay -m 0700 /var/lib/relay
-            echo '* hard core 0' > /etc/security/limits.d/90-nocore.conf
-            echo 'kernel.core_pattern=|/bin/false' > /etc/sysctl.d/90-nocore.conf
-            sysctl --system >/dev/null
-            dnf -y -q update --security || true
+          Fn::Base64:
+            Fn::If:
+              - Hardened
+              - |
+                #cloud-config
+                # Systems Manager runs commands as root (spec 3d). bootcmd runs in cloud-init's
+                # network stage, which systemd orders before network-online.target, and the
+                # agent's unit starts only after network-online.target, so the agent is masked
+                # (and its queued start cancelled) before it can register. bootcmd runs at
+                # every boot, so it stays masked; runcmd (cloud-final) checks once more.
+                bootcmd:
+                  - systemctl mask amazon-ssm-agent
+                  - systemctl stop --no-block amazon-ssm-agent || true
+                runcmd:
+                  - set -eu
+                  - systemctl disable --now amazon-ssm-agent >/dev/null 2>&1 || true
+                  - systemctl mask amazon-ssm-agent
+                  # The relay binary and its unit are installed after launch (relay install); here
+                  # only the account, state directory and hardening.
+                  - useradd --system --home-dir /var/lib/relay --shell /sbin/nologin relay || true
+                  - install -d -o relay -g relay -m 0700 /var/lib/relay
+                  - echo '* hard core 0' > /etc/security/limits.d/90-nocore.conf
+                  - echo 'kernel.core_pattern=|/bin/false' > /etc/sysctl.d/90-nocore.conf
+                  - sysctl --system >/dev/null
+                  - dnf -y -q update --security || true
+              - |
+                #!/bin/bash
+                set -eu
+                # The relay binary and its unit are installed after launch (relay install); here
+                # only the account, state directory and hardening.
+                useradd --system --home-dir /var/lib/relay --shell /sbin/nologin relay || true
+                install -d -o relay -g relay -m 0700 /var/lib/relay
+                echo '* hard core 0' > /etc/security/limits.d/90-nocore.conf
+                echo 'kernel.core_pattern=|/bin/false' > /etc/sysctl.d/90-nocore.conf
+                sysctl --system >/dev/null
+                dnf -y -q update --security || true
 
   RelayInstance:
     Type: AWS::EC2::Instance

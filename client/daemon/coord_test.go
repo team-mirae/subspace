@@ -95,13 +95,26 @@ func (tc *testCoord) withKEM(call syncCall, m *api.NetMap) *api.NetMap {
 	return &out
 }
 
-// answer is an HTTP answer: a status, and a JSON body unless it is nil.
+// answer is an HTTP answer: a status, and a JSON body unless it is nil,
+// with a Retry-After header if retryAfter is set. Status 0 is no answer:
+// the request is aborted (dropAnswer).
 type answer struct {
-	status int
-	body   any
+	status     int
+	body       any
+	retryAfter string
 }
 
+// dropAnswer is a request aborted without an answer: to the client, a
+// transport error.
+var dropAnswer = &answer{}
+
 func (a *answer) write(w http.ResponseWriter) {
+	if a.status == 0 {
+		panic(http.ErrAbortHandler)
+	}
+	if a.retryAfter != "" {
+		w.Header().Set("Retry-After", a.retryAfter)
+	}
 	if a.body == nil {
 		w.WriteHeader(a.status)
 		return
@@ -111,7 +124,9 @@ func (a *answer) write(w http.ResponseWriter) {
 	json.NewEncoder(w).Encode(a.body)
 }
 
-func apiError(status int, msg string) *answer { return &answer{status, api.Error{Error: msg}} }
+func apiError(status int, msg string) *answer {
+	return &answer{status: status, body: api.Error{Error: msg}}
+}
 
 func newTestCoord(t *testing.T) *testCoord {
 	t.Helper()
@@ -238,7 +253,7 @@ func (tc *testCoord) handleSync(w http.ResponseWriter, r *http.Request) {
 			if sent != nil {
 				m = sent(call, m)
 			}
-			(&answer{http.StatusOK, tc.pki.sign(m)}).write(w)
+			(&answer{status: http.StatusOK, body: tc.pki.sign(m)}).write(w)
 			return
 		}
 		select {
@@ -281,7 +296,7 @@ func (tc *testCoord) handleRenew(w http.ResponseWriter, r *http.Request) {
 		delete(tc.certs, serial)
 	}
 	tc.mu.Unlock()
-	(&answer{http.StatusOK, api.CertResponse{CertChain: [][]byte{der}, NotAfter: notAfter}}).write(w)
+	(&answer{status: http.StatusOK, body: api.CertResponse{CertChain: [][]byte{der}, NotAfter: notAfter}}).write(w)
 }
 
 func (tc *testCoord) handleGate(w http.ResponseWriter, r *http.Request) {

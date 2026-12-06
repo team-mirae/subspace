@@ -33,7 +33,7 @@ func (w *world) enrollRelay(name string) *node {
 	}
 	return w.enrollWith(name, model.RelayTrancheName, func(code string) error {
 		sess, u := w.sessionAs("admin", w.adminKey)
-		_, err := w.c.ApproveEnrollment(sess, u, code)
+		_, err := w.approve(sess, u, code)
 		return err
 	})
 }
@@ -125,11 +125,11 @@ func TestRelayEnrollment(t *testing.T) {
 	aws := w.enrollWith("aws", "relay", func(code string) error {
 		// A member can't approve a relay, even one allowed to enroll elsewhere.
 		sess, u := w.session()
-		if _, err := w.c.ApproveEnrollment(sess, u, code); err == nil || !strings.Contains(err.Error(), "only admins") {
+		if _, err := w.approve(sess, u, code); err == nil || !strings.Contains(err.Error(), "only admins") {
 			t.Fatalf("member approved a relay: %v", err)
 		}
 		sess, u = w.sessionAs("admin", w.adminKey)
-		_, err := w.c.ApproveEnrollment(sess, u, code)
+		_, err := w.approve(sess, u, code)
 		return err
 	})
 	if aws.result.FQDN != "aws.relay.subspace.teammirae.dev" {

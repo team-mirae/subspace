@@ -7,11 +7,24 @@ A clean-room mesh VPN: WireGuard with a post-quantum PSK layer, a built-in inter
 | `subspace` | `client/cmd/subspace` | Client daemon + CLI on every node |
 | `hyperspace` | `server/cmd/hyperspace` | Coordinator CLI + control server |
 | `zeropoint` | `zeropoint/cmd/zeropoint` | Inbound gate for published routes |
+| `relay` | `relay/cmd/relay` | Fallback relay for nodes that can't reach each other directly |
 
-Status: milestones 0-3 done (crypto, WireGuard engine, store and data model, hardware-key sign-in).
+Status: v0.5.12, running in production. Implemented: crypto and WireGuard engine (kernel and
+userspace), PQ PSK, store and PKI, hardware-key sign-in, tranches and policy, NAT traversal and
+relays, mesh DNS, `subspace ssh`, signed self-update, and the zeropoint gate. Open: PQ
+hardware-key credentials before the 2027-06-30 classical-auth sunset (spec §3b, milestone 13).
 
-- Spec: [`docs/spec.md`](docs/spec.md)
-- Plan: [`docs/plan.md`](docs/plan.md)
+## Documentation
+
+| Document | For |
+|---|---|
+| [`docs/setup.md`](docs/setup.md) | Setting up a new network, step by step |
+| [`docs/operations.md`](docs/operations.md) | Maintaining one: checklists, admin tasks, upgrades, recovery, troubleshooting |
+| [`docs/cost-aws.md`](docs/cost-aws.md) | Monthly AWS cost by region (Seoul, Tokyo, Singapore, …) |
+| [`docs/deploy-aws.md`](docs/deploy-aws.md) | Detailed AWS runbook: stack, alerts, IAM guard, releases, DR |
+| [`docs/relay.md`](docs/relay.md) | NAT traversal and relay protocol |
+| [`docs/spec.md`](docs/spec.md) | Design specification |
+| [`docs/plan.md`](docs/plan.md) | Original build plan |
 
 ## Rules
 
@@ -38,7 +51,8 @@ scripts/test.sh all      # full + remote
 ```sh
 ./scripts/check.sh
 go test ./...
-CGO_ENABLED=0 go build -o bin/ ./client/cmd/subspace ./server/cmd/hyperspace ./zeropoint/cmd/zeropoint
+CGO_ENABLED=0 go build -o bin/ ./client/cmd/subspace ./server/cmd/hyperspace ./zeropoint/cmd/zeropoint ./relay/cmd/relay
+scripts/release.sh vX.Y.Z    # reproducible release builds for every platform into dist/
 ```
 
 ## License

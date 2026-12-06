@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -142,6 +143,41 @@ func newClient(server string, cfg *tls.Config, cert *tls.Certificate) *Client {
 type HTTPError struct {
 	Status int
 	Msg    string
+	// RetryAfter is what the answer's Retry-After header asked for (zero:
+	// none, or one that couldn't be read), at most maxRetryAfter.
+	RetryAfter time.Duration
+}
+
+// maxRetryAfter bounds the wait a Retry-After header can ask for. The
+// coordinator's longest is a renewal's (its limit is per hour).
+const maxRetryAfter = 2 * time.Hour
+
+// parseRetryAfter reads a Retry-After value: seconds, or an HTTP date
+// (RFC 9110 §10.2.3). Zero for none, a bad one or one in the past.
+func parseRetryAfter(v string, now time.Time) time.Duration {
+	if v == "" {
+		return 0
+	}
+	var d time.Duration
+	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d = time.Duration(min(secs, int64(maxRetryAfter/time.Second))) * time.Second
+	} else if t, err := http.ParseTime(v); err == nil {
+		d = t.Sub(now)
+	}
+	return min(max(d, 0), maxRetryAfter)
+}
+
+// RetryAfter is the wait err's answer asked for with Retry-After (zero
+// when err is no HTTPError, or it asked for none).
+func RetryAfter(err error) time.Duration {
+	var he *HTTPError
+	if errors.As(err, &he) {
+		return he.RetryAfter
+	}
+	return 0
 }
 
 func (e *HTTPError) Error() string { return fmt.Sprintf("coordinator: %s (HTTP %d)", e.Msg, e.Status) }
@@ -204,7 +240,7 @@ func (c *Client) post(ctx context.Context, path string, in, out any) (int, error
 	if e.Error == "" {
 		e.Error = http.StatusText(resp.StatusCode)
 	}
-	return resp.StatusCode, &HTTPError{Status: resp.StatusCode, Msg: e.Error}
+	return resp.StatusCode, &HTTPError{Status: resp.StatusCode, Msg: e.Error, RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())}
 }
 
 // SignEnroll fills in Sig using the identity key.
@@ -229,22 +265,47 @@ func (c *Client) StartEnroll(ctx context.Context, req api.EnrollStart) (*api.Enr
 	return &out, nil
 }
 
+// pollRetryMax bounds the wait between enrollment polls after errors.
+const pollRetryMax = 30 * time.Second
+
 // PollEnroll waits for the user to approve, polling at the given interval
-// until approval, denial, expiry or ctx cancellation.
+// until approval, denial, expiry or ctx cancellation (the caller's
+// deadline is the enrollment's expiry).
+//
+// Only a definitive answer ends it: the approval, or a refusal (denied,
+// expired, unknown, or any other answer about the request). A poll that
+// got no answer (a connection reset, a coordinator restarting) or a 429 or
+// 5xx is tried again, after a wait that doubles up to pollRetryMax, or as
+// long as Retry-After asks. It used to give up at the first transport
+// error, and the request could still be approved afterwards: the node then
+// existed on the coordinator with no client holding its certificate
+// (round-7 #207).
 func (c *Client) PollEnroll(ctx context.Context, device string, every time.Duration) (*api.EnrollResult, error) {
-	t := time.NewTicker(every)
-	defer t.Stop()
+	every = max(every, 10*time.Millisecond)
+	wait := every
 	for {
 		var out api.EnrollResult
 		code, err := c.post(ctx, api.PathEnrollPoll, api.EnrollPoll{DeviceCode: device}, &out)
 		if err == nil {
 			return &out, nil
 		}
-		if code != http.StatusAccepted {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		switch {
+		case code == http.StatusAccepted:
+			wait = every
+		case code == 0 || code == http.StatusTooManyRequests || code >= 500:
+			// No answer, or none about this request: again, a little later
+			// each time.
+			wait = max(min(2*wait, pollRetryMax), every, RetryAfter(err))
+		default:
 			return nil, err
 		}
+		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return nil, ctx.Err()
 		case <-t.C:
 		}

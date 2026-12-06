@@ -34,18 +34,35 @@ import (
 // Enrollment limits. Starts are also rate limited per client address and
 // network (limits.go). Requests waiting for approval are capped per client
 // address (an IPv4 address, an IPv6 /64), per network (an IPv4 /24, an
-// IPv6 /48) and in all. At a cap, the oldest waiting request of that
-// address, network or table makes room, but only once it is older than
-// enrollGrace: a request someone may be typing the code of right now is
-// never pushed out, and the new start is refused instead (ErrEnrollBusy).
-// A request being approved, or approved and not yet collected, is never
-// dropped.
+// IPv6 /48), per allocation (an IPv4 /16, an IPv6 /32) and in all. At an
+// address, network or allocation cap, the oldest waiting request there
+// makes room, but only once it is older than enrollGrace: a request
+// someone may be typing the code of right now is never pushed out by its
+// own network, and the new start is refused instead (ErrEnrollBusy). At
+// the allocation cap it is the oldest request of the network (then
+// address) there holding the most that makes room: at any age for a
+// newcomer from a network there that would hold fewer, otherwise once it
+// is past enrollGrace (failing that, the most-represented one past
+// enrollGrace). A few /24s (/48s) inside one /16 (/32), each under its
+// caps, kept the allocation's slots young and locked everyone else in it
+// out (round-8 #281 follow-up).
+//
+// The table as a whole is shared: a full one makes room from the
+// allocation (then network, then address) with the most waiting
+// requests, for a newcomer whose own holds fewer, at any age (as the
+// coordinator's pending connections do). Otherwise only a request past
+// enrollGrace makes room, again the most-represented first. A flood from
+// a few hundred networks each under its caps kept the table full of young
+// requests and refused every other start (round-8 #281); it now has to
+// come from as many allocations as the table has slots. A request being
+// approved, or approved and not yet collected, is never dropped.
 const (
 	EnrollTTL         = 10 * time.Minute
 	enrollPollEvery   = 3
 	maxPendingEnroll  = 1000
 	maxPendingPerHost = 10
 	maxPendingPerNet  = 40
+	maxPendingPerWide = 4 * maxPendingPerNet
 	enrollGrace       = 2 * time.Minute
 )
 
@@ -73,8 +90,9 @@ type pending struct {
 	userCode string
 	remote   string
 	// host and net are the client address keys the request counts under
-	// (the first and last of ratelimit.ClientPrefixes).
-	host, net string
+	// (the first and last of ratelimit.ClientPrefixes), and wide its
+	// allocation (ratelimit.WideKey).
+	host, net, wide string
 	// identity is the SHA-256 of the request's identity key, and sigR the
 	// r of its signature: one key has one request waiting, and the same r
 	// under that key is the same signature again (s and n-s both verify).
@@ -234,7 +252,7 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 
 	now := c.Now()
 	prefixes := ratelimit.ClientPrefixes(remote)
-	p := &pending{req: req, userCode: newUserCode(), remote: remote, host: prefixes[0], net: prefixes[len(prefixes)-1],
+	p := &pending{req: req, userCode: newUserCode(), remote: remote, host: prefixes[0], net: prefixes[len(prefixes)-1], wide: ratelimit.WideKey(remote),
 		identity: sha256.Sum256(req.IdentityKey), sigR: sigR, created: now, expires: now.Add(EnrollTTL)}
 	c.enroll.mu.Lock()
 	defer c.enroll.mu.Unlock()
@@ -258,27 +276,56 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 		}
 	}
 	old := func(o *pending) bool { return o.waiting() && now.Sub(o.created) >= enrollGrace }
-	var host, net int
-	for _, o := range e.pending {
-		if o.waiting() {
-			if o.host == p.host {
-				host++
-			}
-			if o.net == p.net {
-				net++
+	// Counted again after each request dropped: the allocation's check
+	// counted one dropped at the address or network cap, and refused a
+	// start it had room for.
+	n := e.counts()
+	if n.host[p.host] >= maxPendingPerHost {
+		if !e.dropOldest(func(o *pending) bool { return o.host == p.host && old(o) }) {
+			return api.EnrollStartResponse{}, ErrEnrollBusy
+		}
+		n = e.counts()
+	}
+	if n.net[p.net] >= maxPendingPerNet {
+		if !e.dropOldest(func(o *pending) bool { return o.net == p.net && old(o) }) {
+			return api.EnrollStartResponse{}, ErrEnrollBusy
+		}
+		n = e.counts()
+	}
+	if n.wide[p.wide] >= maxPendingPerWide {
+		// Within the allocation, as in the whole table: the request of
+		// the network (then address) there holding the most makes room
+		// at any age for a newcomer whose own would hold fewer; failing
+		// that, the most-represented one past enrollGrace, if the
+		// newcomer's would hold no more. (A crowd that keeps its own
+		// requests young by replacing them must not push out the one
+		// request of another network as soon as it is old.)
+		v := e.victim(n, func(o *pending) bool { return o.wide == p.wide && o.waiting() })
+		if v == "" || !n.yields(e.pending[v], p, false) {
+			v = e.victim(n, func(o *pending) bool { return o.wide == p.wide && old(o) })
+			if v != "" && !n.yields(e.pending[v], p, true) {
+				v = ""
 			}
 		}
-	}
-	if host >= maxPendingPerHost && !e.dropOldest(func(o *pending) bool { return o.host == p.host && old(o) }) {
-		return api.EnrollStartResponse{}, ErrEnrollBusy
-	}
-	if net >= maxPendingPerNet && !e.dropOldest(func(o *pending) bool { return o.net == p.net && old(o) }) {
-		return api.EnrollStartResponse{}, ErrEnrollBusy
+		if v == "" {
+			return api.EnrollStartResponse{}, ErrEnrollBusy
+		}
+		delete(e.pending, v)
 	}
 	// Collected requests go first (they are kept only to answer an
-	// approval sent twice), then the oldest that waits.
-	if len(e.pending) >= maxPendingEnroll && !e.dropOldest(func(o *pending) bool { return o.collected }) && !e.dropOldest(old) {
-		return api.EnrollStartResponse{}, ErrEnrollBusy
+	// approval sent twice); then the most-represented waiting request, if
+	// the newcomer's allocation or network holds fewer; then the
+	// most-represented one past enrollGrace.
+	if len(e.pending) >= maxPendingEnroll && !e.dropOldest(func(o *pending) bool { return o.collected }) {
+		n = e.counts()
+		v := e.victim(n, func(o *pending) bool { return o.waiting() })
+		if v == "" || !n.yields(e.pending[v], p, false) {
+			v = e.victim(n, old)
+		}
+		if v == "" {
+			return api.EnrollStartResponse{}, ErrEnrollBusy
+		}
+		delete(e.pending, v)
 	}
 	dc := make([]byte, 32)
 	rand.Read(dc)
@@ -316,6 +363,69 @@ func (e *enrollments) prune(now time.Time) {
 			delete(e.pending, code)
 		}
 	}
+}
+
+// enrollCounts are the waiting requests per address, network and
+// allocation.
+type enrollCounts struct{ host, net, wide map[string]int }
+
+// counts counts the waiting requests. Caller holds mu.
+func (e *enrollments) counts() enrollCounts {
+	n := enrollCounts{map[string]int{}, map[string]int{}, map[string]int{}}
+	for _, o := range e.pending {
+		if o.waiting() {
+			n.host[o.host]++
+			n.net[o.net]++
+			n.wide[o.wide]++
+		}
+	}
+	return n
+}
+
+// before reports whether waiting request a makes room before b: the one
+// whose allocation holds more waiting requests, then network, then
+// address; then the older.
+func (n enrollCounts) before(a, b *pending) bool {
+	switch {
+	case n.wide[a.wide] != n.wide[b.wide]:
+		return n.wide[a.wide] > n.wide[b.wide]
+	case n.net[a.net] != n.net[b.net]:
+		return n.net[a.net] > n.net[b.net]
+	case n.host[a.host] != n.host[b.host]:
+		return n.host[a.host] > n.host[b.host]
+	}
+	return a.created.Before(b.created)
+}
+
+// yields reports whether waiting request v makes room for newcomer p at
+// any age: at the widest of allocation, network and address where the two
+// differ, p's would hold fewer than v's even with p counted. Two that
+// tie keep what they hold, so two crowds can't take turns pushing each
+// other's requests out. With orTie (v is past enrollGrace), p's may hold
+// as many.
+func (n enrollCounts) yields(v, p *pending, orTie bool) bool {
+	fewer := func(np, nv int) bool { return np+1 < nv || orTie && np+1 == nv }
+	switch {
+	case p.wide != v.wide:
+		return fewer(n.wide[p.wide], n.wide[v.wide])
+	case p.net != v.net:
+		return fewer(n.net[p.net], n.net[v.net])
+	case p.host != v.host:
+		return fewer(n.host[p.host], n.host[v.host])
+	}
+	return orTie
+}
+
+// victim is the request match selects that makes room first (before);
+// "" if there is none. Caller holds mu.
+func (e *enrollments) victim(n enrollCounts, match func(*pending) bool) string {
+	var best string
+	for code, o := range e.pending {
+		if match(o) && (best == "" || n.before(o, e.pending[best])) {
+			best = code
+		}
+	}
+	return best
 }
 
 // dropOldest removes the oldest pending request that match selects and
@@ -380,13 +490,38 @@ func (c *Coordinator) DenyEnrollment(code string) {
 	}
 }
 
-// ApproveEnrollment enrolls the node owned by the signed-in user, in the
-// requested tranche (spec §3a). It needs a fresh session: the user touched
-// their key within the step-up window.
-func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, code string) (model.Node, error) {
-	if !c.Auth.Fresh(sess) {
-		return model.Node{}, auth.ErrNotFresh
+// enrollBinding is what an approval of request p is bound to: its user
+// code and the device's identity key.
+func enrollBinding(p *pending) []byte {
+	return append([]byte(p.userCode+"\x00"), p.identity[:]...)
+}
+
+// BeginEnrollApproval starts the key assertion that approves the request
+// waiting under code, and nothing else (auth.PurposeEnroll). A request
+// this user approved already gets one too: approving it again answers
+// with the same node.
+func (c *Coordinator) BeginEnrollApproval(sess model.Session, user model.User, code string) (string, auth.RequestOptions, error) {
+	c.enroll.mu.Lock()
+	p, ok := c.byUserCode(code)
+	if !ok {
+		p, ok = c.approvedByUserCode(code, user.ID)
 	}
+	var binding []byte
+	if ok {
+		binding = enrollBinding(p)
+	}
+	c.enroll.mu.Unlock()
+	if !ok {
+		return "", auth.RequestOptions{}, ErrUnknownCode
+	}
+	return c.Auth.BeginBound(sess, user, auth.PurposeEnroll, binding)
+}
+
+// ApproveEnrollment enrolls the node owned by the signed-in user, in the
+// requested tranche (spec §3a), on ap: an assertion by one of the user's
+// keys made for this request (BeginEnrollApproval). A fresh session alone
+// approved it until round 8 (#210).
+func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, code string, ap auth.Approval) (model.Node, error) {
 	c.enroll.mu.Lock()
 	p, ok := c.byUserCode(code)
 	if !ok {
@@ -407,6 +542,7 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 	// committed, so the certificate always reaches it.
 	p.approving, p.approvedBy = true, user.ID
 	req := p.req
+	binding := enrollBinding(p)
 	c.enroll.mu.Unlock()
 	approved := false
 	defer func() {
@@ -416,11 +552,16 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 			c.enroll.mu.Unlock()
 		}
 	}()
+	// Verified with the request held: the assertion's own commit may wait
+	// for the store.
+	actor, err := c.Auth.Approve(sess, ap, auth.PurposeEnroll, binding)
+	if err != nil {
+		return model.Node{}, err
+	}
 	pub, _ := x509.ParsePKIXPublicKey(req.IdentityKey)
 
 	var node model.Node
 	var result api.EnrollResult
-	actor := store.Actor{UserID: user.ID, CredentialID: sess.CredentialID, AuthClass: sess.AuthClass}
 	// One answer for a tranche that doesn't exist, one the user may not
 	// enroll into, and a name another user's node holds: the approver is
 	// any signed-in member, and the separate answers ("no tranche X", "a
@@ -428,7 +569,7 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 	// in the mesh (finding #85).
 	refused := fmt.Errorf("this enrollment can't be approved: you may not enroll nodes into tranche %q, or the name %q is taken; "+
 		"pick another name (subspace up --name) or ask an admin", req.Tranche, req.Name)
-	err := c.Store.Update(actor, "node.enroll", func(tx *store.Tx) error {
+	err = c.Store.Update(actor, "node.enroll", func(tx *store.Tx) error {
 		u, _ := store.Get(tx, db.Users, user.ID)
 		ts := store.Filter(tx, db.Tranches, func(t *model.Tranche) bool { return t.Name == req.Tranche })
 		if len(ts) != 1 {

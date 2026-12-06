@@ -186,16 +186,25 @@ func serve(args []string) error {
 	certFile := fs.String("tls-cert", "", "static certificate (e.g. a wildcard for the gate domain) instead of ACME")
 	keyFile := fs.String("tls-key", "", "static certificate key")
 	refresh := fs.Duration("refresh", 30*time.Second, "how often to fetch routes at most; a daemon that waits for changes is asked again as soon as it answers")
-	maxConns := fs.Int("max-conns", gate.DefaultMaxConns, "most connections the HTTPS listener holds (the HTTP one a quarter of it); when full, an idle one makes room")
+	maxConns := fs.Int("max-conns", gate.DefaultMaxConns, "most connections the HTTPS listener holds (the HTTP one a quarter of it); when full, an idle one makes room, or a busy one of a site over its fair share")
 	maxPerIP := fs.Int("max-conns-per-ip", gate.DefaultMaxPerSource, "most connections of one client (IPv4 address or IPv6 /64)")
 	maxPerSite := fs.Int("max-conns-per-site", gate.DefaultMaxPerSite, "most connections of one IPv4 /24 or IPv6 /48")
+	maxWSPerSite := fs.Int("max-websockets-per-site", gate.DefaultMaxUpgradesPerSite, "most WebSockets one IPv4 /24 or IPv6 /48 may have open; 0 for no limit")
+	headerWait := fs.Duration("upstream-header-timeout", gate.UpstreamHeaderTimeout, "longest an upstream may take to start its answer (how long a long poll may hold back its headers); at least 1s")
+	maxLongWaits := fs.Int("max-long-waits-per-site", gate.DefaultMaxLongWaitsPerSite, "most requests of one IPv4 /24 or IPv6 /48 that may wait longer than a minute for their upstream to start an answer (long polls); others end with 504 then; 0 for no limit")
 	fs.Parse(args)
+	if *headerWait < time.Second {
+		return fmt.Errorf("-upstream-header-timeout %s: at least 1s", *headerWait)
+	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	g := gate.New(daemonSource(*socket), log)
 	if _, port, err := net.SplitHostPort(*listen); err == nil && port != "" {
 		g.SetPort(port) // a Host header may carry the listener's own port, no other
 	}
+	g.SetMaxUpgradesPerSite(*maxWSPerSite)
+	g.SetUpstreamHeaderTimeout(*headerWait)
+	g.SetMaxLongWaitsPerSite(*maxLongWaits)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := g.Refresh(ctx); err != nil {

@@ -568,6 +568,10 @@ func testSpec(dev string) TableSpec {
 	return TableSpec{
 		Interface: dev,
 		Local:     []netip.Addr{netip.MustParseAddr("10.253.0.1"), netip.MustParseAddr("fd00:253::1")},
+		Peers: []netip.Addr{netip.MustParseAddr("10.253.0.2"), netip.MustParseAddr("10.253.0.3"),
+			netip.MustParseAddr("fd00:253::2"), netip.MustParseAddr("fd00:253::3")},
+		PerSourceLimit: 64,
+		Expires:        time.Now().Add(time.Hour),
 		Sets: []Set{
 			{Name: "trusted4", Family: IPv4, Prefixes: []netip.Prefix{netip.MustParsePrefix("10.253.0.2/32"), netip.MustParsePrefix("10.96.0.0/16"), netip.MustParsePrefix("10.97.0.0/16"), netip.MustParsePrefix("10.96.4.0/24")}},
 			{Name: "trusted6", Family: IPv6, Prefixes: []netip.Prefix{netip.MustParsePrefix("fd00:253::2/128")}},
@@ -576,7 +580,10 @@ func testSpec(dev string) TableSpec {
 			{Source: "trusted4", Proto: ProtoTCP, Ports: []PortRange{{7001, 7001}, {8000, 8010}}},
 			{Source: "trusted6", Proto: ProtoTCP, Ports: []PortRange{{7001, 7001}}},
 			{Source: "trusted4", Proto: ProtoUDP, Ports: []PortRange{{5353, 5353}}},
-			{Proto: ProtoICMPv6}, // neighbour discovery on the veth test link
+			{Source: "trusted4", Proto: ProtoICMP}, // echo requests only
+			// Echo, and neighbour discovery on the veth test link (a
+			// WireGuard interface has none).
+			{Proto: ProtoICMPv6, ICMPTypes: []uint8{128, 135, 136}},
 		},
 	}
 }
@@ -599,25 +606,51 @@ func TestIntegrationNFTables(t *testing.T) {
 	for _, want := range []string{
 		"set trusted4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { 10.96.0.0/15, 10.253.0.2 }",
 		"set trusted6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\telements = { fd00:253::2 }",
+		"set peers4 {\n\t\ttype ipv4_addr . ipv4_addr\n\t\telements = { 10.253.0.2 . 10.253.0.2,\n\t\t\t     10.253.0.3 . 10.253.0.3 }",
+		"set peers6 {\n\t\ttype ipv6_addr . ipv6_addr\n\t\telements = { fd00:253::2 . fd00:253::2,\n\t\t\t     fd00:253::3 . fd00:253::3 }",
+		"set newsrc4 {\n\t\ttype ipv4_addr\n\t\tsize 65536\n\t\tflags dynamic\n",
+		"set newsrc6 {\n\t\ttype ipv6_addr\n\t\tsize 65536\n\t\tflags dynamic\n",
 		"chain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tiifname \"nltest0\" jump mesh\n" +
 			"\t\tiifname != \"nltest0\" iifname != \"lo\" ip daddr 10.253.0.1 counter packets 0 bytes 0 drop\n" +
 			"\t\tiifname != \"nltest0\" iifname != \"lo\" ip6 daddr fd00:253::1 counter packets 0 bytes 0 drop\n\t}",
-		"chain output {\n\t\ttype filter hook output priority filter; policy accept;\n\t\toifname \"nltest0\" ct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n\t}",
-		"chain mesh {\n\t\tct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n\t\tct state established,related accept\n",
-		"chain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n\t\tiifname \"nltest0\" ct state established,related accept\n\t\tiifname \"nltest0\" counter packets 0 bytes 0 drop\n\t}",
-		"ip daddr 10.253.0.1 jump allow\n",
-		"ip6 daddr fd00:253::1 jump allow\n",
-		"ct state established,related accept\n",
-		"ct state invalid drop\n",
+		"set lease {\n\t\ttype time\n\t\tflags interval\n\t\telements = { \"1970-01-01 ",
+		"chain output {\n\t\ttype filter hook output priority filter; policy accept;\n" +
+			"\t\toifname \"nltest0\" meta time != @lease counter packets 0 bytes 0 drop\n" +
+			"\t\toifname \"nltest0\" ct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n\t}",
+		"chain mesh {\n\t\tmeta time != @lease counter packets 0 bytes 0 drop\n" +
+			"\t\tct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n\t\tct state established accept\n" +
+			"\t\tct state related ip daddr 10.253.0.1 ip saddr . ct original ip saddr @peers4 accept\n" +
+			"\t\tct state related ip daddr 10.253.0.1 ip saddr . ct original ip daddr @peers4 accept\n" +
+			"\t\tct state related ip6 daddr fd00:253::1 ip6 saddr . ct original ip6 saddr @peers6 accept\n" +
+			"\t\tct state related ip6 daddr fd00:253::1 ip6 saddr . ct original ip6 daddr @peers6 accept\n" +
+			"\t\tct state related counter packets 0 bytes 0 drop\n" +
+			"\t\tct state invalid drop\n" +
+			"\t\tct state new add @newsrc4 { ip saddr ct count over 64 } counter packets 0 bytes 0 drop\n" +
+			"\t\tct state new add @newsrc6 { ip6 saddr ct count over 64 } counter packets 0 bytes 0 drop\n" +
+			"\t\tip daddr 10.253.0.1 jump allow\n\t\tip6 daddr fd00:253::1 jump allow\n\t\tcounter packets 0 bytes 0 drop\n\t}",
+		"chain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n" +
+			"\t\tiifname \"nltest0\" meta time != @lease counter packets 0 bytes 0 drop\n" +
+			"\t\toifname \"nltest0\" meta time != @lease counter packets 0 bytes 0 drop\n" +
+			"\t\tiifname \"nltest0\" ct state established accept\n" +
+			"\t\tiifname \"nltest0\" ct state related ip saddr . ct original ip saddr @peers4 accept\n" +
+			"\t\tiifname \"nltest0\" ct state related ip saddr . ct original ip daddr @peers4 accept\n" +
+			"\t\tiifname \"nltest0\" ct state related ip6 saddr . ct original ip6 saddr @peers6 accept\n" +
+			"\t\tiifname \"nltest0\" ct state related ip6 saddr . ct original ip6 daddr @peers6 accept\n" +
+			"\t\tiifname \"nltest0\" counter packets 0 bytes 0 drop\n\t}",
 		"ip saddr @trusted4 tcp dport { 7001, 8000-8010 } accept\n",
 		"ip6 saddr @trusted6 tcp dport 7001 accept\n",
 		"ip saddr @trusted4 udp dport 5353 accept\n",
-		"meta l4proto ipv6-icmp accept\n",
-		"counter packets 0 bytes 0 drop\n",
+		"ip saddr @trusted4 icmp type echo-request accept\n",
+		"icmpv6 type echo-request accept\n",
+		"icmpv6 type nd-neighbor-solicit accept\n",
+		"icmpv6 type nd-neighbor-advert accept\n",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("nft list lacks %q", want)
 		}
+	}
+	if strings.Contains(text, "established,related") {
+		t.Error("ICMP errors are accepted as related without a check on their source")
 	}
 	// Structured check through nft -j: the exact object inventory.
 	objs := nftJSON(t, testTable)
@@ -627,7 +660,7 @@ func TestIntegrationNFTables(t *testing.T) {
 			kinds[k]++
 		}
 	}
-	if kinds["table"] != 1 || kinds["chain"] != 5 || kinds["set"] != 2 || kinds["rule"] != 16 {
+	if kinds["table"] != 1 || kinds["chain"] != 5 || kinds["set"] != 7 || kinds["rule"] != 34 {
 		t.Fatalf("nft -j inventory %v", kinds)
 	}
 	tables, err := c.Tables()
@@ -772,12 +805,38 @@ func TestIntegrationNFTablesFunctional(t *testing.T) {
 			t.Fatalf("baseline: %s -> %s failed without any table", tc.src, tc.dst)
 		}
 	}
+	// ICMP: an allowed source may ping, and have nothing else answered
+	// (round-7: a timestamp request was).
+	icmp := func(src, dst string, typ int) bool {
+		cmd := exec.Command("ip", "netns", "exec", "nlcli", os.Args[0], "-test.run=^TestHelperProcess$")
+		cmd.Env = append(os.Environ(), "NETLINK_HELPER=icmp", "NL_SRC="+src, "NL_DST="+dst, "NL_TYPE="+strconv.Itoa(typ))
+		return cmd.Run() == nil
+	}
+	icmpCases := []struct {
+		src     string
+		typ     int
+		allowed bool
+	}{
+		{"10.253.0.2", 8, true},   // echo request from an allowed source
+		{"10.253.0.2", 13, false}, // timestamp request from an allowed source
+		{"10.253.0.3", 8, false},  // echo request from another source
+	}
+	for _, tc := range icmpCases {
+		if !icmp(tc.src, "10.253.0.1", tc.typ) {
+			t.Fatalf("baseline: ICMP type %d from %s not answered without any table", tc.typ, tc.src)
+		}
+	}
 	if err := c.ApplyTable(testTable, testSpec("nlveth0")); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range cases {
 		if got := dial(tc.src, tc.dst); got != tc.allowed {
 			t.Errorf("%s -> %s: connected=%v, want %v", tc.src, tc.dst, got, tc.allowed)
+		}
+	}
+	for _, tc := range icmpCases {
+		if got := icmp(tc.src, "10.253.0.1", tc.typ); got != tc.allowed {
+			t.Errorf("ICMP type %d from %s: answered=%v, want %v", tc.typ, tc.src, got, tc.allowed)
 		}
 	}
 
@@ -856,6 +915,45 @@ func TestHelperProcess(t *testing.T) {
 			os.Exit(1)
 		}
 		os.Exit(0)
+	case "icmp":
+		// Sends one ICMP request (echo 8 or timestamp 13) and waits a
+		// second for its reply (type 0 or 14).
+		typ, _ := strconv.Atoi(os.Getenv("NL_TYPE"))
+		conn, err := net.ListenPacket("ip4:icmp", os.Getenv("NL_SRC"))
+		if err != nil {
+			os.Exit(2)
+		}
+		msg := []byte{byte(typ), 0, 0, 0, 0x12, 0x34, 0, 1}
+		if typ == 13 {
+			msg = append(msg, make([]byte, 12)...) // originate, receive, transmit
+		}
+		var sum uint32
+		for i := 0; i < len(msg); i += 2 {
+			sum += uint32(msg[i])<<8 | uint32(msg[i+1])
+		}
+		for sum > 0xffff {
+			sum = sum>>16 + sum&0xffff
+		}
+		msg[2], msg[3] = byte(^sum>>8), byte(^sum)
+		dst := &net.IPAddr{IP: net.ParseIP(os.Getenv("NL_DST"))}
+		if _, err := conn.WriteTo(msg, dst); err != nil {
+			os.Exit(2)
+		}
+		want := byte(0)
+		if typ == 13 {
+			want = 14
+		}
+		conn.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := conn.ReadFrom(buf)
+			if err != nil {
+				os.Exit(1)
+			}
+			if n >= 8 && buf[0] == want && buf[4] == 0x12 && buf[5] == 0x34 && from.(*net.IPAddr).IP.Equal(dst.IP) {
+				os.Exit(0)
+			}
+		}
 	case "stream":
 		// Keeps sending on one connection (TCP or UDP) until killed.
 		network := os.Getenv("NL_NET")

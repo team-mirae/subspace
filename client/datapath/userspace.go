@@ -146,7 +146,7 @@ func (u *userspace) SetPeers(peers []Peer) error {
 	cfgs := make([]wgdev.PeerConfig, len(peers))
 	var want []netip.Prefix
 	for i, p := range peers {
-		cfgs[i] = wgdev.PeerConfig{PublicKey: p.PublicKey, PSK: p.PSK, Endpoint: p.Endpoint, AllowedIPs: p.AllowedIPs, Keepalive: p.Keepalive}
+		cfgs[i] = wgdev.PeerConfig{PublicKey: p.PublicKey, PSK: p.PSK, Endpoint: p.Endpoint, AllowedIPs: p.AllowedIPs, Keepalive: p.Keepalive, Candidates: p.Candidates}
 		want = append(want, p.AllowedIPs...)
 	}
 	u.dev.SetPeers(cfgs)
@@ -154,12 +154,17 @@ func (u *userspace) SetPeers(peers []Peer) error {
 }
 
 // SetMeshRanges adds routes to the TUN; the device drops what it has no
-// peer for.
+// peer for. On Linux, unreachable routes that outlive the TUN go beneath
+// them (routes.backstop).
 func (u *userspace) SetMeshRanges(ranges []netip.Prefix) error {
-	return u.routes.add(u.os, u.tun.Name(), rangeRoutes, ranges)
+	err := u.routes.add(u.os, u.tun.Name(), rangeRoutes, ranges)
+	u.routes.backstop(u.os, ranges, u.log)
+	return err
 }
 
 func (u *userspace) FailedRoutes() []*RouteError { return u.routes.failures() }
+
+func (u *userspace) RemoveBackstops() error { return u.routes.removeBackstops(u.os) }
 
 func (u *userspace) SetPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) error {
 	u.dev.SetPSK(peer, psk, rekey)

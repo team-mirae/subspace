@@ -85,6 +85,22 @@ type Gate struct {
 	// How long a read of a request body, and a write of a response, may
 	// stand still (ReadIdle, WriteIdle).
 	readIdle, writeIdle time.Duration
+	// The slowest a transfer may be (MinRate, ProgressGrace); none if
+	// minRate is 0.
+	minRate       int64
+	progressGrace time.Duration
+	// upgradesPerSite is how many WebSockets one site may have open
+	// (DefaultMaxUpgradesPerSite); no limit if 0.
+	upgradesPerSite int
+	// headerWait is how long an upstream may take to start its answer
+	// (UpstreamHeaderTimeout).
+	headerWait time.Duration
+	// After waitAfter (LongWaitAfter) a request waits on for its
+	// upstream's headers only while its site holds fewer than
+	// longWaitsPerSite such waits (DefaultMaxLongWaitsPerSite; 0: no limit).
+	waitAfter        time.Duration
+	longWaitsPerSite int
+	longWaits        siteCount
 
 	mu     sync.RWMutex
 	cfg    *api.GateConfig
@@ -131,7 +147,9 @@ func New(source ConfigSource, log *slog.Logger) *Gate {
 	rand.Read(sec)
 	return &Gate{source: source, log: log, errLog: slog.NewLogLogger(log.Handler(), slog.LevelInfo), now: time.Now, secret: sec, port: "443",
 		routes: map[string]*route{}, jtis: map[string]time.Time{},
-		readIdle: ReadIdle, writeIdle: WriteIdle, limits: newLimits(), unserved: map[string]bool{}}
+		readIdle: ReadIdle, writeIdle: WriteIdle, minRate: MinRate, progressGrace: ProgressGrace,
+		upgradesPerSite: DefaultMaxUpgradesPerSite, headerWait: UpstreamHeaderTimeout,
+		waitAfter: LongWaitAfter, longWaitsPerSite: DefaultMaxLongWaitsPerSite, limits: newLimits(), unserved: map[string]bool{}}
 }
 
 // OnConfig registers f to be called after every configuration the gate
@@ -141,6 +159,29 @@ func (g *Gate) OnConfig(f func()) { g.onConfig = f }
 // SetPort sets the public listener's port (default 443). Call it before
 // serving. A Host header may carry this port; any other port is refused.
 func (g *Gate) SetPort(port string) { g.port = port }
+
+// SetMaxUpgradesPerSite sets how many WebSockets one site (an IPv4 /24 or
+// an IPv6 /48) may have open at once (default DefaultMaxUpgradesPerSite;
+// below 1, no limit). Call it before serving.
+func (g *Gate) SetMaxUpgradesPerSite(n int) { g.upgradesPerSite = max(n, 0) }
+
+// SetMaxLongWaitsPerSite sets how many requests of one site (an IPv4 /24
+// or an IPv6 /48) may wait longer than LongWaitAfter for their upstream to
+// start an answer (default DefaultMaxLongWaitsPerSite; below 1, no limit:
+// every request may wait the whole upstream header timeout). Call it
+// before serving.
+func (g *Gate) SetMaxLongWaitsPerSite(n int) { g.longWaitsPerSite = max(n, 0) }
+
+// SetUpstreamHeaderTimeout sets how long an upstream may take to start its
+// answer, the longest a long poll may hold back its headers (default
+// UpstreamHeaderTimeout; below 1 s, the default). Call it before the first
+// Refresh.
+func (g *Gate) SetUpstreamHeaderTimeout(d time.Duration) {
+	if d < time.Second {
+		d = UpstreamHeaderTimeout
+	}
+	g.headerWait = d
+}
 
 // Refresh asks the source for the configuration once. A source that waits
 // for changes (ErrUnchanged) can make this take as long as it waits;
@@ -237,12 +278,13 @@ func (g *Gate) install(cfg *api.GateConfig) {
 		}
 		rt.inflight = rt.rate.inFlight()
 		// The route keeps its transport, and the connections it holds, for
-		// as long as nothing they depend on changes.
-		key := upstreamKeyOf(r, rootKey, revKey)
-		if was := old[r.Host]; was != nil && was.up.key == key {
+		// as long as nothing they depend on changes: the same target and
+		// root, and no certificate they were opened with newly revoked.
+		key := upstreamKeyOf(r, rootKey)
+		if was := old[r.Host]; was != nil && was.up.key == key && was.up.admit(revoked, revKey) {
 			rt.up = was.up
 		} else {
-			rt.up = newUpstream(key, pool, revoked)
+			rt.up = newUpstream(key, pool, revoked, revKey, g.headerWait)
 		}
 		rt.proxy = g.newProxy(rt)
 		routes[r.Host] = rt
@@ -588,6 +630,18 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	}
 	x.guardBody(r, rt.BodyLimit)
 	sanitize(r)
+	// A WebSocket holds its connection for as long as both ends like,
+	// moving nothing if they like, so no rate applies to it: one site may
+	// have only so many open (round-6 #180). Not a strike: a page with
+	// many tabs open is not misbehaving.
+	if wantsWebSocket(r) && g.upgradesPerSite > 0 {
+		site := siteOf(x.ip)
+		if !g.upgrades.reserve(site, g.upgradesPerSite) {
+			http.Error(w, "too many open WebSockets", http.StatusTooManyRequests)
+			return
+		}
+		defer g.upgrades.unreserve(site)
+	}
 	x.proxy(r)
 }
 

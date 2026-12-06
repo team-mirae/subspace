@@ -263,6 +263,12 @@ func cmdDoctor(args []string) error {
 		if strings.HasPrefix(st.DNSMethod, "/etc/resolv.conf") && oshook.ResolvedAvailable() {
 			warn("systemd-resolved is installed but not in use; for mesh DNS nothing can overwrite: systemctl enable --now systemd-resolved && ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf")
 		}
+		if filepath.IsAbs(st.Executable) {
+			// Finding #90: whoever can replace it is root at its next start.
+			if why := writableBy(st.Executable); why != "" {
+				bad("%s: whoever can write there can replace the daemon, which runs as root", why)
+			}
+		}
 		if msg := unitOutdated(); msg != "" {
 			warn("%s", msg)
 		}
@@ -337,6 +343,14 @@ func cmdDoctor(args []string) error {
 		for _, fw := range []string{"ufw", "firewalld"} {
 			if exec.Command(oshook.SystemTool("systemctl"), "is-active", "--quiet", fw).Run() == nil {
 				warn("%s is active: allow UDP 41820-41821 and the subspace0 interface", fw)
+			}
+		}
+		// The DNS stub (port 53) and the managed sshd's fallback (822)
+		// count on only privileged processes binding ports below 1024
+		// (finding #64); containers often lower this to 0.
+		if b, err := os.ReadFile("/proc/sys/net/ipv4/ip_unprivileged_port_start"); err == nil {
+			if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && n <= 822 {
+				warn("net.ipv4.ip_unprivileged_port_start=%d: any local user can listen on the mesh DNS stub's port (53) and the managed sshd's fallback port (822); set it to 1024", n)
 			}
 		}
 		for _, tool := range []string{"ssh"} {

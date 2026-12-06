@@ -189,7 +189,7 @@ func TestSSHCertDoesNotRevealHiddenNodes(t *testing.T) {
 	bobKey := w.registerKey("bob")
 	core := w.enrollWith("mac", "core", func(code string) error {
 		sess, u := w.sessionAs("bob", bobKey)
-		_, err := w.c.ApproveEnrollment(sess, u, code)
+		_, err := w.approve(sess, u, code)
 		return err
 	})
 	edge := w.enroll("box", "edge")
@@ -228,5 +228,30 @@ func TestSSHCertDoesNotRevealHiddenNodes(t *testing.T) {
 				t.Errorf("target %q: the answer mentions %q: %q", target, leak, msg)
 			}
 		}
+	}
+}
+
+// A gate node (zeropoint) with a route to a target's tcp/22, whose owner a
+// rule lets log in anywhere, gets no user certificate: routes carry HTTP
+// for zeropoint and nothing else (round-6 #184). The owner's own node does.
+func TestSSHCertRefusedToGateNode(t *testing.T) {
+	w := setup(t)
+	zp, gate := w.enrollGate("zp")
+	mac := w.enroll("mac", "core")
+	vps := w.enroll("vps", "cloud")
+	w.addRoute("shell", gate, vps, func(r *model.Route) { r.TargetPort = 22 })
+	w.c.Store.Update(host, "policy.set", func(tx *store.Tx) error {
+		return store.Put(tx, db.Policies, db.PolicyRow{ID: db.PolicyID, Policy: policy.Policy{Rules: []policy.Rule{
+			{From: "user:" + w.alice.ID, To: "*", Ports: []model.PortRange{{Proto: "tcp", From: 22, To: 22}}, SSHAs: []string{"root"}},
+		}}})
+	})
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	line, _ := sshcert.MarshalAuthorizedKey(pub, "test")
+	var r api.SSHCertResponse
+	if code := post(t, zp.client, w.srv.URL+api.PathSSHCert, api.SSHCertRequest{Target: "vps", Principal: "root", PublicKey: line}, &r); code != 403 || r.Certificate != "" {
+		t.Fatalf("gate node asked for root@vps: %d, certificate %q", code, r.Certificate)
+	}
+	if code := post(t, mac.client, w.srv.URL+api.PathSSHCert, api.SSHCertRequest{Target: "vps", Principal: "root", PublicKey: line}, &r); code != 200 || r.Certificate == "" {
+		t.Fatalf("an ordinary node's certificate: %d", code)
 	}
 }

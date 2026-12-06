@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -92,11 +93,45 @@ type Client struct {
 	nonces []string
 }
 
+// httpClient is HTTPClient (or the default), following redirects only to
+// the directory's origin (checkURL).
 func (c *Client) httpClient() *http.Client {
+	hc := http.Client{Timeout: defaultClient}
 	if c.HTTPClient != nil {
-		return c.HTTPClient
+		hc = *c.HTTPClient
 	}
-	return &http.Client{Timeout: defaultClient}
+	next := hc.CheckRedirect
+	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := c.checkURL(req.URL); err != nil {
+			return err
+		}
+		if next != nil {
+			return next(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("acme: stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &hc
+}
+
+// checkURL refuses a URL outside the directory's origin (scheme, host and
+// port). Every URL but the directory's comes from the server (its
+// directory, Location headers, orders and authorizations), and following
+// them anywhere let whoever answered as the ACME server, or tampered with
+// its answers, have the coordinator or a gate send requests to any
+// address it can reach, internal ones included (round-8 #89). RFC 8555
+// servers in use serve every resource from the directory's origin.
+func (c *Client) checkURL(u *url.URL) error {
+	dir, err := url.Parse(c.DirectoryURL)
+	if err != nil || dir.Host == "" {
+		return fmt.Errorf("acme: bad directory URL %q", c.DirectoryURL)
+	}
+	if !strings.EqualFold(u.Scheme, dir.Scheme) || !strings.EqualFold(u.Host, dir.Host) || u.User != nil {
+		return fmt.Errorf("acme: server sent a URL outside %s://%s: %q", dir.Scheme, dir.Host, u.Redacted())
+	}
+	return nil
 }
 
 // Discover fetches and caches the directory.
@@ -516,6 +551,9 @@ func (c *Client) do(req *http.Request) (*http.Response, []byte, error) {
 		ua = c.UserAgent + " " + ua
 	}
 	req.Header.Set("User-Agent", ua)
+	if err := c.checkURL(req.URL); err != nil {
+		return nil, nil, err
+	}
 	res, err := c.httpClient().Do(req)
 	if err != nil {
 		return nil, nil, err

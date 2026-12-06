@@ -732,11 +732,57 @@ func (s *Service) Logout(token string) error {
 
 // ---- Adding another key while signed in ----
 
-// BeginAddKey starts registering an additional key. It needs a fresh
-// session (signed in within the step-up window).
-func (s *Service) BeginAddKey(sess model.Session, user model.User) (string, CreationOptions, error) {
-	if !s.Fresh(sess) {
-		return "", CreationOptions{}, ErrNotFresh
+// Purposes of the bound ceremonies (BeginBound) that approve changes to
+// what can sign in or join the mesh as a user: adding a key, removing one,
+// approving an enrollment. A fresh session approved these until round 8
+// (#210), and anyone holding the cookie in its first five minutes could
+// add a key of their own, remove the user's others, or enroll a device of
+// theirs as the user's.
+const (
+	PurposeAddKey    = "key-add"
+	PurposeRemoveKey = "key-remove"
+	PurposeEnroll    = "enroll-approve"
+)
+
+// Approval is an assertion made in a bound ceremony (BeginBound) for one
+// act: the ceremony id and the key's answer.
+type Approval struct {
+	Ceremony  string            `json:"ceremony"`
+	Assertion AssertionResponse `json:"credential"`
+}
+
+// ErrApprovalNeeded means an act was asked for without the key assertion
+// made for it (a page from before this change, still open).
+var ErrApprovalNeeded = errors.New("this page is out of date; reload it and try again")
+
+// Approve verifies ap, made in a ceremony BeginBound started for purpose
+// and binding, and returns who approved (FinishBound).
+func (s *Service) Approve(sess model.Session, ap Approval, purpose string, binding []byte) (store.Actor, error) {
+	if ap.Ceremony == "" {
+		return store.Actor{}, ErrApprovalNeeded
+	}
+	return s.FinishBound(sess, ap.Ceremony, ap.Assertion, purpose, binding)
+}
+
+// BeginAddKey starts registering an additional key: id and opts are the
+// new key's registration, and approval and approvalOpts the assertion by
+// one of the user's keys that approves adding it (PurposeAddKey, bound to
+// this registration). FinishAddKey needs both.
+func (s *Service) BeginAddKey(sess model.Session, user model.User) (id string, opts CreationOptions, approval string, approvalOpts RequestOptions, err error) {
+	id, opts, err = s.beginAddKey(sess, user)
+	if err != nil {
+		return "", CreationOptions{}, "", RequestOptions{}, err
+	}
+	approval, approvalOpts, err = s.BeginBound(sess, user, PurposeAddKey, []byte(id))
+	if err != nil {
+		return "", CreationOptions{}, "", RequestOptions{}, err
+	}
+	return id, opts, approval, approvalOpts, nil
+}
+
+func (s *Service) beginAddKey(sess model.Session, user model.User) (string, CreationOptions, error) {
+	if sess.UserID != user.ID {
+		return "", CreationOptions{}, ErrNoSession
 	}
 	if len(s.allowedAlgs()) == 0 {
 		return "", CreationOptions{}, ErrClassicalSunset
@@ -758,8 +804,10 @@ func (s *Service) BeginAddKey(sess model.Session, user model.User) (string, Crea
 	return id, opts, err
 }
 
-// FinishAddKey stores the additional key.
-func (s *Service) FinishAddKey(sess model.Session, ceremonyID string, resp RegistrationResponse, nickname string) (model.Credential, error) {
+// FinishAddKey stores the additional key registered in ceremony
+// ceremonyID, on ap: an assertion by one of the user's keys made for it
+// (BeginAddKey). The registration ceremony is spent whatever the outcome.
+func (s *Service) FinishAddKey(sess model.Session, ceremonyID string, resp RegistrationResponse, nickname string, ap Approval) (model.Credential, error) {
 	nickname, err := cleanNickname(nickname)
 	if err != nil {
 		return model.Credential{}, err
@@ -768,14 +816,18 @@ func (s *Service) FinishAddKey(sess model.Session, ceremonyID string, resp Regis
 	if err != nil {
 		return model.Credential{}, err
 	}
-	if c.userID != sess.UserID || !s.Fresh(sess) {
-		return model.Credential{}, ErrNotFresh
+	if c.userID != sess.UserID {
+		return model.Credential{}, ErrNoSession
+	}
+	approver, err := s.Approve(sess, ap, PurposeAddKey, []byte(ceremonyID))
+	if err != nil {
+		return model.Credential{}, err
 	}
 	cred, err := s.verifyNewCredential(c, resp, nickname)
 	if err != nil {
 		return model.Credential{}, err
 	}
-	err = s.Store.Update(sessionActor(sess), "credential.add", func(tx *store.Tx) error {
+	err = s.Store.Update(approver, "credential.add", func(tx *store.Tx) error {
 		if err := s.mayAddKey(tx, cred.UserID); err != nil {
 			return err
 		}

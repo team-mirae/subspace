@@ -96,12 +96,12 @@ async function withButton(button, fn) {
   }
 }
 
-// stepUp signs in again so the next request runs on a fresh session
-// (spec §3a "Step-up"): the user touches their key for this action.
-async function stepUp(username) {
-  const begin = await api("/api/login/begin", { username });
+// approve touches one of the user's keys for one act: begin is what the
+// server answered for it ({ceremony, publicKey}), with a challenge that
+// commits to that act alone. A fresh session approves nothing (spec §3a).
+async function approve(begin) {
   const cred = await navigator.credentials.get({ publicKey: requestOptions(begin.publicKey) });
-  await api("/api/login/finish", { ceremony: begin.ceremony, credential: encodeAssertion(cred) });
+  return { ceremony: begin.ceremony, credential: encodeAssertion(cred) };
 }
 
 // safeNext mirrors the server's check (web.go safeNext): one of this
@@ -175,13 +175,16 @@ document.addEventListener("DOMContentLoaded", () => {
       e.preventDefault();
       if (!supported()) return;
       withButton(document.getElementById("addkey-button"), async () => {
-        status("Touch the new security key…");
         const begin = await api("/api/keys/begin", {});
+        status("Touch a security key you already have, to approve adding one…");
+        const approval = await approve(begin.approval);
+        status("Touch the new security key…");
         const cred = await navigator.credentials.create({ publicKey: creationOptions(begin.publicKey) });
         await api("/api/keys/finish", {
           ceremony: begin.ceremony,
           credential: encodeAttestation(cred),
           nickname: document.getElementById("nickname").value.trim(),
+          approval,
         });
         window.location.reload();
       });
@@ -217,17 +220,15 @@ document.addEventListener("DOMContentLoaded", () => {
         device.hidden = false;
       });
     });
-    // Approving re-runs the sign-in ceremony first: the user touches their
-    // key for this approval specifically (step-up).
+    // The touch signs a challenge the server made for this request alone.
     device.addEventListener("submit", (e) => {
       e.preventDefault();
       if (!supported()) return;
       withButton(document.getElementById("approve-button"), async () => {
         status("Touch your security key to approve…");
-        const begin = await api("/api/login/begin", { username: device.dataset.username });
-        const cred = await navigator.credentials.get({ publicKey: requestOptions(begin.publicKey) });
-        await api("/api/login/finish", { ceremony: begin.ceremony, credential: encodeAssertion(cred) });
-        const res = await api("/api/device/approve", { code: device.dataset.code });
+        const code = device.dataset.code;
+        const approval = await approve(await api("/api/device/approve/begin", { code }));
+        const res = await api("/api/device/approve", { code, ...approval });
         device.querySelectorAll("button").forEach((b) => b.remove());
         status(res.ip
           ? `Approved: ${res.node} is enrolled with address ${res.ip}. You can close this page.`
@@ -327,8 +328,8 @@ function setUpKeys(table) {
       if (!supported()) return;
       withButton(remove, async () => {
         status("Touch your security key to confirm…");
-        await stepUp(table.dataset.username);
-        const res = await api("/api/keys/remove", { id });
+        const approval = await approve(await api("/api/keys/remove/begin", { id }));
+        const res = await api("/api/keys/remove", { id, ...approval });
         if (res.signedOut) {
           window.location.assign("/");
           return;

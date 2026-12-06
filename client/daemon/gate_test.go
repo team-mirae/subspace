@@ -71,7 +71,7 @@ func (g *gateSource) handle(_ int, req api.GateConfigRequest, r *http.Request) *
 		if !polling || cfg.Version != req.KnownVersion {
 			now := time.Now().UTC()
 			cfg.Issued, cfg.LeaseExpires = now, now.Add(10*time.Minute)
-			return &answer{http.StatusOK, cfg}
+			return &answer{status: http.StatusOK, body: cfg}
 		}
 		select {
 		case <-changed:

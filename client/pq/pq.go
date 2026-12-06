@@ -20,6 +20,7 @@ package pq
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/subtle"
 	"fmt"
@@ -1207,16 +1208,23 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool)
 	}
 	st.awaiting[c.SessionID] = &awaitConf{c: c, at: now}
 	m.noteSID(c.SessionID, st)
-	st.lastResp, st.lastRespAt, st.respLarge = resp, now, large
-	// Copies that came by other paths while the response was being made
-	// are answered too.
 	all := []netip.AddrPort{from}
-	for _, a := range st.dupFrom {
-		if !slices.Contains(all, a) {
-			all = append(all, a)
+	// The response is what copies of the Init get, and copies that came by
+	// other paths while it was being made are answered too: as long as
+	// this Init is still the one taken last. If a newer one was taken
+	// meanwhile, the copies are its copies, and the state is its (unopen
+	// may yet have to put back what was before it); setting it here gave
+	// the newer Init's copies this response, and kept unopen from undoing
+	// the newer one (round-7 #201).
+	if st.lastTS == o.ts && hmac.Equal(st.lastMAC, o.mac) {
+		st.lastResp, st.lastRespAt, st.respLarge = resp, now, large
+		for _, a := range st.dupFrom {
+			if !slices.Contains(all, a) {
+				all = append(all, a)
+			}
 		}
+		st.dupFrom, st.respTo = nil, all
 	}
-	st.dupFrom, st.respTo = nil, all
 	var to []netip.AddrPort
 	for _, a := range all {
 		if !m.relayed(st, a) || st.relayResp.take(now, 1/relayEvery.Seconds(), relayRespBurst) {

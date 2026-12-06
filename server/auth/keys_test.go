@@ -18,9 +18,7 @@ import (
 // addKey registers another key for the session's user.
 func (e *env) addKey(sess model.Session, k *webauthntest.Key, nickname string) (model.Credential, error) {
 	e.t.Helper()
-	var u model.User
-	e.a.Store.View(func(v *store.View) error { u, _ = store.Get(v, db.Users, sess.UserID); return nil })
-	id, opts, err := e.a.BeginAddKey(sess, u)
+	id, opts, ap, apOpts, err := e.a.BeginAddKey(sess, e.user(sess))
 	if err != nil {
 		return model.Credential{}, err
 	}
@@ -28,7 +26,7 @@ func (e *env) addKey(sess model.Session, k *webauthntest.Key, nickname string) (
 	var r auth.RegistrationResponse
 	r.RawID, r.Type = b64(k.CredentialID), "public-key"
 	r.Response.ClientDataJSON, r.Response.AttestationObject = b64(cd), b64(ao)
-	return e.a.FinishAddKey(sess, id, r, nickname)
+	return e.a.FinishAddKey(sess, id, r, nickname, e.approval(sess, ap, apOpts))
 }
 
 func (e *env) keys(userID string) []model.Credential {
@@ -125,7 +123,7 @@ func TestKeyActionsOnlyForOwner(t *testing.T) {
 	if _, err := e.a.RenameKey(bob, c1.ID, "mine now"); !errors.Is(err, auth.ErrNoKey) {
 		t.Fatalf("rename someone else's key: %v", err)
 	}
-	if _, err := e.a.RemoveKey(bob, c1.ID); !errors.Is(err, auth.ErrNoKey) {
+	if _, err := e.removeKey(bob, c1.ID); !errors.Is(err, auth.ErrNoKey) {
 		t.Fatalf("remove someone else's key: %v", err)
 	}
 	if err := e.a.ReorderKeys(bob, []string{c1.ID}); !errors.Is(err, auth.ErrKeysChanged) {
@@ -182,7 +180,7 @@ func TestReorderKeys(t *testing.T) {
 		}
 	}
 	// Removed keys aren't part of the order.
-	if _, err := e.a.RemoveKey(fresh, c3.ID); err != nil {
+	if _, err := e.removeKey(fresh, c3.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.a.ReorderKeys(sess, []string{c1.ID, c2.ID}); err != nil {
@@ -200,19 +198,28 @@ func TestRemoveKey(t *testing.T) {
 	e := setup(t)
 	k1, k2, c1, c2, tok1, sess := e.twoKeys()
 
-	// Needs a fresh session.
-	e.now = e.now.Add(auth.StepUpWindow + time.Second)
-	if _, err := e.a.RemoveKey(sess, c2.ID); !errors.Is(err, auth.ErrNotFresh) {
-		t.Fatalf("stale session: %v", err)
+	// Needs an assertion made for removing this key: a fresh session alone
+	// let anyone holding its cookie remove the user's other keys (round-8
+	// #210), and one made for another key doesn't do.
+	if _, err := e.a.RemoveKey(sess, c2.ID, auth.Approval{}); !errors.Is(err, auth.ErrApprovalNeeded) {
+		t.Fatalf("removed without an approval: %v", err)
 	}
-	tok2, sess2, err := e.login("admin", k2) // step-up with the other key
+	ap, opts, _ := e.a.BeginRemoveKey(sess, e.user(sess), c1.ID)
+	if _, err := e.a.RemoveKey(sess, c2.ID, e.approval(sess, ap, opts)); !errors.Is(err, auth.ErrBoundMismatch) {
+		t.Fatalf("an approval to remove one key removed another: %v", err)
+	}
+	if e.cred(c2.ID).Status != model.CredentialActive {
+		t.Fatal("key removed")
+	}
+	e.now = e.now.Add(auth.StepUpWindow + time.Second) // freshness is not needed
+	tok2, sess2, err := e.login("admin", k2)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Remove k1, which signed in the first session: that session ends, the
 	// requesting one (signed in with k2) doesn't.
-	signedOut, err := e.a.RemoveKey(sess2, c1.ID)
+	signedOut, err := e.removeKey(sess2, c1.ID)
 	if err != nil || signedOut {
 		t.Fatalf("remove: %v signedOut=%v", err, signedOut)
 	}
@@ -239,7 +246,7 @@ func TestRemoveKey(t *testing.T) {
 	if _, err := e.a.RenameKey(sess2, c1.ID, "x"); !errors.Is(err, auth.ErrNoKey) {
 		t.Fatalf("rename removed key: %v", err)
 	}
-	if _, err := e.a.RemoveKey(sess2, c1.ID); !errors.Is(err, auth.ErrNoKey) {
+	if _, err := e.removeKey(sess2, c1.ID); !errors.Is(err, auth.ErrNoKey) {
 		t.Fatalf("remove twice: %v", err)
 	}
 
@@ -252,7 +259,7 @@ func TestRemoveKey(t *testing.T) {
 	// ...and can't be registered again (it's excluded and the store
 	// refuses it).
 	_, u, _ := e.a.Session(tok2)
-	if _, opts, err := e.a.BeginAddKey(sess2, u); err != nil || len(opts.ExcludeCredentials) != 2 {
+	if _, opts, _, _, err := e.a.BeginAddKey(sess2, u); err != nil || len(opts.ExcludeCredentials) != 2 {
 		t.Fatalf("exclude list: %v %d", err, len(opts.ExcludeCredentials))
 	}
 	if _, err := e.addKey(sess2, k1, "again"); err == nil {
@@ -268,7 +275,7 @@ func TestRemoveKey(t *testing.T) {
 	}
 
 	// The last usable key can't be removed (lockout).
-	if _, err := e.a.RemoveKey(sess2, c2.ID); !errors.Is(err, auth.ErrLastKey) {
+	if _, err := e.removeKey(sess2, c2.ID); !errors.Is(err, auth.ErrLastKey) {
 		t.Fatalf("remove last key: %v", err)
 	}
 	if e.cred(c2.ID).Status != model.CredentialActive {
@@ -283,7 +290,7 @@ func TestRemoveOwnSessionKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signedOut, err := e.a.RemoveKey(sess, c2.ID)
+	signedOut, err := e.removeKey(sess, c2.ID)
 	if err != nil || !signedOut {
 		t.Fatalf("remove own key: %v signedOut=%v", err, signedOut)
 	}
@@ -304,10 +311,10 @@ func TestRemoveWithFlaggedBackup(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.a.RemoveKey(sess, c1.ID); !errors.Is(err, auth.ErrLastKey) {
+	if _, err := e.removeKey(sess, c1.ID); !errors.Is(err, auth.ErrLastKey) {
 		t.Fatalf("remove with only a flagged backup: %v", err)
 	}
-	if _, err := e.a.RemoveKey(sess, c2.ID); err != nil {
+	if _, err := e.removeKey(sess, c2.ID); err != nil {
 		t.Fatalf("remove the flagged key: %v", err)
 	}
 }

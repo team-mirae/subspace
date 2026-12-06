@@ -65,8 +65,46 @@
 # (default subspace-release), RELEASE_ROLE_ARN (skips the stack lookup),
 # HYPERSPACE_STACK (default hyperspace), EXTRA_BINARIES, HYPERSPACE_NODE (default
 # coordinator), HYPERSPACE_SSH_USER (default ec2-user); for --instance-connect also
-# HYPERSPACE_INSTANCE and OPERATOR_PROFILE.
+# HYPERSPACE_INSTANCE (default: the stack's InstanceId output) and OPERATOR_PROFILE; for
+# the build, SUBSPACE_RELEASE_GO and SUBSPACE_RELEASE_GO_OWNER (scripts/release.sh).
 set -eu
+# Nor a shell function from the environment: macOS's /bin/sh is bash, which defines a
+# function for every exported one it finds there (BASH_FUNC_name%%), and a function named
+# cp or [ runs in place of the tool or builtin whatever $PATH says. This script needs the
+# rest of your environment (AWS settings), so it refuses them rather than starting afresh,
+# checking with nothing a function could stand in for. Start it from a shell you trust:
+# no script can defend against a caller that sets the variables a shell acts on before
+# the script's first line (bash's SHELLOPTS and PS4, for one).
+# (/usr/bin/env, at that path on macOS and Linux alike, lists it; the shell matches.)
+case "
+$(/usr/bin/env)" in
+*"
+BASH_FUNC_"*)
+	/bin/echo "publish: the environment holds exported shell functions (BASH_FUNC_...); start scripts/publish.sh from a shell without them" >&2
+	exit 1
+	;;
+"
+") # nothing listed: no env to read
+	/bin/echo "publish: can't read the environment with /usr/bin/env" >&2
+	exit 1
+	;;
+esac
+# The system's own tools, not whatever a process running as you put first on $PATH: a cp,
+# tar, grep or git there could change what is built, shown, signed or uploaded. The AWS
+# CLI, ykman and subspace live elsewhere (Homebrew, ~/.local/bin, /usr/local/bin): each is
+# looked up once on your $PATH, here, and then called by that path. They are only as safe
+# as the directories they are in; the build itself (scripts/release.sh) uses none of them.
+user_path=$PATH
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+for tool in aws ykman subspace; do
+	found=$(PATH=$user_path; command -v "$tool" 2>/dev/null) || found=""
+	case $found in /*) ;; *) found="" ;; esac
+	eval "${tool}_bin=\$found"
+done
+aws() { "${aws_bin:?publish: no aws CLI on \$PATH}" "$@"; }
+ykman() { "${ykman_bin:?publish: no ykman on \$PATH}" "$@"; }
+subspace() { "${subspace_bin:?publish: no subspace CLI on \$PATH}" "$@"; }
 cd "$(dirname "$0")/.."
 usage="usage: scripts/publish.sh vX.Y.Z [--no-upload | --manifest-only | --signed] [--instance-connect]"
 version=${1:?$usage}
@@ -90,19 +128,18 @@ case $version in
 esac
 [ "$version_ok" = 1 ] || { echo "publish: '$version' is not a version (vX.Y.Z)" >&2; echo "$usage" >&2; exit 2; }
 region=ap-northeast-2
-instance=${HYPERSPACE_INSTANCE:-i-0123456789abcdef0}
+instance=${HYPERSPACE_INSTANCE:-}
 stack=${HYPERSPACE_STACK:-hyperspace}
 node=${HYPERSPACE_NODE:-coordinator}
 ssh_user=${HYPERSPACE_SSH_USER:-ec2-user}
 out=dist/release/$version
 
-# releasetool writes and checks the manifest that gets signed: it runs in the same
-# emptied Go environment as the build (scripts/release.sh), so that GOFLAGS, `go env -w`
-# settings or a go.work can't swap its sources.
+# releasetool writes and checks the manifest that gets signed: scripts/release.sh runs it
+# with the build's own toolchain, emptied Go environment and fresh cache, so that GOFLAGS,
+# `go env -w` settings, a go.work, a planted cache entry or another `go` on $PATH can't
+# swap its sources.
 releasetool() {
-	env -i PATH="$PATH" HOME="$HOME" ${TMPDIR:+TMPDIR="$TMPDIR"} \
-		GOFLAGS= GOENV=off GOWORK=off GOTOOLCHAIN=local CGO_ENABLED=0 \
-		go run ./scripts/releasetool "$@"
+	scripts/release.sh --releasetool "$@"
 }
 
 # sign_args KEY-ALIAS ALGORITHM MANIFEST: the `aws kms sign` arguments, one per line.
@@ -165,7 +202,7 @@ yk_account=${RELEASE_OATH_ACCOUNT:-subspace-release}
 # find_yubikey: the YubiKey path is usable when the profile names an MFA device and an
 # inserted YubiKey holds the account (listing it needs no touch).
 find_yubikey() {
-	[ "${RELEASE_YUBIKEY:-yes}" != no ] && command -v ykman >/dev/null || return 1
+	[ "${RELEASE_YUBIKEY:-yes}" != no ] && [ -n "$ykman_bin" ] || return 1
 	yk_serial=$(aws configure get mfa_serial --profile "$yk_profile" 2>/dev/null) || return 1
 	case $yk_serial in arn:*:mfa/*) ;; *) return 1 ;; esac
 	for d in $(ykman list --serials 2>/dev/null); do
@@ -265,7 +302,7 @@ sign() { # key-alias algorithm out
 	set -- $(sign_args "$1" "$2" "$out/manifest.json")
 	case $signer in
 	profile) sig=$(aws --profile "$RELEASE_PROFILE" "$@") ;;
-	role) sig=$(AWS_ACCESS_KEY_ID=$k AWS_SECRET_ACCESS_KEY=$s AWS_SESSION_TOKEN=$t aws "$@") ;;
+	role) sig=$(AWS_ACCESS_KEY_ID=$k AWS_SECRET_ACCESS_KEY=$s AWS_SESSION_TOKEN=$t "$aws_bin" "$@") ;;
 	*) sig=$(aws "$@") ;;
 	esac || {
 		echo "publish: signing failed (above). If the key policy refused it, the stack now requires the release role: see the header of this script." >&2
@@ -338,7 +375,9 @@ EOF
 	ssh-keygen -q -t ed25519 -N '' -f "$work/k"
 	aws ${OPERATOR_PROFILE:+--profile "$OPERATOR_PROFILE"} ec2-instance-connect send-ssh-public-key --region "$region" \
 		--instance-id "$instance" --instance-os-user "$ssh_user" --ssh-public-key "file://$work/k.pub" --output text >/dev/null
-	proxy="aws ${OPERATOR_PROFILE:+--profile $OPERATOR_PROFILE} ec2-instance-connect open-tunnel --region $region --instance-id $instance"
+	# ssh runs this through a shell: the CLI by the path found above, quoted.
+	case $aws_bin in *\'*) echo "publish: the aws CLI's path ($aws_bin) holds a quote" >&2; exit 1 ;; esac
+	proxy="'$aws_bin' ${OPERATOR_PROFILE:+--profile $OPERATOR_PROFILE} ec2-instance-connect open-tunnel --region $region --instance-id $instance"
 	ssh -i "$work/k" -o IdentitiesOnly=yes -o UserKnownHostsFile="$work/kh" -o StrictHostKeyChecking=accept-new \
 		-o ProxyCommand="$proxy" "$ssh_user@$instance" "$(remote_script)" <"$work/release.tgz"
 }
@@ -347,7 +386,7 @@ EOF
 case $mode in
 "" | --signed)
 	if [ "$via" = mesh ]; then
-		command -v subspace >/dev/null || {
+		[ -n "$subspace_bin" ] || {
 			cat >&2 <<EOF
 publish: the upload goes over the mesh and needs the subspace CLI on this machine
 publish: (subspace ssh $ssh_user@$node). Without it: --no-upload stops after signing and
@@ -356,12 +395,17 @@ EOF
 			exit 1
 		}
 	else
+		# No built-in default: the coordinator is the stack's InstanceId output.
+		[ -n "$instance" ] || instance=$(aws cloudformation describe-stacks --region "$region" --stack-name "$stack" \
+			--query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue | [0]" --output text 2>/dev/null || true)
 		# These two end up in a command line that ssh hands to a shell.
-		case $instance in i-*[!0-9a-f]* | i- | [!i]* | i[!-]* | "") echo "publish: HYPERSPACE_INSTANCE '$instance' is not an instance id" >&2; exit 2 ;; esac
+		case $instance in i-*[!0-9a-f]* | i- | [!i]* | i[!-]* | "") echo "publish: no coordinator instance id: set HYPERSPACE_INSTANCE, or check the stack's InstanceId output (got '$instance')" >&2; exit 2 ;; esac
 		case ${OPERATOR_PROFILE:-x} in *[!A-Za-z0-9_.-]*) echo "publish: OPERATOR_PROFILE may hold letters, digits, '_', '.' and '-' only" >&2; exit 2 ;; esac
 	fi
 	;;
 esac
+# The toolchain that builds the release and runs releasetool (scripts/release.sh).
+scripts/release.sh --check-env >/dev/null
 
 if [ "$mode" = --signed ]; then
 	for f in manifest.json manifest.sig.ed25519 manifest.sig.mldsa65; do

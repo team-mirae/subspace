@@ -125,7 +125,14 @@ func TestKeypairWipeWhileInUse(t *testing.T) {
 					return
 				}
 				// Whatever was sealed was sealed under the real key.
-				if pt, err := kb.Open(nil, msg); err != nil || !bytes.HasPrefix(pt, pkt) {
+				// (A goroutine preempted between sealing and opening can
+				// fall behind the replay window: that says nothing about
+				// the key.)
+				pt, err := kb.Open(nil, msg)
+				if errors.Is(err, ErrReplay) {
+					continue
+				}
+				if err != nil || !bytes.HasPrefix(pt, pkt) {
 					t.Errorf("a message sealed around the wipe does not open: %v", err)
 					return
 				}

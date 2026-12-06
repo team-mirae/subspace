@@ -4,11 +4,13 @@ package gate
 
 import (
 	"bufio"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -144,18 +146,19 @@ func TestUpgradedConnectionEndsWithRoute(t *testing.T) {
 		}
 		eventually(t, "the upstream's end closes after "+name, func() bool { return ended.Load() > before })
 	}
-	if opened.Load() != ended.Load() {
-		t.Errorf("%d opened, %d ended", opened.Load(), ended.Load())
-	}
+	// A closed connection's upstream end, and its exchange leaving the
+	// registry, follow the client's end from other goroutines: wait for
+	// them rather than look once (under load the registry was looked at
+	// before the last exchange had removed itself).
+	eventually(t, "every upstream end closes", func() bool { return opened.Load() == ended.Load() })
 	if !strings.Contains(w.log.String(), "upgraded connections closed") {
 		t.Errorf("not logged:\n%s", w.log)
 	}
-	w.g.upgrades.mu.Lock()
-	n := len(w.g.upgrades.open)
-	w.g.upgrades.mu.Unlock()
-	if n != 0 {
-		t.Errorf("%d connections still registered", n)
-	}
+	eventually(t, "every closed connection leaves the registry", func() bool {
+		w.g.upgrades.mu.Lock()
+		defer w.g.upgrades.mu.Unlock()
+		return len(w.g.upgrades.open) == 0
+	})
 }
 
 // An ordinary request is not cut short when its route goes away: it was
@@ -232,5 +235,75 @@ func TestUpgradedConnectionEndsWithLease(t *testing.T) {
 	}
 	if _, status := w.tryUpgrade(t, srv, host); !strings.HasPrefix(status, "HTTP/1.1 503") {
 		t.Fatalf("upgrade after the lease ended: %q", status)
+	}
+}
+
+// Round-7 #208: deleting a node revokes its certificates, which changes
+// the configuration every route is served from. An upgraded connection to
+// an https target stays open through that unless the certificate its
+// target presented is among the newly revoked; then it ends, and the
+// target is refused from then on.
+func TestUpgradedConnectionSurvivesOtherRevocations(t *testing.T) {
+	const host = "ws.zeropoint.test"
+	ca := newMeshCA(t)
+	cert := ca.leaf(t, 0xbeef42, time.Now().Add(time.Hour), fqdn)
+	var opened, ended atomic.Int64
+	up := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		c, brw, err := rw.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		opened.Add(1)
+		defer ended.Add(1)
+		brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		brw.Flush()
+		io.Copy(c, brw)
+	}))
+	up.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	up.StartTLS()
+	t.Cleanup(up.Close)
+
+	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
+	ap := netip.MustParseAddrPort(up.Listener.Addr().String())
+	w.cfg.MeshRoot = ca.der
+	w.cfg.Routes[0].TargetIP, w.cfg.Routes[0].TargetPort, w.cfg.Routes[0].UpstreamScheme = ap.Addr(), ap.Port(), "https"
+	w.refresh(t)
+	srv, _ := w.serve(t, false)
+
+	u := w.upgrade(t, srv, host)
+	u.echo("hello")
+	// Other nodes are deleted, one after the other.
+	for _, revoked := range [][]string{{"abc123"}, {"abc123", "DEF456"}, {"def456"}} {
+		w.cfg.Version++
+		w.cfg.RevokedSerials = revoked
+		w.refresh(t)
+		u.echo("still here")
+	}
+	if u.closes(200 * time.Millisecond) {
+		t.Fatal("closed by the revocation of another certificate")
+	}
+	if strings.Contains(w.log.String(), "upgraded connections closed") {
+		t.Fatalf("closed by the revocation of another certificate:\n%s", w.log)
+	}
+	// A second connection, while the first is open, is checked against the
+	// list as it is now.
+	v := w.upgrade(t, srv, host)
+	v.echo("second")
+
+	// The target's own certificate is revoked.
+	before := ended.Load()
+	w.cfg.Version++
+	w.cfg.RevokedSerials = []string{"def456", "BEEF42"}
+	w.refresh(t)
+	if !u.closes(3*time.Second) || !v.closes(3*time.Second) {
+		t.Fatal("still open after the target's certificate was revoked")
+	}
+	eventually(t, "the target's end closes", func() bool { return ended.Load() == before+2 })
+	if _, status := w.tryUpgrade(t, srv, host); !strings.HasPrefix(status, "HTTP/1.1 502") {
+		t.Fatalf("upgrade to a target whose certificate is revoked: %q", status)
+	}
+	if opened.Load() != 2 {
+		t.Fatalf("%d upgraded connections reached the target, want 2", opened.Load())
 	}
 }

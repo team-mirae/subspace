@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -186,5 +187,88 @@ func TestWorkLanes(t *testing.T) {
 	}
 	if q.dropped.Load() != 8 {
 		t.Fatalf("%d dropped", q.dropped.Load())
+	}
+}
+
+// An Init dropped because its peer's lane of the worker queue was full
+// does not count as taken: another copy of it, arriving once there is
+// room, is answered instead of waiting for an answer that never comes
+// (round-6 #186).
+func TestInitDroppedFromFullLaneIsAnsweredLater(t *testing.T) {
+	r, sr, _, _ := managerWithIdentity(t)
+	i, si, _, _ := managerWithIdentity(t)
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), AuthInit: true}})
+	sealed := sealedInit(t, i, sr)
+
+	// Hold the worker in a job of the peer's, and fill the peer's lane.
+	started, release := make(chan struct{}), make(chan struct{})
+	r.work.add(si.WG, func() { close(started); <-release })
+	<-started
+	for range maxLaneJobs {
+		if !r.work.add(si.WG, func() {}) {
+			t.Fatal("the lane filled early")
+		}
+	}
+	from := netip.MustParseAddrPort("192.0.2.5:5001")
+	dropped := r.work.dropped.Load()
+	r.dispatch(sealed, from, false)
+	if r.work.dropped.Load() != dropped+1 {
+		t.Fatal("the Init was not dropped")
+	}
+	close(release)
+	waitFor(t, func() bool {
+		r.work.mu.Lock()
+		defer r.work.mu.Unlock()
+		return len(r.work.lanes[si.WG]) == 0
+	})
+
+	r.dispatch(sealed, netip.MustParseAddrPort("198.51.100.5:5001"), false)
+	waitFor(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.peers[si.WG].lastResp != nil
+	})
+}
+
+// An Init answered after a newer one was taken leaves the newer one's
+// state alone: copies of the newer Init don't get the older one's
+// response, and unopen can still undo the newer one if it is dropped
+// (round-7 #201).
+func TestOlderInitAnsweredLateLeavesNewerOnesState(t *testing.T) {
+	var off atomic.Int64
+	clock := func() time.Time { return time.Now().Add(time.Duration(off.Load())) }
+	rk, _ := wireguard.GeneratePrivateKey(nil)
+	ik, _ := wireguard.GeneratePrivateKey(nil)
+	r, sr, _ := managerFor(t, rk, clock)
+	i, si, _ := managerFor(t, ik, clock)
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), AuthInit: true}})
+	from := netip.MustParseAddrPort("192.0.2.5:5001")
+
+	initA := sealedInit(t, i, sr)
+	oA, ok := r.openInit(initA, from, false)
+	if !ok || oA.dup {
+		t.Fatal("Init A was not taken")
+	}
+	off.Add(int64(2 * minInitInterval))
+	initB := sealedInit(t, i, sr)
+	oB, ok := r.openInit(initB, from, false)
+	if !ok || oB.dup {
+		t.Fatal("Init B was not taken")
+	}
+	// A's answer is made only now, while B waits to be (or was dropped).
+	r.handleInit(oA, from, false, false)
+	r.mu.Lock()
+	st := r.peers[si.WG]
+	gotResp := st.lastResp != nil
+	r.mu.Unlock()
+	if gotResp {
+		t.Fatal("Init A's response was kept as the one for copies of Init B")
+	}
+	// B was dropped after all: it is put back, so a copy of it is taken
+	// as a fresh Init and answered, not left waiting as a copy.
+	r.unopen(oB)
+	o, ok := r.openInit(initB, from, false)
+	if !ok || o.dup {
+		t.Fatalf("a copy of the dropped Init B was not taken afresh (ok %v, dup %v)", ok, o.dup)
 	}
 }

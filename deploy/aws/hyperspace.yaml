@@ -22,23 +22,26 @@ Metadata:
       - Only 443 and 80 may be open to the internet; SSH only from the Instance Connect Endpoint.
       - The instance role must stay write-only to the backup prefix (no read of backups or the KEK).
     updating: >-
-      The coordinator's only disk dies with its instance, so an update must never replace
-      Instance: no change to LaunchTemplate (user data, block devices, metadata options),
-      ImageId, SubnetId or anything else CloudFormation can only apply to a new instance.
-      Everything below that was added after the first deployment says how it updates. What
-      needs a new instance (masking the SSM agent at first boot, a retained data volume, a
-      pinned AMI) is in docs/deploy-aws.md under "At the next rebuild".
+      An update must never replace Instance by accident: no change to LaunchTemplate (user
+      data, block devices, metadata options), ImageId, SubnetId, HardenedInstance or
+      anything else CloudFormation can only apply to a new instance. Everything below that
+      was added after the first deployment says how it updates. What needs a new instance
+      (the SSM agent masked at first boot, a root volume on the stack's own key that outlives
+      its instance) is switched on with HardenedInstance=true, at a rebuild only:
+      docs/deploy-aws.md, "At the next rebuild". ImageId is a fixed image id, never an alias
+      that CloudFormation resolves again on each update.
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label: { default: Network }
         Parameters: [VpcId, SubnetId]
       - Label: { default: Instance }
-        Parameters: [InstanceType, ImageId]
+        Parameters: [InstanceType, ImageId, HardenedInstance]
       - Label: { default: Access and alerts }
         Parameters: [OperatorPrincipalArn, AccessMfaMaxAge, ReleaseMfaMaxAge, AlertEmail, EipAllocationId]
 
 Conditions:
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  Hardened: !Equals [!Ref HardenedInstance, "true"]
 
 Parameters:
   VpcId:
@@ -52,10 +55,27 @@ Parameters:
     Default: t4g.small
     AllowedValues: [t4g.small, t4g.medium, t4g.large]
     Description: Graviton instance type (a t4g is enough; spec 3d).
+  # A fixed image id, not the "latest Amazon Linux" parameter: CloudFormation resolves such a
+  # parameter again on every update, even with UsePreviousValue, so once a newer image was
+  # out an unrelated update replaced the coordinator. Changing the type is safe on an update
+  # that passes the id the instance already runs (nothing changes); one that keeps the old
+  # alias is refused before anything is touched. docs/deploy-aws.md, "Updating the stack later".
   ImageId:
-    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
-    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
-    Description: Amazon Linux 2023 arm64 AMI (SSM public parameter).
+    Type: AWS::EC2::Image::Id
+    Description: >-
+      Amazon Linux 2023 arm64 image id (ami-...). On a new stack, the current one from aws ssm
+      get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64;
+      on an update, the one the instance runs (aws ec2 describe-instances).
+  HardenedInstance:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: >-
+      true builds the coordinator with its root volume encrypted under this stack's own KMS
+      key (usable only by OperatorPrincipalArn, through EC2) and kept when the instance is
+      terminated, and with the Systems Manager agent masked at first boot. Changing it
+      replaces the instance (a new, empty coordinator): set it on a new stack, or at a
+      rebuild (docs/deploy-aws.md, "At the next rebuild"), never on a routine update.
   OperatorPrincipalArn:
     Type: String
     AllowedPattern: "^arn:aws:iam::[0-9]{12}:(user|role)/.+$"
@@ -347,6 +367,87 @@ Resources:
             Resource: "*"
             Condition:
               ArnNotEquals: { "aws:PrincipalArn": !GetAtt RestoreRole.Arn }
+          # A replica in another region would be a second secret with the same value, outside
+          # this policy and the alerts (they watch this region only). No replica is wanted,
+          # so nobody may make one, whatever their IAM policy says. Updates in place (a
+          # policy statement; AlertKekRead reports the PutResourcePolicy).
+          - Sid: NoReplicas
+            Effect: Deny
+            Principal: "*"
+            Action: secretsmanager:ReplicateSecretToRegions
+            Resource: "*"
+
+  # The coordinator's root volume holds the KEK file next to the KEK-sealed CA keys
+  # (docs/deploy-aws.md, section 2). Under the AWS managed aws/ebs key, any principal of the
+  # account with EC2 rights could snapshot it and read the copy. This key lets only
+  # OperatorPrincipalArn use it, and only through EC2 (launching, starting, attaching): no
+  # other principal of the account can open a snapshot of the volume, and nobody can read
+  # one with the EBS direct APIs (they are not EC2). The account keeps administration
+  # (never use) so the key can't be locked out; a key policy change is alerted
+  # (AlertVolumeKey) and refused to a session without fresh MFA (OperatorInstanceGuard). A
+  # snapshot or clone by OperatorPrincipalArn itself is refused by OperatorInstanceGuard
+  # unless its MFA is fresh. Only with HardenedInstance=true, and used only by an instance built with it.
+  VolumeKey:
+    Type: AWS::KMS::Key
+    Condition: Hardened
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: hyperspace coordinator root volume. Usable only by the operator identity, through EC2.
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root" }
+            Action:
+              - kms:Describe*
+              - kms:Get*
+              - kms:List*
+              - kms:Put*
+              - kms:Update*
+              - kms:Enable*
+              - kms:Disable*
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:CreateAlias
+              - kms:DeleteAlias
+              - kms:RevokeGrant
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+            Resource: "*"
+          - Sid: OperatorUsesThroughEc2
+            Effect: Allow
+            Principal: { AWS: !Ref OperatorPrincipalArn }
+            Action: [kms:Encrypt, kms:Decrypt, kms:ReEncrypt*, kms:GenerateDataKey*, kms:DescribeKey]
+            Resource: "*"
+            Condition:
+              StringEquals:
+                "kms:ViaService": !Sub "ec2.${AWS::Region}.amazonaws.com"
+                "kms:CallerAccount": !Ref AWS::AccountId
+          - Sid: OperatorGrantsToEc2
+            Effect: Allow
+            Principal: { AWS: !Ref OperatorPrincipalArn }
+            Action: kms:CreateGrant
+            Resource: "*"
+            Condition:
+              StringEquals:
+                "kms:ViaService": !Sub "ec2.${AWS::Region}.amazonaws.com"
+                "kms:CallerAccount": !Ref AWS::AccountId
+              Bool: { "kms:GrantIsForAWSResource": "true" }
+          - Sid: CoordinatorNeverUses
+            Effect: Deny
+            Principal: { AWS: !GetAtt InstanceRole.Arn }
+            Action: "kms:*"
+            Resource: "*"
+
+  VolumeKeyAlias:
+    Type: AWS::KMS::Alias
+    Condition: Hardened
+    Properties:
+      AliasName: alias/hyperspace-root-volume
+      TargetKeyId: !Ref VolumeKey
 
   # ---------------------------------------------------------------- network
   InstanceSecurityGroup:
@@ -429,17 +530,49 @@ Resources:
           HttpTokens: required
           HttpPutResponseHopLimit: 1
           HttpEndpoint: enabled
+        # The second branch of each If is what this template always had: with
+        # HardenedInstance=false (the default) the launch template doesn't change, and
+        # neither does Instance. With true, a new coordinator gets a root volume on VolumeKey
+        # that outlives its instance (a terminated coordinator leaves its disk, KEK and store
+        # behind, to be restored from or deleted on purpose), and its Systems Manager agent
+        # is masked early in the first boot, before network-online.target and so before the
+        # agent can start (spec 3d: no root path without a key touch).
         BlockDeviceMappings:
           - DeviceName: /dev/xvda
-            Ebs: { VolumeSize: 20, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+            Ebs: !If
+              - Hardened
+              - { VolumeSize: 20, VolumeType: gp3, Encrypted: true, KmsKeyId: !GetAtt VolumeKey.Arn, DeleteOnTermination: false }
+              - { VolumeSize: 20, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
         UserData:
-          Fn::Base64: |
-            #!/bin/sh
-            # Core dumps off (spec 3d); everything else is done by the operator (docs/deploy-aws.md).
-            echo '* hard core 0' > /etc/security/limits.d/90-nocore.conf
-            echo 'kernel.core_pattern=|/bin/false' > /etc/sysctl.d/90-nocore.conf
-            sysctl --system >/dev/null
-            dnf install -y -q ec2-instance-connect >/dev/null 2>&1 || true
+          Fn::Base64:
+            Fn::If:
+              - Hardened
+              - |
+                #cloud-config
+                # Systems Manager runs commands as root (spec 3d). bootcmd runs in cloud-init's
+                # network stage, which systemd orders before network-online.target, and the
+                # agent's unit starts only after network-online.target, so the agent is masked
+                # (and its queued start cancelled) before it can register. bootcmd runs at
+                # every boot, so it stays masked; runcmd (cloud-final) checks once more.
+                bootcmd:
+                  - systemctl mask amazon-ssm-agent
+                  - systemctl stop --no-block amazon-ssm-agent || true
+                runcmd:
+                  - set -eu
+                  - systemctl disable --now amazon-ssm-agent >/dev/null 2>&1 || true
+                  - systemctl mask amazon-ssm-agent
+                  # Core dumps off (spec 3d); everything else is done by the operator (docs/deploy-aws.md).
+                  - echo '* hard core 0' > /etc/security/limits.d/90-nocore.conf
+                  - echo 'kernel.core_pattern=|/bin/false' > /etc/sysctl.d/90-nocore.conf
+                  - sysctl --system >/dev/null
+                  - dnf install -y -q ec2-instance-connect >/dev/null 2>&1 || true
+              - |
+                #!/bin/sh
+                # Core dumps off (spec 3d); everything else is done by the operator (docs/deploy-aws.md).
+                echo '* hard core 0' > /etc/security/limits.d/90-nocore.conf
+                echo 'kernel.core_pattern=|/bin/false' > /etc/sysctl.d/90-nocore.conf
+                sysctl --system >/dev/null
+                dnf install -y -q ec2-instance-connect >/dev/null 2>&1 || true
 
   Instance:
     Type: AWS::EC2::Instance
@@ -467,9 +600,9 @@ Resources:
       # delete the instance on purpose, set this to false in an update of its own first.
       #
       # Needs care once: the update that brings this property can't protect from itself. If
-      # that same update replaced the instance (ImageId is the "latest" alias), the old one,
+      # that same update replaced the instance (ImageId was the "latest" alias), the old one,
       # which never got the attribute, would be deleted. Turn the protection on by hand
-      # before that update and pin the image: docs/deploy-aws.md, "Updating the stack later".
+      # before that update and pass the image id: docs/deploy-aws.md, "Updating the stack later".
       DisableApiTermination: true
       Tags:
         - { Key: Name, Value: !Sub "${AWS::StackName}-hyperspace" }
@@ -596,14 +729,34 @@ Resources:
           condition for which MFA device. A user may add MFA devices to itself without MFA,
           so whoever holds that identity's everyday session (an aws login cache, access keys)
           could enrol a TOTP device of their own and assume all three roles. Attached to that
-          identity, this policy refuses MFA-device and IAM changes to any session without
-          MFA, its own detachment included. The stack can't attach it: the identity may be a
-          user or a role, outside this stack (docs/deploy-aws.md, section 1).
+          identity, this policy refuses MFA-device and IAM changes, its own detachment
+          included, to any session without MFA and to any session whose MFA sign-in is older
+          than AccessMfaMaxAge: the roles refuse such a session, so it must not be able to
+          make itself a fresh one (a device of its own, a new trust policy, an access key).
+          The same sessions are refused what would open a shell on an instance (Instance
+          Connect, Systems Manager) or switch the alerts off first to go around them unseen
+          (a rule, the topic, its policy, a subscription, the trail; the policies,
+          versioning, lifecycle and replication of the two buckets, the KEK secret and the
+          release keys). The other ways onto an instance or its disk are in
+          OperatorInstanceGuard, which is attached the same way. The stack can't attach
+          either: the identity may be a user or a role, outside this stack
+          (docs/deploy-aws.md, section 1).
         must:
           - Stay attached to OperatorPrincipalArn (the OperatorIamGuardArn output).
           - Deny only; never add an Allow here.
+          - Every statement comes in two, one for no MFA (BoolIfExists) and one for MFA older
+            than AccessMfaMaxAge (NumericGreaterThanIfExists, which also matches no MFA).
+          - Never attach it to the operator, restore or release role; those are the
+            break-glass path, assumed with fresh MFA, and their sessions need none of this.
+          - A managed policy holds at most 6144 characters without whitespace (about 5200
+            now); new statements go to OperatorInstanceGuard or OperatorDiskCopyGuard.
+    # Updates in place (a new version of the same policy, which stays attached). What is new
+    # takes effect with the update: the stale-MFA statements, and everything but IAM. From
+    # then on these calls, stack updates that make them included, need an MFA sign-in no
+    # older than AccessMfaMaxAge. Resources outside IAM are refused in every region, so the
+    # us-east-1 alert stack's rules and topic are covered too.
     Properties:
-      Description: hyperspace - no MFA-device, IAM user, role or policy changes without MFA (attach to the operator's everyday identity)
+      Description: hyperspace - no MFA-device, IAM, shell-access, alert, trail or resource-policy changes without recent MFA (attach to the operator's everyday identity)
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -618,6 +771,17 @@ Resources:
             Resource: "*"
             Condition:
               BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoMfaDeviceChangesWithStaleMfa
+            Effect: Deny
+            Action:
+              - iam:CreateVirtualMFADevice
+              - iam:EnableMFADevice
+              - iam:ResyncMFADevice
+              - iam:DeactivateMFADevice
+              - iam:DeleteVirtualMFADevice
+            Resource: "*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
           - Sid: NoIamChangesWithoutMfa
             Effect: Deny
             Action:
@@ -656,6 +820,437 @@ Resources:
             Resource: "*"
             Condition:
               BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoIamChangesWithStaleMfa
+            Effect: Deny
+            Action:
+              - iam:Attach*Policy
+              - iam:Detach*Policy
+              - iam:Put*Policy
+              - iam:Delete*Policy
+              - iam:CreatePolicy*
+              - iam:DeletePolicyVersion
+              - iam:SetDefaultPolicyVersion
+              - iam:UpdateAssumeRolePolicy
+              - iam:Put*PermissionsBoundary
+              - iam:Delete*PermissionsBoundary
+              - iam:CreateRole
+              - iam:DeleteRole
+              - iam:UpdateRole
+              - iam:UpdateRoleDescription
+              - iam:CreateUser
+              - iam:DeleteUser
+              - iam:UpdateUser
+              - iam:CreateGroup
+              - iam:DeleteGroup
+              - iam:UpdateGroup
+              - iam:AddUserToGroup
+              - iam:RemoveUserFromGroup
+              - iam:CreateAccessKey
+              - iam:UpdateAccessKey
+              - iam:CreateLoginProfile
+              - iam:UpdateLoginProfile
+              - iam:DeleteLoginProfile
+              - iam:AddRoleToInstanceProfile
+              - iam:RemoveRoleFromInstanceProfile
+              - iam:CreateServiceLinkedRole
+              - iam:UploadSSHPublicKey
+              - iam:CreateServiceSpecificCredential
+            Resource: "*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+          - Sid: NoTamperWithoutMfa
+            Effect: Deny
+            Action:
+              - kms:PutKeyPolicy
+              - kms:CreateGrant
+              - secretsmanager:PutResourcePolicy
+              - secretsmanager:DeleteResourcePolicy
+              - s3:PutBucketPolicy
+              - s3:DeleteBucketPolicy
+              - s3:PutBucketVersioning
+              - s3:PutLifecycleConfiguration
+              - s3:PutReplicationConfiguration
+            Resource:
+              - !GetAtt ReleaseKeyEd25519.Arn
+              - !GetAtt ReleaseKeyMLDSA.Arn
+              - !Ref KekSecret
+              - !GetAtt BackupBucket.Arn
+              - !GetAtt TrailBucket.Arn
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoTamperWithStaleMfa
+            Effect: Deny
+            Action:
+              - kms:PutKeyPolicy
+              - kms:CreateGrant
+              - secretsmanager:PutResourcePolicy
+              - secretsmanager:DeleteResourcePolicy
+              - s3:PutBucketPolicy
+              - s3:DeleteBucketPolicy
+              - s3:PutBucketVersioning
+              - s3:PutLifecycleConfiguration
+              - s3:PutReplicationConfiguration
+            Resource:
+              - !GetAtt ReleaseKeyEd25519.Arn
+              - !GetAtt ReleaseKeyMLDSA.Arn
+              - !Ref KekSecret
+              - !GetAtt BackupBucket.Arn
+              - !GetAtt TrailBucket.Arn
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+          - Sid: NoShellOrAlertChangesWithoutMfa
+            Effect: Deny
+            Action:
+              - ec2-instance-connect:*
+              - ssm:SendCommand
+              - ssm:StartSession
+              - events:DisableRule
+              - events:DeleteRule
+              - events:RemoveTargets
+              - events:PutRule
+              - events:PutTargets
+              - sns:Unsubscribe
+              - sns:SetSubscriptionAttributes
+              - sns:SetTopicAttributes
+              - sns:DeleteTopic
+              - sns:PutDataProtectionPolicy
+              - sns:AddPermission
+              - sns:RemovePermission
+              - cloudtrail:StopLogging
+              - cloudtrail:DeleteTrail
+              - cloudtrail:UpdateTrail
+              - cloudtrail:PutEventSelectors
+            Resource: "*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoShellOrAlertChangesWithStaleMfa
+            Effect: Deny
+            Action:
+              - ec2-instance-connect:*
+              - ssm:SendCommand
+              - ssm:StartSession
+              - events:DisableRule
+              - events:DeleteRule
+              - events:RemoveTargets
+              - events:PutRule
+              - events:PutTargets
+              - sns:Unsubscribe
+              - sns:SetSubscriptionAttributes
+              - sns:SetTopicAttributes
+              - sns:DeleteTopic
+              - sns:PutDataProtectionPolicy
+              - sns:AddPermission
+              - sns:RemovePermission
+              - cloudtrail:StopLogging
+              - cloudtrail:DeleteTrail
+              - cloudtrail:UpdateTrail
+              - cloudtrail:PutEventSelectors
+            Resource: "*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+
+  OperatorInstanceGuard:
+    Type: AWS::IAM::ManagedPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          OperatorIamGuard refuses the shell APIs (Instance Connect, SendCommand,
+          StartSession) to a session without fresh MFA, but they are not the only ways to root
+          on an instance or to its disk, which holds the KEK and every sealed CA key. This
+          policy refuses the others to the same sessions: copying or moving a disk (snapshot,
+          image, volume, volume clone, export, replace-root, the EBS direct APIs) and taking
+          a copy out of the account (a Resource Access Manager share, which can hand a volume
+          to another account to clone; a new KMS key, whose policy may let another account
+          use it), changing what an instance boots with (user data, metadata options,
+          instance profile, stop and start, the serial console), moving an Elastic IP
+          (whoever holds control_host's address can get a public certificate for it),
+          running a command through Systems Manager by another door (associations,
+          automations, change requests, maintenance windows, service settings), and passing
+          a role to a service. Also: anything that would make or
+          change a copy of the KEK secret in any region (a replica is outside the KEK's
+          resource policy and the alerts), changes to the alert alarms and dead-letter
+          queues of both alert stacks (they are the path that reports the rest), and the
+          policy, state and deletion of the root volume key. EC2, EBS, Resource Access
+          Manager, Systems Manager and key-creation actions are refused on every resource in
+          every region, not only on these instances: a disk, a share or a key has no name
+          the policy could use before it exists, and the relay and the gate host are root
+          on mesh nodes too.
+        must:
+          - Stay attached to OperatorPrincipalArn (the OperatorInstanceGuardArn output), next
+            to OperatorIamGuard; the same rules as there (deny only, statements in pairs,
+            never on the three roles, at most 6144 characters without whitespace; about 4700
+            now, TestGuardPolicySize).
+          - deploy/aws/instance-guard.yaml holds the same policy for a stack that can't take
+            this one yet (TestInstanceGuardStack); change both.
+    # A new policy: creating it changes nothing until it is attached (docs/deploy-aws.md,
+    # section 1). From then on the calls below need an MFA sign-in no older than
+    # AccessMfaMaxAge, stack updates that make them included.
+    Properties:
+      Description: hyperspace - no disk copies or shares, new KMS keys, instance boot changes, Elastic IP moves, indirect Systems Manager runs, role passing, KEK replicas or alert alarm and queue changes without recent MFA (attach to the operator's everyday identity)
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: NoInstanceOrDiskAccessWithoutMfa
+            Effect: Deny
+            Action:
+              - ec2:CreateSnapshot
+              - ec2:CreateSnapshots
+              - ec2:CopySnapshot
+              - ec2:ModifySnapshotAttribute
+              - ec2:CreateImage
+              - ec2:CopyImage
+              - ec2:ModifyImageAttribute
+              - ec2:ExportImage
+              - ec2:CreateStoreImageTask
+              - ec2:CreateInstanceExportTask
+              - ec2:CreateReplaceRootVolumeTask
+              - ec2:CreateVolume
+              - ec2:CopyVolumes
+              - ec2:AttachVolume
+              - ec2:DetachVolume
+              - ec2:DeleteVolume
+              - ec2:ModifyInstanceAttribute
+              - ec2:ModifyInstanceMetadataOptions
+              - ec2:AssociateIamInstanceProfile
+              - ec2:ReplaceIamInstanceProfileAssociation
+              - ec2:StopInstances
+              - ec2:StartInstances
+              - ec2:EnableSerialConsoleAccess
+              - ec2:AssociateAddress
+              - ec2:DisassociateAddress
+              - ebs:*
+              - ram:CreateResourceShare
+              - ram:AssociateResourceShare*
+              - ram:UpdateResourceShare
+              - ram:ReplacePermissionAssociations
+              - kms:CreateKey
+              - ssm:CreateAssociation
+              - ssm:CreateAssociationBatch
+              - ssm:UpdateAssociation
+              - ssm:StartAutomationExecution
+              - ssm:StartChangeRequestExecution
+              - ssm:CreateMaintenanceWindow
+              - ssm:RegisterTaskWithMaintenanceWindow
+              - ssm:UpdateMaintenanceWindowTask
+              - ssm:UpdateServiceSetting
+              - ssm:ResetServiceSetting
+              - ssm:ResumeSession
+              - iam:PassRole
+            Resource: "*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoInstanceOrDiskAccessWithStaleMfa
+            Effect: Deny
+            Action:
+              - ec2:CreateSnapshot
+              - ec2:CreateSnapshots
+              - ec2:CopySnapshot
+              - ec2:ModifySnapshotAttribute
+              - ec2:CreateImage
+              - ec2:CopyImage
+              - ec2:ModifyImageAttribute
+              - ec2:ExportImage
+              - ec2:CreateStoreImageTask
+              - ec2:CreateInstanceExportTask
+              - ec2:CreateReplaceRootVolumeTask
+              - ec2:CreateVolume
+              - ec2:CopyVolumes
+              - ec2:AttachVolume
+              - ec2:DetachVolume
+              - ec2:DeleteVolume
+              - ec2:ModifyInstanceAttribute
+              - ec2:ModifyInstanceMetadataOptions
+              - ec2:AssociateIamInstanceProfile
+              - ec2:ReplaceIamInstanceProfileAssociation
+              - ec2:StopInstances
+              - ec2:StartInstances
+              - ec2:EnableSerialConsoleAccess
+              - ec2:AssociateAddress
+              - ec2:DisassociateAddress
+              - ebs:*
+              - ram:CreateResourceShare
+              - ram:AssociateResourceShare*
+              - ram:UpdateResourceShare
+              - ram:ReplacePermissionAssociations
+              - kms:CreateKey
+              - ssm:CreateAssociation
+              - ssm:CreateAssociationBatch
+              - ssm:UpdateAssociation
+              - ssm:StartAutomationExecution
+              - ssm:StartChangeRequestExecution
+              - ssm:CreateMaintenanceWindow
+              - ssm:RegisterTaskWithMaintenanceWindow
+              - ssm:UpdateMaintenanceWindowTask
+              - ssm:UpdateServiceSetting
+              - ssm:ResetServiceSetting
+              - ssm:ResumeSession
+              - iam:PassRole
+            Resource: "*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+          # The KEK by any region (the secret's name is "<first word>-<random>", as in
+          # AlertKekRead), the alarms and dead-letter queues of this stack and of the
+          # us-east-1 one (generated names "<stack>-Alert..."), and the root volume key.
+          - Sid: NoEscrowOrAlarmChangesWithoutMfa
+            Effect: Deny
+            Action:
+              - secretsmanager:GetSecretValue
+              - secretsmanager:PutSecretValue
+              - secretsmanager:UpdateSecret
+              - secretsmanager:DeleteSecret
+              - secretsmanager:RotateSecret
+              - secretsmanager:PutResourcePolicy
+              - secretsmanager:DeleteResourcePolicy
+              - secretsmanager:ReplicateSecretToRegions
+              - secretsmanager:RemoveRegionsFromReplication
+              - secretsmanager:StopReplicationToReplica
+              - cloudwatch:PutMetricAlarm
+              - cloudwatch:DeleteAlarms
+              - cloudwatch:DisableAlarmActions
+              - cloudwatch:SetAlarmState
+              - sqs:SetQueueAttributes
+              - sqs:AddPermission
+              - sqs:RemovePermission
+              - sqs:PurgeQueue
+              - sqs:DeleteQueue
+              - kms:PutKeyPolicy
+              - kms:DisableKey
+              - kms:ScheduleKeyDeletion
+            Resource:
+              - !Sub
+                - "arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:${Word}-*"
+                - Word: !Select [0, !Split ["-", !Select [6, !Split [":", !Ref KekSecret]]]]
+              - !Sub "arn:${AWS::Partition}:cloudwatch:*:${AWS::AccountId}:alarm:*-Alert*"
+              - !Sub "arn:${AWS::Partition}:sqs:*:${AWS::AccountId}:*-AlertDeadLetters-*"
+              - !If [Hardened, !GetAtt VolumeKey.Arn, !Ref AWS::NoValue]
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoEscrowOrAlarmChangesWithStaleMfa
+            Effect: Deny
+            Action:
+              - secretsmanager:GetSecretValue
+              - secretsmanager:PutSecretValue
+              - secretsmanager:UpdateSecret
+              - secretsmanager:DeleteSecret
+              - secretsmanager:RotateSecret
+              - secretsmanager:PutResourcePolicy
+              - secretsmanager:DeleteResourcePolicy
+              - secretsmanager:ReplicateSecretToRegions
+              - secretsmanager:RemoveRegionsFromReplication
+              - secretsmanager:StopReplicationToReplica
+              - cloudwatch:PutMetricAlarm
+              - cloudwatch:DeleteAlarms
+              - cloudwatch:DisableAlarmActions
+              - cloudwatch:SetAlarmState
+              - sqs:SetQueueAttributes
+              - sqs:AddPermission
+              - sqs:RemovePermission
+              - sqs:PurgeQueue
+              - sqs:DeleteQueue
+              - kms:PutKeyPolicy
+              - kms:DisableKey
+              - kms:ScheduleKeyDeletion
+            Resource:
+              - !Sub
+                - "arn:${AWS::Partition}:secretsmanager:*:${AWS::AccountId}:secret:${Word}-*"
+                - Word: !Select [0, !Split ["-", !Select [6, !Split [":", !Ref KekSecret]]]]
+              - !Sub "arn:${AWS::Partition}:cloudwatch:*:${AWS::AccountId}:alarm:*-Alert*"
+              - !Sub "arn:${AWS::Partition}:sqs:*:${AWS::AccountId}:*-AlertDeadLetters-*"
+              - !If [Hardened, !GetAtt VolumeKey.Arn, !Ref AWS::NoValue]
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+
+  OperatorDiskCopyGuard:
+    Type: AWS::IAM::ManagedPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          OperatorInstanceGuard refuses making a copy of a disk, but a copy can also come
+          into being, or back, without any of those calls: a snapshot, image or volume deleted
+          while a Recycle Bin rule held it, a lifecycle policy (DLM) or backup plan the account
+          already had, aimed at the coordinator's volume by a tag. Registering an image from
+          such a snapshot and launching it under a key pair of one's own would then boot a
+          copy of the coordinator's disk. This policy refuses, to the same sessions, the
+          calls that bring a copy back (Recycle Bin restores, backup restores), that make
+          or redirect such automation (Recycle Bin rules, lifecycle policies, backup plans
+          and selections), registering an image, and launching an instance from an image
+          or snapshot this account owns. Images and snapshots of other owners, Amazon's
+          Amazon Linux included, stay open to RunInstances, so a rebuild from a stock image
+          is unchanged.
+        must:
+          - Stay attached to OperatorPrincipalArn (the OperatorDiskCopyGuardArn output), next
+            to OperatorIamGuard and OperatorInstanceGuard; the same rules as there (deny
+            only, statements in pairs, never on the three roles, at most 6144 characters
+            without whitespace, TestGuardPolicySize). Its own policy because
+            OperatorInstanceGuard has no room left for it.
+          - deploy/aws/instance-guard.yaml holds the same policy (TestInstanceGuardStack);
+            change both.
+    # A new policy: creating it changes nothing until it is attached (docs/deploy-aws.md,
+    # section 1). From then on the calls below need an MFA sign-in no older than
+    # AccessMfaMaxAge, stack operations that make them included.
+    Properties:
+      Description: hyperspace - no image registration, launches from the account's own images or snapshots, Recycle Bin or backup restores, or new or changed Recycle Bin rules, lifecycle policies or backup plans without recent MFA (attach to the operator's everyday identity)
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: NoDiskCopyRecoveryWithoutMfa
+            Effect: Deny
+            Action:
+              - ec2:RegisterImage
+              - ec2:Restore*FromRecycleBin
+              - ec2:CreateRestoreImageTask
+              - rbin:CreateRule
+              - rbin:UpdateRule
+              - dlm:CreateLifecyclePolicy
+              - dlm:UpdateLifecyclePolicy
+              - backup:CreateBackupPlan
+              - backup:UpdateBackupPlan
+              - backup:CreateBackupSelection
+              - backup:StartBackupJob
+              - backup:StartCopyJob
+              - backup:StartRestoreJob
+            Resource: "*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoDiskCopyRecoveryWithStaleMfa
+            Effect: Deny
+            Action:
+              - ec2:RegisterImage
+              - ec2:Restore*FromRecycleBin
+              - ec2:CreateRestoreImageTask
+              - rbin:CreateRule
+              - rbin:UpdateRule
+              - dlm:CreateLifecyclePolicy
+              - dlm:UpdateLifecyclePolicy
+              - backup:CreateBackupPlan
+              - backup:UpdateBackupPlan
+              - backup:CreateBackupSelection
+              - backup:StartBackupJob
+              - backup:StartCopyJob
+              - backup:StartRestoreJob
+            Resource: "*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+          # Launching from an image or snapshot of this account's own (ec2:Owner is the
+          # account id; Amazon's images are "amazon"), by image or as a block device.
+          - Sid: NoOwnImageLaunchWithoutMfa
+            Effect: Deny
+            Action: ec2:RunInstances
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:*::image/*"
+              - !Sub "arn:${AWS::Partition}:ec2:*::snapshot/*"
+            Condition:
+              StringEquals: { "ec2:Owner": !Ref AWS::AccountId }
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoOwnImageLaunchWithStaleMfa
+            Effect: Deny
+            Action: ec2:RunInstances
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:*::image/*"
+              - !Sub "arn:${AWS::Partition}:ec2:*::snapshot/*"
+            Condition:
+              StringEquals: { "ec2:Owner": !Ref AWS::AccountId }
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
 
   # ---------------------------------------------------------------- audit and alerts
   TrailBucket:
@@ -891,8 +1486,10 @@ Resources:
   # noisy alert gets narrowed, a silent one is never noticed. Test a rule by triggering it.
   #
   # Limits: one admin can still switch all of this off. Turning off the trail, a rule or the
-  # topic is itself alerted below, but only an SCP or a separate logging account makes that
-  # tamper-proof. IAM events exist only in us-east-1 (AlertIamChange).
+  # topic is itself alerted below, and refused to the operator's everyday identity without
+  # recent MFA (OperatorIamGuard), but only an SCP or a separate logging account makes that
+  # tamper-proof. IAM events exist only in us-east-1 (AlertIamChange; the us-east-1 stack
+  # has its own AlertRuleTamper, AlertTopicTamper and AlertAlive for its rules and topic).
   # Each target rewrites the event into a few readable lines (InputTransformer): what was
   # called, on what, by whom, MFA or not, from where, when, the error code. Only structured
   # fields are used: EventBridge doesn't escape what it inserts, so free text (errorMessage,
@@ -951,7 +1548,7 @@ Resources:
           # one place to look: every call of it is reported, whatever it asked for.
           $or:
             - eventName: [BatchGetSecretValue]
-            - eventName: [GetSecretValue, PutSecretValue, UpdateSecret, UpdateSecretVersionStage, DeleteSecret, RestoreSecret, PutResourcePolicy, DeleteResourcePolicy, ReplicateSecretToRegions]
+            - eventName: [GetSecretValue, PutSecretValue, UpdateSecret, UpdateSecretVersionStage, DeleteSecret, RestoreSecret, PutResourcePolicy, DeleteResourcePolicy, ReplicateSecretToRegions, RemoveRegionsFromReplication]
               requestParameters:
                 secretId:
                   - !Ref KekSecret
@@ -959,10 +1556,10 @@ Resources:
                   - prefix: !Sub
                       - "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Word}-"
                       - Word: !Select [0, !Split ["-", !Select [6, !Split [":", !Ref KekSecret]]]]
-            - eventName: [GetSecretValue, PutSecretValue, UpdateSecret, UpdateSecretVersionStage, DeleteSecret, RestoreSecret, PutResourcePolicy, DeleteResourcePolicy, ReplicateSecretToRegions]
+            - eventName: [GetSecretValue, PutSecretValue, UpdateSecret, UpdateSecretVersionStage, DeleteSecret, RestoreSecret, PutResourcePolicy, DeleteResourcePolicy, ReplicateSecretToRegions, RemoveRegionsFromReplication]
               responseElements:
                 arn: [!Ref KekSecret]
-            - eventName: [GetSecretValue, PutSecretValue, UpdateSecret, UpdateSecretVersionStage, DeleteSecret, RestoreSecret, PutResourcePolicy, DeleteResourcePolicy, ReplicateSecretToRegions]
+            - eventName: [GetSecretValue, PutSecretValue, UpdateSecret, UpdateSecretVersionStage, DeleteSecret, RestoreSecret, PutResourcePolicy, DeleteResourcePolicy, ReplicateSecretToRegions, RemoveRegionsFromReplication]
               responseElements:
                 aRN: [!Ref KekSecret]
       Targets:
@@ -1159,17 +1756,23 @@ Resources:
       com.aws.cloudformation.Context:
         why: >-
           The ways to get the coordinator's disk or a root shell without logging in: copy the
-          volume (snapshot, image, detach, replace the root volume), change user data or the
-          metadata options, swap the instance profile, switch on the serial console. Moving
+          volume (snapshot, image, clone, detach, replace the root volume), copy, export or
+          share an image, change user data or the metadata options, swap the instance profile, switch on the serial console. Moving
           the Elastic IP is here too: whoever holds control_host's address can get a public
           certificate for it. Unfiltered: several of these name a volume, an address or an
           association, not the instance, so the rule covers every instance in this region.
           Narrow it if that proves noisy. Stopping or terminating an instance is here as
           well: terminating the coordinator deletes its only disk (the call is refused while
           termination protection is on, and the refusal is reported too), and a stopped
-          coordinator, relay or gate is an outage someone caused.
+          coordinator, relay or gate is an outage someone caused. Starting one is here because a
+          changed user data runs at the next boot, and creating or attaching a volume because
+          that is how a copied disk is opened; registering an image and restoring a snapshot,
+          image or volume from the Recycle Bin because that is how a copy comes back.
+          All of these are also refused to a session without fresh MFA once
+          OperatorInstanceGuard and OperatorDiskCopyGuard are attached. Sharing a volume
+          through Resource Access Manager is in AlertDiskShare.
     Properties:
-      Description: hyperspace - an instance was stopped or terminated, its disk was copied, or its attributes, metadata options, instance profile, serial console or Elastic IP changed (check whether it is the coordinator)
+      Description: hyperspace - an instance was stopped, started or terminated, a disk or image was copied, shared, created or attached, or an instance's attributes, metadata options, instance profile, serial console or Elastic IP changed (check whether it is the coordinator)
       State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
       EventPattern:
         source: [aws.ec2]
@@ -1179,7 +1782,21 @@ Resources:
           eventName:
             - CreateSnapshot
             - CreateSnapshots
+            - CopySnapshot
+            - ModifySnapshotAttribute
             - CreateImage
+            - CopyImage
+            - ModifyImageAttribute
+            - ExportImage
+            - CreateStoreImageTask
+            - CreateInstanceExportTask
+            - RegisterImage
+            - RestoreSnapshotFromRecycleBin
+            - RestoreImageFromRecycleBin
+            - RestoreVolumeFromRecycleBin
+            - CreateVolume
+            - CopyVolumes
+            - AttachVolume
             - DetachVolume
             - CreateReplaceRootVolumeTask
             - ModifyInstanceAttribute
@@ -1192,17 +1809,66 @@ Resources:
             - DisassociateAddress
             - TerminateInstances
             - StopInstances
+            - StartInstances
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
           DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
           RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
           InputTransformer:
-            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceId, b: $.detail.requestParameters.volumeId, c: $.detail.requestParameters.allocationId, d: $.detail.requestParameters.instancesSet.items }
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceId, b: $.detail.requestParameters.volumeId, c: $.detail.requestParameters.allocationId, d: $.detail.requestParameters.instancesSet.items, e: $.detail.requestParameters.sourceVolumeId, f: $.detail.requestParameters.imageId }
             InputTemplate: |
-              "hyperspace alert: an instance was stopped or terminated, or its disk, attributes, profile, serial console or address was changed (is it the coordinator?)"
+              "hyperspace alert: an instance was stopped, started or terminated, a disk was copied, created or attached, or an instance's attributes, profile, serial console or address was changed (is it the coordinator?)"
               "What:  <name> (<src>)"
-              "On:    instance <a> <d> volume <b> address <c>"
+              "On:    instance <a> <d> volume <b> <e> image <f> address <c>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  AlertDiskShare:
+    Type: AWS::Events::Rule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          The other half of taking a disk out of the account. A volume (an EBS volume clone,
+          or the coordinator's own) shared through Resource Access Manager can be cloned by
+          the other account, and a volume encrypted under a customer managed key can be
+          shared once that key's policy lets the other account use it; a new key can be made
+          with such a policy from the start. Sharing an AWS-managed-key volume is refused by
+          EC2, and VolumeKey's policy names no other account. Unfiltered: a share names its
+          resources in a list, and a new key has no name yet. Both are refused to a session
+          without fresh MFA once OperatorInstanceGuard is attached. A copy that already left
+          shows up only in the other account.
+    Properties:
+      Description: hyperspace - a Resource Access Manager share was created or changed, or a KMS key was created (a disk copy could leave the account this way)
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.ram, aws.kms]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ram.amazonaws.com, kms.amazonaws.com]
+          eventName:
+            - CreateResourceShare
+            - AssociateResourceShare
+            - AssociateResourceSharePermission
+            - UpdateResourceShare
+            - ReplacePermissionAssociations
+            - CreateKey
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.resourceArns, b: $.detail.requestParameters.principals, c: $.detail.requestParameters.resourceShareArn, d: $.detail.responseElements.keyMetadata.keyId }
+            InputTemplate: |
+              "hyperspace alert: something was shared with another account through Resource Access Manager, or a KMS key was made (could a disk copy leave the account?)"
+              "What:  <name> (<src>)"
+              "On:    resources <a> to <b>, share <c>, key <d>"
               "Who:   <who>"
               "MFA:   <mfa> (empty: no MFA)"
               "Via:   <via> from <ip>"
@@ -1381,6 +2047,94 @@ Resources:
               "Event: <id> (CloudTrail event ID)"
               "Rule:  <aws.events.rule-name>"
 
+  AlertPathTamper:
+    Type: AWS::Events::Rule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          AlertUndelivered and the dead-letter queue are how an alert that the topic refused
+          still gets noticed; deleting, disabling or rewriting the alarm, or changing or
+          emptying the queue, takes that away. Reported here (and refused to a session
+          without fresh MFA by OperatorInstanceGuard). The alarms are named "<stack>-..."
+          and the queue is this stack's. A new rule: creating it changes nothing that exists.
+          From the documentation, not tried on the account: test it with the alarm state
+          change in section 1, which it reports.
+    Properties:
+      Description: hyperspace - one of this stack's alarms or its dead-letter queue was changed, disabled, emptied or deleted
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.cloudwatch, aws.sqs]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName: [PutMetricAlarm, DeleteAlarms, DisableAlarmActions, SetAlarmState, SetQueueAttributes, AddPermission, RemovePermission, PurgeQueue, DeleteQueue]
+          $or:
+            - requestParameters:
+                alarmName: [{ prefix: !Sub "${AWS::StackName}-" }]
+            - requestParameters:
+                alarmNames: [{ prefix: !Sub "${AWS::StackName}-" }]
+            - requestParameters:
+                queueUrl: [!Ref AlertDeadLetters]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.alarmName, b: $.detail.requestParameters.alarmNames, c: $.detail.requestParameters.queueUrl }
+            InputTemplate: |
+              "hyperspace alert: an alarm or the dead-letter queue of the alerts was changed (a stack update does this too)"
+              "What:  <name> (<src>)"
+              "On:    alarm <a><b> queue <c>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  AlertVolumeKey:
+    Type: AWS::Events::Rule
+    Condition: Hardened
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          The root volume key: a policy change could let another principal open a copy of the
+          coordinator's disk, and a disabled or deleted key leaves the coordinator unable to
+          boot. A grant is made each time the instance starts or a volume under the key is
+          created or attached, so expect one with every start.
+    Properties:
+      Description: hyperspace - the coordinator's root volume key was granted, disabled, scheduled for deletion or its policy changed
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.kms]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [kms.amazonaws.com]
+          eventName: [CreateGrant, PutKeyPolicy, DisableKey, ScheduleKeyDeletion, UpdateAlias, DeleteAlias]
+          resources:
+            ARN:
+              - !GetAtt VolumeKey.Arn
+              - !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:${VolumeKeyAlias}"
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.keyId }
+            InputTemplate: |
+              "hyperspace alert: the coordinator's root volume key was used for a grant or changed (a start of the coordinator makes a grant)"
+              "What:  <name> (<src>)"
+              "On:    key <a>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
   AlertIamChange:
     Type: AWS::Events::Rule
     Metadata:
@@ -1481,8 +2235,18 @@ Outputs:
     Description: Assume (with MFA) to sign a client release (scripts/publish.sh).
     Value: !GetAtt ReleaseRole.Arn
   OperatorIamGuardArn:
-    Description: Attach to OperatorPrincipalArn (docs/deploy-aws.md, section 1) so that its sessions without MFA can't add MFA devices or change IAM.
+    Description: Attach to OperatorPrincipalArn (docs/deploy-aws.md, section 1) so that its sessions without recent MFA can't add MFA devices, change IAM, open a shell or switch the alerts off.
     Value: !Ref OperatorIamGuard
+  OperatorInstanceGuardArn:
+    Description: Attach to OperatorPrincipalArn next to OperatorIamGuardArn (docs/deploy-aws.md, section 1) so that its sessions without recent MFA can't copy a disk or share it with another account, make a KMS key, change what an instance boots with, move an Elastic IP, run commands through Systems Manager associations or automations, pass a role, touch a copy of the KEK, or change the alert alarms and queues.
+    Value: !Ref OperatorInstanceGuard
+  OperatorDiskCopyGuardArn:
+    Description: Attach to OperatorPrincipalArn next to the other two guards (docs/deploy-aws.md, section 1) so that its sessions without recent MFA can't register an image, launch from an image or snapshot of the account's own, restore from the Recycle Bin or a backup, or set up Recycle Bin rules, lifecycle policies or backup plans.
+    Value: !Ref OperatorDiskCopyGuard
+  VolumeKeyArn:
+    Condition: Hardened
+    Description: The coordinator's root volume key (HardenedInstance=true).
+    Value: !GetAtt VolumeKey.Arn
   ReleaseKeyEd25519Arn:
     Description: Release signing key, Ed25519 half (scripts/publish.sh).
     Value: !GetAtt ReleaseKeyEd25519.Arn

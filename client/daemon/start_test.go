@@ -5,7 +5,10 @@ package daemon
 import (
 	"context"
 	"errors"
+	"net"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +25,73 @@ func running(d *Daemon) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.sess != nil
+}
+
+// A daemon started while another answers on its socket (one run by hand,
+// then `systemctl start subspace`) refuses to start, before it touches
+// anything: the socket stays the first one's, and the system's DNS is not
+// put back under it. A socket file nobody listens on (a killed daemon's)
+// doesn't stop a start.
+func TestSecondDaemonRefuses(t *testing.T) {
+	sock := filepath.Join(shortDir(t), "s")
+	first := testDaemon(t)
+	first.cfg.Socket = sock
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- first.Run(ctx) }()
+	eventually(t, 5*time.Second, "the first daemon answers", func() bool {
+		_, err := CallTimeout(sock, Request{Cmd: "status"}, time.Second)
+		return err == nil
+	})
+
+	second := testDaemon(t)
+	second.cfg.Socket = sock
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	err := second.Run(ctx2) // returns at once, or it ran
+	var other *OtherDaemonError
+	if !errors.As(err, &other) || other.Socket != sock || !strings.Contains(err.Error(), "stop that one first") {
+		t.Fatalf("second daemon: %v", err)
+	}
+	if n := restoredFor(second.cfg.StateDir); n != 0 {
+		t.Fatalf("the second daemon put the DNS back %d times under the first", n)
+	}
+	if _, err := CallTimeout(sock, Request{Cmd: "status"}, time.Second); err != nil {
+		t.Fatalf("the first daemon's socket after the second's start: %v", err)
+	}
+	if err := CheckNoOtherDaemon(sock, time.Second); err == nil {
+		t.Fatal("CheckNoOtherDaemon: no daemon seen")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	// What a killed daemon leaves: the socket file, with no one listening.
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.(*net.UnixListener).SetUnlinkOnClose(false)
+	l.Close()
+	if _, err := os.Stat(sock); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckNoOtherDaemon(sock, time.Second); err != nil {
+		t.Fatalf("a dead daemon's socket: %v", err)
+	}
+	third := testDaemon(t)
+	third.cfg.Socket = sock
+	ctx, cancel = context.WithCancel(context.Background())
+	go func() { done <- third.Run(ctx) }()
+	eventually(t, 5*time.Second, "a daemon starts over a dead one's socket", func() bool {
+		_, err := CallTimeout(sock, Request{Cmd: "status"}, time.Second)
+		return err == nil
+	})
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
 
 // The system's DNS is put back before anything else when the daemon
@@ -80,6 +150,11 @@ func TestDNSRestoredAtStartAndOnDown(t *testing.T) {
 	ts.hook.mu.Unlock()
 	if removes != 1 || !ts.dp.closed {
 		t.Fatalf("down: DNS hook removed %d times, datapath closed %v; want once and closed", removes, ts.dp.closed)
+	}
+	// Taken down on purpose: the unreachable routes beneath the mesh
+	// ranges, which outlive a restart, go too.
+	if ts.dp.called("backstops removed while open") != 1 {
+		t.Fatalf("down: backstops removed %d times before the datapath closed, want once", ts.dp.called("backstops removed while open"))
 	}
 }
 

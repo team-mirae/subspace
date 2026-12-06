@@ -202,13 +202,16 @@ func (m *Manager) dispatch(msg []byte, from netip.AddrPort, large bool) {
 		if !ok {
 			return
 		}
-		m.work.add(o.peer, func() {
+		queued := m.work.add(o.peer, func() {
 			if o.dup {
 				m.answerCopy(o.peer, from, false)
 			} else {
 				m.handleInit(o, from, false, large)
 			}
 		})
+		if !queued {
+			m.unopen(o)
+		}
 	case pqpsk.TypeResp2:
 		sid, ok := pqpsk.SessionOf(msg)
 		if !ok {

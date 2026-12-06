@@ -81,6 +81,11 @@ func TestDNSRestoredAtStartAndOnDown(t *testing.T) {
 	if removes != 1 || !ts.dp.closed {
 		t.Fatalf("down: DNS hook removed %d times, datapath closed %v; want once and closed", removes, ts.dp.closed)
 	}
+	// Taken down on purpose: the unreachable routes beneath the mesh
+	// ranges, which outlive a restart, go too.
+	if ts.dp.called("backstops removed while open") != 1 {
+		t.Fatalf("down: backstops removed %d times before the datapath closed, want once", ts.dp.called("backstops removed while open"))
+	}
 }
 
 // A tunnel that can't be brought up is tried again, each time after twice

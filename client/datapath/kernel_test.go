@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -34,6 +35,10 @@ type fakeNL struct {
 	peers  map[netlink.Key]netlink.Peer
 	addrs  []netip.Prefix
 	routes []netip.Prefix
+	// backstops are the unreachable routes added.
+	backstops []netlink.Route
+	// oldKernel: tables with a per-source limit or a lease are refused.
+	oldKernel bool
 
 	tables     map[string]netlink.TableSpec
 	gen        uint32
@@ -178,12 +183,46 @@ func (f *fakeNL) ApplyTable(name string, spec netlink.TableSpec) error {
 	if err := f.call("ApplyTable"); err != nil {
 		return err
 	}
+	if f.oldKernel && (spec.PerSourceLimit > 0 || !spec.Expires.IsZero()) {
+		return syscall.EOPNOTSUPP
+	}
 	f.tables[name] = spec
 	f.gen++
 	f.applies++
 	if f.afterApply != nil {
 		f.afterApply()
 	}
+	return nil
+}
+
+// RenewLease moves the lease's end, if the table's lease ends at old.
+func (f *fakeNL) RenewLease(name string, old, until time.Time) error {
+	if err := f.call("RenewLease"); err != nil {
+		return err
+	}
+	spec, ok := f.tables[name]
+	if !ok || !spec.Expires.Equal(old) {
+		return syscall.ENOENT
+	}
+	spec.Expires = until
+	f.tables[name] = spec
+	f.gen++
+	return nil
+}
+
+func (f *fakeNL) AddUnreachableRoute(r netlink.Route) error {
+	if err := f.call("AddUnreachableRoute"); err != nil {
+		return err
+	}
+	f.backstops = append(f.backstops, r)
+	return nil
+}
+
+func (f *fakeNL) DeleteUnreachableRoute(r netlink.Route) error {
+	if err := f.call("DeleteUnreachableRoute"); err != nil {
+		return err
+	}
+	f.backstops = slices.DeleteFunc(f.backstops, func(b netlink.Route) bool { return b == r })
 	return nil
 }
 

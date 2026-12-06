@@ -48,6 +48,7 @@ const (
 	rtScopeLink   = 253
 	rtScopeNowh   = 255
 	rtnUnicast    = 1
+	rtnUnreach    = 7
 )
 
 // Link is a network interface.
@@ -376,6 +377,71 @@ func routeRequest(typ uint16, flags uint16, index int, r Route) request {
 	}
 	e.u32(rtaTable, table)
 	return request{typ: typ, flags: flags, data: e.b, op: op + p.String()}
+}
+
+// unreachableRequest is an RTM_NEWROUTE (or DELROUTE) for a route of type
+// unreachable: through no interface, so it stays when interfaces go.
+func unreachableRequest(typ uint16, flags uint16, r Route) request {
+	p := r.Dst.Masked()
+	a := p.Addr()
+	table := r.Table
+	if table == 0 {
+		table = rtTableMain
+	}
+	hdrTable := uint8(rtTableCompat)
+	if table < 256 {
+		hdrTable = uint8(table)
+	}
+	op := "add unreachable route "
+	proto := uint8(rtprotStatic)
+	if typ == rtmDelRoute {
+		op, proto = "delete unreachable route ", 0
+	}
+	b := []byte{addrFamily(a), uint8(p.Bits()), 0, 0, hdrTable, proto, rtScopeUniv, rtnUnreach}
+	b = ne.AppendUint32(b, 0)
+	e := encoder{b: b}
+	if p.Bits() > 0 {
+		e.attr(rtaDst, a.AsSlice())
+	}
+	if r.Metric != 0 {
+		e.u32(rtaPriority, r.Metric)
+	}
+	e.u32(rtaTable, table)
+	return request{typ: typ, flags: flags, data: e.b, op: op + p.String()}
+}
+
+// AddUnreachableRoute adds a route of type unreachable to r.Dst (packets
+// to it are refused with "network unreachable"), or replaces one with the
+// same destination, table and metric. It belongs to no interface, so it
+// outlives every interface: with a metric above a device route's to the
+// same prefix, it takes over when that device and its routes go.
+func (c *Client) AddUnreachableRoute(r Route) error {
+	if _, err := validPrefix(r.Dst); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.sock(protoRoute)
+	if err != nil {
+		return err
+	}
+	_, err = s.do(unreachableRequest(rtmNewRoute, flagCreate|flagReplace, r))
+	return err
+}
+
+// DeleteUnreachableRoute removes a route AddUnreachableRoute added.
+func (c *Client) DeleteUnreachableRoute(r Route) error {
+	if _, err := validPrefix(r.Dst); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.sock(protoRoute)
+	if err != nil {
+		return err
+	}
+	_, err = s.do(unreachableRequest(rtmDelRoute, 0, r))
+	return err
 }
 
 // AddRoute routes r.Dst through the interface. Adding a route that already

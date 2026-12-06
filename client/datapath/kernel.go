@@ -36,10 +36,13 @@ type nlClient interface {
 	SetLinkUp(name string, up bool) error
 	AddAddress(name string, p netip.Prefix) error
 	AddRoute(name string, r netlink.Route) error
+	AddUnreachableRoute(r netlink.Route) error
+	DeleteUnreachableRoute(r netlink.Route) error
 	ConfigureDevice(name string, cfg netlink.DeviceConfig) error
 	SetPresharedKey(name string, peer, psk netlink.Key) error
 	Device(name string) (*netlink.Device, error)
 	ApplyTable(name string, spec netlink.TableSpec) error
+	RenewLease(name string, old, until time.Time) error
 	DeleteTable(name string) error
 	Generation() (uint32, error)
 	Tables() ([]string, error)
@@ -87,6 +90,23 @@ type linuxNet struct {
 
 	mu   sync.Mutex
 	gerr error // why the guard is not in place (nil: it is, or no address yet)
+	// The guard table as last installed (for ifname and addr), and the
+	// ruleset generation that commit produced (ok: the generation moved
+	// by exactly one across it, so it was this commit alone). Like the
+	// kernel datapath's table, the guard is looked at again every few
+	// seconds and whenever status asks (checkGuard): a flushed ruleset
+	// took it away for good, and status went on saying it was in place
+	// (round 8).
+	ifname   string
+	addr     netip.Addr
+	ok       bool
+	gen      uint32
+	restored int
+	closed   bool
+
+	stop     chan struct{} // closed by close: the guard watch ends
+	stopOnce sync.Once
+	watching sync.WaitGroup
 }
 
 func (l *linuxNet) setAddress(ifname string, ip netip.Addr) error {
@@ -98,22 +118,87 @@ func (l *linuxNet) setAddress(ifname string, ip netip.Addr) error {
 		return err
 	}
 	if l.guard {
-		spec := netlink.TableSpec{Interface: ifname, Local: []netip.Addr{ip}, GuardOnly: true}
-		err := l.nl.ApplyTable(TableName, spec)
-		if err != nil {
-			if l.log != nil {
-				l.log.Warn("could not shield the mesh address from other interfaces (nftables); hosts on the same link as another interface can reach it unfiltered", "err", err)
-			}
-			err = fmt.Errorf("the mesh address is reachable from other interfaces: no nftables guard: %w", err)
-		}
 		l.mu.Lock()
-		l.gerr = err
+		first := !l.addr.IsValid()
+		l.ifname, l.addr = ifname, ip
+		l.applyGuardLocked(true)
+		if first && tableCheckEvery > 0 && !l.closed {
+			l.stop = make(chan struct{})
+			l.watching.Add(1)
+			go l.watchGuard(tableCheckEvery, l.stop)
+		}
 		l.mu.Unlock()
 	}
 	return nil
 }
 
+// applyGuardLocked installs the guard table for l.ifname and l.addr and
+// records why it is not in place, if it is not. l.mu is held.
+func (l *linuxNet) applyGuardLocked(warn bool) {
+	spec := netlink.TableSpec{Interface: l.ifname, Local: []netip.Addr{l.addr}, GuardOnly: true}
+	before, berr := l.nl.Generation()
+	l.ok = false
+	err := l.nl.ApplyTable(TableName, spec)
+	if err != nil {
+		if warn && l.log != nil {
+			l.log.Warn("could not shield the mesh address from other interfaces (nftables); hosts on the same link as another interface can reach it unfiltered", "err", err)
+		}
+		err = fmt.Errorf("the mesh address is reachable from other interfaces: no nftables guard: %w", err)
+	} else if after, gerr := l.nl.Generation(); berr == nil && gerr == nil && after == before+1 {
+		l.ok, l.gen = true, after
+	}
+	l.gerr = err
+}
+
+// watchGuard runs checkGuard every interval until close.
+func (l *linuxNet) watchGuard(every time.Duration, stop chan struct{}) {
+	defer l.watching.Done()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			l.checkGuard()
+		}
+	}
+}
+
+// checkGuard installs the guard table again if the nftables ruleset
+// changed since it was installed, or installing it failed, as the kernel
+// datapath's checkTable does for its table.
+func (l *linuxNet) checkGuard() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.guard || !l.addr.IsValid() || l.closed {
+		return
+	}
+	gen, err := l.nl.Generation()
+	if err != nil || (l.ok && gen == l.gen && l.gerr == nil) {
+		return
+	}
+	missing := false
+	if names, err := l.nl.Tables(); err == nil {
+		missing = !slices.Contains(names, TableName)
+	}
+	failed := l.gerr != nil
+	l.applyGuardLocked(false)
+	switch {
+	case l.gerr != nil && !failed && l.log != nil:
+		l.log.Error("the nftables ruleset changed and the mesh address guard could not be installed again; hosts on the same link as another interface can reach the mesh address unfiltered", "err", l.gerr)
+	case l.gerr == nil && missing:
+		l.restored++
+		if l.log != nil {
+			l.log.Warn("another program removed the nftables guard table (a flushed ruleset?); it is installed again", "times", l.restored)
+		}
+	}
+}
+
+// guardErr looks at the guard table first (checkGuard), so status never
+// reports a guard another program removed as in place.
 func (l *linuxNet) guardErr() error {
+	l.checkGuard()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.gerr
@@ -121,6 +206,17 @@ func (l *linuxNet) guardErr() error {
 
 func (l *linuxNet) addRoute(ifname string, p netip.Prefix) error {
 	return l.nl.AddRoute(ifname, netlink.Route{Dst: p})
+}
+
+// addBackstop adds an unreachable route to p beneath the interface's own
+// (backstopMetric): it is not used while the interface is there, and
+// stays when the interface goes.
+func (l *linuxNet) addBackstop(p netip.Prefix) error {
+	return l.nl.AddUnreachableRoute(netlink.Route{Dst: p, Metric: backstopMetric})
+}
+
+func (l *linuxNet) removeBackstop(p netip.Prefix) error {
+	return l.nl.DeleteUnreachableRoute(netlink.Route{Dst: p, Metric: backstopMetric})
 }
 
 func (l *linuxNet) up(ifname string) error {
@@ -131,6 +227,14 @@ func (l *linuxNet) up(ifname string) error {
 }
 
 func (l *linuxNet) close(string) {
+	l.mu.Lock()
+	l.closed = true
+	stop := l.stop
+	l.mu.Unlock()
+	if stop != nil {
+		l.stopOnce.Do(func() { close(stop) })
+	}
+	l.watching.Wait()
 	if l.guard {
 		l.nl.DeleteTable(TableName)
 	}
@@ -166,6 +270,17 @@ type kernel struct {
 	rules   []api.InboundRule
 	local   netip.Addr
 	sources map[netip.Prefix]bool
+	// peerAddrs are the current peers' addresses, sorted: ICMP errors are
+	// accepted only from the far end of the connection they are about.
+	peerAddrs []netip.Addr
+	// lease is how long the table passes traffic without being renewed
+	// (0: for good), and leaseUntil when the table's lease ends. The watch
+	// renews it (checkTable); a daemon that died stops renewing it.
+	lease      time.Duration
+	leaseUntil time.Time
+	// noExtras: the kernel refused the per-source limit or the lease
+	// (an old kernel), and the table goes without them.
+	noExtras bool
 	// recheck: the rules changed, or a peer source appeared, and the
 	// connections the rules don't allow have not been cut yet (SetInbound).
 	recheck bool
@@ -192,6 +307,28 @@ type kernel struct {
 // no table every peer reaches every port; the next map could be hours away.
 var tableCheckEvery = 3 * time.Second
 
+const (
+	// DefaultLease is how long the kernel datapath's policy table goes on
+	// passing traffic through the interface after its daemon last renewed
+	// it (Options.Lease). Kernel WireGuard and the table outlive the
+	// process: a daemon that died and was not started again (a unit that
+	// gave up restarting) used to leave every peer able to reach the node
+	// with its old keys and old rules, with no one to apply revocations.
+	DefaultLease = 10 * time.Minute
+	// leaseRenewEvery is how often the lease is renewed: it is renewed
+	// once less than lease-leaseRenewEvery of it is left, or more than
+	// lease+leaseRenewEvery (the clock was set back).
+	leaseRenewEvery = time.Minute
+	// perSourceConns is how many connections one peer address may have
+	// open through the kernel datapath: the userspace filter's per-peer
+	// share of its flow table, applied to the kernel's conntrack table,
+	// which one peer with one open port could otherwise fill.
+	perSourceConns = 4096
+	// backstopMetric is the metric of the unreachable routes beneath the
+	// interface's routes to the mesh ranges (routes.backstop).
+	backstopMetric = 1<<31 - 1
+)
+
 func newKernel(nl nlClient, o Options) (*kernel, error) {
 	if err := nl.CreateWireGuard(o.Interface); err != nil {
 		if !errors.Is(err, syscall.EEXIST) {
@@ -211,6 +348,12 @@ func newKernel(nl nlClient, o Options) (*kernel, error) {
 	}
 	k := &kernel{nl: nl, net: &linuxNet{nl: nl}, name: o.Interface, port: o.Port, log: o.Log,
 		configured: map[netlink.Key]bool{}, sources: map[netip.Prefix]bool{}, stop: make(chan struct{})}
+	switch {
+	case o.Lease == 0:
+		k.lease = DefaultLease
+	case o.Lease > 0:
+		k.lease = o.Lease
+	}
 	if err := k.net.up(o.Interface); err != nil {
 		k.remove()
 		return nil, err
@@ -254,7 +397,13 @@ func (k *kernel) checkTable() {
 		return
 	}
 	gen, err := k.nl.Generation()
-	if err != nil || (k.applied != nil && gen == k.appliedGen && k.tableErr == nil) {
+	if err != nil {
+		return
+	}
+	if k.applied != nil && gen == k.appliedGen && k.tableErr == nil {
+		if k.leaseDue() {
+			k.renewLeaseLocked(gen)
+		}
 		return
 	}
 	missing := false
@@ -429,17 +578,42 @@ func (k *kernel) SetPeers(peers []Peer) error {
 			k.sources[p], k.recheck = true, true
 		}
 	}
+	var tableErr error
+	if addrs := peerAddrs(want); !slices.Equal(addrs, k.peerAddrs) {
+		k.peerAddrs = addrs
+		if err := k.applyLocked(); err != nil {
+			tableErr = fmt.Errorf("nftables: %w", err)
+		}
+	}
 	k.fmu.Unlock()
-	return joinErrors(readErr, cfgErr, k.routes.add(k.net, k.name, peerRoutes, want))
+	return joinErrors(readErr, cfgErr, tableErr, k.routes.add(k.net, k.name, peerRoutes, want))
+}
+
+// peerAddrs are the addresses of allowed IPs that are one address, sorted
+// and without repeats: the peers' mesh addresses.
+func peerAddrs(allowed []netip.Prefix) []netip.Addr {
+	var out []netip.Addr
+	for _, p := range allowed {
+		if p.IsSingleIP() && !p.Addr().Is4In6() && p.Addr().Zone() == "" {
+			out = append(out, p.Addr())
+		}
+	}
+	slices.SortFunc(out, func(a, b netip.Addr) int { return a.Compare(b) })
+	return slices.Compact(out)
 }
 
 // SetMeshRanges adds routes to the WireGuard interface; the kernel refuses
-// packets to an address no peer has (ENOKEY).
+// packets to an address no peer has (ENOKEY). Beneath them go unreachable
+// routes that outlive the interface (routes.backstop).
 func (k *kernel) SetMeshRanges(ranges []netip.Prefix) error {
-	return k.routes.add(k.net, k.name, rangeRoutes, ranges)
+	err := k.routes.add(k.net, k.name, rangeRoutes, ranges)
+	k.routes.backstop(k.net, ranges, k.log)
+	return err
 }
 
 func (k *kernel) FailedRoutes() []*RouteError { return k.routes.failures() }
+
+func (k *kernel) RemoveBackstops() error { return k.routes.removeBackstops(k.net) }
 
 // SetPSK updates only this peer's PSK; the kernel uses it from the next
 // handshake (at most RekeyAfterTime later while traffic flows).
@@ -572,13 +746,33 @@ func (k *kernel) flushLocked(match func(netlink.Flow) bool) error {
 // generation can't be read, nothing is remembered and the next call
 // applies again. k.fmu is held.
 func (k *kernel) applyLocked() error {
+	if k.leaseDue() {
+		k.leaseUntil = leaseEnd(k.lease)
+	}
 	spec := k.tableSpec()
 	before, berr := k.nl.Generation()
 	if berr == nil && k.applied != nil && before == k.appliedGen && reflect.DeepEqual(spec, *k.applied) {
 		return nil
 	}
 	k.applied = nil
-	if err := k.nl.ApplyTable(TableName, spec); err != nil {
+	err := k.nl.ApplyTable(TableName, spec)
+	if err != nil && !k.noExtras && (spec.PerSourceLimit > 0 || !spec.Expires.IsZero()) && unsupported(err) {
+		// A kernel without connlimit or meta time (before 5.4): the
+		// table goes without the per-source limit and the lease rather
+		// than not at all.
+		k.noExtras = true
+		basic := k.tableSpec()
+		before, berr = k.nl.Generation()
+		if k.nl.ApplyTable(TableName, basic) == nil {
+			if k.log != nil {
+				k.log.Warn("the kernel refused the per-peer connection limit or the table's lease; the nftables policy goes without them", "err", err)
+			}
+			spec, err = basic, nil
+		} else {
+			k.noExtras = false
+		}
+	}
+	if err != nil {
 		k.tableErr = err
 		return err
 	}
@@ -589,11 +783,63 @@ func (k *kernel) applyLocked() error {
 	return nil
 }
 
+// unsupported reports whether err is how the kernel refuses an nftables
+// expression it doesn't have.
+func unsupported(err error) bool {
+	return errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.EINVAL)
+}
+
+// leaseEnd is when a lease of d that starts now ends, by the wall clock
+// (the kernel's meta time), to the second.
+func leaseEnd(d time.Duration) time.Time {
+	return time.Now().Add(d).Round(0).Truncate(time.Second)
+}
+
+// leaseDue reports whether the table's lease is to be renewed: less than
+// lease-leaseRenewEvery of it is left, or more than lease+leaseRenewEvery
+// (the clock was set back). k.fmu is held.
+func (k *kernel) leaseDue() bool {
+	if k.lease <= 0 || k.noExtras {
+		return false
+	}
+	left := time.Until(k.leaseUntil)
+	return k.leaseUntil.IsZero() || left < k.lease-leaseRenewEvery || left > k.lease+leaseRenewEvery
+}
+
+// renewLeaseLocked renews the lease of the table that is in place as this
+// process installed it (gen is the ruleset generation now): one element of
+// the table changes, and the per-source connection counts stay. If that
+// fails, the table is installed again whole. k.fmu is held.
+func (k *kernel) renewLeaseLocked(gen uint32) {
+	until := leaseEnd(k.lease)
+	if err := k.nl.RenewLease(TableName, k.leaseUntil, until); err != nil {
+		k.leaseUntil = until
+		k.applied = nil
+		if err := k.applyLocked(); err != nil && k.log != nil {
+			k.log.Error("the nftables policy table's lease could not be renewed; traffic through the tunnel stops when it ends", "err", err)
+		}
+		return
+	}
+	k.leaseUntil = until
+	spec := *k.applied
+	spec.Expires = until
+	k.applied = nil
+	if after, err := k.nl.Generation(); err == nil && after == gen+1 {
+		k.applied, k.appliedGen = &spec, after
+	}
+}
+
 // tableSpec is the policy table for k.rules and k.local. k.fmu is held.
 func (k *kernel) tableSpec() netlink.TableSpec {
-	spec := netlink.TableSpec{Interface: k.name}
+	spec := netlink.TableSpec{Interface: k.name, Peers: k.peerAddrs}
 	if k.local.IsValid() {
 		spec.Local = []netip.Addr{k.local}
+	}
+	if !k.noExtras {
+		spec.PerSourceLimit = perSourceConns
+		if k.lease > 0 {
+			spec.Expires = k.leaseUntil
+		}
 	}
 	for i, r := range k.rules {
 		v4 := netlink.Set{Name: fmt.Sprintf("r%d4", i), Family: netlink.IPv4}

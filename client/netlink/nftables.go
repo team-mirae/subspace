@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"time"
 )
 
 // nf_tables netlink API (linux/netfilter/nf_tables.h). Integer attribute
@@ -46,11 +47,14 @@ const (
 	nftaSetFlags   = 3
 	nftaSetKeyType = 4
 	nftaSetKeyLen  = 5
+	nftaSetDesc    = 9
 	nftaSetID      = 10
+	nftaSetDescSz  = 1
 
 	nftSetAnonymous = 0x1
 	nftSetConstant  = 0x2
 	nftSetInterval  = 0x4
+	nftSetEval      = 0x20 // nft's "flags dynamic"
 
 	nftaSetElemListTable  = 1
 	nftaSetElemListSet    = 2
@@ -71,12 +75,14 @@ const (
 	nftMetaL4Proto = 16
 	nftMetaIifname = 6
 	nftMetaOifname = 7
+	nftMetaTimeNS  = 30
 
 	nftaCmpSreg = 1
 	nftaCmpOp   = 2
 	nftaCmpData = 3
 	nftCmpEq    = 0
 	nftCmpNeq   = 1
+	nftCmpGt    = 4
 
 	nftaPayloadDreg     = 1
 	nftaPayloadBase     = 2
@@ -85,10 +91,34 @@ const (
 	nftPayloadNetwork   = 1
 	nftPayloadTransport = 2
 
-	nftaCtDreg = 1
-	nftaCtKey  = 2
-	nftCtState = 0
-	nftCtMark  = 3
+	nftaCtDreg      = 1
+	nftaCtKey       = 2
+	nftaCtDirection = 3
+	nftCtState      = 0
+	nftCtMark       = 3
+	nftCtSrcIP      = 19
+	nftCtDstIP      = 20
+	nftCtSrcIP6     = 21
+	nftCtDstIP6     = 22
+	ctDirOriginal   = 0
+
+	nftaByteorderSreg = 1
+	nftaByteorderDreg = 2
+	nftaByteorderOp   = 3
+	nftaByteorderLen  = 4
+	nftaByteorderSize = 5
+	nftByteorderHton  = 1
+
+	nftaDynsetSetName = 1
+	nftaDynsetSetID   = 2
+	nftaDynsetOp      = 3
+	nftaDynsetSregKey = 4
+	nftaDynsetExpr    = 7
+	nftDynsetOpAdd    = 0
+
+	nftaConnlimitCount = 1
+	nftaConnlimitFlags = 2
+	nftConnlimitFInv   = 1
 
 	nftaBitwiseSreg = 1
 	nftaBitwiseDreg = 2
@@ -99,12 +129,15 @@ const (
 	nftaLookupSet   = 1
 	nftaLookupSreg  = 2
 	nftaLookupSetID = 4
+	nftaLookupFlags = 5
+	nftLookupFInv   = 1
 
 	nftaImmediateDreg = 1
 	nftaImmediateData = 2
 
 	nftRegVerdict = 0
 	nftReg1       = 1
+	nftReg32_00   = 8 // the 4-byte registers; NFT_REG32_00 is where reg 1 starts
 
 	nfDrop   = 0
 	nfAccept = 1
@@ -117,11 +150,14 @@ const (
 	ctStateInvalid     = 1
 	ctStateEstablished = 2
 	ctStateRelated     = 4
+	ctStateNew         = 8
 
 	// nft(8) data types, recorded in the set so nft can print elements.
 	nftTypeIPAddr      = 7
 	nftTypeIP6Addr     = 8
 	nftTypeInetService = 13
+	nftTypeTimeDate    = 43
+	nftTypeBits        = 6 // a concatenation's type is its parts' types, 6 bits each
 
 	ifnamsiz       = 16
 	maxNameLen     = 64
@@ -132,6 +168,15 @@ const (
 	chainForward = "forward"
 	chainMesh    = "mesh"
 	chainAllow   = "allow"
+
+	// The table's own sets (TableSpec.Peers, PerSourceLimit); no Set in
+	// a TableSpec may have these names.
+	setPeers4 = "peers4"
+	setPeers6 = "peers6"
+	setMeter4 = "newsrc4"
+	setMeter6 = "newsrc6"
+	setLease  = "lease"
+	meterSize = 65536
 )
 
 // Family selects the address family of a source set.
@@ -206,21 +251,36 @@ func (a *Allow) icmpTypes() []uint8 {
 // arrives on one interface (docs/spec.md §3c, §4). ApplyTable compiles it
 // to an inet table with:
 //
+//	set peers4 { type ipv4_addr . ipv4_addr; elements = { P . P, ... } }    (per Peers address; peers6 likewise)
+//	set newsrc4 { type ipv4_addr; size 65536; flags dynamic }    (with PerSourceLimit; newsrc6 likewise)
 //	chain input {
 //		type filter hook input priority P; policy accept;
 //		iifname IF jump mesh
 //		iifname != IF iifname != "lo" ip daddr L counter drop    (per Local address)
 //	}
-//	chain output  { type filter hook output priority P; policy accept; oifname IF ct mark & CutMark != 0 counter drop }
+//	chain output {
+//		type filter hook output priority P; policy accept;
+//		oifname IF meta time > E counter drop    (with Expires)
+//		oifname IF ct mark & CutMark != 0 counter drop
+//	}
 //	chain forward {
 //		type filter hook forward priority P; policy accept;
-//		iifname IF ct state established,related accept
+//		iifname IF meta time > E counter drop    (with Expires)
+//		oifname IF meta time > E counter drop    (with Expires)
+//		iifname IF ct state established accept
+//		iifname IF ct state related ip saddr . ct original ip saddr @peers4 accept
+//		iifname IF ct state related ip saddr . ct original ip daddr @peers4 accept    (ip6 likewise)
 //		iifname IF counter drop
 //	}
 //	chain mesh {
+//		meta time > E counter drop    (with Expires)
 //		ct mark & CutMark != 0 counter drop
-//		ct state established,related accept
+//		ct state established accept
+//		ct state related ip daddr L ip saddr . ct original ip saddr @peers4 accept
+//		ct state related ip daddr L ip saddr . ct original ip daddr @peers4 accept    (per Local address)
+//		ct state related counter drop
 //		ct state invalid drop
+//		ct state new add @newsrc4 { ip saddr ct count over N } counter drop    (with PerSourceLimit; ip6 likewise)
 //		ip daddr L jump allow    (one rule per Local address; ip6 likewise)
 //		counter drop
 //	}
@@ -232,6 +292,16 @@ func (a *Allow) icmpTypes() []uint8 {
 // either side keeps sending. Deleted, it would come back with the node's
 // own next packet (a retransmission, a keepalive), as a connection this
 // node opened, whose "replies" are then accepted.
+//
+// An ICMP error passes as related to a connection only if it comes from
+// the connection's far end, a peer (Peers), and, arriving at the node, is
+// addressed to one of the node's own addresses. Conntrack itself checks
+// only that an error is addressed to the quoted packet's source, so any
+// peer could otherwise end the node's connections to other peers, or on
+// other interfaces, with errors of its own making (round 8). The userspace
+// filter has always required both. The far end is the connection's
+// original source or destination, whichever is not this node: the sets
+// pair each peer address with itself, so the lookup is an equality test.
 //
 // The node's own addresses are reachable only through the interface (and
 // from the host itself): Linux answers for any local address on any
@@ -253,8 +323,24 @@ type TableSpec struct {
 	// Local are the node's own addresses on the interface; with none,
 	// nothing new is accepted.
 	Local []netip.Addr
+	// Peers are the addresses of the peers on the interface: an ICMP
+	// error is accepted as related to a connection only from the one of
+	// them at its far end.
+	Peers []netip.Addr
 	Sets  []Set
 	Allow []Allow
+	// PerSourceLimit, if not 0, is how many connections one source
+	// address may have open through the interface: a new one beyond that
+	// is dropped, so one peer can't fill the kernel's conntrack table
+	// (nf_conntrack_max), and with it every other connection the host has.
+	PerSourceLimit int
+	// Expires, if not zero, is when the table stops passing anything
+	// through the interface, in either direction, by the kernel's wall
+	// clock: a lease its owner renews by applying the table again. Kernel
+	// WireGuard peers and this table outlive the process that set them up;
+	// the lease ends what they would go on carrying with no one left to
+	// apply revocations and policy changes.
+	Expires time.Time
 	// GuardOnly leaves out everything but the input chain's drop of the
 	// Local addresses on other interfaces: for the userspace datapath,
 	// whose own filter judges what arrives through the interface but
@@ -295,13 +381,24 @@ func validateSpec(name string, spec *TableSpec) error {
 			return fmt.Errorf("netlink: invalid local address %v", l)
 		}
 	}
+	for _, p := range spec.Peers {
+		if !p.IsValid() || p.Is4In6() || p.Zone() != "" {
+			return fmt.Errorf("netlink: invalid peer address %v", p)
+		}
+	}
+	if spec.PerSourceLimit < 0 || spec.PerSourceLimit > 1<<30 {
+		return fmt.Errorf("netlink: invalid per-source limit %d", spec.PerSourceLimit)
+	}
+	if !spec.Expires.IsZero() && spec.Expires.Before(time.Unix(0, 0)) {
+		return fmt.Errorf("netlink: invalid expiry %v", spec.Expires)
+	}
 	sets := map[string]*Set{}
 	for i := range spec.Sets {
 		s := &spec.Sets[i]
 		if err := validName("set", s.Name); err != nil {
 			return err
 		}
-		if len(s.Name) >= 2 && s.Name[:2] == "__" {
+		if len(s.Name) >= 2 && s.Name[:2] == "__" || slices.Contains([]string{setPeers4, setPeers6, setMeter4, setMeter6, setLease}, s.Name) {
 			return fmt.Errorf("netlink: set name %q is reserved", s.Name)
 		}
 		if sets[s.Name] != nil {
@@ -466,6 +563,11 @@ func (b *nftBuilder) regularChain(name string) {
 
 // newSet creates a set and returns its batch-local id.
 func (b *nftBuilder) newSet(name string, flags, keyType uint32, keyLen int) uint32 {
+	return b.newSetSized(name, flags, keyType, keyLen, 0)
+}
+
+// newSetSized is newSet with a maximum number of elements (0: none).
+func (b *nftBuilder) newSetSized(name string, flags, keyType uint32, keyLen int, size uint32) uint32 {
 	b.setID++
 	id := b.setID
 	b.msg(nftMsgNewSet, flagCreate, "add set "+name, func(e *encoder) {
@@ -474,6 +576,11 @@ func (b *nftBuilder) newSet(name string, flags, keyType uint32, keyLen int) uint
 		e.be32(nftaSetFlags, flags)
 		e.be32(nftaSetKeyType, keyType)
 		e.be32(nftaSetKeyLen, uint32(keyLen))
+		if size > 0 {
+			d := e.nest(nftaSetDesc)
+			e.be32(nftaSetDescSz, size)
+			e.end(d)
+		}
 		e.be32(nftaSetID, id)
 	})
 	return id
@@ -627,6 +734,109 @@ func (x *exprList) verdict(code uint32, chain string) {
 
 func (x *exprList) counter() { x.expr("counter", nil) }
 
+// nfproto matches the packet's family (IPv4 for an IPv4 address).
+func (x *exprList) nfproto(v4 bool) {
+	x.meta(nftMetaNFProto)
+	if v4 {
+		x.cmp(nftCmpEq, []byte{nfprotoIPv4})
+	} else {
+		x.cmp(nftCmpEq, []byte{nfprotoIPv6})
+	}
+}
+
+// saddr and daddr load the network header's source or destination
+// address into reg 1 (after nfproto).
+func (x *exprList) saddr(v4 bool) {
+	if v4 {
+		x.payload(nftPayloadNetwork, 12, 4)
+	} else {
+		x.payload(nftPayloadNetwork, 8, 16)
+	}
+}
+
+func (x *exprList) daddr(v4 bool) {
+	if v4 {
+		x.payload(nftPayloadNetwork, 16, 4)
+	} else {
+		x.payload(nftPayloadNetwork, 24, 16)
+	}
+}
+
+// fromFarEnd matches an ICMP error whose source is a peer at the far end
+// of the connection it is related to: the source address, concatenated
+// with the connection's original source (orig false: destination), is in
+// the family's peers set, whose elements pair each peer address with
+// itself. The source goes to reg 1, the conntrack address to the 4-byte
+// registers right after it, as nft does for "ip saddr . ct original ip
+// daddr @set".
+func (x *exprList) fromFarEnd(v4, origSrc bool, set string, id uint32) {
+	x.saddr(v4)
+	key, n := uint32(nftCtDstIP), uint32(4)
+	switch {
+	case v4 && origSrc:
+		key = nftCtSrcIP
+	case !v4 && origSrc:
+		key, n = nftCtSrcIP6, 16
+	case !v4:
+		key, n = nftCtDstIP6, 16
+	}
+	x.expr("ct", func(e *encoder) {
+		e.be32(nftaCtDreg, nftReg32_00+n/4)
+		e.be32(nftaCtKey, key)
+		e.u8(nftaCtDirection, ctDirOriginal)
+	})
+	x.lookup(set, id)
+}
+
+// expired matches once the wall clock (meta time, nanoseconds since the
+// epoch, in host order, turned big endian) is outside the lease set's one
+// interval, from the epoch to the lease's end (nft's "meta time !=
+// @lease"). The end is in a set, not the rule, so renewing the lease
+// (Client.RenewLease) changes one element and leaves the rest of the table
+// as it is: replacing the table would start every connection count over.
+func (x *exprList) expired(id uint32) {
+	x.meta(nftMetaTimeNS)
+	x.expr("byteorder", func(e *encoder) {
+		e.be32(nftaByteorderSreg, nftReg1)
+		e.be32(nftaByteorderDreg, nftReg1)
+		e.be32(nftaByteorderOp, nftByteorderHton)
+		e.be32(nftaByteorderLen, 8)
+		e.be32(nftaByteorderSize, 8)
+	})
+	x.expr("lookup", func(e *encoder) {
+		e.str(nftaLookupSet, setLease)
+		e.be32(nftaLookupSreg, nftReg1)
+		e.be32(nftaLookupSetID, id)
+		e.be32(nftaLookupFlags, nftLookupFInv)
+	})
+}
+
+// leaseElems are the lease set's elements for a lease that ends at t: the
+// interval from the epoch to t.
+func leaseElems(t time.Time) []setElem {
+	end := uint64(max(t.UnixNano(), 0))
+	return intervalElems([]interval{{lo: make([]byte, 8), hi: binary.BigEndian.AppendUint64(nil, end)}})
+}
+
+// countOver adds the address in reg 1 to a dynamic set with a conntrack
+// count, and matches when that address has more than n connections
+// (nft's "add @set { ip saddr ct count over n }").
+func (x *exprList) countOver(set string, id uint32, n int) {
+	x.expr("dynset", func(e *encoder) {
+		e.str(nftaDynsetSetName, set)
+		e.be32(nftaDynsetSetID, id)
+		e.be32(nftaDynsetOp, nftDynsetOpAdd)
+		e.be32(nftaDynsetSregKey, nftReg1)
+		d := e.nest(nftaDynsetExpr)
+		e.str(nftaExprName, "connlimit")
+		c := e.nest(nftaExprData)
+		e.be32(nftaConnlimitCount, uint32(n))
+		e.be32(nftaConnlimitFlags, nftConnlimitFInv)
+		e.end(c)
+		e.end(d)
+	})
+}
+
 func ifnameBytes(name string) []byte {
 	b := make([]byte, ifnamsiz)
 	copy(b, name)
@@ -666,35 +876,107 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 		b.setElems(nftMsgNewSetElem, s.Name, id, intervalElems(mergeIntervals(iv)))
 	}
 
+	// The peers' addresses, each paired with itself (see fromFarEnd), and
+	// the per-source connection counts.
+	peerSet := map[bool]uint32{}
+	meterSet := map[bool]uint32{}
+	for _, v4 := range []bool{true, false} {
+		name, keyType, n := setPeers4, uint32(nftTypeIPAddr), 4
+		if !v4 {
+			name, keyType, n = setPeers6, nftTypeIP6Addr, 16
+		}
+		peerSet[v4] = b.newSet(name, 0, keyType<<nftTypeBits|keyType, 2*n)
+		var elems []setElem
+		seen := map[netip.Addr]bool{}
+		for _, p := range spec.Peers {
+			if p.Is4() == v4 && !seen[p] {
+				seen[p] = true
+				elems = append(elems, setElem{key: append(p.AsSlice(), p.AsSlice()...)})
+			}
+		}
+		b.setElems(nftMsgNewSetElem, name, peerSet[v4], elems)
+		if spec.PerSourceLimit > 0 {
+			name := setMeter4
+			if !v4 {
+				name = setMeter6
+			}
+			meterSet[v4] = b.newSetSized(name, nftSetEval, keyType, n, meterSize)
+		}
+	}
+	var leaseSet uint32
+	if !spec.Expires.IsZero() {
+		leaseSet = b.newSet(setLease, nftSetInterval, nftTypeTimeDate, 8)
+		b.setElems(nftMsgNewSetElem, setLease, leaseSet, leaseElems(spec.Expires))
+	}
+
 	b.regularChain(chainMesh)
 	b.regularChain(chainAllow)
 	b.baseChain(chainInput, nfInetLocalIn, spec.Priority)
 	b.baseChain(chainOutput, nfInetLocalOut, spec.Priority)
 	b.baseChain(chainForward, nfInetForward, spec.Priority)
 
+	if !spec.Expires.IsZero() {
+		b.rule(chainMesh, "add rule: meta time past lease counter drop", func(x *exprList) {
+			x.expired(leaseSet)
+			x.counter()
+			x.verdict(nfDrop, "")
+		})
+	}
 	b.rule(chainMesh, "add rule: ct mark cut counter drop", func(x *exprList) {
 		x.ctMark(CutMark)
 		x.counter()
 		x.verdict(nfDrop, "")
 	})
-	b.rule(chainMesh, "add rule: ct state established,related accept", func(x *exprList) {
-		x.ctState(ctStateEstablished | ctStateRelated)
+	b.rule(chainMesh, "add rule: ct state established accept", func(x *exprList) {
+		x.ctState(ctStateEstablished)
 		x.verdict(nfAccept, "")
+	})
+	// ICMP errors: to a Local address, from the connection's far end.
+	for _, l := range spec.Local {
+		for _, origSrc := range []bool{true, false} {
+			end := "daddr"
+			if origSrc {
+				end = "saddr"
+			}
+			b.rule(chainMesh, "add rule: ct state related daddr "+l.String()+" saddr . ct original "+end+" in peers accept", func(x *exprList) {
+				x.ctState(ctStateRelated)
+				x.nfproto(l.Is4())
+				x.daddr(l.Is4())
+				x.cmp(nftCmpEq, l.AsSlice())
+				x.fromFarEnd(l.Is4(), origSrc, map[bool]string{true: setPeers4, false: setPeers6}[l.Is4()], peerSet[l.Is4()])
+				x.verdict(nfAccept, "")
+			})
+		}
+	}
+	b.rule(chainMesh, "add rule: ct state related counter drop", func(x *exprList) {
+		x.ctState(ctStateRelated)
+		x.counter()
+		x.verdict(nfDrop, "")
 	})
 	b.rule(chainMesh, "add rule: ct state invalid drop", func(x *exprList) {
 		x.ctState(ctStateInvalid)
 		x.verdict(nfDrop, "")
 	})
+	if spec.PerSourceLimit > 0 {
+		for _, v4 := range []bool{true, false} {
+			name := setMeter4
+			if !v4 {
+				name = setMeter6
+			}
+			b.rule(chainMesh, "add rule: ct state new add saddr to "+name+" ct count over "+strconv.Itoa(spec.PerSourceLimit)+" counter drop", func(x *exprList) {
+				x.ctState(ctStateNew)
+				x.nfproto(v4)
+				x.saddr(v4)
+				x.countOver(name, meterSet[v4], spec.PerSourceLimit)
+				x.counter()
+				x.verdict(nfDrop, "")
+			})
+		}
+	}
 	for _, l := range spec.Local {
 		b.rule(chainMesh, "add rule: daddr "+l.String()+" jump "+chainAllow, func(x *exprList) {
-			x.meta(nftMetaNFProto)
-			if l.Is4() {
-				x.cmp(nftCmpEq, []byte{nfprotoIPv4})
-				x.payload(nftPayloadNetwork, 16, 4)
-			} else {
-				x.cmp(nftCmpEq, []byte{nfprotoIPv6})
-				x.payload(nftPayloadNetwork, 24, 16)
-			}
+			x.nfproto(l.Is4())
+			x.daddr(l.Is4())
 			x.cmp(nftCmpEq, l.AsSlice())
 			x.verdict(nftJump, chainAllow)
 		})
@@ -780,6 +1062,15 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 		x.verdict(nftJump, chainMesh)
 	})
 	b.guardRules(spec)
+	if !spec.Expires.IsZero() {
+		b.rule(chainOutput, "add rule: oifname "+spec.Interface+" meta time past lease counter drop", func(x *exprList) {
+			x.meta(nftMetaOifname)
+			x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
+			x.expired(leaseSet)
+			x.counter()
+			x.verdict(nfDrop, "")
+		})
+	}
 	b.rule(chainOutput, "add rule: oifname "+spec.Interface+" ct mark cut counter drop", func(x *exprList) {
 		x.meta(nftMetaOifname)
 		x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
@@ -787,12 +1078,48 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 		x.counter()
 		x.verdict(nfDrop, "")
 	})
-	b.rule(chainForward, "add rule: iifname "+spec.Interface+" ct state established,related accept", func(x *exprList) {
+	if !spec.Expires.IsZero() {
+		for _, key := range []uint32{nftMetaIifname, nftMetaOifname} {
+			dir := "iifname "
+			if key == nftMetaOifname {
+				dir = "oifname "
+			}
+			b.rule(chainForward, "add rule: "+dir+spec.Interface+" meta time past lease counter drop", func(x *exprList) {
+				x.meta(key)
+				x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
+				x.expired(leaseSet)
+				x.counter()
+				x.verdict(nfDrop, "")
+			})
+		}
+	}
+	b.rule(chainForward, "add rule: iifname "+spec.Interface+" ct state established accept", func(x *exprList) {
 		x.meta(nftMetaIifname)
 		x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
-		x.ctState(ctStateEstablished | ctStateRelated)
+		x.ctState(ctStateEstablished)
 		x.verdict(nfAccept, "")
 	})
+	// ICMP errors about forwarded connections (a container's, through the
+	// host's address): from the connection's far end only.
+	for _, v4 := range []bool{true, false} {
+		for _, origSrc := range []bool{true, false} {
+			fam, end := "ip", "daddr"
+			if !v4 {
+				fam = "ip6"
+			}
+			if origSrc {
+				end = "saddr"
+			}
+			b.rule(chainForward, "add rule: iifname "+spec.Interface+" ct state related "+fam+" saddr . ct original "+end+" in peers accept", func(x *exprList) {
+				x.meta(nftMetaIifname)
+				x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
+				x.ctState(ctStateRelated)
+				x.nfproto(v4)
+				x.fromFarEnd(v4, origSrc, map[bool]string{true: setPeers4, false: setPeers6}[v4], peerSet[v4])
+				x.verdict(nfAccept, "")
+			})
+		}
+	}
 	b.rule(chainForward, "add rule: iifname "+spec.Interface+" counter drop", func(x *exprList) {
 		x.meta(nftMetaIifname)
 		x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
@@ -853,6 +1180,23 @@ func (c *Client) ApplyTable(name string, spec TableSpec) error {
 		return err
 	}
 	return c.nftBatch(applyTableRequests(name, &spec))
+}
+
+// RenewLease moves the end of the lease of a table ApplyTable made with
+// Expires from old (what the table has now) to until, in one transaction
+// that touches nothing else in the table. It fails, changing nothing, if
+// the table's lease does not end at old.
+func (c *Client) RenewLease(table string, old, until time.Time) error {
+	if err := validName("table", table); err != nil {
+		return err
+	}
+	if old.IsZero() || until.IsZero() || until.Before(time.Unix(0, 0)) {
+		return fmt.Errorf("netlink: invalid lease renewal %v to %v", old, until)
+	}
+	b := &nftBuilder{table: table}
+	b.setElems(nftMsgDelSetElem, setLease, 0, leaseElems(old))
+	b.setElems(nftMsgNewSetElem, setLease, 0, leaseElems(until))
+	return c.nftBatch(b.rs)
 }
 
 // DeleteTable deletes the inet table called name if it exists.

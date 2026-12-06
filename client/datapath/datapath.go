@@ -105,7 +105,8 @@ type Datapath interface {
 // says why not otherwise:
 //
 //   - Linux, userspace datapath: the small nftables table that drops the
-//     address on other interfaces couldn't be installed (no nf_tables);
+//     address on other interfaces couldn't be installed (no nf_tables), or
+//     another program removed it and it can't be put back;
 //   - Linux, kernel datapath: the policy table, which holds the same rule,
 //     isn't in place for the current address;
 //   - macOS: IP forwarding is on (Internet Sharing, a virtual machine's
@@ -172,6 +173,12 @@ type Options struct {
 	// Open), so a restart doesn't cut established connections. The kernel
 	// datapath needs none: conntrack outlives the daemon.
 	FlowFile string
+	// Lease is how long the kernel datapath's nftables policy goes on
+	// passing traffic through the interface without this process renewing
+	// it, which it does every minute while it runs: 0 means DefaultLease,
+	// a negative value no lease (the table passes traffic until it is
+	// removed, also after the process died).
+	Lease time.Duration
 	// NewDevice, if set, makes the userspace datapath's WireGuard device in
 	// place of wgdev.NewWithConn, from the same arguments: the socket
 	// (wrapped, if WrapConn is set), the TUN as the device must read it
@@ -197,6 +204,88 @@ type routes struct {
 	mu     sync.Mutex
 	have   map[netip.Prefix]bool
 	failed [routeKinds]map[netip.Prefix]*RouteError
+	// stops are the mesh ranges with a backstop (see backstop); warned,
+	// those whose backstop failed and was logged.
+	stops, warned map[netip.Prefix]bool
+}
+
+// backstopper is an osNet that can add a route which outlives the
+// interface (Linux).
+type backstopper interface {
+	addBackstop(p netip.Prefix) error
+	removeBackstop(p netip.Prefix) error
+}
+
+// removeBackstops takes away the backstops this process added.
+func (r *routes) removeBackstops(osn osNet) error {
+	b, ok := osn.(backstopper)
+	if !ok {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var errs []error
+	for p := range r.stops {
+		if err := b.removeBackstop(p); err != nil {
+			errs = append(errs, fmt.Errorf("removing the unreachable route to %v: %w", p, err))
+			continue
+		}
+		delete(r.stops, p)
+	}
+	return joinErrors(errs...)
+}
+
+// Backstopped is implemented by the datapaths that put unreachable routes
+// beneath the mesh ranges (Linux; see routes.backstop).
+// RemoveBackstops takes them away, for when the tunnel is taken down on
+// purpose ("subspace down", logout) rather than by a restart or a crash:
+// mesh addresses then follow the system's other routes again.
+type Backstopped interface {
+	RemoveBackstops() error
+}
+
+// RemoveBackstops is dp's RemoveBackstops; nil for a datapath without
+// backstops.
+func RemoveBackstops(dp Datapath) error {
+	if b, ok := dp.(Backstopped); ok {
+		return b.RemoveBackstops()
+	}
+	return nil
+}
+
+// backstop puts an unreachable route beneath the interface's route to
+// each mesh range of want: unused while the interface is there, it stays
+// when the interface goes. A daemon that exits, crashes or restarts takes
+// the interface, and its routes, with it; until the next one has routed
+// the ranges again, addresses in them used to follow the default route,
+// out in clear to whatever network the host was on (round 8). Close
+// leaves them; RemoveBackstops (subspace down) takes them away, and a
+// reboot does. One that can't be added is logged once and tried again with the
+// next list; it is no route error (the interface's own route is what
+// status shows).
+func (r *routes) backstop(osn osNet, want []netip.Prefix, log *slog.Logger) {
+	b, ok := osn.(backstopper)
+	if !ok {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stops == nil {
+		r.stops, r.warned = map[netip.Prefix]bool{}, map[netip.Prefix]bool{}
+	}
+	for _, p := range want {
+		if r.stops[p] {
+			continue
+		}
+		if err := b.addBackstop(p); err != nil {
+			if !r.warned[p] && log != nil {
+				log.Warn("could not add the unreachable route beneath a mesh range; while the tunnel is down, addresses in it follow the other routes", "range", p, "err", err)
+			}
+			r.warned[p] = true
+			continue
+		}
+		r.stops[p] = true
+	}
 }
 
 // add routes to ifname every prefix of want (the whole current list of

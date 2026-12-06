@@ -101,6 +101,12 @@ func TestSetLinkAndAddrMessages(t *testing.T) {
 	d := routeRequest(rtmDelRoute, 0, 7, Route{Dst: netip.MustParsePrefix("10.1.0.0/16"), Table: 1000})
 	eqBytes(t, "v4 del route hdr", d.data[:12], h("02 10 00 00 fc 00 ff 01 00000000"))
 	eqBytes(t, "default route has no RTA_DST", routeRequest(rtmNewRoute, 0, 1, Route{Dst: netip.MustParsePrefix("0.0.0.0/0")}).data[12:16], h("08000400"))
+	// An unreachable route: type 7, scope universe, no output interface.
+	eqBytes(t, "unreachable route", unreachableRequest(rtmNewRoute, 0, Route{Dst: netip.MustParsePrefix("10.96.0.0/12"), Metric: 9}).data, h(`
+		02 0c 00 00 fe 04 00 07 00000000
+		08000100 0a600000
+		08000600 09000000
+		08000f00 fe000000`))
 }
 
 func TestParseMessagesAndErrors(t *testing.T) {
@@ -492,6 +498,12 @@ func TestValidateSpec(t *testing.T) {
 		"digit first name": func(s *TableSpec) string { return "1t" },
 		"invalid local":    func(s *TableSpec) string { s.Local = []netip.Addr{{}}; return "t" },
 		"4in6 local":       func(s *TableSpec) string { s.Local = []netip.Addr{netip.MustParseAddr("::ffff:10.0.0.1")}; return "t" },
+		"invalid peer":     func(s *TableSpec) string { s.Peers = []netip.Addr{{}}; return "t" },
+		"4in6 peer":        func(s *TableSpec) string { s.Peers = []netip.Addr{netip.MustParseAddr("::ffff:10.0.0.1")}; return "t" },
+		"own set name":     func(s *TableSpec) string { s.Sets[0].Name = "peers4"; return "t" },
+		"meter set name":   func(s *TableSpec) string { s.Sets[0].Name = "newsrc6"; return "t" },
+		"negative limit":   func(s *TableSpec) string { s.PerSourceLimit = -1; return "t" },
+		"expiry pre-epoch": func(s *TableSpec) string { s.Expires = time.Unix(-5, 0); return "t" },
 	}
 	for name, mutate := range bad {
 		s := good
@@ -510,37 +522,86 @@ func TestApplyTableBatch(t *testing.T) {
 	spec := TableSpec{
 		Interface: "subspace0",
 		Local:     []netip.Addr{netip.MustParseAddr("10.97.0.2"), netip.MustParseAddr("fd00::2")},
+		Peers:     []netip.Addr{netip.MustParseAddr("10.97.0.3"), netip.MustParseAddr("10.97.0.3"), netip.MustParseAddr("fd00::3")},
 		Sets:      []Set{{Name: "core", Family: IPv4, Prefixes: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/16")}}},
 		Allow:     []Allow{{Source: "core", Proto: ProtoTCP, Ports: []PortRange{{22, 22}, {80, 90}}}},
 	}
-	rs := applyTableRequests("subspace", &spec)
-	var ops []string
-	for _, r := range rs {
-		if r.typ>>8 != nfnlSubsysNFTables {
-			t.Fatalf("message type %#x outside nf_tables", r.typ)
+	ops := func(spec TableSpec) []string {
+		var ops []string
+		for _, r := range applyTableRequests("subspace", &spec) {
+			if r.typ>>8 != nfnlSubsysNFTables {
+				t.Fatalf("message type %#x outside nf_tables", r.typ)
+			}
+			ops = append(ops, r.op)
 		}
-		ops = append(ops, r.op)
+		return ops
 	}
 	want := []string{
 		"add table inet subspace", "delete table inet subspace", "add table inet subspace",
 		"add set core", "add elements to set core",
+		"add set peers4", "add elements to set peers4", "add set peers6", "add elements to set peers6",
 		"add chain mesh", "add chain allow", "add chain input", "add chain output", "add chain forward",
 		"add rule: ct mark cut counter drop",
-		"add rule: ct state established,related accept", "add rule: ct state invalid drop",
+		"add rule: ct state established accept",
+		"add rule: ct state related daddr 10.97.0.2 saddr . ct original saddr in peers accept",
+		"add rule: ct state related daddr 10.97.0.2 saddr . ct original daddr in peers accept",
+		"add rule: ct state related daddr fd00::2 saddr . ct original saddr in peers accept",
+		"add rule: ct state related daddr fd00::2 saddr . ct original daddr in peers accept",
+		"add rule: ct state related counter drop",
+		"add rule: ct state invalid drop",
 		"add rule: daddr 10.97.0.2 jump allow", "add rule: daddr fd00::2 jump allow",
 		"add rule: counter drop",
 		"add set __set%d", "add elements to set __set%d", "add rule: allow 0",
 		"add rule: iifname subspace0 jump mesh",
 		"add rule: daddr 10.97.0.2 not from subspace0 or lo: drop", "add rule: daddr fd00::2 not from subspace0 or lo: drop",
 		"add rule: oifname subspace0 ct mark cut counter drop",
-		"add rule: iifname subspace0 ct state established,related accept",
+		"add rule: iifname subspace0 ct state established accept",
+		"add rule: iifname subspace0 ct state related ip saddr . ct original saddr in peers accept",
+		"add rule: iifname subspace0 ct state related ip saddr . ct original daddr in peers accept",
+		"add rule: iifname subspace0 ct state related ip6 saddr . ct original saddr in peers accept",
+		"add rule: iifname subspace0 ct state related ip6 saddr . ct original daddr in peers accept",
 		"add rule: iifname subspace0 counter drop",
 	}
-	if strings.Join(ops, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("batch:\n%s", strings.Join(ops, "\n"))
+	if got := ops(spec); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("batch:\n%s", strings.Join(got, "\n"))
 	}
+	rs := applyTableRequests("subspace", &spec)
 	if rs[1].flags != 0 || rs[0].flags != flagCreate {
 		t.Fatal("replace idiom flags")
+	}
+	// A peer address appears once in its set, paired with itself.
+	for _, r := range rs {
+		if r.op == "add elements to set peers4" {
+			pair := append(netip.MustParseAddr("10.97.0.3").AsSlice(), netip.MustParseAddr("10.97.0.3").AsSlice()...)
+			if bytes.Count(r.data, pair) != 1 {
+				t.Errorf("peers4 elements: %x", r.data)
+			}
+		}
+	}
+
+	// The per-source limit and the lease add their sets and rules.
+	spec.PerSourceLimit = 100
+	spec.Expires = time.Unix(2000000000, 0)
+	got := strings.Join(ops(spec), "\n")
+	for _, w := range []string{
+		"add set peers4\nadd elements to set peers4\nadd set newsrc4\nadd set peers6\nadd elements to set peers6\nadd set newsrc6\nadd set lease\nadd elements to set lease\n",
+		"add chain forward\nadd rule: meta time past lease counter drop\nadd rule: ct mark cut counter drop\n",
+		"add rule: ct state invalid drop\nadd rule: ct state new add saddr to newsrc4 ct count over 100 counter drop\n" +
+			"add rule: ct state new add saddr to newsrc6 ct count over 100 counter drop\nadd rule: daddr 10.97.0.2 jump allow\n",
+		"add rule: oifname subspace0 meta time past lease counter drop\nadd rule: oifname subspace0 ct mark cut counter drop\n" +
+			"add rule: iifname subspace0 meta time past lease counter drop\nadd rule: oifname subspace0 meta time past lease counter drop\n" +
+			"add rule: iifname subspace0 ct state established accept\n",
+	} {
+		if !strings.Contains(got, w) {
+			t.Errorf("batch with a limit and a lease lacks\n%s\nin\n%s", w, got)
+		}
+	}
+	// The lease is the interval from the epoch to its end, in nanoseconds,
+	// big endian; the end element is the first instant after it.
+	elems := leaseElems(spec.Expires)
+	if len(elems) != 2 || !bytes.Equal(elems[0].key, make([]byte, 8)) || elems[0].end ||
+		!bytes.Equal(elems[1].key, []byte{0x1b, 0xc1, 0x6d, 0x67, 0x4e, 0xc8, 0x00, 0x01}) || !elems[1].end {
+		t.Errorf("lease elements: %+v", elems)
 	}
 }
 

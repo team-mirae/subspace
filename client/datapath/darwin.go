@@ -58,6 +58,12 @@ var command = func(name string, args ...string) ([]byte, error) {
 	return exec.Command(name, args...).CombinedOutput()
 }
 
+// query runs a tool and returns its standard output only: pfctl writes
+// notices such as "No ALTQ support in kernel" to stderr (tests replace it).
+var query = func(name string, args ...string) ([]byte, error) {
+	return exec.Command(name, args...).Output()
+}
+
 // commandIn runs a tool with stdin and returns its combined output (tests
 // replace it).
 var commandIn = func(stdin, name string, args ...string) ([]byte, error) {

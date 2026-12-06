@@ -12,7 +12,7 @@ import "strings"
 func RemoveLeftovers(bool) ([]string, error) {
 	var done []string
 	releaseStalePFToken()
-	out, err := command(pfctl, "-a", pfAnchor, "-s", "rules")
+	out, err := query(pfctl, "-a", pfAnchor, "-s", "rules")
 	if err == nil && strings.TrimSpace(string(out)) != "" {
 		if err := run(pfctl, "-a", pfAnchor, "-F", "rules"); err != nil {
 			return done, err

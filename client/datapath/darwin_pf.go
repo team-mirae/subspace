@@ -88,21 +88,21 @@ func (d *darwinNet) loadPFLocked() error {
 // checkPFLocked: pf is enabled, the main ruleset evaluates com.apple/*, and
 // the anchor holds a refusing rule for every address set.
 func (d *darwinNet) checkPFLocked() error {
-	out, err := command(pfctl, "-s", "info")
+	out, err := query(pfctl, "-s", "info")
 	if err != nil {
 		return fmt.Errorf("no pf guard: pfctl -s info: %v", err)
 	}
 	if !strings.Contains(string(out), "Status: Enabled") {
 		return errors.New("no pf guard: pf is disabled")
 	}
-	out, err = command(pfctl, "-s", "rules")
+	out, err = query(pfctl, "-s", "rules")
 	if err != nil {
 		return fmt.Errorf("no pf guard: pfctl -s rules: %v", err)
 	}
 	if !strings.Contains(string(out), `anchor "com.apple/*"`) {
 		return errors.New(`no pf guard: the main pf ruleset does not evaluate anchor "com.apple/*" (was /etc/pf.conf replaced?)`)
 	}
-	out, err = command(pfctl, "-a", pfAnchor, "-s", "rules")
+	out, err = query(pfctl, "-a", pfAnchor, "-s", "rules")
 	if err != nil {
 		return fmt.Errorf("no pf guard: pfctl -a %s -s rules: %v", pfAnchor, err)
 	}

@@ -122,7 +122,7 @@ func TestRootPFGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("guard: %v", err)
 	}
-	out, _ := exec.Command(pfctl, "-a", pfAnchor, "-s", "rules").CombinedOutput()
+	out, _ := exec.Command(pfctl, "-a", pfAnchor, "-s", "rules").Output()
 	t.Logf("anchor %s:\n%s", pfAnchor, strings.TrimSpace(string(out)))
 
 	if received() {
@@ -132,7 +132,7 @@ func TestRootPFGuard(t *testing.T) {
 		t.Fatal("with the guard, a local program can't reach the address over lo0")
 	}
 	d.close(tunIf)
-	if out, _ := exec.Command(pfctl, "-a", pfAnchor, "-s", "rules").CombinedOutput(); strings.TrimSpace(string(out)) != "" {
+	if out, _ := exec.Command(pfctl, "-a", pfAnchor, "-s", "rules").Output(); strings.TrimSpace(string(out)) != "" {
 		t.Fatalf("anchor left after close: %s", out)
 	}
 	if control && !received() {

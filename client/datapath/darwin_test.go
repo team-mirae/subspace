@@ -37,7 +37,7 @@ func (p *fakePF) run(stdin string, args ...string) ([]byte, error) {
 	case len(args) == 4 && args[0] == "-a" && args[2] == "-F":
 		delete(p.anchors, args[1])
 	case len(args) == 4 && args[0] == "-a" && args[2] == "-s":
-		return []byte(p.anchors[args[1]]), nil
+		return []byte(p.anchors[args[1]]), nil // stdout; the real pfctl adds ALTQ notices on stderr
 	case len(args) == 1 && args[0] == "-E":
 		p.next++
 		tok := fmt.Sprint(1000 + p.next)
@@ -76,9 +76,9 @@ func fakeToolsPF(t *testing.T, sysctls map[string]uint32) (*[]string, *fakePF) {
 	t.Helper()
 	var ran []string
 	pf := &fakePF{refs: map[string]bool{}, mainAnchor: true, anchors: map[string]string{}}
-	oldCommand, oldIn, oldSysctl, oldEvery, oldFile := command, commandIn, sysctlUint32, pfCheckEvery, pfTokenFile
+	oldCommand, oldQuery, oldIn, oldSysctl, oldEvery, oldFile := command, query, commandIn, sysctlUint32, pfCheckEvery, pfTokenFile
 	t.Cleanup(func() {
-		command, commandIn, sysctlUint32, pfCheckEvery, pfTokenFile = oldCommand, oldIn, oldSysctl, oldEvery, oldFile
+		command, query, commandIn, sysctlUint32, pfCheckEvery, pfTokenFile = oldCommand, oldQuery, oldIn, oldSysctl, oldEvery, oldFile
 	})
 	pfCheckEvery = 0 // tests call checkPF themselves
 	pfTokenFile = filepath.Join(t.TempDir(), "pf.token")
@@ -88,6 +88,16 @@ func fakeToolsPF(t *testing.T, sysctls map[string]uint32) (*[]string, *fakePF) {
 		}
 		ran = append(ran, name+" "+strings.Join(args, " "))
 		return nil, nil
+	}
+	query = func(name string, args ...string) ([]byte, error) {
+		if name != pfctl {
+			return nil, fmt.Errorf("unexpected query %s", name)
+		}
+		out, err := pf.run("", args...)
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
 	}
 	commandIn = func(stdin, name string, args ...string) ([]byte, error) {
 		if name == pfctl {

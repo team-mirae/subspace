@@ -138,3 +138,35 @@ func TestReplayedInitiationMovesNothing(t *testing.T) {
 		}
 	})
 }
+
+// A peer behind a symmetric NAT reaches this node from a port its map
+// entry doesn't name (the NAT gave the coordinator's connection another).
+// Matched by address and port, that source is a stranger's until a
+// handshake from it is confirmed; from then on it is one of the peer's
+// own, charged to the peer and not to the stranger pool (round 8).
+func TestSymmetricNATPortIsLearnedOnConfirmedHandshake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newMemNet()
+		a := n.node(t, "192.0.2.1:41820", ipA, Options{})
+		b := n.node(t, "192.0.2.2:41820", ipB, Options{})
+		defer a.dev.Close()
+		defer b.dev.Close()
+		psk := wireguard.PresharedKey{7}
+		a.dev.SetPeers([]PeerConfig{b.peerOf(psk, true)})
+		cfg := a.peerOf(psk, false)
+		cfg.Candidates = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:41999")} // the port the map knows
+		b.dev.SetPeers([]PeerConfig{cfg})
+		if o := b.dev.expectedOwners(a.conn.addr, time.Now()); o != nil {
+			t.Fatalf("an unlisted port on the peer's address is charged to %v before any handshake", o)
+		}
+		pkt := udpPacket(ipA, ipB, []byte("from behind the NAT"))
+		a.tun.in <- pkt
+		synctest.Wait()
+		if got := b.tun.got(); !bytes.Equal(got, pkt) {
+			t.Fatalf("the first packet was not delivered (got %d bytes)", len(got))
+		}
+		if o := b.dev.expectedOwners(a.conn.addr, time.Now().Add(time.Hour)); len(o) != 1 || o[0].key != a.key.Public() {
+			t.Fatalf("after a confirmed handshake the peer's actual port is charged to %v", o)
+		}
+	})
+}

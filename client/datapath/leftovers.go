@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package datapath
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"syscall"
+
+	"github.com/team-mirae/subspace/client/netlink"
+)
+
+// LinuxInterface is the interface the Linux datapaths use.
+const LinuxInterface = "subspace0"
+
+// leftoverNL is what removeLeftovers needs from netlink (*netlink.Client).
+type leftoverNL interface {
+	LinkByName(name string) (netlink.Link, error)
+	DeleteLink(name string) error
+	Tables() ([]string, error)
+	DeleteTable(name string) error
+	UnreachableRoutes() ([]netlink.Route, error)
+	DeleteUnreachableRoute(r netlink.Route) error
+}
+
+// removeLeftovers takes away what a Linux datapath leaves behind when its
+// process ends without closing it (SIGKILL, a crash, the OOM killer): the
+// kernel WireGuard interface iface, which keeps its peers and keys and goes
+// on carrying traffic, and subspace's nftables table, whose lease would
+// otherwise only end it ten minutes later (finding #112). That is what a
+// daemon that stops cleanly takes away itself. With backstops it also
+// removes the unreachable routes beneath the mesh ranges (routes.backstop),
+// which a clean stop keeps so that a restart leaks nothing; only for when
+// subspace goes for good (uninstall). It returns what it removed.
+//
+// A link of another kind under the name is not touched: the userspace
+// datapath's TUN device goes with its process, and anything else is not
+// subspace's.
+func removeLeftovers(nl leftoverNL, iface string, backstops bool) ([]string, error) {
+	var done []string
+	var errs []error
+	switch l, err := nl.LinkByName(iface); {
+	case err == nil && l.Kind == "wireguard":
+		if err := nl.DeleteLink(iface); err != nil {
+			errs = append(errs, err)
+		} else {
+			done = append(done, "interface "+iface)
+		}
+	case err != nil && !errors.Is(err, syscall.ENODEV):
+		errs = append(errs, err)
+	}
+	switch names, err := nl.Tables(); {
+	case err != nil:
+		errs = append(errs, err)
+	case slices.Contains(names, TableName):
+		if err := nl.DeleteTable(TableName); err != nil {
+			errs = append(errs, err)
+		} else {
+			done = append(done, "nftables table "+TableName)
+		}
+	}
+	if backstops {
+		routes, err := nl.UnreachableRoutes()
+		if err != nil {
+			errs = append(errs, err)
+		}
+		for _, r := range routes {
+			// Only ours: in the main table, at the backstop metric.
+			if r.Table != 0 || r.Metric != backstopMetric {
+				continue
+			}
+			if err := nl.DeleteUnreachableRoute(netlink.Route{Dst: r.Dst, Metric: backstopMetric}); err != nil {
+				errs = append(errs, fmt.Errorf("removing the unreachable route to %v: %w", r.Dst, err))
+				continue
+			}
+			done = append(done, "unreachable route to "+r.Dst.String())
+		}
+	}
+	return done, joinErrors(errs...)
+}

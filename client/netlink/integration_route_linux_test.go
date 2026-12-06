@@ -7,6 +7,7 @@ package netlink
 import (
 	"net/netip"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -47,6 +48,15 @@ func TestIntegrationUnreachableRoute(t *testing.T) {
 	for _, a := range []string{"10.251.3.4", "fd00:251::5"} {
 		if out, ok := get(a); !ok || !strings.Contains(out, "dev "+testIf) {
 			t.Errorf("with the interface up, %s is not routed to it: %s", a, out)
+		}
+	}
+	listed, err := c.UnreachableRoutes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range backstops {
+		if !slices.Contains(listed, r) {
+			t.Errorf("UnreachableRoutes %+v lacks %+v", listed, r)
 		}
 	}
 	if out := sh(t, "ip", "route", "show", "type", "unreachable"); !strings.Contains(out, "unreachable 10.251.0.0/16") || !strings.Contains(out, "metric 2147483647") {

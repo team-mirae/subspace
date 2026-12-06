@@ -13,7 +13,6 @@ import (
 
 	"github.com/team-mirae/subspace/client/daemon"
 	"github.com/team-mirae/subspace/client/oshook"
-	"github.com/team-mirae/subspace/client/state"
 )
 
 const (
@@ -30,6 +29,12 @@ Wants=network-online.target
 
 [Service]
 ExecStart=/usr/local/bin/subspace daemon
+# Once the daemon has stopped, whatever stopped it: take away the kernel
+# interface, its nftables table and the DNS settings a daemon that was
+# killed leaves (a clean stop takes them itself); the unreachable routes
+# beneath the mesh ranges stay. "-": a failure here neither fails the unit
+# nor holds up the restart.
+ExecStopPost=-/usr/local/bin/subspace service-stopped
 Restart=always
 RestartSec=2
 # Drop to the capabilities the datapath needs once running as root.
@@ -232,14 +237,27 @@ func cmdUninstall([]string) error {
 		os.Remove(launchdPlist)
 	}
 	os.Remove("/var/run/subspace.sock")
-	// A daemon that stopped cleanly has put the system's DNS back itself.
-	// One that was already dead (it crashed, or was killed) has not, and
-	// with the service gone no later start will: do it here (finding #110).
-	if err := oshook.RestoreDNS(state.DefaultDir()); err != nil {
-		fmt.Fprintln(os.Stderr, "warning: the system's DNS settings may still point at subspace:", clean(err.Error()))
+	// A daemon that stopped cleanly has taken its interface and table away
+	// and put the system's DNS back itself. One that was already dead (it
+	// crashed, or was killed) has not, and with the service gone no later
+	// start will: do it here (findings #110, #112). The unreachable routes
+	// beneath the mesh ranges outlive every stop, so that a restart leaks
+	// nothing; with subspace gone for good they go too (finding #111), or
+	// mesh addresses would stay unreachable until the next reboot.
+	if err := removeLeftovers(true); err != nil {
+		fmt.Fprintln(os.Stderr, "warning:", clean(err.Error()))
 	}
-	fmt.Println("Removed the service (interface, routes and filter go with the daemon). State and the binary are kept; delete /var/lib/subspace (Linux) or /var/db/subspace (macOS) to discard the node's keys.")
+	fmt.Println(uninstalled(runtime.GOOS))
 	return nil
+}
+
+// uninstalled is what uninstall says it did.
+func uninstalled(goos string) string {
+	gone := "Removed the service (its interface goes with the daemon)."
+	if goos == "linux" {
+		gone = "Removed the service, with its interface, its nftables table and the unreachable routes beneath the mesh ranges."
+	}
+	return gone + " State and the binary are kept; delete /var/lib/subspace (Linux) or /var/db/subspace (macOS) to discard the node's keys."
 }
 
 // refreshUnit rewrites the systemd unit if it differs from this binary's,

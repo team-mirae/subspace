@@ -67,6 +67,8 @@ func main() {
 		err = cmdDaemon(args)
 	case oshook.DNSWatchdogCmd:
 		err = cmdDNSWatchdog(args)
+	case serviceStoppedCmd:
+		err = cmdServiceStopped(args)
 	case "up":
 		err = cmdUp(args)
 	case "logout":

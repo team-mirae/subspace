@@ -698,3 +698,34 @@ func TestParseGeneration(t *testing.T) {
 	eqBytes(t, "generation query", (&request{typ: getGenRequest().typ, flags: flagRequest | flagAck, data: getGenRequest().data}).marshal(7, 0),
 		h("14000000 100a 0500 07000000 00000000 00000000"))
 }
+
+// A route dump read for unreachable routes finds them whatever device the
+// kernel reports them on (IPv6 ones on lo), and leaves the device routes
+// out; read for one interface's routes, the reverse.
+func TestParseUnreachableRoutes(t *testing.T) {
+	stop4 := Route{Dst: netip.MustParsePrefix("10.251.0.0/16"), Metric: 1<<31 - 1}
+	stop6 := Route{Dst: netip.MustParsePrefix("fd00:251::/48"), Metric: 1<<31 - 1}
+	dev := Route{Dst: netip.MustParsePrefix("10.251.0.0/16")}
+	v6 := unreachableRequest(rtmNewRoute, 0, stop6).data
+	e := encoder{b: append([]byte(nil), v6...)}
+	e.u32(rtaOif, 1) // as the kernel reports it: on lo
+	ms := []message{
+		{typ: rtmNewRoute, data: unreachableRequest(rtmNewRoute, 0, stop4).data},
+		{typ: rtmNewRoute, data: e.b},
+		{typ: rtmNewRoute, data: routeRequest(rtmNewRoute, 0, 7, dev).data},
+	}
+	got, err := parseRoutesOf(ms, rtnUnreach, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != stop4 || got[1] != stop6 {
+		t.Fatalf("unreachable routes: %+v", got)
+	}
+	got, err = parseRoutes(ms, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != dev {
+		t.Fatalf("routes through the interface: %+v", got)
+	}
+}

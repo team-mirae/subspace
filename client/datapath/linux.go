@@ -10,7 +10,7 @@ import "github.com/team-mirae/subspace/client/netlink"
 // (kernel.go has both).
 func Open(o Options) (Datapath, error) {
 	if o.Interface == "" {
-		o.Interface = "subspace0"
+		o.Interface = LinuxInterface
 	}
 	if o.Port == 0 {
 		o.Port = DefaultPort
@@ -26,4 +26,17 @@ func Open(o Options) (Datapath, error) {
 		}
 		return u, nil
 	})
+}
+
+// RemoveLeftovers removes what a datapath whose process ended without
+// closing it left on this host, and with backstops the unreachable routes
+// beneath the mesh ranges too (see removeLeftovers). It returns what it
+// removed.
+func RemoveLeftovers(backstops bool) ([]string, error) {
+	nl, err := netlink.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer nl.Close()
+	return removeLeftovers(nl, LinuxInterface, backstops)
 }

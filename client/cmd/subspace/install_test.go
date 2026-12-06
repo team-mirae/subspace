@@ -109,3 +109,29 @@ func TestCLIReachSaysSSH(t *testing.T) {
 		}
 	}
 }
+
+// The unit cleans up after a daemon that didn't stop cleanly (finding
+// #112): ExecStopPost runs the command main knows by that name, and its
+// "-" keeps a failure from failing the unit or holding up Restart=always.
+// (A unit installed before differs, so refreshUnit replaces it on update.)
+func TestUnitCleansUpAfterTheDaemon(t *testing.T) {
+	want := "\nExecStopPost=-" + binPath + " " + serviceStoppedCmd + "\n"
+	if !strings.Contains(unitText, want) {
+		t.Fatalf("unit lacks %q:\n%s", want, unitText)
+	}
+	if strings.Count(unitText, "ExecStopPost=") != 1 || !strings.Contains(unitText, "\nRestart=always\n") {
+		t.Fatalf("unit:\n%s", unitText)
+	}
+}
+
+// uninstall no longer says the routes go with the daemon: on Linux the
+// unreachable routes beneath the mesh ranges outlive it, and uninstall
+// removes them itself (finding #111).
+func TestUninstallSaysWhatItRemoved(t *testing.T) {
+	if s := uninstalled("linux"); strings.Contains(s, "go with the daemon") || !strings.Contains(s, "unreachable routes") {
+		t.Fatalf("linux: %q", s)
+	}
+	if s := uninstalled("darwin"); strings.Contains(s, "routes") {
+		t.Fatalf("darwin: %q", s)
+	}
+}

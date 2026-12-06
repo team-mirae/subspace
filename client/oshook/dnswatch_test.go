@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -40,12 +41,20 @@ func TestMain(m *testing.M) {
 			os.Exit(0)
 		case "fake-daemon":
 			// A daemon: it starts its watchdog, says so, and runs until killed.
-			if _, err := StartDNSWatchdog(os.Args[0], os.Args[2], 5*time.Second); err != nil {
+			w, err := StartDNSWatchdog(os.Args[0], os.Args[2], 5*time.Second)
+			if err != nil {
 				os.Stdout.WriteString("error " + err.Error() + "\n")
 				os.Exit(1)
 			}
 			os.Stdout.WriteString("up\n")
-			select {}
+			// Not select {}: with every goroutine blocked the runtime (under
+			// -race it always notices) declares a deadlock and exits, and the
+			// watchdog then rightly restores before the test kills anything.
+			// The handle stays reachable so no finalizer closes the pipe.
+			for {
+				time.Sleep(time.Hour)
+				runtime.KeepAlive(w)
+			}
 		}
 	}
 	os.Exit(m.Run())

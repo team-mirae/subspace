@@ -103,8 +103,22 @@ func main() {
 	if err != nil {
 		// Errors quote what servers sent: never raw onto the terminal.
 		fmt.Fprintln(os.Stderr, "subspace:", clean(err.Error()))
-		os.Exit(1)
+		os.Exit(exitCode(err))
 	}
+}
+
+// exitOtherDaemon is the daemon's exit status when another daemon answers
+// on its socket (daemon.CheckNoOtherDaemon). The systemd unit doesn't
+// restart on it (RestartPreventExitStatus): the unit is failed, with the
+// reason in its log, rather than trying again every two seconds.
+const exitOtherDaemon = 3
+
+// exitCode is the process's exit status for err.
+func exitCode(err error) int {
+	if _, ok := errors.AsType[*daemon.OtherDaemonError](err); ok {
+		return exitOtherDaemon
+	}
+	return 1
 }
 
 func cmdDaemon(args []string) error {
@@ -133,6 +147,12 @@ func cmdDaemon(args []string) error {
 	log := slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level}))
 	if *userspace && *kernel {
 		return errors.New("-userspace and -kernel exclude each other")
+	}
+	// Before the DNS watchdog (macOS) as well as in Run: a second daemon's
+	// watchdog would put the system's DNS back under the first one when
+	// the second exits.
+	if err := daemon.CheckNoOtherDaemon(*socket, daemon.OtherDaemonTimeout); err != nil {
+		return err
 	}
 	d, err := daemon.New(daemon.Config{StateDir: *dir, Socket: *socket, Port: uint16(*port), ForceUserspace: *userspace, ForceKernel: *kernel, Log: log,
 		GateSocket: *gateSocket, GateGroup: *gateGroup, AllowDevUpdate: *allowDevUpdate})

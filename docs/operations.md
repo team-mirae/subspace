@@ -177,7 +177,9 @@ required order (coordinator before relays before nodes, or the reverse).
    v0.5.13 has no `unguarded`). On a Mac you reach only over mesh SSH, check `subspace status`
    there after updating a canary Mac first.
 6. The round-8 release also changes the Linux systemd unit (an `ExecStopPost` that removes
-   what a killed daemon left: the kernel interface, its nftables table, the DNS settings).
+   what a killed daemon left: the kernel interface, its nftables table, the DNS settings;
+   and `RestartPreventExitStatus=3`, the status of a daemon that found another one answering
+   on its socket and did not start).
    `subspace update` refreshes the unit and restarts the service instead of re-executing the
    daemon in place: one restart, as for any unit change. A node downgraded by hand keeps the
    new unit; its `ExecStopPost` then names a command the older binary doesn't know, which is
@@ -311,6 +313,7 @@ Anything changed after the last backup (new nodes, policy edits) is lost and has
 | Slow path through a relay | `subspace ping <node>` shows the path; check `doctor` for NAT type. A firewall that blocks UDP outbound forces relay TLS. |
 | Mesh names don't resolve | `subspace doctor` DNS section; on macOS `/etc/resolver/MESH_DOMAIN`; on Linux `resolvectl status`. On the coordinator host DNS is intentionally not managed. |
 | Linux node unreachable over the mesh after its daemon stopped | Expected: the unit's `ExecStopPost` removes the kernel interface and its table as soon as the daemon stops (`journalctl -u subspace` shows `removed what the daemon left`); without it (a daemon run outside systemd) the table passes nothing once its 10-minute lease runs out without the daemon renewing it. Mesh addresses on the host hit unreachable routes instead of the default route. `systemctl status subspace` (a unit that gave up restarting), then start it; reach the host another way meanwhile. |
+| `subspace.service` failed with `status=3` / daemon says `another subspace daemon ... answers` | A daemon already answers on `/var/run/subspace.sock` (one run by hand, or a second service). The new one refuses to start so as not to take over the socket and fight for the interface. Stop the other one (`subspace status` shows its version), then `systemctl start subspace`. |
 | Mesh-range addresses unreachable on a host after its daemon stopped or `subspace` was removed | The unreachable routes beneath the mesh ranges stay until `subspace down` (with the daemon running), `subspace uninstall` or a reboot. Uninstall removes only those beneath the ranges of the network map the node kept (none after a logout, which removes them itself). A host where the service was removed by hand, or by an uninstall before round 8, or whose state was deleted first: `ip route show type unreachable`, then `ip route del unreachable RANGE metric 2147483647`. |
 | `subspace ssh` refused | `ssh_as` in a rule for that user, target tranche (`exposed` needs a touch), the target's built-in sshd (`subspace ssh server status`; `not started: the mesh address is reachable from other interfaces` means the guard is missing: on Linux the nftables table, on macOS the pf anchor while forwarding is on; the daemon log says why: see Upgrades). |
 | `subspace install` refuses the binary path | `/usr/local/bin` (or the binary) is writable by a non-root user, e.g. Homebrew's on an Intel Mac. Make it root's, or `sudo subspace install --accept-writable-bin-dir` knowing that its owner can become root. |

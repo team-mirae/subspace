@@ -38,6 +38,9 @@ ExecStart=/usr/local/bin/subspace daemon
 ExecStopPost=-/usr/local/bin/subspace service-stopped
 Restart=always
 RestartSec=2
+# Exit status 3: another daemon answers on the socket (one run by hand).
+# Not started again until someone starts it, once that one has stopped.
+RestartPreventExitStatus=3
 # Drop to the capabilities the datapath needs once running as root.
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW

@@ -188,7 +188,13 @@ func New(cfg Config) (*Daemon, error) {
 // Run serves the CLI socket and, if the node is enrolled and was up,
 // brings the tunnel up. It returns when ctx is done.
 func (d *Daemon) Run(ctx context.Context) error {
-	// First of all: a process before this one may have ended (a crash, a
+	// A daemon that answers on the socket is not this one's to replace:
+	// before anything here touches the system (the DNS settings below are
+	// that daemon's while it runs).
+	if err := CheckNoOtherDaemon(d.cfg.Socket, OtherDaemonTimeout); err != nil {
+		return err
+	}
+	// Then: a process before this one may have ended (a crash, a
 	// kill, a power cut) with the system's DNS pointing at its stub. Until
 	// that is undone nothing on the machine resolves, the coordinator's
 	// name included, and it used to be undone only deep inside a tunnel

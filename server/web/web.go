@@ -180,11 +180,13 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 	s.mux.HandleFunc("POST /api/keys/finish", s.api(s.addKeyFinish))
 	s.mux.HandleFunc("POST /api/keys/rename", s.api(s.renameKey))
 	s.mux.HandleFunc("POST /api/keys/reorder", s.api(s.reorderKeys))
+	s.mux.HandleFunc("POST /api/keys/remove/begin", s.api(s.removeKeyBegin))
 	s.mux.HandleFunc("POST /api/keys/remove", s.api(s.removeKey))
 	s.mux.HandleFunc("POST /api/logout", s.api(s.logout))
 	if s.Coord != nil {
 		s.mux.HandleFunc("GET /device", s.devicePage)
 		s.mux.HandleFunc("POST /api/device/lookup", s.api(s.deviceLookup))
+		s.mux.HandleFunc("POST /api/device/approve/begin", s.api(s.deviceApproveBegin))
 		s.mux.HandleFunc("POST /api/device/approve", s.api(s.deviceApprove))
 		s.mux.HandleFunc("POST /api/device/deny", s.api(s.deviceDeny))
 		s.mux.HandleFunc("GET /ssh-approve", s.sshPage)
@@ -502,7 +504,8 @@ func userMessage(err error) string {
 		return "this enrollment code is unknown or has expired"
 	}
 	for _, e := range []error{auth.ErrLinkInvalid, auth.ErrSignInFailed, auth.ErrClassicalSunset, auth.ErrFlagged, auth.ErrNotFresh, auth.ErrNoSession, auth.ErrBadRequest,
-		auth.ErrNoKey, auth.ErrBadNickname, auth.ErrLastKey, auth.ErrKeysChanged, auth.ErrTooManyKeys, auth.ErrKeysToday, auth.ErrBusy, auth.ErrTooMany, auth.ErrBoundMismatch} {
+		auth.ErrNoKey, auth.ErrBadNickname, auth.ErrLastKey, auth.ErrKeysChanged, auth.ErrTooManyKeys, auth.ErrKeysToday, auth.ErrBusy, auth.ErrTooMany, auth.ErrBoundMismatch,
+		auth.ErrApprovalNeeded} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}
@@ -634,11 +637,14 @@ func (s *Server) addKeyBegin(_ http.ResponseWriter, r *http.Request, _ []byte) (
 	if err != nil {
 		return nil, err
 	}
-	id, opts, err := s.Auth.BeginAddKey(sess, u)
+	id, opts, approval, approvalOpts, err := s.Auth.BeginAddKey(sess, u)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ceremony": id, "publicKey": opts}, nil
+	// Two touches: one of the user's keys approves adding this one
+	// (finding #210), then the new key registers.
+	return map[string]any{"ceremony": id, "publicKey": opts,
+		"approval": map[string]any{"ceremony": approval, "publicKey": approvalOpts}}, nil
 }
 
 func (s *Server) addKeyFinish(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
@@ -650,11 +656,12 @@ func (s *Server) addKeyFinish(_ http.ResponseWriter, r *http.Request, body []byt
 		Ceremony   string                    `json:"ceremony"`
 		Credential auth.RegistrationResponse `json:"credential"`
 		Nickname   string                    `json:"nickname"`
+		Approval   auth.Approval             `json:"approval"`
 	}
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
-	c, err := s.Auth.FinishAddKey(sess, in.Ceremony, in.Credential, in.Nickname)
+	c, err := s.Auth.FinishAddKey(sess, in.Ceremony, in.Credential, in.Nickname, in.Approval)
 	if err != nil {
 		return nil, err
 	}
@@ -697,11 +704,10 @@ func (s *Server) reorderKeys(_ http.ResponseWriter, r *http.Request, body []byte
 	return map[string]any{"ok": true}, nil
 }
 
-// removeKey needs a fresh session; the page signs in again first. When the
-// key being removed is the one this session signed in with, the session
-// ends and so does the cookie.
-func (s *Server) removeKey(w http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, _, err := s.changing(r)
+// removeKeyBegin starts the key ceremony that approves removing one key:
+// its challenge commits to that key (finding #210).
+func (s *Server) removeKeyBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, u, err := s.asking(r)
 	if err != nil {
 		return nil, err
 	}
@@ -711,7 +717,30 @@ func (s *Server) removeKey(w http.ResponseWriter, r *http.Request, body []byte) 
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
-	signedOut, err := s.Auth.RemoveKey(sess, in.ID)
+	id, opts, err := s.Auth.BeginRemoveKey(sess, u, in.ID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ceremony": id, "publicKey": opts}, nil
+}
+
+// removeKey removes a key on the assertion made for removing it
+// (removeKeyBegin); a session alone, however fresh, removes nothing. When
+// the key being removed is the one this session signed in with, the
+// session ends and so does the cookie.
+func (s *Server) removeKey(w http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, _, err := s.changing(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		ID string `json:"id"`
+		auth.Approval
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	signedOut, err := s.Auth.RemoveKey(sess, in.ID, in.Approval)
 	if err != nil {
 		return nil, err
 	}
@@ -781,8 +810,11 @@ func (s *Server) deviceLookup(_ http.ResponseWriter, r *http.Request, body []byt
 	}, nil
 }
 
-func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
-	sess, u, err := s.changing(r)
+// deviceApproveBegin starts the key ceremony that approves one enrollment
+// request: its challenge commits to the request's code and device key
+// (finding #210).
+func (s *Server) deviceApproveBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, u, err := s.asking(r)
 	if err != nil {
 		return nil, err
 	}
@@ -792,9 +824,30 @@ func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []by
 	if err := decode(body, &in); err != nil {
 		return nil, err
 	}
-	n, err := s.Coord.ApproveEnrollment(sess, u, in.Code)
+	id, opts, err := s.Coord.BeginEnrollApproval(sess, u, in.Code)
 	if err != nil {
-		if errors.Is(err, auth.ErrNotFresh) || errors.Is(err, coord.ErrUnknownCode) {
+		return nil, err
+	}
+	return map[string]any{"ceremony": id, "publicKey": opts}, nil
+}
+
+// deviceApprove approves an enrollment on the assertion made for it
+// (deviceApproveBegin); a session alone, however fresh, approves nothing.
+func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, u, err := s.changing(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		Code string `json:"code"`
+		auth.Approval
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	n, err := s.Coord.ApproveEnrollment(sess, u, in.Code, in.Approval)
+	if err != nil {
+		if errors.Is(err, auth.ErrNotFresh) || errors.Is(err, coord.ErrUnknownCode) || isApprovalError(err) {
 			return nil, err
 		}
 		if isStoreError(err) {
@@ -889,15 +942,22 @@ func (s *Server) sshApprove(_ http.ResponseWriter, r *http.Request, body []byte)
 	return map[string]any{"ok": true}, nil
 }
 
+// isApprovalError reports whether err is the sign-in service's answer to
+// a key assertion made for an act (auth.Approve): shown as it is.
+func isApprovalError(err error) bool {
+	for _, e := range []error{auth.ErrSignInFailed, auth.ErrFlagged, auth.ErrClassicalSunset, auth.ErrBoundMismatch, auth.ErrApprovalNeeded,
+		auth.ErrBusy, auth.ErrTooMany, auth.ErrBadRequest, auth.ErrNoSession} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return strings.Contains(err.Error(), "expired; please try again")
+}
+
 // sshApprovalError lets the sign-in service's own errors through (they map
 // to statuses and messages in api) and shows the coordinator's as they are.
 func sshApprovalError(err error) error {
-	for _, e := range []error{auth.ErrSignInFailed, auth.ErrFlagged, auth.ErrClassicalSunset, auth.ErrBoundMismatch, auth.ErrBusy, auth.ErrTooMany, auth.ErrBadRequest, auth.ErrNoSession} {
-		if errors.Is(err, e) {
-			return err
-		}
-	}
-	if strings.Contains(err.Error(), "expired; please try again") {
+	if isApprovalError(err) {
 		return err
 	}
 	return bad(err.Error())

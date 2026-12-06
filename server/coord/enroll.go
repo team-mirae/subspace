@@ -455,13 +455,38 @@ func (c *Coordinator) DenyEnrollment(code string) {
 	}
 }
 
-// ApproveEnrollment enrolls the node owned by the signed-in user, in the
-// requested tranche (spec §3a). It needs a fresh session: the user touched
-// their key within the step-up window.
-func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, code string) (model.Node, error) {
-	if !c.Auth.Fresh(sess) {
-		return model.Node{}, auth.ErrNotFresh
+// enrollBinding is what an approval of request p is bound to: its user
+// code and the device's identity key.
+func enrollBinding(p *pending) []byte {
+	return append([]byte(p.userCode+"\x00"), p.identity[:]...)
+}
+
+// BeginEnrollApproval starts the key assertion that approves the request
+// waiting under code, and nothing else (auth.PurposeEnroll). A request
+// this user approved already gets one too: approving it again answers
+// with the same node.
+func (c *Coordinator) BeginEnrollApproval(sess model.Session, user model.User, code string) (string, auth.RequestOptions, error) {
+	c.enroll.mu.Lock()
+	p, ok := c.byUserCode(code)
+	if !ok {
+		p, ok = c.approvedByUserCode(code, user.ID)
 	}
+	var binding []byte
+	if ok {
+		binding = enrollBinding(p)
+	}
+	c.enroll.mu.Unlock()
+	if !ok {
+		return "", auth.RequestOptions{}, ErrUnknownCode
+	}
+	return c.Auth.BeginBound(sess, user, auth.PurposeEnroll, binding)
+}
+
+// ApproveEnrollment enrolls the node owned by the signed-in user, in the
+// requested tranche (spec §3a), on ap: an assertion by one of the user's
+// keys made for this request (BeginEnrollApproval). A fresh session alone
+// approved it until round 8 (#210).
+func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, code string, ap auth.Approval) (model.Node, error) {
 	c.enroll.mu.Lock()
 	p, ok := c.byUserCode(code)
 	if !ok {
@@ -482,6 +507,7 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 	// committed, so the certificate always reaches it.
 	p.approving, p.approvedBy = true, user.ID
 	req := p.req
+	binding := enrollBinding(p)
 	c.enroll.mu.Unlock()
 	approved := false
 	defer func() {
@@ -491,11 +517,16 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 			c.enroll.mu.Unlock()
 		}
 	}()
+	// Verified with the request held: the assertion's own commit may wait
+	// for the store.
+	actor, err := c.Auth.Approve(sess, ap, auth.PurposeEnroll, binding)
+	if err != nil {
+		return model.Node{}, err
+	}
 	pub, _ := x509.ParsePKIXPublicKey(req.IdentityKey)
 
 	var node model.Node
 	var result api.EnrollResult
-	actor := store.Actor{UserID: user.ID, CredentialID: sess.CredentialID, AuthClass: sess.AuthClass}
 	// One answer for a tranche that doesn't exist, one the user may not
 	// enroll into, and a name another user's node holds: the approver is
 	// any signed-in member, and the separate answers ("no tranche X", "a
@@ -503,7 +534,7 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 	// in the mesh (finding #85).
 	refused := fmt.Errorf("this enrollment can't be approved: you may not enroll nodes into tranche %q, or the name %q is taken; "+
 		"pick another name (subspace up --name) or ask an admin", req.Tranche, req.Name)
-	err := c.Store.Update(actor, "node.enroll", func(tx *store.Tx) error {
+	err = c.Store.Update(actor, "node.enroll", func(tx *store.Tx) error {
 		u, _ := store.Get(tx, db.Users, user.ID)
 		ts := store.Filter(tx, db.Tranches, func(t *model.Tranche) bool { return t.Name == req.Tranche })
 		if len(ts) != 1 {

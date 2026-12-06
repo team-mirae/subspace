@@ -33,11 +33,14 @@ type env struct {
 	t   *testing.T
 	a   *auth.Service
 	now time.Time
+	// keyOf is the key each session (by id) signed in with: the one the
+	// tests approve that session's acts with.
+	keyOf map[string]*webauthntest.Key
 }
 
 func setup(t *testing.T) *env {
 	t.Helper()
-	e := &env{t: t, now: time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)}
+	e := &env{t: t, now: time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC), keyOf: map[string]*webauthntest.Key{}}
 	clock := func() time.Time { return e.now }
 	s, _, err := store.Open(t.TempDir(), db.Schema, store.Options{Now: clock})
 	if err != nil {
@@ -101,7 +104,39 @@ func (e *env) login(username string, k *webauthntest.Key) (string, model.Session
 		e.t.Fatal(err)
 	}
 	tok, sess, _, err := e.a.FinishLogin(id, assertion(k, opts.Challenge, username == ""))
+	if err == nil {
+		e.keyOf[sess.ID] = k
+	}
 	return tok, sess, err
+}
+
+// approval is the assertion that approves an act started with BeginBound
+// (id, opts), by the key sess signed in with.
+func (e *env) approval(sess model.Session, id string, opts auth.RequestOptions) auth.Approval {
+	e.t.Helper()
+	k := e.keyOf[sess.ID]
+	if k == nil {
+		e.t.Fatal("no key known for the session")
+	}
+	return auth.Approval{Ceremony: id, Assertion: assertion(k, opts.Challenge, false)}
+}
+
+// user is the session's user.
+func (e *env) user(sess model.Session) model.User {
+	var u model.User
+	e.a.Store.View(func(v *store.View) error { u, _ = store.Get(v, db.Users, sess.UserID); return nil })
+	return u
+}
+
+// removeKey removes key id with an approval made for it by the session's
+// key.
+func (e *env) removeKey(sess model.Session, id string) (bool, error) {
+	e.t.Helper()
+	ap, opts, err := e.a.BeginRemoveKey(sess, e.user(sess), id)
+	if err != nil {
+		return false, err
+	}
+	return e.a.RemoveKey(sess, id, e.approval(sess, ap, opts))
 }
 
 func TestRegisterAndSignIn(t *testing.T) {
@@ -357,7 +392,11 @@ func TestCloneDetection(t *testing.T) {
 	}
 }
 
-func TestAddKeyNeedsFreshSession(t *testing.T) {
+// Adding a key needs an assertion by one of the user's keys made for that
+// registration: a fresh session alone let anyone holding its cookie add a
+// key of their own (round-8 #210). A session past the step-up window adds
+// one with it.
+func TestAddKeyNeedsApproval(t *testing.T) {
 	e := setup(t)
 	k := webauthntest.New(rpID, origin, false)
 	e.register("admin", k)
@@ -367,23 +406,48 @@ func TestAddKeyNeedsFreshSession(t *testing.T) {
 	}
 	_, u, _ := e.a.Session(tok)
 	k2 := webauthntest.New(rpID, origin, true)
-	id, opts, err := e.a.BeginAddKey(sess, u)
+	register := func(id string, opts auth.CreationOptions) auth.RegistrationResponse {
+		cd, ao := k2.Create(unb64(opts.Challenge), unb64(opts.User.ID))
+		var r auth.RegistrationResponse
+		r.RawID, r.Type = b64(k2.CredentialID), "public-key"
+		r.Response.ClientDataJSON, r.Response.AttestationObject = b64(cd), b64(ao)
+		return r
+	}
+	// No approval: refused, and the registration is spent.
+	id, opts, _, _, err := e.a.BeginAddKey(sess, u)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(opts.ExcludeCredentials) != 1 {
 		t.Fatal("existing key not excluded")
 	}
-	cd, ao := k2.Create(unb64(opts.Challenge), unb64(opts.User.ID))
-	var r auth.RegistrationResponse
-	r.RawID, r.Type = b64(k2.CredentialID), "public-key"
-	r.Response.ClientDataJSON, r.Response.AttestationObject = b64(cd), b64(ao)
-	if _, err := e.a.FinishAddKey(sess, id, r, "backup"); err != nil {
+	if _, err := e.a.FinishAddKey(sess, id, register(id, opts), "backup", auth.Approval{}); !errors.Is(err, auth.ErrApprovalNeeded) {
+		t.Fatalf("added without an approval: %v", err)
+	}
+	if len(e.keys(u.ID)) != 1 {
+		t.Fatal("a key was added without an approval")
+	}
+	// An approval made for another registration: refused.
+	id1, _, ap1, apOpts1, _ := e.a.BeginAddKey(sess, u)
+	id2, opts2, _, _, _ := e.a.BeginAddKey(sess, u)
+	if _, err := e.a.FinishAddKey(sess, id2, register(id2, opts2), "backup", e.approval(sess, ap1, apOpts1)); !errors.Is(err, auth.ErrBoundMismatch) {
+		t.Fatalf("an approval for registration %s added a key in %s: %v", id1, id2, err)
+	}
+	// Its own approval, with the session past the step-up window.
+	e.now = e.now.Add(auth.StepUpWindow + time.Second)
+	id, opts, ap, apOpts, err := e.a.BeginAddKey(sess, u)
+	if err != nil {
 		t.Fatal(err)
 	}
-	e.now = e.now.Add(auth.StepUpWindow + time.Second)
-	if _, _, err := e.a.BeginAddKey(sess, u); !errors.Is(err, auth.ErrNotFresh) {
-		t.Fatalf("stale session: %v", err)
+	if apOpts.UserVerification != "required" || len(apOpts.AllowCredentials) != 1 {
+		t.Fatalf("approval options %+v", apOpts)
+	}
+	c, err := e.a.FinishAddKey(sess, id, register(id, opts), "backup", e.approval(sess, ap, apOpts))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := e.lastAudit(); a.Action != "credential.add" || a.Actor.CredentialID == "" || a.Actor.CredentialID == c.ID {
+		t.Fatalf("audit %+v: the approving key should be the actor", a)
 	}
 	if err := e.a.Logout(tok); err != nil {
 		t.Fatal(err)

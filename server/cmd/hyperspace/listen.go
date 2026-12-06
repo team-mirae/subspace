@@ -68,10 +68,10 @@ const (
 
 // New connections per client address (ratelimit.Limits.AcceptEvery): a
 // burst of acceptBurst, then one every acceptEvery; an IPv4 /24 or an
-// IPv6 /48 gets four times as many. The burst lets every node behind one
-// address (up to the default -max-conns-per-client) reconnect at once
-// after a restart; past it, a client can't churn the pending pool faster
-// than its handshakes complete.
+// IPv6 /48 gets four times as many. The burst (at least
+// -max-conns-per-client) lets every node behind one address reconnect at
+// once after a restart; past it, a client can't churn the pending pool
+// faster than its handshakes complete.
 const (
 	acceptBurst = 64
 	acceptEvery = 125 * time.Millisecond
@@ -81,6 +81,10 @@ const (
 // one or two; one over is served as an anonymous connection.
 const nodePerNode = 8
 
+// nodeRecent is how long an address that held a node pool connection may
+// still take the pending slots kept for nodes (ratelimit.Limits.NodeRecent).
+const nodeRecent = time.Hour
+
 // connLimits are the limits of one public listener (ratelimit.Limits).
 type connLimits struct {
 	nodeTotal, nodePerClient int // connections with a node certificate
@@ -89,13 +93,21 @@ type connLimits struct {
 
 // limits returns the listener limits for c. A quarter of the anonymous
 // total, at least 16, is the room for connections still in their TLS
-// handshake.
+// handshake, and a quarter of that is kept for addresses nodes connect
+// from. Per client, pending connections get the larger of the two
+// per-client limits: before its handshake a connection is anyone's, and
+// every node behind one address reconnects at once after a restart
+// (round-7 #205: with the anonymous 8, they closed each other's
+// handshakes for minutes).
 func (c connLimits) limits() ratelimit.Limits {
+	pending := max(c.anonTotal/4, 16)
 	return ratelimit.Limits{
-		Pending: max(c.anonTotal/4, 16), Total: c.anonTotal, PerClient: c.anonPerClient,
+		Pending: pending, PendingPerClient: max(c.anonPerClient, c.nodePerClient),
+		NodeReserve: pending / 4, NodeRecent: nodeRecent,
+		Total: c.anonTotal, PerClient: c.anonPerClient,
 		Idle: anonIdle, MaxAge: anonMaxAge, HardAge: anonHardAge,
 		NodeTotal: c.nodeTotal, NodePerClient: c.nodePerClient, NodePerNode: nodePerNode,
-		AcceptEvery: acceptEvery, AcceptBurst: acceptBurst,
+		AcceptEvery: acceptEvery, AcceptBurst: max(acceptBurst, c.nodePerClient),
 	}
 }
 

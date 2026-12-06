@@ -105,7 +105,29 @@ func parseClient(remoteAddr string) (netip.Addr, string) {
 	if err != nil {
 		return netip.Addr{}, host
 	}
-	return a.Unmap().WithZone(""), host
+	return embeddedIPv4(a.Unmap().WithZone("")), host
+}
+
+// nat64 is the well-known NAT64 prefix (RFC 6052).
+var nat64 = netip.MustParsePrefix("64:ff9b::/96")
+
+// embeddedIPv4 returns the IPv4 address a 6to4 (2002::/16, the address in
+// bits 16-47) or NAT64 (64:ff9b::/96, the last 32 bits) address stands
+// for, and any other address as it is. Each IPv4 address has a /48 of
+// 6to4 space of its own: counted as IPv6, one IPv4 /24 was 256 networks
+// (round-7 #187).
+func embeddedIPv4(a netip.Addr) netip.Addr {
+	if !a.Is6() {
+		return a
+	}
+	b := a.As16()
+	switch {
+	case b[0] == 0x20 && b[1] == 0x02:
+		return netip.AddrFrom4([4]byte(b[2:6]))
+	case nat64.Contains(a):
+		return netip.AddrFrom4([4]byte(b[12:16]))
+	}
+	return a
 }
 
 // ClientKey is the rate-limit key for an HTTP client address (an
@@ -118,7 +140,8 @@ func ClientKey(remoteAddr string) string { return ClientPrefixes(remoteAddr)[0] 
 // an IPv6 address. One client often holds more than a /64 (a /56 at home,
 // a /48 for a site or a tunnel), and a /48 holds 65,536 /64s, more than
 // any limiter tracks: limiting the /64 alone limits nobody who rotates
-// through them (finding #42). The first key is ClientKey. An address that
+// through them (finding #42). A 6to4 or NAT64 address counts as the IPv4
+// address it carries. The first key is ClientKey. An address that
 // doesn't parse is its own single key.
 func ClientPrefixes(remoteAddr string) []string {
 	a, host := parseClient(remoteAddr)

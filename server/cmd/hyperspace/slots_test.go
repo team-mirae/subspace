@@ -139,6 +139,15 @@ func (s *slotsServer) dial(from string, node bool) (*tls.Conn, error) {
 }
 
 func (s *slotsServer) dialProto(from string, node bool, proto string) (*tls.Conn, error) {
+	c, err := s.connect(from)
+	if err != nil {
+		return nil, err
+	}
+	return s.handshake(c, node, proto)
+}
+
+// connect opens a TCP connection from the address from, with no TLS yet.
+func (s *slotsServer) connect(from string) (net.Conn, error) {
 	la, _ := net.ResolveTCPAddr("tcp", "127.0.0.1:0")
 	l, err := net.ListenTCP("tcp", la)
 	if err != nil {
@@ -150,10 +159,11 @@ func (s *slotsServer) dialProto(from string, node bool, proto string) (*tls.Conn
 	s.spoof.addrs[local.String()] = &net.TCPAddr{IP: net.ParseIP(from), Port: local.Port}
 	s.spoof.mu.Unlock()
 	d := &net.Dialer{Timeout: 5 * time.Second, LocalAddr: local}
-	c, err := d.Dial("tcp", s.addr)
-	if err != nil {
-		return nil, err
-	}
+	return d.Dial("tcp", s.addr)
+}
+
+// handshake runs the TLS handshake on c, with the node certificate if node.
+func (s *slotsServer) handshake(c net.Conn, node bool, proto string) (*tls.Conn, error) {
 	cfg := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{proto}}
 	if node {
 		cfg.Certificates = []tls.Certificate{s.nodeID}
@@ -354,4 +364,74 @@ func TestSlotsOverHTTP2(t *testing.T) {
 	if st := s.pools.Stats(); st.Nodes != 1 || st.Anonymous != 1 || st.Pending != 0 {
 		t.Fatalf("stats %+v", st)
 	}
+}
+
+// After a coordinator restart every node behind one address reconnects at
+// once. Pending connections were held to the anonymous per-client limit
+// (8): the nodes closed each other's handshakes, retried in lockstep and
+// kept doing so for minutes (round-7 #205). Now all of them, up to
+// -max-conns-per-client, get back on their first try.
+func TestSlotsNodesBehindOneAddressReconnect(t *testing.T) {
+	s := newSlotsServer(t, connLimits{nodeTotal: 1024, nodePerClient: 64, anonTotal: 1024, anonPerClient: 8}.limits())
+	const nodes = 60
+	// Every connection is open before any handshake starts.
+	raw := make([]net.Conn, nodes)
+	for i := range raw {
+		c, err := s.connect("198.51.100.7")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw[i] = c
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st := s.pools.Stats()
+		if st.Pending+int(st.Evicted+st.Refused) >= nodes {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the listener did not take every connection: %+v", st)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	errs := make([]error, nodes)
+	var wg sync.WaitGroup
+	for i, c := range raw {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tc, err := s.handshake(c, true, "http/1.1")
+			if err == nil {
+				err = ping(tc)
+			}
+			errs[i] = err
+		}()
+	}
+	wg.Wait()
+	failed := 0
+	for _, err := range errs {
+		if err != nil {
+			failed++
+		}
+	}
+	if st := s.pools.Stats(); failed != 0 || st.Nodes != nodes || st.Evicted != 0 || st.Refused != 0 {
+		t.Fatalf("%d of %d nodes behind one address failed to reconnect (first error %v); stats %+v", failed, nodes, firstErr(errs), st)
+	}
+	for _, c := range raw {
+		c.Close()
+	}
+	// With -max-conns-per-client raised, so are the pending slots and the
+	// accept burst of one address.
+	if lim := (connLimits{nodeTotal: 1024, nodePerClient: 160, anonTotal: 1024, anonPerClient: 8}).limits(); lim.PendingPerClient != 160 || lim.AcceptBurst != 160 {
+		t.Fatalf("-max-conns-per-client 160: pending per client %d, accept burst %d", lim.PendingPerClient, lim.AcceptBurst)
+	}
+}
+
+func firstErr(errs []error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

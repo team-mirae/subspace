@@ -350,6 +350,157 @@ func TestListenerPendingChurnFromOwnNetwork(t *testing.T) {
 	}
 }
 
+// heard marks c as having sent its first bytes, as an attacker that wants
+// to look like a handshake in progress does.
+func heard(c conn) {
+	if c.server != nil {
+		c.server.Read(make([]byte, 1))
+	}
+}
+
+// The same with every connection alone in its own /24, so each network
+// holds one pending slot and ties with the node's on every count: the
+// ranking used to fall back to oldest-first and the node's handshake was
+// closed once the attacker had as many /24s as the pool has slots
+// (round-7 #187). A newcomer that ties is refused instead. (A node that
+// comes when the pool is already full that way is refused too, unless
+// its address holds a reserved slot: TestListenerPendingNodeReserve.)
+func TestListenerPendingChurnFromSpreadNetworks(t *testing.T) {
+	for _, k := range []int{128, 255, 256, 300} {
+		for _, n := range []int{256, 1000} {
+			p := newPools(t, coordLimits())
+			addr := func(i int) string { return fmt.Sprintf("10.%d.%d.1:%d", (i%k)/250, (i%k)%250, 1000+i) }
+			i := 0
+			for ; i < 255; i++ {
+				heard(p.dial(addr(i)))
+				p.advance(2 * time.Millisecond)
+			}
+			node := p.dial("203.0.113.5:4242")
+			heard(node)
+			for range n { // about 1000 a second
+				heard(p.dial(addr(i)))
+				i++
+				p.advance(time.Millisecond)
+			}
+			p.request(node, true)
+			if st := p.stats(); isClosed(node.fake) || st.Nodes != 1 {
+				t.Errorf("%d /24s, %d connections during the handshake: node closed %v; stats %+v", k, n, isClosed(node.fake), st)
+			}
+		}
+	}
+	// A connection held open past a third of Idle is no handshake in
+	// progress: it gives way to anyone.
+	p := newPools(t, coordLimits())
+	for i := range 256 {
+		heard(p.dial(fmt.Sprintf("10.0.%d.1:1", i)))
+	}
+	if c := p.dial("192.0.2.1:1"); c.server != nil {
+		t.Fatal("a newcomer displaced a network's only pending connection")
+	}
+	p.advance(5 * time.Second)
+	if c := p.dial("192.0.2.1:2"); c.server == nil {
+		t.Fatal("a pending connection held for 5 s did not give way")
+	}
+}
+
+// 6to4 addresses count as the IPv4 address they carry: the 6to4 /48s of
+// one IPv4 /24 are one network, held to its /24 limit, not 256 networks.
+func TestListenerPendingChurnFrom6to4(t *testing.T) {
+	p := newPools(t, coordLimits())
+	addr := func(i int) string { return fmt.Sprintf("[2002:c633:64%02x::1]:%d", i%256, 1000+i) }
+	i := 0
+	for ; i < 256; i++ {
+		heard(p.dial(addr(i)))
+		p.advance(2 * time.Millisecond)
+	}
+	if st := p.stats(); st.Pending != 32 {
+		t.Fatalf("one IPv4 /24 through 6to4 holds %d pending slots; want its /24 limit, 32", st.Pending)
+	}
+	node := p.dial("203.0.113.5:4242")
+	heard(node)
+	for range 1000 {
+		heard(p.dial(addr(i)))
+		i++
+		p.advance(time.Millisecond)
+	}
+	p.request(node, true)
+	if isClosed(node.fake) || p.stats().Nodes != 1 {
+		t.Fatalf("node closed %v; stats %+v", isClosed(node.fake), p.stats())
+	}
+}
+
+// reserveLimits are the coordinator's defaults as cmd/hyperspace sets
+// them: pending slots per client as many as node slots, and a quarter of
+// the pending pool kept for addresses nodes connect from.
+func reserveLimits() Limits {
+	lim := coordLimits()
+	lim.PendingPerClient, lim.NodeReserve, lim.NodeRecent = 64, 64, time.Hour
+	return lim
+}
+
+// With the pending pool full of connections that each hold their network's
+// only slot, nobody else gets in, but an address that recently held a
+// node slot does: part of the pool is kept for such addresses, and
+// nobody else's newcomers take those slots.
+func TestListenerPendingNodeReserve(t *testing.T) {
+	p := newPools(t, reserveLimits())
+	const home = "203.0.113.5"
+	n1 := p.dial(home + ":1")
+	p.request(n1, true)
+	n1.server.Close() // the node goes away, to come back later
+	p.advance(time.Second)
+
+	addr := func(i int) string { return fmt.Sprintf("10.%d.%d.1:%d", i/250, i%250, 1000+i) }
+	for i := range 1000 {
+		heard(p.dial(addr(i)))
+		p.advance(time.Millisecond)
+	}
+	if st := p.stats(); st.Pending != 256-64 || st.Refused == 0 {
+		t.Fatalf("others hold %d pending slots, want 192 (256 less the reserve); stats %+v", st.Pending, st)
+	}
+	if c := p.dial("192.0.2.77:1"); c.server != nil {
+		t.Fatal("a new network got in with every pending slot outside the reserve held by a network of its own")
+	}
+	// The node comes back, from where it was; and others behind the same
+	// address with it, as many as the reserve.
+	var back []conn
+	for j := range 64 {
+		c := p.dial(fmt.Sprintf("%s:%d", home, 100+j))
+		if c.server == nil {
+			t.Fatalf("connection %d from a node's address was refused", j)
+		}
+		heard(c)
+		back = append(back, c)
+	}
+	for i := range 500 {
+		heard(p.dial(addr(2000 + i)))
+		p.advance(time.Millisecond)
+	}
+	for j, c := range back {
+		if isClosed(c.fake) {
+			t.Fatalf("connection %d from a node's address was displaced", j)
+		}
+		p.request(c, true)
+	}
+	if st := p.stats(); st.Nodes != 64 {
+		t.Fatalf("stats %+v", st)
+	}
+
+	// An hour after its last node connection closed, the address is
+	// anyone's again.
+	for _, c := range back {
+		c.server.Close()
+	}
+	p.advance(time.Hour)
+	for i := range 1000 {
+		heard(p.dial(addr(3000 + i)))
+		p.advance(time.Millisecond)
+	}
+	if c := p.dial(home + ":2"); c.server != nil {
+		t.Fatal("an address took a reserved slot an hour after its last node connection")
+	}
+}
+
 // New connections over a client's accept rate are closed on arrival; other
 // networks, and the same one later, are not affected.
 func TestListenerAcceptRate(t *testing.T) {

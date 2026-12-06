@@ -533,9 +533,9 @@ func TestListenerAcceptRate(t *testing.T) {
 func TestListenerNodeCheck(t *testing.T) {
 	lim := coordLimits()
 	lim.NodePerNode = 2
-	lim.Node = func(cs tls.ConnectionState) (string, bool) {
+	lim.Node = func(cs tls.ConnectionState) (string, string, bool) {
 		name := cs.PeerCertificates[0].Subject.CommonName
-		return name, name != "revoked"
+		return name, "", name != "revoked"
 	}
 	p := newPools(t, lim)
 	stale := p.dial("198.51.100.1:1")
@@ -553,6 +553,13 @@ func TestListenerNodeCheck(t *testing.T) {
 }
 
 func mustAddrPort(s string) netip.AddrPort { return netip.MustParseAddrPort(s) }
+
+// certNode is a Limits.Node that takes every certificate as the node its
+// subject names; a subject "node/owner" names the node's owner too.
+func certNode(cs tls.ConnectionState) (id, owner string, ok bool) {
+	id, owner, _ = strings.Cut(cs.PeerCertificates[0].Subject.CommonName, "/")
+	return id, owner, true
+}
 
 // ReadBody: a client that sends its headers and then stalls is cut off at
 // the deadline, over HTTP/1.1 and HTTP/2, and a handler that waits after

@@ -3,7 +3,6 @@
 package ratelimit
 
 import (
-	"crypto/tls"
 	"fmt"
 	"testing"
 	"time"
@@ -84,7 +83,7 @@ func TestListenerPendingSpreadRedial(t *testing.T) {
 // have held the whole reserve (round-8 #209).
 func TestListenerNodeAddrsPerNode(t *testing.T) {
 	lim := reserveLimits()
-	lim.Node = func(cs tls.ConnectionState) (string, bool) { return cs.PeerCertificates[0].Subject.CommonName, true }
+	lim.Node = certNode
 	p := newPools(t, lim)
 	for i := range 64 {
 		c := p.dial(fmt.Sprintf("10.%d.0.1:1", i))
@@ -116,7 +115,7 @@ func TestListenerNodeAddrsPerNode(t *testing.T) {
 // the reserved slots at once, until NodeRecent has passed (round-8 #209).
 func TestListenerRestoreNodeAddrs(t *testing.T) {
 	lim := reserveLimits()
-	lim.Node = func(cs tls.ConnectionState) (string, bool) { return cs.PeerCertificates[0].Subject.CommonName, true }
+	lim.Node = certNode
 	p := newPools(t, lim)
 	live := p.dial("203.0.113.5:1")
 	p.requestAs(live, "n1") // still connected at the restart

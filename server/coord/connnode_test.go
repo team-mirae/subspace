@@ -37,17 +37,17 @@ func connState(t *testing.T, n *node) tls.ConnectionState {
 func TestConnNodeCurrentOnly(t *testing.T) {
 	w := setup(t)
 	mac, old, retired := w.enroll("mac", "core"), w.enroll("old", "core"), w.enroll("retired", "core")
-	if id, ok := w.c.ConnNode(connState(t, mac)); !ok || id != mac.result.NodeID {
-		t.Fatalf("current certificate: %q %v", id, ok)
+	if id, owner, ok := w.c.ConnNode(connState(t, mac)); !ok || id != mac.result.NodeID || owner == "" {
+		t.Fatalf("current certificate: %q (owner %q) %v", id, owner, ok)
 	}
-	if _, ok := w.c.ConnNode(tls.ConnectionState{}); ok {
+	if _, _, ok := w.c.ConnNode(tls.ConnectionState{}); ok {
 		t.Fatal("no certificate took a node slot")
 	}
 
 	w.c.Store.Update(host, "node.delete", func(tx *store.Tx) error {
 		return store.Delete(tx, db.Nodes, old.result.NodeID)
 	})
-	if _, ok := w.c.ConnNode(connState(t, old)); ok {
+	if _, _, ok := w.c.ConnNode(connState(t, old)); ok {
 		t.Fatal("a deleted node's certificate took a node slot")
 	}
 
@@ -57,13 +57,13 @@ func TestConnNodeCurrentOnly(t *testing.T) {
 		n.RevokedCerts = append(n.RevokedCerts, model.IssuedCert{Serial: cs.PeerCertificates[0].SerialNumber.Text(16), NotAfter: cs.PeerCertificates[0].NotAfter})
 		return store.Put(tx, db.Nodes, n)
 	})
-	if _, ok := w.c.ConnNode(cs); ok {
+	if _, _, ok := w.c.ConnNode(cs); ok {
 		t.Fatal("a retired certificate took a node slot")
 	}
 
 	end := connState(t, mac).PeerCertificates[0].NotAfter
 	w.setClock(func() time.Time { return end.Add(time.Hour) })
-	if _, ok := w.c.ConnNode(connState(t, mac)); ok {
+	if _, _, ok := w.c.ConnNode(connState(t, mac)); ok {
 		t.Fatal("a certificate in its renewal grace took a node slot")
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"time"
 
 	"github.com/team-mirae/subspace/client/daemon"
 	"github.com/team-mirae/subspace/client/oshook"
@@ -126,8 +127,7 @@ func cmdInstall(args []string) error {
 		if err := os.WriteFile(launchdPlist, []byte(plistText), 0o644); err != nil {
 			return err
 		}
-		run("/bin/launchctl", "bootout", "system/"+launchdLabel)
-		if err := run("/bin/launchctl", "bootstrap", "system", launchdPlist); err != nil {
+		if err := reloadLaunchd(); err != nil {
 			return err
 		}
 		fmt.Println("Installed and started the subspace launchd daemon. Admin users can use the CLI without sudo.")
@@ -196,4 +196,23 @@ func unitOutdated() string {
 		return ""
 	}
 	return "the installed service unit is older than this version: sudo subspace install (or the next sudo subspace update) refreshes it"
+}
+
+// reloadLaunchd replaces the running daemon with the one the plist names.
+// bootout returns before the old job has exited, and a bootstrap while it is
+// still going fails with "5: Input/output error" and leaves no daemon at all,
+// so wait for the old job to be gone and retry the bootstrap a few times.
+func reloadLaunchd() error {
+	run("/bin/launchctl", "bootout", "system/"+launchdLabel)
+	for i := 0; i < 50 && exec.Command("/bin/launchctl", "print", "system/"+launchdLabel).Run() == nil; i++ {
+		time.Sleep(200 * time.Millisecond)
+	}
+	var err error
+	for i := 0; i < 5; i++ {
+		if err = run("/bin/launchctl", "bootstrap", "system", launchdPlist); err == nil {
+			return nil
+		}
+		time.Sleep(time.Second)
+	}
+	return fmt.Errorf("%w (the daemon is not running: retry with sudo launchctl bootstrap system %s)", err, launchdPlist)
 }

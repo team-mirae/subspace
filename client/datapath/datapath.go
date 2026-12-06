@@ -105,7 +105,8 @@ type Datapath interface {
 // says why not otherwise:
 //
 //   - Linux, userspace datapath: the small nftables table that drops the
-//     address on other interfaces couldn't be installed (no nf_tables);
+//     address on other interfaces couldn't be installed (no nf_tables), or
+//     another program removed it and it can't be put back;
 //   - Linux, kernel datapath: the policy table, which holds the same rule,
 //     isn't in place for the current address;
 //   - macOS: IP forwarding is on (Internet Sharing, a virtual machine's
@@ -212,6 +213,44 @@ type routes struct {
 // interface (Linux).
 type backstopper interface {
 	addBackstop(p netip.Prefix) error
+	removeBackstop(p netip.Prefix) error
+}
+
+// removeBackstops takes away the backstops this process added.
+func (r *routes) removeBackstops(osn osNet) error {
+	b, ok := osn.(backstopper)
+	if !ok {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var errs []error
+	for p := range r.stops {
+		if err := b.removeBackstop(p); err != nil {
+			errs = append(errs, fmt.Errorf("removing the unreachable route to %v: %w", p, err))
+			continue
+		}
+		delete(r.stops, p)
+	}
+	return joinErrors(errs...)
+}
+
+// Backstopped is implemented by the datapaths that put unreachable routes
+// beneath the mesh ranges (Linux; see routes.backstop).
+// RemoveBackstops takes them away, for when the tunnel is taken down on
+// purpose ("subspace down", logout) rather than by a restart or a crash:
+// mesh addresses then follow the system's other routes again.
+type Backstopped interface {
+	RemoveBackstops() error
+}
+
+// RemoveBackstops is dp's RemoveBackstops; nil for a datapath without
+// backstops.
+func RemoveBackstops(dp Datapath) error {
+	if b, ok := dp.(Backstopped); ok {
+		return b.RemoveBackstops()
+	}
+	return nil
 }
 
 // backstop puts an unreachable route beneath the interface's route to
@@ -219,9 +258,9 @@ type backstopper interface {
 // when the interface goes. A daemon that exits, crashes or restarts takes
 // the interface, and its routes, with it; until the next one has routed
 // the ranges again, addresses in them used to follow the default route,
-// out in clear to whatever network the host was on (round 8). They are
-// never removed: they go with a reboot, or with "ip route del unreachable
-// RANGE". One that can't be added is logged once and tried again with the
+// out in clear to whatever network the host was on (round 8). Close
+// leaves them; RemoveBackstops (subspace down) takes them away, and a
+// reboot does. One that can't be added is logged once and tried again with the
 // next list; it is no route error (the interface's own route is what
 // status shows).
 func (r *routes) backstop(osn osNet, want []netip.Prefix, log *slog.Logger) {

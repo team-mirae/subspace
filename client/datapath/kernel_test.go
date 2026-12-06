@@ -218,6 +218,14 @@ func (f *fakeNL) AddUnreachableRoute(r netlink.Route) error {
 	return nil
 }
 
+func (f *fakeNL) DeleteUnreachableRoute(r netlink.Route) error {
+	if err := f.call("DeleteUnreachableRoute"); err != nil {
+		return err
+	}
+	f.backstops = slices.DeleteFunc(f.backstops, func(b netlink.Route) bool { return b == r })
+	return nil
+}
+
 func (f *fakeNL) DeleteTable(name string) error {
 	if err := f.call("DeleteTable"); err != nil {
 		return err

@@ -173,6 +173,15 @@ func TestBackstopRoutes(t *testing.T) {
 	}
 	k.Close()
 	check("kernel", nl)
+	// Taken down on purpose: they go.
+	k, nl = testKernel(t)
+	if err := k.SetMeshRanges(ranges); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveBackstops(k); err != nil || len(nl.backstops) != 0 {
+		t.Fatalf("after RemoveBackstops: %v (%v)", nl.backstops, err)
+	}
+	k.Close()
 
 	// A backstop that can't be added is no route error, and is tried
 	// again with the next list.

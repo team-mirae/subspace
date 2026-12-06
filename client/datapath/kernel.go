@@ -37,6 +37,7 @@ type nlClient interface {
 	AddAddress(name string, p netip.Prefix) error
 	AddRoute(name string, r netlink.Route) error
 	AddUnreachableRoute(r netlink.Route) error
+	DeleteUnreachableRoute(r netlink.Route) error
 	ConfigureDevice(name string, cfg netlink.DeviceConfig) error
 	SetPresharedKey(name string, peer, psk netlink.Key) error
 	Device(name string) (*netlink.Device, error)
@@ -212,6 +213,10 @@ func (l *linuxNet) addRoute(ifname string, p netip.Prefix) error {
 // stays when the interface goes.
 func (l *linuxNet) addBackstop(p netip.Prefix) error {
 	return l.nl.AddUnreachableRoute(netlink.Route{Dst: p, Metric: backstopMetric})
+}
+
+func (l *linuxNet) removeBackstop(p netip.Prefix) error {
+	return l.nl.DeleteUnreachableRoute(netlink.Route{Dst: p, Metric: backstopMetric})
 }
 
 func (l *linuxNet) up(ifname string) error {
@@ -607,6 +612,8 @@ func (k *kernel) SetMeshRanges(ranges []netip.Prefix) error {
 }
 
 func (k *kernel) FailedRoutes() []*RouteError { return k.routes.failures() }
+
+func (k *kernel) RemoveBackstops() error { return k.routes.removeBackstops(k.net) }
 
 // SetPSK updates only this peer's PSK; the kernel uses it from the next
 // handshake (at most RekeyAfterTime later while traffic flows).

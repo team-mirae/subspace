@@ -164,6 +164,8 @@ func (u *userspace) SetMeshRanges(ranges []netip.Prefix) error {
 
 func (u *userspace) FailedRoutes() []*RouteError { return u.routes.failures() }
 
+func (u *userspace) RemoveBackstops() error { return u.routes.removeBackstops(u.os) }
+
 func (u *userspace) SetPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) error {
 	u.dev.SetPSK(peer, psk, rekey)
 	return nil

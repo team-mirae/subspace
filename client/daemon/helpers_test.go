@@ -338,6 +338,17 @@ func (f *fakeDP) Close() error {
 	return nil
 }
 
+// RemoveBackstops counts the call, and records whether it came before
+// Close.
+func (f *fakeDP) RemoveBackstops() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.closed {
+		f.calls["backstops removed while open"]++
+	}
+	return f.step("removebackstops")
+}
+
 // peerKeys returns the keys of the peers configured last, sorted.
 func (f *fakeDP) peerKeys() []wireguard.PublicKey {
 	f.mu.Lock()

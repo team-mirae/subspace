@@ -1286,6 +1286,7 @@ func (d *Daemon) Down() Status {
 			d.log.Warn("restoring the system's DNS settings", "err", err)
 		}
 	}
+	d.removeBackstopsLocked()
 	d.stopLocked()
 	os.Remove(d.flowFile()) // taken down on purpose: nothing carries over
 	d.st.Up = false
@@ -1293,10 +1294,24 @@ func (d *Daemon) Down() Status {
 	return d.statusLocked()
 }
 
+// removeBackstopsLocked takes away the unreachable routes the datapath put
+// beneath the mesh ranges, which outlive the tunnel on a restart or a
+// crash (datapath.RemoveBackstops): the tunnel is being taken down on
+// purpose. d.mu is held.
+func (d *Daemon) removeBackstopsLocked() {
+	if d.sess == nil || d.sess.dp == nil {
+		return
+	}
+	if err := datapath.RemoveBackstops(d.sess.dp); err != nil {
+		d.log.Warn("removing the unreachable routes beneath the mesh ranges", "err", err)
+	}
+}
+
 // Logout takes the tunnel down and forgets the enrollment and keys.
 func (d *Daemon) Logout() Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.removeBackstopsLocked()
 	d.stopLocked()
 	os.Remove(d.flowFile())
 	// A request still waiting for approval carries the keys discarded here.

@@ -146,18 +146,19 @@ func TestUpgradedConnectionEndsWithRoute(t *testing.T) {
 		}
 		eventually(t, "the upstream's end closes after "+name, func() bool { return ended.Load() > before })
 	}
-	if opened.Load() != ended.Load() {
-		t.Errorf("%d opened, %d ended", opened.Load(), ended.Load())
-	}
+	// A closed connection's upstream end, and its exchange leaving the
+	// registry, follow the client's end from other goroutines: wait for
+	// them rather than look once (under load the registry was looked at
+	// before the last exchange had removed itself).
+	eventually(t, "every upstream end closes", func() bool { return opened.Load() == ended.Load() })
 	if !strings.Contains(w.log.String(), "upgraded connections closed") {
 		t.Errorf("not logged:\n%s", w.log)
 	}
-	w.g.upgrades.mu.Lock()
-	n := len(w.g.upgrades.open)
-	w.g.upgrades.mu.Unlock()
-	if n != 0 {
-		t.Errorf("%d connections still registered", n)
-	}
+	eventually(t, "every closed connection leaves the registry", func() bool {
+		w.g.upgrades.mu.Lock()
+		defer w.g.upgrades.mu.Unlock()
+		return len(w.g.upgrades.open) == 0
+	})
 }
 
 // An ordinary request is not cut short when its route goes away: it was

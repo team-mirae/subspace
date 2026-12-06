@@ -483,6 +483,7 @@ func TestValidateSpec(t *testing.T) {
 		"no interface":     func(s *TableSpec) string { s.Interface = ""; return "t" },
 		"unknown set":      func(s *TableSpec) string { s.Allow[0].Source = "nope"; return "t" },
 		"ports w/o proto":  func(s *TableSpec) string { s.Allow[1].Ports = []PortRange{{1, 2}}; return "t" },
+		"icmp types tcp":   func(s *TableSpec) string { s.Allow[0].ICMPTypes = []uint8{8}; return "t" },
 		"reversed range":   func(s *TableSpec) string { s.Allow[0].Ports = []PortRange{{9, 2}}; return "t" },
 		"family mismatch":  func(s *TableSpec) string { s.Sets[0].Family = IPv6; return "t" },
 		"reserved name":    func(s *TableSpec) string { s.Sets[0].Name = "__x"; return "t" },
@@ -540,6 +541,70 @@ func TestApplyTableBatch(t *testing.T) {
 	}
 	if rs[1].flags != 0 || rs[0].flags != flagCreate {
 		t.Fatal("replace idiom flags")
+	}
+}
+
+// An ICMP Allow admits only the echo request as new, unless it names its
+// types, as the userspace filter does: every ICMP type from an allowed
+// source used to be accepted (round-7). Each type is its own rule, which
+// matches the transport header's first byte.
+func TestAllowICMPTypes(t *testing.T) {
+	spec := TableSpec{
+		Interface: "subspace0",
+		Local:     []netip.Addr{netip.MustParseAddr("10.97.0.2")},
+		Sets: []Set{{Name: "core", Family: IPv4, Prefixes: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/16")}},
+			{Name: "core6", Family: IPv6, Prefixes: []netip.Prefix{netip.MustParsePrefix("fd00::/64")}}},
+		Allow: []Allow{
+			{Source: "core", Proto: ProtoICMP},
+			{Source: "core6", Proto: ProtoICMPv6},
+			{Proto: ProtoICMPv6, ICMPTypes: []uint8{128, 135, 136, 135}},
+			{Source: "core", Proto: ProtoTCP},
+		},
+	}
+	if err := validateSpec("subspace", &spec); err != nil {
+		t.Fatal(err)
+	}
+	typeMatch := func(typ byte) []byte {
+		x := exprList{&encoder{}}
+		x.meta(nftMetaL4Proto)
+		x.cmp(nftCmpEq, []byte{map[bool]byte{true: ProtoICMP, false: ProtoICMPv6}[typ == 8 || typ == 13]})
+		x.payload(nftPayloadTransport, 0, 1)
+		x.cmp(nftCmpEq, []byte{typ})
+		return x.e.b
+	}
+	anyType := func() []byte {
+		x := exprList{&encoder{}}
+		x.payload(nftPayloadTransport, 0, 1)
+		return x.e.b
+	}()
+	want := map[string]byte{
+		"add rule: allow 0 icmp type 8":   8,
+		"add rule: allow 1 icmp type 128": 128,
+		"add rule: allow 2 icmp type 128": 128,
+		"add rule: allow 2 icmp type 135": 135,
+		"add rule: allow 2 icmp type 136": 136,
+	}
+	seen := map[string]bool{}
+	var allows []string
+	for _, r := range applyTableRequests("subspace", &spec) {
+		if !strings.HasPrefix(r.op, "add rule: allow ") {
+			continue
+		}
+		allows = append(allows, r.op)
+		if typ, ok := want[r.op]; ok {
+			seen[r.op] = true
+			if !bytes.Contains(r.data, typeMatch(typ)) {
+				t.Errorf("%s: no match on ICMP type %d", r.op, typ)
+			}
+			if bytes.Contains(r.data, typeMatch(13)) {
+				t.Errorf("%s: matches the timestamp request", r.op)
+			}
+		} else if bytes.Contains(r.data, anyType) {
+			t.Errorf("%s: matches an ICMP type", r.op)
+		}
+	}
+	if len(seen) != len(want) || len(allows) != len(want)+1 {
+		t.Fatalf("allow rules:\n%s", strings.Join(allows, "\n"))
 	}
 }
 

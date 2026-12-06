@@ -173,6 +173,33 @@ type Allow struct {
 	// Ports restricts destination ports (TCP, UDP and SCTP only); empty
 	// means every port.
 	Ports []PortRange
+	// ICMPTypes, for ProtoICMP and ProtoICMPv6 only, are the ICMP types
+	// that may start a connection; empty means the echo request alone
+	// (type 8, or 128 for ICMPv6), as in the userspace datapath's filter
+	// (client/filter). ICMP errors about a connection pass as related to
+	// it whatever this says. (Every type used to be accepted, so a source
+	// allowed only to ping also had timestamp and other requests answered:
+	// round-7.)
+	ICMPTypes []uint8
+}
+
+// ICMP echo request types.
+const (
+	icmpEchoRequest   uint8 = 8
+	icmpv6EchoRequest uint8 = 128
+)
+
+// icmpTypes is what an ICMP Allow admits as new, nil for other protocols.
+func (a *Allow) icmpTypes() []uint8 {
+	switch {
+	case len(a.ICMPTypes) > 0:
+		return a.ICMPTypes
+	case a.Proto == ProtoICMP:
+		return []uint8{icmpEchoRequest}
+	case a.Proto == ProtoICMPv6:
+		return []uint8{icmpv6EchoRequest}
+	}
+	return nil
 }
 
 // TableSpec is the complete destination-side policy for traffic that
@@ -197,7 +224,7 @@ type Allow struct {
 //		ip daddr L jump allow    (one rule per Local address; ip6 likewise)
 //		counter drop
 //	}
-//	chain allow { <one rule per Allow> accept }
+//	chain allow { <one rule per Allow, and per ICMP type in one> accept }
 //
 // A connection the policy stopped allowing is cut by marking its conntrack
 // entry (Client.MarkConntrack with CutMark) rather than deleting it: the
@@ -294,6 +321,9 @@ func validateSpec(name string, spec *TableSpec) error {
 		}
 		if len(a.Ports) > 0 && a.Proto != ProtoTCP && a.Proto != ProtoUDP && a.Proto != ProtoSCTP {
 			return fmt.Errorf("netlink: allow rule %d: ports need protocol TCP, UDP or SCTP", i)
+		}
+		if len(a.ICMPTypes) > 0 && a.Proto != ProtoICMP && a.Proto != ProtoICMPv6 {
+			return fmt.Errorf("netlink: allow rule %d: ICMP types need protocol ICMP or ICMPv6", i)
 		}
 		for _, p := range a.Ports {
 			if p.From > p.To {
@@ -694,34 +724,55 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 				b.setElems(nftMsgNewSetElem, "__set%d", portSet, intervalElems(iv))
 			}
 		}
-		b.rule(chainAllow, "add rule: allow "+strconv.Itoa(i), func(x *exprList) {
-			if a.Source != "" {
-				si := sets[a.Source]
-				if si.family == IPv4 {
-					x.meta(nftMetaNFProto)
-					x.cmp(nftCmpEq, []byte{nfprotoIPv4})
-					x.payload(nftPayloadNetwork, 12, 4)
-				} else {
-					x.meta(nftMetaNFProto)
-					x.cmp(nftCmpEq, []byte{nfprotoIPv6})
-					x.payload(nftPayloadNetwork, 8, 16)
+		// ICMP: one rule per type that may start a connection (-1: the
+		// rule is not about ICMP types).
+		types := []int{-1}
+		if ts := a.icmpTypes(); ts != nil {
+			types = types[:0]
+			for _, t := range ts {
+				if !slices.Contains(types, int(t)) {
+					types = append(types, int(t))
 				}
-				x.lookup(a.Source, si.id)
 			}
-			if a.Proto != 0 {
-				x.meta(nftMetaL4Proto)
-				x.cmp(nftCmpEq, []byte{a.Proto})
+		}
+		for _, typ := range types {
+			op := "add rule: allow " + strconv.Itoa(i)
+			if typ >= 0 {
+				op += " icmp type " + strconv.Itoa(typ)
 			}
-			if portSet != 0 || onePort != nil {
-				x.payload(nftPayloadTransport, 2, 2)
-			}
-			if portSet != 0 {
-				x.lookup("__set%d", portSet)
-			} else if onePort != nil {
-				x.cmp(nftCmpEq, onePort)
-			}
-			x.verdict(nfAccept, "")
-		})
+			b.rule(chainAllow, op, func(x *exprList) {
+				if a.Source != "" {
+					si := sets[a.Source]
+					if si.family == IPv4 {
+						x.meta(nftMetaNFProto)
+						x.cmp(nftCmpEq, []byte{nfprotoIPv4})
+						x.payload(nftPayloadNetwork, 12, 4)
+					} else {
+						x.meta(nftMetaNFProto)
+						x.cmp(nftCmpEq, []byte{nfprotoIPv6})
+						x.payload(nftPayloadNetwork, 8, 16)
+					}
+					x.lookup(a.Source, si.id)
+				}
+				if a.Proto != 0 {
+					x.meta(nftMetaL4Proto)
+					x.cmp(nftCmpEq, []byte{a.Proto})
+				}
+				if typ >= 0 { // the ICMP type is the transport header's first byte
+					x.payload(nftPayloadTransport, 0, 1)
+					x.cmp(nftCmpEq, []byte{byte(typ)})
+				}
+				if portSet != 0 || onePort != nil {
+					x.payload(nftPayloadTransport, 2, 2)
+				}
+				if portSet != 0 {
+					x.lookup("__set%d", portSet)
+				} else if onePort != nil {
+					x.cmp(nftCmpEq, onePort)
+				}
+				x.verdict(nfAccept, "")
+			})
+		}
 	}
 	b.rule(chainInput, "add rule: iifname "+spec.Interface+" jump "+chainMesh, func(x *exprList) {
 		x.meta(nftMetaIifname)

@@ -576,7 +576,10 @@ func testSpec(dev string) TableSpec {
 			{Source: "trusted4", Proto: ProtoTCP, Ports: []PortRange{{7001, 7001}, {8000, 8010}}},
 			{Source: "trusted6", Proto: ProtoTCP, Ports: []PortRange{{7001, 7001}}},
 			{Source: "trusted4", Proto: ProtoUDP, Ports: []PortRange{{5353, 5353}}},
-			{Proto: ProtoICMPv6}, // neighbour discovery on the veth test link
+			{Source: "trusted4", Proto: ProtoICMP}, // echo requests only
+			// Echo, and neighbour discovery on the veth test link (a
+			// WireGuard interface has none).
+			{Proto: ProtoICMPv6, ICMPTypes: []uint8{128, 135, 136}},
 		},
 	}
 }
@@ -612,7 +615,10 @@ func TestIntegrationNFTables(t *testing.T) {
 		"ip saddr @trusted4 tcp dport { 7001, 8000-8010 } accept\n",
 		"ip6 saddr @trusted6 tcp dport 7001 accept\n",
 		"ip saddr @trusted4 udp dport 5353 accept\n",
-		"meta l4proto ipv6-icmp accept\n",
+		"ip saddr @trusted4 icmp type echo-request accept\n",
+		"icmpv6 type echo-request accept\n",
+		"icmpv6 type nd-neighbor-solicit accept\n",
+		"icmpv6 type nd-neighbor-advert accept\n",
 		"counter packets 0 bytes 0 drop\n",
 	} {
 		if !strings.Contains(text, want) {
@@ -627,7 +633,7 @@ func TestIntegrationNFTables(t *testing.T) {
 			kinds[k]++
 		}
 	}
-	if kinds["table"] != 1 || kinds["chain"] != 5 || kinds["set"] != 2 || kinds["rule"] != 16 {
+	if kinds["table"] != 1 || kinds["chain"] != 5 || kinds["set"] != 2 || kinds["rule"] != 19 {
 		t.Fatalf("nft -j inventory %v", kinds)
 	}
 	tables, err := c.Tables()
@@ -772,12 +778,38 @@ func TestIntegrationNFTablesFunctional(t *testing.T) {
 			t.Fatalf("baseline: %s -> %s failed without any table", tc.src, tc.dst)
 		}
 	}
+	// ICMP: an allowed source may ping, and have nothing else answered
+	// (round-7: a timestamp request was).
+	icmp := func(src, dst string, typ int) bool {
+		cmd := exec.Command("ip", "netns", "exec", "nlcli", os.Args[0], "-test.run=^TestHelperProcess$")
+		cmd.Env = append(os.Environ(), "NETLINK_HELPER=icmp", "NL_SRC="+src, "NL_DST="+dst, "NL_TYPE="+strconv.Itoa(typ))
+		return cmd.Run() == nil
+	}
+	icmpCases := []struct {
+		src     string
+		typ     int
+		allowed bool
+	}{
+		{"10.253.0.2", 8, true},   // echo request from an allowed source
+		{"10.253.0.2", 13, false}, // timestamp request from an allowed source
+		{"10.253.0.3", 8, false},  // echo request from another source
+	}
+	for _, tc := range icmpCases {
+		if !icmp(tc.src, "10.253.0.1", tc.typ) {
+			t.Fatalf("baseline: ICMP type %d from %s not answered without any table", tc.typ, tc.src)
+		}
+	}
 	if err := c.ApplyTable(testTable, testSpec("nlveth0")); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range cases {
 		if got := dial(tc.src, tc.dst); got != tc.allowed {
 			t.Errorf("%s -> %s: connected=%v, want %v", tc.src, tc.dst, got, tc.allowed)
+		}
+	}
+	for _, tc := range icmpCases {
+		if got := icmp(tc.src, "10.253.0.1", tc.typ); got != tc.allowed {
+			t.Errorf("ICMP type %d from %s: answered=%v, want %v", tc.typ, tc.src, got, tc.allowed)
 		}
 	}
 
@@ -856,6 +888,45 @@ func TestHelperProcess(t *testing.T) {
 			os.Exit(1)
 		}
 		os.Exit(0)
+	case "icmp":
+		// Sends one ICMP request (echo 8 or timestamp 13) and waits a
+		// second for its reply (type 0 or 14).
+		typ, _ := strconv.Atoi(os.Getenv("NL_TYPE"))
+		conn, err := net.ListenPacket("ip4:icmp", os.Getenv("NL_SRC"))
+		if err != nil {
+			os.Exit(2)
+		}
+		msg := []byte{byte(typ), 0, 0, 0, 0x12, 0x34, 0, 1}
+		if typ == 13 {
+			msg = append(msg, make([]byte, 12)...) // originate, receive, transmit
+		}
+		var sum uint32
+		for i := 0; i < len(msg); i += 2 {
+			sum += uint32(msg[i])<<8 | uint32(msg[i+1])
+		}
+		for sum > 0xffff {
+			sum = sum>>16 + sum&0xffff
+		}
+		msg[2], msg[3] = byte(^sum>>8), byte(^sum)
+		dst := &net.IPAddr{IP: net.ParseIP(os.Getenv("NL_DST"))}
+		if _, err := conn.WriteTo(msg, dst); err != nil {
+			os.Exit(2)
+		}
+		want := byte(0)
+		if typ == 13 {
+			want = 14
+		}
+		conn.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := conn.ReadFrom(buf)
+			if err != nil {
+				os.Exit(1)
+			}
+			if n >= 8 && buf[0] == want && buf[4] == 0x12 && buf[5] == 0x34 && from.(*net.IPAddr).IP.Equal(dst.IP) {
+				os.Exit(0)
+			}
+		}
 	case "stream":
 		// Keeps sending on one connection (TCP or UDP) until killed.
 		network := os.Getenv("NL_NET")

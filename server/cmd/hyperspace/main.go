@@ -360,6 +360,11 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	// The addresses nodes connected from before this start keep their
+	// reserved pending slots (round-8 #209).
+	addrsFile := filepath.Join(*data, nodeAddrsName)
+	pools.RestoreNodeAddrs(loadNodeAddrs(addrsFile, log))
+	go keepNodeAddrs(ctx, pools, addrsFile, log)
 	srv.ConnState = pools.ConnState
 	var ln net.Listener = pools
 	var plain *http.Server
@@ -440,6 +445,9 @@ func cmdServe(args []string) error {
 		defer cancel()
 		if plain != nil {
 			plain.Shutdown(sctx)
+		}
+		if err := saveNodeAddrs(addrsFile, pools.NodeAddrs()); err != nil {
+			log.Warn("node addresses not saved", "file", addrsFile, "err", err)
 		}
 		return srv.Shutdown(sctx)
 	case err := <-errc:

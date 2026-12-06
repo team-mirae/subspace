@@ -4,8 +4,10 @@ package ratelimit
 
 import (
 	"crypto/tls"
+	"math"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,7 +98,8 @@ const (
 // that client's limit that is reached), so idle connections can't keep
 // everyone else out. Only node connections are never displaced. The pending
 // pool makes room from the network holding the most pending slots, and
-// only for a newcomer whose network holds fewer (pendingYieldsLocked).
+// only for a newcomer whose network holds fewer, or as many and has left
+// fewer connections unused lately (pendingYieldsLocked).
 type Listener struct {
 	net.Listener
 	lim Limits
@@ -110,10 +113,16 @@ type Listener struct {
 	byNode map[string]int           // node pool connections per node id
 	seq    uint64                   // orders accepts and idle moments (ties in time)
 
-	// NodeReserve: pending connections from node addresses, and when each
-	// address (ClientKey) last left the node pool.
+	// NodeReserve: pending connections from node addresses; when each
+	// address (ClientKey) last left the node pool, and as which node; and
+	// each node's remembered addresses, oldest first.
 	reserved   int
-	nodeRecent map[string]time.Time
+	nodeRecent map[string]nodeSeen
+	nodeAddrs  map[string][]string
+
+	// history: pending connections opened per network (the widest prefix
+	// key), decaying (pendingHistory).
+	history map[string]decaying
 
 	refused, evicted, expired, overflow atomic.Uint64
 
@@ -133,7 +142,7 @@ const acceptKeys = 1 << 14
 
 func newListener(l net.Listener, lim Limits, now func() time.Time) *Listener {
 	ll := &Listener{Listener: l, lim: lim, now: now, stop: make(chan struct{}), byNode: map[string]int{},
-		nodeRecent: map[string]time.Time{}}
+		nodeRecent: map[string]nodeSeen{}, nodeAddrs: map[string][]string{}, history: map[string]decaying{}}
 	if lim.AcceptEvery > 0 {
 		burst := max(lim.AcceptBurst, 1)
 		// New keys start full: after a restart every client is new, and
@@ -189,6 +198,9 @@ func (l *Listener) Accept() (net.Conn, error) {
 		lc.acceptSeq, lc.idleSeq = l.seq, l.seq
 		lc.nodeAddr = l.nodeAddrLocked(lc.keys[0], now)
 		victims, ok := l.admitLocked(lc, poolPending, now)
+		if ok {
+			l.addHistoryLocked(lc.keys[len(lc.keys)-1], now)
+		}
 		l.mu.Unlock()
 		closeAll(victims)
 		if !ok {
@@ -314,7 +326,7 @@ func (l *Listener) victimLocked(p pool, key string, from class, now time.Time) *
 		}
 		switch {
 		case p == poolPending:
-			if best == nil || l.pendingBefore(c, best) {
+			if best == nil || l.pendingBefore(c, best, now) {
 				best = c
 			}
 		case !c.active:
@@ -338,11 +350,22 @@ func (l *Listener) victimLocked(p pool, key string, from class, now time.Time) *
 // narrower ones; within one client address, a connection that has sent
 // nothing yet (not even a TLS ClientHello) before one that has; then the
 // oldest.
-func (l *Listener) pendingBefore(a, b *limitedConn) bool {
+//
+// Between networks that hold as many, the one that has opened the most
+// pending connections that went nowhere lately (pendingHistory) gives way
+// first: a network
+// that holds its slots by closing and reopening connections ranks before
+// one whose connection is a handshake it opened once (round-8 #209).
+func (l *Listener) pendingBefore(a, b *limitedConn, now time.Time) bool {
 	by := l.by[poolPending]
 	for i, j := len(a.keys)-1, len(b.keys)-1; i >= 0 && j >= 0; i, j = i-1, j-1 {
 		if na, nb := by[a.keys[i]], by[b.keys[j]]; na != nb {
 			return na > nb
+		}
+	}
+	if wa, wb := a.keys[len(a.keys)-1], b.keys[len(b.keys)-1]; wa != wb {
+		if ha, hb := l.historyLocked(wa, now), l.historyLocked(wb, now); ha != hb {
+			return ha > hb
 		}
 	}
 	if ha, hb := a.heard.Load(), b.heard.Load(); ha != hb {
@@ -362,17 +385,105 @@ func (l *Listener) pendingBefore(a, b *limitedConn) bool {
 // slot (a client's own connections make room for each other). A pending
 // connection past a third of Idle gives way to anyone: a handshake takes
 // far less, so it is one held open, not one in progress.
+//
+// Refusing every tie handed the pool to whoever held one young connection
+// in each of enough networks: by closing and reopening each one before it
+// was Idle/3 old, 192 /24s kept every browser, enrollment and (after a
+// restart) every node out (round-8 #209). So two networks that tie on
+// what they hold are judged by what they have opened lately: the
+// newcomer's network, its own connection counted, must have opened fewer
+// pending connections that went nowhere (pendingHistory) than the
+// victim's. Holding a slot by redialling builds that count up (a
+// connection that makes its request leaves the pending pool, and is not
+// counted); to tie with a network that opens a connection now and then,
+// an attacker needs about as many networks as it opens connections in
+// pendingHistory's half-life.
 func (l *Listener) pendingYieldsLocked(v, c *limitedConn, now time.Time) bool {
 	if l.lim.Idle > 0 && now.Sub(v.accepted) >= l.lim.Idle/3 {
 		return true
 	}
 	by := l.by[poolPending]
 	for i, j := len(c.keys)-1, len(v.keys)-1; i >= 0 && j >= 0; i, j = i-1, j-1 {
-		if c.keys[i] != v.keys[j] {
-			return by[c.keys[i]]+1 < by[v.keys[j]]
+		if c.keys[i] == v.keys[j] {
+			continue
 		}
+		nc, nv := by[c.keys[i]]+1, by[v.keys[j]]
+		if nc != nv || i != len(c.keys)-1 || j != len(v.keys)-1 {
+			return nc < nv
+		}
+		return l.historyLocked(c.keys[i], now)+1 < l.historyLocked(v.keys[j], now)
 	}
 	return true
+}
+
+// pendingHistory is the half-life of a network's count of pending
+// connections opened and not used (Listener.history); historyKeys bounds
+// the networks counted.
+const (
+	pendingHistory = 10 * time.Minute
+	historyKeys    = 1 << 14
+)
+
+// decaying is a count that halves every pendingHistory.
+type decaying struct {
+	v  float64
+	at time.Time
+}
+
+func (d decaying) value(now time.Time) float64 {
+	if dt := now.Sub(d.at); dt > 0 {
+		return d.v * math.Exp2(-float64(dt)/float64(pendingHistory))
+	}
+	return d.v
+}
+
+// historyLocked is how many pending connections network key (a widest
+// prefix key) opened lately, each counted less as it ages.
+func (l *Listener) historyLocked(key string, now time.Time) float64 {
+	if d, ok := l.history[key]; ok {
+		return d.value(now)
+	}
+	return 0
+}
+
+// addHistoryLocked counts one more pending connection opened by network
+// key. With the table full, counts that have decayed to almost nothing go
+// first, then the smallest: a network that churns keeps its count.
+func (l *Listener) addHistoryLocked(key string, now time.Time) {
+	d, ok := l.history[key]
+	if !ok && len(l.history) >= historyKeys {
+		var low string
+		lowV := math.Inf(1)
+		for k, x := range l.history {
+			v := x.value(now)
+			if v < 0.01 {
+				delete(l.history, k)
+				continue
+			}
+			if v < lowV {
+				low, lowV = k, v
+			}
+		}
+		if len(l.history) >= historyKeys {
+			delete(l.history, low)
+		}
+	}
+	l.history[key] = decaying{v: d.value(now) + 1, at: now}
+}
+
+// refundHistoryLocked takes back the count of a pending connection of
+// network key that reached its first request: what is counted is
+// connections that went nowhere (held, closed or dropped before a
+// request), which is how slots are held, not how they are used. Nodes and
+// browsers of one busy network don't build it up by reconnecting.
+func (l *Listener) refundHistoryLocked(key string, now time.Time) {
+	if d, ok := l.history[key]; ok {
+		if v := d.value(now) - 1; v > 0.01 {
+			l.history[key] = decaying{v: v, at: now}
+		} else {
+			delete(l.history, key)
+		}
+	}
 }
 
 func (l *Listener) addLocked(c *limitedConn, p pool) {
@@ -410,30 +521,134 @@ func (l *Listener) removeLocked(c *limitedConn) {
 		l.reserved--
 	}
 	if c.pool == poolNode && l.lim.NodeReserve > 0 && l.lim.NodeRecent > 0 {
-		l.rememberNodeLocked(c.keys[0], l.now())
+		l.rememberNodeLocked(c.keys[0], c.nodeID, l.now())
 	}
 }
 
-// nodeRecentKeys bounds the addresses NodeRecent remembers.
-const nodeRecentKeys = 1 << 14
+// nodeRecentKeys bounds the addresses NodeRecent remembers, and
+// nodeAddrsPerNode those it remembers for one node (Limits.Node's id). A
+// node that roams uses a few; one node's certificate presented from many
+// addresses made each of them a node address for an hour, and with 64 of
+// them an insider held the whole reserve (round-8 #209).
+const (
+	nodeRecentKeys   = 1 << 14
+	nodeAddrsPerNode = 4
+)
+
+// nodeSeen is when an address last left the node pool, and as which node
+// ("" if Limits.Node named none).
+type nodeSeen struct {
+	at time.Time
+	id string
+}
 
 // rememberNodeLocked notes that address key (ClientKey) held a node pool
-// connection at now.
-func (l *Listener) rememberNodeLocked(key string, now time.Time) {
-	if _, ok := l.nodeRecent[key]; !ok && len(l.nodeRecent) >= nodeRecentKeys {
-		for k, t := range l.nodeRecent {
-			if now.Sub(t) >= l.lim.NodeRecent {
-				delete(l.nodeRecent, k)
+// connection of node id at now. A node's oldest address beyond
+// nodeAddrsPerNode is forgotten; past nodeRecentKeys, the expired ones and
+// then the oldest.
+func (l *Listener) rememberNodeLocked(key, id string, now time.Time) {
+	l.forgetNodeAddrLocked(key)
+	if len(l.nodeRecent) >= nodeRecentKeys {
+		for k, s := range l.nodeRecent {
+			if now.Sub(s.at) >= l.lim.NodeRecent {
+				l.forgetNodeAddrLocked(k)
 			}
 		}
-		for k := range l.nodeRecent { // all recent: any one goes
-			if len(l.nodeRecent) < nodeRecentKeys {
-				break
+		for len(l.nodeRecent) >= nodeRecentKeys {
+			var oldest string
+			for k, s := range l.nodeRecent {
+				if oldest == "" || s.at.Before(l.nodeRecent[oldest].at) {
+					oldest = k
+				}
 			}
-			delete(l.nodeRecent, k)
+			l.forgetNodeAddrLocked(oldest)
 		}
 	}
-	l.nodeRecent[key] = now
+	l.nodeRecent[key] = nodeSeen{at: now, id: id}
+	if id == "" {
+		return
+	}
+	addrs := append(l.nodeAddrs[id], key)
+	for len(addrs) > nodeAddrsPerNode {
+		delete(l.nodeRecent, addrs[0])
+		addrs = addrs[1:]
+	}
+	l.nodeAddrs[id] = addrs
+}
+
+// forgetNodeAddrLocked drops address key from NodeRecent.
+func (l *Listener) forgetNodeAddrLocked(key string) {
+	s, ok := l.nodeRecent[key]
+	if !ok {
+		return
+	}
+	delete(l.nodeRecent, key)
+	if s.id == "" {
+		return
+	}
+	addrs := slices.DeleteFunc(slices.Clone(l.nodeAddrs[s.id]), func(a string) bool { return a == key })
+	if len(addrs) == 0 {
+		delete(l.nodeAddrs, s.id)
+	} else {
+		l.nodeAddrs[s.id] = addrs
+	}
+}
+
+// NodeAddr is an address that held a node pool connection (NodeRecent),
+// as NodeAddrs lists them and RestoreNodeAddrs takes them back.
+type NodeAddr struct {
+	Addr string    `json:"addr"` // ClientKey
+	Node string    `json:"node,omitempty"`
+	Seen time.Time `json:"seen"`
+}
+
+// NodeAddrs lists the addresses that may take NodeReserve slots now: those
+// with a node pool connection (seen now) and those that held one within
+// NodeRecent. A server saves them and hands them to its next listener
+// (RestoreNodeAddrs): the reserve was empty after every restart, which is
+// when every node reconnects (round-8 #209).
+func (l *Listener) NodeAddrs() []NodeAddr {
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	seen := map[string]bool{}
+	var out []NodeAddr
+	for c := range l.conns[poolNode] {
+		if k := c.keys[0]; !seen[k] {
+			seen[k] = true
+			out = append(out, NodeAddr{Addr: k, Node: c.nodeID, Seen: now})
+		}
+	}
+	for k, s := range l.nodeRecent {
+		if !seen[k] && now.Sub(s.at) < l.lim.NodeRecent {
+			out = append(out, NodeAddr{Addr: k, Node: s.id, Seen: s.at})
+		}
+	}
+	return out
+}
+
+// RestoreNodeAddrs remembers addrs (an earlier listener's NodeAddrs) as
+// addresses that held node pool connections, each as of its Seen time,
+// oldest first; those older than NodeRecent or in the future are left
+// out, and the per-node cap applies as it did when they were first seen.
+func (l *Listener) RestoreNodeAddrs(addrs []NodeAddr) {
+	if l.lim.NodeReserve <= 0 || l.lim.NodeRecent <= 0 {
+		return
+	}
+	now := l.now()
+	addrs = slices.Clone(addrs)
+	slices.SortFunc(addrs, func(a, b NodeAddr) int { return a.Seen.Compare(b.Seen) })
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, a := range addrs {
+		if a.Addr == "" || a.Seen.After(now) || now.Sub(a.Seen) >= l.lim.NodeRecent {
+			continue
+		}
+		if s, ok := l.nodeRecent[a.Addr]; ok && !s.at.Before(a.Seen) {
+			continue
+		}
+		l.rememberNodeLocked(a.Addr, a.Node, a.Seen)
+	}
 }
 
 // nodeAddrLocked reports whether a new connection from address key
@@ -446,8 +661,8 @@ func (l *Listener) nodeAddrLocked(key string, now time.Time) bool {
 	if l.by[poolNode][key] > 0 {
 		return true
 	}
-	t, ok := l.nodeRecent[key]
-	return ok && now.Sub(t) < l.lim.NodeRecent
+	s, ok := l.nodeRecent[key]
+	return ok && now.Sub(s.at) < l.lim.NodeRecent
 }
 
 // nodeFitsLocked reports whether node id may have one more connection in
@@ -500,6 +715,7 @@ func (l *Listener) ConnState(nc net.Conn, st http.ConnState) {
 			c.active, c.idleSince, c.idleSeq = false, now, l.seq
 		}
 		if c.pool == poolPending && (st == http.StateActive || st == http.StateIdle) {
+			l.refundHistoryLocked(c.keys[len(c.keys)-1], now)
 			l.removeLocked(c)
 			c.removed = false
 			if cert && l.fitsLocked(c, poolNode) && l.nodeFitsLocked(nodeID) {

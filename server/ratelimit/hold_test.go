@@ -151,6 +151,14 @@ func v4Nets(k int) func(int) string {
 	return func(i int) string { return fmt.Sprintf("10.%d.%d.1:%d", (i%k)/250, (i%k)%250, 1000+i%60000) }
 }
 
+// v6Nets is one address in each of n /48s, used in turn.
+func v6Nets(n int) func(int) string {
+	return func(i int) string {
+		j := i % n
+		return fmt.Sprintf("[2001:%x:%x::1]:%d", 0xdb8+(j>>16), j&0xffff, 1000+i%60000)
+	}
+}
+
 // However the held connections are used before they are replaced, and
 // however quickly, nodes that come after a restart (no node address
 // known) and browsers get in (round-8 #209 and its follow-ups).
@@ -223,5 +231,20 @@ func TestListenerRefusedAnonymousNotCounted(t *testing.T) {
 	p.l.mu.Unlock()
 	if !isClosed(c.fake) || h != 0 {
 		t.Fatalf("refused %v, its network counted %v; want refused and not counted", isClosed(c.fake), h)
+	}
+}
+
+// Networks the history counts are told apart from newcomers from their
+// second connection on: 65,536 /48s, each used in turn, hold the general
+// slots against nodes and browsers only until each has been used once.
+// (The table keeps historyKeys networks; it kept 16,384, and 20,000 /48s
+// held the slots for as long as they kept it up.)
+func TestListenerFreshNetworksCounted(t *testing.T) {
+	const nets = 65536
+	every := 4 * time.Second
+	warm := time.Duration(nets/256)*every + time.Minute // each network used once, and some again
+	r := hold{k: 256, every: every, addr: v6Nets(nets), lim: reserveLimits(), warm: warm, run: 2 * time.Minute}.play(t)
+	if r.in != 20 || r.browsers != r.browserTries {
+		t.Errorf("%d /48s in turn: nodes %d/20, browsers %d/%d; %+v", nets, r.in, r.browsers, r.browserTries, r.st)
 	}
 }

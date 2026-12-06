@@ -3,9 +3,7 @@
 package ratelimit
 
 import (
-	"container/list"
 	"crypto/tls"
-	"math"
 	"net"
 	"net/http"
 	"slices"
@@ -125,9 +123,8 @@ type Listener struct {
 	ownerAddrs map[string][]string
 
 	// history: pending connections opened per network (the widest prefix
-	// key), decaying (pendingHistory), least recently counted last.
-	history    map[string]*list.Element // of *historyEntry
-	historyLRU *list.List
+	// key), decaying (pendingHistory).
+	history *netHistory
 
 	refused, evicted, expired, overflow atomic.Uint64
 
@@ -148,7 +145,7 @@ const acceptKeys = 1 << 14
 func newListener(l net.Listener, lim Limits, now func() time.Time) *Listener {
 	ll := &Listener{Listener: l, lim: lim, now: now, stop: make(chan struct{}), byNode: map[string]int{},
 		nodeRecent: map[string]nodeSeen{}, nodeAddrs: map[string][]string{}, ownerAddrs: map[string][]string{},
-		history: map[string]*list.Element{}, historyLRU: list.New()}
+		history: newNetHistory(historyKeys)}
 	if lim.AcceptEvery > 0 {
 		burst := max(lim.AcceptBurst, 1)
 		// New keys start full: after a restart every client is new, and
@@ -400,10 +397,14 @@ func (l *Listener) pendingBefore(a, b *limitedConn, now time.Time) bool {
 // newcomer's network, its own connection counted, must have opened fewer
 // pending connections that held their slot (pendingHistory) than the
 // victim's. Holding a slot by redialling builds that count up (a
-// connection whose first request is answered soon after it was accepted
-// is taken back off it, refundHistoryLocked); to tie with a network that
-// opens a connection now and then, an attacker needs about as many
-// networks as it opens connections in pendingHistory's half-life.
+// connection that makes its first request soon after it was accepted is
+// taken back off it, refundHistoryLocked): from its second connection in
+// the table's memory on, a network that redials counts more than one, and
+// a newcomer from a network that opened nothing lately makes room. To tie
+// with such a newcomer, an attacker must open every connection from a
+// network not counted yet: it holds the slots for as long as it has
+// networks it hasn't used, and for good only with more networks than the
+// table keeps (historyKeys).
 func (l *Listener) pendingYieldsLocked(v, c *limitedConn, now time.Time) bool {
 	if l.lim.Idle > 0 && now.Sub(v.accepted) >= l.lim.Idle/3 {
 		return true
@@ -425,9 +426,22 @@ func (l *Listener) pendingYieldsLocked(v, c *limitedConn, now time.Time) bool {
 // pendingHistory is the half-life of a network's count of pending
 // connections that held their slot (Listener.history); historyKeys bounds
 // the networks counted.
+//
+// historyKeys is also how many networks an attacker needs to hold the
+// pending pool for good against newcomers that have no count of their
+// own: with more than that, each of its networks is forgotten before it
+// opens its next connection, so it counts one, as a newcomer does, and
+// ties are refused. With fewer, it holds the pool only until it has used
+// every network once (at the slowest redial that holds the general slots,
+// 192 every 5 s, about 40 networks a second): from then on each is still
+// counted when it redials, at more than one, and a newcomer from a
+// network that opened nothing lately makes room. At about 50 bytes a
+// network (and nothing for the garbage collector to scan), 2^18 networks
+// cost about 16 MB, taken only as networks are seen. It was 2^14: about
+// 17,000 IPv6 /48s were enough.
 const (
 	pendingHistory = 10 * time.Minute
-	historyKeys    = 1 << 14
+	historyKeys    = 1 << 18
 )
 
 // handshakeTime is how long a pending connection takes at most to reach
@@ -438,52 +452,17 @@ const (
 // longer not at all (refundHistoryLocked).
 const handshakeTime = 2 * time.Second
 
-// decaying is a count that halves every pendingHistory.
-type decaying struct {
-	v  float64
-	at time.Time
-}
-
-func (d decaying) value(now time.Time) float64 {
-	if dt := now.Sub(d.at); dt > 0 {
-		return d.v * math.Exp2(-float64(dt)/float64(pendingHistory))
-	}
-	return d.v
-}
-
-// historyEntry is one network's count in Listener.history.
-type historyEntry struct {
-	key string
-	d   decaying
-}
-
 // historyLocked is how many pending connections network key (a widest
 // prefix key) opened lately and held, each counted less as it ages.
 func (l *Listener) historyLocked(key string, now time.Time) float64 {
-	if e, ok := l.history[key]; ok {
-		return e.Value.(*historyEntry).d.value(now)
-	}
-	return 0
+	return l.history.get(key, now)
 }
 
 // addHistoryLocked counts one more pending connection opened by network
 // key. With the table full, the network counted least recently is
-// forgotten: one that keeps redialling keeps its count, and making room
-// takes constant time (a scan of the whole table on every new network,
-// under the listener's lock, let fresh networks slow down every accept).
+// forgotten: one that keeps redialling keeps its count.
 func (l *Listener) addHistoryLocked(key string, now time.Time) {
-	if e, ok := l.history[key]; ok {
-		h := e.Value.(*historyEntry)
-		h.d = decaying{v: h.d.value(now) + 1, at: now}
-		l.historyLRU.MoveToFront(e)
-		return
-	}
-	for l.historyLRU.Len() >= historyKeys {
-		last := l.historyLRU.Back()
-		l.historyLRU.Remove(last)
-		delete(l.history, last.Value.(*historyEntry).key)
-	}
-	l.history[key] = l.historyLRU.PushFront(&historyEntry{key: key, d: decaying{v: 1, at: now}})
+	l.history.add(key, now)
 }
 
 // refundHistoryLocked takes back part of the count of a connection of
@@ -505,17 +484,8 @@ func (l *Listener) addHistoryLocked(key string, now time.Time) {
 // rule, when it is taken back makes no difference to what a holder is
 // counted.
 func (l *Listener) refundHistoryLocked(key string, waited time.Duration, now time.Time) {
-	part := 1 - float64(waited)/float64(handshakeTime)
-	e, ok := l.history[key]
-	if !ok || part <= 0 {
-		return
-	}
-	h := e.Value.(*historyEntry)
-	if v := h.d.value(now) - min(part, 1); v > 0.01 {
-		h.d = decaying{v: v, at: now}
-	} else {
-		l.historyLRU.Remove(e)
-		delete(l.history, key)
+	if part := 1 - float64(waited)/float64(handshakeTime); part > 0 {
+		l.history.sub(key, min(part, 1), now)
 	}
 }
 

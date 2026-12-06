@@ -228,8 +228,15 @@ func TestListenerHistoryFull(t *testing.T) {
 	}
 	p.l.addHistoryLocked(key(0), now.Add(time.Second)) // counted again: most recent
 	p.l.addHistoryLocked(key(historyKeys), now.Add(2*time.Second))
-	if len(p.l.history) != historyKeys || p.l.historyLRU.Len() != historyKeys {
-		t.Fatalf("%d networks counted (%d in order); want %d", len(p.l.history), p.l.historyLRU.Len(), historyKeys)
+	if n := p.l.history.len(); n != historyKeys || len(p.l.history.index) != historyKeys {
+		t.Fatalf("%d networks counted (%d indexed); want %d", n, len(p.l.history.index), historyKeys)
+	}
+	n := 0
+	for i := p.l.history.head; i >= 0; i = p.l.history.ents[i].next {
+		n++
+	}
+	if n != historyKeys {
+		t.Fatalf("%d networks in order; want %d", n, historyKeys)
 	}
 	h := func(i int) float64 { return p.l.historyLocked(key(i), now) }
 	if h(0) < 1.9 || h(1) != 0 || h(historyKeys) != 1 {

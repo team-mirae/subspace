@@ -85,6 +85,23 @@ const nodePerNode = 8
 // still take the pending slots kept for nodes (ratelimit.Limits.NodeRecent).
 const nodeRecent = time.Hour
 
+// anonWriteStall is how long one write of a response on an anonymous
+// connection may make no progress before the connection is closed
+// (ratelimit.Limits.WriteStall): as long as one may sit idle.
+const anonWriteStall = anonIdle
+
+// usePools makes srv's connections pools': through ConnState the listener
+// learns what each connection is and does, and an anonymous one whose
+// client stops taking its answer is closed (ratelimit.Listener.CutStalls,
+// round-8 #209 follow-up: such connections stayed active, and active
+// anonymous connections from 32 /24s held the whole anonymous pool). Call
+// it with srv.Handler as it will be served.
+func usePools(srv *http.Server, pools *ratelimit.Listener) {
+	srv.ConnState = pools.ConnState
+	srv.ConnContext = pools.ConnContext
+	srv.Handler = pools.CutStalls(srv.Handler)
+}
+
 // connLimits are the limits of one public listener (ratelimit.Limits).
 type connLimits struct {
 	nodeTotal, nodePerClient int // connections with a node certificate
@@ -105,7 +122,7 @@ func (c connLimits) limits() ratelimit.Limits {
 		Pending: pending, PendingPerClient: max(c.anonPerClient, c.nodePerClient),
 		NodeReserve: pending / 4, NodeRecent: nodeRecent,
 		Total: c.anonTotal, PerClient: c.anonPerClient,
-		Idle: anonIdle, MaxAge: anonMaxAge, HardAge: anonHardAge,
+		Idle: anonIdle, MaxAge: anonMaxAge, HardAge: anonHardAge, WriteStall: anonWriteStall,
 		NodeTotal: c.nodeTotal, NodePerClient: c.nodePerClient, NodePerNode: nodePerNode,
 		AcceptEvery: acceptEvery, AcceptBurst: max(acceptBurst, c.nodePerClient),
 	}

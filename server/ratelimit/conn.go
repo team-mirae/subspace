@@ -46,6 +46,9 @@ type Limits struct {
 	MaxAge time.Duration
 	// HardAge closes an anonymous connection whatever it is doing.
 	HardAge time.Duration
+	// WriteStall closes an anonymous connection when one write of a
+	// response on it makes no progress for this long (CutStalls).
+	WriteStall time.Duration
 	// Node pool: connections that showed a client certificate. Anonymous
 	// connections can't take these slots. A certificate connection that
 	// doesn't fit is served as an anonymous one.
@@ -96,8 +99,10 @@ const (
 // A full pool makes room rather than refusing: a newcomer replaces the
 // longest-idle connection of its pool (one from the same client, when it is
 // that client's limit that is reached), so idle connections can't keep
-// everyone else out. Only node connections are never displaced. The pending
-// pool makes room from the network holding the most pending slots, and
+// everyone else out; with none idle, a full anonymous pool makes room from
+// the network holding the most of it, for a newcomer whose network holds
+// fewer (anonCrowdedLocked). Only node connections are never displaced.
+// The pending pool makes room from the network holding the most pending slots, and
 // only for a newcomer whose network holds fewer, or as many and has left
 // fewer connections unused lately (pendingYieldsLocked).
 type Listener struct {
@@ -265,6 +270,9 @@ func (l *Listener) admitLocked(c *limitedConn, p pool, now time.Time) (victims [
 	room := func(full func() bool, key string, from class) bool {
 		for full() {
 			v := l.victimLocked(p, key, from, now)
+			if v == nil && p == poolAnon && key == "" {
+				v = l.anonCrowdedLocked(c)
+			}
 			if v == nil || (p == poolPending && !l.pendingYieldsLocked(v, c, now)) {
 				return false
 			}
@@ -343,6 +351,52 @@ func (l *Listener) victimLocked(p pool, key string, from class, now time.Time) *
 		}
 	}
 	return best
+}
+
+// anonCrowdedLocked picks the anonymous connection to close for newcomer
+// c when the pool is full and none is idle or past MaxAge: the oldest of
+// the network that holds the most anonymous connections (widest prefix
+// first, then the narrower ones), if c's would hold fewer than that one
+// even with c counted; nil if there is none. Without it, connections that
+// stayed active (a response the client never reads, on HTTP/2 a stream it
+// gives no flow-control window) and were replaced before MaxAge held the
+// whole pool from 32 /24s, each at its per-network cap, and every browser
+// was refused. Now holding the pool takes as many networks as it has
+// slots, each holding one.
+func (l *Listener) anonCrowdedLocked(c *limitedConn) *limitedConn {
+	by := l.by[poolAnon]
+	var best *limitedConn
+	for v := range l.conns[poolAnon] {
+		if best == nil {
+			best = v
+			continue
+		}
+		before, decided := false, false
+		for i, j := len(v.keys)-1, len(best.keys)-1; i >= 0 && j >= 0; i, j = i-1, j-1 {
+			if nv, nb := by[v.keys[i]], by[best.keys[j]]; nv != nb {
+				before, decided = nv > nb, true
+				break
+			}
+		}
+		if !decided {
+			before = v.acceptSeq < best.acceptSeq
+		}
+		if before {
+			best = v
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	for i, j := len(c.keys)-1, len(best.keys)-1; i >= 0 && j >= 0; i, j = i-1, j-1 {
+		if c.keys[i] != best.keys[j] {
+			if by[c.keys[i]]+1 < by[best.keys[j]] {
+				return best
+			}
+			return nil
+		}
+	}
+	return nil // the same address: its own active connections stay
 }
 
 // pendingBefore reports whether pending connection a is to be closed for
@@ -749,6 +803,9 @@ func (l *Listener) ConnState(nc net.Conn, st http.ConnState) {
 	if c == nil {
 		return
 	}
+	if st == http.StateIdle && c.writeDeadline.Swap(false) {
+		c.Conn.SetWriteDeadline(time.Time{}) // CutStalls': the response is out
+	}
 	var cert bool
 	var nodeID, owner string
 	if st == http.StateActive || st == http.StateIdle {
@@ -894,6 +951,9 @@ type limitedConn struct {
 
 	// heard: the client has sent something (its TLS ClientHello).
 	heard atomic.Bool
+	// writeDeadline: CutStalls left a write deadline on the connection
+	// for the end of an HTTP/1 response, to be cleared when it is idle.
+	writeDeadline atomic.Bool
 
 	// Guarded by l.mu.
 	nodeID, nodeOwner   string // in the node pool: the node and its owner, if Limits.Node named them

@@ -263,7 +263,7 @@ func cmdServe(args []string) error {
 	withholdOld := fs.Bool("withhold-from-old-clients", false, "tell clients older than v0.5.8 no more of the peers they may only answer than newer ones are told: keys and mesh addresses (turn on once every node runs v0.5.8 or later; an older node can be without a tunnel for minutes after it starts)")
 	maxConns := fs.Int("max-conns", 1024, "connections with a node certificate served at once, per listener (anonymous connections can't take these)")
 	maxConnsPerClient := fs.Int("max-conns-per-client", 64, "connections with a node certificate served at once from one client address (IPv4 address or IPv6 /64; a /56 gets twice as many, a /48 or an IPv4 /24 four times); every node behind one address needs one")
-	maxAnon := fs.Int("max-anon-conns", 1024, "connections without a node certificate (browsers, enrollment) served at once, per listener; when full, the longest-idle one makes room")
+	maxAnon := fs.Int("max-anon-conns", 1024, "connections without a node certificate (browsers, enrollment) served at once, per listener; when full, the longest-idle one makes room, or with none idle one of the network holding the most. A sixteenth of it is kept for TLS handshakes from addresses nodes connect from: per owner, an address for each node, up to half of that")
 	maxAnonPerClient := fs.Int("max-anon-conns-per-client", 8, "connections without a node certificate served at once from one client address (scaled for wider prefixes as -max-conns-per-client)")
 	attRoots := fs.String("attestation-roots", "", "PEM file of authenticator attestation roots: new security keys must prove (packed attestation) that they chain to one (default: any key that verifies the user)")
 	attModels := fs.String("allowed-aaguids", "", "with -attestation-roots: comma-separated authenticator models (AAGUIDs) new keys must be")
@@ -373,7 +373,6 @@ func cmdServe(args []string) error {
 	addrsFile := filepath.Join(*data, nodeAddrsName)
 	pools.RestoreNodeAddrs(loadNodeAddrs(addrsFile, log))
 	go keepNodeAddrs(ctx, pools, addrsFile, log)
-	srv.ConnState = pools.ConnState
 	var ln net.Listener = pools
 	var plain *http.Server
 	if *dev == "" {
@@ -442,6 +441,7 @@ func cmdServe(args []string) error {
 		srv.TLSConfig = cfg
 		ln = tls.NewListener(ln, cfg)
 	}
+	usePools(srv, pools) // the handler as it stands: every answer is timed
 	log.Info("serving", "addr", ln.Addr().String(), "origin", c.Origin, "version", core.Version)
 
 	errc := make(chan error, 1)

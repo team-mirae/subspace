@@ -344,3 +344,50 @@ func TestListenerFreshNetworksCounted(t *testing.T) {
 		t.Errorf("%d /48s in turn: nodes %d/20, browsers %d/%d; %+v", nets, r.in, r.browsers, r.browserTries, r.st)
 	}
 }
+
+// A full anonymous pool, none of it idle or past MaxAge, makes room from
+// the network holding the most of it for a newcomer whose network holds
+// fewer: with connections kept active (a response the client never takes)
+// and replaced before MaxAge, 32 /24s held every slot and browsers were
+// refused. A newcomer that ties with every network is still refused.
+func TestListenerAnonymousCrowd(t *testing.T) {
+	p := newPools(t, reserveLimits())
+	var held []conn
+	for n := range 32 {
+		for a := range 4 {
+			for range 8 {
+				c := p.dial(fmt.Sprintf("10.9.%d.%d:%d", n, a+1, 1000+len(held)))
+				p.request(c, false) // and the response never taken
+				held = append(held, c)
+			}
+		}
+	}
+	if st := p.stats(); st.Anonymous != 1024 {
+		t.Fatalf("the hold: %+v", st)
+	}
+	p.advance(5 * time.Second)
+	for i := range 20 {
+		b := p.dial(fmt.Sprintf("192.0.2.%d:5555", i+1))
+		p.request(b, false)
+		if isClosed(b.fake) {
+			t.Fatalf("browser %d refused with the anonymous pool held by 32 /24s; %+v", i, p.stats())
+		}
+	}
+	if st := p.stats(); st.Anonymous != 1024 || st.Evicted != 20 {
+		t.Fatalf("stats %+v", st)
+	}
+	// Our own: no room from the address's own busy connections.
+	if c := p.dial("10.9.0.1:9"); func() bool { p.request(c, false); return !isClosed(c.fake) }() {
+		t.Fatal("a crowded network's newcomer displaced another busy connection")
+	}
+
+	p2 := newPools(t, reserveLimits())
+	for n := range 1024 {
+		p2.request(p2.dial(fmt.Sprintf("10.%d.%d.1:1", n/250, n%250)), false)
+	}
+	b := p2.dial("192.0.2.1:1")
+	p2.request(b, false)
+	if !isClosed(b.fake) {
+		t.Fatal("a newcomer displaced a busy connection that was its network's only one")
+	}
+}

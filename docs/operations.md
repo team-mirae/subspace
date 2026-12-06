@@ -148,6 +148,11 @@ required order (coordinator before relays before nodes, or the reverse).
 4. There is no rollback through the update channel: `hyperspace release offer` an older
    version stops further nodes from taking the new one, but nodes never install a lower
    version. Downgrade an affected node by hand (install the old binary, `systemctl restart subspace`).
+5. From the round-8 release, a macOS node with IP forwarding on (Internet Sharing, a VM's
+   shared network, Docker) stops its built-in sshd after the update, as Linux nodes without
+   their guard already did: `subspace status` shows `not started: ...`. Turn forwarding off,
+   or accept it on that node with `sudo subspace ssh server unguarded`. Do this before
+   updating a Mac you reach only over mesh SSH.
 
 ### Coordinator
 
@@ -257,7 +262,8 @@ Anything changed after the last backup (new nodes, policy edits) is lost and has
 | `PATH none` between two nodes | Both behind symmetric NAT and no relay reachable: `subspace doctor` (relays, registration, cap), `relay list` (cap exhausted?), the relay's UDP/TCP ports open. |
 | Slow path through a relay | `subspace ping <node>` shows the path; check `doctor` for NAT type. A firewall that blocks UDP outbound forces relay TLS. |
 | Mesh names don't resolve | `subspace doctor` DNS section; on macOS `/etc/resolver/MESH_DOMAIN`; on Linux `resolvectl status`. On the coordinator host DNS is intentionally not managed. |
-| `subspace ssh` refused | `ssh_as` in a rule for that user, target tranche (`exposed` needs a touch), the target's built-in sshd (`subspace ssh server status`). |
+| `subspace ssh` refused | `ssh_as` in a rule for that user, target tranche (`exposed` needs a touch), the target's built-in sshd (`subspace ssh server status`; `not started: the mesh address is reachable from other interfaces` means the guard is missing or, on macOS, forwarding is on: see Upgrades). |
+| `subspace install` refuses the binary path | `/usr/local/bin` (or the binary) is writable by a non-root user, e.g. Homebrew's on an Intel Mac. Make it root's, or `sudo subspace install --accept-writable-bin-dir` knowing that its owner can become root. |
 | Coordinator won't start | `journalctl -u hyperspace`: KEK file mode/owner (0400 hyperspace), `.env` (root-owned), clock (`chrony-wait`), port 443 free. |
 | Certificate for `CONTROL_HOST` not renewing | :443 reachable from the internet, DNS still points at the EIP, `journalctl -u hyperspace | grep -i acme`. |
 | Surplus CPU credits alarm | The t4g ran above baseline for long; look for abuse in `relay status` or move to `t4g.medium`. |

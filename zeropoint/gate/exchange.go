@@ -98,7 +98,13 @@ type exchange struct {
 	mu       sync.Mutex
 	closed   bool
 	slowBody atomic.Bool // a body read ran into its deadline
-	tooLarge atomic.Bool // the body ran into the route's limit
+	// The wait for the upstream's headers (waits.go): wait is its state,
+	// waitCut is set when the request was ended for waiting too long.
+	waitMu    sync.Mutex
+	wait      int
+	waitTimer *time.Timer
+	waitCut   atomic.Bool
+	tooLarge  atomic.Bool // the body ran into the route's limit
 }
 
 type exchangeKey struct{}
@@ -344,6 +350,8 @@ func (x *exchange) proxy(r *http.Request) {
 	ctx, cancel := context.WithCancel(context.WithValue(r.Context(), exchangeKey{}, x))
 	defer cancel()
 	x.cancel = cancel
+	x.watchWait()
+	defer x.stopWait()
 	x.rt.proxy.ServeHTTP(x, r.WithContext(ctx))
 }
 

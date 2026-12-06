@@ -191,6 +191,7 @@ func serve(args []string) error {
 	maxPerSite := fs.Int("max-conns-per-site", gate.DefaultMaxPerSite, "most connections of one IPv4 /24 or IPv6 /48")
 	maxWSPerSite := fs.Int("max-websockets-per-site", gate.DefaultMaxUpgradesPerSite, "most WebSockets one IPv4 /24 or IPv6 /48 may have open; 0 for no limit")
 	headerWait := fs.Duration("upstream-header-timeout", gate.UpstreamHeaderTimeout, "longest an upstream may take to start its answer (how long a long poll may hold back its headers); at least 1s")
+	maxLongWaits := fs.Int("max-long-waits-per-site", gate.DefaultMaxLongWaitsPerSite, "most requests of one IPv4 /24 or IPv6 /48 that may wait longer than a minute for their upstream to start an answer (long polls); others end with 504 then; 0 for no limit")
 	fs.Parse(args)
 	if *headerWait < time.Second {
 		return fmt.Errorf("-upstream-header-timeout %s: at least 1s", *headerWait)
@@ -203,6 +204,7 @@ func serve(args []string) error {
 	}
 	g.SetMaxUpgradesPerSite(*maxWSPerSite)
 	g.SetUpstreamHeaderTimeout(*headerWait)
+	g.SetMaxLongWaitsPerSite(*maxLongWaits)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := g.Refresh(ctx); err != nil {

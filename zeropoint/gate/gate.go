@@ -95,6 +95,12 @@ type Gate struct {
 	// headerWait is how long an upstream may take to start its answer
 	// (UpstreamHeaderTimeout).
 	headerWait time.Duration
+	// After waitAfter (LongWaitAfter) a request waits on for its
+	// upstream's headers only while its site holds fewer than
+	// longWaitsPerSite such waits (DefaultMaxLongWaitsPerSite; 0: no limit).
+	waitAfter        time.Duration
+	longWaitsPerSite int
+	longWaits        siteCount
 
 	mu     sync.RWMutex
 	cfg    *api.GateConfig
@@ -142,7 +148,8 @@ func New(source ConfigSource, log *slog.Logger) *Gate {
 	return &Gate{source: source, log: log, errLog: slog.NewLogLogger(log.Handler(), slog.LevelInfo), now: time.Now, secret: sec, port: "443",
 		routes: map[string]*route{}, jtis: map[string]time.Time{},
 		readIdle: ReadIdle, writeIdle: WriteIdle, minRate: MinRate, progressGrace: ProgressGrace,
-		upgradesPerSite: DefaultMaxUpgradesPerSite, headerWait: UpstreamHeaderTimeout, limits: newLimits(), unserved: map[string]bool{}}
+		upgradesPerSite: DefaultMaxUpgradesPerSite, headerWait: UpstreamHeaderTimeout,
+		waitAfter: LongWaitAfter, longWaitsPerSite: DefaultMaxLongWaitsPerSite, limits: newLimits(), unserved: map[string]bool{}}
 }
 
 // OnConfig registers f to be called after every configuration the gate
@@ -157,6 +164,13 @@ func (g *Gate) SetPort(port string) { g.port = port }
 // an IPv6 /48) may have open at once (default DefaultMaxUpgradesPerSite;
 // below 1, no limit). Call it before serving.
 func (g *Gate) SetMaxUpgradesPerSite(n int) { g.upgradesPerSite = max(n, 0) }
+
+// SetMaxLongWaitsPerSite sets how many requests of one site (an IPv4 /24
+// or an IPv6 /48) may wait longer than LongWaitAfter for their upstream to
+// start an answer (default DefaultMaxLongWaitsPerSite; below 1, no limit:
+// every request may wait the whole upstream header timeout). Call it
+// before serving.
+func (g *Gate) SetMaxLongWaitsPerSite(n int) { g.longWaitsPerSite = max(n, 0) }
 
 // SetUpstreamHeaderTimeout sets how long an upstream may take to start its
 // answer, the longest a long poll may hold back its headers (default

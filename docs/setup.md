@@ -27,7 +27,7 @@ spec §0). Write them down first.
 |---|---|---|
 | `CONTROL_HOST` | `hyperspace.example.com` | Public DNS name of the sign-in page and API. Also the WebAuthn RP ID: changing it later invalidates every registered security key. |
 | `MESH_DOMAIN` | `subspace.example.com` | Internal DNS suffix (`<node>.<tranche>.<MESH_DOMAIN>`). Use a name you own; it is never published. |
-| `GATE_DOMAIN` | `zeropoint.example.com` | Public zone for zeropoint routes. Set it even if you don't run a gate yet. |
+| `GATE_DOMAIN` | `zeropoint.example.com` | Public zone for zeropoint routes. Set it even if you don't run a gate yet. Best a registrable domain of its own (e.g. `example.net` with `CONTROL_HOST` under `example.com`), not one shared with `CONTROL_HOST`'s: routes share cookies with every name in that domain (spec §3e). |
 | `MESH_CIDR` | `10.96.0.0/12` | IPv4 space for mesh addresses. Must not overlap `100.64.0.0/10` (Tailscale/CGNAT), any LAN or VPC any node sits in. |
 | `RELAY_DOMAIN` | `relay.example.com` | Public names of relays (`<name>.<RELAY_DOMAIN>`). Must not overlap the three above. |
 | `ADMIN` | `alice` | Username of the first admin. |

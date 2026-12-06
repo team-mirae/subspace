@@ -135,6 +135,23 @@ func embeddedIPv4(a netip.Addr) netip.Addr {
 // address, since one IPv6 client usually controls a whole /64.
 func ClientKey(remoteAddr string) string { return ClientPrefixes(remoteAddr)[0] }
 
+// WideKey is the widest network an HTTP client address is counted in
+// where a table shared by everyone must not fill from a few allocations:
+// an IPv4 /16 or an IPv6 /32 (a 6to4 or NAT64 address as the IPv4
+// address it carries). An address that doesn't parse is its own key.
+func WideKey(remoteAddr string) string {
+	a, host := parseClient(remoteAddr)
+	switch {
+	case !a.IsValid():
+		return host
+	case a.Is4():
+		p, _ := a.Prefix(16)
+		return p.String()
+	}
+	p, _ := a.Prefix(32)
+	return p.String()
+}
+
 // ClientPrefixes are the keys an HTTP client address is limited under,
 // narrowest first: an IPv4 address and its /24; the /64, /56 and /48 of
 // an IPv6 address. One client often holds more than a /64 (a /56 at home,

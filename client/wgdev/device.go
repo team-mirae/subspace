@@ -175,7 +175,7 @@ type Device struct {
 	hsPeer          map[hsOwner]*bucket
 	hsShareRate     float64
 	hsShareBurst    float64
-	hsExpected      map[netip.Addr][]hsOwner
+	hsExpected      map[netip.AddrPort][]hsOwner
 	hsExpectedAt    time.Time
 	hsExpectedStale atomic.Bool
 	hsSeen          map[seenKey]struct{}
@@ -305,9 +305,12 @@ type peer struct {
 	endpoint          netip.AddrPort
 	current, previous *wireguard.Keypair
 	next              *wireguard.Keypair // responder side, awaiting confirmation
-	queue             [][]byte
-	handshakeStarted  time.Time // first attempt of the current handshake
-	lastInitiation    time.Time
+	// nextFrom is the direct address next's initiation came from (not
+	// valid: a relay address).
+	nextFrom         netip.AddrPort
+	queue            [][]byte
+	handshakeStarted time.Time // first attempt of the current handshake
+	lastInitiation   time.Time
 	// retryAfter is how long after lastInitiation the next initiation may
 	// follow: RekeyTimeout and a random part (see retryJitter). attempts
 	// counts the initiations of the current handshake.
@@ -334,15 +337,16 @@ type peer struct {
 	drops     uint64 // see dropCount
 	rx, tx    uint64
 	relayHS   bucket // answers that may still go through a relay
-	// from is the direct addresses the latest handshakes came from, newest
-	// first: the peer is expected there (see allowInitiation).
-	from [fromHistory]netip.Addr
+	// from is the direct addresses (with ports) the latest confirmed
+	// handshakes came from, newest first: the peer is expected there (see
+	// allowInitiation).
+	from [fromHistory]netip.AddrPort
 }
 
 // handshakeFrom remembers that a handshake with the peer came from src, a
 // direct address. p.mu is held.
 func (p *peer) handshakeFrom(src netip.AddrPort) {
-	a := src.Addr()
+	a := unmapped(src)
 	if p.from[0] == a {
 		return
 	}
@@ -1041,7 +1045,8 @@ func (d *Device) initSource(src netip.AddrPort) netip.AddrPort {
 // from src may be worked on, while under load.
 //
 // There are two pools. A source a peer is expected at (a relay address,
-// or a peer's endpoint, candidate or an address its handshakes came from)
+// or a peer's endpoint, candidate or an address and port its confirmed
+// handshakes came from)
 // is charged to that peer: each peer has one budget for all its direct
 // addresses and another for its relay address, and each budget is a
 // fixed share of initAllRate, so the peers' sources can't take more than
@@ -1123,8 +1128,13 @@ func (d *Device) allowExpected(owners []hsOwner, now time.Time) bool {
 
 // expectedOwners returns what an initiation from src is charged to if a
 // peer is expected there, and nil if none is: for a relay address, the
-// peer it stands for; for a direct address, every peer whose endpoint or
-// candidate it is or one of whose recent handshakes came from it.
+// peer it stands for; for a direct address and port, every peer whose
+// endpoint or candidate it is or one of whose recent handshakes came from
+// it. The port counts: another port on a peer's address (the same NAT, a
+// CGNAT or VPN exit, a shared host) is a stranger, limited with the other
+// strangers per address, not charged to the peer. Matching the address
+// alone let a stranger sharing it spend the peer's share, and keep the
+// peer's own initiations out for minutes (round 8).
 func (d *Device) expectedOwners(src netip.AddrPort, now time.Time) []hsOwner {
 	if d.isRelay(src) {
 		d.refreshExpected(now)
@@ -1135,14 +1145,19 @@ func (d *Device) expectedOwners(src netip.AddrPort, now time.Time) []hsOwner {
 		return []hsOwner{o}
 	}
 	set := d.refreshExpected(now)
-	return set[src.Addr()]
+	return set[unmapped(src)]
+}
+
+// unmapped is a with an IPv4-mapped address as the IPv4 address.
+func unmapped(a netip.AddrPort) netip.AddrPort {
+	return netip.AddrPortFrom(a.Addr().Unmap(), a.Port())
 }
 
 // refreshExpected returns the addresses peers are expected at, with the
 // owners of each, made again when the peers changed or the list is a
 // second old. Making it again also sets each owner's share of initAllRate
 // and drops budgets that are full again or whose peer left.
-func (d *Device) refreshExpected(now time.Time) map[netip.Addr][]hsOwner {
+func (d *Device) refreshExpected(now time.Time) map[netip.AddrPort][]hsOwner {
 	d.hsMu.Lock()
 	age := now.Sub(d.hsExpectedAt)
 	if d.hsExpected != nil && age >= 0 && age < expectedRefresh && !d.hsExpectedStale.Load() {
@@ -1152,8 +1167,8 @@ func (d *Device) refreshExpected(now time.Time) map[netip.Addr][]hsOwner {
 	}
 	d.hsMu.Unlock()
 	d.hsExpectedStale.Store(false)
-	set := map[netip.Addr][]hsOwner{}
-	add := func(a netip.Addr, o hsOwner) {
+	set := map[netip.AddrPort][]hsOwner{}
+	add := func(a netip.AddrPort, o hsOwner) {
 		if !slices.Contains(set[a], o) {
 			set[a] = append(set[a], o)
 		}
@@ -1165,10 +1180,10 @@ func (d *Device) refreshExpected(now time.Time) map[netip.Addr][]hsOwner {
 		o := hsOwner{key: k}
 		p.mu.Lock()
 		if p.endpoint.IsValid() {
-			add(p.endpoint.Addr(), o)
+			add(unmapped(p.endpoint), o)
 		}
 		for _, c := range p.cfg.Candidates {
-			add(c.Addr().Unmap(), o)
+			add(unmapped(c), o)
 		}
 		for _, f := range p.from {
 			if f.IsValid() {
@@ -1340,9 +1355,15 @@ func (d *Device) handleInitiation(msg []byte, src netip.AddrPort) {
 		p.next.Wipe()
 	}
 	p.next = kp
-	p.endpoint = src // roaming: answer where the initiation came from
+	// The response goes where the initiation came from, but the peer is
+	// taken to be there (its endpoint, and an address it is expected at
+	// under load) only once the session is confirmed: its first transport
+	// packet (handleTransport). An initiation can be replayed by anyone
+	// who saw it; after a restart, which forgets the latest timestamps,
+	// a replay was accepted and moved the endpoint to the replayer.
+	p.nextFrom = netip.AddrPort{}
 	if !relay {
-		p.handshakeFrom(src)
+		p.nextFrom = src
 	}
 	p.lastSent, p.unanswered = now, time.Time{}
 	// The unconfirmed session's end, and whatever waited for the peer to
@@ -1504,6 +1525,10 @@ func (d *Device) handleTransport(msg []byte, src netip.AddrPort, w *work) {
 		p.rotateIn(kp)
 		p.lastHandshake = now
 		p.handshakeStarted = time.Time{}
+		if p.nextFrom.IsValid() && p.nextFrom == src {
+			p.handshakeFrom(src) // a direct address: see handleInitiation
+		}
+		p.nextFrom = netip.AddrPort{}
 	}
 	first := !p.endpoint.IsValid()
 	p.endpoint = src // roaming

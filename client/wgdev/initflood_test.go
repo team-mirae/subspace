@@ -149,16 +149,16 @@ func TestInitiationFloodLeavesPeersHandshaking(t *testing.T) {
 			p.b.SetPeers([]PeerConfig{{PublicKey: p.ka.Public(), Endpoint: honestSrc, AllowedIPs: []netip.Prefix{netip.PrefixFrom(ipA, 32)}}})
 		}},
 		{"candidate", func(p *pair) {
-			p.b.SetPeers([]PeerConfig{{PublicKey: p.ka.Public(), Candidates: []netip.AddrPort{netip.AddrPortFrom(honestSrc.Addr(), 1)},
+			p.b.SetPeers([]PeerConfig{{PublicKey: p.ka.Public(), Candidates: []netip.AddrPort{honestSrc},
 				AllowedIPs: []netip.Prefix{netip.PrefixFrom(ipA, 32)}}})
 		}},
 		{"earlier handshake", func(p *pair) {
-			hp := mac2Initiator(t, p.b, p.ka, honestSrc)
-			msg, _ := hp.CreateInitiation(7)
-			p.b.handleInitiation(msg, honestSrc)
-			if p.b.hsWorked.Load() == 0 {
-				t.Fatal("the first handshake was refused")
-			}
+			// A confirmed handshake came from there (handleTransport
+			// records it; TestReplayedInitiationMovesNothing runs one).
+			pp := p.b.peer(p.ka.Public())
+			pp.mu.Lock()
+			pp.handshakeFrom(honestSrc)
+			pp.mu.Unlock()
 			// Path selection moved the endpoint elsewhere since.
 			p.b.SetEndpoint(p.ka.Public(), netip.MustParseAddrPort("203.0.113.9:51820"))
 		}},

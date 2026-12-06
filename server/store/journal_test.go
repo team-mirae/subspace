@@ -157,9 +157,15 @@ func TestJournalRotation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Every segment is younger than JournalMinAge: kept up to four times
+	// JournalKeep, and past that the store says it is losing recent
+	// history (round-8 #43).
 	segs, _ := filepath.Glob(filepath.Join(dir, journalName+"*"))
-	if len(segs) > 4 {
-		t.Fatalf("%d journal files, want at most current + 3", len(segs))
+	if len(segs) != 1+4*3 {
+		t.Fatalf("%d journal files, want current + 12", len(segs))
+	}
+	if h := s.Health(); h.OK() || h.JournalShortened.IsZero() || !strings.Contains(h.String(), "audit journal rotating fast") {
+		t.Fatalf("health after deleting young segments: %+v", h)
 	}
 	got := readEvents(t, s, 0)
 	if len(got) == 0 || got[0] != "e199" || len(got) >= 200 {
@@ -176,9 +182,32 @@ func TestJournalRotation(t *testing.T) {
 	}
 	s.Close()
 	s, _, _ = Open(dir, testSchema, opts)
-	defer s.Close()
 	if again := readEvents(t, s, 0); len(again) != len(got) || again[0] != "e199" {
 		t.Fatalf("after reopen: %d entries", len(again))
+	}
+	if h := s.Health(); !h.OK() {
+		t.Fatalf("health after reopening: %v", h)
+	}
+	s.Close()
+
+	// A month later the old segments may go: back to JournalKeep, and
+	// nothing to report.
+	opts.Now = func() time.Time { return time.Now().Add(31 * 24 * time.Hour) }
+	s, _, _ = Open(dir, testSchema, opts)
+	defer s.Close()
+	for i := range 20 {
+		if err := s.Update(host, "event", func(tx *Tx) error {
+			return Insert(tx, events, event{ID: fmt.Sprintf("f%03d", i), What: strings.Repeat("x", 100)})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	segs, _ = filepath.Glob(filepath.Join(dir, journalName+"*"))
+	if len(segs) != 1+3 {
+		t.Fatalf("%d journal files with every rotated one old, want current + 3", len(segs))
+	}
+	if h := s.Health(); !h.OK() {
+		t.Fatalf("health after deleting old segments: %v", h)
 	}
 }
 

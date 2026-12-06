@@ -21,7 +21,10 @@ the operator role is the break-glass path when the mesh or the coordinator is do
 
 ### Weekly
 
-- [ ] `sudo hyperspace status` — store, CA, listeners, sunset countdown, warnings.
+- [ ] `sudo hyperspace status` — store, CA, listeners, sunset countdown, warnings. `audit journal
+      rotating fast` means audit history less than 30 days old was deleted to stay within the
+      journal's 1 GiB: look at `hyperspace audit` for what is committing so much, and copy the
+      `journal.*` files out of `/var/lib/hyperspace` if you need what is left.
 - [ ] `sudo hyperspace node list` — last-seen times, client versions, NAT types. Investigate nodes
       silent for days; delete the ones that are gone (`node delete`).
 - [ ] `sudo hyperspace relay list` — every relay synced recently, usage against its daily cap.

@@ -48,6 +48,14 @@ type Options struct {
 	JournalSegment int64
 	JournalKeep    int
 	JournalCache   int
+	// JournalMinAge keeps rotated segments past JournalKeep while their
+	// newest record is younger than this (default 30 days), up to
+	// JournalMaxKeep segments in all (default four times JournalKeep).
+	// When even that cap deletes a segment younger than JournalMinAge,
+	// Health says so (JournalShortened) and the log warns: the audit
+	// history is being pushed out faster than it should be (round-8 #43).
+	JournalMinAge  time.Duration
+	JournalMaxKeep int
 	// Log receives what the store deals with by itself and no caller can
 	// act on: a snapshot that failed, and when one works again (default:
 	// nowhere).
@@ -170,6 +178,12 @@ func Open(dir string, schema *Schema, opts Options) (*Store, *OpenReport, error)
 	if opts.JournalCache <= 0 {
 		opts.JournalCache = defaultCache
 	}
+	if opts.JournalMinAge <= 0 {
+		opts.JournalMinAge = defaultMinAge
+	}
+	if opts.JournalMaxKeep < opts.JournalKeep {
+		opts.JournalMaxKeep = 4 * opts.JournalKeep
+	}
 	if opts.Log == nil {
 		opts.Log = slog.New(slog.DiscardHandler)
 	}
@@ -236,6 +250,7 @@ func (s *Store) openJournal(rep *OpenReport) error {
 	if err != nil {
 		return err
 	}
+	j.shortened = s.journalShortened
 	s.jnl = j
 	fail := func(err error) error { j.close(); return err }
 	if len(s.migrateJ) > 0 {

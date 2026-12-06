@@ -314,7 +314,7 @@ audit       append-only journal (not in snapshots): who, credential_id, auth_cla
   - an append-only log of checksummed JSON records, `fsync`ed on every commit
   - periodic snapshots, and the log is replayed on startup
 - Foreign keys and uniqueness are enforced in the store layer, not by convention.
-- The audit log and the SSH issuance log are **journal tables**: they are not kept in memory or in snapshots but appended to `journal` in the store directory, rotated at 16 MiB into `journal.NNNNNN` (the newest 16 rotated files are kept). `hyperspace audit` reads them newest first. Older stores move their audit rows out of the snapshot on first open (`journal.000000`).
+- The audit log and the SSH issuance log are **journal tables**: they are not kept in memory or in snapshots but appended to `journal` in the store directory, rotated at 16 MiB into `journal.NNNNNN`. The newest 16 rotated files are kept, and older ones too while their newest record is less than 30 days old, up to 64 rotated files (1 GiB). When that cap deletes a file less than 30 days old, the log warns and `hyperspace status` shows `audit journal rotating fast` until the next restart (round 8; before, retention was by size alone, so whoever could make many commits pushed out recent history). `hyperspace audit` reads them newest first. Older stores move their audit rows out of the snapshot on first open (`journal.000000`).
 - A commit, snapshot or backup that would exceed the 256 MiB frame limit is refused before anything is written.
 - Backup = encrypted snapshot + the newest 64 MiB of the journal (`hyperspace backup`). Archive older rotated `journal.*` files from the store directory if you need audit history beyond that.
 

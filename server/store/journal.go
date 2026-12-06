@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // The journal holds the rows of journal tables (Table.Journal: the audit
@@ -26,7 +27,12 @@ import (
 // snapshot resets the log, and on open any log record newer than the
 // journal's last frame is appended again. When "journal" passes
 // Options.JournalSegment bytes it is renamed to "journal.NNNNNN" (numbers
-// grow) and the oldest segments beyond Options.JournalKeep are deleted.
+// grow) and the oldest segments beyond Options.JournalKeep are deleted,
+// unless their newest record (the file's modification time) is younger
+// than Options.JournalMinAge: those stay, up to Options.JournalMaxKeep
+// segments. Retention by size alone let anyone who can make commits push
+// out the audit history in days (round-8 #43); now that takes four times
+// the bytes, and when it happens Health reports it.
 // "journal.000000" holds rows migrated out of an older store's snapshot.
 const (
 	journalName      = "journal"
@@ -34,6 +40,7 @@ const (
 	defaultSegment   = 16 << 20
 	defaultKeep      = 16
 	defaultCache     = 2048
+	defaultMinAge    = 30 * 24 * time.Hour
 	backupJournalMax = 64 << 20 // journal bytes included in a Backup
 )
 
@@ -50,9 +57,15 @@ type jentry struct {
 }
 
 type journal struct {
-	dir    string
-	segMax int64
-	keep   int
+	dir     string
+	segMax  int64
+	keep    int
+	maxKeep int
+	minAge  time.Duration
+	now     func() time.Time
+	// shortened, if set, is told when a segment younger than minAge is
+	// deleted, and how old its newest record was. Called with mu held.
+	shortened func(age time.Duration)
 	// mu is held for an append and, by readers, only to copy the cache and
 	// open the files: never while a file is read or a row decoded, since
 	// every commit that writes a journal row (all of them: the audit row)
@@ -68,7 +81,11 @@ type journal struct {
 
 // openJournal opens the current segment, discarding a torn final frame.
 func openJournal(dir string, opts Options) (*journal, error) {
-	j := &journal{dir: dir, segMax: opts.JournalSegment, keep: opts.JournalKeep, cacheN: opts.JournalCache}
+	j := &journal{dir: dir, segMax: opts.JournalSegment, keep: opts.JournalKeep, maxKeep: max(opts.JournalMaxKeep, opts.JournalKeep),
+		minAge: opts.JournalMinAge, now: opts.Now, cacheN: opts.JournalCache}
+	if j.now == nil {
+		j.now = time.Now
+	}
 	path := filepath.Join(dir, journalName)
 	b, err := readAll(path)
 	if err != nil {
@@ -316,7 +333,8 @@ func (j *journal) appendLocked(r journalRecord) error {
 }
 
 // rotateLocked renames the current segment and starts an empty one, then
-// deletes the oldest segments beyond keep.
+// deletes the oldest segments beyond keep that are older than minAge, and
+// any beyond maxKeep.
 func (j *journal) rotateLocked() error {
 	if err := j.f.Sync(); err != nil {
 		return err
@@ -346,8 +364,20 @@ func (j *journal) rotateLocked() error {
 	// segs[0] is the old current file; segs[1:] the rotated ones, newest
 	// first. Now there is one more rotated segment.
 	rotated := append([]string{filepath.Join(j.dir, segName(next))}, segs[1:]...)
-	for _, old := range rotated[min(len(rotated), j.keep):] {
-		os.Remove(old)
+	for i := len(rotated) - 1; i >= j.keep; i-- {
+		var age time.Duration
+		if fi, err := os.Stat(rotated[i]); err == nil {
+			age = j.now().Sub(fi.ModTime())
+		}
+		if age < j.minAge {
+			if i < j.maxKeep {
+				continue
+			}
+			if j.shortened != nil {
+				j.shortened(age)
+			}
+		}
+		os.Remove(rotated[i])
 	}
 	return nil
 }

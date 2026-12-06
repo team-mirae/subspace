@@ -5,6 +5,7 @@ package coord_test
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -66,5 +67,57 @@ func TestEnrollFloodFromManyNetworks(t *testing.T) {
 	}
 	if _, ok := w.c.LookupEnrollment(code); !ok {
 		t.Fatal("the flood pushed out a request from a network holding one")
+	}
+}
+
+// A few /24s inside one IPv4 /16, each address starting a request every
+// 20 s (within the start rate), kept the /16's 160 slots full of young
+// requests, and every other start from that /16 got 503 (round-8 #281
+// follow-up). Inside an allocation, too, the network holding the most now
+// makes room for a newcomer from one holding fewer, and the newcomer's
+// request stays.
+func TestEnrollNeighboursInsideAllocation(t *testing.T) {
+	for _, nets := range []int{4, 8, 16} {
+		w := setup(t)
+		var mu sync.Mutex
+		now := time.Now()
+		w.setClock(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
+		step := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+		seq, ok, busy := 0, 0, 0
+		var first string
+		for sec := range 600 {
+			if sec%20 == 0 { // six addresses in each of the /24s
+				for n := range nets {
+					for h := range 6 {
+						seq++
+						req, _ := signedStart(fmt.Sprintf("a%d", seq))
+						startFrom(w, req, fmt.Sprintf("10.1.%d.%d:5000", n, 10+h))
+					}
+				}
+			}
+			if sec >= 240 && sec%10 == 0 { // others in the same /16
+				req, _ := signedStart(fmt.Sprintf("legit%d", sec))
+				switch code, resp := startFrom(w, req, fmt.Sprintf("10.1.%d.7:4000", 100+sec%100)); code {
+				case http.StatusOK:
+					ok++
+					if first == "" {
+						first = resp.UserCode
+					}
+				case http.StatusServiceUnavailable:
+					busy++
+				default:
+					t.Fatalf("start from the same /16: HTTP %d", code)
+				}
+			}
+			if sec == 420 {
+				if _, found := w.c.LookupEnrollment(first); !found {
+					t.Errorf("%d /24s: the first other start's request is gone after 3 minutes", nets)
+				}
+			}
+			step(time.Second)
+		}
+		if busy != 0 {
+			t.Errorf("%d /24s in the /16: other starts from it ok=%d busy=%d", nets, ok, busy)
+		}
 	}
 }

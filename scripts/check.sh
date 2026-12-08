@@ -4,10 +4,13 @@
 # Repository policy checks (docs/spec.md §0a, §1):
 #   1. go.mod has no require / replace lines (zero dependencies)
 #   2. every non-stdlib import is inside this module
-#   3. dependency direction: core imports none of client/server/zeropoint/relay,
-#      and client, server, zeropoint, relay never import each other
-#   4. every .go file starts with the SPDX header
-#   5. gofmt clean
+#   3. dependency direction: core imports no component, and the components
+#      (client, master, relay, midway, and server, zeropoint until they are
+#      removed) never import each other
+#   4. only core/crypto names public-key algorithms in the new components
+#      (master, midway, core/crypto/suite callers): they use core/crypto/suite
+#   5. every .go file starts with the SPDX header
+#   6. gofmt clean
 set -eu
 cd "$(dirname "$0")/.."
 MOD=github.com/team-mirae/subspace
@@ -35,11 +38,21 @@ check_layer() { # $1 = folder, $2.. = forbidden folders
 $hit"
 	done
 }
-check_layer core client server zeropoint relay
-check_layer client server zeropoint relay
-check_layer server client zeropoint relay
-check_layer zeropoint client server relay
-check_layer relay client server zeropoint
+COMPONENTS="client master relay midway server zeropoint"
+check_layer core $COMPONENTS
+for c in $COMPONENTS; do
+	check_layer "$c" $(echo "$COMPONENTS" | tr ' ' '\n' | grep -vx "$c")
+done
+
+# New components reach public-key crypto only through core/crypto/suite.
+ALGOS='crypto/(mlkem|mldsa|ecdh|ecdsa|ed25519|rsa|elliptic|hpke|dsa)'
+for c in master midway; do
+	pkgs=$(go list "./$c/..." 2>/dev/null || true)
+	[ -n "$pkgs" ] || continue
+	hit=$(go list -f '{{.ImportPath}}: {{join .Imports " "}}' $pkgs | grep -E " $ALGOS( |\$)" || true)
+	[ -z "$hit" ] || err "$c must use core/crypto/suite, not algorithm packages:
+$hit"
+done
 
 for f in $(git ls-files --cached --others --exclude-standard '*.go'); do
 	head -n 1 "$f" | grep -qx '// SPDX-License-Identifier: BSD-2-Clause' || err "missing SPDX header: $f"

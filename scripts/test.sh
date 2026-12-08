@@ -73,6 +73,8 @@ fuzz() {
 	done
 	run . FuzzParse ./core/wireguard/
 	run . FuzzParse ./core/dotenv/
+	run . FuzzParse ./core/crypto/suite/
+	run . FuzzRespond ./core/keyx/
 	run . FuzzReplay ./server/store/
 	run . FuzzDecode ./core/cbor/
 	run . FuzzRespond ./core/pqpsk/

@@ -93,5 +93,4 @@ Devices re-enrolled into the new network need the old client and its state back.
 
 Relay tickets and gate sign-in assertions still use Ed25519; release signing still goes
 through `scripts/publish.sh` and the KMS keys; zeropoint is not yet midway (the old gate
-stops serving once the old coordinator loses its address); the security cycle script and the
-cross-peer limit on forged key-exchange responses are next. See the plan.
+stops serving once the old coordinator loses its address); the security cycle script is next. See the plan.

@@ -110,7 +110,7 @@ func (p *pebbleEnv) client(t *testing.T) *Client {
 	return &Client{DirectoryURL: p.dir, Key: mustKey(t), HTTPClient: p.http, UserAgent: "subspace-test"}
 }
 
-// serveTLS starts a port-5401 listener using getCert, the way hyperspace and
+// serveTLS starts a port-5401 listener using getCert, the way master and
 // zeropoint wire their public listener.
 func (p *pebbleEnv) serveTLS(t *testing.T, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) {
 	t.Helper()

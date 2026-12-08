@@ -53,7 +53,7 @@ func TestWriteStatusRouteErrors(t *testing.T) {
 func TestStatusShowsKeyWarning(t *testing.T) {
 	st := prettyStatus()
 	st.KeyExpires = prettyNow.Add(12 * 24 * time.Hour)
-	const warning = "this node's keys expire in 12 days, on 2026-12-06: extend them on the coordinator before then (hyperspace node reauthorize mini)"
+	const warning = "this node's keys expire in 12 days, on 2026-12-06: extend them on the coordinator before then (master node reauthorize mini)"
 	st.KeyWarning = warning
 	got := render(func(b *bytes.Buffer) { writeStatus(b, st, plainLook, prettyNow) })
 	keys := strings.Index(got, "\n  keys ")

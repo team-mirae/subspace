@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-// Package webauthn is the WebAuthn relying party used by master:
+// Package webauthn is master's WebAuthn relying party (docs/spec.md §3a):
 // verification of registration (attestation) and authentication (assertion)
 // responses from hardware security keys.
 //

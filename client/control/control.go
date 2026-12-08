@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-// Package control is the node's client for the hyperspace node API
+// Package control is the node's client for the master node API
 // (docs/spec.md §5): enrollment, long-polled network maps, certificate
 // renewal and service certificates.
 package control

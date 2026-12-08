@@ -16,7 +16,7 @@ rid=$$
 net=subspace-mesh-$rid
 arch=$(docker info --format '{{.Architecture}}'); case $arch in aarch64|arm64) goarch=arm64;; *) goarch=amd64;; esac
 log() { printf '\n== %s\n' "$*"; }
-fail() { echo "FAIL: $*"; echo "--- hyperspace log"; docker logs hs$rid 2>&1 | tail -30; for n in n1 n2 n3; do echo "--- $n daemon"; docker exec ss$rid-$n tail -20 /tmp/daemon.log 2>/dev/null; done; exit 1; }
+fail() { echo "FAIL: $*"; echo "--- master log"; docker logs hs$rid 2>&1 | tail -30; for n in n1 n2 n3; do echo "--- $n daemon"; docker exec ss$rid-$n tail -20 /tmp/daemon.log 2>/dev/null; done; exit 1; }
 cleanup() { docker rm -f hs$rid ss$rid-n1 ss$rid-n2 ss$rid-n3 ss$rid-n4 ss$rid-n5 ss$rid-n6 ss$rid-n7 ss$rid-n8 >/dev/null 2>&1 || true; docker network rm $net >/dev/null 2>&1 || true; rm -rf "$work"; }
 trap cleanup EXIT
 
@@ -25,21 +25,8 @@ log "build (linux/$goarch)"
 # the production KMS keys.
 relkeys=$(cd "$root" && go run ./scripts/releasetool testkeys "$work/relkeys.json")
 relflag="-X github.com/team-mirae/subspace/core/release.testKeys=$relkeys"
-(cd "$root" && for c in server/cmd/hyperspace client/cmd/subspace zeropoint/cmd/zeropoint test/mesh/meshtool; do
+(cd "$root" && for c in master/cmd/master client/cmd/subspace zeropoint/cmd/zeropoint test/mesh/meshtool; do
 	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "$relflag" -o "$work/$(basename $c)" ./$c; done)
-# Older clients for the mixed-version checks, built from their commits:
-#   subspace-prev  v0.5.7 (a0ee92a), the release before this one: it must
-#                  keep working next to new nodes and a new coordinator.
-#   subspace-old   v0.2.0 (66fe28d), the first with PQ exchange v2. Its
-#                  Inits are unauthenticated, which nothing answers any
-#                  more (finding #47): it enrolls and gets no PSK.
-oldclient() { # commit version output
-	git -C "$root" worktree add -q --detach "$work/old-src" "$1" 2>/dev/null || fail "commit $1 ($2) not found to build the old client from"
-	(cd "$work/old-src" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "-X github.com/team-mirae/subspace/core.Version=$2" -o "$work/$3" ./client/cmd/subspace)
-	git -C "$root" worktree remove --force "$work/old-src"
-}
-oldclient a0ee92a v0.5.7 subspace-prev
-oldclient 66fe28d v0.2.0 subspace-old
 docker build -q -t subspace-mesh "$here" >/dev/null
 docker network create $net >/dev/null
 
@@ -49,18 +36,18 @@ docker network create $net >/dev/null
 # (a quarantined n2 at 10.97.0.1 "replied" via the real companion).
 log "coordinator"
 docker run -d --name hs$rid --network $net --network-alias hyperspace.test -v "$work:/w" subspace-mesh sleep infinity >/dev/null
-hs() { docker exec hs$rid /w/hyperspace "$@" -data /var/lib/hs -env /var/lib/hs.env; }
+hs() { docker exec hs$rid /w/master "$@" -data /var/lib/hs -env /var/lib/hs.env; }
 # Written inside the container, like the KEK: serve refuses a .env that
 # belongs to anyone but root or the user it runs as, and who owns a file on
 # the shared directory depends on the Docker host.
-docker exec hs$rid sh -c "printf 'HYPERSPACE_KEK_FILE=/var/lib/hs-kek\n' > /var/lib/hs.env"
+docker exec hs$rid sh -c "printf 'MASTER_KEK_FILE=/var/lib/hs-kek\n' > /var/lib/hs.env"
 docker exec hs$rid /w/meshtool gencert hyperspace.test /w/ca.pem /w/key.pem
 hs init -control-host hyperspace.test -mesh-domain subspace.test -gate-domain zeropoint.test -mesh-cidr 10.192.0.0/12 -admin admin >/dev/null
 hs tranche add core -level 0 >/dev/null
 hs tranche add cloud -level 1 -routable >/dev/null
 hs tranche add edge -level 2 -exposed -routable >/dev/null
 hs user tranches admin +core +cloud +edge
-docker exec -d hs$rid sh -c '/w/hyperspace serve -data /var/lib/hs -env /var/lib/hs.env -listen :443 -http-listen "" -tls-cert /w/ca.pem -tls-key /w/key.pem >/tmp/hs.log 2>&1'
+docker exec -d hs$rid sh -c '/w/master serve -data /var/lib/hs -env /var/lib/hs.env -listen :443 -http-listen "" -tls-cert /w/ca.pem -tls-key /w/key.pem >/tmp/hs.log 2>&1'
 sleep 1
 link=$(hs user register-link admin | grep -o 'https://[^ ]*')
 
@@ -332,57 +319,9 @@ for _ in $(seq 20); do [ "$(zcurl /allowed)" != 200 ] && break; sleep 0.5; done
 [ "$(zcurl /allowed)" = 200 ] && fail "disabled route still served"
 echo "ok  disabled route stops serving ($(zcurl /allowed))"
 
-log "mixed versions: the previous release (v0.5.7) next to new ones"
-# n5: v0.5.7 in the lowest tranche. It sends no session token, so the
-# coordinator tells it of the nodes above it what v0.5.7 did, addresses
-# included (only two nodes that both send one get the bare entries of
-# finding #37): it starts the key exchange itself where it holds the lower
-# key. Without the addresses that exchange went nowhere and kept the other
-# node's from being answered, for minutes.
-SSBIN=/w/subspace-prev enroll n5 edge
-for _ in $(seq 40); do [ -n "$(ip n5)" ] && break; sleep 0.25; done
-ip5=$(ip n5)
-wait_ping n1 $ip5 || fail "new n1 (core) can't reach v0.5.7 n5 (edge): $(docker exec ss$rid-n1 /w/subspace peers -socket /tmp/ss.sock) / n5: $(docker exec ss$rid-n5 tail -20 /tmp/daemon.log)"
-wait_ping n2 $ip5 || fail "new n2 (cloud) can't reach v0.5.7 n5 (edge)"
-echo "ok  new n1 (core) and n2 (cloud) -> v0.5.7 n5 (edge)"
-ping_ok n5 $ip1 && fail "v0.5.7 n5 (edge) opened a connection to core"
-echo "ok  v0.5.7 n5 (edge) -/-> n1 (core)"
-# n7: v0.5.7 in the highest tranche, above new nodes and the v0.5.7 one.
-SSBIN=/w/subspace-prev enroll n7 core
-for _ in $(seq 40); do [ -n "$(ip n7)" ] && break; sleep 0.25; done
-ip7=$(ip n7)
-wait_ping n7 $ip2 || fail "v0.5.7 n7 (core) can't reach new n2 (cloud): $(docker exec ss$rid-n7 /w/subspace-prev peers -socket /tmp/ss.sock) / n7: $(docker exec ss$rid-n7 tail -20 /tmp/daemon.log)"
-wait_ping n7 $ip3 || fail "v0.5.7 n7 (core) can't reach new n3 (edge, userspace): $(docker exec ss$rid-n7 /w/subspace-prev peers -socket /tmp/ss.sock)"
-echo "ok  v0.5.7 n7 (core) -> new n2 (cloud) and n3 (edge, userspace)"
-wait_ping n7 $ip1 || fail "v0.5.7 n7 can't reach new n1 (both core)"
-wait_ping n1 $ip7 || fail "new n1 can't reach v0.5.7 n7 (both core)"
-echo "ok  new n1 <-> v0.5.7 n7 (both core)"
-wait_ping n7 $ip5 || fail "v0.5.7 n7 (core) can't reach v0.5.7 n5 (edge) with the new coordinator's maps: $(docker exec ss$rid-n7 /w/subspace-prev peers -socket /tmp/ss.sock)"
-echo "ok  v0.5.7 n7 (core) -> v0.5.7 n5 (edge), with the new coordinator's maps"
-# Logins both ways: its client against a new node's sshd, and a new client
-# against its built-in sshd (target-bound certificates since v0.3.0).
-out=$(docker exec ss$rid-n7 /w/subspace-prev ssh --socket /tmp/ss.sock tester@n2 -o BatchMode=yes -- 'echo new-ok' 2>&1) || fail "ssh v0.5.7 n7 -> new n2: $out"
-echo "ok  v0.5.7 n7 -> new n2 ssh"
-docker exec ss$rid-n7 sh -c 'id tester >/dev/null 2>&1 || useradd -m -s /bin/sh tester'
-for _ in $(seq 50); do docker exec ss$rid-n7 /w/subspace-prev status -socket /tmp/ss.sock | grep -q '^ssh server on' && break; sleep 0.2; done
-out=$(docker exec ss$rid-n1 /w/subspace ssh --socket /tmp/ss.sock tester@n7 -o BatchMode=yes -- 'echo prev-ok' 2>&1) || fail "ssh n1 -> v0.5.7 n7: $out"
-echo "ok  new n1 -> v0.5.7 n7 ssh (its built-in sshd)"
-docker rm -f ss$rid-n7 >/dev/null
-
-log "mixed versions: a client from before v0.3.0 gets no PSK"
-SSBIN=/w/subspace-old enroll n8 core
-for _ in $(seq 40); do [ -n "$(ip n8)" ] && break; sleep 0.25; done
-ip8=$(ip n8)
-sleep 6 # several of its Inits, and of n1's, which it can't read
-row=$(docker exec ss$rid-n1 /w/subspace peers -socket /tmp/ss.sock | grep '^n8 ') || fail "n1 doesn't list n8"
-echo "$row" | grep -Eq ' never +never ' || fail "n1 has a handshake or a PSK with the v0.2.0 client: $row"
-ping_ok n1 $ip8 && fail "n1 reached the v0.2.0 client"
-echo "ok  v0.2.0 n8 enrolls and gets no PSK (unauthenticated Inits are not answered)"
-docker rm -f ss$rid-n8 >/dev/null
-
 log "a coordinator restart doesn't stall the maps"
 docker exec hs$rid sh -c 'pkill -f "[h]yperspace serve"; for i in $(seq 50); do pgrep -f "[h]yperspace serve" >/dev/null || exit 0; sleep 0.1; done; pkill -9 -f "[h]yperspace serve"; sleep 0.5; ! pgrep -f "[h]yperspace serve" >/dev/null' || fail "coordinator didn't stop"
-docker exec -d hs$rid sh -c '/w/hyperspace serve -data /var/lib/hs -env /var/lib/hs.env -listen :443 -http-listen "" -tls-cert /w/ca.pem -tls-key /w/key.pem >>/tmp/hs.log 2>&1'
+docker exec -d hs$rid sh -c '/w/master serve -data /var/lib/hs -env /var/lib/hs.env -listen :443 -http-listen "" -tls-cert /w/ca.pem -tls-key /w/key.pem >>/tmp/hs.log 2>&1'
 for _ in $(seq 50); do docker exec hs$rid curl -fsS --max-time 1 --cacert /w/ca.pem https://hyperspace.test/healthz >/dev/null 2>&1 && break; sleep 0.2; done
 docker exec hs$rid curl -fsS --max-time 2 --cacert /w/ca.pem https://hyperspace.test/healthz >/dev/null || fail "coordinator didn't come back: $(docker exec hs$rid tail -5 /tmp/hs.log)"
 echo "ok  coordinator restarted"

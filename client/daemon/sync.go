@@ -366,7 +366,7 @@ func (s *session) syncLoop(ctx context.Context) {
 			hold, kickEnds, kicksAt = true, true, s.kicks.Load()
 			s.setErr(fmt.Sprintf("the coordinator refuses this node's certificate (%s): the node was deleted or revoked there, or the certificate is not the one on record. "+
 				"The node has no peers meanwhile and asks again, less often each time (at most every %s). If the node was deleted, or this doesn't pass: "+
-				"have it deleted on the coordinator (hyperspace node delete), then run subspace logout and subspace up --server ... --tranche ... to enroll it again",
+				"have it deleted on the coordinator (master node delete), then run subspace logout and subspace up --server ... --tranche ... to enroll it again",
 				he.Msg, times.rejectMax.Round(time.Second)), "again_in", wait.Round(time.Second))
 		default:
 			failed(err)

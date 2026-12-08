@@ -46,7 +46,7 @@ func TestKeyExpiry(t *testing.T) {
 		}
 		wants := c.says
 		if level > 0 {
-			wants = append(wants, "hyperspace node reauthorize relay-seoul")
+			wants = append(wants, "master node reauthorize relay-seoul")
 		}
 		for _, want := range wants {
 			if !strings.Contains(text, want) {
@@ -103,7 +103,7 @@ func TestKeyExpiryInStatusAndLog(t *testing.T) {
 		t.Fatalf("keys good for 100 days: status warning %q, %d in the log", st.KeyWarning, warnings())
 	}
 	st := in(20*day + time.Hour)
-	if !strings.Contains(st.KeyWarning, "expire in 20 days") || !strings.Contains(st.KeyWarning, "hyperspace node reauthorize laptop") || warnings() != 1 {
+	if !strings.Contains(st.KeyWarning, "expire in 20 days") || !strings.Contains(st.KeyWarning, "master node reauthorize laptop") || warnings() != 1 {
 		t.Fatalf("keys good for 20 days: status warning %q, %d in the log", st.KeyWarning, warnings())
 	}
 	// The same step again, in other maps: in the status still, not in the

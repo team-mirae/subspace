@@ -4,7 +4,7 @@
 // DNS", §8 "Mesh DNS"). It answers names under the mesh domain itself, and
 // only with the records the node's network map contains (nodes it may
 // reach); any other mesh name is NXDOMAIN, so low-trust nodes can't even
-// look up higher-trust names. Outside names the map overrides (hyperspace
+// look up higher-trust names. Outside names the map overrides (master
 // dns records outside the mesh domain, e.g. 0.0.0.0 to block an ad server)
 // are answered from the map too, for the name and every name under it.
 // Everything else is forwarded unchanged: first to the network-wide

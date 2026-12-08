@@ -5,7 +5,7 @@ package release
 import "encoding/base64"
 
 // productionKeys are the public halves of the release signing keys in AWS
-// KMS (the hyperspace stack, deploy/aws/hyperspace.yaml), as GetPublicKey
+// KMS (the master stack, deploy/aws/hyperspace.yaml), as GetPublicKey
 // returned them (SubjectPublicKeyInfo DER) on 2026-11-20:
 //
 //	alias/subspace-release-ed25519  ECC_NIST_EDWARDS25519

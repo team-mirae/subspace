@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-// Package store is the master's embedded, single-writer datastore
+// Package store is master's embedded, single-writer datastore
 // (docs/spec.md §3 "Storage"): an append-only log of checksummed JSON
 // records, fsynced on every commit, plus periodic snapshots; the log is
 // replayed on startup.
@@ -505,7 +505,7 @@ type Actor struct {
 	CredentialID string `json:"credential_id,omitempty"`
 	AuthClass    string `json:"auth_class,omitempty"` // classical | pq
 	// Host is set for actions taken from a shell on the coordinator host
-	// (init, recover, restore), e.g. "root@hyperspace".
+	// (init, recover, restore), e.g. "root@master".
 	Host string `json:"host,omitempty"`
 }
 

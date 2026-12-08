@@ -10,7 +10,7 @@ import (
 // keyExpiry says how close the node's keys are to their end, for status and
 // the log. A node's keys are good for 90 or 180 days from its enrollment;
 // when they end the coordinator takes the node out of the mesh until
-// someone extends them there (hyperspace node reauthorize). Until v0.5.8
+// someone extends them there (master node reauthorize). Until v0.5.8
 // the only sign of that day coming was a date in status (finding #94).
 //
 // level is 0 while the end is more than 30 days away (text is empty), 1
@@ -22,7 +22,7 @@ func keyExpiry(name string, expires, now time.Time) (level int, text string) {
 	}
 	const day = 24 * time.Hour
 	left := expires.Sub(now)
-	extend := "hyperspace node reauthorize " + name
+	extend := "master node reauthorize " + name
 	on := expires.Local().Format(time.DateOnly)
 	switch {
 	case left <= 0:

@@ -180,7 +180,7 @@ func enroll(args []string) error {
 		return err
 	}
 	fmt.Printf("Enrolled as %s (node %s). State in %s.\n", res.FQDN, res.NodeID, *dir)
-	fmt.Println("Next: give it endpoints and a priority on the coordinator (hyperspace relay set), then run relay serve.")
+	fmt.Println("Next: give it endpoints and a priority on the coordinator (master relay set), then run relay serve.")
 	return nil
 }
 

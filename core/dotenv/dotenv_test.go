@@ -9,7 +9,7 @@ import (
 
 func TestParse(t *testing.T) {
 	in := `# comment
-HYPERSPACE_CLASSICAL_AUTH_SUNSET=2027-06-30
+MASTER_CLASSICAL_AUTH_SUNSET=2027-06-30
 
   SPACED = value with spaces  
 QUOTED="a # not a comment"
@@ -22,13 +22,13 @@ CRLF=x` + "\r\n"
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"HYPERSPACE_CLASSICAL_AUTH_SUNSET": "2027-06-30",
-		"SPACED":                           "value with spaces",
-		"QUOTED":                           "a # not a comment",
-		"SINGLE":                           "$HOME stays literal",
-		"DOLLAR":                           "$(rm -rf /)",
-		"EMPTY":                            "",
-		"CRLF":                             "x",
+		"MASTER_CLASSICAL_AUTH_SUNSET": "2027-06-30",
+		"SPACED":                       "value with spaces",
+		"QUOTED":                       "a # not a comment",
+		"SINGLE":                       "$HOME stays literal",
+		"DOLLAR":                       "$(rm -rf /)",
+		"EMPTY":                        "",
+		"CRLF":                         "x",
 	}
 	if len(m) != len(want) {
 		t.Fatalf("got %v", m)

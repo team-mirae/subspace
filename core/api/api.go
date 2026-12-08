@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 // Package api defines the control-plane wire formats between subspace
-// nodes (and zeropoint) and hyperspace (docs/spec.md §3a "Enrolling a node",
+// nodes (and zeropoint) and master (docs/spec.md §3a "Enrolling a node",
 // §3c peer visibility, §5).
 //
 // Transport: HTTPS to control_host (publicly trusted certificate). Nodes
@@ -521,7 +521,7 @@ type Peer struct {
 	// v0.5.11). A client that reads them chooses forms by them and not by
 	// ClientVersion; one that finds none falls back to ClientVersion.
 	// When the deployment declares that no client before v0.5.8 is left
-	// (hyperspace serve -withhold-from-old-clients) every peer gets every
+	// (master serve -withhold-from-old-clients) every peer gets every
 	// form, whatever it reports; otherwise they follow what the peer itself
 	// reports, so a peer that understates them affects only its own pairs.
 	Caps []string `json:"caps,omitempty"`

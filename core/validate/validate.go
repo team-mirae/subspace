@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 // Package validate holds the naming, domain and address rules of
-// docs/spec.md §0 and §3c, shared by hyperspace (enforcement at write time)
+// docs/spec.md §0 and §3c, shared by master (enforcement at write time)
 // and the clients (defensive checks on what they receive).
 package validate
 
@@ -15,7 +15,7 @@ import (
 
 // Reserved labels can't be used as node, tranche, route or service names
 // (spec §0).
-var reserved = []string{"www", "api", "relay", "_acme-challenge", "_zp", "hyperspace", "subspace", "zeropoint", "localhost"}
+var reserved = []string{"www", "api", "relay", "_acme-challenge", "_zp", "master", "subspace", "zeropoint", "localhost"}
 
 // IsReserved reports whether label is reserved.
 func IsReserved(label string) bool { return slices.Contains(reserved, strings.ToLower(label)) }

@@ -208,7 +208,7 @@ func (c *Credential) Validate() error {
 	if !IsPQAlg(c.COSEAlg) && c.COSEAlg != COSEAlgES256 && c.COSEAlg != COSEAlgEdDSA {
 		return fmt.Errorf("cose_alg %d is not accepted", c.COSEAlg)
 	}
-	if c.RPID == "localhost" { // hyperspace serve --dev
+	if c.RPID == "localhost" { // master serve --dev
 		return nil
 	}
 	return validate.Domain(c.RPID)
@@ -373,7 +373,7 @@ type Node struct {
 	// never widen the owner's scope. It lists policy targets by id,
 	// comma-separated (self, user:<id>, group:<id>, node:<id>,
 	// tranche:<id>): the node opens connections only to nodes one of them
-	// matches. Empty means no extra restriction. Set with `hyperspace node
+	// matches. Empty means no extra restriction. Set with `master node
 	// restrict`.
 	RestrictScope string    `json:"restrict_scope,omitempty"`
 	KeyExpiresAt  time.Time `json:"key_expires_at"`
@@ -839,7 +839,7 @@ func (r *Relay) Validate() error {
 	return noDuplicates("serves", r.Serves)
 }
 
-// DNSRecord is an operator-defined DNS name (hyperspace dns set). It
+// DNSRecord is an operator-defined DNS name (master dns set). It
 // answers A/AAAA queries on every node that receives it in its network map.
 // Targets are nodes (by id: the answer follows the node's current mesh
 // address) and/or literal addresses outside the mesh range.

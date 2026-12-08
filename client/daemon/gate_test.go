@@ -17,7 +17,7 @@ import (
 
 // gateSource is the coordinator's gate configuration for one gate node: a
 // request that names the version and lease it holds is held until the
-// configuration is another, as hyperspace holds it from v0.5.8 on.
+// configuration is another, as master holds it from v0.5.8 on.
 type gateSource struct {
 	mu      sync.Mutex
 	cfg     api.GateConfig

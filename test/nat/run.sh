@@ -47,7 +47,7 @@ log() { printf '\n== %s\n' "$*"; }
 dx() { c=$1; shift; docker exec "$P-$c" "$@"; }
 fail() {
 	echo "FAIL: $*"
-	echo "--- hyperspace log"; dx hs tail -30 /tmp/hs.log 2>/dev/null
+	echo "--- master log"; dx hs tail -30 /tmp/hs.log 2>/dev/null
 	for r in r0 r10; do echo "--- relay $r"; dx $r tail -15 /tmp/relay.log 2>/dev/null; done
 	for n in $nodes; do
 		echo "--- $n peers"; dx $n /w/subspace peers -socket /tmp/ss.sock 2>/dev/null
@@ -65,7 +65,7 @@ cleanup() {
 trap cleanup EXIT
 
 log "build (linux/$goarch)"
-(cd "$root" && for c in server/cmd/hyperspace client/cmd/subspace relay/cmd/relay test/mesh/meshtool; do
+(cd "$root" && for c in master/cmd/master client/cmd/subspace relay/cmd/relay test/mesh/meshtool; do
 	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/$(basename $c)" ./$c; done)
 docker build -q -t $img "$here" >/dev/null
 
@@ -113,18 +113,18 @@ host() {
 
 log "coordinator"
 host hs pub $HS
-hs() { dx hs /w/hyperspace "$@" -data /var/lib/hs -env /var/lib/hs.env; }
+hs() { dx hs /w/master "$@" -data /var/lib/hs -env /var/lib/hs.env; }
 # Written inside the container, like the KEK: serve refuses a .env that
 # belongs to anyone but root or the user it runs as, and who owns a file on
 # the shared directory depends on the Docker host.
-dx hs sh -c "printf 'HYPERSPACE_KEK_FILE=/var/lib/hs-kek\n' > /var/lib/hs.env"
+dx hs sh -c "printf 'MASTER_KEK_FILE=/var/lib/hs-kek\n' > /var/lib/hs.env"
 dx hs /w/meshtool gencert hyperspace.test /w/ca.pem /w/key.pem
 hs init -control-host hyperspace.test -mesh-domain subspace.test -gate-domain zeropoint.test -mesh-cidr 10.192.0.0/12 -admin admin >/dev/null
 hs tranche add core -level 0 >/dev/null
 hs tranche add edge -level 2 -exposed -routable >/dev/null
 hs user tranches admin +core +edge >/dev/null
 hs config set relay_domain relay.test
-docker exec -d $P-hs sh -c '/w/hyperspace serve -data /var/lib/hs -env /var/lib/hs.env -listen :443 -http-listen "" -tls-cert /w/ca.pem -tls-key /w/key.pem >/tmp/hs.log 2>&1'
+docker exec -d $P-hs sh -c '/w/master serve -data /var/lib/hs -env /var/lib/hs.env -listen :443 -http-listen "" -tls-cert /w/ca.pem -tls-key /w/key.pem >/tmp/hs.log 2>&1'
 sleep 1
 link=$(hs user register-link admin | grep -o 'https://[^ ]*')
 
@@ -315,7 +315,7 @@ hs relay list | grep -E '^r0 ' | grep -q '100%' || fail "relay list doesn't show
 for _ in $(seq 20); do dx r0 /w/relay status --state /var/lib/relay | grep -q '(100.0%)' && break; sleep 0.5; done
 dx r0 /w/relay status --state /var/lib/relay | grep -E '^egress' | sed 's/^/  r0: /'
 dx r0 /w/relay status --state /var/lib/relay | grep -q '(100.0%)' || fail "relay status on r0 doesn't show the cap reached"
-echo "ok  hyperspace relay list shows r0 at 100% of its cap"
+echo "ok  master relay list shows r0 at 100% of its cap"
 
 log "10. relayed -> direct upgrade keeps a running TCP session"
 # p1 (public) and e1 (behind NAT E, UDP only to relays): relayed. Lifting

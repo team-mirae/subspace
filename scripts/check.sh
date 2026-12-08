@@ -45,9 +45,16 @@ for c in $COMPONENTS; do
 done
 
 # New components reach public-key crypto only through core/crypto/suite.
+# ALGO_OK lists the packages that may still name algorithms: those that speak
+# external formats (X.509 for TLS and ACME, OpenSSH certificates, WebAuthn)
+# and code carried over from server/ that is still being moved to the suite.
+# Shrink it; never grow it without a format reason.
 ALGOS='crypto/(mlkem|mldsa|ecdh|ecdsa|ed25519|rsa|elliptic|hpke|dsa)'
+ALGO_OK='master/auth master/ca master/coord'
 for c in master midway; do
 	pkgs=$(go list "./$c/..." 2>/dev/null || true)
+	[ -n "$pkgs" ] || continue
+	for ok in $ALGO_OK; do pkgs=$(echo "$pkgs" | grep -vx "$MOD/$ok" || true); done
 	[ -n "$pkgs" ] || continue
 	hit=$(go list -f '{{.ImportPath}}: {{join .Imports " "}}' $pkgs | grep -E " $ALGOS( |\$)" || true)
 	[ -z "$hit" ] || err "$c must use core/crypto/suite, not algorithm packages:

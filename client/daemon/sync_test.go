@@ -295,7 +295,7 @@ func TestSyncSurvivesRefusal(t *testing.T) {
 		t.Errorf("failed closed, the node's address is %q, want it kept (%v)", st.MeshIP, testAddr)
 	}
 	st := d.Status()
-	for _, want := range []string{"refuses this node's certificate", "hyperspace node delete", "subspace logout"} {
+	for _, want := range []string{"refuses this node's certificate", "master node delete", "subspace logout"} {
 		if !strings.Contains(st.Error, want) {
 			t.Errorf("status error %q doesn't say %q", st.Error, want)
 		}

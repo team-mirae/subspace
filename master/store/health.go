@@ -49,7 +49,7 @@ func (h Health) OK() bool {
 func (h Health) String() string {
 	switch {
 	case h.Broken != nil:
-		return fmt.Sprintf("BROKEN: commits are refused after an I/O failure (%v); restart hyperspace", h.Broken)
+		return fmt.Sprintf("BROKEN: commits are refused after an I/O failure (%v); restart master", h.Broken)
 	case h.SnapshotStopped:
 		return fmt.Sprintf("SNAPSHOTS STOPPED: %v; commits are still durable in the log (%d since the last snapshot), which now only grows, and backups fail too", h.SnapshotErr, h.Unsnapshotted)
 	case h.SnapshotErr != nil:
@@ -57,7 +57,7 @@ func (h Health) String() string {
 			h.SnapshotFailures, h.SnapshotErr, h.Unsnapshotted, h.SnapshotRetry.UTC().Format(time.RFC3339))
 	case !h.JournalShortened.IsZero():
 		return fmt.Sprintf("audit journal rotating fast: at %s a segment whose newest record was %s old was deleted to stay within the size cap; "+
-			"find what is writing so much (hyperspace audit), and copy the journal.* files off the host if you need that history",
+			"find what is writing so much (master audit), and copy the journal.* files off the host if you need that history",
 			h.JournalShortened.UTC().Format(time.RFC3339), h.JournalKept.Round(time.Minute))
 	}
 	return ""

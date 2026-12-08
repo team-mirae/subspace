@@ -40,11 +40,11 @@
 #
 # Environment: AWS_PROFILE (the profile whose user gets the device, default "default"),
 # RELEASE_PROFILE_NAME (default subspace-release), RELEASE_OATH_ACCOUNT (the account name
-# on the YubiKeys, default subspace-release), HYPERSPACE_STACK (default hyperspace).
+# on the YubiKeys, default subspace-release), MASTER_STACK (default master).
 set -eu
 cd "$(dirname "$0")/.."
 region=ap-northeast-2
-stack=${HYPERSPACE_STACK:-hyperspace}
+stack=${MASTER_STACK:-master}
 profile=${RELEASE_PROFILE_NAME:-subspace-release}
 account=${RELEASE_OATH_ACCOUNT:-subspace-release}
 source_profile=${AWS_PROFILE:-default}

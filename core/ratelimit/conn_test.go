@@ -301,7 +301,7 @@ func TestListenerExpiresAndDisplaces(t *testing.T) {
 }
 
 // coordLimits are the coordinator's default listener limits
-// (cmd/hyperspace), without the accept rate.
+// (cmd/master), without the accept rate.
 func coordLimits() Limits {
 	return Limits{Pending: 256, Total: 1024, PerClient: 8, Idle: 15 * time.Second, MaxAge: time.Minute, HardAge: 5 * time.Minute,
 		NodeTotal: 1024, NodePerClient: 64}
@@ -431,7 +431,7 @@ func TestListenerPendingChurnFrom6to4(t *testing.T) {
 	}
 }
 
-// reserveLimits are the coordinator's defaults as cmd/hyperspace sets
+// reserveLimits are the coordinator's defaults as cmd/master sets
 // them: pending slots per client as many as node slots, and a quarter of
 // the pending pool kept for addresses nodes connect from.
 func reserveLimits() Limits {

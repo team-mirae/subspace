@@ -77,7 +77,7 @@ func TestServeSmoke(t *testing.T) {
 		json.NewEncoder(w).Encode(api.RelaySyncResponse{TicketKey: tpub, Enabled: true})
 	}))
 	// The coordinator's mesh certificate, issued by the root for
-	// hyperspace.<mesh>: the only thing the enrolled relay accepts.
+	// master.<mesh>: the only thing the enrolled relay accepts.
 	ck, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	coordCert := mint(t, &x509.Certificate{SerialNumber: big.NewInt(9), DNSNames: []string{api.CoordinatorServerName("mesh")},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature,

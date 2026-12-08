@@ -67,7 +67,7 @@ type Table[T any] struct {
 	// Unwatched keeps commits to this table from waking Watch: a commit
 	// that changes only unwatched (and journal) tables advances Seq and
 	// leaves Watch's sequence and channel alone. Set it on tables that feed
-	// nothing that waits on Watch. In hyperspace those waiters rebuild
+	// nothing that waits on Watch. In master those waiters rebuild
 	// network maps and relay and gate configuration, once per waiting node,
 	// so a table read by none of them (sessions, say) must not wake them
 	// (findings #43, #104). When in doubt leave it unset: an unwatched

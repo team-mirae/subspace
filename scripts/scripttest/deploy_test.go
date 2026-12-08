@@ -225,7 +225,7 @@ func TestGuardPolicySize(t *testing.T) {
 	}
 }
 
-// The stand-alone guard stack is the hyperspace stack's OperatorInstanceGuard
+// The stand-alone guard stack is the master stack's OperatorInstanceGuard
 // and OperatorDiskCopyGuard, statement for statement, but for the root volume
 // key it has no use for.
 func TestInstanceGuardStack(t *testing.T) {
@@ -373,8 +373,8 @@ func TestRelayImageUid(t *testing.T) {
 // default in publish.sh, and every account or instance id is a documentation
 // placeholder.
 func TestNoRealAwsIds(t *testing.T) {
-	if s := readFile(t, "../publish.sh"); !strings.Contains(s, "instance=${HYPERSPACE_INSTANCE:-}\n") {
-		t.Error("publish.sh: HYPERSPACE_INSTANCE must have no default")
+	if s := readFile(t, "../publish.sh"); !strings.Contains(s, "instance=${MASTER_INSTANCE:-}\n") {
+		t.Error("publish.sh: MASTER_INSTANCE must have no default")
 	}
 	ids := regexp.MustCompile(`\bi-[0-9a-f]{8,17}\b|\b[0-9]{12}\b|\beipalloc-[0-9a-f]{8,}\b|\bkey/[0-9a-f-]{36}\b`)
 	allowed := map[string]bool{"i-00000000000000000": true, "111122223333": true, "123456789012": true, "000000000000": true}

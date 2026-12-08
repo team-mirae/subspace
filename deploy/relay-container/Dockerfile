@@ -26,7 +26,7 @@
 # 8443 here so the unprivileged user can bind it. To serve TLS on 443, either
 # set RELAY_TLS=:443 and add --cap-add NET_BIND_SERVICE, or redirect 443 to
 # 8443 on the host. Register the port you use with
-# `hyperspace relay set NAME --endpoint tls:HOST:PORT`.
+# `master relay set NAME --endpoint tls:HOST:PORT`.
 #
 # Once no node older than v0.5.8 is left, add -e RELAY_REQUIRE_BIND_CHECK=true:
 # the relay then delivers over UDP only to addresses a node has confirmed it

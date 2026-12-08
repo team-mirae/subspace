@@ -26,7 +26,7 @@ import (
 
 // CoordinatorLabel is the label of the coordinator's mesh name. It is a
 // reserved label (core/validate), so no tranche, node or service can take it.
-const CoordinatorLabel = "hyperspace"
+const CoordinatorLabel = "master"
 
 // CoordinatorServerName is the name the coordinator's mesh TLS certificate
 // is issued for, and the SNI enrolled clients send.

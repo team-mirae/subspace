@@ -312,7 +312,7 @@ func TestLocalNames(t *testing.T) {
 	}
 }
 
-// Overrides of outside names (hyperspace dns records outside the mesh
+// Overrides of outside names (master dns records outside the mesh
 // domain) answer for the name and every name under it, before any resolver.
 func TestOverride(t *testing.T) {
 	s, err := Listen(netip.MustParseAddrPort("127.0.0.1:0"), nil)

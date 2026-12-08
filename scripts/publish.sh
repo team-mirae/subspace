@@ -7,7 +7,7 @@
 #   3. sign it with both KMS release keys (Ed25519 + ML-DSA-65) as the MFA-gated
 #      release role, 4. verify locally,
 #   5. upload to the coordinator over the mesh (subspace ssh) and publish
-#      (hyperspace re-verifies everything before offering it to nodes).
+#      (master re-verifies everything before offering it to nodes).
 #
 # Usage: scripts/publish.sh vX.Y.Z [--no-upload | --manifest-only | --signed] [--instance-connect]
 #   --no-upload         build, sign and verify; leave the release in dist/release/vX.Y.Z
@@ -40,7 +40,7 @@
 # for the one call it is for.
 #
 # Who uploads. The coordinator host is a mesh node, and the upload is one `subspace ssh`
-# login to it as HYPERSPACE_SSH_USER@HYPERSPACE_NODE: it needs this machine's subspace
+# login to it as MASTER_SSH_USER@MASTER_NODE: it needs this machine's subspace
 # daemon to be up, a policy that lets you log in there, and your security-key touch on the
 # link the login prints. The upload needs no AWS session. That alone doesn't keep a stolen
 # AWS session off the coordinator: the MFA-gated OperatorRole's Instance Connect path takes
@@ -63,9 +63,9 @@
 #
 # Environment: RELEASE_PROFILE, RELEASE_YUBIKEY, RELEASE_YUBIKEY_PROFILE, RELEASE_OATH_ACCOUNT
 # (default subspace-release), RELEASE_ROLE_ARN (skips the stack lookup),
-# HYPERSPACE_STACK (default hyperspace), EXTRA_BINARIES, HYPERSPACE_NODE (default
-# coordinator), HYPERSPACE_SSH_USER (default ec2-user); for --instance-connect also
-# HYPERSPACE_INSTANCE (default: the stack's InstanceId output) and OPERATOR_PROFILE; for
+# MASTER_STACK (default master), EXTRA_BINARIES, MASTER_NODE (default
+# coordinator), MASTER_SSH_USER (default ec2-user); for --instance-connect also
+# MASTER_INSTANCE (default: the stack's InstanceId output) and OPERATOR_PROFILE; for
 # the build, SUBSPACE_RELEASE_GO and SUBSPACE_RELEASE_GO_OWNER (scripts/release.sh).
 set -eu
 # Nor a shell function from the environment: macOS's /bin/sh is bash, which defines a
@@ -128,10 +128,10 @@ case $version in
 esac
 [ "$version_ok" = 1 ] || { echo "publish: '$version' is not a version (vX.Y.Z)" >&2; echo "$usage" >&2; exit 2; }
 region=ap-northeast-2
-instance=${HYPERSPACE_INSTANCE:-}
-stack=${HYPERSPACE_STACK:-hyperspace}
-node=${HYPERSPACE_NODE:-coordinator}
-ssh_user=${HYPERSPACE_SSH_USER:-ec2-user}
+instance=${MASTER_INSTANCE:-}
+stack=${MASTER_STACK:-master}
+node=${MASTER_NODE:-coordinator}
+ssh_user=${MASTER_SSH_USER:-ec2-user}
 out=dist/release/$version
 
 # releasetool writes and checks the manifest that gets signed: scripts/release.sh runs it
@@ -341,19 +341,19 @@ EOF
 
 # remote_script prints what runs on the coordinator, as $ssh_user, with the release
 # tarball on its standard input. The tarball is never written to a shared directory: it is
-# unpacked, as the hyperspace user, straight into a directory that mktemp -d makes under
-# hyperspace's own incoming directory, and that goes away again whatever happens.
+# unpacked, as the master user, straight into a directory that mktemp -d makes under
+# master's own incoming directory, and that goes away again whatever happens.
 remote_script() {
 	cat <<EOF
 set -eu
-incoming=/var/lib/hyperspace/incoming
-sudo install -d -o hyperspace -g hyperspace -m 0750 "\$incoming"
-dir=\$(sudo -u hyperspace mktemp -d "\$incoming/publish.XXXXXXXX")
+incoming=/var/lib/master/incoming
+sudo install -d -o master -g master -m 0750 "\$incoming"
+dir=\$(sudo -u master mktemp -d "\$incoming/publish.XXXXXXXX")
 case \$dir in "\$incoming"/publish.????????) ;; *) echo "publish: unexpected staging directory '\$dir'" >&2; exit 1 ;; esac
 trap 'sudo rm -rf "\$dir"' EXIT
-sudo -u hyperspace tar -xzf - -C "\$dir"
-sudo hyperspace release publish "\$dir/$version"
-sudo hyperspace release list
+sudo -u master tar -xzf - -C "\$dir"
+sudo master release publish "\$dir/$version"
+sudo master release list
 EOF
 }
 
@@ -399,7 +399,7 @@ EOF
 		[ -n "$instance" ] || instance=$(aws cloudformation describe-stacks --region "$region" --stack-name "$stack" \
 			--query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue | [0]" --output text 2>/dev/null || true)
 		# These two end up in a command line that ssh hands to a shell.
-		case $instance in i-*[!0-9a-f]* | i- | [!i]* | i[!-]* | "") echo "publish: no coordinator instance id: set HYPERSPACE_INSTANCE, or check the stack's InstanceId output (got '$instance')" >&2; exit 2 ;; esac
+		case $instance in i-*[!0-9a-f]* | i- | [!i]* | i[!-]* | "") echo "publish: no coordinator instance id: set MASTER_INSTANCE, or check the stack's InstanceId output (got '$instance')" >&2; exit 2 ;; esac
 		case ${OPERATOR_PROFILE:-x} in *[!A-Za-z0-9_.-]*) echo "publish: OPERATOR_PROFILE may hold letters, digits, '_', '.' and '-' only" >&2; exit 2 ;; esac
 	fi
 	;;

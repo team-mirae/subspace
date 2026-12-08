@@ -30,7 +30,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
-	"github.com/team-mirae/subspace/server/webauthn/webauthntest"
+	"github.com/team-mirae/subspace/core/webauthn/webauthntest"
 )
 
 func die(format string, a ...any) {

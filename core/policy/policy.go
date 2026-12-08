@@ -2,7 +2,7 @@
 
 // Package policy evaluates who may open connections to whom (docs/spec.md
 // §3 "Effective access", §3c, §4). The coordinator uses it to build each
-// node's peer list and inbound filter, and `hyperspace policy test` uses it
+// node's peer list and inbound filter, and `master policy test` uses it
 // to explain decisions, so both always agree.
 //
 // A new connection from node A to node B on a port is allowed only if:

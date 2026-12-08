@@ -453,7 +453,7 @@ func (d *Daemon) startLocked() {
 	// (each fails in the TLS handshake): say what is wrong instead. Trying
 	// again changes nothing about it.
 	if err := d.certForOwnKey(d.st.CertChain); err != nil {
-		d.lastErr = err.Error() + "; run subspace logout, have the node deleted on the coordinator (hyperspace node delete), then run subspace up again"
+		d.lastErr = err.Error() + "; run subspace logout, have the node deleted on the coordinator (master node delete), then run subspace up again"
 		d.log.Error("cannot bring the tunnel up", "err", d.lastErr)
 		return
 	}
@@ -1301,7 +1301,7 @@ func (d *Daemon) waitApproval(ctx context.Context, c *control.Client, resp *api.
 		// was made with keys the state no longer holds. Storing its
 		// certificate next to the new keys locked a node out (2026-11-26).
 		if err == nil {
-			d.log.Warn("an enrollment was approved after this node dropped it; delete that node on the coordinator (hyperspace node delete)", "node", res.FQDN)
+			d.log.Warn("an enrollment was approved after this node dropped it; delete that node on the coordinator (master node delete)", "node", res.FQDN)
 		}
 		return
 	}
@@ -1319,7 +1319,7 @@ func (d *Daemon) waitApproval(ctx context.Context, c *control.Client, resp *api.
 	// The certificate must be for the key this node holds now; nothing is
 	// saved otherwise.
 	if err := d.certForOwnKey(res.CertChain); err != nil {
-		d.lastErr = "enrollment: " + err.Error() + "; have the node deleted on the coordinator (hyperspace node delete) and run subspace up again"
+		d.lastErr = "enrollment: " + err.Error() + "; have the node deleted on the coordinator (master node delete) and run subspace up again"
 		d.log.Error(d.lastErr, "node", res.FQDN)
 		return
 	}

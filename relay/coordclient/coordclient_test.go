@@ -105,7 +105,7 @@ func TestAgainstFakeCoordinator(t *testing.T) {
 }
 
 // Finding #11: an enrolled relay (NewPinned) accepts only the coordinator's
-// mesh certificate (hyperspace.<mesh> from the pinned root), never a
+// mesh certificate (master.<mesh> from the pinned root), never a
 // certificate from another CA, even one naming the mesh name; the ticket key
 // and denylist come over this channel.
 func TestPinnedRelayTrustsOnlyMeshRoot(t *testing.T) {

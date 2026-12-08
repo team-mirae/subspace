@@ -75,7 +75,7 @@ fuzz() {
 	run . FuzzParse ./core/dotenv/
 	run . FuzzParse ./core/crypto/suite/
 	run . FuzzRespond ./core/keyx/
-	run . FuzzReplay ./server/store/
+	run . FuzzReplay ./master/store/
 	run . FuzzDecode ./core/cbor/
 	run . FuzzRespond ./core/pqpsk/
 	run . FuzzParse ./core/sshcert/
@@ -119,7 +119,7 @@ full() {
 	filtered '^(ok |FAIL|nat:)' test/nat/run.sh
 	note "NAT/relay end to end: direct, relayed (UDP and TLS), cap failover, tickets, denylist, relay -> direct upgrade"
 	log "browser e2e (headless Chromium, virtual authenticator)"
-	server/web/e2e/run.sh
+	master/web/e2e/run.sh
 	note "browser e2e"
 }
 
@@ -128,7 +128,7 @@ full() {
 build_tests() {
 	arch=$1 out=$2
 	mkdir -p "$out/src"
-	git ls-files -z | grep -zv "^server/web/e2e/" | COPYFILE_DISABLE=1 xargs -0 tar --no-xattrs -cf - | tar -xf - -C "$out/src"
+	git ls-files -z | grep -zv "^master/web/e2e/" | COPYFILE_DISABLE=1 xargs -0 tar --no-xattrs -cf - | tar -xf - -C "$out/src"
 	for pkg in $(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.Dir}}{{end}}' ./...); do
 		rel=${pkg#"$ROOT"/}
 		GOOS=linux GOARCH=$arch go test -c -o "$out/src/$rel/pkg.test" "./$rel"

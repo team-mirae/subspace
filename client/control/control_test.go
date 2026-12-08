@@ -29,7 +29,7 @@ import (
 
 type pki struct {
 	meshRoot   *x509.Certificate
-	meshCert   tls.Certificate // hyperspace.mesh.test, from the mesh root
+	meshCert   tls.Certificate // master.mesh.test, from the mesh root
 	nodeCert   tls.Certificate // n1.core.mesh.test, from the mesh root (wrong name)
 	publicCert tls.Certificate // control.example + 127.0.0.1, from a "public" CA
 	publicCA   string          // PEM file of the public CA

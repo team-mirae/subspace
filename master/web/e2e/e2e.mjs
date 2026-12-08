@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // Browser end-to-end test: real Chromium, Chrome's virtual WebAuthn
-// authenticator, against `hyperspace serve --dev`. Run via run.sh.
+// authenticator, against `master serve --dev`. Run via run.sh.
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
 

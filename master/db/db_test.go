@@ -71,7 +71,7 @@ func node(name string, owner model.User, tr model.Tranche, ip string, key byte) 
 	wg[0] = key
 	return model.Node{
 		ID: NewID(), OwnerUserID: owner.ID, TrancheID: tr.ID, Name: name,
-		MeshIP4: netip.MustParseAddr(ip), WGPublicKey: wg, MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize),
+		MeshIP4: netip.MustParseAddr(ip), WGPublicKey: wg, MLKEMStatic: make([]byte, model.KEMPublicKeySize),
 		KeyExpiresAt: t0.Add(180 * 24 * time.Hour), Status: model.NodeActive, CreatedAt: t0,
 	}
 }
@@ -104,9 +104,9 @@ func newFixture(t *testing.T) *fixture {
 	f.cloud = mk("cloud", 1, false, true, false)
 	f.edge = mk("edge", 2, true, true, false)
 	f.gate = mk("gate", 3, true, false, true)
-	f.alice = model.User{ID: NewID(), Username: "alice", Status: model.UserActive, Roles: []string{model.RoleMember},
+	f.alice = model.User{ID: NewID(), Username: "alice", Status: model.UserActive, Roles: []string{model.RoleUser},
 		EnrollTranches: []string{f.core.ID, f.cloud.ID, f.edge.ID}, CreatedAt: t0}
-	f.svc = model.User{ID: NewID(), Username: "svc-gate", Status: model.UserActive, Roles: []string{model.RoleMember},
+	f.svc = model.User{ID: NewID(), Username: "svc-gate", Status: model.UserActive, Roles: []string{model.RoleUser},
 		EnrollTranches: []string{f.gate.ID}, CreatedAt: t0}
 	f.mac = node("mac", f.alice, f.core, "10.96.0.2", 1)
 	f.vps = node("vps", f.alice, f.cloud, "10.97.0.2", 2)
@@ -155,7 +155,7 @@ func TestInitOnce(t *testing.T) {
 func TestUsers(t *testing.T) {
 	f := newFixture(t)
 	f.mustFail(t, "duplicate username", "already used", func(tx *store.Tx) error {
-		return store.Insert(tx, Users, model.User{ID: NewID(), Username: "alice", Status: model.UserActive, Roles: []string{"member"}})
+		return store.Insert(tx, Users, model.User{ID: NewID(), Username: "alice", Status: model.UserActive, Roles: []string{"user"}})
 	})
 	f.mustFail(t, "rename", "immutable", func(tx *store.Tx) error {
 		u := f.alice
@@ -289,7 +289,7 @@ func TestNodes(t *testing.T) {
 // its owner's other nodes.
 func TestNodesPerUserCap(t *testing.T) {
 	f := newFixture(t)
-	bob := model.User{ID: NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleMember},
+	bob := model.User{ID: NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleUser},
 		EnrollTranches: []string{f.edge.ID}, CreatedAt: t0}
 	f.mustUpdate(t, func(tx *store.Tx) error { return store.Insert(tx, Users, bob) })
 	mk := func(i int, owner model.User) model.Node {

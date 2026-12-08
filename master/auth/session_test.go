@@ -75,7 +75,7 @@ func TestStepUpReplacesTheSession(t *testing.T) {
 	// Another user's cookie in the same browser is not this user's to end,
 	// and a cookie that names nothing is ignored.
 	e.a.Store.Update(host, "user.add", func(tx *store.Tx) error {
-		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleMember}, CreatedAt: tx.Now()})
+		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleUser}, CreatedAt: tx.Now()})
 	})
 	kb := webauthntest.New(rpID, origin, false)
 	if _, err := e.register("bob", kb); err != nil {
@@ -116,7 +116,7 @@ func TestNewLinkVoidsEarlierOnes(t *testing.T) {
 	}
 	// Another user's link is not touched.
 	e.a.Store.Update(host, "user.add", func(tx *store.Tx) error {
-		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleMember}, CreatedAt: tx.Now()})
+		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleUser}, CreatedAt: tx.Now()})
 	})
 	bob, _, _ := e.a.NewRegistrationLink(host, "bob", time.Hour)
 	if _, _, err := e.a.NewRegistrationLink(host, "admin", time.Hour); err != nil {
@@ -143,7 +143,7 @@ func TestSuspendingEndsSessionsAndLinks(t *testing.T) {
 	e.login("admin", k) // a second browser
 	link, _, _ := e.a.NewRegistrationLink(host, "admin", 7*24*time.Hour)
 	e.a.Store.Update(host, "user.add", func(tx *store.Tx) error {
-		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleMember}, CreatedAt: tx.Now()})
+		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleUser}, CreatedAt: tx.Now()})
 	})
 	kb := webauthntest.New(rpID, origin, false)
 	e.register("bob", kb)

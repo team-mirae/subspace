@@ -183,7 +183,7 @@ func TestSSHCertDoesNotRevealHiddenNodes(t *testing.T) {
 	w := setup(t)
 	// bob's core machine: alice's edge box has no grant to or from it, so
 	// it is not in the box's map.
-	bob := model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleMember},
+	bob := model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleUser},
 		EnrollTranches: []string{w.core.ID}, CreatedAt: time.Now()}
 	w.c.Store.Update(host, "user.add", func(tx *store.Tx) error { return store.Insert(tx, db.Users, bob) })
 	bobKey := w.registerKey("bob")

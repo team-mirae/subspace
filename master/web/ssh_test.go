@@ -7,7 +7,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
-	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/policy"
 	"github.com/team-mirae/subspace/core/sshcert"
@@ -93,6 +93,7 @@ func TestSSHApprovalIsBoundToTheRequest(t *testing.T) {
 	var admin model.User
 	if err := c.Store.Update(host, "setup", func(tx *store.Tx) error {
 		admin = store.List(tx, db.Users)[0]
+		admin.Roles = []string{model.RoleAdmin} // a superadmin needs no touch: test an admin
 		admin.EnrollTranches = append(admin.EnrollTranches, edge.ID)
 		if err := store.Put(tx, db.Users, admin); err != nil {
 			return err
@@ -202,12 +203,12 @@ func TestSSHApprovalIsBoundToTheRequest(t *testing.T) {
 	}
 }
 
-// testKEMKey returns a fresh ML-KEM-768 encapsulation key: enrollment takes
+// testKEMKey returns a fresh keyx static public key: enrollment takes
 // only keys that parse, and none that another node holds.
 func testKEMKey() []byte {
-	dk, err := mlkem.GenerateKey768()
+	st, err := keyx.GenerateStatic([32]byte{})
 	if err != nil {
 		panic(err)
 	}
-	return dk.EncapsulationKey().Bytes()
+	return st.Public()
 }

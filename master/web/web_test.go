@@ -247,7 +247,7 @@ func (h *harness) signUp(k *webauthntest.Key, nickname string) {
 func (h *harness) another(username string, k *webauthntest.Key) *harness {
 	h.t.Helper()
 	if err := h.a.Store.Update(store.Actor{Host: "test"}, "user.add", func(tx *store.Tx) error {
-		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: username, Status: model.UserActive, Roles: []string{model.RoleMember}, CreatedAt: tx.Now()})
+		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: username, Status: model.UserActive, Roles: []string{model.RoleUser}, CreatedAt: tx.Now()})
 	}); err != nil {
 		h.t.Fatal(err)
 	}

@@ -19,7 +19,7 @@ import (
 	"syscall"
 
 	"github.com/team-mirae/subspace/core/api"
-	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -48,7 +48,7 @@ type State struct {
 	SSHServerUnguarded bool `json:"ssh_server_unguarded,omitempty"`
 
 	WGPrivate   []byte `json:"wg_private"`
-	MLKEMSeed   []byte `json:"mlkem_seed"`
+	KEMKey      []byte `json:"kem_key"`      // keyx static key (secret)
 	IdentityKey []byte `json:"identity_key"` // PKCS#8 ECDSA P-256
 
 	NodeID         string   `json:"node_id,omitempty"`
@@ -97,7 +97,7 @@ func (s *State) newKeys() error {
 	if err != nil {
 		return err
 	}
-	st, err := pqpsk.GenerateStatic(wg.Public())
+	st, err := keyx.GenerateStatic(wg.Public())
 	if err != nil {
 		return err
 	}
@@ -109,7 +109,7 @@ func (s *State) newKeys() error {
 	if err != nil {
 		return err
 	}
-	s.WGPrivate, s.MLKEMSeed, s.IdentityKey = wg[:], st.Seed(), idDER
+	s.WGPrivate, s.KEMKey, s.IdentityKey = wg[:], st.Seed(), idDER
 	return nil
 }
 
@@ -193,8 +193,8 @@ func (s *State) WGKey() wireguard.PrivateKey {
 }
 
 // Static returns the PQ static key.
-func (s *State) Static() (*pqpsk.Static, error) {
-	return pqpsk.LoadStatic(s.WGKey().Public(), s.MLKEMSeed)
+func (s *State) Static() (*keyx.Static, error) {
+	return keyx.LoadStatic(s.WGKey().Public(), s.KEMKey)
 }
 
 // Identity returns the identity key.

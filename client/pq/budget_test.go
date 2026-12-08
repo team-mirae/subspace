@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -24,12 +24,15 @@ func TestFragFloodFromManySourcesKeepsPeers(t *testing.T) {
 		return relayed || sourceOf(from, false) == sourceOf(peer, false)
 	}}
 	now := time.Unix(1e9, 0)
-	msg := make([]byte, pqpsk.RespSize)
-	msg[0] = pqpsk.TypeResp2
+	msg := make([]byte, keyx.RespSize)
+	msg[0] = keyx.TypeResp
 	msg[100] = 7
 	honest := framesAt(msg, largeFragPayload)
-	if m, _ := ft.add(honest[0], peer, false, now); m != nil {
-		t.Fatal("complete after one fragment")
+	last := len(honest) - 1
+	for _, f := range honest[:last] {
+		if m, _ := ft.add(f, peer, false, now); m != nil {
+			t.Fatal("complete before its last fragment")
+		}
 	}
 	// 1024 /64s, 8 one-byte non-first fragments from each.
 	for s := 0; s < 1024; s++ {
@@ -44,15 +47,17 @@ func TestFragFloodFromManySourcesKeepsPeers(t *testing.T) {
 	if total, _ := ft.size(peer.Addr()); total > maxUnknownFrags+1 {
 		t.Fatalf("%d messages in assembly", total)
 	}
-	m, _ := ft.add(honest[1], peer, false, now)
+	m, _ := ft.add(honest[last], peer, false, now)
 	if !bytes.Equal(m, msg) {
 		t.Fatal("a peer's message was pushed out of assembly by sources that are no peer's")
 	}
 	// A source no peer is known at still gets its messages through when
 	// nothing floods.
 	other := netip.MustParseAddrPort("[2001:db8:2::1]:5001")
-	ft.add(honest[0], other, false, now)
-	if m, _ := ft.add(honest[1], other, false, now); !bytes.Equal(m, msg) {
+	for _, f := range honest[:last] {
+		ft.add(f, other, false, now)
+	}
+	if m, _ := ft.add(honest[last], other, false, now); !bytes.Equal(m, msg) {
 		t.Fatal("a message from an unlisted source was not put together")
 	}
 }
@@ -76,21 +81,19 @@ func TestSourceKnown(t *testing.T) {
 }
 
 // The peer an Init went to (or anyone who saw the Init) knows its session
-// id and can send responses with it from anywhere. Each costs two ML-KEM
+// id and can send responses with it from anywhere. Each costs two KEM
 // decapsulations to refuse, so they are checked within a budget, per peer
 // and per source; the peer's own response still gets through.
 func TestForgedResponsesBudgeted(t *testing.T) {
 	c := newCrossing(t)
 	c.hi.SetPeers([]Peer{{WG: c.sLo.WG, SPK: c.sLo.Public()}}) // hi only answers
 	c.lo.SetPeers([]Peer{c.peerHi})
-	waitFor(t, func() bool { return c.qLo.n() == 3 })
+	waitFor(t, func() bool { return c.qLo.n() == initFrags })
 	init := c.qLo.drain()
 	c.lo.mu.Lock()
 	sid := c.lo.peers[c.sHi.WG].pending.SessionID
 	c.lo.mu.Unlock()
-	forged := make([]byte, pqpsk.RespSize)
-	forged[0] = pqpsk.TypeResp2
-	copy(forged[1:9], sid[:])
+	forged := forgedResp(sid)
 	flood := func(from netip.AddrPort) {
 		for i := 0; i < 2000; i++ {
 			forged[100], forged[101] = byte(i), byte(i>>8)
@@ -134,7 +137,7 @@ func TestSessionIndex(t *testing.T) {
 	var peers []Peer
 	for i := 0; i < 50; i++ {
 		k, _ := wireguard.GeneratePrivateKey(nil)
-		s, _ := pqpsk.GenerateStatic(k.Public())
+		s, _ := keyx.GenerateStatic(k.Public())
 		peers = append(peers, Peer{WG: k.Public(), SPK: s.Public()})
 	}
 	m.SetPeers(peers)
@@ -143,8 +146,8 @@ func TestSessionIndex(t *testing.T) {
 	a, b := m.peers[peers[3].WG], m.peers[peers[7].WG]
 	sid := [8]byte{1, 2, 3}
 	// Two peers under one id (one copied the other's): both are found.
-	a.awaiting = map[[8]byte]*awaitConf{sid: {c: &pqpsk.Confirmed{}}}
-	b.awaiting = map[[8]byte]*awaitConf{sid: {c: &pqpsk.Confirmed{}}}
+	a.awaiting = map[[8]byte]*awaitConf{sid: {c: &keyx.Confirmed{}}}
+	b.awaiting = map[[8]byte]*awaitConf{sid: {c: &keyx.Confirmed{}}}
 	m.noteSID(sid, a)
 	m.noteSID(sid, b)
 	m.noteSID(sid, a)

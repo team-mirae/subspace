@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -17,7 +17,7 @@ import (
 // captured instead of sent.
 type simNode struct {
 	m    *Manager
-	st   *pqpsk.Static
+	st   *keyx.Static
 	sink *sink
 	q    *outq
 	addr netip.AddrPort
@@ -198,11 +198,11 @@ func (s *sim) sleep(n *simNode, d time.Duration) {
 //     the rotation time, where it used to be up to five minutes.
 func TestWakeFromSleep(t *testing.T) {
 	for _, sleeperIsLower := range []bool{true, false} {
-		for _, slept := range []time.Duration{11 * time.Minute, 2 * time.Hour} {
+		for _, slept := range []time.Duration{MaxPSKAge + time.Minute, 2 * time.Hour} {
 			for _, told := range []string{"KickAll on the sleeper", "Seen on its peer", "nothing"} {
 				s := newSim(t)
 				s.establish()
-				s.run(60*time.Second, nil) // a PSK a minute old on both
+				s.run(Rotate/2, nil) // a PSK half a rotation old on both
 				laptop, server := s.lo, s.hi
 				if !sleeperIsLower {
 					laptop, server = s.hi, s.lo
@@ -211,9 +211,9 @@ func TestWakeFromSleep(t *testing.T) {
 				if !server.m.FailedClosed(laptop.st.WG) {
 					t.Fatal("the node that stayed awake did not fail closed")
 				}
-				// On waking, the sleeper's monotonic clock says its PSK is a
-				// minute old.
-				if mono := laptop.now().Sub(laptop.m.Established(server.st.WG)); mono > 2*time.Minute {
+				// On waking, the sleeper's monotonic clock says its PSK is
+				// half a rotation old.
+				if mono := laptop.now().Sub(laptop.m.Established(server.st.WG)); mono > Rotate {
 					t.Fatalf("the simulated monotonic clock counted the sleep: %v", mono)
 				}
 				limit := 2 * RetryEvery
@@ -240,9 +240,10 @@ func TestWakeFromSleep(t *testing.T) {
 func TestShortSleepKeepsThePSK(t *testing.T) {
 	s := newSim(t)
 	s.establish()
-	s.run(30*time.Second, nil)
+	s.run(Rotate/2, nil)
 	before, _ := s.lo.sink.last(s.hi.st.WG)
-	s.sleep(s.lo, 3*time.Minute)
+	// Past the rotation, and the PSK still younger than MaxPSKAge on waking.
+	s.sleep(s.lo, MaxPSKAge-Rotate)
 	if s.lo.m.FailedClosed(s.hi.st.WG) || s.hi.m.FailedClosed(s.lo.st.WG) {
 		t.Fatal("failed closed after a sleep shorter than a PSK lives")
 	}
@@ -347,7 +348,7 @@ func TestKickAndSeen(t *testing.T) {
 	last = lastAttempt(s.lo, peer)
 	s.lo.m.KickAll()
 	s.hi.m.KickAll()
-	s.run(30*time.Second, nil)
+	s.run(Rotate/2, nil)
 	if lastAttempt(s.lo, peer) != last {
 		t.Fatal("Kick started an exchange although the PSK is fresh")
 	}
@@ -373,7 +374,7 @@ func TestNoIdleWakeups(t *testing.T) {
 		t.Errorf("a manager with no peers woke %d times", n)
 	}
 	if na, nb := a.ticks.Load()-ta, b.ticks.Load()-tb; na != 0 || nb != 0 {
-		t.Errorf("two managers with a fresh PSK woke %d and %d times in 2.5 s; nothing is due for two minutes", na, nb)
+		t.Errorf("two managers with a fresh PSK woke %d and %d times in 2.5 s; nothing is due until the rotation (%v)", na, nb, Rotate)
 	}
 }
 
@@ -384,7 +385,7 @@ func TestNoIdleWakeups(t *testing.T) {
 func TestFinishedExchangesAreForgottenWithoutATimerPass(t *testing.T) {
 	s := newSim(t)
 	s.establish()
-	for range 40 * 60 { // 20 rotations; only the designated side's timer runs
+	for range int(20 * Rotate / time.Second) { // 20 rotations; only the designated side's timer runs
 		s.advance(time.Second)
 		s.tick(s.lo)
 		s.pump()

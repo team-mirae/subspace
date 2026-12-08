@@ -58,13 +58,13 @@ func relayWorld(t *testing.T) (*coord.Coordinator, model.Node) {
 	var n model.Node
 	err = s.Update(hostActor, "relay.enroll", func(tx *store.Tx) error {
 		rt, _ := db.RelayTranche(tx)
-		svc := model.User{ID: db.NewID(), Username: db.RelayServiceUser, Status: model.UserActive, Roles: []string{model.RoleMember},
+		svc := model.User{ID: db.NewID(), Username: db.RelayServiceUser, Status: model.UserActive, Roles: []string{model.RoleUser},
 			EnrollTranches: []string{rt.ID}, CreatedAt: tx.Now()}
 		if err := store.Insert(tx, db.Users, svc); err != nil {
 			return err
 		}
 		n = model.Node{ID: db.NewID(), OwnerUserID: svc.ID, TrancheID: rt.ID, Name: "aws", WGPublicKey: make([]byte, 32),
-			MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), KeyExpiresAt: tx.Now().Add(90 * 24 * time.Hour), Status: model.NodeActive, CreatedAt: tx.Now()}
+			MLKEMStatic: make([]byte, model.KEMPublicKeySize), KeyExpiresAt: tx.Now().Add(90 * 24 * time.Hour), Status: model.NodeActive, CreatedAt: tx.Now()}
 		if err := store.Insert(tx, db.Nodes, n); err != nil {
 			return err
 		}

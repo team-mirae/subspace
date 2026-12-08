@@ -312,3 +312,54 @@ func TestValidate(t *testing.T) {
 		}
 	}
 }
+
+// Fixed rule: a superadmin's own devices (level-0 tranche) reach every node's
+// SSH, as any login, without a touch, whatever the policy says. Only SSH,
+// only from level 0, never from a gate tranche.
+func TestSuperadminSSH(t *testing.T) {
+	s, n := world()
+	s.Policy = Policy{} // no rules at all
+	root := s.Users["alice"]
+	root.Roles = []string{model.RoleSuperadmin}
+	s.Users["alice"] = root
+	// alice's mac (core) to bob's vps (cloud): another owner, no rule.
+	if d := s.Check(n["mac"], n["bobvps"], "tcp", 22); !d.Allow {
+		t.Fatalf("superadmin SSH to another owner's node: %+v", d)
+	}
+	if d := s.Check(n["mac"], n["bobvps"], "tcp", 443); d.Allow {
+		t.Fatal("superadmin reach is SSH only")
+	}
+	if !s.Grants(n["mac"], n["bobvps"]).Contains("tcp", 22) {
+		t.Fatal("Grants misses superadmin SSH (no filter opening, no peer)")
+	}
+	g, err := s.SSHAccess(n["mac"], n["web"])
+	if err != nil || !g.Allows("root") || !g.Allows("anyone") || g.Touch {
+		t.Fatalf("superadmin SSH grant: %+v, %v (exposed target, still no touch)", g, err)
+	}
+	// A superadmin's server is not their device: alice's vps (cloud) gets
+	// nothing uphill, and nothing on bob's nodes.
+	if d := s.Check(n["vps"], n["mac"], "tcp", 22); d.Allow {
+		t.Fatal("superadmin's cloud server reached core")
+	}
+	if d := s.Check(n["vps"], n["bobvps"], "tcp", 22); d.Allow {
+		t.Fatal("superadmin's cloud server reached another owner's node")
+	}
+	// Others: unchanged.
+	bob := s.Users["bob"]
+	if _, err := s.SSHAccess(n["bobvps"], n["vps"]); err == nil {
+		t.Fatalf("%s got SSH with no rule", bob.ID)
+	}
+	// A suspended superadmin gets nothing.
+	root.Status = model.UserSuspended
+	s.Users["alice"] = root
+	if d := s.Check(n["mac"], n["bobvps"], "tcp", 22); d.Allow {
+		t.Fatal("suspended superadmin")
+	}
+	// Never out of a gate tranche, even when a superadmin owns it.
+	svc := s.Users["svc"]
+	svc.Roles = []string{model.RoleSuperadmin}
+	s.Users["svc"] = svc
+	if d := s.Check(n["zp"], n["web"], "tcp", 22); d.Allow {
+		t.Fatal("SSH out of a gate tranche")
+	}
+}

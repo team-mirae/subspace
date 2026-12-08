@@ -5,7 +5,6 @@ package daemon
 import (
 	"context"
 	"crypto/ecdsa"
-	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
@@ -26,6 +25,7 @@ import (
 	"github.com/team-mirae/subspace/client/relaynet"
 	"github.com/team-mirae/subspace/client/sshd"
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/crypto/suite"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -72,8 +72,8 @@ type meshPKI struct {
 	rootDER []byte
 	root    *x509.Certificate
 	rootKey *ecdsa.PrivateKey
-	pub     ed25519.PublicKey
-	priv    ed25519.PrivateKey
+	pub     []byte // suite-tagged
+	priv    suite.PrivateKey
 
 	mu     sync.Mutex
 	serial int64
@@ -91,7 +91,9 @@ func newMeshPKI(t *testing.T) *meshPKI {
 		t.Fatal(err)
 	}
 	p.root, _ = x509.ParseCertificate(p.rootDER)
-	p.pub, p.priv, _ = ed25519.GenerateKey(rand.Reader)
+	sx1, _ := suite.Lookup(suite.SX1)
+	p.priv, _ = sx1.Signature().GenerateKey()
+	p.pub = suite.Tag(suite.SX1, p.priv.Public().Bytes())
 	return p
 }
 

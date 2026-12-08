@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/crypto/suite"
+	"github.com/team-mirae/subspace/core/wireguard"
 )
 
 // Rotation.
@@ -55,7 +56,7 @@ const (
 	sidSize = 8
 	tagSize = 32
 	hdrSize = 1 + 2 + sidSize // type, suite id, session id
-	wgSize  = 32
+	wgSize  = wireguard.KeySize
 	// PSKSize is the size of a WireGuard preshared key.
 	PSKSize = 32
 	// ConfSize is the size of a Conf or Ack.
@@ -86,16 +87,48 @@ func aeadOverhead(s suite.Suite) int {
 	return a.Overhead()
 }
 
+// The suite new keys are made under. Every node of a network uses the same.
+const DefaultSuite = suite.SX1
+
+// InitSize and RespSize are the message sizes under DefaultSuite.
+var InitSize, RespSize = Sizes(mustSuite(DefaultSuite))
+
+func mustSuite(id suite.ID) suite.Suite {
+	s, err := suite.Lookup(id)
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
 // Static is a node's long-term identity for the exchange.
 type Static struct {
-	WG    [wgSize]byte
+	WG    wireguard.PublicKey
 	suite suite.Suite
 	dk    suite.DecapsulationKey
 	pub   []byte
 }
 
+// GenerateStatic makes a new static key under DefaultSuite.
+func GenerateStatic(wg wireguard.PublicKey) (*Static, error) {
+	dk, err := mustSuite(DefaultSuite).KEM().GenerateKey()
+	if err != nil {
+		return nil, err
+	}
+	return NewStatic(wg, dk)
+}
+
+// LoadStatic restores a static key from Seed's encoding.
+func LoadStatic(wg wireguard.PublicKey, b []byte) (*Static, error) {
+	dk, err := mustSuite(DefaultSuite).KEM().NewDecapsulationKey(b)
+	if err != nil {
+		return nil, err
+	}
+	return NewStatic(wg, dk)
+}
+
 // NewStatic wraps a node's static KEM key with its WireGuard public key.
-func NewStatic(wg [wgSize]byte, dk suite.DecapsulationKey) (*Static, error) {
+func NewStatic(wg wireguard.PublicKey, dk suite.DecapsulationKey) (*Static, error) {
 	s, err := suite.Lookup(dk.Suite())
 	if err != nil {
 		return nil, err
@@ -103,14 +136,26 @@ func NewStatic(wg [wgSize]byte, dk suite.DecapsulationKey) (*Static, error) {
 	return &Static{WG: wg, suite: s, dk: dk, pub: dk.EncapsulationKey().Bytes()}, nil
 }
 
-// Lookup returns a known peer's static encapsulation key by WireGuard key.
-type Lookup func(wg [wgSize]byte) (suite.EncapsulationKey, bool)
+// Seed is the private encoding to persist (secret).
+func (s *Static) Seed() []byte { return s.dk.Bytes() }
+
+// Public is the static encapsulation key the master publishes in the map.
+func (s *Static) Public() []byte { return bytes.Clone(s.pub) }
+
+// ValidPublic reports whether b is a static key a node may publish.
+func ValidPublic(b []byte) bool {
+	_, err := mustSuite(DefaultSuite).KEM().NewEncapsulationKey(b)
+	return err == nil
+}
+
+// Lookup returns a known peer's static public key by WireGuard key.
+type Lookup func(wg wireguard.PublicKey) ([]byte, bool)
 
 // Pending is an initiator's exchange in flight. Finish and Wipe may run on
 // different goroutines.
 type Pending struct {
 	SessionID [sidSize]byte
-	peerWG    [wgSize]byte
+	peerWG    wireguard.PublicKey
 	peerSPK   []byte
 	init      []byte
 
@@ -120,13 +165,13 @@ type Pending struct {
 }
 
 // PeerWG returns the responder this exchange is with.
-func (p *Pending) PeerWG() [wgSize]byte { return p.peerWG }
+func (p *Pending) PeerWG() wireguard.PublicKey { return p.peerWG }
 
 // Confirmed is an exchange whose PSK both sides derived, not yet installed.
 type Confirmed struct {
 	SessionID [sidSize]byte
-	Peer      [wgSize]byte
-	PSK       [PSKSize]byte
+	Peer      wireguard.PublicKey
+	PSK       wireguard.PresharedKey
 	suite     suite.ID
 	conf, ack []byte
 }
@@ -148,9 +193,10 @@ func (s *Static) idKey(ssR, sid []byte) []byte {
 
 // Initiate starts an exchange with a peer whose static key comes from the
 // signed network map.
-func (s *Static) Initiate(peerWG [wgSize]byte, peer suite.EncapsulationKey) ([]byte, *Pending, error) {
-	if peer.Suite() != s.suite.ID() {
-		return nil, nil, suite.ErrSuiteMismatch
+func (s *Static) Initiate(peerWG wireguard.PublicKey, peerSPK []byte) ([]byte, *Pending, error) {
+	peer, err := s.suite.KEM().NewEncapsulationKey(peerSPK)
+	if err != nil {
+		return nil, nil, ErrMalformed
 	}
 	esk, err := s.suite.KEM().GenerateKey()
 	if err != nil {
@@ -177,7 +223,7 @@ func (s *Static) Initiate(peerWG [wgSize]byte, peer suite.EncapsulationKey) ([]b
 }
 
 // derive returns the PSK and the three tags.
-func (s *Static) derive(ssE, ssR, ssI, th []byte) (psk [PSKSize]byte, confirm, conf, ack []byte) {
+func (s *Static) derive(ssE, ssR, ssI, th []byte) (psk wireguard.PresharedKey, confirm, conf, ack []byte) {
 	ikm := append(append(append([]byte{}, ssE...), ssR...), ssI...)
 	defer clear(ikm)
 	out, err := s.suite.KDF(ikm, th, "keyx psk", PSKSize+3*tagSize)
@@ -192,7 +238,7 @@ func (s *Static) derive(ssE, ssR, ssI, th []byte) (psk [PSKSize]byte, confirm, c
 	return
 }
 
-func (s *Static) transcript(wgI, wgR [wgSize]byte, spkI, spkR, init, ctE, ctI []byte) []byte {
+func (s *Static) transcript(wgI, wgR wireguard.PublicKey, spkI, spkR, init, ctE, ctI []byte) []byte {
 	return s.suite.Hash("keyx transcript", wgI[:], wgR[:], spkI, spkR, init, ctE, ctI)
 }
 
@@ -228,10 +274,14 @@ func (s *Static) Respond(msg []byte, lookup Lookup) ([]byte, *Confirmed, error) 
 	if err != nil {
 		return nil, nil, ErrAuth
 	}
-	var who [wgSize]byte
+	var who wireguard.PublicKey
 	copy(who[:], id)
-	spkI, ok := lookup(who)
-	if !ok || spkI.Suite() != s.suite.ID() {
+	spkB, ok := lookup(who)
+	if !ok {
+		return nil, nil, ErrUnknownPeer
+	}
+	spkI, err := k.NewEncapsulationKey(spkB)
+	if err != nil {
 		return nil, nil, ErrUnknownPeer
 	}
 	ekE, err := k.NewEncapsulationKey(epkI)
@@ -260,10 +310,20 @@ func (s *Static) Respond(msg []byte, lookup Lookup) ([]byte, *Confirmed, error) 
 	return resp, c, nil
 }
 
-// SessionOf returns the session id of any keyx message.
+// SessionOf returns the session id of a Resp.
 func SessionOf(msg []byte) ([sidSize]byte, bool) {
 	var sid [sidSize]byte
-	if len(msg) < hdrSize {
+	if len(msg) != RespSize || msg[0] != TypeResp {
+		return sid, false
+	}
+	copy(sid[:], msg[3:hdrSize])
+	return sid, true
+}
+
+// ConfSession returns the session id of a Conf or Ack.
+func ConfSession(msg []byte) ([sidSize]byte, bool) {
+	var sid [sidSize]byte
+	if len(msg) != ConfSize || (msg[0] != TypeConf && msg[0] != TypeAck) {
 		return sid, false
 	}
 	copy(sid[:], msg[3:hdrSize])

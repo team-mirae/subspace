@@ -67,9 +67,9 @@ var commands = map[string]command{
 	"status": {usage: "", run: cmdStatus},
 
 	"user add": {
-		usage: "<username> [-admin] [-display NAME] [-ttl 1h]",
+		usage: "<username> [-role superadmin|admin|user|service] [-display NAME] [-ttl 1h]",
 		flags: func(fs *flag.FlagSet) {
-			fs.Bool("admin", false, "")
+			fs.String("role", model.RoleUser, "")
 			fs.String("display", "", "")
 			fs.Duration("ttl", auth.DefaultLinkTTL, "")
 		},
@@ -77,16 +77,18 @@ var commands = map[string]command{
 			if err := need(a, 1, "user add <username>"); err != nil {
 				return err
 			}
-			roles := []string{model.RoleMember}
-			if fs.Lookup("admin").Value.(flag.Getter).Get().(bool) {
-				roles = []string{model.RoleAdmin}
-			}
+			role := fs.Lookup("role").Value.String()
+			roles := []string{role}
 			err := e.update("user.add", func(tx *store.Tx) error {
 				return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: a[0], DisplayName: fs.Lookup("display").Value.String(),
 					Status: model.UserActive, Roles: roles, CreatedAt: tx.Now()})
 			})
 			if err != nil {
 				return err
+			}
+			if role == model.RoleService {
+				fmt.Fprintf(e.out, "service account %s added: it never signs in; enroll its nodes with a token\n", a[0])
+				return nil
 			}
 			return registerLink(e, a[0], fs.Lookup("ttl").Value.(flag.Getter).Get().(time.Duration), false)
 		},
@@ -842,7 +844,7 @@ func registerLink(e *env, username string, ttl time.Duration, adminOnly bool) er
 		var ok bool
 		e.c.Store.View(func(v *store.View) error {
 			u, err := userByName(v, username)
-			ok = err == nil && u.HasRole(model.RoleAdmin)
+			ok = err == nil && u.AtLeast(model.RoleAdmin)
 			return nil
 		})
 		if !ok {
@@ -897,7 +899,7 @@ func setNodeStatus(e *env, a []string, status string) error {
 // admin (records need a user; the audit row names the host actor).
 func hostUserID(r store.Reader) (string, error) {
 	for _, u := range store.List(r, db.Users) {
-		if u.HasRole(model.RoleAdmin) {
+		if u.AtLeast(model.RoleAdmin) {
 			return u.ID, nil
 		}
 	}

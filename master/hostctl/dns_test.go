@@ -29,7 +29,7 @@ func TestDNSCommands(t *testing.T) {
 			return err
 		}
 		mac = model.Node{ID: db.NewID(), OwnerUserID: admin.ID, TrancheID: core.ID, Name: "mac", MeshIP4: ip, WGPublicKey: append(make([]byte, 31), 1),
-			MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), KeyExpiresAt: tx.Now().Add(90 * 24 * time.Hour), Status: model.NodeActive, CreatedAt: tx.Now()}
+			MLKEMStatic: make([]byte, model.KEMPublicKeySize), KeyExpiresAt: tx.Now().Add(90 * 24 * time.Hour), Status: model.NodeActive, CreatedAt: tx.Now()}
 		return store.Insert(tx, db.Nodes, mac)
 	})
 	if err != nil {

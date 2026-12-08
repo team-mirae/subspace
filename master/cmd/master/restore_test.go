@@ -36,7 +36,7 @@ func backupAt(t *testing.T, at time.Time, users ...string) ([]byte, store.Backup
 	}
 	for _, name := range users {
 		if err := s.Update(testHost, "user.add", func(tx *store.Tx) error {
-			return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: name, Status: model.UserActive, Roles: []string{model.RoleMember}, CreatedAt: tx.Now()})
+			return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: name, Status: model.UserActive, Roles: []string{model.RoleUser}, CreatedAt: tx.Now()})
 		}); err != nil {
 			t.Fatal(err)
 		}

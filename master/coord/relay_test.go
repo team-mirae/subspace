@@ -151,7 +151,7 @@ func TestRelayEnrollment(t *testing.T) {
 			t.Fatalf("%d svc-relay users", len(svcs))
 		}
 		svc := svcs[0]
-		if !slices.Equal(svc.Roles, []string{model.RoleMember}) || len(store.Filter(v, db.Credentials, func(c *model.Credential) bool { return c.UserID == svc.ID })) != 0 {
+		if !slices.Equal(svc.Roles, []string{model.RoleUser}) || len(store.Filter(v, db.Credentials, func(c *model.Credential) bool { return c.UserID == svc.ID })) != 0 {
 			t.Fatalf("svc-relay: %+v", svc)
 		}
 		for _, n := range []*node{aws, cafe} {

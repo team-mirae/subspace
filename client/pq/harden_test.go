@@ -12,18 +12,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
 // junkInit is an "authenticated" Init nobody sent: the right size, the
 // current time, a MAC of nothing.
 func junkInit(now time.Time, n int) []byte {
-	msg := make([]byte, initAuthExtra+pqpsk.InitSize)
+	msg := make([]byte, initAuthExtra+keyx.InitSize)
 	msg[0] = TypeInitAuth
 	binary.BigEndian.PutUint64(msg[1:9], uint64(now.UnixNano()))
 	binary.BigEndian.PutUint32(msg[9:], uint32(n))
-	msg[initAuthExtra] = pqpsk.TypeInit2
+	msg[initAuthExtra] = keyx.TypeInit
 	return msg
 }
 
@@ -143,7 +143,7 @@ func (l *logSink) count(sub string) int {
 func TestClockSkewIsReported(t *testing.T) {
 	var out logSink
 	kr, _ := wireguard.GeneratePrivateKey(nil)
-	sr, _ := pqpsk.GenerateStatic(kr.Public())
+	sr, _ := keyx.GenerateStatic(kr.Public())
 	base := time.Now()
 	var mu sync.Mutex
 	offset := time.Duration(0)
@@ -203,7 +203,7 @@ func TestPendingWipedWhileChecked(t *testing.T) {
 	step := func(d time.Duration) { cmu.Lock(); clock = clock.Add(d); cmu.Unlock() }
 	a, _, _ := manager(t, now)
 	pk, _ := wireguard.GeneratePrivateKey(nil)
-	peer, _ := pqpsk.GenerateStatic(pk.Public())
+	peer, _ := keyx.GenerateStatic(pk.Public())
 	nowhere := netip.MustParseAddrPort("127.0.0.1:9")
 	a.SetPeers([]Peer{{WG: peer.WG, SPK: peer.Public(), Endpoints: []netip.AddrPort{nowhere}}})
 	a.tick()
@@ -213,8 +213,8 @@ func TestPendingWipedWhileChecked(t *testing.T) {
 	if pend == nil {
 		t.Fatal("no pending exchange")
 	}
-	forged := make([]byte, pqpsk.RespSize) // the right session id (it travels in clear), junk otherwise
-	forged[0] = pqpsk.TypeResp2
+	forged := make([]byte, keyx.RespSize) // the right session id (it travels in clear), junk otherwise
+	forged[0] = keyx.TypeResp
 	copy(forged[1:], pend.SessionID[:])
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -240,9 +240,9 @@ func TestPendingWipedWhileChecked(t *testing.T) {
 
 // exchangeTo runs i's Init through r and returns r's view of the exchange
 // awaiting its InitConf, and the InitConf i would send.
-func exchangeTo(t *testing.T, i *Manager, si *pqpsk.Static, r *Manager, sr *pqpsk.Static, from netip.AddrPort) (sid [8]byte, conf []byte) {
+func exchangeTo(t *testing.T, i *Manager, si *keyx.Static, r *Manager, sr *keyx.Static, from netip.AddrPort) (sid [8]byte, conf []byte) {
 	t.Helper()
-	init, pend, err := si.Initiate2(sr.WG, sr.Public())
+	init, pend, err := si.Initiate(sr.WG, sr.Public())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,11 +257,11 @@ func exchangeTo(t *testing.T, i *Manager, si *pqpsk.Static, r *Manager, sr *pqps
 	if a == nil || resp == nil {
 		t.Fatal("the Init was not answered")
 	}
-	c, err := si.Finish2(pend, resp)
+	c, err := si.Finish(pend, resp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pend.SessionID, c.InitConf()
+	return pend.SessionID, c.Conf()
 }
 
 // Findings #78: session ids travel in clear. A second peer that used one it
@@ -273,7 +273,7 @@ func TestInitConfFindsItsPeerAmongSameSessionIDs(t *testing.T) {
 		a, sa, _ := manager(t)
 		var peers []Peer
 		peers = append(peers, Peer{WG: sa.WG, SPK: sa.Public()})
-		var others []*pqpsk.Static
+		var others []*keyx.Static
 		for range 6 {
 			_, s, _ := manager(t)
 			others = append(others, s)
@@ -286,7 +286,7 @@ func TestInitConfFindsItsPeerAmongSameSessionIDs(t *testing.T) {
 		// under the same session id (as if each had sent an Init with it).
 		r.mu.Lock()
 		for _, s := range others {
-			c := &pqpsk.Confirmed{SessionID: sid, Peer: s.WG}
+			c := &keyx.Confirmed{SessionID: sid, Peer: s.WG}
 			r.peers[s.WG].awaiting = map[[8]byte]*awaitConf{sid: {c: c, at: time.Now()}}
 		}
 		r.mu.Unlock()
@@ -318,12 +318,12 @@ func TestRetransmissionAnswersAreBounded(t *testing.T) {
 	from := netip.MustParseAddrPort("192.0.2.1:41821")
 	elsewhere := netip.MustParseAddrPort("203.0.113.77:53")
 
-	init, pend, _ := si.Initiate2(sr.WG, sr.Public())
+	init, pend, _ := si.Initiate(sr.WG, sr.Public())
 	i.mu.Lock()
 	key := i.initKey(sr.WG)
 	i.mu.Unlock()
 	sealed := i.sealInit(key, init)
-	respFrames := fragCount(pqpsk.RespSize, fragPayload)
+	respFrames := fragCount(keyx.RespSize, fragPayload)
 	r.handle(sealed, from, false, false)
 	if n := sent(); n != respFrames {
 		t.Fatalf("the Init was answered with %d frames, want %d", n, respFrames)
@@ -355,11 +355,11 @@ func TestRetransmissionAnswersAreBounded(t *testing.T) {
 	r.mu.Lock()
 	resp := r.peers[si.WG].lastResp
 	r.mu.Unlock()
-	c, err := si.Finish2(pend, resp)
+	c, err := si.Finish(pend, resp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	conf := c.InitConf()
+	conf := c.Conf()
 	r.handle(conf, from, false, false)
 	if n := sent(); n != 1 {
 		t.Fatalf("the InitConf drew %d frames, want the Ack", n)

@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -255,7 +254,7 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusForbidden, err)
 		return
 	}
-	if !slices.Contains(principals, req.Principal) {
+	if !grant.Allows(req.Principal) {
 		apiErr(w, http.StatusForbidden, fmt.Errorf("you may log in to %s as %s only", dst.Name, strings.Join(principals, ", ")))
 		return
 	}
@@ -327,7 +326,7 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 	// the tranche accepted: finding #31.)
 	certPrincipals := []string{sshcert.TargetPrincipal(req.Principal, fqdn)}
 	ext := sshcert.DefaultUserExtensions()
-	if slices.Contains(grant.Forwarding, req.Principal) {
+	if grant.AllowsForwarding(req.Principal) {
 		ext = sshcert.ForwardingExtensions()
 	}
 	cert := &sshcert.Certificate{

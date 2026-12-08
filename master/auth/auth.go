@@ -23,6 +23,7 @@ import (
 	"github.com/team-mirae/subspace/core/webauthn"
 	"github.com/team-mirae/subspace/master/db"
 	"github.com/team-mirae/subspace/master/hostenv"
+	"github.com/team-mirae/subspace/master/identity"
 	"github.com/team-mirae/subspace/master/store"
 )
 
@@ -70,6 +71,10 @@ type Service struct {
 	Now    func() time.Time
 	// Log receives what maintenance does and fails at (nil: nowhere).
 	Log *slog.Logger
+	// KeyRules are the role rules for key kinds (master/identity): with
+	// attestation roots configured, superadmins (and admins unless
+	// AdminPasskeys) register and sign in with hardware keys only.
+	KeyRules identity.Settings
 
 	secret   []byte // HMAC key for decoy credential ids (SetDecoyKey)
 	decoyKey []byte // COSE key that assertions for unknown credentials are checked against
@@ -173,6 +178,9 @@ func (s *Service) NewRegistrationLink(actor store.Actor, username string, ttl ti
 		if u.Status != model.UserActive {
 			return fmt.Errorf("user %q is suspended", username)
 		}
+		if u.Role() == model.RoleService {
+			return fmt.Errorf("%q is a service account: service accounts never sign in", username)
+		}
 		if err := voidLinks(tx, u.ID); err != nil {
 			return err
 		}
@@ -223,7 +231,7 @@ func (s *Service) linkFor(r store.Reader, tok string) (db.RegistrationLink, mode
 		return l, model.User{}, ErrLinkInvalid
 	}
 	u, ok := store.Get(r, db.Users, l.UserID)
-	if !ok || u.Status != model.UserActive {
+	if !ok || u.Status != model.UserActive || u.Role() == model.RoleService {
 		return l, model.User{}, ErrLinkInvalid
 	}
 	return l, u, nil
@@ -413,11 +421,38 @@ func (s *Service) verifyNewCredential(c *ceremony, resp RegistrationResponse, ni
 	if err != nil {
 		return model.Credential{}, err
 	}
+	kind := ""
+	if s.WA.AttestationRoots != nil {
+		kind = string(identity.Classify(reg, s.WA.AllowedAAGUIDs))
+		var user model.User
+		s.Store.View(func(v *store.View) error { user, _ = store.Get(v, db.Users, c.userID); return nil })
+		if err := identity.SignInAllowed(accountOf(user), identity.KeyKind(kind), s.KeyRules); err != nil {
+			return model.Credential{}, err
+		}
+	}
 	return model.Credential{
 		ID: db.NewID(), UserID: c.userID, RPID: s.WA.RPID, CredentialID: reg.CredentialID,
-		COSEAlg: reg.Alg, PublicKey: reg.PublicKey, AAGUID: reg.AAGUID[:], SignCount: reg.SignCount,
+		COSEAlg: reg.Alg, PublicKey: reg.PublicKey, AAGUID: reg.AAGUID[:], Kind: kind, SignCount: reg.SignCount,
 		Nickname: nickname, Status: model.CredentialActive, CreatedAt: s.Now().UTC(),
 	}, nil
+}
+
+// accountOf is a user as master/identity sees one.
+func accountOf(u model.User) identity.Account {
+	st := identity.Suspended
+	if u.Status == model.UserActive {
+		st = identity.Active
+	}
+	return identity.Account{ID: u.ID, Name: u.Username, Role: identity.Role(u.Role()), Status: st}
+}
+
+// keyAllowed applies the key-kind rules at sign-in: a key registered before
+// its owner was promoted can't sign a superadmin in unless it is hardware.
+func (s *Service) keyAllowed(cred model.Credential, user model.User) bool {
+	if s.WA.AttestationRoots == nil {
+		return true
+	}
+	return identity.SignInAllowed(accountOf(user), identity.KeyKind(cred.Kind), s.KeyRules) == nil
 }
 
 func authClass(c *model.Credential) string {
@@ -612,7 +647,9 @@ func (s *Service) verifyAssertion(c *ceremony, resp AssertionResponse, action st
 		return cred, user, ErrSignInFailed
 	}
 	switch {
-	case cred.Status != model.CredentialActive || user.Status != model.UserActive:
+	case cred.Status != model.CredentialActive || user.Status != model.UserActive || user.Role() == model.RoleService:
+		return cred, user, ErrSignInFailed
+	case !s.keyAllowed(cred, user):
 		return cred, user, ErrSignInFailed
 	case c.userID != "" && c.userID != user.ID:
 		return cred, user, ErrSignInFailed

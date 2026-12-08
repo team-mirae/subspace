@@ -97,7 +97,7 @@ func TestMLKEMKeysByHash(t *testing.T) {
 	if full, hashed := keys(m2); code != http.StatusOK || full != 0 || hashed != 2 {
 		t.Fatalf("second map for a capable client: %d, %d keys in full, %d by hash", code, full, hashed)
 	}
-	if size2 > size1/2 {
+	if size1-size2 < 2*model.KEMPublicKeySize { // two keys sent as hashes, base64 in JSON
 		t.Fatalf("a map with keys by hash is %d bytes, with keys %d", size2, size1)
 	}
 	// The client fills them in from what it kept.
@@ -205,7 +205,7 @@ func TestMLKEMKeysByHash(t *testing.T) {
 
 // A client fills in the keys it holds, and only those whose hash matches.
 func TestResolveKEM(t *testing.T) {
-	a, b := bytes.Repeat([]byte{1}, model.MLKEM768PublicKeySize), bytes.Repeat([]byte{2}, model.MLKEM768PublicKeySize)
+	a, b := bytes.Repeat([]byte{1}, model.KEMPublicKeySize), bytes.Repeat([]byte{2}, model.KEMPublicKeySize)
 	m := &api.NetMap{Peers: []api.Peer{
 		{NodeID: "full", MLKEMStatic: a},
 		{NodeID: "held", MLKEMHash: api.KEMHash(a)},

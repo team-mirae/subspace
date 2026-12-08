@@ -261,9 +261,9 @@ func TestEnrollKeysChecked(t *testing.T) {
 	mac := w.enroll("mac", "core")
 	req, k := signedStart("box")
 	bad := req
-	bad.MLKEMStatic = bytes.Repeat([]byte{0xff}, model.MLKEM768PublicKeySize) // coefficients >= q
+	bad.MLKEMStatic = bytes.Repeat([]byte{0xff}, model.KEMPublicKeySize) // ML-KEM coefficients >= q, not a P-521 point
 	bad = signed(k, bad)
-	if _, err := w.c.StartEnrollment(bad, "198.51.100.7"); err == nil || !strings.Contains(err.Error(), "ML-KEM") {
+	if _, err := w.c.StartEnrollment(bad, "198.51.100.7"); err == nil || !strings.Contains(err.Error(), "static KEM") {
 		t.Fatalf("a key that doesn't parse: %v", err)
 	}
 	var macNode model.Node

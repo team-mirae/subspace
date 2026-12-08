@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/team-mirae/subspace/core/crypto/suite"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/release"
 )
@@ -240,26 +241,31 @@ func (m *NetMap) ResolveKEM(held func(nodeID string) []byte) (missing []string) 
 // SignedNetMap carries a NetMap and the coordinator's signature over it.
 type SignedNetMap struct {
 	Payload []byte `json:"payload"` // JSON NetMap
-	Sig     []byte `json:"sig"`     // Ed25519 over netMapContext || Payload
+	Sig     []byte `json:"sig"`     // the master's suite signature over Payload, context netMapContext
 }
 
-const netMapContext = "subspace-netmap-v1\x00"
+const netMapContext = "subspace netmap"
 
 // SignNetMap signs a map with the coordinator identity key.
-func SignNetMap(key ed25519.PrivateKey, m *NetMap) (SignedNetMap, error) {
+func SignNetMap(key suite.PrivateKey, m *NetMap) (SignedNetMap, error) {
 	b, err := json.Marshal(m)
 	if err != nil {
 		return SignedNetMap{}, err
 	}
-	return SignedNetMap{Payload: b, Sig: ed25519.Sign(key, append([]byte(netMapContext), b...))}, nil
+	sig, err := key.Sign(netMapContext, b)
+	if err != nil {
+		return SignedNetMap{}, err
+	}
+	return SignedNetMap{Payload: b, Sig: sig}, nil
 }
 
 // ErrBadSignature means a map was not signed by the pinned coordinator key.
 var ErrBadSignature = errors.New("api: network map signature invalid")
 
 // Verify checks the signature against the pinned key and decodes the map.
-func (s SignedNetMap) Verify(pinned ed25519.PublicKey) (*NetMap, error) {
-	if len(pinned) != ed25519.PublicKeySize || !ed25519.Verify(pinned, append([]byte(netMapContext), s.Payload...), s.Sig) {
+func (s SignedNetMap) Verify(pinned []byte) (*NetMap, error) {
+	pk, err := suite.ParsePublicKey(pinned)
+	if err != nil || pk.Verify(netMapContext, s.Payload, s.Sig) != nil {
 		return nil, ErrBadSignature
 	}
 	var m NetMap

@@ -28,11 +28,28 @@ const (
 	UserSuspended = "suspended"
 )
 
-// Roles.
+// Roles, most powerful first (master/identity has the rules). Every user has
+// exactly one.
 const (
-	RoleAdmin  = "admin"
-	RoleMember = "member"
+	RoleSuperadmin = "superadmin"
+	RoleAdmin      = "admin"
+	RoleUser       = "user"
+	RoleService    = "service" // a service account: never signs in
 )
+
+func roleRank(r string) int {
+	switch r {
+	case RoleSuperadmin:
+		return 3
+	case RoleAdmin:
+		return 2
+	case RoleUser:
+		return 1
+	case RoleService:
+		return 0
+	}
+	return -1
+}
 
 // User is a person or service account. Every node has exactly one owner.
 type User struct {
@@ -54,25 +71,27 @@ func (u *User) Validate() error {
 	if u.Status != UserActive && u.Status != UserSuspended {
 		return fmt.Errorf("status %q: want active or suspended", u.Status)
 	}
-	if len(u.Roles) == 0 {
-		return errors.New("a user needs at least one role")
-	}
-	for _, r := range u.Roles {
-		if r != RoleAdmin && r != RoleMember {
-			return fmt.Errorf("role %q: want admin or member", r)
-		}
+	if len(u.Roles) != 1 || roleRank(u.Roles[0]) < 0 {
+		return fmt.Errorf("roles %q: want exactly one of superadmin, admin, user, service", u.Roles)
 	}
 	return noDuplicates("enroll_tranches", u.EnrollTranches)
 }
 
-// HasRole reports whether u has role r.
-func (u *User) HasRole(r string) bool {
-	for _, x := range u.Roles {
-		if x == r {
-			return true
-		}
+// Role returns the user's role.
+func (u *User) Role() string {
+	if len(u.Roles) == 0 {
+		return ""
 	}
-	return false
+	return u.Roles[0]
+}
+
+// AtLeast reports whether u's role is r or more powerful (a superadmin is
+// also an admin; a service account is none of the person roles).
+func (u *User) AtLeast(r string) bool {
+	if u.Role() == RoleService {
+		return r == RoleService
+	}
+	return roleRank(u.Role()) >= roleRank(r) && roleRank(r) >= 0
 }
 
 // username: 1-32 chars, lowercase letters, digits, '-', '.', '_', starting
@@ -140,9 +159,13 @@ type Credential struct {
 	COSEAlg      int    `json:"cose_alg"`
 	PublicKey    []byte `json:"public_key"` // COSE_Key
 	AAGUID       []byte `json:"aaguid,omitempty"`
-	SignCount    uint32 `json:"sign_count"`
-	Nickname     string `json:"nickname,omitempty"`
-	Status       string `json:"status"`
+	// Kind is "hardware" or "passkey" (master/identity.Classify), decided
+	// at registration when the master checks attestation; empty when it
+	// doesn't (no attestation roots configured: every key counts).
+	Kind      string `json:"kind,omitempty"`
+	SignCount uint32 `json:"sign_count"`
+	Nickname  string `json:"nickname,omitempty"`
+	Status    string `json:"status"`
 	// Position orders the owner's keys on the account page (ascending;
 	// ties, such as keys from before ordering existed, by CreatedAt).
 	Position int `json:"position,omitempty"`
@@ -463,8 +486,10 @@ func (n *Node) RetireCerts(now, certNotAfter time.Time) {
 	n.ServiceCerts = nil
 }
 
-// MLKEM768PublicKeySize is the size of an ML-KEM-768 encapsulation key.
-const MLKEM768PublicKeySize = 1184
+// KEMPublicKeySize is the size of a node's static keyx public key under
+// sx1: an ML-KEM-1024 encapsulation key and a P-521 point (core/keyx checks
+// that the two agree).
+const KEMPublicKeySize = 1568 + 133
 
 // Validate checks the node on its own.
 func (n *Node) Validate() error {
@@ -482,8 +507,8 @@ func (n *Node) Validate() error {
 		return fmt.Errorf("mesh_ip6 %v is not IPv6", n.MeshIP6)
 	case len(n.WGPublicKey) != 32:
 		return errors.New("wg_pubkey must be 32 bytes")
-	case len(n.MLKEMStatic) != MLKEM768PublicKeySize:
-		return fmt.Errorf("mlkem_static_pubkey must be %d bytes", MLKEM768PublicKeySize)
+	case len(n.MLKEMStatic) != KEMPublicKeySize:
+		return fmt.Errorf("mlkem_static_pubkey must be %d bytes", KEMPublicKeySize)
 	case n.KeyExpiresAt.IsZero():
 		return errors.New("key_expires_at is required")
 	}

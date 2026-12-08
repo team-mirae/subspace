@@ -96,7 +96,7 @@ func (s *Service) SunsetStatus() SunsetStatus {
 					continue
 				}
 				c.without = append(c.without, u.Username)
-				if u.HasRole(model.RoleAdmin) {
+				if u.AtLeast(model.RoleAdmin) {
 					c.admin = append(c.admin, u.Username)
 				}
 			}

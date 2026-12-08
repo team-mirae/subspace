@@ -717,7 +717,7 @@ func checkUser(r store.Reader, old, new *model.User) error {
 		return errors.New("username is immutable")
 	}
 	svc := new.Username == RelayServiceUser
-	if svc && (len(new.Roles) != 1 || new.Roles[0] != model.RoleMember) {
+	if svc && (len(new.Roles) != 1 || new.Roles[0] != model.RoleUser) {
 		return errors.New(RelayServiceUser + " is a service user: member only, never admin")
 	}
 	for _, id := range new.EnrollTranches {

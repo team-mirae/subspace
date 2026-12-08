@@ -8,11 +8,13 @@ import (
 	"testing"
 
 	"github.com/team-mirae/subspace/core/crypto/suite"
+	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/wireguard"
 )
 
 type node struct {
 	st *Static
-	ek suite.EncapsulationKey
+	ek []byte
 }
 
 func newNode(t *testing.T, b byte) node {
@@ -22,17 +24,17 @@ func newNode(t *testing.T, b byte) node {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var wg [32]byte
+	var wg wireguard.PublicKey
 	wg[0] = b
 	st, err := NewStatic(wg, dk)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return node{st, dk.EncapsulationKey()}
+	return node{st, dk.EncapsulationKey().Bytes()}
 }
 
 func lookupOf(ns ...node) Lookup {
-	return func(wg [32]byte) (suite.EncapsulationKey, bool) {
+	return func(wg wireguard.PublicKey) ([]byte, bool) {
 		for _, n := range ns {
 			if n.st.WG == wg {
 				return n.ek, true
@@ -65,7 +67,7 @@ func exchange(t *testing.T, i, r node) (*Confirmed, *Confirmed) {
 func TestExchange(t *testing.T) {
 	a, b := newNode(t, 1), newNode(t, 2)
 	ic, rc := exchange(t, a, b)
-	if ic.PSK != rc.PSK || ic.PSK == [32]byte{} {
+	if ic.PSK != rc.PSK || ic.PSK == (wireguard.PresharedKey{}) {
 		t.Fatal("PSKs differ or are zero")
 	}
 	if rc.Peer != a.st.WG || ic.Peer != b.st.WG {
@@ -163,11 +165,21 @@ func newNodeF(f *testing.F, b byte) node {
 	if err != nil {
 		f.Fatal(err)
 	}
-	var wg [32]byte
+	var wg wireguard.PublicKey
 	wg[0] = b
 	st, err := NewStatic(wg, dk)
 	if err != nil {
 		f.Fatal(err)
 	}
-	return node{st, dk.EncapsulationKey()}
+	return node{st, dk.EncapsulationKey().Bytes()}
+}
+
+func TestModelKeySize(t *testing.T) {
+	st, err := GenerateStatic(wireguard.PublicKey{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Public()) != model.KEMPublicKeySize {
+		t.Fatalf("model.KEMPublicKeySize %d, keys are %d bytes", model.KEMPublicKeySize, len(st.Public()))
+	}
 }

@@ -42,7 +42,7 @@ import (
 	"github.com/team-mirae/subspace/client/state"
 	"github.com/team-mirae/subspace/core"
 	"github.com/team-mirae/subspace/core/api"
-	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -267,7 +267,7 @@ type session struct {
 	cancel context.CancelFunc
 	dp     datapath.Datapath
 	pq     pqExchange
-	static *pqpsk.Static
+	static *keyx.Static
 	key    []byte // pinned coordinator Ed25519 key
 	// instance is this session's token (api.SyncRequest.Instance): random,
 	// new each time the tunnel comes up, and sent with every report. Peers
@@ -551,7 +551,7 @@ func (s *session) close() {
 // keys kept from the last run. Its parts (the PQ manager, the relays, the
 // sshd, the DNS hook, the control client) are the caller's to add. The
 // daemon's lock is held.
-func (d *Daemon) bareSession(dp datapath.Datapath, static *pqpsk.Static) *session {
+func (d *Daemon) bareSession(dp datapath.Datapath, static *keyx.Static) *session {
 	ctx, cancel := context.WithCancel(context.Background())
 	var token [8]byte
 	rand.Read(token[:])

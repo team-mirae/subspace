@@ -33,7 +33,7 @@ func authority(t *testing.T) (*Authority, *KEK) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, _ := NewEd25519(k, "identity", PurposeIdentity, "", now)
+	id, _ := NewSuiteKey(k, "identity", PurposeIdentity, now)
 	core, err := NewIntermediate(k, root, "i-core", "core", "core.subspace.teammirae.dev", now)
 	if err != nil {
 		t.Fatal(err)
@@ -180,7 +180,7 @@ func TestKEK(t *testing.T) {
 	}
 	// Authority refuses keys sealed under a different KEK.
 	root, _ := NewRoot(k, "root", "subspace.teammirae.dev", nil, now)
-	id, _ := NewEd25519(k, "identity", PurposeIdentity, "", now)
+	id, _ := NewSuiteKey(k, "identity", PurposeIdentity, now)
 	if _, err := NewAuthority(other, []Key{*root, *id}); err == nil {
 		t.Fatal("authority unsealed with the wrong KEK")
 	}

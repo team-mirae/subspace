@@ -25,7 +25,7 @@ const (
 	maxInitSkew   = 2 * time.Minute
 )
 
-// Finding who sent an Init means trying one HMAC over the whole 2.3 kB
+// Finding who sent an Init means trying one HMAC over the whole 3.5 kB
 // message per peer. An Init from an address a peer is expected at is tried
 // against that peer first, which costs one or two; the scan over every
 // peer, for an Init from anywhere else, has a budget (findings #45).
@@ -36,7 +36,7 @@ const (
 	trialBurst      = 8
 	// trialsTotal and trialTotalBurst: scans per second in all. Sources can
 	// be forged, so this is what bounds the CPU: at 500 peers a scan is
-	// about half a millisecond.
+	// about 0.6 ms.
 	trialsTotal     = 32
 	trialTotalBurst = 64
 	maxTrialSources = 1024
@@ -278,7 +278,7 @@ func (m *Manager) unopen(o opened) {
 }
 
 // openInit finds which peer sent an authenticated Init (a MAC per peer
-// tried, before any ML-KEM work), checks its timestamp against our clock
+// tried, before any KEM work), checks its timestamp against our clock
 // and against replays, and returns the inner v2 Init.
 func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool) (opened, bool) {
 	if len(msg) <= initAuthExtra || msg[0] != TypeInitAuth {

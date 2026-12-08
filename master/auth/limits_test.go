@@ -319,7 +319,7 @@ func TestIndexesFollowTheTables(t *testing.T) {
 	}
 	// A new user is found at once, and has no keys yet.
 	if err := e.a.Store.Update(host, "user.add", func(tx *store.Tx) error {
-		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleMember}, CreatedAt: tx.Now()})
+		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleUser}, CreatedAt: tx.Now()})
 	}); err != nil {
 		t.Fatal(err)
 	}

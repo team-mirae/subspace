@@ -137,7 +137,7 @@ docker exec ss$rid-n1 /w/subspace peers -socket /tmp/ss.sock | sed 's/^/  n1: /'
 k12=$(docker exec ss$rid-n1 wg show subspace0 preshared-keys | grep "$(docker exec ss$rid-n2 wg show subspace0 public-key)" | awk '{print $2}')
 k21=$(docker exec ss$rid-n2 wg show subspace0 preshared-keys | grep "$(docker exec ss$rid-n1 wg show subspace0 public-key)" | awk '{print $2}')
 [ -n "$k12" ] && [ "$k12" = "$k21" ] || fail "n1 and n2 don't share a PSK"
-echo "ok  n1 and n2 hold the same non-zero PSK for each other (from ML-KEM, never via the coordinator)"
+echo "ok  n1 and n2 hold the same non-zero PSK for each other (from keyx: P-521 + ML-KEM-1024, never via the master)"
 
 log "map updates keep live sessions"
 pk2=$(docker exec ss$rid-n2 wg show subspace0 public-key)
@@ -261,24 +261,18 @@ echo "ok  copied cert opens n2 (its target): $out"
 out=$(rawssh n6 $ip6 $port6) && fail "cert for n2 opened n6: $out"
 echo "ok  cert for n2 refused by n6 (same tranche, same user CA): $(echo "$out" | tail -1)"
 
-log "ssh into an exposed tranche needs a key touch"
+log "a superadmin's ssh needs no touch, even into an exposed tranche"
 # n3's built-in sshd off: the login goes to its system sshd on port 22,
-# configured by setup-host (target-bound too).
+# configured by setup-host (target-bound too). The admin from init is a
+# superadmin: no approval link, no touch (fixed rule; the touch path for
+# admins and users is covered by master/web's tests).
 docker exec ss$rid-n3 /w/subspace ssh server off -socket /tmp/ss.sock | sed 's/^/  n3: /'
 sleep 1
-docker exec ss$rid-n1 /w/subspace ssh --socket /tmp/ss.sock tester@n3 -o BatchMode=yes -- 'echo touched-ok' > "$work/ssh3.out" 2>&1 &
-sshpid=$!
-for _ in $(seq 50); do id=$(grep -o 'ssh-approve?id=[A-Za-z0-9_-]*' "$work/ssh3.out" | cut -d= -f2); [ -n "$id" ] && break; sleep 0.1; done
-[ -n "$id" ] || fail "no touch prompt for an exposed target: $(cat $work/ssh3.out)"
-echo "  touch required: approving through the web page (meshtool)"
-echo "ssh:$id" >&3
-wait $sshpid || fail "touched ssh failed: $(cat $work/ssh3.out)"
-grep -q touched-ok "$work/ssh3.out" || fail "touched ssh output: $(cat $work/ssh3.out)"
-echo "ok  n1 -> n3 (edge) ssh after approval (system sshd from setup-host, port 22)"
+out=$(docker exec ss$rid-n1 /w/subspace ssh --socket /tmp/ss.sock tester@n3 -o BatchMode=yes -- 'echo untouched-ok' 2>&1) || fail "superadmin ssh to an exposed node: $out"
+echo "$out" | grep -q 'ssh-approve' && fail "superadmin ssh asked for a touch: $out"
+echo "$out" | grep -q untouched-ok || fail "superadmin ssh output: $out"
+echo "ok  n1 -> n3 (edge, exposed) ssh as a superadmin: no touch (system sshd from setup-host, port 22)"
 hs audit -n 4
-hs node list | grep -E '^(NODE|n1) ' | sed 's/^/  /'
-hs node list | grep '^n1 ' | grep -q ' ago' || fail "n1 has no most-recent key after a touched ssh"
-echo "ok  n1 records its enrollment key and most recent key"
 
 log "zeropoint: publish web on n2 through a gate node"
 hs tranche add gate -level 3 -gate >/dev/null

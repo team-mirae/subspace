@@ -336,11 +336,38 @@ func (s *Snapshot) restricted(src, dst *model.Node) bool {
 	return true
 }
 
+// superadminSSH reports whether src is a superadmin's own device and may
+// therefore SSH to any node whatever the policy and tranches say (fixed
+// rule: a superadmin reaches every node's SSH, as any login, without a
+// touch). Own device means a node in a most-trusted tranche (level 0, not
+// exposed, not a gate): a server the superadmin happens to own in cloud or
+// edge must not become a no-touch root shell on everyone's laptops.
+func (s *Snapshot) superadminSSH(src *model.Node) bool {
+	if t := s.Tranches[src.TrancheID]; t.Gate || t.Exposed || t.Level != 0 {
+		return false
+	}
+	u, ok := s.Users[src.OwnerUserID]
+	return ok && u.Status == model.UserActive && u.Role() == model.RoleSuperadmin
+}
+
+var sshPort = func() PortSet {
+	var p PortSet
+	p.Add(model.PortRange{Proto: "tcp", From: 22, To: 22})
+	return p
+}()
+
 // Grants returns every port src may open new connections to on dst.
 func (s *Snapshot) Grants(src, dst *model.Node) PortSet {
 	if src.ID == dst.ID || !s.Active(src) || !s.Active(dst) || s.IsRelay(src) || s.IsRelay(dst) || s.restricted(src, dst) {
 		return PortSet{}
 	}
+	if s.superadminSSH(src) {
+		return s.grants(src, dst).Union(sshPort)
+	}
+	return s.grants(src, dst)
+}
+
+func (s *Snapshot) grants(src, dst *model.Node) PortSet {
 	pin, route := s.exceptions(src, dst)
 	v, _, _ := s.ceiling(src, dst)
 	open := v == ceilSame || v == ceilDown
@@ -378,6 +405,9 @@ func (s *Snapshot) check(src, dst *model.Node, proto string, port uint16, withRo
 			return Decision{Step: "relay", Reason: fmt.Sprintf("node %q is a relay; relays are not mesh peers", n.Name)}
 		}
 	}
+	if proto == "tcp" && port == 22 && s.superadminSSH(src) && !s.restricted(src, dst) {
+		return Decision{Allow: true, Step: "allowed", Reason: "superadmins reach every node's SSH"}
+	}
 	pin, route := s.exceptions(src, dst)
 	if !withRoutes {
 		route = PortSet{}
@@ -400,6 +430,19 @@ func (s *Snapshot) check(src, dst *model.Node, proto string, port uint16, withRo
 		return Decision{Step: "restriction", Reason: fmt.Sprintf("node %q's restrict_scope excludes %q", src.Name, dst.Name)}
 	}
 	return Decision{Allow: true, Step: "allowed", Reason: why}
+}
+
+// AnyPrincipal in an SSHGrant means every login (superadmins only).
+const AnyPrincipal = "*"
+
+// Allows reports whether the grant covers logging in as principal.
+func (g SSHGrant) Allows(principal string) bool {
+	return slices.Contains(g.Principals, AnyPrincipal) || slices.Contains(g.Principals, principal)
+}
+
+// AllowsForwarding reports whether the grant lets principal forward.
+func (g SSHGrant) AllowsForwarding(principal string) bool {
+	return slices.Contains(g.Forwarding, AnyPrincipal) || slices.Contains(g.Forwarding, principal)
 }
 
 // SSHGrant is what policy lets the owner of one node do over SSH on another.
@@ -431,6 +474,10 @@ func (s *Snapshot) SSHAccess(src, dst *model.Node) (SSHGrant, error) {
 	}
 	if d := s.check(src, dst, "tcp", 22, false); !d.Allow {
 		return SSHGrant{}, errors.New(d.Reason)
+	}
+	if s.superadminSSH(src) {
+		// Any login, no touch, forwarding allowed: AnyPrincipal.
+		return SSHGrant{Principals: []string{AnyPrincipal}, Forwarding: []string{AnyPrincipal}}, nil
 	}
 	var g SSHGrant
 	for _, r := range s.Policy.Rules {

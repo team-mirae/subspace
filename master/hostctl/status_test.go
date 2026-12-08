@@ -59,7 +59,7 @@ func TestStatusShowsStoreHealth(t *testing.T) {
 	os.Chmod(dir, 0o500)
 	for _, name := range []string{"a", "b", "c", "d"} {
 		if err := s.Update(hostActor, "user.add", func(tx *store.Tx) error {
-			return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "user-" + name, Status: model.UserActive, Roles: []string{model.RoleMember}, CreatedAt: tx.Now()})
+			return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "user-" + name, Status: model.UserActive, Roles: []string{model.RoleUser}, CreatedAt: tx.Now()})
 		}); err != nil {
 			t.Fatalf("a commit next to a failing snapshot: %v", err)
 		}

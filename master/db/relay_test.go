@@ -84,7 +84,7 @@ func TestRelayRules(t *testing.T) {
 		return store.Put(tx, Tranches, x)
 	})
 
-	svc := model.User{ID: NewID(), Username: RelayServiceUser, Status: model.UserActive, Roles: []string{model.RoleMember},
+	svc := model.User{ID: NewID(), Username: RelayServiceUser, Status: model.UserActive, Roles: []string{model.RoleUser},
 		EnrollTranches: []string{rt.ID}, CreatedAt: t0}
 	f.mustFail(t, "admin svc-relay", "never admin", func(tx *store.Tx) error {
 		x := svc

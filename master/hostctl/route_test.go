@@ -28,7 +28,7 @@ func meshWorld(t *testing.T) *coord.Coordinator {
 		tr[x.Name] = x
 	}
 	err := c.Store.Update(hostActor, "test.fill", func(tx *store.Tx) error {
-		alice := model.User{ID: db.NewID(), Username: "alice", Status: model.UserActive, Roles: []string{model.RoleMember},
+		alice := model.User{ID: db.NewID(), Username: "alice", Status: model.UserActive, Roles: []string{model.RoleUser},
 			EnrollTranches: []string{tr["cloud"].ID, tr["edge"].ID, tr["gate"].ID}, CreatedAt: tx.Now()}
 		if err := store.Insert(tx, db.Users, alice); err != nil {
 			return err
@@ -41,7 +41,7 @@ func meshWorld(t *testing.T) *coord.Coordinator {
 			wg := make([]byte, 32)
 			rand.Read(wg)
 			n := model.Node{ID: db.NewID(), OwnerUserID: alice.ID, TrancheID: t.ID, Name: name, MeshIP4: ip, WGPublicKey: wg,
-				MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), KeyExpiresAt: tx.Now().Add(180 * 24 * time.Hour), Status: model.NodeActive, CreatedAt: tx.Now()}
+				MLKEMStatic: make([]byte, model.KEMPublicKeySize), KeyExpiresAt: tx.Now().Add(180 * 24 * time.Hour), Status: model.NodeActive, CreatedAt: tx.Now()}
 			if err := store.Insert(tx, db.Nodes, n); err != nil {
 				return err
 			}

@@ -32,7 +32,7 @@ func Init(s *store.Store, actor store.Actor, d validate.Deployment, adminUsernam
 		}
 		admin = model.User{
 			ID: NewID(), Username: adminUsername, Status: model.UserActive,
-			Roles: []string{model.RoleAdmin}, CreatedAt: tx.Now(),
+			Roles: []string{model.RoleSuperadmin}, CreatedAt: tx.Now(),
 		}
 		return store.Insert(tx, Users, admin)
 	})

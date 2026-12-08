@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -21,7 +21,7 @@ import (
 func TestRestartedNodeGetsAPSKAtOnce(t *testing.T) {
 	for _, restartedIsLower := range []bool{true, false} {
 		var a, b *Manager
-		var sa, sb *pqpsk.Static
+		var sa, sb *keyx.Static
 		var ka, kb *sink
 		var privB wireguard.PrivateKey
 		for {

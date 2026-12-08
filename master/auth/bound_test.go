@@ -104,7 +104,7 @@ func TestBoundCeremonyApprovesOnlyWhatItWasStartedFor(t *testing.T) {
 
 	// Someone else's key, or someone else's session, approves nothing.
 	e.a.Store.Update(host, "user.add", func(tx *store.Tx) error {
-		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleMember}, CreatedAt: tx.Now()})
+		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleUser}, CreatedAt: tx.Now()})
 	})
 	kb := webauthntest.New(rpID, origin, false)
 	if _, err := e.register("bob", kb); err != nil {

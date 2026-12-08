@@ -12,7 +12,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/mlkem"
+
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -34,6 +34,7 @@ import (
 
 	"github.com/team-mirae/subspace/core"
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/relay/coordclient"
 	"github.com/team-mirae/subspace/relay/engine"
@@ -130,13 +131,13 @@ func enroll(args []string) error {
 	if err != nil {
 		return err
 	}
-	kem, err := mlkem.GenerateKey768()
+	kem, err := keyx.GenerateStatic([32]byte{})
 	if err != nil {
 		return err
 	}
 	req := api.EnrollStart{Name: *name, Tranche: state.Tranche, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		ClientVersion: core.Version, Datapath: "relay", WGPublicKey: wg.PublicKey().Bytes(),
-		MLKEMStatic: kem.EncapsulationKey().Bytes()}
+		MLKEMStatic: kem.Public()}
 	if err := coordclient.SignEnroll(&req, idKey); err != nil {
 		return err
 	}

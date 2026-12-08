@@ -8,22 +8,21 @@ import (
 	"sync"
 	"time"
 
-	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/keyx"
 )
 
 // Framing: "SQ" | version 1 | msg id (4) | index | count | payload.
 const (
 	frameHeader = 9
-	// fragPayload is the fragment size every client accepts. An Init (2354
-	// bytes with its MAC) and a response (2201) take three such fragments,
-	// the response's third carrying one byte.
+	// fragPayload is the fragment size every client accepts. Under sx1 an
+	// Init (keyx.InitSize+initAuthExtra, 3486 bytes) and a response
+	// (keyx.RespSize, 3445) take four such fragments.
 	fragPayload = 1100
-	// largeFragPayload makes them two fragments each (findings G9): one
-	// datagram less, each way, per rotation. Clients before v0.5.8 expect
-	// exactly three and drop anything else, so it is used only towards
-	// peers the caller marks (Peer.LargeFragments); both forms are accepted
-	// from anyone. A frame of it is 1257 bytes on IPv6, 1334 through a
-	// relay.
+	// largeFragPayload makes them three fragments each (findings G9): one
+	// datagram less, each way, per rotation. Clients before v0.5.8 took
+	// only the cut at fragPayload, so it is used only towards peers the
+	// caller marks (Peer.LargeFragments); both forms are accepted from
+	// anyone. A frame of it is 1257 bytes on IPv6, 1334 through a relay.
 	largeFragPayload = 1200
 	// maxFragPayload is the most payload a fragment of a message in several
 	// fragments may carry; a longer one is not ours.
@@ -273,12 +272,12 @@ func fragCount(size, payload int) int { return (size + payload - 1) / payload }
 func countOK(t byte, count int) bool {
 	var size int
 	switch t {
-	case pqpsk.TypeResp2:
-		size = pqpsk.RespSize
-	case pqpsk.TypeInitConf, pqpsk.TypeAck:
-		size = pqpsk.ConfSize
+	case keyx.TypeResp:
+		size = keyx.RespSize
+	case keyx.TypeConf, keyx.TypeAck:
+		size = keyx.ConfSize
 	case TypeInitAuth:
-		size = pqpsk.InitSize + initAuthExtra
+		size = keyx.InitSize + initAuthExtra
 	default:
 		return false
 	}
@@ -287,5 +286,5 @@ func countOK(t byte, count int) bool {
 
 // validCount: the fragment counts any message can have.
 func validCount(n int) bool {
-	return n >= 1 && n <= fragCount(pqpsk.InitSize+initAuthExtra, fragPayload)
+	return n >= 1 && n <= fragCount(keyx.InitSize+initAuthExtra, fragPayload)
 }

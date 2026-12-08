@@ -7,7 +7,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
-	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -29,6 +28,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/policy"
 	"github.com/team-mirae/subspace/core/sshcert"
@@ -126,7 +126,7 @@ func setupWith(t *testing.T, relay bool) *world {
 			w.edge = tr
 		}
 	}
-	w.alice = model.User{ID: db.NewID(), Username: "alice", Status: model.UserActive, Roles: []string{model.RoleMember},
+	w.alice = model.User{ID: db.NewID(), Username: "alice", Status: model.UserActive, Roles: []string{model.RoleUser},
 		EnrollTranches: []string{w.core.ID, w.cloud.ID, w.edge.ID}, CreatedAt: time.Now()}
 	s.Update(host, "user.add", func(tx *store.Tx) error { return store.Insert(tx, db.Users, w.alice) })
 
@@ -324,14 +324,14 @@ func nextEnrollAddr() string {
 	return fmt.Sprintf("[2001:db8:%x::1]:4000", n&0xffff)
 }
 
-// newKEMKey returns a fresh ML-KEM-768 encapsulation key: enrollment takes
+// newKEMKey returns a fresh keyx static public key: enrollment takes
 // only keys that parse, and no node's another's.
 func newKEMKey() []byte {
-	dk, err := mlkem.GenerateKey768()
+	st, err := keyx.GenerateStatic([32]byte{})
 	if err != nil {
 		panic(err)
 	}
-	return dk.EncapsulationKey().Bytes()
+	return st.Public()
 }
 
 func (w *world) mtls(chain [][]byte, k *ecdsa.PrivateKey) *http.Client {
@@ -572,7 +572,7 @@ func TestEnrollmentRules(t *testing.T) {
 	w := setup(t)
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
-	base := api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32), MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}
+	base := api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32), MLKEMStatic: newKEMKey(), IdentityKey: pkix}
 	sign := func(r api.EnrollStart) api.EnrollStart {
 		h := sha256.Sum256(r.SigningBytes())
 		r.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
@@ -669,7 +669,7 @@ func TestEnrollmentRules(t *testing.T) {
 // that another user's node holds get one answer.
 func TestEnrollmentDoesNotEnumerate(t *testing.T) {
 	w := setup(t)
-	bob := model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleMember},
+	bob := model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleUser},
 		EnrollTranches: []string{w.edge.ID}, CreatedAt: time.Now()}
 	w.c.Store.Update(host, "user.add", func(tx *store.Tx) error { return store.Insert(tx, db.Users, bob) })
 	bobKey := w.registerKey("bob")
@@ -745,7 +745,7 @@ func TestEnrollStartRefusesCrossSite(t *testing.T) {
 	for origin, want := range map[string]int{"": 200, "https://" + rp: 200, "https://evil.example": 403, "null": 403, "https://" + rp + ".evil.example": 403} {
 		// Signed anew each time: the same signature twice is a copy.
 		req := signed(k, api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
-			MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix})
+			MLKEMStatic: newKEMKey(), IdentityKey: pkix})
 		body, _ := json.Marshal(req)
 		hr, _ := http.NewRequest("POST", w.srv.URL+api.PathEnrollStart, bytes.NewReader(body))
 		hr.Header.Set("Content-Type", "text/plain") // what a cross-site form or fetch can send without a preflight

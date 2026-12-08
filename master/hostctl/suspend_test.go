@@ -25,7 +25,7 @@ func TestUserSuspendEndsSessionsAndLinks(t *testing.T) {
 	}
 	if err := c.Store.Update(hostActor, "test", func(tx *store.Tx) error {
 		admin, _ = userByName(tx, "admin")
-		bob := model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleMember}, CreatedAt: now}
+		bob := model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleUser}, CreatedAt: now}
 		if err := store.Insert(tx, db.Users, bob); err != nil {
 			return err
 		}

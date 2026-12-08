@@ -250,7 +250,7 @@ func InitPKI(s *store.Store, actor store.Actor, kek *ca.KEK, d validate.Deployme
 	if err != nil {
 		return err
 	}
-	ident, err := ca.NewEd25519(kek, db.NewID(), ca.PurposeIdentity, "", now)
+	ident, err := ca.NewSuiteKey(kek, db.NewID(), ca.PurposeIdentity, now)
 	if err != nil {
 		return err
 	}

@@ -7,7 +7,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/mlkem"
+
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/ratelimit"
 	"github.com/team-mirae/subspace/core/validate"
@@ -222,8 +223,8 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	}
 	// Parsed, not only measured: a key that doesn't decode would fail
 	// every PQ exchange with this node, as late as its peers' first try.
-	if _, err := mlkem.NewEncapsulationKey768(req.MLKEMStatic); err != nil {
-		return api.EnrollStartResponse{}, errors.New("bad ML-KEM-768 public key")
+	if !keyx.ValidPublic(req.MLKEMStatic) {
+		return api.EnrollStartResponse{}, errors.New("bad static KEM public key")
 	}
 	pub, err := x509.ParsePKIXPublicKey(req.IdentityKey)
 	if err != nil {
@@ -582,7 +583,7 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 			// Relays (docs/relay.md): only admins approve them; they are
 			// owned by svc-relay, have no mesh address, and start disabled.
 			// (The relay tranche is built in: saying so reveals nothing.)
-			if !u.HasRole(model.RoleAdmin) {
+			if !u.AtLeast(model.RoleAdmin) {
 				return errors.New("only admins may approve relay enrollments")
 			}
 			svc, err := ensureRelayServiceUser(tx, t.ID)

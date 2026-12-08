@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -39,13 +39,13 @@ func (s *sink) last(k wireguard.PublicKey) (wireguard.PresharedKey, int) {
 
 // manager starts a manager with a new identity (its WireGuard key
 // authenticates its Inits).
-func manager(t *testing.T, clock ...func() time.Time) (*Manager, *pqpsk.Static, *sink) {
+func manager(t *testing.T, clock ...func() time.Time) (*Manager, *keyx.Static, *sink) {
 	k, _ := wireguard.GeneratePrivateKey(nil)
 	return managerFor(t, k, clock...)
 }
 
-func managerFor(t *testing.T, k wireguard.PrivateKey, clock ...func() time.Time) (*Manager, *pqpsk.Static, *sink) {
-	st, _ := pqpsk.GenerateStatic(k.Public())
+func managerFor(t *testing.T, k wireguard.PrivateKey, clock ...func() time.Time) (*Manager, *keyx.Static, *sink) {
+	st, _ := keyx.GenerateStatic(k.Public())
 	s := &sink{psks: map[wireguard.PublicKey][]wireguard.PresharedKey{}}
 	now := time.Now
 	if len(clock) > 0 {
@@ -63,9 +63,9 @@ func managerFor(t *testing.T, k wireguard.PrivateKey, clock ...func() time.Time)
 }
 
 // sealedInit is a fresh authenticated Init from i for r, as i would send it.
-func sealedInit(t *testing.T, i *Manager, r *pqpsk.Static) []byte {
+func sealedInit(t *testing.T, i *Manager, r *keyx.Static) []byte {
 	t.Helper()
-	init, _, err := i.static.Initiate2(r.WG, r.Public())
+	init, _, err := i.static.Initiate(r.WG, r.Public())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,6 +202,15 @@ func (c *capture) addr() netip.AddrPort { return c.conn.LocalAddr().(*net.UDPAdd
 
 var frameID atomic.Uint32
 
+// The number of frames an Init (with its MAC) and a response take, at the
+// size every client takes and at the larger one.
+var (
+	initFrags      = fragCount(keyx.InitSize+initAuthExtra, fragPayload)
+	respFrags      = fragCount(keyx.RespSize, fragPayload)
+	largeInitFrags = fragCount(keyx.InitSize+initAuthExtra, largeFragPayload)
+	largeRespFrags = fragCount(keyx.RespSize, largeFragPayload)
+)
+
 // frames splits msg into PQ frames as Manager.send does, with a message id
 // of its own.
 func frames(msg []byte) [][]byte {
@@ -214,6 +223,19 @@ func frames(msg []byte) [][]byte {
 		out = append(out, append(f, msg[i*fragPayload:min((i+1)*fragPayload, len(msg))]...))
 	}
 	return out
+}
+
+// forgedResp is a well-formed response under sid that nobody made: it
+// fails only its tag check, after the decapsulations.
+func forgedResp(sid [8]byte) []byte {
+	msg := make([]byte, keyx.RespSize)
+	msg[0] = keyx.TypeResp
+	binary.BigEndian.PutUint16(msg[1:], uint16(keyx.DefaultSuite))
+	copy(msg[3:], sid[:]) // type, suite id, session id
+	if got, ok := keyx.SessionOf(msg); !ok || got != sid {
+		panic("forgedResp: the session id is not where keyx reads it")
+	}
+	return msg
 }
 
 func sendTo(t *testing.T, from *net.UDPConn, to netip.AddrPort, msg []byte) {
@@ -265,7 +287,7 @@ func TestUnauthenticatedInitRefused(t *testing.T) {
 	r, sr, kr := manager(t)
 	_, si, _ := manager(t)
 	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), AuthInit: false}})
-	init, _, err := si.Initiate2(sr.WG, sr.Public())
+	init, _, err := si.Initiate(sr.WG, sr.Public())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,16 +321,14 @@ func TestForgedResponseDoesNotCancel(t *testing.T) {
 	responder := newCapture(t) // stands in for R: records the Init
 	_, sr, _ := manager(t)
 	i.SetPeers([]Peer{{WG: sr.WG, SPK: sr.Public(), Endpoints: []netip.AddrPort{responder.addr()}}})
-	waitFor(t, func() bool { responder.mu.Lock(); defer responder.mu.Unlock(); return len(responder.got) >= 3 })
+	waitFor(t, func() bool { responder.mu.Lock(); defer responder.mu.Unlock(); return len(responder.got) >= initFrags })
 	i.mu.Lock()
 	pend := i.peers[sr.WG].pending
 	i.mu.Unlock()
 	if pend == nil {
 		t.Fatal("no pending exchange")
 	}
-	forged := make([]byte, pqpsk.RespSize)
-	forged[0] = pqpsk.TypeResp2
-	copy(forged[1:9], pend.SessionID[:])
+	forged := forgedResp(pend.SessionID)
 	sendTo(t, responder.conn, ep(i), forged)
 	time.Sleep(300 * time.Millisecond)
 	i.mu.Lock()
@@ -325,7 +345,7 @@ func TestForgedResponseDoesNotCancel(t *testing.T) {
 // junkFirst is the first fragment of an Init that will never be completed,
 // with message id n.
 func junkFirst(n int) []byte {
-	msg := make([]byte, pqpsk.InitSize+initAuthExtra)
+	msg := make([]byte, keyx.InitSize+initAuthExtra)
 	msg[0] = TypeInitAuth
 	f := frames(msg)[0]
 	f[3], f[4], f[5] = byte(n), byte(n>>8), byte(n>>16)
@@ -344,7 +364,7 @@ func TestFragmentFloodDoesNotBlockOthers(t *testing.T) {
 	if _, perSrc := m.frags.size(flood.Addr()); perSrc > maxFragsPerSrc {
 		t.Fatalf("one source holds %d reassemblies", perSrc)
 	}
-	msg := make([]byte, pqpsk.InitSize+initAuthExtra)
+	msg := make([]byte, keyx.InitSize+initAuthExtra)
 	msg[0] = TypeInitAuth
 	honest := netip.MustParseAddrPort("192.0.2.7:4000")
 	var got []byte
@@ -357,10 +377,10 @@ func TestFragmentFloodDoesNotBlockOthers(t *testing.T) {
 		t.Fatal("an honest message didn't reassemble")
 	}
 	// A wrong fragment count for the type is refused (an Init comes in
-	// three fragments or two, an InitConf in one).
+	// initFrags or largeInitFrags, an InitConf in one).
 	for _, bad := range [][]byte{junkFirst(1), junkFirst(2)} {
 		bad[8] = 1
-		if bad[frameHeader] = pqpsk.TypeInitConf; len(bad) > 0 {
+		if bad[frameHeader] = keyx.TypeConf; len(bad) > 0 {
 			bad[8] = 3
 		}
 		if m.frags.assemble(bad, honest, false, now) != nil {
@@ -384,7 +404,7 @@ func TestFragmentFloodDoesNotBlockOthers(t *testing.T) {
 func TestOneHostCannotFillReassembly(t *testing.T) {
 	m, _, _ := manager(t)
 	now := time.Now()
-	msg := make([]byte, pqpsk.InitSize+initAuthExtra)
+	msg := make([]byte, keyx.InitSize+initAuthExtra)
 	msg[0] = TypeInitAuth
 	peer := netip.MustParseAddrPort("192.0.2.7:41821")
 	parts := frames(msg)
@@ -471,7 +491,7 @@ func TestKeyChangeFailsClosed(t *testing.T) {
 	b.SetPeers([]Peer{{WG: sa.WG, SPK: sa.Public(), Endpoints: []netip.AddrPort{ep(a)}}})
 	waitFor(t, func() bool { _, n := ka.last(sb.WG); return n > 0 })
 	good, n0 := ka.last(sb.WG)
-	other, _ := pqpsk.GenerateStatic(sb.WG)
+	other, _ := keyx.GenerateStatic(sb.WG)
 	a.SetPeers([]Peer{{WG: sb.WG, SPK: other.Public()}}) // no endpoints: no new exchange
 	waitFor(t, func() bool { _, n := ka.last(sb.WG); return n > n0 })
 	if p, _ := ka.last(sb.WG); p == good {
@@ -480,7 +500,7 @@ func TestKeyChangeFailsClosed(t *testing.T) {
 }
 
 // managerWithIdentity is manager() that also returns the WireGuard key.
-func managerWithIdentity(t *testing.T) (*Manager, *pqpsk.Static, *sink, wireguard.PrivateKey) {
+func managerWithIdentity(t *testing.T) (*Manager, *keyx.Static, *sink, wireguard.PrivateKey) {
 	k, _ := wireguard.GeneratePrivateKey(nil)
 	m, st, s := managerFor(t, k)
 	return m, st, s, k
@@ -505,7 +525,7 @@ func TestAuthenticatedInits(t *testing.T) {
 	attacker := newCapture(t)
 	// An unauthenticated Init2 claiming to be i: refused (it would be a
 	// replay or a forgery by anyone holding r's ML-KEM key).
-	init, _, _ := si.Initiate2(sr.WG, sr.Public())
+	init, _, _ := si.Initiate(sr.WG, sr.Public())
 	sendTo(t, attacker.conn, ep(r), init)
 	// A properly sealed Init from i, then the same bytes replayed.
 	i.mu.Lock()
@@ -578,7 +598,7 @@ func (q *outq) drain() [][]byte {
 // lo holds the lower WireGuard key (the designated initiator).
 type crossing struct {
 	lo, hi         *Manager
-	sLo, sHi       *pqpsk.Static
+	sLo, sHi       *keyx.Static
 	kLo, kHi       *sink
 	qLo, qHi       *outq
 	aLo, aHi       netip.AddrPort
@@ -653,7 +673,7 @@ func TestCrossingExchangesAgree(t *testing.T) {
 	c := newCrossing(t)
 	c.lo.SetPeers([]Peer{c.peerHi})
 	c.hi.SetPeers([]Peer{c.peerLo})
-	waitFor(t, func() bool { return c.qLo.n() == 3 && c.qHi.n() == 3 })
+	waitFor(t, func() bool { return c.qLo.n() == initFrags && c.qHi.n() == initFrags })
 	initLo, initHi := c.qLo.drain(), c.qHi.drain()
 	respLo := c.toHi(initLo) // hi answers lo's Init
 	confLo := c.toLo(respLo) // lo: Resp2 checked, InitConf sent (slow in flight)
@@ -675,9 +695,9 @@ func TestLateOwnExchangeWins(t *testing.T) {
 	c := newCrossing(t)
 	c.hi.SetPeers([]Peer{c.peerLo})
 	c.lo.SetPeers([]Peer{{WG: c.sHi.WG, SPK: c.sHi.Public()}}) // no endpoint yet: lo doesn't initiate
-	waitFor(t, func() bool { return c.qHi.n() == 3 })
+	waitFor(t, func() bool { return c.qHi.n() == initFrags })
 	respHi := c.toLo(c.qHi.drain()) // lo answers hi's Init
-	if len(respHi) != 3 {
+	if len(respHi) != respFrags {
 		t.Fatalf("the lower side, with no exchange of its own, sent %d frames for an Init, want its response", len(respHi))
 	}
 	// lo gives hi's exchange time to complete before it starts one of its
@@ -689,7 +709,7 @@ func TestLateOwnExchangeWins(t *testing.T) {
 	}
 	c.advance(answerWait)
 	c.lo.SetPeers([]Peer{c.peerHi}) // (sets the timer by the clock as it is now)
-	waitFor(t, func() bool { return c.qLo.n() == 3 })
+	waitFor(t, func() bool { return c.qLo.n() == initFrags })
 	respLo := c.toHi(c.qLo.drain())
 	confHi := c.toHi(respHi)
 	confLo := c.toLo(respLo)
@@ -708,7 +728,7 @@ func TestLateOwnExchangeWins(t *testing.T) {
 }
 
 // A peer that doesn't answer is tried less and less often: every
-// RetryEvery forever (a 2.3 kB Init to each of its addresses) was nearly
+// RetryEvery forever (a 3.5 kB Init to each of its addresses) was nearly
 // all the traffic of an idle node. New addresses for it start over.
 func TestRetryBackoff(t *testing.T) {
 	for tries, want := range map[int]time.Duration{0: RetryEvery, 3: RetryEvery, 4: 2 * RetryEvery, 5: 4 * RetryEvery, 9: maxRetryEvery, 500: maxRetryEvery} {
@@ -756,7 +776,7 @@ func TestRetryBackoff(t *testing.T) {
 	step := func(d time.Duration) { cmu.Lock(); clock = clock.Add(d); cmu.Unlock() }
 	a, _, _ := manager(t, now)
 	peerKey, _ := wireguard.GeneratePrivateKey(nil)
-	peer, _ := pqpsk.GenerateStatic(peerKey.Public())
+	peer, _ := keyx.GenerateStatic(peerKey.Public())
 	dst := silent.LocalAddr().(*net.UDPAddr).AddrPort()
 	a.SetPeers([]Peer{{WG: peer.WG, SPK: peer.Public(), Endpoints: []netip.AddrPort{dst}}})
 	for range 720 { // an hour in RetryEvery steps

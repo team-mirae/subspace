@@ -43,6 +43,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/crypto/suite"
 )
 
 // Key purposes.
@@ -104,7 +105,7 @@ func unsealSigner(k *KEK, key *Key) (crypto.Signer, error) {
 		return nil, err
 	}
 	defer clear(der)
-	if key.Purpose == PurposeSSHUserCA || key.Purpose == PurposeSSHHostCA || key.Purpose == PurposeIdentity || key.Purpose == PurposeRouteAssert || key.Purpose == PurposeRelayTicket {
+	if key.Purpose == PurposeSSHUserCA || key.Purpose == PurposeSSHHostCA || key.Purpose == PurposeRouteAssert || key.Purpose == PurposeRelayTicket {
 		if len(der) != ed25519.SeedSize {
 			return nil, errors.New("ca: bad sealed Ed25519 seed")
 		}
@@ -225,7 +226,42 @@ func NewIntermediate(k *KEK, root *Key, id, trancheID, zone string, now time.Tim
 	return newX509Key(k, id, PurposeIntermediate, trancheID, der, priv, now)
 }
 
-// NewEd25519 creates a sealed Ed25519 key (SSH CAs, coordinator identity).
+// NewSuiteKey creates a sealed signing key under the network's crypto suite
+// (the master's identity, which signs network maps). PublicKey and the sealed
+// private key are suite-tagged.
+func NewSuiteKey(k *KEK, id, purpose string, now time.Time) (*Key, error) {
+	s, err := suite.Lookup(suite.SX1)
+	if err != nil {
+		return nil, err
+	}
+	priv, err := s.Signature().GenerateKey()
+	if err != nil {
+		return nil, err
+	}
+	b := suite.Tag(s.ID(), priv.Bytes())
+	defer clear(b)
+	return &Key{ID: id, Purpose: purpose, PublicKey: suite.Tag(s.ID(), priv.Public().Bytes()), Sealed: k.Seal(id, b), CreatedAt: now}, nil
+}
+
+func unsealSuite(k *KEK, key *Key) (suite.PrivateKey, error) {
+	b, err := k.Open(key.ID, key.Sealed)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(b)
+	id, raw, err := suite.Untag(b)
+	if err != nil {
+		return nil, err
+	}
+	s, err := suite.Lookup(id)
+	if err != nil {
+		return nil, err
+	}
+	return s.Signature().NewPrivateKey(raw)
+}
+
+// NewEd25519 creates a sealed Ed25519 key (SSH CAs, relay tickets, route
+// assertions: formats or peers that still need Ed25519).
 func NewEd25519(k *KEK, id, purpose, trancheID string, now time.Time) (*Key, error) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -253,7 +289,7 @@ type Authority struct {
 	root     *Key
 	rootCert *x509.Certificate
 	rootPool *x509.CertPool
-	identity ed25519.PrivateKey
+	identity suite.PrivateKey   // signs network maps
 	route    ed25519.PrivateKey // signs zeropoint user assertions
 	ticket   ed25519.PrivateKey // signs relay tickets: the newest ticket key
 	tickets  []ticketKey        // every relay ticket key, newest first
@@ -300,11 +336,11 @@ func NewAuthority(k *KEK, keys []Key) (*Authority, error) {
 			a.root, a.rootCert = key, c
 			a.rootPool.AddCert(c)
 		case PurposeIdentity:
-			s, err := unsealSigner(k, key)
+			s, err := unsealSuite(k, key)
 			if err != nil {
 				return nil, err
 			}
-			a.identity = s.(ed25519.PrivateKey)
+			a.identity = s
 		case PurposeIntermediate:
 			if err := a.addIntermediate(key); err != nil {
 				return nil, err
@@ -392,9 +428,9 @@ func (a *Authority) Root() (*x509.Certificate, *Key) { return a.rootCert, a.root
 // RootPool returns a pool with the root, for verifying node certificates.
 func (a *Authority) RootPool() *x509.CertPool { return a.rootPool }
 
-// IdentityPublic returns the coordinator identity public key.
-func (a *Authority) IdentityPublic() ed25519.PublicKey {
-	return a.identity.Public().(ed25519.PublicKey)
+// IdentityPublic returns the master's identity public key, suite-tagged.
+func (a *Authority) IdentityPublic() []byte {
+	return suite.Tag(a.identity.Suite(), a.identity.Public().Bytes())
 }
 
 // SignNetMap signs a network map.

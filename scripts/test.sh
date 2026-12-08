@@ -77,7 +77,6 @@ fuzz() {
 	run . FuzzRespond ./core/keyx/
 	run . FuzzReplay ./master/store/
 	run . FuzzDecode ./core/cbor/
-	run . FuzzRespond ./core/pqpsk/
 	run . FuzzParse ./core/sshcert/
 	for p in $pids; do wait "$p" || true; done
 	failed=0

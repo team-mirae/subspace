@@ -243,7 +243,7 @@ func TestEnrollStartFlood(t *testing.T) {
 		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
 		return w.c.StartEnrollment(signed(k, api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64",
-			WGPublicKey: make([]byte, 32), MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix}), remote)
+			WGPublicKey: make([]byte, 32), MLKEMStatic: newKEMKey(), IdentityKey: pkix}), remote)
 	}
 	var first, prev api.EnrollStartResponse
 	for i := range 10 {
@@ -291,7 +291,7 @@ func TestEnrollStartFlood(t *testing.T) {
 		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
 		req := signed(k, api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
-			MLKEMStatic: make([]byte, model.MLKEM768PublicKeySize), IdentityKey: pkix})
+			MLKEMStatic: newKEMKey(), IdentityKey: pkix})
 		codes[post(t, w.srv.Client(), w.srv.URL+api.PathEnrollStart, req, nil)]++
 	}
 	if codes[http.StatusOK] != 3 || codes[http.StatusTooManyRequests] != 3 {

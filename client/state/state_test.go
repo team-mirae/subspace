@@ -132,7 +132,7 @@ func TestKEMKeysAndOlderFiles(t *testing.T) {
 	if len(got.KEMKeys) != 2 || !bytes.Equal(got.KEMKeys["node-2"], []byte{1, 2, 3}) || len(got.KEMKeys["node-3"]) != 1184 {
 		t.Fatalf("key cache after a round trip: %d entries", len(got.KEMKeys))
 	}
-	if !bytes.Equal(got.WGPrivate, s.WGPrivate) || !bytes.Equal(got.MLKEMSeed, s.MLKEMSeed) || !bytes.Equal(got.IdentityKey, s.IdentityKey) {
+	if !bytes.Equal(got.WGPrivate, s.WGPrivate) || !bytes.Equal(got.KEMKey, s.KEMKey) || !bytes.Equal(got.IdentityKey, s.IdentityKey) {
 		t.Fatal("keys changed in a round trip")
 	}
 

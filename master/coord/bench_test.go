@@ -81,7 +81,7 @@ func newBenchMesh(tb testing.TB, n, users int) *benchMesh {
 			return err
 		}
 		for i, name := range []string{"aws", "cafe24"} { // two relays, as deployed
-			rn := model.Node{ID: db.NewID(), OwnerUserID: svc.ID, TrancheID: rt.ID, Name: name, WGPublicKey: key(32), MLKEMStatic: key(model.MLKEM768PublicKeySize),
+			rn := model.Node{ID: db.NewID(), OwnerUserID: svc.ID, TrancheID: rt.ID, Name: name, WGPublicKey: key(32), MLKEMStatic: key(model.KEMPublicKeySize),
 				KeyExpiresAt: tx.Now().Add(90 * 24 * time.Hour), Status: model.NodeActive, CreatedAt: tx.Now(), CertSerial: fmt.Sprintf("%032x", i+1)}
 			if err := store.Insert(tx, db.Nodes, rn); err != nil {
 				return err
@@ -93,7 +93,7 @@ func newBenchMesh(tb testing.TB, n, users int) *benchMesh {
 		}
 		var us []model.User
 		for u := range users {
-			usr := model.User{ID: db.NewID(), Username: fmt.Sprintf("user%03d", u), Status: model.UserActive, Roles: []string{model.RoleMember},
+			usr := model.User{ID: db.NewID(), Username: fmt.Sprintf("user%03d", u), Status: model.UserActive, Roles: []string{model.RoleUser},
 				EnrollTranches: []string{tr[0].ID, tr[1].ID, tr[2].ID}, CreatedAt: tx.Now()}
 			if err := store.Insert(tx, db.Users, usr); err != nil {
 				return err
@@ -107,7 +107,7 @@ func newBenchMesh(tb testing.TB, n, users int) *benchMesh {
 				return err
 			}
 			nd := model.Node{ID: db.NewID(), OwnerUserID: us[i%users].ID, TrancheID: t.ID, Name: fmt.Sprintf("node%04d", i), MeshIP4: ip,
-				OS: "linux", Arch: "arm64", Datapath: "kernel", ClientVersion: "v0.5.7", WGPublicKey: key(32), MLKEMStatic: key(model.MLKEM768PublicKeySize),
+				OS: "linux", Arch: "arm64", Datapath: "kernel", ClientVersion: "v0.5.7", WGPublicKey: key(32), MLKEMStatic: key(model.KEMPublicKeySize),
 				CertSerial: fmt.Sprintf("%x", key(16)), CertNotAfter: tx.Now().Add(7 * 24 * time.Hour),
 				KeyExpiresAt: tx.Now().Add(180 * 24 * time.Hour), Status: model.NodeActive, CreatedAt: tx.Now()}
 			if err := store.Insert(tx, db.Nodes, nd); err != nil {

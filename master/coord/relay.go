@@ -154,7 +154,7 @@ func ensureRelayServiceUser(tx *store.Tx, relayTranche string) (model.User, erro
 		return u, nil
 	}
 	u := model.User{ID: db.NewID(), Username: db.RelayServiceUser, DisplayName: "relay service user (no sign-in)",
-		Status: model.UserActive, Roles: []string{model.RoleMember}, EnrollTranches: []string{relayTranche}, CreatedAt: tx.Now()}
+		Status: model.UserActive, Roles: []string{model.RoleUser}, EnrollTranches: []string{relayTranche}, CreatedAt: tx.Now()}
 	return u, store.Insert(tx, db.Users, u)
 }
 

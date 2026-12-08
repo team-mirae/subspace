@@ -8,14 +8,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
-// Checking a response to one of our Inits costs two ML-KEM decapsulations
-// (about 70 µs) before its tag can be compared, and the session id it is
-// matched by travels in clear: the peer itself, or anyone who saw the Init,
-// can send any number of responses that fail. So they are budgeted, per
+// Checking a response to one of our Inits costs two decapsulations, each
+// P-521 and ML-KEM-1024 under sx1 (about 1 ms in all), before its tag can
+// be compared, and the session id it is matched by travels in clear: the
+// peer itself, or anyone who saw the Init, can send any number of
+// responses that fail. So they are budgeted, per
 // peer and per source, and a response the budget has no room for is
 // dropped unchecked. The peer's own response normally comes first and
 // once per path; a pair whose responses are all being forged loses only
@@ -111,7 +112,7 @@ const maxLaneJobs = 2
 
 // workQueue holds the work the socket's reader hands to the worker: each
 // peer's in a lane of its own, the lanes served in turn. Answering an Init
-// or checking a response takes ML-KEM work; done on the reader, a peer
+// or checking a response takes KEM work; done on the reader, a peer
 // that kept it busy made every other peer's messages wait, and the socket
 // drop them once its buffer was full.
 type workQueue struct {
@@ -212,8 +213,8 @@ func (m *Manager) dispatch(msg []byte, from netip.AddrPort, large bool) {
 		if !queued {
 			m.unopen(o)
 		}
-	case pqpsk.TypeResp2:
-		sid, ok := pqpsk.SessionOf(msg)
+	case keyx.TypeResp:
+		sid, ok := keyx.SessionOf(msg)
 		if !ok {
 			return
 		}

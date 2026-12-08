@@ -108,7 +108,7 @@ func TestKeyActionsOnlyForOwner(t *testing.T) {
 
 	// A second user with their own key.
 	if err := e.a.Store.Update(host, "user.create", func(tx *store.Tx) error {
-		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Roles: []string{model.RoleMember}, Status: model.UserActive, CreatedAt: tx.Now()})
+		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Roles: []string{model.RoleUser}, Status: model.UserActive, CreatedAt: tx.Now()})
 	}); err != nil {
 		t.Fatal(err)
 	}

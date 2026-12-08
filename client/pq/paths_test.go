@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -128,6 +128,10 @@ func (n *net2) establish() {
 	}
 }
 
+// minRotations is the fewest PSKs a pair installs in d when no PSK gets
+// older than within.
+func minRotations(d, within time.Duration) int { return int(d/within) - 1 }
+
 // rotations runs for d and checks that the pair never fails closed and the
 // PSK is replaced on time throughout. It returns the number of PSKs
 // installed on lo.
@@ -165,17 +169,17 @@ func TestRelayCannotKeepTheExchange(t *testing.T) {
 	// At first only the relay works, and it is honest.
 	n.direct = func(int) bool { return false }
 	n.establish()
-	if n.rotations(5*time.Minute, Rotate+RetryEvery) < 2 {
+	if n.rotations(5*time.Minute, Rotate+RetryEvery) < minRotations(5*time.Minute, Rotate+RetryEvery) {
 		t.Fatal("no rotation through the relay")
 	}
 	// The direct path comes up. The relay turns: it passes Inits and
 	// responses and drops the confirmations.
 	n.direct = nil
-	n.relay = func(_ int, typ byte) bool { return typ != pqpsk.TypeInitConf && typ != pqpsk.TypeAck }
+	n.relay = func(_ int, typ byte) bool { return typ != keyx.TypeConf && typ != keyx.TypeAck }
 	clear(n.toDirect)
 	// The rotation that is due must complete over the direct path, and
 	// every one after it.
-	if got := n.rotations(30*time.Minute, Rotate+2*RetryEvery); got < 12 {
+	if got := n.rotations(30*time.Minute, Rotate+2*RetryEvery); got < minRotations(30*time.Minute, Rotate+2*RetryEvery) {
 		t.Fatalf("%d rotations in 30 minutes with a working direct path", got)
 	}
 	if n.toDirect[TypeInitAuth] == 0 {
@@ -184,8 +188,8 @@ func TestRelayCannotKeepTheExchange(t *testing.T) {
 	// Once the peer has answered directly, the relay is left out.
 	clear(n.toRelay)
 	n.rotations(10*time.Minute, Rotate+2*RetryEvery)
-	if n.toRelay[TypeInitAuth] != 0 || n.toRelay[pqpsk.TypeResp2] != 0 {
-		t.Fatalf("the relay still got %d Inits and %d responses of a pair that answers directly", n.toRelay[TypeInitAuth], n.toRelay[pqpsk.TypeResp2])
+	if n.toRelay[TypeInitAuth] != 0 || n.toRelay[keyx.TypeResp] != 0 {
+		t.Fatalf("the relay still got %d Inits and %d responses of a pair that answers directly", n.toRelay[TypeInitAuth], n.toRelay[keyx.TypeResp])
 	}
 }
 
@@ -197,19 +201,19 @@ func TestRotationPrefersTheDirectPath(t *testing.T) {
 	n.establish()
 	clear(n.toRelay)
 	clear(n.toDirect)
-	if got := n.rotations(10*time.Minute, Rotate+RetryEvery); got < 4 {
+	if got := n.rotations(10*time.Minute, Rotate+RetryEvery); got < minRotations(10*time.Minute, Rotate+RetryEvery) {
 		t.Fatalf("%d rotations in 10 minutes", got)
 	}
-	if n.toRelay[TypeInitAuth]+n.toRelay[pqpsk.TypeResp2]+n.toRelay[pqpsk.TypeInitConf]+n.toRelay[pqpsk.TypeAck] != 0 {
+	if n.toRelay[TypeInitAuth]+n.toRelay[keyx.TypeResp]+n.toRelay[keyx.TypeConf]+n.toRelay[keyx.TypeAck] != 0 {
 		t.Fatalf("rotations of a pair with a working direct path went through the relay: %v", n.toRelay)
 	}
-	if n.toDirect[TypeInitAuth] > 6 {
-		t.Fatalf("%d Inits for 5 rotations: a rotation's first attempt goes to one address", n.toDirect[TypeInitAuth])
+	if due := int(10 * time.Minute / Rotate); n.toDirect[TypeInitAuth] > due+1 {
+		t.Fatalf("%d Inits for %d rotations: a rotation's first attempt goes to one address", n.toDirect[TypeInitAuth], due)
 	}
 	// The direct path dies: the first attempt of the next rotation is
 	// lost, and the retry goes to every path, the relay among them.
 	n.direct = func(int) bool { return false }
-	if got := n.rotations(10*time.Minute, Rotate+2*RetryEvery); got < 4 {
+	if got := n.rotations(10*time.Minute, Rotate+2*RetryEvery); got < minRotations(10*time.Minute, Rotate+2*RetryEvery) {
 		t.Fatalf("%d rotations in 10 minutes after the direct path died", got)
 	}
 	// From then on a rotation goes to the relay and the direct addresses
@@ -227,7 +231,7 @@ func TestRelayOnlyPeer(t *testing.T) {
 	n := newNet(t, func(_, relay netip.AddrPort) []netip.AddrPort { return []netip.AddrPort{relay} })
 	n.direct = func(int) bool { return false }
 	n.establish()
-	if got := n.rotations(10*time.Minute, Rotate+RetryEvery); got < 4 {
+	if got := n.rotations(10*time.Minute, Rotate+RetryEvery); got < minRotations(10*time.Minute, Rotate+RetryEvery) {
 		t.Fatalf("%d rotations in 10 minutes through the relay", got)
 	}
 	if len(n.toDirect) != 0 {
@@ -245,8 +249,8 @@ func TestRelayAddressLearned(t *testing.T) {
 	n.establish()
 	n.rotations(5*time.Minute, Rotate+2*RetryEvery)
 	n.direct = nil
-	n.relay = func(_ int, typ byte) bool { return typ != pqpsk.TypeInitConf && typ != pqpsk.TypeAck }
-	if got := n.rotations(20*time.Minute, Rotate+2*RetryEvery); got < 8 {
+	n.relay = func(_ int, typ byte) bool { return typ != keyx.TypeConf && typ != keyx.TypeAck }
+	if got := n.rotations(20*time.Minute, Rotate+2*RetryEvery); got < minRotations(20*time.Minute, Rotate+2*RetryEvery) {
 		t.Fatalf("%d rotations in 20 minutes", got)
 	}
 }
@@ -277,7 +281,7 @@ func TestRelayAnswersAreLimited(t *testing.T) {
 		n.sent[1] = nil
 		n.mu.Unlock()
 		for _, w := range sent {
-			if typ := frameType(w.frame); typ == pqpsk.TypeResp2 {
+			if typ := frameType(w.frame); typ == keyx.TypeResp {
 				if w.to == n.virt[0] {
 					n.toRelay[typ]++
 				} else {
@@ -286,13 +290,13 @@ func TestRelayAnswersAreLimited(t *testing.T) {
 			}
 		}
 	}
-	if got, most := n.toRelay[pqpsk.TypeResp2], relayRespBurst+seconds/int(relayEvery/time.Second)+1; got > most {
+	if got, most := n.toRelay[keyx.TypeResp], relayRespBurst+seconds/int(relayEvery/time.Second)+1; got > most {
 		t.Fatalf("%d responses through the relay in %d s, want %d at most", got, seconds, most)
 	}
-	if got := n.toRelay[pqpsk.TypeResp2]; got < relayRespBurst+seconds/int(relayEvery/time.Second)-2 {
+	if got := n.toRelay[keyx.TypeResp]; got < relayRespBurst+seconds/int(relayEvery/time.Second)-2 {
 		t.Fatalf("only %d responses through the relay in %d s: an honest retry would starve", got, seconds)
 	}
-	if got := n.toDirect[pqpsk.TypeResp2]; got < seconds-1 {
+	if got := n.toDirect[keyx.TypeResp]; got < seconds-1 {
 		t.Fatalf("%d of %d Inits answered over the direct path, which no limit applies to", got, seconds)
 	}
 }
@@ -321,13 +325,13 @@ func TestRelayInitsAreLimited(t *testing.T) {
 
 // Findings P2: only the lower-key side started a rotation. When it sits on
 // a public address and the peer behind a NAT that forgets the PQ port's
-// mapping within the two idle minutes, its Init goes nowhere; the pair
-// failed closed every ten minutes, when both start over and the NAT'd
-// side's Init opens the way. Now the other side starts the rotation when
-// it is a few seconds late, and the lower-key side sends its own Init down
-// the path that Init just opened.
+// mapping between two rotations, its Init goes nowhere; the pair failed
+// closed at every MaxPSKAge, when both start over and the NAT'd side's
+// Init opens the way. Now the other side starts the rotation when it is a
+// few seconds late, and the lower-key side sends its own Init down the
+// path that Init just opened.
 func TestRotationBehindAShortLivedNATMapping(t *testing.T) {
-	for _, mapping := range []time.Duration{30 * time.Second, 60 * time.Second, 119 * time.Second} {
+	for _, mapping := range []time.Duration{Rotate / 4, Rotate / 2, Rotate - time.Second} {
 		n := newNet(t, func(direct, _ netip.AddrPort) []netip.AddrPort { return []netip.AddrPort{direct} })
 		// hi is behind the NAT: what lo sends arrives only if hi sent
 		// something within the mapping's lifetime.
@@ -340,8 +344,8 @@ func TestRotationBehindAShortLivedNATMapping(t *testing.T) {
 			return !lastOut.IsZero() && n.hi.now().Sub(lastOut) < mapping
 		}
 		n.establish()
-		got := n.rotations(40*time.Minute, Rotate+lateStart+3*time.Second)
-		if got < 15 {
+		within := Rotate + lateStart + 3*time.Second
+		if got := n.rotations(40*time.Minute, within); got < minRotations(40*time.Minute, within) {
 			t.Fatalf("mapping kept %v: %d rotations in 40 minutes", mapping, got)
 		}
 	}
@@ -414,7 +418,7 @@ func TestLateStartCrossing(t *testing.T) {
 	c := newCrossing(t)
 	c.lo.SetPeers([]Peer{c.peerHi})
 	c.hi.SetPeers([]Peer{c.peerLo})
-	waitFor(t, func() bool { return c.qLo.n() == 3 && c.qHi.n() == 3 })
+	waitFor(t, func() bool { return c.qLo.n() == initFrags && c.qHi.n() == initFrags })
 	c.qLo.drain() // lo's Init is lost
 	initHi := c.qHi.drain()
 	// hi's Init arrives from an address lo didn't know (a new NAT mapping).
@@ -423,11 +427,11 @@ func TestLateStartCrossing(t *testing.T) {
 		c.lo.Inject(f, moved)
 	}
 	again := c.qLo.drain()
-	if len(again) != 3 || frameType(again[0]) != TypeInitAuth {
+	if len(again) != initFrags || frameType(again[0]) != TypeInitAuth {
 		t.Fatalf("the lower side sent %d frames on the peer's Init, want its own Init again", len(again))
 	}
 	respHi := c.toHi(again) // hi answers lo's Init
-	if len(respHi) == 0 || frameType(respHi[0]) != pqpsk.TypeResp2 {
+	if len(respHi) == 0 || frameType(respHi[0]) != keyx.TypeResp {
 		t.Fatal("the higher side didn't answer the lower side's Init")
 	}
 	confLo := c.toLo(respHi)
@@ -499,7 +503,7 @@ func TestFailClosedIsReported(t *testing.T) {
 		t.Fatalf("an ordinary install was reported as failing closed: %v", order)
 	}
 	mu.Unlock()
-	other, _ := pqpsk.GenerateStatic(peer)
+	other, _ := keyx.GenerateStatic(peer)
 	s.lo.m.SetPeers([]Peer{{WG: peer, SPK: other.Public()}})
 	s.tick(s.lo)
 	mu.Lock()
@@ -516,15 +520,16 @@ func TestRotationDue(t *testing.T) {
 		t.Fatal("a rotation is due before there is a PSK")
 	}
 	s.establish()
-	s.run(30*time.Second, nil)
+	into := Rotate / 2
+	s.run(into, nil)
 	for _, n := range []*simNode{s.lo, s.hi} {
 		other := s.hi
 		if n == s.hi {
 			other = s.lo
 		}
 		due := n.m.RotationDue(other.st.WG)
-		if d := due.Sub(n.now()); d < Rotate-32*time.Second || d > Rotate-28*time.Second {
-			t.Fatalf("30 s into a PSK the rotation is due in %v", d)
+		if d := due.Sub(n.now()); d < Rotate-into-2*time.Second || d > Rotate-into+2*time.Second {
+			t.Fatalf("%v into a PSK the rotation is due in %v", into, d)
 		}
 	}
 	var unknown wireguard.PublicKey

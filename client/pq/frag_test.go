@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/keyx"
 )
 
 // framesAt splits msg into frames of the given payload size.
@@ -25,11 +25,12 @@ func framesAt(msg []byte, size int) [][]byte {
 	return out
 }
 
-// Findings G9: an Init and a response each took three datagrams, the
-// response's third carrying one byte. With 1200-byte fragments they take
-// two. Clients before v0.5.8 accept exactly three, so an Init goes in the
-// larger size only to a peer the caller marks, and a response in the size
-// its Init came in; either form is accepted from anyone.
+// Findings G9: with 1100-byte fragments an Init and a response each take
+// one datagram more than with 1200-byte ones (under ML-KEM-768 three and
+// two; under sx1 four and three). Clients before v0.5.8 accepted the
+// smaller size only, so an Init goes in the larger size only to a peer the
+// caller marks, and a response in the size its Init came in; either form
+// is accepted from anyone.
 func TestFragmentSizes(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -38,11 +39,11 @@ func TestFragmentSizes(t *testing.T) {
 		inits, resps   int
 		largestPayload int
 	}{
-		{"both before v0.5.8, or unknown", false, false, 3, 3, fragPayload},
-		{"both from v0.5.8", true, true, 2, 2, largeFragPayload},
+		{"both before v0.5.8, or unknown", false, false, initFrags, respFrags, fragPayload},
+		{"both from v0.5.8", true, true, largeInitFrags, largeRespFrags, largeFragPayload},
 		// The Init shows what its sender takes, whatever the map says.
-		{"only the initiator knows", true, false, 2, 2, largeFragPayload},
-		{"only the responder knows", false, true, 3, 3, fragPayload},
+		{"only the initiator knows", true, false, largeInitFrags, largeRespFrags, largeFragPayload},
+		{"only the responder knows", false, true, initFrags, respFrags, fragPayload},
 	} {
 		c := newCrossing(t)
 		peerHi := c.peerHi
@@ -76,18 +77,18 @@ func TestFragmentSizes(t *testing.T) {
 			t.Errorf("%s: the Init took %d datagrams, want %d", tc.name, n, tc.inits)
 		}
 		resp := c.toHi(init)
-		if n := count(resp, pqpsk.TypeResp2); n != tc.resps {
+		if n := count(resp, keyx.TypeResp); n != tc.resps {
 			t.Errorf("%s: the response took %d datagrams, want %d", tc.name, n, tc.resps)
 		}
 		conf := c.toLo(resp)
-		if len(conf) != 1 || frameType(conf[0]) != pqpsk.TypeInitConf {
+		if len(conf) != 1 || frameType(conf[0]) != keyx.TypeConf {
 			t.Errorf("%s: the InitConf took %d datagrams", tc.name, len(conf))
 		}
 		// (hi, which now knows a way to lo, may have started an exchange of
 		// its own meanwhile: it loses to lo's, and its frames don't count.)
 		acks := 0
 		for _, f := range c.toHi(conf) {
-			if frameType(f) == pqpsk.TypeAck {
+			if frameType(f) == keyx.TypeAck {
 				acks++
 				c.lo.Inject(f, c.aHi)
 			}
@@ -112,8 +113,11 @@ func TestRetryFallsBackToTheOldFragmentSize(t *testing.T) {
 	s := newSim(t)
 	s.lo.m.SetPeers([]Peer{{WG: s.hi.st.WG, SPK: s.hi.st.Public(), Endpoints: []netip.AddrPort{s.hi.addr}, LargeFragments: true}})
 	dropped := 0
-	// deliver is sim.pump with hi taking three-fragment messages only, as a
-	// v0.5.7 client does.
+	// large: a frame of a message cut at the larger size (a single-fragment
+	// message is cut alike at either).
+	large := func(f []byte) bool { n := int(f[8]); return n != 1 && n != initFrags && n != respFrags }
+	// deliver is sim.pump with hi taking messages in the old size only, as
+	// a v0.5.7 client does.
 	deliver := func() {
 		for range 50 {
 			fl, fh := s.lo.q.drain(), s.hi.q.drain()
@@ -121,7 +125,7 @@ func TestRetryFallsBackToTheOldFragmentSize(t *testing.T) {
 				return
 			}
 			for _, f := range fl {
-				if f[8] == 2 {
+				if large(f) {
 					dropped++
 					continue
 				}
@@ -155,9 +159,9 @@ func TestRetryFallsBackToTheOldFragmentSize(t *testing.T) {
 	if oldest > Rotate+2*RetryEvery {
 		t.Fatalf("a PSK got %v old: the retry in the old size did not complete the rotation", oldest)
 	}
-	// hi answered in the form lo's Inits arrived in: three fragments.
+	// hi answered in the form lo's Inits arrived in: the old size.
 	for _, f := range s.hi.q.drain() {
-		if f[8] == 2 {
+		if large(f) {
 			t.Fatal("a response in the larger fragments to an Init that came in the old size")
 		}
 	}
@@ -177,12 +181,12 @@ func TestFragmentCountsAccepted(t *testing.T) {
 		}
 		return got
 	}
-	init := make([]byte, pqpsk.InitSize+initAuthExtra)
+	init := make([]byte, keyx.InitSize+initAuthExtra)
 	init[0] = TypeInitAuth
-	resp := make([]byte, pqpsk.RespSize)
-	resp[0] = pqpsk.TypeResp2
-	conf := make([]byte, pqpsk.ConfSize)
-	conf[0] = pqpsk.TypeInitConf
+	resp := make([]byte, keyx.RespSize)
+	resp[0] = keyx.TypeResp
+	conf := make([]byte, keyx.ConfSize)
+	conf[0] = keyx.TypeConf
 	for _, msg := range [][]byte{init, resp} {
 		for _, size := range []int{fragPayload, largeFragPayload} {
 			if got := feed(framesAt(msg, size)); len(got) != len(msg) {
@@ -196,7 +200,7 @@ func TestFragmentCountsAccepted(t *testing.T) {
 			}
 		}
 	}
-	if got := feed(framesAt(conf, fragPayload)); len(got) != pqpsk.ConfSize {
+	if got := feed(framesAt(conf, fragPayload)); len(got) != keyx.ConfSize {
 		t.Error("an InitConf was not taken")
 	}
 	// A fragment larger than the large size is nobody's.

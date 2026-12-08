@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/team-mirae/subspace/core/pqpsk"
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -82,7 +82,7 @@ func TestWakeIsNoticedWithoutTheTimer(t *testing.T) {
 // minutes apart; the path returns, its next exchange gets as far as the
 // peer installing the PSK, and the Acks are lost. v0.5.7 tried again five
 // seconds after the response. Without that the two ends held different
-// PSKs until the peer's own late start, two minutes on, and with a v0.5.7
+// PSKs until the peer's own late start, a rotation on, and with a v0.5.7
 // peer, which never starts, for the rest of the backoff.
 func TestHalfFinishedExchangeStartsTheBackoffOver(t *testing.T) {
 	n := newNet(t, func(direct, _ netip.AddrPort) []netip.AddrPort { return []netip.AddrPort{direct} })
@@ -91,7 +91,7 @@ func TestHalfFinishedExchangeStartsTheBackoffOver(t *testing.T) {
 	at := func() time.Duration { return n.lo.now().Sub(start) }
 	const outageFrom, outageTo, acksLostTo = 100 * time.Second, 440 * time.Second, 455 * time.Second
 	n.hi.m.SetVia(func(to netip.AddrPort, frame []byte) bool { // hi's Acks are lost for 15 s after the outage
-		if a := at(); a >= outageTo && a < acksLostTo && frameType(frame) == pqpsk.TypeAck {
+		if a := at(); a >= outageTo && a < acksLostTo && frameType(frame) == keyx.TypeAck {
 			return true
 		}
 		n.mu.Lock()
@@ -127,7 +127,7 @@ func TestCopiesFromElsewhereLeaveThePeersAddressesTheirPlace(t *testing.T) {
 	var mu sync.Mutex
 	var confTo []netip.AddrPort
 	c.lo.SetVia(func(to netip.AddrPort, frame []byte) bool {
-		if frameType(frame) == pqpsk.TypeInitConf {
+		if frameType(frame) == keyx.TypeConf {
 			mu.Lock()
 			confTo = append(confTo, to)
 			mu.Unlock()
@@ -136,9 +136,9 @@ func TestCopiesFromElsewhereLeaveThePeersAddressesTheirPlace(t *testing.T) {
 	})
 	c.hi.SetPeers([]Peer{{WG: c.sLo.WG, SPK: c.sLo.Public()}}) // hi doesn't initiate
 	c.lo.SetPeers([]Peer{c.peerHi})
-	waitFor(t, func() bool { return c.qLo.n() >= 3 })
+	waitFor(t, func() bool { return c.qLo.n() >= initFrags })
 	resp := c.toHi(c.qLo.drain())
-	if len(resp) == 0 || frameType(resp[0]) != pqpsk.TypeResp2 {
+	if len(resp) == 0 || frameType(resp[0]) != keyx.TypeResp {
 		t.Fatal("no response")
 	}
 	elsewhere := []string{"[fd73:7562:7370::2]:2", "198.51.100.9:1", "198.51.100.9:2", "198.51.100.9:3", "198.51.100.9:4"}
@@ -173,7 +173,7 @@ func TestAcksThroughARelayAreLimited(t *testing.T) {
 	acks := 0
 	for range seconds {
 		n.advance(time.Second)
-		init, pend, err := n.lo.st.Initiate2(n.hi.st.WG, n.hi.st.Public())
+		init, pend, err := n.lo.st.Initiate(n.hi.st.WG, n.hi.st.Public())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,16 +186,16 @@ func TestAcksThroughARelayAreLimited(t *testing.T) {
 		n.hi.m.mu.Lock()
 		resp := n.hi.m.peers[n.lo.st.WG].lastResp
 		n.hi.m.mu.Unlock()
-		c, err := n.lo.st.Finish2(pend, resp)
+		c, err := n.lo.st.Finish(pend, resp)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for range 1 + maxReAcks {
-			n.hi.m.Inject(frames(c.InitConf())[0], n.virt[0])
+			n.hi.m.Inject(frames(c.Conf())[0], n.virt[0])
 		}
 		n.mu.Lock()
 		for _, w := range n.sent[1] {
-			if w.to == n.virt[0] && frameType(w.frame) == pqpsk.TypeAck {
+			if w.to == n.virt[0] && frameType(w.frame) == keyx.TypeAck {
 				acks++
 			}
 		}
@@ -260,10 +260,10 @@ func TestRecordedInitChangesNothing(t *testing.T) {
 	}
 	n.pump()
 
-	// Nearly two minutes on, the recorded Init's time still passes for
-	// recent, and lo's own exchange is in flight: its rotation's Init has no
-	// answer yet. A copy of the peer's last Init then drew lo's Init to
-	// wherever the copy came from. It is no copy any more.
+	// A rotation on, the recorded Init's time still passes for recent
+	// (within maxInitSkew), and lo's own exchange is in flight: its
+	// rotation's Init has no answer yet. A copy of the peer's last Init then
+	// drew lo's Init to wherever the copy came from. It is no copy any more.
 	taken := n.lo.now()
 	n.relay = func(int, byte) bool { return false }
 	pending := func() bool {
@@ -328,7 +328,7 @@ func TestRecordedInitChangesNothing(t *testing.T) {
 // at the channel and closed it in two steps, and two of them panicked.
 func TestCloseFromTwoGoroutines(t *testing.T) {
 	k, _ := wireguard.GeneratePrivateKey(nil)
-	st, _ := pqpsk.GenerateStatic(k.Public())
+	st, _ := keyx.GenerateStatic(k.Public())
 	for round := range 2000 {
 		m, err := newManager(st, netip.MustParseAddrPort("127.0.0.1:0"), func(wireguard.PublicKey, wireguard.PresharedKey, bool) {}, nil, time.Now)
 		if err != nil {
@@ -398,7 +398,7 @@ func TestOnFatalSetAfterTheFailure(t *testing.T) {
 func TestClockWarningIsNotDrawnByAReplay(t *testing.T) {
 	var out logSink
 	kr, _ := wireguard.GeneratePrivateKey(nil)
-	sr, _ := pqpsk.GenerateStatic(kr.Public())
+	sr, _ := keyx.GenerateStatic(kr.Public())
 	base := time.Now()
 	var mu sync.Mutex
 	offset := time.Duration(0)
@@ -453,14 +453,14 @@ func TestClockWarningIsNotDrawnByAReplay(t *testing.T) {
 func TestOwnExchangeWaitsForTheOneBeingAnswered(t *testing.T) {
 	c := newCrossing(t)
 	c.hi.SetPeers([]Peer{c.peerLo})
-	waitFor(t, func() bool { return c.qHi.n() == 3 })
+	waitFor(t, func() bool { return c.qHi.n() == initFrags })
 	c.qHi.drain()             // hi's own Init is lost,
 	c.advance(pendingTTL + 1) // given up, and its retry due
 	c.hi.tick()
 	c.qHi.drain()
 	c.advance(RetryEvery + time.Second) // and the next one due too
 	c.lo.SetPeers([]Peer{c.peerHi})
-	waitFor(t, func() bool { return c.qLo.n() == 3 })
+	waitFor(t, func() bool { return c.qLo.n() == initFrags })
 	resp := c.toHi(c.qLo.drain()) // lo's Init arrives at hi
 	time.Sleep(100 * time.Millisecond)
 	resp = append(resp, c.qHi.drain()...)
@@ -469,7 +469,7 @@ func TestOwnExchangeWaitsForTheOneBeingAnswered(t *testing.T) {
 			t.Fatal("an Init of its own went out while the node was answering the peer's")
 		}
 	}
-	if len(resp) != 3 || frameType(resp[0]) != pqpsk.TypeResp2 {
+	if len(resp) != respFrags || frameType(resp[0]) != keyx.TypeResp {
 		t.Fatalf("%d frames in answer to an Init, want the response", len(resp))
 	}
 	ack := c.toHi(c.toLo(resp))
@@ -479,14 +479,14 @@ func TestOwnExchangeWaitsForTheOneBeingAnswered(t *testing.T) {
 	// one before it still waiting for an InitConf, and ours goes.
 	d := newCrossing(t)
 	d.hi.SetPeers([]Peer{d.peerLo})
-	waitFor(t, func() bool { return d.qHi.n() == 3 })
+	waitFor(t, func() bool { return d.qHi.n() == initFrags })
 	d.qHi.drain()
 	d.lo.SetPeers([]Peer{d.peerHi})
-	waitFor(t, func() bool { return d.qLo.n() == 3 })
+	waitFor(t, func() bool { return d.qLo.n() == initFrags })
 	d.toHi(d.qLo.drain()) // answered; the InitConf never comes
 	d.advance(RetryEvery)
 	d.lo.tick() // lo tries again
-	waitFor(t, func() bool { return d.qLo.n() == 3 })
+	waitFor(t, func() bool { return d.qLo.n() == initFrags })
 	sent := d.toHi(d.qLo.drain())
 	waitFor(t, func() bool {
 		sent = append(sent, d.qHi.drain()...)

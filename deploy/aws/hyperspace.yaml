@@ -609,6 +609,11 @@ Resources:
 
   PublicAddress:
     Type: AWS::EC2::EIPAssociation
+    # The address is allocated outside every stack (EipAllocationId), so no stack operation
+    # can release it. Retain keeps deleting or replacing this stack from disassociating it
+    # too, e.g. after another instance has taken the address over.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Metadata:
       com.aws.cloudformation.Context:
         why: control_host's A record points at this pre-allocated address; rebuilds re-associate it.

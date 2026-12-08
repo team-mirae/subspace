@@ -89,6 +89,15 @@ func Load(dir string) (*State, error) {
 		return nil, err
 	}
 	s.path = p
+	if len(s.KEMKey) == 0 {
+		// State from before the keyx exchange (the old network): nothing in
+		// it is valid for the new one. Start over with fresh keys; the node
+		// enrolls again with `subspace up`.
+		if err := s.Reset(); err != nil {
+			return nil, err
+		}
+		s.Server = ""
+	}
 	return &s, nil
 }
 

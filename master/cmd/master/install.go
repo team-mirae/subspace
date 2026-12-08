@@ -215,7 +215,7 @@ func cmdInstall(args []string) error {
 Next:
   master init -chown master -data /var/lib/master -env /etc/master/.env -admin <you> -mesh-cidr <cidr>
   systemctl enable --now master master-backup.timer
-See docs/deploy-aws.md for the full runbook (KEK escrow, backups to S3, DNS).
+See docs/deploy-next.md (scripts/deploy-next.sh does these steps on AWS).
 `)
 	return nil
 }

@@ -528,13 +528,17 @@ func TestSyncSkipsUnchangedMaps(t *testing.T) {
 func TestSyncMapPacing(t *testing.T) {
 	w := setup(t)
 	mac := w.enroll("mac", "core")
+	// The clock stands still while the burst is spent: signing 30 maps
+	// (ECDSA P-521 + ML-DSA-87) can take seconds under the race detector,
+	// which would refill the bucket on a real clock.
+	base := time.Now()
+	w.c.Now = func() time.Time { return base }
 	for i := range 30 {
 		if _, code := w.sync(mac, 0); code != http.StatusOK {
 			t.Fatalf("sync %d: %d", i, code)
 		}
 	}
 	// 2.8 s on, the next token (one per 3 s) is 200 ms away.
-	base := time.Now()
 	w.c.Now = func() time.Time { return base.Add(2800 * time.Millisecond) }
 	start := time.Now()
 	m, code := w.sync(mac, 0)

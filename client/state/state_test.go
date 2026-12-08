@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -169,5 +170,25 @@ func TestKEMKeysAndOlderFiles(t *testing.T) {
 	}
 	if got.KEMKeys != nil || got.Enrolled || got.Server != "https://hyperspace.example" {
 		t.Fatalf("after Reset: %+v", got)
+	}
+}
+
+// A state file from the old network (ML-KEM-768 seed, no keyx key) loads as
+// a fresh, unenrolled state, so moving a device over is `subspace up`.
+func TestOldNetworkStateStartsOver(t *testing.T) {
+	dir := t.TempDir()
+	old := `{"server":"https://old.example","wg_private":"` + strings.Repeat("A", 43) + `=","mlkem_seed":"AAAA","node_id":"n1","fqdn":"n1.core.example"}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.NodeID != "" || s.FQDN != "" || s.Server != "" || len(s.KEMKey) == 0 {
+		t.Fatalf("old state kept: node %q fqdn %q server %q, kem key %d bytes", s.NodeID, s.FQDN, s.Server, len(s.KEMKey))
+	}
+	if _, err := s.Static(); err != nil {
+		t.Fatalf("fresh keyx key: %v", err)
 	}
 }

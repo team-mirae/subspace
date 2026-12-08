@@ -31,6 +31,12 @@ const (
 	// checks (respSources, the same rates as trial MACs).
 	respOtherBurst = 4
 	respOtherRate  = 1
+	// Across all peers, for responses from listed addresses (whose source
+	// can be spoofed): at about 1 ms a check, this caps the work forged
+	// responses can cost at a fifth of a core, whatever the number of
+	// peers. Honest traffic needs about one check per peer per Rotate.
+	respAllBurst = 400
+	respAllRate  = 200
 )
 
 // mayCheckResp reports whether a response to st's pending exchange, from
@@ -38,7 +44,7 @@ const (
 // held.
 func (m *Manager) mayCheckResp(st *peerState, from netip.AddrPort, relayed bool, now time.Time) bool {
 	if relayed || st.listed(from) || m.relayed(st, from) {
-		if st.respListed.take(now, respListedRate, respListedBurst) {
+		if m.takeListed(st, now) {
 			return true
 		}
 	} else if st.respOther.take(now, respOtherRate, respOtherBurst) && m.respSources.allow(sourceOf(from, false), now) {
@@ -238,4 +244,10 @@ func (m *Manager) dispatch(msg []byte, from netip.AddrPort, large bool) {
 	default:
 		m.handle(msg, from, false, large)
 	}
+}
+
+// takeListed takes a check of a response from a listed address from st's
+// budget and the budget across all peers. m.mu is held.
+func (m *Manager) takeListed(st *peerState, now time.Time) bool {
+	return st.respListed.take(now, respListedRate, respListedBurst) && m.respAll.take(now, respAllRate, respAllBurst)
 }

@@ -137,7 +137,9 @@ type Manager struct {
 	// known at, per source and in all (see mayCheckResp). respChecks
 	// counts the checks made (tests).
 	respSources trialBudget
-	respChecks  atomic.Uint64
+	// respAll: checks of responses from listed addresses, all peers together.
+	respAll    bucket
+	respChecks atomic.Uint64
 	// work runs what the socket's reader hands over (see dispatch).
 	work workQueue
 

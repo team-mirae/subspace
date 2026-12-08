@@ -275,3 +275,22 @@ func TestOlderInitAnsweredLateLeavesNewerOnesState(t *testing.T) {
 		t.Fatalf("a copy of the dropped Init B was not taken afresh (ok %v, dup %v)", ok, o.dup)
 	}
 }
+
+// However many peers are being forged at once, the responses checked from
+// their listed addresses stay within one budget across all of them.
+func TestForgedResponsesGlobalCap(t *testing.T) {
+	m := &Manager{}
+	now := time.Unix(1000, 0)
+	checked := 0
+	for p := 0; p < 1000; p++ {
+		st := &peerState{}
+		for i := 0; i < respListedBurst; i++ {
+			if m.takeListed(st, now) {
+				checked++
+			}
+		}
+	}
+	if checked > respAllBurst {
+		t.Fatalf("%d responses checked at once across 1000 peers, cap %d", checked, respAllBurst)
+	}
+}

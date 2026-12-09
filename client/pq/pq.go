@@ -25,6 +25,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"fmt"
+	"github.com/team-mirae/subspace/client/bypass"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -276,6 +277,7 @@ func newManager(static *keyx.Static, listen netip.AddrPort, install Installer, l
 	if err != nil {
 		return nil, err
 	}
+	bypass.Track(conn) // off the tunnel while an exit node carries the rest
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
@@ -308,6 +310,7 @@ func (m *Manager) Port() uint16 { return uint16(m.conn.LocalAddr().(*net.UDPAddr
 func (m *Manager) Close() {
 	m.closeOnce.Do(func() {
 		close(m.closed)
+		bypass.Untrack(m.conn)
 		m.conn.Close()
 	})
 	m.wg.Wait()

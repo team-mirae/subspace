@@ -367,6 +367,59 @@ var commands = map[string]command{
 			return store.Put(tx, db.Nodes, n)
 		})
 	}},
+	"node exit": {usage: "<node> [<user>,...|off]   make the node an exit node for these users' nodes (Linux nodes only); no users: show", run: func(e *env, _ *flag.FlagSet, a []string) error {
+		if len(a) < 1 || len(a) > 2 {
+			return errors.New("usage: node exit <node> [<user>,...|off]")
+		}
+		show := func(r store.Reader, n model.Node) {
+			var names []string
+			for _, id := range n.ExitUsers {
+				if u, ok := store.Get(r, db.Users, id); ok {
+					names = append(names, u.Username)
+				}
+			}
+			if len(names) == 0 {
+				e.printf("%s is not an exit node\n", n.Name)
+				return
+			}
+			e.printf("%s is an exit node for the nodes of: %s (they turn it on with subspace exit %s)\n", n.Name, strings.Join(names, ", "), n.Name)
+		}
+		if len(a) == 1 {
+			return e.c.Store.View(func(v *store.View) error {
+				n, err := nodeByName(v, a[0])
+				if err == nil {
+					show(v, n)
+				}
+				return err
+			})
+		}
+		return e.update("node.exit", func(tx *store.Tx) error {
+			n, err := nodeByName(tx, a[0])
+			if err != nil {
+				return err
+			}
+			n.ExitUsers = nil
+			if a[1] != "off" {
+				if n.OS != "" && n.OS != "linux" {
+					return fmt.Errorf("%s runs %s: only a Linux node can be an exit node", n.Name, n.OS)
+				}
+				for _, name := range strings.Split(a[1], ",") {
+					u, err := userByName(tx, name)
+					if err != nil {
+						return err
+					}
+					if u.Role() == model.RoleService {
+						return fmt.Errorf("%s is a service account: its nodes don't browse the internet", u.Username)
+					}
+					if !slices.Contains(n.ExitUsers, u.ID) {
+						n.ExitUsers = append(n.ExitUsers, u.ID)
+					}
+				}
+			}
+			show(tx, n)
+			return store.Put(tx, db.Nodes, n)
+		})
+	}},
 	"node transfer": {usage: "<node> <username>", run: func(e *env, _ *flag.FlagSet, a []string) error {
 		if err := need(a, 2, "node transfer <node> <username>"); err != nil {
 			return err

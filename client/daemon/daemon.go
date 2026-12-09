@@ -18,6 +18,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"github.com/team-mirae/subspace/client/bypass"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -84,7 +85,9 @@ const (
 // Daemon is the running node agent.
 type Daemon struct {
 	cfg Config
-	log *slog.Logger
+	// exitChoice is st.ExitNode, readable without d.mu (applyLocked).
+	exitChoice atomic.Pointer[string]
+	log        *slog.Logger
 	// peerUID reads a socket caller's uid (tests replace it).
 	peerUID func(net.Conn) (int, error)
 	// openSession brings the tunnel up (newSession; tests replace it).
@@ -182,7 +185,9 @@ func New(cfg Config) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Daemon{cfg: cfg, log: cfg.Log, st: st}, nil
+	d := &Daemon{cfg: cfg, log: cfg.Log, st: st}
+	d.exitChoice.Store(&st.ExitNode)
+	return d, nil
 }
 
 // Run serves the CLI socket and, if the node is enrolled and was up,
@@ -261,6 +266,8 @@ func listenSocket(path, group string) (net.Listener, error) {
 
 type session struct {
 	d *Daemon
+	// exit is what this session does about exit nodes (s.mu; exit.go).
+	exit exitState
 	// ctx ends with the session (cancel): its loops and its calls to the
 	// coordinator end with it.
 	ctx    context.Context
@@ -519,6 +526,7 @@ func (s *session) close() {
 	s.mu.Lock()
 	stub := s.dns
 	s.mu.Unlock()
+	s.closeExit()
 	if s.rel != nil {
 		s.rel.Close()
 	}
@@ -1434,8 +1442,15 @@ type Status struct {
 	// machine's other networks, where no mesh policy applies (empty: it is
 	// reachable through the tunnel only). On Linux the managed sshd is not
 	// started while this is set.
-	GuardError string    `json:"guard_error,omitempty"`
-	SSHServer  sshd.Info `json:"ssh_server"`
+	GuardError string `json:"guard_error,omitempty"`
+	// Exit: the exit node chosen (subspace exit), whether internet traffic
+	// goes through it now, and if not, why. ExitClients: this node is an
+	// exit node for that many nodes.
+	Exit        string    `json:"exit,omitempty"`
+	ExitActive  bool      `json:"exit_active,omitempty"`
+	ExitError   string    `json:"exit_error,omitempty"`
+	ExitClients int       `json:"exit_clients,omitempty"`
+	SSHServer   sshd.Info `json:"ssh_server"`
 	// PublicAddr is the address the coordinator sees this node's syncs come
 	// from (the map's self.public_addr): the coordinator's claim, shown and
 	// nothing else. Empty until a map says one.
@@ -1483,7 +1498,7 @@ func (d *Daemon) Status() Status {
 
 func (d *Daemon) statusLocked() Status {
 	st := Status{Version: core.Version, Enrolled: d.st.Enrolled, Up: d.st.Up, Server: d.st.Server, FQDN: d.st.FQDN,
-		Enroll: d.enroll, Error: d.lastErr}
+		Enroll: d.enroll, Error: d.lastErr, Exit: d.st.ExitNode}
 	if d.st.Enrolled {
 		st.Fingerprint = api.CoordinatorFingerprint(d.st.RootCA, d.st.CoordinatorKey)
 	}
@@ -1538,6 +1553,7 @@ func (d *Daemon) statusLocked() Status {
 		}
 	}
 	st.peersLocked(s, stats, now)
+	s.exitStatusLocked(&st)
 	if s.sshRefused != "" && st.SSHServer.Port == 0 {
 		// On, and not started: say why (reconcileSSH).
 		st.SSHServer.State, st.SSHServer.Error = "error", "not started: "+s.sshRefused+" (sudo subspace ssh server unguarded runs it anyway)"
@@ -1761,7 +1777,9 @@ func (s *session) observed() []api.ObservedEndpoint {
 // defaultSource returns the source address the OS picks for the default
 // route (a UDP "connect" sends nothing).
 func defaultSource() netip.Addr {
-	c, err := net.Dial("udp4", "192.0.2.1:9")
+	// Pinned like the daemon's sockets, so an exit node's routes don't
+	// make the tunnel's own address the answer.
+	c, err := (&net.Dialer{Control: bypass.Control}).Dial("udp4", "192.0.2.1:9")
 	if err != nil {
 		return netip.Addr{}
 	}

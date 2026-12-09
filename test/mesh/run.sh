@@ -17,7 +17,7 @@ net=subspace-mesh-$rid
 arch=$(docker info --format '{{.Architecture}}'); case $arch in aarch64|arm64) goarch=arm64;; *) goarch=amd64;; esac
 log() { printf '\n== %s\n' "$*"; }
 fail() { echo "FAIL: $*"; echo "--- master log"; docker logs hs$rid 2>&1 | tail -30; for n in n1 n2 n3; do echo "--- $n daemon"; docker exec ss$rid-$n tail -20 /tmp/daemon.log 2>/dev/null; done; exit 1; }
-cleanup() { docker rm -f hs$rid ss$rid-n1 ss$rid-n2 ss$rid-n3 ss$rid-n4 ss$rid-n5 ss$rid-n6 ss$rid-n7 ss$rid-n8 >/dev/null 2>&1 || true; docker network rm $net >/dev/null 2>&1 || true; rm -rf "$work"; }
+cleanup() { docker rm -f www$rid lan$rid hs$rid ss$rid-n1 ss$rid-n2 ss$rid-n3 ss$rid-n4 ss$rid-n5 ss$rid-n6 ss$rid-n7 ss$rid-n8 >/dev/null 2>&1 || true; docker network rm $net inet$rid lan$rid >/dev/null 2>&1 || true; rm -rf "$work"; }
 trap cleanup EXIT
 
 log "build (linux/$goarch)"
@@ -277,7 +277,7 @@ hs audit -n 4
 log "zeropoint: publish web on n2 through a gate node"
 hs tranche add gate -level 3 -gate >/dev/null
 hs user tranches admin +gate >/dev/null
-enroll n4 gate
+enroll n4 gate -userspace
 ip4=$(ip n4)
 hs route add web -to n2:8443 -https -access public -paths /allowed -methods GET >/dev/null
 hs route list | sed 's/^/  /'
@@ -312,6 +312,43 @@ hs route disable web >/dev/null
 for _ in $(seq 20); do [ "$(zcurl /allowed)" != 200 ] && break; sleep 0.5; done
 [ "$(zcurl /allowed)" = 200 ] && fail "disabled route still served"
 echo "ok  disabled route stops serving ($(zcurl /allowed))"
+
+log "exit node: n3 sends its internet traffic through n4"
+# "The internet": a network with a public-looking range (TEST-NET-2) that
+# only n4 is on.
+docker network create --subnet 198.51.100.0/24 inet$rid >/dev/null
+docker run -d --name www$rid --network inet$rid --ip 198.51.100.80 subspace-mesh sh -c 'while :; do echo www | nc -l -p 80 -q 1; done' >/dev/null
+docker network connect inet$rid ss$rid-n4
+ping_ok n3 198.51.100.80 && fail "n3 reaches the outside network without an exit"
+echo "ok  without an exit, n3 can't reach 198.51.100.80"
+out=$(docker exec ss$rid-n3 /w/subspace exit -socket /tmp/ss.sock n4 2>&1)
+echo "$out" | grep -q 'not in use' || fail "exit before the master allows it: $out"
+echo "ok  exit not in use before the master allows it: $out"
+hs node exit n4 admin | sed 's/^/  /'
+for _ in $(seq 40); do docker exec ss$rid-n3 /w/subspace status -socket /tmp/ss.sock | grep -q 'through exit node n4' && break; sleep 0.25; done
+docker exec ss$rid-n3 /w/subspace status -socket /tmp/ss.sock | grep -q 'through exit node n4' || fail "exit not in use: $(docker exec ss$rid-n3 /w/subspace status -socket /tmp/ss.sock)"
+wait_ping n3 198.51.100.80 || fail "n3 can't reach the outside through n4: $(docker exec ss$rid-n3 ip route) / $(docker exec ss$rid-n4 tail -5 /tmp/daemon.log)"
+echo "ok  n3 -> n4 (exit) -> 198.51.100.80: ping"
+got=$(docker exec ss$rid-n3 sh -c 'nc -w 3 198.51.100.80 80 </dev/null')
+[ "$got" = www ] || fail "tcp through the exit: '$got'"
+echo "ok  tcp through the exit"
+docker exec ss$rid-n4 /w/subspace status -socket /tmp/ss.sock | grep -q 'exit node for' || fail "n4 doesn't report being an exit"
+wait_ping n1 $ip3 || fail "the mesh broke while n3 uses an exit (n1 -> n3)"
+echo "ok  the mesh still works with the exit on (n1 -> n3)"
+# A private network only n4 is on: n3's packets to it go into the tunnel
+# (no closer route) and the exit must not forward them.
+docker network create --subnet 192.168.77.0/24 lan$rid >/dev/null
+docker run -d --name lan$rid --network lan$rid --ip 192.168.77.80 subspace-mesh sh -c 'while :; do echo lan | nc -l -p 80 -q 1; done' >/dev/null
+docker network connect lan$rid ss$rid-n4
+[ "$(docker exec ss$rid-n4 sh -c 'nc -w 3 192.168.77.80 80 </dev/null')" = lan ] || fail "positive control: n4 can't reach its private network"
+got=$(docker exec ss$rid-n3 sh -c 'nc -w 3 192.168.77.80 80 </dev/null' 2>/dev/null || true)
+[ -z "$got" ] || fail "n3 reached a private address through the exit: $got"
+echo "ok  the exit doesn't forward to private addresses (192.168.77.80, which n4 itself reaches)"
+docker exec ss$rid-n3 /w/subspace exit -socket /tmp/ss.sock off >/dev/null
+ping_ok n3 198.51.100.80 && fail "exit off: n3 still reaches the outside"
+wait_ping n1 $ip3 || fail "n3 unreachable after the exit was turned off"
+echo "ok  exit off: back to direct, mesh fine"
+hs node exit n4 off >/dev/null
 
 log "a coordinator restart doesn't stall the maps"
 docker exec hs$rid sh -c 'pkill -f "[h]yperspace serve"; for i in $(seq 50); do pgrep -f "[h]yperspace serve" >/dev/null || exit 0; sleep 0.1; done; pkill -9 -f "[h]yperspace serve"; sleep 0.5; ! pgrep -f "[h]yperspace serve" >/dev/null' || fail "coordinator didn't stop"

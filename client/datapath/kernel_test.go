@@ -105,6 +105,26 @@ func (f *fakeNL) AddAddress(_ string, p netip.Prefix) error {
 	return nil
 }
 
+func (f *fakeNL) DeleteRoute(_ string, r netlink.Route) error {
+	if err := f.call("DeleteRoute"); err != nil {
+		return err
+	}
+	f.routes = slices.DeleteFunc(f.routes, func(p netip.Prefix) bool { return p == r.Dst })
+	return nil
+}
+
+func (f *fakeNL) ApplyExitTable(name, ifname string) error {
+	if err := f.call("ApplyExitTable"); err != nil {
+		return err
+	}
+	if f.tables == nil {
+		f.tables = map[string]netlink.TableSpec{}
+	}
+	f.tables[name] = netlink.TableSpec{Interface: ifname}
+	f.gen++
+	return nil
+}
+
 func (f *fakeNL) AddRoute(_ string, r netlink.Route) error {
 	if err := f.call("AddRoute"); err != nil {
 		return err

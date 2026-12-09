@@ -43,6 +43,7 @@ func usage() {
   ssh server on|off|unguarded|status             the built-in mesh sshd (on by default; changes need root)
   ssh setup-host [--mesh-only]                   (root) use the system sshd instead (edits its config)
   evict-ssh [-n]                                 (root) end every ssh session that came in over the mesh (-n: list only)
+  exit [NODE|off]                                send internet traffic through exit node NODE (off: directly); no argument: show
   ping [ping options] node                       show the path to a peer and ping its mesh address
   update [--check] [--force]                     (root) install the coordinator's signed release and reconnect (ends the mesh ssh session it runs in)
   daemon                                         run the daemon in the foreground
@@ -91,6 +92,8 @@ func main() {
 		err = cmdEvictSSH(args)
 	case "ping":
 		err = cmdPing(args)
+	case "exit":
+		err = cmdExit(args)
 	case "update":
 		err = cmdUpdate(args)
 	case "install":
@@ -280,6 +283,49 @@ func cmdUp(args []string) error {
 	return nil
 }
 
+// exitLine is the status line about exit nodes ("" for none to show), and
+// whether it reports a problem.
+func exitLine(st daemon.Status) (string, bool) {
+	var parts []string
+	bad := false
+	switch {
+	case st.Exit != "" && st.ExitActive:
+		parts = append(parts, "internet traffic through exit node "+st.Exit+" (IPv4; IPv6 is dropped)")
+	case st.Exit != "":
+		parts = append(parts, "exit node "+st.Exit+" chosen but not in use, traffic goes out directly: "+st.ExitError)
+		bad = true
+	}
+	if st.ExitClients > 0 {
+		parts = append(parts, fmt.Sprintf("exit node for %d nodes", st.ExitClients))
+	}
+	return strings.Join(parts, "; "), bad
+}
+
+// cmdExit chooses the exit node (subspace exit NODE|off) or shows it.
+func cmdExit(args []string) error {
+	fs := flag.NewFlagSet("exit", flag.ExitOnError)
+	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
+	fs.Parse(args)
+	name := ""
+	switch fs.NArg() {
+	case 0:
+	case 1:
+		name = fs.Arg(0)
+	default:
+		return errors.New("usage: subspace exit [NODE|off]")
+	}
+	st, err := call(*socket, daemon.Request{Cmd: "exit", Name: name})
+	if err != nil {
+		return err
+	}
+	if line, _ := exitLine(st); line != "" {
+		fmt.Println(clean(line))
+	} else {
+		fmt.Println("no exit node: internet traffic goes out directly")
+	}
+	return nil
+}
+
 func cmdSimple(cmd string, args []string) error {
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
@@ -368,6 +414,9 @@ func printStatus(st daemon.Status) {
 		}
 		if st.GuardError != "" {
 			fmt.Println("warning:", st.GuardError)
+		}
+		if line, _ := exitLine(st); line != "" {
+			fmt.Println(line)
 		}
 		if st.KeyWarning != "" {
 			fmt.Println("warning:", st.KeyWarning)

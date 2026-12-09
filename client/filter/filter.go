@@ -100,7 +100,13 @@ type Filter struct {
 	mu    sync.Mutex
 	rules []api.InboundRule
 	local []netip.Addr
-	flows map[flowKey]*flow
+	// exitClients may send packets through this node to public addresses
+	// (an exit node; SetExit). mesh are the mesh ranges, never an exit
+	// destination.
+	exitClients []netip.Addr
+	mesh        []netip.Prefix
+	exited      uint64
+	flows       map[flowKey]*flow
 	// peers holds each remote address's flows, least recently used first
 	// (eviction order).
 	peers   map[netip.Addr]*list.List
@@ -140,6 +146,57 @@ func (f *Filter) SetLocal(addrs ...netip.Addr) {
 			f.remove(fl)
 		}
 	}
+}
+
+// SetExit makes this node an exit for clients (none: it is not one):
+// packets from them to a public address (ExitDestination) pass Inbound
+// to the OS, which forwards and NATs them. mesh are the mesh ranges.
+func (f *Filter) SetExit(clients []netip.Addr, mesh []netip.Prefix) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exitClients, f.mesh = slices.Clone(clients), slices.Clone(mesh)
+}
+
+// Exited counts the packets passed on as an exit node.
+func (f *Filter) Exited() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.exited
+}
+
+// nonPublic are the IPv4 ranges an exit never forwards to: this host's
+// own networks, the cloud's metadata and internal services, and every
+// other range that is not the public internet.
+var nonPublic = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("224.0.0.0/3"),
+}
+
+// ExitDestination reports whether an exit node may forward a packet to
+// dst: a public IPv4 address outside the mesh ranges.
+func ExitDestination(dst netip.Addr, mesh []netip.Prefix) bool {
+	if !dst.Is4() {
+		return false
+	}
+	for _, p := range nonPublic {
+		if p.Contains(dst) {
+			return false
+		}
+	}
+	for _, p := range mesh {
+		if p.Contains(dst) {
+			return false
+		}
+	}
+	return true
 }
 
 // savedFlow is one flow in a Save.
@@ -399,6 +456,13 @@ func (f *Filter) Inbound(pkt []byte) bool {
 	p := parse(pkt)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if p.ok && !slices.Contains(f.local, p.dst.Addr()) && len(f.exitClients) > 0 &&
+		slices.Contains(f.exitClients, p.src.Addr()) && ExitDestination(p.dst.Addr(), f.mesh) {
+		// Through this exit node: the OS forwards and NATs it, and its own
+		// connection tracking admits the replies.
+		f.exited++
+		return true
+	}
 	if !p.ok || !slices.Contains(f.local, p.dst.Addr()) {
 		f.dropped++
 		return false

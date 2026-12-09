@@ -109,6 +109,8 @@ func authorize(req Request, privileged, enrolled, gateOnly bool) error {
 		if privileged || req.Name == "" || req.Name == "status" {
 			return nil
 		}
+	case "exit": // the node's users choose where their traffic goes
+		return nil
 	case "logout", "cert", "sshhost", "reexec":
 		if privileged {
 			return nil
@@ -306,6 +308,12 @@ func (d *Daemon) handleFrom(req Request, uid int) Response {
 			resp.Status = d.Status()
 		default:
 			err = errors.New("ssh server: want on, off, unguarded or status")
+		}
+	case "exit":
+		if req.Name == "" || req.Name == "status" {
+			resp.Status = d.Status()
+		} else {
+			resp.Status, err = d.SetExit(req.Name)
 		}
 	case "sshhost":
 		resp.SSHHost, err = d.SSHHostCert(req.Key)

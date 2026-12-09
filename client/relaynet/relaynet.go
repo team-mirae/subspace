@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/team-mirae/subspace/client/bypass"
 	"io"
 	"log/slog"
 	"net"
@@ -189,6 +190,7 @@ func New(cfg Config) (*Manager, error) {
 		if err != nil {
 			return nil, err
 		}
+		bypass.Track(c)
 		m.own = c
 		m.cfg.SendUDP = func(b []byte, to netip.AddrPort) error {
 			_, err := c.WriteToUDPAddrPort(b, to)
@@ -222,6 +224,7 @@ func (m *Manager) Close() {
 		r.stop()
 	}
 	if m.own != nil {
+		bypass.Untrack(m.own)
 		m.own.Close()
 	}
 }
@@ -510,7 +513,7 @@ func (r *relay) register(ctx context.Context) (*tls.Conn, *bufio.Reader, api.Rel
 	}
 	d := tls.Dialer{
 		// One probe after 45 s of silence instead of Go's every 15 s (W4).
-		NetDialer: &net.Dialer{KeepAliveConfig: relayproto.TCPKeepAlive},
+		NetDialer: &net.Dialer{KeepAliveConfig: relayproto.TCPKeepAlive, Control: bypass.Control},
 		Config: &tls.Config{
 			MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{*cert}, RootCAs: r.m.cfg.Roots,
 			// After the normal chain and name checks: refuse a revoked relay

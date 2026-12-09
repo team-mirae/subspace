@@ -323,6 +323,10 @@ type NetMap struct {
 	// coordinators keep sending while relays or clients from before v0.5.8
 	// remain).
 	RelayTickets map[string]*SignedTickets `json:"relay_tickets,omitempty"`
+	// ExitClients, in an exit node's map (Self.Exit), are the mesh
+	// addresses of the nodes that may send internet traffic through it.
+	// The exit forwards packets from them to public addresses only.
+	ExitClients []netip.Addr `json:"exit_clients,omitempty"`
 }
 
 // Relay is one relay in a node's map.
@@ -480,6 +484,9 @@ type Self struct {
 	// the same public address is behind the same NAT, and is reached on its
 	// LAN address instead (most home routers don't hairpin).
 	PublicAddr netip.Addr `json:"public_addr,omitzero"`
+	// Exit: this node is an exit node (master node exit): it forwards and
+	// NATs internet traffic for the nodes in ExitClients.
+	Exit bool `json:"exit,omitempty"`
 }
 
 // Peer is a node this node exchanges traffic with.
@@ -531,6 +538,10 @@ type Peer struct {
 	// form, whatever it reports; otherwise they follow what the peer itself
 	// reports, so a peer that understates them affects only its own pairs.
 	Caps []string `json:"caps,omitempty"`
+	// Exit: this node may send internet traffic through the peer (an exit
+	// node it is allowed to use). The node does so only when its user
+	// chose that exit (subspace exit NAME).
+	Exit bool `json:"exit,omitempty"`
 }
 
 // Peer capabilities (Peer.Caps): forms a client takes from v0.5.8 on.

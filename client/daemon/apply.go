@@ -329,6 +329,11 @@ func (s *session) applyLocked(m *api.NetMap) {
 		}
 	}
 	var shared []string // peers left out for an address another node holds
+	exitPeer := ""      // the exit node in use (subspace exit), if the map has it
+	want := ""
+	if c := s.d.exitChoice.Load(); c != nil {
+		want = *c
+	}
 	if open {
 		aware := capsAware(m)
 		for i := range m.Peers {
@@ -394,6 +399,15 @@ func (s *session) applyLocked(m *api.NetMap) {
 			if natted && opens(p) {
 				keepalive = natKeepalive
 			}
+			if p.Exit && want != "" && p.Name == want && exitPeer == "" {
+				// The chosen exit: all of IPv4 goes to it (SetExitRoute
+				// routes it), which it forwards to public addresses.
+				allowed = append(allowed, netip.PrefixFrom(netip.IPv4Unspecified(), 0))
+				exitPeer = p.Name
+				if natted {
+					keepalive = natKeepalive
+				}
+			}
 			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), AllowedIPs: allowed, Keepalive: keepalive})
 			// The larger PQ fragments only to a peer known to take them.
 			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, LargeFragments: peerHas(p, aware, api.PeerCapPQLargeFragments),
@@ -450,6 +464,7 @@ func (s *session) applyLocked(m *api.NetMap) {
 	if err := s.dp.SetInbound(m.Inbound); err != nil {
 		fail("configuring the filter", err)
 	}
+	s.applyExitLocked(m, open, want, exitPeer, ranges, fail)
 	s.pq.SetPeers(pqPeers)
 	// A peer that started over can't always start the PQ exchange itself:
 	// toward peers it may only answer, the map gives it no address (finding

@@ -271,6 +271,13 @@ func writeStatus(w io.Writer, st daemon.Status, l look, now time.Time) {
 		if st.GuardError != "" {
 			row("guard", l.paint(roleBad, l.cross()+" "+st.GuardError))
 		}
+		if line, bad := exitLine(st); line != "" {
+			if bad {
+				row("exit", l.paint(roleWarn, line))
+			} else {
+				row("exit", line)
+			}
+		}
 	}
 	if st.Error != "" {
 		fmt.Fprintf(w, "%s %s\n", l.paint(roleBad, l.cross()+" error"), st.Error)

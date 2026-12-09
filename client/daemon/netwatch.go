@@ -155,6 +155,9 @@ func (s *session) kick(why string) {
 	}
 	s.d.log.Info("reconnecting", "why", why)
 	s.kicks.Add(1)
+	// First the exit node's pinning: the daemon's sockets follow the
+	// default route to the network the machine is on now.
+	s.repinExit()
 	// The coordinator: a client with connections of its own, so that a long
 	// poll on a connection that leads nowhere isn't waited out, and a sync
 	// now, which reports this node's addresses as they are.

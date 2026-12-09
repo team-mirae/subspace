@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/team-mirae/subspace/client/bypass"
 	"io"
 	"net"
 	"net/http"
@@ -130,7 +131,7 @@ func newClient(server string, cfg *tls.Config, cert *tls.Certificate) *Client {
 		c := *cert
 		cfg.Certificates = []tls.Certificate{c}
 	}
-	dialer := &net.Dialer{Timeout: 30 * time.Second,
+	dialer := &net.Dialer{Timeout: 30 * time.Second, Control: bypass.Control,
 		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: tcpKeepAlive, Interval: tcpKeepAlive, Count: 3}}
 	tr := &http.Transport{TLSClientConfig: cfg, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second,
 		DialContext: dialer.DialContext, TLSHandshakeTimeout: 15 * time.Second,

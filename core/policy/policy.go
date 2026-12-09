@@ -149,6 +149,27 @@ func (s *Snapshot) Active(n *model.Node) bool {
 	return ok && NodeActive(n, &u, s.Now)
 }
 
+// MayUseExit reports whether client may send internet traffic through
+// exit: exit is an exit node (ExitUsers) for client's owner, both take
+// part in the mesh, and client is an ordinary node of a person: not the
+// exit itself, not a relay, not in a gate tranche, and not restricted
+// (master node restrict narrows what a node may reach; the internet is
+// not among it).
+func (s *Snapshot) MayUseExit(client, exit *model.Node) bool {
+	if len(exit.ExitUsers) == 0 || client.ID == exit.ID || client.RestrictScope != "" {
+		return false
+	}
+	if !slices.Contains(exit.ExitUsers, client.OwnerUserID) || !s.Active(client) || !s.Active(exit) {
+		return false
+	}
+	ct := s.Tranches[client.TrancheID]
+	if ct.Gate || ct.Relay || s.Tranches[exit.TrancheID].Relay {
+		return false
+	}
+	u := s.Users[client.OwnerUserID]
+	return u.Role() != model.RoleService
+}
+
 // NodeActive is Snapshot.Active for a node and its owner, for callers that
 // hold just those two rows.
 func NodeActive(n *model.Node, owner *model.User, now time.Time) bool {

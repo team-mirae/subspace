@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"os"
 	"reflect"
 	"slices"
 	"sync"
@@ -36,6 +37,8 @@ type nlClient interface {
 	SetLinkUp(name string, up bool) error
 	AddAddress(name string, p netip.Prefix) error
 	AddRoute(name string, r netlink.Route) error
+	DeleteRoute(name string, r netlink.Route) error
+	ApplyExitTable(name, ifname string) error
 	AddUnreachableRoute(r netlink.Route) error
 	DeleteUnreachableRoute(r netlink.Route) error
 	ConfigureDevice(name string, cfg netlink.DeviceConfig) error
@@ -206,6 +209,26 @@ func (l *linuxNet) guardErr() error {
 
 func (l *linuxNet) addRoute(ifname string, p netip.Prefix) error {
 	return l.nl.AddRoute(ifname, netlink.Route{Dst: p})
+}
+
+func (l *linuxNet) deleteRoute(ifname string, p netip.Prefix) error {
+	return l.nl.DeleteRoute(ifname, netlink.Route{Dst: p})
+}
+
+// ExitTableName is the nftables table of an exit node (forwarding, NAT).
+const ExitTableName = "subspace_exit"
+
+// setExit turns this host into an exit node for the mesh interface, or
+// back: IPv4 forwarding on, and the exit table (forward, masquerade).
+// Forwarding is left on when it ends: other software may rely on it.
+func (l *linuxNet) setExit(ifname string, on bool) error {
+	if !on {
+		return l.nl.DeleteTable(ExitTableName)
+	}
+	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0o644); err != nil {
+		return fmt.Errorf("turning on IPv4 forwarding: %w", err)
+	}
+	return l.nl.ApplyExitTable(ExitTableName, ifname)
 }
 
 // addBackstop adds an unreachable route to p beneath the interface's own

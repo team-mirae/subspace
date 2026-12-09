@@ -46,6 +46,9 @@ type State struct {
 	// on macOS, IP forwarding on). The operator's choice (`subspace ssh
 	// server unguarded`); off by default, and not kept by a re-enrollment.
 	SSHServerUnguarded bool `json:"ssh_server_unguarded,omitempty"`
+	// ExitNode is the exit node this node sends its internet traffic
+	// through (subspace exit NAME); "" for none.
+	ExitNode string `json:"exit_node,omitempty"`
 
 	WGPrivate   []byte `json:"wg_private"`
 	KEMKey      []byte `json:"kem_key"`      // keyx static key (secret)

@@ -140,7 +140,7 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 		Self: api.Self{
 			NodeID: self.ID, Name: self.Name, FQDN: c.FQDN(self, st), Tranche: st.Name, TrancheLevel: st.Level,
 			Exposed: st.Exposed, Owner: owner.Username, MeshIP4: self.MeshIP4, MeshIP6: self.MeshIP6,
-			Prefix4: st.Subnet4, KeyExpiresAt: self.KeyExpiresAt,
+			Prefix4: st.Subnet4, KeyExpiresAt: self.KeyExpiresAt, Exit: len(self.ExitUsers) > 0,
 		},
 		Peers: []api.Peer{}, Inbound: []api.InboundRule{}, DNS: []api.DNSRecord{}, SearchDomains: []string{},
 		MeshRanges: c.Deploy.MeshCIDR,
@@ -172,7 +172,12 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 		other := snap.Nodes[id]
 		out := snap.Grants(&self, &other)
 		in := snap.Grants(&other, &self)
-		if out.Empty() && in.Empty() {
+		// An exit node and the nodes that may use it are peers whatever
+		// the rules say about connections between them: the exit carries
+		// their internet traffic, and its own address stays as closed to
+		// them as the rules have it.
+		useExit, serveExit := snap.MayUseExit(&self, &other), snap.MayUseExit(&other, &self)
+		if out.Empty() && in.Empty() && !useExit && !serveExit {
 			continue // not visible at all: no keys, no address, no name
 		}
 		out, in = withSSHPort(out, dyn[other.ID].SSHPort), withSSHPort(in, selfSSH)
@@ -198,15 +203,18 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 		ods, live := dyn[other.ID]
 		bare := c.WithholdFromOldClients || (selfToken && live && ods.Instance != "")
 		p := api.Peer{NodeID: other.ID, WGPublicKey: other.WGPublicKey, MLKEMHash: mv.kemHash[other.ID],
-			MeshIP4: other.MeshIP4, MeshIP6: other.MeshIP6, MayOpen: !out.Empty()}
-		if p.MayOpen || !bare {
+			MeshIP4: other.MeshIP4, MeshIP6: other.MeshIP6, MayOpen: !out.Empty(), Exit: useExit}
+		if serveExit {
+			m.ExitClients = append(m.ExitClients, other.MeshIP4)
+		}
+		if p.MayOpen || !bare || useExit {
 			p.Name, p.FQDN, p.Tranche, p.Ports = other.Name, c.FQDN(other, ot), ot.Name, out.Ranges()
 			if live {
 				p.Endpoints, p.PQPort, p.SSHPort = candidates(ods, mv.observed[other.ID]), ods.PQPort, ods.SSHPort
 				p.ClientVersion = ods.Version
 				// The peer can't tell this node that it started over (it
 				// may have no address for it): its token does.
-				if p.MayOpen {
+				if p.MayOpen || useExit {
 					p.Instance = ods.Instance
 				}
 			}

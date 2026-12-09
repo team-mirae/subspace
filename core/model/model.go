@@ -398,11 +398,15 @@ type Node struct {
 	// tranche:<id>): the node opens connections only to nodes one of them
 	// matches. Empty means no extra restriction. Set with `master node
 	// restrict`.
-	RestrictScope string    `json:"restrict_scope,omitempty"`
-	KeyExpiresAt  time.Time `json:"key_expires_at"`
-	LastSeen      time.Time `json:"last_seen,omitzero"`
-	Status        string    `json:"status"`
-	CreatedAt     time.Time `json:"created_at"`
+	RestrictScope string `json:"restrict_scope,omitempty"`
+	// ExitUsers, when not empty, make the node an exit node: the nodes of
+	// these users (ids) may send internet traffic through it. Set with
+	// `master node exit`.
+	ExitUsers    []string  `json:"exit_users,omitempty"`
+	KeyExpiresAt time.Time `json:"key_expires_at"`
+	LastSeen     time.Time `json:"last_seen,omitzero"`
+	Status       string    `json:"status"`
+	CreatedAt    time.Time `json:"created_at"`
 	// EnrollCredentialID is the security key (Credential.ID) that approved
 	// the node's enrollment; it never changes. LastCredentialID and
 	// LastCredentialAt record the most recent key approval for the node
@@ -526,6 +530,11 @@ func (n *Node) Validate() error {
 		kind, id, ok := strings.Cut(ref, ":")
 		if ref != "self" && (!ok || id == "" || !slices.Contains([]string{"user", "group", "node", "tranche"}, kind)) {
 			return fmt.Errorf("restrict_scope entry %q: want self, user:<id>, group:<id>, node:<id> or tranche:<id>", ref)
+		}
+	}
+	for i, u := range n.ExitUsers {
+		if u == "" || slices.Contains(n.ExitUsers[:i], u) {
+			return fmt.Errorf("exit_users: empty or repeated user id %q", u)
 		}
 	}
 	return nil

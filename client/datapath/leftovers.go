@@ -58,11 +58,16 @@ func removeLeftovers(nl leftoverNL, iface string, backstops []netip.Prefix) ([]s
 	switch names, err := nl.Tables(); {
 	case err != nil:
 		errs = append(errs, err)
-	case slices.Contains(names, TableName):
-		if err := nl.DeleteTable(TableName); err != nil {
-			errs = append(errs, err)
-		} else {
-			done = append(done, "nftables table "+TableName)
+	default:
+		for _, t := range []string{TableName, ExitTableName} {
+			if !slices.Contains(names, t) {
+				continue
+			}
+			if err := nl.DeleteTable(t); err != nil {
+				errs = append(errs, err)
+			} else {
+				done = append(done, "nftables table "+t)
+			}
 		}
 	}
 	if len(backstops) > 0 {

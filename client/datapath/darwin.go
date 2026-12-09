@@ -121,6 +121,14 @@ func (*darwinNet) addRoute(ifname string, p netip.Prefix) error {
 	return run("/sbin/route", "-q", "-n", "add", fam, p.String(), "-interface", ifname)
 }
 
+func (*darwinNet) deleteRoute(ifname string, p netip.Prefix) error {
+	fam := "-inet"
+	if p.Addr().Is6() {
+		fam = "-inet6"
+	}
+	return run("/sbin/route", "-q", "-n", "delete", fam, p.String(), "-interface", ifname)
+}
+
 func (*darwinNet) up(ifname string) error {
 	return run("/sbin/ifconfig", ifname, "mtu", strconv.Itoa(wireguard.DefaultMTU), "up")
 }

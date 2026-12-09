@@ -42,11 +42,11 @@ func jsonBody(n int) string {
 // Finding G8: a public route with compress set gzips compressible answers
 // its upstream sent plain, for clients that accept it, and only those.
 func TestCompression(t *testing.T) {
-	const host = "mcp.zeropoint.test"
+	const host = "mcp.midway.test"
 	w := newWorld(t,
 		api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}, Compress: true, Rate: "10000/s"},
-		api.GateRoute{Host: "plain.zeropoint.test", Access: "public", Paths: []string{"/"}},
-		api.GateRoute{Host: "cal.zeropoint.test", Access: "user", Paths: []string{"/"}, Compress: true})
+		api.GateRoute{Host: "plain.midway.test", Access: "public", Paths: []string{"/"}},
+		api.GateRoute{Host: "cal.midway.test", Access: "user", Paths: []string{"/"}, Compress: true})
 	body := jsonBody(5000)
 	answer := http.Header{"Content-Type": {"application/json"}}
 	status := 200
@@ -165,10 +165,10 @@ func TestCompression(t *testing.T) {
 
 	// Never without the route asking, and never where a session counts.
 	answer = http.Header{"Content-Type": {"application/json"}}
-	if rec := get("plain.zeropoint.test", "GET", gz); rec.Result().Header.Get("Content-Encoding") != "" || rec.Result().Header.Get("Vary") != "" || rec.Body.String() != body {
+	if rec := get("plain.midway.test", "GET", gz); rec.Result().Header.Get("Content-Encoding") != "" || rec.Result().Header.Get("Vary") != "" || rec.Body.String() != body {
 		t.Errorf("a route without compress: %v", rec.Result().Header)
 	}
-	rec = get("cal.zeropoint.test", "GET", gz, w.sessionFor("cal.zeropoint.test", "alice"))
+	rec = get("cal.midway.test", "GET", gz, w.sessionFor("cal.midway.test", "alice"))
 	if rec.Code != 200 || rec.Result().Header.Get("Content-Encoding") != "" || rec.Body.String() != body {
 		t.Errorf("a user route was compressed: %d %v", rec.Code, rec.Result().Header)
 	}
@@ -177,7 +177,7 @@ func TestCompression(t *testing.T) {
 // A large body survives, and one of unknown length keeps streaming: every
 // piece the upstream sends is readable by the client before the next.
 func TestCompressionStreams(t *testing.T) {
-	const host = "mcp.zeropoint.test"
+	const host = "mcp.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}, Compress: true})
 	big := jsonBody(3 << 20)
 	next := make(chan struct{})

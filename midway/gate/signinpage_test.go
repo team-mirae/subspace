@@ -18,7 +18,7 @@ import (
 // The route's own navigations, typed addresses and bookmarks (same-origin,
 // none) and browsers without Sec-Fetch-Site are sent on as before.
 func TestCrossRouteSignInNeedsAClick(t *testing.T) {
-	const host = "admin.zeropoint.test"
+	const host = "admin.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "user", Paths: []string{"/"}, Rate: "1000/s"})
 	stateSet := func(r http.Header) bool {
 		for _, c := range r.Values("Set-Cookie") {

@@ -44,12 +44,12 @@ func (w *world) refresh(t *testing.T) {
 // and is reported once; it is never replaced by a default or by no limit.
 func TestRouteRulesMustParse(t *testing.T) {
 	bad := []api.GateRoute{
-		{Host: "a.zeropoint.test", Rate: "5/min"}, {Host: "b.zeropoint.test", Rate: "100/d"},
-		{Host: "c.zeropoint.test", Rate: "NaN/s"}, {Host: "d.zeropoint.test", Rate: "Inf/s"},
-		{Host: "e.zeropoint.test", Jail: "5/1d"}, {Host: "f.zeropoint.test", Jail: "5/0s"},
-		{Host: "g.zeropoint.test", Jail: "5/-1m"}, {Host: "h.zeropoint.test", Rate: "0/s"},
+		{Host: "a.midway.test", Rate: "5/min"}, {Host: "b.midway.test", Rate: "100/d"},
+		{Host: "c.midway.test", Rate: "NaN/s"}, {Host: "d.midway.test", Rate: "Inf/s"},
+		{Host: "e.midway.test", Jail: "5/1d"}, {Host: "f.midway.test", Jail: "5/0s"},
+		{Host: "g.midway.test", Jail: "5/-1m"}, {Host: "h.midway.test", Rate: "0/s"},
 	}
-	routes := []api.GateRoute{{Host: "ok.zeropoint.test", Rate: "5/m", Jail: "3/1h"}}
+	routes := []api.GateRoute{{Host: "ok.midway.test", Rate: "5/m", Jail: "3/1h"}}
 	routes = append(routes, bad...)
 	for i := range routes {
 		routes[i].Access, routes[i].Paths = "public", []string{"/"}
@@ -59,10 +59,10 @@ func TestRouteRulesMustParse(t *testing.T) {
 	for range 3 {
 		w.refresh(t)
 	}
-	if rec := w.do("GET", "ok.zeropoint.test", "/", nil, ""); rec.Code != 200 {
+	if rec := w.do("GET", "ok.midway.test", "/", nil, ""); rec.Code != 200 {
 		t.Fatalf("good route: %d %s", rec.Code, rec.Body)
 	}
-	if why := Unserved(routes[0], "zeropoint.test"); why != "" {
+	if why := Unserved(routes[0], "midway.test"); why != "" {
 		t.Errorf("Unserved says of a route that is served: %s", why)
 	}
 	for _, r := range bad {
@@ -76,9 +76,9 @@ func TestRouteRulesMustParse(t *testing.T) {
 		if n := strings.Count(log.String(), "route="+r.Host+" "); n != 1 {
 			t.Errorf("%s reported %d times in three refreshes:\n%s", r.Host, n, log)
 		}
-		// What `zeropoint routes` would have said beforehand is what the
+		// What `midway routes` would have said beforehand is what the
 		// gate then reports.
-		why := Unserved(r, "zeropoint.test")
+		why := Unserved(r, "midway.test")
 		if why == "" || !strings.Contains(log.String(), "why="+strconv.Quote(why)) {
 			t.Errorf("%s: Unserved says %q, the gate's report differs:\n%s", r.Host, why, log)
 		}
@@ -86,12 +86,12 @@ func TestRouteRulesMustParse(t *testing.T) {
 	// Once fixed, the route is served; broken again, it is reported again.
 	w.cfg.Routes[1].Rate = "5/m"
 	w.refresh(t)
-	if rec := w.do("GET", "a.zeropoint.test", "/", nil, ""); rec.Code != 200 {
+	if rec := w.do("GET", "a.midway.test", "/", nil, ""); rec.Code != 200 {
 		t.Fatalf("fixed route: %d", rec.Code)
 	}
 	w.cfg.Routes[1].Rate = "5/min"
 	w.refresh(t)
-	if n := strings.Count(log.String(), "route=a.zeropoint.test "); n != 2 {
+	if n := strings.Count(log.String(), "route=a.midway.test "); n != 2 {
 		t.Errorf("re-broken route reported %d times", n)
 	}
 
@@ -116,9 +116,9 @@ func TestRouteRulesMustParse(t *testing.T) {
 // Finding #91: a route whose name isn't directly under the gate domain is
 // not a route of this gate: no listener entry, so no certificate either.
 func TestRouteHostUnderGateDomain(t *testing.T) {
-	foreign := []string{"evil.example", "zeropoint.test", "a.b.zeropoint.test", "App.zeropoint.test", "zeropoint.test.evil.example",
-		"xzeropoint.test", ".zeropoint.test", "-a.zeropoint.test", "a_b.zeropoint.test", "a.zeropoint.test.", ""}
-	routes := []api.GateRoute{{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}}}
+	foreign := []string{"evil.example", "midway.test", "a.b.midway.test", "App.midway.test", "midway.test.evil.example",
+		"xmidway.test", ".midway.test", "-a.midway.test", "a_b.midway.test", "a.midway.test.", ""}
+	routes := []api.GateRoute{{Host: "app.midway.test", Access: "public", Paths: []string{"/"}}}
 	for _, h := range foreign {
 		routes = append(routes, api.GateRoute{ID: "id-" + h, Host: h, Access: "public", Paths: []string{"/"}})
 	}
@@ -126,31 +126,31 @@ func TestRouteHostUnderGateDomain(t *testing.T) {
 	log := w.log
 	w.refresh(t)
 	w.refresh(t)
-	if got := w.g.Hosts(); len(got) != 1 || got[0] != "app.zeropoint.test" {
+	if got := w.g.Hosts(); len(got) != 1 || got[0] != "app.midway.test" {
 		t.Fatalf("hosts that would get a certificate: %q", got)
 	}
 	if n := strings.Count(log.String(), "route not served"); n != len(foreign) {
 		t.Errorf("%d reports for %d foreign routes:\n%s", n, len(foreign), log)
 	}
-	if why := Unserved(routes[0], "zeropoint.test"); why != "" {
+	if why := Unserved(routes[0], "midway.test"); why != "" {
 		t.Errorf("Unserved says of a route that is served: %s", why)
 	}
 	for _, r := range routes[1:] {
-		if Unserved(r, "zeropoint.test") == "" {
+		if Unserved(r, "midway.test") == "" {
 			t.Errorf("Unserved has nothing to say about %q, which the gate doesn't serve", r.Host)
 		}
 	}
-	if Unserved(routes[0], "zeropoint.test/x") == "" {
+	if Unserved(routes[0], "midway.test/x") == "" {
 		t.Error("Unserved accepts a gate domain that isn't a domain")
 	}
 	if rec := w.do("GET", "evil.example", "/", nil, ""); rec.Code != 404 {
 		t.Errorf("foreign host served: %d", rec.Code)
 	}
-	if rec := w.do("GET", "zeropoint.test", "/", nil, ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), "zeropoint") {
+	if rec := w.do("GET", "midway.test", "/", nil, ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), "midway") {
 		t.Errorf("the apex is the landing page, never a route: %d %s", rec.Code, rec.Body)
 	}
 	// A gate domain that isn't a domain serves nothing.
-	w.cfg.GateDomain = "zeropoint.test/x"
+	w.cfg.GateDomain = "midway.test/x"
 	w.refresh(t)
 	if got := w.g.Hosts(); len(got) != 0 {
 		t.Fatalf("routes under a bad gate domain: %q", got)

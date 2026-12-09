@@ -106,9 +106,9 @@ func (u *upgraded) closes(d time.Duration) bool {
 // Finding #91: an upgraded connection ends when the route it was admitted
 // on is removed or changes what it admits, and not otherwise.
 func TestUpgradedConnectionEndsWithRoute(t *testing.T) {
-	const host = "ws.zeropoint.test"
+	const host = "ws.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}},
-		api.GateRoute{Host: "other.zeropoint.test", Access: "public", Paths: []string{"/"}})
+		api.GateRoute{Host: "other.midway.test", Access: "public", Paths: []string{"/"}})
 	opened, ended := w.echoUpgrades()
 	srv, _ := w.serve(t, false)
 	original := w.cfg.Routes[0]
@@ -164,7 +164,7 @@ func TestUpgradedConnectionEndsWithRoute(t *testing.T) {
 // An ordinary request is not cut short when its route goes away: it was
 // allowed when it started.
 func TestPlainRequestOutlivesRoute(t *testing.T) {
-	const host = "app.zeropoint.test"
+	const host = "app.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
 	done := make(chan int)
 	go func() { done <- w.do("GET", host, "/hold", nil, "").Code }()
@@ -183,9 +183,9 @@ func TestPlainRequestOutlivesRoute(t *testing.T) {
 // Finding #91: an upgraded connection on a user route ends with the session
 // that opened it, not whenever the page lets go of it.
 func TestUpgradedConnectionEndsWithSession(t *testing.T) {
-	const host = "cal.zeropoint.test"
+	const host = "cal.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "user", Paths: []string{"/"}},
-		api.GateRoute{Host: "pub.zeropoint.test", Access: "public", Paths: []string{"/"}})
+		api.GateRoute{Host: "pub.midway.test", Access: "public", Paths: []string{"/"}})
 	w.g.now = time.Now
 	w.cfg.LeaseExpires = time.Now().Add(time.Hour)
 	w.refresh(t)
@@ -197,7 +197,7 @@ func TestUpgradedConnectionEndsWithSession(t *testing.T) {
 	sess := &http.Cookie{Name: sessionCookie, Value: w.g.signSession(session{Sub: "u1", Name: "alice", Aud: host, Exp: time.Now().Add(600 * time.Millisecond)})}
 	start := time.Now()
 	u := w.upgrade(t, srv, host, sess)
-	pub := w.upgrade(t, srv, "pub.zeropoint.test")
+	pub := w.upgrade(t, srv, "pub.midway.test")
 	u.echo("in session")
 	if u.closes(200 * time.Millisecond) {
 		t.Fatalf("closed %s into a 600 ms session", time.Since(start))
@@ -214,7 +214,7 @@ func TestUpgradedConnectionEndsWithSession(t *testing.T) {
 // Finding #91: when the gate's lease on its configuration runs out it
 // refuses every request, and open upgraded connections end too.
 func TestUpgradedConnectionEndsWithLease(t *testing.T) {
-	const host = "ws.zeropoint.test"
+	const host = "ws.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
 	w.g.now = time.Now
 	w.cfg.LeaseExpires = time.Now().Add(600 * time.Millisecond)
@@ -244,7 +244,7 @@ func TestUpgradedConnectionEndsWithLease(t *testing.T) {
 // target presented is among the newly revoked; then it ends, and the
 // target is refused from then on.
 func TestUpgradedConnectionSurvivesOtherRevocations(t *testing.T) {
-	const host = "ws.zeropoint.test"
+	const host = "ws.midway.test"
 	ca := newMeshCA(t)
 	cert := ca.leaf(t, 0xbeef42, time.Now().Add(time.Hour), fqdn)
 	var opened, ended atomic.Int64

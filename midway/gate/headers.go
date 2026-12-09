@@ -10,7 +10,7 @@ import (
 
 // impersonating are request headers an upstream might read as the word of
 // a proxy in front of it: who the client is, or what the request "really"
-// is. zeropoint is that proxy and says these things only through the
+// is. midway is that proxy and says these things only through the
 // headers of setTrusted, so whatever a client sends under these names is
 // dropped (finding #72). Lower case.
 var impersonating = map[string]bool{
@@ -27,8 +27,8 @@ var impersonating = map[string]bool{
 	"x-original-url": true, "x-rewrite-url": true,
 	// Who the user is, as an authenticating proxy in front of an
 	// application says it (Apache's and nginx's auth modules, Grafana,
-	// Gitea, Jenkins, Kubernetes' front proxy, and others). zeropoint says
-	// that only in Zeropoint-User; an upstream configured to trust one of
+	// Gitea, Jenkins, Kubernetes' front proxy, and others). midway says
+	// that only in Midway-User; an upstream configured to trust one of
 	// these would otherwise take the client's word for it.
 	"remote-user": true, "x-remote-user": true, "x-webauth-user": true, "x-auth-user": true,
 	"x-user": true, "x-username": true, "x-email": true, "x-user-email": true, "x-authenticated-user": true,
@@ -42,16 +42,16 @@ var impersonating = map[string]bool{
 // whatever an authenticating proxy, or a TLS terminator passing on a client
 // certificate, sets under them.
 var impersonatingPrefixes = []string{
-	"x-forwarded-", "zeropoint-", "remote-", "x-remote-", "x-webauth-", "x-auth-request-", "x-authentik-",
+	"x-forwarded-", "midway-", "remote-", "x-remote-", "x-webauth-", "x-auth-request-", "x-authentik-",
 	"x-pomerium-", "x-goog-authenticated-user-", "x-ms-client-principal", "x-amzn-oidc-", "cf-access-",
 	"x-consumer-", "x-ssl-client", "ssl-client", "x-client-cert-",
 }
 
-// sanitize removes client-controlled forwarding, zeropoint and proxy
-// identity headers and zeropoint's cookies (impersonating and its
+// sanitize removes client-controlled forwarding, midway and proxy
+// identity headers and midway's cookies (impersonating and its
 // prefixes), and every header whose name contains "_" (CGI, WSGI and PHP
 // fold "_" and "-" together, so
-// Zeropoint_User would read as Zeropoint-User). A "_method" field in a form
+// Midway_User would read as Midway-User). A "_method" field in a form
 // body, which some frameworks honour too, can't be filtered here.
 func sanitize(r *http.Request) {
 	for k := range r.Header {
@@ -64,7 +64,7 @@ func sanitize(r *http.Request) {
 	plainUnlessWebSocket(r)
 }
 
-// forwardCookies takes zeropoint's own cookies out of the Cookie header and
+// forwardCookies takes midway's own cookies out of the Cookie header and
 // leaves every other byte as the client sent it. (Parsing the cookies and
 // writing them out again dropped every value with a quote, a space or a
 // non-ASCII byte in it before the upstream saw it: JSON in a cookie, a
@@ -106,7 +106,7 @@ func withoutOwnCookies(line string) string {
 }
 
 // ownCookie reports whether a cookie pair ("name=value", as in a Cookie
-// header or at the start of a Set-Cookie) is in zeropoint's namespace: its
+// header or at the start of a Set-Cookie) is in midway's namespace: its
 // name starts with cookiePrefix in any case, or it has no name and its
 // value starts so. A nameless cookie is sent back as its bare value, so
 // "=__Host-zp_session=x" comes back as a cookie named __Host-zp_session
@@ -123,7 +123,7 @@ func ownCookie(pair string) bool {
 // forwards whatever protocol switch the client asks for and, once the
 // upstream answers 101, copies bytes without looking: with "Upgrade: h2c"
 // an upstream that accepts it would take any request, to any path, with
-// forged Zeropoint-* headers, past everything checked here. Any other
+// forged Midway-* headers, past everything checked here. Any other
 // upgrade is forwarded as the plain request it also is.
 func plainUnlessWebSocket(r *http.Request) {
 	up := r.Header.Values("Upgrade")
@@ -146,7 +146,7 @@ func plainUnlessWebSocket(r *http.Request) {
 	}
 }
 
-// setTrusted sets what the upstream may trust (only from zeropoint's mesh
+// setTrusted sets what the upstream may trust (only from midway's mesh
 // address, which the destination filter guarantees): ip is the accepted
 // TCP peer and user the signed-in user, never anything the client sent.
 func setTrusted(h http.Header, host, ip, user string) {
@@ -158,16 +158,16 @@ func setTrusted(h http.Header, host, ip, user string) {
 	h.Set("X-Forwarded-For", ip)
 	h.Set("X-Forwarded-Host", host)
 	h.Set("X-Forwarded-Proto", "https")
-	h.Set("Zeropoint-Client-IP", ip)
-	h.Del("Zeropoint-User")
+	h.Set("Midway-Client-IP", ip)
+	h.Del("Midway-User")
 	if user != "" {
-		h.Set("Zeropoint-User", user)
+		h.Set("Midway-User", user)
 	}
 }
 
 // hostOnlyCookies drops the Domain attribute from upstream cookies, so a
 // route can set cookies only for its own host and never for the gate domain
-// (which every other route shares), and drops cookies in zeropoint's own
+// (which every other route shares), and drops cookies in midway's own
 // namespace (ownCookie).
 func hostOnlyCookies(h http.Header) {
 	in := h.Values("Set-Cookie")

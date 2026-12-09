@@ -123,7 +123,7 @@ func TestConnLimiterFairShare(t *testing.T) {
 // single read or write stands still for the idle deadline (round-6 #180).
 // Waiting on the upstream doesn't count against the client.
 func TestSlowTransferCut(t *testing.T) {
-	const host = "app.zeropoint.test"
+	const host = "app.midway.test"
 	for _, h2 := range []bool{false, true} {
 		t.Run(protoName(h2)+"/response", func(t *testing.T) {
 			w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
@@ -219,7 +219,7 @@ func TestSlowTransferCut(t *testing.T) {
 // One site may have only so many WebSockets open; the rest of its
 // requests, and other sites' WebSockets, are unaffected (round-6 #180).
 func TestWebSocketsPerSite(t *testing.T) {
-	const host = "ws.zeropoint.test"
+	const host = "ws.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
 	opened, ended := w.echoUpgrades()
 	w.g.SetMaxUpgradesPerSite(2)

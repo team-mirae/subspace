@@ -22,10 +22,10 @@ func (w *world) jailedOn(route, client string) bool {
 }
 
 func TestRateAndJail(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "r.zeropoint.test", Access: "public", Paths: []string{"/ok"}, Rate: "5/s", Jail: "3/1m"})
+	w := newWorld(t, api.GateRoute{Host: "r.midway.test", Access: "public", Paths: []string{"/ok"}, Rate: "5/s", Jail: "3/1m"})
 	codes := map[int]int{}
 	for i := 0; i < 8; i++ {
-		codes[w.do("GET", "r.zeropoint.test", "/ok", nil, "").Code]++
+		codes[w.do("GET", "r.midway.test", "/ok", nil, "").Code]++
 	}
 	if codes[200] != 5 || codes[429] != 3 {
 		t.Fatalf("rate limiting: %v", codes)
@@ -33,16 +33,16 @@ func TestRateAndJail(t *testing.T) {
 	// Enough strikes jail the client even on allowed paths.
 	w.now = w.now.Add(10 * time.Second)
 	for i := 0; i < 3; i++ {
-		w.do("GET", "r.zeropoint.test", "/nope", nil, "")
+		w.do("GET", "r.midway.test", "/nope", nil, "")
 	}
-	if rec := w.do("GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 403 {
+	if rec := w.do("GET", "r.midway.test", "/ok", nil, ""); rec.Code != 403 {
 		t.Fatalf("jailed client served: %d", rec.Code)
 	}
 	if !strings.Contains(w.log.String(), "client jailed") || !strings.Contains(w.log.String(), "client=203.0.113.7") {
 		t.Errorf("jailing not logged:\n%s", w.log)
 	}
 	w.now = w.now.Add(2 * time.Minute)
-	if rec := w.do("GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 200 {
+	if rec := w.do("GET", "r.midway.test", "/ok", nil, ""); rec.Code != 200 {
 		t.Fatalf("jail did not expire: %d", rec.Code)
 	}
 }
@@ -52,26 +52,26 @@ func TestRateAndJail(t *testing.T) {
 // don't add up.
 func TestJailIsPerRoute(t *testing.T) {
 	w := newWorld(t,
-		api.GateRoute{Host: "a.zeropoint.test", Access: "public", Paths: []string{"/ok"}, Jail: "4/1m"},
-		api.GateRoute{Host: "b.zeropoint.test", Access: "public", Paths: []string{"/ok"}, Jail: "4/1m"})
+		api.GateRoute{Host: "a.midway.test", Access: "public", Paths: []string{"/ok"}, Jail: "4/1m"},
+		api.GateRoute{Host: "b.midway.test", Access: "public", Paths: []string{"/ok"}, Jail: "4/1m"})
 	for i := range 3 {
-		w.do("GET", "a.zeropoint.test", "/nope"+strconv.Itoa(i), nil, "")
-		w.do("GET", "b.zeropoint.test", "/nope"+strconv.Itoa(i), nil, "")
+		w.do("GET", "a.midway.test", "/nope"+strconv.Itoa(i), nil, "")
+		w.do("GET", "b.midway.test", "/nope"+strconv.Itoa(i), nil, "")
 	}
 	// Six strikes in all, three per route: nobody is jailed anywhere.
-	for _, h := range []string{"a.zeropoint.test", "b.zeropoint.test"} {
+	for _, h := range []string{"a.midway.test", "b.midway.test"} {
 		if rec := w.do("GET", h, "/ok", nil, ""); rec.Code != 200 {
 			t.Fatalf("%s after 3 of its 4 strikes: %d", h, rec.Code)
 		}
 	}
-	w.do("GET", "a.zeropoint.test", "/nope", nil, "")
-	if rec := w.do("GET", "a.zeropoint.test", "/ok", nil, ""); rec.Code != 403 {
+	w.do("GET", "a.midway.test", "/nope", nil, "")
+	if rec := w.do("GET", "a.midway.test", "/ok", nil, ""); rec.Code != 403 {
 		t.Fatalf("not jailed on the route it struck: %d", rec.Code)
 	}
-	if rec := w.do("GET", "b.zeropoint.test", "/ok", nil, ""); rec.Code != 200 {
+	if rec := w.do("GET", "b.midway.test", "/ok", nil, ""); rec.Code != 200 {
 		t.Fatalf("jailed on a route it didn't strike out on: %d", rec.Code)
 	}
-	if !w.jailedOn("a.zeropoint.test", "203.0.113.7") || w.jailedOn("b.zeropoint.test", "203.0.113.7") || len(w.g.Jailed()) != 1 {
+	if !w.jailedOn("a.midway.test", "203.0.113.7") || w.jailedOn("b.midway.test", "203.0.113.7") || len(w.g.Jailed()) != 1 {
 		t.Fatalf("jail: %+v", w.g.Jailed())
 	}
 }
@@ -79,7 +79,7 @@ func TestJailIsPerRoute(t *testing.T) {
 // Finding #114: a burst of allowed requests that overruns the rate is one
 // strike, not one per refused request, so it can't jail its own user.
 func TestRateRefusalIsOneStrikePerWindow(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "r.zeropoint.test", Access: "public", Paths: []string{"/ok"}}) // default 20/s burst 40, 30/10m
+	w := newWorld(t, api.GateRoute{Host: "r.midway.test", Access: "public", Paths: []string{"/ok"}}) // default 20/s burst 40, 30/10m
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	codes := map[int]int{}
@@ -87,7 +87,7 @@ func TestRateRefusalIsOneStrikePerWindow(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c := w.do("GET", "r.zeropoint.test", "/ok", nil, "").Code
+			c := w.do("GET", "r.midway.test", "/ok", nil, "").Code
 			mu.Lock()
 			codes[c]++
 			mu.Unlock()
@@ -98,22 +98,22 @@ func TestRateRefusalIsOneStrikePerWindow(t *testing.T) {
 		t.Fatalf("burst of 200 allowed requests: %v", codes)
 	}
 	w.now = w.now.Add(5 * time.Second)
-	if rec := w.do("GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 200 {
+	if rec := w.do("GET", "r.midway.test", "/ok", nil, ""); rec.Code != 200 {
 		t.Fatalf("the burst jailed its own client: %d", rec.Code)
 	}
 	// It is still a strike: one per window, added to the others.
-	w2 := newWorld(t, api.GateRoute{Host: "r.zeropoint.test", Access: "public", Paths: []string{"/ok"}, Rate: "1/s", Jail: "3/1m"})
+	w2 := newWorld(t, api.GateRoute{Host: "r.midway.test", Access: "public", Paths: []string{"/ok"}, Rate: "1/s", Jail: "3/1m"})
 	for range 10 {
-		w2.do("GET", "r.zeropoint.test", "/ok", nil, "")
+		w2.do("GET", "r.midway.test", "/ok", nil, "")
 	}
 	w2.now = w2.now.Add(10 * time.Second)
-	w2.do("GET", "r.zeropoint.test", "/nope", nil, "")
-	if rec := w2.do("GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code == 403 {
+	w2.do("GET", "r.midway.test", "/nope", nil, "")
+	if rec := w2.do("GET", "r.midway.test", "/ok", nil, ""); rec.Code == 403 {
 		t.Fatal("jailed after two strikes of three")
 	}
 	w2.now = w2.now.Add(10 * time.Second)
-	w2.do("GET", "r.zeropoint.test", "/nope", nil, "")
-	if rec := w2.do("GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 403 {
+	w2.do("GET", "r.midway.test", "/nope", nil, "")
+	if rec := w2.do("GET", "r.midway.test", "/ok", nil, ""); rec.Code != 403 {
 		t.Fatalf("rate strike plus two path strikes didn't jail: %d", rec.Code)
 	}
 }
@@ -122,19 +122,19 @@ func TestRateRefusalIsOneStrikePerWindow(t *testing.T) {
 // refused as usual but never strike, so a web page can't get its visitors
 // jailed. Another route's page ("same-site") is treated the same.
 func TestCrossSiteRequestsDontStrike(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "r.zeropoint.test", Access: "public", Paths: []string{"/ok"}, Rate: "1000/s", Jail: "5/1m"})
+	w := newWorld(t, api.GateRoute{Host: "r.midway.test", Access: "public", Paths: []string{"/ok"}, Rate: "1000/s", Jail: "5/1m"})
 	for _, site := range []string{"cross-site", "same-site"} {
 		for i := range 40 {
 			h := map[string]string{"Sec-Fetch-Site": site}
-			if rec := w.do("GET", "r.zeropoint.test", "/img"+strconv.Itoa(i)+".png", h, ""); rec.Code != 404 {
+			if rec := w.do("GET", "r.midway.test", "/img"+strconv.Itoa(i)+".png", h, ""); rec.Code != 404 {
 				t.Fatalf("%s request for a path that isn't served: %d", site, rec.Code)
 			}
-			if rec := w.do("GET", "r.zeropoint.test", "/ok/../x", h, ""); rec.Code != 400 {
+			if rec := w.do("GET", "r.midway.test", "/ok/../x", h, ""); rec.Code != 400 {
 				t.Fatalf("%s request for a non-canonical path: %d", site, rec.Code)
 			}
 		}
 	}
-	if rec := w.do("GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 200 || len(w.g.Jailed()) != 0 {
+	if rec := w.do("GET", "r.midway.test", "/ok", nil, ""); rec.Code != 200 || len(w.g.Jailed()) != 0 {
 		t.Fatalf("a page's requests jailed its visitor: %d %+v", rec.Code, w.g.Jailed())
 	}
 	// The same requests from the user's own navigation, or from a client
@@ -144,11 +144,11 @@ func TestCrossSiteRequestsDontStrike(t *testing.T) {
 		if site != "" {
 			h["Sec-Fetch-Site"] = site
 		}
-		if rec := w.do("GET", "r.zeropoint.test", "/nope", h, ""); rec.Code != 404 {
+		if rec := w.do("GET", "r.midway.test", "/nope", h, ""); rec.Code != 404 {
 			t.Fatalf("strike %d: %d", i, rec.Code)
 		}
 	}
-	if rec := w.do("GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 403 {
+	if rec := w.do("GET", "r.midway.test", "/ok", nil, ""); rec.Code != 403 {
 		t.Fatalf("five strikes of five: %d", rec.Code)
 	}
 }
@@ -156,7 +156,7 @@ func TestCrossSiteRequestsDontStrike(t *testing.T) {
 // An IPv6 client is its /64, so rotating addresses inside it doesn't
 // escape the rate limit or the jail; IPv4 stays per address.
 func TestIPv6Aggregation(t *testing.T) {
-	const host = "r.zeropoint.test"
+	const host = "r.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/ok"}, Rate: "3/m", Jail: "3/1m"})
 	codes := map[int]int{}
 	for i := range 10 {
@@ -179,9 +179,9 @@ func TestIPv6Aggregation(t *testing.T) {
 		t.Fatalf("jail: %+v", w.g.Jailed())
 	}
 	// The upstream still learns the exact address.
-	w2 := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
-	e := decodeEcho(t, w2.doFrom("[2001:db8::5]:443", "GET", "app.zeropoint.test", "/", nil, ""))
-	if strings.Join(e.Headers["Zeropoint-Client-Ip"], "") != "2001:db8::5" || strings.Join(e.Headers["Forwarded"], "") != `for="[2001:db8::5]";proto=https;host=app.zeropoint.test` {
+	w2 := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
+	e := decodeEcho(t, w2.doFrom("[2001:db8::5]:443", "GET", "app.midway.test", "/", nil, ""))
+	if strings.Join(e.Headers["Midway-Client-Ip"], "") != "2001:db8::5" || strings.Join(e.Headers["Forwarded"], "") != `for="[2001:db8::5]";proto=https;host=app.midway.test` {
 		t.Fatalf("exact client address: %v", e.Headers)
 	}
 	for ip, want := range map[string][]string{"198.51.100.1": {"198.51.100.1"}, "::ffff:198.51.100.1": {"198.51.100.1"},
@@ -197,7 +197,7 @@ func TestIPv6Aggregation(t *testing.T) {
 // counted too, with 4 and 16 times one client's allowance, so rotating
 // through /64s buys a few clients' worth and not 65,536.
 func TestIPv6WiderPrefixes(t *testing.T) {
-	const host = "r.zeropoint.test"
+	const host = "r.midway.test"
 	addr := func(site, subnet, n int) string { // 2001:db8:<site>:<subnet>::<n>
 		return "[2001:db8:" + strconv.FormatInt(int64(site), 16) + ":" + strconv.FormatInt(int64(subnet), 16) + "::" + strconv.FormatInt(int64(n+1), 16) + "]:443"
 	}
@@ -256,8 +256,8 @@ func TestIPv6WiderPrefixes(t *testing.T) {
 // them; other clients and other routes are not affected.
 func TestInFlightCap(t *testing.T) {
 	w := newWorld(t,
-		api.GateRoute{Host: "a.zeropoint.test", Access: "public", Paths: []string{"/"}, Rate: "8/s"},
-		api.GateRoute{Host: "b.zeropoint.test", Access: "public", Paths: []string{"/"}, Rate: "8/s"})
+		api.GateRoute{Host: "a.midway.test", Access: "public", Paths: []string{"/"}, Rate: "8/s"},
+		api.GateRoute{Host: "b.midway.test", Access: "public", Paths: []string{"/"}, Rate: "8/s"})
 	var wg sync.WaitGroup
 	hold := func(remote string, n int) {
 		before := w.held.Load()
@@ -265,7 +265,7 @@ func TestInFlightCap(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if rec := w.doFrom(remote, "GET", "a.zeropoint.test", "/hold", nil, ""); rec.Code != 200 {
+				if rec := w.doFrom(remote, "GET", "a.midway.test", "/hold", nil, ""); rec.Code != 200 {
 					t.Errorf("held request: %d", rec.Code)
 				}
 			}()
@@ -283,18 +283,18 @@ func TestInFlightCap(t *testing.T) {
 	hold(client, 8)
 	w.now = w.now.Add(time.Second)
 	// 16 in flight: the rate has room, the client doesn't.
-	if rec := w.doFrom(client, "GET", "a.zeropoint.test", "/", nil, ""); rec.Code != 429 {
+	if rec := w.doFrom(client, "GET", "a.midway.test", "/", nil, ""); rec.Code != 429 {
 		t.Fatalf("17th request in flight: %d", rec.Code)
 	}
-	if rec := w.doFrom("203.0.113.8:1", "GET", "a.zeropoint.test", "/", nil, ""); rec.Code != 200 {
+	if rec := w.doFrom("203.0.113.8:1", "GET", "a.midway.test", "/", nil, ""); rec.Code != 200 {
 		t.Fatalf("another client: %d", rec.Code)
 	}
-	if rec := w.doFrom(client, "GET", "b.zeropoint.test", "/", nil, ""); rec.Code != 200 {
+	if rec := w.doFrom(client, "GET", "b.midway.test", "/", nil, ""); rec.Code != 200 {
 		t.Fatalf("the same client on another route: %d", rec.Code)
 	}
 	w.letGo()
 	wg.Wait()
-	if rec := w.doFrom(client, "GET", "a.zeropoint.test", "/", nil, ""); rec.Code != 200 {
+	if rec := w.doFrom(client, "GET", "a.midway.test", "/", nil, ""); rec.Code != 200 {
 		t.Fatalf("after the held requests finished: %d", rec.Code)
 	}
 	w.g.limits.mu.Lock()
@@ -326,17 +326,17 @@ func TestLRUEviction(t *testing.T) {
 		t.Fatalf("len %d", c.len())
 	}
 
-	w := newWorld(t, api.GateRoute{Host: "r.zeropoint.test", Access: "public", Paths: []string{"/ok"}, Rate: "2/m", Jail: "1000/1m"})
+	w := newWorld(t, api.GateRoute{Host: "r.midway.test", Access: "public", Paths: []string{"/ok"}, Rate: "2/m", Jail: "1000/1m"})
 	w.g.limits.buckets = newLRU[*bucket](3)
 	w.g.limits.strikes = newLRU[*strikes](3)
 	attacker := "198.51.100.66:1"
 	for range 3 {
-		w.doFrom(attacker, "GET", "r.zeropoint.test", "/ok", nil, "")
+		w.doFrom(attacker, "GET", "r.midway.test", "/ok", nil, "")
 	}
 	for i := range 50 {
-		w.doFrom("192.0.2."+strconv.Itoa(i+1)+":1", "GET", "r.zeropoint.test", "/ok", nil, "")
+		w.doFrom("192.0.2."+strconv.Itoa(i+1)+":1", "GET", "r.midway.test", "/ok", nil, "")
 		// The attacker keeps hammering, so its bucket stays recent.
-		if rec := w.doFrom(attacker, "GET", "r.zeropoint.test", "/ok", nil, ""); rec.Code != 429 {
+		if rec := w.doFrom(attacker, "GET", "r.midway.test", "/ok", nil, ""); rec.Code != 429 {
 			t.Fatalf("attacker's bucket reset after %d new clients: %d", i+1, rec.Code)
 		}
 	}

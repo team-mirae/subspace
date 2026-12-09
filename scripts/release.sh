@@ -167,7 +167,7 @@ for target in linux/amd64 linux/arm64 darwin/arm64; do
 	os=${target%/*} arch=${target#*/}
 	out=dist/${os}_${arch}
 	mkdir -p "$out"
-	for cmd in client/cmd/subspace master/cmd/master relay/cmd/relay zeropoint/cmd/zeropoint; do
+	for cmd in client/cmd/subspace master/cmd/master relay/cmd/relay midway/cmd/midway; do
 		# coordinator, relay and gate are Linux-only
 		[ "$os" = darwin ] && [ "$cmd" != client/cmd/subspace ] && continue
 		GOOS=$os GOARCH=$arch "$GO" build -trimpath -buildvcs=false \

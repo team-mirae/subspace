@@ -29,7 +29,7 @@ func (d *discard) WriteHeader(code int)        { d.code = code }
 func benchWorld(b *testing.B, size int, https bool) (*Gate, *target) {
 	b.Helper()
 	body := make([]byte, size)
-	cfg := &api.GateConfig{Version: 1, LeaseExpires: time.Now().Add(time.Hour), GateDomain: "zeropoint.test"}
+	cfg := &api.GateConfig{Version: 1, LeaseExpires: time.Now().Add(time.Hour), GateDomain: "midway.test"}
 	var tg *target
 	scheme := "http"
 	if https {
@@ -43,7 +43,7 @@ func benchWorld(b *testing.B, size int, https bool) (*Gate, *target) {
 	}
 	tg.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) })
 	ap := netip.MustParseAddrPort(tg.srv.Listener.Addr().String())
-	cfg.Routes = []api.GateRoute{{ID: "r", Host: "a.zeropoint.test", TargetFQDN: fqdn, TargetIP: ap.Addr(), TargetPort: ap.Port(),
+	cfg.Routes = []api.GateRoute{{ID: "r", Host: "a.midway.test", TargetFQDN: fqdn, TargetIP: ap.Addr(), TargetPort: ap.Port(),
 		UpstreamScheme: scheme, Access: "public", Paths: []string{"/ok"}, Rate: "100000000/s"}}
 	g := New(func(context.Context, uint64) (*api.GateConfig, error) { return cfg, nil }, nil)
 	if err := g.Refresh(context.Background()); err != nil {
@@ -53,7 +53,7 @@ func benchWorld(b *testing.B, size int, https bool) (*Gate, *target) {
 }
 
 func benchGet(b *testing.B, g *Gate) {
-	r := httptest.NewRequest("GET", "https://a.zeropoint.test/ok", nil)
+	r := httptest.NewRequest("GET", "https://a.midway.test/ok", nil)
 	r.RemoteAddr = "198.51.100.7:1234"
 	r.Header.Set("Cookie", "sid=abcdef0123456789")
 	w := &discard{h: http.Header{}}
@@ -113,7 +113,7 @@ func BenchmarkUpstreamHandshake(b *testing.B) {
 	g, _ := benchWorld(b, 2, true)
 	benchGet(b, g)
 	g.mu.RLock()
-	up := g.routes["a.zeropoint.test"].up
+	up := g.routes["a.midway.test"].up
 	g.mu.RUnlock()
 	b.Run("resumed", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {

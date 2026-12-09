@@ -203,7 +203,12 @@ func cmdInstall(args []string) error {
 		if err := run(systemctl, "daemon-reload"); err != nil {
 			return err
 		}
-		if err := run(systemctl, "enable", "--now", "subspace"); err != nil {
+		if err := run(systemctl, "enable", "subspace"); err != nil {
+			return err
+		}
+		// restart, not enable --now: that leaves a daemon already running
+		// as it was, on the old binary.
+		if err := run(systemctl, "restart", "subspace"); err != nil {
 			return err
 		}
 		waitDaemon(daemon.DefaultSocket, daemonStartWait)

@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  subspace (next) host: one instance for the master, a relay or a gate, with a
+  subspace (next) host: one instance for the master, a relay or a midway, with a
   data volume that outlives the instance. Elastic IPs are never referenced:
   scripts/deploy-next.sh moves an address to the instance when it is ready, so
   no stack operation can release or move one. Shells through SSM only (no
@@ -9,7 +9,7 @@ Description: >-
 Parameters:
   Role:
     Type: String
-    AllowedValues: [master, relay, gate]
+    AllowedValues: [master, relay, midway]
   BaseStack:
     Type: String
     Default: subspace-base

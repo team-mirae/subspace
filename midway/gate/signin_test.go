@@ -20,9 +20,9 @@ import (
 // A sign-in callback counts only with a state cookie this gate issued for
 // this route, and only when posted from the coordinator's page.
 func TestCallbackStateAndOrigin(t *testing.T) {
-	const host = "cal.zeropoint.test"
+	const host = "cal.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "user", Paths: []string{"/"}, Rate: "1000/s"},
-		api.GateRoute{Host: "other.zeropoint.test", Access: "user", Paths: []string{"/"}})
+		api.GateRoute{Host: "other.midway.test", Access: "user", Paths: []string{"/"}})
 	n := 0
 	post := func(state, cookie, origin string) int {
 		t.Helper()
@@ -46,12 +46,12 @@ func TestCallbackStateAndOrigin(t *testing.T) {
 		t.Fatalf("planted state without the gate's MAC: %d", code)
 	}
 	// One the gate issued for another route.
-	if code := post("S", w.g.stateCookieValue("other.zeropoint.test", "S"), ""); code != http.StatusForbidden {
+	if code := post("S", w.g.stateCookieValue("other.midway.test", "S"), ""); code != http.StatusForbidden {
 		t.Fatalf("state issued for another route: %d", code)
 	}
 	// A coordinator before v0.5.11: its page sends Origin null. A page of
 	// another origin (a route's, same-site) is refused.
-	if code := post("S", w.g.stateCookieValue(host, "S"), "https://other.zeropoint.test"); code != http.StatusForbidden {
+	if code := post("S", w.g.stateCookieValue(host, "S"), "https://other.midway.test"); code != http.StatusForbidden {
 		t.Fatalf("callback posted from another route's page: %d", code)
 	}
 	for _, o := range []string{"null", "", "https://hyperspace.test"} {
@@ -63,7 +63,7 @@ func TestCallbackStateAndOrigin(t *testing.T) {
 	w.cfg.CallbackOrigin = "https://hyperspace.test"
 	w.cfg.Version++
 	w.refresh(t)
-	for _, o := range []string{"null", "", "https://other.zeropoint.test", "https://hyperspace.test.evil"} {
+	for _, o := range []string{"null", "", "https://other.midway.test", "https://hyperspace.test.evil"} {
 		if code := post("T"+o, w.g.stateCookieValue(host, "T"+o), o); code != http.StatusForbidden {
 			t.Fatalf("callback with Origin %q accepted: %d", o, code)
 		}
@@ -89,8 +89,8 @@ func TestCallbackStateAndOrigin(t *testing.T) {
 // 421 otherwise, so one route's certificate doesn't carry another's
 // requests.
 func TestHostMustMatchServerName(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "a.zeropoint.test", Access: "public", Paths: []string{"/"}},
-		api.GateRoute{Host: "b.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	w := newWorld(t, api.GateRoute{Host: "a.midway.test", Access: "public", Paths: []string{"/"}},
+		api.GateRoute{Host: "b.midway.test", Access: "public", Paths: []string{"/"}})
 	send := func(sni, host string) int {
 		r := httptest.NewRequest("GET", "https://"+host+"/", nil)
 		r.TLS = &tls.ConnectionState{HandshakeComplete: true, ServerName: sni}
@@ -99,20 +99,20 @@ func TestHostMustMatchServerName(t *testing.T) {
 		w.g.ServeHTTP(rec, r)
 		return rec.Code
 	}
-	if code := send("a.zeropoint.test", "b.zeropoint.test"); code != http.StatusMisdirectedRequest {
+	if code := send("a.midway.test", "b.midway.test"); code != http.StatusMisdirectedRequest {
 		t.Fatalf("Host b on a connection for a: %d", code)
 	}
-	for sni, host := range map[string]string{"a.zeropoint.test": "a.zeropoint.test", "A.zeropoint.test.": "a.zeropoint.test", "b.zeropoint.test": "B.zeropoint.test:443"} {
+	for sni, host := range map[string]string{"a.midway.test": "a.midway.test", "A.midway.test.": "a.midway.test", "b.midway.test": "B.midway.test:443"} {
 		if code := send(sni, host); code != http.StatusOK {
 			t.Errorf("SNI %q, Host %q: %d", sni, host, code)
 		}
 	}
 }
 
-// What an authenticating proxy says about the user is said by zeropoint
-// alone, in Zeropoint-User: the client's versions don't reach the upstream.
+// What an authenticating proxy says about the user is said by midway
+// alone, in Midway-User: the client's versions don't reach the upstream.
 func TestProxyIdentityHeadersStripped(t *testing.T) {
-	const host = "app.zeropoint.test"
+	const host = "app.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "user", Paths: []string{"/"}})
 	sent := map[string]string{
 		"Remote-User": "admin", "X-Remote-User": "admin", "X-Forwarded-User": "admin", "X-Forwarded-Email": "admin@x",
@@ -135,7 +135,7 @@ func TestProxyIdentityHeadersStripped(t *testing.T) {
 			t.Errorf("%s: %v reached the upstream", k, v)
 		}
 	}
-	if strings.Join(e.Headers["Zeropoint-User"], "") != "alice" || strings.Join(e.Headers["X-Request-Id"], "") != "keep-me" ||
+	if strings.Join(e.Headers["Midway-User"], "") != "alice" || strings.Join(e.Headers["X-Request-Id"], "") != "keep-me" ||
 		strings.Join(e.Headers["Authorization"], "") != "Bearer keep-me" {
 		t.Errorf("headers the upstream should see: %v", e.Headers)
 	}

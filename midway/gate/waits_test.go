@@ -22,7 +22,7 @@ func TestLongWaitsPerSite(t *testing.T) {
 	if LongWaitAfter > time.Minute || DefaultMaxLongWaitsPerSite <= 0 {
 		t.Fatalf("long waits: after %s, %d per site", LongWaitAfter, DefaultMaxLongWaitsPerSite)
 	}
-	const host = "app.zeropoint.test"
+	const host = "app.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}, Rate: "100/s"})
 	release := make(chan struct{})
 	w.answer = func(rw http.ResponseWriter, r *http.Request) bool {

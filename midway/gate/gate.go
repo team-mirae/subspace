@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-// Package gate is zeropoint, subspace's inbound gate (docs/spec.md §3e): it
+// Package gate is midway, subspace's inbound gate (docs/spec.md §3e): it
 // terminates TLS for published routes, applies each route's rules, checks
 // access, and proxies to the mesh target over ordinary sockets (the local
 // subspace daemon's tunnel).
@@ -13,9 +13,9 @@
 // route whose rules can't be read is not served.
 //
 // Header hygiene: Host must name the route; client-sent forwarding,
-// method-override, URL-rewrite and client-address headers, zeropoint headers
+// method-override, URL-rewrite and client-address headers, midway headers
 // and cookies, and any header whose name contains "_" are stripped;
-// Forwarded, X-Forwarded-* and Zeropoint-Client-IP are set from the accepted
+// Forwarded, X-Forwarded-* and Midway-Client-IP are set from the accepted
 // TCP connection and the route; upstream cookies are made host-only and
 // Clear-Site-Data origin-only.
 //
@@ -307,7 +307,7 @@ func (g *Gate) install(cfg *api.GateConfig) {
 // Unserved reports why a gate whose gate domain is gateDomain does not
 // serve route r, or "" if it does: its name is not directly under the gate
 // domain, or its rate or jail can't be read (the same checks, in the same
-// order, as install). `zeropoint routes` prints it, so that a rule which
+// order, as install). `midway routes` prints it, so that a rule which
 // closes a route is seen, and put right on the coordinator, before a gate
 // is started on it.
 func Unserved(r api.GateRoute, gateDomain string) string {
@@ -545,7 +545,7 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	}
 	if rt == nil {
 		if host == cfg.GateDomain {
-			io.WriteString(w, "zeropoint\n")
+			io.WriteString(w, "midway\n")
 			return
 		}
 		http.NotFound(w, r)

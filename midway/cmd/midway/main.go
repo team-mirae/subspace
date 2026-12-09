@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-// Command zeropoint is subspace's inbound gate (docs/spec.md §3e). It runs on
+// Command midway is subspace's inbound gate (docs/spec.md §3e). It runs on
 // a dedicated host next to a subspace daemon enrolled in the gate tranche,
 // gets its routes through that daemon, and holds no CA key or user
 // credential of its own.
@@ -33,18 +33,18 @@ import (
 	"github.com/team-mirae/subspace/core/acme"
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/validate"
-	"github.com/team-mirae/subspace/zeropoint/gate"
+	"github.com/team-mirae/subspace/midway/gate"
 )
 
 const letsEncrypt = "https://acme-v02.api.letsencrypt.org/directory"
 
 // defaultSocket is the daemon's gate socket: it answers only the route
-// fetch, so zeropoint's user needs no access to the full CLI socket. It is
-// open to the zeropoint group (the daemon's -gate-group).
+// fetch, so midway's user needs no access to the full CLI socket. It is
+// open to the midway group (the daemon's -gate-group).
 const defaultSocket = "/var/run/subspace-gate.sock"
 
 func usage() {
-	fmt.Fprint(os.Stderr, `usage: zeropoint <command> [flags]
+	fmt.Fprint(os.Stderr, `usage: midway <command> [flags]
 
   serve      run the public listener (needs a local subspace daemon in the gate tranche)
   routes     show the route table the daemon returns, and which routes this version won't serve
@@ -60,7 +60,7 @@ func main() {
 	var err error
 	switch os.Args[1] {
 	case "version", "--version":
-		fmt.Println("zeropoint", core.Version)
+		fmt.Println("midway", core.Version)
 	case "serve":
 		err = serve(os.Args[2:])
 	case "routes":
@@ -69,7 +69,7 @@ func main() {
 		usage()
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "zeropoint:", err)
+		fmt.Fprintln(os.Stderr, "midway:", err)
 		os.Exit(1)
 	}
 }
@@ -83,11 +83,11 @@ const (
 	heldCall   = 100 * time.Second
 )
 
-// gateRequest is what zeropoint sends on the daemon's gate socket, and
+// gateRequest is what midway sends on the daemon's gate socket, and
 // gateAnswer what comes back, one JSON object each.
 //
-// known_version (v0.5.8) is the version of the configuration zeropoint
-// holds; it is left out when zeropoint wants the configuration whatever its
+// known_version (v0.5.8) is the version of the configuration midway
+// holds; it is left out when midway wants the configuration whatever its
 // version. A daemon that knows the field may hold the call until the
 // coordinator has another version and answers {"unchanged": true} when it
 // gives up waiting. A daemon from before v0.5.8 ignores the field and
@@ -105,13 +105,13 @@ type gateAnswer struct {
 
 // daemonSource asks the local subspace daemon for the gate config over its
 // socket (the daemon authenticates to the coordinator with the node's
-// identity; zeropoint never holds that key).
+// identity; midway never holds that key).
 func daemonSource(socket string) gate.ConfigSource {
 	return func(ctx context.Context, known uint64) (*api.GateConfig, error) {
 		var d net.Dialer
 		c, err := d.DialContext(ctx, "unix", socket)
 		if err != nil {
-			return nil, fmt.Errorf("subspace daemon socket %s: %w (is zeropoint's user in the zeropoint group?)", socket, err)
+			return nil, fmt.Errorf("subspace daemon socket %s: %w (is midway's user in the midway group?)", socket, err)
 		}
 		defer c.Close()
 		// A held call must not outlive the process's wish to stop.
@@ -181,7 +181,7 @@ func serve(args []string) error {
 	socket := fs.String("socket", defaultSocket, "subspace daemon gate socket")
 	listen := fs.String("listen", ":443", "HTTPS listen address")
 	httpListen := fs.String("http-listen", ":80", "HTTP listen address (redirect only); empty to disable")
-	data := fs.String("data", "/var/lib/zeropoint", "state directory (ACME account and certificates)")
+	data := fs.String("data", "/var/lib/midway", "state directory (ACME account and certificates)")
 	acmeDir := fs.String("acme-directory", letsEncrypt, "ACME directory URL")
 	certFile := fs.String("tls-cert", "", "static certificate (e.g. a wildcard for the gate domain) instead of ACME")
 	keyFile := fs.String("tls-key", "", "static certificate key")
@@ -265,7 +265,7 @@ func serve(args []string) error {
 		}()
 		defer redir.Close()
 	}
-	log.Info("zeropoint serving", "addr", ln.Addr().String(), "version", core.Version)
+	log.Info("midway serving", "addr", ln.Addr().String(), "version", core.Version)
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 	select {

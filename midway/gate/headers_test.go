@@ -14,7 +14,7 @@ import (
 // Finding #72: headers that make an upstream framework run another method,
 // route another path or believe another client address don't pass.
 func TestImpersonatingHeadersStripped(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/api"}, Methods: []string{"GET", "POST"}})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/api"}, Methods: []string{"GET", "POST"}})
 	sent := map[string]string{
 		"X-HTTP-Method-Override": "DELETE", "X-HTTP-Method": "DELETE", "X-Method-Override": "DELETE",
 		"X-Original-URL": "/admin", "X-Rewrite-URL": "/admin",
@@ -23,7 +23,7 @@ func TestImpersonatingHeadersStripped(t *testing.T) {
 		"X-Forwarded": "for=6.6.6.6", "Forwarded-For": "6.6.6.6", "x-http-method-override": "DELETE",
 		"X-Request-Id": "keep-me", "Accept-Language": "ko",
 	}
-	e := decodeEcho(t, w.do("POST", "app.zeropoint.test", "/api/items/7", sent, "{}"))
+	e := decodeEcho(t, w.do("POST", "app.midway.test", "/api/items/7", sent, "{}"))
 	for k, v := range e.Headers {
 		if j := strings.Join(v, ","); strings.Contains(j, "DELETE") || strings.Contains(j, "/admin") || strings.Contains(j, "6.6.6.6") {
 			t.Errorf("%s: %v reached the upstream", k, v)
@@ -32,7 +32,7 @@ func TestImpersonatingHeadersStripped(t *testing.T) {
 	if strings.Join(e.Headers["X-Request-Id"], "") != "keep-me" || strings.Join(e.Headers["Accept-Language"], "") != "ko" {
 		t.Errorf("ordinary headers were dropped: %v", e.Headers)
 	}
-	if strings.Join(e.Headers["Zeropoint-Client-Ip"], "") != "203.0.113.7" {
+	if strings.Join(e.Headers["Midway-Client-Ip"], "") != "203.0.113.7" {
 		t.Errorf("the gate's own client address is missing: %v", e.Headers)
 	}
 }
@@ -41,11 +41,11 @@ func TestImpersonatingHeadersStripped(t *testing.T) {
 // some upstream turns into '.', '/' or '\', are refused; other non-ASCII
 // paths pass unchanged.
 func TestPathEncodingTricks(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "p.zeropoint.test", Access: "public", Paths: []string{"/public"}, Rate: "1000/s", Jail: "1000/1m"})
+	w := newWorld(t, api.GateRoute{Host: "p.midway.test", Access: "public", Paths: []string{"/public"}, Rate: "1000/s", Jail: "1000/1m"})
 	srv := httptest.NewServer(w.g)
 	t.Cleanup(srv.Close)
 	send := func(target string) string {
-		return rawSend(t, srv, "GET "+target+" HTTP/1.1\r\nHost: p.zeropoint.test\r\nConnection: close\r\n\r\n")
+		return rawSend(t, srv, "GET "+target+" HTTP/1.1\r\nHost: p.midway.test\r\nConnection: close\r\n\r\n")
 	}
 	for name, p := range map[string]string{
 		"overlong slash":            "/public/..%C0%AFadmin",
@@ -96,7 +96,7 @@ func TestPathEncodingTricks(t *testing.T) {
 			t.Errorf("%s (%q) refused: %.60q", name, p, got)
 		}
 	}
-	if e := decodeEcho(t, w.do("GET", "p.zeropoint.test", "/public/%ED%8C%8C%EC%9D%BC", nil, "")); e.Path != "/public/파일" {
+	if e := decodeEcho(t, w.do("GET", "p.midway.test", "/public/%ED%8C%8C%EC%9D%BC", nil, "")); e.Path != "/public/파일" {
 		t.Errorf("forwarded path %q", e.Path)
 	}
 	for raw, want := range map[string]bool{

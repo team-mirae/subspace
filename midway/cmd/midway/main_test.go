@@ -23,7 +23,7 @@ import (
 
 	"github.com/team-mirae/subspace/core/acme"
 	"github.com/team-mirae/subspace/core/api"
-	"github.com/team-mirae/subspace/zeropoint/gate"
+	"github.com/team-mirae/subspace/midway/gate"
 )
 
 // fakeDaemon answers the gate socket with handle, which gets each request
@@ -60,11 +60,11 @@ func fakeDaemon(t *testing.T, handle func(line []byte, c net.Conn)) string {
 	return sock
 }
 
-// Finding G4, the gate socket. zeropoint names the version it holds; a
+// Finding G4, the gate socket. midway names the version it holds; a
 // daemon that knows the field may answer "unchanged", and one from before
 // v0.5.8, which ignores it, answers in full as it always did.
 func TestDaemonSource(t *testing.T) {
-	cfg := api.GateConfig{Version: 7, GateDomain: "zeropoint.test", LeaseExpires: time.Now().Add(10 * time.Minute).UTC().Truncate(time.Second)}
+	cfg := api.GateConfig{Version: 7, GateDomain: "midway.test", LeaseExpires: time.Now().Add(10 * time.Minute).UTC().Truncate(time.Second)}
 	ctx := context.Background()
 
 	// A v0.5.7 daemon: its request type has no known_version, and unknown
@@ -83,7 +83,7 @@ func TestDaemonSource(t *testing.T) {
 	})
 	for _, known := range []uint64{0, 7, 99} {
 		got, err := daemonSource(old)(ctx, known)
-		if err != nil || got.Version != 7 || got.GateDomain != "zeropoint.test" || !got.LeaseExpires.Equal(cfg.LeaseExpires) {
+		if err != nil || got.Version != 7 || got.GateDomain != "midway.test" || !got.LeaseExpires.Equal(cfg.LeaseExpires) {
 			t.Fatalf("old daemon, known %d: %+v %v", known, got, err)
 		}
 	}
@@ -151,7 +151,7 @@ func TestDaemonSource(t *testing.T) {
 	}
 }
 
-// `zeropoint routes` says which routes this version of the gate will not
+// `midway routes` says which routes this version of the gate will not
 // serve and why (findings #74, #91), so that a rule an older gate read as a
 // default is found before the new one closes its route.
 func TestRoutesSaysWhatIsNotServed(t *testing.T) {
@@ -159,11 +159,11 @@ func TestRoutesSaysWhatIsNotServed(t *testing.T) {
 		return api.GateRoute{Host: host, UpstreamScheme: "http", TargetFQDN: "web.cloud.subspace.test", TargetPort: 8080,
 			Access: "public", Paths: []string{"/"}, Rate: rate, Jail: jail}
 	}
-	cfg := &api.GateConfig{Version: 12, GateDomain: "zeropoint.test", LeaseExpires: time.Now().Add(10 * time.Minute), Routes: []api.GateRoute{
-		route("app.zeropoint.test", "", ""),
-		route("api.zeropoint.test", "5/m", "3/1h"),
-		route("slow.zeropoint.test", "5/min", ""),
-		route("strict.zeropoint.test", "", "5/1d"),
+	cfg := &api.GateConfig{Version: 12, GateDomain: "midway.test", LeaseExpires: time.Now().Add(10 * time.Minute), Routes: []api.GateRoute{
+		route("app.midway.test", "", ""),
+		route("api.midway.test", "5/m", "3/1h"),
+		route("slow.midway.test", "5/min", ""),
+		route("strict.midway.test", "", "5/1d"),
 		route("evil.example\n", "", ""),
 	}}
 	var out bytes.Buffer
@@ -179,12 +179,12 @@ func TestRoutesSaysWhatIsNotServed(t *testing.T) {
 	if len(notServed) != 3 {
 		t.Fatalf("%d routes reported as not served, want 3:\n%s", len(notServed), &out)
 	}
-	for i, want := range []string{`"slow.zeropoint.test": bad rate "5/min"`, `"strict.zeropoint.test": bad jail "5/1d"`, `"evil.example\n": host "evil.example\n" is not a name`} {
+	for i, want := range []string{`"slow.midway.test": bad rate "5/min"`, `"strict.midway.test": bad jail "5/1d"`, `"evil.example\n": host "evil.example\n" is not a name`} {
 		if !strings.Contains(notServed[i], want) {
 			t.Errorf("line %d is %q, want it to say %s", i, notServed[i], want)
 		}
 	}
-	for _, served := range []string{"app.zeropoint.test", "api.zeropoint.test"} {
+	for _, served := range []string{"app.midway.test", "api.midway.test"} {
 		if !strings.Contains(out.String(), served) || strings.Contains(strings.Join(notServed, "\n"), served) {
 			t.Errorf("%s should be in the table and not among the unserved:\n%s", served, &out)
 		}
@@ -243,11 +243,11 @@ func TestServerNameCantWriteLogLines(t *testing.T) {
 			t.Errorf("handshake for %q succeeded", sni)
 		}
 	}
-	const forged = "INFO zeropoint: route admin.zeropoint.test removed by operator"
+	const forged = "INFO midway: route admin.midway.test removed by operator"
 	evil := "x\n2026/11/26 09:00:00 " + forged + "\x1b[2K"
 	sent := 0
 	for _, protos := range [][]string{{acme.ALPNProto}, {"h2", "http/1.1"}} {
-		for _, sni := range []string{evil, "a b.zeropoint.test", "unknown.zeropoint.test", "UNKNOWN.zeropoint.test"} {
+		for _, sni := range []string{evil, "a b.midway.test", "unknown.midway.test", "UNKNOWN.midway.test"} {
 			hello(sni, protos...)
 			sent++
 		}
@@ -271,7 +271,7 @@ func TestServerNameCantWriteLogLines(t *testing.T) {
 		}
 	}
 	// A real name is still named, so a missing route can be found in the log.
-	if !strings.Contains(out.String(), "unknown.zeropoint.test") {
+	if !strings.Contains(out.String(), "unknown.midway.test") {
 		t.Errorf("an unknown but well-formed name isn't in the log:\n%s", out)
 	}
 
@@ -301,18 +301,18 @@ func TestCertManagerFollowsRoutes(t *testing.T) {
 		slices.Sort(out)
 		return strings.Join(out, " ")
 	}
-	certs.ensure([]string{"a.zeropoint.test", "b.zeropoint.test", "zeropoint.test", ""})
-	if got := names(); got != "a.zeropoint.test b.zeropoint.test zeropoint.test" {
+	certs.ensure([]string{"a.midway.test", "b.midway.test", "midway.test", ""})
+	if got := names(); got != "a.midway.test b.midway.test midway.test" {
 		t.Fatalf("managers: %q", got)
 	}
 	certs.mu.RLock()
-	a, b := certs.managers["a.zeropoint.test"], certs.managers["b.zeropoint.test"]
+	a, b := certs.managers["a.midway.test"], certs.managers["b.midway.test"]
 	certs.mu.RUnlock()
 	if a.Account == nil || a.Account != b.Account {
 		t.Fatal("the managers don't share one account")
 	}
-	certs.ensure([]string{"b.zeropoint.test", "c.zeropoint.test", "zeropoint.test"})
-	if got := names(); got != "b.zeropoint.test c.zeropoint.test zeropoint.test" {
+	certs.ensure([]string{"b.midway.test", "c.midway.test", "midway.test"})
+	if got := names(); got != "b.midway.test c.midway.test midway.test" {
 		t.Fatalf("managers after a route left and one arrived: %q", got)
 	}
 	select {
@@ -326,12 +326,12 @@ func TestCertManagerFollowsRoutes(t *testing.T) {
 	default:
 	}
 	certs.mu.RLock()
-	same := certs.managers["b.zeropoint.test"] == b
+	same := certs.managers["b.midway.test"] == b
 	certs.mu.RUnlock()
 	if !same {
 		t.Fatal("a kept route's manager was replaced")
 	}
-	if _, err := certs.get(&tls.ClientHelloInfo{ServerName: "a.zeropoint.test"}); err == nil {
+	if _, err := certs.get(&tls.ClientHelloInfo{ServerName: "a.midway.test"}); err == nil {
 		t.Fatal("a removed route still answers handshakes")
 	}
 	// An empty table (no configuration yet, or no routes) stops them all.

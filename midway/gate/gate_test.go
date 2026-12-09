@@ -80,14 +80,14 @@ func newWorld(t *testing.T, routes ...api.GateRoute) *world {
 			return
 		case r.URL.Path == "/early": // 103 Early Hints before the answer
 			rw.Header().Set("Link", "</style.css>; rel=preload")
-			rw.Header().Set("Set-Cookie", "tossed=1; Domain=zeropoint.test")
+			rw.Header().Set("Set-Cookie", "tossed=1; Domain=midway.test")
 			rw.Header().Set("Clear-Site-Data", `"cookies"`)
 			rw.WriteHeader(http.StatusEarlyHints)
 			rw.Header().Del("Set-Cookie")
 			rw.Header().Del("Clear-Site-Data")
 		}
 		if r.URL.Path == "/cookies" {
-			for _, c := range []string{"a=1; Domain=zeropoint.test; Path=/; Secure", "b=2; Path=/; domain=.app.zeropoint.test; HttpOnly",
+			for _, c := range []string{"a=1; Domain=midway.test; Path=/; Secure", "b=2; Path=/; domain=.app.midway.test; HttpOnly",
 				"c=3; Path=/", "__Host-zp_session=forged; Path=/; Secure", "d=4;Domain=evil.example"} {
 				rw.Header().Add("Set-Cookie", c)
 			}
@@ -107,7 +107,7 @@ func newWorld(t *testing.T, routes ...api.GateRoute) *world {
 			routes[i].ID = routes[i].Host
 		}
 	}
-	w.cfg = &api.GateConfig{Version: 1, LeaseExpires: w.now.Add(time.Hour), GateDomain: "zeropoint.test",
+	w.cfg = &api.GateConfig{Version: 1, LeaseExpires: w.now.Add(time.Hour), GateDomain: "midway.test",
 		SignInURL: "https://hyperspace.test/zp/authorize", AssertionKey: pub, Routes: routes}
 	w.g = New(func(ctx context.Context, known uint64) (*api.GateConfig, error) {
 		if w.fetch != nil {
@@ -157,41 +157,41 @@ func (w *world) doFrom(remote, method, host, target string, hdr map[string]strin
 }
 
 func TestPublicRouteRules(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "mcp.zeropoint.test", Access: "public", Paths: []string{"/mcp"}, Methods: []string{"GET", "POST"}, BodyLimit: 100})
-	ok := w.do("GET", "mcp.zeropoint.test", "/mcp/tools", nil, "")
+	w := newWorld(t, api.GateRoute{Host: "mcp.midway.test", Access: "public", Paths: []string{"/mcp"}, Methods: []string{"GET", "POST"}, BodyLimit: 100})
+	ok := w.do("GET", "mcp.midway.test", "/mcp/tools", nil, "")
 	if ok.Code != 200 {
 		t.Fatalf("allowed path: %d %s", ok.Code, ok.Body)
 	}
 	for name, rec := range map[string]*httptest.ResponseRecorder{
-		"other path":   w.do("GET", "mcp.zeropoint.test", "/admin", nil, ""),
-		"prefix trick": w.do("GET", "mcp.zeropoint.test", "/mcpx", nil, ""),
-		"method":       w.do("DELETE", "mcp.zeropoint.test", "/mcp", nil, ""),
-		"unknown host": w.do("GET", "other.zeropoint.test", "/mcp", nil, ""),
+		"other path":   w.do("GET", "mcp.midway.test", "/admin", nil, ""),
+		"prefix trick": w.do("GET", "mcp.midway.test", "/mcpx", nil, ""),
+		"method":       w.do("DELETE", "mcp.midway.test", "/mcp", nil, ""),
+		"unknown host": w.do("GET", "other.midway.test", "/mcp", nil, ""),
 	} {
 		if rec.Code != 404 {
 			t.Errorf("%s: %d", name, rec.Code)
 		}
 	}
-	if rec := w.do("GET", "mcp.zeropoint.test", "/mcp/../admin", nil, ""); rec.Code != 400 {
+	if rec := w.do("GET", "mcp.midway.test", "/mcp/../admin", nil, ""); rec.Code != 400 {
 		t.Errorf("traversal: %d", rec.Code)
 	}
-	if rec := w.do("POST", "mcp.zeropoint.test", "/mcp", nil, strings.Repeat("x", 500)); rec.Code == 200 {
+	if rec := w.do("POST", "mcp.midway.test", "/mcp", nil, strings.Repeat("x", 500)); rec.Code == 200 {
 		var got map[string]any
 		json.Unmarshal(rec.Body.Bytes(), &got)
 		if got["body"].(float64) > 100 {
 			t.Fatal("body limit not enforced")
 		}
 	}
-	if rec := w.do("GET", "zeropoint.test", "/", nil, ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), "zeropoint") {
+	if rec := w.do("GET", "midway.test", "/", nil, ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), "midway") {
 		t.Fatal("apex landing")
 	}
 }
 
 func TestHeaderHygiene(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
-	rec := w.do("GET", "app.zeropoint.test", "/", map[string]string{
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
+	rec := w.do("GET", "app.midway.test", "/", map[string]string{
 		"X-Forwarded-For": "10.0.0.1", "X-Real-IP": "10.0.0.1", "Forwarded": "for=10.0.0.1",
-		"Zeropoint-Client-IP": "10.0.0.1", "Zeropoint-User": "admin",
+		"Midway-Client-IP": "10.0.0.1", "Midway-User": "admin",
 		"Cookie": "__Host-zp_session=forged; app=keep",
 	}, "")
 	var got struct {
@@ -200,13 +200,13 @@ func TestHeaderHygiene(t *testing.T) {
 	}
 	json.Unmarshal(rec.Body.Bytes(), &got)
 	h := got.Headers
-	if got.Host != "app.zeropoint.test" {
+	if got.Host != "app.midway.test" {
 		t.Fatalf("Host not preserved: %q", got.Host)
 	}
-	if strings.Join(h["Zeropoint-Client-Ip"], "") != "203.0.113.7" || !strings.Contains(strings.Join(h["Forwarded"], ""), "for=203.0.113.7") {
+	if strings.Join(h["Midway-Client-Ip"], "") != "203.0.113.7" || !strings.Contains(strings.Join(h["Forwarded"], ""), "for=203.0.113.7") {
 		t.Fatalf("client IP not from the TCP connection: %v", h)
 	}
-	if h["X-Real-Ip"] != nil || h["Zeropoint-User"] != nil {
+	if h["X-Real-Ip"] != nil || h["Midway-User"] != nil {
 		t.Fatalf("client-sent headers leaked: %v", h)
 	}
 	if xff := h["X-Forwarded-For"]; xff != nil && strings.Contains(strings.Join(xff, ","), "10.0.0.1") {
@@ -219,23 +219,23 @@ func TestHeaderHygiene(t *testing.T) {
 
 func TestLeaseAndMeshFailClosed(t *testing.T) {
 	w := newWorld(t,
-		api.GateRoute{Host: "p.zeropoint.test", Access: "public", Paths: []string{"/"}},
-		api.GateRoute{Host: "m.zeropoint.test", Access: "mesh", Paths: []string{"/"}},
-		api.GateRoute{Host: "g.zeropoint.test", Access: "public", Paths: []string{"/"}, Geo: "allow:KR"})
-	if rec := w.do("GET", "g.zeropoint.test", "/", nil, ""); rec.Code != 403 {
+		api.GateRoute{Host: "p.midway.test", Access: "public", Paths: []string{"/"}},
+		api.GateRoute{Host: "m.midway.test", Access: "mesh", Paths: []string{"/"}},
+		api.GateRoute{Host: "g.midway.test", Access: "public", Paths: []string{"/"}, Geo: "allow:KR"})
+	if rec := w.do("GET", "g.midway.test", "/", nil, ""); rec.Code != 403 {
 		t.Fatalf("geo rule without data must fail closed: %d", rec.Code)
 	}
-	if rec := w.do("GET", "m.zeropoint.test", "/", nil, ""); rec.Code != 403 {
+	if rec := w.do("GET", "m.midway.test", "/", nil, ""); rec.Code != 403 {
 		t.Fatalf("mesh mode must fail closed: %d", rec.Code)
 	}
 	w.now = w.now.Add(2 * time.Hour)
-	if rec := w.do("GET", "p.zeropoint.test", "/", nil, ""); rec.Code != 503 {
+	if rec := w.do("GET", "p.midway.test", "/", nil, ""); rec.Code != 503 {
 		t.Fatalf("expired lease served: %d", rec.Code)
 	}
 }
 
 func TestUserAccessFlow(t *testing.T) {
-	host := "cal.zeropoint.test"
+	host := "cal.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "user", Paths: []string{"/"}})
 	// API call without a session: 401. Navigation: redirect to sign-in.
 	if rec := w.do("GET", host, "/events", map[string]string{"Accept": "application/json"}, ""); rec.Code != 401 {
@@ -271,7 +271,7 @@ func TestUserAccessFlow(t *testing.T) {
 		return rr
 	}
 	// Wrong audience, wrong state, expired: all refused.
-	if rr := callback(sign("other.zeropoint.test", state, "j0", 30*time.Second), state); rr.Code != 403 {
+	if rr := callback(sign("other.midway.test", state, "j0", 30*time.Second), state); rr.Code != 403 {
 		t.Fatalf("wrong audience: %d", rr.Code)
 	}
 	if rr := callback(sign(host, state, "j1", 30*time.Second), "forged-state"); rr.Code != 403 {
@@ -305,7 +305,7 @@ func TestUserAccessFlow(t *testing.T) {
 	r.RemoteAddr = "203.0.113.7:2"
 	out := httptest.NewRecorder()
 	w.g.ServeHTTP(out, r)
-	if out.Code != 200 || !strings.Contains(out.Body.String(), `"Zeropoint-User":["alice"]`) {
+	if out.Code != 200 || !strings.Contains(out.Body.String(), `"Midway-User":["alice"]`) {
 		t.Fatalf("with session: %d %s", out.Code, out.Body)
 	}
 	// The session is bound to this route and expires.
@@ -351,11 +351,11 @@ func rawSend(t *testing.T, srv *httptest.Server, raw string) string {
 // Finding #14: headers that CGI/WSGI/PHP upstreams fold into the trusted
 // ones, and headers named in Connection to strip ours, don't get through.
 func TestSpoofedHeaders(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
-	e := decodeEcho(t, w.do("GET", "app.zeropoint.test", "/", map[string]string{
-		"Zeropoint_User": "admin", "Zeropoint_Client_IP": "6.6.6.6", "X_Forwarded_For": "6.6.6.6",
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
+	e := decodeEcho(t, w.do("GET", "app.midway.test", "/", map[string]string{
+		"Midway_User": "admin", "Midway_Client_IP": "6.6.6.6", "X_Forwarded_For": "6.6.6.6",
 		"X-Forwarded-Host": "evil.example", "X-Forwarded-Proto": "http",
-		"Connection": "Zeropoint-Client-IP, Forwarded, X-Forwarded-For",
+		"Connection": "Midway-Client-IP, Forwarded, X-Forwarded-For",
 	}, ""))
 	for k, v := range e.Headers {
 		if strings.Contains(k, "_") {
@@ -366,47 +366,47 @@ func TestSpoofedHeaders(t *testing.T) {
 		}
 	}
 	h := e.Headers
-	if strings.Join(h["Zeropoint-Client-Ip"], "") != "203.0.113.7" || strings.Join(h["X-Forwarded-For"], "") != "203.0.113.7" ||
-		strings.Join(h["X-Forwarded-Host"], "") != "app.zeropoint.test" || strings.Join(h["X-Forwarded-Proto"], "") != "https" ||
-		strings.Join(h["Forwarded"], "") != "for=203.0.113.7;proto=https;host=app.zeropoint.test" {
+	if strings.Join(h["Midway-Client-Ip"], "") != "203.0.113.7" || strings.Join(h["X-Forwarded-For"], "") != "203.0.113.7" ||
+		strings.Join(h["X-Forwarded-Host"], "") != "app.midway.test" || strings.Join(h["X-Forwarded-Proto"], "") != "https" ||
+		strings.Join(h["Forwarded"], "") != "for=203.0.113.7;proto=https;host=app.midway.test" {
 		t.Fatalf("trusted headers wrong or stripped: %v", h)
 	}
-	if h["Zeropoint-User"] != nil {
-		t.Fatalf("user header on a public route: %v", h["Zeropoint-User"])
+	if h["Midway-User"] != nil {
+		t.Fatalf("user header on a public route: %v", h["Midway-User"])
 	}
 }
 
 // Finding #14: Host must be exactly the route host (optionally with the
 // gate's own port), and the upstream gets the route host, not the client's.
 func TestHostValidation(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
 	do := func(host string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest("GET", "https://app.zeropoint.test/", nil)
+		r := httptest.NewRequest("GET", "https://app.midway.test/", nil)
 		r.Host = host
 		r.RemoteAddr = "203.0.113.7:1"
 		rec := httptest.NewRecorder()
 		w.g.ServeHTTP(rec, r)
 		return rec
 	}
-	for _, h := range []string{"app.zeropoint.test", "APP.zeropoint.test", "app.zeropoint.test:443"} {
-		if e := decodeEcho(t, do(h)); e.Host != "app.zeropoint.test" || !strings.HasSuffix(strings.Join(e.Headers["Forwarded"], ""), "host=app.zeropoint.test") {
+	for _, h := range []string{"app.midway.test", "APP.midway.test", "app.midway.test:443"} {
+		if e := decodeEcho(t, do(h)); e.Host != "app.midway.test" || !strings.HasSuffix(strings.Join(e.Headers["Forwarded"], ""), "host=app.midway.test") {
 			t.Errorf("Host %q: upstream saw %q %v", h, e.Host, e.Headers["Forwarded"])
 		}
 	}
-	for _, h := range []string{"app.zeropoint.test:1,for=6.6.6.6", "app.zeropoint.test:8443", "app.zeropoint.test:",
-		"app.zeropoint.test;for=6.6.6.6", `app.zeropoint.test"`, "", "app.zeropoint.test:443:443", "[::1]:443"} {
+	for _, h := range []string{"app.midway.test:1,for=6.6.6.6", "app.midway.test:8443", "app.midway.test:",
+		"app.midway.test;for=6.6.6.6", `app.midway.test"`, "", "app.midway.test:443:443", "[::1]:443"} {
 		if rec := do(h); rec.Code != 400 {
 			t.Errorf("Host %q: %d", h, rec.Code)
 		}
 	}
-	if rec := do("app.zeropoint.test."); rec.Code != 404 {
+	if rec := do("app.midway.test."); rec.Code != 404 {
 		t.Errorf("trailing-dot Host: %d", rec.Code)
 	}
 	w.g.SetPort("8443")
-	if rec := do("app.zeropoint.test:8443"); rec.Code != 200 {
+	if rec := do("app.midway.test:8443"); rec.Code != 200 {
 		t.Errorf("own port: %d", rec.Code)
 	}
-	if rec := do("app.zeropoint.test:443"); rec.Code != 400 {
+	if rec := do("app.midway.test:443"); rec.Code != 400 {
 		t.Errorf("other port: %d", rec.Code)
 	}
 }
@@ -414,14 +414,14 @@ func TestHostValidation(t *testing.T) {
 // Finding #14 over a real connection: the server's own parsing doesn't let
 // an underscore header or a bad Host through.
 func TestSpoofOverWire(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
 	srv := httptest.NewServer(w.g)
 	t.Cleanup(srv.Close)
-	got := rawSend(t, srv, "GET / HTTP/1.1\r\nHost: app.zeropoint.test\r\nZeropoint_User: admin\r\nConnection: close\r\n\r\n")
-	if !strings.HasPrefix(got, "HTTP/1.1 200") || strings.Contains(got, "admin") || strings.Contains(got, "Zeropoint_") {
+	got := rawSend(t, srv, "GET / HTTP/1.1\r\nHost: app.midway.test\r\nMidway_User: admin\r\nConnection: close\r\n\r\n")
+	if !strings.HasPrefix(got, "HTTP/1.1 200") || strings.Contains(got, "admin") || strings.Contains(got, "Midway_") {
 		t.Fatalf("underscore header over the wire: %s", got)
 	}
-	got = rawSend(t, srv, "GET / HTTP/1.1\r\nHost: app.zeropoint.test:1,for=6.6.6.6\r\nConnection: close\r\n\r\n")
+	got = rawSend(t, srv, "GET / HTTP/1.1\r\nHost: app.midway.test:1,for=6.6.6.6\r\nConnection: close\r\n\r\n")
 	if !strings.HasPrefix(got, "HTTP/1.1 400") {
 		t.Fatalf("bad Host over the wire: %s", got)
 	}
@@ -430,11 +430,11 @@ func TestSpoofOverWire(t *testing.T) {
 // Finding #15: every non-canonical path form is refused before the
 // allowlist; canonical ones are forwarded unchanged.
 func TestNonCanonicalPaths(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "p.zeropoint.test", Access: "public", Paths: []string{"/public"}, Rate: "1000/s", Jail: "1000/1m"})
+	w := newWorld(t, api.GateRoute{Host: "p.midway.test", Access: "public", Paths: []string{"/public"}, Rate: "1000/s", Jail: "1000/1m"})
 	srv := httptest.NewServer(w.g)
 	t.Cleanup(srv.Close)
 	send := func(target string) string {
-		return rawSend(t, srv, "GET "+target+" HTTP/1.1\r\nHost: p.zeropoint.test\r\nConnection: close\r\n\r\n")
+		return rawSend(t, srv, "GET "+target+" HTTP/1.1\r\nHost: p.midway.test\r\nConnection: close\r\n\r\n")
 	}
 	for _, p := range []string{"/public/x", "/public", "/public/", "/public/a%20b", "/public/x?q=..;%2f"} {
 		if got := send(p); !strings.HasPrefix(got, "HTTP/1.1 200") {
@@ -454,14 +454,14 @@ func TestNonCanonicalPaths(t *testing.T) {
 			t.Errorf("non-canonical %q: %.80s", p, got)
 		}
 	}
-	if e := decodeEcho(t, w.do("GET", "p.zeropoint.test", "/public/a/b", nil, "")); e.Path != "/public/a/b" {
+	if e := decodeEcho(t, w.do("GET", "p.midway.test", "/public/a/b", nil, "")); e.Path != "/public/a/b" {
 		t.Errorf("forwarded path %q", e.Path)
 	}
 	// Non-canonical paths count as strikes.
-	w2 := newWorld(t, api.GateRoute{Host: "p.zeropoint.test", Access: "public", Paths: []string{"/public"}, Jail: "2/1m"})
-	w2.do("GET", "p.zeropoint.test", "/public/./x", nil, "")
-	w2.do("GET", "p.zeropoint.test", "/public//x", nil, "")
-	if rec := w2.do("GET", "p.zeropoint.test", "/public/x", nil, ""); rec.Code != 403 {
+	w2 := newWorld(t, api.GateRoute{Host: "p.midway.test", Access: "public", Paths: []string{"/public"}, Jail: "2/1m"})
+	w2.do("GET", "p.midway.test", "/public/./x", nil, "")
+	w2.do("GET", "p.midway.test", "/public//x", nil, "")
+	if rec := w2.do("GET", "p.midway.test", "/public/x", nil, ""); rec.Code != 403 {
 		t.Errorf("non-canonical paths don't strike: %d", rec.Code)
 	}
 }
@@ -484,7 +484,7 @@ func TestCanonicalPathUnit(t *testing.T) {
 
 // Finding #16: the post-sign-in redirect only goes to same-origin paths.
 func TestCallbackReturnValidation(t *testing.T) {
-	host := "cal.zeropoint.test"
+	host := "cal.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "user", Paths: []string{"/"}, Rate: "1000/s"})
 	n := 0
 	callback := func(ret string) string {
@@ -520,10 +520,10 @@ func TestCallbackReturnValidation(t *testing.T) {
 	}
 }
 
-// Low: upstream cookies become host-only, and zeropoint's own names are dropped.
+// Low: upstream cookies become host-only, and midway's own names are dropped.
 func TestUpstreamCookieDomain(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
-	rec := w.do("GET", "app.zeropoint.test", "/cookies", nil, "")
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
+	rec := w.do("GET", "app.midway.test", "/cookies", nil, "")
 	got := rec.Result().Header.Values("Set-Cookie")
 	want := []string{"a=1; Path=/; Secure", "b=2; Path=/; HttpOnly", "c=3; Path=/", "d=4"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
@@ -538,28 +538,28 @@ func TestUpstreamCookieDomain(t *testing.T) {
 
 // Low: the port-80 handler redirects only known names, never an arbitrary Host.
 func TestRedirectHandler(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
 	h := w.g.RedirectHandler()
 	do := func(host, target string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest("GET", "http://app.zeropoint.test"+target, nil)
+		r := httptest.NewRequest("GET", "http://app.midway.test"+target, nil)
 		r.Host = host
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, r)
 		return rec
 	}
-	if rec := do("app.zeropoint.test", "/x?y=1"); rec.Code != 301 || rec.Header().Get("Location") != "https://app.zeropoint.test/x?y=1" {
+	if rec := do("app.midway.test", "/x?y=1"); rec.Code != 301 || rec.Header().Get("Location") != "https://app.midway.test/x?y=1" {
 		t.Fatalf("route redirect: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
-	if rec := do("zeropoint.test:443", "/"); rec.Code != 301 || rec.Header().Get("Location") != "https://zeropoint.test/" {
+	if rec := do("midway.test:443", "/"); rec.Code != 301 || rec.Header().Get("Location") != "https://midway.test/" {
 		t.Fatalf("gate domain redirect: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 	if rec := do("evil.example", "/"); rec.Code != 404 {
 		t.Fatalf("unknown host: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
-	if rec := do("app.zeropoint.test@evil.example", "/"); rec.Code != 400 {
+	if rec := do("app.midway.test@evil.example", "/"); rec.Code != 400 {
 		t.Fatalf("bad host: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
-	if rec := do("app.zeropoint.test", "//evil.example/"); rec.Code != 400 {
+	if rec := do("app.midway.test", "//evil.example/"); rec.Code != 400 {
 		t.Fatalf("scheme-relative path: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 }
@@ -568,12 +568,12 @@ func TestRedirectHandler(t *testing.T) {
 // else (h2c above all) arrives as a plain request, so a protocol switch
 // can't carry requests the gate never checks.
 func TestOnlyWebSocketUpgrades(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
 	srv := httptest.NewServer(w.g)
 	t.Cleanup(srv.Close)
 	send := func(hdrs string) string {
 		t.Helper()
-		got := rawSend(t, srv, "GET / HTTP/1.1\r\nHost: app.zeropoint.test\r\n"+hdrs+"\r\n")
+		got := rawSend(t, srv, "GET / HTTP/1.1\r\nHost: app.midway.test\r\n"+hdrs+"\r\n")
 		if !strings.HasPrefix(got, "HTTP/1.1 200") {
 			t.Fatalf("%q: %s", hdrs, got)
 		}

@@ -55,7 +55,7 @@ func (w *world) request(t *testing.T, srv *httptest.Server, method, host, path s
 // after the read deadline instead of holding the upstream connection for as
 // long as it likes; one that keeps sending, however slowly, is not.
 func TestRequestBodyDeadline(t *testing.T) {
-	const host = "app.zeropoint.test"
+	const host = "app.midway.test"
 	for _, h2 := range []bool{false, true} {
 		t.Run(protoName(h2), func(t *testing.T) {
 			w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}, Methods: []string{"POST"}})
@@ -110,7 +110,7 @@ func TestRequestBodyDeadline(t *testing.T) {
 // Finding #73: a client that stops reading the response is cut off after
 // the write deadline, and the upstream connection with it.
 func TestResponseWriteDeadline(t *testing.T) {
-	const host = "app.zeropoint.test"
+	const host = "app.midway.test"
 	for _, h2 := range []bool{false, true} {
 		t.Run(protoName(h2), func(t *testing.T) {
 			w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
@@ -141,7 +141,7 @@ func TestResponseWriteDeadline(t *testing.T) {
 // off: the deadline is for writes that are stuck, not for writers that have
 // nothing to say.
 func TestQuietStreamSurvives(t *testing.T) {
-	const host = "app.zeropoint.test"
+	const host = "app.midway.test"
 	for _, h2 := range []bool{false, true} {
 		t.Run(protoName(h2), func(t *testing.T) {
 			w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
@@ -169,7 +169,7 @@ func TestQuietStreamSurvives(t *testing.T) {
 // A kept connection that sat idle for longer than the write deadline still
 // answers the next request: a deadline never outlives its request.
 func TestKeepAliveOutlivesDeadlines(t *testing.T) {
-	const host = "app.zeropoint.test"
+	const host = "app.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
 	w.g.writeIdle, w.g.readIdle = 100*time.Millisecond, 100*time.Millisecond
 	srv, client := w.serve(t, false)
@@ -204,7 +204,7 @@ func TestKeepAliveOutlivesDeadlines(t *testing.T) {
 // filter never sees it. The answer after it still carries the gate's own
 // header, which the proxy's handling of the 1xx had wiped.
 func TestInformationalResponsesAreFiltered(t *testing.T) {
-	const host = "app.zeropoint.test"
+	const host = "app.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
 	srv, client := w.serve(t, false)
 	var early http.Header
@@ -234,7 +234,7 @@ func TestInformationalResponsesAreFiltered(t *testing.T) {
 // A request the gate refuses without reading its body doesn't leave the
 // connection waiting for that body for ever.
 func TestUnreadBodyDoesNotHoldTheConnection(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/ok"}, Methods: []string{"POST"}})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/ok"}, Methods: []string{"POST"}})
 	w.g.readIdle = 150 * time.Millisecond
 	srv, _ := w.serve(t, false)
 	c, err := net.Dial("tcp", srv.Listener.Addr().String())
@@ -242,7 +242,7 @@ func TestUnreadBodyDoesNotHoldTheConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	io.WriteString(c, "POST /elsewhere HTTP/1.1\r\nHost: app.zeropoint.test\r\nContent-Length: 1000\r\n\r\nonly the start")
+	io.WriteString(c, "POST /elsewhere HTTP/1.1\r\nHost: app.midway.test\r\nContent-Length: 1000\r\n\r\nonly the start")
 	c.SetReadDeadline(time.Now().Add(3 * time.Second))
 	b, err := io.ReadAll(c)
 	if err != nil {

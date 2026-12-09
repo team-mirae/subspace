@@ -17,7 +17,7 @@ import (
 // upstream never hears of it; when it doesn't (chunked), the body is cut at
 // the limit and the answer is still 413, not 502.
 func TestBodyLimit(t *testing.T) {
-	const host = "up.zeropoint.test"
+	const host = "up.midway.test"
 	route := api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}, Methods: []string{"POST"}, BodyLimit: 100, Jail: "3/1m"}
 	w := newWorld(t, route)
 	if e := decodeEcho(t, w.do("POST", host, "/", nil, strings.Repeat("x", 100))); e.Path != "/" {

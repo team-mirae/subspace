@@ -140,12 +140,12 @@ func TestUpstreamConnectionsSurviveRefresh(t *testing.T) {
 	ca := newMeshCA(t)
 	cert := ca.leaf(t, 2, time.Now().Add(time.Hour), fqdn)
 	for name, tg := range map[string]*target{"http": newTarget(t, nil), "https": newTarget(t, &cert)} {
-		w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}, Rate: "1000/s"})
+		w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}, Rate: "1000/s"})
 		w.cfg.MeshRoot = ca.der
 		w.point(0, tg)
 		for i := range 20 {
 			w.refresh(t)
-			if rec := w.do("GET", "app.zeropoint.test", "/", nil, ""); rec.Code != 200 {
+			if rec := w.do("GET", "app.midway.test", "/", nil, ""); rec.Code != 200 {
 				t.Fatalf("%s: request %d: %d %s", name, i, rec.Code, rec.Body)
 			}
 		}
@@ -157,7 +157,7 @@ func TestUpstreamConnectionsSurviveRefresh(t *testing.T) {
 		w.cfg.Routes[0].Rate, w.cfg.Routes[0].Paths = "500/s", []string{"/", "/more"}
 		w.cfg.LeaseExpires = w.cfg.LeaseExpires.Add(time.Minute)
 		w.refresh(t)
-		w.do("GET", "app.zeropoint.test", "/", nil, "")
+		w.do("GET", "app.midway.test", "/", nil, "")
 		if n := tg.conns.Load(); n != 1 {
 			t.Errorf("%s: a rule change cost a connection (%d)", name, n)
 		}
@@ -168,16 +168,16 @@ func TestUpstreamConnectionsSurviveRefresh(t *testing.T) {
 // transport's idle connections are closed, not left to time out.
 func TestUpstreamReplacedWhenTargetChanges(t *testing.T) {
 	a, b := newTarget(t, nil), newTarget(t, nil)
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
 	w.point(0, a)
 	w.refresh(t)
-	w.do("GET", "app.zeropoint.test", "/", nil, "")
+	w.do("GET", "app.midway.test", "/", nil, "")
 	if a.conns.Load() != 1 || a.closed.Load() != 0 {
 		t.Fatalf("before: %d connections, %d closed", a.conns.Load(), a.closed.Load())
 	}
 	w.point(0, b)
 	w.refresh(t)
-	if rec := w.do("GET", "app.zeropoint.test", "/", nil, ""); rec.Code != 200 || b.conns.Load() != 1 {
+	if rec := w.do("GET", "app.midway.test", "/", nil, ""); rec.Code != 200 || b.conns.Load() != 1 {
 		t.Fatalf("after the change: %d, %d connections to the new target", rec.Code, b.conns.Load())
 	}
 	eventually(t, "the old target's idle connection is closed", func() bool { return a.closed.Load() == 1 })
@@ -198,11 +198,11 @@ func TestRevokedUpstreamCert(t *testing.T) {
 	ca := newMeshCA(t)
 	cert := ca.leaf(t, 0xbeef42, time.Now().Add(time.Hour), fqdn)
 	tg := newTarget(t, &cert)
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
 	w.cfg.MeshRoot = ca.der
 	w.point(0, tg)
 	w.refresh(t)
-	get := func(path string) int { return w.do("GET", "app.zeropoint.test", path, nil, "").Code }
+	get := func(path string) int { return w.do("GET", "app.midway.test", path, nil, "").Code }
 	if code := get("/"); code != 200 {
 		t.Fatalf("valid upstream: %d", code)
 	}
@@ -214,7 +214,7 @@ func TestRevokedUpstreamCert(t *testing.T) {
 		t.Fatalf("after an unrelated revocation: %d over %d connections, want the first one kept", code, tg.conns.Load())
 	}
 	w.g.mu.RLock()
-	w.g.routes["app.zeropoint.test"].up.tr.CloseIdleConnections()
+	w.g.routes["app.midway.test"].up.tr.CloseIdleConnections()
 	w.g.mu.RUnlock()
 	if code := get("/"); code != 200 || tg.conns.Load() != 2 {
 		t.Fatalf("a new connection after an unrelated revocation: %d over %d connections", code, tg.conns.Load())
@@ -333,16 +333,16 @@ func TestUpstreamSessionResumption(t *testing.T) {
 	ca := newMeshCA(t)
 	cert := ca.leaf(t, 0x77, time.Now().Add(time.Hour), fqdn)
 	tg := newTarget(t, &cert)
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
 	w.cfg.MeshRoot = ca.der
 	w.point(0, tg)
 	w.refresh(t)
-	get := func() int { return w.do("GET", "app.zeropoint.test", "/", nil, "").Code }
+	get := func() int { return w.do("GET", "app.midway.test", "/", nil, "").Code }
 	if code := get(); code != 200 || tg.resumed.Load() != 0 {
 		t.Fatalf("first request: %d, resumed %d", code, tg.resumed.Load())
 	}
 	w.g.mu.RLock()
-	up := w.g.routes["app.zeropoint.test"].up
+	up := w.g.routes["app.midway.test"].up
 	w.g.mu.RUnlock()
 	up.tr.CloseIdleConnections()
 	if code := get(); code != 200 || tg.conns.Load() != 2 || tg.resumed.Load() != 1 {
@@ -388,14 +388,14 @@ func TestBufPool(t *testing.T) {
 // to the gate's structured log, not to the process's default logger, where
 // it would be a raw line.
 func TestProxyErrorsAreStructured(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
 	w.answer = func(rw http.ResponseWriter, r *http.Request) bool {
 		rw.Header().Set("Content-Length", "1000")
 		io.WriteString(rw, "only the start")
 		rw.(http.Flusher).Flush()
 		panic(http.ErrAbortHandler)
 	}
-	w.do("GET", "app.zeropoint.test", "/", nil, "")
+	w.do("GET", "app.midway.test", "/", nil, "")
 	var found bool
 	for _, l := range strings.Split(w.log.String(), "\n") {
 		if strings.Contains(l, "ReverseProxy read error") {
@@ -453,7 +453,7 @@ func TestLongPollHoldingHeaders(t *testing.T) {
 		t.Fatalf("set to 0: %s, want the default", g.headerWait)
 	}
 
-	const host = "app.zeropoint.test"
+	const host = "app.midway.test"
 	for _, h2 := range []bool{false, true} {
 		t.Run(protoName(h2), func(t *testing.T) {
 			w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})

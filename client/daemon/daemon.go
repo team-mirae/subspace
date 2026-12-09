@@ -78,7 +78,7 @@ const DefaultSocket = "/var/run/subspace.sock"
 // DefaultGateSocket and DefaultGateGroup are the gate socket's defaults.
 const (
 	DefaultGateSocket = "/var/run/subspace-gate.sock"
-	DefaultGateGroup  = "zeropoint"
+	DefaultGateGroup  = "midway"
 )
 
 // Daemon is the running node agent.

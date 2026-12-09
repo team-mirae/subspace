@@ -37,12 +37,12 @@ func (w *world) send(method, host, target string, hdr map[string]string, cookies
 // session counts, another origin's page may not send state-changing
 // requests or open WebSockets with the visitor's session.
 func TestCrossOriginWrites(t *testing.T) {
-	const host = "admin.zeropoint.test"
+	const host = "admin.midway.test"
 	methods := []string{"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}
 	w := newWorld(t,
 		api.GateRoute{Host: host, Access: "user", Paths: []string{"/"}, Methods: methods, Jail: "3/1m"},
-		api.GateRoute{Host: "api.zeropoint.test", Access: "user", Paths: []string{"/"}, Methods: methods, CrossOrigin: true},
-		api.GateRoute{Host: "mcp.zeropoint.test", Access: "public", Paths: []string{"/"}, Methods: methods})
+		api.GateRoute{Host: "api.midway.test", Access: "user", Paths: []string{"/"}, Methods: methods, CrossOrigin: true},
+		api.GateRoute{Host: "mcp.midway.test", Access: "public", Paths: []string{"/"}, Methods: methods})
 	sess := w.sessionFor(host, "alice")
 	ws := map[string]string{"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
 	with := func(base map[string]string, kv ...string) map[string]string {
@@ -62,14 +62,14 @@ func TestCrossOriginWrites(t *testing.T) {
 	}{
 		{"the route's own page", "POST", with(nil, "Sec-Fetch-Site", "same-origin", "Origin", "https://"+host), 200},
 		{"typed or bookmarked", "POST", with(nil, "Sec-Fetch-Site", "none"), 200},
-		{"another route's page", "POST", with(nil, "Sec-Fetch-Site", "same-site", "Origin", "https://mcp.zeropoint.test"), 403},
+		{"another route's page", "POST", with(nil, "Sec-Fetch-Site", "same-site", "Origin", "https://mcp.midway.test"), 403},
 		{"another site's page", "POST", with(nil, "Sec-Fetch-Site", "cross-site", "Origin", "https://evil.example"), 403},
 		{"a value no browser sends", "POST", with(nil, "Sec-Fetch-Site", "whatever"), 403},
 		{"not a browser", "POST", nil, 200},
 		{"old browser, own origin", "POST", with(nil, "Origin", "https://"+host), 200},
-		{"old browser, own origin in capitals", "POST", with(nil, "Origin", "HTTPS://ADMIN.zeropoint.test"), 200},
-		{"old browser, another route", "POST", with(nil, "Origin", "https://mcp.zeropoint.test"), 403},
-		{"old browser, the gate domain", "POST", with(nil, "Origin", "https://zeropoint.test"), 403},
+		{"old browser, own origin in capitals", "POST", with(nil, "Origin", "HTTPS://ADMIN.midway.test"), 200},
+		{"old browser, another route", "POST", with(nil, "Origin", "https://mcp.midway.test"), 403},
+		{"old browser, the gate domain", "POST", with(nil, "Origin", "https://midway.test"), 403},
 		{"old browser, plain http", "POST", with(nil, "Origin", "http://"+host), 403},
 		{"old browser, another port", "POST", with(nil, "Origin", "https://"+host+":8443"), 403},
 		{"old browser, a look-alike", "POST", with(nil, "Origin", "https://"+host+".evil.example"), 403},
@@ -83,7 +83,7 @@ func TestCrossOriginWrites(t *testing.T) {
 		{"WebSocket from the route's page", "GET", with(ws, "Sec-Fetch-Site", "same-origin"), 200},
 		{"WebSocket from another site", "GET", with(ws, "Sec-Fetch-Site", "cross-site"), 403},
 		{"WebSocket from another route", "GET", with(ws, "Sec-Fetch-Site", "same-site"), 403},
-		{"WebSocket, old browser, another route", "GET", with(ws, "Origin", "https://mcp.zeropoint.test"), 403},
+		{"WebSocket, old browser, another route", "GET", with(ws, "Origin", "https://mcp.midway.test"), 403},
 		{"WebSocket, old browser, own origin", "GET", with(ws, "Origin", "https://"+host), 200},
 		{"WebSocket, not a browser", "GET", ws, 200},
 		{"WebSocket among other upgrades", "GET", with(ws, "Upgrade", "h2c, WebSocket", "Sec-Fetch-Site", "cross-site"), 403},
@@ -103,13 +103,13 @@ func TestCrossOriginWrites(t *testing.T) {
 	}
 	// A route that opted out, and public routes, take them as before.
 	cross := map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": "https://claude.ai"}
-	if rec := w.send("POST", "api.zeropoint.test", "/x", cross, w.sessionFor("api.zeropoint.test", "alice")); rec.Code != 200 {
+	if rec := w.send("POST", "api.midway.test", "/x", cross, w.sessionFor("api.midway.test", "alice")); rec.Code != 200 {
 		t.Errorf("cross_origin route: %d", rec.Code)
 	}
-	if rec := w.send("POST", "mcp.zeropoint.test", "/x", cross); rec.Code != 200 {
+	if rec := w.send("POST", "mcp.midway.test", "/x", cross); rec.Code != 200 {
 		t.Errorf("public route: %d", rec.Code)
 	}
-	if rec := w.send("GET", "mcp.zeropoint.test", "/x", with(ws, "Sec-Fetch-Site", "cross-site")); rec.Code != 200 {
+	if rec := w.send("GET", "mcp.midway.test", "/x", with(ws, "Sec-Fetch-Site", "cross-site")); rec.Code != 200 {
 		t.Errorf("public route, WebSocket: %d", rec.Code)
 	}
 	// With the listener on another port, the origin has it.
@@ -125,7 +125,7 @@ func TestCrossOriginWrites(t *testing.T) {
 // The sign-in callback is a POST from the coordinator's page by design; the
 // cross-origin rule doesn't apply to it (its own state and nonce checks do).
 func TestCallbackIsCrossOriginByDesign(t *testing.T) {
-	const host = "cal.zeropoint.test"
+	const host = "cal.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "user", Paths: []string{"/"}})
 	tok := api.SignAssertion(w.key, api.Assertion{Aud: host, Sub: "u1", Name: "alice", Nonce: "st", JTI: "j1",
 		IAT: w.now, EXP: w.now.Add(30 * time.Second), Auth: "classical", SessionMax: w.now.Add(15 * time.Minute)})

@@ -14,7 +14,7 @@ import (
 )
 
 // Finding #126: the upstream gets the client's cookies byte for byte, less
-// zeropoint's own. Values with quotes, spaces or non-ASCII text used to be
+// midway's own. Values with quotes, spaces or non-ASCII text used to be
 // dropped on the way.
 func TestCookieHeaderForwardedAsSent(t *testing.T) {
 	for in, want := range map[string]string{
@@ -39,23 +39,23 @@ func TestCookieHeaderForwardedAsSent(t *testing.T) {
 		}
 	}
 
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
 	var got []string
 	w.answer = func(rw http.ResponseWriter, r *http.Request) bool {
 		got = r.Header["Cookie"]
 		return false
 	}
-	r := httptest.NewRequest("GET", "https://app.zeropoint.test/", nil)
+	r := httptest.NewRequest("GET", "https://app.midway.test/", nil)
 	r.RemoteAddr = "203.0.113.7:1"
 	r.Header["Cookie"] = []string{`json={"a":1}; uni=héllo; __Host-zp_session=SECRET; q="quoted"`, `__Host-zp_state=x`, `second=line`}
 	rec := httptest.NewRecorder()
 	w.g.ServeHTTP(rec, r)
-	// The line that held only zeropoint's cookie is gone; the others are
+	// The line that held only midway's cookie is gone; the others are
 	// still two lines.
 	if j := strings.Join(got, "|"); rec.Code != 200 || j != `json={"a":1}; uni=héllo; q="quoted"|second=line` {
 		t.Fatalf("cookies at the upstream: %d %q", rec.Code, got)
 	}
-	r = httptest.NewRequest("GET", "https://app.zeropoint.test/", nil)
+	r = httptest.NewRequest("GET", "https://app.midway.test/", nil)
 	r.RemoteAddr = "203.0.113.7:1"
 	r.Header.Set("Cookie", "__Host-zp_session=only")
 	got = []string{"unset"}
@@ -65,27 +65,27 @@ func TestCookieHeaderForwardedAsSent(t *testing.T) {
 	}
 }
 
-// Upstream cookies become host-only, and nothing in zeropoint's namespace
+// Upstream cookies become host-only, and nothing in midway's namespace
 // passes, whatever the spelling; a cookie without a name whose value would
 // come back under the session's name is among those (finding #126).
 func TestUpstreamSetCookieVariants(t *testing.T) {
 	cases := [][2]string{
-		{"a1=b; DOMAIN=zeropoint.test", "a1=b"},
-		{"a2=b;domain = zeropoint.test", "a2=b"},
+		{"a1=b; DOMAIN=midway.test", "a1=b"},
+		{"a2=b;domain = midway.test", "a2=b"},
 		{"a3=b; Domain", "a3=b"},
-		{"a4=b;\tDomain=zeropoint.test; Path=/", "a4=b; Path=/"},
-		{"a5=b; Path=/; domain=.zeropoint.test; Secure", "a5=b; Path=/; Secure"},
+		{"a4=b;\tDomain=midway.test; Path=/", "a4=b; Path=/"},
+		{"a5=b; Path=/; domain=.midway.test; Secure", "a5=b; Path=/; Secure"},
 		{"a6=__Host-zp_session=in-a-value; Path=/", "a6=__Host-zp_session=in-a-value; Path=/"},
 		{"__Host-zp_session =x; Path=/", ""},
 		{"__Host-zp_state=x", ""},
 		{"__host-zp_session=lower; Path=/", ""},
 		{"__HOST-ZP_SESSION=upper", ""},
 		{"=__Host-zp_session=nameless", ""},
-		{"= __Host-zp_session=nameless; Domain=zeropoint.test", ""},
+		{"= __Host-zp_session=nameless; Domain=midway.test", ""},
 		{"__Host-zp_session", ""},
 		{"__Host-zp_anything-else=1", ""},
 	}
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
 	w.answer = func(rw http.ResponseWriter, r *http.Request) bool {
 		for _, c := range cases {
 			rw.Header().Add("Set-Cookie", c[0])
@@ -98,7 +98,7 @@ func TestUpstreamSetCookieVariants(t *testing.T) {
 			want = append(want, c[1])
 		}
 	}
-	got := w.do("GET", "app.zeropoint.test", "/", nil, "").Result().Header.Values("Set-Cookie")
+	got := w.do("GET", "app.midway.test", "/", nil, "").Result().Header.Values("Set-Cookie")
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("Set-Cookie:\n got %q\nwant %q", got, want)
 	}
@@ -107,7 +107,7 @@ func TestUpstreamSetCookieVariants(t *testing.T) {
 // Finding #116: an upstream can clear its own origin's cache and storage,
 // but not the cookies of the whole gate domain.
 func TestClearSiteData(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
 	for _, c := range []struct {
 		in   []string
 		want string
@@ -130,7 +130,7 @@ func TestClearSiteData(t *testing.T) {
 			}
 			return false
 		}
-		got := w.do("GET", "app.zeropoint.test", "/", nil, "").Result().Header.Values("Clear-Site-Data")
+		got := w.do("GET", "app.midway.test", "/", nil, "").Result().Header.Values("Clear-Site-Data")
 		if strings.Join(got, "|") != c.want {
 			t.Errorf("Clear-Site-Data %q passed on as %q, want %q", c.in, got, c.want)
 		}
@@ -140,7 +140,7 @@ func TestClearSiteData(t *testing.T) {
 // A cookie planted under the session's or the state's name doesn't hide the
 // real one: every cookie of that name is tried.
 func TestPlantedCookiesDontShadow(t *testing.T) {
-	const host = "cal.zeropoint.test"
+	const host = "cal.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "user", Paths: []string{"/"}})
 	real := w.sessionFor(host, "alice")
 	for _, cookies := range []string{
@@ -149,11 +149,11 @@ func TestPlantedCookiesDontShadow(t *testing.T) {
 		"__Host-zp_session=a.b; __Host-zp_session=; " + real.String() + "; app=1",
 	} {
 		e := decodeEcho(t, w.do("GET", host, "/", map[string]string{"Cookie": cookies}, ""))
-		if strings.Join(e.Headers["Zeropoint-User"], "") != "alice" {
-			t.Errorf("Cookie %q: user %v", cookies, e.Headers["Zeropoint-User"])
+		if strings.Join(e.Headers["Midway-User"], "") != "alice" {
+			t.Errorf("Cookie %q: user %v", cookies, e.Headers["Midway-User"])
 		}
 		if c := strings.Join(e.Headers["Cookie"], ";"); strings.Contains(c, "zp_") {
-			t.Errorf("zeropoint cookies reached the upstream: %q", c)
+			t.Errorf("midway cookies reached the upstream: %q", c)
 		}
 	}
 	// Only forged ones: no session.
@@ -192,7 +192,7 @@ func TestPlantedCookiesDontShadow(t *testing.T) {
 // Finding #126: creating a session on a user route leaves one access record
 // in the log: who, which route, from where. No secrets.
 func TestSessionCreatedIsLogged(t *testing.T) {
-	const host = "cal.zeropoint.test"
+	const host = "cal.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "user", Paths: []string{"/"}})
 	tok := api.SignAssertion(w.key, api.Assertion{Aud: host, Sub: "user-id-1", Name: "alice", Nonce: "state-secret", JTI: "jti-secret",
 		IAT: w.now, EXP: w.now.Add(30 * time.Second), Auth: "classical", SessionMax: w.now.Add(15 * time.Minute)})

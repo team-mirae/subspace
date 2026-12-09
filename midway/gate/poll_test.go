@@ -19,7 +19,7 @@ import (
 // answer keeps the configuration and doesn't extend its lease; from half
 // the lease on the gate asks for the whole configuration again.
 func TestKnownVersionAndUnchanged(t *testing.T) {
-	const host = "app.zeropoint.test"
+	const host = "app.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
 	var asked []uint64
 	unchanged := false
@@ -102,7 +102,7 @@ func TestKnownVersionAndUnchanged(t *testing.T) {
 // A fetch that the source holds doesn't hold requests up: they are served
 // from the configuration the gate has.
 func TestHeldFetchDoesNotBlockServing(t *testing.T) {
-	const host = "app.zeropoint.test"
+	const host = "app.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
 	holding, release := make(chan struct{}), make(chan struct{})
 	w.fetch = func(ctx context.Context, known uint64) (*api.GateConfig, error) {
@@ -138,7 +138,7 @@ func TestRunPacing(t *testing.T) {
 	const every = 60 * time.Millisecond
 	run := func(hold time.Duration, changed bool) int32 {
 		var calls atomic.Int32
-		cfg := &api.GateConfig{Version: 1, LeaseExpires: time.Now().Add(time.Hour), GateDomain: "zeropoint.test"}
+		cfg := &api.GateConfig{Version: 1, LeaseExpires: time.Now().Add(time.Hour), GateDomain: "midway.test"}
 		g := New(func(ctx context.Context, known uint64) (*api.GateConfig, error) {
 			calls.Add(1)
 			select {
@@ -214,7 +214,7 @@ func TestPacer(t *testing.T) {
 // A failing source is logged and asked again; the gate serves from what it
 // has until the lease ends.
 func TestRunSurvivesErrors(t *testing.T) {
-	w := newWorld(t, api.GateRoute{Host: "app.zeropoint.test", Access: "public", Paths: []string{"/"}})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
 	var calls atomic.Int32
 	w.fetch = func(context.Context, uint64) (*api.GateConfig, error) {
 		calls.Add(1)
@@ -229,7 +229,7 @@ func TestRunSurvivesErrors(t *testing.T) {
 	if !strings.Contains(w.log.String(), "daemon is away") {
 		t.Errorf("failures not logged:\n%s", w.log)
 	}
-	if rec := w.do("GET", "app.zeropoint.test", "/", nil, ""); rec.Code != 200 {
+	if rec := w.do("GET", "app.midway.test", "/", nil, ""); rec.Code != 200 {
 		t.Fatalf("serving from the cached configuration: %d", rec.Code)
 	}
 }

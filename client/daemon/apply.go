@@ -399,7 +399,7 @@ func (s *session) applyLocked(m *api.NetMap) {
 			if natted && opens(p) {
 				keepalive = natKeepalive
 			}
-			if p.Exit && want != "" && p.Name == want && exitPeer == "" {
+			if _, canExit := s.dp.(exitDatapath); canExit && p.Exit && want != "" && p.Name == want && exitPeer == "" {
 				// The chosen exit: all of IPv4 goes to it (SetExitRoute
 				// routes it), which it forwards to public addresses.
 				allowed = append(allowed, netip.PrefixFrom(netip.IPv4Unspecified(), 0))

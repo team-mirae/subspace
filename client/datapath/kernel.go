@@ -548,7 +548,11 @@ func (k *kernel) SetPeers(peers []Peer) error {
 			pc.Endpoint = p.Endpoint
 		}
 		cfg.Peers = append(cfg.Peers, pc)
-		want = append(want, p.AllowedIPs...)
+		for _, a := range p.AllowedIPs {
+			if a.Bits() > 0 { // never a default route into the tunnel
+				want = append(want, a)
+			}
+		}
 	}
 	gone := map[netlink.Key]bool{}
 	for key := range cur {

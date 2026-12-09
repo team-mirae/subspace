@@ -155,7 +155,7 @@ install-midway)
 	b=$(output "$BASE_STACK" BucketName)
 	# The admin enrolls it (approval with their key); then it is handed to a
 	# service account, which never signs in.
-	ssm master "master user tranches '$ADMIN' +gate >/dev/null; master user list | awk '\$1 == \"$MIDWAY_OWNER\"' | grep -q . || master user add '$MIDWAY_OWNER' -role service"
+	ssm master "master user tranches '$ADMIN' +gate >/dev/null; master user list | awk '\$1 == \"$MIDWAY_OWNER\"' | grep -q . || master user add '$MIDWAY_OWNER' -role service; master user tranches '$MIDWAY_OWNER' +gate"
 	ssm midway "aws s3 cp --only-show-errors s3://$b/artifacts/$VERSION/install-midway.sh /root/install-midway.sh && sh /root/install-midway.sh '$b' '$VERSION' '$CONTROL_HOST' '$MIDWAY_NAME'"
 	for _ in $(seq 20); do
 		out=$(ssm midway "cat /var/log/midway-enroll.log 2>/dev/null" || true)

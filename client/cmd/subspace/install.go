@@ -206,6 +206,7 @@ func cmdInstall(args []string) error {
 		if err := run(systemctl, "enable", "--now", "subspace"); err != nil {
 			return err
 		}
+		waitDaemon(daemon.DefaultSocket, daemonStartWait)
 		fmt.Println("Installed and started subspace.service.")
 		fmt.Println(cliReach("the 'subspace' group"))
 	case "darwin":
@@ -215,6 +216,7 @@ func cmdInstall(args []string) error {
 		if err := reloadLaunchd(); err != nil {
 			return err
 		}
+		waitDaemon(daemon.DefaultSocket, daemonStartWait)
 		fmt.Println("Installed and started the subspace launchd daemon.")
 		fmt.Println(cliReach("the admin group"))
 	default:
@@ -303,6 +305,26 @@ func unitOutdated() string {
 // bootout returns before the old job has exited, and a bootstrap while it is
 // still going fails with "5: Input/output error" and leaves no daemon at all,
 // so wait for the old job to be gone and retry the bootstrap a few times.
+// daemonStartWait is how long install waits for the daemon it started to
+// answer, so that a `subspace up` right after it does not find no daemon.
+const daemonStartWait = 20 * time.Second
+
+// waitDaemon returns once the daemon answers on socket, or warns when it
+// still does not after wait.
+func waitDaemon(socket string, wait time.Duration) {
+	for end := time.Now().Add(wait); ; {
+		_, err := daemon.CallTimeout(socket, daemon.Request{Cmd: "status"}, 2*time.Second)
+		if err == nil || !errors.Is(err, daemon.ErrNoDaemon) {
+			return
+		}
+		if time.Now().After(end) {
+			fmt.Fprintf(os.Stderr, "warning: the daemon does not answer on %s yet (%v)\n", socket, err)
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
 func reloadLaunchd() error {
 	run("/bin/launchctl", "bootout", "system/"+launchdLabel)
 	for i := 0; i < 50 && exec.Command("/bin/launchctl", "print", "system/"+launchdLabel).Run() == nil; i++ {

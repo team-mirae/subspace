@@ -177,6 +177,40 @@ var commands = map[string]command{
 			})
 		},
 	},
+	"user reset-keys": {
+		usage: "<username> [-ttl 1h]   remove every key, end their sessions and links, print a new registration link",
+		flags: func(fs *flag.FlagSet) { fs.Duration("ttl", auth.DefaultLinkTTL, "") },
+		run: func(e *env, fs *flag.FlagSet, a []string) error {
+			if err := need(a, 1, "user reset-keys <username>"); err != nil {
+				return err
+			}
+			n := 0
+			err := e.update("user.reset_keys", func(tx *store.Tx) error {
+				u, err := userByName(tx, a[0])
+				if err != nil {
+					return err
+				}
+				if u.Role() == model.RoleService {
+					return fmt.Errorf("%s is a service account: it has no keys", u.Username)
+				}
+				for _, c := range store.Filter(tx, db.Credentials, func(c *model.Credential) bool {
+					return c.UserID == u.ID && c.Status != model.CredentialRemoved
+				}) {
+					c.Status = model.CredentialRemoved
+					if err := store.Put(tx, db.Credentials, c); err != nil {
+						return err
+					}
+					n++
+				}
+				return auth.EndUserAccess(tx, u.ID)
+			})
+			if err != nil {
+				return err
+			}
+			e.printf("%s: %d key(s) removed, sessions and links ended\n", a[0], n)
+			return registerLink(e, a[0], fs.Lookup("ttl").Value.(flag.Getter).Get().(time.Duration), false)
+		},
+	},
 	"user suspend": {usage: "<username>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setUserStatus(e, a, model.UserSuspended) }},
 	"user resume":  {usage: "<username>", run: func(e *env, _ *flag.FlagSet, a []string) error { return setUserStatus(e, a, model.UserActive) }},
 

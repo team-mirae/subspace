@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/client/datapath"
+	"github.com/team-mirae/subspace/client/filter"
 	"github.com/team-mirae/subspace/client/meshdns"
 	"github.com/team-mirae/subspace/client/pq"
 	"github.com/team-mirae/subspace/client/relaynet"
@@ -336,11 +337,14 @@ func (s *session) applyLocked(m *api.NetMap) {
 		}
 	}
 	var shared []string // peers left out for an address another node holds
-	exitPeer := ""      // the exit node in use (subspace exit), if the map has it
-	want := ""
-	if c := s.d.exitChoice.Load(); c != nil {
-		want = *c
-	}
+	// The exit node the user chose (subspace exit): exitNode is its entry
+	// in the map, if the map has it for this node, and exitPeer its name
+	// once it is configured as the peer that carries internet traffic.
+	pick := s.d.chosenExit()
+	want := pick.name
+	exitNode, exitWhy := exitChoice(m, open, want)
+	exitPeer, exitAt := "", -1
+	_, canExit := exitCapable(s.dp)
 	if open {
 		aware := capsAware(m)
 		for i := range m.Peers {
@@ -406,10 +410,10 @@ func (s *session) applyLocked(m *api.NetMap) {
 			if natted && opens(p) {
 				keepalive = natKeepalive
 			}
-			if _, canExit := s.dp.(exitDatapath); canExit && p.Exit && want != "" && p.Name == want && exitPeer == "" {
-				// The chosen exit: all of IPv4 goes to it (SetExitRoute
-				// routes it), which it forwards to public addresses.
-				allowed = append(allowed, netip.PrefixFrom(netip.IPv4Unspecified(), 0))
+			if canExit && p == exitNode {
+				// The chosen exit: the peer added below carries the node's
+				// internet traffic (its share of IPv4 is set after the loop).
+				exitAt = len(peers)
 				exitPeer = p.Name
 				if natted {
 					keepalive = natKeepalive
@@ -422,6 +426,15 @@ func (s *session) applyLocked(m *api.NetMap) {
 				RespTag:   peerLists(p, api.PeerCapPQRespTag),
 				Endpoints: pqEndpoints(eps, p.PQPort, s.paths.Virtual(key, relaynet.VirtualPQPort))})
 		}
+	}
+	if exitAt >= 0 {
+		// The exit carries what an exit forwards to: IPv4 without the mesh
+		// ranges and the other ranges that are not the internet
+		// (SetExitRoute routes it into the tunnel). It is sent nothing else
+		// and heard under nothing else but its own address: every mesh
+		// address stays with the peer that holds it, and one that no peer
+		// holds leads nowhere.
+		peers[exitAt].ExitIPs = filter.ExitRoutes(ranges)
 	}
 	for k := range s.psks {
 		if !keep[k] {
@@ -473,7 +486,22 @@ func (s *session) applyLocked(m *api.NetMap) {
 	if err := s.dp.SetInbound(m.Inbound); err != nil {
 		fail("configuring the filter", err)
 	}
-	s.applyExitLocked(m, open, want, exitPeer, ranges, fail)
+	if exitNode != nil && exitPeer == "" && exitWhy == "" {
+		exitWhy = "the map's exit node " + want + " is not among this node's peers (see the errors above)"
+	}
+	// The nodes this node forwards for as an exit node: mesh addresses,
+	// like every other address a map names.
+	var exitClients []netip.Addr
+	if open && m.Self.Exit {
+		for _, a := range m.ExitClients {
+			if a.Is4() && inMesh(a) {
+				exitClients = append(exitClients, a)
+			} else {
+				outside = append(outside, "exit client "+a.String())
+			}
+		}
+	}
+	s.applyExitLocked(exitClients, pick, exitPeer, exitWhy, ranges, fail)
 	s.pq.SetPeers(pqPeers)
 	// A peer that started over can't always start the PQ exchange itself:
 	// toward peers it may only answer, the map gives it no address (finding

@@ -21,6 +21,9 @@ type Request struct {
 	CAFile  string `json:"ca_file,omitempty"`
 	Tranche string `json:"tranche,omitempty"`
 	Name    string `json:"name,omitempty"`
+	// Fallback, for "exit": while the chosen exit node is not available,
+	// internet traffic goes out directly instead of being held back.
+	Fallback bool `json:"fallback,omitempty"`
 	// Fingerprint, for "up": the coordinator fingerprint to insist on. A
 	// pointer, so that one given empty (--fingerprint "$UNSET") is not
 	// taken for none given: see Fingerprint.
@@ -313,7 +316,7 @@ func (d *Daemon) handleFrom(req Request, uid int) Response {
 		if req.Name == "" || req.Name == "status" {
 			resp.Status = d.Status()
 		} else {
-			resp.Status, err = d.SetExit(req.Name)
+			resp.Status, err = d.SetExit(req.Name, !req.Fallback)
 		}
 	case "sshhost":
 		resp.SSHHost, err = d.SSHHostCert(req.Key)

@@ -54,7 +54,7 @@ func ParseQuery(b []byte) (*Query, error) {
 	if q.Flags&0x8000 != 0 || binary.BigEndian.Uint16(b[4:6]) != 1 {
 		return nil, errMalformed // a response, or not exactly one question
 	}
-	name, off, err := readName(b, 12, 0)
+	name, off, err := readName(b, 12)
 	if err != nil || off+4 > len(b) {
 		return nil, errMalformed
 	}
@@ -65,16 +65,22 @@ func ParseQuery(b []byte) (*Query, error) {
 	return q, nil
 }
 
+// maxPointers is how many compression pointers one name may follow.
+const maxPointers = 8
+
 // readName reads a name at off and returns it in lower case, labels joined
 // with dots, and the offset after it. A label that contains a dot is
 // refused: joined, it would read as two labels, and the name would be
 // classified and answered as another one than the one asked.
-func readName(b []byte, off, depth int) (string, int, error) {
-	if depth > 8 {
-		return "", 0, errMalformed
-	}
-	var labels []string
-	total := 0
+//
+// The 255 bytes a name may take are counted over the whole name, the parts
+// that compression pointers lead to included: counted for each part alone,
+// a few bytes of a message could stand for a name of thousands, and a
+// message of such names cost its reader far more than its size.
+func readName(b []byte, off int) (string, int, error) {
+	var name [255]byte
+	n, total, pointers := 0, 0, 0
+	end := -1 // the offset after the name: after its first pointer, if any
 	for {
 		if off >= len(b) {
 			return "", 0, errMalformed
@@ -82,7 +88,10 @@ func readName(b []byte, off, depth int) (string, int, error) {
 		l := int(b[off])
 		switch {
 		case l == 0:
-			return strings.ToLower(strings.Join(labels, ".")), off + 1, nil
+			if end < 0 {
+				end = off + 1
+			}
+			return strings.ToLower(string(name[:n])), end, nil
 		case l&0xc0 == 0xc0:
 			if off+1 >= len(b) {
 				return "", 0, errMalformed
@@ -91,14 +100,14 @@ func readName(b []byte, off, depth int) (string, int, error) {
 			if ptr >= off {
 				return "", 0, errMalformed // only backward pointers
 			}
-			rest, _, err := readName(b, ptr, depth+1)
-			if err != nil {
-				return "", 0, err
+			if pointers++; pointers > maxPointers {
+				return "", 0, errMalformed
 			}
-			if rest != "" {
-				labels = append(labels, rest)
+			if end < 0 {
+				end = off + 2
 			}
-			return strings.ToLower(strings.Join(labels, ".")), off + 2, nil
+			off = ptr
+			continue
 		case l > 63:
 			return "", 0, errMalformed
 		}
@@ -113,7 +122,11 @@ func readName(b []byte, off, depth int) (string, int, error) {
 		if bytes.IndexByte(label, '.') >= 0 {
 			return "", 0, errMalformed
 		}
-		labels = append(labels, string(label))
+		if n > 0 {
+			name[n] = '.'
+			n++
+		}
+		n += copy(name[n:], label)
 		off += 1 + l
 	}
 }
@@ -168,11 +181,11 @@ func AnswersQuery(resp, query []byte) bool {
 	if binary.BigEndian.Uint16(resp[4:6]) == 0 {
 		return resp[3]&0x0f != RcodeSuccess
 	}
-	qn, qoff, err := readName(query, 12, 0)
+	qn, qoff, err := readName(query, 12)
 	if err != nil || qoff+4 > len(query) || binary.BigEndian.Uint16(query[4:6]) != 1 {
 		return false
 	}
-	rn, roff, err := readName(resp, 12, 0)
+	rn, roff, err := readName(resp, 12)
 	if err != nil || roff+4 > len(resp) {
 		return false
 	}
@@ -199,7 +212,7 @@ func ParseAnswers(b []byte) (int, []netip.Addr, error) {
 	qd, an := int(binary.BigEndian.Uint16(b[4:6])), int(binary.BigEndian.Uint16(b[6:8]))
 	off := 12
 	for i := 0; i < qd; i++ {
-		_, o, err := readName(b, off, 0)
+		_, o, err := readName(b, off)
 		if err != nil || o+4 > len(b) {
 			return 0, nil, errMalformed
 		}
@@ -207,7 +220,7 @@ func ParseAnswers(b []byte) (int, []netip.Addr, error) {
 	}
 	var out []netip.Addr
 	for i := 0; i < an; i++ {
-		_, o, err := readName(b, off, 0)
+		_, o, err := readName(b, off)
 		if err != nil || o+10 > len(b) {
 			return 0, nil, errMalformed
 		}
@@ -225,46 +238,73 @@ func ParseAnswers(b []byte) (int, []netip.Addr, error) {
 	return rcode, out, nil
 }
 
-// Names returns the names a response speaks of: the owner name of every
-// record in its answer, authority and additional sections, and the target
-// of every CNAME and DNAME among them. A forwarder checks them before it
-// passes an outside resolver's answer on, so that records for names it
-// answers itself never reach a client (or a cache in between).
-func Names(b []byte) ([]string, error) {
+// MaxRecords is how many records of a response EachName reads.
+const MaxRecords = 512
+
+// ErrTooManyRecords is EachName's error for a response with more than
+// MaxRecords records.
+var ErrTooManyRecords = errors.New("dns: too many records")
+
+// EachName calls f with the names a response speaks of, in order, until f
+// returns false: the owner name of every record in its answer, authority
+// and additional sections, and the target of every CNAME and DNAME among
+// them. A forwarder checks them before it passes an outside resolver's
+// answer on, so that records for names it answers itself never reach a
+// client (or a cache in between).
+//
+// What reading a response costs is bounded whatever it holds: no name is
+// kept, a name is at most 255 bytes, and a response with more than
+// MaxRecords records is not read (ErrTooManyRecords).
+func EachName(b []byte, f func(name string) bool) error {
 	if len(b) < 12 || binary.BigEndian.Uint16(b[2:4])&0x8000 == 0 {
-		return nil, errMalformed
+		return errMalformed
 	}
 	qd := int(binary.BigEndian.Uint16(b[4:6]))
 	rrs := int(binary.BigEndian.Uint16(b[6:8])) + int(binary.BigEndian.Uint16(b[8:10])) + int(binary.BigEndian.Uint16(b[10:12]))
+	if rrs > MaxRecords {
+		return ErrTooManyRecords
+	}
 	off := 12
 	for i := 0; i < qd; i++ {
-		_, o, err := readName(b, off, 0)
+		_, o, err := readName(b, off)
 		if err != nil || o+4 > len(b) {
-			return nil, errMalformed
+			return errMalformed
 		}
 		off = o + 4
 	}
-	var out []string
 	for i := 0; i < rrs; i++ {
-		name, o, err := readName(b, off, 0)
+		name, o, err := readName(b, off)
 		if err != nil || o+10 > len(b) {
-			return nil, errMalformed
+			return errMalformed
 		}
 		typ := binary.BigEndian.Uint16(b[o : o+2])
 		l := int(binary.BigEndian.Uint16(b[o+8 : o+10]))
 		end := o + 10 + l
 		if end > len(b) {
-			return nil, errMalformed
+			return errMalformed
 		}
-		out = append(out, name)
+		if !f(name) {
+			return nil
+		}
 		if typ == TypeCNAME || typ == TypeDNAME {
-			target, to, err := readName(b[:end], o+10, 0)
+			target, to, err := readName(b[:end], o+10)
 			if err != nil || to != end {
-				return nil, errMalformed
+				return errMalformed
 			}
-			out = append(out, target)
+			if !f(target) {
+				return nil
+			}
 		}
 		off = end
+	}
+	return nil
+}
+
+// Names returns the names EachName finds in a response.
+func Names(b []byte) ([]string, error) {
+	var out []string
+	if err := EachName(b, func(name string) bool { out = append(out, name); return true }); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

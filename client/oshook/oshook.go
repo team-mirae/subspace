@@ -220,6 +220,10 @@ type DNSHook interface {
 	// with all every other query too (the coordinator set network-wide
 	// fallback resolvers); without all it undoes an earlier all.
 	Install(iface, domain string, search []string, all bool) error
+	// Searches reports whether Install gives the system the search domains,
+	// so that its resolvers may ask for x.y.<search domain> when x.y did
+	// not resolve as given (the C library's do, for names with dots too).
+	Searches() bool
 	// CaptureListen is where the stub must also listen before Install with
 	// all (the zero value: Listen suffices).
 	CaptureListen() netip.AddrPort

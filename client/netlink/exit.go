@@ -2,8 +2,97 @@
 
 package netlink
 
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+)
+
 // nfInetPostRouting is NF_INET_POST_ROUTING.
 const nfInetPostRouting = 4
+
+// NFT_CT_STATUS, and the conntrack status bit of a connection whose
+// destination was rewritten (IPS_DST_NAT).
+const (
+	nftCtStatus    = 2
+	ctStatusDstNAT = 1 << 5
+)
+
+// The exit table's sets.
+const (
+	setExitClients = "clients"
+	setExitBlocked = "blocked"
+)
+
+// ExitSpec is the table of an exit node (ApplyExitTable): what the host
+// forwards and NATs for the mesh interface, and for whom.
+//
+//	set clients { type ipv4_addr; flags interval; elements = { C, ... } }
+//	set blocked { type ipv4_addr; flags interval; elements = { B, ... } }
+//	chain input {
+//		type filter hook input priority filter; policy accept;
+//		iifname IF ip daddr != L counter drop
+//		iifname IF meta nfproto ipv6 counter drop
+//	}
+//	chain forward {
+//		type filter hook forward priority filter; policy accept;
+//		iifname IF oifname IF counter drop
+//		iifname IF meta nfproto ipv6 counter drop
+//		iifname IF ip daddr @blocked counter drop
+//		iifname IF ct status dnat counter drop
+//		iifname IF ip saddr @clients accept
+//		iifname IF counter drop
+//		oifname IF ct state established,related accept
+//		oifname IF counter drop
+//	}
+//	chain postrouting {
+//		type nat hook postrouting priority 100; policy accept;
+//		iifname IF ip saddr @clients masquerade
+//	}
+//
+// From the tunnel, only the clients' IPv4 packets leave by another
+// interface, masqueraded, and only to a destination outside Blocked as it
+// stands after any rewriting by the host's own rules (a published port
+// leads to a private address; a destination rewritten at all is refused).
+// Into the tunnel go only the replies. What arrives through the tunnel for
+// the host itself is for Local, its mesh address, or it is dropped: the
+// host's other addresses are no part of what an exit serves. The daemon's
+// own filter decides all of this first; the table is the second check, and
+// the one that holds for what the host's routing and NAT make of a packet
+// after the daemon passed it.
+type ExitSpec struct {
+	Interface string // the mesh interface, e.g. "subspace0"
+	// Local is the node's IPv4 mesh address on the interface.
+	Local netip.Addr
+	// Clients are the IPv4 mesh addresses forwarded for.
+	Clients []netip.Addr
+	// Blocked are the IPv4 ranges nothing is forwarded to.
+	Blocked []netip.Prefix
+}
+
+func (s *ExitSpec) validate() error {
+	if err := validIfname(s.Interface); err != nil {
+		return err
+	}
+	if !s.Local.Is4() {
+		return fmt.Errorf("netlink: invalid local address %v for an exit table", s.Local)
+	}
+	if len(s.Clients) == 0 {
+		return errors.New("netlink: an exit table needs a client")
+	}
+	for _, c := range s.Clients {
+		if !c.Is4() {
+			return fmt.Errorf("netlink: invalid exit client %v", c)
+		}
+	}
+	if len(s.Blocked) == 0 {
+		return errors.New("netlink: an exit table needs the ranges it never forwards to")
+	}
+	if err := checkPrefixes(IPv4, s.Blocked); err != nil {
+		return fmt.Errorf("netlink: %w", err)
+	}
+	return nil
+}
 
 // natChain adds a base chain of type nat.
 func (b *nftBuilder) natChain(name string, hook uint32, prio int32) {
@@ -19,13 +108,50 @@ func (b *nftBuilder) natChain(name string, hook uint32, prio int32) {
 	})
 }
 
+// ctStatus matches when any of the given conntrack status bits is set.
+func (x *exprList) ctStatus(bits uint32) {
+	x.expr("ct", func(e *encoder) {
+		e.be32(nftaCtDreg, nftReg1)
+		e.be32(nftaCtKey, nftCtStatus)
+	})
+	x.expr("bitwise", func(e *encoder) {
+		e.be32(nftaBitwiseSreg, nftReg1)
+		e.be32(nftaBitwiseDreg, nftReg1)
+		e.be32(nftaBitwiseLen, 4)
+		m := e.nest(nftaBitwiseMask)
+		e.attr(nftaDataValue, ne.AppendUint32(nil, bits)) // ct status is host order
+		e.end(m)
+		z := e.nest(nftaBitwiseXor)
+		e.attr(nftaDataValue, make([]byte, 4))
+		e.end(z)
+	})
+	x.cmp(nftCmpNeq, make([]byte, 4))
+}
+
 // exitTableRequests builds the table of an exit node (ApplyExitTable).
-func exitTableRequests(name, ifname string) []request {
+func exitTableRequests(name string, spec *ExitSpec) []request {
+	ifname := spec.Interface
 	b := &nftBuilder{table: name}
 	b.addTable()
 	b.delTable()
 	b.addTable()
-	b.baseChain("forward", nfInetForward, 0)
+	set := func(name string, prefixes []netip.Prefix) uint32 {
+		id := b.newSet(name, nftSetInterval, nftTypeIPAddr, 4)
+		var iv []interval
+		for _, p := range prefixes {
+			iv = append(iv, prefixInterval(p))
+		}
+		b.setElems(nftMsgNewSetElem, name, id, intervalElems(mergeIntervals(iv)))
+		return id
+	}
+	var hosts []netip.Prefix
+	for _, c := range spec.Clients {
+		hosts = append(hosts, netip.PrefixFrom(c, 32))
+	}
+	clients := set(setExitClients, hosts)
+	blocked := set(setExitBlocked, spec.Blocked)
+	b.baseChain(chainInput, nfInetLocalIn, 0)
+	b.baseChain(chainForward, nfInetForward, 0)
 	b.natChain("postrouting", nfInetPostRouting, 100)
 	in := func(x *exprList) {
 		x.meta(nftMetaIifname)
@@ -35,50 +161,88 @@ func exitTableRequests(name, ifname string) []request {
 		x.meta(nftMetaOifname)
 		x.cmp(nftCmpEq, ifnameBytes(ifname))
 	}
-	// From the tunnel: IPv4 out to another interface only (the daemon has
-	// already checked source and destination); nothing back into the
-	// tunnel, no IPv6.
-	b.rule("forward", "add rule: iifname "+ifname+" oifname "+ifname+" counter drop", func(x *exprList) {
-		in(x)
-		out(x)
+	drop := func(x *exprList) {
 		x.counter()
 		x.verdict(nfDrop, "")
+	}
+	// For the host itself, through the tunnel: its mesh address, and
+	// nothing else of it.
+	b.rule(chainInput, "add rule: iifname "+ifname+" ip daddr != "+spec.Local.String()+" counter drop", func(x *exprList) {
+		in(x)
+		x.nfproto(true)
+		x.daddr(true)
+		x.cmp(nftCmpNeq, spec.Local.AsSlice())
+		drop(x)
 	})
-	b.rule("forward", "add rule: iifname "+ifname+" meta nfproto ipv6 counter drop", func(x *exprList) {
+	b.rule(chainInput, "add rule: iifname "+ifname+" meta nfproto ipv6 counter drop", func(x *exprList) {
 		in(x)
 		x.nfproto(false)
-		x.counter()
-		x.verdict(nfDrop, "")
+		drop(x)
+	})
+	// From the tunnel: the clients' IPv4, out by another interface, to
+	// where an exit forwards.
+	b.rule(chainForward, "add rule: iifname "+ifname+" oifname "+ifname+" counter drop", func(x *exprList) {
+		in(x)
+		out(x)
+		drop(x)
+	})
+	b.rule(chainForward, "add rule: iifname "+ifname+" meta nfproto ipv6 counter drop", func(x *exprList) {
+		in(x)
+		x.nfproto(false)
+		drop(x)
+	})
+	b.rule(chainForward, "add rule: iifname "+ifname+" ip daddr @"+setExitBlocked+" counter drop", func(x *exprList) {
+		in(x)
+		x.nfproto(true)
+		x.daddr(true)
+		x.lookup(setExitBlocked, blocked)
+		drop(x)
+	})
+	b.rule(chainForward, "add rule: iifname "+ifname+" ct status dnat counter drop", func(x *exprList) {
+		in(x)
+		x.ctStatus(ctStatusDstNAT)
+		drop(x)
+	})
+	b.rule(chainForward, "add rule: iifname "+ifname+" ip saddr @"+setExitClients+" accept", func(x *exprList) {
+		in(x)
+		x.nfproto(true)
+		x.saddr(true)
+		x.lookup(setExitClients, clients)
+		x.verdict(nfAccept, "")
+	})
+	b.rule(chainForward, "add rule: iifname "+ifname+" counter drop", func(x *exprList) {
+		in(x)
+		drop(x)
 	})
 	// Into the tunnel: only what answers the connections its nodes opened.
-	b.rule("forward", "add rule: oifname "+ifname+" ct state established,related accept", func(x *exprList) {
+	b.rule(chainForward, "add rule: oifname "+ifname+" ct state established,related accept", func(x *exprList) {
 		out(x)
 		x.ctState(ctStateEstablished | ctStateRelated)
 		x.verdict(nfAccept, "")
 	})
-	b.rule("forward", "add rule: oifname "+ifname+" counter drop", func(x *exprList) {
+	b.rule(chainForward, "add rule: oifname "+ifname+" counter drop", func(x *exprList) {
 		out(x)
-		x.counter()
-		x.verdict(nfDrop, "")
+		drop(x)
 	})
-	b.rule("postrouting", "add rule: iifname "+ifname+" meta nfproto ipv4 masquerade", func(x *exprList) {
+	b.rule("postrouting", "add rule: iifname "+ifname+" ip saddr @"+setExitClients+" masquerade", func(x *exprList) {
 		in(x)
 		x.nfproto(true)
+		x.saddr(true)
+		x.lookup(setExitClients, clients)
 		x.expr("masq", nil)
 	})
 	return b.rs
 }
 
 // ApplyExitTable atomically replaces the inet table called name with the
-// forwarding and NAT an exit node needs for the mesh interface ifname:
-// IPv4 from the tunnel to the other interfaces, masqueraded; into the
-// tunnel only replies. It touches no other table.
-func (c *Client) ApplyExitTable(name, ifname string) error {
+// forwarding and NAT of an exit node (ExitSpec). It touches no other
+// table.
+func (c *Client) ApplyExitTable(name string, spec ExitSpec) error {
 	if err := validName("table", name); err != nil {
 		return err
 	}
-	if err := validName("interface", ifname); err != nil {
+	if err := spec.validate(); err != nil {
 		return err
 	}
-	return c.nftBatch(exitTableRequests(name, ifname))
+	return c.nftBatch(exitTableRequests(name, &spec))
 }

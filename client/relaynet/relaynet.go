@@ -177,10 +177,8 @@ func New(cfg Config) (*Manager, error) {
 	}
 	if cfg.Resolve == nil {
 		cfg.Resolve = func(ctx context.Context, host string) ([]netip.Addr, error) {
-			if a, err := netip.ParseAddr(host); err == nil {
-				return []netip.Addr{a}, nil
-			}
-			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			// Off the tunnel like the connections it is for.
+			return bypass.Lookup(ctx, host)
 		}
 	}
 	m := &Manager{cfg: cfg, relays: map[string]*relay{}, echoes: map[[relayproto.TxIDLen]byte]echoWait{},

@@ -20,6 +20,21 @@ var (
 		Ports: []model.PortRange{{Proto: "tcp", From: 22, To: 22}, {Proto: "udp", From: 53, To: 53}}}}
 )
 
+// newFilter is New for a node whose peers are core and edge.
+func newFilter() *Filter {
+	f := New()
+	f.SetPeers(hosts(core, edge))
+	return f
+}
+
+func hosts(addrs ...netip.Addr) []netip.Prefix {
+	var out []netip.Prefix
+	for _, a := range addrs {
+		out = append(out, netip.PrefixFrom(a, a.BitLen()))
+	}
+	return out
+}
+
 func ip4(src, dst netip.Addr, proto byte, l4 []byte) []byte {
 	p := make([]byte, 20+len(l4))
 	p[0] = 0x45
@@ -62,7 +77,7 @@ const (
 )
 
 func TestNewConnections(t *testing.T) {
-	f := New()
+	f := newFilter()
 	f.SetLocal(self)
 	f.SetRules(rules)
 	cases := []struct {
@@ -94,7 +109,7 @@ func TestNewConnections(t *testing.T) {
 // Trust flows downhill: this node may open connections to edge, and edge's
 // replies come back even though edge can't open anything.
 func TestRepliesToOutbound(t *testing.T) {
-	f := New()
+	f := newFilter()
 	f.SetLocal(self)
 	f.SetRules(rules)
 	f.Outbound(tcp(self, edge, 50000, 443, syn))
@@ -115,7 +130,7 @@ func TestRepliesToOutbound(t *testing.T) {
 }
 
 func TestFlowExpiryAndRuleChange(t *testing.T) {
-	f := New()
+	f := newFilter()
 	f.SetLocal(self)
 	now := time.Unix(1000, 0)
 	f.now = func() time.Time { return now }
@@ -158,7 +173,7 @@ func TestFlowExpiryAndRuleChange(t *testing.T) {
 }
 
 func TestDestinationMustBeLocal(t *testing.T) {
-	f := New()
+	f := newFilter()
 	f.SetRules(rules)
 	if f.Inbound(tcp(core, self, 40000, 22, syn)) {
 		t.Fatal("accepted before the local address is known")
@@ -185,7 +200,7 @@ func TestDestinationMustBeLocal(t *testing.T) {
 }
 
 func TestTCPLifecycle(t *testing.T) {
-	f := New()
+	f := newFilter()
 	f.SetLocal(self)
 	now := time.Unix(1000, 0)
 	f.now = func() time.Time { return now }
@@ -246,7 +261,7 @@ func TestTCPLifecycle(t *testing.T) {
 
 // A bare SYN on a tuple with an entry is checked against the rules.
 func TestSYNRechecked(t *testing.T) {
-	f := New()
+	f := newFilter()
 	f.SetLocal(self)
 	f.SetRules(rules)
 	if !f.Inbound(tcp(core, self, 40000, 22, syn)) {
@@ -261,7 +276,7 @@ func TestSYNRechecked(t *testing.T) {
 
 // One peer filling the table only pushes out its own flows.
 func TestEvictionPerPeer(t *testing.T) {
-	f := New()
+	f := newFilter()
 	f.SetLocal(self)
 	f.SetRules(rules)
 	f.Outbound(tcp(self, edge, 50000, 443, syn)) // someone else's flow
@@ -272,7 +287,7 @@ func TestEvictionPerPeer(t *testing.T) {
 		f.Inbound(udp(core, self, uint16(1000+i%60000), 53))
 		f.Inbound(tcp(core, self, uint16(2+i%60000), 22, syn))
 	}
-	if n := f.peers[core].Len(); n > maxFlowsPerPeer {
+	if n := f.peers[core].in.Len(); n > maxFlowsPerPeer {
 		t.Fatalf("peer holds %d flows, cap %d", n, maxFlowsPerPeer)
 	}
 	if !f.Inbound(tcp(edge, self, 443, 50000, synack)) {
@@ -281,14 +296,14 @@ func TestEvictionPerPeer(t *testing.T) {
 	if f.Inbound(tcp(core, self, 1, 22, ack)) {
 		t.Fatal("the flooding peer's oldest flow was not the one evicted")
 	}
-	if len(f.flows) != f.peers[core].Len()+f.peers[edge].Len() {
-		t.Fatalf("flow table (%d) and peer lists disagree", len(f.flows))
+	if len(f.flows) != f.peers[core].in.Len()+f.peers[edge].sent() || f.nIn != f.peers[core].in.Len() || f.nOut != 1 {
+		t.Fatalf("flow table (%d; %d in, %d out) and peer lists disagree", len(f.flows), f.nIn, f.nOut)
 	}
 }
 
 // When the table is full, the largest peer gives way.
 func TestEvictionGlobal(t *testing.T) {
-	f := New()
+	f := newFilter()
 	f.SetLocal(self)
 	var rs []api.InboundRule
 	n := maxFlows/maxFlowsPerPeer + 1
@@ -316,7 +331,7 @@ func TestEvictionGlobal(t *testing.T) {
 }
 
 func TestFragmentsDropped(t *testing.T) {
-	f := New()
+	f := newFilter()
 	f.SetLocal(self)
 	f.SetRules(rules)
 	p := udp(core, self, 5353, 53)
@@ -329,7 +344,7 @@ func TestFragmentsDropped(t *testing.T) {
 func TestSaveRestore(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	clock := func() time.Time { return now }
-	f := New()
+	f := newFilter()
 	f.now = clock
 	f.SetLocal(self)
 	f.SetRules(rules)
@@ -346,7 +361,7 @@ func TestSaveRestore(t *testing.T) {
 
 	// The next daemon: nothing passes on the saved table's word alone.
 	now = now.Add(2 * time.Second)
-	g := New()
+	g := newFilter()
 	g.now = clock
 	if n := g.Restore(b, time.Minute); n != 2 {
 		t.Fatalf("restored %d flows, want 2", n)
@@ -371,7 +386,7 @@ func TestSaveRestore(t *testing.T) {
 
 	// Rules that no longer allow it: the restored flow stays shut, and
 	// this node's own packets don't re-open it.
-	h := New()
+	h := newFilter()
 	h.now = clock
 	h.Restore(b, time.Minute)
 	h.SetLocal(self)
@@ -385,7 +400,7 @@ func TestSaveRestore(t *testing.T) {
 	}
 
 	// Refused: a stale table, a table into a filter in use, garbage.
-	old := New()
+	old := newFilter()
 	old.now = func() time.Time { return now.Add(time.Hour) }
 	if n := old.Restore(b, time.Minute); n != 0 {
 		t.Fatalf("restored %d flows from a stale table", n)
@@ -393,7 +408,7 @@ func TestSaveRestore(t *testing.T) {
 	if n := g.Restore(b, time.Minute); n != 0 {
 		t.Fatalf("restored %d flows into a filter in use", n)
 	}
-	if n := New().Restore([]byte("{"), time.Minute); n != 0 {
+	if n := newFilter().Restore([]byte("{"), time.Minute); n != 0 {
 		t.Fatal("restored garbage")
 	}
 }
@@ -401,7 +416,7 @@ func TestSaveRestore(t *testing.T) {
 func TestRestoreKeepsExpiry(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	clock := func() time.Time { return now }
-	f := New()
+	f := newFilter()
 	f.now = clock
 	f.SetLocal(self)
 	f.SetRules(rules)
@@ -409,14 +424,14 @@ func TestRestoreKeepsExpiry(t *testing.T) {
 	f.Outbound(udp(self, core, 53, 5353))
 	now = now.Add(udpTimeout - 10*time.Second)
 	b := f.Save()
-	g := New()
+	g := newFilter()
 	g.now = clock
 	g.Restore(b, time.Minute)
 	g.SetLocal(self)
 	g.SetRules([]api.InboundRule{{Peer: "core", Sources: rules[0].Sources, Ports: []model.PortRange{{Proto: "udp", From: 53, To: 53}}}})
 	// A forged far-off expiry is not taken.
 	forged := []byte(`{"at":"` + now.Format(time.RFC3339) + `","flows":[{"proto":6,"remote":"10.98.0.2:1","local":"10.97.0.2:2","exp":"` + now.Add(24*time.Hour).Format(time.RFC3339) + `"}]}`)
-	if n := New().Restore(forged, time.Minute); n != 0 {
+	if n := newFilter().Restore(forged, time.Minute); n != 0 {
 		t.Fatalf("took %d flows with an impossible expiry", n)
 	}
 	now = now.Add(11 * time.Second)
@@ -438,7 +453,7 @@ func icmpError(src, dst netip.Addr, quoted []byte) []byte {
 // except the reply to this node's own echo request and errors about this
 // node's own packets.
 func TestICMPOnlyAnswersWhatWasSent(t *testing.T) {
-	f := New()
+	f := newFilter()
 	f.SetLocal(self)
 	f.SetRules(rules)
 	const echoReq, echoReply, timestamp = 8, 0, 13
@@ -514,7 +529,7 @@ func TestICMPOnlyAnswersWhatWasSent(t *testing.T) {
 // nothing after, is half-open and ends after openingTimeout however long
 // this node keeps answering.
 func TestHalfOpenInboundExpiresSoon(t *testing.T) {
-	f := New()
+	f := newFilter()
 	f.SetLocal(self)
 	now := time.Unix(1000, 0)
 	f.now = func() time.Time { return now }

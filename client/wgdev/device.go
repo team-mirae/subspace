@@ -823,7 +823,9 @@ func (d *Device) readTUN() {
 	}
 }
 
-// route finds the peer whose allowed IPs contain dst (longest prefix).
+// route finds the peer whose allowed IPs contain dst (longest prefix): the
+// peer packets to dst are sent to, and the only one packets from dst are
+// taken from.
 func (d *Device) route(dst netip.Addr) *peer {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -1589,7 +1591,6 @@ func (d *Device) handleTransport(msg []byte, src netip.AddrPort, w *work) {
 	}
 	queue := p.queue
 	p.queue = nil
-	allowed := p.cfg.AllowedIPs
 	p.mu.Unlock()
 	if !wake.IsZero() {
 		d.arm(wake)
@@ -1604,25 +1605,20 @@ func (d *Device) handleTransport(msg []byte, src netip.AddrPort, w *work) {
 	if !ok {
 		return
 	}
-	// Cryptokey routing: the inner source must be one of the peer's
-	// allowed IPs, or the packet is dropped.
+	// Cryptokey routing: a packet is taken from a peer only if packets to
+	// its inner source would be sent to that same peer, by the longest
+	// matching prefix over every peer's allowed IPs, as kernel WireGuard
+	// does. The source being somewhere in the sender's own allowed IPs is
+	// not enough once one peer holds more than single addresses (an exit
+	// node's share of IPv4): another peer's address would lie inside it.
 	srcIP, ok := srcAddr(pkt)
-	if !ok || !containsAddr(allowed, srcIP) {
+	if !ok || d.route(srcIP) != p {
 		return
 	}
 	if d.opt.Filter != nil && !d.opt.Filter(p.key, pkt, true) {
 		return
 	}
 	d.tun.Write(pkt)
-}
-
-func containsAddr(ps []netip.Prefix, a netip.Addr) bool {
-	for _, p := range ps {
-		if p.Contains(a) {
-			return true
-		}
-	}
-	return false
 }
 
 // ---- timers ----

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -59,6 +60,14 @@ func removeLeftovers(backstops []netip.Prefix) error {
 	var errs []error
 	if err != nil {
 		errs = append(errs, fmt.Errorf("the daemon's interface, table or routes may still be there: %w", err))
+	}
+	// IPv4 forwarding that an exit node turned on and its daemon did not
+	// live to turn off again.
+	switch did, err := datapath.RestoreForwarding(filepath.Join(state.DefaultDir(), datapath.ForwardFileName)); {
+	case err != nil:
+		errs = append(errs, fmt.Errorf("IPv4 forwarding, which the exit node turned on, may still be on: %w", err))
+	case did:
+		fmt.Println("turned IPv4 forwarding off again, as it was before this node became an exit node")
 	}
 	if err := oshook.RestoreDNS(state.DefaultDir()); err != nil {
 		errs = append(errs, fmt.Errorf("the system's DNS settings may still point at subspace: %w", err))

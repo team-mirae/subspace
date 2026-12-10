@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
-	"os"
 	"reflect"
 	"slices"
 	"sync"
@@ -38,7 +37,7 @@ type nlClient interface {
 	AddAddress(name string, p netip.Prefix) error
 	AddRoute(name string, r netlink.Route) error
 	DeleteRoute(name string, r netlink.Route) error
-	ApplyExitTable(name, ifname string) error
+	ApplyExitTable(name string, spec netlink.ExitSpec) error
 	AddUnreachableRoute(r netlink.Route) error
 	DeleteUnreachableRoute(r netlink.Route) error
 	ConfigureDevice(name string, cfg netlink.DeviceConfig) error
@@ -70,7 +69,7 @@ func openLinux(o Options, nl nlClient, kernelOK bool, newUserspace func(Options,
 			o.Log.Warn("kernel WireGuard unavailable; using the userspace datapath", "err", err)
 		}
 	}
-	u, err := newUserspace(o, &linuxNet{nl: nl, guard: true, log: o.Log})
+	u, err := newUserspace(o, &linuxNet{nl: nl, guard: true, log: o.Log, fwd: forwarding{marker: o.ForwardFile}})
 	if err != nil {
 		nl.Close() // nothing else holds it now (closing twice is fine)
 		return nil, err
@@ -90,24 +89,33 @@ type linuxNet struct {
 	// guardErr says that it is not shielded.
 	guard bool
 	log   *slog.Logger
+	// fwd turns IPv4 forwarding on for the exit role and puts it back
+	// (exit.go).
+	fwd forwarding
 
 	mu   sync.Mutex
 	gerr error // why the guard is not in place (nil: it is, or no address yet)
-	// The guard table as last installed (for ifname and addr), and the
-	// ruleset generation that commit produced (ok: the generation moved
-	// by exactly one across it, so it was this commit alone). Like the
-	// kernel datapath's table, the guard is looked at again every few
-	// seconds and whenever status asks (checkGuard): a flushed ruleset
-	// took it away for good, and status went on saying it was in place
-	// (round 8).
+	// The tables as last installed: the guard for ifname and addr, and the
+	// exit node's (exit) beside it. gen is the ruleset generation the last
+	// of those commits produced, and ok that each moved it by exactly one,
+	// so they were this process's commits alone. Like the kernel datapath's
+	// table, both are looked at again every few seconds and whenever status
+	// asks (checkGuard): a flushed ruleset took them away for good, and
+	// status went on saying they were in place (round 8).
 	ifname   string
 	addr     netip.Addr
 	ok       bool
 	gen      uint32
 	restored int
 	closed   bool
+	// swept: what an earlier process may have left of the exit role (its
+	// table, forwarding it turned on) was taken away.
+	swept bool
+	// exit is the exit role this host has (setExit); nil for none.
+	exit *exitRole
 
-	stop     chan struct{} // closed by close: the guard watch ends
+	stop     chan struct{} // closed by close: the watch ends
+	wake     chan struct{} // the watch's interval changed
 	stopOnce sync.Once
 	watching sync.WaitGroup
 }
@@ -120,57 +128,97 @@ func (l *linuxNet) setAddress(ifname string, ip netip.Addr) error {
 	if err := l.nl.AddAddress(ifname, netip.PrefixFrom(ip, bits)); err != nil {
 		return err
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.sweepExitLocked()
 	if l.guard {
-		l.mu.Lock()
 		first := !l.addr.IsValid()
 		l.ifname, l.addr = ifname, ip
-		l.applyGuardLocked(true)
+		l.applyTablesLocked(true)
+		// The exit table names the address: with another one it is made
+		// anew, and nothing is forwarded until it is.
+		l.settleExitLocked()
 		if first && tableCheckEvery > 0 && !l.closed {
-			l.stop = make(chan struct{})
+			l.stop, l.wake = make(chan struct{}), make(chan struct{}, 1)
 			l.watching.Add(1)
-			go l.watchGuard(tableCheckEvery, l.stop)
+			go l.watchGuard(tableCheckEvery, exitCheckEvery, l.stop, l.wake)
 		}
-		l.mu.Unlock()
 	}
 	return nil
 }
 
-// applyGuardLocked installs the guard table for l.ifname and l.addr and
-// records why it is not in place, if it is not. l.mu is held.
-func (l *linuxNet) applyGuardLocked(warn bool) {
-	spec := netlink.TableSpec{Interface: l.ifname, Local: []netip.Addr{l.addr}, GuardOnly: true}
-	before, berr := l.nl.Generation()
+// applyTablesLocked installs the guard table for l.ifname and l.addr, and
+// the exit table if this host is an exit node, and records why each is not
+// in place, if it is not. l.mu is held.
+func (l *linuxNet) applyTablesLocked(warn bool) {
 	l.ok = false
-	err := l.nl.ApplyTable(TableName, spec)
-	if err != nil {
-		if warn && l.log != nil {
-			l.log.Warn("could not shield the mesh address from other interfaces (nftables); hosts on the same link as another interface can reach it unfiltered", "err", err)
+	alone := true
+	var gen uint32
+	// commit applies one table and notes whether the ruleset generation
+	// moved by exactly one across it.
+	commit := func(apply func() error) error {
+		before, berr := l.nl.Generation()
+		if err := apply(); err != nil {
+			alone = false
+			return err
 		}
-		err = fmt.Errorf("the mesh address is reachable from other interfaces: no nftables guard: %w", err)
-	} else if after, gerr := l.nl.Generation(); berr == nil && gerr == nil && after == before+1 {
-		l.ok, l.gen = true, after
+		after, aerr := l.nl.Generation()
+		if berr != nil || aerr != nil || after != before+1 {
+			alone = false
+		}
+		gen = after
+		return nil
 	}
-	l.gerr = err
+	if l.guard && l.addr.IsValid() {
+		spec := netlink.TableSpec{Interface: l.ifname, Local: []netip.Addr{l.addr}, GuardOnly: true}
+		err := commit(func() error { return l.nl.ApplyTable(TableName, spec) })
+		if err != nil {
+			if warn && l.log != nil {
+				l.log.Warn("could not shield the mesh address from other interfaces (nftables); hosts on the same link as another interface can reach it unfiltered", "err", err)
+			}
+			err = fmt.Errorf("the mesh address is reachable from other interfaces: no nftables guard: %w", err)
+		}
+		l.gerr = err
+	}
+	if x := l.exit; x != nil {
+		spec := netlink.ExitSpec{Interface: x.ifname, Local: l.addr, Clients: x.clients, Blocked: x.blocked}
+		x.tableErr = commit(func() error { return l.nl.ApplyExitTable(ExitTableName, spec) })
+	}
+	l.ok, l.gen = alone, gen
 }
 
-// watchGuard runs checkGuard every interval until close.
-func (l *linuxNet) watchGuard(every time.Duration, stop chan struct{}) {
+// watchGuard runs checkGuard every interval until close: every, or fast
+// while this host is an exit node.
+func (l *linuxNet) watchGuard(every, fast time.Duration, stop, wake chan struct{}) {
 	defer l.watching.Done()
-	t := time.NewTicker(every)
+	interval := func() time.Duration {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.exit != nil && fast > 0 && fast < every {
+			return fast
+		}
+		return every
+	}
+	t := time.NewTimer(interval())
 	defer t.Stop()
 	for {
 		select {
 		case <-stop:
 			return
+		case <-wake:
 		case <-t.C:
 			l.checkGuard()
 		}
+		t.Reset(interval())
 	}
 }
 
-// checkGuard installs the guard table again if the nftables ruleset
-// changed since it was installed, or installing it failed, as the kernel
-// datapath's checkTable does for its table.
+// checkGuard installs the guard table, and an exit node's table, again if
+// the nftables ruleset changed since they were installed, or installing
+// one failed, as the kernel datapath's checkTable does for its table.
+// Whatever changed the ruleset may have taken the exit table with it: from
+// the moment that is seen until the table is in place again, the filter
+// passes nothing for exit clients (settleExitLocked).
 func (l *linuxNet) checkGuard() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -178,15 +226,20 @@ func (l *linuxNet) checkGuard() {
 		return
 	}
 	gen, err := l.nl.Generation()
-	if err != nil || (l.ok && gen == l.gen && l.gerr == nil) {
+	if err != nil || (l.ok && gen == l.gen && l.gerr == nil && (l.exit == nil || l.exit.err == nil)) {
 		return
 	}
-	missing := false
+	if l.exit != nil {
+		l.exit.gateLocked(false)
+	}
+	missing, exitMissing := false, false
 	if names, err := l.nl.Tables(); err == nil {
 		missing = !slices.Contains(names, TableName)
+		exitMissing = l.exit != nil && !slices.Contains(names, ExitTableName)
 	}
 	failed := l.gerr != nil
-	l.applyGuardLocked(false)
+	exitFailed := l.exit != nil && l.exit.err != nil
+	l.applyTablesLocked(false)
 	switch {
 	case l.gerr != nil && !failed && l.log != nil:
 		l.log.Error("the nftables ruleset changed and the mesh address guard could not be installed again; hosts on the same link as another interface can reach the mesh address unfiltered", "err", l.gerr)
@@ -194,6 +247,18 @@ func (l *linuxNet) checkGuard() {
 		l.restored++
 		if l.log != nil {
 			l.log.Warn("another program removed the nftables guard table (a flushed ruleset?); it is installed again", "times", l.restored)
+		}
+	}
+	if x := l.exit; x != nil {
+		l.settleExitLocked()
+		switch {
+		case x.err != nil && !exitFailed && l.log != nil:
+			l.log.Error("the nftables ruleset changed and the exit node's table could not be installed again; nothing is forwarded for the exit's clients until it is", "err", x.err)
+		case x.err == nil && exitMissing:
+			x.restored++
+			if l.log != nil {
+				l.log.Warn("another program removed the exit node's nftables table (a flushed ruleset?); it is installed again", "times", x.restored)
+			}
 		}
 	}
 }
@@ -213,22 +278,6 @@ func (l *linuxNet) addRoute(ifname string, p netip.Prefix) error {
 
 func (l *linuxNet) deleteRoute(ifname string, p netip.Prefix) error {
 	return l.nl.DeleteRoute(ifname, netlink.Route{Dst: p})
-}
-
-// ExitTableName is the nftables table of an exit node (forwarding, NAT).
-const ExitTableName = "subspace_exit"
-
-// setExit turns this host into an exit node for the mesh interface, or
-// back: IPv4 forwarding on, and the exit table (forward, masquerade).
-// Forwarding is left on when it ends: other software may rely on it.
-func (l *linuxNet) setExit(ifname string, on bool) error {
-	if !on {
-		return l.nl.DeleteTable(ExitTableName)
-	}
-	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0o644); err != nil {
-		return fmt.Errorf("turning on IPv4 forwarding: %w", err)
-	}
-	return l.nl.ApplyExitTable(ExitTableName, ifname)
 }
 
 // addBackstop adds an unreachable route to p beneath the interface's own
@@ -258,6 +307,13 @@ func (l *linuxNet) close(string) {
 		l.stopOnce.Do(func() { close(stop) })
 	}
 	l.watching.Wait()
+	// The exit role ends with the process: its table goes, and forwarding
+	// is as it was before.
+	l.mu.Lock()
+	if err := l.endExitLocked(); err != nil && l.log != nil {
+		l.log.Warn("ending the exit node role", "err", err)
+	}
+	l.mu.Unlock()
 	if l.guard {
 		l.nl.DeleteTable(TableName)
 	}
@@ -369,7 +425,7 @@ func newKernel(nl nlClient, o Options) (*kernel, error) {
 		nl.DeleteLink(o.Interface)
 		return nil, err
 	}
-	k := &kernel{nl: nl, net: &linuxNet{nl: nl}, name: o.Interface, port: o.Port, log: o.Log,
+	k := &kernel{nl: nl, net: &linuxNet{nl: nl, log: o.Log, fwd: forwarding{marker: o.ForwardFile}}, name: o.Interface, port: o.Port, log: o.Log,
 		configured: map[netlink.Key]bool{}, sources: map[netip.Prefix]bool{}, stop: make(chan struct{})}
 	switch {
 	case o.Lease == 0:

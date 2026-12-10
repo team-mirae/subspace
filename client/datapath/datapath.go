@@ -27,6 +27,13 @@ type Peer struct {
 	PSK        wireguard.PresharedKey
 	Endpoint   netip.AddrPort
 	AllowedIPs []netip.Prefix
+	// ExitIPs, for the exit node this node sends its internet traffic
+	// through, are the peer's share of IPv4 (filter.ExitRoutes): packets to
+	// them go to it and packets from them are taken from it, beside its
+	// own mesh address. They are never routes of their own (SetExitRoute
+	// routes what goes to an exit), and a datapath that can't use an exit
+	// ignores them.
+	ExitIPs []netip.Prefix
 	// Keepalive keeps NAT mappings open (0 = off).
 	Keepalive time.Duration
 	// Candidates are the addresses the map says the peer may send from.
@@ -127,6 +134,22 @@ func GuardErr(dp Datapath) error {
 	return nil
 }
 
+// ExitServer is implemented by the datapath that can be an exit node:
+// ExitErr says why this node, as an exit node, is not forwarding for its
+// clients right now (nil: it is, or it is no exit node). Like GuardErr it
+// looks at the host's packet filter tables first.
+type ExitServer interface {
+	ExitErr() error
+}
+
+// ExitErr is dp's ExitErr; nil for a datapath that can't be an exit node.
+func ExitErr(dp Datapath) error {
+	if e, ok := dp.(ExitServer); ok {
+		return e.ExitErr()
+	}
+	return nil
+}
+
 // RouteError is a prefix that should be routed to the tunnel and is not.
 type RouteError struct {
 	Prefix    netip.Prefix
@@ -173,6 +196,12 @@ type Options struct {
 	// Open), so a restart doesn't cut established connections. The kernel
 	// datapath needs none: conntrack outlives the daemon.
 	FlowFile string
+	// ForwardFile, if set, is where an exit node notes that IPv4
+	// forwarding was off before it turned it on, so that it is turned off
+	// again when the exit role ends, also after a daemon that died
+	// (RestoreForwarding). Without it only a datapath that is closed puts
+	// forwarding back.
+	ForwardFile string
 	// Lease is how long the kernel datapath's nftables policy goes on
 	// passing traffic through the interface without this process renewing
 	// it, which it does every minute while it runs: 0 means DefaultLease,

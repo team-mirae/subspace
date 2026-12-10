@@ -311,6 +311,11 @@ func (l *lockedNL) ApplyTable(n string, s netlink.TableSpec) error {
 	defer l.unlock()
 	return l.fakeNL.ApplyTable(n, s)
 }
+func (l *lockedNL) ApplyExitTable(n string, s netlink.ExitSpec) error {
+	l.lock()
+	defer l.unlock()
+	return l.fakeNL.ApplyExitTable(n, s)
+}
 func (l *lockedNL) DeleteTable(n string) error {
 	l.lock()
 	defer l.unlock()

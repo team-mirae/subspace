@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/team-mirae/subspace/client/bypass"
 	"github.com/team-mirae/subspace/client/datapath"
 	"github.com/team-mirae/subspace/client/pq"
 	"github.com/team-mirae/subspace/client/relaynet"
@@ -178,6 +179,48 @@ type fakeDP struct {
 	closed  bool
 	dropped []wireguard.PublicKey // peers whose sessions were dropped
 	rekeyed []wireguard.PublicKey // SetPSK calls that asked for a handshake
+	// The exit side: whether internet traffic is routed into the tunnel,
+	// the warning SetExitRoute returns with it, and the clients this node
+	// forwards for, with the mesh ranges it was given for them.
+	exitRouted  bool
+	exitWarn    error
+	exitClients []netip.Addr
+	exitMesh    []netip.Prefix
+}
+
+// SetExitRoute and SetExitClients make fakeDP a datapath that can use an
+// exit node and be one (when its kind is the userspace one).
+func (f *fakeDP) SetExitRoute(on bool) (error, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := "exitRoute"
+	if !on {
+		name = "exitRouteOff"
+	}
+	if err := f.step(name); err != nil {
+		return nil, err
+	}
+	f.exitRouted = on
+	if on {
+		return f.exitWarn, nil
+	}
+	return nil, nil
+}
+
+func (f *fakeDP) SetExitClients(clients []netip.Addr, mesh []netip.Prefix) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.step("exitClients"); err != nil {
+		return err
+	}
+	f.exitClients, f.exitMesh = slices.Clone(clients), slices.Clone(mesh)
+	return nil
+}
+
+func (f *fakeDP) exit() (routed bool, clients []netip.Addr) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.exitRouted, slices.Clone(f.exitClients)
 }
 
 func newFakeDP() *fakeDP {
@@ -443,6 +486,7 @@ func newFakeHook() *fakeHook {
 func (h *fakeHook) Name() string                  { return "test hook" }
 func (h *fakeHook) Listen() netip.AddrPort        { return h.listen }
 func (h *fakeHook) CaptureListen() netip.AddrPort { return h.capture }
+func (h *fakeHook) Searches() bool                { return true }
 func (h *fakeHook) Recover() error                { return nil }
 
 func (h *fakeHook) Upstreams() []netip.AddrPort {
@@ -498,6 +542,24 @@ type testSession struct {
 	ssh  *fakeSSH
 	hook *fakeHook
 	pq   *recPQ
+	// pin is what the session's sockets are pinned to for an exit node
+	// ("": not pinned), and noDefault that the machine has no default
+	// route to pin them to.
+	pinMu     sync.Mutex
+	pin       string
+	noDefault bool
+}
+
+func (ts *testSession) pinned() string {
+	ts.pinMu.Lock()
+	defer ts.pinMu.Unlock()
+	return ts.pin
+}
+
+func (ts *testSession) setNoDefault(none bool) {
+	ts.pinMu.Lock()
+	defer ts.pinMu.Unlock()
+	ts.noDefault = none
 }
 
 func newTestSession(t *testing.T, d *Daemon) *testSession {
@@ -530,6 +592,25 @@ func newTestSessionOn(t *testing.T, d *Daemon, kind string) *testSession {
 	s.behindNAT = func() bool { return false }
 	// And nothing is sent to a peer's mesh address (tests replace it).
 	s.nudge = func(netip.Addr) {}
+	// No socket of the test process is pinned to a real interface: the
+	// machine's default route is on "test0", and pinning is recorded.
+	s.exitDefault = func(string) (bypass.Iface, error) {
+		ts.pinMu.Lock()
+		defer ts.pinMu.Unlock()
+		if ts.noDefault {
+			return bypass.Iface{}, errors.New("no IPv4 default route outside the tunnel")
+		}
+		return bypass.Iface{Name: "test0", Index: 7}, nil
+	}
+	s.exitPin = func(on bool, ifc bypass.Iface) error {
+		ts.pinMu.Lock()
+		defer ts.pinMu.Unlock()
+		ts.pin = ""
+		if on {
+			ts.pin = ifc.Name
+		}
+		return nil
+	}
 	if kind == "userspace" {
 		udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {

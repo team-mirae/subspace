@@ -20,7 +20,7 @@ func (c *clock) advance(d time.Duration) { c.t = c.t.Add(d) }
 
 func idleFilter() (*Filter, *clock) {
 	c := &clock{t: time.Unix(1_800_000_000, 0)}
-	f := New()
+	f := newFilter()
 	f.now = c.now
 	f.SetLocal(self)
 	f.SetRules(rules)
@@ -226,7 +226,7 @@ func TestSaveRestoreEstablished(t *testing.T) {
 	c.advance(time.Hour)
 	b := f.Save()
 	c.advance(2 * time.Second)
-	g := New()
+	g := newFilter()
 	g.now = c.now
 	if n := g.Restore(b, time.Minute); n != 1 {
 		t.Fatalf("restored %d flows, want the established one only (the unanswered SYN is an hour old)", n)
@@ -259,7 +259,7 @@ func TestSaveRestoreEstablished(t *testing.T) {
 		{`,"until":"` + c.t.Add(time.Hour).Format(time.RFC3339) + `"`, tcpTimeout, 0},
 		{`,"est":true,"until":"` + c.t.Add(-time.Hour).Format(time.RFC3339) + `"`, tcpTimeout, 0},
 	} {
-		h := New()
+		h := newFilter()
 		h.now = c.now
 		if n := h.Restore(forged(tc.est, tc.exp), time.Minute); n != tc.want {
 			t.Errorf("flow {%s} expiring in %v: restored %d, want %d", tc.est, tc.exp, n, tc.want)
@@ -305,7 +305,7 @@ func TestSaveIsTakenByAnOlderDaemon(t *testing.T) {
 		}
 	}
 	// This daemon gives the connection back its day.
-	g := New()
+	g := newFilter()
 	g.now = c.now
 	if n := g.Restore(b, time.Minute); n != 2 {
 		t.Fatalf("restored %d flows, want 2", n)

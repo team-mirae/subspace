@@ -85,8 +85,10 @@ const (
 // Daemon is the running node agent.
 type Daemon struct {
 	cfg Config
-	// exitChoice is st.ExitNode, readable without d.mu (applyLocked).
-	exitChoice atomic.Pointer[string]
+	// exitChoice is the exit node chosen (st.ExitNode, st.ExitHold),
+	// readable without d.mu (applyLocked). It is a copy: whatever changes
+	// the choice in the state (SetExit, Logout) stores it here too.
+	exitChoice atomic.Pointer[exitPick]
 	log        *slog.Logger
 	// peerUID reads a socket caller's uid (tests replace it).
 	peerUID func(net.Conn) (int, error)
@@ -186,7 +188,7 @@ func New(cfg Config) (*Daemon, error) {
 		return nil, err
 	}
 	d := &Daemon{cfg: cfg, log: cfg.Log, st: st}
-	d.exitChoice.Store(&st.ExitNode)
+	d.exitChoice.Store(&exitPick{name: st.ExitNode, hold: st.ExitHold})
 	return d, nil
 }
 
@@ -313,6 +315,15 @@ type session struct {
 	// behindNAT, if set, says whether this host is behind NAT (tests; it is
 	// read off the host's addresses otherwise: natted).
 	behindNAT func() bool
+	// What the exit side asks of the system, if set (tests; exit.go): the
+	// physical interface with the default route, pinning the daemon's
+	// sockets to it, and the address a packet to a resolver leaves from.
+	exitDefault func(skip string) (bypass.Iface, error)
+	exitPin     func(on bool, ifc bypass.Iface) error
+	sourceFor   func(netip.AddrPort) netip.Addr
+	// ownFallback are the map's fallback resolvers as last installed, for
+	// the daemon's own lookups (ownResolvers), which don't take s.mu.
+	ownFallback atomic.Pointer[[]netip.AddrPort]
 
 	ssh sshServer
 	// sshNeedsGuard: the managed sshd is not started while the mesh address
@@ -690,7 +701,7 @@ func (s *session) pskFor(peer wireguard.PublicKey) wireguard.PresharedKey {
 // map doesn't reinstall.
 func (s *session) dnsWant(m *api.NetMap) string {
 	domain, search := s.dnsDomains(m)
-	return fmt.Sprint(domain, search, fallbackResolvers(m))
+	return fmt.Sprint(domain, search, fallbackResolvers(m), s.exit.namesHeld())
 }
 
 // fallbackResolvers are the network-wide resolvers of a map that the stub
@@ -729,7 +740,12 @@ func (s *session) installDNS(m *api.NetMap) error {
 			s.dnsFallbackSaid = said
 		}
 	}
-	all := len(fallback) > 0
+	s.ownFallback.Store(&fallback)
+	// So it does while the node's internet traffic is held to an exit
+	// node, fallback resolvers or none: the stub then asks only resolvers
+	// that are reached through the tunnel (exitDNSLocked), and the system's
+	// own would be asked directly otherwise.
+	all := len(fallback) > 0 || s.exit.namesHeld()
 	s.dnsCaptureOwed = false
 	if a := s.dnsHook.CaptureListen(); all && a.IsValid() && !s.dns.Listening(a) {
 		if err := s.dns.AddListener(a); err != nil {
@@ -748,6 +764,7 @@ func (s *session) installDNS(m *api.NetMap) error {
 	}
 	s.dnsAll = all
 	s.dns.SetUpstreamSource(s.dnsHook.Upstreams)
+	s.dns.SetSearched(len(search) > 0 && s.dnsHook.Searches())
 	return s.dnsHook.Install(s.dp.Interface(), domain, search, all)
 }
 
@@ -1396,6 +1413,10 @@ func (d *Daemon) Logout() Status {
 	d.gate.mu.Unlock()
 	d.sshWin.clear()
 	d.st.Reset()
+	// The choice of exit node goes with the enrollment it was made under,
+	// here as in the state: the next network's map may name an exit of the
+	// same name, and nobody chose that one.
+	d.exitChoice.Store(&exitPick{})
 	d.st.Save()
 	return d.statusLocked()
 }
@@ -1448,14 +1469,30 @@ type Status struct {
 	// reachable through the tunnel only). On Linux the managed sshd is not
 	// started while this is set.
 	GuardError string `json:"guard_error,omitempty"`
-	// Exit: the exit node chosen (subspace exit), whether internet traffic
-	// goes through it now, and if not, why. ExitClients: this node is an
-	// exit node for that many nodes.
-	Exit        string    `json:"exit,omitempty"`
-	ExitActive  bool      `json:"exit_active,omitempty"`
-	ExitError   string    `json:"exit_error,omitempty"`
-	ExitClients int       `json:"exit_clients,omitempty"`
-	SSHServer   sshd.Info `json:"ssh_server"`
+	// Exit: the exit node chosen (subspace exit) and in effect. ExitHold:
+	// its traffic is held back while the exit is unavailable. ExitActive:
+	// internet traffic goes through it now. ExitBlocked: it does not, and
+	// goes nowhere: it is held in the tunnel and dropped there until the
+	// exit is available again or `subspace exit off` sends it out directly.
+	// Neither: internet traffic goes out directly (no exit chosen, the
+	// tunnel down, the exit unavailable and not held to, or the choice
+	// can't be put into effect). ExitError says why a chosen exit is not
+	// in use; ExitWarning what is not covered while one is chosen (IPv6
+	// that could not be routed into the tunnel, DNS that could not be
+	// taken over).
+	Exit        string `json:"exit,omitempty"`
+	ExitHold    bool   `json:"exit_hold,omitempty"`
+	ExitActive  bool   `json:"exit_active,omitempty"`
+	ExitBlocked bool   `json:"exit_blocked,omitempty"`
+	ExitError   string `json:"exit_error,omitempty"`
+	ExitWarning string `json:"exit_warning,omitempty"`
+	// ExitClients: this node is an exit node, forwarding for that many
+	// nodes. ExitServeError: why it is not forwarding for the nodes the
+	// map names (its table can't be installed, forwarding can't be turned
+	// on, the datapath can't).
+	ExitClients    int       `json:"exit_clients,omitempty"`
+	ExitServeError string    `json:"exit_serve_error,omitempty"`
+	SSHServer      sshd.Info `json:"ssh_server"`
 	// PublicAddr is the address the coordinator sees this node's syncs come
 	// from (the map's self.public_addr): the coordinator's claim, shown and
 	// nothing else. Empty until a map says one.
@@ -1503,7 +1540,7 @@ func (d *Daemon) Status() Status {
 
 func (d *Daemon) statusLocked() Status {
 	st := Status{Version: core.Version, Enrolled: d.st.Enrolled, Up: d.st.Up, Server: d.st.Server, FQDN: d.st.FQDN,
-		Enroll: d.enroll, Error: d.lastErr, Exit: d.st.ExitNode}
+		Enroll: d.enroll, Error: d.lastErr, Exit: d.st.ExitNode, ExitHold: d.st.ExitNode != "" && d.st.ExitHold}
 	if d.st.Enrolled {
 		st.Fingerprint = api.CoordinatorFingerprint(d.st.RootCA, d.st.CoordinatorKey)
 	}
@@ -1533,6 +1570,8 @@ func (d *Daemon) statusLocked() Status {
 	if err := datapath.GuardErr(s.dp); err != nil {
 		st.GuardError = err.Error()
 	}
+	// And whether an exit node's host still forwards for its clients.
+	serveErr := datapath.ExitErr(s.dp)
 	stats := s.dp.Stats()
 	st.Relays = s.rel.States()
 	if s.sock != nil {
@@ -1558,7 +1597,7 @@ func (d *Daemon) statusLocked() Status {
 		}
 	}
 	st.peersLocked(s, stats, now)
-	s.exitStatusLocked(&st)
+	s.exitStatusLocked(&st, serveErr)
 	if s.sshRefused != "" && st.SSHServer.Port == 0 {
 		// On, and not started: say why (reconcileSSH).
 		st.SSHServer.State, st.SSHServer.Error = "error", "not started: "+s.sshRefused+" (sudo subspace ssh server unguarded runs it anyway)"
@@ -1797,7 +1836,17 @@ func defaultSource() netip.Addr {
 // kernel node that falls back to a relay stays relayed. Behind NAT (no
 // public address on this host), where punching matters, Linux nodes use the
 // userspace datapath like macOS; -kernel / -userspace override.
+//
+// A node whose internet traffic is held to an exit node (ExitHold) uses the
+// userspace datapath too: only it can send that traffic through an exit, or
+// hold it back while the exit is unavailable. The daemon's lock is held.
 func (d *Daemon) useUserspace() (bool, string) {
+	return d.useUserspaceWith(exitPick{name: d.st.ExitNode, hold: d.st.ExitHold})
+}
+
+// useUserspaceWith is useUserspace for a node whose choice of exit node is
+// pick.
+func (d *Daemon) useUserspaceWith(pick exitPick) (bool, string) {
 	switch {
 	case d.cfg.ForceUserspace:
 		return true, "-userspace"
@@ -1805,6 +1854,8 @@ func (d *Daemon) useUserspace() (bool, string) {
 		return false, "-kernel"
 	case runtime.GOOS != "linux":
 		return true, "platform"
+	case pick.name != "" && pick.hold:
+		return true, "internet traffic is held to an exit node (subspace exit), which kernel WireGuard can't do"
 	case behindNAT(localEndpoints(0)):
 		return true, "behind NAT: hole punching needs the daemon to own the WireGuard port (-kernel to override)"
 	}

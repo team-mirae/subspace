@@ -1234,3 +1234,67 @@ func TestIntegrationGeneration(t *testing.T) {
 		t.Fatal("generation unchanged after our table was deleted")
 	}
 }
+
+// The exit node's table loads into the kernel as nft(8) reads it back: the
+// input rule for the mesh address, the clients' set held to by the forward
+// accept and the masquerade, the destinations never forwarded to, and the
+// drop of rewritten destinations. Replacing and deleting it leave other
+// tables alone.
+func TestIntegrationExitTable(t *testing.T) {
+	c := needRoot(t)
+	const table = "subspace_exit_test"
+	shQuiet("nft", "delete", "table", "inet", table)
+	t.Cleanup(func() { shQuiet("nft", "delete", "table", "inet", table) })
+	shQuiet("nft", "delete", "table", "inet", "nl_other")
+	sh(t, "nft", "add table inet nl_other; add chain inet nl_other c { type filter hook forward priority 10; policy accept; }; add rule inet nl_other c tcp dport 9 counter accept")
+	t.Cleanup(func() { shQuiet("nft", "delete", "table", "inet", "nl_other") })
+	otherBefore := sh(t, "nft", "list", "table", "inet", "nl_other")
+
+	spec := ExitSpec{Interface: testIf, Local: netip.MustParseAddr("10.253.0.1"),
+		Clients: []netip.Addr{netip.MustParseAddr("10.253.0.2"), netip.MustParseAddr("10.253.0.9")},
+		Blocked: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.168.0.0/16"), netip.MustParsePrefix("224.0.0.0/3")}}
+	if err := c.ApplyExitTable(table, spec); err != nil {
+		t.Fatal(err)
+	}
+	text := sh(t, "nft", "list", "table", "inet", table)
+	t.Logf("nft list table:\n%s", text)
+	for _, want := range []string{
+		"set clients {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\telements = { 10.253.0.2, 10.253.0.9 }",
+		"set blocked {\n\t\ttype ipv4_addr\n\t\tflags interval\n",
+		"10.0.0.0/8", "192.168.0.0/16", "224.0.0.0/3",
+		"type filter hook input priority filter; policy accept;",
+		"iifname \"nltest0\" ip daddr != 10.253.0.1 counter packets 0 bytes 0 drop",
+		"iifname \"nltest0\" meta nfproto ipv6 counter packets 0 bytes 0 drop",
+		"type filter hook forward priority filter; policy accept;",
+		"iifname \"nltest0\" oifname \"nltest0\" counter packets 0 bytes 0 drop",
+		"iifname \"nltest0\" ip daddr @blocked counter packets 0 bytes 0 drop",
+		"iifname \"nltest0\" ct status dnat counter packets 0 bytes 0 drop",
+		"iifname \"nltest0\" ip saddr @clients accept",
+		"iifname \"nltest0\" counter packets 0 bytes 0 drop",
+		"oifname \"nltest0\" ct state established,related accept",
+		"oifname \"nltest0\" counter packets 0 bytes 0 drop",
+		"type nat hook postrouting priority",
+		"iifname \"nltest0\" ip saddr @clients masquerade",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the table lacks\n%s", want)
+		}
+	}
+	// Another client list replaces the table whole.
+	spec.Clients = spec.Clients[:1]
+	if err := c.ApplyExitTable(table, spec); err != nil {
+		t.Fatal(err)
+	}
+	if text := sh(t, "nft", "list", "table", "inet", table); strings.Contains(text, "10.253.0.9") || strings.Count(text, "masquerade") != 1 {
+		t.Errorf("after replacing:\n%s", text)
+	}
+	if err := c.DeleteTable(table); err != nil {
+		t.Fatal(err)
+	}
+	if names, err := c.Tables(); err != nil || slices.Contains(names, table) {
+		t.Errorf("after deleting: %v, %v", names, err)
+	}
+	if after := sh(t, "nft", "list", "table", "inet", "nl_other"); after != otherBefore {
+		t.Errorf("another table changed:\n%s", after)
+	}
+}

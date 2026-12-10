@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/team-mirae/subspace/client/bypass"
 	"github.com/team-mirae/subspace/client/datapath"
 	"github.com/team-mirae/subspace/client/meshdns"
 	"github.com/team-mirae/subspace/client/oshook"
@@ -174,7 +175,7 @@ func (d *Daemon) newSession() (*session, error) {
 	l := newLinks()
 	var sock *relaynet.Sock
 	dp, err := datapath.Open(datapath.Options{Port: d.cfg.Port, Private: priv, ForceUserspace: userspace, Log: d.log,
-		FlowFile: d.flowFile(),
+		FlowFile: d.flowFile(), ForwardFile: filepath.Join(d.cfg.StateDir, datapath.ForwardFileName),
 		WrapConn: func(u *net.UDPConn) wgdev.PacketConn {
 			sock = relaynet.NewSock(u, priv)
 			// A socket that stopped delivering is the device's end too.
@@ -220,6 +221,9 @@ func (d *Daemon) newSession() (*session, error) {
 	if err := s.dnsHook.Recover(); err != nil {
 		d.log.Warn("restoring the system's DNS settings left by an earlier run", "err", err)
 	}
+	// The daemon's own lookups, while its sockets are kept off the tunnel
+	// for an exit node.
+	bypass.SetResolvers(s.ownResolvers)
 	if srv, err := meshdns.Listen(s.dnsHook.Listen(), d.log); err != nil {
 		// (Something holds the stub's address, on UDP or on TCP: often the
 		// process this one replaces, for a moment. watchDNS tries again.)
@@ -230,6 +234,9 @@ func (d *Daemon) newSession() (*session, error) {
 	}
 	// The cached map at once, so a restart doesn't wait for the coordinator.
 	s.applyStored(d.st.NetMap)
+	// With no map to apply, a choice of exit node is in effect all the
+	// same: internet traffic waits in the tunnel for the first map.
+	s.holdExit()
 	d.log.Info("tunnel up", "datapath", dp.Kind(), "interface", dp.Interface(), "port", dp.Port())
 	go s.syncLoop(s.ctx)
 	go s.maintain(s.ctx)

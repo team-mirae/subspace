@@ -62,6 +62,10 @@ func (r *resolverDir) Listen() netip.AddrPort {
 	return netip.MustParseAddrPort("127.0.0.1:53530")
 }
 
+// Searches: /etc/resolver files route domains to the stub, and add no
+// search domain.
+func (r *resolverDir) Searches() bool { return false }
+
 // CaptureListen: network services' DNS servers take no port, so the stub
 // also answers on 127.0.0.1:53.
 func (r *resolverDir) CaptureListen() netip.AddrPort { return netip.MustParseAddrPort("127.0.0.1:53") }

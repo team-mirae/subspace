@@ -14,6 +14,7 @@ func (f *fakeHook) Name() string                                 { return "fake"
 func (f *fakeHook) Listen() netip.AddrPort                       { return netip.AddrPort{} }
 func (f *fakeHook) Install(string, string, []string, bool) error { f.installs++; return nil }
 func (f *fakeHook) CaptureListen() netip.AddrPort                { return netip.AddrPort{} }
+func (f *fakeHook) Searches() bool                               { return true }
 func (f *fakeHook) Upstreams() []netip.AddrPort                  { return nil }
 func (f *fakeHook) Recover() error                               { return nil }
 func (f *fakeHook) Remove() error                                { return nil }

@@ -20,6 +20,8 @@ import (
 type sshWindows struct {
 	mu sync.Mutex
 	m  map[string]sshWindowTok
+	// pending: touch approval id -> the local user it was given to.
+	pending map[string]sshPending
 }
 
 type sshWindowTok struct {
@@ -82,25 +84,100 @@ func (w *sshWindows) drop(uid int, req api.SSHCertRequest) {
 	w.mu.Unlock()
 }
 
-// clear forgets every token (logout).
+// clear forgets every token and pending approval (logout).
 func (w *sshWindows) clear() {
 	w.mu.Lock()
-	w.m = nil
+	w.m, w.pending = nil, nil
+	w.mu.Unlock()
+}
+
+// A pending touch approval's id is in the URL the CLI prints, so other
+// local users can come to know it. The daemon therefore remembers which
+// local user each id was given to and passes an id on to the coordinator
+// only for that user: anyone else who presents it is
+// treated as asking anew and gets an approval of their own. Each user's
+// newest maxSSHPendingPerUID ids are kept, for sshPendingLife (the
+// coordinator's approvals last three minutes), so one user's requests
+// can't push another's ids out of this table either.
+const (
+	maxSSHPendingPerUID = 4
+	sshPendingLife      = 5 * time.Minute
+)
+
+type sshPending struct {
+	uid   int
+	until time.Time
+}
+
+// notePending records that the approval id was given to uid.
+func (w *sshWindows) notePending(uid int, id string, now time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.pending == nil {
+		w.pending = map[string]sshPending{}
+	}
+	if p, ok := w.pending[id]; ok && p.uid == uid {
+		return // a poll: the id's time is the coordinator's, not ours to extend
+	}
+	var mine int
+	var oldest string
+	for k, p := range w.pending {
+		if !now.Before(p.until) {
+			delete(w.pending, k)
+		} else if p.uid == uid {
+			mine++
+			if oldest == "" || p.until.Before(w.pending[oldest].until) {
+				oldest = k
+			}
+		}
+	}
+	if mine >= maxSSHPendingPerUID {
+		delete(w.pending, oldest)
+	}
+	w.pending[id] = sshPending{uid: uid, until: now.Add(sshPendingLife)}
+}
+
+// ownsPending reports whether the approval id was given to uid.
+func (w *sshWindows) ownsPending(uid int, id string, now time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	p, ok := w.pending[id]
+	return ok && p.uid == uid && now.Before(p.until)
+}
+
+// dropPending forgets an approval id (it was used).
+func (w *sshWindows) dropPending(id string) {
+	w.mu.Lock()
+	delete(w.pending, id)
 	w.mu.Unlock()
 }
 
 // SSHCertFor asks the coordinator for an SSH user certificate on behalf of
 // the local user uid (-1: unknown, which gets no touch window). A window
 // token in the request is ignored: only the daemon's own record of what
-// this uid was given counts.
+// this uid was given counts. The same goes for a pending approval's id,
+// and the coordinator is told which local user asks.
 func (d *Daemon) SSHCertFor(uid int, req api.SSHCertRequest) (*api.SSHCertResponse, error) {
-	req.WindowToken = ""
+	now := time.Now()
+	req.WindowToken, req.Requester = "", ""
+	if uid >= 0 {
+		req.Requester = "uid:" + strconv.Itoa(uid)
+	}
+	if req.Approval != "" && !d.sshWin.ownsPending(uid, req.Approval, now) {
+		req.Approval = "" // not this user's: they ask anew
+	}
 	if uid >= 0 && req.Approval == "" {
-		req.WindowToken = d.sshWin.get(uid, req, time.Now())
+		req.WindowToken = d.sshWin.get(uid, req, now)
 	}
 	resp, err := d.SSHCert(req)
 	if err != nil || resp == nil {
 		return resp, err
+	}
+	switch {
+	case resp.Certificate != "" && req.Approval != "":
+		d.sshWin.dropPending(req.Approval)
+	case resp.Certificate == "" && resp.Approval != "":
+		d.sshWin.notePending(uid, resp.Approval, now)
 	}
 	switch {
 	case resp.WindowToken != "" && uid >= 0:

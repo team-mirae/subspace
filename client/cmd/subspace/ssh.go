@@ -58,7 +58,7 @@ func cmdSSH(args []string) error {
 	req := api.SSHCertRequest{Target: target, Principal: login, PublicKey: pubLine}
 	var resp *api.SSHCertResponse
 	deadline := time.Now().Add(3 * time.Minute)
-	prompted := false
+	shown := "" // the approval whose URL was printed
 	for {
 		r, err := daemon.Call(socket, daemon.Request{Cmd: "sshcert", SSH: &req})
 		if err != nil {
@@ -71,10 +71,16 @@ func cmdSSH(args []string) error {
 		if resp.Certificate != "" {
 			break
 		}
-		if !prompted {
+		switch {
+		case shown == "":
 			fmt.Fprintf(os.Stderr, "%s requires a security-key touch (one also covers your own further logins as this user to this node for 10 minutes). Approve it here:\n\n  %s\n\nWaiting...\n", clean(target), clean(resp.ApproveURL))
-			prompted = true
+		case resp.Approval != shown:
+			// The request shown above is gone (it expired, or the daemon or
+			// the control server restarted): its page can no longer approve
+			// anything, and waiting on it would only time out.
+			fmt.Fprintf(os.Stderr, "That request is no longer open. Approve this one instead:\n\n  %s\n\nWaiting...\n", clean(resp.ApproveURL))
 		}
+		shown = resp.Approval
 		req.Approval = resp.Approval
 		if time.Now().After(deadline) {
 			return errors.New("approval timed out")

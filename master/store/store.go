@@ -60,7 +60,51 @@ type Options struct {
 	// act on: a snapshot that failed, and when one works again (default:
 	// nowhere).
 	Log *slog.Logger
+	// JournalBudget names the budget a commit's journal bytes count
+	// against, by who commits and what; "" (and a nil func) means none.
+	// JournalBudgetBytes is each name's journal bytes per day (default: a
+	// sixteenth of JournalMaxKeep segments spread over JournalMinAge,
+	// about 2 MiB with the defaults). A commit past it gets ErrBudget
+	// (budget.go).
+	JournalBudget      func(a Actor, action string) string
+	JournalBudgetBytes int64
+	// AcceptLoss, when set, lets Open go on where it would return
+	// ErrLostCommits: the damaged record is discarded, the sequence numbers
+	// of what was lost are never used again, and an audit row by this actor
+	// records what was given up (OpenReport.Lost). For an operator's
+	// one-time decision (`master repair`); a server never sets it.
+	AcceptLoss *Actor
 }
+
+// ErrLostCommits means the newest commits can't all be read back: the log
+// or the journal ends in a whole record that fails its checksum, or the
+// journal holds commits the log no longer has. Unlike a record cut short by
+// a crash, these may have been acknowledged, so Open refuses rather than
+// carry on without them. It is also an ErrCorrupt. The ways
+// out are a restore from backup, or Options.AcceptLoss.
+var ErrLostCommits = fmt.Errorf("%w: the newest commits are damaged or missing", ErrCorrupt)
+
+// Loss is what Open gave up under Options.AcceptLoss.
+type Loss struct {
+	// LogBytes and JournalBytes are the sizes of the whole final records
+	// that failed their checksum and were discarded (0: none).
+	LogBytes     int `json:"log_bytes,omitempty"`
+	JournalBytes int `json:"journal_bytes,omitempty"`
+	// JournalSeq is the newest commit the journal holds that the log has
+	// lost (0: none). Their audit rows are still in the journal; their
+	// changes are not in the tables.
+	JournalSeq uint64 `json:"journal_seq,omitempty"`
+	// From..To are the sequence numbers given up; no later commit gets
+	// one of them. Zero when only a journal record was lost.
+	From uint64 `json:"from,omitempty"`
+	To   uint64 `json:"to,omitempty"`
+	// MarkSeq is the audit row (action LossAction) that records the above.
+	MarkSeq uint64 `json:"-"`
+}
+
+// LossAction is the action of the audit row Open writes under
+// Options.AcceptLoss; its one change, on table "store", holds the Loss.
+const LossAction = "store.accept-loss"
 
 // OpenReport describes what Open found, for logging by the caller.
 type OpenReport struct {
@@ -71,6 +115,8 @@ type OpenReport struct {
 	// never finished) was discarded. TornBytes is its size on disk.
 	TornTail  bool
 	TornBytes int
+	// Lost is set when Open went on under Options.AcceptLoss.
+	Lost *Loss
 	// Migrated counts journal-table rows (audit, ssh log) moved out of an
 	// older snapshot into the journal.
 	Migrated int
@@ -110,6 +156,9 @@ type Store struct {
 	// returns its seq, and its channel is closed when the next one lands.
 	watch  atomic.Pointer[watchState]
 	closed atomic.Bool
+
+	// budgets holds what is left of each journal budget; guarded by wmu.
+	budgets map[string]*budget
 
 	wal   *walFile
 	jnl   *journal
@@ -206,7 +255,20 @@ func Open(dir string, schema *Schema, opts Options) (*Store, *OpenReport, error)
 		lock.Close()
 		return nil, nil, err
 	}
+	// The journal is looked at before the log is touched: a refusal
+	// leaves the log as it was found, discarded tail included.
+	j, err := openJournal(dir, opts)
+	if err != nil {
+		lock.Close()
+		return nil, nil, err
+	}
+	if err := s.checkTail(rep, j); err != nil {
+		j.close()
+		lock.Close()
+		return nil, nil, err
+	}
 	if s.wal, err = openWAL(filepath.Join(dir, walName), walEnd); err != nil {
+		j.close()
 		lock.Close()
 		return nil, nil, err
 	}
@@ -216,10 +278,18 @@ func Open(dir string, schema *Schema, opts Options) (*Store, *OpenReport, error)
 		s.vers[name] = s.seq.Load()
 	}
 	s.watch.Store(&watchState{seq: s.seq.Load(), changed: make(chan struct{})})
-	if err := s.openJournal(rep); err != nil {
+	if err := s.openJournal(rep, j); err != nil {
 		s.wal.close()
 		lock.Close()
 		return nil, nil, err
+	}
+	if rep.Lost != nil {
+		if err := s.markLoss(rep); err != nil {
+			s.jnl.close()
+			s.wal.close()
+			lock.Close()
+			return nil, nil, err
+		}
 	}
 	// Clean up temporaries from an interrupted snapshot.
 	if tmps, _ := filepath.Glob(filepath.Join(dir, ".tmp-*")); len(tmps) > 0 {
@@ -243,13 +313,104 @@ func newStore(schema *Schema) *Store {
 	return s
 }
 
-// openJournal opens the journal, moves journal rows out of an older
-// snapshot, and appends journal records from the log that it lacks.
-func (s *Store) openJournal(rep *OpenReport) error {
-	j, err := openJournal(s.dir, s.opts)
+// checkTail compares what replay made of the log with the journal j.
+// A commit's journal record is written only once its log record is synced,
+// so a journal that is ahead of the log proves the log has lost commits
+// that had finished; a crash can't leave that. Open then stops with
+// ErrLostCommits, or under Options.AcceptLoss notes what is given up and
+// moves the sequence number past it, so no number of a lost commit is used
+// for another one.
+//
+// The journal's own last record, when it is whole and fails its checksum
+// (j.bad), is no loss while the log still holds that record and all after
+// it: openJournal writes them again from there. (The journal is not synced
+// at every commit, so it is the likelier of the two files to come back
+// from a power cut with a bad end.) When the log no longer covers it, the
+// record may be the audit row of a commit, or the trace of one the log has
+// lost, and Open stops in the same way.
+func (s *Store) checkTail(rep *OpenReport, j *journal) error {
+	seq := s.seq.Load()
+	jbad := 0
+	if j.bad > 0 {
+		switch {
+		case j.last < seq && rep.SnapshotSeq <= j.last:
+			s.log.Warn("store: the journal's last record failed its checksum; written again from the log", "bytes", j.bad, "after_seq", j.last)
+		case s.opts.AcceptLoss == nil:
+			return fmt.Errorf("%w: the journal's last record (after commit %d, %d bytes) is whole but fails its checksum, and the log no longer holds it",
+				ErrLostCommits, j.last, j.bad)
+		default:
+			jbad = j.bad
+		}
+	}
+	if j.last > seq && s.opts.AcceptLoss == nil {
+		what := "the log ends there cleanly"
+		if rep.TornTail {
+			what = fmt.Sprintf("the log ends in %d bytes of an unfinished record", rep.TornBytes)
+		}
+		return fmt.Errorf("%w: the journal holds commit %d but the log ends at %d (%s): %d finished commit(s) are gone from the log",
+			ErrLostCommits, j.last, seq, what, j.last-seq)
+	}
+	if jbad > 0 || j.last > seq {
+		if rep.Lost == nil {
+			rep.Lost = &Loss{}
+		}
+		rep.Lost.JournalBytes = jbad
+		if j.last > seq {
+			rep.Lost.JournalSeq = j.last
+		}
+	}
+	if err := j.dropBad(); err != nil {
+		return err
+	}
+	if rep.Lost == nil {
+		return nil
+	}
+	to := max(seq, j.last)
+	if rep.Lost.LogBytes > 0 {
+		// The discarded record's own number can't be read; it was at
+		// least the next one.
+		to = max(to, seq+1)
+	}
+	if to > seq {
+		rep.Lost.From, rep.Lost.To = seq+1, to
+		s.seq.Store(to)
+		rep.Seq = to
+	}
+	return nil
+}
+
+// markLoss writes the audit row for what Open gave up under AcceptLoss and
+// takes a snapshot, so the log starts again after the numbers given up.
+// Until that snapshot is in place the next Open refuses again (the journal
+// is ahead by the row written here), and the repair is simply repeated.
+func (s *Store) markLoss(rep *OpenReport) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	seq := s.seq.Load() + 1
+	detail, err := json.Marshal(rep.Lost)
 	if err != nil {
 		return err
 	}
+	row, err := json.Marshal(AuditEntry{Seq: seq, Time: s.opts.Now().UTC(), Actor: *s.opts.AcceptLoss, Action: LossAction,
+		Changes: []Change{{Table: "store", ID: "lost", After: detail}}})
+	if err != nil {
+		return err
+	}
+	if err := s.jnl.append(journalRecord{Seq: seq, Ops: []op{{Table: AuditTable, ID: auditID(seq), Value: row}}}); err != nil {
+		return err
+	}
+	s.seq.Store(seq)
+	rep.Seq, rep.Lost.MarkSeq = seq, seq
+	for name := range s.tables {
+		s.vers[name] = seq
+	}
+	s.watch.Store(&watchState{seq: seq, changed: make(chan struct{})})
+	return s.snapshotLocked()
+}
+
+// openJournal takes the opened journal j, moves journal rows out of an
+// older snapshot, and appends journal records from the log that it lacks.
+func (s *Store) openJournal(rep *OpenReport, j *journal) error {
 	j.shortened = s.journalShortened
 	s.jnl = j
 	fail := func(err error) error { j.close(); return err }
@@ -358,6 +519,14 @@ func (s *Store) replay(snapBytes, walBytes []byte) (*OpenReport, int64, error) {
 			return rep, int64(off), nil
 		case frameTorn:
 			rep.TornTail, rep.TornBytes, rep.Seq = true, len(walBytes)-off, seq
+			return rep, int64(off), nil
+		case frameBadLast:
+			if s.opts.AcceptLoss == nil {
+				return nil, 0, fmt.Errorf("%w: the log's last record (at byte %d, %d bytes, after commit %d) is whole but fails its checksum; "+
+					"a crash leaves a short record, not this", ErrLostCommits, off, n, seq)
+			}
+			rep.Lost = &Loss{LogBytes: n}
+			rep.Seq = seq
 			return rep, int64(off), nil
 		case frameBad:
 			if allZero(walBytes[off:]) {
@@ -581,6 +750,21 @@ func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error 
 		// Refused before anything is written: a frame this big could never
 		// be read back, and the store would not open again.
 		return fmt.Errorf("%w: commit %q is %d bytes", ErrTooLarge, action, len(payload))
+	}
+	if s.opts.JournalBudget != nil {
+		if key := s.opts.JournalBudget(actor, action); key != "" {
+			// What the commit adds to the journal, near enough: its
+			// rows for journal tables (the audit row among them).
+			cost := frameHeader + 16
+			for _, o := range ops {
+				if s.schema.tables[o.Table].journal() {
+					cost += len(o.Table) + len(o.ID) + len(o.Value) + 24
+				}
+			}
+			if err := s.spend(key, action, cost, now); err != nil {
+				return err
+			}
+		}
 	}
 	if err := s.wal.append(payload); err != nil {
 		s.setBroken(err)
@@ -809,7 +993,7 @@ func RestoreSnapshot(dir string, schema *Schema, data []byte) (uint64, error) {
 	// After the snapshot: journal frames (backups from older versions have
 	// none; their audit rows are in the snapshot and move on first open).
 	jdata := data[n:]
-	if end, err := scanFrames(jdata, nil); err != nil || end != int64(len(jdata)) {
+	if end, _, err := scanFrames(jdata, nil); err != nil || end != int64(len(jdata)) {
 		return 0, fmt.Errorf("%w: backup journal fails its checksum", ErrCorrupt)
 	}
 	var snap snapshot

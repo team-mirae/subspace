@@ -415,6 +415,17 @@ type Node struct {
 	EnrollCredentialID string    `json:"enroll_credential_id,omitempty"`
 	LastCredentialID   string    `json:"last_credential_id,omitempty"`
 	LastCredentialAt   time.Time `json:"last_credential_at,omitzero"`
+	// HeldIP4 lists mesh addresses the node gave up when it was moved to
+	// another tranche, each until the time before which no other node is
+	// given it. Entries past their time are dropped at the next move.
+	HeldIP4 []HeldAddr `json:"held_ip4,omitempty"`
+}
+
+// HeldAddr is a mesh address a node no longer uses and the time until
+// which it is kept out of use.
+type HeldAddr struct {
+	IP    netip.Addr `json:"ip"`
+	Until time.Time  `json:"until"`
 }
 
 // IssuedCert identifies an X.509 certificate issued to a node.

@@ -37,10 +37,20 @@ const (
 	// does not slide: the window ends sshTouchWindow after the touch
 	// however often it is used.
 	sshTouchWindow = 10 * time.Minute
-	// maxSSHTouchesPerNode bounds a node's pending touch approvals, and
-	// maxSSHWindowsPerNode its open touch windows.
+	// maxSSHTouchesPerNode bounds the pending touch approvals of a node
+	// whose requests name no requester (older clients), and
+	// maxSSHWindowsPerNode a node's open touch windows.
 	maxSSHTouchesPerNode = 16
 	maxSSHWindowsPerNode = 16
+	// A node's daemon names the local user behind each request
+	// (SSHCertRequest.Requester). Each of them has
+	// maxSSHTouchesPerRequester pending approvals of its own, and a new
+	// one past that replaces that requester's oldest, nobody else's: a
+	// local user who asks in a loop can no longer push out the approval
+	// another local user is about to touch. The node as a
+	// whole is bounded too, far above what its users reach together.
+	maxSSHTouchesPerRequester = 4
+	maxSSHTouchesPerNodeAll   = 64
 )
 
 // Wire types live in core/api.
@@ -53,10 +63,17 @@ type (
 
 type sshTouch struct {
 	srcNode, dstNode, principal, owner string
-	expires                            time.Time
-	approved                           bool
-	approvedBy                         store.Actor
-	approvedAt                         time.Time
+	// key is the hash of the public key the approval was asked for, and
+	// requester the local user of the node that asked. The approval
+	// certifies that key for that requester and nothing else: its id,
+	// which other local users of the node can come to know (it is in the
+	// approval URL), is not enough to collect the certificate.
+	key        [32]byte
+	requester  string
+	expires    time.Time
+	approved   bool
+	approvedBy store.Actor
+	approvedAt time.Time
 }
 
 type sshTouches struct {
@@ -215,6 +232,12 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusBadRequest, errors.New("bad SSH public key"))
 		return
 	}
+	pubLine, err := sshcert.MarshalAuthorizedKey(pub, "")
+	if err != nil || len(req.Requester) > api.MaxSSHRequester {
+		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
+		return
+	}
+	keyHash := sha256.Sum256([]byte(pubLine))
 	// Whatever a policy stored before logins were checked may hold: no
 	// certificate for a login that isn't a login name (finding #89).
 	if err := validate.LoginName(req.Principal); err != nil {
@@ -273,7 +296,12 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 			c.ssh.m = map[string]*sshTouch{}
 		}
 		t, ok := c.ssh.m[req.Approval]
-		valid := ok && t.srcNode == src.ID && t.dstNode == dst.ID && t.principal == req.Principal && c.Now().Before(t.expires)
+		// An approval answers for the key and the requester it was asked
+		// for. Presented with another key or by another requester, its id
+		// is treated like one that doesn't exist: the caller gets a new
+		// approval of its own, and the one named stays as it is.
+		valid := ok && t.srcNode == src.ID && t.dstNode == dst.ID && t.principal == req.Principal && c.Now().Before(t.expires) &&
+			t.key == keyHash && t.requester == req.Requester
 		if valid && t.approved {
 			delete(c.ssh.m, req.Approval)
 			c.ssh.mu.Unlock()
@@ -290,24 +318,39 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		} else {
 			id := req.Approval
 			if !valid {
-				// Bounded per node: its oldest pending request goes first.
-				var mine int
-				var oldest string
+				// Bounded per requester on the node: the oldest pending
+				// request of the same requester goes first.
+				var mine, all int
+				var oldestMine, oldest string
 				for k, x := range c.ssh.m {
 					if c.Now().After(x.expires) {
 						delete(c.ssh.m, k)
 					} else if x.srcNode == src.ID {
-						mine++
+						all++
 						if oldest == "" || x.expires.Before(c.ssh.m[oldest].expires) {
 							oldest = k
 						}
+						if x.requester == req.Requester {
+							mine++
+							if oldestMine == "" || x.expires.Before(c.ssh.m[oldestMine].expires) {
+								oldestMine = k
+							}
+						}
 					}
 				}
-				if mine >= maxSSHTouchesPerNode {
+				limit := maxSSHTouchesPerRequester
+				if req.Requester == "" {
+					limit = maxSSHTouchesPerNode
+				}
+				switch {
+				case mine >= limit:
+					delete(c.ssh.m, oldestMine)
+				case all >= maxSSHTouchesPerNodeAll:
 					delete(c.ssh.m, oldest)
 				}
 				id = randID()
-				c.ssh.m[id] = &sshTouch{srcNode: src.ID, dstNode: dst.ID, principal: req.Principal, owner: src.OwnerUserID, expires: c.Now().Add(sshTouchTTL)}
+				c.ssh.m[id] = &sshTouch{srcNode: src.ID, dstNode: dst.ID, principal: req.Principal, owner: src.OwnerUserID,
+					key: keyHash, requester: req.Requester, expires: c.Now().Add(sshTouchTTL)}
 			}
 			c.ssh.mu.Unlock()
 			writeJSON(w, http.StatusPreconditionRequired, SSHCertResponse{ApproveURL: c.Origin + "/ssh-approve?id=" + id, Approval: id})

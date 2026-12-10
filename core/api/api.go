@@ -664,7 +664,17 @@ type SSHCertRequest struct {
 	// coordinator issues without a new touch until ten minutes after that
 	// touch. Without it (older clients) every certificate needs a touch.
 	WindowToken string `json:"window_token,omitempty"`
+	// Requester says which local user of the node asks ("uid:501"). The
+	// node's daemon sets it from the peer credentials of its CLI socket,
+	// over whatever the caller sent. The coordinator keeps each
+	// requester's pending touch approvals apart: one local user can
+	// neither use nor push out another's. Empty from
+	// older clients, and where the daemon can't tell its callers apart.
+	Requester string `json:"requester,omitempty"`
 }
+
+// MaxSSHRequester bounds SSHCertRequest.Requester.
+const MaxSSHRequester = 64
 
 // SSHCertResponse returns the certificate, or a touch URL (HTTP 428).
 type SSHCertResponse struct {

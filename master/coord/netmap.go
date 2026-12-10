@@ -596,8 +596,19 @@ func RetireNode(tx *store.Tx, n model.Node) error {
 	if t, ok := store.Get(tx, db.Tranches, n.TrancheID); ok && t.Relay {
 		return nil // a relay's WireGuard key is a placeholder: it registers nowhere
 	}
+	// The addresses the node leaves behind (its own, and any it gave up in
+	// a move not long ago) stay out of use as long as the row does.
+	var left []netip.Addr
+	if n.MeshIP4.IsValid() {
+		left = append(left, n.MeshIP4)
+	}
+	for _, h := range n.HeldIP4 {
+		if now.Before(h.Until) {
+			left = append(left, h.IP)
+		}
+	}
 	return store.Put(tx, db.Tombstones, db.TombstoneRow{NodeID: n.ID, NodeName: n.Name, WGPublicKey: n.WGPublicKey, TrancheID: n.TrancheID,
-		DeletedAt: now, Until: now.Add(api.NetMapLeaseValid)})
+		HeldIP4: left, DeletedAt: now, Until: now.Add(api.NetMapLeaseValid)})
 }
 
 // RetireNodeCerts records the unexpired certificates of a node about to be

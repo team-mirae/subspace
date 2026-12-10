@@ -80,9 +80,11 @@ func windowTokenHash(tok string) [32]byte { return sha256.Sum256([]byte(tok)) }
 
 // approverUsable reports whether a touch by approver may still issue a
 // certificate for a login from a node owned by ownerID: the key must be an
-// active, unflagged key of that owner, the owner an active user, and a
+// active, unflagged key of that owner, the owner an active user, a
 // classical key must still be allowed (spec §3b: classical sign-ins end at
-// the cutoff, and so does what a classical touch approved).
+// the cutoff, and so does what a classical touch approved), and the key
+// must still be one that signs its owner in (the hardware-key rule, when
+// it is turned on or the owner became an admin since the touch).
 func (c *Coordinator) approverUsable(approver store.Actor, ownerID string, now time.Time) bool {
 	if approver.UserID != ownerID || approver.CredentialID == "" {
 		return false
@@ -93,7 +95,8 @@ func (c *Coordinator) approverUsable(approver store.Actor, ownerID string, now t
 		user, uok := store.Get(v, db.Users, ownerID)
 		usable = ok && cred.UserID == ownerID && cred.Status == model.CredentialActive && cred.Flagged == "" &&
 			(cred.PQ() || c.classicalAllowed(now)) &&
-			uok && user.Status == model.UserActive
+			uok && user.Status == model.UserActive &&
+			(c.Auth == nil || !c.Auth.KeyRefused(v, user, cred))
 		return nil
 	})
 	return usable

@@ -51,6 +51,7 @@ Server:
   serve                  run the control server
   restore <file>         restore a backup into an empty store directory (needs the KEK)
   install                (root) systemd unit, service user, daily backup timer
+  key-policy             check the files master serve reads to recognise hardware keys
   version
 
 Host commands (on the coordinator host; use the running server if any):
@@ -77,6 +78,8 @@ func main() {
 		err = cmdRestore(os.Args[2:])
 	case "install":
 		err = cmdInstall(os.Args[2:])
+	case "key-policy":
+		err = cmdKeyPolicy(os.Args[2:], os.Stdout)
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -115,9 +118,13 @@ func cmdInit(args []string) error {
 	admin := fs.String("admin", "", "username of the first admin (required)")
 	linkTTL := fs.Duration("link-ttl", 24*time.Hour, "lifetime of the admin's registration link")
 	chownTo := fs.String("chown", "", "when run as root: give the store and KEK to this service user (e.g. master)")
+	hardwareKeys := fs.String("hardware-keys", db.HardwareKeysEnforce, "the hardware-key rule: enforce (superadmins and admins register and sign in with attested hardware keys of approved models only; master serve needs -attestation-roots and the models) or warn (any key signs them in; master serve warns at every start). Change it later with: master config set hardware_keys")
 	fs.Parse(args)
 	if *admin == "" || *meshCIDR == "" {
 		return errors.New("init: -admin and -mesh-cidr are required")
+	}
+	if err := db.CheckHardwareKeys(*hardwareKeys); err != nil {
+		return fmt.Errorf("init: -hardware-keys: want %s or %s", db.HardwareKeysEnforce, db.HardwareKeysWarn)
 	}
 	if *rpID == "" {
 		*rpID = *controlHost
@@ -157,7 +164,7 @@ func cmdInit(args []string) error {
 	}
 	defer s.Close()
 	actor := store.Actor{Host: "host:" + caller()}
-	if _, err := db.Init(s, actor, d, *admin); err != nil {
+	if _, err := db.Init(s, actor, d, *admin, *hardwareKeys); err != nil {
 		return err
 	}
 	if err := coord.InitPKI(s, actor, kek, d, time.Now()); err != nil {
@@ -201,6 +208,11 @@ func cmdInit(args []string) error {
 		fmt.Printf("\nCreated the key-encryption key at %s (mode 0400).\nEscrow it now (spec §3d), e.g.:\n  aws secretsmanager create-secret --name master/kek --secret-string file://%s\nWithout it, the CA keys in backups can't be recovered.\n", env.KEKFile, env.KEKFile)
 	}
 	fmt.Printf("\nNext: create tranches, e.g.\n  master tranche add core -level 0\n  master tranche add cloud -level 1 -routable\n  master tranche add edge -level 2 -exposed -routable\n  master tranche add gate -level 3 -gate\n")
+	if *hardwareKeys == db.HardwareKeysEnforce {
+		fmt.Printf("\nHardware keys are enforced (hardware_keys = enforce): superadmins and admins, %s included, register and\nsign in only with attested hardware keys of models you approve. Before %s opens the link below,\ngive master serve the vendors' attestation root certificates (-attestation-roots; after `master install`:\n%s) and the approved models (-allowed-aaguids-file; %s), and restart it.\nSee docs/setup.md (Hardware keys).\n", *admin, *admin, attestationRootsFile, allowedAAGUIDsFile)
+	} else {
+		fmt.Printf("\nWARNING: hardware keys are NOT enforced (hardware_keys = warn): any key that verifies its user signs in a\nsuperadmin or admin, synced passkeys included. master serve says so at every start. To enforce:\n  master config set hardware_keys enforce      (docs/operations.md, Hardware keys)\n")
+	}
 	fmt.Printf("\nRegister %s's security key (valid until %s, works once, needs `master serve` running):\n\n  %s\n\n", *admin, exp.Format(time.RFC3339), link)
 	return nil
 }
@@ -265,8 +277,9 @@ func cmdServe(args []string) error {
 	maxConnsPerClient := fs.Int("max-conns-per-client", 64, "connections with a node certificate served at once from one client address (IPv4 address or IPv6 /64; a /56 gets twice as many, a /48 or an IPv4 /24 four times); every node behind one address needs one")
 	maxAnon := fs.Int("max-anon-conns", 1024, "connections without a node certificate (browsers, enrollment) served at once, per listener; when full, the longest-idle one makes room, or with none idle one of the network holding the most. A sixteenth of it is kept for TLS handshakes from addresses nodes connect from: per owner, an address for each node, up to half of that")
 	maxAnonPerClient := fs.Int("max-anon-conns-per-client", 8, "connections without a node certificate served at once from one client address (scaled for wider prefixes as -max-conns-per-client)")
-	attRoots := fs.String("attestation-roots", "", "PEM file of authenticator attestation roots: new security keys must prove (packed attestation) that they chain to one (default: any key that verifies the user)")
-	attModels := fs.String("allowed-aaguids", "", "with -attestation-roots: comma-separated authenticator models (AAGUIDs) new keys must be")
+	attRoots := fs.String("attestation-roots", "", "PEM file of the security key vendors' attestation root certificates: a new key whose packed attestation chains to one, of a model in -allowed-aaguids or -allowed-aaguids-file and not backup-eligible, is a hardware key, the only kind superadmins and admins use once hardware_keys is enforce (default: no key is a hardware key)")
+	attModels := fs.String("allowed-aaguids", "", "with -attestation-roots: comma-separated authenticator models (AAGUIDs, as UUIDs) that count as hardware keys")
+	attModelsFile := fs.String("allowed-aaguids-file", "", "with -attestation-roots: a file of authenticator models (AAGUIDs) that count as hardware keys, one per line, # starts a comment; added to -allowed-aaguids")
 	fs.Parse(args)
 
 	// Before anything is opened: the server does not start on a KEK or a
@@ -329,11 +342,8 @@ func cmdServe(args []string) error {
 		c.Auth.Origin = origin
 		log.Warn("DEVELOPMENT MODE: plain HTTP, RP ID localhost; no node API (needs TLS)", "origin", origin)
 	}
-	if err := attestationPolicy(*attRoots, *attModels, c.Auth.WA); err != nil {
+	if err := applyKeyPolicy(c.Auth, hostActor, log, *attRoots, *attModels, *attModelsFile); err != nil {
 		return err
-	}
-	if c.Auth.WA.AttestationRoots != nil {
-		log.Info("new security keys need trusted attestation", "roots", *attRoots, "models", len(c.Auth.WA.AllowedAAGUIDs))
 	}
 	st := c.Auth.SunsetStatus()
 	log.Info("classical-auth sunset", "last_day", st.Sunset, "cutoff", st.Cutoff, "days_left", st.DaysLeft, "users_without_pq", len(st.UsersWithoutPQ))

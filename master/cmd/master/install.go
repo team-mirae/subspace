@@ -15,6 +15,14 @@ import (
 	"strings"
 )
 
+// serveCommand is how master.service starts the server: with the two
+// files that say what a hardware key is (the operator fills them in,
+// docs/operations.md "Hardware keys"). install creates both, empty of
+// certificates and models, if they don't exist. deploy/next/install-master.sh
+// writes the same command, plus its own flags, into a drop-in.
+const serveCommand = "/usr/local/bin/master serve -data /var/lib/master -env /etc/master/.env" +
+	" -attestation-roots " + attestationRootsFile + " -allowed-aaguids-file " + allowedAAGUIDsFile
+
 const unitText = `[Unit]
 Description=master (subspace coordinator)
 # Started after the clock is synchronized (where a unit such as
@@ -26,7 +34,7 @@ Wants=network-online.target time-sync.target
 [Service]
 User=master
 Group=master
-ExecStart=/usr/local/bin/master serve -data /var/lib/master -env /etc/master/.env
+ExecStart=` + serveCommand + `
 Restart=always
 RestartSec=2
 AmbientCapabilities=CAP_NET_BIND_SERVICE
@@ -42,6 +50,63 @@ ReadOnlyPaths=/etc/master
 [Install]
 WantedBy=multi-user.target
 `
+
+// What install writes where the operator's attestation roots and approved
+// models go, when there is no such file yet. Neither holds a certificate
+// or a model: which vendors and models a network accepts is its operator's
+// choice.
+const attestationRootsPlaceholder = `# Attestation root certificates of the security key vendors whose keys the
+# superadmins and admins of this network sign in with (PEM).
+# master serve reads this file at start (-attestation-roots).
+#
+# Append each vendor's FIDO attestation root certificate below, as the vendor
+# publishes it (or as the FIDO Metadata Service lists it), each as one
+# "BEGIN CERTIFICATE" ... "END CERTIFICATE" block. Lines outside those blocks
+# are ignored. Check each certificate's fingerprint against the vendor's site.
+#
+# With no certificate here, no key can be recognised as a hardware key.
+# After changing this file: systemctl restart master
+# See docs/operations.md, "Hardware keys".
+`
+
+const allowedAAGUIDsPlaceholder = `# Authenticator models (AAGUIDs) that count as hardware keys for the
+# superadmins and admins of this network: one per line, as a UUID.
+# master serve reads this file at start (-allowed-aaguids-file).
+#
+# A key is a hardware key only if its attestation chains to a certificate in
+# attestation-roots.pem, its model is listed here, and it is not
+# backup-eligible (not a synced passkey). With no model here, no key is one.
+# Each vendor publishes the AAGUIDs of its models. Example (not a real model):
+#
+# 00000000-0000-0000-0000-000000000000   # Example Key 5 NFC
+#
+# After changing this file: systemctl restart master
+# See docs/operations.md, "Hardware keys".
+`
+
+// createIfAbsent writes text to path with this group and mode unless
+// something is there already (a file the operator filled in is never
+// touched; a link is not followed).
+func createIfAbsent(path, text string, gid int, mode os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(text)
+	if err == nil {
+		err = f.Chown(0, gid)
+	}
+	if err == nil {
+		err = f.Chmod(mode)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
 
 // The backup unit runs with the server's sandbox: it reads the store and
 // the KEK, writes only the backup directory, and passes the file to the
@@ -198,6 +263,12 @@ func cmdInstall(args []string) error {
 	if err := ensureDir("/etc/master", 0, gid, 0o750); err != nil {
 		return err
 	}
+	// The unit names both files, so both exist before it can start.
+	for path, text := range map[string]string{attestationRootsFile: attestationRootsPlaceholder, allowedAAGUIDsFile: allowedAAGUIDsPlaceholder} {
+		if err := createIfAbsent(path, text, gid, 0o640); err != nil {
+			return err
+		}
+	}
 	for path, text := range map[string]string{
 		"/etc/systemd/system/master.service":        unitText,
 		"/etc/systemd/system/master-backup.service": backupServiceText,
@@ -212,7 +283,14 @@ func cmdInstall(args []string) error {
 	}
 	fmt.Print(`Installed /usr/local/bin/master, the master user, master.service and a daily backup timer.
 
-Next:
+Hardware keys: master.service starts the server with
+  -attestation-roots ` + attestationRootsFile + `
+  -allowed-aaguids-file ` + allowedAAGUIDsFile + `
+Put your security key vendors' attestation root certificates in the first and the
+approved models (AAGUIDs) in the second (existing files are kept), then restart master.
+Until both are filled in, no key counts as a hardware key (docs/operations.md, Hardware keys).
+
+Next, on a new host:
   master init -chown master -data /var/lib/master -env /etc/master/.env -admin <you> -mesh-cidr <cidr>
   systemctl enable --now master master-backup.timer
 See docs/deploy-next.md (scripts/deploy-next.sh does these steps on AWS).

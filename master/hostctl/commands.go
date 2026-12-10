@@ -20,6 +20,7 @@ import (
 	"github.com/team-mirae/subspace/master/ca"
 	"github.com/team-mirae/subspace/master/coord"
 	"github.com/team-mirae/subspace/master/db"
+	"github.com/team-mirae/subspace/master/identity"
 	"github.com/team-mirae/subspace/master/store"
 )
 
@@ -121,18 +122,21 @@ var commands = map[string]command{
 				tr[t.ID] = t.Name
 			}
 			for _, u := range store.List(v, db.Users) {
-				keys, pq := 0, 0
+				keys, pq, hw := 0, 0, 0
 				for _, c := range store.Filter(v, db.Credentials, func(c *model.Credential) bool { return c.UserID == u.ID && c.Status == model.CredentialActive }) {
 					keys++
 					if c.PQ() {
 						pq++
+					}
+					if identity.KeyKind(c.Kind) == identity.HardwareKey {
+						hw++
 					}
 				}
 				var ts []string
 				for _, id := range u.EnrollTranches {
 					ts = append(ts, tr[id])
 				}
-				rows = append(rows, []string{u.Username, strings.Join(u.Roles, ","), u.Status, fmt.Sprintf("%d (pq %d)", keys, pq), strings.Join(ts, ",")})
+				rows = append(rows, []string{u.Username, strings.Join(u.Roles, ","), u.Status, fmt.Sprintf("%d (pq %d, hardware %d)", keys, pq, hw), strings.Join(ts, ",")})
 			}
 			return nil
 		})
@@ -943,6 +947,25 @@ func registerLink(e *env, username string, ttl time.Duration, adminOnly bool) er
 		return err
 	}
 	e.printf("Registration link for %s (valid until %s, works once):\n\n  %s\n", username, exp.Format(time.RFC3339), link)
+	// Say now what the link's page would say after a touch.
+	var needs bool
+	var mode string
+	e.c.Store.View(func(v *store.View) error {
+		u, err := userByName(v, username)
+		needs, mode = err == nil && u.AtLeast(model.RoleAdmin), db.HardwareKeys(v)
+		return nil
+	})
+	switch {
+	case !needs:
+	case mode != db.HardwareKeysEnforce:
+		e.printf("\n%s is a superadmin or admin, and hardware keys are NOT enforced: any key that verifies them registers (master status).\n", username)
+	case e.offline:
+		e.printf("\n%s must register a hardware key of an approved model (hardware_keys = enforce).\n", username)
+	case !e.c.Auth.CanAttest():
+		e.printf("\nWARNING: %s must register a hardware key (hardware_keys = enforce), and this server has no attestation roots or no approved models: the link can't be used until it has both (docs/operations.md, Hardware keys).\n", username)
+	default:
+		e.printf("\n%s must register a hardware key of an approved model (hardware_keys = enforce).\n", username)
+	}
 	return nil
 }
 
@@ -1026,6 +1049,7 @@ func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {
 	if st.LockoutRisk {
 		e.printf("  CRITICAL: admins without PQ credentials will be locked out at the cutoff\n")
 	}
+	keyRuleStatus(e)
 	exp := e.c.CA.IntermediateExpiry()
 	soonest := time.Time{}
 	for _, t := range exp {

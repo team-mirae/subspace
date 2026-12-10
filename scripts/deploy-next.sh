@@ -40,6 +40,10 @@ MIDWAY_STACK=${MIDWAY_STACK:-subspace-midway}
 MIDWAY_NAME=${MIDWAY_NAME:-midway}
 MIDWAY_OWNER=${MIDWAY_OWNER:-svc-midway}
 RELAY_CAP=${RELAY_CAP:-10GB}
+# The hardware-key rule for superadmins and admins (docs/deploy-next.md).
+HARDWARE_KEYS=${HARDWARE_KEYS:-enforce}
+ATTESTATION_ROOTS=${ATTESTATION_ROOTS:-}
+ALLOWED_AAGUIDS=${ALLOWED_AAGUIDS:-}
 VERSION=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}
 DIST=$ROOT/dist/next/$VERSION
 export AWS_REGION=$REGION AWS_PAGER=""
@@ -133,7 +137,19 @@ push)
 install-master)
 	b=$(output "$BASE_STACK" BucketName)
 	kek=$(output "$BASE_STACK" KekArn)
-	ssm master "aws s3 cp --only-show-errors s3://$b/artifacts/$VERSION/install-master.sh /root/install-master.sh && sh /root/install-master.sh '$b' '$VERSION' '$kek' '$CONTROL_HOST' '$MESH_DOMAIN' '$GATE_DOMAIN' '$MESH_CIDR' '$ADMIN'"
+	case $HARDWARE_KEYS in enforce | warn) ;; *) die "HARDWARE_KEYS must be enforce or warn" ;; esac
+	case $ALLOWED_AAGUIDS in *[!0-9a-fA-F,-]*) die "ALLOWED_AAGUIDS: AAGUIDs (UUIDs) separated by commas, nothing else" ;; esac
+	roots=
+	if [ -n "$ATTESTATION_ROOTS" ]; then
+		[ -f "$ATTESTATION_ROOTS" ] || die "ATTESTATION_ROOTS: no file $ATTESTATION_ROOTS"
+		grep -q 'BEGIN CERTIFICATE' "$ATTESTATION_ROOTS" || die "ATTESTATION_ROOTS: $ATTESTATION_ROOTS holds no certificate"
+		roots=attestation-roots.pem
+		aws s3 cp --only-show-errors "$ATTESTATION_ROOTS" "s3://$b/artifacts/$VERSION/$roots"
+	fi
+	if [ -z "$ATTESTATION_ROOTS" ] || [ -z "$ALLOWED_AAGUIDS" ]; then
+		say "ATTESTATION_ROOTS or ALLOWED_AAGUIDS is not set in $ENVFILE: the files on the master host stay as they are (/etc/master/attestation-roots.pem, /etc/master/allowed-aaguids); until both hold something, no key counts as a hardware key"
+	fi
+	ssm master "aws s3 cp --only-show-errors s3://$b/artifacts/$VERSION/install-master.sh /root/install-master.sh && sh /root/install-master.sh '$b' '$VERSION' '$kek' '$CONTROL_HOST' '$MESH_DOMAIN' '$GATE_DOMAIN' '$MESH_CIDR' '$ADMIN' '$HARDWARE_KEYS' '$ALLOWED_AAGUIDS' '$roots'"
 	ssm master "master config set relay_domain '$RELAY_DOMAIN' 2>&1 || true"
 	;;
 install-relay)

@@ -4,6 +4,9 @@
 {{if lt (len .Keys) 2}}
 <p class="banner warn" role="alert" data-testid="backup-warning">You have only one security key. Register a second key as a backup so losing one doesn't lock you out.</p>
 {{end}}
+{{if .NeedHardwareKey}}
+<p class="banner warn" role="alert" data-testid="hardware-key-warning">Your role ({{index .User.Roles 0}}) signs in with hardware security keys of an approved model only, and none of your keys is on file as one. This network does not enforce that yet. Add your hardware keys below, including any you registered before (then remove their older entries): once the rule is enforced, your other keys stop signing you in.</p>
+{{end}}
 <section class="card">
   <h2>Security keys</h2>
   <table data-testid="keys" id="keys" data-username="{{.User.Username}}">

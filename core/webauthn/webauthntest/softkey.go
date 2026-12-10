@@ -3,7 +3,9 @@
 // Package webauthntest is a software authenticator for tests: it produces
 // registration and assertion responses the way a hardware key and browser
 // would, with knobs for the failure modes tests need (no user verification,
-// wrong origin, counter rewind).
+// wrong origin, counter rewind) and for the kinds of key the master tells
+// apart: a synced passkey (backup flags), a model (AAGUID), and a key whose
+// vendor vouches for it ("packed" attestation from a test Vendor).
 package webauthntest
 
 import (
@@ -26,6 +28,18 @@ type Key struct {
 	Count  uint32 // signature counter; incremented before each assertion
 	EdDSA  bool   // Ed25519 instead of P-256
 
+	// AAGUID is the authenticator model the key says it is.
+	AAGUID [16]byte
+	// BackupEligible and BackedUp set the BE and BS flags: a synced
+	// passkey sets both, a hardware key neither.
+	BackupEligible, BackedUp bool
+	// Vendor, if set, attests new credentials ("packed", with its
+	// certificate chain) instead of sending "none". SelfAttest, without a
+	// Vendor, sends "packed" self attestation: the credential key signs
+	// for itself.
+	Vendor     *Vendor
+	SelfAttest bool
+
 	CredentialID []byte
 	UserHandle   []byte // set by Create (discoverable credential)
 	ec           *ecdsa.PrivateKey
@@ -44,6 +58,13 @@ func New(rpID, origin string, eddsa bool) *Key {
 	return k
 }
 
+// FromSeed returns the Ed25519 key that seed (32 bytes) gives, with this
+// credential id: a key a test can hold again after the store it registered
+// in was written elsewhere (a store fixture from another version).
+func FromSeed(rpID, origin string, seed, credentialID []byte) *Key {
+	return &Key{RPID: rpID, Origin: origin, UV: true, EdDSA: true, CredentialID: credentialID, ed: ed25519.NewKeyFromSeed(seed)}
+}
+
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
 func (k *Key) clientData(typ string, challenge []byte) []byte {
@@ -55,6 +76,12 @@ func (k *Key) flags(at bool) byte {
 	f := byte(0x01) // UP
 	if k.UV {
 		f |= 0x04
+	}
+	if k.BackupEligible {
+		f |= 0x08
+	}
+	if k.BackedUp {
+		f |= 0x10
 	}
 	if at {
 		f |= 0x40
@@ -71,19 +98,31 @@ func (k *Key) coseKey() []byte {
 }
 
 // Create answers navigator.credentials.create(): it returns clientDataJSON
-// and a "none" attestation object.
+// and an attestation object: "none" unless the key has a Vendor or attests
+// for itself.
 func (k *Key) Create(challenge, userHandle []byte) (clientDataJSON, attestationObject []byte) {
 	k.UserHandle = userHandle
 	rpHash := sha256.Sum256([]byte(k.RPID))
 	ad := append([]byte{}, rpHash[:]...)
 	ad = append(ad, k.flags(true))
 	ad = binary.BigEndian.AppendUint32(ad, k.Count)
-	ad = append(ad, make([]byte, 16)...) // AAGUID
+	ad = append(ad, k.AAGUID[:]...)
 	ad = binary.BigEndian.AppendUint16(ad, uint16(len(k.CredentialID)))
 	ad = append(ad, k.CredentialID...)
 	ad = append(ad, k.coseKey()...)
-	ao := encodeTextMap(map[string]any{"fmt": "none", "attStmt": map[string]any{}, "authData": ad})
-	return k.clientData("webauthn.create", challenge), ao
+	cd := k.clientData("webauthn.create", challenge)
+	if k.Vendor == nil && k.SelfAttest {
+		h := sha256.Sum256(cd)
+		alg, sig := int64(-7), k.sign(append(append([]byte{}, ad...), h[:]...))
+		if k.EdDSA {
+			alg = -8
+		}
+		return cd, encodeTextMap(map[string]any{"fmt": "packed", "attStmt": map[string]any{"alg": alg, "sig": sig}, "authData": ad})
+	}
+	if k.Vendor == nil {
+		return cd, encodeTextMap(map[string]any{"fmt": "none", "attStmt": map[string]any{}, "authData": ad})
+	}
+	return cd, encodeTextMap(map[string]any{"fmt": k.Vendor.format(), "attStmt": k.Vendor.statement(k.AAGUID, ad, cd), "authData": ad})
 }
 
 // Get answers navigator.credentials.get().
@@ -95,14 +134,17 @@ func (k *Key) Get(challenge []byte) (clientDataJSON, authenticatorData, signatur
 	ad = binary.BigEndian.AppendUint32(ad, k.Count)
 	cd := k.clientData("webauthn.get", challenge)
 	h := sha256.Sum256(cd)
-	msg := append(append([]byte{}, ad...), h[:]...)
+	return cd, ad, k.sign(append(append([]byte{}, ad...), h[:]...))
+}
+
+// sign signs msg with the credential key.
+func (k *Key) sign(msg []byte) []byte {
 	if k.EdDSA {
-		signature = ed25519.Sign(k.ed, msg)
-	} else {
-		d := sha256.Sum256(msg)
-		signature, _ = ecdsa.SignASN1(rand.Reader, k.ec, d[:])
+		return ed25519.Sign(k.ed, msg)
 	}
-	return cd, ad, signature
+	d := sha256.Sum256(msg)
+	sig, _ := ecdsa.SignASN1(rand.Reader, k.ec, d[:])
+	return sig
 }
 
 // ---- minimal CBOR encoder (test-only) ----
@@ -136,6 +178,12 @@ func encode(v any) []byte {
 		return encodeTextMap(x)
 	case map[int64]any:
 		return encodeMap(x)
+	case []any:
+		out := head(4, uint64(len(x)))
+		for _, e := range x {
+			out = append(out, encode(e)...)
+		}
+		return out
 	}
 	panic("webauthntest: cannot encode")
 }

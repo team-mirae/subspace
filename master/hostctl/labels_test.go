@@ -21,7 +21,7 @@ func TestKeyLabels(t *testing.T) {
 	host := store.Actor{Host: "test"}
 	d := validate.Deployment{ControlHost: "hyperspace.teammirae.dev", RPID: "hyperspace.teammirae.dev", MeshDomain: "subspace.teammirae.dev",
 		GateDomain: "midway.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
-	admin, err := db.Init(s, host, d, "admin")
+	admin, err := db.Init(s, host, d, "admin", db.HardwareKeysWarn)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -72,8 +72,7 @@ func TestW3CVectors(t *testing.T) {
 		"packed-es512":                  {regErr: "unsupported COSE key"},
 		"packed-rs256":                  {regErr: "unsupported COSE key"},
 		"packed-ed448":                  {regErr: "unsupported COSE key"},
-		// Formats we don't verify: accepted (unverified) when attestation
-		// isn't required, refused when it is.
+		// Formats we don't verify: accepted, never trusted.
 		"tpm-es256":         {attFmt: "tpm"},
 		"android-key-es256": {attFmt: "android-key"},
 		"apple-es256":       {attFmt: "apple"},
@@ -106,15 +105,26 @@ func TestW3CVectors(t *testing.T) {
 				t.Fatalf("attestation: fmt %q verified %v", reg.AttestationFormat, reg.AttestationVerified)
 			}
 
-			// With attestation required, only trusted chains pass.
-			strict := w3cConfig()
-			strict.AttestationRoots = roots
-			sreg, serr := strict.VerifyRegistration(h(t, v, "reg_challenge"), h(t, v, "reg_clientDataJSON"), h(t, v, "reg_attestationObject"))
-			if want.trusted != (serr == nil) {
-				t.Fatalf("attestation required: trusted=%v, err=%v", want.trusted, serr)
+			// With attestation roots, every vector still registers, and
+			// only chains to a root are marked trusted: who needs a
+			// trusted key is the caller's rule (master/identity).
+			if reg.AttestationTrusted {
+				t.Fatal("marked trusted without any root configured")
 			}
-			if serr == nil && !sreg.AttestationTrusted {
-				t.Fatal("accepted but not marked trusted")
+			rooted := w3cConfig()
+			rooted.AttestationRoots = roots
+			sreg, serr := rooted.VerifyRegistration(h(t, v, "reg_challenge"), h(t, v, "reg_clientDataJSON"), h(t, v, "reg_attestationObject"))
+			if serr != nil {
+				t.Fatalf("with attestation roots: %v", serr)
+			}
+			if sreg.AttestationTrusted != want.trusted {
+				t.Fatalf("with attestation roots: trusted=%v, want %v", sreg.AttestationTrusted, want.trusted)
+			}
+			// A root that did not sign the chain vouches for nothing.
+			stranger := w3cConfig()
+			stranger.AttestationRoots = x509.NewCertPool()
+			if oreg, err := stranger.VerifyRegistration(h(t, v, "reg_challenge"), h(t, v, "reg_clientDataJSON"), h(t, v, "reg_attestationObject")); err != nil || oreg.AttestationTrusted {
+				t.Fatalf("with other roots: trusted=%v, err=%v", oreg != nil && oreg.AttestationTrusted, err)
 			}
 
 			// Authentication with the registered key.
@@ -156,27 +166,6 @@ func TestW3CVectors(t *testing.T) {
 				t.Fatal("create-type client data accepted for get")
 			}
 		})
-	}
-}
-
-// AAGUID allowlist applies when attestation is required.
-func TestAAGUIDAllowlist(t *testing.T) {
-	vs := loadVectors(t)
-	root, _ := x509.ParseCertificate(h(t, vs["attestation-root-cert"], "reg_attestation_ca_cert"))
-	roots := x509.NewCertPool()
-	roots.AddCert(root)
-	v := vs["packed-es256"]
-	cfg := w3cConfig()
-	cfg.AttestationRoots = roots
-	cfg.AllowedAAGUIDs = [][16]byte{{1, 2, 3}}
-	if _, err := cfg.VerifyRegistration(h(t, v, "reg_challenge"), h(t, v, "reg_clientDataJSON"), h(t, v, "reg_attestationObject")); err == nil || !strings.Contains(err.Error(), "allowlist") {
-		t.Fatalf("model outside allowlist: %v", err)
-	}
-	var ok [16]byte
-	copy(ok[:], h(t, v, "reg_aaguid"))
-	cfg.AllowedAAGUIDs = append(cfg.AllowedAAGUIDs, ok)
-	if _, err := cfg.VerifyRegistration(h(t, v, "reg_challenge"), h(t, v, "reg_clientDataJSON"), h(t, v, "reg_attestationObject")); err != nil {
-		t.Fatal(err)
 	}
 }
 

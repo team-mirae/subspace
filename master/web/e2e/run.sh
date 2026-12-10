@@ -14,7 +14,7 @@ trap cleanup EXIT
 
 (cd "$root" && go build -o "$work/master" ./master/cmd/master && go build -o "$work/meshtool" ./test/mesh/meshtool)
 printf 'MASTER_KEK_FILE=%s/kek\n' "$work" > "$work/hs.env"
-"$work/master" init -data "$work/data" -env "$work/hs.env" -admin admin -mesh-cidr 10.96.0.0/12 >/dev/null
+"$work/master" init -data "$work/data" -env "$work/hs.env" -admin admin -mesh-cidr 10.96.0.0/12 -hardware-keys warn >/dev/null
 "$work/master" serve -data "$work/data" -env "$work/hs.env" -dev "127.0.0.1:$port" 2>"$work/serve.log" &
 pid=$!
 for _ in $(seq 50); do curl -fs "http://127.0.0.1:$port/healthz" >/dev/null 2>&1 && break; sleep 0.1; done

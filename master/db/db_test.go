@@ -85,7 +85,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	t.Cleanup(func() { s.Close() })
 	f.s = s
-	if f.admin, err = Init(s, hostActor, spec(), "admin"); err != nil {
+	if f.admin, err = Init(s, hostActor, spec(), "admin", HardwareKeysWarn); err != nil {
 		t.Fatal(err)
 	}
 	mk := func(name string, level int, exposed, routable, gate bool) model.Tranche {
@@ -139,10 +139,10 @@ func TestFixtureSubnets(t *testing.T) {
 
 func TestInitOnce(t *testing.T) {
 	f := newFixture(t)
-	if _, err := Init(f.s, hostActor, spec(), "admin2"); !errors.Is(err, ErrInitialized) {
+	if _, err := Init(f.s, hostActor, spec(), "admin2", HardwareKeysWarn); !errors.Is(err, ErrInitialized) {
 		t.Fatalf("second init: %v", err)
 	}
-	if _, err := Init(f.s, f.as(f.admin), spec(), "x"); err == nil {
+	if _, err := Init(f.s, f.as(f.admin), spec(), "x", HardwareKeysWarn); err == nil {
 		t.Fatal("init accepted from a non-host actor")
 	}
 	f.mustFail(t, "config change", "can't be changed", func(tx *store.Tx) error {
@@ -471,7 +471,7 @@ func TestPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Init(s, hostActor, spec(), "admin"); err != nil {
+	if _, err := Init(s, hostActor, spec(), "admin", HardwareKeysWarn); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()

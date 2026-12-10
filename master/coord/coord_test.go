@@ -89,7 +89,7 @@ func setupWith(t *testing.T, relay bool) *world {
 	t.Cleanup(func() { s.Close() })
 	d := validate.Deployment{ControlHost: rp, RPID: rp, MeshDomain: "subspace.teammirae.dev", GateDomain: "midway.teammirae.dev",
 		MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
-	if _, err := db.Init(s, host, d, "admin"); err != nil {
+	if _, err := db.Init(s, host, d, "admin", db.HardwareKeysWarn); err != nil {
 		t.Fatal(err)
 	}
 	kek, _ := ca.NewKEK(make([]byte, 32))

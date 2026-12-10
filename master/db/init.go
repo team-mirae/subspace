@@ -17,17 +17,22 @@ var ErrInitialized = errors.New("db: already initialized")
 
 // Init writes the deployment config and the first admin user, in one
 // commit, from a host shell (spec §3a "Bootstrap"). The registration link
-// for the admin's hardware key is issued by milestone 3.
-func Init(s *store.Store, actor store.Actor, d validate.Deployment, adminUsername string) (model.User, error) {
+// for the admin's hardware key is issued by milestone 3. hardwareKeys is
+// the new network's setting for the hardware-key rule
+// (HardwareKeysEnforce or HardwareKeysWarn).
+func Init(s *store.Store, actor store.Actor, d validate.Deployment, adminUsername, hardwareKeys string) (model.User, error) {
 	if actor.Host == "" {
 		return model.User{}, errors.New("db: init runs only from a host shell")
+	}
+	if err := CheckHardwareKeys(hardwareKeys); err != nil {
+		return model.User{}, err
 	}
 	var admin model.User
 	err := s.Update(actor, "init", func(tx *store.Tx) error {
 		if _, ok := store.Get(tx, Config, ConfigID); ok {
 			return ErrInitialized
 		}
-		if err := store.Insert(tx, Config, ConfigRow{ID: ConfigID, Deployment: d}); err != nil {
+		if err := store.Insert(tx, Config, ConfigRow{ID: ConfigID, Deployment: d, HardwareKeys: hardwareKeys}); err != nil {
 			return err
 		}
 		admin = model.User{
@@ -37,6 +42,33 @@ func Init(s *store.Store, actor store.Actor, d validate.Deployment, adminUsernam
 		return store.Insert(tx, Users, admin)
 	})
 	return admin, err
+}
+
+// MigrateHardwareKeys records the hardware-key setting on a store written
+// before the setting existed, and returns the setting in force:
+// HardwareKeysEnforce if the rule was in force on this network already
+// (wasEnforced; master serve works that out, cmd/master applyKeyPolicy),
+// otherwise HardwareKeysWarn. An upgrade then never starts refusing the
+// keys superadmins and admins sign in with; the operator turns that on
+// (master config set hardware_keys enforce). A store that has the
+// setting is left alone.
+func MigrateHardwareKeys(s *store.Store, actor store.Actor, wasEnforced bool) (mode string, migrated bool, err error) {
+	err = s.Update(actor, "config.hardware_keys", func(tx *store.Tx) error {
+		c, ok := store.Get(tx, Config, ConfigID)
+		if !ok {
+			return errors.New("the coordinator is not initialized (no deployment config)")
+		}
+		if mode = c.HardwareKeys; mode != "" {
+			return nil
+		}
+		mode, migrated = HardwareKeysWarn, true
+		if wasEnforced {
+			mode = HardwareKeysEnforce
+		}
+		c.HardwareKeys = mode
+		return store.Put(tx, Config, c)
+	})
+	return mode, migrated, err
 }
 
 // HostSettingsChange describes how .env changed since the last start.

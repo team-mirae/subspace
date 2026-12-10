@@ -257,6 +257,36 @@ type RegistrationLink struct {
 type ConfigRow struct {
 	ID string `json:"id"` // always "deployment"
 	validate.Deployment
+	// HardwareKeys says whether the hardware-key rule for superadmins and
+	// admins is enforced (spec §3a "Key policy"): HardwareKeysEnforce or
+	// HardwareKeysWarn. Empty in a store written before the setting
+	// existed, until master serve records one at its next start
+	// (MigrateHardwareKeys); until then the rule is not enforced.
+	HardwareKeys string `json:"hardware_keys,omitempty"`
+}
+
+// Values of ConfigRow.HardwareKeys.
+const (
+	// HardwareKeysEnforce: superadmins and admins register and sign in
+	// with attested hardware keys only.
+	HardwareKeysEnforce = "enforce"
+	// HardwareKeysWarn: the rule is worked out and reported (at start, in
+	// master status, at each such sign-in) but refuses nothing.
+	HardwareKeysWarn = "warn"
+)
+
+// CheckHardwareKeys reports whether mode is a value an operator may set.
+func CheckHardwareKeys(mode string) error {
+	if mode != HardwareKeysEnforce && mode != HardwareKeysWarn {
+		return fmt.Errorf("hardware_keys %q: want %s or %s", mode, HardwareKeysEnforce, HardwareKeysWarn)
+	}
+	return nil
+}
+
+// HardwareKeys returns the recorded setting ("" if none was recorded yet).
+func HardwareKeys(r store.Reader) string {
+	c, _ := store.Get(r, Config, ConfigID)
+	return c.HardwareKeys
 }
 
 // ConfigID is the id of the single config row.
@@ -294,6 +324,11 @@ func init() {
 			if c.ID != ConfigID {
 				return fmt.Errorf("config id must be %q", ConfigID)
 			}
+			if c.HardwareKeys != "" {
+				if err := CheckHardwareKeys(c.HardwareKeys); err != nil {
+					return err
+				}
+			}
 			return c.Deployment.Check()
 		},
 		Check: func(r store.Reader, old, new *ConfigRow) error {
@@ -320,6 +355,11 @@ func init() {
 							return fmt.Errorf("dns name %q would override the gate domain %s; delete it first", rec.Name, g)
 						}
 					}
+				}
+				// A writer that builds the row anew must not drop the
+				// setting: an empty one reads as "not enforced".
+				if old.HardwareKeys != "" && new.HardwareKeys == "" {
+					return errors.New("hardware_keys can't be unset once recorded")
 				}
 			}
 			return nil

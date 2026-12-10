@@ -21,13 +21,13 @@ This spec describes the code as it is: the prototype of the redesign ("next"), w
 
 Each value is set by a flag of `master init`, stored in the master's store, and handed to clients during enrollment.
 
-| Variable | `master init` flag | Default in the code | Notes |
+| Variable | `master init` flag | Example (no default) | Notes |
 |---|---|---|---|
-| `control_host` | `-control-host` | `hyperspace.teammirae.dev` | Public hostname of the master: sign-in page, enrollment, node API. Needs a publicly trusted cert. Must sit **outside** `mesh_domain` and `gate_domain`. |
+| `control_host` | `-control-host` | `master.example.com` | Public hostname of the master: sign-in page, enrollment, node API. Needs a publicly trusted cert. Must sit **outside** `mesh_domain` and `gate_domain`. |
 | `webauthn_rp_id` | `-rp-id` | `control_host` | WebAuthn relying-party ID. `control_host` must be the RP ID or under it; the RP ID must not contain `mesh_domain` or `gate_domain`. |
-| `mesh_domain` | `-mesh-domain` | `subspace.teammirae.dev` | Internal DNS suffix. Each tranche gets its own sub-zone (§3c). |
+| `mesh_domain` | `-mesh-domain` | `subspace.example.com` | Internal DNS suffix. Each tranche gets its own sub-zone (§3c). |
 | `mesh_cidr` | `-mesh-cidr` (required) | none | Exactly one private IPv4 prefix and at most one IPv6 ULA prefix, comma-separated. **Must not overlap `100.64.0.0/10`** (below). Each tranche gets a /16 of the IPv4 prefix unless `tranche add -subnet` names one. |
-| `gate_domain` | `-gate-domain` | `midway.teammirae.dev` | Public zone for routes published through midway (§3e). Must not overlap `mesh_domain` or contain `control_host`. |
+| `gate_domain` | `-gate-domain` | `midway.example.com` | Public zone for routes published through midway (§3e). Must not overlap `mesh_domain` or contain `control_host`. |
 | `relay_domain` | (none; `master config set`) | unset | Zone that relay endpoint names must sit under (docs/relay.md). Must not overlap `mesh_domain` or `gate_domain`, nor contain `control_host`. |
 
 `master init` also takes `-admin NAME` (required; the first account, created as a superadmin), `-link-ttl` (the first registration link, default 24 h), `-chown USER` (hand the store and KEK to the service user) and `-hardware-keys enforce|warn` (default `enforce`; the network's `hardware_keys` setting, §3a "Key policy").

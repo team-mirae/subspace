@@ -24,7 +24,7 @@ func (f *fakeHook) Changes() <-chan struct{}                     { return nil }
 func TestCheckedRejectsUnsafeDomains(t *testing.T) {
 	f := &fakeHook{}
 	h := checked{f}
-	if err := h.Install("subspace0", "subspace.teammirae.dev", []string{"core.subspace.teammirae.dev"}, false); err != nil || f.installs != 1 {
+	if err := h.Install("subspace0", "subspace.example.com", []string{"core.subspace.example.com"}, false); err != nil || f.installs != 1 {
 		t.Fatalf("valid domain refused: %v", err)
 	}
 	for _, bad := range []struct {
@@ -55,7 +55,7 @@ func TestResolvedInPath(t *testing.T) {
 		want         bool
 	}{
 		{"stub", "nameserver 127.0.0.53\noptions edns0\n", "hosts: files dns\n", true},
-		{"uplink (Amazon Linux 2023)", "nameserver 172.31.0.2\nsearch ap-northeast-2.compute.internal\n", "hosts:      files dns myhostname\n", false},
+		{"uplink (Amazon Linux 2023)", "nameserver 172.31.0.2\nsearch us-west-2.compute.internal\n", "hosts:      files dns myhostname\n", false},
 		{"uplink with nss-resolve", "nameserver 172.31.0.2\n", "hosts: mymachines resolve [!UNAVAIL=return] files myhostname dns\n", true},
 		{"dns before resolve", "nameserver 10.0.0.1\n", "hosts: files dns resolve\n", false},
 		{"comment mentions the stub", "# not 127.0.0.53\nnameserver 1.1.1.1\n", "hosts: files dns\n", false},
@@ -69,8 +69,8 @@ func TestResolvedInPath(t *testing.T) {
 // Case is folded, and a bad search domain is dropped instead of costing
 // the mesh domain its routing.
 func TestCleanDomains(t *testing.T) {
-	d, s, dropped := CleanDomains("Subspace.TeamMirae.dev.", []string{"Corp.Example.com", "../../etc/x", "-x", "corp.example.com", "a b.com"})
-	if d != "subspace.teammirae.dev" {
+	d, s, dropped := CleanDomains("Subspace.Example.com.", []string{"Corp.Example.com", "../../etc/x", "-x", "corp.example.com", "a b.com"})
+	if d != "subspace.example.com" {
 		t.Fatalf("domain %q", d)
 	}
 	if len(s) != 1 || s[0] != "corp.example.com" {

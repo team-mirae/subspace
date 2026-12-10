@@ -103,7 +103,7 @@ func TestRelayRules(t *testing.T) {
 	})
 	f.mustUpdate(t, func(tx *store.Tx) error { return store.Insert(tx, Users, svc) })
 	f.mustFail(t, "svc-relay credential", "can't have credentials", func(tx *store.Tx) error {
-		return store.Insert(tx, Credentials, model.Credential{ID: NewID(), UserID: svc.ID, RPID: "hyperspace.teammirae.dev", CredentialID: []byte{1},
+		return store.Insert(tx, Credentials, model.Credential{ID: NewID(), UserID: svc.ID, RPID: "master.example.com", CredentialID: []byte{1},
 			COSEAlg: model.COSEAlgES256, PublicKey: []byte{1}, Status: model.CredentialActive, CreatedAt: t0})
 	})
 	f.mustFail(t, "svc-relay registration link", "can't register", func(tx *store.Tx) error {
@@ -171,7 +171,7 @@ func TestRelayRules(t *testing.T) {
 	}
 	f.mustFail(t, "name without relay_domain", "relay_domain", func(tx *store.Tx) error {
 		x := rl
-		x.Status, x.Endpoints = model.RelayActive, ep("aws.relay.teammirae.dev")
+		x.Status, x.Endpoints = model.RelayActive, ep("aws.relay.example.com")
 		return store.Put(tx, Relays, x)
 	})
 	f.mustUpdate(t, func(tx *store.Tx) error {
@@ -188,9 +188,9 @@ func TestRelayRules(t *testing.T) {
 			return store.Put(tx, Config, c)
 		}
 	}
-	f.mustFail(t, "relay_domain inside mesh_domain", "overlap", setDomain("relay.subspace.teammirae.dev"))
-	f.mustUpdate(t, setDomain("relay.teammirae.dev"))
-	for host, ok := range map[string]bool{"aws.relay.teammirae.dev": true, "2001:db8::1": true, "aws.sjun.me": false, "relay.teammirae.dev": false, "aws.teammirae.dev": false} {
+	f.mustFail(t, "relay_domain inside mesh_domain", "overlap", setDomain("relay.subspace.example.com"))
+	f.mustUpdate(t, setDomain("relay.example.com"))
+	for host, ok := range map[string]bool{"aws.relay.example.com": true, "2001:db8::1": true, "aws.sjun.me": false, "relay.example.com": false, "aws.example.com": false} {
 		err := f.update(t, func(tx *store.Tx) error {
 			x := rl
 			x.Status, x.Endpoints = model.RelayActive, ep(host)

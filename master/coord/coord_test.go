@@ -43,7 +43,7 @@ import (
 	"github.com/team-mirae/subspace/master/store"
 )
 
-const rp = "hyperspace.teammirae.dev"
+const rp = "master.example.com"
 
 var host = store.Actor{Host: "host:test"}
 
@@ -87,7 +87,7 @@ func setupWith(t *testing.T, relay bool) *world {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	d := validate.Deployment{ControlHost: rp, RPID: rp, MeshDomain: "subspace.teammirae.dev", GateDomain: "midway.teammirae.dev",
+	d := validate.Deployment{ControlHost: rp, RPID: rp, MeshDomain: "subspace.example.com", GateDomain: "midway.example.com",
 		MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
 	if _, err := db.Init(s, host, d, "admin", db.HardwareKeysWarn); err != nil {
 		t.Fatal(err)
@@ -387,7 +387,7 @@ func TestEnrollAndNetMaps(t *testing.T) {
 	mac := w.enroll("mac", "core")
 	vps := w.enroll("vps", "cloud")
 	web := w.enroll("web1", "edge")
-	if mac.result.FQDN != "mac.core.subspace.teammirae.dev" {
+	if mac.result.FQDN != "mac.core.subspace.example.com" {
 		t.Fatal(mac.result.FQDN)
 	}
 	// The approving key is recorded as both the enrollment key and the
@@ -556,7 +556,7 @@ func TestNodeAuthAndRenew(t *testing.T) {
 		t.Fatalf("service cert: %d", code)
 	}
 	leaf, _ := x509.ParseCertificate(sc.CertChain[0])
-	if leaf.DNSNames[0] != "grafana.mac.core.subspace.teammirae.dev" {
+	if leaf.DNSNames[0] != "grafana.mac.core.subspace.example.com" {
 		t.Fatal(leaf.DNSNames)
 	}
 	// Deleting the node revokes access.

@@ -24,8 +24,8 @@ var (
 
 func spec() validate.Deployment {
 	return validate.Deployment{
-		ControlHost: "hyperspace.teammirae.dev", RPID: "hyperspace.teammirae.dev",
-		MeshDomain: "subspace.teammirae.dev", GateDomain: "midway.teammirae.dev",
+		ControlHost: "master.example.com", RPID: "master.example.com",
+		MeshDomain: "subspace.example.com", GateDomain: "midway.example.com",
 		MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")},
 	}
 }
@@ -147,7 +147,7 @@ func TestInitOnce(t *testing.T) {
 	}
 	f.mustFail(t, "config change", "can't be changed", func(tx *store.Tx) error {
 		d := spec()
-		d.MeshDomain = "mesh.teammirae.dev"
+		d.MeshDomain = "mesh.example.com"
 		return store.Put(tx, Config, ConfigRow{ID: ConfigID, Deployment: d})
 	})
 }
@@ -422,7 +422,7 @@ func TestRoutes(t *testing.T) {
 
 func TestSessionsAndCredentials(t *testing.T) {
 	f := newFixture(t)
-	cred := model.Credential{ID: NewID(), UserID: f.alice.ID, RPID: "hyperspace.teammirae.dev", CredentialID: []byte{1, 2, 3},
+	cred := model.Credential{ID: NewID(), UserID: f.alice.ID, RPID: "master.example.com", CredentialID: []byte{1, 2, 3},
 		COSEAlg: model.COSEAlgES256, PublicKey: []byte{4}, Status: model.CredentialActive, CreatedAt: t0}
 	f.mustUpdate(t, func(tx *store.Tx) error { return store.Insert(tx, Credentials, cred) })
 	f.mustFail(t, "duplicate credential id", "already used", func(tx *store.Tx) error {

@@ -104,7 +104,7 @@ func TestQuietTablesDoNotWakeWatch(t *testing.T) {
 	f := newFixture(t)
 	watch, ch := f.s.Watch()
 	seq := f.s.Seq()
-	cred := model.Credential{ID: NewID(), UserID: f.alice.ID, RPID: "hyperspace.teammirae.dev", CredentialID: []byte("cred-id-0123456789"),
+	cred := model.Credential{ID: NewID(), UserID: f.alice.ID, RPID: "master.example.com", CredentialID: []byte("cred-id-0123456789"),
 		COSEAlg: model.COSEAlgES256, PublicKey: []byte{1}, Status: model.CredentialActive, CreatedAt: f.now}
 	f.mustUpdate(t, func(tx *store.Tx) error { return store.Insert(tx, Credentials, cred) })
 	f.mustUpdate(t, func(tx *store.Tx) error {

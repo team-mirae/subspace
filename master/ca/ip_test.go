@@ -48,32 +48,32 @@ func verifies(root, inter *Key, leaf *x509.Certificate) error {
 func TestIPNameConstraints(t *testing.T) {
 	k := kek(t)
 	mesh := []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12"), netip.MustParsePrefix("fd7a:5ab5:7ace::/48")}
-	root, err := NewRoot(k, "root", "subspace.teammirae.dev", nil, now, mesh...)
+	root, err := NewRoot(k, "root", "subspace.example.com", nil, now, mesh...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The root covers mesh addresses only.
-	if err := verifies(root, nil, signLeaf(t, k, root, "x.subspace.teammirae.dev", "10.96.0.5")); err != nil {
+	if err := verifies(root, nil, signLeaf(t, k, root, "x.subspace.example.com", "10.96.0.5")); err != nil {
 		t.Fatalf("mesh IP under the root: %v", err)
 	}
 	for _, ip := range []string{"192.0.2.1", "2001:db8::1", "127.0.0.1"} {
-		if err := verifies(root, nil, signLeaf(t, k, root, "x.subspace.teammirae.dev", ip)); err == nil || !strings.Contains(err.Error(), "constraint") {
+		if err := verifies(root, nil, signLeaf(t, k, root, "x.subspace.example.com", ip)); err == nil || !strings.Contains(err.Error(), "constraint") {
 			t.Errorf("root minted a verifiable cert for %s: %v", ip, err)
 		}
 	}
 	// No mesh CIDR given: no IP at all.
-	bare, _ := NewRoot(k, "root2", "subspace.teammirae.dev", nil, now)
-	if err := verifies(bare, nil, signLeaf(t, k, bare, "x.subspace.teammirae.dev", "10.96.0.5")); err == nil {
+	bare, _ := NewRoot(k, "root2", "subspace.example.com", nil, now)
+	if err := verifies(bare, nil, signLeaf(t, k, bare, "x.subspace.example.com", "10.96.0.5")); err == nil {
 		t.Error("root without permitted IPs minted an IP cert")
 	}
 	// Intermediates refuse IP SANs even under a root without IP
 	// constraints (deployments from before them).
 	for _, r := range []*Key{root, legacyRoot(t, k)} {
-		inter, err := NewIntermediate(k, r, "i", "core", "core.subspace.teammirae.dev", now)
+		inter, err := NewIntermediate(k, r, "i", "core", "core.subspace.example.com", now)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := verifies(r, inter, signLeaf(t, k, inter, "a.core.subspace.teammirae.dev", "10.96.0.7")); err == nil || !strings.Contains(err.Error(), "constraint") {
+		if err := verifies(r, inter, signLeaf(t, k, inter, "a.core.subspace.example.com", "10.96.0.7")); err == nil || !strings.Contains(err.Error(), "constraint") {
 			t.Errorf("intermediate minted a verifiable IP cert: %v", err)
 		}
 	}
@@ -86,7 +86,7 @@ func legacyRoot(t *testing.T, k *KEK) *Key {
 	tmpl := &x509.Certificate{SerialNumber: randSerial(), Subject: pkix.Name{CommonName: "legacy root"},
 		NotBefore: now.Add(-backdate), NotAfter: now.Add(RootLifetime), KeyUsage: x509.KeyUsageCertSign,
 		BasicConstraintsValid: true, IsCA: true, MaxPathLen: 1,
-		PermittedDNSDomainsCritical: true, PermittedDNSDomains: []string{"subspace.teammirae.dev"}}
+		PermittedDNSDomainsCritical: true, PermittedDNSDomains: []string{"subspace.example.com"}}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
 		t.Fatal(err)

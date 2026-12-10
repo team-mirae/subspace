@@ -33,15 +33,15 @@ type benchMesh struct {
 // live state a node typically reports.
 func newBenchMesh(tb testing.TB, n, users int) *benchMesh {
 	tb.Helper()
-	const rp = "hyperspace.teammirae.dev"
+	const rp = "master.example.com"
 	actor := store.Actor{Host: "host:bench"}
 	s, _, err := store.Open(tb.TempDir(), db.Schema, store.Options{SnapshotEvery: 1 << 30})
 	if err != nil {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { s.Close() })
-	d := validate.Deployment{ControlHost: rp, RPID: rp, MeshDomain: "subspace.teammirae.dev", GateDomain: "midway.teammirae.dev",
-		MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}, RelayDomain: "relay.teammirae.dev"}
+	d := validate.Deployment{ControlHost: rp, RPID: rp, MeshDomain: "subspace.example.com", GateDomain: "midway.example.com",
+		MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}, RelayDomain: "relay.example.com"}
 	if _, err := db.Init(s, actor, d, "admin", db.HardwareKeysWarn); err != nil {
 		tb.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func newBenchMesh(tb testing.TB, n, users int) *benchMesh {
 				return err
 			}
 			if err := store.Insert(tx, db.Relays, model.Relay{NodeID: rn.ID, Priority: uint32(i * 10), Status: model.RelayActive, CreatedAt: tx.Now(),
-				Endpoints: []model.RelayEndpoint{{Transport: "udp", Host: name + ".relay.teammirae.dev", Port: 41900}, {Transport: "tls", Host: name + ".relay.teammirae.dev", Port: 443}}}); err != nil {
+				Endpoints: []model.RelayEndpoint{{Transport: "udp", Host: name + ".relay.example.com", Port: 41900}, {Transport: "tls", Host: name + ".relay.example.com", Port: 443}}}); err != nil {
 				return err
 			}
 		}

@@ -82,7 +82,7 @@ func TestGateConfigLongPoll(t *testing.T) {
 	if code != http.StatusOK || len(old.Routes) != 1 || old.Version == 0 {
 		t.Fatalf("gate config: %d %+v", code, old)
 	}
-	if r := old.Routes[0]; !r.CrossOrigin || !r.Compress || r.Rate != "10/s" || r.Host != "calendar.midway.teammirae.dev" {
+	if r := old.Routes[0]; !r.CrossOrigin || !r.Compress || r.Rate != "10/s" || r.Host != "calendar.midway.example.com" {
 		t.Fatalf("route in the gate config: %+v", r)
 	}
 	// (A version alone is no poll either: without the lease the node holds

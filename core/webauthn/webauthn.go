@@ -53,8 +53,8 @@ const MaxCredentialIDLen = 1023
 
 // Config describes the relying party.
 type Config struct {
-	RPID   string // e.g. hyperspace.teammirae.dev
-	Origin string // e.g. https://hyperspace.teammirae.dev
+	RPID   string // e.g. master.example.com
+	Origin string // e.g. https://master.example.com
 	// RequireUV demands the user-verified flag. Always true in production
 	// (spec §3a); the W3C test vectors don't all set it.
 	RequireUV bool

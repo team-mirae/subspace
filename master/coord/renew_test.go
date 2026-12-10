@@ -638,7 +638,7 @@ func TestSupersededCertificatesRevoked(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("renewal after a rename: %d", code)
 	}
-	if leaf, _ := x509.ParseCertificate(cr.CertChain[0]); leaf.DNSNames[0] != "studio1.core.subspace.teammirae.dev" {
+	if leaf, _ := x509.ParseCertificate(cr.CertChain[0]); leaf.DNSNames[0] != "studio1.core.subspace.example.com" {
 		t.Fatalf("renewed into %v", leaf.DNSNames)
 	}
 	if got := revoked(serialOf(t, cr.CertChain)); len(got) != 1 {

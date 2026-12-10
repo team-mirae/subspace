@@ -36,11 +36,11 @@ func TestLoginName(t *testing.T) {
 
 func current() Deployment {
 	return Deployment{
-		ControlHost: "hyperspace.teammirae.dev",
-		RPID:        "hyperspace.teammirae.dev",
-		MeshDomain:  "subspace.teammirae.dev",
+		ControlHost: "master.example.com",
+		RPID:        "master.example.com",
+		MeshDomain:  "subspace.example.com",
 		MeshCIDR:    []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12"), netip.MustParsePrefix("fd7a:5ab5:7ace::/48")},
-		GateDomain:  "midway.teammirae.dev",
+		GateDomain:  "midway.example.com",
 	}
 }
 
@@ -53,11 +53,11 @@ func TestDeploymentSpecValues(t *testing.T) {
 
 func TestDeploymentRules(t *testing.T) {
 	cases := map[string]func(*Deployment){
-		"control host inside mesh":     func(d *Deployment) { d.ControlHost, d.RPID = "x.subspace.teammirae.dev", "x.subspace.teammirae.dev" },
-		"control host inside gate":     func(d *Deployment) { d.ControlHost, d.RPID = "x.midway.teammirae.dev", "x.midway.teammirae.dev" },
-		"rp id covers the gate zone":   func(d *Deployment) { d.RPID = "teammirae.dev" },
-		"control host outside rp id":   func(d *Deployment) { d.RPID = "other.teammirae.dev" },
-		"gate inside mesh":             func(d *Deployment) { d.GateDomain = "gate.subspace.teammirae.dev" },
+		"control host inside mesh":     func(d *Deployment) { d.ControlHost, d.RPID = "x.subspace.example.com", "x.subspace.example.com" },
+		"control host inside gate":     func(d *Deployment) { d.ControlHost, d.RPID = "x.midway.example.com", "x.midway.example.com" },
+		"rp id covers the gate zone":   func(d *Deployment) { d.RPID = "example.com" },
+		"control host outside rp id":   func(d *Deployment) { d.RPID = "other.example.com" },
+		"gate inside mesh":             func(d *Deployment) { d.GateDomain = "gate.subspace.example.com" },
 		"mesh equals gate":             func(d *Deployment) { d.GateDomain = d.MeshDomain },
 		"mesh cidr in tailscale range": func(d *Deployment) { d.MeshCIDR = []netip.Prefix{netip.MustParsePrefix("100.100.0.0/16")} },
 		"mesh cidr public":             func(d *Deployment) { d.MeshCIDR = []netip.Prefix{netip.MustParsePrefix("8.8.0.0/16")} },
@@ -82,31 +82,31 @@ func TestWithin(t *testing.T) {
 }
 
 func TestRelayDomainAndHosts(t *testing.T) {
-	base := Deployment{ControlHost: "hyperspace.teammirae.dev", RPID: "hyperspace.teammirae.dev", MeshDomain: "subspace.teammirae.dev",
-		GateDomain: "midway.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
+	base := Deployment{ControlHost: "master.example.com", RPID: "master.example.com", MeshDomain: "subspace.example.com",
+		GateDomain: "midway.example.com", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
 	ok := base
-	ok.RelayDomain = "relay.teammirae.dev"
+	ok.RelayDomain = "relay.example.com"
 	if err := ok.Check(); err != nil {
-		t.Fatalf("relay.teammirae.dev: %v", err)
+		t.Fatalf("relay.example.com: %v", err)
 	}
-	for _, bad := range []string{"relay.subspace.teammirae.dev", "teammirae.dev", "midway.teammirae.dev", "x.midway.teammirae.dev"} {
+	for _, bad := range []string{"relay.subspace.example.com", "example.com", "midway.example.com", "x.midway.example.com"} {
 		d := base
 		d.RelayDomain = bad
 		if d.Check() == nil {
 			t.Errorf("relay_domain %q accepted", bad)
 		}
 	}
-	for _, h := range []string{"aws.relay.teammirae.dev", "cafe24.relay.teammirae.dev", "203.0.113.171", "2001:db8::1"} {
-		if err := RelayHost(h, "relay.teammirae.dev"); err != nil {
+	for _, h := range []string{"aws.relay.example.com", "cafe24.relay.example.com", "203.0.113.171", "2001:db8::1"} {
+		if err := RelayHost(h, "relay.example.com"); err != nil {
 			t.Errorf("%s: %v", h, err)
 		}
 	}
-	for _, h := range []string{"relay.sjun.me", "public.sjun.me", "relay.teammirae.dev", "aws.relay.teammirae.dev.evil.com", "hyperspace.teammirae.dev", ""} {
-		if RelayHost(h, "relay.teammirae.dev") == nil {
+	for _, h := range []string{"relay.sjun.me", "public.sjun.me", "relay.example.com", "aws.relay.example.com.evil.com", "master.example.com", ""} {
+		if RelayHost(h, "relay.example.com") == nil {
 			t.Errorf("%q accepted as a relay host", h)
 		}
 	}
-	if RelayHost("aws.relay.teammirae.dev", "") == nil {
+	if RelayHost("aws.relay.example.com", "") == nil {
 		t.Error("a relay name accepted without relay_domain")
 	}
 }

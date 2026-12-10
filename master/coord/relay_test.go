@@ -132,16 +132,16 @@ func TestRelayEnrollment(t *testing.T) {
 		_, err := w.approve(sess, u, code)
 		return err
 	})
-	if aws.result.FQDN != "aws.relay.subspace.teammirae.dev" {
+	if aws.result.FQDN != "aws.relay.subspace.example.com" {
 		t.Fatal(aws.result.FQDN)
 	}
 	leaf, _ := x509.ParseCertificate(aws.result.CertChain[0])
 	inter, _ := x509.ParseCertificate(aws.result.CertChain[1])
-	if !slices.Equal(leaf.DNSNames, []string{"aws.relay.subspace.teammirae.dev"}) ||
+	if !slices.Equal(leaf.DNSNames, []string{"aws.relay.subspace.example.com"}) ||
 		!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) || !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) {
 		t.Fatalf("relay cert: %v %v", leaf.DNSNames, leaf.ExtKeyUsage)
 	}
-	if !slices.Equal(inter.PermittedDNSDomains, []string{"relay.subspace.teammirae.dev"}) {
+	if !slices.Equal(inter.PermittedDNSDomains, []string{"relay.subspace.example.com"}) {
 		t.Fatalf("relay intermediate constrained to %v", inter.PermittedDNSDomains)
 	}
 	cafe := w.enrollRelay("cafe24")
@@ -187,7 +187,7 @@ func TestRelayEnrollment(t *testing.T) {
 	if code := post(t, aws.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, &cr); code != 200 {
 		t.Fatalf("relay renew: %d", code)
 	}
-	if l, _ := x509.ParseCertificate(cr.CertChain[0]); l.DNSNames[0] != "aws.relay.subspace.teammirae.dev" {
+	if l, _ := x509.ParseCertificate(cr.CertChain[0]); l.DNSNames[0] != "aws.relay.subspace.example.com" {
 		t.Fatal(l.DNSNames)
 	}
 }
@@ -249,7 +249,7 @@ func TestRelaysInMaps(t *testing.T) {
 		t.Fatalf("after relay change: %d %+v", code, m2)
 	}
 	r := m2.Relays[0]
-	if r.Name != "aws" || r.NodeID != aws.result.NodeID || r.Identity != "aws.relay.subspace.teammirae.dev" || r.Priority != 10 || len(r.Endpoints) != 2 || r.Endpoints[0].Port != 41900 {
+	if r.Name != "aws" || r.NodeID != aws.result.NodeID || r.Identity != "aws.relay.subspace.example.com" || r.Priority != 10 || len(r.Endpoints) != 2 || r.Endpoints[0].Port != 41900 {
 		t.Fatalf("relay in map: %+v", r)
 	}
 	if hasPeer(m2, "aws") {

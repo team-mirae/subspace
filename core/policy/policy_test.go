@@ -305,7 +305,7 @@ func TestValidate(t *testing.T) {
 	if err := (Policy{Rules: []Rule{ok}}).Validate(); err != nil {
 		t.Fatalf("login names refused: %v", err)
 	}
-	for _, login := range []string{"", "root@mac.core.subspace.teammirae.dev", "root x", "root\n", "-rf", "ro/ot", "naïve", "a,b", strings.Repeat("a", 33), "root\x00"} {
+	for _, login := range []string{"", "root@mac.core.subspace.example.com", "root x", "root\n", "-rf", "ro/ot", "naïve", "a,b", strings.Repeat("a", 33), "root\x00"} {
 		bad := Rule{From: "*", To: "self", Ports: AllPorts, SSHAs: []string{"root", login}}
 		if err := (Policy{Rules: []Rule{bad}}).Validate(); err == nil {
 			t.Errorf("ssh_as %q accepted", login)

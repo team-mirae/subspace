@@ -99,7 +99,7 @@ func TestSSHCertNeedsARecord(t *testing.T) {
 	}
 	out := logs.String()
 	for _, want := range []string{"level=ERROR", "WITHOUT A STORE RECORD", "no space left on device", c2.KeyID, c2.ValidPrincipals[0],
-		"node=" + mac.result.NodeID, "target=" + vps.result.NodeID, "kind=user", "kind=host", "host=vps.cloud.subspace.teammirae.dev"} {
+		"node=" + mac.result.NodeID, "target=" + vps.result.NodeID, "kind=user", "kind=host", "host=vps.cloud.subspace.example.com"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the process log doesn't hold %q of the unrecorded certificates:\n%s", want, out)
 		}

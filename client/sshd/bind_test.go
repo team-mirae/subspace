@@ -46,7 +46,7 @@ func TestEchoBin(t *testing.T) {
 }
 
 func TestValidFQDN(t *testing.T) {
-	for _, ok := range []string{"a.core.mesh", "web-1.core.subspace.teammirae.dev"} {
+	for _, ok := range []string{"a.core.mesh", "web-1.core.subspace.example.com"} {
 		if !validFQDN(ok) {
 			t.Errorf("rejected %q", ok)
 		}

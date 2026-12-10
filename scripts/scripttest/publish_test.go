@@ -33,7 +33,7 @@ func TestPublishIgnoresToolsOnPath(t *testing.T) {
 	os.WriteFile(filepath.Join(bin, "aws"), []byte("#!/bin/sh\necho \"$*\" >> '"+calls+"'\n"), 0o755)
 	script, _ := filepath.Abs("../publish.sh")
 	cmd := exec.Command("/bin/sh", script, "v1.2.3", "--signed", "--instance-connect")
-	cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "HOME=" + home, "RELEASE_YUBIKEY=no"}
+	cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "HOME=" + home, "RELEASE_YUBIKEY=no", "AWS_REGION=us-west-2"}
 	out, err := cmd.CombinedOutput()
 	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 2 || !strings.Contains(string(out), "no coordinator instance id") {
 		t.Fatalf("publish.sh: %v\n%s", err, out)

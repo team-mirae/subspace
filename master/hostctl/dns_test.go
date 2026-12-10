@@ -35,7 +35,7 @@ func TestDNSCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	md := "subspace.teammirae.dev"
+	md := "subspace.example.com"
 
 	if out := mustRun(t, c, "dns list"); !strings.Contains(out, "no dns records") {
 		t.Fatalf("empty list: %q", out)
@@ -85,7 +85,7 @@ func TestDNSCommands(t *testing.T) {
 	if out := mustRun(t, c, "dns preview", "mac"); !strings.Contains(out, "ad.daum.net") || !strings.Contains(out, "0.0.0.0, ::") {
 		t.Fatalf("preview override: %q", out)
 	}
-	mustRefuse(t, c, "contains the mesh domain", "dns set", "teammirae.dev", "0.0.0.0")
+	mustRefuse(t, c, "contains the mesh domain", "dns set", "example.com", "0.0.0.0")
 	mustRun(t, c, "dns delete", "ad.daum.net")
 	mustRun(t, c, "dns delete", "nas.core")  // the mesh name
 	mustRun(t, c, "dns delete", "nas.core.") // the outside one

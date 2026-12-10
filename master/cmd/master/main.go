@@ -116,18 +116,18 @@ func cmdInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	data := fs.String("data", defaultData, "store directory")
 	envPath := fs.String("env", defaultEnv, "host .env file")
-	controlHost := fs.String("control-host", "hyperspace.teammirae.dev", "public hostname of the control server")
+	controlHost := fs.String("control-host", "", "public hostname of the control server, e.g. master.example.com (required)")
 	rpID := fs.String("rp-id", "", "WebAuthn RP ID (default: control host)")
-	meshDomain := fs.String("mesh-domain", "subspace.teammirae.dev", "internal DNS suffix")
+	meshDomain := fs.String("mesh-domain", "", "internal DNS suffix, e.g. subspace.example.com (required)")
 	meshCIDR := fs.String("mesh-cidr", "", "mesh address space: one IPv4 prefix (and optionally one IPv6 ULA prefix), comma-separated (required)")
-	gateDomain := fs.String("gate-domain", "midway.teammirae.dev", "public zone for midway routes")
+	gateDomain := fs.String("gate-domain", "", "public zone for midway routes, e.g. midway.example.net (required)")
 	admin := fs.String("admin", "", "username of the first admin (required)")
 	linkTTL := fs.Duration("link-ttl", 24*time.Hour, "lifetime of the admin's registration link")
 	chownTo := fs.String("chown", "", "when run as root: give the store and KEK to this service user (e.g. master)")
 	hardwareKeys := fs.String("hardware-keys", db.HardwareKeysEnforce, "the hardware-key rule: enforce (superadmins and admins register and sign in with attested hardware keys of approved models only; master serve needs -attestation-roots and the models) or warn (any key signs them in; master serve warns at every start). Change it later with: master config set hardware_keys")
 	fs.Parse(args)
-	if *admin == "" || *meshCIDR == "" {
-		return errors.New("init: -admin and -mesh-cidr are required")
+	if *admin == "" || *meshCIDR == "" || *controlHost == "" || *meshDomain == "" || *gateDomain == "" {
+		return errors.New("init: -control-host, -mesh-domain, -gate-domain, -mesh-cidr and -admin are required")
 	}
 	if err := db.CheckHardwareKeys(*hardwareKeys); err != nil {
 		return fmt.Errorf("init: -hardware-keys: want %s or %s", db.HardwareKeysEnforce, db.HardwareKeysWarn)

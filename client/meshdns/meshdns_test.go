@@ -62,26 +62,26 @@ func TestResolver(t *testing.T) {
 	}
 	defer s.Close()
 	s.SetUpstreams([]netip.AddrPort{fakeUpstream(t)})
-	s.Update(&api.NetMap{MeshDomain: "subspace.teammirae.dev", DNS: []api.DNSRecord{
-		{Name: "vps.cloud.subspace.teammirae.dev", Addr: netip.MustParseAddr("10.97.0.2")},
+	s.Update(&api.NetMap{MeshDomain: "subspace.example.com", DNS: []api.DNSRecord{
+		{Name: "vps.cloud.subspace.example.com", Addr: netip.MustParseAddr("10.97.0.2")},
 	}})
 	addr := s.Addr()
 
-	if rc, a := query(t, addr, "VPS.cloud.subspace.teammirae.dev.", dns.TypeA); rc != 0 || len(a) != 1 || a[0].String() != "10.97.0.2" {
+	if rc, a := query(t, addr, "VPS.cloud.subspace.example.com.", dns.TypeA); rc != 0 || len(a) != 1 || a[0].String() != "10.97.0.2" {
 		t.Fatalf("mesh A: %d %v", rc, a)
 	}
-	if rc, a := query(t, addr, "vps.cloud.subspace.teammirae.dev", dns.TypeAAAA); rc != 0 || len(a) != 0 {
+	if rc, a := query(t, addr, "vps.cloud.subspace.example.com", dns.TypeAAAA); rc != 0 || len(a) != 0 {
 		t.Fatalf("mesh AAAA on v4-only node: %d %v", rc, a)
 	}
 	// Service names under a reachable node resolve to the node.
-	if rc, a := query(t, addr, "grafana.vps.cloud.subspace.teammirae.dev", dns.TypeA); rc != 0 || len(a) != 1 || a[0].String() != "10.97.0.2" {
+	if rc, a := query(t, addr, "grafana.vps.cloud.subspace.example.com", dns.TypeA); rc != 0 || len(a) != 1 || a[0].String() != "10.97.0.2" {
 		t.Fatalf("service name: %d %v", rc, a)
 	}
-	if rc, _ := query(t, addr, "a.b.vps.cloud.subspace.teammirae.dev", dns.TypeA); rc != dns.RcodeNXDomain {
+	if rc, _ := query(t, addr, "a.b.vps.cloud.subspace.example.com", dns.TypeA); rc != dns.RcodeNXDomain {
 		t.Fatal("two levels below a node should not resolve")
 	}
 	// A name the map doesn't give (e.g. a higher-trust node): NXDOMAIN.
-	if rc, _ := query(t, addr, "mac.core.subspace.teammirae.dev", dns.TypeA); rc != dns.RcodeNXDomain {
+	if rc, _ := query(t, addr, "mac.core.subspace.example.com", dns.TypeA); rc != dns.RcodeNXDomain {
 		t.Fatalf("hidden name: rcode %d", rc)
 	}
 	// Outside the mesh: forwarded.
@@ -323,8 +323,8 @@ func TestOverride(t *testing.T) {
 	up, uq := upstreamAnswering(t, 0, "192.0.2.1")
 	s.SetUpstreams([]netip.AddrPort{up})
 	s.SetFallback([]netip.AddrPort{up})
-	s.Update(&api.NetMap{MeshDomain: "subspace.teammirae.dev", DNS: []api.DNSRecord{
-		{Name: "vps.cloud.subspace.teammirae.dev", Addr: netip.MustParseAddr("10.97.0.2")},
+	s.Update(&api.NetMap{MeshDomain: "subspace.example.com", DNS: []api.DNSRecord{
+		{Name: "vps.cloud.subspace.example.com", Addr: netip.MustParseAddr("10.97.0.2")},
 		{Name: "ad.daum.net", Addr: netip.MustParseAddr("0.0.0.0")},
 		{Name: "ad.daum.net", Addr: netip.MustParseAddr("::")},
 		{Name: "printer.example.com", Addr: netip.MustParseAddr("192.168.1.9")},
@@ -355,7 +355,7 @@ func TestOverride(t *testing.T) {
 		}
 	}
 	// Mesh names keep the mesh rules (two levels below a node: NXDOMAIN).
-	if rc, _ := query(t, addr, "a.b.vps.cloud.subspace.teammirae.dev", dns.TypeA); rc != dns.RcodeNXDomain {
+	if rc, _ := query(t, addr, "a.b.vps.cloud.subspace.example.com", dns.TypeA); rc != dns.RcodeNXDomain {
 		t.Fatal("mesh rules changed")
 	}
 }

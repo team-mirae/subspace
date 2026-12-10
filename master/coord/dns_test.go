@@ -33,7 +33,7 @@ func TestCustomDNSVisibility(t *testing.T) {
 	vps := w.enroll("vps", "cloud")
 	web := w.enroll("web1", "edge")
 	ip := func(n *node) string { return w.nodeRow(n.result.NodeID).MeshIP4.String() }
-	md := "subspace.teammirae.dev"
+	md := "subspace.example.com"
 	put := func(r model.DNSRecord) {
 		t.Helper()
 		now := time.Now()
@@ -118,7 +118,7 @@ func TestCustomDNSVisibility(t *testing.T) {
 func TestCustomDNSChecks(t *testing.T) {
 	w := setup(t)
 	mac := w.enroll("mac", "core")
-	md := "subspace.teammirae.dev"
+	md := "subspace.example.com"
 	try := func(r model.DNSRecord) error {
 		now := time.Now()
 		r.CreatedBy, r.CreatedAt, r.UpdatedBy, r.UpdatedAt = "host:test", now, "host:test", now
@@ -130,9 +130,9 @@ func TestCustomDNSChecks(t *testing.T) {
 		"tranche zone":   {Name: "core." + md, Addrs: lan},
 		"mesh apex":      {Name: md, Addrs: lan},
 		"coordinator":    {Name: "master." + md, Addrs: lan},
-		"contains mesh":  {Name: "teammirae.dev", Addrs: lan},
+		"contains mesh":  {Name: "example.com", Addrs: lan},
 		"control host":   {Name: rp, Addrs: lan},
-		"gate domain":    {Name: "midway.teammirae.dev", Addrs: lan},
+		"gate domain":    {Name: "midway.example.com", Addrs: lan},
 		"multicast":      {Name: "ad.example.com", Addrs: []netip.Addr{netip.MustParseAddr("224.0.0.1")}},
 		"mesh address":   {Name: "x." + md, Addrs: []netip.Addr{netip.MustParseAddr("10.96.0.9")}},
 		"no target":      {Name: "x." + md},
@@ -152,7 +152,7 @@ func TestCustomDNSChecks(t *testing.T) {
 	for _, r := range []model.DNSRecord{
 		{Name: "ad.daum.net", Addrs: []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()}},
 		{Name: "db.example.com", Addrs: lan},
-		{Name: "under.midway.teammirae.dev", Addrs: lan}, // below the gate domain, not above it
+		{Name: "under.midway.example.com", Addrs: lan}, // below the gate domain, not above it
 		{Name: "blocked." + md, Addrs: []netip.Addr{netip.IPv4Unspecified()}},
 	} {
 		if err := try(r); err != nil {
@@ -190,7 +190,7 @@ func TestCustomDNSOverrideSearch(t *testing.T) {
 	if !slices.Equal(answers(m, "ad.daum.net"), []string{"0.0.0.0"}) {
 		t.Fatalf("ad.daum.net = %v", answers(m, "ad.daum.net"))
 	}
-	if slices.Contains(m.SearchDomains, "subspace.teammirae.dev") {
+	if slices.Contains(m.SearchDomains, "subspace.example.com") {
 		t.Errorf("search domains %v", m.SearchDomains)
 	}
 }

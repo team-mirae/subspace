@@ -23,8 +23,8 @@ import (
 )
 
 const (
-	rpID   = "hyperspace.teammirae.dev"
-	origin = "https://hyperspace.teammirae.dev"
+	rpID   = "master.example.com"
+	origin = "https://master.example.com"
 )
 
 var host = store.Actor{Host: "host:test"}
@@ -47,8 +47,8 @@ func setup(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	d := validate.Deployment{ControlHost: rpID, RPID: rpID, MeshDomain: "subspace.teammirae.dev",
-		GateDomain: "midway.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
+	d := validate.Deployment{ControlHost: rpID, RPID: rpID, MeshDomain: "subspace.example.com",
+		GateDomain: "midway.example.com", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
 	if _, err := db.Init(s, host, d, "admin", db.HardwareKeysWarn); err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestRejections(t *testing.T) {
 	if _, err := e.register("admin", noUV); err == nil || !strings.Contains(err.Error(), "user verification") {
 		t.Fatalf("registration without UV: %v", err)
 	}
-	phish := webauthntest.New(rpID, "https://hyperspace.teammirae.dev.evil.example", false)
+	phish := webauthntest.New(rpID, "https://master.example.com.evil.example", false)
 	if _, err := e.register("admin", phish); err == nil || !strings.Contains(err.Error(), "origin") {
 		t.Fatalf("wrong origin: %v", err)
 	}

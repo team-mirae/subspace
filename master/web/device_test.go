@@ -43,8 +43,8 @@ func newCoordHarness(t *testing.T) (*harness, *coord.Coordinator) {
 	}
 	t.Cleanup(func() { s.Close() })
 	host := store.Actor{Host: "test"}
-	d := validate.Deployment{ControlHost: "hyperspace.teammirae.dev", RPID: "hyperspace.teammirae.dev", MeshDomain: "subspace.teammirae.dev",
-		GateDomain: "midway.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
+	d := validate.Deployment{ControlHost: "master.example.com", RPID: "master.example.com", MeshDomain: "subspace.example.com",
+		GateDomain: "midway.example.com", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
 	admin, err := db.Init(s, host, d, "admin", db.HardwareKeysWarn)
 	if err != nil {
 		t.Fatal(err)

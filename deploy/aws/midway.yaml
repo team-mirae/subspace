@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   subspace inbound gate midway (docs/spec.md 3e): one dedicated Graviton host that terminates
-  public TLS for <route>.midway.teammirae.dev and proxies to mesh targets over the gate tranche.
+  public TLS for <route>.midway.example.com and proxies to mesh targets over the gate tranche.
   Public 80/443 only, no public SSH (the coordinator's EC2 Instance Connect Endpoint), IMDSv2,
   encrypted EBS, an instance role that grants nothing.
 
@@ -32,7 +32,7 @@ Parameters:
   EipAllocationId:
     Type: String
     AllowedPattern: "^eipalloc-[0-9a-f]+$"
-    Description: Pre-allocated Elastic IP for midway.teammirae.dev and *.midway (outside the stack, survives rebuilds).
+    Description: Pre-allocated Elastic IP for midway.example.com and *.midway (outside the stack, survives rebuilds).
   EndpointSecurityGroupId:
     Type: AWS::EC2::SecurityGroup::Id
     Description: The coordinator stack's Instance Connect Endpoint security group (one endpoint per VPC).

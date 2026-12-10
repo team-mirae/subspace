@@ -162,7 +162,7 @@ func TestSignRefuses(t *testing.T) {
 	ca := seededKey(1)
 	base := func() *Certificate {
 		return &Certificate{Key: seededKey(2).Public(), Type: HostCert,
-			ValidPrincipals: []string{"web1.core.subspace.teammirae.dev"}, ValidBefore: Forever}
+			ValidPrincipals: []string{"web1.core.subspace.example.com"}, ValidBefore: Forever}
 	}
 	if err := Sign(base(), ca); err != nil {
 		t.Fatal(err)
@@ -403,12 +403,12 @@ func TestPrivateKeyRoundTrip(t *testing.T) {
 
 func TestKnownHostsLines(t *testing.T) {
 	ca := seededKey(5).Public().(ed25519.PublicKey)
-	line, err := KnownHostsCALine("*.core.subspace.teammirae.dev", ca)
+	line, err := KnownHostsCALine("*.core.subspace.example.com", ca)
 	if err != nil {
 		t.Fatal(err)
 	}
 	keyLine, _ := MarshalAuthorizedKey(ca, "")
-	if line != "@cert-authority *.core.subspace.teammirae.dev "+keyLine {
+	if line != "@cert-authority *.core.subspace.example.com "+keyLine {
 		t.Fatalf("got %q", line)
 	}
 	for _, p := range []string{"", "a b", "a\nb", "#x"} {

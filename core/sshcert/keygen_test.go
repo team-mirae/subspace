@@ -94,14 +94,14 @@ func TestKeygenDisplaysOurCert(t *testing.T) {
 
 	// Host certificate, forever validity.
 	h := &Certificate{Key: userKey.Public(), Type: HostCert, KeyID: "host web1",
-		ValidPrincipals: []string{"web1.core.subspace.teammirae.dev"}, ValidBefore: Forever}
+		ValidPrincipals: []string{"web1.core.subspace.example.com"}, ValidBefore: Forever}
 	if err := Sign(h, caKey); err != nil {
 		t.Fatal(err)
 	}
 	hl, _ := h.Marshal()
 	writeFile(t, path, hl)
 	out = runKeygen(t, bin, "-L", "-f", path)
-	for _, want := range []string{"host certificate", "Valid: forever", "web1.core.subspace.teammirae.dev", "Critical Options: (none)", "Extensions: (none)"} {
+	for _, want := range []string{"host certificate", "Valid: forever", "web1.core.subspace.example.com", "Critical Options: (none)", "Extensions: (none)"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("host cert: ssh-keygen -L output lacks %q:\n%s", want, out)
 		}

@@ -30,7 +30,7 @@ func TestUserSuspendEndsSessionsAndLinks(t *testing.T) {
 			return err
 		}
 		for _, u := range []model.User{admin, bob} {
-			cred := model.Credential{ID: "cred-" + u.Username, UserID: u.ID, RPID: "hyperspace.teammirae.dev", CredentialID: []byte(u.Username),
+			cred := model.Credential{ID: "cred-" + u.Username, UserID: u.ID, RPID: "master.example.com", CredentialID: []byte(u.Username),
 				COSEAlg: model.COSEAlgES256, PublicKey: []byte{1}, Status: model.CredentialActive, CreatedAt: now}
 			if err := store.Insert(tx, db.Credentials, cred); err != nil {
 				return err

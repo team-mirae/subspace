@@ -230,7 +230,7 @@ func callRaw(socket string, req daemon.Request) (daemon.Status, error) {
 func upRequest(args []string) (socket string, req daemon.Request, err error) {
 	fs := flag.NewFlagSet("up", flag.ExitOnError)
 	fs.StringVar(&socket, "socket", daemon.DefaultSocket, "CLI socket")
-	server := fs.String("server", "", "coordinator URL, e.g. https://hyperspace.teammirae.dev")
+	server := fs.String("server", "", "coordinator URL, e.g. https://master.example.com")
 	tranche := fs.String("tranche", "", "tranche to enroll into")
 	name := fs.String("name", "", "node name (default: hostname)")
 	ca := fs.String("ca", "", "extra CA file for the coordinator's TLS certificate (testing)")

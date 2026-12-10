@@ -61,7 +61,8 @@
 # Re-publishing a version (to add such a binary) replaces its manifest on the coordinator;
 # nodes already on that version don't install it again.
 #
-# Environment: RELEASE_PROFILE, RELEASE_YUBIKEY, RELEASE_YUBIKEY_PROFILE, RELEASE_OATH_ACCOUNT
+# Environment: RELEASE_REGION (default: the AWS CLI's region), RELEASE_PROFILE, RELEASE_YUBIKEY,
+# RELEASE_YUBIKEY_PROFILE, RELEASE_OATH_ACCOUNT
 # (default subspace-release), RELEASE_ROLE_ARN (skips the stack lookup),
 # MASTER_STACK (default master), EXTRA_BINARIES, MASTER_NODE (default
 # coordinator), MASTER_SSH_USER (default ec2-user); for --instance-connect also
@@ -127,7 +128,13 @@ case $version in
 *) version_ok=$(printf '%s\n' "$version" | grep -Ecx 'v[0-9]+\.[0-9]+\.[0-9]+' || true) ;;
 esac
 [ "$version_ok" = 1 ] || { echo "publish: '$version' is not a version (vX.Y.Z)" >&2; echo "$usage" >&2; exit 2; }
-region=ap-northeast-2
+# The region of the master's stack: RELEASE_REGION, else the AWS CLI's own (AWS_REGION,
+# AWS_DEFAULT_REGION, the profile in use), else the one release-mfa.sh saved in the
+# release profile.
+region=${RELEASE_REGION:-${AWS_REGION:-${AWS_DEFAULT_REGION:-}}}
+[ -n "$region" ] || region=$(aws configure get region 2>/dev/null || true)
+[ -n "$region" ] || region=$(aws configure get region --profile "${RELEASE_YUBIKEY_PROFILE:-subspace-release}" 2>/dev/null || true)
+[ -n "$region" ] || { echo "publish: no AWS region: set RELEASE_REGION (or AWS_REGION) to the region of the master's stack" >&2; exit 2; }
 instance=${MASTER_INSTANCE:-}
 stack=${MASTER_STACK:-master}
 node=${MASTER_NODE:-coordinator}

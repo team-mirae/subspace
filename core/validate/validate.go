@@ -102,7 +102,7 @@ func LoginName(s string) error {
 
 // Domain checks a fully qualified domain name (without trailing dot): at
 // least two labels, each a valid hostname label, 253 characters at most.
-// Reserved labels are allowed here (e.g. "subspace.teammirae.dev").
+// Reserved labels are allowed here (e.g. "subspace.example.com").
 func Domain(s string) error {
 	if len(s) == 0 || len(s) > 253 {
 		return fmt.Errorf("domain %q: must be 1-253 characters", s)

@@ -29,16 +29,16 @@ func kek(t *testing.T) *KEK {
 func authority(t *testing.T) (*Authority, *KEK) {
 	t.Helper()
 	k := kek(t)
-	root, err := NewRoot(k, "root", "subspace.teammirae.dev", []string{"hyperspace.teammirae.dev", "midway.teammirae.dev"}, now)
+	root, err := NewRoot(k, "root", "subspace.example.com", []string{"master.example.com", "midway.example.com"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	id, _ := NewSuiteKey(k, "identity", PurposeIdentity, now)
-	core, err := NewIntermediate(k, root, "i-core", "core", "core.subspace.teammirae.dev", now)
+	core, err := NewIntermediate(k, root, "i-core", "core", "core.subspace.example.com", now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	edge, _ := NewIntermediate(k, root, "i-edge", "edge", "edge.subspace.teammirae.dev", now)
+	edge, _ := NewIntermediate(k, root, "i-edge", "edge", "edge.subspace.example.com", now)
 	sshu, _ := NewEd25519(k, "su-edge", PurposeSSHUserCA, "edge", now)
 	a, err := NewAuthority(k, []Key{*root, *id, *core, *edge, *sshu})
 	if err != nil {
@@ -67,7 +67,7 @@ func parse(t *testing.T, chain [][]byte) []*x509.Certificate {
 func TestIssueAndVerifyNode(t *testing.T) {
 	a, _ := authority(t)
 	id := api.NodeIdentity{NodeID: "n1", OwnerID: "u1", TrancheID: "core"}
-	chain, leaf, err := a.IssueNode(id, "mac.core.subspace.teammirae.dev", &nodeKey().PublicKey, now)
+	chain, leaf, err := a.IssueNode(id, "mac.core.subspace.example.com", &nodeKey().PublicKey, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,9 +89,9 @@ func TestNameConstraints(t *testing.T) {
 	a, _ := authority(t)
 	pub := &nodeKey().PublicKey
 	for _, name := range []string{
-		"mac.core.subspace.teammirae.dev", // another tranche
-		"hyperspace.teammirae.dev",        // the sign-in page
-		"x.midway.teammirae.dev",          // a published route
+		"mac.core.subspace.example.com", // another tranche
+		"master.example.com",            // the sign-in page
+		"x.midway.example.com",          // a published route
 		"example.com",
 	} {
 		chain, _, err := a.IssueNode(api.NodeIdentity{NodeID: "n", OwnerID: "u", TrancheID: "edge"}, name, pub, now)
@@ -104,21 +104,21 @@ func TestNameConstraints(t *testing.T) {
 	}
 	// Root constraints hold even against a misbehaving intermediate-less path:
 	root, _ := a.Root()
-	if !root.PermittedDNSDomainsCritical || root.PermittedDNSDomains[0] != "subspace.teammirae.dev" {
+	if !root.PermittedDNSDomainsCritical || root.PermittedDNSDomains[0] != "subspace.example.com" {
 		t.Fatal("root is not name-constrained")
 	}
 }
 
 func TestServiceCert(t *testing.T) {
 	a, _ := authority(t)
-	chain, _, err := a.IssueService("core", "grafana.mac.core.subspace.teammirae.dev", &nodeKey().PublicKey, now)
+	chain, _, err := a.IssueService("core", "grafana.mac.core.subspace.example.com", &nodeKey().PublicKey, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	certs := parse(t, chain)
 	inter := x509.NewCertPool()
 	inter.AddCert(certs[1])
-	if _, err := certs[0].Verify(x509.VerifyOptions{Roots: a.RootPool(), Intermediates: inter, DNSName: "grafana.mac.core.subspace.teammirae.dev", CurrentTime: now}); err != nil {
+	if _, err := certs[0].Verify(x509.VerifyOptions{Roots: a.RootPool(), Intermediates: inter, DNSName: "grafana.mac.core.subspace.example.com", CurrentTime: now}); err != nil {
 		t.Fatal(err)
 	}
 	// A service cert is not a node identity.
@@ -137,7 +137,7 @@ func TestRotation(t *testing.T) {
 		t.Fatal("rotation not due")
 	}
 	_, root := a.Root()
-	next, err := NewIntermediate(k, root, "i-core-2", "core", "core.subspace.teammirae.dev", later)
+	next, err := NewIntermediate(k, root, "i-core-2", "core", "core.subspace.example.com", later)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestRotation(t *testing.T) {
 		t.Fatal("still due after rotation")
 	}
 	// New leaves come from the new intermediate.
-	chain, _, _ := a.IssueNode(api.NodeIdentity{NodeID: "n", OwnerID: "u", TrancheID: "core"}, "mac.core.subspace.teammirae.dev", &nodeKey().PublicKey, later)
+	chain, _, _ := a.IssueNode(api.NodeIdentity{NodeID: "n", OwnerID: "u", TrancheID: "core"}, "mac.core.subspace.example.com", &nodeKey().PublicKey, later)
 	if string(chain[1]) != string(next.CertDER) {
 		t.Fatal("not signed by the newest intermediate")
 	}
@@ -179,7 +179,7 @@ func TestKEK(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Authority refuses keys sealed under a different KEK.
-	root, _ := NewRoot(k, "root", "subspace.teammirae.dev", nil, now)
+	root, _ := NewRoot(k, "root", "subspace.example.com", nil, now)
 	id, _ := NewSuiteKey(k, "identity", PurposeIdentity, now)
 	if _, err := NewAuthority(other, []Key{*root, *id}); err == nil {
 		t.Fatal("authority unsealed with the wrong KEK")

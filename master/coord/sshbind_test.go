@@ -41,7 +41,7 @@ func TestSSHCertBinding(t *testing.T) {
 		macIP = n.MeshIP4
 		return nil
 	})
-	const fqdn = "vps.cloud.subspace.teammirae.dev"
+	const fqdn = "vps.cloud.subspace.example.com"
 	report := func(version string, sshPort uint16, legacyHost bool) {
 		t.Helper()
 		if _, code := w.syncWith(vps, api.SyncRequest{WGPort: 51820, PQPort: 51821, SSHPort: sshPort, ClientVersion: version, SSHHostLegacy: legacyHost}); code != 200 {
@@ -128,7 +128,7 @@ func TestSSHCertBindingUnknownTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(c.ValidPrincipals, ","); got != "alice@vps.cloud.subspace.teammirae.dev" {
+	if got := strings.Join(c.ValidPrincipals, ","); got != "alice@vps.cloud.subspace.example.com" {
 		t.Fatalf("principals for a target that never synced: %s", got)
 	}
 }
@@ -142,7 +142,7 @@ func TestSSHLoginNames(t *testing.T) {
 	mac := w.enroll("mac", "core")
 	w.enroll("vps", "cloud")
 	rule := policy.Rule{From: "user:" + w.alice.ID, To: "tranche:" + w.cloud.ID, Ports: []model.PortRange{{Proto: "tcp", From: 22, To: 22}}}
-	for _, login := range []string{"alice@mac.core.subspace.teammirae.dev", "alice root", "al\nice", "-oProxyCommand=x"} {
+	for _, login := range []string{"alice@mac.core.subspace.example.com", "alice root", "al\nice", "-oProxyCommand=x"} {
 		rule.SSHAs = []string{"alice", login}
 		err := w.c.Store.Update(host, "policy.set", func(tx *store.Tx) error {
 			return store.Put(tx, db.Policies, db.PolicyRow{ID: db.PolicyID, Policy: policy.Policy{Rules: []policy.Rule{rule}}})
@@ -171,7 +171,7 @@ func TestSSHHostCertFQDN(t *testing.T) {
 	if code := post(t, vps.client, w.srv.URL+api.PathSSHHostCert, api.SSHHostRequest{PublicKey: line}, &r); code != 200 {
 		t.Fatalf("host cert: %d", code)
 	}
-	if r.FQDN != "vps.cloud.subspace.teammirae.dev" {
+	if r.FQDN != "vps.cloud.subspace.example.com" {
 		t.Fatalf("FQDN %q", r.FQDN)
 	}
 }
@@ -218,7 +218,7 @@ func TestSSHCertDoesNotRevealHiddenNodes(t *testing.T) {
 		return resp.StatusCode, e.Error
 	}
 	codeNone, msgNone := ask("nosuchnode")
-	for _, target := range []string{"mac", "mac.core.subspace.teammirae.dev", coreIP.String()} {
+	for _, target := range []string{"mac", "mac.core.subspace.example.com", coreIP.String()} {
 		code, msg := ask(target)
 		if code != codeNone || msg != strings.Replace(msgNone, "nosuchnode", target, 1) {
 			t.Errorf("target %q: %d %q; a node that doesn't exist gets %d %q", target, code, msg, codeNone, msgNone)

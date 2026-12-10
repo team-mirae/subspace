@@ -46,7 +46,7 @@ var bodyWithin = 15 * time.Second
 type Server struct {
 	Auth   *auth.Service
 	Coord  *coord.Coordinator // optional: enrollment approval and node API
-	Origin string             // exact expected Origin header, e.g. https://hyperspace.teammirae.dev
+	Origin string             // exact expected Origin header, e.g. https://master.example.com
 	Log    *slog.Logger
 
 	tmpl   *template.Template

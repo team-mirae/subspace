@@ -159,7 +159,7 @@ func ParsePrivateKey(data []byte) (ed25519.PrivateKey, string, error) {
 // KnownHostsCALine returns a known_hosts line that trusts ca to sign host
 // certificates for hosts matching pattern, e.g.
 //
-//	@cert-authority *.core.subspace.teammirae.dev ssh-ed25519 AAAA...
+//	@cert-authority *.core.subspace.example.com ssh-ed25519 AAAA...
 //
 // pattern is an OpenSSH host pattern list (comma separated, * and ?
 // wildcards, ! negation); it must not contain whitespace.

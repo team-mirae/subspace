@@ -26,7 +26,7 @@ func TestMeshTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	name := c.MeshServerName()
-	if name != "master.subspace.teammirae.dev" {
+	if name != "master.subspace.example.com" {
 		t.Fatalf("mesh name %q", name)
 	}
 	mux := http.NewServeMux()
@@ -85,7 +85,7 @@ func TestMeshTLS(t *testing.T) {
 	if l := cert.Leaf; len(l.DNSNames) != 1 || l.DNSNames[0] != name || l.NotAfter.Sub(l.NotBefore) > ca.CoordinatorTLSLifetime+ca.CoordinatorTLSLifetime/100 {
 		t.Fatalf("leaf %v %v-%v", l.DNSNames, l.NotBefore, l.NotAfter)
 	}
-	if other, _ := c.MeshCertificate(&tls.ClientHelloInfo{ServerName: "hyperspace.teammirae.dev"}); other != nil {
+	if other, _ := c.MeshCertificate(&tls.ClientHelloInfo{ServerName: "master.example.com"}); other != nil {
 		t.Fatal("mesh certificate served for the public name")
 	}
 	// Not reissued while fresh.

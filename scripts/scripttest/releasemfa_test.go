@@ -100,7 +100,7 @@ func TestReleaseMFAReplace(t *testing.T) {
 	}
 	script, _ := filepath.Abs("../release-mfa.sh")
 	cmd := exec.Command("/bin/sh", script, "--replace")
-	cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "HOME=" + fake, "FAKE=" + fake, "TMPDIR=" + fake,
+	cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "HOME=" + fake, "FAKE=" + fake, "TMPDIR=" + fake, "AWS_REGION=us-west-2",
 		"FAKE_OLD=arn:aws:iam::111122223333:mfa/old"}
 	cmd.Stdin = strings.NewReader("done\n")
 	out, err := cmd.CombinedOutput()

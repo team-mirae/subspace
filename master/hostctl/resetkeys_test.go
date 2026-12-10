@@ -25,7 +25,7 @@ func TestUserResetKeys(t *testing.T) {
 		}
 		for i, u := range []model.User{admin, admin, bob} {
 			id := "cred-" + u.Username + string(rune('0'+i))
-			cred := model.Credential{ID: id, UserID: u.ID, RPID: "hyperspace.teammirae.dev", CredentialID: []byte(id),
+			cred := model.Credential{ID: id, UserID: u.ID, RPID: "master.example.com", CredentialID: []byte(id),
 				COSEAlg: model.COSEAlgES256, PublicKey: []byte{1}, Status: model.CredentialActive, CreatedAt: now}
 			if err := store.Insert(tx, db.Credentials, cred); err != nil {
 				return err

@@ -57,11 +57,10 @@ These are fixed at `master init` and **cannot be changed later**, except `relay_
 | `MESH_CIDR` | `10.96.0.0/12` | One private IPv4 prefix (and optionally one IPv6 ULA prefix, comma-separated). Must not overlap `100.64.0.0/10` (Tailscale/CGNAT), nor any LAN or VPC a node sits in. |
 | `RELAY_DOMAIN` | `relay.example.com` | Public names of relays (`<name>.<RELAY_DOMAIN>`). Must not overlap `MESH_DOMAIN` or `GATE_DOMAIN`, nor contain `CONTROL_HOST`. |
 | `ADMIN` | `alice` | Username of the first superadmin. |
-| `REGION` | `ap-northeast-2` | AWS region of the hosts. Pick the one closest to most nodes; see [`cost-aws.md`](cost-aws.md). |
+| `REGION` | `us-west-2` | AWS region of the hosts. Pick the one closest to most nodes; see [`cost-aws.md`](cost-aws.md). |
 
-`master init` refuses combinations that break these rules. Its defaults are the team-mirae names
-(`*.teammirae.dev`): a new network passes its own. `scripts/deploy-next.sh` always does, from
-its settings file.
+`master init` refuses combinations that break these rules. The names have no defaults: `init`
+needs all of them. `scripts/deploy-next.sh` passes them from its settings file.
 
 **Tranches** (trust zones) are created right after `init`. `deploy-next.sh install-master`
 creates this layout:

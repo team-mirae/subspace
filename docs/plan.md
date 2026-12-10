@@ -19,7 +19,7 @@ Companion to [`spec.md`](spec.md). Milestone numbers refer to spec §9.
 | C. Datapath | 5, 6, 7 | Mac ↔ Debian ↔ AL2023 ↔ Arch traffic with the PQ PSK rotating every 120 s; tranche ceiling and pinholes hold; identical policy vectors pass on nftables and the userspace filter | A laptop for sleep/wake and Wi-Fi switch tests |
 | D. Usable mesh | 8, 9, 10 | NAT traversal + relay; visibility-filtered mesh DNS; `trust install`; `subspace ssh` with no TOFU; signed, notarized `.pkg` | Apple Developer ID certs and a `notarytool` profile on the owner's Mac |
 | **Deployment day 1** | | All 10 §1a checks on 4 platforms, alongside Tailscale | Choice of first real nodes |
-| E. zeropoint | 11 | `public` → `user` → `mesh` routes; magic-gate import | Dedicated gate host, wildcard DNS |
+| E. midway | 11 | `public` → `user` → `mesh` routes; magic-gate import | Dedicated gate host, wildcard DNS |
 | F. Hardening / PQ keys | 12, 13 | DR drill restores the same root; PQ hardware-key credentials | PQ authenticators, if they exist |
 
 Critical path: A → C. B runs in parallel with C once the store and API types exist. AWS (§3d) is set up late in B so testing costs nothing.

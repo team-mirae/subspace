@@ -132,7 +132,7 @@ func TestCustomDNSChecks(t *testing.T) {
 		"coordinator":    {Name: "master." + md, Addrs: lan},
 		"contains mesh":  {Name: "teammirae.dev", Addrs: lan},
 		"control host":   {Name: rp, Addrs: lan},
-		"gate domain":    {Name: "zeropoint.teammirae.dev", Addrs: lan},
+		"gate domain":    {Name: "midway.teammirae.dev", Addrs: lan},
 		"multicast":      {Name: "ad.example.com", Addrs: []netip.Addr{netip.MustParseAddr("224.0.0.1")}},
 		"mesh address":   {Name: "x." + md, Addrs: []netip.Addr{netip.MustParseAddr("10.96.0.9")}},
 		"no target":      {Name: "x." + md},
@@ -152,7 +152,7 @@ func TestCustomDNSChecks(t *testing.T) {
 	for _, r := range []model.DNSRecord{
 		{Name: "ad.daum.net", Addrs: []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()}},
 		{Name: "db.example.com", Addrs: lan},
-		{Name: "under.zeropoint.teammirae.dev", Addrs: lan}, // below the gate domain, not above it
+		{Name: "under.midway.teammirae.dev", Addrs: lan}, // below the gate domain, not above it
 		{Name: "blocked." + md, Addrs: []netip.Addr{netip.IPv4Unspecified()}},
 	} {
 		if err := try(r); err != nil {

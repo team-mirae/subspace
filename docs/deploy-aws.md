@@ -14,7 +14,7 @@ Placeholders: `CONTROL_HOST` (e.g. `hyperspace.teammirae.dev`), `MESH_CIDR` (mus
 On the dev Mac:
 
 ```sh
-scripts/release.sh v0.1.0          # dist/linux_*/{hyperspace,relay,zeropoint}, dist/*/subspace, SHA256SUMS
+scripts/release.sh v0.1.0          # dist/linux_*/{hyperspace,relay,midway}, dist/*/subspace, SHA256SUMS
 scripts/test.sh all                # local tests (Docker, mini-companion, public)
 ```
 

@@ -1,14 +1,14 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  subspace inbound gate zeropoint (docs/spec.md 3e): one dedicated Graviton host that terminates
-  public TLS for <route>.zeropoint.teammirae.dev and proxies to mesh targets over the gate tranche.
+  subspace inbound gate midway (docs/spec.md 3e): one dedicated Graviton host that terminates
+  public TLS for <route>.midway.teammirae.dev and proxies to mesh targets over the gate tranche.
   Public 80/443 only, no public SSH (the coordinator's EC2 Instance Connect Endpoint), IMDSv2,
   encrypted EBS, an instance role that grants nothing.
 
 Metadata:
   com.aws.cloudformation.Context:
     why: >-
-      A service is published by a route on zeropoint instead of opening its own public port.
+      A service is published by a route on midway instead of opening its own public port.
       The host is the lowest-trust, exposed tranche: it holds no CA key and no user credential,
       and a compromise reaches only the routed ports on the routed nodes.
     must:
@@ -32,7 +32,7 @@ Parameters:
   EipAllocationId:
     Type: String
     AllowedPattern: "^eipalloc-[0-9a-f]+$"
-    Description: Pre-allocated Elastic IP for zeropoint.teammirae.dev and *.zeropoint (outside the stack, survives rebuilds).
+    Description: Pre-allocated Elastic IP for midway.teammirae.dev and *.midway (outside the stack, survives rebuilds).
   EndpointSecurityGroupId:
     Type: AWS::EC2::SecurityGroup::Id
     Description: The coordinator stack's Instance Connect Endpoint security group (one endpoint per VPC).
@@ -48,7 +48,7 @@ Resources:
   GateSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: subspace zeropoint - HTTP and HTTPS public, SSH from the Instance Connect Endpoint only
+      GroupDescription: subspace midway - HTTP and HTTPS public, SSH from the Instance Connect Endpoint only
       VpcId: !Ref VpcId
       SecurityGroupIngress:
         - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: routes over TLS and ACME TLS-ALPN-01 }
@@ -74,7 +74,7 @@ Resources:
       FromPort: 22
       ToPort: 22
       DestinationSecurityGroupId: !Ref GateSecurityGroup
-      Description: SSH to the zeropoint host
+      Description: SSH to the midway host
 
   GateRole:
     Type: AWS::IAM::Role
@@ -108,10 +108,10 @@ Resources:
           Fn::Base64: !Sub |
             #!/bin/bash
             set -eu
-            # subspace, zeropoint and their units are installed after launch; here only the
-            # zeropoint account and hardening. No Docker on this host (spec 3e).
-            groupadd --system zeropoint || true
-            useradd --system -g zeropoint --home-dir /var/lib/zeropoint --no-create-home --shell /sbin/nologin zeropoint || true
+            # subspace, midway and their units are installed after launch; here only the
+            # midway account and hardening. No Docker on this host (spec 3e).
+            groupadd --system midway || true
+            useradd --system -g midway --home-dir /var/lib/midway --no-create-home --shell /sbin/nologin midway || true
             echo '* hard core 0' > /etc/security/limits.d/90-nocore.conf
             echo 'kernel.core_pattern=|/bin/false' > /etc/sysctl.d/90-nocore.conf
             sysctl --system >/dev/null
@@ -145,7 +145,7 @@ Resources:
   CpuAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmDescription: subspace zeropoint - sustained high CPU (unlimited credits cost money)
+      AlarmDescription: subspace midway - sustained high CPU (unlimited credits cost money)
       Namespace: AWS/EC2
       MetricName: CPUUtilization
       Dimensions: [{ Name: InstanceId, Value: !Ref GateInstance }]

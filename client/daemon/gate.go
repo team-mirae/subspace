@@ -12,13 +12,13 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 )
 
-// How zeropoint gets its routes through the daemon.
+// How midway gets its routes through the daemon.
 const (
 	// gateFetchWait bounds a fetch that is answered at once.
 	gateFetchWait = 20 * time.Second
 	// gatePollWait bounds one long-poll of the coordinator: its hold and
 	// time for the answer. gateCallWait is how long a caller on the socket
-	// may be kept for it (zeropoint waits a little longer than that).
+	// may be kept for it (midway waits a little longer than that).
 	gatePollWait = api.DefaultLongPoll + 20*time.Second
 	gateCallWait = gatePollWait + 10*time.Second
 	// maxGateWaiters is how many callers may wait for a change at a time,
@@ -45,7 +45,7 @@ type gatePoll struct {
 	err  error
 }
 
-// GateConfig returns this gate node's routes for the local zeropoint.
+// GateConfig returns this gate node's routes for the local midway.
 //
 // known is the version of the configuration the caller holds, or 0 when it
 // wants the configuration whatever its version: that is fetched and
@@ -54,7 +54,7 @@ type gatePoll struct {
 // long-polls the coordinator for another (control.Client.GateConfigPoll,
 // naming the lease that configuration came with) and returns it when it
 // comes, or unchanged when the coordinator has none within the poll.
-// zeropoint used to fetch the whole configuration every 30 seconds, changed
+// midway used to fetch the whole configuration every 30 seconds, changed
 // or not (findings G4); a route change now reaches it when it is made.
 //
 // A coordinator from before v0.5.8 answers the poll at once with the

@@ -89,7 +89,7 @@ type gateResult struct {
 	err       error
 }
 
-// gateCall asks the daemon for the gate configuration as zeropoint does,
+// gateCall asks the daemon for the gate configuration as midway does,
 // holding version known.
 func gateCall(d *Daemon, known uint64) <-chan gateResult {
 	ch := make(chan gateResult, 1)
@@ -262,7 +262,7 @@ func TestGateSocketLongPoll(t *testing.T) {
 		t.Helper()
 		return on(true, req)
 	}
-	// As zeropoint before v0.5.8 asks: the configuration.
+	// As midway before v0.5.8 asks: the configuration.
 	out := raw(`{"cmd":"gate"}`)
 	var cfg api.GateConfig
 	if err := json.Unmarshal(out["gate"], &cfg); err != nil || cfg.Version != 7 || out["unchanged"] != nil {

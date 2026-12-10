@@ -42,7 +42,7 @@ hs() { docker exec hs$rid /w/master "$@" -data /var/lib/hs -env /var/lib/hs.env;
 # the shared directory depends on the Docker host.
 docker exec hs$rid sh -c "printf 'MASTER_KEK_FILE=/var/lib/hs-kek\n' > /var/lib/hs.env"
 docker exec hs$rid /w/meshtool gencert hyperspace.test /w/ca.pem /w/key.pem
-hs init -control-host hyperspace.test -mesh-domain subspace.test -gate-domain zeropoint.test -mesh-cidr 10.192.0.0/12 -admin admin >/dev/null
+hs init -control-host hyperspace.test -mesh-domain subspace.test -gate-domain midway.test -mesh-cidr 10.192.0.0/12 -admin admin >/dev/null
 hs tranche add core -level 0 >/dev/null
 hs tranche add cloud -level 1 -routable >/dev/null
 hs tranche add edge -level 2 -exposed -routable >/dev/null
@@ -62,9 +62,9 @@ log "nodes"
 enroll() { # name tranche [daemon flags]
 	n=$1; t=$2; shift 2
 	docker run -d --name ss$rid-$n --network $net --privileged -v "$work:/w" subspace-mesh sleep infinity >/dev/null
-	# An unprivileged CLI user (subspace group) and zeropoint's user
-	# (zeropoint group, gate socket only), as an install would set them up.
-	docker exec ss$rid-$n sh -c 'groupadd subspace && groupadd midway && useradd -M -g subspace member && useradd -M -g midway zp'
+	# An unprivileged CLI user (subspace group) and midway's user
+	# (midway group, gate socket only), as an install would set them up.
+	docker exec ss$rid-$n sh -c 'groupadd subspace && groupadd midway && useradd -M -g subspace member && useradd -M -g midway mw'
 	# Supervised like launchd/systemd would: restarted when it exits.
 	bin=${SSBIN:-/w/subspace}
 	docker exec -d ss$rid-$n sh -c "while :; do $bin daemon -socket /tmp/ss.sock -state /var/lib/ss -v $* >>/tmp/daemon.log 2>&1; sleep 0.5; done"
@@ -274,32 +274,32 @@ echo "$out" | grep -q untouched-ok || fail "superadmin ssh output: $out"
 echo "ok  n1 -> n3 (edge, exposed) ssh as a superadmin: no touch (system sshd from setup-host, port 22)"
 hs audit -n 4
 
-log "zeropoint: publish web on n2 through a gate node"
+log "midway: publish web on n2 through a gate node"
 hs tranche add gate -level 3 -gate >/dev/null
 hs user tranches admin +gate >/dev/null
 enroll n4 gate -userspace
 ip4=$(ip n4)
 hs route add web -to n2:8443 -https -access public -paths /allowed -methods GET >/dev/null
 hs route list | sed 's/^/  /'
-docker exec ss$rid-n4 /w/meshtool gencert web.zeropoint.test /tmp/zp.pem /tmp/zp.key
-docker cp ss$rid-n4:/tmp/zp.pem "$work/zp.pem"
+docker exec ss$rid-n4 /w/meshtool gencert web.midway.test /tmp/mw.pem /tmp/mw.key
+docker cp ss$rid-n4:/tmp/mw.pem "$work/mw.pem"
 # asuser USER NODE CMD...: run CMD as an unprivileged user (stdin passed through).
 asuser() { u=$1; n=$2; shift 2; docker exec -i ss$rid-$n setpriv --reuid "$u" --regid "$(docker exec ss$rid-$n id -g "$u" </dev/null)" --init-groups "$@"; }
-asuser zp n4 /w/midway routes >/dev/null </dev/null || fail "zeropoint's user can't fetch routes over the gate socket"
-asuser zp n4 /w/subspace status -socket /tmp/ss.sock >/dev/null 2>&1 </dev/null && fail "zeropoint's user can use the CLI socket"
-echo '{"cmd":"status"}' | asuser zp n4 nc -NU /var/run/subspace-gate.sock | grep -q 'only answers gate' || fail "gate socket answered status"
-echo "ok  zeropoint's user: routes over the gate socket, nothing else"
+asuser mw n4 /w/midway routes >/dev/null </dev/null || fail "midway's user can't fetch routes over the gate socket"
+asuser mw n4 /w/subspace status -socket /tmp/ss.sock >/dev/null 2>&1 </dev/null && fail "midway's user can use the CLI socket"
+echo '{"cmd":"status"}' | asuser mw n4 nc -NU /var/run/subspace-gate.sock | grep -q 'only answers gate' || fail "gate socket answered status"
+echo "ok  midway's user: routes over the gate socket, nothing else"
 asuser member n4 /w/subspace status -socket /tmp/ss.sock >/dev/null </dev/null || fail "subspace group member can't read status"
 out=$(asuser member n4 /w/subspace logout -socket /tmp/ss.sock 2>&1 </dev/null) && fail "group member could log out: $out"
 echo "$out" | grep -q 'needs root' || fail "group member logout: $out"
 out=$(asuser member n4 /w/subspace up -socket /tmp/ss.sock --server https://evil.test --tranche gate 2>&1 </dev/null) && fail "group member could re-enroll: $out"
 echo "ok  subspace group member: status yes; logout and up --server need root"
-docker exec -d ss$rid-n4 sh -c '/w/midway serve -listen :443 -http-listen "" -tls-cert /tmp/zp.pem -tls-key /tmp/zp.key -refresh 2s >/tmp/zp.log 2>&1'
+docker exec -d ss$rid-n4 sh -c '/w/midway serve -listen :443 -http-listen "" -tls-cert /tmp/mw.pem -tls-key /tmp/mw.key -refresh 2s >/tmp/mw.log 2>&1'
 n4docker=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ss$rid-n4)
-zcurl() { docker exec hs$rid curl -sS -o /dev/null -w '%{http_code}' --max-time 5 --cacert /w/zp.pem --resolve "web.zeropoint.test:443:$n4docker" "https://web.zeropoint.test$1"; }
+zcurl() { docker exec hs$rid curl -sS -o /dev/null -w '%{http_code}' --max-time 5 --cacert /w/mw.pem --resolve "web.midway.test:443:$n4docker" "https://web.midway.test$1"; }
 for _ in $(seq 30); do [ "$(zcurl /allowed)" = 200 ] && break; sleep 0.5; done
-[ "$(zcurl /allowed)" = 200 ] || { docker exec ss$rid-n4 tail -20 /tmp/zp.log; fail "route not served: $(zcurl /allowed)"; }
-echo "ok  internet -> zeropoint -> mesh -> n2:8443 (upstream mesh service cert verified): 200"
+[ "$(zcurl /allowed)" = 200 ] || { docker exec ss$rid-n4 tail -20 /tmp/mw.log; fail "route not served: $(zcurl /allowed)"; }
+echo "ok  internet -> midway -> mesh -> n2:8443 (upstream mesh service cert verified): 200"
 [ "$(zcurl /secret)" = 404 ] || fail "path outside the allowlist served"
 echo "ok  path outside the allowlist: 404"
 docker exec ss$rid-n4 sh -c "echo hi | timeout 3 nc -N -w 2 $ip2 7777" && fail "gate node reached a non-routed port"

@@ -31,7 +31,7 @@ func world() (*Snapshot, map[string]*model.Node) {
 	}
 	nodes := map[string]model.Node{
 		"mac": n("mac", "alice", "core"), "vps": n("vps", "alice", "cloud"), "web": n("web", "alice", "edge"),
-		"bobvps": n("bobvps", "bob", "cloud"), "zp": n("zp", "svc", "gate"), "zp2": n("zp2", "svc", "gate"),
+		"bobvps": n("bobvps", "bob", "cloud"), "mw": n("mw", "svc", "gate"), "mw2": n("mw2", "svc", "gate"),
 		"web2": n("web2", "alice", "edge"),
 	}
 	s := &Snapshot{Tranches: tr, Users: us, Nodes: nodes, Policy: Default(), Now: now,
@@ -56,8 +56,8 @@ func TestCeiling(t *testing.T) {
 		{"vps", "mac", false, "ceiling"},        // uphill: never, even for the owner
 		{"web", "vps", false, "ceiling"},        // uphill
 		{"web", "web2", true, "allowed"},        // same tranche
-		{"zp", "zp2", false, "ceiling"},         // gate nodes don't talk to each other
-		{"zp", "web", false, "ceiling"},         // out of gate needs a route
+		{"mw", "mw2", false, "ceiling"},         // gate nodes don't talk to each other
+		{"mw", "web", false, "ceiling"},         // out of gate needs a route
 		{"vps", "bobvps", false, "owner-scope"}, // ceiling open, no rule for bob's nodes
 	}
 	for _, c := range cases {
@@ -93,24 +93,24 @@ func TestRoute(t *testing.T) {
 	s, n := world()
 	s.Routes = []model.Route{{ID: "r", GateTrancheID: "gate", TargetNodeID: "web", TargetPort: 8080, Status: model.RouteActive, ReviewAt: now.Add(time.Hour)}}
 	// svc has no policy rule for alice's node: the route is its own grant.
-	if d := s.Check(n["zp"], n["web"], "tcp", 8080); !d.Allow {
+	if d := s.Check(n["mw"], n["web"], "tcp", 8080); !d.Allow {
 		t.Fatalf("route: %+v", d)
 	}
-	if d := s.Check(n["zp"], n["web"], "tcp", 8081); d.Allow {
+	if d := s.Check(n["mw"], n["web"], "tcp", 8081); d.Allow {
 		t.Fatal("route opened another port")
 	}
-	if g := s.Grants(n["zp"], n["web"]).Ranges(); len(g) != 1 || g[0] != tcp(8080) {
+	if g := s.Grants(n["mw"], n["web"]).Ranges(); len(g) != 1 || g[0] != tcp(8080) {
 		t.Fatalf("grants: %v", g)
 	}
 	s.Routes[0].Status = model.RouteDisabled
-	if s.Check(n["zp"], n["web"], "tcp", 8080).Allow {
+	if s.Check(n["mw"], n["web"], "tcp", 8080).Allow {
 		t.Fatal("disabled route honored")
 	}
 }
 
 // Finding #55: "routes are the only way out of gate" held only while the
 // gate tranche had the highest level number. With a tranche below it, or a
-// second gate tranche, a zeropoint host opened connections there like any
+// second gate tranche, a midway host opened connections there like any
 // node going downhill (with `* -> *`: every port of a camera).
 func TestGateOpensOnlyThroughRoutes(t *testing.T) {
 	s, n := world()
@@ -121,14 +121,14 @@ func TestGateOpensOnlyThroughRoutes(t *testing.T) {
 		s.Nodes[id] = x
 		return &x
 	}
-	cam, zp3 := add("cam", "iot"), add("zp3", "gate2")
+	cam, mw3 := add("cam", "iot"), add("mw3", "gate2")
 	s.Policy = Policy{Rules: []Rule{{From: "*", To: "*", Ports: AllPorts}}}
-	for _, dst := range []*model.Node{cam, zp3, n["zp2"], n["web"], n["mac"]} {
-		if d := s.Check(n["zp"], dst, "tcp", 443); d.Allow || d.Step != "ceiling" {
-			t.Errorf("zp -> %s: %+v", dst.ID, d)
+	for _, dst := range []*model.Node{cam, mw3, n["mw2"], n["web"], n["mac"]} {
+		if d := s.Check(n["mw"], dst, "tcp", 443); d.Allow || d.Step != "ceiling" {
+			t.Errorf("mw -> %s: %+v", dst.ID, d)
 		}
-		if g := s.Grants(n["zp"], dst); !g.Empty() {
-			t.Errorf("zp -> %s: granted %v", dst.ID, g.Ranges())
+		if g := s.Grants(n["mw"], dst); !g.Empty() {
+			t.Errorf("mw -> %s: granted %v", dst.ID, g.Ranges())
 		}
 	}
 	// Other tranches still open downhill into the lower ones.
@@ -136,26 +136,26 @@ func TestGateOpensOnlyThroughRoutes(t *testing.T) {
 		t.Fatalf("edge -> iot: %+v", d)
 	}
 	// A pinhole out of gate doesn't count (the store refuses to create one).
-	s.Pinholes = []model.Pinhole{{ID: "p", FromNodeID: "zp", ToNodeID: "cam", Ports: []model.PortRange{tcp(554)}, ExpiresAt: now.Add(time.Hour)}}
-	if d := s.Check(n["zp"], cam, "tcp", 554); d.Allow {
+	s.Pinholes = []model.Pinhole{{ID: "p", FromNodeID: "mw", ToNodeID: "cam", Ports: []model.PortRange{tcp(554)}, ExpiresAt: now.Add(time.Hour)}}
+	if d := s.Check(n["mw"], cam, "tcp", 554); d.Allow {
 		t.Fatalf("pinhole out of gate: %+v", d)
 	}
-	if g := s.Grants(n["zp"], cam); !g.Empty() {
+	if g := s.Grants(n["mw"], cam); !g.Empty() {
 		t.Fatalf("pinhole out of gate granted %v", g.Ranges())
 	}
 	// A route does, for its port only.
-	s.Routes = []model.Route{{ID: "r", GateNodeID: "zp", TargetNodeID: "cam", TargetPort: 8080, Status: model.RouteActive, ReviewAt: now.Add(time.Hour)}}
-	if d := s.Check(n["zp"], cam, "tcp", 8080); !d.Allow {
+	s.Routes = []model.Route{{ID: "r", GateNodeID: "mw", TargetNodeID: "cam", TargetPort: 8080, Status: model.RouteActive, ReviewAt: now.Add(time.Hour)}}
+	if d := s.Check(n["mw"], cam, "tcp", 8080); !d.Allow {
 		t.Fatalf("route out of gate: %+v", d)
 	}
-	if g := s.Grants(n["zp"], cam).Ranges(); len(g) != 1 || g[0] != tcp(8080) {
+	if g := s.Grants(n["mw"], cam).Ranges(); len(g) != 1 || g[0] != tcp(8080) {
 		t.Fatalf("route out of gate granted %v", g)
 	}
-	// A route is a grant to a zeropoint host: if its gate node were in
+	// A route is a grant to a midway host: if its gate node were in
 	// another tranche (the store refuses that move), it would grant nothing.
 	s.Policy = Policy{}
-	n["zp"].TrancheID = "iot"
-	if g := s.Grants(n["zp"], cam); !g.Empty() {
+	n["mw"].TrancheID = "iot"
+	if g := s.Grants(n["mw"], cam); !g.Empty() {
 		t.Fatalf("a route for a node outside gate granted %v", g.Ranges())
 	}
 }
@@ -233,30 +233,30 @@ func TestSSHPrincipals(t *testing.T) {
 	}
 }
 
-// A route is an HTTP path for zeropoint, never SSH: even with a route on
+// A route is an HTTP path for midway, never SSH: even with a route on
 // tcp/22 and a rule granting the gate node's owner ssh_as everywhere, a
 // gate node gets no principals on the target (round-6 #184).
 func TestGateRouteGrantsNoSSH(t *testing.T) {
 	s, n := world()
 	s.Policy.Rules = append(s.Policy.Rules, Rule{From: "user:svc", To: "*", Ports: []model.PortRange{tcp(22)}, SSHAs: []string{"root"}})
 	for _, rt := range []model.Route{
-		{ID: "r", GateNodeID: "zp", TargetNodeID: "vps", TargetPort: 22, Status: model.RouteActive, ReviewAt: now.Add(time.Hour)},
+		{ID: "r", GateNodeID: "mw", TargetNodeID: "vps", TargetPort: 22, Status: model.RouteActive, ReviewAt: now.Add(time.Hour)},
 		{ID: "r", GateTrancheID: "gate", TargetNodeID: "vps", TargetPort: 22, Status: model.RouteActive, ReviewAt: now.Add(time.Hour)},
 	} {
 		s.Routes = []model.Route{rt}
-		if !s.Check(n["zp"], n["vps"], "tcp", 22).Allow {
+		if !s.Check(n["mw"], n["vps"], "tcp", 22).Allow {
 			t.Fatal("the route itself should still open tcp/22 for proxying")
 		}
-		if g, err := s.SSHAccess(n["zp"], n["vps"]); err == nil || len(g.Principals) != 0 {
+		if g, err := s.SSHAccess(n["mw"], n["vps"]); err == nil || len(g.Principals) != 0 {
 			t.Fatalf("gate node got SSH access through a route: %+v", g)
 		}
-		if d := s.check(n["zp"], n["vps"], "tcp", 22, false); d.Allow || d.Step != "ceiling" {
+		if d := s.check(n["mw"], n["vps"], "tcp", 22, false); d.Allow || d.Step != "ceiling" {
 			t.Fatalf("route counted with routes left out: %+v", d)
 		}
 	}
 	// A gate node gets nothing even where policy would otherwise allow it.
 	s.Routes = nil
-	if _, err := s.SSHAccess(n["zp"], n["zp2"]); err == nil {
+	if _, err := s.SSHAccess(n["mw"], n["mw2"]); err == nil {
 		t.Fatal("gate node got SSH access")
 	}
 	s.Policy.Rules = append(s.Policy.Rules, Rule{From: "user:alice", To: "self", Ports: []model.PortRange{tcp(22)}, SSHAs: []string{"root"}})
@@ -359,7 +359,7 @@ func TestSuperadminSSH(t *testing.T) {
 	svc := s.Users["svc"]
 	svc.Roles = []string{model.RoleSuperadmin}
 	s.Users["svc"] = svc
-	if d := s.Check(n["zp"], n["web"], "tcp", 22); d.Allow {
+	if d := s.Check(n["mw"], n["web"], "tcp", 22); d.Allow {
 		t.Fatal("SSH out of a gate tranche")
 	}
 }

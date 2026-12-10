@@ -14,7 +14,7 @@ func testRoute() Route {
 		Access: AccessPublic, Paths: []string{"/"}, ReviewAt: now.Add(24 * time.Hour), CreatedBy: "admin", CreatedAt: now, Status: RouteActive}
 }
 
-// Finding #74: a rate, jail or method zeropoint can't read fell back to a
+// Finding #74: a rate, jail or method midway can't read fell back to a
 // default or switched the rule off there, so the coordinator refuses them.
 func TestRouteRules(t *testing.T) {
 	for _, ok := range []string{"", "10/s", "0.5/s", "600/m", "1/h", "20/s"} {

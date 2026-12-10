@@ -25,7 +25,7 @@ var (
 func spec() validate.Deployment {
 	return validate.Deployment{
 		ControlHost: "hyperspace.teammirae.dev", RPID: "hyperspace.teammirae.dev",
-		MeshDomain: "subspace.teammirae.dev", GateDomain: "zeropoint.teammirae.dev",
+		MeshDomain: "subspace.teammirae.dev", GateDomain: "midway.teammirae.dev",
 		MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")},
 	}
 }
@@ -35,7 +35,7 @@ type fixture struct {
 	admin                   model.User
 	alice, svc              model.User
 	core, cloud, edge, gate model.Tranche
-	mac, vps, web, zp       model.Node
+	mac, vps, web, mw       model.Node
 	now                     time.Time
 }
 
@@ -111,14 +111,14 @@ func newFixture(t *testing.T) *fixture {
 	f.mac = node("mac", f.alice, f.core, "10.96.0.2", 1)
 	f.vps = node("vps", f.alice, f.cloud, "10.97.0.2", 2)
 	f.web = node("web", f.alice, f.edge, "10.98.0.2", 3)
-	f.zp = node("zp", f.svc, f.gate, "10.99.0.2", 4)
+	f.mw = node("mw", f.svc, f.gate, "10.99.0.2", 4)
 	f.mustUpdate(t, func(tx *store.Tx) error {
 		for _, u := range []model.User{f.alice, f.svc} {
 			if err := store.Insert(tx, Users, u); err != nil {
 				return err
 			}
 		}
-		for _, n := range []model.Node{f.mac, f.vps, f.web, f.zp} {
+		for _, n := range []model.Node{f.mac, f.vps, f.web, f.mw} {
 			if err := store.Insert(tx, Nodes, n); err != nil {
 				return err
 			}
@@ -147,7 +147,7 @@ func TestInitOnce(t *testing.T) {
 	}
 	f.mustFail(t, "config change", "can't be changed", func(tx *store.Tx) error {
 		d := spec()
-		d.GateDomain = "gw.teammirae.dev"
+		d.MeshDomain = "mesh.teammirae.dev"
 		return store.Put(tx, Config, ConfigRow{ID: ConfigID, Deployment: d})
 	})
 }
@@ -216,7 +216,7 @@ func TestNodes(t *testing.T) {
 		return store.Insert(tx, Nodes, node("mac2", f.alice, f.core, "10.96.0.0", 9))
 	})
 	f.mustFail(t, "tranche not in enroll_tranches", "may not own nodes", func(tx *store.Tx) error {
-		return store.Insert(tx, Nodes, node("zp2", f.alice, f.gate, "10.99.0.3", 9))
+		return store.Insert(tx, Nodes, node("mw2", f.alice, f.gate, "10.99.0.3", 9))
 	})
 	f.mustFail(t, "ownerless", "owner", func(tx *store.Tx) error {
 		n := node("x", f.alice, f.core, "10.96.0.9", 9)
@@ -255,7 +255,7 @@ func TestNodes(t *testing.T) {
 		return store.Insert(tx, Tranches, iot)
 	})
 	f.mustFail(t, "out of gate", "out of a gate tranche", func(tx *store.Tx) error {
-		n := f.zp
+		n := f.mw
 		n.TrancheID, n.MeshIP4 = iot.ID, iot.Subnet4.Addr().Next().Next()
 		return store.Put(tx, Nodes, n)
 	})
@@ -333,7 +333,7 @@ func TestPinholes(t *testing.T) {
 	f.mustUpdate(t, func(tx *store.Tx) error { return store.Insert(tx, Pinholes, ph(f.web, f.vps, 30*24*time.Hour)) })
 	f.mustFail(t, "over 90 days", "90 days", func(tx *store.Tx) error { return store.Insert(tx, Pinholes, ph(f.web, f.vps, 91*24*time.Hour)) })
 	f.mustFail(t, "downhill is not a pinhole", "not needed", func(tx *store.Tx) error { return store.Insert(tx, Pinholes, ph(f.mac, f.web, time.Hour)) })
-	f.mustFail(t, "out of gate", "only way out of a gate", func(tx *store.Tx) error { return store.Insert(tx, Pinholes, ph(f.zp, f.vps, time.Hour)) })
+	f.mustFail(t, "out of gate", "only way out of a gate", func(tx *store.Tx) error { return store.Insert(tx, Pinholes, ph(f.mw, f.vps, time.Hour)) })
 	f.mustFail(t, "no reason", "reason", func(tx *store.Tx) error {
 		p := ph(f.web, f.vps, time.Hour)
 		p.Reason = ""
@@ -360,7 +360,7 @@ func TestRoutes(t *testing.T) {
 	f.mustUpdate(t, func(tx *store.Tx) error { return store.Insert(tx, Routes, rt("calendar", f.vps)) })
 	f.mustFail(t, "duplicate host", "already used", func(tx *store.Tx) error { return store.Insert(tx, Routes, rt("calendar", f.web)) })
 	f.mustFail(t, "core target", "not routable", func(tx *store.Tx) error { return store.Insert(tx, Routes, rt("mac", f.mac)) })
-	f.mustFail(t, "gate target", "not routable", func(tx *store.Tx) error { return store.Insert(tx, Routes, rt("zp", f.zp)) })
+	f.mustFail(t, "gate target", "not routable", func(tx *store.Tx) error { return store.Insert(tx, Routes, rt("mw", f.mw)) })
 	f.mustFail(t, "no paths", "serves nothing", func(tx *store.Tx) error {
 		r := rt("x", f.web)
 		r.Paths = nil

@@ -131,7 +131,7 @@ func cmdDaemon(args []string) error {
 	port := fs.Uint("port", 0, "WireGuard UDP port (default 41820; PQ exchange on port+1)")
 	userspace := fs.Bool("userspace", false, "use the userspace datapath even if kernel WireGuard is available")
 	kernel := fs.Bool("kernel", false, "Linux: keep kernel WireGuard even behind NAT (no hole punching once relayed)")
-	gateSocket := fs.String("gate-socket", daemon.DefaultGateSocket, "socket that answers only zeropoint's route fetch (empty: none)")
+	gateSocket := fs.String("gate-socket", daemon.DefaultGateSocket, "socket that answers only midway's route fetch (empty: none)")
 	gateGroup := fs.String("gate-group", daemon.DefaultGateGroup, "group allowed on the gate socket (root only if it doesn't exist)")
 	verbose := fs.Bool("v", false, "debug logging")
 	logPath := fs.String("log", "", "log to this file instead of stderr: readable by root and the CLI's group only, rotated at 16 MiB (one old file kept)")

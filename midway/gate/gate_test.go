@@ -88,7 +88,7 @@ func newWorld(t *testing.T, routes ...api.GateRoute) *world {
 		}
 		if r.URL.Path == "/cookies" {
 			for _, c := range []string{"a=1; Domain=midway.test; Path=/; Secure", "b=2; Path=/; domain=.app.midway.test; HttpOnly",
-				"c=3; Path=/", "__Host-zp_session=forged; Path=/; Secure", "d=4;Domain=evil.example"} {
+				"c=3; Path=/", "__Host-mw_session=forged; Path=/; Secure", "d=4;Domain=evil.example"} {
 				rw.Header().Add("Set-Cookie", c)
 			}
 		}
@@ -108,7 +108,7 @@ func newWorld(t *testing.T, routes ...api.GateRoute) *world {
 		}
 	}
 	w.cfg = &api.GateConfig{Version: 1, LeaseExpires: w.now.Add(time.Hour), GateDomain: "midway.test",
-		SignInURL: "https://hyperspace.test/zp/authorize", AssertionKey: pub, Routes: routes}
+		SignInURL: "https://hyperspace.test/midway/authorize", AssertionKey: pub, Routes: routes}
 	w.g = New(func(ctx context.Context, known uint64) (*api.GateConfig, error) {
 		if w.fetch != nil {
 			return w.fetch(ctx, known)
@@ -192,7 +192,7 @@ func TestHeaderHygiene(t *testing.T) {
 	rec := w.do("GET", "app.midway.test", "/", map[string]string{
 		"X-Forwarded-For": "10.0.0.1", "X-Real-IP": "10.0.0.1", "Forwarded": "for=10.0.0.1",
 		"Midway-Client-IP": "10.0.0.1", "Midway-User": "admin",
-		"Cookie": "__Host-zp_session=forged; app=keep",
+		"Cookie": "__Host-mw_session=forged; app=keep",
 	}, "")
 	var got struct {
 		Host    string              `json:"host"`
@@ -212,7 +212,7 @@ func TestHeaderHygiene(t *testing.T) {
 	if xff := h["X-Forwarded-For"]; xff != nil && strings.Contains(strings.Join(xff, ","), "10.0.0.1") {
 		t.Fatalf("spoofed X-Forwarded-For passed: %v", xff)
 	}
-	if c := strings.Join(h["Cookie"], ";"); strings.Contains(c, "zp_session") || !strings.Contains(c, "app=keep") {
+	if c := strings.Join(h["Cookie"], ";"); strings.Contains(c, "mw_session") || !strings.Contains(c, "app=keep") {
 		t.Fatalf("cookies: %q", c)
 	}
 }
@@ -530,7 +530,7 @@ func TestUpstreamCookieDomain(t *testing.T) {
 		t.Fatalf("Set-Cookie:\n got %q\nwant %q", got, want)
 	}
 	for _, c := range rec.Result().Cookies() {
-		if c.Domain != "" || strings.HasPrefix(c.Name, "__Host-zp_") {
+		if c.Domain != "" || strings.HasPrefix(c.Name, "__Host-mw_") {
 			t.Errorf("cookie %v", c)
 		}
 	}

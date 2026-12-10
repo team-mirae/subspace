@@ -18,19 +18,19 @@ import (
 // dropped on the way.
 func TestCookieHeaderForwardedAsSent(t *testing.T) {
 	for in, want := range map[string]string{
-		`plain=1; json={"a":1}; uni=héllo; spaced=a b; __Host-zp_session=SECRET; q="quoted"`: `plain=1; json={"a":1}; uni=héllo; spaced=a b; q="quoted"`,
+		`plain=1; json={"a":1}; uni=héllo; spaced=a b; __Host-mw_session=SECRET; q="quoted"`: `plain=1; json={"a":1}; uni=héllo; spaced=a b; q="quoted"`,
 		`a=1;b=2;  c=3`:                          `a=1;b=2;  c=3`,
-		`__Host-zp_session=S; a=1`:               `a=1`,
-		`a=1; __Host-zp_session=S`:               `a=1`,
-		`__Host-zp_session=S`:                    ``,
-		`__Host-zp_state=x; __Host-zp_session=S`: ``,
-		`a=1; __host-zp_session=S; b=2`:          `a=1; b=2`,
-		`a=1; __HOST-ZP_future=S; b=2`:           `a=1; b=2`,
-		`a=1; =__Host-zp_session=S; b=2`:         `a=1; b=2`,
-		`a=1; __Host-zp_session; b=2`:            `a=1; b=2`,
-		`a=1;  __Host-zp_session = S ;b=2`:       `a=1;b=2`,
-		`a=__Host-zp_session=S; zp=__Host-zp_x`:  `a=__Host-zp_session=S; zp=__Host-zp_x`,
-		`x__Host-zp_session=S`:                   `x__Host-zp_session=S`,
+		`__Host-mw_session=S; a=1`:               `a=1`,
+		`a=1; __Host-mw_session=S`:               `a=1`,
+		`__Host-mw_session=S`:                    ``,
+		`__Host-mw_state=x; __Host-mw_session=S`: ``,
+		`a=1; __host-mw_session=S; b=2`:          `a=1; b=2`,
+		`a=1; __HOST-MW_future=S; b=2`:           `a=1; b=2`,
+		`a=1; =__Host-mw_session=S; b=2`:         `a=1; b=2`,
+		`a=1; __Host-mw_session; b=2`:            `a=1; b=2`,
+		`a=1;  __Host-mw_session = S ;b=2`:       `a=1;b=2`,
+		`a=__Host-mw_session=S; mw=__Host-mw_x`:  `a=__Host-mw_session=S; mw=__Host-mw_x`,
+		`x__Host-mw_session=S`:                   `x__Host-mw_session=S`,
 		`a=1; ; b`:                               `a=1; ; b`,
 		``:                                       ``,
 	} {
@@ -47,7 +47,7 @@ func TestCookieHeaderForwardedAsSent(t *testing.T) {
 	}
 	r := httptest.NewRequest("GET", "https://app.midway.test/", nil)
 	r.RemoteAddr = "203.0.113.7:1"
-	r.Header["Cookie"] = []string{`json={"a":1}; uni=héllo; __Host-zp_session=SECRET; q="quoted"`, `__Host-zp_state=x`, `second=line`}
+	r.Header["Cookie"] = []string{`json={"a":1}; uni=héllo; __Host-mw_session=SECRET; q="quoted"`, `__Host-mw_state=x`, `second=line`}
 	rec := httptest.NewRecorder()
 	w.g.ServeHTTP(rec, r)
 	// The line that held only midway's cookie is gone; the others are
@@ -57,7 +57,7 @@ func TestCookieHeaderForwardedAsSent(t *testing.T) {
 	}
 	r = httptest.NewRequest("GET", "https://app.midway.test/", nil)
 	r.RemoteAddr = "203.0.113.7:1"
-	r.Header.Set("Cookie", "__Host-zp_session=only")
+	r.Header.Set("Cookie", "__Host-mw_session=only")
 	got = []string{"unset"}
 	w.g.ServeHTTP(httptest.NewRecorder(), r)
 	if got != nil {
@@ -75,15 +75,15 @@ func TestUpstreamSetCookieVariants(t *testing.T) {
 		{"a3=b; Domain", "a3=b"},
 		{"a4=b;\tDomain=midway.test; Path=/", "a4=b; Path=/"},
 		{"a5=b; Path=/; domain=.midway.test; Secure", "a5=b; Path=/; Secure"},
-		{"a6=__Host-zp_session=in-a-value; Path=/", "a6=__Host-zp_session=in-a-value; Path=/"},
-		{"__Host-zp_session =x; Path=/", ""},
-		{"__Host-zp_state=x", ""},
-		{"__host-zp_session=lower; Path=/", ""},
-		{"__HOST-ZP_SESSION=upper", ""},
-		{"=__Host-zp_session=nameless", ""},
-		{"= __Host-zp_session=nameless; Domain=midway.test", ""},
-		{"__Host-zp_session", ""},
-		{"__Host-zp_anything-else=1", ""},
+		{"a6=__Host-mw_session=in-a-value; Path=/", "a6=__Host-mw_session=in-a-value; Path=/"},
+		{"__Host-mw_session =x; Path=/", ""},
+		{"__Host-mw_state=x", ""},
+		{"__host-mw_session=lower; Path=/", ""},
+		{"__HOST-MW_SESSION=upper", ""},
+		{"=__Host-mw_session=nameless", ""},
+		{"= __Host-mw_session=nameless; Domain=midway.test", ""},
+		{"__Host-mw_session", ""},
+		{"__Host-mw_anything-else=1", ""},
 	}
 	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
 	w.answer = func(rw http.ResponseWriter, r *http.Request) bool {
@@ -144,20 +144,20 @@ func TestPlantedCookiesDontShadow(t *testing.T) {
 	w := newWorld(t, api.GateRoute{Host: host, Access: "user", Paths: []string{"/"}})
 	real := w.sessionFor(host, "alice")
 	for _, cookies := range []string{
-		"__Host-zp_session=forged; " + real.String(),
-		real.String() + "; __Host-zp_session=forged",
-		"__Host-zp_session=a.b; __Host-zp_session=; " + real.String() + "; app=1",
+		"__Host-mw_session=forged; " + real.String(),
+		real.String() + "; __Host-mw_session=forged",
+		"__Host-mw_session=a.b; __Host-mw_session=; " + real.String() + "; app=1",
 	} {
 		e := decodeEcho(t, w.do("GET", host, "/", map[string]string{"Cookie": cookies}, ""))
 		if strings.Join(e.Headers["Midway-User"], "") != "alice" {
 			t.Errorf("Cookie %q: user %v", cookies, e.Headers["Midway-User"])
 		}
-		if c := strings.Join(e.Headers["Cookie"], ";"); strings.Contains(c, "zp_") {
+		if c := strings.Join(e.Headers["Cookie"], ";"); strings.Contains(c, "mw_") {
 			t.Errorf("midway cookies reached the upstream: %q", c)
 		}
 	}
 	// Only forged ones: no session.
-	if rec := w.do("GET", host, "/", map[string]string{"Cookie": "__Host-zp_session=forged; __Host-zp_session=a.b"}, ""); rec.Code != http.StatusUnauthorized {
+	if rec := w.do("GET", host, "/", map[string]string{"Cookie": "__Host-mw_session=forged; __Host-mw_session=a.b"}, ""); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("forged session cookies: %d", rec.Code)
 	}
 
@@ -166,7 +166,7 @@ func TestPlantedCookiesDontShadow(t *testing.T) {
 	form := url.Values{"assertion": {tok}, "state": {"real-state"}, "return": {"/"}}
 	r := httptest.NewRequest("POST", "https://"+host+callbackPath, strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	r.Header.Set("Cookie", "__Host-zp_state=planted; __Host-zp_state="+w.g.stateCookieValue(host, "real-state"))
+	r.Header.Set("Cookie", "__Host-mw_state=planted; __Host-mw_state="+w.g.stateCookieValue(host, "real-state"))
 	r.RemoteAddr = "203.0.113.7:1"
 	rec := httptest.NewRecorder()
 	w.g.ServeHTTP(rec, r)
@@ -180,7 +180,7 @@ func TestPlantedCookiesDontShadow(t *testing.T) {
 	form = url.Values{"assertion": {tok2}, "state": {"planted"}, "return": {"/"}}
 	r = httptest.NewRequest("POST", "https://"+host+callbackPath, strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	r.Header.Set("Cookie", "__Host-zp_state=planted; __Host-zp_state="+w.g.stateCookieValue(host, "real-state"))
+	r.Header.Set("Cookie", "__Host-mw_state=planted; __Host-mw_state="+w.g.stateCookieValue(host, "real-state"))
 	r.RemoteAddr = "203.0.113.7:1"
 	rec = httptest.NewRecorder()
 	w.g.ServeHTTP(rec, r)

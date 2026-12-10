@@ -22,13 +22,13 @@ import (
 	"github.com/team-mirae/subspace/master/store"
 )
 
-// GateLease is how long zeropoint may serve from a fetched config.
+// GateLease is how long midway may serve from a fetched config.
 const GateLease = 10 * time.Minute
 
-// RouteSessionTTL is the default zeropoint session length (spec §3e).
+// RouteSessionTTL is the default midway session length (spec §3e).
 const RouteSessionTTL = 15 * time.Minute
 
-// EnsureRouteKey creates the zeropoint assertion key if this store
+// EnsureRouteKey creates the midway assertion key if this store
 // predates it.
 func (c *Coordinator) EnsureRouteKey(actor store.Actor) error {
 	if c.CA.RouteKey() != nil {
@@ -53,7 +53,7 @@ func (c *Coordinator) RouteHost(r model.Route) string { return r.Host + "." + c.
 // With the version and the lease of the configuration it holds
 // (api.GateConfigRequest) the caller long-polls: it is answered at once
 // when the configuration is another, or when that lease is half over, and
-// with 204 at the poll's deadline otherwise. zeropoint used to fetch the
+// with 204 at the poll's deadline otherwise. midway used to fetch the
 // whole configuration every 30 seconds, changed or not (finding G4); now a
 // route change reaches it at once and an idle gate costs a request a
 // minute. Without both, as from clients before v0.5.8, the answer comes at
@@ -62,7 +62,7 @@ func (c *Coordinator) RouteHost(r model.Route) string { return r.Host + "." + c.
 // What the node holds is what it says it holds, not what it was last sent:
 // an answer that never arrived can't be told from one that did, and going
 // by the lease last sent, a gate that lost a refresh was kept waiting until
-// the lease it really held had run out, when zeropoint refuses everything.
+// the lease it really held had run out, when midway refuses everything.
 // Nothing is remembered here, so a restart changes nothing either.
 func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 	an := callerNode(r)
@@ -144,7 +144,7 @@ func (c *Coordinator) gateConfig(mv *meshView, nodeID string, now time.Time) (ap
 	}
 	root, _ := c.CA.Root()
 	cfg := api.GateConfig{Issued: now, LeaseExpires: now.Add(GateLease), GateDomain: c.Deploy.GateDomain,
-		SignInURL: c.Origin + "/zp/authorize", AssertionKey: c.CA.RouteKey().Public().(ed25519.PublicKey), MeshRoot: root.Raw, Routes: []api.GateRoute{},
+		SignInURL: c.Origin + "/midway/authorize", AssertionKey: c.CA.RouteKey().Public().(ed25519.PublicKey), MeshRoot: root.Raw, Routes: []api.GateRoute{},
 		RevokedSerials: mv.revoked, CallbackOrigin: c.Origin}
 	for _, rt := range snap.Routes {
 		if rt.Status != model.RouteActive || !now.Before(rt.ReviewAt) {
@@ -154,8 +154,8 @@ func (c *Coordinator) gateConfig(mv *meshView, nodeID string, now time.Time) (ap
 			continue
 		}
 		if rt.CheckRules() != nil {
-			// A rate, jail or method zeropoint can't read (stored before
-			// they were checked): zeropoint would fall back to a default
+			// A rate, jail or method midway can't read (stored before
+			// they were checked): midway would fall back to a default
 			// or drop the rule, so the route isn't served until it is
 			// corrected (finding #74; `master status` says which).
 			continue
@@ -217,7 +217,7 @@ func (c *Coordinator) RouteAuthorization(sess model.Session, user model.User, ho
 	if !allowed {
 		return "", "", errors.New("you are not allowed to use this route")
 	}
-	b := make([]byte, 18) // jti: zeropoint keeps a replay cache of these
+	b := make([]byte, 18) // jti: midway keeps a replay cache of these
 	rand.Read(b)
 	now := c.Now().UTC()
 	maxSess := now.Add(RouteSessionTTL)
@@ -227,5 +227,5 @@ func (c *Coordinator) RouteAuthorization(sess model.Session, user model.User, ho
 	tok := api.SignAssertion(key, api.Assertion{Aud: host, Sub: user.ID, Name: user.Username, Nonce: nonce,
 		JTI: base64.RawURLEncoding.EncodeToString(b), IAT: now, EXP: now.Add(api.MaxAssertionLifetime), Auth: sess.AuthClass,
 		SessionMax: maxSess})
-	return "https://" + host + "/_zp/callback", tok, nil
+	return "https://" + host + "/_midway/callback", tok, nil
 }

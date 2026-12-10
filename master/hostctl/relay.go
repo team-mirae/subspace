@@ -42,7 +42,7 @@ func init() {
 		run:   cmdRelayRotateTicketKey,
 	}
 	commands["config show"] = command{usage: "   deployment variables", run: cmdConfigShow}
-	commands["config set"] = command{usage: "relay_domain <domain>   (the only variable that can change after init)", run: cmdConfigSet}
+	commands["config set"] = command{usage: "relay_domain|gate_domain <domain>   (the only variables that can change after init; restart master after gate_domain)", run: cmdConfigSet}
 }
 
 // endpointList collects repeated --endpoint flags.
@@ -323,17 +323,29 @@ func cmdConfigShow(e *env, _ *flag.FlagSet, _ []string) error {
 }
 
 func cmdConfigSet(e *env, _ *flag.FlagSet, a []string) error {
-	if err := need(a, 2, "config set relay_domain <domain>"); err != nil {
+	if err := need(a, 2, "config set relay_domain|gate_domain <domain>"); err != nil {
 		return err
 	}
-	if a[0] != "relay_domain" {
-		return fmt.Errorf("%q can't be changed after init; only relay_domain can", a[0])
+	if a[0] != "relay_domain" && a[0] != "gate_domain" {
+		return fmt.Errorf("%q can't be changed after init; only relay_domain and gate_domain can", a[0])
 	}
 	val := strings.ToLower(strings.TrimSuffix(a[1], "."))
 	return e.update("config.set", func(tx *store.Tx) error {
 		c, ok := store.Get(tx, db.Config, db.ConfigID)
 		if !ok {
 			return errors.New("the coordinator is not initialized")
+		}
+		if a[0] == "gate_domain" {
+			// Every route moves to <label>.<new domain>: the gates get
+			// certificates for the new names, browsers sign in again.
+			// The running master keeps serving the old domain until it
+			// restarts (it reads the deployment once, at start).
+			c.GateDomain = val
+			if err := c.Deployment.Check(); err != nil {
+				return err
+			}
+			e.printf("gate_domain = %s (restart master to publish routes under it; point *.%s at the gates first)\n", val, val)
+			return store.Put(tx, db.Config, c)
 		}
 		c.RelayDomain = val
 		if err := c.Deployment.Check(); err != nil {

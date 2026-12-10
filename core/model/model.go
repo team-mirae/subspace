@@ -286,7 +286,7 @@ type Tranche struct {
 	Level    int    `json:"level"`
 	Exposed  bool   `json:"exposed"`
 	Routable bool   `json:"routable"`
-	// Gate marks a zeropoint tranche (spec §3e): exposed, never routable,
+	// Gate marks a midway tranche (spec §3e): exposed, never routable,
 	// relays nothing, and its nodes don't talk to each other.
 	Gate bool `json:"gate,omitempty"`
 	// Relay marks the built-in relay tranche (spec §3f, docs/relay.md):
@@ -635,7 +635,7 @@ const (
 	RouteDisabled = "disabled"
 )
 
-// Route publishes one mesh service through zeropoint (spec §3e).
+// Route publishes one mesh service through midway (spec §3e).
 type Route struct {
 	ID             string   `json:"id"`
 	Host           string   `json:"host"`                      // label under gate_domain
@@ -656,10 +656,10 @@ type Route struct {
 	DenyAnonymizer bool     `json:"deny_anonymizers,omitempty"`
 	// CrossOrigin lets other sites' pages send state-changing requests and
 	// WebSocket upgrades to a user or mesh route (v0.5.8). Off by default:
-	// zeropoint refuses them unless the browser marks them same-origin
+	// midway refuses them unless the browser marks them same-origin
 	// (finding #39), which a real cross-origin API has to opt out of.
 	CrossOrigin bool `json:"cross_origin,omitempty"`
-	// Compress makes zeropoint gzip compressible responses the upstream
+	// Compress makes midway gzip compressible responses the upstream
 	// sent uncompressed (v0.5.8). Only for public routes: compressing
 	// pages that mix secrets with reflected input leaks them (BREACH).
 	Compress  bool      `json:"compress,omitempty"`
@@ -678,7 +678,7 @@ func (r *Route) Validate() error {
 		return fmt.Errorf("route %w", err)
 	}
 	if (r.GateNodeID == "") == (r.GateTrancheID == "") {
-		return errors.New("a route needs exactly one gate: a zeropoint node or the gate tranche")
+		return errors.New("a route needs exactly one gate: a midway node or the gate tranche")
 	}
 	if r.TargetNodeID == "" || r.TargetPort == 0 || r.CreatedBy == "" {
 		return errors.New("a route needs a target node, a target port and a creator")
@@ -733,8 +733,8 @@ func (r *Route) Validate() error {
 // RouteMethods are the HTTP methods a route may allow.
 var RouteMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 
-// CheckRules checks the rules zeropoint parses for itself: rate, jail and
-// methods. A value zeropoint couldn't read used to fall back to the default
+// CheckRules checks the rules midway parses for itself: rate, jail and
+// methods. A value midway couldn't read used to fall back to the default
 // or switch the rule off (`5/min` became 20/s, `NaN/s` never limited), so a
 // typo weakened a route instead of failing (finding #74). The coordinator
 // refuses such a route, and leaves one that is already stored out of the
@@ -747,7 +747,7 @@ func (r *Route) CheckRules() error {
 		return err
 	}
 	for _, m := range r.Methods {
-		// In any case: zeropoint compares methods that way, and routes
+		// In any case: midway compares methods that way, and routes
 		// stored with "get" keep working.
 		if !slices.ContainsFunc(RouteMethods, func(known string) bool { return strings.EqualFold(known, m) }) {
 			return fmt.Errorf("method %q: want one of %s", m, strings.Join(RouteMethods, ", "))
@@ -766,7 +766,7 @@ func decimal(s string) (float64, bool) {
 	return v, err == nil && !math.IsInf(v, 0) && !math.IsNaN(v)
 }
 
-// CheckRate checks a route's rate: "" (zeropoint's default), or N/s, N/m or
+// CheckRate checks a route's rate: "" (midway's default), or N/s, N/m or
 // N/h with N a positive decimal number of requests per client.
 func CheckRate(s string) error {
 	if s == "" {
@@ -780,7 +780,7 @@ func CheckRate(s string) error {
 	return nil
 }
 
-// CheckJail checks a route's jail: "" (zeropoint's default), or N/D: N
+// CheckJail checks a route's jail: "" (midway's default), or N/D: N
 // strikes within the duration D jail a client for D. N is a positive whole
 // number and D a positive duration in h, m and s.
 func CheckJail(s string) error {

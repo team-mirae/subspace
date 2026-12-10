@@ -15,7 +15,7 @@ import (
 
 // Reserved labels can't be used as node, tranche, route or service names
 // (spec §0).
-var reserved = []string{"www", "api", "relay", "_acme-challenge", "_zp", "master", "subspace", "zeropoint", "localhost"}
+var reserved = []string{"www", "api", "relay", "_acme-challenge", "_midway", "master", "subspace", "midway", "localhost"}
 
 // IsReserved reports whether label is reserved.
 func IsReserved(label string) bool { return slices.Contains(reserved, strings.ToLower(label)) }

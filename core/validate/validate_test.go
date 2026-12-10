@@ -14,7 +14,7 @@ func TestLabel(t *testing.T) {
 			t.Errorf("%q rejected: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"", "-a", "a-", "A", "a_b", "a.b", "www", "relay", "_zp", strings.Repeat("a", 64), "é"} {
+	for _, bad := range []string{"", "-a", "a-", "A", "a_b", "a.b", "www", "relay", "_midway", strings.Repeat("a", 64), "é"} {
 		if Label(bad) == nil {
 			t.Errorf("%q accepted", bad)
 		}
@@ -40,7 +40,7 @@ func current() Deployment {
 		RPID:        "hyperspace.teammirae.dev",
 		MeshDomain:  "subspace.teammirae.dev",
 		MeshCIDR:    []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12"), netip.MustParsePrefix("fd7a:5ab5:7ace::/48")},
-		GateDomain:  "zeropoint.teammirae.dev",
+		GateDomain:  "midway.teammirae.dev",
 	}
 }
 
@@ -54,7 +54,7 @@ func TestDeploymentSpecValues(t *testing.T) {
 func TestDeploymentRules(t *testing.T) {
 	cases := map[string]func(*Deployment){
 		"control host inside mesh":     func(d *Deployment) { d.ControlHost, d.RPID = "x.subspace.teammirae.dev", "x.subspace.teammirae.dev" },
-		"control host inside gate":     func(d *Deployment) { d.ControlHost, d.RPID = "x.zeropoint.teammirae.dev", "x.zeropoint.teammirae.dev" },
+		"control host inside gate":     func(d *Deployment) { d.ControlHost, d.RPID = "x.midway.teammirae.dev", "x.midway.teammirae.dev" },
 		"rp id covers the gate zone":   func(d *Deployment) { d.RPID = "teammirae.dev" },
 		"control host outside rp id":   func(d *Deployment) { d.RPID = "other.teammirae.dev" },
 		"gate inside mesh":             func(d *Deployment) { d.GateDomain = "gate.subspace.teammirae.dev" },
@@ -83,13 +83,13 @@ func TestWithin(t *testing.T) {
 
 func TestRelayDomainAndHosts(t *testing.T) {
 	base := Deployment{ControlHost: "hyperspace.teammirae.dev", RPID: "hyperspace.teammirae.dev", MeshDomain: "subspace.teammirae.dev",
-		GateDomain: "zeropoint.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
+		GateDomain: "midway.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
 	ok := base
 	ok.RelayDomain = "relay.teammirae.dev"
 	if err := ok.Check(); err != nil {
 		t.Fatalf("relay.teammirae.dev: %v", err)
 	}
-	for _, bad := range []string{"relay.subspace.teammirae.dev", "teammirae.dev", "zeropoint.teammirae.dev", "x.zeropoint.teammirae.dev"} {
+	for _, bad := range []string{"relay.subspace.teammirae.dev", "teammirae.dev", "midway.teammirae.dev", "x.midway.teammirae.dev"} {
 		d := base
 		d.RelayDomain = bad
 		if d.Check() == nil {

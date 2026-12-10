@@ -31,7 +31,7 @@ import (
 func fakeDaemon(t *testing.T, handle func(line []byte, c net.Conn)) string {
 	t.Helper()
 	// A short path: unix socket names are limited to about 100 bytes.
-	dir, err := os.MkdirTemp("", "zp")
+	dir, err := os.MkdirTemp("", "mw")
 	if err != nil {
 		t.Fatal(err)
 	}

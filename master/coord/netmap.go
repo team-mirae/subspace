@@ -525,7 +525,7 @@ func withSSHPort(g policy.PortSet, port uint16) policy.PortSet {
 // certificates of a node that isn't active (its node and service
 // certificates), certificates retired before expiry (issued for an
 // owner or tranche a node no longer has), and the certificates of deleted
-// nodes. Nodes, zeropoint and relays all get this list (network map, gate
+// nodes. Nodes, midway and relays all get this list (network map, gate
 // config, relay sync). ends is when the first of them expires and leaves
 // the list (zero: none will).
 func revokedSerials(snap *policy.Snapshot, now time.Time) (serials []string, ends time.Time) {

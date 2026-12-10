@@ -5,7 +5,7 @@
 #   1. go.mod has no require / replace lines (zero dependencies)
 #   2. every non-stdlib import is inside this module
 #   3. dependency direction: core imports no component, and the components
-#      (client, master, relay, midway, and server, zeropoint until they are
+#      (client, master, relay, midway, and server until it is
 #      removed) never import each other
 #   4. only core/crypto names public-key algorithms in the new components
 #      (master, midway, core/crypto/suite callers): they use core/crypto/suite
@@ -38,7 +38,7 @@ check_layer() { # $1 = folder, $2.. = forbidden folders
 $hit"
 	done
 }
-COMPONENTS="client master relay midway server zeropoint"
+COMPONENTS="client master relay midway server"
 check_layer core $COMPONENTS
 for c in $COMPONENTS; do
 	check_layer "$c" $(echo "$COMPONENTS" | tr ' ' '\n' | grep -vx "$c")

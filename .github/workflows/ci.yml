@@ -50,7 +50,7 @@ jobs:
       - name: Build ${{ matrix.target }}
         run: |
           export GOOS="${TARGET%/*}" GOARCH="${TARGET#*/}"
-          for cmd in client/cmd/subspace server/cmd/hyperspace zeropoint/cmd/zeropoint; do
+          for cmd in client/cmd/subspace server/cmd/hyperspace midway/cmd/midway; do
             go build -trimpath -ldflags "-s -w -X github.com/team-mirae/subspace/core.Version=${GITHUB_SHA::12}" \
               -o "bin/${GOOS}_${GOARCH}/$(basename "$cmd")" "./$cmd"
           done

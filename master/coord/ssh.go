@@ -229,7 +229,7 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return errors.New("node not found")
 		}
-		// A gate node (zeropoint) is an HTTP client on its routed ports and
+		// A gate node (midway) is an HTTP client on its routed ports and
 		// nothing more (spec §3e): no user certificate from any tranche's
 		// CA, whatever its routes or its owner's rules. SSHAccess refuses
 		// it too; this keeps the refusal ahead of every other check.

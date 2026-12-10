@@ -108,7 +108,7 @@ async function approve(begin) {
 // site's pages as an absolute path. Control bytes, DEL and backslashes are
 // refused outright, since URL parsing drops or rewrites them ("/\t/x" is
 // "//x").
-const nextPaths = ["/home", "/device", "/ssh-approve", "/zp/authorize"];
+const nextPaths = ["/home", "/device", "/ssh-approve", "/midway/authorize"];
 function safeNext(next) {
   if (!next || !next.startsWith("/") || next.startsWith("//") || /[\u0000-\u001f\u007f\\]/.test(next)) return "/home";
   const u = new URL(next, window.location.origin);

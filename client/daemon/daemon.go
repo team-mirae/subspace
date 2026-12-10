@@ -58,8 +58,8 @@ type Config struct {
 	// hole-punch; see useUserspace).
 	ForceKernel bool
 	Log         *slog.Logger
-	// GateSocket answers only "gate" (zeropoint's route fetch), so that
-	// zeropoint's user needn't be in the CLI socket's group. It is owned by
+	// GateSocket answers only "gate" (midway's route fetch), so that
+	// midway's user needn't be in the CLI socket's group. It is owned by
 	// GateGroup (mode 0660) if that group exists, else root only. Empty
 	// disables it.
 	GateSocket string
@@ -117,7 +117,7 @@ type Daemon struct {
 	callMu  sync.Mutex
 	callers [callerKinds]int
 
-	// gate is what zeropoint was last given, and the long-poll for what
+	// gate is what midway was last given, and the long-poll for what
 	// comes after it (GateConfig).
 	gate gateState
 

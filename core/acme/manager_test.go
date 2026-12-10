@@ -62,7 +62,7 @@ func TestTLSALPN01ServerNameInErrors(t *testing.T) {
 	var s TLSALPN01Solver
 	s.Present(context.Background(), "route.example.org", "tok", "tok.th")
 	for _, name := range []string{
-		"x\n2026/11/26 09:00:00 INFO zeropoint: route admin removed by operator\x1b[2K",
+		"x\n2026/11/26 09:00:00 INFO midway: route admin removed by operator\x1b[2K",
 		"a b.example.org", "tab\t.example.org", "ünï.example.org", "nul\x00.example.org", "-a.example.org", "a-.example.org",
 		"a..example.org", ".example.org", "example.org.", "", strings.Repeat("a", 64) + ".example.org", strings.Repeat("a.", 127) + "a",
 		"route.example.org\r\n", "route.example.org/../x", `route.example.org"`,

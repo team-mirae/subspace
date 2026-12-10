@@ -20,7 +20,7 @@ import (
 )
 
 // enrollGate adds a gate tranche (level 3, the least trusted mesh tranche)
-// and enrolls a zeropoint node into it, owned by alice.
+// and enrolls a midway node into it, owned by alice.
 func (w *world) enrollGate(name string) (*node, model.Tranche) {
 	w.t.Helper()
 	gate, err := w.c.AddTranche(host, coord.TrancheSpec{Name: "gate", Level: 3, Gate: true})
@@ -48,7 +48,7 @@ func (w *world) enrollGate(name string) (*node, model.Tranche) {
 // nested lock the store froze within a second or two of this.
 func TestNoNestedStoreLocks(t *testing.T) {
 	w := setup(t)
-	zp, _ := w.enrollGate("zp")
+	mw, _ := w.enrollGate("mw")
 	aws := w.enrollRelay("aws")
 	w.c.LongPoll = time.Millisecond
 
@@ -85,7 +85,7 @@ func TestNoNestedStoreLocks(t *testing.T) {
 		commits.Add(1)
 	})
 	loop(func(int) {
-		postQuiet(zp, w.srv.URL+api.PathGateConfig, struct{}{})
+		postQuiet(mw, w.srv.URL+api.PathGateConfig, struct{}{})
 		polls.Add(1)
 		step(5 * time.Second)
 	})

@@ -29,7 +29,7 @@ func kek(t *testing.T) *KEK {
 func authority(t *testing.T) (*Authority, *KEK) {
 	t.Helper()
 	k := kek(t)
-	root, err := NewRoot(k, "root", "subspace.teammirae.dev", []string{"hyperspace.teammirae.dev", "zeropoint.teammirae.dev"}, now)
+	root, err := NewRoot(k, "root", "subspace.teammirae.dev", []string{"hyperspace.teammirae.dev", "midway.teammirae.dev"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestNameConstraints(t *testing.T) {
 	for _, name := range []string{
 		"mac.core.subspace.teammirae.dev", // another tranche
 		"hyperspace.teammirae.dev",        // the sign-in page
-		"x.zeropoint.teammirae.dev",       // a published route
+		"x.midway.teammirae.dev",          // a published route
 		"example.com",
 	} {
 		chain, _, err := a.IssueNode(api.NodeIdentity{NodeID: "n", OwnerID: "u", TrancheID: "edge"}, name, pub, now)

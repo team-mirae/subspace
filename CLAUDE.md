@@ -27,7 +27,7 @@ Before committing, check `git status` and the diff for anything above. Never use
 ## Repository rules
 
 - Go standard library only (`go.mod` has no `require` lines), `CGO_ENABLED=0`.
-- `core/` is shared; `client/`, `server/`, `zeropoint/` and `relay/` import only `core/`, never each other.
+- `core/` is shared; `client/`, `server/`, `midway/` and `relay/` import only `core/`, never each other.
 - Every `.go` file starts with `// SPDX-License-Identifier: BSD-2-Clause`.
 - `./scripts/check.sh` enforces these; `scripts/test.sh quick` before every commit.
 

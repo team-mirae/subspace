@@ -109,7 +109,7 @@ func withoutOwnCookies(line string) string {
 // header or at the start of a Set-Cookie) is in midway's namespace: its
 // name starts with cookiePrefix in any case, or it has no name and its
 // value starts so. A nameless cookie is sent back as its bare value, so
-// "=__Host-zp_session=x" comes back as a cookie named __Host-zp_session
+// "=__Host-mw_session=x" comes back as a cookie named __Host-mw_session
 // without the browser ever applying the __Host- rules to it.
 func ownCookie(pair string) bool {
 	name, value, named := strings.Cut(pair, "=")

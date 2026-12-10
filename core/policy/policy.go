@@ -271,7 +271,7 @@ func (s *Snapshot) ceiling(src, dst *model.Node) (verdict int, st, dt model.Tran
 		return ceilGateSame, st, dt
 	case st.Gate:
 		// Whatever the levels: a second gate tranche, or any tranche given
-		// a higher level number than gate, is not downhill from a zeropoint
+		// a higher level number than gate, is not downhill from a midway
 		// host (finding #55).
 		return ceilGateOut, st, dt
 	case st.ID == dt.ID:
@@ -319,7 +319,7 @@ func (s *Snapshot) exceptions(src, dst *model.Node) (pinhole, route PortSet) {
 		}
 	}
 	for _, r := range s.Routes {
-		// A route is a grant to a zeropoint host: it counts only while its
+		// A route is a grant to a midway host: it counts only while its
 		// gate node is in a gate tranche.
 		if !fromGate || r.TargetNodeID != dst.ID || r.Status != model.RouteActive || !s.Now.Before(r.ReviewAt) {
 			continue
@@ -411,7 +411,7 @@ func (s *Snapshot) Check(src, dst *model.Node, proto string, port uint16) Decisi
 }
 
 // check is Check; with withRoutes false, gate routes don't count. SSH uses
-// that: a route lets zeropoint proxy HTTP to its target and nothing more.
+// that: a route lets midway proxy HTTP to its target and nothing more.
 func (s *Snapshot) check(src, dst *model.Node, proto string, port uint16, withRoutes bool) Decision {
 	if src.ID == dst.ID {
 		return Decision{Step: "inactive", Reason: "source and destination are the same node"}
@@ -486,7 +486,7 @@ func (s *Snapshot) SSHPrincipals(src, dst *model.Node) ([]string, bool, error) {
 // SSHAccess is SSHPrincipals with the forwarding grants.
 //
 // A node in a gate tranche gets nothing, and routes don't count: a
-// compromised zeropoint is an HTTP client on its routed ports and no more
+// compromised midway is an HTTP client on its routed ports and no more
 // (spec §3e), never the holder of a user certificate from another
 // tranche's CA, even where a route reaches tcp/22.
 func (s *Snapshot) SSHAccess(src, dst *model.Node) (SSHGrant, error) {

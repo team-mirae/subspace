@@ -15,7 +15,7 @@ import (
 )
 
 // meshWorld is relayWorld plus tranches cloud (routable), edge and gate,
-// user alice, and nodes web (cloud) and zp (gate), both alice's.
+// user alice, and nodes web (cloud) and mw (gate), both alice's.
 func meshWorld(t *testing.T) *coord.Coordinator {
 	t.Helper()
 	c, _ := relayWorld(t)
@@ -33,7 +33,7 @@ func meshWorld(t *testing.T) *coord.Coordinator {
 		if err := store.Insert(tx, db.Users, alice); err != nil {
 			return err
 		}
-		for name, t := range map[string]model.Tranche{"web": tr["cloud"], "zp": tr["gate"]} {
+		for name, t := range map[string]model.Tranche{"web": tr["cloud"], "mw": tr["gate"]} {
 			ip, err := coord.AllocIP4(tx, t)
 			if err != nil {
 				return err
@@ -65,7 +65,7 @@ func routeRow(t *testing.T, c *coord.Coordinator, label string) model.Route {
 // `node restrict` sets it, by name, and it only ever narrows.
 func TestNodeRestrict(t *testing.T) {
 	c := meshWorld(t)
-	if out := mustRun(t, c, "policy test", "web", "zp", "tcp/22"); !strings.Contains(out, "ALLOW") {
+	if out := mustRun(t, c, "policy test", "web", "mw", "tcp/22"); !strings.Contains(out, "ALLOW") {
 		t.Fatalf("before any restriction:\n%s", out)
 	}
 	out := mustRun(t, c, "node restrict", "web", "tranche:edge, self,tranche:edge")
@@ -77,12 +77,12 @@ func TestNodeRestrict(t *testing.T) {
 	if strings.Contains(web.RestrictScope, "edge") || !strings.HasPrefix(web.RestrictScope, "tranche:") || !strings.HasSuffix(web.RestrictScope, ",self") {
 		t.Fatalf("restrict_scope as stored (by id): %q", web.RestrictScope)
 	}
-	if out := mustRun(t, c, "policy test", "web", "zp", "tcp/22"); !strings.Contains(out, "ALLOW") {
+	if out := mustRun(t, c, "policy test", "web", "mw", "tcp/22"); !strings.Contains(out, "ALLOW") {
 		t.Fatalf("self is in the scope:\n%s", out)
 	}
 	mustRun(t, c, "node restrict", "web", "tranche:edge")
-	if out := mustRun(t, c, "policy test", "web", "zp", "tcp/22"); !strings.Contains(out, "DENY") || !strings.Contains(out, "restriction") {
-		t.Fatalf("zp is outside the scope:\n%s", out)
+	if out := mustRun(t, c, "policy test", "web", "mw", "tcp/22"); !strings.Contains(out, "DENY") || !strings.Contains(out, "restriction") {
+		t.Fatalf("mw is outside the scope:\n%s", out)
 	}
 	if out := mustRun(t, c, "node restrict", "web"); !strings.Contains(out, "only to: tranche:edge") {
 		t.Fatalf("showing the restriction:\n%s", out)
@@ -91,7 +91,7 @@ func TestNodeRestrict(t *testing.T) {
 	mustRefuse(t, c, "restricts nothing", "node restrict", "web", "*")
 	mustRefuse(t, c, "no node", "node restrict", "nosuch", "self")
 	mustRun(t, c, "node restrict", "web", "none")
-	if out := mustRun(t, c, "policy test", "web", "zp", "tcp/22"); !strings.Contains(out, "ALLOW") {
+	if out := mustRun(t, c, "policy test", "web", "mw", "tcp/22"); !strings.Contains(out, "ALLOW") {
 		t.Fatalf("after removing the restriction:\n%s", out)
 	}
 	// The store takes only targets, by reference.
@@ -104,7 +104,7 @@ func TestNodeRestrict(t *testing.T) {
 	}
 }
 
-// A route carries HTTP for zeropoint and is never a way to a target's SSH
+// A route carries HTTP for midway and is never a way to a target's SSH
 // (round-6 #184): port 22 is refused, other ports still work.
 func TestRouteRefusesSSHPort(t *testing.T) {
 	c := meshWorld(t)
@@ -115,7 +115,7 @@ func TestRouteRefusesSSHPort(t *testing.T) {
 	mustRun(t, c, "route add", "app", "-to", "web:2222", "-access", "public", "-paths", "/")
 }
 
-// Finding #74: route rules zeropoint can't read are refused when the route
+// Finding #74: route rules midway can't read are refused when the route
 // is written, not weakened when it is served; the cross-origin and compress
 // switches; route edit.
 func TestRouteRules(t *testing.T) {

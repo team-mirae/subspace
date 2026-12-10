@@ -63,7 +63,7 @@ func newHarness(t *testing.T) *harness {
 	}
 	t.Cleanup(func() { s.Close() })
 	d := validate.Deployment{ControlHost: "hyperspace.teammirae.dev", RPID: "hyperspace.teammirae.dev", MeshDomain: "subspace.teammirae.dev",
-		GateDomain: "zeropoint.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
+		GateDomain: "midway.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
 	if _, err := db.Init(s, store.Actor{Host: "test"}, d, "admin"); err != nil {
 		t.Fatal(err)
 	}

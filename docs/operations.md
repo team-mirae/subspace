@@ -146,7 +146,7 @@ sudo hyperspace relay rotate-ticket-key                  # yearly, or --overlap 
 On a relay host: `relay status --state /var/lib/relay`; cap and other settings in
 `/etc/relay/relay.env`, then `systemctl restart relay`.
 
-### Routes (zeropoint)
+### Routes (midway)
 
 ```sh
 sudo hyperspace route list
@@ -246,7 +246,7 @@ they come from `deploy/aws/instance-guard.yaml` instead, as described there).
 | What | Lifetime | Renewal |
 |---|---|---|
 | `CONTROL_HOST` TLS certificate (Let's Encrypt) | 90 days | automatic (ACME TLS-ALPN-01 on :443). Keep :443 reachable from the internet. |
-| zeropoint route certificates | 90 days | automatic while the route exists |
+| midway route certificates | 90 days | automatic while the route exists |
 | Tranche intermediates | per tranche | automatic (`hyperspace ca status`; `ca rotate` forces what is due) |
 | Node certificates / keys | per tranche (90 days in exposed tranches) | automatic renewal while the node is online; a node offline past its key lifetime has to be re-authorized (`node reauthorize`) or re-enrolled |
 | Mesh service certificates (`subspace cert issue`) | short-lived | re-issue on the node |

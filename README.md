@@ -6,12 +6,12 @@ A clean-room mesh VPN: WireGuard with a post-quantum PSK layer, a built-in inter
 |---|---|---|
 | `subspace` | `client/cmd/subspace` | Client daemon + CLI on every node |
 | `hyperspace` | `server/cmd/hyperspace` | Coordinator CLI + control server |
-| `zeropoint` | `zeropoint/cmd/zeropoint` | Inbound gate for published routes |
+| `midway` | `midway/cmd/midway` | Inbound gate for published routes |
 | `relay` | `relay/cmd/relay` | Fallback relay for nodes that can't reach each other directly |
 
 Status: v0.5.12, running in production. Implemented: crypto and WireGuard engine (kernel and
 userspace), PQ PSK, store and PKI, hardware-key sign-in, tranches and policy, NAT traversal and
-relays, mesh DNS, `subspace ssh`, signed self-update, and the zeropoint gate. Open: PQ
+relays, mesh DNS, `subspace ssh`, signed self-update, and the midway gate. Open: PQ
 hardware-key credentials before the 2027-06-30 classical-auth sunset (spec §3b, milestone 13).
 
 ## Documentation
@@ -29,7 +29,7 @@ hardware-key credentials before the 2027-06-30 classical-auth sunset (spec §3b,
 ## Rules
 
 - Go standard library only: `go.mod` has no `require` lines, no `golang.org/x/*`, no cgo (`CGO_ENABLED=0`).
-- `core/` is shared; `client/`, `server/` and `zeropoint/` import only `core/`, never each other.
+- `core/` is shared; `client/`, `server/` and `midway/` import only `core/`, never each other.
 - Every `.go` file starts with `// SPDX-License-Identifier: BSD-2-Clause`.
 
 `./scripts/check.sh` enforces all three.
@@ -51,7 +51,7 @@ scripts/test.sh all      # full + remote
 ```sh
 ./scripts/check.sh
 go test ./...
-CGO_ENABLED=0 go build -o bin/ ./client/cmd/subspace ./server/cmd/hyperspace ./zeropoint/cmd/zeropoint ./relay/cmd/relay
+CGO_ENABLED=0 go build -o bin/ ./client/cmd/subspace ./server/cmd/hyperspace ./midway/cmd/midway ./relay/cmd/relay
 scripts/release.sh vX.Y.Z    # reproducible release builds for every platform into dist/
 ```
 

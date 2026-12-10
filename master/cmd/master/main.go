@@ -111,7 +111,7 @@ func cmdInit(args []string) error {
 	rpID := fs.String("rp-id", "", "WebAuthn RP ID (default: control host)")
 	meshDomain := fs.String("mesh-domain", "subspace.teammirae.dev", "internal DNS suffix")
 	meshCIDR := fs.String("mesh-cidr", "", "mesh address space: one IPv4 prefix (and optionally one IPv6 ULA prefix), comma-separated (required)")
-	gateDomain := fs.String("gate-domain", "zeropoint.teammirae.dev", "public zone for zeropoint routes")
+	gateDomain := fs.String("gate-domain", "midway.teammirae.dev", "public zone for midway routes")
 	admin := fs.String("admin", "", "username of the first admin (required)")
 	linkTTL := fs.Duration("link-ttl", 24*time.Hour, "lifetime of the admin's registration link")
 	chownTo := fs.String("chown", "", "when run as root: give the store and KEK to this service user (e.g. master)")

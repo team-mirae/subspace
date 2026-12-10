@@ -18,7 +18,7 @@ import (
 // `node reauthorize` moves it, and status and node list say when it is
 // near, relays included.
 func TestNodeReauthorize(t *testing.T) {
-	c := meshWorld(t) // web (cloud, 180 days), zp (gate, 180 in this fixture), aws (relay, 90 days)
+	c := meshWorld(t) // web (cloud, 180 days), mw (gate, 180 in this fixture), aws (relay, 90 days)
 	row := func(name string) model.Node {
 		t.Helper()
 		var n model.Node

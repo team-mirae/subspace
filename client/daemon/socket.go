@@ -79,7 +79,7 @@ type Response struct {
 // comes without them (withoutCode).
 //
 // The gate socket answers gate and nothing else, for whoever can open it
-// (zeropoint's user, through the socket's group).
+// (midway's user, through the socket's group).
 
 // errNeedsRoot is returned to unprivileged callers of root-only commands.
 var errNeedsRoot = errors.New("this command needs root (run it with sudo)")
@@ -173,7 +173,7 @@ const (
 
 // A kind of caller, each with a number of connections served at a time of
 // its own: root's commands don't wait behind the group's, and neither waits
-// behind zeropoint's on the gate socket, which holds a call for a minute
+// behind midway's on the gate socket, which holds a call for a minute
 // when it waits for a change.
 const (
 	callerRoot = iota

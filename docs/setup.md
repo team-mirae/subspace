@@ -16,7 +16,7 @@ email confirmations.
 | Coordinator (control server, PKI, sign-in page) | `hyperspace` | one dedicated AWS Graviton instance (`deploy/aws/hyperspace.yaml`) | yes |
 | Relay (fallback path for nodes that can't reach each other directly) | `relay` | its own small instance (`deploy/aws/relay.yaml`) or any Linux host with a public IP (`deploy/relay-container/`) | strongly recommended: without one, two nodes both behind symmetric NAT can't talk |
 | Nodes | `subspace` | every laptop, server and container in the mesh | at least two |
-| Inbound gate (publish mesh services to the internet) | `zeropoint` | a dedicated Linux host in the `gate` tranche | optional, later |
+| Inbound gate (publish mesh services to the internet) | `midway` | a dedicated Linux host in the `gate` tranche | optional, later |
 
 ## Step 0. Decide the deployment variables
 
@@ -27,7 +27,7 @@ spec §0). Write them down first.
 |---|---|---|
 | `CONTROL_HOST` | `hyperspace.example.com` | Public DNS name of the sign-in page and API. Also the WebAuthn RP ID: changing it later invalidates every registered security key. |
 | `MESH_DOMAIN` | `subspace.example.com` | Internal DNS suffix (`<node>.<tranche>.<MESH_DOMAIN>`). Use a name you own; it is never published. |
-| `GATE_DOMAIN` | `zeropoint.example.com` | Public zone for zeropoint routes. Set it even if you don't run a gate yet. Best a registrable domain of its own (e.g. `example.net` with `CONTROL_HOST` under `example.com`), not one shared with `CONTROL_HOST`'s: routes share cookies with every name in that domain (spec §3e). |
+| `GATE_DOMAIN` | `midway.example.com` | Public zone for midway routes. Set it even if you don't run a gate yet. Best a registrable domain of its own (e.g. `example.net` with `CONTROL_HOST` under `example.com`), not one shared with `CONTROL_HOST`'s: routes share cookies with every name in that domain (spec §3e). |
 | `MESH_CIDR` | `10.96.0.0/12` | IPv4 space for mesh addresses. Must not overlap `100.64.0.0/10` (Tailscale/CGNAT), any LAN or VPC any node sits in. |
 | `RELAY_DOMAIN` | `relay.example.com` | Public names of relays (`<name>.<RELAY_DOMAIN>`). Must not overlap the three above. |
 | `ADMIN` | `alice` | Username of the first admin. |
@@ -44,7 +44,7 @@ Also plan your **tranches** (trust zones, spec §3c) now. The common layout:
 | `cloud` | 1 | `-routable` | servers you control |
 | `edge` | 2 | `-exposed -routable` | internet-facing servers, containers |
 | `control` | 1 | `-exposed` | the coordinator host itself (step 6) |
-| `gate` | 3 | `-gate` | zeropoint hosts (optional) |
+| `gate` | 3 | `-gate` | midway hosts (optional) |
 | `relay` | — | built in | created by `init`; relays only |
 
 Lower level = more trusted. Connections flow downhill only: a node may open connections to
@@ -90,7 +90,7 @@ upgraded by hand.
 ```sh
 ./scripts/check.sh                 # stdlib-only, layering, SPDX, gofmt
 scripts/test.sh full               # unit, race, fuzz, kernel WireGuard in Docker, browser e2e
-scripts/release.sh vX.Y.Z          # dist/linux_{amd64,arm64}/{hyperspace,relay,zeropoint}, dist/*/subspace, SHA256SUMS
+scripts/release.sh vX.Y.Z          # dist/linux_{amd64,arm64}/{hyperspace,relay,midway}, dist/*/subspace, SHA256SUMS
 ```
 
 Keep `dist/SHA256SUMS`: you check every binary against it after copying it to a host.
@@ -312,7 +312,7 @@ Run through these before calling the network live:
 - [ ] Do a disaster-recovery drill once (see [`operations.md`](operations.md#disaster-recovery)),
       ideally before you depend on the mesh.
 
-## Step 9 (optional). zeropoint gate
+## Step 9 (optional). midway gate
 
 To publish a mesh service on `https://<route>.GATE_DOMAIN`:
 
@@ -320,12 +320,12 @@ To publish a mesh service on `https://<route>.GATE_DOMAIN`:
 2. `sudo hyperspace tranche add gate -level 3 -gate`, a service user owning the gate node
    (e.g. `svc-gate`), and a wildcard DNS record `*.GATE_DOMAIN` → the host.
 3. Enroll the host's `subspace` daemon into `gate`, transfer the node to the service user.
-4. Run `zeropoint serve` as an unprivileged user in the `zeropoint` group (it reads routes
+4. Run `midway serve` as an unprivileged user in the `midway` group (it reads routes
    from the daemon's gate socket and obtains one ACME certificate per route through
    TLS-ALPN-01 on :443; `--tls-cert/--tls-key` for a static wildcard instead).
 5. Add routes on the coordinator, e.g.
    `sudo hyperspace route add calendar -to web1:8080 -access user -users alice -paths /` and
-   check with `zeropoint routes`.
+   check with `midway routes`.
 
 Routes may only target `routable` tranches, expire at their review date (≤ 180 days), and are
 renewed with `hyperspace route renew`. Spec §3e has the full model.

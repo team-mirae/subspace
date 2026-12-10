@@ -463,7 +463,7 @@ func (l *Listener) pendingBefore(a, b *limitedConn, now time.Time) bool {
 // pendingYieldsLocked reports whether pending connection v, the victim
 // pendingBefore chose, gives way to newcomer c. At the widest prefix where
 // the two differ, c's must hold fewer pending connections than v's even
-// with c counted (as zeropoint's gate does for sites), so two networks
+// with c counted (as midway's gate does for sites), so two networks
 // can't take turns closing each other's. Ranking alone fell back to
 // oldest-first once every connection sat alone in its own /24 or /48, and
 // whoever opened enough of them closed every handshake (round-7 #187): a

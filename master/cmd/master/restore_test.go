@@ -30,7 +30,7 @@ func backupAt(t *testing.T, at time.Time, users ...string) ([]byte, store.Backup
 	}
 	defer s.Close()
 	d := validate.Deployment{ControlHost: "hyperspace.teammirae.dev", RPID: "hyperspace.teammirae.dev", MeshDomain: "subspace.teammirae.dev",
-		GateDomain: "zeropoint.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
+		GateDomain: "midway.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
 	if _, err := db.Init(s, testHost, d, "admin"); err != nil {
 		t.Fatal(err)
 	}

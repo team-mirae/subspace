@@ -145,7 +145,7 @@ func TestGateConfigPoll(t *testing.T) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		json.NewEncoder(w).Encode(api.GateConfig{Version: 7, GateDomain: "zeropoint.test"})
+		json.NewEncoder(w).Encode(api.GateConfig{Version: 7, GateDomain: "midway.test"})
 	}))
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{p.meshCert}}
 	srv.StartTLS()
@@ -165,7 +165,7 @@ func TestGateConfigPoll(t *testing.T) {
 	}
 	// The lease held goes with the version: the coordinator can't know
 	// which of its answers arrived.
-	if _, err = c.GateConfigPoll(ctx, &api.GateConfig{Version: 7, LeaseExpires: lease, GateDomain: "zeropoint.test"}); !errors.Is(err, ErrNoChange) {
+	if _, err = c.GateConfigPoll(ctx, &api.GateConfig{Version: 7, LeaseExpires: lease, GateDomain: "midway.test"}); !errors.Is(err, ErrNoChange) {
 		t.Fatalf("poll holding the current version: %v, want ErrNoChange", err)
 	}
 	want := []string{api.PathGateConfig + " {}", api.PathGateConfig + ` {"known_version":3,"lease_expires":"2026-11-26T12:00:00Z"}`,

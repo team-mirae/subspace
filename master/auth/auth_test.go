@@ -48,7 +48,7 @@ func setup(t *testing.T) *env {
 	}
 	t.Cleanup(func() { s.Close() })
 	d := validate.Deployment{ControlHost: rpID, RPID: rpID, MeshDomain: "subspace.teammirae.dev",
-		GateDomain: "zeropoint.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
+		GateDomain: "midway.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
 	if _, err := db.Init(s, host, d, "admin"); err != nil {
 		t.Fatal(err)
 	}

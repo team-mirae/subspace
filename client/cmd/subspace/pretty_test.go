@@ -42,7 +42,7 @@ func prettyStatus() daemon.Status {
 			{Name: "edge", Tranche: "edge", MeshIP: "10.98.0.1", MayOpen: true, Ports: "tcp/*,udp/*", Path: "punched",
 				Endpoint: "203.0.113.144:41820", LastHandshake: at(77 * time.Second), PQEstablished: at(77 * time.Second), RxBytes: 44160, TxBytes: 51904},
 			{Name: "thinkpad", Tranche: "core", MeshIP: "10.96.0.2", MayOpen: true, Ports: "tcp/*,udp/*", Path: "none", Endpoint: "relay"},
-			{Name: "zp1", Tranche: "gate", MeshIP: "10.99.0.1", MayOpen: true, Ports: "tcp/*,udp/*", Path: "direct",
+			{Name: "mw1", Tranche: "gate", MeshIP: "10.99.0.1", MayOpen: true, Ports: "tcp/*,udp/*", Path: "direct",
 				Endpoint: "198.51.100.122:41820", LastHandshake: at(46 * time.Second), PQEstablished: at(46 * time.Second), RxBytes: 16678780, TxBytes: 626176},
 			{Name: "air", Tranche: "core", MeshIP: "10.96.0.4", MayOpen: true, Ports: "tcp/*,udp/*", Path: "none", Endpoint: "relay",
 				LastHandshake: at(28 * time.Hour), PQFailed: true, RxBytes: 3048128, TxBytes: 512},
@@ -124,7 +124,7 @@ func TestWritePeers(t *testing.T) {
 	got := render(func(b *bytes.Buffer) { writePeers(b, st, plainLook, prettyNow) })
 	// Live first and newest on top, then idle, then never seen.
 	diff(t, got, `  PEER           ADDRESS    PATH     ENDPOINT              SEEN   PQ PSK            RX    TX
-● zp1.gate       10.99.0.1  direct   198.51.100.122:41820  46s    46s            15.9M  612K
+● mw1.gate       10.99.0.1  direct   198.51.100.122:41820  46s    46s            15.9M  612K
 ● edge.edge      10.98.0.1  punched  203.0.113.144:41820   1m     1m               43K   51K
 ○ air.core       10.96.0.4  none     relay                 28h    failed closed   2.9M  512B
 ○ thinkpad.core  10.96.0.2  none     relay                 never  never              0     0

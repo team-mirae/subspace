@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 // Package api defines the control-plane wire formats between subspace
-// nodes (and zeropoint) and master (docs/spec.md §3a "Enrolling a node",
+// nodes (and midway) and master (docs/spec.md §3a "Enrolling a node",
 // §3c peer visibility, §5).
 //
 // Transport: HTTPS to control_host (publicly trusted certificate). Nodes
@@ -686,7 +686,7 @@ type SSHHostResponse struct {
 	FQDN string `json:"fqdn,omitempty"`
 }
 
-// ---- zeropoint (spec §3e) ----
+// ---- midway (spec §3e) ----
 
 // PathGateConfig is where a gate node fetches its route table.
 const PathGateConfig = "/api/v1/node/gate"
@@ -708,7 +708,7 @@ type GateConfigRequest struct {
 	LeaseExpires time.Time `json:"lease_expires,omitzero"`
 }
 
-// GateRoute is one published route as zeropoint needs it.
+// GateRoute is one published route as midway needs it.
 type GateRoute struct {
 	ID             string     `json:"id"`
 	Host           string     `json:"host"` // full public name: <label>.<gate_domain>
@@ -742,7 +742,7 @@ type GateConfig struct {
 	Issued       time.Time   `json:"issued"`
 	LeaseExpires time.Time   `json:"lease_expires"` // refuse everything after this
 	GateDomain   string      `json:"gate_domain"`
-	SignInURL    string      `json:"sign_in_url"`   // https://control_host/zp/authorize
+	SignInURL    string      `json:"sign_in_url"`   // https://control_host/midway/authorize
 	AssertionKey []byte      `json:"assertion_key"` // Ed25519 public key
 	MeshRoot     []byte      `json:"mesh_root"`     // DER
 	Routes       []GateRoute `json:"routes"`
@@ -785,12 +785,12 @@ type Assertion struct {
 	IAT   time.Time `json:"iat"`
 	EXP   time.Time `json:"exp"`
 	Auth  string    `json:"auth"` // classical | pq
-	// SessionMax is the latest a zeropoint session from this assertion may
+	// SessionMax is the latest a midway session from this assertion may
 	// last: 15 minutes, and never past the classical-auth cutoff (spec §3b).
 	SessionMax time.Time `json:"session_max"`
 }
 
-const assertionContext = "subspace-zeropoint-assertion-v1\x00"
+const assertionContext = "subspace-midway-assertion-v1\x00"
 
 // MaxAssertionLifetime bounds exp - iat.
 const MaxAssertionLifetime = 60 * time.Second

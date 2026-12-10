@@ -34,7 +34,7 @@ func relayWorld(t *testing.T) (*coord.Coordinator, model.Node) {
 	}
 	t.Cleanup(func() { s.Close() })
 	d := validate.Deployment{ControlHost: "hyperspace.teammirae.dev", RPID: "hyperspace.teammirae.dev", MeshDomain: "subspace.teammirae.dev",
-		GateDomain: "zeropoint.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
+		GateDomain: "midway.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
 	if _, err := db.Init(s, hostActor, d, "admin"); err != nil {
 		t.Fatal(err)
 	}
@@ -127,8 +127,19 @@ func TestRelayCommands(t *testing.T) {
 
 	// relay_domain: validated with the deployment; nothing else may change.
 	mustRefuse(t, c, "overlap", "config set", "relay_domain", "relay.subspace.teammirae.dev")
-	mustRefuse(t, c, "only relay_domain", "config set", "mesh_domain", "mesh.example.com")
+	mustRefuse(t, c, "only relay_domain and gate_domain", "config set", "mesh_domain", "mesh.example.com")
 	mustRun(t, c, "config set", "relay_domain", "relay.teammirae.dev")
+
+	// gate_domain: validated with the deployment and against DNS overrides.
+	mustRefuse(t, c, "overlap", "config set", "gate_domain", "gate.subspace.teammirae.dev")
+	mustRefuse(t, c, "must be outside gate_domain", "config set", "gate_domain", "teammirae.dev")
+	mustRun(t, c, "dns set", "gates.example.net", "203.0.113.5")
+	mustRefuse(t, c, "would override the gate domain", "config set", "gate_domain", "midway.gates.example.net")
+	mustRun(t, c, "dns delete", "gates.example.net")
+	mustRun(t, c, "config set", "gate_domain", "midway.example.net.")
+	if out := mustRun(t, c, "config show"); !strings.Contains(out, "gate_domain      midway.example.net\n") {
+		t.Fatal(out)
+	}
 	if out := mustRun(t, c, "config show"); !strings.Contains(out, "relay.teammirae.dev") {
 		t.Fatal(out)
 	}

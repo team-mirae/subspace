@@ -78,6 +78,18 @@ Upgrades: `build`, `push`, then `install-master` / `install-relay` again: each k
 previous binary as `*.prev`, and the master takes a backup first. Rebooting one instance
 (`run master reboot`) needs nothing from the others.
 
+## Moving the gate domain
+
+Routes are published at `<route>.GATE_DOMAIN`. To move them to another domain, point
+`NEWDOMAIN` and `*.NEWDOMAIN` at midway's address first, then:
+
+```sh
+scripts/deploy-next.sh run master 'master config set gate_domain NEWDOMAIN && systemctl restart master'
+```
+
+Midway picks up the new names with its next route poll and gets a certificate for each.
+Browser sessions on user routes start again; the old names stop being served.
+
 ## Rolling back to the old system
 
 The old instances keep running without their addresses. To go back, move each address back:
@@ -92,5 +104,4 @@ Devices re-enrolled into the new network need the old client and its state back.
 ## Not in the prototype yet
 
 Relay tickets and gate sign-in assertions still use Ed25519; release signing still goes
-through `scripts/publish.sh` and the KMS keys; zeropoint is not yet midway (the old gate
-stops serving once the old coordinator loses its address); the security cycle script is next. See the plan.
+through `scripts/publish.sh` and the KMS keys; the security cycle script is next. See the plan.

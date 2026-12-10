@@ -18,7 +18,7 @@ Metadata:
     must:
       - The instance hosts nothing but the coordinator. It is a mesh node of a tranche of its
         own only so that operators reach it with subspace ssh (a security-key touch per login);
-        it is never an edge box, a relay or a zeropoint host.
+        it is never an edge box, a relay or a midway host.
       - Only 443 and 80 may be open to the internet; SSH only from the Instance Connect Endpoint.
       - The instance role must stay write-only to the backup prefix (no read of backups or the KEK).
     updating: >-
@@ -579,7 +579,7 @@ Resources:
     Metadata:
       com.aws.cloudformation.Context:
         why: >-
-          The dedicated coordinator (spec 3d). Never an edge box, a relay or a zeropoint host;
+          The dedicated coordinator (spec 3d). Never an edge box, a relay or a midway host;
           a mesh node of its own tranche only for subspace ssh.
     Properties:
       ImageId: !Ref ImageId

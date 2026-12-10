@@ -22,10 +22,10 @@ import (
 // route's callback after sign-in, becomes a short session cookie.
 
 const (
-	sessionCookie = "__Host-zp_session"
-	stateCookie   = "__Host-zp_state"
-	cookiePrefix  = "__Host-zp_"
-	callbackPath  = "/_zp/callback"
+	sessionCookie = "__Host-mw_session"
+	stateCookie   = "__Host-mw_state"
+	cookiePrefix  = "__Host-mw_"
+	callbackPath  = "/_midway/callback"
 )
 
 type session struct {
@@ -139,7 +139,7 @@ func (g *Gate) stateCookieValue(host, state string) string {
 
 func (g *Gate) stateMAC(host, state string) string {
 	m := hmac.New(sha256.New, g.secret)
-	m.Write([]byte("zp-state\x00" + host + "\x00" + state))
+	m.Write([]byte("midway-state\x00" + host + "\x00" + state))
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 }
 

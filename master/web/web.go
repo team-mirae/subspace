@@ -190,7 +190,7 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 		s.mux.HandleFunc("POST /api/device/approve", s.api(s.deviceApprove))
 		s.mux.HandleFunc("POST /api/device/deny", s.api(s.deviceDeny))
 		s.mux.HandleFunc("GET /ssh-approve", s.sshPage)
-		s.mux.HandleFunc("GET /zp/authorize", s.zpAuthorize)
+		s.mux.HandleFunc("GET /midway/authorize", s.midwayAuthorize)
 		s.mux.HandleFunc("POST /api/ssh/approve/begin", s.api(s.sshApproveBegin))
 		s.mux.HandleFunc("POST /api/ssh/approve", s.api(s.sshApprove))
 		s.Coord.Register(s.mux)
@@ -205,7 +205,7 @@ type Option func(*Server)
 func WithCoordinator(c *coord.Coordinator) Option { return func(s *Server) { s.Coord = c } }
 
 // nextPaths are the pages sign-in may return to (with any query).
-var nextPaths = []string{"/home", "/device", "/ssh-approve", "/zp/authorize"}
+var nextPaths = []string{"/home", "/device", "/ssh-approve", "/midway/authorize"}
 
 // safeNext returns next if it is one of this site's pages as an absolute
 // path (with an optional query), else "". Control bytes are refused
@@ -335,7 +335,7 @@ type pageData struct {
 	PostState   string
 	PostReturn  string
 	PostHost    string
-	PostConfirm bool // the post waits for a click (zpAuthorize)
+	PostConfirm bool // the post waits for a click (midwayAuthorize)
 }
 
 // signIn is one sign-in on the account page: when, and with which key.
@@ -965,15 +965,15 @@ func sshApprovalError(err error) error {
 	return bad(err.Error())
 }
 
-// zpAuthorize is where zeropoint sends browsers for user-access routes
+// midwayAuthorize is where midway sends browsers for user-access routes
 // (spec §3e): after sign-in, it returns a signed assertion to the route by
 // a form POST (never in a URL). The form submits itself only when the
 // browser came from that route's own origin or from this site
-// (zpFromRoute); a navigation from anywhere else (another route, another
+// (midwayFromRoute); a navigation from anywhere else (another route, another
 // site) gets the form with a button, so nobody signs a user in to a route
 // they never asked for without a click on this page (round-8 #39, as the
 // gate does for its own sign-in).
-func (s *Server) zpAuthorize(w http.ResponseWriter, r *http.Request) {
+func (s *Server) midwayAuthorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	host, state, ret := q.Get("host"), q.Get("state"), q.Get("return")
 	sess, u, ok := s.session(r)
@@ -1001,18 +1001,18 @@ func (s *Server) zpAuthorize(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "origin")
 	w.Header().Set("Cache-Control", "no-store")
 	d := pageData{Title: "Signing you in", PostURL: cb, PostTok: tok, PostState: state, PostReturn: ret, PostHost: host, User: &u}
-	if !zpFromRoute(r, host) {
+	if !midwayFromRoute(r, host) {
 		d.Title, d.PostConfirm = "Sign in to "+host, true
 	}
-	s.render(w, "zp_post.html", d, http.StatusOK)
+	s.render(w, "midway_post.html", d, http.StatusOK)
 }
 
-// zpFromRoute reports whether a request for /zp/authorize is a navigation
+// midwayFromRoute reports whether a request for /midway/authorize is a navigation
 // from route host's own origin, or from this site: Sec-Fetch-Site says
 // this site (or the user typed the address), or the Referer is the
 // route's origin (which no other page can make a browser send). A browser
 // that sends neither header is taken at its word, as the gate does.
-func zpFromRoute(r *http.Request, host string) bool {
+func midwayFromRoute(r *http.Request, host string) bool {
 	switch r.Header.Get("Sec-Fetch-Site") {
 	case "", "same-origin", "none":
 		return true

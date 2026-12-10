@@ -27,7 +27,7 @@ AWS's free 100 GB/month of internet egress.
 - **Coordinator only, no AWS relay** (a relay on a box you already have, e.g.
   `deploy/relay-container/`): the coordinator column, about **$21–26/month** in Asia-Pacific.
 - **Coordinator on `t4g.medium`**: add one more t4g.small's price (e.g. +$15.18 in Seoul).
-- **zeropoint gate on AWS** (optional): roughly one more relay stack, about $20/month plus its
+- **midway gate on AWS** (optional): roughly one more relay stack, about $20/month plus its
   egress.
 - **Choosing a region**: price differs by at most a few dollars across East Asia; pick the
   region closest to most nodes. Relayed traffic takes two trips through the relay, so relay

@@ -495,7 +495,7 @@ func (c *Client) SSHHostCert(ctx context.Context, pubLine string) (*api.SSHHostR
 	return &out, nil
 }
 
-// GateConfig fetches the route table for a gate node (zeropoint host).
+// GateConfig fetches the route table for a gate node (midway host).
 func (c *Client) GateConfig(ctx context.Context) (*api.GateConfig, error) {
 	return c.GateConfigPoll(ctx, nil)
 }

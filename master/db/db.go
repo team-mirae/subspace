@@ -296,15 +296,30 @@ func init() {
 			}
 			return c.Deployment.Check()
 		},
-		Check: func(_ store.Reader, old, new *ConfigRow) error {
+		Check: func(r store.Reader, old, new *ConfigRow) error {
 			// Changing deployment variables (the dual-RP window) isn't
-			// supported yet; they are fixed at init. relay_domain is the
-			// exception: it is set when relays are set up (milestone 8).
+			// supported yet; they are fixed at init. relay_domain and
+			// gate_domain are the exceptions: relay_domain is set when
+			// relays are set up (milestone 8), and gate_domain only names
+			// where routes are published. The root CA names the
+			// gate_domain it was made with among its excluded names, but
+			// it permits nothing outside mesh_domain anyway, and
+			// gate_domain can't be inside mesh_domain (Deployment.Check).
 			if old != nil {
 				o, n := old.Deployment, new.Deployment
 				o.RelayDomain, n.RelayDomain = "", ""
-				if !slices.Equal(o.MeshCIDR, n.MeshCIDR) || (o.ControlHost != n.ControlHost || o.RPID != n.RPID || o.MeshDomain != n.MeshDomain || o.GateDomain != n.GateDomain) {
-					return errors.New("deployment variables other than relay_domain can't be changed yet")
+				o.GateDomain, n.GateDomain = "", ""
+				if !slices.Equal(o.MeshCIDR, n.MeshCIDR) || (o.ControlHost != n.ControlHost || o.RPID != n.RPID || o.MeshDomain != n.MeshDomain) {
+					return errors.New("deployment variables other than relay_domain and gate_domain can't be changed yet")
+				}
+				if g := new.GateDomain; g != old.GateDomain {
+					// A DNS override at or above the new gate domain
+					// would answer for its routes (checkDNSRecord).
+					for _, rec := range store.List(r, DNSRecords) {
+						if validate.Within(g, rec.Name) {
+							return fmt.Errorf("dns name %q would override the gate domain %s; delete it first", rec.Name, g)
+						}
+					}
 				}
 			}
 			return nil
@@ -901,7 +916,7 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 		case t.Relay || ot.Relay:
 			return errors.New("nodes can't move into or out of the relay tranche; enroll relays there fresh")
 		case t.Gate:
-			return errors.New("nodes can't be moved into a gate tranche; enroll zeropoint hosts there fresh")
+			return errors.New("nodes can't be moved into a gate tranche; enroll midway hosts there fresh")
 		case ot.Gate:
 			// Routes are the only way out of gate, for the node too: its
 			// routes would keep granting it their targets from wherever it

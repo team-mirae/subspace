@@ -17,7 +17,7 @@ import (
 	"github.com/team-mirae/subspace/master/store"
 )
 
-// Finding #39, the coordinator's half: /zp/authorize signed and posted an
+// Finding #39, the coordinator's half: /midway/authorize signed and posted an
 // assertion to the route without a click whenever a session was open, so
 // any page (another route's among them) could sign its visitor in to a
 // route by sending the browser there. The form submits itself only for a
@@ -56,7 +56,7 @@ func TestZPAuthorizeNeedsAClickFromElsewhere(t *testing.T) {
 		t.Fatal(err)
 	}
 	host := c.RouteHost(rt)
-	path := "/zp/authorize?" + url.Values{"host": {host}, "state": {"s1"}, "return": {"/"}}.Encode()
+	path := "/midway/authorize?" + url.Values{"host": {host}, "state": {"s1"}, "return": {"/"}}.Encode()
 	get := func(hdr map[string]string) (int, string, http.Header) {
 		t.Helper()
 		req, _ := http.NewRequest("GET", h.srv.URL+path, nil)
@@ -71,7 +71,7 @@ func TestZPAuthorizeNeedsAClickFromElsewhere(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(b), resp.Header
 	}
-	autoPost := func(body string) bool { return strings.Contains(body, `<script src="/static/zp.`) }
+	autoPost := func(body string) bool { return strings.Contains(body, `<script src="/static/midway.`) }
 
 	for _, tc := range []struct {
 		name string

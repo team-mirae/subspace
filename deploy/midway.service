@@ -1,15 +1,15 @@
 [Unit]
-Description=zeropoint (subspace inbound gate)
+Description=midway (subspace inbound gate)
 After=network-online.target subspace.service
 Wants=network-online.target subspace.service
 
 [Service]
-User=zeropoint
-Group=zeropoint
-ExecStart=/usr/local/bin/zeropoint serve -data /var/lib/zeropoint -socket /var/run/subspace-gate.sock
+User=midway
+Group=midway
+ExecStart=/usr/local/bin/midway serve -data /var/lib/midway -socket /var/run/subspace-gate.sock
 Restart=always
 RestartSec=2
-StateDirectory=zeropoint
+StateDirectory=midway
 StateDirectoryMode=0700
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE

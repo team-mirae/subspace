@@ -1,8 +1,8 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>{{.Title}}</title>
-<link rel="stylesheet" href="{{static "app.css"}}">{{if not .PostConfirm}}<script src="{{static "zp.js"}}" defer></script>{{end}}</head>
+<link rel="stylesheet" href="{{static "app.css"}}">{{if not .PostConfirm}}<script src="{{static "midway.js"}}" defer></script>{{end}}</head>
 <body><main>
-<form id="zp-post" method="post" action="{{.PostURL}}">
+<form id="midway-post" method="post" action="{{.PostURL}}">
   <input type="hidden" name="assertion" value="{{.PostTok}}">
   <input type="hidden" name="state" value="{{.PostState}}">
   <input type="hidden" name="return" value="{{.PostReturn}}">

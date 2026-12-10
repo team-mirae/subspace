@@ -40,7 +40,7 @@ func newBenchMesh(tb testing.TB, n, users int) *benchMesh {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { s.Close() })
-	d := validate.Deployment{ControlHost: rp, RPID: rp, MeshDomain: "subspace.teammirae.dev", GateDomain: "zeropoint.teammirae.dev",
+	d := validate.Deployment{ControlHost: rp, RPID: rp, MeshDomain: "subspace.teammirae.dev", GateDomain: "midway.teammirae.dev",
 		MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}, RelayDomain: "relay.teammirae.dev"}
 	if _, err := db.Init(s, actor, d, "admin"); err != nil {
 		tb.Fatal(err)

@@ -111,7 +111,7 @@ func (p *pebbleEnv) client(t *testing.T) *Client {
 }
 
 // serveTLS starts a port-5401 listener using getCert, the way master and
-// zeropoint wire their public listener.
+// midway wire their public listener.
 func (p *pebbleEnv) serveTLS(t *testing.T, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) {
 	t.Helper()
 	ln, err := tls.Listen("tcp", net.JoinHostPort(p.listen, pebbleTLSPort), &tls.Config{

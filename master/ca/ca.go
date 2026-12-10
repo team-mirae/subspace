@@ -290,7 +290,7 @@ type Authority struct {
 	rootCert *x509.Certificate
 	rootPool *x509.CertPool
 	identity suite.PrivateKey   // signs network maps
-	route    ed25519.PrivateKey // signs zeropoint user assertions
+	route    ed25519.PrivateKey // signs midway user assertions
 	ticket   ed25519.PrivateKey // signs relay tickets: the newest ticket key
 	tickets  []ticketKey        // every relay ticket key, newest first
 
@@ -602,7 +602,7 @@ func (a *Authority) VerifyNode(chain []*x509.Certificate, now time.Time) (api.No
 	return id, chain[0], err
 }
 
-// RouteKey returns the zeropoint assertion key (nil if not created yet).
+// RouteKey returns the midway assertion key (nil if not created yet).
 func (a *Authority) RouteKey() ed25519.PrivateKey {
 	a.mu.RLock()
 	defer a.mu.RUnlock()

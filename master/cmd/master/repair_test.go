@@ -27,7 +27,7 @@ func TestRepairDamagedStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	admin, err := db.Init(s, who, validate.Deployment{ControlHost: "c.example.com", RPID: "example.com", MeshDomain: "mesh.internal",
-		GateDomain: "gate.example.org", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.77.0.0/16")}}, "alice")
+		GateDomain: "gate.example.org", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.77.0.0/16")}}, "alice", db.HardwareKeysWarn)
 	if err != nil {
 		t.Fatal(err)
 	}

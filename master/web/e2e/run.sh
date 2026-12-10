@@ -24,5 +24,5 @@ link=$("$work/master" user register-link admin -data "$work/data" -env "$work/hs
 "$work/master" user tranches admin +core -data "$work/data" -env "$work/hs.env" >/dev/null
 code=$("$work/meshtool" enroll-start "http://127.0.0.1:$port" box core)
 cd "$here"
-[ -d node_modules ] || npm install --silent --no-audit --no-fund
+[ -d node_modules ] || npm ci --silent --no-audit --no-fund
 HS_BASE="http://localhost:$port" HS_LINK="$link" HS_CODE="$code" node e2e.mjs || { echo "--- serve log"; cat "$work/serve.log"; exit 1; }

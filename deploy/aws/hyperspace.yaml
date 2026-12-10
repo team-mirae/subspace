@@ -42,6 +42,9 @@ Metadata:
 Conditions:
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
   Hardened: !Equals [!Ref HardenedInstance, "true"]
+  HasNextKek: !Not [!Equals [!Ref NextKekArn, ""]]
+  HasNextBucket: !Not [!Equals [!Ref NextBucketName, ""]]
+  ReleaseKeysStrict: !Equals [!Ref ReleaseKeyChangesNeedMfa, "true"]
 
 Parameters:
   VpcId:
@@ -109,6 +112,44 @@ Parameters:
     Default: ""
     AllowedPattern: "^$|^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
     Description: Address that receives security alerts (confirm the SNS subscription email). Empty = no email subscription yet; alerts still publish to the SNS topic.
+  NextKekArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+$"
+    Description: >-
+      ARN of the KEK secret of a master deployed from deploy/next (the KekArn output of its
+      base stack), in this region. Set, the KEK alert reports that secret too and the guard
+      refuses changes to its resource policy without fresh MFA. Empty: nothing changes.
+  NextKekNamePrefix:
+    Type: String
+    Default: "Kek-"
+    AllowedPattern: "^[A-Za-z0-9/_+=.@-]+-$"
+    Description: >-
+      The name of that secret up to and including the hyphen before its random part
+      (deploy/next/base.yaml calls the secret Kek, so CloudFormation names it "Kek-<random>").
+      A caller may name a secret by its name or part of its ARN; the alert matches on this.
+      Used only with NextKekArn.
+  NextBucketName:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    Description: >-
+      Name of the bucket of a master deployed from deploy/next (the BucketName output of its
+      base stack). Set, the trail records reads and deletions under its backups/ prefix, the
+      backup and bucket alerts report them, and the guard refuses changes to the bucket's
+      policy, versioning, lifecycle and replication without fresh MFA. Empty: nothing changes.
+  ReleaseKeyChangesNeedMfa:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      "true": the two release keys themselves refuse a new key policy, disabling and
+      scheduled deletion to any session without MFA, whatever its IAM policy and whether or
+      not a guard is attached to it. A role session never carries MFA, so afterwards these
+      three calls work only from a user or root session signed in with MFA, stack updates
+      that make them included. Leave it "false" until such a session of yours has been seen
+      to pass the same condition on a test key (docs/deploy-aws.md, section 1): a policy
+      nobody can change again cannot be repaired.
 
 Resources:
   # ---------------------------------------------------------------- storage
@@ -283,6 +324,19 @@ Resources:
             Principal: { AWS: !GetAtt InstanceRole.Arn }
             Action: "kms:*"
             Resource: "*"
+          # Only with ReleaseKeyChangesNeedMfa=true (read its description first). The rule
+          # then stays with the key, which is retained, when this stack and its guards and
+          # alerts are gone.
+          - !If
+            - ReleaseKeysStrict
+            - Sid: PolicyAndStateChangesNeedMfa
+              Effect: Deny
+              Principal: { AWS: "*" }
+              Action: [kms:PutKeyPolicy, kms:ScheduleKeyDeletion, kms:DisableKey]
+              Resource: "*"
+              Condition:
+                BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+            - !Ref AWS::NoValue
 
   ReleaseKeyMLDSA:
     Type: AWS::KMS::Key
@@ -339,6 +393,19 @@ Resources:
             Principal: { AWS: !GetAtt InstanceRole.Arn }
             Action: "kms:*"
             Resource: "*"
+          # Only with ReleaseKeyChangesNeedMfa=true (read its description first). The rule
+          # then stays with the key, which is retained, when this stack and its guards and
+          # alerts are gone.
+          - !If
+            - ReleaseKeysStrict
+            - Sid: PolicyAndStateChangesNeedMfa
+              Effect: Deny
+              Principal: { AWS: "*" }
+              Action: [kms:PutKeyPolicy, kms:ScheduleKeyDeletion, kms:DisableKey]
+              Resource: "*"
+              Condition:
+                BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+            - !Ref AWS::NoValue
 
   ReleaseKeyEd25519Alias:
     Type: AWS::KMS::Alias
@@ -881,6 +948,8 @@ Resources:
               - !Ref KekSecret
               - !GetAtt BackupBucket.Arn
               - !GetAtt TrailBucket.Arn
+              - !If [HasNextKek, !Ref NextKekArn, !Ref AWS::NoValue]
+              - !If [HasNextBucket, !Sub "arn:${AWS::Partition}:s3:::${NextBucketName}", !Ref AWS::NoValue]
             Condition:
               BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
           - Sid: NoTamperWithStaleMfa
@@ -901,6 +970,8 @@ Resources:
               - !Ref KekSecret
               - !GetAtt BackupBucket.Arn
               - !GetAtt TrailBucket.Arn
+              - !If [HasNextKek, !Ref NextKekArn, !Ref AWS::NoValue]
+              - !If [HasNextBucket, !Sub "arn:${AWS::Partition}:s3:::${NextBucketName}", !Ref AWS::NoValue]
             Condition:
               NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
           - Sid: NoShellOrAlertChangesWithoutMfa
@@ -1338,7 +1409,9 @@ Resources:
           IncludeManagementEvents: true
           DataResources:
             - Type: AWS::S3::Object
-              Values: [!Sub "${BackupBucket.Arn}/"]
+              Values:
+                - !Sub "${BackupBucket.Arn}/"
+                - !If [HasNextBucket, !Sub "arn:${AWS::Partition}:s3:::${NextBucketName}/backups/", !Ref AWS::NoValue]
 
   AlertTopic:
     Type: AWS::SNS::Topic
@@ -1561,12 +1634,19 @@ Resources:
                   - prefix: !Sub
                       - "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Word}-"
                       - Word: !Select [0, !Split ["-", !Select [6, !Split [":", !Ref KekSecret]]]]
+                  # The KEK of a master from deploy/next, when NextKekArn names it.
+                  - !If [HasNextKek, !Ref NextKekArn, !Ref AWS::NoValue]
+                  - !If [HasNextKek, { prefix: !Ref NextKekNamePrefix }, !Ref AWS::NoValue]
+                  - !If
+                    - HasNextKek
+                    - prefix: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${NextKekNamePrefix}"
+                    - !Ref AWS::NoValue
             - eventName: [GetSecretValue, PutSecretValue, UpdateSecret, UpdateSecretVersionStage, DeleteSecret, RestoreSecret, PutResourcePolicy, DeleteResourcePolicy, ReplicateSecretToRegions, RemoveRegionsFromReplication]
               responseElements:
-                arn: [!Ref KekSecret]
+                arn: [!Ref KekSecret, !If [HasNextKek, !Ref NextKekArn, !Ref AWS::NoValue]]
             - eventName: [GetSecretValue, PutSecretValue, UpdateSecret, UpdateSecretVersionStage, DeleteSecret, RestoreSecret, PutResourcePolicy, DeleteResourcePolicy, ReplicateSecretToRegions, RemoveRegionsFromReplication]
               responseElements:
-                aRN: [!Ref KekSecret]
+                aRN: [!Ref KekSecret, !If [HasNextKek, !Ref NextKekArn, !Ref AWS::NoValue]]
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
@@ -1606,10 +1686,17 @@ Resources:
         detail:
           eventName: [GetObject, CopyObject, UploadPartCopy, SelectObjectContent]
           $or:
+            # The second of each pair is the bucket of a master from deploy/next, where the
+            # trail records the backups/ prefix only.
             - requestParameters:
-                bucketName: [!Ref BackupBucket]
+                bucketName: [!Ref BackupBucket, !If [HasNextBucket, !Ref NextBucketName, !Ref AWS::NoValue]]
             - resources:
-                ARN: [{ prefix: !Sub "${BackupBucket.Arn}/" }]
+                ARN:
+                  - prefix: !Sub "${BackupBucket.Arn}/"
+                  - !If
+                    - HasNextBucket
+                    - prefix: !Sub "arn:${AWS::Partition}:s3:::${NextBucketName}/backups/"
+                    - !Ref AWS::NoValue
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
@@ -1649,7 +1736,7 @@ Resources:
         detail:
           eventName: [DeleteObject, DeleteObjects]
           requestParameters:
-            bucketName: [!Ref BackupBucket]
+            bucketName: [!Ref BackupBucket, !If [HasNextBucket, !Ref NextBucketName, !Ref AWS::NoValue]]
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic
@@ -1691,7 +1778,7 @@ Resources:
             - DeleteBucketLifecycle
             - DeleteBucket
           requestParameters:
-            bucketName: [!Ref BackupBucket, !Ref TrailBucket]
+            bucketName: [!Ref BackupBucket, !Ref TrailBucket, !If [HasNextBucket, !Ref NextBucketName, !Ref AWS::NoValue]]
       Targets:
         - Id: sns
           Arn: !Ref AlertTopic

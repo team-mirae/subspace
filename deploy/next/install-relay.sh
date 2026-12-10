@@ -15,17 +15,31 @@ cd "$work"
 
 aws s3 cp --only-show-errors "s3://$B/artifacts/$V/linux-arm64/relay" relay
 aws s3 cp --only-show-errors "s3://$B/artifacts/$V/SHA256SUMS" SHA256SUMS
+# SUMS_SHA256 comes with the command, from the machine that built the files
+# (scripts/deploy-next.sh): the list in the bucket is believed only if it is
+# that one.
+echo "${SUMS_SHA256:?install-relay.sh is run by scripts/deploy-next.sh, which sets it}  SHA256SUMS" | sha256sum -c - >/dev/null ||
+	{ echo "relay: SHA256SUMS in the bucket is not the one that was built; nothing was changed" >&2; exit 1; }
 want=$(awk '$2 == "linux-arm64/relay" {print $1}' SHA256SUMS)
 got=$(sha256sum relay | cut -d' ' -f1)
 [ -n "$want" ] && [ "$want" = "$got" ] || { echo "relay: hash $got, want $want" >&2; exit 1; }
 chmod 0755 relay
 
+# The state lives on the data volume: without it mounted, this would set up
+# an empty directory on the root disk.
+mountpoint -q /var/lib/relay ||
+	{ echo "relay: /var/lib/relay is not a mount point (is the data volume attached and mounted?); nothing was changed" >&2; exit 1; }
 id relay >/dev/null 2>&1 || useradd --system --home-dir /var/lib/relay --shell /sbin/nologin relay
 rmdir /var/lib/relay/lost+found 2>/dev/null || true
 chown relay:relay /var/lib/relay
 chmod 0700 /var/lib/relay
 [ -x /usr/local/bin/relay ] && cp -p /usr/local/bin/relay /usr/local/bin/relay.prev
 ./relay install
+# The relay needs nothing from AWS: it is kept from the instance metadata
+# service, and with it from the instance role.
+mkdir -p /etc/systemd/system/relay.service.d
+printf '[Service]\nIPAddressDeny=169.254.169.254 fd00:ec2::254\n' > /etc/systemd/system/relay.service.d/no-imds.conf
+systemctl daemon-reload
 if grep -q '^RELAY_DAILY_CAP=' /etc/relay/relay.env 2>/dev/null; then
 	sed -i "s/^RELAY_DAILY_CAP=.*/RELAY_DAILY_CAP=$CAP/" /etc/relay/relay.env
 else

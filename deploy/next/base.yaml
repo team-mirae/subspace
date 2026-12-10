@@ -1,8 +1,43 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   subspace (next) shared resources: one bucket for release artifacts and master
-  backups, and the master's KEK. The AWS account is trusted: no guards, no
-  MFA conditions; the instances' own roles read what they need.
+  backups, and the master's KEK. The KEK and the backups carry their own
+  rule for who reads them (the master's instance role, or a session signed
+  in with MFA); nothing else here asks for MFA.
+
+Parameters:
+  MasterStack:
+    Type: String
+    Default: subspace-master
+    AllowedPattern: "^[A-Za-z][A-Za-z0-9-]{0,31}$"
+    Description: >-
+      Name of the master's host stack (deploy/next/host.yaml with Role=master).
+      Its instance role, which CloudFormation names
+      "<stack>-InstanceRole-<random>", is the one role that reads the KEK and
+      the backups without MFA. scripts/deploy-next.sh passes MASTER_STACK.
+  ReaderRoleArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws[a-z-]*:iam::[0-9]{12}:role/.+$"
+    Description: >-
+      Optional: one more role that may read the KEK and the backups, for an
+      operator who works through a role whose trust policy asks for MFA (a
+      role session does not carry the MFA sign-in of the session that assumed
+      it, so the MFA condition below never holds for it). Empty: none.
+  KekChangesNeedMfa:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      "true": the KEK secret also refuses changes to itself and to this policy
+      from a session without MFA, stack updates made from such a session
+      included. Leave it "false" until a session of yours that is signed in
+      with MFA has been seen to pass the same condition on a test secret
+      (docs/deploy-next.md, "Who reads the KEK and the backups").
+
+Conditions:
+  HasReaderRole: !Not [!Equals [!Ref ReaderRoleArn, ""]]
+  StrictKek: !Equals [!Ref KekChangesNeedMfa, "true"]
 
 Resources:
   Bucket:
@@ -34,8 +69,12 @@ Resources:
             Status: Enabled
             AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 }
 
+  # Kept with the bucket when the stack is deleted, so the bucket never
+  # outlives its rules.
   BucketPolicy:
     Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       Bucket: !Ref Bucket
       PolicyDocument:
@@ -47,8 +86,41 @@ Resources:
             Action: "s3:*"
             Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]
             Condition: { Bool: { "aws:SecureTransport": "false" } }
+          # A backup is read by the master's instance role (restore runs on
+          # the host), by ReaderRoleArn, or by a session signed in with MFA;
+          # an IAM policy alone is not enough. The two conditions hold
+          # together: the statement refuses a caller that is neither of the
+          # roles and has no MFA. Uploads, listing and artifacts/ are not
+          # touched; nor are the lifecycle rules, which are S3's own doing.
+          - Sid: BackupsReadByMasterHostOrMfa
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:GetObject*"
+            Resource: !Sub "${Bucket.Arn}/backups/*"
+            Condition:
+              ArnNotLike:
+                "aws:PrincipalArn":
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${MasterStack}-InstanceRole-*"
+                  - !If
+                    - HasReaderRole
+                    - !Ref ReaderRoleArn
+                    - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${MasterStack}-InstanceRole-*"
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          # Versioning keeps an overwritten or deleted backup as an old
+          # version for 30 days; deleting the version is what destroys it.
+          - Sid: BackupVersionsStay
+            Effect: Deny
+            Principal: "*"
+            Action: s3:DeleteObjectVersion
+            Resource: !Sub "${Bucket.Arn}/backups/*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
 
   # The master's key-encryption key: 64 hex characters, as `master init` reads it.
+  # Never edit GenerateSecretString: any change to it makes CloudFormation
+  # generate a new value in place of the one every backup is sealed with (the
+  # host keeps its copy in /etc/master/kek, but a rebuilt host would fetch a
+  # key that opens nothing).
   Kek:
     Type: AWS::SecretsManager::Secret
     DeletionPolicy: Retain
@@ -62,6 +134,62 @@ Resources:
         IncludeSpace: false
         RequireEachIncludedType: false
         ExcludeCharacters: ghijklmnopqrstuvwxyz
+
+  # The same rule as for the backups, on the secret itself: it holds whatever
+  # identity asks and whatever IAM policy that identity has. Kept with the
+  # secret when the stack is deleted; removed again only if the stack update
+  # that first creates it is rolled back.
+  KekPolicy:
+    Type: AWS::SecretsManager::ResourcePolicy
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      SecretId: !Ref Kek
+      BlockPublicPolicy: true
+      ResourcePolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ReadByMasterHostOrMfa
+            Effect: Deny
+            Principal: "*"
+            Action: secretsmanager:GetSecretValue
+            Resource: "*"
+            Condition:
+              ArnNotLike:
+                "aws:PrincipalArn":
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${MasterStack}-InstanceRole-*"
+                  - !If
+                    - HasReaderRole
+                    - !Ref ReaderRoleArn
+                    - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${MasterStack}-InstanceRole-*"
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          # A replica in another region would be a second secret with the
+          # same value and without this policy. None is wanted.
+          - Sid: NoReplicas
+            Effect: Deny
+            Principal: "*"
+            Action: secretsmanager:ReplicateSecretToRegions
+            Resource: "*"
+          # Only with KekChangesNeedMfa=true: without MFA, nobody replaces the
+          # value, deletes the secret or changes this policy. Off by default,
+          # because it also binds whoever updates this stack.
+          - !If
+            - StrictKek
+            - Sid: ChangesNeedMfa
+              Effect: Deny
+              Principal: "*"
+              Action:
+                - secretsmanager:PutResourcePolicy
+                - secretsmanager:DeleteResourcePolicy
+                - secretsmanager:PutSecretValue
+                - secretsmanager:UpdateSecret
+                - secretsmanager:UpdateSecretVersionStage
+                - secretsmanager:DeleteSecret
+                - secretsmanager:RotateSecret
+              Resource: "*"
+              Condition:
+                BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+            - !Ref AWS::NoValue
 
 Outputs:
   BucketName:

@@ -54,6 +54,7 @@ clean) ;;
 		"HOME=$HOME" ${TMPDIR:+"TMPDIR=$TMPDIR"} \
 		"SUBSPACE_RELEASE_GO=${SUBSPACE_RELEASE_GO:-/usr/local/go/bin/go}" \
 		"SUBSPACE_RELEASE_GO_OWNER=${SUBSPACE_RELEASE_GO_OWNER:-root}" \
+		${SUBSPACE_RELEASE_DIST:+"SUBSPACE_RELEASE_DIST=$SUBSPACE_RELEASE_DIST"} \
 		GOFLAGS= GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 \
 		/bin/sh "$0" "$@"
 	;;
@@ -67,7 +68,7 @@ export PATH
 # and Linux alike, unlike sed and grep) lists the environment, one line per variable, and
 # each line's name is checked; a line that is not NAME=value (a value spanning lines) is
 # refused too, and so is a list without our own marker in it (no env to read).
-clean_env='SUBSPACE_RELEASE_ENV PATH HOME TMPDIR SUBSPACE_RELEASE_GO SUBSPACE_RELEASE_GO_OWNER GOFLAGS GOENV GOWORK GOTOOLCHAIN GOPROXY CGO_ENABLED PWD OLDPWD SHLVL _'
+clean_env='SUBSPACE_RELEASE_ENV PATH HOME TMPDIR SUBSPACE_RELEASE_GO SUBSPACE_RELEASE_GO_OWNER SUBSPACE_RELEASE_DIST GOFLAGS GOENV GOWORK GOTOOLCHAIN GOPROXY CGO_ENABLED PWD OLDPWD SHLVL _'
 seen=
 set -f
 IFS='
@@ -162,10 +163,18 @@ case ${1:-} in
 	;;
 esac
 version=${1:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}
-rm -rf dist && mkdir -p dist
+# Where the build goes: dist, or the directory under it that SUBSPACE_RELEASE_DIST names
+# (scripts/deploy-next.sh builds into dist/next/<version>). It is emptied first.
+dist=${SUBSPACE_RELEASE_DIST:-dist}
+case $dist in
+dist | dist/*) ;;
+*) die "SUBSPACE_RELEASE_DIST must be dist or a directory under it, not '$dist'" ;;
+esac
+case $dist/ in */../* | *//* | */./*) die "SUBSPACE_RELEASE_DIST must be a plain path under dist, not '$dist'" ;; esac
+rm -rf "$dist" && mkdir -p "$dist"
 for target in linux/amd64 linux/arm64 darwin/arm64; do
 	os=${target%/*} arch=${target#*/}
-	out=dist/${os}_${arch}
+	out=$dist/${os}_${arch}
 	mkdir -p "$out"
 	for cmd in client/cmd/subspace master/cmd/master relay/cmd/relay midway/cmd/midway; do
 		# coordinator, relay and gate are Linux-only
@@ -175,6 +184,6 @@ for target in linux/amd64 linux/arm64 darwin/arm64; do
 			-o "$out/$(basename $cmd)" "./$cmd"
 	done
 done
-(cd dist && find . -type f ! -name SHA256SUMS | sort | xargs shasum -a 256 > SHA256SUMS)
+(cd "$dist" && find . -type f ! -name SHA256SUMS | sort | xargs shasum -a 256 > SHA256SUMS)
 echo "built $version:"
-cat dist/SHA256SUMS
+cat "$dist/SHA256SUMS"

@@ -5,11 +5,12 @@
 # no SSH. Everything goes through the aws CLI (CloudFormation, S3, SSM).
 #
 #   scripts/deploy-next.sh check                 settings, AWS session, tools
-#   scripts/deploy-next.sh build                 linux/arm64 + darwin/arm64 binaries in dist/next/<version>
+#   scripts/deploy-next.sh build                 the release build (scripts/release.sh) into dist/next/<version>
 #   scripts/deploy-next.sh base                  bucket + KEK stack (once)
 #   scripts/deploy-next.sh host master|relay|midway  a new instance with its data volume
 #   scripts/deploy-next.sh push                  upload the build to the bucket
-#   scripts/deploy-next.sh install-master        install/upgrade master (new network on first run)
+#   scripts/deploy-next.sh install-master        upgrade master; --new-network: install it and make a new network
+#   scripts/deploy-next.sh link [USER]           a registration link for USER (default ADMIN), in a session whose output is not kept
 #   scripts/deploy-next.sh install-relay         install/upgrade the AWS relay; enroll it on first run
 #   scripts/deploy-next.sh relay-approved        after approving the relay: register and start it
 #   scripts/deploy-next.sh install-midway        install/upgrade midway; enroll it into gate on first run
@@ -17,7 +18,7 @@
 #   scripts/deploy-next.sh takeover master|relay|midway  move the role's Elastic IP to the new instance
 #   scripts/deploy-next.sh status                stacks, instances, addresses
 #   scripts/deploy-next.sh sh ROLE               a shell on the host (SSM session)
-#   scripts/deploy-next.sh run ROLE CMD          run one command on the host as root
+#   scripts/deploy-next.sh run ROLE CMD          run one command on the host as root (its output is kept by Systems Manager)
 #
 # Settings come from $DEPLOY_ENV (default local/deploy-next.env, never
 # committed): see deploy/next/deploy-next.env.example.
@@ -46,6 +47,35 @@ export AWS_REGION=$REGION AWS_PAGER=""
 
 say() { printf '== %s\n' "$*"; }
 die() { echo "deploy-next: $*" >&2; exit 1; }
+# VERSION names directories here and in the bucket and is part of commands
+# that run as root on the hosts.
+case $VERSION in '' | .* | *[!A-Za-z0-9._+-]*) die "VERSION '$VERSION': letters, digits, '.', '_', '+' and '-' only" ;; esac
+
+# pin_install COMMAND: prints COMMAND, which fetches an install script from
+# the bucket and runs it, with what the host needs to check it. The bucket
+# only stores what was pushed; what a host runs is decided on this machine.
+# The script's hash and the hash of SHA256SUMS, both taken from this
+# machine's build, go to the host inside the command: the host checks the
+# script before running it, the script checks SHA256SUMS, and every other
+# file is checked against that. A command that names an install script in
+# any other form is refused.
+pin_install() {
+	for n in install-master.sh install-relay.sh install-midway.sh; do
+		fetch="aws s3 cp --only-show-errors s3://${b:-}/artifacts/$VERSION/$n /root/$n"
+		case $1 in
+		"$fetch && sh /root/$n "*)
+			[ -f "$DIST/$n" ] && [ -f "$DIST/SHA256SUMS" ] ||
+				die "no build of $VERSION in $DIST: the hashes the hosts check come from this machine's build (deploy-next.sh build, then push)"
+			hs=$(shasum -a 256 "$DIST/$n" | cut -d' ' -f1)
+			hsums=$(shasum -a 256 "$DIST/SHA256SUMS" | cut -d' ' -f1)
+			[ ${#hs} -eq 64 ] && [ ${#hsums} -eq 64 ] || die "can't hash $DIST/$n and $DIST/SHA256SUMS"
+			printf '%s' "$fetch && { echo '$hs  /root/$n' | sha256sum -c - >/dev/null || { echo '$n in the bucket is not the one built for $VERSION (deploy-next.sh push?); nothing was run' >&2; exit 1; }; } && SUMS_SHA256=$hsums NEW_NETWORK=${new_network:-no} sh /root/$n ${1#"$fetch && sh /root/$n "}"
+			return 0
+			;;
+		esac
+	done
+	die "an install script runs on a host only as deploy-next.sh install-* starts it, with its hash"
+}
 
 output() { # stack key
 	aws cloudformation describe-stacks --stack-name "$1" --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
@@ -58,9 +88,11 @@ instance_of() { output "$(stack_of "$1")" InstanceId; }
 # its output, and fail if it failed.
 ssm() {
 	role=$1; shift
+	script=$*
+	case $script in */root/install-*) script=$(pin_install "$script") || exit 1 ;; esac
 	id=$(instance_of "$role")
 	[ -n "$id" ] && [ "$id" != None ] || die "no $role instance (deploy-next.sh host $role)"
-	params=$(python3 -c 'import json,sys; print(json.dumps({"commands": [sys.argv[1]], "executionTimeout": ["1800"]}))' "$*")
+	params=$(python3 -c 'import json,sys; print(json.dumps({"commands": [sys.argv[1]], "executionTimeout": ["1800"]}))' "$script")
 	cid=$(aws ssm send-command --instance-ids "$id" --document-name AWS-RunShellScript \
 		--comment "deploy-next" --parameters "$params" --query Command.CommandId --output text)
 	while :; do
@@ -87,30 +119,34 @@ cmd=${1:-}
 case $cmd in
 check)
 	aws sts get-caller-identity --query Arn --output text || die "no AWS session: run aws login"
-	command -v go >/dev/null || die "no go"
+	scripts/release.sh --check-env || die "the release build environment is not ready (scripts/release.sh header)"
 	command -v python3 >/dev/null || die "no python3"
 	aws ec2 describe-addresses --allocation-ids "$EIP_MASTER" "$EIP_RELAY" --query 'Addresses[].[AllocationId,PublicIp,InstanceId]' --output text
 	echo "version $VERSION; settings $ENVFILE; ok"
 	;;
 build)
+	# What the hosts run is what is committed, built as a release is: by
+	# scripts/release.sh, with its toolchain, its empty cache and none of
+	# this account's Go settings (see its header).
+	case $VERSION in *-dirty) [ "${ALLOW_DIRTY:-}" = 1 ] || die "uncommitted changes ($VERSION): commit them, or set ALLOW_DIRTY=1 to build what is on disk" ;; esac
 	rm -rf "$DIST"
 	mkdir -p "$DIST"
+	SUBSPACE_RELEASE_DIST="dist/next/$VERSION/.build" scripts/release.sh "$VERSION" >/dev/null
 	for t in linux/arm64 linux/amd64 darwin/arm64; do
-		os=${t%/*} arch=${t#*/}
-		mkdir -p "$DIST/$os-$arch"
-		for c in master/cmd/master relay/cmd/relay client/cmd/subspace midway/cmd/midway; do
-			[ "$os" = darwin ] && [ "$c" != client/cmd/subspace ] && continue
-			CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X github.com/team-mirae/subspace/core.Version=$VERSION" \
-				-o "$DIST/$os-$arch/$(basename "$c")" "./$c"
-		done
+		mv "$DIST/.build/${t%/*}_${t#*/}" "$DIST/${t%/*}-${t#*/}"
 	done
-	cp deploy/next/install-master.sh deploy/next/install-relay.sh deploy/next/install-midway.sh "$DIST/"
+	rm -rf "$DIST/.build"
+	cp deploy/next/install-master.sh deploy/next/install-relay.sh deploy/next/install-midway.sh deploy/midway.service "$DIST/"
 	(cd "$DIST" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs shasum -a 256 > SHA256SUMS)
 	say "built $DIST"
 	cat "$DIST/SHA256SUMS"
 	;;
 base)
-	aws cloudformation deploy --stack-name "$BASE_STACK" --template-file deploy/next/base.yaml --no-fail-on-empty-changeset
+	# MasterStack names the one instance role that reads the KEK and the
+	# backups without MFA. The other two are optional settings.
+	aws cloudformation deploy --stack-name "$BASE_STACK" --template-file deploy/next/base.yaml --no-fail-on-empty-changeset \
+		--parameter-overrides MasterStack="$MASTER_STACK" ${KEK_READER_ROLE_ARN:+ReaderRoleArn="$KEK_READER_ROLE_ARN"} \
+		${KEK_CHANGES_NEED_MFA:+KekChangesNeedMfa="$KEK_CHANGES_NEED_MFA"}
 	say "bucket $(output "$BASE_STACK" BucketName)"
 	;;
 host)
@@ -131,6 +167,9 @@ push)
 	say "pushed $VERSION to s3://$b/artifacts/$VERSION/"
 	;;
 install-master)
+	# A new network is made only when asked for by name; without the flag
+	# the host script refuses a host that has no store.
+	case ${1:-} in --new-network) new_network=yes ;; '') new_network=no ;; *) die "install-master [--new-network]" ;; esac
 	b=$(output "$BASE_STACK" BucketName)
 	kek=$(output "$BASE_STACK" KekArn)
 	ssm master "aws s3 cp --only-show-errors s3://$b/artifacts/$VERSION/install-master.sh /root/install-master.sh && sh /root/install-master.sh '$b' '$VERSION' '$kek' '$CONTROL_HOST' '$MESH_DOMAIN' '$GATE_DOMAIN' '$MESH_CIDR' '$ADMIN'"
@@ -190,9 +229,22 @@ sh)
 	role=${1:?sh master|relay|midway}
 	exec aws ssm start-session --target "$(instance_of "$role")"
 	;;
+link)
+	# Over an interactive session: what it prints reaches this terminal and
+	# is not kept with a command's output, as `run` would keep it. Issuing a
+	# link ends the user's earlier unused ones.
+	user=${1:-$ADMIN}
+	case $user in '' | *[!A-Za-z0-9._@-]*) die "link [USER]" ;; esac
+	exec aws ssm start-session --target "$(instance_of master)" --document-name AWS-StartInteractiveCommand \
+		--parameters "$(python3 -c 'import json,sys; print(json.dumps({"command": ["sudo master user register-link " + sys.argv[1]]}))' "$user")"
+	;;
 run)
 	role=${1:?run master|relay|midway CMD}
 	shift
+	case " $* " in *register-link* | *reset-keys* | *" recover "* | *" user add "*)
+		die "that command prints a sign-in link, and Systems Manager keeps what \`run\` prints: use deploy-next.sh link [USER], or deploy-next.sh sh master"
+		;;
+	esac
 	ssm "$role" "$*"
 	;;
 *)

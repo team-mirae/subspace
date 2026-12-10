@@ -470,11 +470,34 @@ func Snapshot(r store.Reader, now time.Time) *policy.Snapshot {
 	return s
 }
 
+// AddrHold is how long a mesh address stays out of use after its node was
+// deleted or moved to another tranche: a map lease, the longest a peer may
+// go on using a map that still gives the address to the old node.
+const AddrHold = api.NetMapLeaseValid
+
+// HoldIP4 records, in the node's own row, that n is giving up its mesh
+// address (it is about to be moved), so AllocIP4 gives the address to no
+// other node for AddrHold. The caller writes the row.
+func HoldIP4(n *model.Node, now time.Time) {
+	held := n.HeldIP4[:0:0]
+	for _, h := range n.HeldIP4 {
+		if now.Before(h.Until) {
+			held = append(held, h)
+		}
+	}
+	if n.MeshIP4.IsValid() {
+		held = append(held, model.HeldAddr{IP: n.MeshIP4, Until: now.Add(AddrHold)})
+	}
+	n.HeldIP4 = held
+}
+
 // AllocIP4 hands out a tranche's next unused host address and records it
 // in the tranche. Addresses go round robin from the last one handed out
-// (on older tranches without one, from the highest in use), so a deleted
-// node's address, which peers may still hold flows or rules for, is not
-// given to the next node (finding #23).
+// (on older tranches without one, from the highest in use), and an address
+// a node was deleted from or moved away from is skipped for AddrHold:
+// peers may still hold flows, rules or known_hosts lines for it, and the
+// next node must not inherit them. When only such addresses are left the
+// allocation is refused, not served from them.
 func AllocIP4(tx *store.Tx, t model.Tranche) (netip.Addr, error) {
 	if t.Relay || !t.Subnet4.IsValid() {
 		return netip.Addr{}, fmt.Errorf("tranche %q has no mesh addresses", t.Name)
@@ -490,10 +513,26 @@ func AllocIP4(tx *store.Tx, t model.Tranche) (netip.Addr, error) {
 	isHost := func(a netip.Addr) bool { return p.Contains(a) && a != p.Addr() && p.Contains(a.Next()) }
 	used := map[netip.Addr]bool{}
 	last := t.LastIP4
+	// held: given up less than AddrHold ago, and until when.
+	now := tx.Now()
+	held := map[netip.Addr]time.Time{}
+	hold := func(a netip.Addr, until time.Time) {
+		if isHost(a) && now.Before(until) && held[a].Before(until) {
+			held[a] = until
+		}
+	}
 	for _, n := range store.List(tx, db.Nodes) {
 		used[n.MeshIP4] = true
 		if !t.LastIP4.IsValid() && isHost(n.MeshIP4) && (!last.IsValid() || last.Less(n.MeshIP4)) {
 			last = n.MeshIP4
+		}
+		for _, h := range n.HeldIP4 {
+			hold(h.IP, h.Until)
+		}
+	}
+	for _, tb := range store.List(tx, db.Tombstones) {
+		for _, a := range tb.HeldIP4 {
+			hold(a, tb.Until)
 		}
 	}
 	if !isHost(last) {
@@ -504,13 +543,27 @@ func AllocIP4(tx *store.Tx, t model.Tranche) (netip.Addr, error) {
 		if a = a.Next(); !isHost(a) {
 			a = p.Addr().Next()
 		}
-		if !used[a] {
+		if _, wait := held[a]; !used[a] && !wait {
 			t.LastIP4 = a
 			if err := store.Put(tx, db.Tranches, t); err != nil {
 				return netip.Addr{}, err
 			}
 			return a, nil
 		}
+	}
+	var soonest time.Time
+	free := 0
+	for a, until := range held {
+		if !used[a] {
+			free++
+			if soonest.IsZero() || until.Before(soonest) {
+				soonest = until
+			}
+		}
+	}
+	if free > 0 {
+		return netip.Addr{}, fmt.Errorf("tranche %q has no free addresses: %d given up in the last %v are kept out of use (the first until %s); "+
+			"wait, or use a tranche with room", t.Name, free, AddrHold, soonest.UTC().Format(time.RFC3339))
 	}
 	return netip.Addr{}, fmt.Errorf("tranche %q has no free addresses", t.Name)
 }

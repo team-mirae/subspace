@@ -168,9 +168,12 @@ type TombstoneRow struct {
 	WGPublicKey []byte `json:"wg_pubkey"`
 	// TrancheID is the tranche the node was in (since v0.5.11): only relays
 	// serving it are sent the key. Empty in older rows: every relay.
-	TrancheID string    `json:"tranche_id,omitempty"`
-	DeletedAt time.Time `json:"deleted_at"`
-	Until     time.Time `json:"until"`
+	TrancheID string `json:"tranche_id,omitempty"`
+	// HeldIP4 lists the mesh addresses the node left behind: no other node
+	// is given one of them while the row lasts. Empty in older rows.
+	HeldIP4   []netip.Addr `json:"held_ip4,omitempty"`
+	DeletedAt time.Time    `json:"deleted_at"`
+	Until     time.Time    `json:"until"`
 }
 
 // RenewalRow is a node's last certificate renewal: the chain that was

@@ -50,6 +50,7 @@ Server:
   init                   create the store, PKI, KEK and first admin
   serve                  run the control server
   restore <file>         restore a backup into an empty store directory (needs the KEK)
+  repair                 say why the store won't open; -accept-lost-commits gives up commits it can't read
   install                (root) systemd unit, service user, daily backup timer
   version
 
@@ -75,6 +76,8 @@ func main() {
 		err = cmdServe(os.Args[2:])
 	case "restore":
 		err = cmdRestore(os.Args[2:])
+	case "repair":
+		err = cmdRepair(os.Args[2:])
 	case "install":
 		err = cmdInstall(os.Args[2:])
 	case "-h", "--help", "help":
@@ -84,6 +87,9 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "master:", err)
+		if errors.Is(err, store.ErrLostCommits) {
+			fmt.Fprint(os.Stderr, lostCommitsHint)
+		}
 		os.Exit(1)
 	}
 }
@@ -216,7 +222,7 @@ func open(data, envPath string) (*coord.Coordinator, *store.Store, *hostenv.Env,
 		return nil, nil, nil, nil, fmt.Errorf("KEK: %w", err)
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	s, rep, err := store.Open(data, db.Schema, store.Options{Log: log})
+	s, rep, err := store.Open(data, db.Schema, store.Options{Log: log, JournalBudget: db.JournalBudget})
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}

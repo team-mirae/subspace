@@ -464,6 +464,8 @@ var commands = map[string]command{
 				// not left valid until they expire.
 				n.RetireCerts(tx.Now(), tx.Now().Add(ca.LeafLifetime))
 			}
+			// The address it leaves is given to no other node for a while.
+			coord.HoldIP4(&n, tx.Now())
 			n.TrancheID, n.MeshIP4, n.MeshIP6 = t.ID, ip, netip.Addr{}
 			e.printf("%s moved to %s with address %v; it renews its certificate automatically\n", n.Name, t.Name, ip)
 			return store.Put(tx, db.Nodes, n)

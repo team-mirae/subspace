@@ -86,6 +86,8 @@ const (
 
 var errTooMany = &apiError{http.StatusTooManyRequests, "too many requests; wait a moment and try again"}
 
+var errBudget = &apiError{http.StatusTooManyRequests, "this account has made too many changes today; try again later"}
+
 // limitBegin refuses a ceremony start from an address (or a network) that
 // is starting too many.
 func (s *Server) limitBegin(r *http.Request) error {
@@ -473,6 +475,11 @@ func (s *Server) api(fn func(w http.ResponseWriter, r *http.Request, body []byte
 			return
 		}
 		out, err := fn(w, r, body)
+		if errors.Is(err, store.ErrBudget) {
+			// Not a fault of the store: this user's commits have filled
+			// their share of the audit log for the day.
+			err = errBudget
+		}
 		if err != nil {
 			code := http.StatusBadRequest
 			var ae *apiError

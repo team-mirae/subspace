@@ -77,9 +77,14 @@ type journal struct {
 	cache   []jentry // the newest entries on disk, oldest first
 	cacheN  int
 	cacheOK bool // cache holds every entry on disk
+	// bad is the size of a whole last record that failed its checksum
+	// when the file was opened, and is still in it (see dropBad).
+	bad int
 }
 
 // openJournal opens the current segment, discarding a torn final frame.
+// A whole final frame that fails its checksum is left in the file and its
+// size kept in bad: the store decides (checkTail), then dropBad removes it.
 func openJournal(dir string, opts Options) (*journal, error) {
 	j := &journal{dir: dir, segMax: opts.JournalSegment, keep: opts.JournalKeep, maxKeep: max(opts.JournalMaxKeep, opts.JournalKeep),
 		minAge: opts.JournalMinAge, now: opts.Now, cacheN: opts.JournalCache}
@@ -91,7 +96,7 @@ func openJournal(dir string, opts Options) (*journal, error) {
 	if err != nil {
 		return nil, err
 	}
-	end, err := scanFrames(b, nil)
+	end, bad, err := scanFrames(b, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: journal: %v", ErrCorrupt, err)
 	}
@@ -99,7 +104,7 @@ func openJournal(dir string, opts Options) (*journal, error) {
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(b)) != end {
+	if int64(len(b)) != end && bad == 0 {
 		if err := f.Truncate(end); err != nil {
 			f.Close()
 			return nil, err
@@ -109,6 +114,7 @@ func openJournal(dir string, opts Options) (*journal, error) {
 		f.Close()
 		return nil, err
 	}
+	j.bad = bad
 	j.f, j.size = f, end
 	// The newest record's seq: the last frame of the newest non-empty segment.
 	err = j.eachRecord(func(r journalRecord) bool { j.last = r.Seq; return false })
@@ -119,20 +125,34 @@ func openJournal(dir string, opts Options) (*journal, error) {
 	return j, nil
 }
 
+// dropBad removes the whole but unreadable last record openJournal found.
+// Nothing may be appended before it is called.
+func (j *journal) dropBad() error {
+	if j.bad == 0 {
+		return nil
+	}
+	j.bad = 0
+	return j.f.Truncate(j.size)
+}
+
 // scanFrames calls fn (if set) with each whole frame in b and returns the
-// offset where well-formed data ends (a torn tail after it is tolerated).
-func scanFrames(b []byte, fn func([]byte)) (int64, error) {
+// offset where well-formed data ends. A torn tail after it is tolerated;
+// a whole last record that fails its checksum (frameBadLast) is reported
+// by its size, for the caller to refuse or to pass over.
+func scanFrames(b []byte, fn func([]byte)) (end int64, bad int, err error) {
 	off := 0
 	for {
 		payload, n, res := readFrame(b[off:])
 		switch res {
 		case frameEOF, frameTorn:
-			return int64(off), nil
+			return int64(off), 0, nil
+		case frameBadLast:
+			return int64(off), n, nil
 		case frameBad:
 			if allZero(b[off:]) {
-				return int64(off), nil
+				return int64(off), 0, nil
 			}
-			return 0, fmt.Errorf("damaged at byte %d", off)
+			return 0, 0, fmt.Errorf("damaged at byte %d", off)
 		}
 		if fn != nil {
 			fn(payload)
@@ -254,7 +274,9 @@ func eachRecordIn(files []pinned, fn func(journalRecord) bool) error {
 		}
 		name := filepath.Base(p.f.Name())
 		var payloads [][]byte
-		if _, err := scanFrames(b, func(p []byte) { payloads = append(payloads, p) }); err != nil {
+		// A rotated segment's unreadable last record is passed over here,
+		// as it always was: Open decides about the file still written to.
+		if _, _, err := scanFrames(b, func(p []byte) { payloads = append(payloads, p) }); err != nil {
 			return fmt.Errorf("%w: %s: %v", ErrCorrupt, name, err)
 		}
 		for k := len(payloads) - 1; k >= 0; k-- {

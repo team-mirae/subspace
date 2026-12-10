@@ -102,6 +102,7 @@ master node quarantine <node>                      # cut off now; keeps the reco
 master node release <node>
 master node disable|enable <node>
 master node delete <node>                          # gone for good; its keys are revoked at relays too
+                                                   # its mesh address is given to no other node for 24 hours
 master node reauthorize <node> -days 30            # extend key lifetime (at most the tranche's)
 master node restrict <node> tranche:edge,user:bob  # narrow what it may open; no targets: show
 master node exit <node> alice,bob                  # an exit node for alice's and bob's nodes; off to stop
@@ -297,6 +298,27 @@ after the backup (enrollments, deletions, policy, routes) is lost and has to be 
 
 For the quarterly drill, do the same on a throwaway host (another stack name, no takeover)
 and stop at `master status`.
+
+**The store refuses to open** (`store: corrupt data: the newest commits are damaged or
+missing`; `master serve` exits and the unit keeps restarting). The last record of the log or
+the journal is there in full and fails its checksum, or the journal holds commits the log has
+lost. A crash does not leave that (a crash leaves a short record, which is dropped at the
+next start without a word from you); the disk, or someone with access to `/var/lib/master`,
+changed data that was already written. Nothing has been changed by the refusal. Look at the
+disk and at who was on the host first. Then either restore the newest backup as above (you
+lose what was committed after it), or keep the store and give up only the commits it can't
+read:
+
+```
+systemctl stop master
+master repair                          # says what a start would find; changes nothing more
+master repair -accept-lost-commits     # discards them and records it in the audit log
+systemctl start master
+```
+
+`master audit` then shows a `store.accept-loss` row by you, and, when the journal still had
+them, the rows of the lost commits just before it: their changes are not in the store, so
+redo the ones that still apply.
 
 ## Incident response
 

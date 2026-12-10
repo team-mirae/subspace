@@ -30,8 +30,9 @@ var maxFramePayload = 256 << 20
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
-// ErrCorrupt means the store's files are damaged somewhere other than a torn
-// final log record. The store refuses to open; nothing is discarded.
+// ErrCorrupt means the store's files are damaged somewhere other than a
+// final log record cut short by a crash. The store refuses to open; nothing
+// is discarded.
 var ErrCorrupt = errors.New("store: corrupt data")
 
 func appendFrame(dst, payload []byte) []byte {
@@ -48,14 +49,27 @@ func appendFrame(dst, payload []byte) []byte {
 type frameResult int
 
 const (
-	frameOK   frameResult = iota
-	frameEOF              // clean end of data
-	frameTorn             // incomplete or failed record at the very end
-	frameBad              // damage followed by more data
+	frameOK      frameResult = iota
+	frameEOF                 // clean end of data
+	frameTorn                // a record cut short at the very end: what a crash leaves
+	frameBad                 // damage followed by more data, or a header that can't be read
+	frameBadLast             // a whole record at the very end that fails its checksum
 )
 
 // readFrame parses the frame at the start of b and returns its payload and
-// total size.
+// total size (for frameBadLast: no payload, and the size of the record).
+//
+// What a reader can tell apart at the end of a file, and what it can't: an
+// append that a crash interrupted leaves fewer bytes
+// than the record's header announces, or a file the filesystem had already
+// grown over data that never arrived, which reads as zeros. Both are
+// frameTorn: such a commit was never acknowledged, and dropping it loses
+// nothing. A last record that is there at full length, ends as written
+// records do, and fails its checksum is not what an interrupted append
+// leaves: it may be a commit that was acknowledged and damaged afterwards.
+// That is frameBadLast, and the caller must not drop it quietly. (A tail
+// that something cut short or zeroed on purpose looks like a crash here;
+// Open's comparison with the journal is what catches that.)
 func readFrame(b []byte) ([]byte, int, frameResult) {
 	if len(b) == 0 {
 		return nil, 0, frameEOF
@@ -76,10 +90,15 @@ func readFrame(b []byte) ([]byte, int, frameResult) {
 	}
 	payload := b[frameHeader:end]
 	if crc32.Checksum(payload, crcTable) != binary.LittleEndian.Uint32(b[12:16]) {
-		if end == len(b) {
-			return nil, 0, frameTorn // last record: a write that never completed
+		if end != len(b) {
+			return nil, 0, frameBad
 		}
-		return nil, 0, frameBad
+		if n > 0 && payload[n-1] == 0 {
+			// No written record ends in a zero byte (payloads are JSON):
+			// the file was grown and its data never arrived.
+			return nil, 0, frameTorn
+		}
+		return nil, end, frameBadLast
 	}
 	return payload, end, frameOK
 }

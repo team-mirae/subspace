@@ -3,6 +3,7 @@
 package coord_test
 
 import (
+	"net/http"
 	"net/netip"
 	"slices"
 	"testing"
@@ -170,4 +171,59 @@ func TestPeerCaps(t *testing.T) {
 	if p := peerByName(m, "vps"); p == nil || !slices.Equal(p.Caps, all) {
 		t.Fatalf("a peer reporting v0.5.7 with no old clients left: %+v", p)
 	}
+}
+
+// The response tag of the key exchange (api.PeerCapPQRespTag) is in a
+// peer's entry only on that peer's own word: while its reports list it, in
+// full or by their hash, and neither by its version nor because the
+// deployment declares no old client left. A client that lists nothing new
+// reads the same maps as before.
+func TestPeerCapPQRespTag(t *testing.T) {
+	w := setup(t)
+	w.c.LongPoll = 100 * time.Millisecond
+	mac, vps := w.enroll("mac", "core"), w.enroll("vps", "cloud")
+	forms := []string{api.PeerCapPunch2, api.PeerCapPQLargeFragments}
+	withTag := append(slices.Clone(forms), api.PeerCapPQRespTag)
+	macReq := api.SyncRequest{WGPort: 51820, PQPort: 51821, ClientVersion: "v0.5.14", Instance: "m0"}
+	vpsReq := api.SyncRequest{WGPort: 51820, PQPort: 51821, ClientVersion: "v0.5.14", Instance: "v0",
+		Caps: []string{api.SyncCapKEMHash, api.SyncCapReportHash, api.SyncCapPQRespTag}}
+	seen := func(what string, want []string) *api.NetMap {
+		t.Helper()
+		m, code := w.syncWith(mac, macReq)
+		if p := peerByName(m, "vps"); code != 200 || p == nil || !slices.Equal(p.Caps, want) {
+			t.Fatalf("%s: vps in mac's map: %+v (%d), want caps %v", what, p, code, want)
+		}
+		return m
+	}
+	// A current client that doesn't list it.
+	if _, code := w.syncWith(vps, api.SyncRequest{WGPort: 51820, PQPort: 51821, ClientVersion: "v0.5.14", Instance: "v0"}); code != 200 {
+		t.Fatalf("sync: %d", code)
+	}
+	seen("not listed", forms)
+	// It lists it: its peers are told, and it is told nothing of a peer
+	// that does not.
+	vm, code := w.syncWith(vps, vpsReq)
+	if code != 200 || len(vm.Peers) != 1 || !slices.Equal(vm.Peers[0].Caps, forms) {
+		t.Fatalf("vps's map: %+v (%d), want mac with caps %v", vm, code, forms)
+	}
+	seen("listed", withTag)
+	// The same report by its hash keeps it.
+	byHash := api.SyncRequest{KnownVersion: vm.Version, Caps: vpsReq.Caps, ReportHash: api.ReportDigest(vpsReq)}
+	if _, code := w.syncWith(vps, byHash); code != 200 && code != http.StatusNoContent {
+		t.Fatalf("sync by hash: %d", code)
+	}
+	seen("listed, report by hash", withTag)
+	// A deployment's word for every client is not a client's word for this.
+	w.c.WithholdFromOldClients = true
+	w.syncWith(vps, api.SyncRequest{WGPort: 51820, PQPort: 51821, ClientVersion: "v0.5.14", Instance: "v0"})
+	seen("no longer listed, no old clients left", forms)
+	w.c.WithholdFromOldClients = false
+	// Nor is a version.
+	w.syncWith(vps, api.SyncRequest{WGPort: 51820, PQPort: 51821, ClientVersion: "v9.9.9", Instance: "v0"})
+	seen("a later version that doesn't list it", forms)
+	// An older client that somehow lists it: its own pairs' business.
+	old := vpsReq
+	old.ClientVersion, old.Instance = "v0.5.7", ""
+	w.syncWith(vps, old)
+	seen("listed by an old client", []string{api.PeerCapPQRespTag})
 }

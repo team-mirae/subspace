@@ -14,6 +14,14 @@
 //	I -> R: Conf  (I derived the same key: R installs, then acknowledges)
 //	R -> I: Ack   (I installs)
 //
+// An initiator can't tell a Resp from a forged one without two
+// decapsulations, and its session id travels in clear in the Init. Init2 and
+// Resp2 are the same two messages under other type bytes, with one more tag
+// at the end of the response, keyed from ss_R: the initiator checks it with
+// one hash before any KEM work, and only the responder the Init was made for
+// can make it (see respKey). An Init2 is answered with a Resp2 and an Init
+// with a Resp; an initiator sends an Init2 only to a peer known to answer it.
+//
 // ss_E gives forward secrecy, ss_R and ss_I mutual authentication; the
 // transcript binds both WireGuard keys, both static keys, the Init and both
 // response ciphertexts. The initiator's identity travels encrypted under a key
@@ -21,8 +29,13 @@
 // sx1 every encapsulation is P-521 + ML-KEM-1024, so each of the three
 // secrets needs both broken.
 //
-// Keys rotate every Rotate (30 s): each PSK protects at most that much
-// traffic, and a PSK older than MaxAge is never used.
+// A new PSK is agreed every Rotate (30 s), and a PSK older than MaxAge is
+// never used. A PSK keys the WireGuard handshakes made while it is the
+// current one, and a session lives as long as WireGuard lets it: a datapath
+// that handshakes on each new PSK has a session per PSK, one that
+// handshakes on its own timer (the kernel's, about every two minutes) keys
+// each session with the PSK current at that handshake and never uses the
+// others.
 package keyx
 
 import (
@@ -50,6 +63,10 @@ const (
 	TypeResp = 0x12
 	TypeConf = 0x13
 	TypeAck  = 0x14
+	// TypeInit2 is an Init whose sender takes a Resp2 in answer and nothing
+	// else; TypeResp2 is a Resp followed by the response tag.
+	TypeInit2 = 0x15
+	TypeResp2 = 0x16
 )
 
 const (
@@ -71,7 +88,8 @@ var (
 	ErrSession     = errors.New("keyx: no matching exchange")
 )
 
-// Sizes returns the Init and Resp sizes under a suite.
+// Sizes returns the Init and Resp sizes under a suite. An Init2 is as long as
+// an Init, and a Resp2 is a Resp and one tag (32 bytes) more.
 func Sizes(s suite.Suite) (initSize, respSize int) {
 	k := s.KEM()
 	initSize = hdrSize + k.EncapsulationKeySize() + k.CiphertextSize() + wgSize + aeadOverhead(s)
@@ -92,6 +110,9 @@ const DefaultSuite = suite.SX1
 
 // InitSize and RespSize are the message sizes under DefaultSuite.
 var InitSize, RespSize = Sizes(mustSuite(DefaultSuite))
+
+// Resp2Size is the size of a Resp2 under DefaultSuite.
+var Resp2Size = RespSize + tagSize
 
 func mustSuite(id suite.ID) suite.Suite {
 	s, err := suite.Lookup(id)
@@ -162,10 +183,21 @@ type Pending struct {
 	mu  sync.Mutex
 	esk suite.DecapsulationKey
 	ssR []byte
+
+	// tagged: the exchange began with an Init2, and only a Resp2 with the
+	// right tag completes it. rkey is the key of that tag. It has a lock of
+	// its own, so that PreCheck never waits for a Finish at work; where both
+	// locks are held, mu is taken first.
+	tagged bool
+	rmu    sync.Mutex
+	rkey   []byte
 }
 
 // PeerWG returns the responder this exchange is with.
 func (p *Pending) PeerWG() wireguard.PublicKey { return p.peerWG }
+
+// Tagged reports whether the exchange began with an Init2.
+func (p *Pending) Tagged() bool { return p.tagged }
 
 // Confirmed is an exchange whose PSK both sides derived, not yet installed.
 type Confirmed struct {
@@ -191,9 +223,43 @@ func (s *Static) idKey(ssR, sid []byte) []byte {
 	return k
 }
 
+// respKey is the key of a Resp2's tag: from ss_R, which the responder and
+// the initiator of this one exchange share and nobody else can learn from the
+// Init, and the session id. Both are new with every Init, so a tag made for
+// one exchange says nothing in another.
+func (s *Static) respKey(ssR, sid []byte) []byte {
+	k, err := s.suite.KDF(ssR, sid, "keyx resp auth", tagSize)
+	if err != nil {
+		panic(err)
+	}
+	return k
+}
+
+// respTag is the tag at the end of a Resp2: body is all of the message
+// before it (header, both ciphertexts, confirm), so no byte of a Resp2 can
+// change without the tag failing.
+func (s *Static) respTag(key, body []byte) []byte {
+	t, err := s.suite.KDF(key, s.suite.Hash("keyx resp tag", body), "keyx resp tag", tagSize)
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
 // Initiate starts an exchange with a peer whose static key comes from the
 // signed network map.
 func (s *Static) Initiate(peerWG wireguard.PublicKey, peerSPK []byte) ([]byte, *Pending, error) {
+	return s.initiate(TypeInit, peerWG, peerSPK)
+}
+
+// Initiate2 is Initiate with an Init2: the peer answers with a Resp2, which
+// PreCheck tells from a forged one without any KEM work. Only for a peer
+// known to take an Init2 (a client that does not ignores it).
+func (s *Static) Initiate2(peerWG wireguard.PublicKey, peerSPK []byte) ([]byte, *Pending, error) {
+	return s.initiate(TypeInit2, peerWG, peerSPK)
+}
+
+func (s *Static) initiate(t byte, peerWG wireguard.PublicKey, peerSPK []byte) ([]byte, *Pending, error) {
 	peer, err := s.suite.KEM().NewEncapsulationKey(peerSPK)
 	if err != nil {
 		return nil, nil, ErrMalformed
@@ -210,7 +276,10 @@ func (s *Static) Initiate(peerWG wireguard.PublicKey, peerSPK []byte) ([]byte, *
 	if _, err := rand.Read(p.SessionID[:]); err != nil {
 		return nil, nil, err
 	}
-	msg := header(TypeInit, s.suite.ID(), p.SessionID[:])
+	if t == TypeInit2 {
+		p.tagged, p.rkey = true, s.respKey(ssR, p.SessionID[:])
+	}
+	msg := header(t, s.suite.ID(), p.SessionID[:])
 	msg = append(msg, esk.EncapsulationKey().Bytes()...)
 	msg = append(msg, ctR...)
 	a, err := s.suite.NewAEAD(s.idKey(ssR, p.SessionID[:]))
@@ -246,11 +315,12 @@ func (s *Static) header(msg []byte, t byte, size int) bool {
 	return len(msg) == size && msg[0] == t && suite.ID(binary.BigEndian.Uint16(msg[1:])) == s.suite.ID()
 }
 
-// Respond answers an Init. The PSK is to be installed only once CheckConf
-// accepts the initiator's Conf.
+// Respond answers an Init with a Resp, and an Init2 with a Resp2. The PSK is
+// to be installed only once CheckConf accepts the initiator's Conf.
 func (s *Static) Respond(msg []byte, lookup Lookup) ([]byte, *Confirmed, error) {
 	initSize, _ := Sizes(s.suite)
-	if !s.header(msg, TypeInit, initSize) {
+	tagged := s.header(msg, TypeInit2, initSize)
+	if !tagged && !s.header(msg, TypeInit, initSize) {
 		return nil, nil, ErrMalformed
 	}
 	k := s.suite.KEM()
@@ -303,17 +373,26 @@ func (s *Static) Respond(msg []byte, lookup Lookup) ([]byte, *Confirmed, error) 
 	c := &Confirmed{Peer: who, PSK: psk, suite: s.suite.ID(), conf: conf, ack: ack}
 	copy(c.SessionID[:], sid)
 
-	resp := header(TypeResp, s.suite.ID(), sid)
+	t := byte(TypeResp)
+	if tagged {
+		t = TypeResp2
+	}
+	resp := header(t, s.suite.ID(), sid)
 	resp = append(resp, ctE...)
 	resp = append(resp, ctI...)
 	resp = append(resp, confirm...)
+	if tagged {
+		key := s.respKey(ssR, sid)
+		resp = append(resp, s.respTag(key, resp)...)
+		clear(key)
+	}
 	return resp, c, nil
 }
 
-// SessionOf returns the session id of a Resp.
+// SessionOf returns the session id of a Resp or a Resp2.
 func SessionOf(msg []byte) ([sidSize]byte, bool) {
 	var sid [sidSize]byte
-	if len(msg) != RespSize || msg[0] != TypeResp {
+	if !(len(msg) == RespSize && msg[0] == TypeResp) && !(len(msg) == Resp2Size && msg[0] == TypeResp2) {
 		return sid, false
 	}
 	copy(sid[:], msg[3:hdrSize])
@@ -330,15 +409,50 @@ func ConfSession(msg []byte) ([sidSize]byte, bool) {
 	return sid, true
 }
 
-// Finish checks a Resp. On success send c.Conf() until c.CheckAck accepts an
-// Ack, then install c.PSK. A forged Resp (the session id is in clear) does not
-// cancel the exchange.
-func (s *Static) Finish(p *Pending, resp []byte) (*Confirmed, error) {
+// respForm reports whether resp has the form p's exchange is answered in
+// (a Resp2 if it began with an Init2, a Resp if not) and is under its suite.
+func (s *Static) respForm(p *Pending, resp []byte) bool {
 	_, respSize := Sizes(s.suite)
-	if !s.header(resp, TypeResp, respSize) {
+	if p.tagged {
+		return s.header(resp, TypeResp2, respSize+tagSize)
+	}
+	return s.header(resp, TypeResp, respSize)
+}
+
+// PreCheck reports whether resp can be the answer to p as far as that shows
+// without KEM work: it has the form p's exchange is answered in and its
+// session id, and, where that form is a Resp2, the tag only p's responder
+// can have made for these very bytes. What it refuses, Finish refuses too, so
+// a caller that bounds how many responses it lets Finish check asks here
+// first: of an exchange begun with Initiate2 nothing an outsider made then
+// counts against that bound. It costs one hash of the message, and never
+// waits for a Finish at work on p.
+func (s *Static) PreCheck(p *Pending, resp []byte) bool {
+	if !s.respForm(p, resp) || [sidSize]byte(resp[3:hdrSize]) != p.SessionID {
+		return false
+	}
+	return !p.tagged || s.checkTag(p, resp)
+}
+
+// checkTag compares the tag of a Resp2 of the right size.
+func (s *Static) checkTag(p *Pending, resp []byte) bool {
+	p.rmu.Lock()
+	defer p.rmu.Unlock()
+	if p.rkey == nil {
+		return false // wiped
+	}
+	body := len(resp) - tagSize
+	return subtle.ConstantTimeCompare(s.respTag(p.rkey, resp[:body]), resp[body:]) == 1
+}
+
+// Finish checks a Resp, or the Resp2 that answers an Init2. On success send
+// c.Conf() until c.CheckAck accepts an Ack, then install c.PSK. A forged
+// response (the session id is in clear) does not cancel the exchange.
+func (s *Static) Finish(p *Pending, resp []byte) (*Confirmed, error) {
+	if !s.respForm(p, resp) {
 		return nil, ErrMalformed
 	}
-	sid, _ := SessionOf(resp)
+	sid := [sidSize]byte(resp[3:hdrSize])
 	if sid != p.SessionID {
 		return nil, ErrSession
 	}
@@ -346,6 +460,10 @@ func (s *Static) Finish(p *Pending, resp []byte) (*Confirmed, error) {
 	defer p.mu.Unlock()
 	if p.esk == nil {
 		return nil, ErrSession
+	}
+	// The tag first: it is what is cheap to check.
+	if p.tagged && !s.checkTag(p, resp) {
+		return nil, ErrAuth
 	}
 	ct := s.suite.KEM().CiphertextSize()
 	ctE := resp[hdrSize : hdrSize+ct]
@@ -362,7 +480,7 @@ func (s *Static) Finish(p *Pending, resp []byte) (*Confirmed, error) {
 	defer clear(ssI)
 	th := s.transcript(s.WG, p.peerWG, s.pub, p.peerSPK, p.init, ctE, ctI)
 	psk, confirm, conf, ack := s.derive(ssE, p.ssR, ssI, th)
-	if subtle.ConstantTimeCompare(confirm, resp[hdrSize+2*ct:]) != 1 {
+	if subtle.ConstantTimeCompare(confirm, resp[hdrSize+2*ct:hdrSize+2*ct+tagSize]) != 1 {
 		clear(psk[:])
 		return nil, ErrAuth
 	}
@@ -380,6 +498,10 @@ func (p *Pending) Wipe() {
 func (p *Pending) wipe() {
 	clear(p.ssR)
 	p.esk = nil
+	p.rmu.Lock()
+	clear(p.rkey)
+	p.rkey = nil
+	p.rmu.Unlock()
 }
 
 // Conf is the initiator's key confirmation (resent until acknowledged).

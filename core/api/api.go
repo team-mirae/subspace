@@ -172,6 +172,12 @@ const (
 	// SyncCapReportHash: the client may send ReportHash instead of an
 	// unchanged report.
 	SyncCapReportHash = "report-hash"
+	// SyncCapPQRespTag says nothing of the sync: it is the client's word
+	// about its own key exchange, that it has what PeerCapPQRespTag names.
+	// A coordinator that knows the name puts PeerCapPQRespTag on this node's
+	// entry in its peers' maps, for as long as the node's reports list it;
+	// one that doesn't ignores it, and the node's peers go on as before.
+	SyncCapPQRespTag = "pq-resp-tag"
 )
 
 // SyncReportNeeded is the HTTP status a coordinator answers a sync with when
@@ -551,6 +557,15 @@ const (
 	PeerCapPunch2 = "punch2"
 	// PeerCapPQLargeFragments is the two-fragment PQ message form.
 	PeerCapPQLargeFragments = "pq-large-fragments"
+	// PeerCapPQRespTag: the peer answers a key-exchange Init2 with a Resp2,
+	// whose tag an initiator checks before any KEM work (core/keyx), and as
+	// the pair's designated initiator it makes way for the other side's
+	// exchange when its own ends unfinished (docs/spec.md §2). A node sends
+	// such a peer only Init2s. Unlike the forms above, this one is in a
+	// peer's entry only on the peer's own word (SyncCapPQRespTag in its
+	// reports), never for a deployment as a whole and never by its version:
+	// a client that doesn't have it ignores an Init2.
+	PeerCapPQRespTag = "pq-resp-tag"
 )
 
 // InboundRule admits new connections from Sources to Ports.

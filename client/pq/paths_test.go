@@ -55,8 +55,8 @@ func newNet(t *testing.T, endpoints func(direct, relay netip.AddrPort) []netip.A
 		// The relay path first, as the daemon lists them.
 		endpoints = func(direct, relay netip.AddrPort) []netip.AddrPort { return []netip.AddrPort{relay, direct} }
 	}
-	s.lo.m.SetPeers([]Peer{{WG: s.hi.st.WG, SPK: s.hi.st.Public(), Endpoints: endpoints(s.hi.addr, n.virt[1])}})
-	s.hi.m.SetPeers([]Peer{{WG: s.lo.st.WG, SPK: s.lo.st.Public(), Endpoints: endpoints(s.lo.addr, n.virt[0])}})
+	s.lo.m.SetPeers([]Peer{{WG: s.hi.st.WG, SPK: s.hi.st.Public(), Endpoints: endpoints(s.hi.addr, n.virt[1]), RespTag: allTagged}})
+	s.hi.m.SetPeers([]Peer{{WG: s.lo.st.WG, SPK: s.lo.st.Public(), Endpoints: endpoints(s.lo.addr, n.virt[0]), RespTag: allTagged}})
 	return n
 }
 
@@ -188,8 +188,8 @@ func TestRelayCannotKeepTheExchange(t *testing.T) {
 	// Once the peer has answered directly, the relay is left out.
 	clear(n.toRelay)
 	n.rotations(10*time.Minute, Rotate+2*RetryEvery)
-	if n.toRelay[TypeInitAuth] != 0 || n.toRelay[keyx.TypeResp] != 0 {
-		t.Fatalf("the relay still got %d Inits and %d responses of a pair that answers directly", n.toRelay[TypeInitAuth], n.toRelay[keyx.TypeResp])
+	if n.toRelay[TypeInitAuth] != 0 || n.toRelay[respType()] != 0 {
+		t.Fatalf("the relay still got %d Inits and %d responses of a pair that answers directly", n.toRelay[TypeInitAuth], n.toRelay[respType()])
 	}
 }
 
@@ -204,7 +204,7 @@ func TestRotationPrefersTheDirectPath(t *testing.T) {
 	if got := n.rotations(10*time.Minute, Rotate+RetryEvery); got < minRotations(10*time.Minute, Rotate+RetryEvery) {
 		t.Fatalf("%d rotations in 10 minutes", got)
 	}
-	if n.toRelay[TypeInitAuth]+n.toRelay[keyx.TypeResp]+n.toRelay[keyx.TypeConf]+n.toRelay[keyx.TypeAck] != 0 {
+	if n.toRelay[TypeInitAuth]+n.toRelay[respType()]+n.toRelay[keyx.TypeConf]+n.toRelay[keyx.TypeAck] != 0 {
 		t.Fatalf("rotations of a pair with a working direct path went through the relay: %v", n.toRelay)
 	}
 	if due := int(10 * time.Minute / Rotate); n.toDirect[TypeInitAuth] > due+1 {
@@ -281,7 +281,7 @@ func TestRelayAnswersAreLimited(t *testing.T) {
 		n.sent[1] = nil
 		n.mu.Unlock()
 		for _, w := range sent {
-			if typ := frameType(w.frame); typ == keyx.TypeResp {
+			if typ := frameType(w.frame); typ == respType() {
 				if w.to == n.virt[0] {
 					n.toRelay[typ]++
 				} else {
@@ -290,13 +290,13 @@ func TestRelayAnswersAreLimited(t *testing.T) {
 			}
 		}
 	}
-	if got, most := n.toRelay[keyx.TypeResp], relayRespBurst+seconds/int(relayEvery/time.Second)+1; got > most {
+	if got, most := n.toRelay[respType()], relayRespBurst+seconds/int(relayEvery/time.Second)+1; got > most {
 		t.Fatalf("%d responses through the relay in %d s, want %d at most", got, seconds, most)
 	}
-	if got := n.toRelay[keyx.TypeResp]; got < relayRespBurst+seconds/int(relayEvery/time.Second)-2 {
+	if got := n.toRelay[respType()]; got < relayRespBurst+seconds/int(relayEvery/time.Second)-2 {
 		t.Fatalf("only %d responses through the relay in %d s: an honest retry would starve", got, seconds)
 	}
-	if got := n.toDirect[keyx.TypeResp]; got < seconds-1 {
+	if got := n.toDirect[respType()]; got < seconds-1 {
 		t.Fatalf("%d of %d Inits answered over the direct path, which no limit applies to", got, seconds)
 	}
 }
@@ -431,7 +431,7 @@ func TestLateStartCrossing(t *testing.T) {
 		t.Fatalf("the lower side sent %d frames on the peer's Init, want its own Init again", len(again))
 	}
 	respHi := c.toHi(again) // hi answers lo's Init
-	if len(respHi) == 0 || frameType(respHi[0]) != keyx.TypeResp {
+	if len(respHi) == 0 || frameType(respHi[0]) != respType() {
 		t.Fatal("the higher side didn't answer the lower side's Init")
 	}
 	confLo := c.toLo(respHi)

@@ -388,7 +388,8 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 func (c *Coordinator) reportedState(req *api.SyncRequest, nodeID string) nodeState {
 	// (SSHHostLegacy is not kept: nothing acts on it.)
 	st := nodeState{WGPort: req.WGPort, PQPort: cleanPQPort(req.PQPort, req.WGPort), SSHPort: cleanSSHPort(req.SSHPort),
-		Version: cleanVersion(req.ClientVersion), Datapath: cleanDatapath(req.Datapath), NAT: cleanNAT(req.NAT), Instance: cleanInstance(req.Instance)}
+		Version: cleanVersion(req.ClientVersion), Datapath: cleanDatapath(req.Datapath), NAT: cleanNAT(req.NAT), Instance: cleanInstance(req.Instance),
+		PQRespTag: api.HasCap(req.Caps, api.SyncCapPQRespTag)}
 	// Candidates are kept in the node's order (default-route address
 	// first); map building appends its mappings and the public address we
 	// see (with its WireGuard port; correct behind 1:1 NAT such as EC2

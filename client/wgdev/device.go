@@ -121,6 +121,9 @@ type Device struct {
 	loadMu    sync.Mutex
 	loadStart time.Time
 	loadCount int
+	// The same for handshake responses (see respUnderLoad).
+	respLoadStart time.Time
+	respLoadCount int
 
 	// Lock order: mu, then a peer's mu, then idxMu or timerMu. Those two
 	// are leaves: nothing else is taken while one is held, so the session
@@ -181,8 +184,10 @@ type Device struct {
 	hsSeen          map[seenKey]struct{}
 	hsRing          []seenKey
 	hsNext          int
-	// hsWorked counts initiations that went on to the DH work (for tests).
-	hsWorked atomic.Uint64
+	// hsWorked counts initiations that went on to the DH work, respWorked
+	// responses (for tests).
+	hsWorked   atomic.Uint64
+	respWorked atomic.Uint64
 
 	fatalOnce sync.Once
 	closed    chan struct{}
@@ -1042,7 +1047,9 @@ func (d *Device) initSource(src netip.AddrPort) netip.AddrPort {
 }
 
 // allowInitiation reports whether one more initiation with a valid mac2
-// from src may be worked on, while under load.
+// from src may be worked on, while under load. A response with a valid
+// mac2 draws on the same budgets while responses are under load
+// (handleResponse): both cost the DH work, and a source has one share of it.
 //
 // There are two pools. A source a peer is expected at (a relay address,
 // or a peer's endpoint, candidate or an address and port its confirmed
@@ -1383,9 +1390,44 @@ func (d *Device) handleResponse(msg []byte, src netip.AddrPort, w *work) {
 	if p == nil || !d.fromPeer(src, p) {
 		return
 	}
+	// A response is worked on only if it names the initiation in flight
+	// and its sender knows this node's public key: anything else would be
+	// refused further on, and is no sign of load.
+	p.mu.Lock()
+	inFlight := !p.gone && p.pendingIndex == idx
+	p.mu.Unlock()
+	if !inFlight || !d.local.CheckMAC1(msg) {
+		return
+	}
+	// A response costs its receiver two DH operations before it can be
+	// told from one that is not the peer's. While many fail, a response is
+	// treated as an initiation is under load: it needs a valid mac2 (a
+	// cookie reply bound to the source address answers one without, and
+	// the peer's next response carries it), and then has the share of the
+	// DH work its source has. A response is never held against a count of
+	// failures for its own handshake: the peer's own would be turned away
+	// with the rest.
+	now := d.now()
+	if d.respUnderLoad(now, false) {
+		srcb := cookieSource(src)
+		if !d.local.CheckMAC2(msg, srcb) {
+			if d.isRelay(src) && !p.relayAnswer(now) {
+				return
+			}
+			if reply, err := d.local.CreateCookieReply(msg, srcb); err == nil {
+				d.conn.WriteToUDPAddrPort(reply, src)
+			}
+			return
+		}
+		if !d.allowInitiation(src, now) {
+			return
+		}
+	}
 	drops := p.dropCount()
+	d.respWorked.Add(1)
 	kp, err := p.hs.ConsumeResponse(msg)
 	if err != nil {
+		d.respUnderLoad(now, true)
 		return
 	}
 	d.sessionMade(p, kp, drops, src, w)
@@ -1793,6 +1835,28 @@ func (d *Device) underLoad(now time.Time) bool {
 	}
 	d.loadCount++
 	return d.loadCount > loadThreshold
+}
+
+// respUnderLoad reports whether handshake responses are under load: more
+// than loadThreshold of them, each naming an initiation in flight and with
+// a valid mac1, failed the handshake within loadWindow. failed counts one
+// more. Responses that complete a handshake don't count, however many: a
+// node with many peers gets as many at once when it starts, and none of
+// them is load. It is counted apart from initiations, so that neither kind
+// changes how the other is treated.
+func (d *Device) respUnderLoad(now time.Time, failed bool) bool {
+	d.loadMu.Lock()
+	defer d.loadMu.Unlock()
+	if now.Sub(d.respLoadStart) > loadWindow {
+		if !failed {
+			return false
+		}
+		d.respLoadStart, d.respLoadCount = now, 0
+	}
+	if failed {
+		d.respLoadCount++
+	}
+	return d.respLoadCount > loadThreshold
 }
 
 // cookieSource is the address bytes a cookie is bound to (IP, then port).

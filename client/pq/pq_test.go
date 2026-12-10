@@ -62,10 +62,15 @@ func managerFor(t *testing.T, k wireguard.PrivateKey, clock ...func() time.Time)
 	return m, st, s
 }
 
-// sealedInit is a fresh authenticated Init from i for r, as i would send it.
+// sealedInit is a fresh authenticated Init from i for r, as i would send it
+// (an Init2 where the harnesses' pairs use the tag).
 func sealedInit(t *testing.T, i *Manager, r *keyx.Static) []byte {
 	t.Helper()
-	init, _, err := i.static.Initiate(r.WG, r.Public())
+	initiate := i.static.Initiate
+	if allTagged {
+		initiate = i.static.Initiate2
+	}
+	init, _, err := initiate(r.WG, r.Public())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,8 +638,8 @@ func newCrossing(t *testing.T) *crossing {
 	}
 	c.lo.SetVia(c.qLo.via)
 	c.hi.SetVia(c.qHi.via)
-	c.peerLo = Peer{WG: c.sLo.WG, SPK: c.sLo.Public(), Endpoints: []netip.AddrPort{c.aLo}}
-	c.peerHi = Peer{WG: c.sHi.WG, SPK: c.sHi.Public(), Endpoints: []netip.AddrPort{c.aHi}}
+	c.peerLo = Peer{WG: c.sLo.WG, SPK: c.sLo.Public(), Endpoints: []netip.AddrPort{c.aLo}, RespTag: allTagged}
+	c.peerHi = Peer{WG: c.sHi.WG, SPK: c.sHi.Public(), Endpoints: []netip.AddrPort{c.aHi}, RespTag: allTagged}
 	return c
 }
 

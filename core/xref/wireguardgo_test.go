@@ -141,3 +141,60 @@ func TestWireguardGoPSKMismatch(t *testing.T) {
 		t.Fatal("handshake succeeded with mismatched PSK")
 	}
 }
+
+// A node under load may answer a handshake response with a cookie reply
+// instead of working on it. wireguard-go keeps the cookie from such a reply,
+// and its response to our next initiation carries a mac2 made from it.
+func TestWireguardGoTakesACookieForItsResponse(t *testing.T) {
+	cfg, _, _ := setup(t, true)
+	local, err := wireguard.NewLocal(cfg.Private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hp := local.NewPeer(cfg.Peer)
+	hp.SetPresharedKey(cfg.PSK)
+	// What the cookie is bound to: any bytes will do here, as long as the
+	// same ones are used to check the mac2.
+	src := []byte("where the response came from")
+	response := func(idx uint32) []byte {
+		t.Helper()
+		init, err := hp.CreateInitiation(idx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cfg.Conn.WriteToUDP(init, cfg.Endpoint); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 2048)
+		for {
+			cfg.Conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+			n, _, err := cfg.Conn.ReadFromUDP(buf)
+			if err != nil {
+				t.Fatalf("no response from wireguard-go: %v", err)
+			}
+			if n == wireguard.MessageResponseSize && buf[0] == wireguard.MessageResponseType {
+				return append([]byte(nil), buf[:n]...)
+			}
+		}
+	}
+	resp := response(1)
+	if !local.CheckMAC1(resp) || local.CheckMAC2(resp, src) {
+		t.Fatal("the first response should carry a valid mac1 and no mac2")
+	}
+	reply, err := local.CreateCookieReply(resp, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.Conn.WriteToUDP(reply, cfg.Endpoint); err != nil {
+		t.Fatal(err)
+	}
+	// wireguard-go takes an initiation from one peer every 50 ms at most.
+	time.Sleep(200 * time.Millisecond)
+	resp = response(2)
+	if !local.CheckMAC2(resp, src) {
+		t.Fatal("wireguard-go's response after a cookie reply carries no valid mac2")
+	}
+	if _, err := hp.ConsumeResponse(resp); err != nil {
+		t.Fatalf("the response with the mac2 does not complete the handshake: %v", err)
+	}
+}

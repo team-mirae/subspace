@@ -32,3 +32,18 @@ func TestPeerCapsChooseForms(t *testing.T) {
 		t.Fatal("fallback to the reported version")
 	}
 }
+
+// The key exchange's response tag is used with a peer only if the map lists
+// it for that peer: a version says nothing of it, with or without Caps in
+// the map.
+func TestPeerListsRespTag(t *testing.T) {
+	with := api.Peer{ClientVersion: "v0.5.14", Caps: []string{api.PeerCapPunch2, api.PeerCapPQLargeFragments, api.PeerCapPQRespTag}}
+	without := api.Peer{ClientVersion: "v9.9.9", Caps: []string{api.PeerCapPunch2, api.PeerCapPQLargeFragments}}
+	none := api.Peer{ClientVersion: "v9.9.9"}
+	if !peerLists(&with, api.PeerCapPQRespTag) {
+		t.Fatal("a peer that lists the tag")
+	}
+	if peerLists(&without, api.PeerCapPQRespTag) || peerLists(&none, api.PeerCapPQRespTag) {
+		t.Fatal("a peer that doesn't list the tag has it by its version")
+	}
+}

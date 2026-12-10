@@ -13,9 +13,11 @@
 // WireGuard key is the designated initiator; either side initiates when it
 // has no PSK yet, the other side starts a rotation the designated one is a
 // few seconds late with, and simultaneous initiations are resolved in favor
-// of the lower key. If no exchange succeeds for MaxPSKAge (keyx.MaxAge,
-// 150 s) the peer's PSK is replaced with a random one, so the tunnel fails
-// closed instead of ever falling back to a zero PSK.
+// of the lower key, for as long as its exchange is in flight and no longer:
+// one that ends unfinished makes way for the peer's (see yield). If no
+// exchange succeeds for MaxPSKAge (keyx.MaxAge, 150 s) the peer's PSK is
+// replaced with a random one, so the tunnel fails closed instead of ever
+// falling back to a zero PSK.
 package pq
 
 import (
@@ -66,6 +68,17 @@ const (
 	// Init of the peer's: as long as the peer goes on sending the InitConf
 	// that completes its exchange (see attemptIn).
 	answerWait = (confTries - 1) * confResend
+	// yieldWait is how long the designated side starts no exchange of its
+	// own after one that ended unfinished while the peer was trying to start
+	// its own (see yield): until the peer's next attempt has come, whichever
+	// of its two rhythms it keeps (RetryEvery, or waitOut after our last
+	// Init), and been answered.
+	yieldWait = pendingTTL + answerWait
+	// waitOut is how long after an Init of a peer that holds the lower key
+	// and doesn't yield (a client from before Peer.RespTag) an exchange of
+	// our own is not started again: until the peer's has ended on its side
+	// (pendingTTL there) and a moment more, for the two clocks and the path.
+	waitOut = pendingTTL + time.Second
 	// kickWait is how far a kicked attempt keeps from the one before it:
 	// more than minInitInterval, or it could reach the peer a moment inside
 	// the second and be refused.
@@ -116,6 +129,18 @@ type Peer struct {
 	// It decides the form of the first Init of an exchange only: a retry
 	// goes in the old size, and a response in the form its Init came in.
 	LargeFragments bool
+	// RespTag: the peer's client lists the capability "pq-resp-tag" in the
+	// signed map. Such a client answers an Init2 with a response that
+	// carries a tag only it can have made for that Init, which is checked
+	// before anything a response costs (keyx.Initiate2, keyx.PreCheck), and
+	// as the designated initiator it makes way for this side's exchange when
+	// its own ends unfinished (yield). Every exchange started with such a
+	// peer is an Init2, the retries too: which form an exchange takes is
+	// decided by the signed map alone, never by what did or did not arrive,
+	// so there is no falling back to the form without the tag. A client
+	// without it ignores an Init2; whichever form arrives from a peer is
+	// answered in kind, whatever this says.
+	RespTag bool
 }
 
 // Installer receives each new PSK (and random ones on expiry). rekey asks
@@ -132,15 +157,19 @@ type Manager struct {
 
 	frags  fragTable   // messages in assembly (its own lock)
 	trials trialBudget // scans for an Init's sender (its own lock)
-	// knownSrc is m.known, for readers that don't take m.mu (sourceKnown).
+	// knownSrc is m.known, for readers that don't take m.mu (sourceNear);
+	// exactSrc the addresses and ports peers are known at (sourceKnown).
 	knownSrc atomic.Pointer[map[netip.Addr][]authKey]
+	exactSrc atomic.Pointer[map[netip.AddrPort]struct{}]
 	// respSources: checks of responses from addresses their peer is not
 	// known at, per source and in all (see mayCheckResp). respChecks
-	// counts the checks made (tests).
+	// counts the checks made, respRefused the responses refused before one
+	// (keyx.PreCheck; tests).
 	respSources trialBudget
 	// respAll: checks of responses from listed addresses, all peers together.
-	respAll    bucket
-	respChecks atomic.Uint64
+	respAll     bucket
+	respChecks  atomic.Uint64
+	respRefused atomic.Uint64
 	// work runs what the socket's reader hands over (see dispatch).
 	work workQueue
 
@@ -153,6 +182,10 @@ type Manager struct {
 	ticks  atomic.Uint64
 	manual bool
 	due    time.Time
+	// before (tests): this manager behaves as a client from before
+	// Peer.RespTag did, to show what a pair with one in it does: it ignores
+	// an Init2, and as the designated side never makes way (yield).
+	before bool
 
 	mu           sync.Mutex
 	via          func(to netip.AddrPort, frame []byte) bool
@@ -211,6 +244,14 @@ type peerState struct {
 	pendingTo  []netip.AddrPort
 	// pendingLarge: it was sent in the larger fragments.
 	pendingLarge bool
+	// refused: while our exchange now in flight has been, an Init of the
+	// peer's was left unanswered for it (ownWins). yieldedAt: when an
+	// exchange of ours last made way for the peer's (yield).
+	refused   bool
+	yieldedAt time.Time
+	// crossTried: our last attempt went out while an exchange of the peer's
+	// was in flight that it couldn't win against (crosses).
+	crossTried bool
 	// confirming: Resp2 checked (confResp), InitConf sent to every address
 	// the response came from (confTo), waiting for the Ack.
 	confirming *keyx.Confirmed
@@ -284,6 +325,7 @@ func newManager(static *keyx.Static, listen netip.AddrPort, install Installer, l
 	m := &Manager{static: static, conn: conn, install: install, log: log, now: now,
 		peers: map[wireguard.PublicKey]*peerState{}, closed: make(chan struct{})}
 	m.frags.known = m.sourceKnown
+	m.frags.near = func(from netip.AddrPort, _ bool) bool { return m.sourceNear(from) }
 	m.work.wake = make(chan struct{}, 1)
 	m.timer = time.NewTimer(time.Hour)
 	m.timer.Stop() // nothing is due until there are peers
@@ -512,6 +554,7 @@ func (m *Manager) Seen(peer wireguard.PublicKey) {
 // outside the manager's lock.
 func (st *peerState) dropExchanges() {
 	st.pending, st.pendingMsg, st.pendingTo = nil, nil, nil
+	st.refused, st.yieldedAt, st.crossTried = false, time.Time{}, false
 	if st.confirming != nil {
 		st.confirming.Wipe()
 	}
@@ -594,6 +637,26 @@ func (m *Manager) designated(peer wireguard.PublicKey) bool {
 // held.
 func (m *Manager) ownWins(st *peerState) bool {
 	return (st.pending != nil || st.confirming != nil) && m.designated(st.WG)
+}
+
+// yield makes way for the peer's exchange: ours, which ended unfinished
+// while an Init of the peer's was refused for it, is dropped, and none of our
+// own starts for yieldWait, so the peer's next Init finds nothing of ours in
+// flight and is answered. The lower key's exchange wins a crossing because
+// one of the two must, and that holds for an exchange that can still
+// complete: precedence belongs to an exchange in flight, not to the side
+// that holds the lower key, so one that drew no response by the time its
+// retry is due does not pass it on to the retry. A pair then needs only
+// one of its two directions to work. Ours is dropped before the peer's is
+// answered, so the two can still never both complete. It returns our
+// pending exchange, if there is one, for the caller to wipe once the lock is
+// released. m.mu is held.
+func (m *Manager) yield(st *peerState, now time.Time) *keyx.Pending {
+	old := st.pending
+	st.pending, st.pendingMsg, st.pendingTo = nil, nil, nil
+	st.refused, st.yieldedAt = false, now
+	m.log.Debug("PQ exchange unfinished and the peer is starting one: making way for it", "peer", st.WG.String())
+	return old
 }
 
 // relayed reports whether a is a relay address of st's peer. m.mu is held.
@@ -682,7 +745,14 @@ func (m *Manager) heardAt(st *peerState, from netip.AddrPort, relayed, copy bool
 		return
 	}
 	if !relayed {
-		st.heard = from
+		if st.heard != from {
+			st.heard = from
+			// Its messages are expected from there: reassembly counts that
+			// address and port for itself from now on.
+			if !m.sourceKnown(from, false) {
+				m.reindex()
+			}
+		}
 		return
 	}
 	// A relay names the sender of what it delivers. Once the caller has
@@ -701,6 +771,7 @@ func (m *Manager) heardAt(st *peerState, from netip.AddrPort, relayed, copy bool
 func (m *Manager) completed(st *peerState, now time.Time) {
 	st.pskAt, st.failedAt = now, time.Time{}
 	st.tries, st.sinceOK, st.kicked, st.renew = 0, 0, false, false
+	st.refused, st.crossTried = false, false
 	// The next rotation goes to where the peer answered directly during
 	// this exchange; if only the relay carried it, to every path again.
 	if st.lastDirect != st.heard {
@@ -768,7 +839,32 @@ func (m *Manager) attemptIn(st *peerState, now time.Time) (time.Duration, bool) 
 			wait = max(wait, hold)
 		}
 	}
+	// An exchange of ours just made way for the peer's (yield).
+	if hold := yieldWait - m.since(now, st.yieldedAt); hold > 0 && !st.yieldedAt.IsZero() {
+		wait = max(wait, hold)
+	}
+	// The peer holds the lower key and is a client that never makes way:
+	// while an exchange of its own is in flight it answers none of ours, and
+	// each Init of ours has it start its retries over, RetryEvery apart and
+	// each in flight until the next. Left alone, its retries thin out, and
+	// an Init that arrives once its last one has ended is answered. So when
+	// an attempt of ours has gone out into an exchange of the peer's (which
+	// may be what shows the peer where we are: crossed), the next waits
+	// until the peer has sent no Init for waitOut; the one after that may
+	// cross again. With a peer whose own exchanges complete this never comes
+	// up, and with one that makes way it is not needed.
+	if st.crossTried && m.crosses(st, now) {
+		wait = max(wait, waitOut-m.since(now, st.lastInit))
+	}
 	return wait, true
+}
+
+// crosses reports whether an exchange of ours started now would find one of
+// the peer's in flight that it can't win against: the peer holds the lower
+// key, is not known to make way (Peer.RespTag), and sent an Init less than
+// waitOut ago. m.mu is held.
+func (m *Manager) crosses(st *peerState, now time.Time) bool {
+	return !m.before && !m.designated(st.WG) && !st.RespTag && !st.lastInit.IsZero() && m.since(now, st.lastInit) < waitOut
 }
 
 // schedule sets the timer for the earliest thing tick has to do, or stops
@@ -847,6 +943,7 @@ func (m *Manager) tick() {
 		authKey []byte
 		eps     []netip.AddrPort
 		large   bool
+		tagged  bool
 		gen     uint64
 	}
 	var jobs []job
@@ -867,6 +964,10 @@ func (m *Manager) tick() {
 	}
 	m.failClose = nil
 	for k, st := range m.peers {
+		// Our exchange is in flight up to this pass, and an Init of the
+		// peer's was refused for it: if it is not to be given more time, it
+		// makes way (yield), and no other of ours follows it at once.
+		blocking := st.refused && !m.before
 		// Every comparison here is "at or past" what schedule set the
 		// timer for, so a wake at exactly that time does the work.
 		if !st.pskAt.IsZero() && m.since(now, st.pskAt) >= MaxPSKAge {
@@ -877,6 +978,9 @@ func (m *Manager) tick() {
 		if st.pending != nil && m.since(now, st.pendingAt) >= pendingTTL {
 			wipe = append(wipe, st.pending)
 			st.pending, st.pendingMsg, st.pendingTo = nil, nil, nil
+			// (Whether the peer's Inits were refused for it counts only if
+			// another of ours would follow now; see below.)
+			st.refused = false
 		}
 		for sid, a := range st.awaiting {
 			if m.since(now, a.at) >= confirmTTL {
@@ -891,12 +995,25 @@ func (m *Manager) tick() {
 			if st.confCount >= confTries {
 				c.Wipe()
 				st.confirming, st.confResp, st.confTo = nil, nil, nil // the next attempt starts over
+				// This one was answered and its confirmation sent: the peer
+				// may hold its PSK already and have no reason to start an
+				// exchange, so ours is tried again at once, not held back
+				// for one of the peer's.
+				st.refused, blocking = false, false
 			} else {
 				st.confSent, st.confCount = now, st.confCount+1
 				resends = append(resends, resend{c.Conf(), slices.Clone(st.confTo)})
 			}
 		}
 		if d, ok := m.attemptIn(st, now); !ok || d > 0 {
+			continue
+		}
+		if blocking {
+			// Our next attempt is due and the one before it drew no
+			// response: the peer's exchange goes first.
+			if old := m.yield(st, now); old != nil {
+				wipe = append(wipe, old)
+			}
 			continue
 		}
 		var eps []netip.AddrPort
@@ -910,11 +1027,12 @@ func (m *Manager) tick() {
 		// peer is behind a rollback), that attempt is lost and the retry,
 		// in the size every client takes, is not.
 		large := st.LargeFragments && st.sinceOK == 0
+		st.crossTried = m.crosses(st, now)
 		st.lastAttempt, st.kicked = now, false
 		st.tries++
 		st.sinceOK++
 		if len(eps) > 0 { // else: only a relay, and too much went through it lately
-			jobs = append(jobs, job{st: st, wg: st.WG, spk: st.SPK, authKey: st.authKey, eps: eps, large: large, gen: st.gen})
+			jobs = append(jobs, job{st: st, wg: st.WG, spk: st.SPK, authKey: st.authKey, eps: eps, large: large, tagged: st.RespTag && !m.before, gen: st.gen})
 		}
 	}
 	m.sweepSIDs() // ids of what ended above
@@ -932,7 +1050,11 @@ func (m *Manager) tick() {
 		}
 	}
 	for _, j := range jobs {
-		init, pend, err := m.static.Initiate(j.wg, j.spk)
+		initiate := m.static.Initiate
+		if j.tagged {
+			initiate = m.static.Initiate2
+		}
+		init, pend, err := initiate(j.wg, j.spk)
 		if err != nil {
 			continue
 		}
@@ -947,7 +1069,7 @@ func (m *Manager) tick() {
 		}
 		old := j.st.pending
 		j.st.pending, j.st.pendingAt, j.st.pendingMsg, j.st.pendingTo = pend, now, msg, nil
-		j.st.pendingLarge = j.large
+		j.st.pendingLarge, j.st.refused = j.large, false
 		m.noteSID(pend.SessionID, j.st)
 		m.schedule()
 		m.mu.Unlock()
@@ -1072,7 +1194,7 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort, relayed, large bool) {
 		}
 	case keyx.TypeConf:
 		m.handleInitConf(msg, from, relayed)
-	case keyx.TypeResp:
+	case keyx.TypeResp, keyx.TypeResp2:
 		m.handleResp(msg, from, relayed)
 	case keyx.TypeAck:
 		m.handleAck(msg, from, relayed)
@@ -1148,9 +1270,12 @@ func (m *Manager) answerCopy(peer wireguard.PublicKey, from netip.AddrPort, rela
 // handleInit answers a fresh authenticated Init. large: it came in the
 // larger fragments, so its sender takes them, and the response is cut the
 // same way: whatever the map says of the peer's version (which lags an
-// upgrade, and a rollback), a response is in the form its Init was.
+// upgrade, and a rollback), a response is in the form its Init was. So it
+// is with the tag: an Init2 is answered with a Resp2 and an Init with a Resp
+// (keyx.Respond), whatever the map says the peer takes. The Init's MAC
+// covers its type, so which of the two a peer asked for is its own word.
 func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool) {
-	if len(o.inner) == 0 || o.inner[0] != keyx.TypeInit {
+	if len(o.inner) == 0 || (o.inner[0] != keyx.TypeInit && (o.inner[0] != keyx.TypeInit2 || m.before)) {
 		return
 	}
 	now := m.now()
@@ -1168,6 +1293,7 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool)
 	// yet acked). Answering the other side's Init in the second half
 	// let both exchanges finish, in a different order at each end.
 	if m.ownWins(st) {
+		st.refused = true // and should ours end unfinished, the peer's goes first (yield)
 		again := m.crossed(st, from, now)
 		m.schedule()
 		m.mu.Unlock()
@@ -1176,6 +1302,7 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool)
 		}
 		return
 	}
+	st.refused = false
 	spk, gen := st.SPK, st.gen
 	m.schedule() // the backoff started over, whatever comes of this Init
 	m.mu.Unlock()
@@ -1194,6 +1321,7 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool)
 		return // the peer went, or its key changed, while this was answered
 	}
 	if m.ownWins(st) { // our own exchange started meanwhile
+		st.refused = true
 		again := m.crossed(st, from, now)
 		ours = st.pendingLarge
 		m.schedule()
@@ -1303,6 +1431,7 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 		// An Init we answered before starting our own exchange: ours
 		// wins, so this one must not install here either (the peer gets
 		// no Ack and takes ours).
+		st.refused = true
 		a.c.Wipe()
 		m.schedule()
 		m.mu.Unlock()
@@ -1341,12 +1470,19 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 	m.log.Debug("PQ PSK established (responder)", "peer", in.peer.String())
 }
 
+// handleResp takes a response to an Init of ours: a Resp, or the Resp2 an
+// Init2 asked for. In order: the exchange it names is found by its session
+// id; keyx.PreCheck refuses what is not that exchange's (the wrong form, and
+// for a Resp2 the tag, which costs one hash); only then is a check taken
+// from the budgets (mayCheckResp), and the response checked in full
+// (keyx.Finish, two decapsulations). The order matters: a budget bounds
+// work, and should count only what could be the peer's. Of an exchange
+// begun with an Init2 the budgets count only responses its peer made.
 func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool) {
 	sid, ok := keyx.SessionOf(msg)
 	if !ok {
 		return
 	}
-	now := m.now()
 	m.mu.Lock()
 	var st *peerState
 	for _, s := range m.bySID(sid) {
@@ -1373,11 +1509,25 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool) {
 			return
 		}
 	}
-	if st == nil || !m.mayCheckResp(st, from, relayed, now) {
+	if st == nil {
 		m.mu.Unlock()
 		return
 	}
 	pend, gen := st.pending, st.gen
+	m.mu.Unlock()
+	// Without the manager's lock: the timer and the other handlers must not
+	// wait for the hashing, however many responses arrive.
+	if !m.static.PreCheck(pend, msg) {
+		m.respRefused.Add(1)
+		m.log.Debug("PQ response refused unchecked: not this exchange's", "from", from)
+		return
+	}
+	now := m.now()
+	m.mu.Lock()
+	if m.peers[st.WG] != st || st.pending != pend || !m.mayCheckResp(st, from, relayed, now) {
+		m.mu.Unlock()
+		return // the exchange ended meanwhile, or there is no room
+	}
 	m.mu.Unlock()
 	// The pending state survives a failed check: a forged response
 	// (the session id is visible on the wire) can't cancel it. It is

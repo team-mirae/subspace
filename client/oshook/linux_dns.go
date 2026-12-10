@@ -46,6 +46,10 @@ func (r *resolved) Listen() netip.AddrPort {
 }
 func (r *resolved) CaptureListen() netip.AddrPort { return netip.AddrPort{} }
 
+// Searches: the link's search domains are also in the resolv.conf that
+// resolved writes for programs that read it themselves.
+func (r *resolved) Searches() bool { return true }
+
 // Upstreams, for all queries: the servers resolved itself uses on the
 // other links (its uplink resolv.conf), not the stub. The file is read
 // again when it has changed, not on a timer.
@@ -143,6 +147,8 @@ func (r *resolvConf) Upstreams() []netip.AddrPort {
 
 // CaptureListen: resolv.conf already sends every query to the stub.
 func (r *resolvConf) CaptureListen() netip.AddrPort { return netip.AddrPort{} }
+
+func (r *resolvConf) Searches() bool { return true }
 
 func managed(b []byte) bool { return bytes.HasPrefix(b, []byte(managedMarker)) }
 

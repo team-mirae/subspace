@@ -320,8 +320,13 @@ A Linux node can carry other users' internet traffic (IPv4; IPv6 is dropped). On
 master node exit web1 alice,bob          # web1 forwards and NATs for alice's and bob's nodes
 ```
 
-On one of their nodes: `subspace exit web1` (and `subspace exit off`). The exit node and the
-nodes using it need the userspace datapath: macOS always has it, a Linux node behind NAT too;
-otherwise run its daemon with `-userspace`. `subspace status` says when a chosen exit is not
-in use, and why. Service accounts' nodes, gate and relay nodes, and nodes with
-`master node restrict` can't use an exit.
+On one of their nodes: `subspace exit web1` (and `subspace exit off`). The exit node needs the
+userspace datapath: macOS always has it, a Linux node behind NAT too; otherwise run its daemon
+with `-userspace`. A Linux node that chooses an exit switches to the userspace datapath the next
+time its daemon starts (a daemon running on the kernel datapath refuses the choice and says so).
+
+While the chosen exit is unavailable the node's internet traffic is held back, not sent out
+directly, and names are looked up only by resolvers reached through the exit; `subspace status`
+says so and why, and `subspace exit off` ends it. `subspace exit --fallback web1` chooses the
+other behaviour (out directly while web1 is unavailable). Service accounts' nodes, gate and
+relay nodes, and nodes with `master node restrict` can't use an exit.

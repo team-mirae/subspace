@@ -43,7 +43,8 @@ func usage() {
   ssh server on|off|unguarded|status             the built-in mesh sshd (on by default; changes need root)
   ssh setup-host [--mesh-only]                   (root) use the system sshd instead (edits its config)
   evict-ssh [-n]                                 (root) end every ssh session that came in over the mesh (-n: list only)
-  exit [NODE|off]                                send internet traffic through exit node NODE (off: directly); no argument: show
+  exit [--fallback] [NODE|off]                   send internet traffic through exit node NODE (held back while NODE is unavailable;
+                                                 --fallback: out directly then; off: directly); no argument: show
   ping [ping options] node                       show the path to a peer and ping its mesh address
   update [--check] [--force]                     (root) install the coordinator's signed release and reconnect (ends the mesh ssh session it runs in)
   daemon                                         run the daemon in the foreground
@@ -284,19 +285,49 @@ func cmdUp(args []string) error {
 }
 
 // exitLine is the status line about exit nodes ("" for none to show), and
-// whether it reports a problem.
+// whether it reports a problem. For a node that chose an exit it says where
+// its internet traffic goes now: through the exit, nowhere (blocked until
+// the exit is available, and how to end that), or out directly.
 func exitLine(st daemon.Status) (string, bool) {
 	var parts []string
 	bad := false
+	why := func() string {
+		if st.ExitError == "" {
+			return ""
+		}
+		return ": " + st.ExitError
+	}
 	switch {
-	case st.Exit != "" && st.ExitActive:
+	case st.Exit == "" && st.ExitBlocked:
+		// (Turned off, and its routes could not be removed.)
+		parts = append(parts, "internet traffic is BLOCKED"+why())
+		bad = true
+	case st.Exit == "":
+	case st.ExitActive:
 		parts = append(parts, "internet traffic through exit node "+st.Exit+" (IPv4; IPv6 is dropped)")
-	case st.Exit != "":
-		parts = append(parts, "exit node "+st.Exit+" chosen but not in use, traffic goes out directly: "+st.ExitError)
+		if !st.ExitHold {
+			parts = append(parts, "goes out directly whenever "+st.Exit+" is unavailable, and names are looked up as without it (subspace exit "+st.Exit+" holds both to the exit node)")
+		}
+	case st.ExitBlocked:
+		parts = append(parts, "exit node "+st.Exit+" chosen but not available; internet traffic is BLOCKED until it is (subspace exit off sends it out directly)"+why())
+		bad = true
+	case !st.Running:
+		parts = append(parts, "exit node "+st.Exit+" chosen; the tunnel is down, so internet traffic goes out directly (subspace up)")
+		bad = true
+	default:
+		parts = append(parts, "exit node "+st.Exit+" chosen but NOT in use, internet traffic goes out directly"+why())
+		bad = true
+	}
+	if st.ExitWarning != "" && (st.ExitActive || st.ExitBlocked) {
+		parts = append(parts, "warning: "+st.ExitWarning)
 		bad = true
 	}
 	if st.ExitClients > 0 {
 		parts = append(parts, fmt.Sprintf("exit node for %d nodes", st.ExitClients))
+	}
+	if st.ExitServeError != "" {
+		parts = append(parts, "exit node, but NOT forwarding for its clients: "+st.ExitServeError)
+		bad = true
 	}
 	return strings.Join(parts, "; "), bad
 }
@@ -305,6 +336,7 @@ func exitLine(st daemon.Status) (string, bool) {
 func cmdExit(args []string) error {
 	fs := flag.NewFlagSet("exit", flag.ExitOnError)
 	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
+	fallback := fs.Bool("fallback", false, "while NODE is unavailable, send internet traffic out directly instead of holding it back")
 	fs.Parse(args)
 	name := ""
 	switch fs.NArg() {
@@ -312,9 +344,12 @@ func cmdExit(args []string) error {
 	case 1:
 		name = fs.Arg(0)
 	default:
-		return errors.New("usage: subspace exit [NODE|off]")
+		return errors.New("usage: subspace exit [--fallback] [NODE|off]")
 	}
-	st, err := call(*socket, daemon.Request{Cmd: "exit", Name: name})
+	if *fallback && (name == "" || name == "off") {
+		return errors.New("usage: subspace exit --fallback NODE")
+	}
+	st, err := call(*socket, daemon.Request{Cmd: "exit", Name: name, Fallback: *fallback})
 	if err != nil {
 		return err
 	}

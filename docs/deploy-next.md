@@ -161,8 +161,10 @@ subspace exit                                # show
 
 The exit forwards IPv4 to public addresses only; IPv6 internet traffic is dropped while an
 exit is on. Both ends need the userspace datapath: macOS always uses it, Linux does behind
-NAT (EC2 instances included) or with `subspace daemon -userspace`. If the chosen exit isn't available,
-traffic goes out directly and `subspace status` says why.
+NAT (EC2 instances included), with `subspace daemon -userspace`, or once an exit is chosen.
+While the chosen exit isn't available, internet traffic is held back and `subspace status`
+says why; `subspace exit off` sends it out directly again, and `subspace exit --fallback midway`
+chooses an exit that is left for the direct path whenever it is unavailable.
 
 ## Day to day
 

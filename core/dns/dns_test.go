@@ -4,8 +4,10 @@ package dns
 
 import (
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -128,5 +130,102 @@ func TestNames(t *testing.T) {
 	}
 	if _, err := Names(BuildQuery(1, "a", TypeA)); err == nil {
 		t.Fatal("a query parsed as a response")
+	}
+}
+
+// chain appends parts of names to b, each a run of one-letter labels that
+// ends in a pointer to the part before it (the first ends the name), and
+// returns the offset of the last part: a name of labels[0]+labels[1]+...
+// labels starts there.
+func chain(b []byte, labels ...int) ([]byte, int) {
+	prev := -1
+	for _, n := range labels {
+		at := len(b)
+		for range n {
+			b = append(b, 1, 'a')
+		}
+		if prev < 0 {
+			b = append(b, 0)
+		} else {
+			b = append(b, 0xc0|byte(prev>>8), byte(prev))
+		}
+		prev = at
+	}
+	return b, prev
+}
+
+// A name's 255 bytes are counted over all of it, the parts its compression
+// pointers lead to included: counted for each part, two
+// bytes of a message stood for a name of two thousand, and a 64 KiB answer
+// of them took its reader 140 ms and 170 MiB to check.
+func TestNameBudgetSpansPointers(t *testing.T) {
+	head := make([]byte, 12)
+	b, at := chain(head, 27, 100)
+	name, end, err := readName(append(b, 0xc0|byte(at>>8), byte(at)), len(b))
+	if err != nil || strings.Count(name, ".") != 126 || end != len(b)+2 {
+		t.Fatalf("a name of 254 bytes in two parts: %d labels, ends at %d (of %d), %v", strings.Count(name, ".")+1, end, len(b)+2, err)
+	}
+	b, at = chain(head, 100, 28)
+	if _, _, err := readName(b, at); err == nil {
+		t.Fatal("a name of 256 bytes in two parts was read")
+	}
+	b, at = chain(head, 127, 126, 126, 126, 126, 126, 126, 126)
+	if _, _, err := readName(b, at); err == nil {
+		t.Fatal("a name of eight parts of 254 bytes each was read")
+	}
+	// Pointers to pointers add no bytes; they are counted themselves.
+	b = append(head, 1, 'a', 0)
+	for range maxPointers {
+		at := len(b) - 2
+		if len(b) == 15 {
+			at = 12
+		}
+		b = append(b, 0xc0, byte(at))
+	}
+	if name, _, err := readName(b, len(b)-2); err != nil || name != "a" {
+		t.Fatalf("through %d pointers: %q, %v", maxPointers, name, err)
+	}
+	b = append(b, 0xc0, byte(len(b)-2))
+	if _, _, err := readName(b, len(b)-2); err == nil {
+		t.Fatalf("a name was read through %d pointers", maxPointers+1)
+	}
+}
+
+// EachName reads at most MaxRecords records, keeps nothing, and stops when
+// it is told to.
+func TestEachNameBounds(t *testing.T) {
+	response := func(records int) []byte {
+		q, _ := ParseQuery(BuildQuery(9, "www.example.org", TypeA))
+		resp := q.Reply(RcodeSuccess, 60, nil)
+		binary.BigEndian.PutUint16(resp[6:8], uint16(records))
+		for range records {
+			resp = append(resp, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1)
+		}
+		return resp
+	}
+	seen := 0
+	if err := EachName(response(MaxRecords), func(n string) bool { seen++; return n == "www.example.org" }); err != nil || seen != MaxRecords {
+		t.Fatalf("%d records: %d names, %v", MaxRecords, seen, err)
+	}
+	seen = 0
+	if err := EachName(response(MaxRecords+1), func(string) bool { seen++; return true }); !errors.Is(err, ErrTooManyRecords) || seen != 0 {
+		t.Fatalf("%d records: %d names, %v", MaxRecords+1, seen, err)
+	}
+	if _, err := Names(response(MaxRecords + 1)); err == nil {
+		t.Fatal("Names read more than MaxRecords records")
+	}
+	// Spread over the three sections.
+	over := response(MaxRecords)
+	binary.BigEndian.PutUint16(over[10:12], 1)
+	if err := EachName(append(over, 0, 0, 41, 0, 0, 0, 0, 0, 0, 0, 0), func(string) bool { return true }); !errors.Is(err, ErrTooManyRecords) {
+		t.Fatalf("%d records in two sections: %v", MaxRecords+1, err)
+	}
+	seen = 0
+	if err := EachName(response(100), func(string) bool { seen++; return seen < 3 }); err != nil || seen != 3 {
+		t.Fatalf("told to stop at the third name: %d names, %v", seen, err)
+	}
+	full := response(MaxRecords)
+	if n := testing.AllocsPerRun(10, func() { EachName(full, func(string) bool { return true }) }); n > 2*MaxRecords+8 {
+		t.Errorf("%v allocations for a response of %d records", n, MaxRecords)
 	}
 }

@@ -110,3 +110,24 @@ func TestRelayDomainAndHosts(t *testing.T) {
 		t.Error("a relay name accepted without relay_domain")
 	}
 }
+
+func TestIsTLD(t *testing.T) {
+	for _, l := range []string{"com", "net", "org", "io", "dev", "uk", "COM", "xn--p1ai", "internal", "lan", "home", "corp", "test", "local"} {
+		if !IsTLD(l) {
+			t.Errorf("%q is not taken for a top-level domain", l)
+		}
+	}
+	for _, l := range []string{"", "db", "laptop", "exit1", "com.", "co.uk", "#", "source"} {
+		if IsTLD(l) {
+			t.Errorf("%q is taken for a top-level domain", l)
+		}
+	}
+	if n := len(tlds()); n < 1400 || n > 3000 {
+		t.Errorf("%d top-level domains: is tlds.txt whole?", n)
+	}
+	for l := range tlds() {
+		if l != strings.ToLower(l) || strings.ContainsAny(l, " .#\t\r") {
+			t.Errorf("an odd entry %q", l)
+		}
+	}
+}

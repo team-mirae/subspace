@@ -55,9 +55,10 @@ Fixed rules:
 ### Open decisions (defaults in bold)
 
 1. One midway, **accepting a short gap for public routes during a restart**, or two.
-2. Exit fallback when no exit is left: **fail-closed** or fail-open, per group. Today a
-   node whose chosen exit is unavailable sends its traffic directly, and `subspace status`
-   says why.
+2. Exit fallback when no exit is left: **fail-closed** or fail-open, per group. Today it is
+   each node's own choice: `subspace exit NODE` holds its traffic back while the exit is
+   unavailable, `subspace exit --fallback NODE` sends it out directly, and `subspace status`
+   says which and why.
 3. Release key on the master: **encrypted under the KEK, used only after a superadmin
    touch**, or held in a cloud KMS.
 4. Release approvals: **one superadmin**, or two.

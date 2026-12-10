@@ -63,9 +63,16 @@ const (
 	// after this node's first answer (the final ACK).
 	openingTimeout = 60 * time.Second
 
+	// maxFlows is how many flows of one kind the table holds. There are
+	// three kinds, and a flow is only ever pushed out by one of its own
+	// kind: flows peers opened, flows this node opened to peers, and flows
+	// this node opened to addresses beyond a peer (the internet, through
+	// an exit node). What this node's own users send can then cost a peer
+	// none of its connections into the node, nor the other way round.
 	maxFlows = 65536
-	// maxFlowsPerPeer caps one remote address's share of the table, so a
-	// peer with one allowed port can't push out everyone else's flows.
+	// maxFlowsPerPeer caps one remote address's share of a kind, so a peer
+	// with one allowed port can't push out everyone else's flows, and a
+	// sender here can't push out the flows to every other peer.
 	maxFlowsPerPeer = maxFlows / 16
 )
 
@@ -92,7 +99,32 @@ type flow struct {
 	// it has not completed. It is not established however many packets
 	// this node sends on it.
 	opening bool
-	elem    *list.Element
+	// The flow's place in the table: among holder's flows, in list.
+	holder *holder
+	list   *list.List
+	elem   *list.Element
+}
+
+// holder is the flows with one remote address (or, for far, with every
+// address beyond a peer), each list least recently used first: that is the
+// order they are pushed out in.
+type holder struct {
+	// in: flows the remote side opened. unanswered and answered: flows this
+	// node opened, before and after the remote side sent anything on them.
+	// An unanswered one gives way before an answered one: whoever fills
+	// the table with flows nobody answers pushes out their own.
+	in, unanswered, answered list.List
+}
+
+// sent is the number of flows this node opened.
+func (h *holder) sent() int { return h.unanswered.Len() + h.answered.Len() }
+
+// oldestSent is the flow this node opened that gives way first.
+func (h *holder) oldestSent() *flow {
+	if e := h.unanswered.Front(); e != nil {
+		return e.Value.(*flow)
+	}
+	return h.answered.Front().Value.(*flow)
 }
 
 // Filter is safe for concurrent use.
@@ -100,16 +132,22 @@ type Filter struct {
 	mu    sync.Mutex
 	rules []api.InboundRule
 	local []netip.Addr
-	// exitClients may send packets through this node to public addresses
-	// (an exit node; SetExit). mesh are the mesh ranges, never an exit
-	// destination.
-	exitClients []netip.Addr
-	mesh        []netip.Prefix
-	exited      uint64
-	flows       map[flowKey]*flow
-	// peers holds each remote address's flows, least recently used first
-	// (eviction order).
-	peers   map[netip.Addr]*list.List
+	// exit is what this node forwards as an exit node (SetExit): from its
+	// clients to public addresses, and only while exitOpen (SetExitOpen).
+	exit     Exit
+	exitOpen bool
+	exited   uint64
+	flows    map[flowKey]*flow
+	// peers holds each remote address's flows: nIn of them opened by the
+	// remote side, nOut by this node. far holds the flows this node opened
+	// to addresses that are no peer's own.
+	peers     map[netip.Addr]*holder
+	nIn, nOut int
+	far       holder
+	// hosts are the peers' own addresses, nets what peers carry beyond
+	// their own (SetPeers).
+	hosts   map[netip.Addr]bool
+	nets    []netip.Prefix
 	now     func() time.Time
 	lastGC  time.Time
 	dropped uint64
@@ -117,7 +155,7 @@ type Filter struct {
 
 // New returns a filter that admits nothing until SetLocal and SetRules.
 func New() *Filter {
-	return &Filter{flows: map[flowKey]*flow{}, peers: map[netip.Addr]*list.List{}, now: time.Now}
+	return &Filter{flows: map[flowKey]*flow{}, peers: map[netip.Addr]*holder{}, now: time.Now}
 }
 
 // SetRules replaces the inbound rules. Flows the remote side opened that
@@ -148,13 +186,61 @@ func (f *Filter) SetLocal(addrs ...netip.Addr) {
 	}
 }
 
-// SetExit makes this node an exit for clients (none: it is not one):
-// packets from them to a public address (ExitDestination) pass Inbound
-// to the OS, which forwards and NATs them. mesh are the mesh ranges.
-func (f *Filter) SetExit(clients []netip.Addr, mesh []netip.Prefix) {
+// SetPeers says where this node's packets can go: routes are the prefixes
+// the datapath has a peer for, a peer's own address (a single address) or
+// what a peer carries for others (the exit node's share of IPv4). A packet
+// this node sends starts a flow only toward one of them: nothing comes
+// back from an address without a peer, and one flow for every address a
+// local sender can name would be the table. Flows that exist are kept.
+func (f *Filter) SetPeers(routes []netip.Prefix) {
+	hosts := make(map[netip.Addr]bool, len(routes))
+	var nets []netip.Prefix
+	for _, r := range routes {
+		if r = r.Masked(); r.IsSingleIP() {
+			hosts[r.Addr()] = true
+		} else if r.IsValid() {
+			nets = append(nets, r)
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.exitClients, f.mesh = slices.Clone(clients), slices.Clone(mesh)
+	f.hosts, f.nets = hosts, nets
+}
+
+// Exit is what an exit node forwards for others (SetExit).
+type Exit struct {
+	// Clients are the mesh addresses that may send packets through this
+	// node; none: it is no exit node.
+	Clients []netip.Addr
+	// Mesh are the mesh ranges, and Host the addresses this host itself
+	// holds on any interface: neither is ever a destination. What comes
+	// through the tunnel for this host is for its mesh address, under the
+	// inbound rules, or it is dropped; a host address in a public range is
+	// no part of the internet the exit carries its clients to.
+	Mesh []netip.Prefix
+	Host []netip.Addr
+}
+
+// SetExit makes this node an exit for e.Clients (none: it is not one):
+// packets from them to a public address (ExitDestination) pass Inbound to
+// the OS, which forwards and NATs them, once SetExitOpen has said that it
+// does.
+func (f *Filter) SetExit(e Exit) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exit = Exit{Clients: slices.Clone(e.Clients), Mesh: slices.Clone(e.Mesh), Host: slices.Clone(e.Host)}
+}
+
+// SetExitOpen says whether the OS is set up to forward and NAT what the
+// filter passes for exit clients. While it is not (the default; the exit's
+// packet filter table is being installed, or another program removed it),
+// nothing is passed for them: a packet handed to the OS then would leave
+// as it came, under the client's mesh address, or not be held to the
+// table's rules.
+func (f *Filter) SetExitOpen(open bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exitOpen = open
 }
 
 // Exited counts the packets passed on as an exit node.
@@ -172,6 +258,7 @@ var nonPublic = []netip.Prefix{
 	netip.MustParsePrefix("10.0.0.0/8"),
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("168.63.129.16/32"), // a cloud's host services, at a public-range address
 	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("172.16.0.0/12"),
 	netip.MustParsePrefix("192.0.0.0/24"),
@@ -180,9 +267,23 @@ var nonPublic = []netip.Prefix{
 	netip.MustParsePrefix("224.0.0.0/3"),
 }
 
+// ExitBlocked are the IPv4 ranges an exit node never forwards to: the
+// ranges that are not the public internet, and the mesh ranges. (The
+// exit's packet filter table holds them a second time.)
+func ExitBlocked(mesh []netip.Prefix) []netip.Prefix {
+	out := slices.Clone(nonPublic)
+	for _, p := range mesh {
+		if p.Addr().Is4() {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // ExitDestination reports whether an exit node may forward a packet to
-// dst: a public IPv4 address outside the mesh ranges.
-func ExitDestination(dst netip.Addr, mesh []netip.Prefix) bool {
+// dst: a public IPv4 address outside the mesh ranges, and none of the
+// host's own addresses (host).
+func ExitDestination(dst netip.Addr, mesh []netip.Prefix, host []netip.Addr) bool {
 	if !dst.Is4() {
 		return false
 	}
@@ -196,7 +297,41 @@ func ExitDestination(dst netip.Addr, mesh []netip.Prefix) bool {
 			return false
 		}
 	}
-	return true
+	return !slices.Contains(host, dst)
+}
+
+// ExitRoutes are the prefixes a node gives the exit node it uses, as that
+// peer's allowed IPs: all of IPv4 that an exit forwards to, which is
+// everything but ExitBlocked. The mesh ranges are not among them, so a mesh
+// address is only ever reached through, and heard from, the peer that holds
+// it; one that no peer holds leads nowhere. The other ranges an exit never
+// forwards to are left out with them: it has nothing to send from there.
+func ExitRoutes(mesh []netip.Prefix) []netip.Prefix {
+	out := []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0)}
+	for _, cut := range ExitBlocked(mesh) {
+		cut = cut.Masked()
+		var next []netip.Prefix
+		for _, p := range out {
+			switch {
+			case cut.Bits() <= p.Bits() && cut.Contains(p.Addr()):
+				// All of p is cut.
+			case p.Bits() < cut.Bits() && p.Contains(cut.Addr()):
+				// cut lies inside p: what is left of p is, at each length
+				// from p's to cut's, the half that cut is not in.
+				for bits := p.Bits() + 1; bits <= cut.Bits(); bits++ {
+					half := netip.PrefixFrom(cut.Addr(), bits).Masked()
+					a := half.Addr().As4()
+					a[(bits-1)/8] ^= 0x80 >> ((bits - 1) % 8)
+					next = append(next, netip.PrefixFrom(netip.AddrFrom4(a), bits))
+				}
+			default:
+				next = append(next, p)
+			}
+		}
+		out = next
+	}
+	slices.SortFunc(out, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+	return out
 }
 
 // savedFlow is one flow in a Save.
@@ -275,9 +410,12 @@ func (f *Filter) Restore(b []byte, maxAge time.Duration) int {
 		if !s.Remote.IsValid() || !s.Local.IsValid() || !now.Before(exp) || exp.After(now.Add(lifetime(fl))) || f.flows[k] != nil {
 			continue
 		}
-		fl = f.add(k, s.Inbound)
+		// (The peers are not known yet: what this node opened to an address
+		// that is not one of theirs is held with the flows beyond them.)
+		fl = f.add(k, s.Inbound, !s.Inbound && !f.hosts[s.Remote.Addr()])
 		fl.exp, fl.closing, fl.revoked = exp, s.Closing, s.Inbound
 		fl.in, fl.out = s.Est, s.Est
+		f.place(fl)
 		n++
 	}
 	return n
@@ -296,6 +434,7 @@ type parsed struct {
 	syn, ack      bool
 	fin, rst      bool
 	ok            bool
+	options       bool // an IPv4 header with options
 	isEchoRequest bool
 	isEchoReply   bool
 	// icmpErr: an ICMP error; errSrc and errDst are the addresses of the
@@ -320,12 +459,14 @@ func parsePacket(p []byte, quoted bool) parsed {
 		if ihl < 20 || len(p) < ihl {
 			return r
 		}
+		// (The addresses are there for a packet that is not ok, too.)
+		r.src = netip.AddrPortFrom(netip.AddrFrom4([4]byte(p[12:16])), 0)
+		r.dst = netip.AddrPortFrom(netip.AddrFrom4([4]byte(p[16:20])), 0)
 		if binary.BigEndian.Uint16(p[6:8])&0x1fff != 0 {
 			return r // non-first fragment: no transport header
 		}
 		r.proto = p[9]
-		r.src = netip.AddrPortFrom(netip.AddrFrom4([4]byte(p[12:16])), 0)
-		r.dst = netip.AddrPortFrom(netip.AddrFrom4([4]byte(p[16:20])), 0)
+		r.options = ihl > 20
 		l4 = p[ihl:]
 	case len(p) >= 40 && p[0]>>4 == 6:
 		r.proto = p[6] // extension headers are not followed: such packets drop
@@ -408,58 +549,19 @@ func lifetime(fl *flow) time.Duration {
 
 // Outbound records a packet this node sends, so replies are admitted. Only
 // this node's packets extend a flow's lifetime.
-func (f *Filter) Outbound(pkt []byte) {
-	p := parse(pkt)
-	if !p.ok {
-		return
-	}
-	if p.icmpErr {
-		return // an error this node sends starts nothing
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	k := flowKey{p.proto, p.dst, p.src}
-	fl := f.lookup(k)
-	if fl != nil && fl.revoked {
-		f.touch(fl, false) // keep the tombstone while we keep sending
-		return
-	}
-	if p.isEchoReply && fl == nil {
-		return // only an echo request starts tracking an ICMP flow
-	}
-	if p.proto == protoTCP {
-		switch {
-		case p.rst:
-			if fl != nil {
-				f.remove(fl)
-			}
-			return
-		case fl == nil && (p.fin || !p.syn || p.ack):
-			// Only an opening SYN starts tracking an outbound TCP flow.
-			// (A reply to a dropped inbound packet must not open a hole.)
-			return
-		case fl != nil && p.syn && !p.ack:
-			// This node opens a new connection on a tuple it used before:
-			// it is neither closing nor answered yet.
-			fl.closing, fl.in = false, false
-		}
-	}
-	if fl == nil {
-		fl = f.add(k, false)
-	}
-	fl.out = true
-	f.touch(fl, p.fin)
-}
+func (f *Filter) Outbound(pkt []byte) { f.OutboundAllowed(pkt) }
 
 // Inbound decides whether a decrypted packet may reach the OS.
 func (f *Filter) Inbound(pkt []byte) bool {
 	p := parse(pkt)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if p.ok && !slices.Contains(f.local, p.dst.Addr()) && len(f.exitClients) > 0 &&
-		slices.Contains(f.exitClients, p.src.Addr()) && ExitDestination(p.dst.Addr(), f.mesh) {
+	if p.ok && !p.options && f.exitOpen && !slices.Contains(f.local, p.dst.Addr()) && len(f.exit.Clients) > 0 &&
+		slices.Contains(f.exit.Clients, p.src.Addr()) && ExitDestination(p.dst.Addr(), f.exit.Mesh, f.exit.Host) {
 		// Through this exit node: the OS forwards and NATs it, and its own
-		// connection tracking admits the replies.
+		// connection tracking admits the replies. (Not a packet with IP
+		// options: one of them could name another way than its
+		// destination's.)
 		f.exited++
 		return true
 	}
@@ -521,6 +623,7 @@ func (f *Filter) Inbound(pkt []byte) bool {
 		// node sends gives it the long lifetime. Its first FIN starts the
 		// short one.
 		fl.in = true
+		f.place(fl)
 		if fl.opening && fl.out && !p.syn {
 			// The remote side answered this node's SYN-ACK: the handshake
 			// is complete, and the connection lives as long past this
@@ -536,7 +639,7 @@ func (f *Filter) Inbound(pkt []byte) bool {
 		}
 		return true
 	case f.newAllowed(p):
-		fl = f.add(k, true)
+		fl = f.add(k, true, false)
 		fl.in = true
 		fl.opening = p.proto == protoTCP
 		f.touch(fl, false)
@@ -588,41 +691,96 @@ func (f *Filter) lookup(k flowKey) *flow {
 	return fl
 }
 
-// add creates a flow, evicting if the peer or the table is full: first
-// the peer's own least recently used flow, else expired entries, else the
-// least recently used flow of the peer holding the most.
-func (f *Filter) add(k flowKey, inbound bool) *flow {
+// add creates a flow: one the remote side opened (inbound), or one this
+// node opened, to a peer or (far) to an address beyond the peers. If its
+// holder or its kind is full another flow of the same kind gives way:
+// first the holder's own, else expired entries, else one of whoever holds
+// the most. Among the flows this node opened an unanswered one goes
+// before an answered one, and the least recently used first.
+func (f *Filter) add(k flowKey, inbound, far bool) *flow {
 	peer := k.remote.Addr()
-	l := f.peers[peer]
-	if l == nil {
-		l = list.New()
-		f.peers[peer] = l
+	h := &f.far
+	if !far {
+		if h = f.peers[peer]; h == nil {
+			h = &holder{}
+			f.peers[peer] = h
+		}
 	}
-	if l.Len() >= maxFlowsPerPeer {
-		f.remove(l.Front().Value.(*flow))
+	size := func(h *holder) int {
+		if inbound {
+			return h.in.Len()
+		}
+		return h.sent()
 	}
-	if len(f.flows) >= maxFlows {
+	oldest := func(h *holder) *flow {
+		if inbound {
+			return h.in.Front().Value.(*flow)
+		}
+		return h.oldestSent()
+	}
+	total := func() int {
+		switch {
+		case far:
+			return f.far.sent()
+		case inbound:
+			return f.nIn
+		}
+		return f.nOut
+	}
+	if !far && size(h) >= maxFlowsPerPeer {
+		f.remove(oldest(h))
+	}
+	if total() >= maxFlows {
 		if now := f.now(); now.Sub(f.lastGC) > time.Second {
 			f.lastGC = now
 			f.gc()
 		}
 	}
-	if len(f.flows) >= maxFlows {
-		var big *list.List
-		for _, pl := range f.peers {
-			if big == nil || pl.Len() > big.Len() {
-				big = pl
+	if total() >= maxFlows {
+		big := h
+		if !far {
+			for _, ph := range f.peers {
+				if size(ph) > size(big) {
+					big = ph
+				}
 			}
 		}
-		f.remove(big.Front().Value.(*flow))
+		f.remove(oldest(big))
 	}
-	if f.peers[peer] == nil { // removed above as the peer's last flow
-		f.peers[peer] = l
+	if !far {
+		f.peers[peer] = h // (removed above, if those were its last flows)
 	}
-	fl := &flow{key: k, inbound: inbound}
-	fl.elem = l.PushBack(fl)
+	fl := &flow{key: k, inbound: inbound, holder: h}
+	switch {
+	case inbound:
+		fl.list = &h.in
+		f.nIn++
+	case far:
+		fl.list = &h.unanswered
+	default:
+		fl.list = &h.unanswered
+		f.nOut++
+	}
+	fl.elem = fl.list.PushBack(fl)
 	f.flows[k] = fl
 	return fl
+}
+
+// place puts a flow this node opened among its holder's answered or
+// unanswered ones, as fl.in says, as the most recently used.
+func (f *Filter) place(fl *flow) {
+	if fl.inbound {
+		return
+	}
+	want := &fl.holder.unanswered
+	if fl.in {
+		want = &fl.holder.answered
+	}
+	if fl.list != want {
+		fl.list.Remove(fl.elem)
+		fl.list = want
+		fl.elem = want.PushBack(fl)
+	}
 }
 
 // touch extends a flow after one of this node's packets (fin: it carries a
@@ -635,7 +793,7 @@ func (f *Filter) touch(fl *flow, fin bool) {
 		fl.closing = true
 	}
 	fl.exp = f.now().Add(lifetime(fl))
-	f.peers[fl.key.remote.Addr()].MoveToBack(fl.elem)
+	fl.list.MoveToBack(fl.elem)
 }
 
 func (f *Filter) remove(fl *flow) {
@@ -643,12 +801,18 @@ func (f *Filter) remove(fl *flow) {
 		return
 	}
 	delete(f.flows, fl.key)
-	peer := fl.key.remote.Addr()
-	if l := f.peers[peer]; l != nil {
-		l.Remove(fl.elem)
-		if l.Len() == 0 {
-			delete(f.peers, peer)
-		}
+	fl.list.Remove(fl.elem)
+	h := fl.holder
+	if h == &f.far {
+		return
+	}
+	if fl.inbound {
+		f.nIn--
+	} else {
+		f.nOut--
+	}
+	if peer := fl.key.remote.Addr(); h.in.Len()+h.sent() == 0 && f.peers[peer] == h {
+		delete(f.peers, peer)
 	}
 }
 

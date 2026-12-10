@@ -111,7 +111,7 @@ Moving a node to a **more** trusted tranche is not a command: delete it and enro
 so the move is approved with a key.
 
 On the device itself: `subspace down` / `subspace up` (stay enrolled), `sudo subspace logout`
-(leave and discard keys), `sudo subspace uninstall`, `subspace exit NODE|off` (internet traffic
+(leave and discard keys), `sudo subspace uninstall`, `subspace exit [--fallback] NODE|off` (internet traffic
 through an exit node, see [`setup.md`](setup.md#step-9-optional-exit-nodes)).
 
 ### Access
@@ -321,7 +321,9 @@ and stop at `master status`.
 | Peer missing from `subspace peers` | `master policy test A B tcp/PORT` (tranche ceiling or policy), quarantine, `node restrict`. Peers are only shown when policy allows traffic one way or the other. |
 | `PATH none` between two nodes | Both behind symmetric NAT and no relay reachable: `subspace doctor`, `master relay list` (cap exhausted?), the relay's UDP/TCP ports open. |
 | Slow path through a relay | `subspace ping <node>` shows the path; check `doctor` for NAT type. A firewall that blocks UDP outbound forces relay TLS. A Linux node with a public address uses kernel WireGuard, which can't hole-punch: once relayed it stays relayed (`-userspace` on its daemon to change that). |
-| Exit node chosen but not in use | `subspace status` says why: the node's datapath isn't the userspace one, the map has no such exit for this node (`master node exit <node>` lists whose nodes it serves), or routing failed. Traffic goes out directly meanwhile. |
+| Exit node chosen but not in use | `subspace status` says why: the node's datapath isn't the userspace one, the map has no such exit for this node (`master node exit <node>` lists whose nodes it serves), or routing failed. Internet traffic is held back meanwhile (BLOCKED in the status line) unless the exit was chosen with `--fallback`; `subspace exit off` sends it out directly. |
+| Names outside the mesh don't resolve while an exit is in use | The stub asks only resolvers reached through the exit, and the node has none: its own are on the local network and `master dns upstreams` is off. Set upstreams on the master, or give the node a resolver outside its local network. |
+| A service name under a node (`svc.node.tranche.mesh`) is NXDOMAIN on Linux nodes | The node is named like a top-level domain (`web`, `app`, `dev`, `aws`, `io`, ...). Such names don't resolve where the system has the mesh's search domains (see `spec.md`, mesh naming): rename the node, or use the node's own name. |
 | Mesh names don't resolve | `subspace doctor` DNS section; on macOS `/etc/resolver/MESH_DOMAIN`; on Linux `resolvectl status`. |
 | Linux node unreachable over the mesh after its daemon stopped | Expected: the unit's `ExecStopPost` removes the kernel interface and its nftables table as soon as the daemon stops (`journalctl -u subspace` shows `removed what the daemon left`). `systemctl status subspace` (a unit that gave up restarting), then start it; reach the host another way meanwhile. |
 | `subspace.service` failed with `status=3` / daemon says `another subspace daemon ... answers` | A daemon already answers on `/var/run/subspace.sock` (one run by hand, or a second service). Stop the other one (`subspace status` shows its version), then `systemctl start subspace`. |

@@ -47,8 +47,13 @@ type State struct {
 	// server unguarded`); off by default, and not kept by a re-enrollment.
 	SSHServerUnguarded bool `json:"ssh_server_unguarded,omitempty"`
 	// ExitNode is the exit node this node sends its internet traffic
-	// through (subspace exit NAME); "" for none.
+	// through (subspace exit NAME); "" for none. ExitHold: while that exit
+	// is not available, the traffic is held back rather than sent out
+	// directly. It is set with every choice unless the user asks otherwise;
+	// a choice saved by a version that had no such setting is without it,
+	// and goes on as it was made.
 	ExitNode string `json:"exit_node,omitempty"`
+	ExitHold bool   `json:"exit_hold,omitempty"`
 
 	WGPrivate   []byte `json:"wg_private"`
 	KEMKey      []byte `json:"kem_key"`      // keyx static key (secret)

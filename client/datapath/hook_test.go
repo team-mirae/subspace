@@ -69,6 +69,7 @@ func TestRevokedFlowOutboundDropped(t *testing.T) {
 	f := filter.New()
 	f.SetLocal(self)
 	f.SetRules(allow)
+	f.SetPeers([]netip.Prefix{netip.PrefixFrom(remote, 32)})
 	q := &queueTUN{}
 	dev := filteredTUN{q, f} // what the WireGuard device reads from
 	hook := filterHook(f)

@@ -30,6 +30,7 @@ import (
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/dns"
+	"github.com/team-mirae/subspace/core/validate"
 )
 
 // Server is a running stub resolver. It answers on UDP and TCP (clients
@@ -59,8 +60,12 @@ type Server struct {
 	search   []string
 	tranches map[string]bool         // tranche names the map shows (see nodeName)
 	closed   map[string]bool         // SetClosedNames
+	searched bool                    // SetSearched (set from the start)
 	fallback []netip.AddrPort        // network-wide resolvers, tried first
 	own      func() []netip.AddrPort // the system's own resolvers, tried last
+	// reach, if set, says which resolvers may be asked at all
+	// (SetResolverFilter).
+	reach func(netip.AddrPort) bool
 
 	// health holds the resolvers that are not answering (hmu).
 	hmu    sync.Mutex
@@ -128,7 +133,7 @@ func listen(addr netip.AddrPort, log *slog.Logger, l limits) (*Server, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	s := &Server{log: log, records: map[string][]netip.Addr{}, health: map[netip.AddrPort]*health{},
+	s := &Server{log: log, records: map[string][]netip.Addr{}, health: map[netip.AddrPort]*health{}, searched: true,
 		forwarding: make(chan struct{}, l.queries), conns: make(chan struct{}, l.tcpConns), limits: l}
 	if err := s.AddListener(addr); err != nil {
 		return nil, err
@@ -152,7 +157,7 @@ func (s *Server) AddListener(addr netip.AddrPort) error {
 	var t *net.TCPListener
 	var err error
 	for range tries {
-		if u, err = net.ListenUDP("udp", net.UDPAddrFromAddrPort(addr)); err != nil {
+		if u, err = listenUDP(addr); err != nil {
 			return err
 		}
 		bound := u.LocalAddr().(*net.UDPAddr).AddrPort()
@@ -236,6 +241,38 @@ func (s *Server) SetFallback(ups []netip.AddrPort) {
 		s.health = map[netip.AddrPort]*health{}
 		s.hmu.Unlock()
 	}
+}
+
+// SetResolverFilter sets which resolvers outside names may be sent to: only
+// those reach says yes to, of the fallbacks and of the system's own alike
+// (nil: all of them). A resolver it refuses is sent nothing, not a query
+// and not a probe; a name that no allowed resolver answers is SERVFAIL.
+// The daemon sets it while the node sends its internet traffic through an
+// exit node, to the resolvers that are reached through the tunnel: the
+// names a machine looks up say as much about it as where it connects, and
+// a resolver on the local network would otherwise still be asked
+// directly. Each call starts what is known about the resolvers afresh.
+func (s *Server) SetResolverFilter(reach func(netip.AddrPort) bool) {
+	s.mu.Lock()
+	s.reach = reach
+	s.mu.Unlock()
+	s.hmu.Lock()
+	s.health = map[netip.AddrPort]*health{}
+	s.hmu.Unlock()
+}
+
+// reachable are the resolvers of ups that may be asked (s.reach).
+func (s *Server) reachable(ups []netip.AddrPort, reach func(netip.AddrPort) bool) []netip.AddrPort {
+	if reach == nil {
+		return ups
+	}
+	out := make([]netip.AddrPort, 0, len(ups))
+	for _, u := range ups {
+		if reach(u) {
+			out = append(out, u)
+		}
+	}
+	return out
 }
 
 // Update loads the records and search domains from a network map.
@@ -329,6 +366,21 @@ func SearchOrder(m *api.NetMap) []string {
 // quarantined or rejected), to the short names its last map made
 // resolvable (ShortNames), and clears them with the next live map.
 //
+// SetSearched says whether the system has the mesh's zones as search
+// domains (oshook: Linux). Its resolvers then ask for x.com.<tranche>.<mesh>
+// when x.com did not resolve as given (a slip of the hand, a name a filter
+// blocks, an AAAA lookup of a name with only an A), which is a service
+// name of a node called "com": whoever got a node approved under the name
+// of a top-level domain would be given what was meant for hosts outside.
+// So while it is set, service names don't resolve under a node named like a
+// top-level domain (validate.IsTLD); the node's own name does. It is set
+// until the owner says otherwise.
+func (s *Server) SetSearched(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.searched = on
+}
+
 // Failed closed, the stub keeps the mesh domain and has no names in it, so
 // "db.core.<mesh>" is NXDOMAIN. Where the OS resolver has the mesh's zones
 // as search domains (Linux), it then tries the bare "db", which the stub
@@ -517,8 +569,10 @@ func (s *Server) local(q *dns.Query) (resp []byte, ok bool) {
 			// Service names (spec §0): <service>.<node>.<tranche>.<mesh>
 			// resolve to the node, for nodes this one may reach; only under a
 			// node's own name (see nodeName).
-			// Nor under a node named like those (one that already held it).
-			if node, _, _ := strings.Cut(parent, "."); !known && !discoveryLabels[node] && s.nodeName(parent) {
+			// Nor under a node named like those (one that already held it),
+			// nor, where the system searches the mesh's zones, under one
+			// named like a top-level domain (SetSearched).
+			if node, _, _ := strings.Cut(parent, "."); !known && !discoveryLabels[node] && !(s.searched && validate.IsTLD(node)) && s.nodeName(parent) {
 				addrs, known = s.records[parent]
 			}
 		}
@@ -562,20 +616,18 @@ func (s *Server) forward(q *dns.Query, pkt []byte, tcp bool) []byte {
 }
 
 // claimsLocal reports whether a resolver's answer names something the stub
-// answers itself, or can't be read well enough to tell.
+// answers itself, or can't be read well enough to tell (an answer with more
+// records than dns.MaxRecords among them: what an answer costs to check is
+// the resolver's to choose otherwise).
 func (s *Server) claimsLocal(resp []byte) bool {
-	names, err := dns.Names(resp)
-	if err != nil {
-		return true
-	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, n := range names {
-		if s.ownsName(n) {
-			return true
-		}
-	}
-	return false
+	local := false
+	err := dns.EachName(resp, func(name string) bool {
+		local = s.ownsName(name)
+		return !local
+	})
+	return local || err != nil
 }
 
 // ownsName reports whether the stub answers name itself: it is under the
@@ -596,15 +648,16 @@ func (s *Server) ownsName(name string) bool {
 // forwarded is what the resolvers answered, as they answered it.
 func (s *Server) forwarded(q *dns.Query, pkt []byte, tcp bool) []byte {
 	s.mu.RLock()
-	fallback, ownSource := s.fallback, s.own
+	fallback, ownSource, reach := s.fallback, s.own, s.reach
 	s.mu.RUnlock()
+	fallback = s.reachable(fallback, reach)
 	// The system's own resolvers are the last resort: if none of them has
 	// been answering, they are all asked anyway.
 	own := func() ([]byte, bool) {
 		if ownSource == nil {
 			return nil, false
 		}
-		return s.race(pkt, s.usable(ownSource(), true), s.ownTimeout, tcp)
+		return s.race(pkt, s.usable(s.reachable(ownSource(), reach), true), s.ownTimeout, tcp)
 	}
 	var resp []byte
 	if !LocalOnly(q.Name) {
@@ -765,6 +818,12 @@ func (s *Server) slow(u netip.AddrPort) {
 // has that answer, and it says nothing about what this node looks up). An
 // answer of any kind puts the resolver back in use; none pauses it again.
 func (s *Server) probe(u netip.AddrPort) {
+	s.mu.RLock()
+	reach := s.reach
+	s.mu.RUnlock()
+	if reach != nil && !reach(u) {
+		return // no longer one that may be asked (SetResolverFilter)
+	}
 	r := exchange(context.Background(), dns.BuildQuery(uint16(rand.Uint32()), "", dns.TypeNS), u, s.fallbackTimeout, false)
 	s.hmu.Lock()
 	h := s.health[u]

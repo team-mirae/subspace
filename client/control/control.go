@@ -134,7 +134,7 @@ func newClient(server string, cfg *tls.Config, cert *tls.Certificate) *Client {
 	dialer := &net.Dialer{Timeout: 30 * time.Second, Control: bypass.Control,
 		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: tcpKeepAlive, Interval: tcpKeepAlive, Count: 3}}
 	tr := &http.Transport{TLSClientConfig: cfg, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second,
-		DialContext: dialer.DialContext, TLSHandshakeTimeout: 15 * time.Second,
+		DialContext: bypass.DialContext(dialer), TLSHandshakeTimeout: 15 * time.Second,
 		ResponseHeaderTimeout: api.DefaultLongPoll + 15*time.Second,
 		HTTP2:                 &http.HTTP2Config{SendPingTimeout: pingAfter, PingTimeout: pingTimeout}}
 	return &Client{Server: server, http: &http.Client{Transport: tr, Timeout: api.DefaultLongPoll + 20*time.Second}, dl: &http.Client{Transport: tr}}

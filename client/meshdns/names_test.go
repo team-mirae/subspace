@@ -162,3 +162,43 @@ func TestSearchOrder(t *testing.T) {
 		t.Fatalf("no tranche: %q", got)
 	}
 }
+
+// A node named like a top-level domain does not answer for the names under
+// it where the system searches the mesh's zones: "x.com" that did not
+// resolve as given is asked again there as x.com.<tranche>.<mesh>, a
+// service name of the node "com". The node's own name
+// resolves, and so do the services of every other node; where the system
+// has no search domains (macOS) nothing else asks for such a name, and
+// service names resolve as before.
+func TestNoServiceNamesUnderANodeNamedLikeATLD(t *testing.T) {
+	s := stub(t, fast)
+	ip := func(a string) netip.Addr { return netip.MustParseAddr(a) }
+	s.Update(&api.NetMap{MeshDomain: "mesh.test", Self: api.Self{Tranche: "core"},
+		SearchDomains: []string{"core.mesh.test"},
+		DNS: []api.DNSRecord{
+			{Name: "com.core.mesh.test", Addr: ip("10.96.0.66")},
+			{Name: "lan.core.mesh.test", Addr: ip("10.96.0.67")},
+			{Name: "db.core.mesh.test", Addr: ip("10.96.0.7")},
+		}})
+	under := []string{"github.com.core.mesh.test", "accounts-typo.com.core.mesh.test", "GitHub.COM.core.mesh.test", "printer.lan.core.mesh.test"}
+	for _, name := range under {
+		if got, rc, _ := ask(t, s, name); rc != dns.RcodeNXDomain || got != "" {
+			t.Errorf("%s: %q %d, want NXDOMAIN", name, got, rc)
+		}
+	}
+	for name, want := range map[string]string{
+		"com.core.mesh.test":        "10.96.0.66", // the node itself
+		"db.core.mesh.test":         "10.96.0.7",
+		"grafana.db.core.mesh.test": "10.96.0.7",
+	} {
+		if got, rc, _ := ask(t, s, name); rc != dns.RcodeSuccess || got != want {
+			t.Errorf("%s: %q %d, want %s", name, got, rc, want)
+		}
+	}
+	s.SetSearched(false)
+	for _, name := range under {
+		if got, rc, _ := ask(t, s, name); rc != dns.RcodeSuccess || got == "" {
+			t.Errorf("without search domains, %s: %q %d", name, got, rc)
+		}
+	}
+}

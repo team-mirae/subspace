@@ -44,6 +44,9 @@ type fakeNL struct {
 	gen        uint32
 	applies    int
 	afterApply func() // runs right after a successful ApplyTable
+	// exits are the exit tables as applied (each is in tables too).
+	exits          map[string]netlink.ExitSpec
+	afterExitApply func() // runs right after a successful ApplyExitTable
 }
 
 func newFakeNL() *fakeNL {
@@ -113,15 +116,19 @@ func (f *fakeNL) DeleteRoute(_ string, r netlink.Route) error {
 	return nil
 }
 
-func (f *fakeNL) ApplyExitTable(name, ifname string) error {
+func (f *fakeNL) ApplyExitTable(name string, spec netlink.ExitSpec) error {
 	if err := f.call("ApplyExitTable"); err != nil {
 		return err
 	}
-	if f.tables == nil {
-		f.tables = map[string]netlink.TableSpec{}
+	if f.exits == nil {
+		f.exits = map[string]netlink.ExitSpec{}
 	}
-	f.tables[name] = netlink.TableSpec{Interface: ifname}
+	f.exits[name] = spec
+	f.tables[name] = netlink.TableSpec{Interface: spec.Interface}
 	f.gen++
+	if f.afterExitApply != nil {
+		f.afterExitApply()
+	}
 	return nil
 }
 
@@ -251,6 +258,7 @@ func (f *fakeNL) DeleteTable(name string) error {
 		return err
 	}
 	delete(f.tables, name)
+	delete(f.exits, name)
 	f.gen++
 	return nil
 }

@@ -4,6 +4,8 @@ package meshdns
 
 import (
 	"context"
+	"encoding/binary"
+	"fmt"
 	"net"
 	"net/netip"
 	"runtime"
@@ -27,9 +29,13 @@ func stub(t *testing.T, l limits) *Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	s.Update(&api.NetMap{MeshDomain: "mesh.test", SearchDomains: []string{"core.mesh.test"},
-		DNS: []api.DNSRecord{{Name: "db.core.mesh.test", Addr: netip.MustParseAddr("10.96.0.7")}}})
+	s.Update(testMapForStub())
 	return s
+}
+
+func testMapForStub() *api.NetMap {
+	return &api.NetMap{MeshDomain: "mesh.test", SearchDomains: []string{"core.mesh.test"},
+		DNS: []api.DNSRecord{{Name: "db.core.mesh.test", Addr: netip.MustParseAddr("10.96.0.7")}}}
 }
 
 // resolver is an upstream whose behaviour a test can change as it goes.
@@ -530,5 +536,136 @@ func TestExchangePoolsBuffers(t *testing.T) {
 	// drops a quarter of what is put back, which makes it about 16 KiB.
 	if per := (after.TotalAlloc - before.TotalAlloc) / n; per > 40<<10 {
 		t.Fatalf("%d bytes allocated per forwarded query (the resolver's side included); a 64 KiB buffer each?", per)
+	}
+}
+
+// With a resolver filter set (the node sends its internet traffic through
+// an exit node), a resolver the filter refuses is sent nothing: no query
+// for an outside name, none for a name only the local network could know,
+// and no probe. A name no allowed resolver answers is SERVFAIL. Mesh names
+// are answered as ever, and without the filter everything is as before.
+func TestResolverFilter(t *testing.T) {
+	s := stub(t, fast)
+	through, beside := newResolver(t, "192.0.2.8"), newResolver(t, "192.0.2.9")
+	lan := newResolver(t, "192.0.2.53")
+	s.SetFallback([]netip.AddrPort{beside.addr, through.addr})
+	s.SetUpstreams([]netip.AddrPort{lan.addr})
+	s.SetResolverFilter(func(u netip.AddrPort) bool { return u == through.addr })
+
+	if got, rc, _ := ask(t, s, "example.com"); rc != dns.RcodeSuccess || got != "192.0.2.8" {
+		t.Fatalf("through the allowed resolver: %q rcode %d", got, rc)
+	}
+	// The allowed one doesn't know the name: the others are still not asked.
+	through.rcode.Store(dns.RcodeNXDomain)
+	if _, rc, _ := ask(t, s, "intranet.example.com"); rc != dns.RcodeNXDomain {
+		t.Fatalf("a name the allowed resolver doesn't know: rcode %d", rc)
+	}
+	if _, rc, _ := ask(t, s, "printer.lan"); rc != dns.RcodeServFail {
+		t.Fatalf("a local-only name: rcode %d", rc)
+	}
+	through.silent.Store(true)
+	if _, rc, _ := ask(t, s, "example.org"); rc != dns.RcodeServFail {
+		t.Fatalf("no allowed resolver answers: rcode %d", rc)
+	}
+	if got, rc, _ := ask(t, s, "db.core.mesh.test"); rc != dns.RcodeSuccess || got != "10.96.0.7" {
+		t.Fatalf("a mesh name: %q rcode %d", got, rc)
+	}
+	time.Sleep(2 * fast.fallbackPause) // long enough for a probe to have gone out
+	ask(t, s, "example.net")
+	time.Sleep(50 * time.Millisecond)
+	if n := beside.hits.Load() + lan.hits.Load(); n != 0 {
+		t.Fatalf("%d queries reached resolvers the filter refuses", n)
+	}
+
+	// No filter: the fallbacks in order, then the system's own.
+	s.SetResolverFilter(nil)
+	if got, rc, _ := ask(t, s, "example.com"); rc != dns.RcodeSuccess || got != "192.0.2.9" {
+		t.Fatalf("without the filter: %q rcode %d", got, rc)
+	}
+	if got, rc, _ := ask(t, s, "printer.lan"); rc != dns.RcodeSuccess || got != "192.0.2.53" {
+		t.Fatalf("a local-only name without the filter: %q rcode %d", got, rc)
+	}
+}
+
+// hostileAnswer is an answer to query of nearly 64 KiB made to cost its
+// reader: one TXT record whose data holds a chain of name parts, each
+// ending in a pointer to the one before, then as many A records as fit
+// (or as records says) whose owner is a two-byte pointer to the chain.
+// parts are the labels in each part of the chain.
+func hostileAnswer(query []byte, records int, parts ...int) []byte {
+	b := make([]byte, 12, 65535)
+	copy(b, query[:2])
+	b[2], b[3] = 0x81, 0x80
+	binary.BigEndian.PutUint16(b[4:], 1)
+	b = append(b, query[12:]...)
+	b = append(b, 0, 0, 16, 0, 1, 0, 0, 0, 0)
+	lenAt := len(b)
+	b = append(b, 0, 0)
+	start, prev := len(b), -1
+	for _, n := range parts {
+		at := len(b)
+		for range n {
+			b = append(b, 1, 'a')
+		}
+		if prev < 0 {
+			b = append(b, 0)
+		} else {
+			b = append(b, 0xc0|byte(prev>>8), byte(prev))
+		}
+		prev = at
+	}
+	binary.BigEndian.PutUint16(b[lenAt:], uint16(len(b)-start))
+	n := 1
+	for len(b)+16 <= 65535 && n < records {
+		b = append(b, 0xc0|byte(prev>>8), byte(prev), 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1)
+		n++
+	}
+	binary.BigEndian.PutUint16(b[6:], uint16(n))
+	return b
+}
+
+// What an outside resolver's answer costs the stub to check is bounded by
+// the stub, not chosen by the resolver: an answer made of
+// thousands of records whose names are each a pointer into a chain of
+// thousands of bytes took 140 ms and 170 MiB, and is now refused at its
+// first such name; so is one with more records than dns.MaxRecords; and
+// the most an answer within the bounds can cost is small.
+func TestHostileAnswerIsCheapToRefuse(t *testing.T) {
+	s := stub(t, fast)
+	var recs []api.DNSRecord
+	for i := range 60 {
+		recs = append(recs, api.DNSRecord{Name: fmt.Sprintf("n%d.core.mesh.test", i), Addr: netip.MustParseAddr("10.96.0.7")})
+	}
+	s.Update(&api.NetMap{MeshDomain: "mesh.test", SearchDomains: []string{"core.mesh.test"}, DNS: recs})
+	query := dns.BuildQuery(1, "www.example.org", dns.TypeA)
+	cost := func(resp []byte) (local bool, bytes uint64, took time.Duration) {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		start := time.Now()
+		local = s.claimsLocal(resp)
+		took = time.Since(start)
+		runtime.ReadMemStats(&after)
+		return local, after.TotalAlloc - before.TotalAlloc, took
+	}
+	for name, c := range map[string]struct {
+		resp  []byte
+		local bool
+	}{
+		"the audit's answer":                          {hostileAnswer(query, 1<<16, 127, 126, 126, 126, 126, 126, 126, 126), true},
+		"names of 2,000 bytes through eight pointers": {hostileAnswer(query, dns.MaxRecords, 127, 126, 126, 126, 126, 126, 126, 126), true},
+		"more records than are read":                  {hostileAnswer(query, dns.MaxRecords+1, 27, 100), true},
+		"the most that is read":                       {hostileAnswer(query, dns.MaxRecords, 27, 100), false},
+	} {
+		if !dns.AnswersQuery(c.resp, query) {
+			t.Fatalf("%s: not taken as the answer", name)
+		}
+		local, bytes, took := cost(c.resp)
+		t.Logf("%s (%d bytes): %v, %d KiB allocated", name, len(c.resp), took, bytes>>10)
+		if local != c.local {
+			t.Errorf("%s: refused %v, want %v", name, local, c.local)
+		}
+		if bytes > 1<<20 {
+			t.Errorf("%s: %d KiB allocated to check one answer", name, bytes>>10)
+		}
 	}
 }

@@ -160,22 +160,35 @@ func (u *userspace) SetEndpoint(peer wireguard.PublicKey, ep netip.AddrPort) err
 
 func (u *userspace) SetPeers(peers []Peer) error {
 	cfgs := make([]wgdev.PeerConfig, len(peers))
-	var want []netip.Prefix
+	var want, reach []netip.Prefix
 	for i, p := range peers {
-		cfgs[i] = wgdev.PeerConfig{PublicKey: p.PublicKey, PSK: p.PSK, Endpoint: p.Endpoint, AllowedIPs: p.AllowedIPs, Keepalive: p.Keepalive, Candidates: p.Candidates}
+		// The device sends a peer what its allowed IPs and, for the exit
+		// node in use, its share of IPv4 cover, and takes nothing else from
+		// it. Only the mesh addresses become routes here: what goes to the
+		// exit is routed by SetExitRoute.
+		allowed := p.AllowedIPs
+		if len(p.ExitIPs) > 0 {
+			allowed = slices.Concat(p.AllowedIPs, p.ExitIPs)
+		}
+		cfgs[i] = wgdev.PeerConfig{PublicKey: p.PublicKey, PSK: p.PSK, Endpoint: p.Endpoint, AllowedIPs: allowed, Keepalive: p.Keepalive, Candidates: p.Candidates}
+		reach = append(reach, allowed...)
 		for _, a := range p.AllowedIPs {
-			if a.Bits() > 0 { // an exit's 0.0.0.0/0 is routed by SetExitRoute
+			if a.Bits() > 0 { // never a default route from a peer's list
 				want = append(want, a)
 			}
 		}
 	}
+	// The filter first: it keeps a flow, and so takes the answers, only
+	// for what this node sends where the device has a peer.
+	u.filter.SetPeers(reach)
 	u.dev.SetPeers(cfgs)
 	return u.routes.add(u.os, u.tun.Name(), peerRoutes, want)
 }
 
 // SetMeshRanges adds routes to the TUN; the device drops what it has no
-// peer for. On Linux, unreachable routes that outlive the TUN go beneath
-// them (routes.backstop).
+// peer for (no peer's allowed IPs reach into the mesh ranges beyond its own
+// address, an exit node's included). On Linux, unreachable routes that
+// outlive the TUN go beneath them (routes.backstop).
 func (u *userspace) SetMeshRanges(ranges []netip.Prefix) error {
 	err := u.routes.add(u.os, u.tun.Name(), rangeRoutes, ranges)
 	u.routes.backstop(u.os, ranges, u.log)
@@ -226,12 +239,17 @@ func (u *userspace) Close() error {
 
 // exitNet is an osNet that can make the host an exit node (Linux).
 type exitNet interface {
-	setExit(ifname string, on bool) error
+	// setExit makes the host forward and NAT what arrives through ifname
+	// from want's clients (nil: no longer), and tells want.gate whether
+	// that is in place, now and whenever it changes.
+	setExit(ifname string, want *exitWant) error
+	// exitErr says why the host is not forwarding for its clients.
+	exitErr() error
 }
 
 // exitRoutes cover all of IPv4 without replacing the default route, and
-// all of IPv6, which no exit carries: with an exit on, IPv6 goes into the
-// tunnel and is dropped there rather than leaving outside it.
+// all of IPv6, which no exit carries: with an exit chosen, IPv6 goes into
+// the tunnel and is dropped there rather than leaving outside it.
 var exitRoutes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/1"), netip.MustParsePrefix("128.0.0.0/1"),
 	netip.MustParsePrefix("::/1"), netip.MustParsePrefix("8000::/1"),
@@ -239,44 +257,86 @@ var exitRoutes = []netip.Prefix{
 
 // SetExitClients makes this node an exit for clients (none: no longer
 // one): the filter passes their packets to public addresses, and the OS
-// forwards and NATs them.
+// forwards and NATs them. It is called again whenever the clients, the
+// mesh ranges or this host's own addresses may have changed, and does
+// nothing where nothing did.
+//
+// The filter is told the host's addresses each time, and passes nothing
+// for the clients while the OS side is not in place (filter.SetExitOpen):
+// that is the host's to say (exitNet), which watches its table.
 func (u *userspace) SetExitClients(clients []netip.Addr, mesh []netip.Prefix) error {
 	u.exitMu.Lock()
 	defer u.exitMu.Unlock()
-	on := len(clients) > 0
 	en, ok := u.os.(exitNet)
-	if on && !ok {
-		u.filter.SetExit(nil, nil)
+	if len(clients) == 0 {
+		u.filter.SetExit(filter.Exit{})
+		if !ok || !u.exitServe {
+			return nil
+		}
+		u.exitServe = false
+		return en.setExit(u.tun.Name(), nil)
+	}
+	if !ok {
+		u.filter.SetExit(filter.Exit{})
 		return errors.New("an exit node must be a Linux host")
 	}
-	if ok && (on || u.exitServe) {
-		if err := en.setExit(u.tun.Name(), on); err != nil {
-			u.filter.SetExit(nil, nil)
+	off := func(err error) error {
+		u.filter.SetExit(filter.Exit{})
+		if u.exitServe {
 			u.exitServe = false
-			return err
+			en.setExit(u.tun.Name(), nil)
 		}
+		return err
 	}
-	u.exitServe = on
-	u.filter.SetExit(clients, mesh)
+	host, err := hostAddrs()
+	if err != nil {
+		return off(fmt.Errorf("reading this host's addresses: %w", err))
+	}
+	u.filter.SetExit(filter.Exit{Clients: clients, Mesh: mesh, Host: host})
+	u.exitServe = true
+	if err := en.setExit(u.tun.Name(), &exitWant{clients: clients, blocked: filter.ExitBlocked(mesh), gate: u.filter.SetExitOpen}); err != nil {
+		return off(err)
+	}
+	return nil
+}
+
+// ExitErr says why this node, an exit node, is not forwarding for its
+// clients right now (its table can't be installed, forwarding can't be
+// turned on); nil when it is, or when it is no exit node.
+func (u *userspace) ExitErr() error {
+	u.exitMu.Lock()
+	defer u.exitMu.Unlock()
+	if en, ok := u.os.(exitNet); ok && u.exitServe {
+		return en.exitErr()
+	}
 	return nil
 }
 
 // SetExitRoute sends all traffic into the tunnel (on), where the exit
-// peer's 0.0.0.0/0 takes IPv4, or stops doing so. The daemon's own
-// sockets must already bypass the tunnel (package bypass). An IPv6 route
-// that can't be added is reported, not fatal.
-func (u *userspace) SetExitRoute(on bool) error {
+// peer's share of IPv4 takes what an exit forwards and everything else is
+// dropped, or stops doing so. With no exit peer configured nothing leaves:
+// that is how a node whose chosen exit is unavailable keeps its traffic
+// from going out directly. The daemon's own sockets must already bypass
+// the tunnel (package bypass).
+//
+// It is called again while on, and adds what is missing. An IPv4 route
+// that can't be added is the error: IPv4 would not go to the exit. An IPv6
+// route that can't be added is the warning: the exit is used all the same,
+// and IPv6 is then not kept off the other interfaces.
+func (u *userspace) SetExitRoute(on bool) (warning, err error) {
 	u.exitMu.Lock()
 	defer u.exitMu.Unlock()
 	var errs []error
 	if !on {
+		var left []netip.Prefix
 		for _, p := range u.exitRouted {
 			if err := u.os.deleteRoute(u.tun.Name(), p); err != nil {
 				errs = append(errs, fmt.Errorf("removing the exit route %v: %w", p, err))
+				left = append(left, p)
 			}
 		}
-		u.exitRouted = nil
-		return errors.Join(errs...)
+		u.exitRouted = left
+		return nil, joinErrors(errs...)
 	}
 	for _, p := range exitRoutes {
 		if slices.Contains(u.exitRouted, p) {
@@ -284,14 +344,14 @@ func (u *userspace) SetExitRoute(on bool) error {
 		}
 		if err := u.os.addRoute(u.tun.Name(), p); err != nil {
 			if p.Addr().Is4() {
-				return fmt.Errorf("adding the exit route %v: %w", p, err)
+				return nil, fmt.Errorf("adding the exit route %v: %w", p, err)
 			}
-			errs = append(errs, fmt.Errorf("adding %v (IPv6 is not kept off the other interfaces): %w", p, err))
+			errs = append(errs, fmt.Errorf("%v is not routed into the tunnel: %w", p, err))
 			continue
 		}
 		u.exitRouted = append(u.exitRouted, p)
 	}
-	return errors.Join(errs...)
+	return joinErrors(errs...), nil
 }
 
 // Exited counts the packets passed on as an exit node.

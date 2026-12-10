@@ -117,7 +117,7 @@ scripts/test.sh all      # full + remote
 ./scripts/check.sh
 go test ./...
 CGO_ENABLED=0 go build -o bin/ ./client/cmd/subspace ./master/cmd/master ./relay/cmd/relay ./midway/cmd/midway
-scripts/deploy-next.sh build   # linux arm64/amd64 and macOS arm64 builds in dist/next/<version>
+scripts/deploy-next.sh build   # the release build for the AWS hosts, in dist/next/<version>
 scripts/release.sh vX.Y.Z      # reproducible release builds for every platform into dist/
 ```
 

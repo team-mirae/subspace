@@ -45,8 +45,13 @@ alerts reach what `deploy-next.sh` does:
   `ssm:SendCommand` and `ssm:StartSession`. An `aws login` session carries no MFA. With the
   guards attached, run `deploy-next.sh` from a session with a fresh MFA sign-in (for example
   `aws sts get-session-token --serial-number ... --token-code ...` with access keys), and
-  start each step right after it. `check`, `build`, `base`, `push` and `status` aren't
-  affected.
+  start each step right after it (`link` is a session too). `check`, `build`, `base`, `push`
+  and `status` aren't affected; `base` is, once the stack is given the new bucket and KEK
+  (next point) and `base` changes their policies.
+- **The new KEK and bucket.** The guards and alerts name this stack's own secret and bucket.
+  The new ones carry their own read rule ([`deploy-next.md`](deploy-next.md#who-reads-the-kek-and-the-backups));
+  to have the guard and the alerts cover them as well, give this stack their names (section
+  1, "The new master's KEK and bucket").
 - **The alerts**: `AlertSsm` mails every Systems Manager command and session in the region,
   so each `deploy-next.sh` step that runs on a host sends one or more (`install-relay` and
   `install-midway` poll the host and send several). `AlertInstanceTamper` mails each volume
@@ -70,8 +75,9 @@ scripts/test.sh full               # local tests (Docker)
 scripts/release.sh vX.Y.Z          # dist/<os>_<arch>/{subspace,master,relay,midway} (macOS: subspace only), SHA256SUMS
 ```
 
-`scripts/publish.sh` runs `scripts/release.sh` itself; `deploy-next.sh build` is a separate,
-plain build for the hosts and doesn't go through any of the following.
+`scripts/publish.sh` runs `scripts/release.sh` itself, and so does `deploy-next.sh build`
+(into `dist/next/<version>`, without signing: the hosts check what they install against
+hashes sent with the install command, [`deploy-next.md`](deploy-next.md#first-deployment)).
 
 The build runs in an emptied environment with `GOFLAGS` empty, `GOENV=off` (settings made
 with `go env -w` don't apply), `GOWORK=off`, `GOTOOLCHAIN=local` and `GOPROXY=off`, with a
@@ -684,6 +690,62 @@ aws iam detach-user-policy --user-name you --policy-arn <hyperspace-instance-gua
 aws cloudformation delete-stack --region REGION --stack-name hyperspace-instance-guard
 ```
 
+### The new master's KEK and bucket
+
+The base stack of `deploy-next.sh` has its own bucket and KEK secret, each with a resource
+policy that lets only the master's instance role and a session with MFA read
+([`deploy-next.md`](deploy-next.md#who-reads-the-kek-and-the-backups)). That policy works
+without this stack. Three parameters of this stack add the guard and the alerts on top;
+left empty, nothing changes:
+
+| Parameter | Value | Effect |
+|---|---|---|
+| `NextKekArn` | the base stack's `KekArn` output | `AlertKekRead` reports reads and changes of that secret too; the guard refuses a new or removed resource policy on it without a fresh MFA sign-in |
+| `NextKekNamePrefix` | the secret's name up to the hyphen before its random part (`Kek-`, unless the base template was changed) | the alert also matches a call that named the secret by name |
+| `NextBucketName` | the base stack's `BucketName` output | the trail records reads and deletions under `backups/`; `AlertBackupRead`, `AlertBackupDelete` and `AlertBucketChange` report them; the guard refuses changes to the bucket's policy, versioning, lifecycle and replication without a fresh MFA sign-in |
+
+```sh
+aws cloudformation describe-stacks --stack-name subspace-base --region REGION \
+  --query 'Stacks[0].Outputs[].[OutputKey,OutputValue]' --output text
+```
+
+Then a change set as in "Updating the stack later", with the three added
+(`ParameterKey=NextKekArn,ParameterValue=arn:...` and so on) and every other parameter at
+`UsePreviousValue=true`. It should list `OperatorIamGuard`, `Trail`, `AlertKekRead`,
+`AlertBackupRead`, `AlertBackupDelete` and `AlertBucketChange` as `Modify`, nothing replaced.
+Afterwards read one backup from a session with MFA
+(`aws s3 cp s3://BUCKET/backups/<name> - | head -c 16 >/dev/null`) and expect one
+`AlertBackupRead` mail; the daily upload from the master sends none (uploads aren't reads),
+but a restore on the master host does.
+
+With these set, `deploy-next.sh base` needs a fresh MFA sign-in whenever it changes the
+bucket's or the secret's policy.
+
+### The release keys' own rule (`ReleaseKeyChangesNeedMfa`)
+
+The two release keys are retained when this stack is deleted; the guard and the alerts are
+not. `ReleaseKeyChangesNeedMfa=true` writes the rule into the key policies, so it stays with
+the keys: a new key policy, disabling and scheduled deletion are refused to every session
+without MFA, whatever its IAM policy. Signing is unchanged (the release role, as before).
+
+A role session never carries MFA, so afterwards those three calls work only from a user or
+root session signed in with MFA, and a stack update that changes a key policy must be made
+from one. Check first that yours passes, on a throwaway key (not yet tried against an
+account; `ACCOUNT` is the account id):
+
+```sh
+id=$(aws kms create-key --region REGION --description mfa-check --query KeyMetadata.KeyId --output text --policy '{"Version":"2012-10-17","Statement":[
+  {"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::ACCOUNT:root"},"Action":"kms:*","Resource":"*"},
+  {"Effect":"Deny","Principal":{"AWS":"*"},"Action":"kms:DisableKey","Resource":"*","Condition":{"BoolIfExists":{"aws:MultiFactorAuthPresent":"false"}}}]}')
+aws kms disable-key --region REGION --key-id "$id"          # succeeds: your session passes
+aws kms schedule-key-deletion --region REGION --key-id "$id" --pending-window-in-days 7
+```
+
+If `disable-key` is refused, leave the parameter at `false`: turned on, nobody you can sign
+in as could change the key policies again. Turn it on with a change set
+(`ParameterKey=ReleaseKeyChangesNeedMfa,ParameterValue=true`); it should list only
+`ReleaseKeyEd25519` and `ReleaseKeyMLDSA`, as `Modify`.
+
 ### The relay and midway stacks (retired)
 
 `deploy/aws/relay.yaml` and `deploy/aws/midway.yaml` built the old AWS relay and gate. The new
@@ -831,7 +893,8 @@ The stack's backup bucket holds the old coordinator's backups, encrypted under t
 `hyperspace` coordinator: the new network shares nothing with them. Reading either needs the
 restore role (`RestoreRoleArn`; an MFA sign-in no older than `AccessMfaMaxAge`), and each read
 sends `AlertKekRead` or `AlertBackupRead`. The new master's backups and KEK are in the base
-stack ([`deploy-next.md`](deploy-next.md), [`operations.md`](operations.md)).
+stack, under their own read rule ([`deploy-next.md`](deploy-next.md#who-reads-the-kek-and-the-backups),
+[`operations.md`](operations.md)).
 
 ## 6. At the next rebuild: `HardenedInstance=true` (retired)
 

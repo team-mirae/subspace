@@ -157,8 +157,10 @@ scripts/deploy-next.sh check         # settings, AWS session, the Elastic IPs
 scripts/deploy-next.sh build         # dist/next/<version>/: linux-arm64, linux-amd64, darwin-arm64 (client only), SHA256SUMS
 ```
 
-The version is `git describe` (set `VERSION` to override). Each install step checks every
-binary against `SHA256SUMS` on the host before using it.
+The version is `git describe` (set `VERSION` to override); `build` is `scripts/release.sh`
+and wants the tree committed. Each install step sends the host the hash of its install script
+and of `SHA256SUMS` from this build, and the host checks the script and every binary against
+them before using either, so build and install from the same machine.
 
 ## Step 3. AWS: the base stack and the hosts
 
@@ -179,7 +181,8 @@ nothing.
 ## Step 4. The master
 
 ```sh
-scripts/deploy-next.sh install-master
+scripts/deploy-next.sh install-master --new-network
+scripts/deploy-next.sh link          # after the takeover below: ADMIN's registration link, in this terminal only
 ```
 
 On a host with an empty store this installs the binary (`master install`: the `master`
@@ -188,8 +191,9 @@ service user, `master.service`, a daily backup timer), puts the KEK from Secrets
 with your variables (and `-hardware-keys` from `HARDWARE_KEYS`), installs your attestation
 roots and model list, creates the tranches above, lets `ADMIN` enroll into `core`, `cloud` and
 `edge`, and starts the server. It also sets `relay_domain`. It prints a **one-time
-registration link** for `ADMIN` (valid 24 h). Treat it like a password: whoever opens it first
-owns the superadmin account.
+registration link** for `ADMIN` (valid 24 h) only when you ask, with `deploy-next.sh link`:
+a command's output is kept by Systems Manager for 30 days, a session's is not. Treat the link
+like a password: whoever opens it first owns the superadmin account.
 
 Then give the master its address, so ACME can get the certificate for `CONTROL_HOST`:
 

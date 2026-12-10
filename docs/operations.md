@@ -11,7 +11,10 @@ goes to the running server through its control socket, or opens the store itself
 server runs. `master help` lists them all.
 
 Anyone who controls the AWS account controls the network: the instances' shells (SSM), the KEK
-in Secrets Manager and the backups in the bucket. Guard the account accordingly.
+in Secrets Manager and the backups in the bucket. Guard the account accordingly. The KEK and
+the backups are read only by the master's instance role or a session signed in with MFA
+([deploy-next.md](deploy-next.md#who-reads-the-kek-and-the-backups)); a shell on the master
+is still everything.
 
 ## Routine checklist
 
@@ -267,7 +270,7 @@ new names with its next route fetch; browser sessions on user routes start again
 ### master, relay, midway
 
 ```sh
-scripts/deploy-next.sh build
+scripts/deploy-next.sh build                       # the release build; commit first (or ALLOW_DIRTY=1)
 scripts/deploy-next.sh push
 scripts/deploy-next.sh install-master              # takes a backup first; keeps /usr/local/bin/master.prev
 scripts/deploy-next.sh install-relay               # keeps relay.prev
@@ -397,14 +400,15 @@ audited); don't let it pass by accident.
 stack. A new instance from the same stack gets it back ([AWS stacks](#aws-stacks)); then
 `install-master` and `takeover master`.
 
-**The store is lost.** Restore the latest backup onto a host with an empty store. Don't run
-`install-master` first: on an empty store it creates a new network. On the new host
+**The store is lost.** Restore the latest backup onto a host with an empty store.
+`install-master` refuses that host until the store is back (only `install-master
+--new-network` makes a new network; don't use it here). On the new host
 (`scripts/deploy-next.sh sh master`, as root), with `BUCKET`, `VERSION` and the KEK secret
 from the base stack's outputs:
 
 ```sh
 cd /root
-aws s3 cp s3://BUCKET/artifacts/VERSION/linux-arm64/master . && sha256sum master   # compare with SHA256SUMS
+aws s3 cp s3://BUCKET/artifacts/VERSION/linux-arm64/master . && sha256sum master   # compare with dist/next/VERSION/SHA256SUMS on your machine
 chmod 0755 master && ./master install
 aws secretsmanager get-secret-value --secret-id KEK_ARN --query SecretString --output text \
   | install -m 0400 -o master -g master /dev/stdin /etc/master/kek
@@ -461,7 +465,7 @@ redo the ones that still apply.
 | An exit node may be compromised | `node exit <node> off` and quarantine it. It saw its clients' internet traffic as it left the mesh. |
 | A relay host may be compromised | `relay disable <name>`, `relay rotate-ticket-key --overlap 0`, rebuild the host, enroll a new relay. Relays only ever see ciphertext. |
 | A midway host may be compromised | `route disable` its routes (or quarantine the gate node), rebuild the host. It saw the plaintext of the routes it served. |
-| Your AWS credentials may be exposed | Revoke them. Whoever had them could read the KEK and the backups and open shells on every host: treat the CA keys as exposed and plan a new network. |
+| Your AWS credentials may be exposed | Revoke them. A session with MFA could read the KEK and the backups and open shells on every host: treat the CA keys as exposed and plan a new network. Credentials without MFA (an access key, an `aws login` session) are refused the KEK and the backups by their own policies, but not a shell unless the operator guard is attached ([deploy-aws.md](deploy-aws.md)): check CloudTrail for Systems Manager commands and sessions, and for changes to the bucket's or the secret's policy, before deciding. |
 | Someone lost both keys | On the master host: `user reset-keys <name>` (removes the lost keys too) or `recover <name>` (admins and superadmins only; just a new link), and send the link safely. |
 | No superadmin can sign in (the hardware-key rule was enforced before any had a hardware key) | On the master host: `recover <name>` and register a hardware key through the link; or `config set hardware_keys warn`, which lets their other keys sign in again at once. |
 

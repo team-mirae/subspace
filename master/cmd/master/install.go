@@ -41,6 +41,30 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 LimitCORE=0
+# The rest of the sandbox is the relay's (relay install), but for two things
+# the server does that the relay doesn't: it asks the kernel whether the
+# clock is synchronized (adjtimex, read only), so that call is allowed and
+# ProtectClock, which would refuse it, is left out (the capability set above
+# already keeps the clock from being set); and it serves the control socket
+# in its store directory (AF_UNIX).
+UMask=0077
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service adjtimex
+SystemCallErrorNumber=EPERM
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true

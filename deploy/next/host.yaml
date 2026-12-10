@@ -77,6 +77,16 @@ Resources:
                 Resource: !Sub
                   - "arn:${AWS::Partition}:s3:::${B}/artifacts/*"
                   - { B: { "Fn::ImportValue": !Sub "${BaseStack}-Bucket" } }
+        # The Systems Manager agent's managed policy lets the role read every
+        # Parameter Store parameter of the region. No host needs one, and a
+        # service on the host is not to reach them through the role.
+        - PolicyName: no-parameter-store
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Deny
+                Action: [ssm:GetParameter, ssm:GetParameters, ssm:GetParametersByPath, ssm:GetParameterHistory]
+                Resource: "*"
         - !If
           - IsMaster
           - PolicyName: master

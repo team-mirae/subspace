@@ -11,12 +11,16 @@ it is ready.
 
 - **Base stack** (`deploy/next/base.yaml`, once): a versioned, private S3 bucket for build
   artifacts (`artifacts/<version>/`) and master backups (`backups/`, kept a year), and the
-  master's KEK in Secrets Manager. Both survive deleting the stack.
+  master's KEK in Secrets Manager. Both survive deleting the stack, and both carry their own
+  rule for who reads them ([below](#who-reads-the-kek-and-the-backups)).
 - **One host stack per role** (`deploy/next/host.yaml`): the instance (IMDSv2 only), a
   security group (TCP 443; TCP 80 for ACME on the master and midway; UDP 41900 on the relay),
   an instance role (SSM, read `artifacts/`; the master also reads and writes `backups/` and
   reads the KEK), an encrypted 8 GiB data volume mounted at `/var/lib/<role>` and kept when
-  the stack goes, and an alarm that recovers the instance when its system check fails.
+  the stack goes, and an alarm that recovers the instance when its system check fails. No
+  role may read Parameter Store, and the `master`, `relay` and `midway` services can't
+  reach the instance metadata service, so they can't use the role at all (the install
+  scripts and the backup upload, which run as root, do).
 
 No stack references an Elastic IP: creating, updating or deleting one can't release or move
 an address. Only `takeover` moves one, with `associate-address`; nothing here releases one.
@@ -53,16 +57,25 @@ Each step can be run again; a step that is already done changes nothing.
 
 ```sh
 scripts/deploy-next.sh check                 # settings, session, tools, the master and relay addresses
-scripts/deploy-next.sh build                 # dist/next/<version>: linux arm64/amd64, macOS arm64 client
+scripts/deploy-next.sh build                 # the release build into dist/next/<version>: linux arm64/amd64, macOS arm64 client
 scripts/deploy-next.sh base                  # bucket + master KEK
 scripts/deploy-next.sh host master           # instance + data volume; waits for SSM
 scripts/deploy-next.sh host relay
 scripts/deploy-next.sh host midway
 scripts/deploy-next.sh push                  # dist/next/<version> to the bucket
-scripts/deploy-next.sh install-master        # new network: prints the superadmin's registration link
+scripts/deploy-next.sh install-master --new-network   # only this once: makes the network on the empty host
 ```
 
-On a host whose store is empty, `install-master` initializes a new network (`master init`
+`build` is `scripts/release.sh` (its build environment and its checks, see
+[deploy-aws.md](deploy-aws.md#0-building-a-release); `scripts/release.sh --check-env` says
+what is missing) and refuses a tree with uncommitted changes unless `ALLOW_DIRTY=1`. What a
+host runs is decided here, not in the bucket: each install command carries the hash of its
+install script and of `SHA256SUMS`, both taken from `dist/next/<version>` on this machine,
+and the host checks the script before running it and every binary against that list. So
+`build` and the install steps run on the same machine and the same `VERSION`; a file changed
+in the bucket afterwards is refused, not run.
+
+On a host whose store is empty, `install-master --new-network` initializes a new network (`master init`
 with the settings above, the KEK from Secrets Manager, daily encrypted backups to the
 bucket), creates the tranches below, gives the superadmin `core`, `cloud` and `edge`, starts
 the master and sets `relay_domain`. The new network enforces hardware keys for superadmins
@@ -81,6 +94,7 @@ the control host's address:
 ```sh
 scripts/deploy-next.sh takeover master       # moves EIP_MASTER to the new instance
 scripts/deploy-next.sh run master 'journalctl -u master -n 20'   # watch ACME get the certificate
+scripts/deploy-next.sh link                  # the superadmin's registration link, in this terminal only
 ```
 
 Open the registration link `install-master` printed and register your hardware key, then a
@@ -230,6 +244,63 @@ nothing from the others.
 Backups: the master writes an encrypted snapshot daily and before each upgrade, and uploads
 it to `s3://<bucket>/backups/`. The KEK is never in a backup; `master restore <file>` puts one
 back into an empty store directory and needs the KEK.
+
+`install-master` without `--new-network` only ever upgrades. It stops, changing nothing,
+when `/var/lib/master` is not the mounted data volume or holds no store: a host that lost
+its volume is restored ([operations.md](operations.md#disaster-recovery)), never given a new
+network by an upgrade. With `--new-network` it stops if a store is already there.
+
+Registration links: `install-master` prints none, and `run` refuses the commands that print
+one (`user register-link`, `user reset-keys`, `recover`, `user add`), because Systems Manager
+keeps a command's output for 30 days where anyone who may list commands can read it.
+`scripts/deploy-next.sh link [USER]` prints one over a session instead (default `ADMIN`); for
+the others, `scripts/deploy-next.sh sh master`. A new link ends the user's earlier unused
+ones. If your account records Session Manager sessions (Session Manager preferences: an S3
+bucket or a log group), the link is in that record too: guard it like the backups, or use the
+link before anyone else could read it.
+
+## Who reads the KEK and the backups
+
+The KEK and a backup together are the whole network: the CA keys, offline. Both carry a
+resource policy, which holds whatever identity asks and whatever that identity's own IAM
+policy allows:
+
+| | Read by | Refused |
+|---|---|---|
+| The KEK secret | the master's instance role; a session signed in with MFA | everything else, replicas for everyone |
+| `backups/` in the bucket | the master's instance role; a session signed in with MFA | everything else; deleting an old version without MFA |
+| `artifacts/` | every host's role (read only) | |
+
+So an access key, a role assumed without MFA, or the relay's or midway's role can't read
+either, however broad its IAM policy. Nor can an `aws login` session, which carries no MFA;
+nothing `deploy-next.sh` does reads them from your machine. The master's role is named by the stack that makes it
+(`MASTER_STACK`, a parameter of the base stack): rename the master stack and you run `base`
+again first. The restore in [operations.md](operations.md#disaster-recovery) runs on the
+master host as that role and is unaffected.
+
+Two optional settings:
+
+- `KEK_READER_ROLE_ARN`: one more role that may read both, for an operator who works through
+  a role whose session does not carry the MFA sign-in of the session that assumed it.
+- `KEK_CHANGES_NEED_MFA=true`: the secret also refuses a new value, a new or removed policy
+  and deletion to a session without MFA. Stack updates made from such a session are refused
+  too, and the policy can then only be taken off by a session with MFA, so turn it on only
+  after checking that yours passes. Make a throwaway secret with the same `Deny` statement
+  on `secretsmanager:GetSecretValue` and read it:
+
+  ```sh
+  aws secretsmanager create-secret --name mfa-check --secret-string x --region REGION
+  aws secretsmanager put-resource-policy --secret-id mfa-check --region REGION --resource-policy \
+    '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"secretsmanager:GetSecretValue","Resource":"*","Condition":{"BoolIfExists":{"aws:MultiFactorAuthPresent":"false"}}}]}'
+  aws secretsmanager get-secret-value --secret-id mfa-check --region REGION --query SecretString   # "x": your session passes
+  aws secretsmanager delete-secret --secret-id mfa-check --force-delete-without-recovery --region REGION
+  ```
+
+Without it, the policy on the secret can still be replaced by whoever IAM allows to. If you
+keep the operator guard and the alerts of the earlier stack
+([deploy-aws.md](deploy-aws.md)), give that stack the new names (its `NextKekArn`,
+`NextKekNamePrefix` and `NextBucketName` parameters): the guard then refuses those changes
+without a fresh MFA sign-in and the alerts report reads of the KEK and of the backups.
 
 ## Moving an address
 

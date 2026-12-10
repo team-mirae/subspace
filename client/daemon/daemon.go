@@ -943,7 +943,9 @@ func poke(ch chan struct{}) {
 func (s *session) sshLoop(ctx context.Context) {
 	t := time.NewTimer(time.Hour)
 	defer t.Stop()
-	go s.watchGuard(ctx)
+	// Read before the first reconcile, so a guard that changes right after
+	// it is a change the watcher sees.
+	go s.watchGuard(ctx, datapath.GuardErr(s.dp) == nil)
 	for {
 		s.reconcileSSH(ctx)
 		next := s.ssh.Next()
@@ -990,13 +992,14 @@ var guardPoll = 5 * time.Second
 // stops being so (datapath.GuardErr). Nothing else says when: on macOS IP
 // forwarding is turned on and off by other programs and pf reloaded, and on
 // Linux the datapath puts back a policy table another program removed.
-func (s *session) watchGuard(ctx context.Context) {
+//
+// was is the guard as the caller saw it before its own first look.
+func (s *session) watchGuard(ctx context.Context, was bool) {
 	if !s.sshNeedsGuard {
 		return
 	}
 	t := time.NewTicker(guardPoll)
 	defer t.Stop()
-	was := datapath.GuardErr(s.dp) == nil
 	for {
 		select {
 		case <-ctx.Done():

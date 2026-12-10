@@ -1,108 +1,144 @@
 # What a subspace network costs on AWS
 
-Prices are AWS on-demand list prices in USD from the AWS Price List API, fetched 2026-12-06,
-for the resources `deploy/aws/hyperspace.yaml` and `deploy/aws/relay.yaml` create with their
-defaults. A month is 730 hours. Taxes (e.g. 10% VAT in Korea and Japan) are not included.
-Re-check before budgeting: prices change, and new regions differ.
+Prices are AWS on-demand list prices in USD as assumed on 2026-12-10: the instance and EBS
+rates are the ones fetched from the AWS Price List API on 2026-12-06 for the previous version
+of this page, not fetched again. They are for what `scripts/deploy-next.sh` builds with its
+defaults ([`deploy-next.md`](deploy-next.md)): `deploy/next/base.yaml` once, and
+`deploy/next/host.yaml` once per role. A month is 730 hours. Taxes (e.g. 10% VAT in Korea and
+Japan) are not included. Re-check before budgeting: prices change, and regions differ.
 
 ## Summary
 
-The usual network: one coordinator and one AWS relay in the same region, all traffic within
-AWS's free 100 GB/month of internet egress.
+The usual network: a master, one AWS relay and one midway in the same region, each on its
+own instance, all traffic within AWS's free 100 GB/month of internet egress.
 
-| Region | t4g.small / month | Coordinator stack | Relay stack | **Total / month** | Egress $/GB (after 100 GB free) | Total with 300 GB/month relayed |
-|---|---|---|---|---|---|---|
-| **Seoul** (`ap-northeast-2`) | $15.18 | $23.76 | $19.86 | **$43.62** | $0.126 | $68.82 |
-| **Tokyo** (`ap-northeast-1`) | $15.77 | $24.44 | $20.49 | **$44.92** | $0.114 | $67.72 |
-| Osaka (`ap-northeast-3`) | $15.91 | $24.58 | $20.63 | **$45.22** | $0.114 | $68.02 |
-| **Singapore** (`ap-southeast-1`) | $15.48 | $24.15 | $20.19 | **$44.34** | $0.120 | $68.34 |
-| Hong Kong (`ap-east-1`) | $16.94 | $25.80 | $21.73 | **$47.53** | $0.120 | $71.53 |
-| Sydney (`ap-southeast-2`) | $15.48 | $24.15 | $20.19 | **$44.34** | $0.114 | $67.14 |
-| Mumbai (`ap-south-1`) | $8.18 | $16.75 | $12.86 | **$29.61** | $0.109 | $51.47 |
-| N. Virginia (`us-east-1`) | $12.26 | $20.61 | $16.85 | **$37.47** | $0.090 | $55.47 |
-| Oregon (`us-west-2`) | $12.26 | $20.61 | $16.85 | **$37.47** | $0.090 | $55.47 |
-| Frankfurt (`eu-central-1`) | $14.02 | $22.67 | $18.73 | **$41.40** | $0.090 | $59.40 |
-| London (`eu-west-2`) | $13.72 | $22.33 | $18.42 | **$40.75** | $0.090 | $58.75 |
+| Region | t4g.small / month | One host | **Master + relay + midway + base** | Egress $/GB (after 100 GB free) | With the relay at its default cap (300 GB/month) |
+|---|---|---|---|---|---|
+| **Seoul** (`ap-northeast-2`) | $15.18 | $20.39 | **$61.67** | $0.126 | $86.87 |
+| **Tokyo** (`ap-northeast-1`) | $15.77 | $21.06 | **$63.68** | $0.114 | $86.48 |
+| Osaka (`ap-northeast-3`) | $15.91 | $21.20 | **$64.10** | $0.114 | $86.90 |
+| **Singapore** (`ap-southeast-1`) | $15.48 | $20.77 | **$62.81** | $0.120 | $86.81 |
+| Hong Kong (`ap-east-1`) | $16.94 | $22.38 | **$67.64** | $0.120 | $91.64 |
+| Sydney (`ap-southeast-2`) | $15.48 | $20.77 | **$62.81** | $0.114 | $85.61 |
+| Mumbai (`ap-south-1`) | $8.18 | $13.39 | **$40.67** | $0.109 | $62.53 |
+| N. Virginia (`us-east-1`) | $12.26 | $17.29 | **$52.37** | $0.090 | $70.37 |
+| Oregon (`us-west-2`) | $12.26 | $17.29 | **$52.37** | $0.090 | $70.37 |
+| Frankfurt (`eu-central-1`) | $14.02 | $19.29 | **$58.37** | $0.090 | $76.37 |
+| London (`eu-west-2`) | $13.72 | $18.95 | **$57.35** | $0.090 | $75.35 |
 
-- **Coordinator only, no AWS relay** (a relay on a box you already have, e.g.
-  `deploy/relay-container/`): the coordinator column, about **$21–26/month** in Asia-Pacific.
-- **Coordinator on `t4g.medium`**: add one more t4g.small's price (e.g. +$15.18 in Seoul).
-- **midway gate on AWS** (optional): roughly one more relay stack, about $20/month plus its
-  egress.
-- **Choosing a region**: price differs by at most a few dollars across East Asia; pick the
+- **One host** is one `host.yaml` stack with its Elastic IP: the instance, two 8 GB gp3
+  volumes, one public IPv4 address and one alarm (line items below). The three roles cost
+  the same.
+- **Master only, no AWS relay or midway** (a relay on a box you already have, e.g.
+  `deploy/relay-container/`, and no public routes): one host plus the base stack, about
+  **$21–23/month** in East Asia and Singapore.
+- **The stack kept for release signing** (`deploy/aws/hyperspace.yaml`, only if you publish
+  client releases; [`deploy-aws.md`](deploy-aws.md)): about **$3/month** more with its old
+  coordinator instance stopped, about $24 with it running (below).
+- **Choosing a region**: price differs by a few dollars a month across East Asia; pick the
   region closest to most nodes. Relayed traffic takes two trips through the relay, so relay
-  latency matters more than coordinator latency.
+  latency matters more than the master's.
 
 ## Line items
 
-### Coordinator stack (`hyperspace.yaml`)
+### Each host (`deploy/next/host.yaml`: master, relay or midway)
 
 | Item | Quantity | Seoul | Notes |
 |---|---|---|---|
-| EC2 `t4g.small` (Linux, on-demand) | 730 h | $15.18 | $0.0208/h. CPU credits are `unlimited`: sustained load above baseline is billed extra (the stack alarms on it). |
-| EBS gp3 root volume | 20 GB | $1.82 | $0.0912/GB-month |
-| Public IPv4 (Elastic IP) | 730 h | $3.65 | $0.005/h in every region, in use or idle |
-| KMS keys (release Ed25519 + ML-DSA-65) | 2 | $2.00 | $1/key-month; signing requests are a few cents a year |
-| Secrets Manager (KEK) | 1 | $0.40 | |
-| CloudWatch alarms | 2 | $0.20 | $0.10 each |
-| S3 (backups, CloudTrail logs), SNS, SQS, EventBridge | — | ~$0.50 | Small: backups are kilobytes to megabytes, alerts are a few emails a day |
-| EC2 Instance Connect Endpoint | 1 | $0 | No charge |
-| CloudTrail | 1 trail | $0 | Free **if it is the account's only trail with management events**; see below |
-| Internet egress (sign-in page, map sync) | a few GB | $0 | Inside the free 100 GB |
-| **Total** | | **$23.76** | |
-
-### Relay stack (`relay.yaml`)
-
-| Item | Quantity | Seoul | Notes |
-|---|---|---|---|
-| EC2 `t4g.small` | 730 h | $15.18 | |
-| EBS gp3 | 8 GB | $0.73 | |
-| Public IPv4 | 730 h | $3.65 | |
-| CloudWatch alarms | 3 | $0.30 | CPU, surplus credits, egress |
+| EC2 `t4g.small` (Linux, on-demand) | 730 h | $15.18 | $0.0208/h. `deploy-next.sh host` always builds a t4g.small. CPU credits are `standard`: a host that runs out of credits is slowed to its baseline (20% of 2 vCPUs), never billed extra. |
+| EBS gp3 root volume | 8 GB | $0.73 | $0.0912/GB-month; encrypted with the account's default EBS key (no charge) |
+| EBS gp3 data volume | 8 GB (`DataSizeGiB`) | $0.73 | Kept when the stack is deleted or the instance replaced (`DeletionPolicy: Retain`) |
+| Public IPv4 address | 730 h | $3.65 | $0.005/h in every region. The role's Elastic IP once `takeover` has moved it here; before that, the address the instance got at launch, billed the same. |
+| CloudWatch alarm (recover on system check failure) | 1 | $0.10 | The first 10 alarms of an account are free |
 | Internet egress | see below | $0 – $$ | The only cost that scales with use |
-| **Total (≤100 GB egress)** | | **$19.86** | |
+| **Total (≤100 GB egress)** | | **$20.39** | |
 
-### IAM alerts stack (`iam-alerts.yaml`, `us-east-1`)
+### Base stack (`deploy/next/base.yaml`, once)
 
-EventBridge rules on AWS events and a daily schedule, an SNS topic, an SQS queue and one
-CloudWatch alarm (the queue not being empty): about $0.10 a month.
+| Item | Quantity | Seoul | Notes |
+|---|---|---|---|
+| Secrets Manager secret (the master's KEK) | 1 | $0.40 | Read when the master is first installed; API calls are a fraction of a cent |
+| S3 bucket: `artifacts/` | ~80 MB per pushed build | ~$0.05 | Each `deploy-next.sh push` adds one version (linux arm64 and amd64, the macOS client); current objects are kept until you delete them, replaced ones for 30 days |
+| S3 bucket: `backups/` | one master backup a day, kept 365 days | ~$0.05 | Backups are kilobytes to a few megabytes each |
+| S3 requests, transfer to the instances | — | ~$0 | Transfer from S3 to an instance in the same region is free |
+| **Total** | | **~$0.50** | |
+
+No KMS key of its own: the bucket uses S3-managed encryption, the secret the account's default
+Secrets Manager key, the volumes the default EBS key, all without a monthly charge.
+
+### Elastic IPs
+
+`deploy-next.env` names three existing Elastic IPs (`EIP_MASTER`, `EIP_RELAY`, `EIP_MIDWAY`).
+**Every Elastic IP is billed, $0.005/h ($3.65/month), whether it is attached to an instance or
+not.** No stack owns or releases one, and `takeover` only moves them, so an address you no
+longer use costs $3.65/month until you release it yourself (`aws ec2 release-address`; a
+released address is gone for good). The host table above counts each role's address once, on
+its instance.
+
+### The release-signing stack (`deploy/aws/hyperspace.yaml`), if kept
+
+Only for publishing client releases (`scripts/publish.sh`; see
+[`deploy-aws.md`](deploy-aws.md)). Its instance, the old coordinator, is no longer used.
+
+| Item | Quantity | Seoul | Notes |
+|---|---|---|---|
+| KMS keys (release Ed25519 + ML-DSA-65) | 2 | $2.00 | $1/key-month; signing requests are cents a year |
+| KMS key for the root volume (`HardenedInstance=true` only) | 0–1 | $0–1.00 | |
+| Secrets Manager (the old KEK) | 1 | $0.40 | |
+| CloudWatch alarms | 2 | $0.20 | Undelivered alerts; surplus CPU credits |
+| S3 (old backups, CloudTrail logs), SNS, SQS, EventBridge | — | ~$0.50 | Alerts are a few emails a day, more while `deploy-next.sh` runs (its Systems Manager calls are reported) |
+| CloudTrail | 1 trail | $0 | Free **if it is the account's only trail with management events**; see below |
+| EC2 Instance Connect Endpoint | 1 | $0 | No charge |
+| **Total, old instance stopped** | | **~$3.10** | |
+| The old instance, if left running: `t4g.small`, 20 GB gp3 root, a public IPv4 address | | +$20.65 | Stopping it ends the instance and address charges; the 20 GB volume ($1.82) stays |
+
+The `us-east-1` IAM alert stack (`deploy/aws/iam-alerts.yaml`), if deployed: about $0.10 a month.
 
 ## Data transfer: the variable part
 
-- AWS gives **100 GB/month of internet egress free**, summed over all regions of the account.
-  Traffic into AWS is free.
+- AWS gives **100 GB/month of internet egress free**, summed over all regions and services
+  of the account. Traffic into AWS is free.
 - Direct node-to-node traffic never touches AWS. Only **relayed** traffic does: each relayed
   byte enters the relay and leaves it once (billed once, as egress).
-- The relay's **daily cap** (`RELAY_DAILY_CAP`, default `1GB`) bounds what it forwards: about
-  30 GB/month, inside the free tier. At 10 GB/day (300 GB/month) the bill grows by 200 GB × the
-  egress price: +$25.20 in Seoul, +$22.80 in Tokyo, +$24.00 in Singapore (the last column above).
+- The relay's **daily cap** bounds what it forwards. `deploy-next.sh` sets it from `RELAY_CAP`,
+  **default `10GB`** (the relay's own default, without deploy-next, is `1GB`): up to about
+  300 GB/month. At that the bill grows by 200 GB × the egress price: +$25.20 in Seoul, +$22.80
+  in Tokyo, +$24.00 in Singapore (the last column above). At `1GB` a day the relay stays
+  inside the free tier.
 - What the relay answers by itself (handshakes, refusals, echo) isn't counted by the cap but is
-  billed; the `EgressAlarmBytesPerHour` alarm (default 2 GB/hour) catches abuse.
+  billed. The host stack has no egress alarm; watch `relay status` and `master relay list`, or
+  the bill.
+- **midway**: every byte it sends, to a browser or on to a node, is egress. Public routes
+  that serve large downloads or uploads count in full.
+- The master sends maps, sign-in pages and releases: a few GB a month, inside the free tier.
 - Egress prices for the first 10 TB/month: Seoul $0.126, Tokyo/Osaka/Sydney $0.114,
   Singapore/Hong Kong $0.120, Mumbai $0.1093, US/EU regions $0.090 per GB.
 
 ## Things that can make it cost more
 
-- **A second CloudTrail trail.** The stack creates a multi-region trail with management events.
-  If the account already has one, this one's management events are billed at $2.00 per 100,000
-  events. In a quiet, dedicated account that is cents; in a busy shared account it can be tens
-  of dollars. Its S3 data events (backup bucket only) are $0.10 per 100,000 and negligible.
-- **Unlimited CPU credits.** A relay under sustained load past the t4g.small baseline (20% of
-  2 vCPUs) is billed for surplus credits; the alarm tells you. `t4g.medium` doubles the baseline
-  and the price.
-- **Retained resources after deletion.** Deleting the stacks keeps the backup bucket, trail
-  bucket, KEK secret and (when you add one) the data volume by design; Elastic IPs allocated
-  outside the stack keep costing $3.65/month each until released.
+- **The old instances during a takeover.** `deploy-next.sh takeover` leaves the instance that
+  held the address running; it keeps costing its instance and volumes, and the public IPv4
+  address it gets in place of the Elastic IP (if its subnet gives instances one). Stop it once you no longer need to roll back.
+- **Retained resources after deletion.** Deleting a host stack keeps its data volume
+  ($0.73/month in Seoul); deleting the base stack keeps the bucket and the KEK secret.
+  Elastic IPs keep costing until released (above).
+- **A second CloudTrail trail.** The release-signing stack creates a multi-region trail with
+  management events. If the account already has one, this one's management events are billed
+  at $2.00 per 100,000 events. In a quiet, dedicated account that is cents; in a busy shared
+  account it can be tens of dollars.
+- **A bigger instance.** `deploy-next.sh host` builds t4g.small; a larger type set by hand
+  in the stack costs accordingly (t4g.medium is twice the price).
 - **Free-tier credits**: new accounts may get credits that hide all of this for a while; budget
   for list prices.
 
 ## Saving money
 
-- **Compute Savings Plan or 1-year Reserved Instances** on the two t4g.small instances: the
-  instances are about two-thirds of the bill, and these discounts are substantial for steady
-  24/7 use. Check the current rate in the console before committing.
-- **Relay elsewhere**: a relay container on a server you already pay for removes the relay stack
-  (~$20/month) entirely; keep the AWS relay only if you want a second, always-on path.
+- **Compute Savings Plan or 1-year Reserved Instances** on the t4g.small instances: they are
+  about three quarters of the bill, and these discounts are substantial for steady 24/7 use.
+  Check the current rate in the console before committing.
+- **Relay elsewhere**: a relay container on a server you already pay for removes a host
+  (~$20/month); keep the AWS relay only if you want a second, always-on path.
+- **No midway** if you publish no routes: one host less.
 - **Keep the cap low** unless you need heavy relayed traffic; most node pairs connect directly.
-- **Don't** shrink below `t4g.small` or drop the alarms, trail or KEK escrow to save a few
-  dollars: they are what makes the coordinator's trust model hold (spec §3d).
+- **Release Elastic IPs you no longer need**, and stop or terminate old instances after a
+  takeover.

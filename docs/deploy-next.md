@@ -1,39 +1,82 @@
-# Deploying the new system (prototype)
+# Deploying subspace on AWS
 
-The new system (`master`, `relay`, the `keyx` exchange, the four roles) runs on new AWS
-instances that take over the existing Elastic IPs when they are ready. Everything runs
-from your own terminal: `scripts/deploy-next.sh` drives CloudFormation, S3 and SSM. There
-are no console steps, no CloudShell and no SSH. It is not compatible with the old network:
-every device enrolls again, and everyone registers their key again.
+The master, a relay and midway each run on their own AWS instance (Amazon Linux 2023 arm64,
+`t4g.small`). Everything runs from your own terminal: `scripts/deploy-next.sh` drives
+CloudFormation, S3 and SSM. There are no console steps, no CloudShell and no SSH (no host
+opens port 22). Each host's public address is an Elastic IP allocated outside every stack;
+the instance comes up on a temporary address, and `takeover` moves the Elastic IP to it when
+it is ready.
+
+## What gets built
+
+- **Base stack** (`deploy/next/base.yaml`, once): a versioned, private S3 bucket for build
+  artifacts (`artifacts/<version>/`) and master backups (`backups/`, kept a year), and the
+  master's KEK in Secrets Manager. Both survive deleting the stack.
+- **One host stack per role** (`deploy/next/host.yaml`): the instance (IMDSv2 only), a
+  security group (TCP 443; TCP 80 for ACME on the master and midway; UDP 41900 on the relay),
+  an instance role (SSM, read `artifacts/`; the master also reads and writes `backups/` and
+  reads the KEK), an encrypted 8 GiB data volume mounted at `/var/lib/<role>` and kept when
+  the stack goes, and an alarm that recovers the instance when its system check fails.
+
+No stack references an Elastic IP: creating, updating or deleting one can't release or move
+an address. Only `takeover` moves one, with `associate-address`; nothing here releases one.
 
 ## What you need
 
 - An AWS session (`aws login`) with rights to CloudFormation, EC2, S3, SSM, Secrets
-  Manager and IAM roles in the region.
-- `local/deploy-next.env`, copied from `deploy/next/deploy-next.env.example` and filled
-  in. It names the Elastic IPs to take over; they stay allocated whatever happens (no stack
-  references them, nothing here releases them).
+  Manager, IAM roles and CloudWatch alarms in the region; the Session Manager plugin for
+  `sh`.
+- Three Elastic IPs, allocated once (`aws ec2 allocate-address --domain vpc`), and DNS:
+
+  | Name | Points at |
+  |---|---|
+  | `CONTROL_HOST` | `EIP_MASTER` |
+  | `RELAY_NAME.RELAY_DOMAIN` | `EIP_RELAY` |
+  | `GATE_DOMAIN` and `*.GATE_DOMAIN` | `EIP_MIDWAY` |
+
+- `local/deploy-next.env`, copied from `deploy/next/deploy-next.env.example` and filled in
+  (or another file named by `DEPLOY_ENV`). Never commit it. Required: `REGION`, `VPC_ID`,
+  `SUBNET_ID`, `IMAGE_ID` (a fixed AL2023 arm64 image id, never the "latest" alias),
+  `CONTROL_HOST`, `MESH_DOMAIN`, `GATE_DOMAIN`, `MESH_CIDR`, `ADMIN` (the first
+  superadmin's username), `RELAY_DOMAIN`, `RELAY_NAME`, `EIP_MASTER`, `EIP_RELAY`;
+  `EIP_MIDWAY` for `takeover midway`. Optional, with their defaults: `RELAY_CAP` (`10GB` a
+  day), `MIDWAY_NAME` (`midway`), `MIDWAY_OWNER` (`svc-midway`), `BASE_STACK`,
+  `MASTER_STACK`, `RELAY_STACK`, `MIDWAY_STACK` (`subspace-base`, `-master`, `-relay`,
+  `-midway`), `VERSION` (`git describe --tags --always --dirty`).
 - Go 1.27 and Python 3 on this machine.
 
-## Order
+## First deployment
 
 Each step can be run again; a step that is already done changes nothing.
 
 ```sh
-scripts/deploy-next.sh check                 # settings, session, the two addresses
-scripts/deploy-next.sh build                 # dist/next/<version>: linux arm64/amd64, macOS client
-scripts/deploy-next.sh base                  # bucket (artifacts, backups) + master KEK; once
-scripts/deploy-next.sh host master           # new instance + data volume; waits for SSM
+scripts/deploy-next.sh check                 # settings, session, tools, the master and relay addresses
+scripts/deploy-next.sh build                 # dist/next/<version>: linux arm64/amd64, macOS arm64 client
+scripts/deploy-next.sh base                  # bucket + master KEK
+scripts/deploy-next.sh host master           # instance + data volume; waits for SSM
 scripts/deploy-next.sh host relay
-scripts/deploy-next.sh push                  # binaries to the bucket
+scripts/deploy-next.sh host midway
+scripts/deploy-next.sh push                  # dist/next/<version> to the bucket
 scripts/deploy-next.sh install-master        # new network: prints the superadmin's registration link
 ```
 
+On a host whose store is empty, `install-master` initializes a new network (`master init`
+with the settings above, the KEK from Secrets Manager, daily encrypted backups to the
+bucket), creates the tranches below, gives the superadmin `core`, `cloud` and `edge`, starts
+the master and sets `relay_domain`.
+
+| Tranche | Level | Flags | For |
+|---|---|---|---|
+| `core` | 0 | | your own laptops |
+| `cloud` | 1 | routable | servers |
+| `edge` | 2 | exposed, routable | servers that face the internet |
+| `gate` | 3 | gate | midway |
+
 The master can't get its public certificate until its name points at it, so it now takes
-over the control host's address:
+the control host's address:
 
 ```sh
-scripts/deploy-next.sh takeover master       # the old coordinator loses the address from here on
+scripts/deploy-next.sh takeover master       # moves EIP_MASTER to the new instance
 scripts/deploy-next.sh run master 'journalctl -u master -n 20'   # watch ACME get the certificate
 ```
 
@@ -46,37 +89,106 @@ Then the relay (it enrolls with the master, so after the takeover above):
 ```sh
 scripts/deploy-next.sh install-relay         # prints an approval code
 #   approve it on https://CONTROL_HOST/device with your key
-scripts/deploy-next.sh relay-approved        # starts the relay, registers it on the master
+scripts/deploy-next.sh relay-approved        # starts the relay; registers it on the master
 scripts/deploy-next.sh takeover relay
 ```
 
-## Devices
+`relay-approved` registers the relay with priority 0 and the endpoints
+`udp:RELAY_NAME.RELAY_DOMAIN:41900` and `tls:RELAY_NAME.RELAY_DOMAIN:443`, and enables it.
 
-On each device, with the new `subspace` from `dist/next/<version>/<os>-<arch>/`:
+Then midway, whose `subspace` node enrolls into the `gate` tranche and is then handed to a
+service account that never signs in:
 
 ```sh
-sudo subspace down                           # the old client, if one runs
-sudo ./subspace install                      # replaces the binary and the service
+scripts/deploy-next.sh install-midway        # prints an approval code
+#   approve it on https://CONTROL_HOST/device with your key
+scripts/deploy-next.sh midway-approved       # hands the node to MIDWAY_OWNER, starts midway
+scripts/deploy-next.sh takeover midway
+```
+
+`install-midway` first lets you (`ADMIN`) enroll into `gate`, and creates `MIDWAY_OWNER`
+(role `service`, allowed into `gate`) if it doesn't exist. On the host it installs `subspace`
+and `midway` and starts enrolling node `MIDWAY_NAME`. `midway-approved` runs
+`master node transfer MIDWAY_NAME MIDWAY_OWNER`, starts `midway serve` and shows
+`midway routes`. Midway gets a certificate for each route once the names point at it.
+
+## Devices
+
+On each device, with `subspace` from `dist/next/<version>/<os>-<arch>/`:
+
+```sh
+sudo ./subspace install                      # installs the binary and the service
 sudo subspace up --server https://CONTROL_HOST --tranche core
 ```
 
-A state file from the old network is discarded automatically: the device gets fresh keys
-and enrolls again. Approve the code on the device page.
+Approve the code on the device page. A state file from an earlier network (before `keyx`) is
+discarded automatically: the device gets fresh keys and enrolls again.
 
 Your own laptops go in `core` (level 0): from there, as a superadmin, `subspace ssh
 <login>@<node>` reaches every node without a touch. Servers go in `cloud` or `edge`.
 
+## Routes
+
+A route publishes a port on a node at `https://<label>.GATE_DOMAIN`:
+
+```sh
+scripts/deploy-next.sh run master 'master route add app -to web1:8080 -access user -users alice -paths /'
+scripts/deploy-next.sh run master 'master route list'
+scripts/deploy-next.sh run midway 'midway routes'
+```
+
+The target must be in a routable tranche (`cloud` or `edge` here), and a route can't target
+port 22. Access is `public` (no user list), `user` or `mesh` (both need `-users` or
+`-groups`). Every route has a review date, at most 180 days out (`master route renew`).
+`master help` lists the other rules (`-methods`, `-rate`, `-body-limit`, ...). Midway picks
+up a new route with its next poll of the master and gets its certificate.
+
+## Exit nodes
+
+Any Linux node can be an exit for chosen users, the midway host included:
+
+```sh
+scripts/deploy-next.sh run master 'master node exit midway alice,bob'   # off: master node exit midway off
+```
+
+Those users' nodes then turn it on and off themselves:
+
+```sh
+subspace exit midway                         # internet traffic through midway
+subspace exit off                            # directly again
+subspace exit                                # show
+```
+
+The exit forwards IPv4 to public addresses only; IPv6 internet traffic is dropped while an
+exit is on. Both ends need the userspace datapath: macOS always uses it, Linux does behind
+NAT (EC2 instances included) or with `subspace daemon -userspace`. If the chosen exit isn't available,
+traffic goes out directly and `subspace status` says why.
+
 ## Day to day
 
 ```sh
-scripts/deploy-next.sh status
+scripts/deploy-next.sh status                # stacks; the master and relay addresses
 scripts/deploy-next.sh sh master             # a shell (SSM session)
 scripts/deploy-next.sh run master 'master node list'
 ```
 
-Upgrades: `build`, `push`, then `install-master` / `install-relay` again: each keeps the
-previous binary as `*.prev`, and the master takes a backup first. Rebooting one instance
-(`run master reboot`) needs nothing from the others.
+Upgrades: `build`, `push`, then `install-master`, `install-relay` and `install-midway`
+again. Each keeps the previous binaries as `*.prev`, and the master takes a backup first.
+The components don't yet promise to work with an older version of each other
+([plan](plan.md), phase 9), so upgrade all three in one go. Rebooting one instance needs
+nothing from the others.
+
+Backups: the master writes an encrypted snapshot daily and before each upgrade, and uploads
+it to `s3://<bucket>/backups/`. The KEK is never in a backup; `master restore <file>` puts one
+back into an empty store directory and needs the KEK.
+
+## Moving an address
+
+`takeover ROLE` moves that role's Elastic IP to the role's current instance, with
+`associate-address --allow-reassociation`: whatever held the address loses it in the same
+call. Run it once per role on the first deployment, and again whenever a role gets a new
+instance (that starts on a temporary address). An instance that loses its address keeps
+running without it.
 
 ## Moving the gate domain
 
@@ -88,20 +200,16 @@ scripts/deploy-next.sh run master 'master config set gate_domain NEWDOMAIN && sy
 ```
 
 Midway picks up the new names with its next route poll and gets a certificate for each.
-Browser sessions on user routes start again; the old names stop being served.
+Browser sessions on user routes start again; the old names stop being served. Set
+`GATE_DOMAIN` in `local/deploy-next.env` to match: only a new network's `master init` reads
+it, but the settings then say what runs.
 
-## Rolling back to the old system
+## Not done yet
 
-The old instances keep running without their addresses. To go back, move each address back:
-
-```sh
-aws ec2 associate-address --allocation-id <EIP_MASTER> --instance-id <old coordinator> --allow-reassociation
-aws ec2 associate-address --allocation-id <EIP_RELAY> --instance-id <old relay> --allow-reassociation
-```
-
-Devices re-enrolled into the new network need the old client and its state back.
-
-## Not in the prototype yet
-
-Relay tickets and gate sign-in assertions still use Ed25519; release signing still goes
-through `scripts/publish.sh` and the KMS keys; the security cycle script is next. See the plan.
+- Relay tickets and midway sign-in assertions still use Ed25519.
+- Client releases for `subspace update`: `scripts/publish.sh` still signs with the KMS keys
+  of the earlier AWS stack (`deploy/aws/`) and uploads through a mesh login to the
+  coordinator, and the master host here is not a mesh node. Upgrade devices with
+  `sudo ./subspace install` from `dist/next/<version>`.
+- `check` and `status` don't show `EIP_MIDWAY`.
+- The security cycle script. See the [plan](plan.md).

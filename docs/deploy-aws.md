@@ -1,22 +1,77 @@
-# Deploying hyperspace on AWS (and enrolling the first nodes)
+# The old AWS stack: release signing keys, guards and alerts
 
-This runbook takes a fresh AWS account to a working mesh: the coordinator on a dedicated
-Graviton instance (spec §3d), then nodes on Amazon Linux 2023, another Linux host, and a Mac.
-It is the detailed reference; for the step-by-step overview start with [`setup.md`](setup.md),
-for day-to-day upkeep see [`operations.md`](operations.md), and for prices
-[`cost-aws.md`](cost-aws.md).
+**New networks deploy with [`deploy-next.md`](deploy-next.md)** (`scripts/deploy-next.sh`,
+`deploy/next/`): the master, relays and midway each on a host of their own, from your
+terminal through CloudFormation, S3 and Systems Manager. This document used to be the runbook
+for the old system (the `hyperspace` coordinator, `deploy/aws/relay.yaml`,
+`deploy/aws/midway.yaml`). What is left of it is the reference for the one old stack that
+stays, `deploy/aws/hyperspace.yaml`, for the reasons below. Day-to-day upkeep:
+[`operations.md`](operations.md); prices: [`cost-aws.md`](cost-aws.md).
 
-Placeholders: `CONTROL_HOST` (e.g. `hyperspace.teammirae.dev`), `MESH_CIDR` (must not overlap
-`100.64.0.0/10` or your LANs, e.g. `10.96.0.0/12`), `ADMIN` (your username), `REGION`.
+Placeholders: `REGION`, `ACCOUNT`, `BUCKET`, `i-...`, `eipalloc-...`, `vpc-...`,
+`subnet-...`.
 
-## 0. Build
+## What still applies
+
+| Template | Status |
+|---|---|
+| `deploy/aws/hyperspace.yaml` (stack `hyperspace`) | **Kept.** It holds the two release signing keys in KMS (Ed25519 and ML-DSA-65) and the MFA-gated release role that alone may sign with them (`scripts/publish.sh`, `scripts/release-mfa.sh`); the CloudTrail trail and its bucket; the EventBridge alerts, their topic and dead-letter queue; the MFA-gated operator and restore roles; the three guard policies for your own identity; the old backup bucket and the old KEK secret. Its coordinator instance is no longer used (section 2). |
+| `deploy/aws/iam-alerts.yaml` (`us-east-1`) | Kept where deployed: alerts for every IAM change, MFA devices first (section 1). |
+| `deploy/aws/instance-guard.yaml` | Only for a `hyperspace` stack that couldn't take its own instance guards (section 1, "The instance guard and the image id"). |
+| `deploy/aws/relay.yaml`, `deploy/aws/midway.yaml` | **Retired.** The relay and midway are hosts from `deploy/next/host.yaml` now. Don't create stacks from these. |
+
+| Section | Status |
+|---|---|
+| 0. Building a release | Applies (`scripts/release.sh`, `scripts/publish.sh`). |
+| 1. The stack: guards, alerts, updates | Applies, to the kept stack. |
+| 2. The old coordinator | Retired: the master is installed by `deploy-next.sh install-master`. |
+| 3. Enrolling nodes | Retired: [`deploy-next.md`](deploy-next.md), "Devices". |
+| 4. Publishing a client release | Applies; the upload step has changed (read it before publishing). |
+| 5. The old backups and KEK | Only to read the old coordinator's backups. |
+| 6. `HardenedInstance=true` | Retired with the coordinator instance. |
+| 7. Shell access | Retired: the new hosts are reached through Systems Manager (`deploy-next.sh sh`, `run`). |
+
+## The old stack and `deploy-next.sh`
+
+Both live in the same account and usually the same region, so the old stack's guards and
+alerts reach what `deploy-next.sh` does:
+
+- **The guards** (section 1), once attached to your identity, refuse to a session without MFA,
+  or whose MFA sign-in is older than `AccessMfaMaxAge` (an hour), most of what
+  `deploy-next.sh` does: `host` creates an IAM role and instance profile (`iam:CreateRole`,
+  `iam:AddRoleToInstanceProfile`), passes the role to EC2 (`iam:PassRole`), and creates and
+  attaches the data volume (`ec2:CreateVolume`, `ec2:AttachVolume`); `takeover` moves an
+  Elastic IP (`ec2:AssociateAddress`); `install-*`, `*-approved`, `run` and `sh` are
+  `ssm:SendCommand` and `ssm:StartSession`. An `aws login` session carries no MFA. With the
+  guards attached, run `deploy-next.sh` from a session with a fresh MFA sign-in (for example
+  `aws sts get-session-token --serial-number ... --token-code ...` with access keys), and
+  start each step right after it. `check`, `build`, `base`, `push` and `status` aren't
+  affected.
+- **The alerts**: `AlertSsm` mails every Systems Manager command and session in the region,
+  so each `deploy-next.sh` step that runs on a host sends one or more (`install-relay` and
+  `install-midway` poll the host and send several). `AlertInstanceTamper` mails each volume
+  created or attached, each Elastic IP moved and each instance stopped or started in the
+  region: expect it from `host` and `takeover`.
+- **The Elastic IP of the old coordinator.** Where the new system took over an old network,
+  `EIP_MASTER` is that address, and `takeover master` moved it to the master. The `hyperspace`
+  stack still has an association of it with its own instance: read every change set of the
+  stack before executing it (section 1, "Updating the stack later"). The same goes for an old
+  relay or gate stack and its address.
+- **The Systems Manager agent.** Older versions of this document had it masked on the old
+  coordinator, relay and gate hosts. The hosts from `deploy/next/host.yaml` are reached only
+  through Systems Manager (no port 22): don't mask it there.
+
+## 0. Building a release
 
 On the dev Mac:
 
 ```sh
-scripts/release.sh v0.1.0          # dist/linux_*/{hyperspace,relay,midway}, dist/*/subspace, SHA256SUMS
-scripts/test.sh all                # local tests (Docker, mini-companion, public)
+scripts/test.sh full               # local tests (Docker)
+scripts/release.sh vX.Y.Z          # dist/<os>_<arch>/{subspace,master,relay,midway} (macOS: subspace only), SHA256SUMS
 ```
+
+`scripts/publish.sh` runs `scripts/release.sh` itself; `deploy-next.sh build` is a separate,
+plain build for the hosts and doesn't go through any of the following.
 
 The build runs in an emptied environment with `GOFLAGS` empty, `GOENV=off` (settings made
 with `go env -w` don't apply), `GOWORK=off`, `GOTOOLCHAIN=local` and `GOPROXY=off`, with a
@@ -50,28 +105,26 @@ SUBSPACE_RELEASE_GO_OWNER=self scripts/release.sh ...` (it warns). Rebuilding on
 machine and comparing the hashes still covers a toolchain that was changed before it got
 there.
 
-## 1. Stack
+## 1. The stack
 
-`deploy/aws/hyperspace.yaml` creates the instance (t4g, AL2023 arm64, IMDSv2, encrypted EBS,
-only 443/80 public, termination protection), an EC2 Instance Connect Endpoint (no public SSH),
-the backup bucket, the KEK secret (generated as 64 hex characters), the MFA-gated operator and
-restore roles, the two release signing keys with the MFA-gated release role that alone may use
-them, a CloudTrail trail, EventBridge alerts to email with a dead-letter queue behind them, a
-daily "alerts alive" message, and two alarms (an alert that couldn't be delivered; surplus CPU
-credits being charged).
+`deploy/aws/hyperspace.yaml` creates the coordinator instance (t4g, AL2023 arm64, IMDSv2,
+encrypted EBS, only 443/80 public, termination protection) and an EC2 Instance Connect
+Endpoint for it, the backup bucket, the KEK secret (generated as 64 hex characters), the
+MFA-gated operator and restore roles, the two release signing keys with the MFA-gated release
+role that alone may use them, a CloudTrail trail, EventBridge alerts to email with a
+dead-letter queue behind them, a daily "alerts alive" message, and two alarms (an alert that
+couldn't be delivered; surplus CPU credits being charged). The instance, its launch template,
+security groups and endpoint, and the Elastic IP association are the old system's and serve
+nothing now; the rest is what this document is about.
 
-Allocate the Elastic IP first, outside the stack, so the address and its DNS record survive
-stack rebuilds, and point `CONTROL_HOST` at it now:
-
-```sh
-aws ec2 allocate-address --domain vpc --tag-specifications 'ResourceType=elastic-ip,Tags=[{Key=Name,Value=hyperspace}]'
-```
-
-Validate before deploying (needs `cfn-lint`, and `cfn-guard` for the security rules).
-`ImageId` is an image id, not the "latest" alias: look the current one up once and pass it.
-Create the stack as `OperatorPrincipalArn` itself, from a fresh MFA sign-in: with
-`HardenedInstance=true` the root volume's key lets only that identity launch or start the
-instance (anyone else's launch fails with a KMS error).
+**Creating it today.** Only a network that publishes client releases signed with keys of its
+own needs a stack of its own (the public halves are compiled into `subspace`:
+`core/release/keys.go`). The template has no switch to leave the instance out, and
+`EipAllocationId` is required and gets associated with that instance: allocate an address for
+it that is none of `deploy-next.env`'s, and stop the instance once the stack is up (it costs
+money and does nothing; [`cost-aws.md`](cost-aws.md)). Validate first (needs `cfn-lint`, and
+`cfn-guard` for the security rules). `ImageId` is an image id, not the "latest" alias. Create
+the stack as `OperatorPrincipalArn` itself, from a fresh MFA sign-in:
 
 ```sh
 cfn-lint deploy/aws/hyperspace.yaml
@@ -80,18 +133,19 @@ ami=$(aws ssm get-parameter --region REGION --name /aws/service/ami-amazon-linux
 aws cloudformation create-stack --stack-name hyperspace --region REGION \
   --template-body file://deploy/aws/hyperspace.yaml --capabilities CAPABILITY_IAM \
   --parameters ParameterKey=VpcId,ParameterValue=vpc-... ParameterKey=SubnetId,ParameterValue=subnet-... \
-               ParameterKey=ImageId,ParameterValue="$ami" ParameterKey=HardenedInstance,ParameterValue=true \
+               ParameterKey=ImageId,ParameterValue="$ami" \
                ParameterKey=OperatorPrincipalArn,ParameterValue=arn:aws:iam::ACCOUNT:user/you \
                ParameterKey=AlertEmail,ParameterValue=you@example.com \
                ParameterKey=EipAllocationId,ParameterValue=eipalloc-...
 aws cloudformation describe-stacks --stack-name hyperspace --query 'Stacks[0].Outputs'
 ```
 
-`HardenedInstance=true` builds the coordinator with its root volume encrypted under a key of
-the stack's own (`VolumeKey`, which only `OperatorPrincipalArn` may use, and only through
-EC2), kept when the instance is terminated, and with the Systems Manager agent masked before
-it first starts. It is set when an instance is built and never changed on a running stack
-(that would replace the coordinator; section 6).
+The scripts and this document call the stack `hyperspace`. The region is fixed near the top of
+`scripts/publish.sh` and `scripts/release-mfa.sh` (`region=`): the stack goes in that region,
+or change both.
+
+`HardenedInstance` only concerns the coordinator instance (section 6): leave it as the stack
+has it. Changing it on a running stack replaces the instance.
 
 Then:
 
@@ -152,7 +206,7 @@ Then:
 
   and `OperatorInstanceGuard`, to the same sessions, every other way onto an instance or its
   disk (in every region, on every instance and volume: a disk copy has no name in advance,
-  and the relay and gate hosts are root on mesh nodes too):
+  and the relay and midway hosts are root on mesh nodes too):
 
   - copying or moving a disk: snapshots (`CreateSnapshot[s]`, `CopySnapshot`, sharing one),
     images (creating, copying, sharing, exporting), instance exports, `CreateVolume`, volume
@@ -166,7 +220,7 @@ Then:
     protection included), metadata options, the instance profile, `StopInstances`,
     `StartInstances`, the serial console;
   - moving an Elastic IP (`AssociateAddress`, `DisassociateAddress`): whoever holds the
-    coordinator's address can get a public certificate for `control_host`;
+    master's address can get a public certificate for `control_host`;
   - running a command through Systems Manager without `SendCommand`: associations,
     automations, change requests, maintenance windows and their tasks, service settings
     (Default Host Management), resuming a session;
@@ -200,8 +254,9 @@ Then:
   unchanged. The operator, restore and release roles are separate principals: the guards are
   not attached to them, and assuming one with a fresh code stays the break-glass path.
 
-  So from then on stack updates, `scripts/release-mfa.sh`, Systems Manager or Instance
-  Connect from your own identity, stopping, starting or snapshotting any instance, purging a
+  So from then on stack updates, `scripts/release-mfa.sh`, most of `scripts/deploy-next.sh`
+  (see "The old stack and `deploy-next.sh`" above), Systems Manager or Instance Connect from
+  your own identity, stopping, starting or snapshotting any instance, purging a
   dead-letter queue, and anything else above need a session whose MFA sign-in is less than
   an hour old: sign in to the console again (a tab open since the morning is too old) and use
   CloudShell from there, or `aws sts get-session-token --serial-number ... --token-code ...`
@@ -335,7 +390,8 @@ Then:
   `OperatorInstanceGuard` is attached, and each is reported by `AlertPathTamper`:
 
   ```sh
-  aws cloudwatch describe-alarms --query 'MetricAlarms[].AlarmName' --output text   # the stack's and the relay's
+  aws cloudwatch describe-alarms --alarm-name-prefix hyperspace- --query 'MetricAlarms[].AlarmName' --output text
+                                          # this stack's two; never a host stack's StatusAlarm, whose action recovers its instance
   aws cloudwatch set-alarm-state --alarm-name <name> --state-value ALARM --state-reason test   # the alarm's email; AlertPathTamper
   aws sqs send-message --queue-url <AlertDeadLettersUrl output> --message-body test   # AlertUndelivered, within 15 minutes
   aws sqs purge-queue --queue-url <AlertDeadLettersUrl output>                         # afterwards; AlertPathTamper
@@ -367,8 +423,12 @@ commands, sessions, automations, change requests, associations, maintenance-wind
 service-setting changes on any instance in the region; and changes to the trail, the alert
 rules, the alert topic, the stack's alarms and its dead-letter queue (`AlertPathTamper`).
 In `us-east-1`: every IAM change, and changes to that stack's rules, topic, alarm and
-queue. One account admin can still switch all of it off; only an SCP or a separate logging
-account prevents that (the guards make your own everyday identity need a fresh MFA sign-in
+queue. The rules that watch every instance in the region (`AlertInstanceTamper`, `AlertSsm`,
+`AlertDiskShare`) now report the hosts `deploy-next.sh` builds and what it does to them. The
+rules that name a resource name this stack's: its KEK secret, its two buckets, the release
+keys. The base stack's bucket and KEK (`deploy/next/base.yaml`, which treats the account as
+trusted) are not watched by any of them. One account admin can still switch all of it off;
+only an SCP or a separate logging account prevents that (the guards make your own everyday identity need a fresh MFA sign-in
 for it, nothing more). The EBS direct APIs (`ebs:*`) are data events, which the trail
 doesn't log: they are refused to your identity by `OperatorInstanceGuard`, and a hardened
 coordinator's volume key refuses them to everyone, but nothing reports them.
@@ -394,15 +454,20 @@ aws cloudformation execute-change-set --stack-name hyperspace --region REGION --
 ```
 
 **Do not execute it if `Instance` shows `Replacement: True` (`Conditional` counts as
-`True`), or if `LaunchTemplate` is in the list at all.** Never change `HardenedInstance` or
-`ImageId` on a running stack: both rebuild the coordinator, and without
-`HardenedInstance=true` its only disk goes with its old instance. `ImageId` used to name the
-"latest Amazon Linux" parameter, which CloudFormation resolves again on every update, even
+`True`), or if `LaunchTemplate` or `PublicAddress` is in the list at all.** The coordinator's
+disk no longer matters, but its Elastic IP does: where the new system took over this network,
+it is the address `deploy-next.sh takeover master` gave the master (`EIP_MASTER`), and the
+stack still holds an association of it with its own instance. A new instance gets the
+address back, and the control host is down until it is moved to the master again
+(`scripts/deploy-next.sh takeover master`). Never change
+`HardenedInstance` or `ImageId` on a running stack: both rebuild the coordinator. If the old
+instance has been terminated, the stack doesn't know: a change set that touches `Instance`
+builds a new one or fails. `ImageId` used to name the "latest Amazon Linux" parameter, which CloudFormation resolves again on every update, even
 with `UsePreviousValue`: once a newer image was out, an unrelated update replaced the
 coordinator. It is a plain image id now, so the template refuses that alias; a stack that
 still holds it (or a parameter of your own such as `/hyperspace/ami`) needs the image id
 passed once, in place of `UsePreviousValue`, by the first update to this version (below).
-**Before the first update of any kind**, on the coordinator and on the relay instance:
+**Before the first update of any kind**, on the coordinator instance:
 
 1. Turn termination protection on by hand. The template sets it too, but the update that
    brings it can't protect from itself: if that update replaced the instance, the old one,
@@ -422,12 +487,12 @@ passed once, in place of `UsePreviousValue`, by the first update to this version
    # then, in the change set: ParameterKey=ImageId,ParameterValue=$ami
    ```
 
-   (The relay stack the same way, with the relay instance's id.) Later updates can use
+   Later updates can use
    `UsePreviousValue` again. `HardenedInstance` is new: leave it out of the first update (it
    defaults to `false`, which is what a running stack was built with), and pass
    `UsePreviousValue=true` from then on.
 
-3. Make the change set and check that `Instance` (or `RelayInstance`) is `Modify` with
+3. Make the change set and check that `Instance` is `Modify` with
    `Replacement: False`.
 
 The same goes for `Remove` or `Replacement: True` on the KEK secret, a bucket or a release key.
@@ -443,17 +508,21 @@ continue-update-rollback`).
 
 Termination protection doesn't stop CloudFormation from building a replacement: the new
 instance is created and the Elastic IP moves to it, and only then does deleting the old one
-fail. The old instance and its disk are still there, which is the point, but the mesh is down
-until the address is moved back
-(`aws ec2 associate-address --allocation-id eipalloc-... --instance-id <old instance>`). So
-the rule above stands: read the change set. To replace or delete an instance on purpose, set
-`DisableApiTermination` to `false` in an update of its own first.
+fail. So the rule above stands: read the change set. The instance that is no longer used can
+be stopped (a fresh MFA sign-in with the guards attached; `AlertInstanceTamper` reports it).
+
+Don't delete the stack while releases are signed with its keys: the keys, the buckets, the KEK
+secret and the address association are kept (`DeletionPolicy: Retain`), but the key aliases
+`scripts/publish.sh` signs through and the release role go, and the key policies let only that
+role sign. An account administrator could still give the keys a new policy (the key
+policies leave `kms:Put*` to the account).
+Deleting it also fails while the guards are still attached to your identity.
 
 What the first update to this version of the template does, all of it in place:
 
 | Change | What it does to what is running |
 |---|---|
-| `DisableApiTermination` on `Instance` (and `RelayInstance`) | An instance attribute; no restart. |
+| `DisableApiTermination` on `Instance` | An instance attribute; no restart. |
 | MFA age on the operator and restore roles (`AccessMfaMaxAge`, one hour) | New role sessions need an MFA sign-in no older than that; running sessions run out. |
 | Alert rules: wider patterns, a dead-letter queue on every target | Each rule is updated; none is replaced. |
 | New: `AlertBackupDelete`, `AlertAlive`, the queue, the two alarms | Created; nothing existing changes. |
@@ -464,7 +533,7 @@ What the first update to this version of the template does, all of it in place:
 Expect these emails during the update, and nothing else: `AlertRuleTamper` once or twice
 per alert rule (its pattern, its target), `AlertBucketChange` twice (the two lifecycles) and
 once more (the bucket policy), `AlertTopicTamper` (the topic policy), `AlertInstanceTamper`
-(the instance attribute, once per stack), and `AlertIamChange` for the two roles if that rule
+(the instance attribute), and `AlertIamChange` for the two roles if that rule
 is deployed in `us-east-1`. Then run the tests of section 1 again: every rule changed.
 
 ### The guard and the `us-east-1` stack (stale MFA, tamper rules)
@@ -506,8 +575,8 @@ change, and it can't see `us-east-1`). The first "hyperspace IAM alerts alive" m
 arrives at the next 00:00 UTC. Then run the guard and `us-east-1` tests in section 1.
 
 The guard now also refuses Systems Manager and Instance Connect to your everyday identity
-unless its MFA sign-in is fresh. If you reach the relay or other hosts with
-`aws ssm send-command` or `start-session`, sign in again first.
+unless its MFA sign-in is fresh. `scripts/deploy-next.sh` reaches every host through
+`aws ssm send-command` and `start-session`: sign in again first.
 
 Not tried against AWS: that the MFA age reaches the calls CloudFormation makes on your behalf
 the way it reaches your own. If a change set fails with an explicit deny from
@@ -548,10 +617,8 @@ it, in this order, from one fresh console sign-in with your security key:
    policies and the new version of the old one.
 3. Attach `OperatorInstanceGuardArn` and `OperatorDiskCopyGuardArn` to your identity
    (section 1). Until then nothing of them applies.
-4. The relay stack: nothing in it changes for a running relay, so a change set says it
-   contains no changes; that is fine. Pass the relay's image id the next time it is updated.
-5. Run the tests of section 1 again, the stale-session ones first.
-6. Check that no lifecycle policy, backup plan or Recycle Bin rule makes or keeps copies of
+4. Run the tests of section 1 again, the stale-session ones first.
+5. Check that no lifecycle policy, backup plan or Recycle Bin rule makes or keeps copies of
    the coordinator's disk (the commands at the end of the guard item in section 1:
    `aws dlm get-lifecycle-policies`, `aws backup list-backup-plans`, `aws rbin list-rules`
    for each resource type, and what is already in the bin), in every region you use. Each
@@ -592,7 +659,7 @@ aws cloudformation describe-stacks --region REGION --stack-name hyperspace-insta
 
 Attach its `OperatorInstanceGuardArn` and `OperatorDiskCopyGuardArn` outputs to your
 identity as in step 3, then do steps 4
-to 6. The rest of this version (`AlertDiskShare`, `AlertPathTamper` in this region, the
+and 5. The rest of this version (`AlertDiskShare`, `AlertPathTamper` in this region, the
 `NoReplicas` statement, the topic permissions in `OperatorIamGuard`, the new events) waits
 for an update of the hyperspace stack whose change set leaves `Instance` alone. There are
 two ways to get one:
@@ -617,224 +684,42 @@ aws iam detach-user-policy --user-name you --policy-arn <hyperspace-instance-gua
 aws cloudformation delete-stack --region REGION --stack-name hyperspace-instance-guard
 ```
 
-### The relay stack
+### The relay and midway stacks (retired)
 
-`deploy/aws/relay.yaml` is the AWS relay (`docs/relay.md`). It is updated the same way,
-through a change set, with the same rule for `RelayInstance` (its only new property,
-`DisableApiTermination`, is set in place). Pass the relay's image id as `ImageId` and keep
-`HardenedInstance` as it is, as for the coordinator. Give it the alert topic so that its alarms reach
-you, after the hyperspace stack has been updated (the topic's policy there is what lets
-CloudWatch alarms publish):
+`deploy/aws/relay.yaml` and `deploy/aws/midway.yaml` built the old AWS relay and gate. The new
+system's relay and midway hosts come from `deploy/next/host.yaml` ([`relay.md`](relay.md),
+[`deploy-next.md`](deploy-next.md)). An old stack of either kind that still exists serves
+nothing, but like this one it still holds an association of its Elastic IP, which `takeover`
+has since given to a new host: don't update it (a new instance would take the address back).
+Deleting it keeps the association (`DeletionPolicy: Retain`), so the address stays where it
+is; its instance has termination protection, which has to be turned off first, from a fresh
+MFA sign-in.
 
-```sh
-ParameterKey=AlarmTopicArn,ParameterValue=<AlertTopicArn output of the hyperspace stack>
-```
+## 2. The old coordinator (retired)
 
-Its alarms: CPU above 60% for 15 minutes; surplus CPU credits being charged; and more than
-`EgressAlarmBytesPerHour` sent in an hour. The default, 2 GB, is twice the default daily cap
-in one hour: the cap counts relayed packets only, and what the relay answers by itself is
-billed all the same. Raise it together with `RELAY_DAILY_CAP`.
+The `hyperspace` binary, its install, KEK file, `.env`, `init`, tranches, backups, and its
+enrollment as the mesh node `coordinator` are gone with the old system. A new network's master
+is installed by `scripts/deploy-next.sh install-master` (`deploy/next/install-master.sh`): its
+KEK is a secret of the base stack (`deploy/next/base.yaml`), which the master's instance role
+reads, and its backups go to the base stack's bucket under `backups/`.
 
-## 2. Install the coordinator
+The stack's instance, its Instance Connect Endpoint and the operator role's Instance Connect
+permission (which names that instance) remain until the stack is changed; stop the instance
+(section 1, "Updating the stack later"). If the instance was built with
+`HardenedInstance=true`, its root volume outlives it and holds the old KEK: delete it on
+purpose once nothing needs it (`aws ec2 delete-volume`, fresh MFA).
 
-Assume the operator role (with MFA) and connect through the endpoint:
+## 3. Enrolling nodes (retired)
 
-```sh
-aws ec2-instance-connect ssh --instance-id i-... --connection-type eice --os-user ec2-user
-```
-
-Copy `dist/linux_arm64/hyperspace` over (e.g. `aws ec2-instance-connect send-ssh-public-key` +
-`scp` through `aws ec2-instance-connect open-tunnel`), verify its SHA-256, then on the instance:
-
-```sh
-sudo ./hyperspace install                          # binary, hyperspace user, systemd unit, backup timer
-```
-
-### KEK (from Secrets Manager, before init)
-
-The KEK was generated in Secrets Manager by the stack. As the **restore role** (MFA), on the
-instance or piped through your session:
-
-```sh
-aws secretsmanager get-secret-value --secret-id <KekSecretArn> --query SecretString --output text \
-  | sudo install -m 0400 -o hyperspace -g hyperspace /dev/stdin /etc/hyperspace/kek
-```
-
-(The instance role can't read the secret; that's deliberate.)
-
-`/etc/hyperspace/.env` (root-owned; only root on this host changes it):
-
-```sh
-sudo tee /etc/hyperspace/.env >/dev/null <<'EOF'
-HYPERSPACE_CLASSICAL_AUTH_SUNSET=2027-06-30
-HYPERSPACE_KEK_FILE=/etc/hyperspace/kek
-EOF
-```
-
-### Init and start
-
-```sh
-sudo hyperspace init -chown hyperspace -data /var/lib/hyperspace -env /etc/hyperspace/.env \
-  -control-host CONTROL_HOST -mesh-cidr MESH_CIDR -admin ADMIN
-sudo systemctl enable chrony-wait.service   # hyperspace starts once the clock is synchronized
-sudo systemctl enable --now hyperspace hyperspace-backup.timer
-sudo journalctl -u hyperspace -f        # watch ACME obtain the certificate for CONTROL_HOST
-```
-
-`init` prints a one-time registration link: open it, register your security key, then register
-a **second** key (account page → Add another key).
-
-Create tranches and let yourself enroll into them (host commands run through the server's
-control socket, as root or the hyperspace user; with the server stopped, a command run as root
-switches to the user that owns the store directory before it opens the store):
-
-```sh
-sudo hyperspace tranche add core  -level 0
-sudo hyperspace tranche add cloud -level 1 -routable
-sudo hyperspace tranche add edge  -level 2 -exposed -routable
-sudo hyperspace user tranches ADMIN +core +cloud +edge
-sudo hyperspace status
-```
-
-### Once every node runs v0.5.8 or later
-
-Until then a pair of nodes with an older client in it is told what v0.5.7 told it: the node that
-may only answer the other still learns its name, addresses and client version (spec §10,
-"Reply-only peers"). The coordinator's log says so at each start. When `sudo hyperspace node list`
-shows no client older than v0.5.8, add the flag that ends it and restart:
-
-```sh
-sudo systemctl edit hyperspace     # a drop-in:
-#   [Service]
-#   ExecStart=
-#   ExecStart=/usr/local/bin/hyperspace serve -data /var/lib/hyperspace -env /etc/hyperspace/.env -withhold-from-old-clients
-sudo systemctl restart hyperspace
-```
-
-Not before: a v0.5.7 node below another one can then be without a tunnel to it for minutes
-after either restarts. The relays have switches of the same kind, `RELAY_REQUIRE_BIND_CHECK=true`
-and `RELAY_REFUSE_ANY_RELAY_TICKETS=true`
-(docs/relay.md).
-
-### Backups to S3
-
-```sh
-sudo tee /etc/hyperspace/backup-upload >/dev/null <<'EOF'
-#!/bin/sh
-exec aws s3 cp "$1" "s3://<BackupBucketName>/backups/$(basename "$1")" --only-show-errors
-EOF
-sudo chmod 0755 /etc/hyperspace/backup-upload
-sudo systemctl start hyperspace-backup.service && sudo journalctl -u hyperspace-backup -n 5
-```
-
-The bucket keeps a backup for a year (365 days as the current version, then 90 more as an
-old one).
-
-### Reaching the coordinator afterwards
-
-Day to day the coordinator is reached over the mesh, not through AWS. In this deployment the
-host is itself enrolled as a node (`coordinator`, alone in the tranche `control`, owned by a
-service user), and the way in is
-
-```sh
-subspace ssh ec2-user@coordinator        # prints a link; approve the login with your security key
-```
-
-from a device whose owner the policy lets log in there, with `require_touch` on that rule: a
-stolen AWS session opens no shell this way, and the coordinator records every certificate it
-issues for such a login. One touch also covers your own further `subspace ssh` logins as the same user
-from the same device for 10 minutes after the touch (spec §7); another local user of that device needs a touch of their own. This is a deliberate departure from spec §3d, which says the
-coordinator is never a mesh node; the node hosts nothing else and nothing is routed to it.
-
-Instance Connect with the operator role (as at the top of this section) is the break-glass
-path, for when the mesh or the coordinator itself is what is broken. It needs an MFA sign-in
-no older than `AccessMfaMaxAge` (an hour), and each use sends an `AlertInstanceConnect` email.
-
-Systems Manager must not reach these hosts at all: a command sent through it runs as root
-with no MFA. An instance built with `HardenedInstance=true` has it masked from the first
-boot (section 6); on older ones it is stopped and masked by hand, on the coordinator, on the
-gate host and on every relay instance:
-
-```sh
-sudo systemctl mask --now amazon-ssm-agent     # on each host, once
-systemctl is-enabled amazon-ssm-agent          # "masked"
-```
-
-Check the region as well, now and after every rebuild. With Default Host Management
-Configuration switched on, Systems Manager manages every instance in the region through a
-role of the account's, whatever the instance's own role grants ("the instance role grants
-nothing" is then no protection, and an instance whose agent isn't masked yet answers). A
-setting nobody changed has `Status: Default`, which is off; anything else, reset it. Like
-every change to it, that sends an `AlertSsm` email:
-
-```sh
-aws ssm get-service-setting --region REGION --setting-id /ssm/managed-instance/default-ec2-instance-management-role
-aws ssm reset-service-setting --region REGION --setting-id /ssm/managed-instance/default-ec2-instance-management-role
-```
-
-`AlertSsm` reports every command, session, automation, association and maintenance-window
-task in the region, whichever instance it names, so it also fires for routine use on hosts
-that have nothing to do with the mesh.
-
-## 3. Enroll nodes
-
-On each node (as root), install and bring it up. The first `up` prints a URL and a code:
-open it, sign in with your key, check the code, approve.
-
-**Amazon Linux 2023 / Debian / Arch (kernel WireGuard):**
-
-```sh
-sudo install -m 0755 subspace /usr/local/bin/subspace && sudo subspace install
-sudo subspace up --server https://CONTROL_HOST --tranche cloud
-subspace status && subspace peers
-```
-
-**Linux without the wireguard module** (e.g. Rocky Linux 8 / RHEL 8 kernels): same commands;
-the daemon falls back to the userspace datapath on `/dev/net/tun` automatically (`subspace
-status` shows `datapath userspace`).
-
-**macOS (Apple silicon):** the signed, notarized `.pkg` comes from the release pipeline
-(spec §1a). Until then, run the unsigned binary as root:
-
-```sh
-sudo install -m 0755 subspace /usr/local/bin/subspace && sudo subspace install   # launchd daemon
-subspace up --server https://CONTROL_HOST --tranche core                         # as an admin user
-```
-
-Then on any node:
-
-```sh
-sudo subspace trust install              # trust mesh service certificates system-wide
-subspace doctor                          # firewall, DNS, Tailscale overlap, clock
-```
-
-SSH with certificates (no keys, no TOFU): by default every enrolled node runs a built-in sshd
-on its mesh address, so nothing needs setting up on a target (`sudo subspace ssh setup-host`
-is only for using the system sshd instead). Add `ssh_as` to the policy, e.g.
-
-```sh
-cat > policy.json <<'EOF'
-{"rules":[
-  {"from":"*","to":"self","ports":["*"]},
-  {"from":"user:ADMIN","to":"self","ports":["tcp/22"],"ssh_as":["ec2-user"]}
-]}
-EOF
-sudo hyperspace policy set policy.json
-subspace ssh ec2-user@<node>
-```
-
-Certificates are bound to their target (`ec2-user@<node fqdn>`) and to the requesting node's
-mesh address, and carry no agent, X11 or port forwarding unless the rule also has
-`"ssh_forwarding": true`. They never carry the plain login (since v0.5.7; until then the
-coordinator added it for targets that looked old). A host whose system sshd was set up by a
-client older than v0.3.0 therefore refuses them until `sudo subspace ssh setup-host` is run
-there again: it adds the `AuthorizedPrincipalsCommand` that enforces the binding.
+See [`deploy-next.md`](deploy-next.md), "Devices", and [`operations.md`](operations.md). A
+device from the old network enrolls again: it gets fresh keys, and its old state file is
+discarded.
 
 ## 4. Publishing a client release (spec §8)
 
 ```sh
 git tag vX.Y.Z && git push origin vX.Y.Z      # the version names a commit
-scripts/publish.sh vX.Y.Z      # build, show the hashes, sign with both release keys, verify, upload, publish
+MASTER_STACK=hyperspace scripts/publish.sh vX.Y.Z --no-upload   # build, show the hashes, sign with both release keys, verify
 ```
 
 The script builds whatever is checked out. It warns loudly when that isn't the commit tagged
@@ -842,11 +727,20 @@ The script builds whatever is checked out. It warns loudly when that isn't the c
 runs. Before anything is signed it prints the SHA-256 of every platform's binary, which is
 what the signatures cover: read them.
 
+What the scripts take from the `hyperspace` stack: the key aliases `alias/subspace-release-ed25519`
+and `alias/subspace-release-mldsa65` (`aws kms sign`, in the region fixed at the top of the
+script), and the `ReleaseRoleArn` output, looked up in the stack named by `MASTER_STACK`.
+**`MASTER_STACK` defaults to `master`, which is not this stack**: set `MASTER_STACK=hyperspace`
+(or `RELEASE_ROLE_ARN` to the output's value) for `scripts/release-mfa.sh`, and for
+`scripts/publish.sh` unless it signs through the YubiKey profile, which names the role itself.
+Without the role, `publish.sh` says "has no ReleaseRoleArn output; signing with the current
+credentials", and the key policies refuse that signature.
+
 Clients built in another repository from the interface contract join the same manifest, each
 with the hash its own build reported; the file is added only if it has that hash:
 
 ```sh
-EXTRA_BINARIES="windows-amd64=/path/to/subspace.exe@<sha256 in hex>" scripts/publish.sh vX.Y.Z
+EXTRA_BINARIES="windows-amd64=/path/to/subspace.exe@<sha256 in hex>" MASTER_STACK=hyperspace scripts/publish.sh vX.Y.Z --no-upload
 ```
 
 Signing is MFA-gated. The release keys' own policies let only the stack's release role sign
@@ -856,14 +750,14 @@ default). An `aws login` or access-key session carries no MFA, so the script sto
 building and prints the ways to sign:
 
 - **YubiKeys (the usual way).** Once, with every YubiKey you want to sign with at hand:
-  `scripts/release-mfa.sh`. With the IAM guard attached (section 1), a session without MFA
+  `MASTER_STACK=hyperspace scripts/release-mfa.sh`. With the IAM guard attached (section 1), a session without MFA
   may not add an MFA device, so the first device is made in the console, where your
   security-key sign-in is the MFA: the script tells you what to click, reads the secret key
   the console shows from the terminal (not echoed), loads it into each YubiKey's OATH
   application with touch required, and prints two codes from a key for the console's
   activation fields. It then writes the CLI profile `subspace-release`. From then on a
-  release is one command, `scripts/publish.sh vX.Y.Z`: after the hashes are shown the key
-  blinks, and the touch is the go-ahead; its code goes to `sts assume-role` in a private
+  release is `scripts/publish.sh vX.Y.Z --no-upload` and the upload below: after the hashes
+  are shown the key blinks, and the touch is the go-ahead; its code goes to `sts assume-role` in a private
   temporary file, not on the command line. `scripts/release-mfa.sh --replace` sets up a new
   device for a new set of keys (the secret can't be loaded onto another key later): it signs
   in with a code from the current device where the AWS session allows that (long-term access
@@ -884,243 +778,81 @@ building and prints the ways to sign:
   whichever asked first. A TOTP code is also phishable where a passkey isn't.
 - **Authenticator-app (TOTP) device.** Once: a CLI profile with `role_arn` = the
   `ReleaseRoleArn` output, `source_profile` = your usual profile and `mfa_serial` = the
-  device's ARN. Then `RELEASE_PROFILE=<profile> scripts/publish.sh vX.Y.Z`; the AWS CLI asks
+  device's ARN. Then `RELEASE_PROFILE=<profile> scripts/publish.sh vX.Y.Z --no-upload`; the AWS CLI asks
   for the code after the hashes are shown, so entering it is the go-ahead. The script itself
   never asks for, prints or stores a credential or a code.
 - **Security key or passkey only.** These can't answer an MFA prompt from the CLI.
-  `scripts/publish.sh vX.Y.Z --manifest-only` builds, shows the hashes and prints the console
-  steps: sign in with the key, switch to the release role, run the two `aws kms sign`
-  commands in CloudShell, download the two signature files. `scripts/publish.sh vX.Y.Z
-  --signed` then verifies them against the compiled-in keys and uploads.
+  `MASTER_STACK=hyperspace scripts/publish.sh vX.Y.Z --manifest-only` builds, shows the
+  hashes and prints the console steps: sign in with the key, switch to the release role, run
+  the two `aws kms sign` commands in CloudShell, download the two signature files.
+  `scripts/publish.sh vX.Y.Z --signed` then verifies them against the compiled-in keys and
+  tries the upload, which fails for a master built by `deploy-next.sh` (below); the verified
+  release is in `dist/release/vX.Y.Z`. `scripts/release.sh --releasetool verify
+  dist/release/vX.Y.Z` verifies it without the upload.
 
 The release role can sign and nothing else, and every signature, and every refused attempt,
 sends an `AlertReleaseSign` email.
 
-The upload doesn't use AWS at all. It is one `subspace ssh ec2-user@coordinator` login from
-the machine that publishes (see "Reaching the coordinator afterwards"): the script prints the
-approval link, you touch your security key, and the release is unpacked on the coordinator
-into a directory made for it, checked again by `hyperspace release publish`, and offered to
-nodes. So publishing needs this machine's mesh connection and the coordinator to be up;
-`--no-upload` stops after signing and leaves the release in `dist/release/vX.Y.Z` for later
-(`--signed` uploads it). `HYPERSPACE_NODE` and `HYPERSPACE_SSH_USER` name another node or
-login.
+### The upload
 
-`--instance-connect` is the break-glass upload for when the mesh can't be used: it pushes a
-throwaway SSH key with EC2 Instance Connect, as `OPERATOR_PROFILE` if that names a CLI
-profile for the MFA-gated operator role, and with the current AWS session otherwise (which
-is exactly the path a stolen session could use, so it says so, and sends an
-`AlertInstanceConnect` email). The instance is the stack's `InstanceId` output, or
-`HYPERSPACE_INSTANCE`; the script keeps no instance id of its own.
+After signing, `publish.sh` uploads the release with one `subspace ssh
+MASTER_SSH_USER@MASTER_NODE` login (default `ec2-user@coordinator`): the release is unpacked
+as the `master` user under `/var/lib/master/incoming` on that host and published with `sudo
+master release publish`, which checks both signatures and every hash again before nodes are
+offered it. That needs the master host to be a mesh node that your device may log in to.
+**A master built by `deploy-next.sh` is not one** (`install-master` installs only `master`), and
+its host has no port 22. `--instance-connect`, the old break-glass upload, needs an Instance
+Connect Endpoint the host stack doesn't have; with `MASTER_STACK=hyperspace` it would also
+take the instance id from that stack's `InstanceId` output, the old coordinator. Don't use it
+for a new network.
 
-## 5. Disaster recovery drill (spec §3d)
-
-1. Launch a fresh instance from the same stack (or replace the instance; termination
-   protection has to be switched off first, see "Updating the stack later"). Build it with
-   `HardenedInstance=true` (section 6) while you are at it: this is that rebuild. If the old
-   coordinator was built that way, its root volume is still there, store and KEK included:
-   attach it to the new instance as a second disk and copy `/etc/hyperspace` and
-   `/var/lib/hyperspace` from it instead of steps 2 and 3, then delete it on purpose.
-2. As the restore role: put the KEK in `/etc/hyperspace/kek` (as above) and fetch the latest
-   backup: `aws s3 cp s3://<bucket>/backups/<latest>.ssbk .` The role wants an MFA sign-in
-   no older than `AccessMfaMaxAge` (an hour): sign in again rather than reuse the morning's
-   session. Backups older than a year are no longer in the bucket.
-3. `sudo hyperspace install && sudo -u hyperspace hyperspace restore <latest>.ssbk -data /var/lib/hyperspace -env /etc/hyperspace/.env`
-4. `sudo systemctl enable --now hyperspace`. The root CA, intermediates and coordinator identity
-   are unchanged, so nodes reconnect without re-enrolling.
-5. The new host is not the mesh node `coordinator` (that node's keys were on the old disk).
-   Until it is enrolled again, the way in is Instance Connect with the operator role, and
-   `scripts/publish.sh` needs `--instance-connect`.
-
-## 6. At the next rebuild: `HardenedInstance=true`
-
-**This needs a new instance.** CloudFormation can only apply it by replacing the coordinator
-(or the relay), so a running stack keeps `HardenedInstance=false` and the launch template it
-was built with. Set it the next time an instance is built anyway (a disaster recovery, a move
-to another subnet, a new image), in the same update as the new `ImageId`. On the coordinator
-it gives:
-
-1. **The Systems Manager agent masked at first boot.** Amazon Linux 2023 starts the agent by
-   itself, and with it anyone who may call `ssm:SendCommand` (or create an association) is
-   root on the host. The user data is a cloud-config whose `bootcmd` masks it, instead of
-   by hand after the install (section 2). `bootcmd` runs in cloud-init's network stage,
-   which systemd orders before `network-online.target`, and the agent's unit starts only
-   after `network-online.target`, so it never gets to register (a user-data
-   script would run in `cloud-final`, after the agent may already have registered and
-   picked up an association that targets every instance). It runs again at every boot, so
-   the agent stays masked. Not yet tried on an instance; check it after the rebuild:
-
-   ```sh
-   systemctl is-enabled amazon-ssm-agent                  # "masked"
-   journalctl -b -u amazon-ssm-agent --no-pager | head    # no "Started" line, this boot or the first
-   aws ssm describe-instance-information --region REGION \
-     --filters Key=InstanceIds,Values=i-...               # empty: it never registered
-   ```
- Check again that Default Host Management is off for the region
-   (section 7, "Then: switch Systems Manager off"): it decides whether any other instance
-   answers. The gate host has no template here: mask it there by hand.
-2. **A root volume on a key of the stack's own.** `VolumeKey` may be used by
-   `OperatorPrincipalArn` only, and only through EC2. A snapshot or image of the volume is
-   then useless to every other principal of the account (with the AWS managed `aws/ebs` key,
-   anyone with EC2 rights could open one), and the EBS direct APIs can't read it at all.
-   Launching, starting and attaching need that identity, with a fresh MFA sign-in once
-   `OperatorInstanceGuard` is attached: create or update the stack as that identity.
-3. **A root volume that outlives its instance** (`DeleteOnTermination: false`). A
-   coordinator that is terminated, on purpose or by a stack update, leaves its disk with the
-   store and the KEK behind: attach it to the new instance as a second disk and copy them
-   over (section 5), instead of restoring the last daily backup. A retained volume nobody
-   uses any more holds the KEK and costs about $2 a month: delete it on purpose
-   (`aws ec2 delete-volume`, fresh MFA) once the new coordinator runs.
-
-The relay template's `HardenedInstance=true` masks its agent the same way (the relay holds
-no data worth keeping: it enrolls again).
-
-The steps, after reading section 5. Start each stack operation right after a fresh sign-in:
-CloudFormation keeps using that session, whose MFA age goes on counting, so an operation
-that runs longer than `AccessMfaMaxAge` (an hour) has the guarded calls refused partway
-(moving the Elastic IP, a new KMS key, any other call of section 1), and its rollback can
-get stuck as in "Updating the stack later".
+So publish with `--no-upload` (as above; the signed release stays in `dist/release/vX.Y.Z`),
+then put it on the master through the base stack's bucket, which the master's instance role
+may read. Not scripted, and not yet tried; `BUCKET` is the base stack's `BucketName` output:
 
 ```sh
-ami=$(aws ssm get-parameter --region REGION --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 \
-  --query Parameter.Value --output text)
-# 1. an update of its own: DisableApiTermination false on Instance (or terminate the old
-#    instance yourself after the new one runs; its disk stays if it was built hardened)
-# 2. a change set with ParameterKey=ImageId,ParameterValue=$ami and
-#    ParameterKey=HardenedInstance,ParameterValue=true: Instance and LaunchTemplate are
-#    replaced, VolumeKey, VolumeKeyAlias and AlertVolumeKey are added; nothing else
-# 3. install the new coordinator as in section 2 and restore as in section 5
+aws s3 sync --only-show-errors dist/release/vX.Y.Z s3://BUCKET/artifacts/release/vX.Y.Z/
+scripts/deploy-next.sh run master 'set -e
+install -d -o master -g master -m 0750 /var/lib/master/incoming
+d=$(sudo -u master mktemp -d /var/lib/master/incoming/publish.XXXXXXXX)
+trap "rm -rf $d" EXIT
+aws s3 cp --recursive --only-show-errors s3://BUCKET/artifacts/release/vX.Y.Z/ "$d/vX.Y.Z/"
+chown -R master:master "$d"
+master release publish "$d/vX.Y.Z"
+master release list'
 ```
 
-Termination protection (`DisableApiTermination`) is in both templates and stays on the new
-instances. Still not in the templates: a data volume of its own for `/var/lib/hyperspace`
-(an `AWS::EC2::Volume` with `DeletionPolicy: Retain` and an attachment), which would let a
-replaced instance take the store over without the root file system; the retained root
-volume above covers the same loss.
+A release signed in the console (`--manifest-only`) goes the same way once verified.
 
-## 7. Shell access to the coordinator
+## 5. The old backups and KEK
 
-Two ways in, neither of them Systems Manager: the mesh for every day, and EC2 Instance
-Connect from the AWS console for when the mesh or hyperspace itself is down. Try both before
-switching SSM off.
+The stack's backup bucket holds the old coordinator's backups, encrypted under the old KEK
+(the stack's KEK secret), for a year after each was written. They restore only into the old
+`hyperspace` coordinator: the new network shares nothing with them. Reading either needs the
+restore role (`RestoreRoleArn`; an MFA sign-in no older than `AccessMfaMaxAge`), and each read
+sends `AlertKekRead` or `AlertBackupRead`. The new master's backups and KEK are in the base
+stack ([`deploy-next.md`](deploy-next.md), [`operations.md`](operations.md)).
 
-### Every day: `subspace ssh` with a key touch
+## 6. At the next rebuild: `HardenedInstance=true` (retired)
 
-The coordinator host is itself a mesh node, in a tranche of its own:
+`HardenedInstance=true` rebuilt the coordinator with its root volume on a KMS key of the
+stack's own (usable only by `OperatorPrincipalArn`, through EC2), kept when the instance is
+terminated, and with the Systems Manager agent masked at first boot. With the coordinator
+instance out of use there is nothing to rebuild: leave the parameter as the stack has it,
+since changing it replaces the instance (and moves the master's Elastic IP; section 1). A
+stack built with it keeps its `VolumeKey` ($1 a month) and the `AlertVolumeKey` rule.
 
-- **`control`, level 1, exposed.** A node opens connections only to its own tranche or to a
-  less trusted one (a higher level), so the tranche sits one level *below* `core`: core
-  devices can open to it; cloud (the same level, another tranche), edge, outer and gate
-  nodes can't. Exposed, because the host faces the internet: SSH into an exposed tranche
-  always needs a key touch, and node keys last 90 days.
-- **Owned by a service user**, not by an admin, so no `self` rule applies to it: nothing but
-  the one rule below opens a port on it, and the host itself can open nothing in the mesh.
+## 7. Shell access (retired)
+
+The old coordinator was reached with `subspace ssh` (as the mesh node `coordinator`) and, as
+break-glass, EC2 Instance Connect through the stack's endpoint as the operator role; Systems
+Manager was masked. The hosts `deploy-next.sh` builds have no port 22 and are reached only
+through Systems Manager, with the AWS session you run the script with:
 
 ```sh
-sudo hyperspace tranche add control -level 1 -exposed -desc "the coordinator host"
-sudo hyperspace user tranches ADMIN +control          # to approve the enrollment
-sudo hyperspace user add svc-control -ttl 1m >/dev/null   # its registration link is never used
-sudo hyperspace user tranches svc-control +control    # or the transfer below is refused
+scripts/deploy-next.sh sh master             # a shell (SSM session)
+scripts/deploy-next.sh run master 'master status'
 ```
 
-Install the client on the coordinator host. It must not manage the host's DNS: on Amazon
-Linux 2023 `/etc/resolv.conf` is a symlink into `/run/systemd/resolve`, which the client
-would rewrite to put its stub first, and the coordinator needs its own resolver (ACME,
-backups). The drop-in goes in **before the first start**:
-
-```sh
-sudo install -m 0755 subspace /usr/local/bin/subspace     # e.g. from /var/lib/hyperspace/releases/<version>/linux-arm64/
-sudo mkdir -p /etc/systemd/system/subspace.service.d
-sudo tee /etc/systemd/system/subspace.service.d/keep-resolver.conf >/dev/null <<'EOF'
-[Service]
-ReadWritePaths=
-ReadWritePaths=/run /var/run
-ReadOnlyPaths=/run/systemd/resolve
-EOF
-sudo subspace install
-sudo subspace up --server https://CONTROL_HOST --tranche control --name coordinator \
-     --fingerprint XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX   # from `subspace status` on an enrolled node
-```
-
-`hyperspace` is a reserved name; `coordinator` is not. Approve the code on the device page,
-then hand the node to the service user and add the rule (keep the rules you have):
-
-```sh
-sudo hyperspace node transfer coordinator svc-control
-sudo hyperspace policy show > policy.json
-#   add: {"from":"user:ADMIN","to":"tranche:control","ports":["tcp/22"],"ssh_as":["ec2-user"],"require_touch":true}
-sudo hyperspace policy set policy.json
-sudo hyperspace policy test LAPTOP coordinator tcp/22       # ALLOW
-sudo hyperspace policy test CLOUD-NODE coordinator tcp/22   # DENY (ceiling)
-sudo hyperspace policy test coordinator CLOUD-NODE tcp/443  # DENY (owner-scope)
-cat /etc/resolv.conf                                        # still the VPC resolver
-```
-
-On the host, `journalctl -u subspace` shows one `installing the DNS hook … read-only file
-system` warning and `subspace doctor` reports mesh DNS as not installed: both expected. No
-inbound UDP is opened in the security group; peers reach the host over a punched or relayed
-path. The built-in sshd listens only on the mesh address.
-
-Use it from any core device:
-
-```sh
-subspace ssh ec2-user@coordinator
-```
-
-It prints an approval link; open it on any device and touch your security key. The
-certificate lasts five minutes, is good only for this host and only from the device that
-asked, and the coordinator's SSH log records which key approved it. From a server (cloud,
-edge) there is no direct way by design: jump through a core device (`ssh -J`), or add a
-pinhole for the time it is needed (`hyperspace pinhole add SERVER coordinator tcp/22
--reason … -expires 1d`).
-
-This path needs hyperspace to be running: it issues the certificate.
-
-### Break-glass: EC2 Instance Connect from the AWS console
-
-For when hyperspace or the mesh is down. Nothing is installed on the host for it and no key
-is kept anywhere: the stack already provides the Instance Connect Endpoint (§1), the system
-sshd accepts only keys Instance Connect pushes for 60 seconds, and port 22 is open only to
-the endpoint.
-
-1. Sign in to the AWS console with your security key, and switch to the stack's operator
-   role (`OperatorRoleArn` in the stack outputs; it can only be assumed with MFA, which the
-   key sign-in is).
-2. EC2 → Instances → the coordinator → **Connect** → **EC2 Instance Connect** → *Connect
-   using EC2 Instance Connect Endpoint*, pick the stack's endpoint, user name `ec2-user`.
-3. The browser opens a shell. `AlertInstanceConnect` emails for the pushed key and for the
-   tunnel.
-
-The same from a terminal with an MFA session of that role (this is what §2 uses):
-`aws ec2-instance-connect ssh --instance-id i-… --connection-type eice --os-user ec2-user`.
-The last resort after that is the EC2 serial console, which the same alert reports.
-
-### Then: switch Systems Manager off
-
-Once both logins have worked, on the coordinator and on the gate host:
-
-```sh
-sudo systemctl disable --now amazon-ssm-agent && sudo systemctl mask amazon-ssm-agent
-```
-
-Masked, so nothing (a package update, a dependency) starts it again; `systemctl unmask`
-from a shell on the host brings it back. Check from outside: `aws ssm send-command` to the
-instance stays undelivered, and after a few minutes `aws ssm describe-instance-information`
-shows it as `ConnectionLost`.
-
-The hosts answer SSM at all because the region has Default Host Management Configuration on,
-which covers every instance in it. Turning that off (Systems Manager → Fleet Manager →
-Account management) also cuts the instances you still manage that way, so here the agent is
-stopped per host instead. An instance that is replaced comes back with the agent running:
-stop and mask it again as part of the reinstall (§5). Keep the `AlertSsm` rule: from now on
-it only fires if someone switches SSM back on and uses it.
-
-## What to watch during the first live test
-
-- `subspace peers` on each node: `SEEN` and `PQ PSK` should be seconds to minutes ago, and
-  `PATH` says how the peer is reached.
-- A node behind NAT (the Mac) reaches public nodes directly (`direct`). Two nodes both behind
-  NAT punch a hole to each other (`punched`) or, where that fails, go through a relay
-  (`relay:<name>`); see `docs/relay.md`.
-- `sudo hyperspace node list` shows last-seen times. `hyperspace audit` shows every change.
-- The alert email should arrive for each Instance Connect session, KEK read and release
-  signature (see the test commands in §1), and "hyperspace alerts alive" once a day.
+With the guards attached, each needs a fresh MFA sign-in, and each sends an `AlertSsm` email
+(above, "The old stack and `deploy-next.sh`").

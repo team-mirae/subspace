@@ -27,11 +27,12 @@ Before committing, check `git status` and the diff for anything above. Never use
 ## Repository rules
 
 - Go standard library only (`go.mod` has no `require` lines), `CGO_ENABLED=0`.
-- `core/` is shared; `client/`, `server/`, `midway/` and `relay/` import only `core/`, never each other.
+- `core/` is shared; `client/`, `master/`, `midway/` and `relay/` import only `core/`, never each other.
 - Every `.go` file starts with `// SPDX-License-Identifier: BSD-2-Clause`.
 - `./scripts/check.sh` enforces these; `scripts/test.sh quick` before every commit.
 
 ## Docs
 
-`docs/setup.md` (new network), `docs/operations.md` (maintenance), `docs/cost-aws.md`,
-`docs/deploy-aws.md` (detailed AWS runbook), `docs/relay.md`, `docs/spec.md`.
+`docs/deploy-next.md` (deploying on AWS with `scripts/deploy-next.sh`), `docs/plan.md` (what
+is built and what is next), `docs/spec.md`, `docs/relay.md`, `docs/setup.md` (new network),
+`docs/operations.md` (maintenance), `docs/deploy-aws.md` (AWS details), `docs/cost-aws.md`.

@@ -71,10 +71,14 @@ type Service struct {
 	Now    func() time.Time
 	// Log receives what maintenance does and fails at (nil: nowhere).
 	Log *slog.Logger
-	// KeyRules are the role rules for key kinds (master/identity): with
-	// attestation roots configured, superadmins (and admins unless
-	// AdminPasskeys) register and sign in with hardware keys only.
+	// KeyRules are the role rules for key kinds (master/identity):
+	// superadmins (and admins unless AdminPasskeys) register and sign in
+	// with hardware keys only, once the network enforces it (keyrule.go).
 	KeyRules identity.Settings
+	// HardwareAAGUIDs are the authenticator models that count as hardware
+	// keys when their attestation chains to one of WA.AttestationRoots
+	// (identity.Classify). With none, no new key is a hardware key.
+	HardwareAAGUIDs [][16]byte
 
 	secret   []byte // HMAC key for decoy credential ids (SetDecoyKey)
 	decoyKey []byte // COSE key that assertions for unknown credentials are checked against
@@ -274,6 +278,10 @@ type CredDesc struct {
 type AuthSelector struct {
 	ResidentKey      string `json:"residentKey"`
 	UserVerification string `json:"userVerification"`
+	// AuthenticatorAttachment is "cross-platform" (a security key, not
+	// the device's own authenticator) for an account that must register a
+	// hardware key; absent otherwise.
+	AuthenticatorAttachment string `json:"authenticatorAttachment,omitempty"`
 }
 
 // RequestOptions mirrors PublicKeyCredentialRequestOptionsJSON.
@@ -287,7 +295,10 @@ type RequestOptions struct {
 
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
-func (s *Service) creationOptions(u model.User, challenge []byte, existing []model.Credential) CreationOptions {
+// creationOptions are the browser's instructions for a new key. hardware:
+// the account must register a hardware key, so the browser is told to
+// offer security keys and not the device's own passkey store.
+func (s *Service) creationOptions(u model.User, challenge []byte, existing []model.Credential, hardware bool) CreationOptions {
 	var o CreationOptions
 	o.Challenge = b64(challenge)
 	o.RP.ID, o.RP.Name = s.WA.RPID, s.RPName
@@ -305,6 +316,13 @@ func (s *Service) creationOptions(u model.User, challenge []byte, existing []mod
 		o.ExcludeCredentials = append(o.ExcludeCredentials, CredDesc{"public-key", b64(c.CredentialID)})
 	}
 	o.AuthenticatorSelection = AuthSelector{ResidentKey: "preferred", UserVerification: "required"}
+	if hardware {
+		o.AuthenticatorSelection.AuthenticatorAttachment = "cross-platform"
+	}
+	// With attestation roots every new key is asked what it is, whatever
+	// its owner's role: a user's key that proves to be a hardware key is
+	// recorded as one, and still counts if the user is made an admin.
+	// A key that sends nothing registers as a passkey.
 	o.Attestation = "none"
 	if s.WA.AttestationRoots != nil {
 		o.Attestation = "direct"
@@ -324,7 +342,8 @@ func (s *Service) credentialsOf(r store.Reader, userID string) []model.Credentia
 
 // registeredKeys is every key the user ever registered, whatever its
 // status: registration excludes them all, since the store refuses a key
-// that is already on file (even a removed one).
+// that is already on file (even a removed one). excludedKeys has the one
+// exception.
 func (s *Service) registeredKeys(r store.Reader, userID string) []model.Credential {
 	return s.credentialsOfUser(r, userID, nil)
 }
@@ -350,8 +369,12 @@ func (s *Service) BeginRegistrationFrom(by Client, token string) (string, Creati
 		if err != nil {
 			return err
 		}
+		if err := s.mayBeginNewKey(v, u); err != nil {
+			return err
+		}
 		c.userID, c.linkID = u.ID, l.ID
-		opts = s.creationOptions(u, c.challenge, s.registeredKeys(v, u.ID))
+		_, hardware := s.keyRule(v, u, "")
+		opts = s.creationOptions(u, c.challenge, s.excludedKeys(v, u), hardware)
 		return nil
 	})
 	if err != nil {
@@ -397,6 +420,9 @@ func (s *Service) FinishRegistration(token, ceremonyID string, resp Registration
 		if err := store.Put(tx, db.RegLinks, l); err != nil {
 			return err
 		}
+		if err := s.checkNewKey(tx, cred); err != nil {
+			return err
+		}
 		// No cap on keys here (see FinishAddKey): a link is an admin's
 		// decision, one key each, and the way back in for a user whose
 		// keys are all lost.
@@ -421,38 +447,20 @@ func (s *Service) verifyNewCredential(c *ceremony, resp RegistrationResponse, ni
 	if err != nil {
 		return model.Credential{}, err
 	}
+	// What the key is, is decided here and kept: a hardware key (trusted
+	// attestation, an approved model, not backup-eligible) or a passkey.
+	// Without roots nothing was checked, and the kind stays empty. Whether
+	// the user's role may hold such a key is checked where it is stored
+	// (checkNewKey).
 	kind := ""
 	if s.WA.AttestationRoots != nil {
-		kind = string(identity.Classify(reg, s.WA.AllowedAAGUIDs))
-		var user model.User
-		s.Store.View(func(v *store.View) error { user, _ = store.Get(v, db.Users, c.userID); return nil })
-		if err := identity.SignInAllowed(accountOf(user), identity.KeyKind(kind), s.KeyRules); err != nil {
-			return model.Credential{}, err
-		}
+		kind = string(identity.Classify(reg, s.HardwareAAGUIDs))
 	}
 	return model.Credential{
 		ID: db.NewID(), UserID: c.userID, RPID: s.WA.RPID, CredentialID: reg.CredentialID,
 		COSEAlg: reg.Alg, PublicKey: reg.PublicKey, AAGUID: reg.AAGUID[:], Kind: kind, SignCount: reg.SignCount,
 		Nickname: nickname, Status: model.CredentialActive, CreatedAt: s.Now().UTC(),
 	}, nil
-}
-
-// accountOf is a user as master/identity sees one.
-func accountOf(u model.User) identity.Account {
-	st := identity.Suspended
-	if u.Status == model.UserActive {
-		st = identity.Active
-	}
-	return identity.Account{ID: u.ID, Name: u.Username, Role: identity.Role(u.Role()), Status: st}
-}
-
-// keyAllowed applies the key-kind rules at sign-in: a key registered before
-// its owner was promoted can't sign a superadmin in unless it is hardware.
-func (s *Service) keyAllowed(cred model.Credential, user model.User) bool {
-	if s.WA.AttestationRoots == nil {
-		return true
-	}
-	return identity.SignInAllowed(accountOf(user), identity.KeyKind(cred.Kind), s.KeyRules) == nil
 }
 
 func authClass(c *model.Credential) string {
@@ -631,9 +639,16 @@ func (s *Service) verifyAssertion(c *ceremony, resp AssertionResponse, action st
 	var cred model.Credential
 	var user model.User
 	var known bool
+	// The hardware-key rule, as it stands for this key and its owner's
+	// role now (not as it stood when the key registered: a user who was
+	// made an admin since is held to it).
+	var short, refused bool
 	s.Store.View(func(v *store.View) error {
 		if cred, known = s.credentialByRawID(v, s.WA.RPID, rawID); known {
 			user, known = store.Get(v, db.Users, cred.UserID)
+		}
+		if known {
+			short, refused = s.keyRule(v, user, cred.Kind)
 		}
 		return nil
 	})
@@ -649,12 +664,14 @@ func (s *Service) verifyAssertion(c *ceremony, resp AssertionResponse, action st
 	switch {
 	case cred.Status != model.CredentialActive || user.Status != model.UserActive || user.Role() == model.RoleService:
 		return cred, user, ErrSignInFailed
-	case !s.keyAllowed(cred, user):
-		return cred, user, ErrSignInFailed
 	case c.userID != "" && c.userID != user.ID:
 		return cred, user, ErrSignInFailed
 	case len(uh) > 0 && string(uh) != user.ID:
 		return cred, user, ErrSignInFailed
+	case refused:
+		// A superadmin's or admin's key that is not a hardware key. The
+		// caller holds it and is told why it does nothing for them.
+		return cred, user, ErrHardwareKeyNeeded
 	case cred.Flagged != "":
 		return cred, user, ErrFlagged
 	case !cred.PQ() && !s.classicalAllowed():
@@ -706,6 +723,9 @@ func (s *Service) verifyAssertion(c *ceremony, resp AssertionResponse, action st
 	switch {
 	case raced:
 		return cred, user, ErrSignInFailed
+	case err == nil && short && action == "auth.login" && s.Log != nil:
+		s.Log.Warn("a superadmin or admin signed in with a key that is not a hardware key (allowed: hardware_keys is not enforced)",
+			"user", user.Username, "role", user.Role(), "key", cred.Label())
 	case errors.Is(err, errCounterRegressed):
 		s.Store.Update(actor, "credential.flag", func(tx *store.Tx) error {
 			cur, ok := store.Get(tx, db.Credentials, cred.ID)
@@ -742,7 +762,14 @@ func (s *Service) Session(token string) (model.Session, model.User, error) {
 		if user, ok = store.Get(v, db.Users, sess.UserID); !ok || user.Status != model.UserActive {
 			return ErrNoSession
 		}
-		if c, ok := store.Get(v, db.Credentials, sess.CredentialID); !ok || c.Status != model.CredentialActive || c.Flagged != "" {
+		c, ok := store.Get(v, db.Credentials, sess.CredentialID)
+		if !ok || c.Status != model.CredentialActive || c.Flagged != "" {
+			return ErrNoSession
+		}
+		// A session made with a key that could not sign the user in now
+		// ends: when the hardware-key rule starts to be enforced, and
+		// when a user becomes an admin.
+		if _, refused := s.keyRule(v, user, c.Kind); refused {
 			return ErrNoSession
 		}
 		return nil
@@ -831,7 +858,11 @@ func (s *Service) beginAddKey(sess model.Session, user model.User) (string, Crea
 		if err := s.mayAddKey(v, user.ID); err != nil {
 			return err
 		}
-		opts = s.creationOptions(user, c.challenge, s.registeredKeys(v, user.ID))
+		if err := s.mayBeginNewKey(v, user); err != nil {
+			return err
+		}
+		_, hardware := s.keyRule(v, user, "")
+		opts = s.creationOptions(user, c.challenge, s.excludedKeys(v, user), hardware)
 		return nil
 	})
 	if err != nil {
@@ -866,6 +897,9 @@ func (s *Service) FinishAddKey(sess model.Session, ceremonyID string, resp Regis
 	}
 	err = s.Store.Update(approver, "credential.add", func(tx *store.Tx) error {
 		if err := s.mayAddKey(tx, cred.UserID); err != nil {
+			return err
+		}
+		if err := s.checkNewKey(tx, cred); err != nil {
 			return err
 		}
 		cred.Position = s.nextPosition(tx, cred.UserID)

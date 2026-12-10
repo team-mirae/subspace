@@ -17,8 +17,10 @@ in Secrets Manager and the backups in the bucket. Guard the account accordingly.
 
 ### Weekly
 
-- [ ] `master status`: store health (`UNHEALTHY` lines), CA, sunset countdown, routes near
-      their review date, nodes whose keys expire soon. `audit journal rotating fast` means audit
+- [ ] `master status`: store health (`UNHEALTHY` lines), CA, sunset countdown, the
+      hardware-key rule ("NOT ENFORCED" is a decision to revisit, see
+      [Hardware keys](#hardware-keys)), routes near their review date, nodes whose keys
+      expire soon. `audit journal rotating fast` means audit
       history less than 30 days old was deleted to stay within the journal's size cap: look at
       `master audit` for what is committing so much, and copy the `journal.*` files out of
       `/var/lib/master` if you need what is left.
@@ -34,7 +36,8 @@ in Secrets Manager and the backups in the bucket. Guard the account accordingly.
 
 - [ ] AWS bill matches [`cost-aws.md`](cost-aws.md); relay egress is the usual surprise.
 - [ ] `master pinhole list`: revoke pinholes nobody needs any more.
-- [ ] `master user list`: suspend people who left (`user suspend`); each person has two keys.
+- [ ] `master user list`: suspend people who left (`user suspend`); each person has two keys,
+      each superadmin and admin two hardware keys.
 - [ ] `master ca status`: intermediates rotate automatically; nothing overdue.
 - [ ] Security updates on each host, one at a time:
       `scripts/deploy-next.sh run ROLE 'dnf upgrade --security -y && (needs-restarting -r || reboot)'`.
@@ -67,29 +70,117 @@ master recover ADMIN                               # break-glass: a new key link
 ```
 
 Every person should register two keys. `recover` and `reset-keys` are audited and should be
-rare. A role is set when the account is added; no command changes it yet.
+rare. A role is set when the account is added; no command changes it yet. A link for a
+superadmin or admin registers a hardware key only, once the rule is enforced
+([Hardware keys](#hardware-keys)); the command says so with the link.
 
 Adding a key on the account page (`https://CONTROL_HOST/home`) takes two touches: one of the
 keys the person already has approves, then the new key registers. Removing a key and approving
 a device each take a touch made for that one act.
 
-To accept only hardware keys of known models, start the master with
-`-attestation-roots /etc/master/attestation-roots.pem` (the vendors' FIDO attestation root
-certificates, PEM) and `-allowed-aaguids <uuid>,<uuid>`. From then on:
-
-- a new key must come with attestation that chains to one of the roots, and be one of the
-  models if `-allowed-aaguids` is given;
-- superadmins and admins sign in only with keys the master classified as hardware keys of an
-  allowed model. That includes keys they registered before: those were never classified and
-  stop working for them. Turn it on before they register, or reset their keys afterwards
-  (`user reset-keys`). Without `-allowed-aaguids` no key counts as hardware, and superadmins
-  and admins can neither register a key nor sign in;
-- users may keep using any key.
-
-Master flags go in a systemd drop-in. `deploy-next.sh install-master` rewrites
+Other master flags go in a systemd drop-in. `deploy-next.sh install-master` rewrites
 `/etc/systemd/system/master.service.d/next.conf` on every run, so put yours in a drop-in that
-sorts after it (e.g. `zz-local.conf`) with an empty `ExecStart=` and the full command line,
-then `systemctl daemon-reload && systemctl restart master`.
+sorts after it (e.g. `zz-local.conf`) with an empty `ExecStart=` and the full command line
+(keep `-attestation-roots` and `-allowed-aaguids-file` in it), then
+`systemctl daemon-reload && systemctl restart master`.
+
+### Hardware keys
+
+Superadmins and admins register and sign in with **hardware keys** only; users with any key.
+A key is a hardware key if, when it registered, all three held:
+
+- its attestation chained to a certificate in `/etc/master/attestation-roots.pem`;
+- its model (AAGUID) was listed in `/etc/master/allowed-aaguids`, and the key's attestation
+  certificate named that same model (a vendor's root also signs for models you did not list,
+  and without the name in the certificate the model is only what the key says);
+- it was not backup-eligible (a synced passkey is, whatever it says about its model).
+
+What the key is, is decided once, at registration, and kept with it. The rule is applied to
+the account's role as it is now: at registration, at sign-in, for a session, and for the touch
+that approves a device, a key change or an SSH login.
+
+**The two files** are yours to fill in; the repository ships no certificate and no model.
+`master install` creates both with comments only, and `master.service` (and deploy-next's
+drop-in) start the server with `-attestation-roots /etc/master/attestation-roots.pem
+-allowed-aaguids-file /etc/master/allowed-aaguids`. Owner `root`, group `master`, mode 0640.
+
+```
+# /etc/master/attestation-roots.pem: one block per vendor root; other lines are ignored
+-----BEGIN CERTIFICATE-----
+(the vendor's FIDO attestation root certificate)
+-----END CERTIFICATE-----
+```
+
+```
+# /etc/master/allowed-aaguids: one model per line
+xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx   # Example Key 5 NFC
+xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx   # Example Key 5C
+```
+
+Take each root from the vendor's own site (or the FIDO Metadata Service) and check its
+fingerprint; take each AAGUID from the vendor's model list. With `deploy-next.sh`, set
+`ATTESTATION_ROOTS` (a local PEM file) and `ALLOWED_AAGUIDS` (comma-separated) in
+`local/deploy-next.env` and run `install-master`: it rewrites both files from the settings on
+every run, after checking them (a list it can't read stops the run before anything is
+replaced). Otherwise edit them on the host. Either way `systemctl restart master` reads them
+again, and the server does not start on a file it can't read, so after editing by hand check
+first:
+
+```sh
+master key-policy -attestation-roots /etc/master/attestation-roots.pem -allowed-aaguids-file /etc/master/allowed-aaguids
+#   attestation roots: 1, approved models: 2
+```
+
+Both must hold something: with no root or no model, no key is a hardware key.
+
+**The switch** is the network's `hardware_keys` setting (`master config show`):
+
+| `hardware_keys` | Superadmins and admins | The master says |
+|---|---|---|
+| `enforce` | hardware keys only; another key neither registers nor signs in, and a session made with one is over | at start and in `master status`: who has no hardware key, and if the server has no roots or models |
+| `warn` | any key | at error level at every start, and in `master status`: "NOT ENFORCED", and who would be refused |
+
+```sh
+master status                                      # where the rule stands, who would be / is refused
+master user list                                   # KEYS column: "2 (pq 0, hardware 1)"
+master config set hardware_keys enforce            # from this moment; no restart
+master config set hardware_keys warn               # off again
+```
+
+A new network starts with `enforce` (`master init -hardware-keys warn` to start without). A
+network that existed before this setting keeps the rule as it was when it is upgraded, which
+for every installation made by `master install` or `deploy-next.sh` means `warn`: nothing
+is refused until you turn it on, and the server logs "the hardware-key rule is NOT ENFORCED"
+at error level at every start until you do.
+
+**Turning it on for a running network.** While `hardware_keys` is `warn`:
+
+1. Fill in the two files (above) and restart the master. `master status` then shows
+   `attestation roots: yes, approved models: N`.
+2. Every superadmin and admin signs in and adds their hardware keys on the account page
+   (`https://CONTROL_HOST/home`; the page tells them while they have none), two each. That
+   includes security keys they registered before: those registered when the master checked
+   nothing and are on file as no hardware key, so each is **added again** (the browser asks
+   to share its make and model: allow it) and its old entry, the one with the earlier
+   "Added" date, removed.
+3. `master status` lists who "would be refused once enforced". When the list is empty, or
+   holds only people you mean to leave outside for now:
+4. `master config set hardware_keys enforce`. It names the accounts it refuses from now on.
+   If no superadmin has a hardware key although one can sign in today, it refuses without
+   `-force`, so that nobody locks every superadmin out by accident.
+
+Someone left outside gets back in from the host: `master recover NAME` prints a registration
+link (for an admin or superadmin), and the link registers a hardware key. `master user
+reset-keys NAME` does the same after removing all their keys. To back out,
+`master config set hardware_keys warn` lets the other keys sign in again.
+
+**Changing the list.** Removing a model from `allowed-aaguids` stops new registrations of it;
+keys of that model already registered stay hardware keys. To retire them, remove them
+(`master user reset-keys NAME`, or the owner on the account page).
+
+**Making someone an admin.** There is no command that changes a role yet. When one does, a
+user whose keys are all passkeys can't sign in as an admin until they register a hardware
+key; `master status` names them.
 
 ### Devices
 
@@ -185,6 +276,35 @@ scripts/deploy-next.sh install-midway              # keeps subspace.prev and mid
 The components don't yet promise to work with an older version of each other, so upgrade
 all three in one go. Nodes keep working while the master restarts, and move to another relay
 or a direct path while a relay does. Check `master status` and `master node list` afterwards.
+
+**The first upgrade to a version with the `hardware_keys` setting** changes nobody's sign-in.
+`master install` adds `/etc/master/attestation-roots.pem` and `/etc/master/allowed-aaguids`
+(comments only; files you made are kept) and the unit starts the server with them. The
+first start records `hardware_keys` as the rule stood: `warn`, unless the server already ran
+with `-attestation-roots` (which used to switch the rule on) and enforcing locks out no
+superadmin who signs in today (then `enforce`, as before). From then on the server logs "the hardware-key rule is NOT ENFORCED" at error level
+at every start, with the names it would refuse, until you turn it on:
+[Hardware keys](#hardware-keys), "Turning it on for a running network". Two things do change
+with the upgrade where the server had `-attestation-roots` before: ordinary users can
+register keys without attestation again (they register as passkeys), and `-allowed-aaguids`
+no longer refuses other models at registration; it says which models count as hardware keys.
+On a host upgraded by replacing the binary alone, run `master install` as well, or add the
+two flags to your unit.
+
+Going back from that upgrade to the older binary works (it opens the store), with four
+things to know. The older binary does not start under the new unit: it has no
+`-allowed-aaguids-file` flag, and it refuses an `-attestation-roots` file without a
+certificate. Take both flags out of `ExecStart` first (on a `deploy-next.sh` host that line
+is in `/etc/systemd/system/master.service.d/next.conf`), then `systemctl daemon-reload` and
+restart. The older version does not have the rule, so nothing is enforced while it
+runs. It also does not know the two things the new version records, and drops them from any
+row it writes again: a key's kind from each key that signs in, and `hardware_keys` when a
+deployment setting is changed (`master config set`). So after going forward again, check
+`master status` before anything else: a key that lost its kind counts as a passkey until
+its owner registers it again, and a store that lost `hardware_keys` gets it recorded afresh,
+which comes out as `enforce` when the server has attestation roots and at least one
+superadmin still has a hardware key on file. If that is not what you want yet, `master
+config set hardware_keys warn`.
 
 Going back means putting the `.prev` binary in place and restarting. For the master that is
 only safe if the new version did not change the store's format; otherwise restore the backup
@@ -294,6 +414,10 @@ identity are unchanged, so nodes reconnect without re-enrolling; one that renewe
 certificate after the backup is let back in on first contact for 7 days. Anything changed
 after the backup (enrollments, deletions, policy, routes) is lost and has to be redone.
 `restore -newer-than <name of the newest backup you know of>` refuses an older file.
+`install-master` also puts the attestation roots and the model list back from your settings
+(they are host files, not in the backup). `hardware_keys` is in the backup; one taken before
+the setting existed is treated as on an upgrade, and never enforced into a lockout:
+check `master status` and turn the rule on again if it reads "NOT ENFORCED".
 
 For the quarterly drill, do the same on a throwaway host (another stack name, no takeover)
 and stop at `master status`.
@@ -310,6 +434,7 @@ and stop at `master status`.
 | A midway host may be compromised | `route disable` its routes (or quarantine the gate node), rebuild the host. It saw the plaintext of the routes it served. |
 | Your AWS credentials may be exposed | Revoke them. Whoever had them could read the KEK and the backups and open shells on every host: treat the CA keys as exposed and plan a new network. |
 | Someone lost both keys | On the master host: `user reset-keys <name>` (removes the lost keys too) or `recover <name>` (admins and superadmins only; just a new link), and send the link safely. |
+| No superadmin can sign in (the hardware-key rule was enforced before any had a hardware key) | On the master host: `recover <name>` and register a hardware key through the link; or `config set hardware_keys warn`, which lets their other keys sign in again at once. |
 
 ## Troubleshooting
 
@@ -328,6 +453,9 @@ and stop at `master status`.
 | Mesh-range addresses unreachable on a host after its daemon stopped or `subspace` was removed | The unreachable routes beneath the mesh ranges stay until `subspace down` (with the daemon running), `subspace uninstall` or a reboot. Where the service was removed by hand or its state deleted first: `ip route show type unreachable`, then `ip route del unreachable RANGE metric 2147483647`. |
 | `subspace ssh` refused | `ssh_as` in a rule for that user, the target tranche (`exposed` needs a touch), the target's built-in sshd (`subspace ssh server status`; `not started: the mesh address is reachable from other interfaces` means the guard is missing: on Linux the nftables table, on macOS the pf anchor while IP forwarding is on; the daemon log says why). A superadmin's no-touch login works only from a device in a level-0, non-exposed tranche. |
 | `subspace install` refuses the binary path | `/usr/local/bin` (or the binary) is writable by a non-root user, e.g. Homebrew's on an Intel Mac. Make it root's, or `sudo subspace install --accept-writable-bin-dir` knowing that its owner can become root. |
-| master won't start | `journalctl -u master`: KEK file mode and owner (0400, `master`), `.env` (owned by root or `master`, not writable by others), clock (`chrony-wait`), ports 443 and 80 free. |
+| master won't start | `journalctl -u master`: KEK file mode and owner (0400, `master`), `.env` (owned by root or `master`, not writable by others), clock (`chrony-wait`), ports 443 and 80 free; a file named by `-attestation-roots` or `-allowed-aaguids-file` that is missing, holds a broken certificate or a line that is not an AAGUID. |
+| A superadmin or admin is told "this account signs in with hardware security keys of an approved model only" | The rule is enforced and the key is not on file as a hardware key: a passkey, a model not in `allowed-aaguids`, or a key registered before the roots were in place (it has to be added again). `master status` names who has none; `master recover NAME` gives a link. |
+| A registration link answers "this server has no approved models yet" | `master status` shows `attestation roots: no` or `approved models: 0`: fill in `/etc/master/attestation-roots.pem` and `/etc/master/allowed-aaguids` and restart ([Hardware keys](#hardware-keys)). |
+| A hardware key of an approved model registers as a passkey (refused for a superadmin) | The browser was not allowed to share the key's make and model (no attestation was sent), the vendor's root for that model is not in the roots file, or the AAGUID in the list is not the one the key reports. |
 | Certificate for `CONTROL_HOST` not renewing | :443 and :80 reachable from the internet, DNS still points at the master's Elastic IP, `journalctl -u master | grep -i acme`. |
 | Relay over its cap | `relay status` per owner; raise `RELAY_DAILY_CAP` or lower `RELAY_NODE_SHARE` in `/etc/relay/relay.env`, or add a relay elsewhere. |

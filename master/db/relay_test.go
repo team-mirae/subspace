@@ -25,7 +25,7 @@ func TestLegacyMayRelayFor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Init(s, hostActor, spec(), "admin"); err != nil {
+	if _, err := Init(s, hostActor, spec(), "admin", HardwareKeysWarn); err != nil {
 		t.Fatal(err)
 	}
 	seq := s.Seq()

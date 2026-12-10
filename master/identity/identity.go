@@ -80,9 +80,14 @@ const (
 	Passkey KeyKind = "passkey"
 )
 
-// Classify decides the kind of a newly registered credential.
+// Classify decides the kind of a newly registered credential. A model
+// counts only if it is listed: with no list, no key is a hardware key
+// (a vendor's root also signs for models the operator never chose). And
+// the model is the one the attestation certificate names, not only the one
+// in the authenticator data: a certificate under the same root that names
+// no model vouches for none.
 func Classify(reg *webauthn.Registration, hardwareAAGUIDs [][16]byte) KeyKind {
-	if reg.AttestationTrusted && reg.Flags&webauthn.FlagBE == 0 && slices.Contains(hardwareAAGUIDs, reg.AAGUID) {
+	if reg.AttestationTrusted && reg.AttestationNamesModel && reg.Flags&webauthn.FlagBE == 0 && slices.Contains(hardwareAAGUIDs, reg.AAGUID) {
 		return HardwareKey
 	}
 	return Passkey
@@ -105,24 +110,24 @@ var (
 	ErrQuorum         = errors.New("identity: needs more approvals")
 )
 
+// NeedsHardwareKey reports whether accounts of this role register and sign
+// in with hardware keys only: superadmins always, admins unless the network
+// lets them use passkeys.
+func NeedsHardwareKey(r Role, s Settings) bool {
+	return r == Superadmin || (r == Admin && !s.AdminPasskeys)
+}
+
 // SignInAllowed checks that an account may sign in with a key of this kind,
 // and may register one.
 func SignInAllowed(a Account, kind KeyKind, s Settings) error {
 	if a.Status != Active {
 		return ErrSuspended
 	}
-	switch a.Role {
-	case Superadmin:
-		if kind != HardwareKey {
-			return ErrKeyKind
-		}
-	case Admin:
-		if kind != HardwareKey && !s.AdminPasskeys {
-			return ErrKeyKind
-		}
-	case User:
-	default:
+	if !a.Role.Person() {
 		return ErrNoSignIn
+	}
+	if NeedsHardwareKey(a.Role, s) && kind != HardwareKey {
+		return ErrKeyKind
 	}
 	return nil
 }

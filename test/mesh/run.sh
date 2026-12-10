@@ -42,7 +42,7 @@ hs() { docker exec hs$rid /w/master "$@" -data /var/lib/hs -env /var/lib/hs.env;
 # the shared directory depends on the Docker host.
 docker exec hs$rid sh -c "printf 'MASTER_KEK_FILE=/var/lib/hs-kek\n' > /var/lib/hs.env"
 docker exec hs$rid /w/meshtool gencert hyperspace.test /w/ca.pem /w/key.pem
-hs init -control-host hyperspace.test -mesh-domain subspace.test -gate-domain midway.test -mesh-cidr 10.192.0.0/12 -admin admin >/dev/null
+hs init -control-host hyperspace.test -mesh-domain subspace.test -gate-domain midway.test -mesh-cidr 10.192.0.0/12 -admin admin -hardware-keys warn >/dev/null
 hs tranche add core -level 0 >/dev/null
 hs tranche add cloud -level 1 -routable >/dev/null
 hs tranche add edge -level 2 -exposed -routable >/dev/null

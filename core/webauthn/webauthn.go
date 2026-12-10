@@ -7,8 +7,10 @@
 // Accepted credential algorithms are ES256 (P-256) and EdDSA (Ed25519).
 // User verification (key PIN or biometric) is required. Attestation is
 // verified for the "packed" format (self and x5c); other formats are accepted
-// unverified unless attestation is required by configuration, which also
-// enables the AAGUID allowlist (spec §3a "Key policy").
+// unverified. Whether a key's attestation chains to a configured root is
+// reported (Registration.AttestationTrusted), not demanded: which accounts
+// need a key with trusted attestation is the caller's rule, by role
+// (master/identity, spec §3a "Key policy").
 package webauthn
 
 import (
@@ -58,12 +60,12 @@ type Config struct {
 	RequireUV bool
 	// AllowedAlgs lists accepted COSE algorithms (default ES256, EdDSA).
 	AllowedAlgs []int
-	// AttestationRoots, if set, makes attestation mandatory: registration
-	// requires "packed" x5c attestation chaining to one of these roots.
+	// AttestationRoots, if set, are the authenticator vendors' attestation
+	// roots: a registration whose "packed" x5c attestation chains to one is
+	// reported as trusted (Registration.AttestationTrusted). Registrations
+	// without such attestation still verify; the caller decides who may
+	// use them.
 	AttestationRoots *x509.CertPool
-	// AllowedAAGUIDs, if non-empty, restricts registration to these
-	// authenticator models. Only meaningful with AttestationRoots.
-	AllowedAAGUIDs [][16]byte
 }
 
 func (c *Config) algAllowed(alg int) bool {
@@ -251,7 +253,20 @@ type Registration struct {
 	Flags               byte
 	AttestationFormat   string
 	AttestationVerified bool // attestation signature checked
-	AttestationTrusted  bool // and chained to a configured root
+	// AttestationTrusted: "packed" attestation with a certificate chain to
+	// one of Config.AttestationRoots, whose AAGUID extension (if any)
+	// matches AAGUID. No other format, and no self or "none" attestation,
+	// sets it. Without it AAGUID is whatever the client sent.
+	AttestationTrusted bool
+	// AttestationNamesModel: AttestationTrusted, and the attestation
+	// certificate itself names AAGUID (the FIDO extension
+	// 1.3.6.1.4.1.45724.1.1.4). WebAuthn §8.2.1 requires the extension
+	// wherever one root signs for several models, which a relying party
+	// can't tell from the root. Without it the AAGUID is vouched for only
+	// by whoever holds some attestation key under that root (an older or
+	// cheaper model's), so a caller that decides by model (an AAGUID
+	// allowlist) asks for this, not only for AttestationTrusted.
+	AttestationNamesModel bool
 }
 
 // VerifyRegistration verifies a navigator.credentials.create() response
@@ -309,14 +324,11 @@ func (c *Config) VerifyRegistration(challenge, clientDataJSON, attestationObject
 			return nil, err
 		}
 	}
-	if c.AttestationRoots != nil {
-		if !reg.AttestationTrusted {
-			return nil, fmt.Errorf("webauthn: attestation required; %q attestation is not trusted", fmtName)
-		}
-		if len(c.AllowedAAGUIDs) > 0 && !slices.Contains(c.AllowedAAGUIDs, ad.AAGUID) {
-			return nil, fmt.Errorf("webauthn: authenticator model %x is not on the allowlist", ad.AAGUID)
-		}
-	}
+	// Untrusted or absent attestation is not an error here: a key without
+	// it still registers (an ordinary user's passkey), and the caller holds
+	// the accounts that need more to AttestationTrusted. Formats other
+	// than "packed" are not evaluated, so they never set it, whatever
+	// certificates they carry.
 	return reg, nil
 }
 
@@ -365,7 +377,10 @@ func (c *Config) verifyPacked(reg *Registration, stmt map[any]any, cred *PublicK
 	case AlgEdDSA:
 		sigAlg = x509.PureEd25519
 	default:
-		return fmt.Errorf("webauthn: packed attestation algorithm %d not supported", alg)
+		// An attestation signature this package can't check (RS256, say)
+		// is treated like a format it does not evaluate: the key
+		// registers, with nothing vouching for it.
+		return nil
 	}
 	if err := leaf.CheckSignature(sigAlg, signed, sig); err != nil {
 		return fmt.Errorf("webauthn: attestation signature invalid: %w", err)
@@ -374,12 +389,14 @@ func (c *Config) verifyPacked(reg *Registration, stmt map[any]any, cred *PublicK
 	if leaf.Version != 3 || leaf.IsCA || !slices.Contains(leaf.Subject.OrganizationalUnit, "Authenticator Attestation") {
 		return errors.New("webauthn: attestation certificate does not meet packed requirements")
 	}
+	namesModel := false
 	for _, ext := range leaf.Extensions {
 		if ext.Id.Equal(oidFIDOAAGUID) {
 			var aaguid []byte
-			if _, err := asn1.Unmarshal(ext.Value, &aaguid); err != nil || !bytes.Equal(aaguid, reg.AAGUID[:]) {
+			if rest, err := asn1.Unmarshal(ext.Value, &aaguid); err != nil || len(rest) != 0 || !bytes.Equal(aaguid, reg.AAGUID[:]) {
 				return errors.New("webauthn: attestation certificate AAGUID does not match")
 			}
+			namesModel = true
 		}
 	}
 	reg.AttestationVerified = true
@@ -390,6 +407,7 @@ func (c *Config) verifyPacked(reg *Registration, stmt map[any]any, cred *PublicK
 		}
 		if _, err := leaf.Verify(x509.VerifyOptions{Roots: c.AttestationRoots, Intermediates: inter, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err == nil {
 			reg.AttestationTrusted = true
+			reg.AttestationNamesModel = namesModel
 		}
 	}
 	return nil

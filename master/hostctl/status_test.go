@@ -36,7 +36,7 @@ func TestStatusShowsStoreHealth(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(dir, 0o700); s.Close() })
 	d := validate.Deployment{ControlHost: "hyperspace.teammirae.dev", RPID: "hyperspace.teammirae.dev", MeshDomain: "subspace.teammirae.dev",
 		GateDomain: "midway.teammirae.dev", MeshCIDR: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}}
-	if _, err := db.Init(s, hostActor, d, "admin"); err != nil {
+	if _, err := db.Init(s, hostActor, d, "admin", db.HardwareKeysWarn); err != nil {
 		t.Fatal(err)
 	}
 	kek, _ := ca.NewKEK(make([]byte, 32))

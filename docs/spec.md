@@ -30,7 +30,7 @@ Each value is set by a flag of `master init`, stored in the master's store, and 
 | `gate_domain` | `-gate-domain` | `midway.teammirae.dev` | Public zone for routes published through midway (§3e). Must not overlap `mesh_domain` or contain `control_host`. |
 | `relay_domain` | (none; `master config set`) | unset | Zone that relay endpoint names must sit under (docs/relay.md). Must not overlap `mesh_domain` or `gate_domain`, nor contain `control_host`. |
 
-`master init` also takes `-admin NAME` (required; the first account, created as a superadmin), `-link-ttl` (the first registration link, default 24 h) and `-chown USER` (hand the store and KEK to the service user).
+`master init` also takes `-admin NAME` (required; the first account, created as a superadmin), `-link-ttl` (the first registration link, default 24 h), `-chown USER` (hand the store and KEK to the service user) and `-hardware-keys enforce|warn` (default `enforce`; the network's `hardware_keys` setting, §3a "Key policy").
 
 **Why `mesh_cidr` stays out of `100.64.0.0/10`:** Tailscale uses that range. On Linux it drops packets from it that arrive on any interface other than `tailscale0`, and it routes the range itself on macOS, so a subspace address inside it would be dropped or misrouted on any machine that also runs Tailscale. `master init` refuses an overlapping `mesh_cidr`. The prefix must also avoid the LANs the nodes sit on.
 
@@ -81,7 +81,8 @@ MESH_DOMAIN                      mesh-only zone, internal CAs only, no public re
 - **Failing closed keeps mesh traffic and names inside.** The map carries the mesh's address ranges (`mesh_ranges`); the node routes them to the mesh interface for as long as the tunnel is up. When the map lease runs out (24 h after it was issued), the node is quarantined, or the master rejects it, the node drops its peers, inbound rules and names but keeps its address, those routes and the mesh domain in the stub: traffic to a mesh address is dropped in the tunnel and mesh names answer NXDOMAIN. The same applies from the start of the daemon, from the cached map. The master sends a node its map again when the lease is half over, even if nothing changed.
 
 ### Changing these later
-- Only `relay_domain` and `gate_domain` can change after init (`master config set relay_domain|gate_domain <domain>`). The store refuses changes to the others.
+- Only `relay_domain`, `gate_domain` and `hardware_keys` can change after init (`master config set relay_domain|gate_domain <domain>`, `master config set hardware_keys enforce|warn`). The store refuses changes to the others.
+- **`hardware_keys`:** takes effect with the commit, no restart (§3a "Key policy").
 - **`gate_domain`:** checked like the deployment at init and against DNS overrides that would cover the new domain. The running master reads the deployment once, at start, so restart it afterwards; point `*.<new domain>` at midway first. midway gets certificates for the new names at its next route poll; user-route sessions start again. The root CA keeps the old gate domain among its excluded names, which is harmless: it permits nothing outside `mesh_domain`.
 - **`relay_domain`:** every relay endpoint name must stay under the new domain.
 - **`control_host` and `webauthn_rp_id`** can't change. Every registered credential is bound to the RP ID, so a new RP ID means every user registers keys again. Clients pin the master's identity key and root, not its hostname.
@@ -253,8 +254,8 @@ Every account has exactly one role.
 
 | Role | Signs in | Can |
 |---|---|---|
-| `superadmin` | security key; hardware key only when attestation is enforced (§3a) | everything an admin can; **SSH from a level-0 device to every node, as any login, without a touch or a policy grant** (§7) |
-| `admin` | security key; hardware key only when attestation is enforced | approve relay enrollments; what the role matrix reserves for admins |
+| `superadmin` | attested hardware key of an approved model only (§3a "Key policy"); any security key while `hardware_keys` is `warn` | everything an admin can; **SSH from a level-0 device to every node, as any login, without a touch or a policy grant** (§7) |
+| `admin` | as a superadmin | approve relay enrollments; what the role matrix reserves for admins |
 | `user` | security key (passkey or hardware key) | enroll own devices into permitted tranches; approve own SSH touches; use the mesh as policy allows |
 | `service` | never | own nodes (servers, midway hosts); never approves anything |
 
@@ -272,7 +273,7 @@ user        id, username (unique, immutable), display_name, status(active|suspen
             enroll_tranches[]          -- tranches this account may own nodes in
             created_at
 credential  id, user_id, rp_id, credential_id, cose_alg (PQ derived from it), public_key (COSE), aaguid,
-            kind (hardware|passkey; empty when attestation isn't checked), sign_count, nickname,
+            kind (hardware|passkey, decided at registration; empty when the master had no attestation roots), sign_count, nickname,
             status(active|retired|removed), position, flagged, created_at, last_used_at
             -- removed keys keep their row so audit records and node records still resolve
 session     id, user_id, credential_id, auth_class(classical|pq), issued_at, expires_at (12 h)
@@ -341,15 +342,19 @@ Sign-in uses a username and a FIDO2/WebAuthn security key. Keys are classical (E
 - **Bootstrap:** `master init` creates the first superadmin and prints a one-time registration link (24 h by default). It works once `master serve` runs.
 - **Adding people:** `master user add NAME [-role R]` prints a one-time link (1 h by default). Issuing a link voids the account's earlier unused ones.
 - **Enrolling a node:** `sudo subspace up --server https://<control_host> --tranche T [--name N]` prints a short code, a URL and the master's fingerprint. The owner signs in in any browser, **types the code shown on the device** (the link never carries it), checks the name, tranche and source address (a warning shows when the request came from another network than the browser's), and approves with a key touch: an assertion over a challenge bound to that request (its code and the device's identity key), good for that approval only. A session approves nothing on its own. The node is enrolled **owned by the approver, in that tranche**, only if the tranche is in their `enroll_tranches`; one generic refusal covers an unknown tranche, a tranche not permitted and a name held by someone else. Relay enrollments go to `svc-relay` and need an admin (docs/relay.md). Rate limits and caps on enrollment starts are in §10.
-- **Managing keys:** on the account page a user adds, renames (up to 64 characters, no control characters), reorders and removes keys. Adding is two touches (an existing key approves, then the new key registers); removing needs a touch of the key being removed. Removing the key the session signed in with ends that session. Removed keys stay recorded as `removed` and can't sign in. The last key that can still sign in can't be removed. A user holds at most 10 keys and adds at most 5 in 24 hours. The account page warns while a user has only one key.
+- **Managing keys:** on the account page a user adds, renames (up to 64 characters, no control characters), reorders and removes keys. Adding is two touches (an existing key approves, then the new key registers); removing needs a touch of the key being removed. Removing the key the session signed in with ends that session. Removed keys stay recorded as `removed` and can't sign in. The last key that can still sign in can't be removed (under the enforced hardware-key rule, a superadmin's or admin's last hardware key). A user holds at most 10 keys and adds at most 5 in 24 hours. The account page warns while a user has only one key.
 - **SSH touch approvals:** `require_touch` rules (§7) send the user to `/ssh-approve`, where a touch bound to that request approves it.
 - **midway sign-in:** `user` routes (§3e) send the browser here; the master answers with a short-lived signed assertion for the route.
 
 ### Key policy
-- **Attestation (optional):** `master serve -attestation-roots FILE` (PEM of vendor attestation roots) asks new keys for direct attestation and refuses any whose "packed" attestation doesn't chain to one; `-allowed-aaguids UUID,...` further limits new keys to those models. Without it, any key that verifies the user registers, synced passkeys included. Keys registered earlier keep working.
-- **Role rules on key kinds** apply only with `-attestation-roots`: a key is a *hardware key* if its attestation chains to a root, its AAGUID is in `-allowed-aaguids` and it is not backup-eligible (not a synced passkey); superadmins and admins then register and sign in with hardware keys only, users with either. Without attestation roots every key counts.
+- **Hardware keys.** A key is a *hardware key* if, when it registered, its "packed" attestation chained to one of the operator's attestation roots, its attestation certificate named its model (the FIDO AAGUID extension, equal to the AAGUID the key reported), that model was on the operator's list, and it was not backup-eligible (not a synced passkey). Every other key is a *passkey*: synced passkeys, keys built into a phone or computer, keys that send no attestation, models not on the list. The kind is decided once, at registration, and stored with the key (`kind`; empty if the master had no roots then, which counts as a passkey).
+- **The rule:** superadmins and admins register and sign in with hardware keys only; users with any key. It holds for the account's role as it is now, at every point a key is used: registration through a link, adding a key on the account page, sign-in, a session (one made with a key that would no longer sign its user in is over), and the assertion that approves an act (adding or removing a key, an enrollment, an SSH touch; a touch window or an unredeemed approval made with a key that no longer signs its owner in is void). A user who is made an admin is held to it from that commit.
+- **`hardware_keys`** (a setting in the store, like the deployment variables) says whether the rule refuses anything: `enforce`, or `warn` (worked out and reported, nothing refused). `master init` sets it (`-hardware-keys`, default `enforce`); `master config set hardware_keys enforce|warn` changes it, at once and without a restart. Setting `enforce` when no superadmin has a hardware key while one can sign in today is refused without `-force`. A store from before the setting gets it recorded at the next start of `master serve`, as the rule stood: `enforce` if the server has attestation roots (which used to switch the rule on) and that locks out no superadmin who signs in today, otherwise `warn`. An upgrade therefore never starts refusing keys by itself.
+- **What the server is given:** `master serve -attestation-roots FILE` (PEM, the vendors' attestation root certificates), `-allowed-aaguids UUID,...` and `-allowed-aaguids-file FILE` (the models; one per line, `#` comments; both add up). `master install` and `deploy/next/install-master.sh` start the server with `/etc/master/attestation-roots.pem` and `/etc/master/allowed-aaguids`, and `master install` creates both without a certificate or a model if they don't exist; the repository ships neither. A named file must exist; one that holds nothing configures nothing. With roots, every registration asks the browser for `attestation: "direct"`, whatever the role (a user's hardware key is then recorded as one); without, `"none"`. Under `enforce`, an account that needs a hardware key also gets `authenticatorSelection.authenticatorAttachment: "cross-platform"`. A registration excludes every key its user ever registered, except that for a superadmin or admin, on a server with roots and models, keys that are not hardware keys are left out of the list: a security key from before attestation was checked registers again to be recorded as what it is. A key that sends no or untrusted attestation still registers, as a passkey (earlier versions refused it for every role once roots were given, so ordinary users lost their passkeys).
+- **Refusals:** `403` with "this account signs in with hardware security keys of an approved model only, and this key is not one ..." at registration, sign-in (after the signature verified) and approvals; `403` with "... this server has no approved models yet; ask its operator" when such an account begins a registration and the server has no roots or no models.
+- **Reporting:** `master serve` logs at every start, at error level, when the rule is not enforced (naming the superadmins and admins it would refuse), when it is enforced but the server has no roots or models, and when no superadmin can sign in; `master status` shows the same, `master user list` counts hardware keys, and the account page tells a superadmin or admin without one. While not enforced, each registration and sign-in of such an account with another key is logged as a warning.
 - `sign_count` regression is treated as a possible clone: the credential is flagged and can't sign in until cleared. An assertion that is past the counter stored when its challenge was issued, but not past one recorded since (two tabs), is refused without flagging.
-- **Recovery:** a person who lost every key gets `master user reset-keys`. `master recover ADMIN` prints a registration link for an admin or superadmin (break-glass, run on the host). Planned, not built: a recovery kit of the root key split 2-of-3 under the first superadmin's keys.
+- **Recovery:** a person who lost every key gets `master user reset-keys`. `master recover ADMIN` prints a registration link for an admin or superadmin (break-glass, run on the host); under `enforce` the link registers a hardware key only. Planned, not built: a recovery kit of the root key split 2-of-3 under the first superadmin's keys.
 
 ---
 
@@ -422,7 +427,7 @@ Everything runs from the operator's terminal: the `aws` CLI, CloudFormation and 
 - **Host stack** (`host.yaml`), one per role (master, relay, midway): one instance (Amazon Linux 2023 arm64, a fixed image id), IMDSv2 required, an encrypted root volume, a separate encrypted **data volume kept when the stack or instance goes** (mounted at `/var/lib/<role>`), the SSM agent for shells, an alarm that recovers the instance when its system check fails, and a security group with 443 (and 80 for the master and midway, UDP for the relay) open. No port 22.
 - **Instance role:** reads `artifacts/`; the master's also reads and writes `backups/` and reads the KEK secret.
 - **Elastic IPs** are allocated outside every stack, never referenced by a template and never released. A new instance takes an address over with `aws ec2 associate-address --allow-reassociation`; the old instance loses it in the same call.
-- `install-master.sh` (run through SSM) verifies the binary's hash, runs `master install`, writes the KEK from Secrets Manager to `/etc/master/kek` (mode 0400, owner `master`), installs a backup upload hook, starts `master serve -withhold-from-old-clients`, and on a fresh host runs `master init` and creates the usual tranches.
+- `install-master.sh` (run through SSM) verifies the binary's hash, runs `master install`, writes the KEK from Secrets Manager to `/etc/master/kek` (mode 0400, owner `master`), installs a backup upload hook, installs the attestation roots and approved models from the operator's settings if they give any (`ATTESTATION_ROOTS`, `ALLOWED_AAGUIDS`), starts `master serve -attestation-roots /etc/master/attestation-roots.pem -allowed-aaguids-file /etc/master/allowed-aaguids -withhold-from-old-clients`, and on a fresh host runs `master init -hardware-keys HARDWARE_KEYS` (default `enforce`) and creates the usual tranches. An upgrade passes no `hardware_keys`: the network keeps its setting.
 - The master host is **not** a mesh node: its shell is an SSM session.
 
 ### Keys (`master/ca`)
@@ -549,16 +554,22 @@ An exit node carries other nodes' internet traffic and NATs it out.
 ### `master`
 ```
 master init -admin NAME -mesh-cidr C [-control-host H] [-rp-id R] [-mesh-domain D] [-gate-domain G] [-link-ttl 24h] [-chown USER]
+            [-hardware-keys enforce|warn]
 master serve [-listen :443] [-http-listen :80] [-tls-cert F -tls-key F] [-acme-directory URL] [-acme-email E]
-             [-attestation-roots FILE [-allowed-aaguids UUID,...]] [-node-api-mesh-only] [-withhold-from-old-clients]
+             [-attestation-roots FILE [-allowed-aaguids UUID,...] [-allowed-aaguids-file FILE]]
+             [-node-api-mesh-only] [-withhold-from-old-clients]
              [-max-conns N] [-max-conns-per-client N] [-max-anon-conns N] [-max-anon-conns-per-client N] [-dev ADDR]
 master restore <file> [-newer-than REF [-allow-older]]
-master install                       # (root) binary, service user, master.service, daily backup timer
+master install                       # (root) binary, service user, master.service, daily backup timer,
+                                     # /etc/master/attestation-roots.pem and allowed-aaguids if absent
+master key-policy [-attestation-roots FILE] [-allowed-aaguids UUID,...] [-allowed-aaguids-file FILE]
+                                     # reads the files as master serve would and counts what they hold
 master version
 
-master status                        # health, store, sunset countdown, CA expiry, routes due, node keys expiring
+master status                        # health, store, sunset countdown, hardware-key rule, CA expiry, routes due, node keys expiring
 master config show
 master config set relay_domain|gate_domain <domain>
+master config set hardware_keys enforce|warn [-force]
 master user add NAME [-role superadmin|admin|user|service] [-display NAME] [-ttl 1h]
 master user list|suspend|resume|register-link|reset-keys
 master user tranches NAME [+tranche|-tranche ...]
@@ -683,7 +694,7 @@ The phases of the redesign plan (docs/plan.md) and where the code stands:
 |---|---|---|
 | 0. Skeleton | layout, `scripts/check.sh` rules | — |
 | 1. Crypto module | `sx1`, SLH-DSA, suite-tagged values | a second suite and the migration procedure; root signatures in use |
-| 2. master core | store, PKI, four roles, WebAuthn with optional attestation, touches bound to enrollment, SSH and key changes, audit | role changes and their quorum, touch-bound policy and role changes, admin passkey setting |
+| 2. master core | store, PKI, four roles, WebAuthn with hardware keys for superadmins and admins, touches bound to enrollment, SSH and key changes, audit | role changes and their quorum, touch-bound policy and role changes, admin passkey setting |
 | 3. Nodes | enrollment, control channel, policy, WireGuard + `keyx` PSK every 30 s, suite-signed maps, mesh DNS | — |
 | 4. relay | relays as in docs/relay.md (device-code enrollment, Ed25519 tickets) | token enrollment, opaque session ids, multi-network relays |
 | 5. Releases | dual-signed manifests (KMS), hosting on the master, update with rollback | push and touch approval on the master, release-bot |

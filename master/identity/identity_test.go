@@ -16,7 +16,7 @@ func acct(id string, r Role) Account { return Account{ID: id, Name: id, Role: r,
 
 func TestClassify(t *testing.T) {
 	yk := [16]byte{1}
-	hw := &webauthn.Registration{AAGUID: yk, AttestationTrusted: true}
+	hw := &webauthn.Registration{AAGUID: yk, AttestationTrusted: true, AttestationNamesModel: true}
 	if Classify(hw, [][16]byte{yk}) != HardwareKey {
 		t.Error("attested, allowlisted, not backup-eligible: hardware")
 	}
@@ -29,6 +29,11 @@ func TestClassify(t *testing.T) {
 	untrusted.AttestationTrusted = false
 	if Classify(&untrusted, [][16]byte{yk}) != Passkey {
 		t.Error("unattested key classified as hardware")
+	}
+	unnamed := *hw
+	unnamed.AttestationNamesModel = false
+	if Classify(&unnamed, [][16]byte{yk}) != Passkey {
+		t.Error("a key whose attestation certificate names no model classified as hardware")
 	}
 	if Classify(hw, nil) != Passkey {
 		t.Error("AAGUID not on the allowlist classified as hardware")

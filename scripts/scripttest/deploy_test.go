@@ -388,3 +388,93 @@ func TestNoRealAwsIds(t *testing.T) {
 		}
 	}
 }
+
+// The hardware-key rule for superadmins and admins needs the server to be
+// given its attestation settings, and once no install path did. Both do
+// now, with the same two files;
+// a new network enforces the rule unless the operator's settings say
+// otherwise, and an upgrade passes no setting at all (the network keeps
+// its own).
+func TestInstallPathsTurnTheHardwareKeyRuleOn(t *testing.T) {
+	const files = " -attestation-roots /etc/master/attestation-roots.pem -allowed-aaguids-file /etc/master/allowed-aaguids"
+	sh := readFile(t, "../../deploy/next/install-master.sh")
+	var exec []string
+	for _, l := range strings.Split(sh, "\n") {
+		if strings.HasPrefix(l, "ExecStart=/") {
+			exec = append(exec, l)
+		}
+	}
+	if len(exec) != 1 || !strings.Contains(exec[0], "master serve ") || !strings.Contains(exec[0], files) {
+		t.Errorf("install-master.sh: the server's command line %q does not name the two files", exec)
+	}
+	goSrc := readFile(t, "../../master/cmd/master/install.go") + readFile(t, "../../master/cmd/master/attestation.go")
+	for _, want := range []string{
+		`attestationRootsFile = "/etc/master/attestation-roots.pem"`,
+		`allowedAAGUIDsFile   = "/etc/master/allowed-aaguids"`,
+		`" -attestation-roots " + attestationRootsFile + " -allowed-aaguids-file " + allowedAAGUIDsFile`,
+		"ExecStart=` + serveCommand + `",
+	} {
+		if !strings.Contains(goSrc, want) {
+			t.Errorf("master install: no %s", want)
+		}
+	}
+	for _, want := range []string{
+		"HARDWARE_KEYS=${9:-enforce}",
+		`-hardware-keys "$HARDWARE_KEYS"`,
+		"install -m 0640 -o root -g master attestation-roots.pem /etc/master/attestation-roots.pem",
+		"install -m 0640 -o root -g master allowed-aaguids /etc/master/allowed-aaguids",
+	} {
+		if !strings.Contains(sh, want) {
+			t.Errorf("install-master.sh: no %s", want)
+		}
+	}
+	// The files the server will be given are read by the new binary before
+	// any is put in place and before the restart: master serve does not
+	// start on one it can't read, and an upgrade must not end there.
+	checkAt := strings.Index(sh, `./master key-policy -attestation-roots "$roots_file" -allowed-aaguids-file "$models_file" || {`)
+	if checkAt < 0 {
+		t.Fatal("install-master.sh does not check the attestation files with master key-policy")
+	}
+	for _, later := range []string{
+		"install -m 0640 -o root -g master attestation-roots.pem /etc/master/attestation-roots.pem",
+		"install -m 0640 -o root -g master allowed-aaguids /etc/master/allowed-aaguids",
+		"/etc/systemd/system/master.service.d/next.conf",
+		"systemctl restart master",
+		"systemctl enable --now master",
+	} {
+		if at := strings.Index(sh, later); at < checkAt {
+			t.Errorf("install-master.sh: %q comes before the check of the attestation files", later)
+		}
+	}
+	if !strings.Contains(sh[checkAt:checkAt+400], "exit 1") {
+		t.Error("install-master.sh goes on after a failed check of the attestation files")
+	}
+	// The setting is given only to master init, which runs only on a host
+	// without a store.
+	if n := strings.Count(sh, "$HARDWARE_KEYS"); n != 3 { // the check of its value (twice on one line), and init
+		t.Errorf("install-master.sh uses $HARDWARE_KEYS %d times: an upgrade must not change the network's setting", n)
+	}
+	initAt, upgradeAt := strings.Index(sh, `-hardware-keys "$HARDWARE_KEYS"`), strings.Index(sh, "\nelse\n\tsystemctl restart master")
+	if initAt < 0 || upgradeAt < 0 || initAt > upgradeAt || !strings.Contains(sh[:initAt], "if [ $upgrade = no ]; then") {
+		t.Error("install-master.sh: -hardware-keys is not inside the new-network branch")
+	}
+	deploy := readFile(t, "../../scripts/deploy-next.sh")
+	for _, want := range []string{
+		"HARDWARE_KEYS=${HARDWARE_KEYS:-enforce}",
+		`'$ADMIN' '$HARDWARE_KEYS' '$ALLOWED_AAGUIDS' '$roots'"`,
+	} {
+		if !strings.Contains(deploy, want) {
+			t.Errorf("deploy-next.sh: no %s", want)
+		}
+	}
+	// What goes into the remote command line is checked first.
+	if !strings.Contains(deploy, "case $ALLOWED_AAGUIDS in *[!0-9a-fA-F,-]*) die") || !strings.Contains(deploy, "case $HARDWARE_KEYS in enforce | warn) ;; *) die") {
+		t.Error("deploy-next.sh passes HARDWARE_KEYS or ALLOWED_AAGUIDS to the host unchecked")
+	}
+	// The example settings can't be used as they are: the operator names
+	// their own vendors and models.
+	example := readFile(t, "../../deploy/next/deploy-next.env.example")
+	if !regexp.MustCompile(`(?m)^ALLOWED_AAGUIDS=x`).MatchString(example) || strings.Contains(example, "BEGIN CERTIFICATE") {
+		t.Error("deploy-next.env.example: a usable model or a certificate in the example")
+	}
+}

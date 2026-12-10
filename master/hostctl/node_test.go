@@ -38,7 +38,7 @@ func TestNodeReauthorize(t *testing.T) {
 	}
 
 	// Far from expiry: nothing said.
-	if out := mustRun(t, c, "status"); strings.Contains(out, "keys") {
+	if out := mustRun(t, c, "status"); strings.Contains(out, "): keys ") {
 		t.Fatalf("status mentions keys with every expiry months away:\n%s", out)
 	}
 	if out := mustRun(t, c, "node list"); strings.Contains(out, "left") || strings.Contains(out, "EXPIRED") {

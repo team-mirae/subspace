@@ -18,10 +18,11 @@ inbound gate for publishing mesh services, and exit nodes.
   (passkeys or hardware keys); devices enroll with a short code that the owner approves on
   `https://CONTROL_HOST/device`. Host commands (`master user ...`, `master node ...`,
   `master route ...`, `master help` for the list) run on the master host. Every user has
-  one of four roles: **superadmin** (signs in with hardware keys; manages admins and network
-  settings), **admin** (runs the network), **user** (enrolls and uses their own
-  devices) and **service** (a service account: owns servers, never signs in). A superadmin's
-  own devices in a level-0 tranche reach any node with `subspace ssh` and no key touch.
+  one of four roles: **superadmin** (manages admins and network settings), **admin** (runs
+  the network), both signing in only with attested hardware keys of models the operator
+  approves, **user** (enrolls and uses their own devices, with any key) and **service** (a
+  service account: owns servers, never signs in). A superadmin's own devices in a level-0
+  tranche reach any node with `subspace ssh` and no key touch.
 - **Nodes** talk to each other directly over WireGuard. The WireGuard preshared key comes
   from `core/keyx`, an exchange between each pair of nodes that rotates every 30 seconds.
   The master signs network maps with its suite key; nodes check them against the key they

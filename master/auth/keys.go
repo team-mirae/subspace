@@ -188,10 +188,18 @@ func (s *Service) RemoveKey(sess model.Session, id string, ap Approval) (signedO
 		if err != nil {
 			return err
 		}
-		if s.usable(&c) {
+		// "Usable" is for this user as they are now: under the enforced
+		// hardware-key rule a superadmin's passkey signs nobody in, so it
+		// is no reason to let their last hardware key go, and it can
+		// always be removed itself.
+		u, ok := store.Get(tx, db.Users, sess.UserID)
+		if !ok {
+			return ErrNoSession
+		}
+		if s.usableBy(tx, u, &c) {
 			others := false
 			for _, o := range s.Keys(tx, sess.UserID) {
-				if o.ID != c.ID && s.usable(&o) {
+				if o.ID != c.ID && s.usableBy(tx, u, &o) {
 					others = true
 					break
 				}

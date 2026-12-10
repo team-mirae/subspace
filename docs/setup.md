@@ -38,9 +38,11 @@ superadmin.
 
 A user's role is set by `master user add -role`; there is no command yet that changes it.
 
-With `-attestation-roots` set on `master serve` ([operations](operations.md#people)),
-superadmins and admins must register attested hardware keys of an allowed model; users may use
-any key. Without it, every key counts for every role.
+**Superadmins and admins sign in with hardware keys only**: FIDO2 security keys whose vendor
+vouches for them (attestation), of a model you approved, that can't be backed up or synced.
+Users may use any key, passkeys included. A new network enforces this from the start
+(`hardware_keys = enforce`), so the master has to be told which vendors and models you accept
+before the first superadmin registers: see [Hardware keys](#hardware-keys) below.
 
 ## Step 0. Decide the deployment variables
 
@@ -86,13 +88,53 @@ tranches (not level 0) can be route targets.
   for midway. No stack references them and nothing in the scripts releases them.
 - **A DNS zone** where you can create A records: `CONTROL_HOST` → the master's address,
   `<RELAY_NAME>.<RELAY_DOMAIN>` → the relay's, and later `*.<GATE_DOMAIN>` → midway's.
-- **Two FIDO2 security keys** (or one key plus a passkey) per person who signs in. Two is the
-  minimum.
+- **Two FIDO2 security keys** per superadmin and admin, of a model whose vendor publishes an
+  attestation root certificate and the model's AAGUID (see [Hardware keys](#hardware-keys)).
+  Users need two keys as well; theirs may be passkeys. Two is the minimum.
+- **The attestation root certificates** of those vendors in one PEM file, and **the AAGUIDs**
+  of the models you accept. They are the vendors' to publish and yours to choose: nothing
+  ships with the repository. Put the file's path and the list in the settings file
+  (`ATTESTATION_ROOTS`, `ALLOWED_AAGUIDS`).
 - **A build machine** with Go (the version in `go.mod`) and Python 3; Docker for
   `scripts/test.sh full`.
 - **The settings file**: copy `deploy/next/deploy-next.env.example` to
   `local/deploy-next.env` (gitignored) and fill in the variables from step 0, the VPC, subnet,
   a fixed Amazon Linux 2023 arm64 image id and the Elastic IP allocation ids.
+
+### Hardware keys
+
+The master counts a key as a hardware key when three things hold at registration: its
+attestation chains to a certificate in your roots file, its model (AAGUID, as its attestation
+certificate names it) is on your list, and it is not backup-eligible. Prepare both before step 4:
+
+```
+local/attestation-roots.pem          # PEM; one block per vendor root
+-----BEGIN CERTIFICATE-----
+(the vendor's FIDO attestation root, from the vendor's site or the FIDO Metadata Service)
+-----END CERTIFICATE-----
+```
+
+```sh
+# local/deploy-next.env
+ATTESTATION_ROOTS=local/attestation-roots.pem
+ALLOWED_AAGUIDS=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx,xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+HARDWARE_KEYS=enforce
+```
+
+Check each root's fingerprint against the vendor's own publication
+(`openssl x509 -in root.pem -noout -fingerprint -sha256`), and take each AAGUID from the
+vendor's model list: the two files decide what can sign in a superadmin.
+
+`install-master` copies them to `/etc/master/attestation-roots.pem` and
+`/etc/master/allowed-aaguids` on the master host, the two files `master.service` gives the
+server. Without AWS, `master install` creates both empty and you fill them in
+([Without AWS](#without-aws)).
+
+If you have no such keys yet and want the network up anyway, set `HARDWARE_KEYS=warn` (or
+`master init -hardware-keys warn`): every key then signs in every role, the master says so at
+error level at every start and in `master status`, and you turn the rule on later
+([operations](operations.md#hardware-keys)). That is a decision to run without the rule, not
+a default.
 
 ### Client releases and release keys
 
@@ -143,7 +185,8 @@ scripts/deploy-next.sh install-master
 On a host with an empty store this installs the binary (`master install`: the `master`
 service user, `master.service`, a daily backup timer), puts the KEK from Secrets Manager into
 `/etc/master/kek`, writes `/etc/master/.env` and the backup upload hook, runs `master init`
-with your variables, creates the tranches above, lets `ADMIN` enroll into `core`, `cloud` and
+with your variables (and `-hardware-keys` from `HARDWARE_KEYS`), installs your attestation
+roots and model list, creates the tranches above, lets `ADMIN` enroll into `core`, `cloud` and
 `edge`, and starts the server. It also sets `relay_domain`. It prints a **one-time
 registration link** for `ADMIN` (valid 24 h). Treat it like a password: whoever opens it first
 owns the superadmin account.
@@ -156,8 +199,21 @@ scripts/deploy-next.sh run master 'journalctl -u master -n 20'   # wait for the 
 curl -sf https://CONTROL_HOST/healthz                             # 200 over verified TLS
 ```
 
-**Register your keys**: open the link, register a security key, then on the account page
-**Add another key**. Two keys before you go on. A new link if the first one expired:
+Check that the rule is on and the server can recognise your keys:
+
+```sh
+scripts/deploy-next.sh run master 'master status'
+#   hardware keys for superadmins and admins: enforced (attestation roots: yes, approved models: 2)
+```
+
+"NO KEY CAN REGISTER AS A HARDWARE KEY" there means the roots file or the model list is
+empty: the registration link then answers "this server has no approved models yet". Fix the
+settings and run `install-master` again.
+
+**Register your keys**: open the link, register a hardware key, then on the account page
+**Add another key**. Two keys before you go on. The browser asks to share the key's make and
+model with the site: allow it, or the key registers as nothing the master can vouch for and is
+refused. A new link if the first one expired:
 `scripts/deploy-next.sh run master 'master user register-link ADMIN -ttl 24h'`.
 
 **A first policy.** `init` installs one rule: every user's nodes may reach each other on all
@@ -181,9 +237,11 @@ Any Linux host with a public IP, ports 443 and 80 open and `CONTROL_HOST` pointi
 
 ```sh
 sudo ./master install                            # binary, master user, units, backup timer
+sudo install -m 0640 -o root -g master attestation-roots.pem /etc/master/attestation-roots.pem
+sudoedit /etc/master/allowed-aaguids             # one AAGUID per line
 sudo master init -chown master -data /var/lib/master -env /etc/master/.env \
   -control-host CONTROL_HOST -mesh-domain MESH_DOMAIN -gate-domain GATE_DOMAIN \
-  -mesh-cidr MESH_CIDR -admin ADMIN
+  -mesh-cidr MESH_CIDR -admin ADMIN              # -hardware-keys enforce is the default
 sudo master config set relay_domain RELAY_DOMAIN
 sudo master tranche add core -level 0            # and the others from step 0
 sudo master user tranches ADMIN +core +cloud +edge
@@ -194,6 +252,9 @@ sudo systemctl enable --now master master-backup.timer
 backups are useless without it. The backup timer runs `/etc/master/backup-upload <file>` after
 each backup if that file exists and is executable; write one that copies the file off the host.
 `MASTER_KEK_FILE` and `MASTER_CLASSICAL_AUTH_SUNSET` are the only variables `.env` takes.
+`master install` creates `/etc/master/attestation-roots.pem` and `/etc/master/allowed-aaguids`
+(comments only) unless they exist, and `master.service` passes both to the server; restart
+`master` after changing either.
 The server refuses to start on a KEK that isn't mode 0400 and owned by the `master` user, or a
 `.env` that others can write.
 

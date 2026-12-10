@@ -42,7 +42,9 @@ an address. Only `takeover` moves one, with `associate-address`; nothing here re
   `EIP_MIDWAY` for `takeover midway`. Optional, with their defaults: `RELAY_CAP` (`10GB` a
   day), `MIDWAY_NAME` (`midway`), `MIDWAY_OWNER` (`svc-midway`), `BASE_STACK`,
   `MASTER_STACK`, `RELAY_STACK`, `MIDWAY_STACK` (`subspace-base`, `-master`, `-relay`,
-  `-midway`), `VERSION` (`git describe --tags --always --dirty`).
+  `-midway`), `VERSION` (`git describe --tags --always --dirty`). For the hardware-key rule
+  ([below](#hardware-keys)): `ATTESTATION_ROOTS`, `ALLOWED_AAGUIDS`, `HARDWARE_KEYS`
+  (`enforce`).
 - Go 1.27 and Python 3 on this machine.
 
 ## First deployment
@@ -63,7 +65,8 @@ scripts/deploy-next.sh install-master        # new network: prints the superadmi
 On a host whose store is empty, `install-master` initializes a new network (`master init`
 with the settings above, the KEK from Secrets Manager, daily encrypted backups to the
 bucket), creates the tranches below, gives the superadmin `core`, `cloud` and `edge`, starts
-the master and sets `relay_domain`.
+the master and sets `relay_domain`. The new network enforces hardware keys for superadmins
+and admins: set `ATTESTATION_ROOTS` and `ALLOWED_AAGUIDS` first ([Hardware keys](#hardware-keys)).
 
 | Tranche | Level | Flags | For |
 |---|---|---|---|
@@ -81,8 +84,9 @@ scripts/deploy-next.sh run master 'journalctl -u master -n 20'   # watch ACME ge
 ```
 
 Open the registration link `install-master` printed and register your hardware key, then a
-second one (account page). The link lasts 24 hours; a new one:
-`scripts/deploy-next.sh run master 'master user register-link ADMIN'`.
+second one (account page). When the browser asks whether the site may see the key's make and
+model, allow it: that is the attestation the master checks. The link lasts 24 hours; a new
+one: `scripts/deploy-next.sh run master 'master user register-link ADMIN'`.
 
 Then the relay (it enrolls with the master, so after the takeover above):
 
@@ -111,6 +115,50 @@ scripts/deploy-next.sh takeover midway
 and `midway` and starts enrolling node `MIDWAY_NAME`. `midway-approved` runs
 `master node transfer MIDWAY_NAME MIDWAY_OWNER`, starts `midway serve` and shows
 `midway routes`. Midway gets a certificate for each route once the names point at it.
+
+## Hardware keys
+
+Superadmins and admins sign in only with security keys whose vendor vouches for them, of a
+model you approved, that can't be synced; users may use any key
+([operations](operations.md#hardware-keys) has the rule in full). Which vendors and models
+is your choice, and nothing ships with the repository. Three settings in
+`local/deploy-next.env`:
+
+| Setting | Value | Becomes |
+|---|---|---|
+| `ATTESTATION_ROOTS` | path of a PEM file on this machine: the attestation root certificate of each vendor you accept | `/etc/master/attestation-roots.pem` on the master host |
+| `ALLOWED_AAGUIDS` | the models you accept, as UUIDs, comma-separated, no spaces | `/etc/master/allowed-aaguids` |
+| `HARDWARE_KEYS` | `enforce` (default) or `warn` | `master init -hardware-keys`, on a new network only |
+
+```sh
+ATTESTATION_ROOTS=local/attestation-roots.pem
+ALLOWED_AAGUIDS=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx,xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+HARDWARE_KEYS=enforce
+```
+
+`install-master` uploads the roots file next to the release (`artifacts/<version>/`), and
+the host installs both files (owner `root`, group `master`, mode 0640) on every run, new
+network or upgrade, before the master starts. With either of the first two unset it leaves
+that file on the host alone and says so; `master install` has put one there with comments
+only, and until both hold something no key counts as a hardware key. To change them later,
+edit the settings and run `install-master` again (it restarts the master).
+
+`scripts/deploy-next.sh run master 'master status'` shows where the rule stands:
+
+```
+hardware keys for superadmins and admins: enforced (attestation roots: yes, approved models: 2)
+```
+
+`HARDWARE_KEYS=warn` starts a new network without the rule: any key signs in any role, and
+the master says "NOT ENFORCED" at every start and in `master status`. Turn it on later with
+`master config set hardware_keys enforce`.
+
+**An existing network** keeps its setting through `install-master`; `HARDWARE_KEYS` is not
+read. One from before the setting is recorded as `warn` at the first start of the new
+version, so nobody is locked out by the upgrade, and the master says "NOT ENFORCED" until
+you follow [operations](operations.md#hardware-keys), "Turning it on for a running network":
+set the two settings, `install-master`, have every superadmin and admin add their hardware
+keys again, then `master config set hardware_keys enforce`.
 
 ## Devices
 
@@ -174,6 +222,7 @@ scripts/deploy-next.sh run master 'master node list'
 
 Upgrades: `build`, `push`, then `install-master`, `install-relay` and `install-midway`
 again. Each keeps the previous binaries as `*.prev`, and the master takes a backup first.
+`install-master` never changes whether hardware keys are enforced ([above](#hardware-keys)).
 The components don't yet promise to work with an older version of each other
 ([plan](plan.md), phase 9), so upgrade all three in one go. Rebooting one instance needs
 nothing from the others.

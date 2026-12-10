@@ -42,7 +42,8 @@ func init() {
 		run:   cmdRelayRotateTicketKey,
 	}
 	commands["config show"] = command{usage: "   deployment variables", run: cmdConfigShow}
-	commands["config set"] = command{usage: "relay_domain|gate_domain <domain>   (the only variables that can change after init; restart master after gate_domain)", run: cmdConfigSet}
+	commands["config set"] = command{usage: "relay_domain|gate_domain <domain> | hardware_keys enforce|warn [-force]   (the only variables that can change after init; restart master after gate_domain)",
+		flags: func(fs *flag.FlagSet) { fs.Bool("force", false, "") }, run: cmdConfigSet}
 }
 
 // endpointList collects repeated --endpoint flags.
@@ -316,18 +317,25 @@ func cmdConfigShow(e *env, _ *flag.FlagSet, _ []string) error {
 		if rd == "" {
 			rd = "(not set)"
 		}
-		e.printf("control_host     %s\nwebauthn_rp_id   %s\nmesh_domain      %s\nmesh_cidr        %v\ngate_domain      %s\nrelay_domain     %s\n",
-			d.ControlHost, d.RPID, d.MeshDomain, d.MeshCIDR, d.GateDomain, rd)
+		hk := c.HardwareKeys
+		if hk == "" {
+			hk = "(not recorded: this store predates the setting; master serve records it at its next start. Not enforced until then)"
+		}
+		e.printf("control_host     %s\nwebauthn_rp_id   %s\nmesh_domain      %s\nmesh_cidr        %v\ngate_domain      %s\nrelay_domain     %s\nhardware_keys    %s\n",
+			d.ControlHost, d.RPID, d.MeshDomain, d.MeshCIDR, d.GateDomain, rd, hk)
 		return nil
 	})
 }
 
-func cmdConfigSet(e *env, _ *flag.FlagSet, a []string) error {
-	if err := need(a, 2, "config set relay_domain|gate_domain <domain>"); err != nil {
+func cmdConfigSet(e *env, fs *flag.FlagSet, a []string) error {
+	if err := need(a, 2, "config set relay_domain|gate_domain <domain> | hardware_keys enforce|warn"); err != nil {
 		return err
 	}
+	if a[0] == "hardware_keys" {
+		return setHardwareKeys(e, a[1], fs.Lookup("force").Value.(flag.Getter).Get().(bool))
+	}
 	if a[0] != "relay_domain" && a[0] != "gate_domain" {
-		return fmt.Errorf("%q can't be changed after init; only relay_domain and gate_domain can", a[0])
+		return fmt.Errorf("%q can't be changed after init; only relay_domain, gate_domain and hardware_keys can", a[0])
 	}
 	val := strings.ToLower(strings.TrimSuffix(a[1], "."))
 	return e.update("config.set", func(tx *store.Tx) error {

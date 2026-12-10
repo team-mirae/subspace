@@ -336,6 +336,11 @@ type pageData struct {
 	PostReturn  string
 	PostHost    string
 	PostConfirm bool // the post waits for a click (midwayAuthorize)
+
+	// NeedHardwareKey: a superadmin or admin none of whose keys is a
+	// hardware key (they are signed in, so the rule is not enforced yet),
+	// on a server that would recognise one.
+	NeedHardwareKey bool
 }
 
 // signIn is one sign-in on the account page: when, and with which key.
@@ -423,6 +428,9 @@ func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
 		if !s.Auth.HasPQ(v, u.ID) {
 			d.WarnPQ = auth.WarnLevel(d.Sunset.DaysLeft)
 		}
+		// Only where adding one now would count (the server can tell a
+		// hardware key): otherwise there is nothing for them to do yet.
+		d.NeedHardwareKey = s.Auth.CanAttest() && s.Auth.LacksHardwareKey(v, u)
 		return nil
 	})
 	sort.Slice(d.Devices, func(i, j int) bool { return d.Devices[i].Name < d.Devices[j].Name })
@@ -485,7 +493,8 @@ func (s *Server) api(fn func(w http.ResponseWriter, r *http.Request, body []byte
 				code = http.StatusNotFound
 			case errors.Is(err, auth.ErrLastKey), errors.Is(err, auth.ErrKeysChanged), errors.Is(err, auth.ErrTooManyKeys):
 				code = http.StatusConflict
-			case errors.Is(err, auth.ErrSignInFailed), errors.Is(err, auth.ErrFlagged), errors.Is(err, auth.ErrClassicalSunset):
+			case errors.Is(err, auth.ErrSignInFailed), errors.Is(err, auth.ErrFlagged), errors.Is(err, auth.ErrClassicalSunset),
+				errors.Is(err, auth.ErrHardwareKeyNeeded), errors.Is(err, auth.ErrNoHardwareModels):
 				code = http.StatusForbidden
 			case errors.Is(err, auth.ErrBusy), errors.Is(err, auth.ErrTooMany), errors.Is(err, auth.ErrKeysToday):
 				code = http.StatusTooManyRequests
@@ -507,7 +516,7 @@ func userMessage(err error) string {
 	}
 	for _, e := range []error{auth.ErrLinkInvalid, auth.ErrSignInFailed, auth.ErrClassicalSunset, auth.ErrFlagged, auth.ErrNotFresh, auth.ErrNoSession, auth.ErrBadRequest,
 		auth.ErrNoKey, auth.ErrBadNickname, auth.ErrLastKey, auth.ErrKeysChanged, auth.ErrTooManyKeys, auth.ErrKeysToday, auth.ErrBusy, auth.ErrTooMany, auth.ErrBoundMismatch,
-		auth.ErrApprovalNeeded} {
+		auth.ErrApprovalNeeded, auth.ErrHardwareKeyNeeded, auth.ErrNoHardwareModels} {
 		if errors.Is(err, e) {
 			return e.Error()
 		}
@@ -948,7 +957,7 @@ func (s *Server) sshApprove(_ http.ResponseWriter, r *http.Request, body []byte)
 // a key assertion made for an act (auth.Approve): shown as it is.
 func isApprovalError(err error) bool {
 	for _, e := range []error{auth.ErrSignInFailed, auth.ErrFlagged, auth.ErrClassicalSunset, auth.ErrBoundMismatch, auth.ErrApprovalNeeded,
-		auth.ErrBusy, auth.ErrTooMany, auth.ErrBadRequest, auth.ErrNoSession} {
+		auth.ErrBusy, auth.ErrTooMany, auth.ErrBadRequest, auth.ErrNoSession, auth.ErrHardwareKeyNeeded} {
 		if errors.Is(err, e) {
 			return true
 		}

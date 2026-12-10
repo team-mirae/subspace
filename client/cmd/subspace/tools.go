@@ -4,6 +4,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -24,6 +26,7 @@ import (
 	"github.com/team-mirae/subspace/client/netlink"
 	"github.com/team-mirae/subspace/client/oshook"
 	"github.com/team-mirae/subspace/core"
+	"github.com/team-mirae/subspace/core/api"
 )
 
 // subspace cert issue <name> [--out DIR]
@@ -155,6 +158,40 @@ func replaceWith(target string, src io.Reader, mode os.FileMode) error {
 	return nil
 }
 
+// trustInstall puts the mesh root (PEM) in the system trust store and
+// records it, and returns what the root may vouch for. The trust store
+// makes every program on the host believe the root, so before anything is
+// installed the root's own name constraints must hold it to the mesh this
+// node (fqdn) is enrolled in (api.CheckMeshRoot): what the daemon pinned
+// is whatever the coordinator sent at enrollment, and nothing before this
+// point has looked at how far it reaches.
+func trustInstall(certPEM []byte, fqdn string) (string, error) {
+	if fqdn == "" {
+		return "", errors.New("this node has no mesh name yet: enroll first (subspace up)")
+	}
+	blk, _ := pem.Decode(certPEM)
+	if blk == nil || blk.Type != "CERTIFICATE" {
+		return "", errors.New("the daemon returned no root certificate")
+	}
+	root, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil {
+		return "", fmt.Errorf("the pinned root: %w", err)
+	}
+	scope, err := api.CheckMeshRoot(root, fqdn)
+	if err != nil {
+		return "", fmt.Errorf("not installing the root %q: %w. A mesh root is limited to its mesh domain and addresses by critical name constraints; this one is not, so trusting it system-wide would let it vouch for names outside the mesh. Nothing was changed", root.Subject.CommonName, err)
+	}
+	if err := installTrust(certPEM); err != nil {
+		return "", err
+	}
+	// Kept beside the state, which logout wipes: logout, uninstall
+	// and trust uninstall find the root through it afterwards.
+	if err := recordTrust(certPEM); err != nil {
+		fmt.Fprintln(os.Stderr, "warning: could not record the installed root (logout won't remove it by itself):", clean(err.Error()))
+	}
+	return scope.String(), nil
+}
+
 // subspace trust install|uninstall
 func cmdTrust(args []string) error {
 	if len(args) < 1 || (args[0] != "install" && args[0] != "uninstall") {
@@ -174,15 +211,19 @@ func cmdTrust(args []string) error {
 		if resp.Error != "" {
 			return errors.New(resp.Error)
 		}
-		if err := installTrust(resp.CertPEM); err != nil {
+		// The node's own name says which mesh the root has to be for.
+		st, err := daemon.Call(*socket, daemon.Request{Cmd: "status"})
+		if err != nil {
 			return err
 		}
-		// Kept beside the state, which logout wipes: logout, uninstall
-		// and trust uninstall find the root through it afterwards.
-		if err := recordTrust(resp.CertPEM); err != nil {
-			fmt.Fprintln(os.Stderr, "warning: could not record the installed root (logout won't remove it by itself):", clean(err.Error()))
+		if st.Error != "" {
+			return errors.New(st.Error)
 		}
-		fmt.Printf("Trusted %q system-wide for TLS. It is name-constrained: it can only vouch for mesh names.\n", clean(resp.Name))
+		scope, err := trustInstall(resp.CertPEM, st.Status.FQDN)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Trusted %q system-wide for TLS. Its name constraints let it vouch only for %s.\n", clean(resp.Name), clean(scope))
 		fmt.Println("Apps with their own trust stores (Firefox, Node.js, Java) are not changed; see `subspace doctor`.")
 		return nil
 	}

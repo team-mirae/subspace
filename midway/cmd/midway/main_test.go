@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -156,15 +157,19 @@ func TestDaemonSource(t *testing.T) {
 // default is found before the new one closes its route.
 func TestRoutesSaysWhatIsNotServed(t *testing.T) {
 	route := func(host, rate, jail string) api.GateRoute {
-		return api.GateRoute{Host: host, UpstreamScheme: "http", TargetFQDN: "web.cloud.subspace.test", TargetPort: 8080,
+		return api.GateRoute{Host: host, UpstreamScheme: "http", TargetFQDN: "web.cloud.subspace.test",
+			TargetIP: netip.MustParseAddr("10.9.0.7"), TargetPort: 8080,
 			Access: "public", Paths: []string{"/"}, Rate: rate, Jail: jail}
 	}
+	local := route("local.midway.test", "", "")
+	local.TargetIP = netip.MustParseAddr("127.0.0.1")
 	cfg := &api.GateConfig{Version: 12, GateDomain: "midway.test", LeaseExpires: time.Now().Add(10 * time.Minute), Routes: []api.GateRoute{
 		route("app.midway.test", "", ""),
 		route("api.midway.test", "5/m", "3/1h"),
 		route("slow.midway.test", "5/min", ""),
 		route("strict.midway.test", "", "5/1d"),
 		route("evil.example\n", "", ""),
+		local,
 	}}
 	var out bytes.Buffer
 	if err := printRoutes(&out, cfg); err != nil {
@@ -176,10 +181,11 @@ func TestRoutesSaysWhatIsNotServed(t *testing.T) {
 			notServed = append(notServed, l)
 		}
 	}
-	if len(notServed) != 3 {
-		t.Fatalf("%d routes reported as not served, want 3:\n%s", len(notServed), &out)
+	if len(notServed) != 4 {
+		t.Fatalf("%d routes reported as not served, want 4:\n%s", len(notServed), &out)
 	}
-	for i, want := range []string{`"slow.midway.test": bad rate "5/min"`, `"strict.midway.test": bad jail "5/1d"`, `"evil.example\n": host "evil.example\n" is not a name`} {
+	for i, want := range []string{`"slow.midway.test": bad rate "5/min"`, `"strict.midway.test": bad jail "5/1d"`, `"evil.example\n": host "evil.example\n" is not a name`,
+		`"local.midway.test": target address 127.0.0.1 is not a mesh address`} {
 		if !strings.Contains(notServed[i], want) {
 			t.Errorf("line %d is %q, want it to say %s", i, notServed[i], want)
 		}

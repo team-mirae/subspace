@@ -228,7 +228,16 @@ func serve(args []string) error {
 		// The names with a certificate follow the route table: a route's is
 		// requested when the route arrives and no longer renewed once it is
 		// gone. The gate domain itself has one for the landing page.
-		follow := func() { certs.ensure(append(g.Hosts(), g.Domain())) }
+		// A name that has left the table for good also loses its stored
+		// certificate and key (certManager.prune); only a configuration
+		// the gate holds says which names those are.
+		follow := func() {
+			names := append(g.Hosts(), g.Domain())
+			certs.ensure(names)
+			if g.Domain() != "" {
+				certs.prune(names, time.Now())
+			}
+		}
 		g.OnConfig(follow)
 		follow()
 	}
@@ -315,7 +324,8 @@ func newCertManager(ctx context.Context, dir, storage string, log *slog.Logger) 
 
 // ensure makes names the names with a certificate: a manager is started for
 // each new one and stopped for each that is gone (its stored certificate
-// stays, and is used again should the route come back).
+// stays for goneGrace, see prune, and is used again should the route come
+// back before then).
 func (c *certManager) ensure(names []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -339,6 +349,77 @@ func (c *certManager) ensure(names []string) {
 			defer close(m.done)
 			m.Run(ctx)
 		}()
+	}
+}
+
+// goneGrace is how long a name must have been out of the route table
+// before its stored certificate and key are removed: long enough that a
+// route taken away and put back (an edit, a mistake) costs no new
+// certificate.
+const goneGrace = 24 * time.Hour
+
+// goneSuffix ends the name of the file that marks a stored certificate as
+// belonging to no route; the file's time is when that was first seen.
+const goneSuffix = ".gone"
+
+// prune removes from storage the certificate and private key of every name
+// that is not among names and has not been for goneGrace. names is the
+// route table of a configuration the gate holds, never the empty table of
+// a gate that has none yet. A certificate stays valid for up to 90 days
+// after its route ended, or after the gate domain changed and every name
+// with it, and nothing on this host should be able to answer for a name
+// midway no longer serves. The ACME account key is not a certificate and
+// stays.
+func (c *certManager) prune(names []string, now time.Time) {
+	dir := string(c.storage)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return // nothing stored yet
+	}
+	current := map[string]bool{}
+	for _, n := range names {
+		if n != "" {
+			current[acme.CertKey(n)] = true
+		}
+	}
+	stored := map[string]bool{}
+	for _, e := range entries {
+		if e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".pem") {
+			stored[e.Name()] = true
+		}
+	}
+	for _, e := range entries {
+		key, isMark := strings.CutSuffix(e.Name(), goneSuffix)
+		if !isMark || !e.Type().IsRegular() {
+			continue
+		}
+		mark := filepath.Join(dir, e.Name())
+		info, err := e.Info()
+		switch {
+		case current[key] || !stored[key]:
+			os.Remove(mark) // the route is back, or there is nothing left to remove
+		case err == nil && now.Sub(info.ModTime()) >= goneGrace:
+			if err := os.Remove(filepath.Join(dir, key)); err != nil {
+				c.log.Warn("acme: removing the certificate of a name with no route", "file", key, "err", err)
+				continue
+			}
+			os.Remove(mark)
+			c.log.Info("acme: removed the stored certificate and key of a name with no route", "file", key)
+		}
+		delete(stored, key) // marked already
+	}
+	for key := range stored {
+		if current[key] {
+			continue
+		}
+		mark := filepath.Join(dir, key+goneSuffix)
+		err := os.WriteFile(mark, nil, 0o600)
+		if err == nil {
+			err = os.Chtimes(mark, now, now)
+		}
+		if err != nil {
+			c.log.Warn("acme: marking the certificate of a name with no route", "file", key, "err", err)
+		}
 	}
 }
 

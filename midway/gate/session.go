@@ -28,6 +28,13 @@ const (
 	callbackPath  = "/_midway/callback"
 )
 
+// ownCookiePrefixes are the cookie namespaces no client and no upstream
+// may use through the gate: midway's own, and the one the gate used under
+// its earlier name. Nothing is set or read under the earlier one; it is
+// only kept out of what an upstream sees and sets, so an application that
+// still looks for the earlier gate's cookies finds none.
+var ownCookiePrefixes = []string{cookiePrefix, "__Host-zp_"}
+
 type session struct {
 	Sub  string    `json:"sub"`
 	Name string    `json:"name"`

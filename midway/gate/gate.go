@@ -43,6 +43,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"path"
 	"slices"
@@ -272,6 +273,8 @@ func (g *Gate) install(cfg *api.GateConfig) {
 			rt.broken = err.Error()
 		} else if rt.jail, err = parseJail(r.Jail); err != nil {
 			rt.broken = err.Error()
+		} else if err = targetAddr(r.TargetIP); err != nil {
+			rt.broken = err.Error()
 		}
 		if rt.broken != "" {
 			report(r, rt.broken)
@@ -304,9 +307,23 @@ func (g *Gate) install(cfg *api.GateConfig) {
 	g.watchLease(cfg)
 }
 
+// targetAddr is the rule for the address a route is proxied to (a variable
+// for tests, whose upstreams listen on loopback). A route's target is a
+// node, and a mesh's addresses are private unicast ones (RFC 1918 or
+// unique local, validate.MeshCIDR). So an address that is this host
+// itself, link-local, public or no address at all is not a node, whatever
+// the configuration says, and the gate opens no connection to it.
+var targetAddr = func(ip netip.Addr) error {
+	if ip = ip.Unmap(); !ip.IsValid() || !ip.IsPrivate() {
+		return fmt.Errorf("target address %v is not a mesh address", ip)
+	}
+	return nil
+}
+
 // Unserved reports why a gate whose gate domain is gateDomain does not
 // serve route r, or "" if it does: its name is not directly under the gate
-// domain, or its rate or jail can't be read (the same checks, in the same
+// domain, its rate or jail can't be read, or its target is not a mesh
+// address (the same checks, in the same
 // order, as install). `midway routes` prints it, so that a rule which
 // closes a route is seen, and put right on the coordinator, before a gate
 // is started on it.
@@ -318,6 +335,9 @@ func Unserved(r api.GateRoute, gateDomain string) string {
 		return err.Error()
 	}
 	if _, err := parseJail(r.Jail); err != nil {
+		return err.Error()
+	}
+	if err := targetAddr(r.TargetIP); err != nil {
 		return err.Error()
 	}
 	return ""

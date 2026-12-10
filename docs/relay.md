@@ -101,8 +101,8 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
   `RELAY_DAILY_CAP` (default `1GB`; e.g. `10GB`; `0` = refuse all relaying; 1 GB = 10^9 B),
   `RELAY_NODE_SHARE` (part of the cap the nodes of one owner may use together per day,
   default `25%`, or a fraction such as `0.25`), `RELAY_DAY_UTC_OFFSET` (default `+09:00`),
-  `RELAY_REQUIRE_BIND_CHECK`, `RELAY_REFUSE_ANY_RELAY_TICKETS` (both `false` by default; see
-  below). A value that doesn't parse, or is out of range, NaN or infinite, stops the relay at
+  `RELAY_REQUIRE_BIND_CHECK`, `RELAY_REFUSE_ANY_RELAY_TICKETS` (both `true` unless set to
+  `false`; see below). A value that doesn't parse, or is out of range, NaN or infinite, stops the relay at
   startup. Besides `identity.json` it keeps `usage.json` (the cap counter), `config.json` (the
   last configuration from the master, so it serves on it while the master can't be reached)
   and `status.json` (written every 5 s, read by `relay status`).
@@ -236,7 +236,7 @@ Everything here is optional and negotiated: a v0.5.8 relay still serves v0.5.7 n
 - In such a session Bind and Keepalive do nothing, and the node sends no Echo: one BindCheck and one BindAck per 20 s beat replace Bind, Echo and EchoReply.
 - A node that gets "not confirmed" sends the next BindCheck at once, at most 3 extra per beat. BindAcks are paced at 2 a second, burst 10, per node.
 - Without the capability an EchoReply still counts, but only from the relay's own address.
-- A node that doesn't list the capability is served as in v0.5.7, which leaves the unchecked binding open for it. `RELAY_REQUIRE_BIND_CHECK=true` (off by default; on with `deploy/next/install-relay.sh`) gives such sessions no UDP binding and serves them on the stream; turn it on once no v0.5.7 node is left.
+- A node that doesn't list the capability is served as in v0.5.7, which leaves the unchecked binding open for it. `RELAY_REQUIRE_BIND_CHECK` (on unless set to `false`) gives such sessions no UDP binding and serves them on the stream. Set it to `false` only on a network that still has v0.5.7 nodes and needs them served over UDP; the relay logs a warning at start while it is off.
 
 ### Punch probes without the static key (finding #58)
 - **Punch2**, type 0x32, node → node: `magic | type | tag(8) | time(8) | txid(12) | zero(4) | MAC(16)`, 52 bytes.
@@ -291,7 +291,7 @@ As in v0.5.8, everything here works with older relays, nodes and masters: new fi
 ### Ticket bundles
 - A relay remembers, per WireGuard key, when the newest bundle it registered was issued (until that bundle expires) and refuses an older one. Clients register a newer bundle as soon as it allows something else, and never go back.
 - Peer sets are mutual, so a pair is relayed only if the newer of the two registered bundles lists it: when the destination registered a bundle issued after the sender's and it doesn't list the sender, the frame is answered `Status(Denied)`. A pair removed from the policy stops at a relay as soon as either side registers its new bundle, not when the other side's old one expires.
-- `RELAY_REFUSE_ANY_RELAY_TICKETS=true` refuses bundles that name no relay (the legacy `tickets` bundle). Clients since v0.5.8 register the per-relay bundle; turn this on once no older client is left (`deploy/next/install-relay.sh` turns it on: a new network has none). The master still signs the legacy bundle into every map; it is to be dropped, and the setting made the default, later.
+- `RELAY_REFUSE_ANY_RELAY_TICKETS` (on unless set to `false`) refuses bundles that name no relay (the legacy `tickets` bundle) with `tickets name no relay; update the client`. Clients since v0.5.8 register the per-relay bundle, and the master puts one in the map for every relay it lists, so no current client registers the legacy one. Set it to `false` only on a network that still has older clients. The master still signs the legacy bundle into every map; it is to be dropped later.
 - Bundle lifetime stays the map lease (24 h): clients get new maps only at half-lease when nothing changes, so shorter bundles would need maps renewed as often.
 
 ### Ticket key rotation

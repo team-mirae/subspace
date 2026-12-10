@@ -116,33 +116,43 @@ func TestServeSmoke(t *testing.T) {
 	// A node registers once the ticket key has arrived.
 	var wgKey [32]byte
 	rand.Read(wgKey[:])
-	payload, _ := json.Marshal(api.Tickets{SrcNode: "node1", SrcKey: wgKey[:], Expires: now.Add(time.Hour)})
-	reg, _ := json.Marshal(api.RelayRegister{Tickets: api.SignedTickets{Payload: payload, Sig: ed25519.Sign(tpriv, payload)}})
+	bundle := func(relay string) []byte {
+		payload, _ := json.Marshal(api.Tickets{SrcNode: "node1", SrcKey: wgKey[:], Relay: relay, Expires: now.Add(time.Hour)})
+		reg, _ := json.Marshal(api.RelayRegister{Tickets: api.SignedTickets{Payload: payload, Sig: ed25519.Sign(tpriv, payload)},
+			Caps: []string{api.RelayCapBindCheck}})
+		return reg
+	}
 	pool := x509.NewCertPool()
 	pool.AddCert(root)
-	var resp api.RelayRegistered
-	for {
+	register := func(reg []byte) (resp api.RelayRegistered) {
 		c, err := tls.Dial("tcp", st.TLS, &tls.Config{RootCAs: pool, ServerName: "relay1.relay.mesh",
 			Certificates: []tls.Certificate{{Certificate: [][]byte{nodeCert.Raw, inter.Raw}, PrivateKey: nodeKey}}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer c.Close()
+		t.Cleanup(func() { c.Close() })
 		msg, _ := relayproto.AppendStream(nil, reg)
 		c.Write(msg)
 		var l [2]byte
 		io.ReadFull(c, l[:])
 		b := make([]byte, binary.BigEndian.Uint16(l[:]))
 		io.ReadFull(c, b)
-		resp = api.RelayRegistered{}
 		json.Unmarshal(b, &resp)
-		if resp.Error == "" || time.Now().After(deadline) {
+		return resp
+	}
+	var resp api.RelayRegistered
+	for {
+		if resp = register(bundle("relay1")); resp.Error == "" || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	if resp.Error != "" || len(resp.Session) != 16 {
 		t.Fatalf("registration: %+v", resp)
+	}
+	// With nothing set, a relay refuses the bundle that names no relay.
+	if resp = register(bundle("")); !strings.Contains(resp.Error, "name no relay") || len(resp.Session) != 0 {
+		t.Fatalf("registration with a bundle for any relay, no settings: %+v", resp)
 	}
 
 	cancel()
@@ -180,6 +190,33 @@ func TestServeSmoke(t *testing.T) {
 	out, _ := io.ReadAll(r)
 	if err != nil || !strings.Contains(string(out), "relay_egress_cap_bytes 1000000") || !strings.Contains(string(out), "node1") {
 		t.Fatalf("status: %v\n%s", err, out)
+	}
+}
+
+// A relay with nothing in its environment confirms UDP bindings and takes
+// only bundles made for it; serving older clients on their terms has to be
+// asked for, and a value that isn't a boolean stops the relay.
+func TestCompatSettingsDefaultOn(t *testing.T) {
+	const bind, any = "RELAY_REQUIRE_BIND_CHECK", "RELAY_REFUSE_ANY_RELAY_TICKETS"
+	for _, c := range []struct {
+		bind, any         string
+		wantBind, wantAny bool
+		wantErr           bool
+	}{
+		{"", "", true, true, false},
+		{"true", "1", true, true, false},
+		{"false", "", false, true, false},
+		{"", "false", true, false, false},
+		{"0", "f", false, false, false},
+		{"no", "", false, false, true},
+		{"", "off", false, false, true},
+	} {
+		t.Setenv(bind, c.bind)
+		t.Setenv(any, c.any)
+		gotBind, gotAny, err := compatSettings()
+		if (err != nil) != c.wantErr || gotBind != c.wantBind || gotAny != c.wantAny {
+			t.Errorf("%s=%q %s=%q: %v, %v, %v", bind, c.bind, any, c.any, gotBind, gotAny, err)
+		}
 	}
 }
 

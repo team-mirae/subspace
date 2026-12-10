@@ -1383,6 +1383,11 @@ func (d *Daemon) Logout() Status {
 	d.removeBackstopsLocked()
 	d.stopLocked()
 	os.Remove(d.flowFile())
+	// What the managed sshd trusted came from the coordinator of this
+	// enrollment and ends with it, its host key included.
+	if err := sshd.Forget(d.sshDir()); err != nil {
+		d.log.Warn("removing the managed sshd's files", "err", err)
+	}
 	// A request still waiting for approval carries the keys discarded here.
 	d.cancelEnrollLocked()
 	// Whatever enrollment comes next may be with another coordinator.

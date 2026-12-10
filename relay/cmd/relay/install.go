@@ -87,10 +87,14 @@ RELAY_DAILY_CAP=1GB
 RELAY_DAY_UTC_OFFSET=+09:00
 RELAY_UDP=:41900
 RELAY_TLS=:443
-# Once no node older than v0.5.8 is left: deliver over UDP only to
-# addresses a node has confirmed it receives at (older nodes can't, and
-# would be served over their TLS connection only).
-#RELAY_REQUIRE_BIND_CHECK=true
+# On unless set to false; false is only for a network that still has
+# nodes older than v0.5.8 (docs/relay.md):
+# deliver over UDP only to addresses a node has confirmed it receives at
+# (older nodes can't, and are served over their TLS connection only),
+#RELAY_REQUIRE_BIND_CHECK=false
+# and refuse the ticket bundle that names no relay, which only such
+# nodes register with.
+#RELAY_REFUSE_ANY_RELAY_TICKETS=false
 `
 
 func install(args []string) error {

@@ -80,7 +80,7 @@ func TestManagerFQDN(t *testing.T) {
 	fakeSSHD(t)
 	fqdn := "n.core.mesh.test"
 	fetches := 0
-	m := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	m := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Enrollment: "e1",
 		HostCert: func(_ context.Context, pub string) (*api.SSHHostResponse, error) {
 			fetches++
 			r := hostCert(t, pub, time.Now().Add(30*24*time.Hour))
@@ -106,17 +106,25 @@ func TestManagerFQDN(t *testing.T) {
 	}
 	m.Stop()
 	// A restarted daemon keeps the binding of its cached certificate.
-	m2 := &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert}
+	m2 := &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert, Enrollment: m.Enrollment}
 	m2.loadCachedCert()
 	if m2.bindFQDN != "renamed.core.mesh.test" || m2.certFQDN != m2.bindFQDN {
 		t.Fatalf("cached binding %q/%q", m2.bindFQDN, m2.certFQDN)
 	}
-	// A bad name from the coordinator counts as a failed fetch (the cached
-	// certificate serves), and never reaches sshd_config.
+	// A bad name from the coordinator counts as a failed fetch and never
+	// reaches sshd_config. At a renewal the cached certificate serves on,
+	// under the name it has.
 	fqdn = "x\nAuthorizedKeysFile /tmp/keys"
+	m2.certUntil = time.Now().Add(time.Hour) // due
+	m2.Reconcile(ctx, want)
+	if in := m2.Info(); in.State != "running" || strings.Contains(cfg(), "/tmp/keys") || !strings.Contains(cfg(), " %u@renamed.core.mesh.test\n") {
+		t.Fatalf("bad FQDN at a renewal: %+v\n%s", in, cfg())
+	}
+	// With the node under another name by now, there is nothing to serve
+	// on: the certificate at hand binds logins to the old name.
 	m2.Reconcile(ctx, Want{On: true, Addr: loopback, Tranche: "core", FQDN: "other.core.mesh.test"})
-	if strings.Contains(cfg(), "/tmp/keys") || !strings.Contains(cfg(), " %u@renamed.core.mesh.test\n") {
-		t.Fatalf("bad FQDN: %+v\n%s", m2.Info(), cfg())
+	if in := m2.Info(); in.State != "error" || in.Port != 0 || !strings.Contains(in.Error, "bad host name") || fileExists(filepath.Join(m.Dir, "user_ca.pub")) {
+		t.Fatalf("bad FQDN after a rename: %+v", in)
 	}
 	m2.Stop()
 	m3 := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: m.Log, HostCert: m.HostCert}

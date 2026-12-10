@@ -208,10 +208,17 @@ affected node is downgraded by hand.
 ### Compatibility switches
 
 A new network has no clients older than v0.5.8, so `install-master` starts the master with
-`-withhold-from-old-clients` and `install-relay` sets `RELAY_REQUIRE_BIND_CHECK=true` and
-`RELAY_REFUSE_ANY_RELAY_TICKETS=true`. `master status` names nodes that still report an older
-client. Set the same on a master or relay installed another way, and in a relay container
-(`-e`).
+`-withhold-from-old-clients`; set the same on a master installed another way. `master status`
+names nodes that still report an older client.
+
+A relay needs no setting for this: `RELAY_REQUIRE_BIND_CHECK` and
+`RELAY_REFUSE_ANY_RELAY_TICKETS` are on unless set to `false`, however the relay was installed
+(`install-relay`, `relay install`, the container). Relays built before this default changed
+had them off unless set. When updating such a relay, first check that `master status` names no
+node older than v0.5.8: after the update such a node can no longer register at the relay, and
+one that doesn't confirm its UDP address is served over TLS only. If one is left, update it
+first, or start the relay with the setting at `false` (it logs a warning while it is) and
+remove that later. The line `relay serving` in the relay's log shows both values.
 
 `-node-api-mesh-only` on `master serve` refuses node and relay API requests that don't use the
 mesh TLS name; it is off by default.

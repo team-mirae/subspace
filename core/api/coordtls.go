@@ -10,7 +10,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"strings"
+
+	"github.com/team-mirae/subspace/core/validate"
 )
 
 // The coordinator's mesh TLS identity (docs/spec.md §5).
@@ -41,6 +45,121 @@ func MeshDomainOfRoot(root *x509.Certificate) (string, error) {
 		return "", errors.New("api: pinned root is not a subspace root CA (no single permitted mesh domain)")
 	}
 	return root.PermittedDNSDomains[0], nil
+}
+
+// MeshRootScope is what a mesh root CA may vouch for, read from its name
+// constraints.
+type MeshRootScope struct {
+	// Domain is the one DNS domain the root permits: names under it, and
+	// no other.
+	Domain string
+	// IPs are the address ranges the root permits. Empty: the root
+	// excludes every IP address.
+	IPs []netip.Prefix
+}
+
+func (s MeshRootScope) String() string {
+	if len(s.IPs) == 0 {
+		return "names under " + s.Domain + " and no IP address"
+	}
+	ips := make([]string, len(s.IPs))
+	for i, p := range s.IPs {
+		ips[i] = p.String()
+	}
+	return "names under " + s.Domain + " and addresses in " + strings.Join(ips, ", ")
+}
+
+// privateBlocks are the address blocks a mesh's ranges lie in
+// (validate.MeshCIDR): RFC 1918 and unique local addresses.
+var privateBlocks = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"), netip.MustParsePrefix("fc00::/7"),
+}
+
+// CheckMeshRoot returns what root may vouch for, and an error unless that
+// is the mesh of the node named fqdn and nothing beyond it. It is the
+// check to make before a root is trusted for anything but the coordinator
+// connection (the system trust store): the pinned root comes from the
+// coordinator a node enrolled with, and a root is only as narrow as its
+// own name constraints say. The rules, which every root a master creates
+// meets (master/ca.NewRoot):
+//
+//   - a CA whose name constraints are critical, so no verifier may ignore
+//     them, and with no critical extension this code doesn't know;
+//   - exactly one permitted DNS domain, a valid mesh domain, and fqdn is
+//     <node>.<tranche>.<that domain>: the root covers the mesh this node
+//     is in and no parent of it;
+//   - no permitted e-mail or URI names, which no mesh root has;
+//   - IP addresses limited too, since DNS constraints say nothing about
+//     them: either every address excluded, or permitted ranges that all
+//     lie in private address space, as mesh ranges do.
+func CheckMeshRoot(root *x509.Certificate, fqdn string) (MeshRootScope, error) {
+	var scope MeshRootScope
+	if !root.IsCA || !root.BasicConstraintsValid {
+		return scope, errors.New("it is not a CA certificate")
+	}
+	if len(root.UnhandledCriticalExtensions) > 0 {
+		return scope, errors.New("it has a critical extension this version does not know")
+	}
+	if len(root.PermittedDNSDomains) != 1 {
+		return scope, fmt.Errorf("it permits %d DNS domains, not exactly one", len(root.PermittedDNSDomains))
+	}
+	if !root.PermittedDNSDomainsCritical {
+		return scope, errors.New("its name constraints are not critical, so software may ignore them")
+	}
+	domain := strings.ToLower(root.PermittedDNSDomains[0])
+	if err := validate.Domain(domain); err != nil {
+		return scope, fmt.Errorf("its permitted domain is not a mesh domain: %w", err)
+	}
+	host, ok := strings.CutSuffix(strings.ToLower(strings.TrimSuffix(fqdn, ".")), "."+domain)
+	if node, tranche, two := strings.Cut(host, "."); !ok || !two || node == "" || tranche == "" || strings.Contains(tranche, ".") {
+		return scope, fmt.Errorf("it permits names under %q, which is not the mesh domain of this node (%q)", domain, fqdn)
+	}
+	if len(root.PermittedEmailAddresses) > 0 || len(root.PermittedURIDomains) > 0 {
+		return scope, errors.New("it permits e-mail or URI names, which a mesh root never does")
+	}
+	scope.Domain = domain
+	if len(root.PermittedIPRanges) == 0 {
+		var v4, v6 bool
+		for _, n := range root.ExcludedIPRanges {
+			if p, ok := ipNetPrefix(n); ok && p.Bits() == 0 {
+				v4, v6 = v4 || p.Addr().Is4(), v6 || p.Addr().Is6()
+			}
+		}
+		if !v4 || !v6 {
+			return scope, errors.New("it does not limit the IP addresses it may vouch for")
+		}
+		return scope, nil
+	}
+	for _, n := range root.PermittedIPRanges {
+		p, ok := ipNetPrefix(n)
+		if !ok {
+			return scope, fmt.Errorf("its permitted address range %v is malformed", n)
+		}
+		private := false
+		for _, b := range privateBlocks {
+			private = private || b.Bits() <= p.Bits() && b.Contains(p.Addr())
+		}
+		if !private {
+			return scope, fmt.Errorf("it permits addresses in %v, which is not private address space", p)
+		}
+		scope.IPs = append(scope.IPs, p)
+	}
+	return scope, nil
+}
+
+// ipNetPrefix is n as a prefix; false when its mask is not a prefix length
+// or its address has no valid form.
+func ipNetPrefix(n *net.IPNet) (netip.Prefix, bool) {
+	if n == nil {
+		return netip.Prefix{}, false
+	}
+	ones, bits := n.Mask.Size()
+	a, ok := netip.AddrFromSlice(n.IP)
+	if !ok || bits != a.BitLen() {
+		return netip.Prefix{}, false
+	}
+	return netip.PrefixFrom(a, ones).Masked(), true
 }
 
 // PinnedCoordinatorTLS returns a client TLS config that authenticates the

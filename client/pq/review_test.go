@@ -138,7 +138,7 @@ func TestCopiesFromElsewhereLeaveThePeersAddressesTheirPlace(t *testing.T) {
 	c.lo.SetPeers([]Peer{c.peerHi})
 	waitFor(t, func() bool { return c.qLo.n() >= initFrags })
 	resp := c.toHi(c.qLo.drain())
-	if len(resp) == 0 || frameType(resp[0]) != keyx.TypeResp {
+	if len(resp) == 0 || frameType(resp[0]) != respType() {
 		t.Fatal("no response")
 	}
 	elsewhere := []string{"[fd73:7562:7370::2]:2", "198.51.100.9:1", "198.51.100.9:2", "198.51.100.9:3", "198.51.100.9:4"}
@@ -469,7 +469,7 @@ func TestOwnExchangeWaitsForTheOneBeingAnswered(t *testing.T) {
 			t.Fatal("an Init of its own went out while the node was answering the peer's")
 		}
 	}
-	if len(resp) != respFrags || frameType(resp[0]) != keyx.TypeResp {
+	if len(resp) != respFrags || frameType(resp[0]) != respType() {
 		t.Fatalf("%d frames in answer to an Init, want the response", len(resp))
 	}
 	ack := c.toHi(c.toLo(resp))

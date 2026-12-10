@@ -197,8 +197,10 @@ func (s *session) syncRequest(needKEM bool) api.SyncRequest {
 	req := api.SyncRequest{KnownVersion: known, Endpoints: localEndpoints(s.dp.Port()), WGPort: s.dp.Port(), PQPort: s.dp.Port() + 1,
 		SSHPort: s.ssh.Port(), Observed: s.observed(), ClientVersion: core.Version, SSHHostLegacy: sshd.SystemDropInLegacy(), Datapath: s.dp.Kind(), OS: runtime.GOOS, Arch: runtime.GOARCH,
 		// This client keeps its peers' ML-KEM keys (s.kem), so a map may
-		// name by its hash a key it was sent before.
-		Caps: []string{api.SyncCapKEMHash}, NeedKEM: needKEM,
+		// name by its hash a key it was sent before. And its key exchange
+		// answers an Init2 (pq.Peer.RespTag), which the coordinator tells
+		// its peers.
+		Caps: []string{api.SyncCapKEMHash, api.SyncCapPQRespTag}, NeedKEM: needKEM,
 		// This session's token, part of the report: the coordinator passes
 		// it to the peers that may open connections here, which re-key at
 		// once when it is another one (this daemon started over).

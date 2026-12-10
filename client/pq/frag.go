@@ -16,7 +16,7 @@ const (
 	frameHeader = 9
 	// fragPayload is the fragment size every client accepts. Under sx1 an
 	// Init (keyx.InitSize+initAuthExtra, 3486 bytes) and a response
-	// (keyx.RespSize, 3445) take four such fragments.
+	// (keyx.RespSize, 3445; keyx.Resp2Size, 3477) take four such fragments.
 	fragPayload = 1100
 	// largeFragPayload makes them three fragments each (findings G9): one
 	// datagram less, each way, per rotation. Clients before v0.5.8 took
@@ -30,16 +30,23 @@ const (
 
 	reassemblyTTL = 10 * time.Second
 	// maxFragsPerSrc is how many messages one source may have in assembly.
-	// A source is an IPv4 address or an IPv6 /64, whatever the port: one
-	// host used to fill the whole table from changing ports (findings #98).
-	// Peers behind one NAT share it, hence 8 and not 4.
+	// A source is an address and port a peer is known at, and for anything
+	// else an IPv4 address or an IPv6 /64, whatever the port: one host used
+	// to fill the whole table from changing ports (findings #98). A peer's
+	// own address and port is not counted with the rest of its address:
+	// behind one NAT or one exit there are other senders, and what they
+	// have in assembly is not the peer's to lose room to.
 	maxFragsPerSrc = 8
-	// maxFrags is how many messages from sources a peer is known at are in
-	// assembly in total, maxUnknownFrags how many from any other source;
-	// when a pool is full, its oldest gives way. A source that is no peer's
-	// can push out only what other such sources started: however many
+	// maxFrags is how many messages from an address and port a peer is
+	// known at are in assembly in total, maxNearFrags how many from other
+	// ports of an address a peer is known at (a peer whose port is not
+	// known yet, behind a NAT that gave the exchange a port of its own, and
+	// whoever shares its address), maxUnknownFrags how many from any other
+	// source; when a pool is full, its oldest gives way. So a source can
+	// push out only what sources of its own kind started: however many
 	// addresses junk comes from, a peer's half-built message stays.
 	maxFrags        = 256
+	maxNearFrags    = 128
 	maxUnknownFrags = 128
 )
 
@@ -49,23 +56,36 @@ const (
 // lock, which every handler and the timer need, so a flood of them starved
 // the exchange until every peer failed closed (findings #98).
 type fragTable struct {
-	// known reports whether a source is one a peer is known at (nil: none
-	// is). It is called without t.mu held and must not block for long.
+	// known reports whether a source is an address and port a peer is known
+	// at, near whether a peer is known at its address, whatever the port
+	// (nil: none is). They are called without t.mu held and must not block
+	// for long.
 	known func(from netip.AddrPort, relayed bool) bool
+	near  func(from netip.AddrPort, relayed bool) bool
 
 	mu    sync.Mutex
 	byKey map[fragKey]*reassembly
-	bySrc map[netip.Addr]fragList // per source, oldest first
-	pools [2]fragList             // per pool (unknown, known), oldest first
+	bySrc map[fragSrc]fragList // per source, oldest first
+	pools [3]fragList          // per pool, oldest first
 }
 
 // Pools of the fragment table.
 const (
 	poolUnknown = 0
-	poolKnown   = 1
+	poolNear    = 1
+	poolKnown   = 2
 )
 
-var poolCap = [2]int{poolUnknown: maxUnknownFrags, poolKnown: maxFrags}
+var poolCap = [3]int{poolUnknown: maxUnknownFrags, poolNear: maxNearFrags, poolKnown: maxFrags}
+
+// fragSrc is what a message in assembly counts against: an address and port
+// a peer is known at (exact), or else the sender's address without the port
+// (sourceOf).
+type fragSrc struct {
+	addr  netip.Addr
+	port  uint16
+	exact bool
+}
 
 type fragKey struct {
 	from netip.AddrPort
@@ -76,8 +96,8 @@ type fragKey struct {
 // and its source's.
 type reassembly struct {
 	key     fragKey
-	src     netip.Addr // the source it counts against
-	pool    int        // and the pool
+	src     fragSrc // the source it counts against
+	pool    int     // and the pool
 	parts   [][]byte
 	got     int
 	expires time.Time
@@ -138,15 +158,22 @@ func (t *fragTable) assemble(f []byte, from netip.AddrPort, relayed bool, now ti
 	}
 	key := fragKey{from: from}
 	copy(key.id[:], f[3:7])
-	pool := poolUnknown
-	if t.known != nil && t.known(from, relayed) {
-		pool = poolKnown
+	// An address and port a peer is known at counts for itself: what comes
+	// from other ports of its address can't push its messages out, and to
+	// do that from the same port takes sending with a source that is not
+	// one's own.
+	pool, src := poolUnknown, fragSrc{addr: sourceOf(from, relayed)}
+	switch {
+	case t.known != nil && t.known(from, relayed):
+		pool, src = poolKnown, fragSrc{addr: from.Addr().Unmap(), port: from.Port(), exact: true}
+	case t.near != nil && t.near(from, relayed):
+		pool = poolNear
 	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.byKey == nil {
-		t.byKey, t.bySrc = map[fragKey]*reassembly{}, map[netip.Addr]fragList{}
+		t.byKey, t.bySrc = map[fragKey]*reassembly{}, map[fragSrc]fragList{}
 	}
 	// Entries are in order of arrival, which is the order they expire in.
 	for p := range t.pools {
@@ -162,7 +189,6 @@ func (t *fragTable) assemble(f []byte, from netip.AddrPort, relayed bool, now ti
 		// pool, so sources no peer is known at only push out each other.
 		// The evicted entry and its buffers are used again: a flood on a
 		// full table allocates nothing.
-		src := sourceOf(from, relayed)
 		var old *reassembly
 		if l := t.bySrc[src]; l.n >= maxFragsPerSrc {
 			old = l.head
@@ -258,11 +284,11 @@ func (t *fragTable) remove(r *reassembly) {
 }
 
 // size returns the number of messages in assembly, in total and for one
-// source (tests).
+// source that is counted by its address alone (tests).
 func (t *fragTable) size(src netip.Addr) (total, ofSrc int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return len(t.byKey), t.bySrc[src].n
+	return len(t.byKey), t.bySrc[fragSrc{addr: src}].n
 }
 
 func fragCount(size, payload int) int { return (size + payload - 1) / payload }
@@ -274,6 +300,8 @@ func countOK(t byte, count int) bool {
 	switch t {
 	case keyx.TypeResp:
 		size = keyx.RespSize
+	case keyx.TypeResp2:
+		size = keyx.Resp2Size
 	case keyx.TypeConf, keyx.TypeAck:
 		size = keyx.ConfSize
 	case TypeInitAuth:

@@ -131,6 +131,13 @@ func peerHas(p *api.Peer, aware bool, cap string) bool {
 	return peerSince(p.ClientVersion, "v0.5.8")
 }
 
+// peerLists reports whether the map lists cap for p. Unlike peerHas there is
+// no going by the peer's version: this is for a form a peer has only on its
+// own word (api.PeerCapPQRespTag), which the coordinator passes on or not.
+func peerLists(p *api.Peer, cap string) bool {
+	return slices.Contains(p.Caps, cap)
+}
+
 // pqEndpoints is where the PQ exchange may reach a peer: the addresses of
 // its WireGuard candidates at its PQ port, and then the path through a
 // relay (the peer's virtual address). The manager is told which addresses
@@ -409,8 +416,10 @@ func (s *session) applyLocked(m *api.NetMap) {
 				}
 			}
 			peers = append(peers, datapath.Peer{PublicKey: pk, PSK: s.pskFor(pk), AllowedIPs: allowed, Keepalive: keepalive})
-			// The larger PQ fragments only to a peer known to take them.
+			// The larger PQ fragments only to a peer known to take them, and
+			// the exchange with the response tag only with one that lists it.
 			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, LargeFragments: peerHas(p, aware, api.PeerCapPQLargeFragments),
+				RespTag:   peerLists(p, api.PeerCapPQRespTag),
 				Endpoints: pqEndpoints(eps, p.PQPort, s.paths.Virtual(key, relaynet.VirtualPQPort))})
 		}
 	}

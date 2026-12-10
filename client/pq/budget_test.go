@@ -62,17 +62,26 @@ func TestFragFloodFromManySourcesKeepsPeers(t *testing.T) {
 	}
 }
 
-// The manager counts as known the addresses its peers are listed at, by
-// address and by /64, and relayed sources.
+// The manager counts as known the addresses and ports its peers are listed
+// at and relayed sources, and as near a peer any other port of such an
+// address (an IPv6 /64).
 func TestSourceKnown(t *testing.T) {
 	i, _, _ := manager(t)
 	r, sr, _ := manager(t)
-	i.SetPeers([]Peer{{WG: sr.WG, SPK: sr.Public(), Endpoints: []netip.AddrPort{ep(r)}}})
-	listed := ep(r)
-	if !i.sourceKnown(listed, false) || !i.sourceKnown(netip.MustParseAddrPort("127.0.0.1:9"), false) {
+	v6 := netip.MustParseAddrPort("[2001:db8:5::1]:41821")
+	i.SetPeers([]Peer{{WG: sr.WG, SPK: sr.Public(), Endpoints: []netip.AddrPort{ep(r), v6}}})
+	listed, otherPort := ep(r), netip.MustParseAddrPort("127.0.0.1:9")
+	if !i.sourceKnown(listed, false) || !i.sourceKnown(v6, false) {
 		t.Fatal("the peer's listed address is not known")
 	}
-	if i.sourceKnown(netip.MustParseAddrPort("198.51.100.7:4444"), false) {
+	if i.sourceKnown(otherPort, false) || i.sourceKnown(netip.MustParseAddrPort("[2001:db8:5::1]:9"), false) {
+		t.Fatal("another port of the peer's address counts as the peer's")
+	}
+	if !i.sourceNear(listed) || !i.sourceNear(otherPort) || !i.sourceNear(netip.MustParseAddrPort("[2001:db8:5::2]:9")) {
+		t.Fatal("the peer's address is not near the peer")
+	}
+	stranger := netip.MustParseAddrPort("198.51.100.7:4444")
+	if i.sourceKnown(stranger, false) || i.sourceNear(stranger) {
 		t.Fatal("an unlisted address is known")
 	}
 	if !i.sourceKnown(netip.MustParseAddrPort("[fd73:7562:7370::5]:2"), true) {

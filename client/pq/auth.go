@@ -165,11 +165,14 @@ func (m *Manager) initKey(peer wireguard.PublicKey) []byte {
 
 // reindex rebuilds what openInit reads without the lock: every peer's MAC
 // key, and the peers expected at each source address (their endpoints from
-// the map, where each last answered directly, and its relay address).
-// m.mu is held. Both are made anew, never changed in place.
+// the map, where each last answered directly, and its relay address); and
+// what reassembly reads: the addresses and ports peers are known at (those,
+// and where a message of each came from since its last exchange). m.mu is
+// held. All are made anew, never changed in place.
 func (m *Manager) reindex() {
 	auth := make([]authKey, 0, len(m.peers))
 	known := map[netip.Addr][]authKey{}
+	exact := map[netip.AddrPort]struct{}{}
 	for wg, st := range m.peers {
 		if st.authKey == nil {
 			continue
@@ -180,6 +183,7 @@ func (m *Manager) reindex() {
 			if !a.IsValid() {
 				return
 			}
+			exact[netip.AddrPortFrom(a.Addr().Unmap(), a.Port())] = struct{}{}
 			// An endpoint is listed as it is and as a source would count:
 			// a relay's virtual address is matched whole, any other IPv6
 			// address by its /64.
@@ -194,19 +198,37 @@ func (m *Manager) reindex() {
 		}
 		note(st.lastDirect)
 		note(st.viaRelay)
+		if st.heard.IsValid() {
+			exact[st.heard] = struct{}{}
+		}
 	}
 	m.auth, m.known = auth, known
 	m.knownSrc.Store(&known)
+	m.exactSrc.Store(&exact)
 }
 
-// sourceKnown reports whether from is where a peer is known to be: an
-// address of the map's, where a peer last answered directly, or a relay's
-// virtual address for a peer (relayed). Fragment reassembly keeps room for
-// such sources (fragTable.known). It takes no lock.
+// sourceKnown reports whether from is an address and port a peer is known
+// at: one of the map's, where a peer last answered directly or was last
+// heard from, or a relay's virtual address for a peer (relayed). Fragment
+// reassembly counts each such source for itself and keeps room for them
+// (fragTable.known). It takes no lock.
 func (m *Manager) sourceKnown(from netip.AddrPort, relayed bool) bool {
 	if relayed {
 		return true
 	}
+	k := m.exactSrc.Load()
+	if k == nil {
+		return false
+	}
+	_, ok := (*k)[netip.AddrPortFrom(from.Addr().Unmap(), from.Port())]
+	return ok
+}
+
+// sourceNear reports whether a peer is known at from's address (an IPv6
+// /64), whatever the port: a peer behind a NAT that gave the exchange a
+// port of its own, before its first message is through, or someone else
+// behind that address (fragTable.near). It takes no lock.
+func (m *Manager) sourceNear(from netip.AddrPort) bool {
 	k := m.knownSrc.Load()
 	if k == nil {
 		return false

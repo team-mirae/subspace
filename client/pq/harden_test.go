@@ -213,9 +213,7 @@ func TestPendingWipedWhileChecked(t *testing.T) {
 	if pend == nil {
 		t.Fatal("no pending exchange")
 	}
-	forged := make([]byte, keyx.RespSize) // the right session id (it travels in clear), junk otherwise
-	forged[0] = keyx.TypeResp
-	copy(forged[1:], pend.SessionID[:])
+	forged := forgedResp(pend.SessionID) // the right session id (it travels in clear), junk otherwise
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)

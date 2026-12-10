@@ -3,6 +3,7 @@
 package pq
 
 import (
+	"bytes"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -13,14 +14,22 @@ import (
 )
 
 // Checking a response to one of our Inits costs two decapsulations, each
-// P-521 and ML-KEM-1024 under sx1 (about 1 ms in all), before its tag can
-// be compared, and the session id it is matched by travels in clear: the
-// peer itself, or anyone who saw the Init, can send any number of
-// responses that fail. So they are budgeted, per
-// peer and per source, and a response the budget has no room for is
-// dropped unchecked. The peer's own response normally comes first and
-// once per path; a pair whose responses are all being forged loses only
-// its own exchange.
+// P-521 and ML-KEM-1024 under sx1 (about 1 ms in all), before its confirm
+// tag can be compared, and the session id it is matched by travels in
+// clear: the peer itself, or anyone who saw the Init, can send any number
+// of responses that fail. So they are budgeted, per peer and per source,
+// and a response the budget has no room for is dropped unchecked.
+//
+// What the budget counts depends on the form of the exchange. A response
+// to an Init2 (a peer with Peer.RespTag) is first held against its tag
+// (keyx.PreCheck in handleResp and dispatch), which nobody but the peer
+// the Init was made for can make: the budget then bounds what that peer
+// itself can make this node work, and nobody else can use it up. A response
+// to an Init carries nothing that could be checked first, so there the
+// budget is all there is, and it counts whatever arrives under the session
+// id. An exchange whose response found no room is lost; the peer's own
+// exchange, the other way, does not depend on this budget and still
+// completes (see yield in pq.go).
 const (
 	// From an address the peer is known at (listed, last direct, relay):
 	// a burst, then two a second.
@@ -219,26 +228,36 @@ func (m *Manager) dispatch(msg []byte, from netip.AddrPort, large bool) {
 		if !queued {
 			m.unopen(o)
 		}
-	case keyx.TypeResp:
+	case keyx.TypeResp, keyx.TypeResp2:
 		sid, ok := keyx.SessionOf(msg)
 		if !ok {
 			return
 		}
+		// The lane of the peer whose exchange it is for, and only if it can
+		// be that exchange's (keyx.PreCheck) or is the response that
+		// exchange already took, come again by another path: a lane holds
+		// two, and responses nobody made, under a session id read off the
+		// wire, must not be what fills it when the peer's own arrives.
 		m.mu.Lock()
-		var lane *peerState
+		var k wireguard.PublicKey
+		var pend *keyx.Pending
+		found := false
 		for _, s := range m.bySID(sid) {
-			if s.pending != nil && s.pending.SessionID == sid || s.confirming != nil && s.confirming.SessionID == sid {
-				lane = s
+			if s.confirming != nil && s.confirming.SessionID == sid && bytes.Equal(msg, s.confResp) {
+				k, pend, found = s.WG, nil, true
 				break
 			}
-		}
-		var k wireguard.PublicKey
-		if lane != nil {
-			k = lane.WG
+			if s.pending != nil && s.pending.SessionID == sid {
+				k, pend, found = s.WG, s.pending, true
+			}
 		}
 		m.mu.Unlock()
-		if lane == nil {
+		if !found {
 			return // no exchange of ours is waiting for it
+		}
+		if pend != nil && !m.static.PreCheck(pend, msg) {
+			m.respRefused.Add(1)
+			return
 		}
 		m.work.add(k, func() { m.handleResp(msg, from, false) })
 	default:

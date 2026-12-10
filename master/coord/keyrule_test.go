@@ -41,24 +41,24 @@ func TestSSHTouchEndsUnderHardwareKeyRule(t *testing.T) {
 	}
 	// A user's passkey under the enforced rule: nothing changes for them.
 	setMode(db.HardwareKeysEnforce)
-	tok := r.touch("web", "alice")
-	r.want(tok, "web", "alice", http.StatusOK)
+	tok := r.touch("web1", "alice")
+	r.want(tok, "web1", "alice", http.StatusOK)
 	// Made an admin: the key (no hardware key) signs them in no more, and
 	// the window it opened is over.
 	setRole(model.RoleAdmin)
-	r.want(tok, "web", "alice", http.StatusPreconditionRequired)
+	r.want(tok, "web1", "alice", http.StatusPreconditionRequired)
 	// Not enforced: an admin's passkey counts, and its touch covers the
 	// login again for as long as the rule stays off.
 	setMode(db.HardwareKeysWarn)
-	tok = r.touch("web", "alice")
-	r.want(tok, "web", "alice", http.StatusOK)
+	tok = r.touch("web1", "alice")
+	r.want(tok, "web1", "alice", http.StatusOK)
 	code, resp := r.ask(api.SSHCertRequest{Target: "web2", Principal: "alice"})
 	if code != http.StatusPreconditionRequired {
 		t.Fatalf("ask: %d", code)
 	}
 	r.approve(resp.Approval)
 	setMode(db.HardwareKeysEnforce)
-	r.want(tok, "web", "alice", http.StatusPreconditionRequired)
+	r.want(tok, "web1", "alice", http.StatusPreconditionRequired)
 	if code, resp := r.ask(api.SSHCertRequest{Target: "web2", Principal: "alice", Approval: resp.Approval}); code == http.StatusOK || resp.Certificate != "" {
 		t.Fatalf("an approval made with an admin's passkey was redeemed after the rule was enforced: %d", code)
 	}

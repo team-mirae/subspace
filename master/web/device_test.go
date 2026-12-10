@@ -121,7 +121,7 @@ func startEnrollmentWithKey(t *testing.T, c *coord.Coordinator, name, remote str
 func TestDeviceApproveAndDenyAreLimited(t *testing.T) {
 	h, c := newCoordHarness(t)
 	h.signUp(webauthntest.New("127.0.0.1", h.origin, false), "")
-	real := startEnrollment(t, c, "box", "127.0.0.1")
+	real := startEnrollment(t, c, "box1", "127.0.0.1")
 	count := func(path string, n int) map[int]int {
 		codes := map[int]int{}
 		for i := range n {
@@ -158,7 +158,7 @@ func TestDeviceApproveAndDenyAreLimited(t *testing.T) {
 // user types it, and a request from another network is flagged.
 func TestDeviceApprovalNeedsTypedCode(t *testing.T) {
 	h, c := newCoordHarness(t)
-	far := startEnrollment(t, c, "box", "203.0.113.9")
+	far := startEnrollment(t, c, "box1", "203.0.113.9")
 	if strings.Contains(far.VerificationURL, far.UserCode) || strings.Contains(far.VerificationURL, "code=") {
 		t.Fatalf("verification URL carries the code: %s", far.VerificationURL)
 	}
@@ -170,13 +170,13 @@ func TestDeviceApprovalNeedsTypedCode(t *testing.T) {
 	h.signUp(webauthntest.New("127.0.0.1", h.origin, false), "")
 	// A phishing link with the code shows nothing about the request.
 	resp, body := h.get("/device?code=" + far.UserCode)
-	if resp.StatusCode != 200 || strings.Contains(body, far.UserCode) || strings.Contains(body, "box") || !strings.Contains(body, `id="user-code"`) {
+	if resp.StatusCode != 200 || strings.Contains(body, far.UserCode) || strings.Contains(body, "box1") || !strings.Contains(body, `id="user-code"`) {
 		t.Fatalf("device page: %d, shows the linked request or no code field", resp.StatusCode)
 	}
 	// Typed code: details, and a warning, since the request came from
 	// elsewhere.
 	r, out := h.post("/api/device/lookup", map[string]string{"code": strings.ToLower(far.UserCode)}, nil)
-	if r.StatusCode != 200 || out["name"] != "box" || out["code"] != far.UserCode || out["sameNetwork"] != false || out["remote"] != "203.0.113.9" {
+	if r.StatusCode != 200 || out["name"] != "box1" || out["code"] != far.UserCode || out["sameNetwork"] != false || out["remote"] != "203.0.113.9" {
 		t.Fatalf("lookup: %d %v", r.StatusCode, out)
 	}
 	near := startEnrollment(t, c, "laptop", "127.0.0.1")

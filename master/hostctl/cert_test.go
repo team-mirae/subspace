@@ -18,7 +18,7 @@ func TestNodeRenameRetiresCertificates(t *testing.T) {
 	c := meshWorld(t)
 	end := time.Now().Add(5 * 24 * time.Hour)
 	if err := c.Store.Update(hostActor, "test", func(tx *store.Tx) error {
-		n, _ := nodeByName(tx, "web")
+		n, _ := nodeByName(tx, "web1")
 		n.CertSerial, n.CertNotAfter = "aa01", end
 		n.NodeCerts = []model.IssuedCert{{Serial: "aa01", NotAfter: end}, {Serial: "aa00", NotAfter: end.Add(-3 * 24 * time.Hour)}}
 		n.ServiceCerts = []model.IssuedCert{{Serial: "bb01", NotAfter: end}}
@@ -26,7 +26,8 @@ func TestNodeRenameRetiresCertificates(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	mustRun(t, c, "node rename", "web", "www2")
+	mustRefuse(t, c, "top-level domain", "node rename", "web1", "dev")
+	mustRun(t, c, "node rename", "web1", "www2")
 	var n model.Node
 	c.Store.View(func(v *store.View) error { n, _ = nodeByName(v, "www2"); return nil })
 	var revoked []string

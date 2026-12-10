@@ -34,7 +34,7 @@ type touchRig struct {
 func newTouchRig(t *testing.T) *touchRig {
 	w := setup(t)
 	mac := w.enroll("mac", "core")
-	w.enroll("web", "edge") // exposed: require_touch by default
+	w.enroll("web1", "edge") // exposed: require_touch by default
 	w.enroll("web2", "edge")
 	w.c.Store.Update(host, "policy.set", func(tx *store.Tx) error {
 		return store.Put(tx, db.Policies, db.PolicyRow{ID: db.PolicyID, Policy: policy.Policy{Rules: []policy.Rule{
@@ -115,11 +115,11 @@ func (r *touchRig) want(tok, target, principal string, code int) {
 func TestSSHTouchWindow(t *testing.T) {
 	r := newTouchRig(t)
 	w := r.w
-	tok := r.touch("web", "alice")
-	r.want(tok, "web", "alice", http.StatusOK)                    // covered
+	tok := r.touch("web1", "alice")
+	r.want(tok, "web1", "alice", http.StatusOK)                   // covered
 	r.want(tok, "web2", "alice", http.StatusPreconditionRequired) // another target
-	r.want(tok, "web", "root", http.StatusPreconditionRequired)   // another login
-	r.want("", "web", "alice", http.StatusPreconditionRequired)   // no token: an older client, or another caller
+	r.want(tok, "web1", "root", http.StatusPreconditionRequired)  // another login
+	r.want("", "web1", "alice", http.StatusPreconditionRequired)  // no token: an older client, or another caller
 
 	// The record says the window issued it; its actor is the node that
 	// asked, and the key ID names the touch's key.
@@ -159,13 +159,13 @@ func TestSSHTouchWindow(t *testing.T) {
 	// Not sliding: 10 minutes after the touch it ends, however often it
 	// was used.
 	*r.now = r.now.Add(5 * time.Minute)
-	r.want(tok, "web", "alice", http.StatusOK)
+	r.want(tok, "web1", "alice", http.StatusOK)
 	*r.now = r.now.Add(4 * time.Minute)
-	r.want(tok, "web", "alice", http.StatusOK)
+	r.want(tok, "web1", "alice", http.StatusOK)
 	*r.now = r.base.Add(10 * time.Minute)
-	r.want(tok, "web", "alice", http.StatusPreconditionRequired)
+	r.want(tok, "web1", "alice", http.StatusPreconditionRequired)
 
-	tok = r.touch("web", "alice")
+	tok = r.touch("web1", "alice")
 	// Removing the approving key ends it.
 	w.c.Store.Update(host, "test.remove-key", func(tx *store.Tx) error {
 		for _, c := range store.List(tx, db.Credentials) {
@@ -176,22 +176,22 @@ func TestSSHTouchWindow(t *testing.T) {
 		}
 		return nil
 	})
-	r.want(tok, "web", "alice", http.StatusPreconditionRequired)
+	r.want(tok, "web1", "alice", http.StatusPreconditionRequired)
 }
 
 // A request from another local caller of the same node, with its own key
 // and no window token, isn't covered by someone else's touch.
 func TestSSHTouchWindowOtherCaller(t *testing.T) {
 	r := newTouchRig(t)
-	r.touch("web", "alice")
+	r.touch("web1", "alice")
 	pub2, _, _ := ed25519.GenerateKey(rand.Reader)
 	line2, _ := sshcert.MarshalAuthorizedKey(pub2, "other-local-user")
-	code, resp := r.ask(api.SSHCertRequest{Target: "web", Principal: "alice", PublicKey: line2})
+	code, resp := r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice", PublicKey: line2})
 	if code != http.StatusPreconditionRequired || resp.Certificate != "" {
 		t.Fatalf("another caller without the token: HTTP %d, certificate issued: %v", code, resp.Certificate != "")
 	}
 	// A made-up token is no better.
-	code, _ = r.ask(api.SSHCertRequest{Target: "web", Principal: "alice", PublicKey: line2, WindowToken: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"})
+	code, _ = r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice", PublicKey: line2, WindowToken: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"})
 	if code != http.StatusPreconditionRequired {
 		t.Fatalf("made-up window token: HTTP %d", code)
 	}
@@ -205,18 +205,18 @@ func TestSSHTouchRecheck(t *testing.T) {
 	if w.c.Auth.Env == nil {
 		t.Skip("no host environment")
 	}
-	tok := r.touch("web", "alice")
+	tok := r.touch("web1", "alice")
 	saved := w.c.Auth.Env.Cutoff
 	w.c.Auth.Env.Cutoff = r.now.Add(time.Minute)
 	t.Cleanup(func() { w.c.Auth.Env.Cutoff = saved })
-	r.want(tok, "web", "alice", http.StatusOK)
+	r.want(tok, "web1", "alice", http.StatusOK)
 	*r.now = r.now.Add(2 * time.Minute) // past the cutoff, inside the window
-	r.want(tok, "web", "alice", http.StatusPreconditionRequired)
+	r.want(tok, "web1", "alice", http.StatusPreconditionRequired)
 	w.c.Auth.Env.Cutoff = saved
 	*r.now = r.base.Add(20 * time.Minute)
 
 	// Approved, then the key is flagged before the request is redeemed.
-	code, resp := r.ask(api.SSHCertRequest{Target: "web", Principal: "alice"})
+	code, resp := r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice"})
 	if code != http.StatusPreconditionRequired {
 		t.Fatalf("ask: %d", code)
 	}
@@ -230,7 +230,7 @@ func TestSSHTouchRecheck(t *testing.T) {
 		}
 		return nil
 	})
-	if code, resp := r.ask(api.SSHCertRequest{Target: "web", Principal: "alice", Approval: resp.Approval}); code == http.StatusOK || resp.Certificate != "" {
+	if code, resp := r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice", Approval: resp.Approval}); code == http.StatusOK || resp.Certificate != "" {
 		t.Fatalf("approval redeemed after its key was flagged: %d", code)
 	}
 }

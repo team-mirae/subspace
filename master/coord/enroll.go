@@ -217,7 +217,13 @@ func normalizeUserCode(s string) string {
 // StartEnrollment validates a node's request and returns the codes. remote
 // is the client's address (host only).
 func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.EnrollStartResponse, error) {
-	if err := validate.NodeName(req.Name); err != nil {
+	// The tranche here is only what the request asks for; the store checks
+	// the name again against the tranche the node is really created in.
+	checkName := validate.NodeName
+	if req.Tranche == model.RelayTrancheName {
+		checkName = validate.RelayNodeName
+	}
+	if err := checkName(req.Name); err != nil {
 		return api.EnrollStartResponse{}, err
 	}
 	if err := checkPlatform(req); err != nil {

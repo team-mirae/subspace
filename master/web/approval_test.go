@@ -45,7 +45,7 @@ func TestSessionAloneApprovesNoKeyOrEnrollmentChange(t *testing.T) {
 	// Approve an enrollment: without an assertion, and with one made for
 	// another request.
 	mine := startEnrollment(t, c, "laptop", "127.0.0.1")
-	theirs := startEnrollment(t, c, "box", "127.0.0.1")
+	theirs := startEnrollment(t, c, "box1", "127.0.0.1")
 	if r, out := h.post("/api/device/approve", map[string]string{"code": theirs.UserCode}, nil); r.StatusCode == http.StatusOK {
 		t.Fatalf("an enrollment approved on a fresh session alone: %v", out)
 	}

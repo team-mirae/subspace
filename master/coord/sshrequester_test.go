@@ -30,14 +30,14 @@ func sshLine(t *testing.T, comment string) string {
 // the owner's key, once.
 func TestSSHApprovalBoundToKey(t *testing.T) {
 	r := newTouchRig(t)
-	code, mine := r.ask(api.SSHCertRequest{Target: "web", Principal: "alice", Requester: "uid:501"})
+	code, mine := r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice", Requester: "uid:501"})
 	if code != http.StatusPreconditionRequired || mine.Approval == "" {
 		t.Fatalf("HTTP %d", code)
 	}
 	thief := sshLine(t, "other")
 	// Before the touch: polling with the id and another key doesn't attach
 	// to the approval.
-	code, got := r.ask(api.SSHCertRequest{Target: "web", Principal: "alice", PublicKey: thief, Approval: mine.Approval, Requester: "uid:501"})
+	code, got := r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice", PublicKey: thief, Approval: mine.Approval, Requester: "uid:501"})
 	if code != http.StatusPreconditionRequired || got.Approval == mine.Approval || got.Approval == "" {
 		t.Fatalf("another key with the id, before the touch: HTTP %d, approval %q (the owner's is %q)", code, got.Approval, mine.Approval)
 	}
@@ -45,25 +45,25 @@ func TestSSHApprovalBoundToKey(t *testing.T) {
 	// After the touch, first to poll: still nothing for the other key, by
 	// whichever requester it claims to be.
 	for _, who := range []string{"uid:501", "uid:502", ""} {
-		code, got = r.ask(api.SSHCertRequest{Target: "web", Principal: "alice", PublicKey: thief, Approval: mine.Approval, Requester: who})
+		code, got = r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice", PublicKey: thief, Approval: mine.Approval, Requester: who})
 		if code != http.StatusPreconditionRequired || got.Certificate != "" || got.WindowToken != "" {
 			t.Fatalf("another key (%q) redeemed the owner's touch: HTTP %d", who, code)
 		}
 	}
 	// The same key from another requester: not theirs either.
-	code, got = r.ask(api.SSHCertRequest{Target: "web", Principal: "alice", Approval: mine.Approval, Requester: "uid:502"})
+	code, got = r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice", Approval: mine.Approval, Requester: "uid:502"})
 	if code != http.StatusPreconditionRequired || got.Certificate != "" {
 		t.Fatalf("another requester redeemed the owner's touch: HTTP %d", code)
 	}
 	// The owner still gets what was approved, and only once.
-	code, got = r.ask(api.SSHCertRequest{Target: "web", Principal: "alice", Approval: mine.Approval, Requester: "uid:501"})
+	code, got = r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice", Approval: mine.Approval, Requester: "uid:501"})
 	if code != http.StatusOK || got.Certificate == "" || got.WindowToken == "" {
 		t.Fatalf("the owner after the touch: HTTP %d", code)
 	}
 	if !strings.Contains(got.Certificate, "cert-v01@openssh.com") {
 		t.Fatalf("certificate: %q", got.Certificate)
 	}
-	code, _ = r.ask(api.SSHCertRequest{Target: "web", Principal: "alice", Approval: mine.Approval, Requester: "uid:501"})
+	code, _ = r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice", Approval: mine.Approval, Requester: "uid:501"})
 	if code != http.StatusPreconditionRequired {
 		t.Fatalf("second use of the approval: HTTP %d", code)
 	}
@@ -73,18 +73,18 @@ func TestSSHApprovalBoundToKey(t *testing.T) {
 // its key bound all the same.
 func TestSSHApprovalOlderClient(t *testing.T) {
 	r := newTouchRig(t)
-	code, mine := r.ask(api.SSHCertRequest{Target: "web", Principal: "alice"})
+	code, mine := r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice"})
 	if code != http.StatusPreconditionRequired {
 		t.Fatalf("HTTP %d", code)
 	}
 	r.approve(mine.Approval)
-	if code, got := r.ask(api.SSHCertRequest{Target: "web", Principal: "alice", PublicKey: sshLine(t, "x"), Approval: mine.Approval}); code != http.StatusPreconditionRequired || got.Certificate != "" {
+	if code, got := r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice", PublicKey: sshLine(t, "x"), Approval: mine.Approval}); code != http.StatusPreconditionRequired || got.Certificate != "" {
 		t.Fatalf("another key: HTTP %d", code)
 	}
-	if code, got := r.ask(api.SSHCertRequest{Target: "web", Principal: "alice", Approval: mine.Approval}); code != http.StatusOK || got.Certificate == "" {
+	if code, got := r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice", Approval: mine.Approval}); code != http.StatusOK || got.Certificate == "" {
 		t.Fatalf("the asker: HTTP %d", code)
 	}
-	if code, _ := r.ask(api.SSHCertRequest{Target: "web", Principal: "alice", Requester: strings.Repeat("u", api.MaxSSHRequester+1)}); code != http.StatusBadRequest {
+	if code, _ := r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice", Requester: strings.Repeat("u", api.MaxSSHRequester+1)}); code != http.StatusBadRequest {
 		t.Fatalf("oversized requester: HTTP %d", code)
 	}
 }
@@ -94,7 +94,7 @@ func TestSSHApprovalOlderClient(t *testing.T) {
 // there to be touched and redeemed.
 func TestSSHApprovalsPerRequester(t *testing.T) {
 	r := newTouchRig(t)
-	code, mine := r.ask(api.SSHCertRequest{Target: "web", Principal: "alice", Requester: "uid:501"})
+	code, mine := r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice", Requester: "uid:501"})
 	if code != http.StatusPreconditionRequired {
 		t.Fatalf("HTTP %d", code)
 	}
@@ -114,7 +114,7 @@ func TestSSHApprovalsPerRequester(t *testing.T) {
 		t.Fatal("the flooding requester keeps more than its share of pending approvals")
 	}
 	r.approve(mine.Approval)
-	code, got := r.ask(api.SSHCertRequest{Target: "web", Principal: "alice", Approval: mine.Approval, Requester: "uid:501"})
+	code, got := r.ask(api.SSHCertRequest{Target: "web1", Principal: "alice", Approval: mine.Approval, Requester: "uid:501"})
 	if code != http.StatusOK || got.Certificate == "" {
 		t.Fatalf("the other user's approval after the flood: HTTP %d", code)
 	}

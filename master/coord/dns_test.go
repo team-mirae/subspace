@@ -31,7 +31,7 @@ func TestCustomDNSVisibility(t *testing.T) {
 	w := setup(t)
 	mac := w.enroll("mac", "core")
 	vps := w.enroll("vps", "cloud")
-	web := w.enroll("web", "edge")
+	web := w.enroll("web1", "edge")
 	ip := func(n *node) string { return w.nodeRow(n.result.NodeID).MeshIP4.String() }
 	md := "subspace.teammirae.dev"
 	put := func(r model.DNSRecord) {
@@ -59,7 +59,7 @@ func TestCustomDNSVisibility(t *testing.T) {
 	}{
 		{mm, "mac", "db.cloud." + md, []string{ip(vps)}},
 		{vm, "vps", "db.cloud." + md, []string{ip(vps)}},
-		{wm, "web", "db.cloud." + md, nil}, // edge doesn't see the cloud zone
+		{wm, "web1", "db.cloud." + md, nil}, // edge doesn't see the cloud zone
 		{mm, "mac", "secret." + md, []string{ip(mac)}},
 		{vm, "vps", "secret." + md, nil}, // vps may not reach mac
 		{mm, "mac", "printer." + md, []string{"192.168.1.50"}},
@@ -68,7 +68,7 @@ func TestCustomDNSVisibility(t *testing.T) {
 		{vm, "vps", "nas.mac.core." + md, nil}, // under a node vps can't reach
 		{mm, "mac", "both." + md, []string{ip(mac), ip(web), "2001:db8::1"}},
 		{vm, "vps", "both." + md, []string{ip(web), "2001:db8::1"}}, // mac dropped
-		{wm, "web", "both." + md, []string{ip(web), "2001:db8::1"}},
+		{wm, "web1", "both." + md, []string{ip(web), "2001:db8::1"}},
 	} {
 		if got := answers(c.m, c.name); !slices.Equal(got, c.want) {
 			t.Errorf("%s: %s = %v, want %v", c.who, c.name, got, c.want)
@@ -145,7 +145,7 @@ func TestCustomDNSChecks(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	if err := try(model.DNSRecord{Name: "studio.core." + md, Nodes: []string{mac.result.NodeID}, Comment: "old name, for scripts"}); err != nil {
+	if err := try(model.DNSRecord{Name: "studio1.core." + md, Nodes: []string{mac.result.NodeID}, Comment: "old name, for scripts"}); err != nil {
 		t.Fatal(err)
 	}
 	// Outside names can be overridden, and 0.0.0.0/:: block them.
@@ -162,7 +162,7 @@ func TestCustomDNSChecks(t *testing.T) {
 	// A node can't be renamed onto a record's name.
 	err := w.c.Store.Update(host, "node.rename", func(tx *store.Tx) error {
 		n, _ := store.Get(tx, db.Nodes, mac.result.NodeID)
-		n.Name = "studio"
+		n.Name = "studio1"
 		return store.Put(tx, db.Nodes, n)
 	})
 	if err == nil {

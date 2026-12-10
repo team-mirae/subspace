@@ -21,7 +21,7 @@ import (
 // gets them all.
 func TestRelayConfigScopedToServedTranches(t *testing.T) {
 	w := setup(t)
-	mac, vps, web := w.enroll("mac", "core"), w.enroll("vps", "cloud"), w.enroll("web", "edge")
+	mac, vps, web := w.enroll("mac", "core"), w.enroll("vps", "cloud"), w.enroll("web1", "edge")
 	w.enroll("gone", "core")
 	all, edge := w.enrollRelay("all"), w.enrollRelay("edgeonly")
 	w.updateRelay(edge.result.NodeID, func(r *model.Relay) { r.Serves = []string{w.edge.ID} })

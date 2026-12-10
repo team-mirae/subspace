@@ -196,7 +196,7 @@ func TestRelaysInMaps(t *testing.T) {
 	w := setup(t)
 	mac := w.enroll("mac", "core")
 	vps := w.enroll("vps", "cloud")
-	web := w.enroll("web", "edge")
+	web := w.enroll("web1", "edge")
 	aws := w.enrollRelay("aws")
 	w.sync(vps, 0)
 	w.sync(web, 0)
@@ -355,7 +355,7 @@ func TestRelaySync(t *testing.T) {
 // before v0.5.8.
 func TestRelayTicketsPerRelay(t *testing.T) {
 	w := setup(t)
-	mac, vps, web := w.enroll("mac", "core"), w.enroll("vps", "cloud"), w.enroll("web", "edge")
+	mac, vps, web := w.enroll("mac", "core"), w.enroll("vps", "cloud"), w.enroll("web1", "edge")
 	all, low := w.enrollRelay("all"), w.enrollRelay("low")
 	w.updateRelay(all.result.NodeID, func(r *model.Relay) {
 		r.Status, r.Priority, r.Endpoints = model.RelayActive, 0, []model.RelayEndpoint{{Transport: "tls", Host: "203.0.113.1", Port: 443}}
@@ -659,7 +659,7 @@ func TestObservedEndpoints(t *testing.T) {
 func TestReplyOnlyPeers(t *testing.T) {
 	w := setup(t)
 	w.c.LongPoll = 100 * time.Millisecond
-	mac, web := w.enroll("mac", "core"), w.enroll("web", "edge")
+	mac, web := w.enroll("mac", "core"), w.enroll("web1", "edge")
 	ap := netip.MustParseAddrPort
 	full := api.SyncRequest{WGPort: 51820, PQPort: 51821, SSHPort: 41822, ClientVersion: "v0.5.8", Instance: "aaaa1111aaaa1111",
 		Endpoints: []netip.AddrPort{ap("192.168.77.10:51820")}}
@@ -693,7 +693,7 @@ func TestReplyOnlyPeers(t *testing.T) {
 		t.Fatalf("web's inbound rules: %+v", wm.Inbound)
 	}
 	mm, _ := w.syncWith(mac, full)
-	if q := mm.Peers[0]; !q.MayOpen || q.Name != "web" || q.Tranche != "edge" || len(q.Endpoints) == 0 || q.PQPort != 51821 || q.SSHPort != 41822 || q.ClientVersion != "v0.5.8" {
+	if q := mm.Peers[0]; !q.MayOpen || q.Name != "web1" || q.Tranche != "edge" || len(q.Endpoints) == 0 || q.PQPort != 51821 || q.SSHPort != 41822 || q.ClientVersion != "v0.5.8" {
 		t.Fatalf("mac's entry for web: %+v", q)
 	}
 	// mac roams: nothing for web to be told.
@@ -716,7 +716,7 @@ func TestReplyOnlyPeersAndOldClients(t *testing.T) {
 	w := setup(t)
 	w.c.LongPoll = 100 * time.Millisecond
 	mac, old := w.enroll("mac", "core"), w.enroll("old", "core")
-	web, kiosk := w.enroll("web", "edge"), w.enroll("kiosk", "edge")
+	web, kiosk := w.enroll("web1", "edge"), w.enroll("kiosk", "edge")
 	ap := netip.MustParseAddrPort
 	report := func(version, instance, ep string) api.SyncRequest {
 		return api.SyncRequest{WGPort: 51820, PQPort: 51821, SSHPort: 41822, ClientVersion: version, Instance: instance,
@@ -877,7 +877,7 @@ func TestRelaySyncCannotFloodTheStore(t *testing.T) {
 func TestPeerInstanceTellsOfARestart(t *testing.T) {
 	w := setup(t)
 	w.c.LongPoll = 100 * time.Millisecond
-	mac, web := w.enroll("mac", "core"), w.enroll("web", "edge")
+	mac, web := w.enroll("mac", "core"), w.enroll("web1", "edge")
 	ap := netip.MustParseAddrPort
 	report := func(instance, ep string) api.SyncRequest {
 		return api.SyncRequest{WGPort: 51820, PQPort: 51821, ClientVersion: "v0.5.8", Instance: instance,

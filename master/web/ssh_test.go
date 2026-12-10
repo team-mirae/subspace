@@ -107,7 +107,7 @@ func TestSSHApprovalIsBoundToTheRequest(t *testing.T) {
 	k := webauthntest.New("127.0.0.1", h.origin, false)
 	h.signUp(k, "primary")
 	mac := h.enrollNode(c, "mac", "core")
-	h.enrollNode(c, "web", "edge")
+	h.enrollNode(c, "web1", "edge")
 	h.enrollNode(c, "db", "edge")
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
 	line, _ := sshcert.MarshalAuthorizedKey(pub, "test")
@@ -122,14 +122,14 @@ func TestSSHApprovalIsBoundToTheRequest(t *testing.T) {
 		}
 		return r.Approval
 	}
-	web, dbLogin := pending("web"), pending("db")
+	web, dbLogin := pending("web1"), pending("db")
 
 	// The session is seconds old (signUp just signed in). That used to be
 	// all an approval took.
 	if r, out := h.post("/api/ssh/approve", map[string]any{"id": web}, nil); r.StatusCode == 200 {
 		t.Fatalf("a fresh session alone approved an SSH login: %v", out)
 	}
-	if code, _ := ask("web", web); code != http.StatusPreconditionRequired {
+	if code, _ := ask("web1", web); code != http.StatusPreconditionRequired {
 		t.Fatalf("certificate issued without an approval: %d", code)
 	}
 	// A touch for a sign-in doesn't approve it either.
@@ -138,13 +138,13 @@ func TestSSHApprovalIsBoundToTheRequest(t *testing.T) {
 		t.Fatal("a sign-in ceremony approved an SSH login")
 	}
 	// Nor does the touch made for another login: the user approves "db",
-	// and the page (or whoever drives it) offers that touch for "web".
+	// and the page (or whoever drives it) offers that touch for "web1".
 	_, sb := h.post("/api/ssh/approve/begin", map[string]string{"id": dbLogin}, nil)
 	if r, out := h.post("/api/ssh/approve", map[string]any{"id": web, "ceremony": sb["ceremony"], "credential": assert(k, sb)}, nil); r.StatusCode == 200 {
 		t.Fatalf("the touch for one login approved another: %v", out)
 	}
 	for _, id := range []string{web, dbLogin} {
-		if code, _ := ask(map[string]string{web: "web", dbLogin: "db"}[id], id); code != http.StatusPreconditionRequired {
+		if code, _ := ask(map[string]string{web: "web1", dbLogin: "db"}[id], id); code != http.StatusPreconditionRequired {
 			t.Fatalf("a certificate was issued after a refused approval: %d", code)
 		}
 	}
@@ -165,15 +165,15 @@ func TestSSHApprovalIsBoundToTheRequest(t *testing.T) {
 	if sessions() != before {
 		t.Fatal("approving an SSH login made a session")
 	}
-	// "db" is still waiting; "web" gets its certificate, once.
+	// "db" is still waiting; "web1" gets its certificate, once.
 	if code, _ := ask("db", dbLogin); code != http.StatusPreconditionRequired {
 		t.Fatalf("approving one login approved the other: %d", code)
 	}
-	code, cert := ask("web", web)
+	code, cert := ask("web1", web)
 	if code != 200 || !strings.Contains(cert.Certificate, "ssh-ed25519-cert-v01@openssh.com") {
 		t.Fatalf("certificate after the approval: %d %+v", code, cert)
 	}
-	if code, _ := ask("web", web); code != http.StatusPreconditionRequired {
+	if code, _ := ask("web1", web); code != http.StatusPreconditionRequired {
 		t.Fatalf("one approval issued two certificates: %d", code)
 	}
 	// The issuance is on record under the key that touched.

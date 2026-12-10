@@ -111,6 +111,34 @@ func TestRelayDomainAndHosts(t *testing.T) {
 	}
 }
 
+// A new node can't be named like a top-level domain, except in the relay
+// tranche, whose nodes have no name in the mesh's DNS.
+func TestNodeName(t *testing.T) {
+	for _, s := range []string{"web1", "laptop", "db", "exit-1", "com-1"} {
+		if err := NodeName(s); err != nil {
+			t.Errorf("%q: %v", s, err)
+		}
+	}
+	for _, s := range []string{"com", "dev", "web", "app", "io", "lan", "internal", "wpad", "relay", "Web", ""} {
+		if NodeName(s) == nil {
+			t.Errorf("%q accepted as a node name", s)
+		}
+	}
+	if err := NodeName("dev"); err == nil || !strings.Contains(err.Error(), "top-level domain") || !strings.Contains(err.Error(), "dev-1") {
+		t.Errorf("a top-level domain's name is refused with %v", err)
+	}
+	for _, s := range []string{"aws", "com", "relay1"} {
+		if err := RelayNodeName(s); err != nil {
+			t.Errorf("relay %q: %v", s, err)
+		}
+	}
+	for _, s := range []string{"wpad", "relay", "localhost", "a.b", ""} {
+		if RelayNodeName(s) == nil {
+			t.Errorf("%q accepted as a relay's name", s)
+		}
+	}
+}
+
 func TestIsTLD(t *testing.T) {
 	for _, l := range []string{"com", "net", "org", "io", "dev", "uk", "COM", "xn--p1ai", "internal", "lan", "home", "corp", "test", "local"} {
 		if !IsTLD(l) {

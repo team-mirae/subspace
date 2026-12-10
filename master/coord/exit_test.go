@@ -27,7 +27,7 @@ func exitPeer(m *api.NetMap, name string) *api.Peer {
 // gets no exit.
 func TestExitNode(t *testing.T) {
 	w := setup(t)
-	gw, gate := w.enrollGate("gw")
+	gw, gate := w.enrollGate("gw1")
 	mac, vps := w.enroll("mac", "core"), w.enroll("vps", "cloud")
 	svc := model.User{ID: db.NewID(), Username: "svc-gw", Status: model.UserActive, Roles: []string{model.RoleService}, EnrollTranches: []string{gate.ID}}
 	edit := func(f func(tx *store.Tx) error) {
@@ -54,7 +54,7 @@ func TestExitNode(t *testing.T) {
 	}
 	gw = w.with(gw, cr)
 	m, _ := w.sync(mac, 0)
-	if exitPeer(m, "gw") != nil {
+	if exitPeer(m, "gw1") != nil {
 		t.Fatal("mac sees the gate node of another owner without an exit")
 	}
 
@@ -64,7 +64,7 @@ func TestExitNode(t *testing.T) {
 		return store.Put(tx, db.Nodes, g)
 	})
 	m, _ = w.sync(mac, 0)
-	p := exitPeer(m, "gw")
+	p := exitPeer(m, "gw1")
 	if p == nil || !p.Exit || p.MayOpen || len(p.WGPublicKey) == 0 {
 		t.Fatalf("mac's exit peer: %+v", p)
 	}
@@ -97,7 +97,7 @@ func TestExitNode(t *testing.T) {
 	if slices.Contains(gm.ExitClients, vpsIP) {
 		t.Error("a restricted node may use the exit")
 	}
-	if v, _ := w.sync(vps, 0); exitPeer(v, "gw") != nil {
+	if v, _ := w.sync(vps, 0); exitPeer(v, "gw1") != nil {
 		t.Error("a restricted node got the exit peer")
 	}
 
@@ -106,7 +106,7 @@ func TestExitNode(t *testing.T) {
 		g.ExitUsers = nil
 		return store.Put(tx, db.Nodes, g)
 	})
-	if m, _ = w.sync(mac, 0); exitPeer(m, "gw") != nil {
+	if m, _ = w.sync(mac, 0); exitPeer(m, "gw1") != nil {
 		t.Error("the exit peer stayed after the exit was turned off")
 	}
 	if gm, _ = w.sync(gw, 0); gm.Self.Exit || len(gm.ExitClients) != 0 {

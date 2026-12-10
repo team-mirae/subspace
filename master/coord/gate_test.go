@@ -72,7 +72,7 @@ func (w *world) addRoute(label string, gate model.Tranche, target *node, f func(
 func TestGateConfigLongPoll(t *testing.T) {
 	w := setup(t)
 	clk := w.fakeClock()
-	mw, gate := w.enrollGate("mw")
+	mw, gate := w.enrollGate("mw1")
 	vps, mac := w.enroll("vps", "cloud"), w.enroll("mac", "core")
 	w.addRoute("calendar", gate, vps, func(r *model.Route) { r.CrossOrigin, r.Compress, r.Rate = true, true, "10/s" })
 	w.c.LongPoll = 10 * time.Second
@@ -204,7 +204,7 @@ func TestGateConfigLongPoll(t *testing.T) {
 // A new poll from a gate node ends the one before it.
 func TestGateConfigOnePollPerNode(t *testing.T) {
 	w := setup(t)
-	mw, _ := w.enrollGate("mw")
+	mw, _ := w.enrollGate("mw1")
 	cfg, _ := w.gatePoll(mw, nil)
 	w.c.LongPoll = 5 * time.Second
 	first := make(chan int, 1)

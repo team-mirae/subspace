@@ -50,7 +50,7 @@ func (w *world) syncRaw(n *node, req api.SyncRequest) (m *api.NetMap, code int, 
 func TestMLKEMKeysByHash(t *testing.T) {
 	w := setup(t)
 	w.c.LongPoll = 100 * time.Millisecond
-	mac, vps, web := w.enroll("mac", "core"), w.enroll("vps", "cloud"), w.enroll("web", "edge")
+	mac, vps, web := w.enroll("mac", "core"), w.enroll("vps", "cloud"), w.enroll("web1", "edge")
 	w.sync(vps, 0)
 	w.sync(web, 0)
 	capable := []string{api.SyncCapKEMHash, "some-future-capability"}

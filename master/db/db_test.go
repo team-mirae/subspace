@@ -110,8 +110,8 @@ func newFixture(t *testing.T) *fixture {
 		EnrollTranches: []string{f.gate.ID}, CreatedAt: t0}
 	f.mac = node("mac", f.alice, f.core, "10.96.0.2", 1)
 	f.vps = node("vps", f.alice, f.cloud, "10.97.0.2", 2)
-	f.web = node("web", f.alice, f.edge, "10.98.0.2", 3)
-	f.mw = node("mw", f.svc, f.gate, "10.99.0.2", 4)
+	f.web = node("web1", f.alice, f.edge, "10.98.0.2", 3)
+	f.mw = node("mw1", f.svc, f.gate, "10.99.0.2", 4)
 	f.mustUpdate(t, func(tx *store.Tx) error {
 		for _, u := range []model.User{f.alice, f.svc} {
 			if err := store.Insert(tx, Users, u); err != nil {
@@ -226,6 +226,29 @@ func TestNodes(t *testing.T) {
 	f.mustFail(t, "reserved name", "reserved", func(tx *store.Tx) error {
 		return store.Insert(tx, Nodes, node("relay", f.alice, f.core, "10.96.0.9", 9))
 	})
+	f.mustFail(t, "a top-level domain's name", "top-level domain", func(tx *store.Tx) error {
+		return store.Insert(tx, Nodes, node("dev", f.alice, f.core, "10.96.0.9", 9))
+	})
+	f.mustFail(t, "renamed to a top-level domain's name", "top-level domain", func(tx *store.Tx) error {
+		n := f.web
+		n.Name = "com"
+		return store.Put(tx, Nodes, n)
+	})
+	// A node that held such a name before the rule keeps it through other
+	// changes: only a new name is checked.
+	f.mustUpdate(t, func(tx *store.Tx) error {
+		held := f.web
+		held.Name = "web"
+		changed := held
+		changed.OS = "freebsd"
+		if err := checkNode(tx, &held, &changed); err != nil {
+			t.Errorf("a node already named like a top-level domain can't change: %v", err)
+		}
+		if err := checkNode(tx, nil, &held); err == nil {
+			t.Error("the same name accepted for a new node")
+		}
+		return nil
+	})
 
 	// §3c: promotion is never in place; demotion is; never into gate.
 	f.mustFail(t, "promotion", "not a demotion", func(tx *store.Tx) error {
@@ -293,7 +316,7 @@ func TestNodesPerUserCap(t *testing.T) {
 		EnrollTranches: []string{f.edge.ID}, CreatedAt: t0}
 	f.mustUpdate(t, func(tx *store.Tx) error { return store.Insert(tx, Users, bob) })
 	mk := func(i int, owner model.User) model.Node {
-		n := node("n"+strings.Repeat("x", i/26)+string(rune('a'+i%26)), owner, f.edge, netip.AddrFrom4([4]byte{10, 98, 1, byte(i + 1)}).String(), 0)
+		n := node("n-"+strings.Repeat("x", i/26)+string(rune('a'+i%26)), owner, f.edge, netip.AddrFrom4([4]byte{10, 98, 1, byte(i + 1)}).String(), 0)
 		n.WGPublicKey[1], n.WGPublicKey[2] = byte(i), 1
 		return n
 	}
@@ -360,7 +383,7 @@ func TestRoutes(t *testing.T) {
 	f.mustUpdate(t, func(tx *store.Tx) error { return store.Insert(tx, Routes, rt("calendar", f.vps)) })
 	f.mustFail(t, "duplicate host", "already used", func(tx *store.Tx) error { return store.Insert(tx, Routes, rt("calendar", f.web)) })
 	f.mustFail(t, "core target", "not routable", func(tx *store.Tx) error { return store.Insert(tx, Routes, rt("mac", f.mac)) })
-	f.mustFail(t, "gate target", "not routable", func(tx *store.Tx) error { return store.Insert(tx, Routes, rt("mw", f.mw)) })
+	f.mustFail(t, "gate target", "not routable", func(tx *store.Tx) error { return store.Insert(tx, Routes, rt("mw1", f.mw)) })
 	f.mustFail(t, "no paths", "serves nothing", func(tx *store.Tx) error {
 		r := rt("x", f.web)
 		r.Paths = nil

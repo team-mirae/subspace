@@ -259,7 +259,7 @@ func TestApprovalSurvivesFlood(t *testing.T) {
 func TestEnrollKeysChecked(t *testing.T) {
 	w := setup(t)
 	mac := w.enroll("mac", "core")
-	req, k := signedStart("box")
+	req, k := signedStart("box1")
 	bad := req
 	bad.MLKEMStatic = bytes.Repeat([]byte{0xff}, model.KEMPublicKeySize) // ML-KEM coefficients >= q, not a P-521 point
 	bad = signed(k, bad)
@@ -309,6 +309,21 @@ func TestReservedNodeNames(t *testing.T) {
 	if _, err := w.approve(sess, u, start.UserCode); err == nil || !strings.Contains(err.Error(), "can't be approved") {
 		t.Fatalf("a node named like a tranche: %v", err)
 	}
+	// A top-level domain's name is refused at the start, with a name to
+	// take instead; names that only contain one are fine.
+	for _, name := range []string{"com", "dev", "web"} {
+		r, _ := signedStart(name)
+		_, err := w.c.StartEnrollment(r, "198.51.100.7")
+		if err == nil || !strings.Contains(err.Error(), "top-level domain") || !strings.Contains(err.Error(), name+"-1") {
+			t.Fatalf("%q as a node name: %v", name, err)
+		}
+	}
+	r, _ = signedStart("dev-1")
+	if _, err := w.c.StartEnrollment(r, "198.51.100.7"); err != nil {
+		t.Fatalf("dev-1 refused: %v", err)
+	}
+	// A relay has no name in the mesh's DNS, so it may be named like one.
+	w.enrollRelay("aws")
 	// Nor can a tranche take a node's name.
 	w.enroll("lab", "core")
 	if _, err := w.c.AddTranche(host, coord.TrancheSpec{Name: "lab", Level: 1}); err == nil {

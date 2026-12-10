@@ -523,7 +523,7 @@ func TestRenewAfterRestore(t *testing.T) {
 		return n
 	}
 	mac, vps = fresh(mac), fresh(vps)
-	if out := hostctl.Execute(w.c, hostctl.Request{Cmd: "node rename", Args: []string{"old", "studio"}, Caller: "test"}); out.Error != "" {
+	if out := hostctl.Execute(w.c, hostctl.Request{Cmd: "node rename", Args: []string{"old", "studio1"}, Caller: "test"}); out.Error != "" {
 		t.Fatal(out.Error)
 	}
 	old = fresh(old)
@@ -582,7 +582,7 @@ func TestRenewAfterRestore(t *testing.T) {
 func TestSupersededCertificatesRevoked(t *testing.T) {
 	w := setup(t)
 	clk := w.fakeClock()
-	web, mac, gone, other := w.enroll("web", "core"), w.enroll("mac", "core"), w.enroll("gone", "cloud"), w.enroll("other", "edge")
+	web, mac, gone, other := w.enroll("web1", "core"), w.enroll("mac", "core"), w.enroll("gone", "cloud"), w.enroll("other", "edge")
 	run := func(cmd string, args ...string) {
 		t.Helper()
 		if out := hostctl.Execute(w.c, hostctl.Request{Cmd: cmd, Args: args, Caller: "test"}); out.Error != "" {
@@ -618,7 +618,7 @@ func TestSupersededCertificatesRevoked(t *testing.T) {
 		t.Fatal("certificates of active nodes are listed as revoked")
 	}
 	// Demotion: both of web's, not only the newest.
-	run("node demote", "web", "edge")
+	run("node demote", "web1", "edge")
 	if missing := revoked(first(web), renewed[web]); len(missing) != 0 {
 		t.Fatalf("after a demotion these certificates of the node are still valid and unlisted: %v", missing)
 	}
@@ -629,7 +629,7 @@ func TestSupersededCertificatesRevoked(t *testing.T) {
 	}
 	// A rename: at once, before the node has renewed. The old name is free
 	// for another node from that moment.
-	run("node rename", "mac", "studio")
+	run("node rename", "mac", "studio1")
 	if missing := revoked(first(mac)); len(missing) != 0 {
 		t.Fatal("after a rename the certificate naming the old name is not revoked until the node renews")
 	}
@@ -638,7 +638,7 @@ func TestSupersededCertificatesRevoked(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("renewal after a rename: %d", code)
 	}
-	if leaf, _ := x509.ParseCertificate(cr.CertChain[0]); leaf.DNSNames[0] != "studio.core.subspace.teammirae.dev" {
+	if leaf, _ := x509.ParseCertificate(cr.CertChain[0]); leaf.DNSNames[0] != "studio1.core.subspace.teammirae.dev" {
 		t.Fatalf("renewed into %v", leaf.DNSNames)
 	}
 	if got := revoked(serialOf(t, cr.CertChain)); len(got) != 1 {

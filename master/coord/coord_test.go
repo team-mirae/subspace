@@ -386,7 +386,7 @@ func TestEnrollAndNetMaps(t *testing.T) {
 	w := setup(t)
 	mac := w.enroll("mac", "core")
 	vps := w.enroll("vps", "cloud")
-	web := w.enroll("web", "edge")
+	web := w.enroll("web1", "edge")
 	if mac.result.FQDN != "mac.core.subspace.teammirae.dev" {
 		t.Fatal(mac.result.FQDN)
 	}
@@ -433,7 +433,7 @@ func TestEnrollAndNetMaps(t *testing.T) {
 	wm, _ := w.sync(web, 0)
 	mm, _ := w.sync(mac, 0) // after every node has reported its endpoints
 	// Default policy: alice reaches all her nodes, but trust flows downhill.
-	if got := peerNames(mm); got != "vps,web" && got != "web,vps" {
+	if got := peerNames(mm); got != "vps,web1" && got != "web1,vps" {
 		t.Fatalf("mac peers: %s", got)
 	}
 	for _, m := range []*api.NetMap{vm, wm} {
@@ -572,7 +572,7 @@ func TestEnrollmentRules(t *testing.T) {
 	w := setup(t)
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
-	base := api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32), MLKEMStatic: newKEMKey(), IdentityKey: pkix}
+	base := api.EnrollStart{Name: "box1", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32), MLKEMStatic: newKEMKey(), IdentityKey: pkix}
 	sign := func(r api.EnrollStart) api.EnrollStart {
 		h := sha256.Sum256(r.SigningBytes())
 		r.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
@@ -726,11 +726,11 @@ func TestEnrollmentDoesNotEnumerate(t *testing.T) {
 	}
 	// What works still works, and a user is told when the name is taken by
 	// a node of their own.
-	resp, _ := start("box", "edge")
+	resp, _ := start("box1", "edge")
 	if err := approve(resp.UserCode); err != nil {
 		t.Fatalf("bob enrolling into edge: %v", err)
 	}
-	resp, _ = start("box", "edge")
+	resp, _ = start("box1", "edge")
 	if err := approve(resp.UserCode); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("bob re-using his own node's name: %v", err)
 	}
@@ -744,7 +744,7 @@ func TestEnrollStartRefusesCrossSite(t *testing.T) {
 	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
 	for origin, want := range map[string]int{"": 200, "https://" + rp: 200, "https://evil.example": 403, "null": 403, "https://" + rp + ".evil.example": 403} {
 		// Signed anew each time: the same signature twice is a copy.
-		req := signed(k, api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
+		req := signed(k, api.EnrollStart{Name: "box1", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
 			MLKEMStatic: newKEMKey(), IdentityKey: pkix})
 		body, _ := json.Marshal(req)
 		hr, _ := http.NewRequest("POST", w.srv.URL+api.PathEnrollStart, bytes.NewReader(body))
@@ -766,7 +766,7 @@ func TestEnrollStartRefusesCrossSite(t *testing.T) {
 func TestPolicyDrivesVisibility(t *testing.T) {
 	w := setup(t)
 	vps := w.enroll("vps", "cloud")
-	web := w.enroll("web", "edge")
+	web := w.enroll("web1", "edge")
 	// Replace the default with a rule granting only tcp/443 on edge nodes.
 	w.c.Store.Update(host, "policy.set", func(tx *store.Tx) error {
 		return store.Put(tx, db.Policies, db.PolicyRow{ID: db.PolicyID, Policy: policy.Policy{Rules: []policy.Rule{
@@ -774,7 +774,7 @@ func TestPolicyDrivesVisibility(t *testing.T) {
 		}}})
 	})
 	vm, _ := w.sync(vps, 0)
-	if len(vm.Peers) != 1 || vm.Peers[0].Name != "web" || len(vm.Peers[0].Ports) != 1 || vm.Peers[0].Ports[0].From != 443 {
+	if len(vm.Peers) != 1 || vm.Peers[0].Name != "web1" || len(vm.Peers[0].Ports) != 1 || vm.Peers[0].Ports[0].From != 443 {
 		t.Fatalf("vps peers: %+v", vm.Peers)
 	}
 	wm, _ := w.sync(web, 0)
@@ -802,7 +802,7 @@ func TestManagedSSHPort(t *testing.T) {
 	w := setup(t)
 	mac := w.enroll("mac", "core")
 	vps := w.enroll("vps", "cloud")
-	web := w.enroll("web", "edge")
+	web := w.enroll("web1", "edge")
 	w.c.Store.Update(host, "policy.set", func(tx *store.Tx) error {
 		return store.Put(tx, db.Policies, db.PolicyRow{ID: db.PolicyID, Policy: policy.Policy{Rules: []policy.Rule{
 			{From: "user:" + w.alice.ID, To: "tranche:" + w.cloud.ID, Ports: []model.PortRange{{Proto: "tcp", From: 22, To: 22}}, SSHAs: []string{"alice"}},
@@ -825,7 +825,7 @@ func TestManagedSSHPort(t *testing.T) {
 			if p.SSHPort != 41822 || !has(22) || !has(41822) {
 				t.Fatalf("vps: ssh port %d, ports %+v", p.SSHPort, p.Ports)
 			}
-		case "web": // tcp/22 isn't granted, so the sshd port isn't either
+		case "web1": // tcp/22 isn't granted, so the sshd port isn't either
 			if has(41822) || has(22) {
 				t.Fatalf("web: ports %+v", p.Ports)
 			}

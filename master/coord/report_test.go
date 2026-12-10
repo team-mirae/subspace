@@ -30,7 +30,7 @@ func peerByName(m *api.NetMap, name string) *api.Peer {
 func TestReportedEndpointsFiltered(t *testing.T) {
 	w := setup(t)
 	mac := w.enroll("mac", "core")
-	web := w.enroll("web", "edge")
+	web := w.enroll("web1", "edge")
 	w.sync(mac, 0)
 	ap := netip.MustParseAddrPort
 	_, code := w.syncWith(web, api.SyncRequest{WGPort: 51820, PQPort: 53, SSHPort: 7,
@@ -43,7 +43,7 @@ func TestReportedEndpointsFiltered(t *testing.T) {
 		t.Fatal(code)
 	}
 	m, _ := w.sync(mac, 0)
-	p := peerByName(m, "web")
+	p := peerByName(m, "web1")
 	if p == nil {
 		t.Fatal("web not in mac's map")
 	}
@@ -64,7 +64,7 @@ func TestReportedEndpointsFiltered(t *testing.T) {
 	// The usual ports pass.
 	w.syncWith(web, api.SyncRequest{WGPort: 51820, PQPort: 51821, SSHPort: 41822, ClientVersion: "v0.5.7", Instance: "aaaa"})
 	m, _ = w.sync(mac, 0)
-	if p := peerByName(m, "web"); p.PQPort != 51821 || p.SSHPort != 41822 {
+	if p := peerByName(m, "web1"); p.PQPort != 51821 || p.SSHPort != 41822 {
 		t.Errorf("pq_port %d, ssh_port %d; want 51821 and 41822", p.PQPort, p.SSHPort)
 	}
 }
@@ -110,7 +110,7 @@ func TestIdentityChurnLimited(t *testing.T) {
 // Relay entries name only tranches the node sees: its own and its peers'.
 func TestRelayServesOnlyVisibleTranches(t *testing.T) {
 	w := setup(t)
-	mac, web := w.enroll("mac", "core"), w.enroll("web", "edge")
+	mac, web := w.enroll("mac", "core"), w.enroll("web1", "edge")
 	rl := w.enrollRelay("low")
 	w.updateRelay(rl.result.NodeID, func(r *model.Relay) {
 		r.Status, r.Endpoints = model.RelayActive, []model.RelayEndpoint{{Transport: "tls", Host: "203.0.113.2", Port: 443}}
@@ -135,7 +135,7 @@ func TestSearchDomainOrder(t *testing.T) {
 	w := setup(t)
 	w.enroll("mac", "core")
 	w.enroll("vps", "cloud")
-	web := w.enroll("web", "edge")
+	web := w.enroll("web1", "edge")
 	m, _ := w.sync(web, 0)
 	if len(m.SearchDomains) == 0 || m.SearchDomains[0] != "edge."+m.MeshDomain {
 		t.Fatalf("web's search domains: %v, want its own tranche first", m.SearchDomains)

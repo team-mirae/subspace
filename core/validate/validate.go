@@ -30,9 +30,28 @@ var reservedNodeNames = []string{"wpad", "isatap", "autodiscover", "autoconfig",
 	"ip6-localhost", "ip6-loopback", "ip6-localnet", "ip6-allnodes", "ip6-allrouters"}
 
 // NodeName checks the name of a new node, or a node's new name: a Label
-// that is none of the names resolvers look up by themselves. That it is no
+// that is none of the names resolvers look up by themselves and no
+// top-level domain (IsTLD). Like the reserved names, it is checked for new
+// names only: a node that holds such a name keeps it, and nodes that may
+// reach it answer no service name under it (client/meshdns). That it is no
 // tranche's name is for the store to check, which knows the tranches.
 func NodeName(s string) error {
+	if err := RelayNodeName(s); err != nil {
+		return err
+	}
+	if IsTLD(s) {
+		return fmt.Errorf("name %q is a top-level domain, and names under it would lead to this node: pick another, such as %s-1", s, s)
+	}
+	return nil
+}
+
+// RelayNodeName checks the name of a new node in the relay tranche: a Label
+// that is none of the reserved node names. A relay is no peer in any node's
+// map and has no name in the mesh's DNS, so a top-level domain's name
+// ("aws") leads nowhere there and is allowed. Nodes can't move into or out
+// of the relay tranche, so such a name never reaches a tranche that
+// resolves.
+func RelayNodeName(s string) error {
 	if err := Label(s); err != nil {
 		return err
 	}

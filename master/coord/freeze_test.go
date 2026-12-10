@@ -48,7 +48,7 @@ func (w *world) enrollGate(name string) (*node, model.Tranche) {
 // nested lock the store froze within a second or two of this.
 func TestNoNestedStoreLocks(t *testing.T) {
 	w := setup(t)
-	mw, _ := w.enrollGate("mw")
+	mw, _ := w.enrollGate("mw1")
 	aws := w.enrollRelay("aws")
 	w.c.LongPoll = time.Millisecond
 

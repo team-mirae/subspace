@@ -181,9 +181,9 @@ func TestOneSyncPerNode(t *testing.T) {
 // After a demotion or transfer, a node renews early into its new identity.
 func TestRenewAfterIdentityChange(t *testing.T) {
 	w := setup(t)
-	web := w.enroll("web", "core")
+	web := w.enroll("web1", "core")
 	_, svc := w.serviceCert(web, "grafana")
-	out := hostctl.Execute(w.c, hostctl.Request{Cmd: "node demote", Args: []string{"web", "edge"}, Caller: "test"})
+	out := hostctl.Execute(w.c, hostctl.Request{Cmd: "node demote", Args: []string{"web1", "edge"}, Caller: "test"})
 	if out.Error != "" {
 		t.Fatal(out.Error)
 	}
@@ -242,7 +242,7 @@ func TestEnrollStartFlood(t *testing.T) {
 	start := func(remote string) (api.EnrollStartResponse, error) {
 		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
-		return w.c.StartEnrollment(signed(k, api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64",
+		return w.c.StartEnrollment(signed(k, api.EnrollStart{Name: "box1", Tranche: "core", OS: "linux", Arch: "amd64",
 			WGPublicKey: make([]byte, 32), MLKEMStatic: newKEMKey(), IdentityKey: pkix}), remote)
 	}
 	var first, prev api.EnrollStartResponse
@@ -290,7 +290,7 @@ func TestEnrollStartFlood(t *testing.T) {
 	for range 6 {
 		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
-		req := signed(k, api.EnrollStart{Name: "box", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
+		req := signed(k, api.EnrollStart{Name: "box1", Tranche: "core", OS: "linux", Arch: "amd64", WGPublicKey: make([]byte, 32),
 			MLKEMStatic: newKEMKey(), IdentityKey: pkix})
 		codes[post(t, w.srv.Client(), w.srv.URL+api.PathEnrollStart, req, nil)]++
 	}
@@ -390,7 +390,7 @@ func TestRenameRevokesOldNameCerts(t *testing.T) {
 	oldSerial := w.nodeRow(mac.result.NodeID).CertSerial
 	w.c.Store.Update(host, "node.rename", func(tx *store.Tx) error {
 		n, _ := store.Get(tx, db.Nodes, mac.result.NodeID)
-		n.Name = "studio"
+		n.Name = "studio1"
 		return store.Put(tx, db.Nodes, n)
 	})
 	var cr api.CertResponse

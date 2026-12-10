@@ -65,7 +65,7 @@ func TestNodeReauthorize(t *testing.T) {
 		if out := mustRun(t, c, "relay show", "aws"); !strings.Contains(out, c2.list[:len(c2.list)-1]) {
 			t.Errorf("%v on: relay show doesn't say so:\n%s", c2.in, out)
 		}
-		if st := lines(mustRun(t, c, "status"), "node web"); len(st) != 0 {
+		if st := lines(mustRun(t, c, "status"), "node web1"); len(st) != 0 {
 			t.Errorf("%v on: status warns about web, whose keys last 180 days: %q", c2.in, st)
 		}
 	}
@@ -77,19 +77,19 @@ func TestNodeReauthorize(t *testing.T) {
 	if got := row("aws").KeyExpiresAt; !got.After(was) || got.Sub(time.Now()) < 89*day || got.Sub(time.Now()) > 90*day+time.Hour || !strings.Contains(out, "keys now expire") {
 		t.Fatalf("reauthorize aws: keys expire %v (was %v): %s", got, was, out)
 	}
-	mustRun(t, c, "node reauthorize", "web", "-days", "20")
-	if got := row("web").KeyExpiresAt.Sub(time.Now()); got < 19*day || got > 20*day+time.Hour {
+	mustRun(t, c, "node reauthorize", "web1", "-days", "20")
+	if got := row("web1").KeyExpiresAt.Sub(time.Now()); got < 19*day || got > 20*day+time.Hour {
 		t.Fatalf("reauthorize web -days 20: %v left", got)
 	}
-	if st := lines(mustRun(t, c, "status"), "node web"); len(st) != 1 || !strings.Contains(st[0], "days left") {
+	if st := lines(mustRun(t, c, "status"), "node web1"); len(st) != 1 || !strings.Contains(st[0], "days left") {
 		t.Fatalf("status after shortening web's keys to 20 days: %q", st)
 	}
 	// Never past what the tranche allows: 90 days where exposed, else 180.
 	mustRefuse(t, c, "1 to 90", "node reauthorize", "aws", "-days", "91")
-	mustRefuse(t, c, "1 to 180", "node reauthorize", "web", "-days", "181")
-	mustRefuse(t, c, "1 to 180", "node reauthorize", "web", "-days", "-5")
+	mustRefuse(t, c, "1 to 180", "node reauthorize", "web1", "-days", "181")
+	mustRefuse(t, c, "1 to 180", "node reauthorize", "web1", "-days", "-5")
 	mustRefuse(t, c, "no node", "node reauthorize", "nosuch")
-	mustRun(t, c, "node reauthorize", "web", "-days", "180")
+	mustRun(t, c, "node reauthorize", "web1", "-days", "180")
 
 	// A node whose certificate ran out while its keys were expired is told
 	// apart: within the renewal grace it comes back by itself, past it it
@@ -97,7 +97,7 @@ func TestNodeReauthorize(t *testing.T) {
 	setCert := func(end time.Time) {
 		t.Helper()
 		if err := c.Store.Update(hostActor, "test", func(tx *store.Tx) error {
-			n, _ := nodeByName(tx, "web")
+			n, _ := nodeByName(tx, "web1")
 			n.CertSerial, n.CertNotAfter = "abc123", end
 			return store.Put(tx, db.Nodes, n)
 		}); err != nil {
@@ -105,11 +105,11 @@ func TestNodeReauthorize(t *testing.T) {
 		}
 	}
 	setCert(time.Now().Add(-10 * day))
-	if out := mustRun(t, c, "node reauthorize", "web"); !strings.Contains(out, "renews by itself") {
+	if out := mustRun(t, c, "node reauthorize", "web1"); !strings.Contains(out, "renews by itself") {
 		t.Fatalf("certificate expired 10 days ago:\n%s", out)
 	}
 	setCert(time.Now().Add(-31 * day))
-	if out := mustRun(t, c, "node reauthorize", "web"); !strings.Contains(out, "enroll it again") {
+	if out := mustRun(t, c, "node reauthorize", "web1"); !strings.Contains(out, "enroll it again") {
 		t.Fatalf("certificate expired 31 days ago:\n%s", out)
 	}
 }

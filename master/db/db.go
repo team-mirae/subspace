@@ -893,7 +893,11 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 	if old == nil || old.Name != new.Name {
 		// Checked for new names only: a node that holds a name reserved
 		// since keeps it.
-		if err := validate.NodeName(new.Name); err != nil {
+		checkName := validate.NodeName
+		if t.Relay {
+			checkName = validate.RelayNodeName
+		}
+		if err := checkName(new.Name); err != nil {
 			return err
 		}
 		if len(store.Filter(r, Tranches, func(o *model.Tranche) bool { return o.Name == new.Name })) > 0 {

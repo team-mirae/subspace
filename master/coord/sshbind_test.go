@@ -192,7 +192,7 @@ func TestSSHCertDoesNotRevealHiddenNodes(t *testing.T) {
 		_, err := w.approve(sess, u, code)
 		return err
 	})
-	edge := w.enroll("box", "edge")
+	edge := w.enroll("box1", "edge")
 	if m, code := w.sync(edge, 0); code != 200 || len(m.Peers) != 0 {
 		t.Fatalf("the box sees peers (%d): the test needs a hidden node", code)
 	}
@@ -236,7 +236,7 @@ func TestSSHCertDoesNotRevealHiddenNodes(t *testing.T) {
 // for midway and nothing else (round-6 #184). The owner's own node does.
 func TestSSHCertRefusedToGateNode(t *testing.T) {
 	w := setup(t)
-	mw, gate := w.enrollGate("mw")
+	mw, gate := w.enrollGate("mw1")
 	mac := w.enroll("mac", "core")
 	vps := w.enroll("vps", "cloud")
 	w.addRoute("shell", gate, vps, func(r *model.Route) { r.TargetPort = 22 })

@@ -196,12 +196,12 @@ func TestListenerKeepsNodeSlots(t *testing.T) {
 		NodeTotal: 4, NodePerClient: 4})
 	var anon []conn
 	for i := range 8 {
-		c := p.dial(fmt.Sprintf("198.51.%d.1:1", 100+i)) // a /24 each
-		p.request(c, false)                              // and keeps the request going
+		c := p.dial(fmt.Sprintf("10.%d.0.1:1", 100+i)) // an allocation each
+		p.request(c, false)                            // and keeps the request going
 		anon = append(anon, c)
 	}
 	// A browser: no idle connection to displace, nothing old enough, and
-	// no network holding more than its own would
+	// no allocation holding more than its own would
 	// (TestListenerAnonymousCrowd).
 	br := p.dial("203.0.113.9:1")
 	p.request(br, false)
@@ -367,26 +367,44 @@ func heard(c conn) {
 // (round-7 #187). A newcomer that ties is refused instead. (A node that
 // comes when the pool is already full that way is refused too, unless
 // its address holds a reserved slot: TestListenerPendingNodeReserve.)
+// The /24s are tried in two allocations that are not the node's, in the
+// node's own, and each in an allocation of its own.
 func TestListenerPendingChurnFromSpreadNetworks(t *testing.T) {
-	for _, k := range []int{128, 255, 256, 300} {
-		for _, n := range []int{256, 1000} {
-			p := newPools(t, coordLimits())
-			addr := func(i int) string { return fmt.Sprintf("10.%d.%d.1:%d", (i%k)/250, (i%k)%250, 1000+i) }
-			i := 0
-			for ; i < 255; i++ {
-				heard(p.dial(addr(i)))
-				p.advance(2 * time.Millisecond)
+	shapes := []struct {
+		name string
+		at   func(j int) string
+	}{
+		{"in two other allocations", func(j int) string { return fmt.Sprintf("10.%d.%d.1", j/250, j%250) }},
+		{"in the node's allocation", func(j int) string {
+			o := j % 255
+			if o >= 113 { // not the node's /24
+				o++
 			}
-			node := p.dial("203.0.113.5:4242")
-			heard(node)
-			for range n { // about 1000 a second
-				heard(p.dial(addr(i)))
-				i++
-				p.advance(time.Millisecond)
-			}
-			p.request(node, true)
-			if st := p.stats(); isClosed(node.fake) || st.Nodes != 1 {
-				t.Errorf("%d /24s, %d connections during the handshake: node closed %v; stats %+v", k, n, isClosed(node.fake), st)
+			return fmt.Sprintf("203.0.%d.%d", o, 1+j/255)
+		}},
+		{"an allocation each", func(j int) string { return fmt.Sprintf("%d.%d.0.1", 11+j/250, j%250) }},
+	}
+	for _, shape := range shapes {
+		for _, k := range []int{128, 255, 256, 300} {
+			for _, n := range []int{256, 1000} {
+				p := newPools(t, coordLimits())
+				addr := func(i int) string { return fmt.Sprintf("%s:%d", shape.at(i%k), 1000+i) }
+				i := 0
+				for ; i < 255; i++ {
+					heard(p.dial(addr(i)))
+					p.advance(2 * time.Millisecond)
+				}
+				node := p.dial("203.0.113.5:4242")
+				heard(node)
+				for range n { // about 1000 a second
+					heard(p.dial(addr(i)))
+					i++
+					p.advance(time.Millisecond)
+				}
+				p.request(node, true)
+				if st := p.stats(); isClosed(node.fake) || st.Nodes != 1 {
+					t.Errorf("%d /24s %s, %d connections during the handshake: node closed %v; stats %+v", k, shape.name, n, isClosed(node.fake), st)
+				}
 			}
 		}
 	}
@@ -394,10 +412,10 @@ func TestListenerPendingChurnFromSpreadNetworks(t *testing.T) {
 	// progress: it gives way to anyone.
 	p := newPools(t, coordLimits())
 	for i := range 256 {
-		heard(p.dial(fmt.Sprintf("10.0.%d.1:1", i)))
+		heard(p.dial(fmt.Sprintf("10.%d.0.1:1", i))) // an allocation each
 	}
 	if c := p.dial("192.0.2.1:1"); c.server != nil {
-		t.Fatal("a newcomer displaced a network's only pending connection")
+		t.Fatal("a newcomer displaced an allocation's only pending connection")
 	}
 	p.advance(5 * time.Second)
 	if c := p.dial("192.0.2.1:2"); c.server == nil {
@@ -452,7 +470,7 @@ func TestListenerPendingNodeReserve(t *testing.T) {
 	n1.server.Close() // the node goes away, to come back later
 	p.advance(time.Second)
 
-	addr := func(i int) string { return fmt.Sprintf("10.%d.%d.1:%d", i/250, i%250, 1000+i) }
+	addr := func(i int) string { return fmt.Sprintf("%d.%d.0.1:%d", 11+i/250, i%250, 1000+i) } // an allocation each
 	for i := range 1000 {
 		heard(p.dial(addr(i)))
 		p.advance(time.Millisecond)
@@ -461,7 +479,7 @@ func TestListenerPendingNodeReserve(t *testing.T) {
 		t.Fatalf("others hold %d pending slots, want 192 (256 less the reserve); stats %+v", st.Pending, st)
 	}
 	if c := p.dial("192.0.2.77:1"); c.server != nil {
-		t.Fatal("a new network got in with every pending slot outside the reserve held by a network of its own")
+		t.Fatal("a new network got in with every pending slot outside the reserve held by an allocation of its own")
 	}
 	// The node comes back, from where it was; and others behind the same
 	// address with it, as many as the reserve.

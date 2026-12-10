@@ -149,7 +149,7 @@ func (s *Service) allowedAlgs() []int {
 
 func (s *Service) addCeremony(c *ceremony, by Client) (string, error) {
 	c.counterSeq = s.counted.begin()
-	return s.pending.add(c, by.owners(), s.Now())
+	return s.pending.add(c, by, s.Now())
 }
 
 func (s *Service) takeCeremony(id, purpose string) (*ceremony, error) {

@@ -187,6 +187,8 @@ type limits struct {
 	// sign-in limits ceremony starts: a client address can be had for
 	// nothing, so a new one starts with a few tokens, not a full burst.
 	enroll *ratelimit.Tiered
+	// poll limits enrollment polls the same way.
+	poll *ratelimit.Tiered
 }
 
 // Enrollment starts per client address (an IPv4 address, an IPv6 /64):
@@ -199,12 +201,31 @@ const (
 	enrollStartFirst = 3
 )
 
+// Enrollment polls per client address (an IPv4 address, an IPv6 /64):
+// pollLimitFirst at once from one not seen lately, one more every
+// pollLimitEvery, up to pollLimitBurst saved up; a /56 gets twice that, a
+// /48 or an IPv4 /24 four times. The limit is there for whoever polls
+// without an enrollment, not for devices: a device polls once in
+// enrollPollEvery seconds, an address has at most maxPendingPerHost
+// requests waiting and a network maxPendingPerNet, and a network's may all
+// sit in one /56. That is 3.4 polls a second from an address where 8 are
+// allowed, and 13.4 from a /56 or a network where 16 and 32 are, so
+// devices that poll as they are told are not refused however many of them
+// share an address. It matters that they are not: clients poll on through
+// a 429, but a relay built before this limit ends its enrollment at one.
+const (
+	pollLimitEvery = 125 * time.Millisecond
+	pollLimitBurst = 40
+	pollLimitFirst = 20
+)
+
 func (c *Coordinator) initLimits() {
 	c.limits.once.Do(func() {
 		for i, s := range limitSpecs {
 			c.limits.l[i] = ratelimit.New(s.every, s.burst, limitMaxKeys)
 		}
 		c.limits.enroll = ratelimit.NewTiered(enrollStartEvery, enrollStartBurst, enrollStartFirst, limitMaxKeys)
+		c.limits.poll = ratelimit.NewTiered(pollLimitEvery, pollLimitBurst, pollLimitFirst, limitMaxKeys)
 	})
 }
 
@@ -221,6 +242,17 @@ func (c *Coordinator) take(class limitClass, key string) (ok bool, wait time.Dur
 func (c *Coordinator) allowEnrollStart(w http.ResponseWriter, remoteAddr string) bool {
 	c.initLimits()
 	ok, wait := c.limits.enroll.Allow(remoteAddr, c.Now())
+	if !ok {
+		tooMany(w, wait)
+	}
+	return ok
+}
+
+// allowEnrollPoll takes an enrollment-poll token for a client address.
+// When there is none it answers 429 with Retry-After and returns false.
+func (c *Coordinator) allowEnrollPoll(w http.ResponseWriter, remoteAddr string) bool {
+	c.initLimits()
+	ok, wait := c.limits.poll.Allow(remoteAddr, c.Now())
 	if !ok {
 		tooMany(w, wait)
 	}

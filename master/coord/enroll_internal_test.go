@@ -19,7 +19,12 @@ func TestDropOldestKeepsApproved(t *testing.T) {
 		"waiting-old":  {created: now.Add(-time.Minute)},
 	}}
 	unapproved := func(p *pending) bool { return p.result == nil }
-	if !e.dropOldest(unapproved) {
+	drop := func() bool {
+		v := e.oldest(unapproved)
+		delete(e.pending, v)
+		return v != ""
+	}
+	if !drop() {
 		t.Fatal("nothing dropped")
 	}
 	if _, ok := e.pending["waiting-old"]; ok {
@@ -28,8 +33,8 @@ func TestDropOldestKeepsApproved(t *testing.T) {
 	if _, ok := e.pending["approved-old"]; !ok {
 		t.Fatal("approved request dropped")
 	}
-	e.dropOldest(unapproved)
-	if e.dropOldest(unapproved) {
+	drop()
+	if drop() {
 		t.Fatal("dropped an approved request")
 	}
 	if len(e.pending) != 1 {

@@ -22,15 +22,16 @@ func (e *env) expired(id string) bool {
 	return err != nil && strings.Contains(err.Error(), "expired")
 }
 
-// flood starts sign-ins from one new network after another (the /48s of a
-// /32) until no more ceremonies fit.
+// flood starts one sign-in from each of as many allocations (an IPv6 /32
+// each) as it takes to fill the table. One each, because that is what
+// leaves a newcomer nothing to push out: nobody holds more than it would.
 func (e *env) flood(t *testing.T) {
 	t.Helper()
 	for i := 0; e.a.PendingCeremonies() < auth.MaxPendingAnon; i++ {
 		if i > 0xffff {
-			t.Fatalf("%d ceremonies pending after a begin from each of 65,536 networks", e.a.PendingCeremonies())
+			t.Fatalf("%d ceremonies pending after a begin from each of 65,536 allocations", e.a.PendingCeremonies())
 		}
-		if _, _, err := e.a.BeginLoginFrom(auth.ClientAt(fmt.Sprintf("[2001:db8:%x::1]:1", i)), ""); err != nil {
+		if _, _, err := e.a.BeginLoginFrom(auth.ClientAt(fmt.Sprintf("[fd00:%x::1]:1", i)), ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -67,19 +68,85 @@ func TestBeginFloodDoesNotDropYoungCeremonies(t *testing.T) {
 	if got := e.a.PendingCeremonies(); got != auth.MaxPendingPerNet+1 {
 		t.Fatalf("%d ceremonies pending after one /24 flooded, want its cap %d and the victim's", got, auth.MaxPendingPerNet)
 	}
-	// Many networks (a botnet, or the /48s of a /32) fill the table.
+	// One allocation walks its networks (the /48s of a routed /32): bounded
+	// as one allocation, however many networks it has, and it pushes out
+	// nothing of its own that is young.
+	for i := range 2000 {
+		e.a.BeginLoginFrom(auth.ClientAt(fmt.Sprintf("[2001:db8:%x::1]:1", i)), "")
+	}
+	if got, want := e.a.PendingCeremonies(), auth.MaxPendingPerWide+auth.MaxPendingPerNet+1; got != want {
+		t.Fatalf("%d ceremonies pending after one /32 flooded, want %d: its cap, the /24's and the victim's", got, want)
+	}
+	// Many allocations (a botnet), one ceremony each, fill the table.
 	e.flood(t)
 	if e.a.PendingCeremonies() != auth.MaxPendingAnon {
 		t.Fatalf("the flood left %d ceremonies pending, want the table full", e.a.PendingCeremonies())
 	}
-	// Full of ceremonies that are seconds old: a new one is refused; none
-	// is dropped for it.
+	// Full, but two allocations hold more than one: a newcomer from
+	// anywhere else gets in at their cost, whatever their ceremonies' age,
+	// until they hold no more than it would.
 	e.now = e.now.Add(10 * time.Second)
-	if _, _, err := e.a.BeginLoginFrom(auth.ClientAt("203.0.113.50:1"), ""); !errors.Is(err, auth.ErrBusy) {
-		t.Fatalf("begin into a table full of young ceremonies: %v, want ErrBusy", err)
+	admitted := 0
+	for ; admitted <= auth.MaxPendingAnon; admitted++ {
+		_, _, err := e.a.BeginLoginFrom(auth.ClientAt(fmt.Sprintf("[fd01:%x::1]:1", admitted)), "")
+		if errors.Is(err, auth.ErrBusy) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if got := e.a.PendingCeremonies(); got != auth.MaxPendingAnon {
+			t.Fatalf("%d ceremonies pending after a newcomer was let into a full table, want %d", got, auth.MaxPendingAnon)
+		}
+	}
+	if want := auth.MaxPendingPerWide - 1 + auth.MaxPendingPerNet - 1; admitted != want {
+		t.Fatalf("%d newcomers got into the full table, want %d: all that the /32 and the /24 held but one each", admitted, want)
+	}
+	// Now every allocation holds one, seconds old: a new one is refused,
+	// a second one from an allocation that has one as well, and none is
+	// dropped for either.
+	for _, from := range []string{"203.0.113.50:1", "[fd00:0:1::1]:1"} {
+		if _, _, err := e.a.BeginLoginFrom(auth.ClientAt(from), ""); !errors.Is(err, auth.ErrBusy) {
+			t.Fatalf("begin from %s into a table full of young ceremonies, one per allocation: %v, want ErrBusy", from, err)
+		}
 	}
 	if e.a.PendingCeremonies() != auth.MaxPendingAnon || e.expired(victim) {
-		t.Fatal("a ceremony that was seconds old was dropped for a new one")
+		t.Fatal("a ceremony that was seconds old was dropped for a new one from an allocation holding as many")
+	}
+	// Past the grace time the old ones give way to a newcomer.
+	e.now = e.now.Add(auth.CeremonyGrace)
+	if _, _, err := e.a.BeginLoginFrom(auth.ClientAt("203.0.113.50:1"), ""); err != nil {
+		t.Fatalf("begin into a table full of ceremonies past the grace time: %v", err)
+	}
+}
+
+// The networks of one allocation (the /48s of a routed /32), each begun
+// from until it is at its cap and again as its ceremonies turn
+// CeremonyGrace old, hold the allocation's share of the table and no more,
+// and nobody else's sign-in is refused or dropped for them.
+func TestBeginFloodFromOneAllocation(t *testing.T) {
+	e := setup(t)
+	const nets = 400 // times MaxPendingPerNet: more than the table holds
+	round := func() {
+		for i := range nets * auth.MaxPendingPerNet {
+			e.a.BeginLoginFrom(auth.ClientAt(fmt.Sprintf("[2001:db8:%x:%x::1]:1", i%nets, i/nets%4)), "")
+		}
+	}
+	for minute := range 4 {
+		round()
+		if got := e.a.PendingCeremonies(); got > auth.MaxPendingPerWide+minute {
+			t.Fatalf("minute %d: %d ceremonies pending, want the allocation's %d and the sign-ins from elsewhere", minute, got, auth.MaxPendingPerWide)
+		}
+		// Someone else signs in meanwhile, and their ceremony stays.
+		id, _, err := e.a.BeginLoginFrom(auth.ClientAt(fmt.Sprintf("198.51.100.%d:1", minute)), "")
+		if err != nil {
+			t.Fatalf("minute %d: sign-in from elsewhere during the flood: %v", minute, err)
+		}
+		e.now = e.now.Add(auth.CeremonyGrace / 2)
+		round()
+		if e.expired(id) {
+			t.Fatalf("minute %d: a sign-in from elsewhere was dropped for the flood", minute)
+		}
+		e.now = e.now.Add(auth.CeremonyGrace / 2)
 	}
 }
 

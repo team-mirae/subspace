@@ -42,21 +42,26 @@ import (
 // own network, and the new start is refused instead (ErrEnrollBusy). At
 // the allocation cap it is the oldest request of the network (then
 // address) there holding the most that makes room: at any age for a
-// newcomer from a network there that would hold fewer, otherwise once it
-// is past enrollGrace (failing that, the most-represented one past
-// enrollGrace). A few /24s (/48s) inside one /16 (/32), each under its
-// caps, kept the allocation's slots young and locked everyone else in it
-// out (round-8 #281 follow-up).
+// newcomer from a network there that would hold fewer, and once it is
+// past enrollGrace for one from a network that would hold as many. A few
+// /24s (/48s) inside one /16 (/32), each under its caps, kept the
+// allocation's slots young and locked everyone else in it out (round-8
+// #281 follow-up).
 //
 // The table as a whole is shared: a full one makes room from the
 // allocation (then network, then address) with the most waiting
 // requests, for a newcomer whose own holds fewer, at any age (as the
 // coordinator's pending connections do). Otherwise only a request past
-// enrollGrace makes room, again the most-represented first. A flood from
-// a few hundred networks each under its caps kept the table full of young
-// requests and refused every other start (round-8 #281); it now has to
-// come from as many allocations as the table has slots. A request being
-// approved, or approved and not yet collected, is never dropped.
+// enrollGrace makes room, the most-represented first, and only for a
+// newcomer whose own would hold no more than that request's does
+// (roomFor). A flood from a few hundred networks each under its caps kept
+// the table full of young requests and refused every other start (round-8
+// #281); it now has to come from as many allocations as the table has
+// slots. A request being approved, or approved and not yet collected, is
+// never dropped.
+//
+// A start that is refused changes nothing: what it would have replaced or
+// pushed out stays.
 const (
 	EnrollTTL         = 10 * time.Minute
 	enrollPollEvery   = 3
@@ -259,12 +264,27 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 	defer c.enroll.mu.Unlock()
 	e := &c.enroll
 	e.prune(now)
+	// What this start takes out of the table goes for good only if the
+	// start is accepted: a refused one costs nobody their request, the
+	// device's own earlier one included.
+	out := map[string]*pending{}
+	take := func(code string) {
+		out[code] = e.pending[code]
+		delete(e.pending, code)
+	}
+	refuse := func(err error) (api.EnrollStartResponse, error) {
+		for code, o := range out {
+			e.pending[code] = o
+		}
+		return api.EnrollStartResponse{}, err
+	}
 	// One waiting request per identity key. The same signature again is a
 	// copy (anyone who saw the request could send it on and on, from as
 	// many addresses as they have), kept out for as long as the request it
 	// copies is held. A new signature is the device itself starting over:
 	// it replaces the device's request that waits. (One that is approved
 	// stays until it is collected or expires: its node exists.)
+	var own []string
 	for code, o := range e.pending {
 		if o.identity != p.identity {
 			continue
@@ -273,60 +293,53 @@ func (c *Coordinator) StartEnrollment(req api.EnrollStart, remote string) (api.E
 			return api.EnrollStartResponse{}, ErrEnrollReplay
 		}
 		if o.waiting() {
-			delete(e.pending, code)
+			own = append(own, code)
 		}
 	}
+	for _, code := range own {
+		take(code)
+	}
 	old := func(o *pending) bool { return o.waiting() && now.Sub(o.created) >= enrollGrace }
-	// Counted again after each request dropped: the allocation's check
+	// Counted again after each request taken out: the allocation's check
 	// counted one dropped at the address or network cap, and refused a
 	// start it had room for.
 	n := e.counts()
 	if n.host[p.host] >= maxPendingPerHost {
-		if !e.dropOldest(func(o *pending) bool { return o.host == p.host && old(o) }) {
-			return api.EnrollStartResponse{}, ErrEnrollBusy
+		v := e.oldest(func(o *pending) bool { return o.host == p.host && old(o) })
+		if v == "" {
+			return refuse(ErrEnrollBusy)
 		}
+		take(v)
 		n = e.counts()
 	}
 	if n.net[p.net] >= maxPendingPerNet {
-		if !e.dropOldest(func(o *pending) bool { return o.net == p.net && old(o) }) {
-			return api.EnrollStartResponse{}, ErrEnrollBusy
+		v := e.oldest(func(o *pending) bool { return o.net == p.net && old(o) })
+		if v == "" {
+			return refuse(ErrEnrollBusy)
 		}
+		take(v)
 		n = e.counts()
 	}
 	if n.wide[p.wide] >= maxPendingPerWide {
-		// Within the allocation, as in the whole table: the request of
-		// the network (then address) there holding the most makes room
-		// at any age for a newcomer whose own would hold fewer; failing
-		// that, the most-represented one past enrollGrace, if the
-		// newcomer's would hold no more. (A crowd that keeps its own
-		// requests young by replacing them must not push out the one
-		// request of another network as soon as it is old.)
-		v := e.victim(n, func(o *pending) bool { return o.wide == p.wide && o.waiting() })
-		if v == "" || !n.yields(e.pending[v], p, false) {
-			v = e.victim(n, func(o *pending) bool { return o.wide == p.wide && old(o) })
-			if v != "" && !n.yields(e.pending[v], p, true) {
-				v = ""
-			}
-		}
+		// Within the allocation, as in the whole table.
+		v := e.roomFor(n, p, now, func(o *pending) bool { return o.wide == p.wide })
 		if v == "" {
-			return api.EnrollStartResponse{}, ErrEnrollBusy
+			return refuse(ErrEnrollBusy)
 		}
-		delete(e.pending, v)
+		take(v)
 	}
 	// Collected requests go first (they are kept only to answer an
-	// approval sent twice); then the most-represented waiting request, if
-	// the newcomer's allocation or network holds fewer; then the
-	// most-represented one past enrollGrace.
-	if len(e.pending) >= maxPendingEnroll && !e.dropOldest(func(o *pending) bool { return o.collected }) {
-		n = e.counts()
-		v := e.victim(n, func(o *pending) bool { return o.waiting() })
-		if v == "" || !n.yields(e.pending[v], p, false) {
-			v = e.victim(n, old)
+	// approval sent twice); then a waiting request that gives way to the
+	// newcomer.
+	if len(e.pending) >= maxPendingEnroll {
+		v := e.oldest(func(o *pending) bool { return o.collected })
+		if v == "" {
+			v = e.roomFor(e.counts(), p, now, func(*pending) bool { return true })
 		}
 		if v == "" {
-			return api.EnrollStartResponse{}, ErrEnrollBusy
+			return refuse(ErrEnrollBusy)
 		}
-		delete(e.pending, v)
+		take(v)
 	}
 	dc := make([]byte, 32)
 	rand.Read(dc)
@@ -417,6 +430,23 @@ func (n enrollCounts) yields(v, p *pending, orTie bool) bool {
 	return orTie
 }
 
+// roomFor picks the waiting request among those in selects that makes room
+// for newcomer p; "" if none does. It is the most-represented one (before)
+// of those that give way to p (yields): at any age if p's allocation
+// (then network, then address) would hold fewer than that request's with
+// p counted, and once past enrollGrace if p's would hold as many.
+//
+// Age alone makes room for nobody whose own would hold more. A device may
+// sign its request again as often as it likes, and its new one replaces
+// the old, so a crowd's requests can all be younger than enrollGrace: the
+// requests past it are then other people's, and they keep the time their
+// user was told they have against a newcomer of the crowd. Caller holds mu.
+func (e *enrollments) roomFor(n enrollCounts, p *pending, now time.Time, in func(*pending) bool) string {
+	return e.victim(n, func(o *pending) bool {
+		return in(o) && o.waiting() && n.yields(o, p, now.Sub(o.created) >= enrollGrace)
+	})
+}
+
 // victim is the request match selects that makes room first (before);
 // "" if there is none. Caller holds mu.
 func (e *enrollments) victim(n enrollCounts, match func(*pending) bool) string {
@@ -429,20 +459,16 @@ func (e *enrollments) victim(n enrollCounts, match func(*pending) bool) string {
 	return best
 }
 
-// dropOldest removes the oldest pending request that match selects and
-// reports whether there was one. Caller holds mu.
-func (e *enrollments) dropOldest(match func(*pending) bool) bool {
+// oldest is the oldest pending request that match selects; "" if there is
+// none. Caller holds mu.
+func (e *enrollments) oldest(match func(*pending) bool) string {
 	var oldest string
 	for code, p := range e.pending {
 		if match(p) && (oldest == "" || p.created.Before(e.pending[oldest].created)) {
 			oldest = code
 		}
 	}
-	if oldest == "" {
-		return false
-	}
-	delete(e.pending, oldest)
-	return true
+	return oldest
 }
 
 // byUserCode finds the request waiting for approval under a user code.

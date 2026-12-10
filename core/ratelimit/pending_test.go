@@ -69,12 +69,20 @@ func TestListenerPendingSpreadRedial(t *testing.T) {
 	// What a network has opened lately decides only between networks that
 	// hold as many, and only one that opened fewer wins: two networks new
 	// to the pool still tie, and the newcomer is refused.
+	// That holds between allocations, and between the networks of one.
 	p := newPools(t, coordLimits())
 	for i := range 256 {
-		heard(p.dial(fmt.Sprintf("10.0.%d.1:1", i)))
+		heard(p.dial(fmt.Sprintf("10.%d.0.1:1", i))) // an allocation each
 	}
 	if c := p.dial("192.0.2.1:1"); c.server != nil {
-		t.Fatal("a newcomer displaced a network's only pending connection, both networks new")
+		t.Fatal("a newcomer displaced an allocation's only pending connection, both allocations new")
+	}
+	p = newPools(t, coordLimits())
+	for i := range 256 {
+		heard(p.dial(fmt.Sprintf("[2001:db8:%x::1]:1", i))) // a /48 each, of one allocation
+	}
+	if c := p.dial("[2001:db8:ffff::1]:1"); c.server != nil {
+		t.Fatal("a newcomer displaced a network's only pending connection, both networks new and of one allocation")
 	}
 }
 

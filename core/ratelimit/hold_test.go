@@ -35,6 +35,9 @@ type hold struct {
 	nodes   int            // 20 if 0
 	nodeAt  func(i int) string
 	node    func(p *pools, i int, c conn) // the node's first request (p.request(c, true) if nil)
+	// browserAt is where the n-th browser comes from (a /24 of browsers
+	// in 192.0.2.0/24 if nil).
+	browserAt func(n int) string
 }
 
 type holdResult struct {
@@ -131,7 +134,11 @@ func (h hold) play(t *testing.T) holdResult {
 		if el >= nextBrowser {
 			nextBrowser += 10 * time.Second
 			r.browserTries++
-			if b := p.dial(fmt.Sprintf("192.0.2.%d:%d", 1+r.browserTries%200, 5000+r.browserTries)); b.server != nil {
+			at := fmt.Sprintf("192.0.2.%d:%d", 1+r.browserTries%200, 5000+r.browserTries)
+			if h.browserAt != nil {
+				at = h.browserAt(r.browserTries)
+			}
+			if b := p.dial(at); b.server != nil {
 				heard(b)
 				p.request(b, false)
 				if !isClosed(b.fake) {
@@ -146,9 +153,14 @@ func (h hold) play(t *testing.T) holdResult {
 	return r
 }
 
-// v4Nets is one address in each of k /24s.
+// v4Nets is one address in each of k /24s, of one or two allocations.
 func v4Nets(k int) func(int) string {
 	return func(i int) string { return fmt.Sprintf("10.%d.%d.1:%d", (i%k)/250, (i%k)%250, 1000+i%60000) }
+}
+
+// v4Allocs is one address in each of k allocations (/16s).
+func v4Allocs(k int) func(int) string {
+	return func(i int) string { return fmt.Sprintf("%d.%d.0.1:%d", 11+(i%k)/250, (i%k)%250, 1000+i%60000) }
 }
 
 // v6Nets is one address in each of n /48s, used in turn.
@@ -161,14 +173,35 @@ func v6Nets(n int) func(int) string {
 
 // However the held connections are used before they are replaced, and
 // however quickly, nodes that come after a restart (no node address
-// known) and browsers get in (round-8 #209 and its follow-ups).
+// known) and browsers get in (round-8 #209 and its follow-ups): whether
+// the holder's /24s are in an allocation that is not theirs (it holds the
+// most, and gives way), each in an allocation of its own (they are told
+// apart by what each allocation opened lately), or in the same allocation
+// as the nodes and browsers (by what each network did).
 func TestListenerHoldVariants(t *testing.T) {
-	for _, k := range []int{192, 256} {
-		for _, u := range []use{usePlain, useOneByte, useAnswered} {
-			for _, every := range []time.Duration{4900 * time.Millisecond, time.Second, time.Second / 4} {
-				r := hold{k: k, every: every, use: u, addr: v4Nets(k), lim: reserveLimits(), run: 2 * time.Minute}.play(t)
-				if r.in != 20 || r.browsers != r.browserTries {
-					t.Errorf("%d /24s, %s, every %v: nodes %d/20, browsers %d/%d; %+v", k, u, every, r.in, r.browsers, r.browserTries, r.st)
+	shapes := []struct {
+		name string
+		hold func(k int) hold
+	}{
+		{"in another allocation", func(k int) hold { return hold{addr: v4Nets(k)} }},
+		{"an allocation each", func(k int) hold { return hold{addr: v4Allocs(k)} }},
+		{"in the nodes' allocation", func(k int) hold {
+			return hold{
+				addr:      func(i int) string { return fmt.Sprintf("[2001:db8:%x::1]:%d", i%k, 1000+i%60000) },
+				nodeAt:    func(i int) string { return fmt.Sprintf("[2001:db8:f000:%x::1]:4242", i) },
+				browserAt: func(n int) string { return fmt.Sprintf("[2001:db8:f001:%x::1]:%d", n%200, 5000+n) },
+			}
+		}},
+	}
+	for _, shape := range shapes {
+		for _, k := range []int{192, 256} {
+			for _, u := range []use{usePlain, useOneByte, useAnswered} {
+				for _, every := range []time.Duration{4900 * time.Millisecond, time.Second, time.Second / 4} {
+					h := shape.hold(k)
+					h.k, h.every, h.use, h.lim, h.run = k, every, u, reserveLimits(), 2*time.Minute
+					if r := h.play(t); r.in != 20 || r.browsers != r.browserTries {
+						t.Errorf("%d /24s %s, %s, every %v: nodes %d/20, browsers %d/%d; %+v", k, shape.name, u, every, r.in, r.browsers, r.browserTries, r.st)
+					}
 				}
 			}
 		}
@@ -222,7 +255,7 @@ func TestListenerCloseAfterAnswer(t *testing.T) {
 func TestListenerRefusedAnonymousNotCounted(t *testing.T) {
 	p := newPools(t, Limits{Pending: 64, Total: 8, PerClient: 4, Idle: 15 * time.Second, MaxAge: time.Minute, HardAge: 5 * time.Minute})
 	for i := range 8 {
-		p.request(p.dial(fmt.Sprintf("198.51.%d.1:1", 100+i)), false) // a /24 each, kept busy
+		p.request(p.dial(fmt.Sprintf("10.%d.0.1:1", 100+i)), false) // an allocation each, kept busy
 	}
 	c := p.dial("192.0.2.1:1")
 	p.request(c, false)
@@ -381,13 +414,20 @@ func TestListenerAnonymousCrowd(t *testing.T) {
 		t.Fatal("a crowded network's newcomer displaced another busy connection")
 	}
 
-	p2 := newPools(t, reserveLimits())
-	for n := range 1024 {
-		p2.request(p2.dial(fmt.Sprintf("10.%d.%d.1:1", n/250, n%250)), false)
-	}
-	b := p2.dial("192.0.2.1:1")
-	p2.request(b, false)
-	if !isClosed(b.fake) {
-		t.Fatal("a newcomer displaced a busy connection that was its network's only one")
+	// One busy connection in each of 1,024 allocations; and in each of
+	// 1,024 /48s of one allocation, for a newcomer of that allocation.
+	for _, shape := range []struct{ at, newcomer string }{
+		{"[2001:%x:0::1]:1", "[2001:db8::1]:1"},
+		{"[2001:db8:%x::1]:1", "[2001:db8:ffff::1]:1"},
+	} {
+		p2 := newPools(t, reserveLimits())
+		for n := range 1024 {
+			p2.request(p2.dial(fmt.Sprintf(shape.at, n+1)), false)
+		}
+		b := p2.dial(shape.newcomer)
+		p2.request(b, false)
+		if !isClosed(b.fake) {
+			t.Fatalf("a newcomer displaced a busy connection that was the only one of %s", shape.at)
+		}
 	}
 }

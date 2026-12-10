@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/ratelimit"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/master/db"
 	"github.com/team-mirae/subspace/master/store"
@@ -60,32 +60,38 @@ func apiErr(w http.ResponseWriter, code int, err error) {
 // tests.)
 var bodyReadTimeout = 15 * time.Second
 
+// Request bodies of the two calls anyone can make. An enrollment start is
+// about 2 KiB (its largest field is the ML-KEM key), a poll under 100
+// bytes. They are read before anything is known of the caller, so each
+// has a bound near its size instead of api.MaxRequestBody: what a request
+// may hold in memory, on as many requests as an address has streams.
+const (
+	enrollStartBody = 16 << 10
+	enrollPollBody  = 4 << 10
+)
+
 // readJSON reads a request body of at most api.MaxRequestBody bytes, which
 // must arrive within bodyReadTimeout: a client that sends its headers and
 // then nothing, or a byte now and then, no longer holds a handler (and the
 // node's rate-limit token and sync slot) for as long as it likes.
 func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
-	b, err := readBody(w, r)
+	return readJSONMax(w, r, v, api.MaxRequestBody)
+}
+
+// readJSONMax is readJSON with its own bound on the body.
+func readJSONMax(w http.ResponseWriter, r *http.Request, v any, max int64) error {
+	b, err := ratelimit.ReadBody(w, r, max, bodyReadTimeout)
 	if err != nil {
 		return err
 	}
 	return json.Unmarshal(b, v)
 }
 
-// readBody is readJSON without the decoding.
+// readBody is readJSON without the decoding. A body longer than the bound
+// is refused, not cut off at it: nothing of it is left on the connection
+// to be read with no deadline.
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
-	rc := http.NewResponseController(w)
-	rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
-	b, err := io.ReadAll(io.LimitReader(r.Body, api.MaxRequestBody))
-	if err != nil {
-		// The deadline stays: the server reads what is left of the body
-		// before it answers, and would wait for it without one.
-		return nil, err
-	}
-	// Cleared again: the deadline would otherwise end a long-poll, whose
-	// connection the server keeps reading to notice the client leaving.
-	rc.SetReadDeadline(time.Time{})
-	return b, nil
+	return ratelimit.ReadBody(w, r, api.MaxRequestBody, bodyReadTimeout)
 }
 
 func (c *Coordinator) handleRoot(w http.ResponseWriter, _ *http.Request) {
@@ -107,7 +113,7 @@ func (c *Coordinator) handleEnrollStart(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req api.EnrollStart
-	if err := readJSON(w, r, &req); err != nil {
+	if err := readJSONMax(w, r, &req, enrollStartBody); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
@@ -130,8 +136,12 @@ func (c *Coordinator) handleEnrollStart(w http.ResponseWriter, r *http.Request) 
 }
 
 func (c *Coordinator) handleEnrollPoll(w http.ResponseWriter, r *http.Request) {
+	// Before the body is read: the call is anyone's.
+	if !c.allowEnrollPoll(w, r.RemoteAddr) {
+		return
+	}
 	var req api.EnrollPoll
-	if err := readJSON(w, r, &req); err != nil {
+	if err := readJSONMax(w, r, &req, enrollPollBody); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}

@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/ratelimit"
 )
 
@@ -32,7 +33,8 @@ const (
 // publicServer is the HTTPS server: sign-in pages, their API and the node
 // API. It has no ReadTimeout or WriteTimeout: a sync is a long-poll, and a
 // release download takes as long as it takes. Request bodies get their
-// deadline where they are read (ratelimit.ReadBody), and what a client can
+// deadline where they are read (ratelimit.ReadBody), or once the handler
+// has answered without reading them (anonBodyWait), and what a client can
 // hold open is bounded by the stream and connection limits (finding #41).
 func publicServer(h http.Handler, log *slog.Logger) *http.Server {
 	return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10,
@@ -81,6 +83,31 @@ const (
 // one or two; one over is served as an anonymous connection.
 const nodePerNode = 8
 
+// nodePerOwner bounds the node pool connections of one owner's nodes
+// together, for a pool of total: a quarter of it, and at least two for
+// each node a user may own (as far as the pool goes), so that an owner
+// with as many nodes as one may have is not short of room, and the nodes
+// of a few owners cannot take every place between them. One over is
+// served as an anonymous connection.
+func nodePerOwner(total int) int {
+	return max(total/4, min(total, 2*model.MaxNodesPerUser))
+}
+
+// nodeRecheck is how often the connections in the node pool are judged
+// again (ratelimit.Limits.NodeRecheck): one whose node has been deleted,
+// or whose certificate has been retired or has run out, gives its place
+// back within this time. Every request is checked where it is served;
+// this is about the place only.
+const nodeRecheck = 30 * time.Second
+
+// nodeWriteStall is how long one write of a response on a node pool
+// connection may make no progress before the connection is closed
+// (ratelimit.Limits.NodeWriteStall). A write is at most 32 KiB, so this
+// is a floor of a few hundred bytes a second under a download, far below
+// any link a node works over, and a node waiting in a long-poll is not
+// writing: as long as the server lets a connection sit idle.
+const nodeWriteStall = 2 * time.Minute
+
 // nodeRecent is how long an address that held a node pool connection may
 // still take the pending slots kept for nodes (ratelimit.Limits.NodeRecent).
 const nodeRecent = time.Hour
@@ -90,12 +117,21 @@ const nodeRecent = time.Hour
 // (ratelimit.Limits.WriteStall): as long as one may sit idle.
 const anonWriteStall = anonIdle
 
+// anonBodyWait is how long the rest of an HTTP/1 request body may take to
+// arrive on an anonymous connection once the request has been answered
+// without it (a refusal, a rate limit, no such page): the answer is then
+// sent with "Connection: close" (ratelimit.Limits.BodyWait). A body sent
+// with its headers is there long before, and a connection whose body does
+// not come is closed at the end of this time instead of counting as busy.
+const anonBodyWait = 2 * time.Second
+
 // usePools makes srv's connections pools': through ConnState the listener
 // learns what each connection is and does, and an anonymous one whose
-// client stops taking its answer is closed (ratelimit.Listener.CutStalls,
-// round-8 #209 follow-up: such connections stayed active, and active
-// anonymous connections from 32 /24s held the whole anonymous pool). Call
-// it with srv.Handler as it will be served.
+// client stops taking its answer, or does not send the body it declared,
+// is closed (ratelimit.Listener.CutStalls, round-8 #209 follow-up: such
+// connections stayed active, and active anonymous connections from 32
+// /24s held the whole anonymous pool). Call it with srv.Handler as it
+// will be served.
 func usePools(srv *http.Server, pools *ratelimit.Listener) {
 	srv.ConnState = pools.ConnState
 	srv.ConnContext = pools.ConnContext
@@ -122,8 +158,9 @@ func (c connLimits) limits() ratelimit.Limits {
 		Pending: pending, PendingPerClient: max(c.anonPerClient, c.nodePerClient),
 		NodeReserve: pending / 4, NodeRecent: nodeRecent,
 		Total: c.anonTotal, PerClient: c.anonPerClient,
-		Idle: anonIdle, MaxAge: anonMaxAge, HardAge: anonHardAge, WriteStall: anonWriteStall,
-		NodeTotal: c.nodeTotal, NodePerClient: c.nodePerClient, NodePerNode: nodePerNode,
+		Idle: anonIdle, MaxAge: anonMaxAge, HardAge: anonHardAge, WriteStall: anonWriteStall, BodyWait: anonBodyWait,
+		NodeTotal: c.nodeTotal, NodePerClient: c.nodePerClient, NodePerNode: nodePerNode, NodePerOwner: nodePerOwner(c.nodeTotal),
+		NodeRecheck: nodeRecheck, NodeWriteStall: nodeWriteStall,
 		AcceptEvery: acceptEvery, AcceptBurst: max(acceptBurst, c.nodePerClient),
 	}
 }

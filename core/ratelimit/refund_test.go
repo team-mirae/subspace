@@ -224,10 +224,10 @@ func TestListenerHistoryFull(t *testing.T) {
 	p.l.mu.Lock()
 	defer p.l.mu.Unlock()
 	for i := range historyKeys {
-		p.l.addHistoryLocked(key(i), now)
+		p.l.addNetHistoryLocked(key(i), now)
 	}
-	p.l.addHistoryLocked(key(0), now.Add(time.Second)) // counted again: most recent
-	p.l.addHistoryLocked(key(historyKeys), now.Add(2*time.Second))
+	p.l.addNetHistoryLocked(key(0), now.Add(time.Second)) // counted again: most recent
+	p.l.addNetHistoryLocked(key(historyKeys), now.Add(2*time.Second))
 	if n := p.l.history.len(); n != historyKeys || len(p.l.history.index) != historyKeys {
 		t.Fatalf("%d networks counted (%d indexed); want %d", n, len(p.l.history.index), historyKeys)
 	}
@@ -249,10 +249,10 @@ func BenchmarkHistoryFull(b *testing.B) {
 	defer l.Close()
 	now := time.Unix(1e9, 0)
 	for i := range historyKeys {
-		l.addHistoryLocked(fmt.Sprintf("2001:db8:%x::/48", i), now)
+		l.addNetHistoryLocked(fmt.Sprintf("2001:db8:%x::/48", i), now)
 	}
 	b.ResetTimer()
 	for i := range b.N {
-		l.addHistoryLocked(fmt.Sprintf("2001:db9:%x::/48", i), now.Add(time.Duration(i)))
+		l.addNetHistoryLocked(fmt.Sprintf("2001:db9:%x::/48", i), now.Add(time.Duration(i)))
 	}
 }

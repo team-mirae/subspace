@@ -45,8 +45,10 @@ const portTries = 16
 // renewBefore is how early the host certificate is renewed.
 const renewBefore = 7 * 24 * time.Hour
 
-// Candidate sshd binaries, in order.
-var binaries = []string{"/usr/sbin/sshd", "/usr/local/sbin/sshd", "/opt/homebrew/sbin/sshd"}
+// Candidate sshd binaries, in order. The daemon runs what it finds as
+// root, so only directories where root alone installs programs are
+// looked in: not a package manager's prefix that a user account owns.
+var binaries = []string{"/usr/sbin/sshd", "/usr/local/sbin/sshd"}
 
 // Find returns the sshd binary to run.
 func Find() (string, error) {
@@ -84,6 +86,16 @@ type Manager struct {
 	Dir      string
 	Log      *slog.Logger
 	HostCert HostCertFunc
+	// Enrollment names the enrollment this manager serves: any string that
+	// differs between two enrollments of the node. The host certificate
+	// and user CA kept in Dir are whatever a coordinator once sent, and
+	// are good only for the enrollment they were sent under, so they are
+	// recorded with this name and reused (after a daemon restart, while
+	// the coordinator can't be reached) only under the same one. A cache
+	// under another name, or under none (written by a version that kept
+	// none), is removed and sshd waits for the coordinator's answer.
+	// Empty: nothing in Dir is reused.
+	Enrollment string
 	// Systemd runs sshd as its own transient unit (systemd-run) instead of
 	// as a child. Set when the daemon itself is a systemd service: the
 	// service's sandbox (capability bounding set, ProtectHome,
@@ -250,7 +262,10 @@ func (m *Manager) Reconcile(ctx context.Context, w Want) {
 		m.failures++
 		m.nextTry = time.Now().Add(backoff(m.failures))
 	}
-	if time.Now().Before(m.nextTry) {
+	// A backoff holds back restarts, never a look at an sshd whose user CA
+	// and principal binding are for another tranche or name: startLocked
+	// gives it the new ones or stops it.
+	if time.Now().Before(m.nextTry) && !(running && (m.tranche != w.Tranche || m.certFQDN != w.FQDN)) {
 		return
 	}
 	if err := m.startLocked(ctx, w); err != nil {
@@ -327,27 +342,31 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 		if err == nil && !validFQDN(r.FQDN) {
 			err = fmt.Errorf("coordinator sent a bad host name %q", r.FQDN)
 		}
+		// What is at hand still holds only for the same tranche and the
+		// same name: the user CA is the tranche's, and logins are bound to
+		// the name.
+		current := m.tranche == w.Tranche && m.certFQDN == w.FQDN && time.Now().Before(m.certUntil)
 		switch {
 		case err == nil:
-			if err := writeFile(m.path("ssh_host_ed25519_key-cert.pub"), r.Certificate+"\n", 0o644); err != nil {
+			if err := m.storeTrust(r, w); err != nil {
+				m.stopLocked()
+				m.forgetTrust()
 				return err
 			}
-			if err := writeFile(m.path("user_ca.pub"), r.UserCA+"\n", 0o644); err != nil {
-				return err
-			}
-			if err := writeFile(m.path("fqdn"), r.FQDN+"\n", 0o644); err != nil {
-				return err
-			}
-			if err := writeFile(m.path("tranche"), w.Tranche+"\n", 0o644); err != nil {
-				return err
-			}
-			m.certUntil, m.tranche, m.certFQDN, m.bindFQDN = r.ValidBefore, w.Tranche, w.FQDN, r.FQDN
-		case m.tranche == w.Tranche && time.Now().Before(m.certUntil) && m.runningLocked() && m.addr == w.Addr:
+		case current && m.runningLocked() && m.addr == w.Addr:
 			// Keep serving with the current certificate; retry with backoff.
 			return fmt.Errorf("host certificate renewal (still serving the current one): %w", err)
-		case m.tranche == w.Tranche && time.Now().Before(m.certUntil):
+		case current:
 			m.Log.Warn("managed sshd: host certificate renewal failed; using the current one", "err", err)
 		default:
+			// Nothing here is for this tranche and name, and the
+			// coordinator hasn't said what is. An sshd still running
+			// (this manager's, or one an earlier daemon process left)
+			// trusts another tranche's user CA or takes certificates
+			// issued for another name: it stops, and what it trusted
+			// goes, until the coordinator answers.
+			m.stopLocked()
+			m.forgetTrust()
 			return fmt.Errorf("host certificate: %w", err)
 		}
 	}
@@ -472,8 +491,61 @@ func (m *Manager) startUnitLocked(w Want, port uint16) error {
 	return nil
 }
 
-// loadCachedCert restores the certificate's tranche and expiry from disk.
+// trustFiles are the files in Dir that say whom sshd trusts and as what:
+// the host certificate, the tranche's user CA, the name logins are bound
+// to, the tranche, and the enrollment they were stored under.
+var trustFiles = []string{"enrollment", "user_ca.pub", "ssh_host_ed25519_key-cert.pub", "fqdn", "tranche"}
+
+// storeTrust keeps the coordinator's answer for w in Dir. The enrollment's
+// name is taken away first and written last, so files left half replaced
+// by a crash are under no enrollment and are not used.
+func (m *Manager) storeTrust(r *api.SSHHostResponse, w Want) error {
+	if err := os.Remove(m.path("enrollment")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, f := range [][2]string{
+		{"ssh_host_ed25519_key-cert.pub", r.Certificate}, {"user_ca.pub", r.UserCA}, {"fqdn", r.FQDN}, {"tranche", w.Tranche},
+	} {
+		if err := writeFile(m.path(f[0]), f[1]+"\n", 0o644); err != nil {
+			return err
+		}
+	}
+	if m.Enrollment != "" {
+		if err := writeFile(m.path("enrollment"), m.Enrollment+"\n", 0o600); err != nil {
+			return err
+		}
+	}
+	m.certUntil, m.tranche, m.certFQDN, m.bindFQDN = r.ValidBefore, w.Tranche, w.FQDN, r.FQDN
+	return nil
+}
+
+// forgetTrust removes what sshd trusts from Dir and from the manager. An
+// sshd that still runs reads the user CA file at every login, so with the
+// file gone it accepts none.
+func (m *Manager) forgetTrust() {
+	for _, f := range trustFiles {
+		if err := os.Remove(m.path(f)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			m.Log.Warn("managed sshd: removing cached trust", "file", f, "err", err)
+		}
+	}
+	m.tranche, m.certFQDN, m.bindFQDN, m.certUntil = "", "", "", time.Time{}
+}
+
+// Forget removes everything the managed sshd kept in dir: its host key and
+// certificate, the user CA it trusted, its configuration. For when the
+// enrollment they belong to ends; the sshd must have been stopped.
+func Forget(dir string) error {
+	return os.RemoveAll(dir)
+}
+
+// loadCachedCert restores the certificate's tranche and expiry from disk,
+// if they were stored under this enrollment (Manager.Enrollment); what
+// was stored under another, or under none, is removed instead.
 func (m *Manager) loadCachedCert() {
+	if tag, err := os.ReadFile(m.path("enrollment")); err != nil || m.Enrollment == "" || strings.TrimSpace(string(tag)) != m.Enrollment {
+		m.forgetTrust()
+		return
+	}
 	tr, err1 := os.ReadFile(m.path("tranche"))
 	fqdn, _ := os.ReadFile(m.path("fqdn")) // absent: a cert from an older coordinator
 	line, err2 := os.ReadFile(m.path("ssh_host_ed25519_key-cert.pub"))

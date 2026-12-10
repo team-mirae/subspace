@@ -164,10 +164,15 @@ func (m *Manager) renewBefore() time.Duration {
 	return 30 * 24 * time.Hour
 }
 
-// certName is the Storage key of the certificate bundle: the first name,
-// with a wildcard's "*" spelled "_".
-func (m *Manager) certName() string {
-	return strings.ReplaceAll(strings.ToLower(m.Names[0]), "*", "_") + ".pem"
+// certName is the Storage key of the certificate bundle (CertKey of the
+// first name).
+func (m *Manager) certName() string { return CertKey(m.Names[0]) }
+
+// CertKey is the Storage key under which a Manager whose first name is
+// name keeps its certificate bundle (the chain and its private key): the
+// name in lower case, with a wildcard's "*" spelled "_", and ".pem".
+func CertKey(name string) string {
+	return strings.ReplaceAll(strings.ToLower(name), "*", "_") + ".pem"
 }
 
 // GetCertificate is for tls.Config.GetCertificate. It answers TLS-ALPN-01

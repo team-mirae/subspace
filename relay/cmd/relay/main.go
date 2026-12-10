@@ -193,6 +193,30 @@ func serve(args []string) error {
 	return runServe(ctx, args)
 }
 
+// compatSettings reads the two settings that decide whether the relay
+// still serves clients the way it did before v0.5.8. Both are on unless
+// the environment says false, so a relay started with no settings serves
+// only on the current terms:
+//
+//   - RELAY_REQUIRE_BIND_CHECK: deliver over UDP only to an address the
+//     node has confirmed it receives at. A node that doesn't offer to
+//     confirm (one before v0.5.8) is still served, on its TLS stream.
+//   - RELAY_REFUSE_ANY_RELAY_TICKETS: refuse a registration whose ticket
+//     bundle names no relay (docs/relay.md, "Ticket bundles"). Clients
+//     since v0.5.8 register with the bundle made for this relay.
+//
+// Setting one to false is for a network that still has clients from
+// before v0.5.8, and brings back what that version closed.
+func compatSettings() (requireBind, refuseAny bool, err error) {
+	if requireBind, err = strconv.ParseBool(envOr("RELAY_REQUIRE_BIND_CHECK", "true")); err != nil {
+		return false, false, fmt.Errorf("RELAY_REQUIRE_BIND_CHECK: want true or false: %w", err)
+	}
+	if refuseAny, err = strconv.ParseBool(envOr("RELAY_REFUSE_ANY_RELAY_TICKETS", "true")); err != nil {
+		return false, false, fmt.Errorf("RELAY_REFUSE_ANY_RELAY_TICKETS: want true or false: %w", err)
+	}
+	return requireBind, refuseAny, nil
+}
+
 // runServe runs the relay until ctx ends (or a listener fails).
 func runServe(parent context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
@@ -215,17 +239,9 @@ func runServe(parent context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("RELAY_DAY_UTC_OFFSET: %w", err)
 	}
-	// Off unless asked for: nodes before v0.5.8 can't confirm a binding,
-	// and with this they are served over their TLS stream only.
-	requireBind, err := strconv.ParseBool(envOr("RELAY_REQUIRE_BIND_CHECK", "false"))
+	requireBind, refuseAny, err := compatSettings()
 	if err != nil {
-		return fmt.Errorf("RELAY_REQUIRE_BIND_CHECK: want true or false: %w", err)
-	}
-	// Off unless asked for: clients before v0.5.8 register with the bundle
-	// that names no relay (docs/relay.md, "Ticket bundles").
-	refuseAny, err := strconv.ParseBool(envOr("RELAY_REFUSE_ANY_RELAY_TICKETS", "false"))
-	if err != nil {
-		return fmt.Errorf("RELAY_REFUSE_ANY_RELAY_TICKETS: want true or false: %w", err)
+		return err
 	}
 	var id state.Identity
 	if err := state.Load(*dir, state.IdentityFile, &id); err != nil {
@@ -277,7 +293,11 @@ func runServe(parent context.Context, args []string) error {
 	}
 	log.Info("relay serving", "relay", id.FQDN, "version", core.Version, "udp", uc.LocalAddr().String(),
 		"tls", tl.Addr().String(), "cap_bytes", capBytes, "day_offset", offStr,
-		"ticket_key_cached", len(cfg.TicketKey) > 0, "enabled", cfg.Enabled, "require_bind_check", requireBind)
+		"ticket_key_cached", len(cfg.TicketKey) > 0, "enabled", cfg.Enabled, "require_bind_check", requireBind,
+		"refuse_any_relay_tickets", refuseAny)
+	if !requireBind || !refuseAny {
+		log.Warn("serving clients from before v0.5.8 on their terms (RELAY_REQUIRE_BIND_CHECK or RELAY_REFUSE_ANY_RELAY_TICKETS is false); unset them once no such client is left")
+	}
 
 	ctx, stop := context.WithCancel(parent)
 	defer stop()

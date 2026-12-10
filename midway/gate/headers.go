@@ -40,9 +40,11 @@ var impersonating = map[string]bool{
 
 // impersonatingPrefixes are the same for families of names (lower case):
 // whatever an authenticating proxy, or a TLS terminator passing on a client
-// certificate, sets under them.
+// certificate, sets under them. "zeropoint-" is the family the gate set
+// before it was renamed: midway no longer sets it, and an upstream that
+// still reads it must find it absent, never as the client sent it.
 var impersonatingPrefixes = []string{
-	"x-forwarded-", "midway-", "remote-", "x-remote-", "x-webauth-", "x-auth-request-", "x-authentik-",
+	"x-forwarded-", "midway-", "zeropoint-", "remote-", "x-remote-", "x-webauth-", "x-auth-request-", "x-authentik-",
 	"x-pomerium-", "x-goog-authenticated-user-", "x-ms-client-principal", "x-amzn-oidc-", "cf-access-",
 	"x-consumer-", "x-ssl-client", "ssl-client", "x-client-cert-",
 }
@@ -107,16 +109,19 @@ func withoutOwnCookies(line string) string {
 
 // ownCookie reports whether a cookie pair ("name=value", as in a Cookie
 // header or at the start of a Set-Cookie) is in midway's namespace: its
-// name starts with cookiePrefix in any case, or it has no name and its
-// value starts so. A nameless cookie is sent back as its bare value, so
-// "=__Host-mw_session=x" comes back as a cookie named __Host-mw_session
-// without the browser ever applying the __Host- rules to it.
+// name starts with one of ownCookiePrefixes in any case, or it has no name
+// and its value starts so. A nameless cookie is sent back as its bare
+// value, so "=__Host-mw_session=x" comes back as a cookie named
+// __Host-mw_session without the browser ever applying the __Host- rules
+// to it.
 func ownCookie(pair string) bool {
 	name, value, named := strings.Cut(pair, "=")
 	if name = strings.Trim(name, " \t"); name == "" && named {
 		name = strings.Trim(value, " \t")
 	}
-	return len(name) >= len(cookiePrefix) && strings.EqualFold(name[:len(cookiePrefix)], cookiePrefix)
+	return slices.ContainsFunc(ownCookiePrefixes, func(p string) bool {
+		return len(name) >= len(p) && strings.EqualFold(name[:len(p)], p)
+	})
 }
 
 // plainUnlessWebSocket lets only a WebSocket upgrade through. The proxy

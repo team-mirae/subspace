@@ -25,7 +25,10 @@ var (
 	mu      sync.Mutex
 	on      bool
 	current Iface
-	tracked = map[syscall.RawConn]bool{}
+	// tracked sockets by the connection Track was given. (Not by its
+	// SyscallConn value: every call returns a new one, so Untrack would
+	// never find what Track stored.)
+	tracked = map[syscall.Conn]syscall.RawConn{}
 )
 
 // Active reports whether sockets are pinned, and to what.
@@ -42,7 +45,7 @@ func Set(active bool, ifc Iface) error {
 	defer mu.Unlock()
 	on, current = active, ifc
 	var errs []error
-	for rc := range tracked {
+	for _, rc := range tracked {
 		if err := apply(rc); err != nil {
 			errs = append(errs, err)
 		}
@@ -51,7 +54,8 @@ func Set(active bool, ifc Iface) error {
 }
 
 // Track keeps a long-lived socket (a UDP listener) pinned while bypass is
-// on, from now until Untrack.
+// on, from now until Untrack. c is a connection of package net (a pointer,
+// so the same value names the socket to Untrack).
 func Track(c syscall.Conn) error {
 	rc, err := c.SyscallConn()
 	if err != nil {
@@ -59,22 +63,18 @@ func Track(c syscall.Conn) error {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	tracked[rc] = true
+	tracked[c] = rc
 	if on {
 		return apply(rc)
 	}
 	return nil
 }
 
-// Untrack forgets a socket (it is being closed).
+// Untrack forgets a socket (it is being closed, or closed already).
 func Untrack(c syscall.Conn) {
-	rc, err := c.SyscallConn()
-	if err != nil {
-		return
-	}
 	mu.Lock()
 	defer mu.Unlock()
-	delete(tracked, rc)
+	delete(tracked, c)
 }
 
 // Control is a net.Dialer / net.ListenConfig Control function: the socket

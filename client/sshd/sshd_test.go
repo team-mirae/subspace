@@ -141,7 +141,7 @@ func TestManager(t *testing.T) {
 	log := fakeSSHD(t)
 	fetches := 0
 	var failFetch bool
-	m := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	m := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Enrollment: "e1",
 		HostCert: func(_ context.Context, pub string) (*api.SSHHostResponse, error) {
 			if failFetch {
 				return nil, errors.New("coordinator unreachable")
@@ -153,7 +153,7 @@ func TestManager(t *testing.T) {
 			return hostCert(t, pub, time.Now().Add(30*24*time.Hour)), nil
 		}}
 	ctx := context.Background()
-	want := Want{On: true, Addr: loopback, Tranche: "core"}
+	want := Want{On: true, Addr: loopback, Tranche: "core", FQDN: "n.core.mesh.test"}
 
 	m.Reconcile(ctx, want)
 	if in := m.Info(); in.State != "running" || in.Port < DefaultPort || fetches != 1 {
@@ -189,14 +189,14 @@ func TestManager(t *testing.T) {
 
 	// A restarted daemon with the coordinator down serves the cached cert.
 	failFetch = true
-	m2 := &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert}
+	m2 := &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert, Enrollment: m.Enrollment}
 	m2.Reconcile(ctx, want)
 	if in := m2.Info(); in.State != "running" {
 		t.Fatalf("cached cert start: %+v", in)
 	}
 	// ...but not for another tranche, whose CA it doesn't have.
 	m2.Stop()
-	m3 := &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert}
+	m3 := &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert, Enrollment: m.Enrollment}
 	m3.Reconcile(ctx, Want{On: true, Addr: loopback, Tranche: "edge"})
 	if in := m3.Info(); in.State != "error" || !strings.Contains(in.Error, "unreachable") {
 		t.Fatalf("other tranche without coordinator: %+v", in)
@@ -204,7 +204,7 @@ func TestManager(t *testing.T) {
 
 	// An sshd that dies is restarted, after a backoff.
 	failFetch = false
-	m4 := &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert}
+	m4 := &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert, Enrollment: m.Enrollment}
 	m4.Reconcile(ctx, want)
 	m4.mu.Lock()
 	m4.proc.Kill()
@@ -248,7 +248,7 @@ func hostCert(t *testing.T, pubLine string, until time.Time) *api.SSHHostRespons
 func TestManagerNeedsFQDN(t *testing.T) {
 	log := fakeSSHD(t)
 	var noName, fail bool
-	m := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	m := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Enrollment: "e1",
 		HostCert: func(_ context.Context, pub string) (*api.SSHHostResponse, error) {
 			if fail {
 				return nil, errors.New("coordinator unreachable")
@@ -260,14 +260,14 @@ func TestManagerNeedsFQDN(t *testing.T) {
 			return r, nil
 		}}
 	ctx := context.Background()
-	want := Want{On: true, Addr: loopback, Tranche: "core"}
+	want := Want{On: true, Addr: loopback, Tranche: "core", FQDN: "n.core.mesh.test"}
 	noName = true
 	m.Reconcile(ctx, want)
 	if in := m.Info(); in.State == "running" || runs(t, log) != 0 {
 		t.Fatalf("sshd started on a host certificate response without a name: %+v", in)
 	}
 	noName = false
-	m = &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert} // no retry backoff
+	m = &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert, Enrollment: m.Enrollment} // no retry backoff
 	m.Reconcile(ctx, want)
 	if in := m.Info(); in.State != "running" {
 		t.Fatalf("with a name: %+v", in)
@@ -283,7 +283,7 @@ func TestManagerNeedsFQDN(t *testing.T) {
 	os.Remove(filepath.Join(m.Dir, "fqdn"))
 	before := runs(t, log)
 	fail = true
-	m2 := &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert}
+	m2 := &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert, Enrollment: m.Enrollment}
 	m2.Reconcile(ctx, want)
 	if in := m2.Info(); in.State == "running" || runs(t, log) != before {
 		t.Fatalf("sshd started from a cached certificate without its name: %+v", in)
@@ -358,11 +358,11 @@ esac
 		return strings.Count(string(b), "systemctl is-active")
 	}
 
-	m := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Systemd: true,
+	m := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Systemd: true, Enrollment: "e1",
 		HostCert: func(_ context.Context, pub string) (*api.SSHHostResponse, error) {
 			return hostCert(t, pub, time.Now().Add(30*24*time.Hour)), nil
 		}}
-	want := Want{On: true, Addr: loopback, Tranche: "core"}
+	want := Want{On: true, Addr: loopback, Tranche: "core", FQDN: "n.core.mesh.test"}
 	m.Reconcile(context.Background(), want)
 	if in := m.Info(); in.State != "running" || in.Port == 0 {
 		t.Fatalf("unit start: %+v", in)
@@ -433,7 +433,7 @@ esac
 	}
 	// A daemon restart finds a unit left behind and replaces it.
 	m.Reconcile(context.Background(), want)
-	m2 := &Manager{Dir: m.Dir, Log: m.Log, Systemd: true, HostCert: m.HostCert}
+	m2 := &Manager{Dir: m.Dir, Log: m.Log, Systemd: true, HostCert: m.HostCert, Enrollment: m.Enrollment}
 	m2.Reconcile(context.Background(), want)
 	if in := m2.Info(); in.State != "running" {
 		t.Fatalf("restart over a leftover unit: %+v", in)

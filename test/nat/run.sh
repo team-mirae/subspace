@@ -360,9 +360,9 @@ wait_ping p1 $ip_d1 || fail "released d1 not reachable"
 echo "ok  d1 released: reachable again ($(path p1 d1))"
 
 log "9. relay names: never outside relay_domain"
-out=$(hs relay set r0 --endpoint udp:relay.sjun.me:41900 2>&1) && fail "relay set accepted relay.sjun.me: $out"
+out=$(hs relay set r0 --endpoint udp:relay.example.net:41900 2>&1) && fail "relay set accepted relay.example.net: $out"
 echo "ok  refused: $(echo "$out" | tail -1)"
-out=$(hs config set relay_domain sjun.me 2>&1) && fail "config set accepted a relay_domain that orphans r10: $out"
+out=$(hs config set relay_domain example.net 2>&1) && fail "config set accepted a relay_domain that orphans r10: $out"
 echo "ok  refused: $(echo "$out" | tail -1)"
 
 echo

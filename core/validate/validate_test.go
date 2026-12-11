@@ -101,7 +101,7 @@ func TestRelayDomainAndHosts(t *testing.T) {
 			t.Errorf("%s: %v", h, err)
 		}
 	}
-	for _, h := range []string{"relay.sjun.me", "public.sjun.me", "relay.example.com", "aws.relay.example.com.evil.com", "master.example.com", ""} {
+	for _, h := range []string{"relay.example.net", "public.example.net", "relay.example.com", "aws.relay.example.com.evil.com", "master.example.com", ""} {
 		if RelayHost(h, "relay.example.com") == nil {
 			t.Errorf("%q accepted as a relay host", h)
 		}

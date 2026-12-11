@@ -190,7 +190,7 @@ func TestRelayRules(t *testing.T) {
 	}
 	f.mustFail(t, "relay_domain inside mesh_domain", "overlap", setDomain("relay.subspace.example.com"))
 	f.mustUpdate(t, setDomain("relay.example.com"))
-	for host, ok := range map[string]bool{"aws.relay.example.com": true, "2001:db8::1": true, "aws.sjun.me": false, "relay.example.com": false, "aws.example.com": false} {
+	for host, ok := range map[string]bool{"aws.relay.example.com": true, "2001:db8::1": true, "aws.example.net": false, "relay.example.com": false, "aws.example.com": false} {
 		err := f.update(t, func(tx *store.Tx) error {
 			x := rl
 			x.Status, x.Endpoints = model.RelayActive, ep(host)

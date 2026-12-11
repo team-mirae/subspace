@@ -143,7 +143,7 @@ func TestRelayCommands(t *testing.T) {
 	if out := mustRun(t, c, "config show"); !strings.Contains(out, "relay.example.com") {
 		t.Fatal(out)
 	}
-	mustRefuse(t, c, "not under relay_domain", "relay set", "aws", "--endpoint", "udp:aws.sjun.me:41900")
+	mustRefuse(t, c, "not under relay_domain", "relay set", "aws", "--endpoint", "udp:aws.example.net:41900")
 	mustRefuse(t, c, "not under relay_domain", "relay set", "aws", "--endpoint", "udp:relay.example.com:41900")
 	mustRefuse(t, c, "udp:HOST:PORT", "relay set", "aws", "--endpoint", "quic:203.0.113.1:1")
 	mustRefuse(t, c, "no tranche", "relay set", "aws", "--serves", "nope")

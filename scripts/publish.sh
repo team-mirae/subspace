@@ -6,15 +6,19 @@
 #      platform's SHA-256, which is what gets signed,
 #   3. sign it with both KMS release keys (Ed25519 + ML-DSA-65) as the MFA-gated
 #      release role, 4. verify locally,
-#   5. upload to the coordinator over the mesh (subspace ssh) and publish
+#   5. upload to the master host (artifact bucket, then Systems Manager) and publish
 #      (master re-verifies everything before offering it to nodes).
+# Nothing is asked after the signing step: one go-ahead there (a YubiKey touch, or the MFA
+# code) and the release is signed, uploaded and offered.
 #
-# Usage: scripts/publish.sh vX.Y.Z [--no-upload | --manifest-only | --signed] [--instance-connect]
+# Usage: scripts/publish.sh vX.Y.Z [--no-upload | --manifest-only | --signed] [--mesh | --instance-connect]
 #   --no-upload         build, sign and verify; leave the release in dist/release/vX.Y.Z
 #   --manifest-only     build and write the manifest, then print how to sign it in the
 #                       console (for operators whose only MFA is a security key or passkey)
 #   --signed            don't build: verify dist/release/vX.Y.Z as signed that way, upload it
-#   --instance-connect  break-glass: upload through EC2 Instance Connect instead of the mesh
+#   --mesh              upload with `subspace ssh` to a master that is a mesh node (the
+#                       earlier deployment, deploy/aws/)
+#   --instance-connect  that deployment's break-glass: upload through EC2 Instance Connect
 #
 # The version should be a tag: the script says so loudly when HEAD isn't the commit tagged
 # vX.Y.Z, because nothing else ties the version nodes will run to a commit.
@@ -39,7 +43,16 @@
 # The script never asks for or prints a credential or an MFA code, and keeps a code only
 # for the one call it is for.
 #
-# Who uploads. The coordinator host is a mesh node, and the upload is one `subspace ssh`
+# Who uploads. The current AWS session: it puts the release archive under artifacts/ in the
+# base stack's bucket (BASE_STACK) and has Systems Manager run one command on the master
+# host (MASTER_STACK's InstanceId output), which fetches the archive with the instance role,
+# checks it against the SHA-256 written into that command, unpacks it as the master user
+# and runs `master release publish`. The bucket is therefore not trusted with the archive,
+# and neither it nor the session is trusted with the release: the master checks both
+# signatures and every hash again. A session that may run commands on the master host can
+# already do far more than offer a signed release, so this path gives it nothing new.
+#
+# With --mesh the master host is a mesh node, and the upload is one `subspace ssh`
 # login to it as MASTER_SSH_USER@MASTER_NODE: it needs this machine's subspace
 # daemon to be up, a policy that lets you log in there, and your security-key touch on the
 # link the login prints. The upload needs no AWS session. That alone doesn't keep a stolen
@@ -63,10 +76,12 @@
 #
 # Environment: RELEASE_REGION (default: the AWS CLI's region), RELEASE_PROFILE, RELEASE_YUBIKEY,
 # RELEASE_YUBIKEY_PROFILE, RELEASE_OATH_ACCOUNT
-# (default subspace-release), RELEASE_ROLE_ARN (skips the stack lookup),
-# MASTER_STACK (default master), EXTRA_BINARIES, MASTER_NODE (default
-# coordinator), MASTER_SSH_USER (default ec2-user); for --instance-connect also
-# MASTER_INSTANCE (default: the stack's InstanceId output) and OPERATOR_PROFILE; for
+# (default subspace-release), RELEASE_ROLE_ARN (skips the stack lookup), RELEASE_STACK (the
+# stack with the release keys and the ReleaseRoleArn output, default hyperspace),
+# BASE_STACK (default subspace-base), MASTER_STACK (default subspace-master),
+# MASTER_INSTANCE (default: MASTER_STACK's InstanceId output), EXTRA_BINARIES; for --mesh
+# MASTER_NODE (default coordinator) and MASTER_SSH_USER (default ec2-user); for
+# --instance-connect MASTER_SSH_USER and OPERATOR_PROFILE; for
 # the build, SUBSPACE_RELEASE_GO and SUBSPACE_RELEASE_GO_OWNER (scripts/release.sh).
 set -eu
 # Nor a shell function from the environment: macOS's /bin/sh is bash, which defines a
@@ -107,22 +122,23 @@ aws() { "${aws_bin:?publish: no aws CLI on \$PATH}" "$@"; }
 ykman() { "${ykman_bin:?publish: no ykman on \$PATH}" "$@"; }
 subspace() { "${subspace_bin:?publish: no subspace CLI on \$PATH}" "$@"; }
 cd "$(dirname "$0")/.."
-usage="usage: scripts/publish.sh vX.Y.Z [--no-upload | --manifest-only | --signed] [--instance-connect]"
+usage="usage: scripts/publish.sh vX.Y.Z [--no-upload | --manifest-only | --signed] [--mesh | --instance-connect]"
 version=${1:?$usage}
 shift
-mode="" via=mesh
+mode="" via=ssm
 for a in "$@"; do
 	case $a in
 	--no-upload | --manifest-only | --signed)
 		[ -z "$mode" ] || { echo "$usage" >&2; exit 2; }
 		mode=$a
 		;;
+	--mesh) via=mesh ;;
 	--instance-connect) via=instance-connect ;;
 	*) echo "$usage" >&2; exit 2 ;;
 	esac
 done
 # The version becomes a directory name here and part of a command run as root on the
-# coordinator: it is vX.Y.Z and nothing else.
+# master host: it is vX.Y.Z and nothing else.
 case $version in
 *[!v0-9.]* | "") version_ok=no ;;
 *) version_ok=$(printf '%s\n' "$version" | grep -Ecx 'v[0-9]+\.[0-9]+\.[0-9]+' || true) ;;
@@ -136,7 +152,10 @@ region=${RELEASE_REGION:-${AWS_REGION:-${AWS_DEFAULT_REGION:-}}}
 [ -n "$region" ] || region=$(aws configure get region --profile "${RELEASE_YUBIKEY_PROFILE:-subspace-release}" 2>/dev/null || true)
 [ -n "$region" ] || { echo "publish: no AWS region: set RELEASE_REGION (or AWS_REGION) to the region of the master's stack" >&2; exit 2; }
 instance=${MASTER_INSTANCE:-}
-stack=${MASTER_STACK:-master}
+stack=${MASTER_STACK:-subspace-master}
+base_stack=${BASE_STACK:-subspace-base}
+release_stack=${RELEASE_STACK:-hyperspace}
+bucket=""
 node=${MASTER_NODE:-coordinator}
 ssh_user=${MASTER_SSH_USER:-ec2-user}
 out=dist/release/$version
@@ -157,7 +176,7 @@ sign_args() {
 
 role_arn=""
 find_role() {
-	role_arn=${RELEASE_ROLE_ARN:-$(aws cloudformation describe-stacks --region "$region" --stack-name "$stack" \
+	role_arn=${RELEASE_ROLE_ARN:-$(aws cloudformation describe-stacks --region "$region" --stack-name "$release_stack" \
 		--query "Stacks[0].Outputs[?OutputKey=='ReleaseRoleArn'].OutputValue | [0]" --output text 2>/dev/null || true)}
 	case $role_arn in arn:*:role/*) ;; *) role_arn="" ;; esac
 }
@@ -248,7 +267,7 @@ pick_signer() {
 	fi
 	find_role
 	if [ -z "$role_arn" ]; then
-		echo "note: stack $stack has no ReleaseRoleArn output; signing with the current credentials"
+		echo "note: stack $release_stack has no ReleaseRoleArn output; signing with the current credentials"
 		return
 	fi
 	errf=$(mktemp)
@@ -364,6 +383,67 @@ sudo master release list
 EOF
 }
 
+# ssm_script KEY SHA256 prints what the master host runs as root. The archive is fetched
+# to a file of root's, checked against the hash from this machine, and only then handed to
+# tar, which runs as the master user in a directory that mktemp -d makes under master's own
+# incoming directory.
+ssm_script() {
+	cat <<EOF
+set -eu
+umask 077
+incoming=/var/lib/master/incoming
+tgz=\$(mktemp)
+trap 'rm -f "\$tgz"' EXIT
+aws s3 cp --only-show-errors "s3://$bucket/$1" "\$tgz"
+echo "$2  \$tgz" | sha256sum -c - >/dev/null
+install -d -o master -g master -m 0750 "\$incoming"
+dir=\$(runuser -u master -- mktemp -d "\$incoming/publish.XXXXXXXX")
+case \$dir in "\$incoming"/publish.????????) ;; *) echo "publish: unexpected staging directory '\$dir'" >&2; exit 1 ;; esac
+trap 'rm -rf "\$tgz" "\$dir"' EXIT
+runuser -u master -- tar -xzf - -C "\$dir" <"\$tgz"
+master release publish "\$dir/$version"
+master release list
+EOF
+}
+
+# upload_ssm asks nothing of the operator. The command reaches Systems Manager as base64
+# (letters, digits, + / =), so its parameters need no JSON escaping; what it decodes to is
+# ssm_script above.
+upload_ssm() {
+	key=artifacts/releases/$version.tgz
+	if [ -x /usr/bin/sha256sum ]; then
+		sum=$(sha256sum "$work/release.tgz")
+	else
+		sum=$(shasum -a 256 "$work/release.tgz")
+	fi
+	sum=${sum%% *}
+	case $sum in *[!0-9a-f]* | "") echo "publish: no SHA-256 of the release archive" >&2; exit 1 ;; esac
+	echo "uploading to s3://$bucket/$key; publishing on $instance through Systems Manager"
+	aws s3 cp --region "$region" --only-show-errors "$work/release.tgz" "s3://$bucket/$key"
+	printf '{"commands":["echo %s | base64 -d | sh"],"executionTimeout":["600"]}' \
+		"$(ssm_script "$key" "$sum" | base64 | tr -d '\n')" >"$work/params.json"
+	cid=$(aws ssm send-command --region "$region" --instance-ids "$instance" --document-name AWS-RunShellScript \
+		--comment "publish $version" --parameters "file://$work/params.json" --query Command.CommandId --output text)
+	case $cid in *[!0-9a-f-]* | "") echo "publish: Systems Manager did not take the command (got '$cid')" >&2; exit 1 ;; esac
+	n=0
+	while :; do
+		st=$(aws ssm get-command-invocation --region "$region" --command-id "$cid" --instance-id "$instance" \
+			--query Status --output text 2>/dev/null || echo Pending)
+		case $st in Pending | InProgress | Delayed) ;; *) break ;; esac
+		n=$((n + 1))
+		[ "$n" -lt 240 ] || { echo "publish: command $cid on $instance did not finish in 12 minutes; the release is signed and in $out" >&2; exit 1; }
+		sleep 3
+	done
+	aws ssm get-command-invocation --region "$region" --command-id "$cid" --instance-id "$instance" \
+		--query StandardOutputContent --output text
+	[ "$st" = Success ] || {
+		aws ssm get-command-invocation --region "$region" --command-id "$cid" --instance-id "$instance" \
+			--query StandardErrorContent --output text >&2 || true
+		echo "publish: the master host did not publish $version (command $cid: $st); the release is signed and in $out, and --signed uploads it again" >&2
+		exit 1
+	}
+}
+
 upload_mesh() {
 	echo "uploading to $ssh_user@$node over the mesh; approve the login with your security key when subspace asks"
 	subspace ssh "$ssh_user@$node" -- "$(remote_script)" <"$work/release.tgz"
@@ -392,21 +472,27 @@ EOF
 # Whatever can't work is said before the build, not after it.
 case $mode in
 "" | --signed)
+	if [ "$via" = ssm ]; then
+		bucket=$(aws cloudformation describe-stacks --region "$region" --stack-name "$base_stack" \
+			--query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue | [0]" --output text 2>/dev/null || true)
+		# The bucket's name and the instance id end up in a command run as root on the host.
+		case $bucket in *[!a-z0-9.-]* | "") echo "publish: no artifact bucket: check the $base_stack stack's BucketName output (BASE_STACK names the stack; got '$bucket')" >&2; exit 2 ;; esac
+	fi
 	if [ "$via" = mesh ]; then
 		[ -n "$subspace_bin" ] || {
 			cat >&2 <<EOF
 publish: the upload goes over the mesh and needs the subspace CLI on this machine
 publish: (subspace ssh $ssh_user@$node). Without it: --no-upload stops after signing and
-publish: leaves the release in $out; --instance-connect is the break-glass path.
+publish: leaves the release in $out.
 EOF
 			exit 1
 		}
 	else
-		# No built-in default: the coordinator is the stack's InstanceId output.
+		# No built-in default: the master host is the stack's InstanceId output.
 		[ -n "$instance" ] || instance=$(aws cloudformation describe-stacks --region "$region" --stack-name "$stack" \
 			--query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue | [0]" --output text 2>/dev/null || true)
 		# These two end up in a command line that ssh hands to a shell.
-		case $instance in i-*[!0-9a-f]* | i- | [!i]* | i[!-]* | "") echo "publish: no coordinator instance id: set MASTER_INSTANCE, or check the stack's InstanceId output (got '$instance')" >&2; exit 2 ;; esac
+		case $instance in i-*[!0-9a-f]* | i- | [!i]* | i[!-]* | "") echo "publish: no master instance id: set MASTER_INSTANCE, or check the $stack stack's InstanceId output (got '$instance')" >&2; exit 2 ;; esac
 		case ${OPERATOR_PROFILE:-x} in *[!A-Za-z0-9_.-]*) echo "publish: OPERATOR_PROFILE may hold letters, digits, '_', '.' and '-' only" >&2; exit 2 ;; esac
 	fi
 	;;
@@ -419,8 +505,8 @@ if [ "$mode" = --signed ]; then
 		[ -s "$out/$f" ] || { echo "publish: $out/$f is missing; run --manifest-only first and sign the manifest" >&2; exit 1; }
 	done
 else
-	[ -z "$(git status --porcelain -- core client server go.mod go.sum scripts/release.sh scripts/releasetool)" ] ||
-		{ echo "uncommitted changes in what the release is built from (core, client, server, go.mod, go.sum, the release scripts); commit first"; exit 1; }
+	[ -z "$(git status --porcelain -- core client go.mod go.sum scripts/release.sh scripts/releasetool)" ] ||
+		{ echo "uncommitted changes in what the release is built from (core, client, go.mod, go.sum, the release scripts); commit first"; exit 1; }
 	[ ! -e go.work ] && [ ! -e go.work.sum ] ||
 		{ echo "publish: remove go.work: a release is built from this module alone"; exit 1; }
 	# The build itself runs with GOFLAGS, the user's go env file and any go.work switched
@@ -486,6 +572,7 @@ releasetool verify "$out"
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 COPYFILE_DISABLE=1 tar --no-xattrs -C dist/release -czf "$work/release.tgz" "$version"
 case $via in
+ssm) upload_ssm ;;
 mesh) upload_mesh ;;
 *) upload_instance_connect ;;
 esac

@@ -781,7 +781,7 @@ discarded.
 
 ```sh
 git tag vX.Y.Z && git push origin vX.Y.Z      # the version names a commit
-MASTER_STACK=hyperspace scripts/publish.sh vX.Y.Z --no-upload   # build, show the hashes, sign with both release keys, verify
+scripts/publish.sh vX.Y.Z      # build, show the hashes, sign with both release keys, verify, upload, publish
 ```
 
 The script builds whatever is checked out. It warns loudly when that isn't the commit tagged
@@ -791,10 +791,11 @@ what the signatures cover: read them.
 
 What the scripts take from the `hyperspace` stack: the key aliases `alias/subspace-release-ed25519`
 and `alias/subspace-release-mldsa65` (`aws kms sign`, in the region fixed at the top of the
-script), and the `ReleaseRoleArn` output, looked up in the stack named by `MASTER_STACK`.
-**`MASTER_STACK` defaults to `master`, which is not this stack**: set `MASTER_STACK=hyperspace`
-(or `RELEASE_ROLE_ARN` to the output's value) for `scripts/release-mfa.sh`, and for
+script), and the `ReleaseRoleArn` output, looked up in the stack named by `RELEASE_STACK`.
+`RELEASE_STACK` names this stack and defaults to `hyperspace`: set it (or `RELEASE_ROLE_ARN`
+to the output's value) if yours has another name, for `scripts/release-mfa.sh`, and for
 `scripts/publish.sh` unless it signs through the YubiKey profile, which names the role itself.
+`--no-upload` stops after verifying and leaves the release in `dist/release/vX.Y.Z`.
 Without the role, `publish.sh` says "has no ReleaseRoleArn output; signing with the current
 credentials", and the key policies refuse that signature.
 
@@ -802,7 +803,7 @@ Clients built in another repository from the interface contract join the same ma
 with the hash its own build reported; the file is added only if it has that hash:
 
 ```sh
-EXTRA_BINARIES="windows-amd64=/path/to/subspace.exe@<sha256 in hex>" MASTER_STACK=hyperspace scripts/publish.sh vX.Y.Z --no-upload
+EXTRA_BINARIES="windows-amd64=/path/to/subspace.exe@<sha256 in hex>" scripts/publish.sh vX.Y.Z
 ```
 
 Signing is MFA-gated. The release keys' own policies let only the stack's release role sign
@@ -812,7 +813,7 @@ default). An `aws login` or access-key session carries no MFA, so the script sto
 building and prints the ways to sign:
 
 - **YubiKeys (the usual way).** Once, with every YubiKey you want to sign with at hand:
-  `MASTER_STACK=hyperspace scripts/release-mfa.sh`. With the IAM guard attached (section 1), a session without MFA
+  `scripts/release-mfa.sh`. With the IAM guard attached (section 1), a session without MFA
   may not add an MFA device, so the first device is made in the console, where your
   security-key sign-in is the MFA: the script tells you what to click, reads the secret key
   the console shows from the terminal (not echoed), loads it into each YubiKey's OATH
@@ -844,7 +845,7 @@ building and prints the ways to sign:
   for the code after the hashes are shown, so entering it is the go-ahead. The script itself
   never asks for, prints or stores a credential or a code.
 - **Security key or passkey only.** These can't answer an MFA prompt from the CLI.
-  `MASTER_STACK=hyperspace scripts/publish.sh vX.Y.Z --manifest-only` builds, shows the
+  `scripts/publish.sh vX.Y.Z --manifest-only` builds, shows the
   hashes and prints the console steps: sign in with the key, switch to the release role, run
   the two `aws kms sign` commands in CloudShell, download the two signature files.
   `scripts/publish.sh vX.Y.Z --signed` then verifies them against the compiled-in keys and
@@ -857,32 +858,24 @@ sends an `AlertReleaseSign` email.
 
 ### The upload
 
-After signing, `publish.sh` uploads the release with one `subspace ssh
-MASTER_SSH_USER@MASTER_NODE` login (default `ec2-user@coordinator`): the release is unpacked
-as the `master` user under `/var/lib/master/incoming` on that host and published with `sudo
-master release publish`, which checks both signatures and every hash again before nodes are
-offered it. That needs the master host to be a mesh node that your device may log in to.
-**A master built by `deploy-next.sh` is not one** (`install-master` installs only `master`), and
-its host has no port 22. `--instance-connect`, the old break-glass upload, needs an Instance
-Connect Endpoint the host stack doesn't have; with `MASTER_STACK=hyperspace` it would also
-take the instance id from that stack's `InstanceId` output, the old coordinator. Don't use it
+After signing, `publish.sh` asks nothing more. With the current AWS session it:
+
+1. puts the release archive at `artifacts/releases/vX.Y.Z.tgz` in the base stack's bucket
+   (`BASE_STACK`, default `subspace-base`), which the master's instance role may read;
+2. has Systems Manager run one command on the master host (`MASTER_STACK`'s `InstanceId`
+   output, default stack `subspace-master`). The host fetches the archive, checks it against
+   the SHA-256 written into the command, unpacks it as the `master` user under
+   `/var/lib/master/incoming` and runs `master release publish`, which checks both
+   signatures and every hash again before nodes are offered the release;
+3. prints `master release list`.
+
+If the command fails, the signed release is still in `dist/release/vX.Y.Z`, and
+`scripts/publish.sh vX.Y.Z --signed` uploads it again without signing again.
+
+`--mesh` (one `subspace ssh MASTER_SSH_USER@MASTER_NODE` login) and `--instance-connect` are
+the upload paths of the earlier deployment, whose master host was a mesh node with an
+Instance Connect Endpoint. A master built by `deploy-next.sh` is neither: don't use them
 for a new network.
-
-So publish with `--no-upload` (as above; the signed release stays in `dist/release/vX.Y.Z`),
-then put it on the master through the base stack's bucket, which the master's instance role
-may read. Not scripted, and not yet tried; `BUCKET` is the base stack's `BucketName` output:
-
-```sh
-aws s3 sync --only-show-errors dist/release/vX.Y.Z s3://BUCKET/artifacts/release/vX.Y.Z/
-scripts/deploy-next.sh run master 'set -e
-install -d -o master -g master -m 0750 /var/lib/master/incoming
-d=$(sudo -u master mktemp -d /var/lib/master/incoming/publish.XXXXXXXX)
-trap "rm -rf $d" EXIT
-aws s3 cp --recursive --only-show-errors s3://BUCKET/artifacts/release/vX.Y.Z/ "$d/vX.Y.Z/"
-chown -R master:master "$d"
-master release publish "$d/vX.Y.Z"
-master release list'
-```
 
 A release signed in the console (`--manifest-only`) goes the same way once verified.
 

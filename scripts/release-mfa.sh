@@ -40,7 +40,8 @@
 #
 # Environment: AWS_PROFILE (the profile whose user gets the device, default "default"),
 # RELEASE_PROFILE_NAME (default subspace-release), RELEASE_OATH_ACCOUNT (the account name
-# on the YubiKeys, default subspace-release), MASTER_STACK (default master), RELEASE_REGION
+# on the YubiKeys, default subspace-release), RELEASE_STACK (the stack with the
+# ReleaseRoleArn output, default hyperspace), RELEASE_REGION
 # (the stack's region; default: the AWS CLI's own).
 set -eu
 cd "$(dirname "$0")/.."
@@ -51,7 +52,7 @@ region=${RELEASE_REGION:-${AWS_REGION:-${AWS_DEFAULT_REGION:-}}}
 [ -n "$region" ] || region=$(aws configure get region 2>/dev/null || true)
 [ -n "$region" ] || region=$(aws configure get region --profile "${RELEASE_PROFILE_NAME:-subspace-release}" 2>/dev/null || true)
 [ -n "$region" ] || { echo "release-mfa: no AWS region: set RELEASE_REGION (or AWS_REGION) to the region of the master's stack" >&2; exit 2; }
-stack=${MASTER_STACK:-master}
+stack=${RELEASE_STACK:-hyperspace}
 profile=${RELEASE_PROFILE_NAME:-subspace-release}
 account=${RELEASE_OATH_ACCOUNT:-subspace-release}
 source_profile=${AWS_PROFILE:-default}

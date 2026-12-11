@@ -35,7 +35,7 @@ func TestPublishIgnoresToolsOnPath(t *testing.T) {
 	cmd := exec.Command("/bin/sh", script, "v1.2.3", "--signed", "--instance-connect")
 	cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "HOME=" + home, "RELEASE_YUBIKEY=no", "AWS_REGION=us-west-2"}
 	out, err := cmd.CombinedOutput()
-	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 2 || !strings.Contains(string(out), "no coordinator instance id") {
+	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 2 || !strings.Contains(string(out), "no master instance id") {
 		t.Fatalf("publish.sh: %v\n%s", err, out)
 	}
 	if b, err := os.ReadFile(calls); err != nil || !strings.Contains(string(b), "cloudformation describe-stacks") {
@@ -47,6 +47,30 @@ func TestPublishIgnoresToolsOnPath(t *testing.T) {
 			names = append(names, e.Name())
 		}
 		t.Errorf("publish.sh ran tools found on PATH: %v", names)
+	}
+}
+
+// Without --mesh or --instance-connect the release goes through the base
+// stack's bucket: a bucket that can't be found is said before anything is
+// built or signed.
+func TestPublishNeedsTheBucketBeforeBuilding(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script")
+	}
+	home := t.TempDir()
+	bin := filepath.Join(home, "bin")
+	os.Mkdir(bin, 0o755)
+	calls := filepath.Join(home, "aws-calls")
+	os.WriteFile(filepath.Join(bin, "aws"), []byte("#!/bin/sh\necho \"$*\" >> '"+calls+"'\n"), 0o755)
+	script, _ := filepath.Abs("../publish.sh")
+	cmd := exec.Command("/bin/sh", script, "v1.2.3", "--signed")
+	cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "HOME=" + home, "RELEASE_YUBIKEY=no", "AWS_REGION=us-west-2", "BASE_STACK=net2-base"}
+	out, err := cmd.CombinedOutput()
+	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 2 || !strings.Contains(string(out), "no artifact bucket") {
+		t.Fatalf("publish.sh: %v\n%s", err, out)
+	}
+	if b, err := os.ReadFile(calls); err != nil || !strings.Contains(string(b), "--stack-name net2-base") {
+		t.Errorf("BASE_STACK was not the stack asked for the bucket: %q %v", b, err)
 	}
 }
 

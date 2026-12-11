@@ -139,10 +139,9 @@ a default.
 
 `subspace update` installs only releases signed by the two release keys compiled into
 `core/release/keys.go`. They are AWS KMS keys made by the old coordinator stack
-(`deploy/aws/hyperspace.yaml`), and `scripts/publish.sh` signs with them. The new stacks
-don't create release keys, and publishing to the new master is not wired up yet
-([`deploy-next.md`](deploy-next.md#not-done-yet)). Until it is, install new
-clients by hand (step 6, and [operations](operations.md#nodes)).
+(`deploy/aws/hyperspace.yaml`), and `scripts/publish.sh` signs with them and hands the
+release to the new master ([`deploy-aws.md`](deploy-aws.md#the-upload)). The new stacks
+don't create release keys.
 
 A separate network needs its own release keys in `core/release/keys.go` and its own build;
 without them the mesh works, but `subspace update` refuses every release.

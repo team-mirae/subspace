@@ -329,9 +329,9 @@ it, but the settings then say what runs.
 ## Not done yet
 
 - Relay tickets and midway sign-in assertions still use Ed25519.
-- Client releases for `subspace update`: `scripts/publish.sh` still signs with the KMS keys
-  of the earlier AWS stack (`deploy/aws/`) and uploads through a mesh login to the
-  coordinator, and the master host here is not a mesh node. Upgrade devices with
-  `sudo ./subspace install` from `dist/next/<version>`.
+- Client releases for `subspace update` are still signed with the KMS keys of the earlier
+  AWS stack (`deploy/aws/`), not on the master. `scripts/publish.sh vX.Y.Z` signs, hands the
+  release to the master host here through the bucket and Systems Manager, and offers it
+  ([deploy-aws.md](deploy-aws.md#the-upload)).
 - `check` and `status` don't show `EIP_MIDWAY`.
 - The security cycle script. See the [plan](plan.md).

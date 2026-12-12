@@ -462,6 +462,16 @@ func (c *Client) ServiceCert(ctx context.Context, name string, pub []byte) (*api
 	return &out, nil
 }
 
+// Rename renames this node (the one whose certificate makes the call). The
+// certificate is revoked with it: the node renews next.
+func (c *Client) Rename(ctx context.Context, name string) (*api.RenameResponse, error) {
+	var out api.RenameResponse
+	if _, err := c.post(ctx, api.PathRename, api.RenameRequest{Name: name}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // SSHCert requests a user certificate. A 428 response carries an approval
 // URL (the target requires a key touch); the call returns it with no error.
 func (c *Client) SSHCert(ctx context.Context, req api.SSHCertRequest) (*api.SSHCertResponse, error) {

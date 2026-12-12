@@ -36,6 +36,7 @@ const (
 	limitGateConfig
 	limitRelease
 	limitReleaseFile
+	limitRename
 	numLimits
 )
 
@@ -71,6 +72,11 @@ var limitSpecs = [numLimits]struct {
 	limitGateConfig:  {5 * time.Second, 20}, // midway long-polls; before v0.5.8 it asked every 30 s
 	limitRelease:     {time.Minute, 10},     // subspace update, by hand or from a timer
 	limitReleaseFile: {30 * time.Minute, 6}, // one binary per update; each range request counts
+	// Renames of one node, by the node and on its owner's account page
+	// together. Each revokes the node's certificates, so the node renews
+	// after each: kept below limitRenew, a node is never renamed out of the
+	// renewals it needs to stay connected.
+	limitRename: {2 * time.Hour, 2},
 }
 
 const limitMaxKeys = 20000

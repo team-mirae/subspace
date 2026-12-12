@@ -205,6 +205,10 @@ master node exit <node> alice,bob                  # an exit node for alice's an
 Moving a node to a **more** trusted tranche is not a command: delete it and enroll it again,
 so the move is approved with a key.
 
+Owners rename their own nodes without an admin: `sudo subspace rename <new-name>` on the node,
+or the Rename button on the account page (a key touch). Relay and midway hosts are renamed
+with `master node rename` only. Each node can be renamed twice in 2 hours by its owner.
+
 On the device itself: `subspace down` / `subspace up` (stay enrolled), `sudo subspace logout`
 (leave and discard keys), `sudo subspace uninstall`, `subspace exit [--fallback] NODE|off` (internet traffic
 through an exit node, see [`setup.md`](setup.md#step-9-optional-exit-nodes)).

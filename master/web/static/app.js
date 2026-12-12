@@ -193,6 +193,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const keys = document.getElementById("keys");
   if (keys) setUpKeys(keys);
+  const devices = document.getElementById("devices");
+  if (devices) setUpDevices(devices);
 
   const device = document.getElementById("device");
   const codeForm = document.getElementById("device-code");
@@ -274,6 +276,50 @@ document.addEventListener("DOMContentLoaded", () => {
     );
   }
 });
+
+// Renaming one's own devices on the account page: a key touch made for
+// this device and this name approves it (spec §3a). The controls are
+// hidden in the HTML and shown here, like the keys'.
+function setUpDevices(table) {
+  table.querySelectorAll(".device-actions").forEach((el) => { el.hidden = false; });
+  table.querySelectorAll("tbody tr[data-node-id]").forEach((row) => {
+    const id = row.dataset.nodeId;
+    const button = row.querySelector(".node-rename");
+    const form = row.querySelector("form.node-rename-form");
+    if (!button || !form) return;
+    const name = row.querySelector(".node-name");
+    const input = form.querySelector("input");
+    const editing = (on) => {
+      form.hidden = !on;
+      name.hidden = on;
+      if (on) input.focus();
+    };
+    button.addEventListener("click", () => editing(form.hidden));
+    form.querySelector(".rename-cancel").addEventListener("click", () => {
+      input.value = row.dataset.nodeName;
+      editing(false);
+    });
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const next = input.value.trim().toLowerCase();
+      if (next === row.dataset.nodeName) {
+        editing(false);
+        return;
+      }
+      if (!supported()) return;
+      withButton(form.querySelector("button[type=submit]"), async () => {
+        status("Touch your security key to confirm…");
+        const approval = await approve(await api("/api/nodes/rename/begin", { id, name: next }));
+        const res = await api("/api/nodes/rename", { id, name: next, ...approval });
+        name.textContent = res.name;
+        row.dataset.nodeName = res.name;
+        input.value = res.name;
+        editing(false);
+        status(`${res.old} is now ${res.name}. It renews its certificate by itself.`);
+      });
+    });
+  });
+}
 
 // Rename, reorder and remove on the account page. The controls are hidden
 // in the HTML and shown here, so without JavaScript there are no dead

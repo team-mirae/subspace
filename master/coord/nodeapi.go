@@ -41,6 +41,7 @@ func (c *Coordinator) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+api.PathGateConfig, c.nodeAuth(c.limited(limitGateConfig, c.handleGateConfig)))
 	mux.HandleFunc("POST "+api.PathRelease, c.nodeAuth(c.limited(limitRelease, c.handleRelease)))
 	mux.HandleFunc("POST "+api.PathRelaySync, c.nodeAuth(c.limited(limitRelaySync, c.handleRelaySync)))
+	mux.HandleFunc("POST "+api.PathRename, c.nodeAuth(c.limited(limitRename, c.handleRename)))
 	mux.HandleFunc("GET "+api.PathReleaseFiles+"{version}/{platform}/{name}", c.nodeAuth(c.limited(limitReleaseFile, c.handleReleaseFile)))
 }
 

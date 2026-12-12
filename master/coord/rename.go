@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package coord
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/master/auth"
+	"github.com/team-mirae/subspace/master/ca"
+	"github.com/team-mirae/subspace/master/db"
+	"github.com/team-mirae/subspace/master/store"
+)
+
+// A node is renamed by an admin (master node rename), by the node itself
+// (api.PathRename: its owner runs subspace rename on it), or by its owner
+// on the account page, with a key touch made for that rename. RenameNode
+// does the rename for all three, in the caller's transaction, under the
+// audit action "node.rename".
+
+// Why a rename was refused. The errors returned wrap one of these, and
+// their text is worded for whoever asked.
+var (
+	// ErrNameInvalid: no node may have the name (validate.NodeName).
+	ErrNameInvalid = db.ErrNodeNameInvalid
+	// ErrNameTaken: another node, a tranche or a DNS record has the name.
+	ErrNameTaken = db.ErrNodeNameTaken
+	// ErrNoSuchNode: the node doesn't exist, or isn't the caller's.
+	ErrNoSuchNode = errors.New("no such node")
+	// ErrRenameRefused: the node is one its owner can't rename (a relay, a
+	// midway host, or one that is not active).
+	ErrRenameRefused = errors.New("this node can't be renamed by its owner")
+	// ErrRenameTooOften: the node was renamed too often lately.
+	ErrRenameTooOften = errors.New("this node was renamed too often lately; try again later")
+)
+
+// renameError is a refused rename: its text for the caller, and the kind.
+type renameError struct {
+	kind error
+	msg  string
+}
+
+func (e *renameError) Error() string { return e.msg }
+func (e *renameError) Unwrap() error { return e.kind }
+
+// RenameNode gives node id the name name, in tx, and returns the node as
+// it was. A node that has the name already is left alone. Otherwise its
+// certificates are revoked at once: they name the old FQDN, which the next
+// node may take right away (finding #49). The node renews into the new name
+// on its next call (every call but a renewal is answered 409 until then).
+// The name is checked as the store checks it at commit (db.CheckNodeName),
+// so a refusal comes with its reason.
+func RenameNode(tx *store.Tx, id, name string) (model.Node, error) {
+	n, ok := store.Get(tx, db.Nodes, id)
+	if !ok {
+		return model.Node{}, ErrNoSuchNode
+	}
+	old := n
+	if n.Name == name {
+		return old, nil
+	}
+	if err := db.CheckNodeName(tx, &n, name); err != nil {
+		return old, err
+	}
+	n.RetireCerts(tx.Now(), tx.Now().Add(ca.LeafLifetime))
+	n.Name = name
+	return old, store.Put(tx, db.Nodes, n)
+}
+
+// checkOwnRename checks that user userID may rename node id to name
+// themselves (from the node, or on the account page): the node is theirs,
+// active, and no relay or midway host, which only admins rename; and the
+// name is one it may take. A name held by another user's node, by a
+// tranche or by a DNS record gets one answer, as at enrollment: separate
+// ones would let any member map every node and tranche name (finding #85).
+func checkOwnRename(r store.Reader, id, userID, name string, now time.Time) (model.Node, model.Tranche, error) {
+	n, t, ok := nodeAndTranche(r, id)
+	if !ok || n.OwnerUserID != userID {
+		return n, t, ErrNoSuchNode
+	}
+	switch {
+	case t.Relay || t.Gate:
+		return n, t, &renameError{ErrRenameRefused, "relays and midway hosts are renamed by an admin (master node rename)"}
+	case !nodeActive(r, &n, now):
+		return n, t, &renameError{ErrRenameRefused, "this node is not active (suspended, or its keys have expired); ask an admin"}
+	case n.Name == name:
+		return n, t, nil
+	}
+	if len(store.Filter(r, db.Nodes, func(o *model.Node) bool { return o.Name == name && o.OwnerUserID == userID })) > 0 {
+		return n, t, &renameError{ErrNameTaken, fmt.Sprintf("you already have a node named %q", name)}
+	}
+	if err := db.CheckNodeName(r, &n, name); err != nil {
+		if errors.Is(err, ErrNameTaken) {
+			return n, t, &renameError{ErrNameTaken, fmt.Sprintf("the name %q is taken; pick another", name)}
+		}
+		return n, t, err
+	}
+	return n, t, nil
+}
+
+// renameOwn renames node id for its owner userID, in tx (checkOwnRename,
+// then RenameNode), and returns the node as it was and its tranche.
+func renameOwn(tx *store.Tx, id, userID, name string) (model.Node, model.Tranche, error) {
+	n, t, err := checkOwnRename(tx, id, userID, name, tx.Now())
+	if err != nil {
+		return n, t, err
+	}
+	old, err := RenameNode(tx, id, name)
+	if errors.Is(err, ErrNameTaken) {
+		// Checked above; this is a race with another commit.
+		err = &renameError{ErrNameTaken, fmt.Sprintf("the name %q is taken; pick another", name)}
+	}
+	return old, t, err
+}
+
+// handleRename renames the calling node (api.PathRename). Which node is
+// the client certificate's to say, never the request's.
+func (c *Coordinator) handleRename(w http.ResponseWriter, r *http.Request) {
+	an := callerNode(r)
+	if !an.strict {
+		apiErr(w, http.StatusConflict, errors.New("node identity changed; renew the node certificate"))
+		return
+	}
+	var req api.RenameRequest
+	if err := readJSON(w, r, &req); err != nil {
+		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
+		return
+	}
+	var old model.Node
+	var t model.Tranche
+	err := c.Store.Update(nodeActor(an), "node.rename", func(tx *store.Tx) error {
+		var err error
+		old, t, err = renameOwn(tx, an.id.NodeID, an.id.OwnerID, req.Name)
+		return err
+	})
+	if err != nil {
+		// Not 409, which tells a node to renew first, whatever the call
+		// (client/daemon's session.call).
+		code := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, ErrNameInvalid):
+			code = http.StatusBadRequest
+		case errors.Is(err, ErrNameTaken), errors.Is(err, ErrRenameRefused), errors.Is(err, ErrNoSuchNode):
+			code = http.StatusForbidden
+		}
+		if code == http.StatusInternalServerError {
+			err = c.publicErr("rename", err)
+		}
+		apiErr(w, code, err)
+		return
+	}
+	n := old
+	n.Name = req.Name
+	writeJSON(w, http.StatusOK, api.RenameResponse{OldName: old.Name, Name: n.Name, FQDN: c.FQDN(n, t)})
+}
+
+// renameBinding is what an approval of renaming node id to name is bound
+// to: both, each with its length.
+func renameBinding(id, name string) []byte {
+	var b []byte
+	for _, s := range []string{id, name} {
+		b = binary.BigEndian.AppendUint32(b, uint32(len(s)))
+		b = append(b, s...)
+	}
+	return b
+}
+
+// BeginRenameNode starts the key assertion that approves renaming node id
+// to name (auth.PurposeRenameNode), and nothing else. What can be checked
+// first is: a rename that would be refused asks for no touch.
+func (c *Coordinator) BeginRenameNode(sess model.Session, user model.User, id, name string) (string, auth.RequestOptions, error) {
+	if sess.UserID != user.ID {
+		return "", auth.RequestOptions{}, auth.ErrNoSession
+	}
+	var err error
+	c.Store.View(func(v *store.View) error {
+		_, _, err = checkOwnRename(v, id, user.ID, name, c.Now())
+		return nil
+	})
+	if err != nil {
+		return "", auth.RequestOptions{}, err
+	}
+	return c.Auth.BeginBound(sess, user, auth.PurposeRenameNode, renameBinding(id, name))
+}
+
+// RenameOwnNode renames node id, one of the session user's, to name on ap:
+// an assertion by one of the user's keys made for this rename
+// (BeginRenameNode). A session alone renames nothing, however fresh. It
+// returns the node's old name. Renames of one node share a limit with the
+// node's own (limitRename), so its owner can't rename it faster than it can
+// renew.
+func (c *Coordinator) RenameOwnNode(sess model.Session, user model.User, id, name string, ap auth.Approval) (string, error) {
+	if sess.UserID != user.ID {
+		return "", auth.ErrNoSession
+	}
+	actor, err := c.Auth.Approve(sess, ap, auth.PurposeRenameNode, renameBinding(id, name))
+	if err != nil {
+		return "", err
+	}
+	// The node is the user's before a token of its limit is taken.
+	c.Store.View(func(v *store.View) error {
+		_, _, err = checkOwnRename(v, id, user.ID, name, c.Now())
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if ok, _ := c.take(limitRename, id); !ok {
+		return "", ErrRenameTooOften
+	}
+	var old model.Node
+	err = c.Store.Update(actor, "node.rename", func(tx *store.Tx) error {
+		var err error
+		old, _, err = renameOwn(tx, id, user.ID, name)
+		return err
+	})
+	return old.Name, err
+}

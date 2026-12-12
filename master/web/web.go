@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/policy"
 	"github.com/team-mirae/subspace/core/ratelimit"
 	"github.com/team-mirae/subspace/master/auth"
 	"github.com/team-mirae/subspace/master/coord"
@@ -195,6 +196,8 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 		s.mux.HandleFunc("GET /midway/authorize", s.midwayAuthorize)
 		s.mux.HandleFunc("POST /api/ssh/approve/begin", s.api(s.sshApproveBegin))
 		s.mux.HandleFunc("POST /api/ssh/approve", s.api(s.sshApprove))
+		s.mux.HandleFunc("POST /api/nodes/rename/begin", s.api(s.renameNodeBegin))
+		s.mux.HandleFunc("POST /api/nodes/rename", s.api(s.renameNode))
 		s.Coord.Register(s.mux)
 	}
 	return s, nil
@@ -354,8 +357,11 @@ type signIn struct {
 // device is one of the user's nodes on the account page, with the key that
 // approved its enrollment and the key that approved it most recently.
 type device struct {
-	Name, Tranche, EnrollKey, LastKey string
-	LastKeyAt                         time.Time
+	ID, Name, Tranche, EnrollKey, LastKey string
+	LastKeyAt                             time.Time
+	// Renamable: its owner may rename it here (coord.BeginRenameNode
+	// says why not, for the others).
+	Renamable bool
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, d pageData, code int) {
@@ -424,8 +430,9 @@ func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, n := range store.Filter(v, db.Nodes, func(n *model.Node) bool { return n.OwnerUserID == u.ID }) {
 			t, _ := store.Get(v, db.Tranches, n.TrancheID)
-			d.Devices = append(d.Devices, device{Name: n.Name, Tranche: t.Name, EnrollKey: label(n.EnrollCredentialID),
-				LastKey: label(n.LastCredentialID), LastKeyAt: n.LastCredentialAt})
+			d.Devices = append(d.Devices, device{ID: n.ID, Name: n.Name, Tranche: t.Name, EnrollKey: label(n.EnrollCredentialID),
+				LastKey: label(n.LastCredentialID), LastKeyAt: n.LastCredentialAt,
+				Renamable: s.Coord != nil && !t.Relay && !t.Gate && policy.NodeActive(&n, &u, time.Now())})
 		}
 		if !s.Auth.HasPQ(v, u.ID) {
 			d.WarnPQ = auth.WarnLevel(d.Sunset.DaysLeft)
@@ -780,6 +787,77 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request, _ []byte) (any, 
 	}
 	clearSessionCookie(w)
 	return map[string]any{"ok": true}, nil
+}
+
+// ---- renaming one's own nodes ----
+
+// renameNodeBegin starts the key ceremony that approves renaming one of
+// the user's nodes: its challenge commits to the node and the new name. A
+// rename that would be refused is refused here, before the touch.
+func (s *Server) renameNodeBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, u, err := s.asking(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	id, opts, err := s.Coord.BeginRenameNode(sess, u, in.ID, in.Name)
+	if err != nil {
+		return nil, s.renameError(u, err)
+	}
+	return map[string]any{"ceremony": id, "publicKey": opts}, nil
+}
+
+// renameNode renames one of the user's nodes on the assertion made for
+// that rename (renameNodeBegin); a session alone, however fresh, renames
+// nothing. The node renews its certificate by itself.
+func (s *Server) renameNode(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+	sess, u, err := s.changing(r)
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+		auth.Approval
+	}
+	if err := decode(body, &in); err != nil {
+		return nil, err
+	}
+	old, err := s.Coord.RenameOwnNode(sess, u, in.ID, in.Name, in.Approval)
+	if err != nil {
+		return nil, s.renameError(u, err)
+	}
+	return map[string]any{"ok": true, "old": old, "name": in.Name}, nil
+}
+
+// renameError maps the coordinator's refusals of a rename to statuses and
+// shows them as they are. The sign-in service's own errors go through as
+// they are (api maps them); what the store says is for the log only.
+func (s *Server) renameError(u model.User, err error) error {
+	switch {
+	case isApprovalError(err), errors.Is(err, store.ErrBudget):
+		return err
+	case errors.Is(err, coord.ErrNoSuchNode):
+		return &apiError{http.StatusNotFound, "you have no such node"}
+	case errors.Is(err, coord.ErrNameInvalid):
+		return bad(err.Error())
+	case errors.Is(err, coord.ErrNameTaken):
+		return &apiError{http.StatusConflict, err.Error()}
+	case errors.Is(err, coord.ErrRenameRefused):
+		return &apiError{http.StatusForbidden, err.Error()}
+	case errors.Is(err, coord.ErrRenameTooOften):
+		return &apiError{http.StatusTooManyRequests, err.Error()}
+	case isStoreError(err):
+		s.Log.Warn("node rename failed", "user", u.Username, "err", err)
+		return bad("this node could not be renamed; try again later")
+	}
+	return err // an assertion that did not verify: api words it
 }
 
 // ---- enrollment approval (spec §3a "Enrolling a node") ----

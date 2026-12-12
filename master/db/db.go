@@ -893,22 +893,13 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 	if old == nil || old.Name != new.Name {
 		// Checked for new names only: a node that holds a name reserved
 		// since keeps it.
-		checkName := validate.NodeName
-		if t.Relay {
-			checkName = validate.RelayNodeName
-		}
-		if err := checkName(new.Name); err != nil {
+		if err := checkNewNodeName(r, t, new.Name); err != nil {
 			return err
-		}
-		if len(store.Filter(r, Tranches, func(o *model.Tranche) bool { return o.Name == new.Name })) > 0 {
-			return fmt.Errorf("node name %q is a tranche's name", new.Name)
 		}
 	}
 	if old == nil || old.Name != new.Name || old.TrancheID != new.TrancheID {
-		if d, err := deployment(r); err == nil {
-			if _, taken := store.Get(r, DNSRecords, new.Name+"."+t.Name+"."+d.MeshDomain); taken {
-				return fmt.Errorf("a dns record named %s.%s.%s exists; delete it or pick another node name", new.Name, t.Name, d.MeshDomain)
-			}
+		if err := checkNodeDNSName(r, t, new.Name); err != nil {
+			return err
 		}
 	}
 	if t.Relay {
@@ -981,6 +972,72 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 				return fmt.Errorf("route %q publishes %q, and tranche %q is not routable: delete the route first", rt.Host, new.Name, t.Name)
 			}
 		}
+	}
+	return nil
+}
+
+// Why a node's new name is refused (CheckNodeName).
+var (
+	ErrNodeNameInvalid = errors.New("no node may have this name")
+	ErrNodeNameTaken   = errors.New("this node name is taken")
+)
+
+// nodeNameError is a refused node name: its text says why, and it wraps
+// ErrNodeNameInvalid or ErrNodeNameTaken.
+type nodeNameError struct {
+	kind error
+	msg  string
+}
+
+func (e *nodeNameError) Error() string { return e.msg }
+func (e *nodeNameError) Unwrap() error { return e.kind }
+
+// checkNewNodeName checks name as the new name of a node in tranche t: a
+// name a node there may take (validate.NodeName, or RelayNodeName in the
+// relay tranche), and no tranche's name.
+func checkNewNodeName(r store.Reader, t model.Tranche, name string) error {
+	checkName := validate.NodeName
+	if t.Relay {
+		checkName = validate.RelayNodeName
+	}
+	if err := checkName(name); err != nil {
+		return &nodeNameError{ErrNodeNameInvalid, err.Error()}
+	}
+	if len(store.Filter(r, Tranches, func(o *model.Tranche) bool { return o.Name == name })) > 0 {
+		return &nodeNameError{ErrNodeNameTaken, fmt.Sprintf("node name %q is a tranche's name", name)}
+	}
+	return nil
+}
+
+// checkNodeDNSName checks that no DNS record has the name a node called
+// name in tranche t would have.
+func checkNodeDNSName(r store.Reader, t model.Tranche, name string) error {
+	if d, err := deployment(r); err == nil {
+		if _, taken := store.Get(r, DNSRecords, name+"."+t.Name+"."+d.MeshDomain); taken {
+			return &nodeNameError{ErrNodeNameTaken, fmt.Sprintf("a dns record named %s.%s.%s exists; delete it or pick another node name", name, t.Name, d.MeshDomain)}
+		}
+	}
+	return nil
+}
+
+// CheckNodeName reports whether node n may take name as its new name:
+// everything the store refuses of a new name at commit (checkNode, and the
+// unique index on names), with the reason. The error wraps
+// ErrNodeNameInvalid or ErrNodeNameTaken. Its text names what holds the
+// name, which is for admins: callers that answer others word their own.
+func CheckNodeName(r store.Reader, n *model.Node, name string) error {
+	t, ok := store.Get(r, Tranches, n.TrancheID)
+	if !ok {
+		return errors.New("the node's tranche is missing")
+	}
+	if err := checkNewNodeName(r, t, name); err != nil {
+		return err
+	}
+	if err := checkNodeDNSName(r, t, name); err != nil {
+		return err
+	}
+	if len(store.Filter(r, Nodes, func(o *model.Node) bool { return o.Name == name && o.ID != n.ID })) > 0 {
+		return &nodeNameError{ErrNodeNameTaken, fmt.Sprintf("a node named %q already exists", name)}
 	}
 	return nil
 }

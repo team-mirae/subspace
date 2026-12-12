@@ -54,6 +54,10 @@ type Response struct {
 	// is still that one, and Gate is left out.
 	Unchanged bool         `json:"unchanged,omitempty"`
 	Release   *ReleaseInfo `json:"release,omitempty"`
+	// For "rename": the node's name before (Name is the new one), and
+	// whether its certificate was renewed into the new name already.
+	OldName string `json:"old_name,omitempty"`
+	Renewed bool   `json:"renewed,omitempty"`
 }
 
 // Who may run what. The CLI socket is open to root and to the members of
@@ -77,7 +81,8 @@ type Response struct {
 //
 // Root only: up that enrolls (node not enrolled, or any of server, CA file,
 // tranche or name given), logout, cert, sshhost, sshserver on/off, release
-// (staging a binary) and reexec. The code and page of an enrollment that
+// (staging a binary), reexec and rename (it changes the node's name and
+// certificate for everyone, as only its owner should). The code and page of an enrollment that
 // waits for approval are root's too: every status a group member is sent
 // comes without them (withoutCode).
 //
@@ -114,7 +119,7 @@ func authorize(req Request, privileged, enrolled, gateOnly bool) error {
 		}
 	case "exit": // the node's users choose where their traffic goes
 		return nil
-	case "logout", "cert", "sshhost", "reexec":
+	case "logout", "cert", "sshhost", "reexec", "rename":
 		if privileged {
 			return nil
 		}
@@ -242,6 +247,8 @@ func (d *Daemon) serveConn(c net.Conn, gateOnly bool) {
 		switch {
 		case req.Cmd == "release":
 			c.SetDeadline(time.Now().Add(LongCallTimeout))
+		case req.Cmd == "rename":
+			c.SetDeadline(time.Now().Add(renameCallWait))
 		case req.Cmd == "gate" && req.KnownVersion != 0:
 			c.SetDeadline(time.Now().Add(gateCallWait)) // it may be held for a change
 		}
@@ -320,6 +327,11 @@ func (d *Daemon) handleFrom(req Request, uid int) Response {
 		}
 	case "sshhost":
 		resp.SSHHost, err = d.SSHHostCert(req.Key)
+	case "rename":
+		var res *api.RenameResponse
+		if res, resp.Renewed, err = d.Rename(req.Name); err == nil {
+			resp.OldName, resp.Name = res.OldName, res.Name
+		}
 	default:
 		err = errors.New("unknown command")
 	}

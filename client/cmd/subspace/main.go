@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -25,6 +26,7 @@ import (
 	"github.com/team-mirae/subspace/client/sshd"
 	"github.com/team-mirae/subspace/client/state"
 	"github.com/team-mirae/subspace/core"
+	"github.com/team-mirae/subspace/core/validate"
 )
 
 func usage() {
@@ -36,6 +38,7 @@ func usage() {
   status [--json]                                node, tranche, datapath, map, errors
   peers                                          peers with handshake and PQ PSK state
   logout                                         (root) leave the mesh and discard keys
+  rename <new-name>                              (root) rename this node; it renews its certificate into the new name
   cert issue <name> [--out DIR]                  (root) service cert for <name>.<node>.<tranche>.<mesh>
   trust install|uninstall                        (root) trust the mesh root CA system-wide
   doctor                                         check the platform, datapath, DNS, firewalls, clock
@@ -81,6 +84,8 @@ func main() {
 		err = cmdStatus(args, false)
 	case "peers":
 		err = cmdStatus(args, true)
+	case "rename":
+		err = cmdRename(args)
 	case "cert":
 		err = cmdCert(args)
 	case "trust":
@@ -357,6 +362,47 @@ func cmdExit(args []string) error {
 		fmt.Println(clean(line))
 	} else {
 		fmt.Println("no exit node: internet traffic goes out directly")
+	}
+	return nil
+}
+
+// renameRequest is what `subspace rename` with these arguments asks of the
+// daemon, and the socket to ask on.
+func renameRequest(args []string) (socket string, req daemon.Request, err error) {
+	fs := flag.NewFlagSet("rename", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&socket, "socket", daemon.DefaultSocket, "CLI socket")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+		return "", daemon.Request{}, errors.New("usage: subspace rename [--socket PATH] <new-name>")
+	}
+	name := fs.Arg(0)
+	if err := validate.NodeName(name); err != nil {
+		return "", daemon.Request{}, err
+	}
+	return socket, daemon.Request{Cmd: "rename", Name: name}, nil
+}
+
+// cmdRename renames this node (on the coordinator, with its own
+// certificate), and has the daemon renew its certificate into the new name.
+func cmdRename(args []string) error {
+	socket, req, err := renameRequest(args)
+	if err != nil {
+		return err
+	}
+	resp, err := daemon.Call(socket, req)
+	if err != nil {
+		return err
+	}
+	if resp.Error != "" {
+		return errors.New(resp.Error)
+	}
+	if resp.OldName == resp.Name {
+		fmt.Println("this node is already named", clean(resp.Name))
+		return nil
+	}
+	fmt.Printf("%s is now %s\n", clean(resp.OldName), clean(resp.Name))
+	if !resp.Renewed {
+		fmt.Println("its certificate is renewed automatically on the next call to the coordinator")
 	}
 	return nil
 }

@@ -320,15 +320,13 @@ var commands = map[string]command{
 			if err != nil {
 				return err
 			}
-			if n.Name != a[1] {
-				// Its certificates name the old FQDN, which the next node
-				// may take at once: revoke them now, not when the node gets
-				// round to renewing (finding #49).
-				n.RetireCerts(tx.Now(), tx.Now().Add(ca.LeafLifetime))
+			// The rename owners make too (coord.RenameNode): the node's
+			// certificates are revoked at once (finding #49).
+			if _, err := coord.RenameNode(tx, n.ID, a[1]); err != nil {
+				return err
 			}
-			n.Name = a[1]
 			e.printf("%s is now %s; it renews its certificate automatically\n", a[0], a[1])
-			return store.Put(tx, db.Nodes, n)
+			return nil
 		})
 	}},
 	"node reauthorize": {

@@ -42,6 +42,7 @@ const (
 	PathSSHHostCert  = "/api/v1/node/ssh-host-cert"
 	PathRelease      = "/api/v1/node/release"  // POST: current signed manifest
 	PathReleaseFiles = "/api/v1/node/release/" // GET <version>/<os>-<arch>/<name>
+	PathRename       = "/api/v1/node/rename"
 	PathRoot         = "/api/v1/root.pem"
 	PathDevicePage   = "/device"
 	ProtocolVersion  = 1
@@ -579,6 +580,21 @@ type InboundRule struct {
 type DNSRecord struct {
 	Name string     `json:"name"` // FQDN without trailing dot
 	Addr netip.Addr `json:"addr"`
+}
+
+// RenameRequest asks to rename the calling node (PathRename): the node is
+// the one whose certificate makes the call.
+type RenameRequest struct {
+	Name string `json:"name"`
+}
+
+// RenameResponse is the node's name before and after the rename, and its
+// new FQDN. Its certificates name the old FQDN and are revoked: every call
+// but a renewal is answered 409 until the node has renewed.
+type RenameResponse struct {
+	OldName string `json:"old_name"`
+	Name    string `json:"name"`
+	FQDN    string `json:"fqdn"`
 }
 
 // ServiceCertRequest asks for a service certificate for <name>.<node fqdn>.

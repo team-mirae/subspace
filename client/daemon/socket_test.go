@@ -31,6 +31,7 @@ func TestAuthorize(t *testing.T) {
 		{req: Request{Cmd: "cert", Name: "web"}, privileged: true, want: true},
 		{req: Request{Cmd: "sshhost", Key: "k"}, privileged: true, want: true},
 		{req: Request{Cmd: "sshserver", Name: "off"}, privileged: true, want: true},
+		{req: Request{Cmd: "rename", Name: "studio"}, privileged: true, enrolled: true, want: true},
 		// Group members: the read-only and day-to-day commands.
 		{req: Request{Cmd: "status"}, want: true},
 		{req: Request{Cmd: "root"}, want: true},
@@ -56,6 +57,7 @@ func TestAuthorize(t *testing.T) {
 		{req: Request{Cmd: "sshhost", Key: "k"}},
 		{req: Request{Cmd: "sshserver", Name: "on"}},
 		{req: Request{Cmd: "sshserver", Name: "off"}},
+		{req: Request{Cmd: "rename", Name: "studio"}, enrolled: true},
 		{req: Request{Cmd: "bogus"}},
 		{req: Request{Cmd: "bogus"}, privileged: true},
 		// The gate socket answers gate only, whoever asks.

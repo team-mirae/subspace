@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -62,6 +63,9 @@ type testCoord struct {
 	gates   []api.GateConfigRequest
 	// gate answers gate calls (nil: 403).
 	gate func(n int, req api.GateConfigRequest, r *http.Request) *answer
+	// renamedTo is the node's name after a rename (empty: none yet);
+	// renewals then issue the certificate for it.
+	renamedTo string
 }
 
 // syncCall is one sync as the coordinator got it.
@@ -135,6 +139,7 @@ func newTestCoord(t *testing.T) *testCoord {
 	mux.HandleFunc("POST "+api.PathSync, tc.handleSync)
 	mux.HandleFunc("POST "+api.PathRenew, tc.handleRenew)
 	mux.HandleFunc("POST "+api.PathGateConfig, tc.handleGate)
+	mux.HandleFunc("POST "+api.PathRename, tc.handleRename)
 	tc.srv = httptest.NewUnstartedServer(mux)
 	tc.srv.EnableHTTP2 = true
 	tc.srv.TLS = &tls.Config{Certificates: []tls.Certificate{tc.pki.serverCert()}, ClientAuth: tls.RequestClientCert}
@@ -288,6 +293,11 @@ func (tc *testCoord) handleRenew(w http.ResponseWriter, r *http.Request) {
 	if len(old.DNSNames) > 0 {
 		name = old.DNSNames[0]
 	}
+	tc.mu.Lock()
+	if tc.renamedTo != "" {
+		name = tc.renamedTo
+	}
+	tc.mu.Unlock()
 	notAfter := time.Now().Add(7 * 24 * time.Hour)
 	der, next := tc.pki.issue(name, old.PublicKey, notAfter)
 	tc.mu.Lock()
@@ -297,6 +307,28 @@ func (tc *testCoord) handleRenew(w http.ResponseWriter, r *http.Request) {
 	}
 	tc.mu.Unlock()
 	(&answer{status: http.StatusOK, body: api.CertResponse{CertChain: [][]byte{der}, NotAfter: notAfter}}).write(w)
+}
+
+// handleRename renames the node as the coordinator does: the certificate it
+// asked with is good for renewing only from then on.
+func (tc *testCoord) handleRename(w http.ResponseWriter, r *http.Request) {
+	serial := serialOf(r)
+	if a := tc.standing(serial, false); a != nil {
+		a.write(w)
+		return
+	}
+	var req api.RenameRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		apiError(http.StatusBadRequest, "malformed request").write(w)
+		return
+	}
+	oldName, _, _ := strings.Cut(leaf(r).Subject.CommonName, ".")
+	fqdn := req.Name + ".core." + meshDomain
+	tc.mu.Lock()
+	tc.renamedTo = fqdn
+	tc.certs[serial] = certRenewOnly
+	tc.mu.Unlock()
+	(&answer{status: http.StatusOK, body: api.RenameResponse{OldName: oldName, Name: req.Name, FQDN: fqdn}}).write(w)
 }
 
 func (tc *testCoord) handleGate(w http.ResponseWriter, r *http.Request) {

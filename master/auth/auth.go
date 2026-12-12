@@ -801,11 +801,13 @@ func (s *Service) Logout(token string) error {
 // approving an enrollment. A fresh session approved these until round 8
 // (#210), and anyone holding the cookie in its first five minutes could
 // add a key of their own, remove the user's others, or enroll a device of
-// theirs as the user's.
+// theirs as the user's. Renaming one of the user's nodes is one too: the
+// node's certificates are revoked, and its old name is free for others.
 const (
-	PurposeAddKey    = "key-add"
-	PurposeRemoveKey = "key-remove"
-	PurposeEnroll    = "enroll-approve"
+	PurposeAddKey     = "key-add"
+	PurposeRemoveKey  = "key-remove"
+	PurposeEnroll     = "enroll-approve"
+	PurposeRenameNode = "node-rename"
 )
 
 // Approval is an assertion made in a bound ceremony (BeginBound) for one

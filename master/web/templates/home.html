@@ -51,14 +51,24 @@
 </section>
 <section class="card">
   <h2>Devices</h2>
-  <table data-testid="devices">
-    <thead><tr><th>Name</th><th>Tranche</th><th>Enrolled with</th><th>Most recent key</th></tr></thead>
+  <table data-testid="devices" id="devices">
+    <thead><tr><th>Name</th><th>Tranche</th><th>Enrolled with</th><th>Most recent key</th><th class="device-actions" hidden><span class="visually-hidden">Actions</span></th></tr></thead>
     <tbody>
-    {{range .Devices}}<tr><td>{{.Name}}</td><td>{{.Tranche}}</td><td>{{or .EnrollKey "unknown"}}</td><td>{{if .LastKey}}{{.LastKey}} · {{date .LastKeyAt}}{{else}}unknown{{end}}</td></tr>
-    {{else}}<tr><td colspan="4">no devices enrolled</td></tr>
+    {{range .Devices}}<tr data-node-id="{{.ID}}" data-node-name="{{.Name}}">
+      <td><span class="node-name">{{.Name}}</span>
+        {{if .Renamable}}<form class="node-rename-form inline" hidden>
+          <input name="name" maxlength="63" value="{{.Name}}" autocapitalize="none" spellcheck="false" aria-label="New name for {{.Name}}">
+          <button type="submit" class="small">Save</button>
+          <button type="button" class="small secondary rename-cancel">Cancel</button>
+        </form>{{end}}</td>
+      <td>{{.Tranche}}</td><td>{{or .EnrollKey "unknown"}}</td><td>{{if .LastKey}}{{.LastKey}} · {{date .LastKeyAt}}{{else}}unknown{{end}}</td>
+      <td class="device-actions" hidden>{{if .Renamable}}<button type="button" class="small secondary node-rename" aria-label="Rename {{.Name}}">Rename</button>{{end}}</td>
+    </tr>
+    {{else}}<tr><td colspan="5">no devices enrolled</td></tr>
     {{end}}
     </tbody>
   </table>
+  <p class="hint">Renaming a device asks for a touch of your security key. The device then renews its certificate by itself; its old name is free for others at once.</p>
 </section>
 <button id="logout" class="secondary">Sign out</button>
 {{template "foot" .}}

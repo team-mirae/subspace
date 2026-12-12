@@ -196,7 +196,8 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
   relays by priority, then RTT, then name; LimitReached → mark exhausted until resume_at (at most
   25 h from now, whatever the relay says);
   NotRegistered/unreachable → next; re-check the lowest-priority relay every 60 s; keep probing
-  direct and switch without resetting WireGuard sessions.
+  direct and switch without resetting WireGuard sessions. From v0.5.16 a relayed peer is also
+  asked, through the relay, to probe this node ("v0.5.16 additions").
   - Userspace datapath: the magic socket (`client/relaynet/magicsock.go`) owns the WireGuard socket: WireGuard, relay frames,
     echo and punch probes share it (demux on relayproto magic).
   - Punch probes are authenticated: `Punch = sender key | txid | MAC`, `PunchAck = txid | observed
@@ -303,6 +304,36 @@ As in v0.5.8, everything here works with older relays, nodes and masters: new fi
 - One waiting poll per relay: a newer one ends the older with 429 (Retry-After 1), as for node sync and gate polls.
 - Configurations are computed once per mesh view and set of ticket keys, not on every wake-up of every waiting poll.
 - The denylist and the revoked serials name only nodes in the tranches the relay serves (all tranches when it serves all). Revoked certificates of nodes that changed tranche, and of deleted nodes, go to every relay, since the tranche they were issued in is not recorded with them. Tombstones record the tranche; rows from before go to every relay.
+
+## v0.5.16 additions
+
+Optional like the ones before: a node sends a punch call only to a peer the map shows on v0.5.16 or later, and a node, a relay or a client that doesn't know one drops it.
+
+### What it is for
+A punch probe finds only a path the prober can open. Two cases had none, and stayed on a relay for good, even on one switch or one machine:
+- A peer behind a NAT that lets in nothing it didn't begin: a container on a bridge network, a guest behind its host, a stateful firewall. It is reached at no address it reports.
+- A peer that may only answer this node. Since v0.5.8 it is given none of this node's addresses, so it never probes.
+
+### Punch call
+- **PunchCall**, type 0x33, node → node **through a relay**, as the payload of a Data frame on channel 1: `magic | type | time(8) | nonce(12) | sealed(flags(1) | count(1) | addresses) | tag(16)`. Addresses are `family(1) addr(4|16) port(2)` each, 8 at the most, best first. Flag bit 1: this call answers one.
+- Sealed with ChaCha20-Poly1305. Key: HMAC-SHA256(PunchKey, `"subspace-punch-call"` | sender's WireGuard public key), so each direction of a pair has its own. Nonce: 12 random bytes. Additional data: magic, type and time. The relay that carries a call can't read it, make one up or turn one round.
+- Channel 1 now means "what a node would send to the peer's WireGuard port". A payload that starts with the relay magic is a frame of this protocol and is never handed to WireGuard; a WireGuard message can't start with it. The relay is not changed and doesn't look.
+- **Sending.** With each round of punch probes to a relayed peer (30 s, 1, 2, 5 min; at least once a minute while traffic goes through the relay), once the relay has delivered something from that peer in the last 150 s. A round that came earlier leaves the call owed, and it goes as soon as the peer is heard. A peer with no candidate to probe has rounds for the call alone. Only on the userspace datapath: kernel WireGuard owns the port the answers would come to.
+- **What it lists:** the node's interface addresses with its WireGuard port, those on a point-to-point subnet first (IPv4 /30 and /31, IPv6 /126 and /127), then the default route's, then the rest; then up to two mappings relays showed it, which always have a place.
+- **Receiving.** The sender must be a current peer and the call must open under that peer's key. Its time must be within 2 minutes of the clock and not taken before (a 1024-wide window per peer). At most one call per 10 s per peer is acted on, burst 3. The node then sends a Punch2 to each listed address that it would accept as a map candidate (nothing inside the mesh, no loopback, link-local, multicast or relay path), and, unless the call was an answer, sends a call of its own with the answer flag. So both ends probe the other's mapping at the same moment, with addresses no map listed.
+- **What it gives away.** A node's interface addresses and mapping, to a peer it is exchanging traffic with through a relay, including one that may only answer it. Nothing to the relay.
+
+### Probing back
+A valid probe from a relayed peer that arrives from an address is answered as before, and that address is then probed in turn unless a probe went there in the last 5 s. For a peer behind a NAT it is the address its NAT made for this path, which no map lists: this is how the calling node moves to the path too, without waiting for the peer to send something over it. Only for an address better than what is already confirmed, so two nodes don't keep each other probing.
+
+### Which address wins
+- Every probe has a rank: first by the node's own view of the address (on a point-to-point subnet of its own, on another subnet of its own, elsewhere), then by its place in the list it came from (the map's candidates, a call's addresses, or the one address a probe came from). A relayed peer moves to the first address confirmed and then to a better-ranked one if that answers after the move. Until v0.5.15 the last answer won, whatever it was.
+- Candidate order (v0.5.8, "Path selection on the node") puts an address on a point-to-point subnet of this node before one on a shared subnet. A peer lists its default route's address first, so a cable between two machines on the same LAN was never used.
+- A punch-confirmed address is the endpoint that last answered: an idle peer's endpoint rests there. Until v0.5.15 it rested on the relay until a packet of the session was answered directly, so a punch confirmed while nothing was being said was undone at the next look, and a peer with little to say stayed on its relay through every round.
+- What a probe confirms moves the endpoint at once, not at the path loop's next look (up to 30 s on a node that only answered a call).
+
+### What stays on a relay
+Two peers that are both behind such a NAT with nothing between them that either can open, for example two containers on different bridge networks of one host: neither probe gets in, and their shared public address would need the router to hairpin. Put them on one network, or let the host forward to them.
 
 ## Planned: compact Data/Deliver header
 

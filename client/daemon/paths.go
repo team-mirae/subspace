@@ -259,9 +259,16 @@ func (s *session) pathLook(pace *pathPace, now time.Time) time.Duration {
 	probed := false
 	if s.sock != nil {
 		// Hole-punch probes to the relayed peers whose next round is due
-		// (the path selector spaces the rounds).
-		for k, cands := range s.paths.ProbeTargets() {
-			s.sock.Probe(k, cands)
+		// (the path selector spaces the rounds), and a punch call to those
+		// that take one: the peer's probes of this node, which follow it,
+		// get out of a NAT that ours don't get into.
+		for k, r := range s.paths.Rounds() {
+			if len(r.Probe) > 0 {
+				s.sock.Probe(k, r.Probe)
+			}
+			if r.Call {
+				s.sock.Call(k)
+			}
 			probed = true
 		}
 	}

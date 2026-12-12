@@ -25,6 +25,17 @@
 #   NAT E  router re: plain masquerade; at first UDP may only go to the relays
 #          (a restrictive firewall), lifted while a TCP session runs
 #     lanE 10.77.6.0/24: e1 (core, userspace)
+#   NAT F  router rf: plain masquerade
+#     lanF 10.77.7.0/24: f1 (core, userspace), and rg, a machine that runs a
+#          container the way a container runtime does:
+#   NAT G  router rg (on lanF, not on the public network): masquerade, and
+#          nothing gets in that the inside didn't begin
+#     lanG 10.77.8.0/24: g1 (edge, userspace): a node that core nodes may
+#          open and that may only answer them, so it is told none of their
+#          addresses, and that nobody reaches at any address it reports
+#     f1 and rg also share 10.77.9.0/30, as over a cable between the two.
+#   f1 and g1 run a client built as release v0.5.16: punch calls go by the
+#   peer's release, and the others' is no release ("dev").
 #
 # Port-preserving masquerade is not truly endpoint-independent when two
 # nodes behind one router use the same WireGuard port (a1/a2, c1/c2): the
@@ -41,8 +52,8 @@ work=$(mktemp -d)
 P=nat$$
 img=subspace-nat
 arch=$(docker info --format '{{.Architecture}}'); case $arch in aarch64|arm64) goarch=arm64;; *) goarch=amd64;; esac
-nodes="p1 a1 a2 b1 c1 c2 d1 e1"
-lans="lanA lanB lanC1 lanC2 lanD lanE"
+nodes="p1 a1 a2 b1 c1 c2 d1 e1 f1 g1"
+lans="lanA lanB lanC1 lanC2 lanD lanE lanF lanG"
 log() { printf '\n== %s\n' "$*"; }
 dx() { c=$1; shift; docker exec "$P-$c" "$@"; }
 fail() {
@@ -66,7 +77,8 @@ trap cleanup EXIT
 
 log "build (linux/$goarch)"
 (cd "$root" && for c in master/cmd/master client/cmd/subspace relay/cmd/relay test/mesh/meshtool; do
-	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/$(basename $c)" ./$c; done)
+	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/$(basename $c)" ./$c; done
+	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "-X github.com/team-mirae/subspace/core.Version=v0.5.16" -o "$work/subspace-rel" ./client/cmd/subspace)
 docker build -q -t $img "$here" >/dev/null
 
 log "networks"
@@ -74,7 +86,7 @@ docker network create --subnet 198.51.100.0/24 "$P-pub" >/dev/null
 i=1; for n in $lans; do
 	docker network create --subnet 10.77.$i.0/24 "$P-$n" >/dev/null; i=$((i+1)); done
 HS=198.51.100.10 R0=198.51.100.20 R10=198.51.100.21 P1=198.51.100.30
-RA=198.51.100.101 RB=198.51.100.102 RC=198.51.100.103 RD=198.51.100.104 RE=198.51.100.105
+RA=198.51.100.101 RB=198.51.100.102 RC=198.51.100.103 RD=198.51.100.104 RE=198.51.100.105 RF=198.51.100.106
 hosts="--add-host hyperspace.test:$HS --add-host r10.relay.test:$R10"
 
 # router NAME PUBLIC-IP MASQUERADE-FLAGS EXTRA-FORWARD-RULE LAN... (LAN
@@ -165,14 +177,35 @@ router rb $RB "fully-random" "" lanB
 router rc $RC "" "" lanC1 lanC2
 router rd $RD "" "meta l4proto udp drop" lanD
 router re $RE "" "meta l4proto udp ip daddr != { $R0, $R10 } drop" lanE
+router rf $RF "" "" lanF
+# rg: its way out is lanF (through rf), and it shares a /30 with f1 there.
+docker run -d --name $P-rg --hostname rg --network $P-lanF --ip 10.77.7.20 --privileged --sysctl net.ipv4.ip_forward=1 $img sleep infinity >/dev/null
+docker network connect --ip 10.77.8.254 $P-lanG $P-rg
+up_rg=$(dx rg ip -o -4 addr show | awk 'index($4, "10.77.7.20/") == 1 {print $2}')
+dx rg ip route replace default via 10.77.7.254 dev $up_rg
+dx rg ip addr add 10.77.9.2/30 dev $up_rg
+docker exec -i $P-rg nft -f - <<EOF
+table ip lab_nat {
+	chain post { type nat hook postrouting priority srcnat; policy accept; oifname "$up_rg" masquerade; }
+}
+table ip lab_filter {
+	chain lan_out {
+		type filter hook forward priority filter; policy drop;
+		ct state established,related accept
+		iifname != "$up_rg" oifname "$up_rg" accept
+	}
+}
+EOF
+echo "rg: on lanF as 10.77.7.20 and 10.77.9.2/30, masquerade, LANs: lanG"
 
 log "nodes"
+ss=/w/subspace # the client a node runs (enroll)
 enroll() { # name tranche [daemon flags]
 	n=$1; t=$2; shift 2
 	# Supervised like launchd/systemd would: restarted when it exits.
-	docker exec -d $P-$n sh -c "while :; do /w/subspace daemon -socket /tmp/ss.sock -state /var/lib/ss -v $* >>/tmp/daemon.log 2>&1; sleep 0.5; done"
+	docker exec -d $P-$n sh -c "while :; do $ss daemon -socket /tmp/ss.sock -state /var/lib/ss -v $* >>/tmp/daemon.log 2>&1; sleep 0.5; done"
 	sleep 0.5
-	dx $n /w/subspace up -socket /tmp/ss.sock --server https://hyperspace.test --tranche $t --name $n --ca /w/ca.pem > "$work/$n.up" 2>&1 &
+	dx $n $ss up -socket /tmp/ss.sock --server https://hyperspace.test --tranche $t --name $n --ca /w/ca.pem > "$work/$n.up" 2>&1 &
 	approve "$work/$n.up" $n
 }
 host p1 pub $P1;               enroll p1 core -userspace
@@ -183,6 +216,10 @@ host c1 lanC1 10.77.3.11 10.77.3.254; enroll c1 core -userspace
 host c2 lanC2 10.77.4.11 10.77.4.254; enroll c2 core -kernel
 host d1 lanD 10.77.5.11 10.77.5.254;  enroll d1 core -kernel
 host e1 lanE 10.77.6.11 10.77.6.254;  enroll e1 core -userspace
+ss=/w/subspace-rel
+host f1 lanF 10.77.7.11 10.77.7.254;  dx f1 ip addr add 10.77.9.1/30 dev eth0; enroll f1 core -userspace
+host g1 lanG 10.77.8.11 10.77.8.254;  enroll g1 edge -userspace
+ss=/w/subspace
 # a1 has no datapath flag: a Linux node behind NAT picks userspace itself
 # (so it can hole-punch); c2 and d1 keep kernel WireGuard with -kernel.
 for _ in $(seq 20); do docker exec $P-a1 /w/subspace status -socket /tmp/ss.sock | grep -q '^datapath' && break; sleep 0.25; done
@@ -276,13 +313,40 @@ listen d1 7777
 tcp_ok p1 d1 7777 || fail "p1 -> d1 tcp/7777"
 echo "ok  p1 <-> d1 reachable, PATH d1->p1 $(path d1 p1), p1->d1 $(path p1 d1); d1's relays: registered, TLS only"
 
+log "11. g1 behind its host's NAT, f1 on that host's LAN: called through the relay, then direct over the /30"
+# Nothing f1 sends reaches g1 at an address g1 reports, and g1 is given no
+# address of f1's: until v0.5.15 the pair stayed on a relay. f1 calls g1
+# through the relay (relayproto.PunchCall); g1's probes get out of rg's NAT
+# and are answered, and both move to the path, the /30's before the LAN's.
+dx f1 ping -c1 -W1 10.77.8.11 >/dev/null 2>&1 && fail "f1 reaches g1's network directly (no NAT G)"
+wait_ping f1 $ip_g1 || fail "f1 -> g1"
+wait_path f1 g1 'direct|punched' 120 || fail "f1 -> g1 never left the relay: $(path f1 g1)"
+wait_path g1 f1 'direct|punched' 60 || fail "g1 -> f1 still $(path g1 f1)"
+ep() { eval "pip=\$ip_$2"; st $1 | jq -r --arg ip "$pip" '.peers[]? | select(.mesh_ip == $ip) | .endpoint'; }
+for _ in $(seq 40); do
+	case "$(ep g1 f1) $(ep f1 g1)" in "10.77.9.1:"*" 10.77.9.2:"*) break;; esac
+	ping_ok f1 $ip_g1 || true; sleep 0.5
+done
+case "$(ep g1 f1)" in 10.77.9.1:*) ;; *) fail "g1 reaches f1 at $(ep g1 f1), not over the /30";; esac
+case "$(ep f1 g1)" in 10.77.9.2:*) ;; *) fail "f1 reaches g1 at $(ep f1 g1), not over the /30";; esac
+listen g1 7777
+tcp_ok f1 g1 7777 || fail "f1 -> g1 tcp/7777 over the direct path"
+ping_ok g1 $ip_f1 && fail "edge g1 opened a ping to core f1"
+# With nothing said for a while the path stays where it is (a punch
+# confirmed on an idle peer used to be undone at the next look).
+sleep 20
+[ "$(path f1 g1)" != relay ] && [ "$(path g1 f1)" != relay ] || fail "the idle pair went back to a relay: f1->g1 $(path f1 g1), g1->f1 $(path g1 f1)"
+ping_ok f1 $ip_g1 || fail "f1 -> g1 after 20 s of silence"
+case "$(ep f1 g1)" in 10.77.9.2:*) ;; *) fail "after 20 s of silence f1 reaches g1 at $(ep f1 g1)";; esac
+echo "ok  f1 <-> g1: PATH f1->g1 $(path f1 g1) at $(ep f1 g1), g1->f1 $(path g1 f1) at $(ep g1 f1); tcp; g1 can't open f1"
+
 log "every pair that may open a connection can (ping), with its path"
 bad=""
 for s in $nodes; do
 	line=""
 	for d in $nodes; do
 		[ $s = $d ] && { line="$line  $(printf '%-12s' -)"; continue; }
-		[ $s = b1 ] && { line="$line  $(printf '%-12s' 'n/a(edge)')"; continue; }
+		{ [ $s = b1 ] || [ $s = g1 ]; } && { line="$line  $(printf '%-12s' 'n/a(edge)')"; continue; }
 		eval "dst=\$ip_$d"
 		if wait_ping $s $dst 20; then line="$line  $(printf '%-12s' "$(path $s $d)")"; else line="$line  $(printf '%-12s' FAIL)"; bad="$bad $s->$d"; fi
 	done

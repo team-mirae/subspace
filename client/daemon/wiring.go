@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,6 +40,9 @@ import (
 type links struct {
 	paths atomic.Pointer[relaynet.Paths]
 	pq    atomic.Pointer[pq.Manager]
+	// mesh are the mesh's ranges as the last map applied gave them: no
+	// address in them is probed on a peer's punch call (callFilter).
+	mesh atomic.Pointer[[]netip.Prefix]
 
 	// What the datapath's socket tells the path loop (paths.go): traffic,
 	// that data passed since the loop last looked; began, that a handshake
@@ -291,6 +295,16 @@ func (s *session) setupRelays() error {
 	if sock != nil {
 		paths = relaynet.NewPaths(rel, func(k relaynet.Key) netip.AddrPort { return paths.Virtual(k, relaynet.VirtualWGPort) })
 		sock.SetRelay(rel, paths)
+		// Punch calls (relaynet.Paths.Rounds): where this node tells a
+		// relayed peer to probe it, and which of a caller's addresses it
+		// probes. What a probe confirms moves an endpoint at once, not at
+		// the path loop's next look.
+		sock.SetCallAddrs(func() []netip.AddrPort {
+			mapped, _ := rel.Mapped()
+			return callAddrs(localPrefixes(), defaultSource(), mapped, s.dp.Port())
+		})
+		sock.SetCallFilter(l.callFilter)
+		paths.SetNotify(func() { poke(s.pathPoke) })
 	} else {
 		fwd := relaynet.NewForwarder(s.dp.Port(), rel, l.paths.Load)
 		// With the key it reads who sent a relayed initiation, so a relay
@@ -315,8 +329,11 @@ func (s *session) deliver(src [relayproto.KeyLen]byte, ch byte, payload []byte) 
 	case relayproto.ChannelWG:
 		if s.sock != nil {
 			// (The device reads it from its socket, which tells the path
-			// loop: watchedConn.)
+			// loop: watchedConn. A punch call stays with the socket.)
 			s.sock.Deliver(src, payload)
+		} else if relayproto.IsFrame(payload) {
+			// A punch call: kernel WireGuard owns the port the probes it
+			// asks for would have to come from.
 		} else if f := s.fwd.Load(); f != nil {
 			// Kernel WireGuard reads it from the forwarder's socket: this is
 			// the one place where the daemon sees that datapath's traffic.
@@ -330,6 +347,58 @@ func (s *session) deliver(src [relayproto.KeyLen]byte, ch byte, payload []byte) 
 			m.Inject(payload, p.Virtual(src, relaynet.VirtualPQPort))
 		}
 	}
+}
+
+// callFilter keeps, of the addresses a peer's punch call lists, those this
+// node may send a probe to: what it would take from a map as that peer's
+// candidates (usableEndpoints), so nothing inside the mesh. Before a map
+// said what the mesh's ranges are, none.
+func (l *links) callFilter(in []netip.AddrPort) []netip.AddrPort {
+	mesh := l.mesh.Load()
+	if mesh == nil {
+		return nil
+	}
+	return usableEndpoints(in, *mesh)
+}
+
+// callAddrs lists where a peer may reach this node, for a punch call, best
+// first: the addresses of its interfaces (subnets, as localPrefixes gives
+// them), those on a point-to-point link before the others and the default
+// route's (def) first among each, then the mappings relays showed it, all
+// with the WireGuard port. A peer probes them in this order and moves to
+// the first that answers, so a cable to the machine the peer is on, or is
+// behind, is taken before the LAN both are on. The mappings always have
+// their place: an interface list as long as a container host's would
+// otherwise leave them out.
+func callAddrs(subnets []netip.Prefix, def netip.Addr, mapped []netip.AddrPort, port uint16) []netip.AddrPort {
+	var p2p, rest []netip.AddrPort
+	for _, s := range subnets {
+		ap := netip.AddrPortFrom(s.Addr().Unmap(), port)
+		to := &rest
+		if relaynet.PointToPoint(s) {
+			to = &p2p
+		}
+		if slices.Contains(*to, ap) {
+			continue
+		}
+		if s.Addr() == def {
+			*to = slices.Insert(*to, 0, ap)
+		} else {
+			*to = append(*to, ap)
+		}
+	}
+	var pub []netip.AddrPort
+	for _, m := range mapped {
+		m = netip.AddrPortFrom(m.Addr().Unmap(), m.Port())
+		if m.IsValid() && !slices.Contains(pub, m) && !slices.Contains(p2p, m) && !slices.Contains(rest, m) && len(pub) < 2 {
+			pub = append(pub, m)
+		}
+	}
+	local := slices.Concat(p2p, rest)
+	if n := relayproto.MaxCallAddrs - len(pub); len(local) > n {
+		local = local[:n]
+	}
+	return slices.Concat(local, pub)
 }
 
 // wirePQ connects the PQ manager to the rest of the session: its frames

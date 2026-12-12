@@ -140,6 +140,10 @@ type PeerInfo struct {
 	// per-pair tag instead of this node's WireGuard key, and its probes of
 	// the older form are no longer answered.
 	Punch2 bool
+	// Call: the peer is on v0.5.16 or later and takes punch calls
+	// (relayproto.PunchCall): while it is reached through a relay it is
+	// asked to probe this node's addresses (see Rounds).
+	Call bool
 }
 
 // Paths chooses, per peer, a direct endpoint or a relay.
@@ -156,6 +160,9 @@ type Paths struct {
 	info    map[Key]PeerInfo
 	traffic bool // the datapath reports traffic (see PeerStats)
 	punches bool // a Sock sends and answers punch probes for these peers
+	// notify is told, on its own goroutine's time, that a punch was
+	// confirmed and Evaluate has an endpoint to move (SetNotify).
+	notify func()
 	// held are the direct addresses that relayed datagrams were given as
 	// their source (DeliverFrom), each with the peer it was given for and
 	// until when it counts as that peer's alone (PunchHeld). heldUntil is
@@ -179,14 +186,18 @@ type pathPeer struct {
 	probe    []netip.AddrPort // those punched towards, best first
 	mode     Mode
 	idx      int
-	since    time.Time            // when the endpoint was set
-	endpoint netip.AddrPort       // what we last told the datapath
-	punched  netip.AddrPort       // punch-confirmed direct address, to switch to
-	relay    string               // relay last used
-	lastAsk  time.Time            // when a packet last went to it (RelayFor)
-	wgAsk    time.Time            // ... a WireGuard packet
-	avoid    map[string]relayMark // relays passed over for this peer
-	why      string               // why direct failed
+	since    time.Time      // when the endpoint was set
+	endpoint netip.AddrPort // what we last told the datapath
+	punched  netip.AddrPort // punch-confirmed direct address, to switch to
+	// Of the addresses probed that answer, the best is the one to use
+	// (rankOf): punchedRank is the rank of punched, rank that of the
+	// endpoint while the mode is ModePunched.
+	punchedRank, rank int
+	relay             string               // relay last used
+	lastAsk           time.Time            // when a packet last went to it (RelayFor)
+	wgAsk             time.Time            // ... a WireGuard packet
+	avoid             map[string]relayMark // relays passed over for this peer
+	why               string               // why direct failed
 
 	// Rounds of sending through relay without hearing back (passOver).
 	roundAt   time.Time // start of the current round; zero: none
@@ -213,6 +224,8 @@ type pathPeer struct {
 	probeAt   time.Time // the next round is due (zero: now)
 	probeLast time.Time // the last round
 	probeStep int
+	callOwed  bool           // a round went without its call: the peer wasn't heard through the relay yet
+	calledAt  time.Time      // when the peer's last punch call arrived (through a relay)
 	copyAt    time.Time      // the next try by copies is due (zero: now)
 	copyStep  int            // which of probeSteps follows
 	copyTo    netip.AddrPort // the candidate of the try in progress
@@ -313,6 +326,16 @@ func (p *Paths) SetLocal(l Local) {
 	}
 }
 
+// SetNotify sets what is called when a punch probe's answer gives Evaluate
+// an endpoint to move: the caller has it look then, not at its next look,
+// which may be half a minute away on a node that only answered a call. f
+// must not block and must not call back into p.
+func (p *Paths) SetNotify(f func()) {
+	p.mu.Lock()
+	p.notify = f
+	p.mu.Unlock()
+}
+
 // SetPeerInfo sets what is known about peers (see PeerInfo); a peer not in
 // info gets the zero value.
 func (p *Paths) SetPeerInfo(info map[Key]PeerInfo) {
@@ -402,6 +425,11 @@ func private(a netip.Addr) bool { return a.IsPrivate() || cgnat.Contains(a) }
 //     address of a peer behind the same NAT needs the router to hairpin.
 //     On a subnet of this node but with another public address, it is more
 //     likely someone else's network with the same numbers: tried last.
+//   - Of those that come first, one on a point-to-point subnet of this
+//     node (pointToPoint: a cable between two machines) comes before one
+//     on a shared subnet, whatever order the peer listed them in: the peer
+//     lists the address of its default route first, which is the LAN's,
+//     and the cable laid between the two was never used.
 //   - Public addresses (the peer's own, mappings, what others observed)
 //     stay in the map's order.
 //   - IPv6 only if this node has a global IPv6 address.
@@ -437,10 +465,20 @@ func (l *Local) arrange(c []netip.AddrPort) []netip.AddrPort {
 			first = append(first, ap) // behind the same NAT on another subnet: after those on ours
 		}
 	}
-	slices.SortStableFunc(first, func(x, y netip.AddrPort) int {
-		return b2i(onSubnet(y.Addr().Unmap())) - b2i(onSubnet(x.Addr().Unmap()))
-	})
+	near := func(ap netip.AddrPort) int {
+		a := ap.Addr().Unmap()
+		return b2i(onSubnet(a)) + b2i(slices.ContainsFunc(l.Subnets, func(s netip.Prefix) bool { return PointToPoint(s) && s.Contains(a) }))
+	}
+	slices.SortStableFunc(first, func(x, y netip.AddrPort) int { return near(y) - near(x) })
 	return slices.Concat(first, pub, last)
+}
+
+// PointToPoint reports whether a subnet has room for two hosts and no more
+// (an IPv4 /30 or /31, an IPv6 /126 or /127): a link between this node and
+// one other machine. A peer that answers at an address on it is that
+// machine, or is behind it, and nothing is shared on the way.
+func PointToPoint(s netip.Prefix) bool {
+	return s.IsValid() && s.Addr().BitLen()-s.Bits() <= 2 && s.Addr().BitLen()-s.Bits() >= 1
 }
 
 func b2i(b bool) int {
@@ -535,7 +573,8 @@ func (p *Paths) Evaluate(stats map[Key]PeerStats, now time.Time) map[Key]netip.A
 			// A punch got through while relayed: go direct; WireGuard keeps
 			// its session and the peer roams to us when it sees our packets.
 			set(k, pp, pp.punched, ModePunched)
-			pp.punched = netip.AddrPort{}
+			pp.good, pp.goodRelay = pp.punched, false
+			pp.punched, pp.rank = netip.AddrPort{}, pp.punchedRank
 		case live && onRelay:
 			pp.mode = ModeRelay
 		case live:
@@ -689,13 +728,24 @@ func (p *Paths) byTraffic(k Key, pp *pathPeer, st PeerStats, relayEP netip.AddrP
 		}
 		pp.streakAt, pp.streakN, pp.plan, pp.trial = time.Time{}, 0, nil, false
 	}
-	if pp.punched.IsValid() && (pp.mode == ModeRelay || isRelay(st.Endpoint)) {
+	if pp.punched.IsValid() && (pp.mode == ModeRelay || pp.mode == ModePunched || isRelay(st.Endpoint)) {
 		// A punch got through while relayed: go direct; WireGuard keeps its
-		// session and the peer roams to us when it sees our packets.
+		// session and the peer roams to us when it sees our packets. (Or a
+		// better address answered a moment after the first: see confirmed.)
+		//
+		// The probe's answer came from that address: it is the endpoint
+		// that last answered, where an idle peer's endpoint rests. It used
+		// to stay the relay until a packet of the session was answered
+		// directly, so a punch confirmed while nothing was being said was
+		// undone at the next look, and a peer with little to say stayed on
+		// its relay through every round of probes.
 		set(k, pp, pp.punched, ModePunched)
-		pp.punched, pp.plan, pp.trial = netip.AddrPort{}, nil, false
+		pp.good, pp.goodRelay = pp.punched, false
+		pp.why, pp.retryStep, pp.copyStep = "", 0, 0
+		pp.punched, pp.rank, pp.plan, pp.trial = netip.AddrPort{}, pp.punchedRank, nil, false
 		return
 	}
+	pp.punched = netip.AddrPort{} // confirmed for a path that is no longer the peer's
 	if pp.lastTx.IsZero() || now.Sub(pp.lastTx) > idleAfter {
 		pp.streakAt, pp.streakN, pp.plan = time.Time{}, 0, nil
 		ep, trial := p.start(k, pp, relayEP, now)
@@ -1089,11 +1139,36 @@ func (p *Paths) PunchHeld(addr netip.AddrPort) (Key, bool) {
 }
 
 // Confirmed records a punch-confirmed direct address for peer.
-func (p *Paths) Confirmed(peer Key, addr netip.AddrPort) {
+func (p *Paths) Confirmed(peer Key, addr netip.AddrPort) { p.confirmed(peer, addr, 0) }
+
+// confirmed is Confirmed for an address with a rank (rankOf: the lower the
+// better). A round's probes are answered within a moment of each other, in
+// no order that means anything, and the last answer used to win: of a LAN
+// address and a cable's, either. Now the best one does: a relayed peer
+// moves to the first address confirmed, and to a better one if that answers
+// after the move.
+func (p *Paths) confirmed(peer Key, addr netip.AddrPort, rank int) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if pp := p.peers[peer]; pp != nil && pp.mode == ModeRelay {
-		pp.punched = addr
+	pp := p.peers[peer]
+	ok := false
+	switch {
+	case pp == nil:
+	case pp.punched.IsValid() && rank >= pp.punchedRank:
+	case pp.mode == ModePunched:
+		// A better address; or, after a call, the one it is on: the peer is
+		// on a relay again, which this node's next look will see, and the
+		// address still answers.
+		ok = rank < pp.rank || (rank == pp.rank && time.Since(pp.calledAt) < calledFor)
+	case pp.mode == ModeRelay || time.Since(pp.calledAt) < calledFor:
+		ok = true
+	}
+	if ok {
+		pp.punched, pp.punchedRank = addr, rank
+	}
+	notify := p.notify
+	p.mu.Unlock()
+	if ok && notify != nil {
+		notify()
 	}
 }
 
@@ -1117,32 +1192,163 @@ func (p *Paths) probed(peer Key, now time.Time) {
 // a peer is returned when its next round is due, at first every 30 s and
 // less and less often while nothing answers (see probeSteps). Peers that
 // can't answer probes (PeerInfo.NoPunch) are never returned.
+//
+// It is Rounds without the calls, for a caller that sends none.
 func (p *Paths) ProbeTargets() map[Key][]netip.AddrPort { return p.probeTargets(time.Now()) }
 
 func (p *Paths) probeTargets(now time.Time) map[Key][]netip.AddrPort {
+	out := map[Key][]netip.AddrPort{}
+	for k, r := range p.rounds(now) {
+		if len(r.Probe) > 0 {
+			out[k] = r.Probe
+		}
+	}
+	return out
+}
+
+// Round is what a relayed peer is due: probes to Probe, its candidates
+// (Sock.Probe), and, with Call, a punch call (Sock.Call).
+type Round struct {
+	Probe []netip.AddrPort
+	Call  bool
+}
+
+// Rounds returns the relayed peers that are due something in the search
+// for a direct path, on the schedule of ProbeTargets.
+//
+// A peer that takes punch calls (PeerInfo.Call) gets one with each round,
+// on a node whose Sock can answer the probes that follow, once the relay
+// has delivered something from it: a call goes through the relay to a peer
+// that is there, and tells it this node's addresses, which are for a peer
+// this node is talking to and for no other. A round that came before the
+// peer was heard (the first one does: the session is only being opened
+// through the relay then) leaves the call owed, and it goes as soon as the
+// peer is heard, not a round later. Such a peer has its rounds even when
+// the map lists no address to probe: the call is then all there is.
+func (p *Paths) Rounds() map[Key]Round { return p.rounds(time.Now()) }
+
+func (p *Paths) rounds(now time.Time) map[Key]Round {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	out := map[Key][]netip.AddrPort{}
+	out := map[Key]Round{}
 	for k, pp := range p.peers {
 		if pp.mode != ModeRelay {
-			pp.probeAt, pp.probeStep = time.Time{}, 0 // its rounds start over when it is relayed again
+			pp.probeAt, pp.probeStep, pp.callOwed = time.Time{}, 0, false // its rounds start over when it is relayed again
 			continue
 		}
-		if len(pp.probe) == 0 || p.info[k].NoPunch {
+		info := p.info[k]
+		probe := pp.probe
+		if info.NoPunch {
+			probe = nil
+		}
+		calls := info.Call && p.punches
+		if len(probe) == 0 && !calls {
 			continue
+		}
+		heard := false
+		if calls && pp.relay != "" {
+			_, at := p.rel.via(pp.relay, k)
+			heard = !at.IsZero() && now.Sub(at) < handshakeLive
 		}
 		// A little early is on time: whoever calls does so on a timer of
 		// its own.
 		busy := now.Sub(pp.wgAsk) < probeBusy
 		if now.Before(pp.probeAt) && !(busy && now.Sub(pp.probeLast) >= probeBusy-time.Second) {
+			if pp.callOwed && heard {
+				pp.callOwed = false
+				out[k] = Round{Call: true}
+			}
 			continue
 		}
 		pp.probeAt = now.Add(probeSteps[min(pp.probeStep, len(probeSteps)-1)] - time.Second)
 		pp.probeLast = now
 		pp.probeStep++
-		out[k] = slices.Clone(pp.probe)
+		pp.callOwed = calls && !heard
+		if len(probe) > 0 || heard {
+			out[k] = Round{Probe: slices.Clone(probe), Call: heard}
+		}
 	}
 	return out
+}
+
+// reflexive says whether a valid probe of peer's that came from addr is a
+// reason to probe addr in turn, and with what rank. It is while the peer
+// is on a relay and nothing as good was confirmed: the probe got here, so
+// an answer gets back, and a probe sent there now passes whatever lets
+// that answer through. For a peer behind a NAT that is an address no map
+// lists (the NAT made it for this one path), and this node's only way to
+// move to the path the peer is finding; a peer with nothing to send would
+// otherwise move alone, and this node stay on the relay until its next
+// packet came the direct way.
+//
+// A probe is sent only for an address better (rankOf) than what is
+// confirmed, so two nodes can't answer each other's probes with probes for
+// long.
+func (p *Paths) reflexive(peer Key, addr netip.AddrPort) bool {
+	rank := p.rankOf(addr, 0)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pp := p.peers[peer]
+	switch {
+	case pp == nil:
+	case pp.punched.IsValid() && (pp.punched == addr || pp.punchedRank <= rank):
+	case pp.mode == ModePunched:
+		return addr != pp.endpoint && rank < pp.rank
+	case pp.mode == ModeRelay:
+		return true
+	}
+	return false
+}
+
+// rankOf ranks an address that is probed as the i-th of its list, for
+// choosing among those that answer (confirmed): first by this node's own
+// view of it, on a point-to-point subnet of its own, on another subnet of
+// its own, elsewhere; then by its place in the list. The lists come from
+// different hands (the map's candidates as arrange ordered them, the
+// addresses of a peer's punch call in the peer's order, the one address a
+// probe came from), and this is what makes their places comparable: a path
+// over this node's own cable or LAN is taken before one that leaves them,
+// whoever listed it and wherever.
+func (p *Paths) rankOf(addr netip.AddrPort, i int) int {
+	a := addr.Addr().Unmap()
+	view := 2
+	p.mu.Lock()
+	if p.local != nil {
+		for _, s := range p.local.Subnets {
+			if !s.Contains(a) {
+				continue
+			}
+			if PointToPoint(s) {
+				view = 0
+				break
+			}
+			view = 1
+		}
+	}
+	p.mu.Unlock()
+	return view*rankStep + min(i, rankStep-1)
+}
+
+// rankStep is more than any list of probed addresses is long.
+const rankStep = 16
+
+// calledFor is how long after a peer's punch call an address it answers a
+// probe at is taken as a path to move to, whatever mode the peer is in.
+const calledFor = 5 * time.Second
+
+// called notes a punch call from peer. A call comes through a relay, so
+// that is where the peer is sending; this node's own view may be a look
+// behind (its looks are far apart while nothing passes, and the call
+// follows the peer's handshake through the relay at once). What the probes
+// that follow confirm counts for calledFor, then, though the mode isn't
+// ModeRelay yet. Evaluate moves the endpoint only if the datapath is in
+// fact on the relay by its next look.
+func (p *Paths) called(peer Key, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if pp := p.peers[peer]; pp != nil {
+		pp.calledAt = now
+	}
 }
 
 // PathInfo describes how a peer is reached, for status.

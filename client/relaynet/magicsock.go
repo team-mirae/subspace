@@ -24,6 +24,11 @@ const (
 	maxAckSources             = 1024
 )
 
+// A punch call is acted on (probes to the addresses it lists, and a call in
+// answer) once every ten seconds per peer, three in a row at the most: a
+// caller sends one per round of its search, thirty seconds apart or more.
+const callRate, callBurst = 0.1, 3
+
 // Sock is the userspace datapath's socket (wgdev.PacketConn): WireGuard,
 // relay frames, echo and punch probes share one UDP port, so the NAT
 // mapping relays observe is the one WireGuard uses. A relayed peer appears
@@ -56,6 +61,13 @@ type Sock struct {
 	lastMs    map[Key]uint64
 	ackPeer   map[Key]*tokens
 	ackSrc    map[netip.Addr]*tokens
+	// Punch calls: where this node is (SetCallAddrs), which of a caller's
+	// addresses are probed (SetCallFilter), the time values already taken
+	// per caller and the pace calls are acted on.
+	callAddrs  func() []netip.AddrPort
+	callFilter func([]netip.AddrPort) []netip.AddrPort
+	callSeen   map[Key]*relayproto.Replay
+	callPace   map[Key]*tokens
 }
 
 type inPacket struct {
@@ -67,6 +79,7 @@ type probe struct {
 	peer Key
 	to   netip.AddrPort
 	sent time.Time
+	rank int // Paths.rankOf of the address, among those probed with it
 }
 
 // tokens is a token bucket.
@@ -95,7 +108,8 @@ var ErrClosed = errors.New("relaynet: socket closed")
 func NewSock(udp *net.UDPConn, priv wireguard.PrivateKey) *Sock {
 	s := &Sock{udp: udp, priv: Key(priv), self: Key(priv.Public()), in: make(chan inPacket, 256), closed: make(chan struct{}),
 		probes: map[[relayproto.TxIDLen]byte]probe{}, punchKeys: map[Key][]byte{},
-		seen: map[Key]*relayproto.Replay{}, lastMs: map[Key]uint64{}, ackPeer: map[Key]*tokens{}, ackSrc: map[netip.Addr]*tokens{}}
+		seen: map[Key]*relayproto.Replay{}, lastMs: map[Key]uint64{}, ackPeer: map[Key]*tokens{}, ackSrc: map[netip.Addr]*tokens{},
+		callSeen: map[Key]*relayproto.Replay{}, callPace: map[Key]*tokens{}}
 	go s.read()
 	return s
 }
@@ -239,7 +253,7 @@ func (s *Sock) handleControl(b []byte, from netip.AddrPort) {
 			return
 		}
 		if k := s.punchKey(peer); k != nil && relayproto.CheckMAC(k, b) {
-			s.ack(k, peer, tx, from, time.Now())
+			s.ack(k, peer, tx, from, time.Now(), false)
 		}
 	case relayproto.TypePunch2:
 		// The tag says which peer this claims to be from; the MAC, with
@@ -273,7 +287,7 @@ func (s *Sock) handleControl(b []byte, from netip.AddrPort) {
 		fresh := w.Accept(ms)
 		s.mu.Unlock()
 		if fresh {
-			s.ack(k, peer, tx, from, now)
+			s.ack(k, peer, tx, from, now, true)
 		}
 	case relayproto.TypePunchAck:
 		tx, _, err := relayproto.ParsePunchAck(b)
@@ -295,7 +309,7 @@ func (s *Sock) handleControl(b []byte, from netip.AddrPort) {
 		s.mu.Lock()
 		delete(s.probes, tx)
 		s.mu.Unlock()
-		paths.Confirmed(pr.peer, from)
+		paths.confirmed(pr.peer, from, pr.rank)
 	default:
 		if rel, _ := s.relays(); rel != nil {
 			rel.HandleUDP(b, from)
@@ -305,8 +319,11 @@ func (s *Sock) handleControl(b []byte, from netip.AddrPort) {
 
 // ack answers an authenticated probe from peer, within the pace of that
 // peer and of the address the answer goes to, and tells the path selector
-// that the peer is looking for a direct path.
-func (s *Sock) ack(key []byte, peer Key, tx [relayproto.TxIDLen]byte, from netip.AddrPort, now time.Time) {
+// that the peer is looking for a direct path. If the path selector has a
+// use for the address the probe came from (Paths.reflexive), it is probed
+// in turn, in the form the peer used (tagged: Punch2), unless a probe is
+// on its way there already.
+func (s *Sock) ack(key []byte, peer Key, tx [relayproto.TxIDLen]byte, from netip.AddrPort, now time.Time, tagged bool) {
 	src := from.Addr()
 	if src.Is6() {
 		p, _ := src.Prefix(64)
@@ -344,10 +361,29 @@ func (s *Sock) ack(key []byte, peer Key, tx [relayproto.TxIDLen]byte, from netip
 		return
 	}
 	s.udp.WriteToUDPAddrPort(relayproto.PunchAck(key, tx, from), from)
-	if paths != nil {
-		paths.probed(peer, now)
+	if paths == nil {
+		return
+	}
+	paths.probed(peer, now)
+	if !paths.reflexive(peer, from) {
+		return
+	}
+	s.mu.Lock()
+	for _, p := range s.probes {
+		if p.peer == peer && p.to == from && now.Sub(p.sent) < reprobeAfter {
+			ok = false
+			break
+		}
+	}
+	s.mu.Unlock()
+	if ok {
+		s.probe(peer, []netip.AddrPort{from}, tagged)
 	}
 }
+
+// reprobeAfter is how long a probe sent to an address stands for one that
+// a peer's probe from there would ask for.
+const reprobeAfter = 5 * time.Second
 
 // peerOfTag finds the current peer whose Punch2 probes carry tag now. The
 // table (every peer's tag for this epoch and the ones next to it, for
@@ -410,21 +446,172 @@ func (s *Sock) punchKey(peer Key) []byte {
 	return k
 }
 
-// Deliver injects a WireGuard datagram a relay forwarded from src; it
-// appears to WireGuard as coming from src's virtual address, or from its
-// punched direct address once we switched to it (see Paths.DeliverFrom).
+// Deliver takes what a relay forwarded from src on the WireGuard channel.
+// A WireGuard datagram is injected: it appears to WireGuard as coming from
+// src's virtual address, or from its punched direct address once we
+// switched to it (see Paths.DeliverFrom). A frame of the relay protocol is
+// a punch call (called) or one this release doesn't know, and never the
+// device's to read.
 func (s *Sock) Deliver(src Key, payload []byte) {
 	_, paths := s.relays()
 	if paths == nil {
 		return
 	}
+	if relayproto.IsFrame(payload) {
+		if relayproto.Type(payload) == relayproto.TypePunchCall {
+			s.called(src, payload)
+		}
+		return
+	}
 	s.push(append([]byte(nil), payload...), paths.DeliverFrom(src))
 }
 
-// Probe sends punch probes to a peer's direct candidates: Punch2 to a peer
-// on v0.5.8 or later (PeerInfo.Punch2), which names a tag only that peer
-// can read and the time, else Punch, which names this node's key.
+// SetCallAddrs sets where the addresses of this node's punch calls come
+// from: the addresses a peer may reach it at, best first (its interfaces',
+// the mappings relays showed it). Without it no call is sent or answered
+// with one.
+func (s *Sock) SetCallAddrs(f func() []netip.AddrPort) {
+	s.mu.Lock()
+	s.callAddrs = f
+	s.mu.Unlock()
+}
+
+// SetCallFilter sets what keeps, of the addresses a caller lists, those
+// this node may send a probe to (not the mesh's own, not another peer's
+// relay address). Without it calls are not acted on.
+func (s *Sock) SetCallFilter(f func([]netip.AddrPort) []netip.AddrPort) {
+	s.mu.Lock()
+	s.callFilter = f
+	s.mu.Unlock()
+}
+
+// Call sends peer a punch call through the relay its datagrams take: "probe
+// me at these addresses" (relayproto.PunchCall, and Paths.Rounds for when).
+// The answers to the peer's probes come from this socket like any other.
+func (s *Sock) Call(peer Key) { s.call(peer, 0) }
+
+func (s *Sock) call(peer Key, flags byte) {
+	rel, paths := s.relays()
+	s.mu.Lock()
+	addrs := s.callAddrs
+	s.mu.Unlock()
+	key := s.punchKey(peer)
+	if rel == nil || paths == nil || addrs == nil || key == nil {
+		return
+	}
+	list := addrs()
+	if len(list) > relayproto.MaxCallAddrs {
+		list = list[:relayproto.MaxCallAddrs]
+	}
+	if len(list) == 0 {
+		return
+	}
+	name, _, ok := paths.relayFor(peer, false)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	ms := s.nextMs(peer, time.Now(), 1)
+	s.mu.Unlock()
+	f, err := relayproto.PunchCall(relayproto.PunchCallKey(key, s.self), ms, flags, list)
+	if err != nil {
+		return
+	}
+	rel.Send(name, peer, relayproto.ChannelWG, f)
+}
+
+// nextMs takes n time values for frames to peer: each frame to a peer
+// carries a later one than the frame before, and the peer takes each value
+// once. s.mu is held.
+func (s *Sock) nextMs(peer Key, now time.Time, n int) uint64 {
+	ms := max(uint64(now.UnixMilli()), s.lastMs[peer]+1)
+	if len(s.lastMs) >= 4096 {
+		clear(s.lastMs)
+	}
+	s.lastMs[peer] = ms + uint64(n) - 1
+	return ms
+}
+
+// called takes a punch call a relay delivered as src's. A relay can name
+// any peer as the sender: what says the call is src's is that it opens
+// under the key only src and this node can derive, for calls src sends.
+// Then its time, like a Punch2's: close to our clock, and a value not taken
+// before.
+//
+// What a call makes this node do is send probes to the addresses it lists,
+// which the map would have this node do for any peer it may open
+// connections to; a call asks it of a node that may only answer the caller
+// too. So the same addresses are left out as from a map's candidates
+// (SetCallFilter), and calls are paced per caller.
+func (s *Sock) called(src Key, b []byte) {
+	_, paths := s.relays()
+	s.mu.Lock()
+	filter, mine := s.callFilter, s.callAddrs
+	s.mu.Unlock()
+	key := s.punchKey(src) // nil: no current peer
+	if paths == nil || filter == nil || key == nil {
+		return
+	}
+	now := time.Now()
+	ms, err := relayproto.PunchCallTime(b)
+	if err != nil {
+		return
+	}
+	if d := int64(ms) - now.UnixMilli(); d > int64(relayproto.PunchWindow/time.Millisecond) || -d > int64(relayproto.PunchWindow/time.Millisecond) {
+		return
+	}
+	_, flags, addrs, err := relayproto.ParsePunchCall(b, relayproto.PunchCallKey(key, src))
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	w := s.callSeen[src]
+	if w == nil {
+		if len(s.callSeen) >= 4096 { // peers come and go
+			clear(s.callSeen)
+		}
+		w = &relayproto.Replay{}
+		s.callSeen[src] = w
+	}
+	tp := s.callPace[src]
+	if tp == nil {
+		if len(s.callPace) >= 4096 {
+			clear(s.callPace)
+		}
+		tp = &tokens{n: callBurst, at: now}
+		s.callPace[src] = tp
+	}
+	ok := w.Accept(ms) && tp.take(now, callRate, callBurst)
+	s.mu.Unlock()
+	if !ok {
+		return
+	}
+	paths.called(src, now)
+	// The caller understands calls, so it takes Punch2, whatever the map
+	// says of it (it says nothing of a peer this node may only answer).
+	if addrs = filter(addrs); len(addrs) > 0 {
+		s.probe(src, addrs, true)
+	}
+	if flags&relayproto.CallAnswer == 0 && mine != nil {
+		// Its own probes may only get in where ours went out a moment ago:
+		// it is told where to send them now.
+		s.call(src, relayproto.CallAnswer)
+	}
+}
+
+// Probe sends punch probes to a peer's direct candidates, the best first:
+// Punch2 to a peer on v0.5.8 or later (PeerInfo.Punch2), which names a tag
+// only that peer can read and the time, else Punch, which names this
+// node's key.
 func (s *Sock) Probe(peer Key, cands []netip.AddrPort) {
+	_, paths := s.relays()
+	s.probe(peer, cands, paths != nil && paths.peerInfo(peer).Punch2)
+}
+
+// probe sends the probes, in the form said (tagged: Punch2). Each is
+// remembered with its rank (Paths.rankOf), for choosing among the addresses
+// that answer.
+func (s *Sock) probe(peer Key, cands []netip.AddrPort, tagged bool) {
 	now := time.Now()
 	s.mu.Lock()
 	for tx, p := range s.probes {
@@ -434,11 +621,10 @@ func (s *Sock) Probe(peer Key, cands []netip.AddrPort) {
 	}
 	s.mu.Unlock()
 	key := s.punchKey(peer)
-	if key == nil {
+	_, paths := s.relays()
+	if key == nil || paths == nil {
 		return
 	}
-	_, paths := s.relays()
-	tagged := paths != nil && paths.peerInfo(peer).Punch2
 	var tag [relayproto.PunchTagLen]byte
 	var ms uint64
 	if tagged {
@@ -446,18 +632,14 @@ func (s *Sock) Probe(peer Key, cands []netip.AddrPort) {
 		// Every probe to a peer carries a later time than the one before:
 		// the peer answers each value once.
 		s.mu.Lock()
-		ms = max(uint64(now.UnixMilli()), s.lastMs[peer]+1)
-		if len(s.lastMs) >= 4096 {
-			clear(s.lastMs)
-		}
-		s.lastMs[peer] = ms + uint64(len(cands))
+		ms = s.nextMs(peer, now, len(cands)+1)
 		s.mu.Unlock()
 	}
 	for i, c := range cands {
 		var tx [relayproto.TxIDLen]byte
 		rand.Read(tx[:])
 		s.mu.Lock()
-		s.probes[tx] = probe{peer: peer, to: c, sent: now}
+		s.probes[tx] = probe{peer: peer, to: c, sent: now, rank: paths.rankOf(c, i)}
 		s.mu.Unlock()
 		if tagged {
 			s.udp.WriteToUDPAddrPort(relayproto.Punch2(key, tag, ms+uint64(i), tx), c)

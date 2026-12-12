@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"math"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 )
@@ -399,5 +400,80 @@ func TestPunch2(t *testing.T) {
 		if ack := PunchAck(k, tx, o); len(ack) > len(Punch2(k, tag, ms, tx)) {
 			t.Fatalf("%d-byte ack for a %d-byte probe", len(ack), len(Punch2(k, tag, ms, tx)))
 		}
+	}
+}
+
+// A punch call opens only under the key of its direction, carries what it
+// was made with, and nothing about it can be changed on the way.
+func TestPunchCall(t *testing.T) {
+	pair := bytes.Repeat([]byte{7}, 32)
+	var a, b [KeyLen]byte
+	a[0], b[0] = 1, 2
+	ka, kb := PunchCallKey(pair, a), PunchCallKey(pair, b)
+	if bytes.Equal(ka, kb) || len(ka) != 32 {
+		t.Fatal("the two directions of a pair share a call key")
+	}
+	addrs := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:41820"), netip.MustParseAddrPort("[2001:db8::1]:41820"),
+		netip.AddrPortFrom(netip.MustParseAddr("::ffff:198.51.100.7"), 9)}
+	want := []netip.AddrPort{addrs[0], addrs[1], netip.MustParseAddrPort("198.51.100.7:9")}
+	f, err := PunchCall(ka, 1234567, CallAnswer, addrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsFrame(f) || Type(f) != TypePunchCall {
+		t.Fatal("not a PunchCall frame")
+	}
+	if ms, err := PunchCallTime(f); err != nil || ms != 1234567 {
+		t.Fatalf("time %d, %v", ms, err)
+	}
+	ms, flags, got, err := ParsePunchCall(f, ka)
+	if err != nil || ms != 1234567 || flags != CallAnswer || !slices.Equal(got, want) {
+		t.Fatalf("parsed %d %d %v, %v", ms, flags, got, err)
+	}
+	// The addresses are not readable on the way.
+	if bytes.Contains(f, []byte{192, 0, 2, 1}) {
+		t.Fatal("an address is in the clear")
+	}
+	if _, _, _, err := ParsePunchCall(f, kb); err == nil {
+		t.Fatal("opened under the other direction's key")
+	}
+	for i := range f {
+		g := bytes.Clone(f)
+		g[i] ^= 1
+		if _, _, _, err := ParsePunchCall(g, ka); err == nil {
+			t.Fatalf("opened with byte %d changed", i)
+		}
+	}
+	for n := range len(f) {
+		if _, _, _, err := ParsePunchCall(f[:n], ka); err == nil {
+			t.Fatalf("opened cut to %d bytes", n)
+		}
+	}
+	// Two calls with the same contents differ (the nonce), and none carries
+	// more than MaxCallAddrs.
+	g, _ := PunchCall(ka, 1234567, CallAnswer, addrs)
+	if bytes.Equal(f, g) {
+		t.Fatal("two calls are the same bytes")
+	}
+	if _, err := PunchCall(ka, 1, 0, make([]netip.AddrPort, MaxCallAddrs+1)); err == nil {
+		t.Fatal("a call with too many addresses was made")
+	}
+	if _, err := PunchCall(ka, 1, 0, []netip.AddrPort{{}}); err == nil {
+		t.Fatal("a call with an invalid address was made")
+	}
+	if f, err := PunchCall(ka, 1, 0, nil); err != nil {
+		t.Fatal(err)
+	} else if _, _, got, err := ParsePunchCall(f, ka); err != nil || len(got) != 0 {
+		t.Fatalf("an empty call: %v, %v", got, err)
+	}
+	// It fits a relay's Data frame on either transport.
+	full, _ := PunchCall(ka, 1, 0, slices.Repeat([]netip.AddrPort{addrs[1]}, MaxCallAddrs))
+	if len(full) > 256 {
+		t.Fatalf("a full call is %d bytes", len(full))
+	}
+	// A relay takes it on the WireGuard channel like any payload.
+	d, err := ParseData(Data([SessionLen]byte{1}, pair, 1, b, ChannelWG, full), true)
+	if err != nil || !bytes.Equal(d.Payload, full) {
+		t.Fatalf("as a Data payload: %v", err)
 	}
 }

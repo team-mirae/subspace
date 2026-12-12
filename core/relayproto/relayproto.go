@@ -20,7 +20,9 @@
 // Frame types added after v0.5.7 are used only with a peer that said it
 // understands them: a relay and a node agree per session (api.RelayRegister
 // Caps), two nodes go by the client version the map reports. A receiver
-// ignores a type it doesn't know; it is never an error.
+// ignores a type it doesn't know; it is never an error. That holds for what
+// a relay delivers on the WireGuard channel too: a payload that starts with
+// Magic is a frame of this protocol (a PunchCall), never the datapath's.
 package relayproto
 
 import (
@@ -28,6 +30,7 @@ import (
 	"crypto/ecdh"
 	"crypto/hkdf"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
@@ -36,6 +39,8 @@ import (
 	"net"
 	"net/netip"
 	"time"
+
+	"github.com/team-mirae/subspace/core/crypto/chacha20poly1305"
 )
 
 // Magic starts every datagram and stream frame: "SR" + version 2.
@@ -58,6 +63,7 @@ const (
 	TypePunch     byte = 0x30 // node → node: hole-punch probe naming the sender's key (to peers before v0.5.8)
 	TypePunchAck  byte = 0x31 // node → node: probe answer (echoes txid, reports observed source)
 	TypePunch2    byte = 0x32 // node → node: hole-punch probe naming a per-pair tag, with a timestamp
+	TypePunchCall byte = 0x33 // node → node, through a relay: "probe me at these addresses" (v0.5.16)
 )
 
 // TCPKeepAlive is the keep-alive both ends set on a node's TLS connection
@@ -69,7 +75,7 @@ var TCPKeepAlive = net.KeepAliveConfig{Enable: true, Idle: 45 * time.Second, Int
 
 // Channels inside Data/Deliver frames.
 const (
-	ChannelWG byte = 1 // WireGuard datagram
+	ChannelWG byte = 1 // what a node would send to the peer's WireGuard port: a WireGuard datagram, or a PunchCall
 	ChannelPQ byte = 2 // PQ PSK exchange message (client/pq framing)
 )
 
@@ -698,6 +704,119 @@ func ParsePunchAck(b []byte) (txid [TxIDLen]byte, observed netip.AddrPort, err e
 		err = ErrMalformed
 	}
 	return txid, observed, err
+}
+
+// ---- punch calls ----
+//
+// A punch probe only finds a path the prober can open. A peer behind a NAT
+// that lets nothing in which it didn't begin (a container on a bridge
+// network, a guest behind its host, a firewall that keeps state) is not
+// reached at any address it reports, and a node that may only answer a
+// peer is given none of that peer's addresses to probe (v0.5.8). Two such
+// nodes on one switch, or on one machine, stayed on a relay for good.
+//
+// A PunchCall is how the node on the relay asks for the probes to come the
+// other way. It goes to the peer through the relay, on the WireGuard
+// channel, and lists the addresses the caller is at: its interfaces' and
+// the mappings relays showed it. The peer probes them (Punch2); a probe
+// that gets out of the peer's NAT and is answered is a direct path, which
+// the peer moves to, and the caller's WireGuard follows it there. The peer
+// answers a call with one of its own (CallAnswer), so that both ends probe
+// the other's mapping at the same moment: that is a hole punch with
+// addresses no map listed.
+//
+// The addresses are sealed for the peer (ChaCha20-Poly1305 under
+// PunchCallKey, which only the pair can derive, one key per direction):
+// the relay that carries a call learns nothing from it, and can't make one
+// up or turn one round. Its time is checked like a Punch2's.
+
+const (
+	// MaxCallAddrs is how many addresses a PunchCall carries at the most.
+	MaxCallAddrs = 8
+	// CallAnswer marks a call sent in answer to one: it isn't answered.
+	CallAnswer byte = 1
+
+	callNonceLen = chacha20poly1305.NonceSize
+	callFixed    = header + 8 + callNonceLen // what precedes the sealed part
+)
+
+// PunchCallKey is the key for the calls the node with WireGuard key from
+// sends to the other node of the pair whose PunchKey is key.
+func PunchCallKey(key []byte, from [KeyLen]byte) []byte {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte("subspace-punch-call"))
+	m.Write(from[:])
+	return m.Sum(nil)
+}
+
+// PunchCall is a call carrying the sender's clock (unix milliseconds),
+// flags (CallAnswer) and the addresses to probe, best first:
+//
+//	magic | type | time(8) | nonce(12) | sealed(flags(1) | count(1) | addresses) | tag(16)
+//
+// Addresses are encoded as in a PunchAck; magic, type and time are the
+// additional data.
+func PunchCall(callKey []byte, ms uint64, flags byte, addrs []netip.AddrPort) ([]byte, error) {
+	if len(addrs) > MaxCallAddrs {
+		return nil, ErrTooLong
+	}
+	aead, err := chacha20poly1305.New(callKey)
+	if err != nil {
+		return nil, err
+	}
+	b := binary.BigEndian.AppendUint64(start(TypePunchCall, 8+callNonceLen+2+19*len(addrs)+chacha20poly1305.Overhead), ms)
+	var nonce [callNonceLen]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, err
+	}
+	pt := []byte{flags, byte(len(addrs))}
+	for _, a := range addrs {
+		if !a.IsValid() {
+			return nil, ErrMalformed
+		}
+		pt = appendAddrPort(pt, a)
+	}
+	ad := b
+	return aead.Seal(append(b, nonce[:]...), nonce[:], pt, ad), nil
+}
+
+// PunchCallTime is the time a PunchCall carries (check it before the
+// work of opening the call).
+func PunchCallTime(b []byte) (ms uint64, err error) {
+	if !IsFrame(b) || Type(b) != TypePunchCall || len(b) < callFixed+2+chacha20poly1305.Overhead {
+		return 0, ErrMalformed
+	}
+	return binary.BigEndian.Uint64(b[header:]), nil
+}
+
+// ParsePunchCall opens a PunchCall with the sender's PunchCallKey.
+func ParsePunchCall(b, callKey []byte) (ms uint64, flags byte, addrs []netip.AddrPort, err error) {
+	if ms, err = PunchCallTime(b); err != nil {
+		return 0, 0, nil, err
+	}
+	aead, err := chacha20poly1305.New(callKey)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	pt, err := aead.Open(nil, b[header+8:callFixed], b[callFixed:], b[:header+8])
+	if err != nil {
+		return 0, 0, nil, ErrBadMAC
+	}
+	if len(pt) < 2 || int(pt[1]) > MaxCallAddrs {
+		return 0, 0, nil, ErrMalformed
+	}
+	flags, rest := pt[0], pt[2:]
+	for range int(pt[1]) {
+		var a netip.AddrPort
+		if a, rest, err = readAddrPort(rest); err != nil {
+			return 0, 0, nil, err
+		}
+		addrs = append(addrs, a)
+	}
+	if len(rest) != 0 {
+		return 0, 0, nil, ErrMalformed
+	}
+	return ms, flags, addrs, nil
 }
 
 // ---- TLS stream framing: 2-byte big-endian length + frame ----

@@ -264,6 +264,7 @@ func (s *session) applyLocked(m *api.NetMap) {
 	// tunnel, and one outside them would take traffic that was never the
 	// mesh's (finding #111).
 	ranges := meshRanges(m.MeshRanges)
+	s.links.mesh.Store(&ranges)
 	inMesh := func(a netip.Addr) bool {
 		return a.IsValid() && slices.ContainsFunc(ranges, func(p netip.Prefix) bool { return p.Contains(a) })
 	}
@@ -402,7 +403,9 @@ func (s *session) applyLocked(m *api.NetMap) {
 			// carry it; no version, so it is spoken to in the old forms.
 			eps := usableEndpoints(p.Endpoints, ranges)
 			cands[key] = eps
-			info[key] = relaynet.PeerInfo{Punch2: peerHas(p, aware, api.PeerCapPunch2)}
+			// (Punch calls go by the peer's release, as frame types do:
+			// core/relayproto.)
+			info[key] = relaynet.PeerInfo{Punch2: peerHas(p, aware, api.PeerCapPunch2), Call: peerSince(p.ClientVersion, "v0.5.16")}
 			if p.Tranche != "" {
 				tranches[key] = p.Tranche
 			}

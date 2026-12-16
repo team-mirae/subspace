@@ -65,6 +65,21 @@ func RelayNodeName(s string) error {
 // name: 1-63 characters of lowercase a-z, 0-9 and '-', not starting or ending
 // with '-', and not reserved.
 func Label(s string) error {
+	if err := LabelSyntax(s); err != nil {
+		return err
+	}
+	if IsReserved(s) {
+		return fmt.Errorf("name %q is reserved", s)
+	}
+	return nil
+}
+
+// LabelSyntax checks only the form of a DNS label (Label without the
+// reserved names). It is for names already held: a node keeps a name that
+// was reserved after it took it (midway's own node, named before "midway"
+// was reserved), and every write to that node must still pass. New names go
+// through Label (NodeName, RelayNodeName).
+func LabelSyntax(s string) error {
 	if len(s) == 0 || len(s) > 63 {
 		return fmt.Errorf("name %q: must be 1-63 characters", s)
 	}
@@ -74,9 +89,6 @@ func Label(s string) error {
 		if !ok {
 			return fmt.Errorf("name %q: only lowercase letters, digits and inner hyphens are allowed", s)
 		}
-	}
-	if IsReserved(s) {
-		return fmt.Errorf("name %q is reserved", s)
 	}
 	return nil
 }

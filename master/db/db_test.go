@@ -249,6 +249,30 @@ func TestNodes(t *testing.T) {
 		}
 		return nil
 	})
+	// Likewise a reserved name: midway's own node was named "midway" before
+	// the label was reserved, and its certificate renewals (a write to its
+	// row) must not be refused for it (2026-12-16 outage).
+	f.mustUpdate(t, func(tx *store.Tx) error {
+		held := f.mw
+		held.Name = "midway"
+		if err := held.Validate(); err != nil {
+			t.Errorf("a node holding a reserved name fails Validate: %v", err)
+		}
+		changed := held
+		changed.OS = "linux"
+		if err := checkNode(tx, &held, &changed); err != nil {
+			t.Errorf("a node already holding a reserved name can't change: %v", err)
+		}
+		if err := checkNode(tx, nil, &held); err == nil {
+			t.Error("a reserved name accepted for a new node")
+		}
+		renamed := f.web
+		renamed.Name = "midway"
+		if err := checkNode(tx, &f.web, &renamed); err == nil {
+			t.Error("a rename to a reserved name accepted")
+		}
+		return nil
+	})
 
 	// §3c: promotion is never in place; demotion is; never into gate.
 	f.mustFail(t, "promotion", "not a demotion", func(tx *store.Tx) error {

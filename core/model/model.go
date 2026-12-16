@@ -506,9 +506,12 @@ func (n *Node) RetireCerts(now, certNotAfter time.Time) {
 // that the two agree).
 const KEMPublicKeySize = 1568 + 133
 
-// Validate checks the node on its own.
+// Validate checks the node on its own. The name is checked for form only:
+// reserved names are refused when a node takes a name (db.checkNewNodeName,
+// enrollment, rename), not on every write, so a node that holds one keeps it
+// and can still renew its certificate.
 func (n *Node) Validate() error {
-	if err := validate.Label(n.Name); err != nil {
+	if err := validate.LabelSyntax(n.Name); err != nil {
 		return fmt.Errorf("node %w", err)
 	}
 	switch {

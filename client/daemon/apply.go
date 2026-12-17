@@ -92,17 +92,14 @@ func opensHere(m *api.NetMap) func(p *api.Peer) bool {
 	}
 }
 
-// peerSince reports whether a peer's client is a release from since on,
-// going by the version the map has for it. What a release brought is used
-// with a peer only then: a version that is unknown (not reported since the
-// coordinator started; never sent for a peer this node may not open
-// connections to) or not a release (a dev build) gets the form every
-// client takes.
+// peerSince reports whether a peer's client is release since or later, or
+// a build made after one (vX.Y.Z-N-g<commit>), going by the version the map
+// has for it. What a release brought is used with a peer only then: a
+// version that is unknown (not reported since the coordinator started;
+// never sent for a peer this node may not open connections to) or not
+// placed among the releases ("dev") gets the form every client takes.
 func peerSince(version, since string) bool {
-	if _, err := release.ParseVersion(version); err != nil {
-		return false
-	}
-	return release.Compare(version, since) >= 0
+	return release.Since(version, since)
 }
 
 // capsAware reports whether the map's coordinator states each peer's wire

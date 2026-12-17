@@ -388,13 +388,10 @@ func (c *Coordinator) OldClients() []string {
 	return out
 }
 
-// versionSince reports whether a reported client version is a release from
-// since on (not a dev build, not unknown).
+// versionSince reports whether a reported client version is release since
+// or later, or a build made after one (not "dev", not unknown).
 func versionSince(version, since string) bool {
-	if _, err := release.ParseVersion(version); err != nil {
-		return false
-	}
-	return release.Compare(version, since) >= 0
+	return release.Since(version, since)
 }
 
 // observedIndex collects, per node, the addresses other nodes see it at

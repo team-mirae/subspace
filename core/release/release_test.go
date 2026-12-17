@@ -202,6 +202,21 @@ func TestOrderRefusesWhatItCantPlace(t *testing.T) {
 			t.Errorf("ParseBuild(%q) = %+v, %v", v, got, err)
 		}
 	}
+	// Since: a build after a release is that release's features; what
+	// can't be placed is not.
+	for _, v := range []string{"dev", "", "8f16cec", "v1.2.3-rc1", "v0.5.16-4-g12"} {
+		if Since(v, "v0.5.16") {
+			t.Errorf("Since(%q, v0.5.16) = true", v)
+		}
+	}
+	for v, want := range map[string]bool{
+		"v0.5.16": true, "v0.5.16-dirty": true, "v0.5.16-1-g766e6c3": true, "v0.6.0-2-gabcd-dirty": true,
+		"v0.5.15": false, "v0.5.15-9-gabcdef0": false, "v0.5.15-9-gabcdef0-dirty": false,
+	} {
+		if got := Since(v, "v0.5.16"); got != want {
+			t.Errorf("Since(%q, v0.5.16) = %v, want %v", v, got, want)
+		}
+	}
 	// A manifest still names a release and nothing else.
 	for _, v := range []string{"v0.1.4-57-g8f16cec", "v0.1.4-dirty", "dev"} {
 		if _, err := ParseVersion(v); err == nil {

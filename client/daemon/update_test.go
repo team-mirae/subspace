@@ -93,10 +93,16 @@ func TestPeerSince(t *testing.T) {
 		// Unknown (a peer that hasn't reported, or one this node may not
 		// open connections to) or not a release: the form every client
 		// takes.
-		"":                       false,
-		"dev":                    false,
-		"v0.5.8-3-gabc123-dirty": false,
-		"0.5.8":                  false,
+		"":       false,
+		"dev":    false,
+		"0.5.8":  false,
+		"abc123": false,
+		// A build after a release has what the release brought.
+		"v0.5.8-3-gabc123-dirty": true,
+		"v0.5.8-dirty":           true,
+		"v0.5.16-1-g766e6c3":     true,
+		"v0.5.7-12-gabc1234":     false,
+		"v0.5.7-3-gabc123-dirty": false,
 	} {
 		if got := peerSince(v, "v0.5.8"); got != want {
 			t.Errorf("peerSince(%q, v0.5.8) = %v, want %v", v, got, want)

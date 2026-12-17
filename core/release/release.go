@@ -271,6 +271,17 @@ func Order(a, b string) (int, error) {
 	return 0, nil
 }
 
+// Since reports whether build version v is release since or later: the
+// release itself, a later one, or a build made after either (with or
+// without -dirty). A build after a release has everything the release
+// brought, so it gets the same wire forms; before builds counted as unknown
+// and an untagged node got neither punch calls nor the v0.5.8 forms from
+// its peers. Anything that isn't a Build ("dev", "", a bare hash) is not.
+func Since(v, since string) bool {
+	c, err := Order(v, since)
+	return err == nil && c >= 0
+}
+
 // Compare is Order for callers that have no way to report an error. A
 // version that can't be ordered sorts below every one that can (and equal
 // to another such), as it always did here; code that decides whether to

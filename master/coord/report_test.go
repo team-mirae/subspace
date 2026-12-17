@@ -3,6 +3,7 @@
 package coord_test
 
 import (
+	"fmt"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -143,6 +144,38 @@ func TestSearchDomainOrder(t *testing.T) {
 	for i := 1; i < len(m.SearchDomains); i++ {
 		if m.SearchDomains[i] == "cloud."+m.MeshDomain && slices.Index(m.SearchDomains, "core."+m.MeshDomain) > i {
 			t.Fatalf("web's search domains: %v, want core before cloud", m.SearchDomains)
+		}
+	}
+}
+
+// TestPeerCapsUntaggedBuild: a build made after a release has that
+// release's forms, whatever the tag distance or a dirty tree (the
+// 2026-12-15 outage: midway on v0.5.16-1-g766e6c3 got none). The viewer
+// sends no session token, so the entries are not bare and the version
+// alone decides; each version is a node of its own, past the identity limit.
+func TestPeerCapsUntaggedBuild(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	all := []string{api.PeerCapPunch2, api.PeerCapPQLargeFragments}
+	cases := []struct {
+		name, version string
+		want          bool
+	}{
+		{"vm-tagged", "v0.5.10", true},
+		{"vm-after", "v0.5.16-1-g766e6c3", true},
+		{"vm-dirty", "v0.5.10-dirty", true},
+		{"vm-older", "v0.5.7-3-gabc1234", false},
+		{"vm-dev", "dev", false},
+	}
+	for i, c := range cases {
+		n := w.enroll(c.name, "cloud")
+		w.syncWith(n, api.SyncRequest{WGPort: 51820, PQPort: 51821, ClientVersion: c.version, Instance: fmt.Sprintf("s%d", i)})
+	}
+	m, _ := w.syncWith(mac, api.SyncRequest{WGPort: 51820, PQPort: 51821, ClientVersion: "v0.5.10"})
+	for _, c := range cases {
+		p := peerByName(m, c.name)
+		if p == nil || slices.Equal(p.Caps, all) != c.want || (!c.want && len(p.Caps) != 0) {
+			t.Errorf("a peer reporting %s: %+v", c.version, p)
 		}
 	}
 }

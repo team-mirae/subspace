@@ -686,7 +686,7 @@ func (s *Sock) WriteToUDPAddrPort(b []byte, to netip.AddrPort) (int, error) {
 	if paths != nil {
 		// The path selector goes by what is sent to a peer's endpoint, and
 		// the datapath's counters leave handshake messages out.
-		paths.noteSent(to, time.Now())
+		paths.noteSent(to, b, time.Now())
 	}
 	return s.udp.WriteToUDPAddrPort(b, to)
 }

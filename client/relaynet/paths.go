@@ -168,11 +168,20 @@ type Paths struct {
 	// until when it counts as that peer's alone (PunchHeld). heldUntil is
 	// the latest of those times in Unix nanoseconds, read without the lock:
 	// most of the time there is none.
+	// shared are the direct addresses more than one peer is at, as of the
+	// last Evaluate (see noteSent).
+	shared    map[netip.AddrPort]bool
 	held      map[netip.AddrPort]heldAddr
 	heldUntil atomic.Int64
 
 	tmu sync.Mutex // direct sends the Sock saw (separate: taken per packet)
 	dtx map[netip.AddrPort]time.Time
+	// Where peers share an address (several nodes behind one NAT are all
+	// given its public address as a guess), a send there is not one to
+	// each of them: handshake initiations are told apart by their mac1
+	// (macs, one key per peer), and counted per peer and address (dinit).
+	macs  map[Key]*wireguard.MAC1Key
+	dinit map[peerAddr]time.Time
 
 	vmu    sync.Mutex // virtual addresses (separate: used under mu)
 	virt   map[Key]uint32
@@ -257,7 +266,7 @@ func (pp *pathPeer) pick(us []string, now time.Time) string {
 // datapath endpoint that sends through the relay.
 func NewPaths(rel *Manager, relayEndpoint func(Key) netip.AddrPort) *Paths {
 	return &Paths{rel: rel, relayEndpoint: relayEndpoint, peers: map[Key]*pathPeer{}, info: map[Key]PeerInfo{},
-		dtx: map[netip.AddrPort]time.Time{}, virt: map[Key]uint32{}, byVirt: map[uint32]Key{}}
+		dtx: map[netip.AddrPort]time.Time{}, macs: map[Key]*wireguard.MAC1Key{}, dinit: map[peerAddr]time.Time{}, virt: map[Key]uint32{}, byVirt: map[uint32]Key{}}
 }
 
 // Virtual returns a peer's virtual address with port (VirtualWGPort or
@@ -313,6 +322,25 @@ func (p *Paths) SetPeers(cands map[Key][]netip.AddrPort) {
 		pp.raw = dedupe(c)
 		p.arrangeLocked(pp)
 	}
+	p.tmu.Lock()
+	for k := range p.macs {
+		if _, ok := cands[k]; !ok {
+			delete(p.macs, k)
+		}
+	}
+	for k := range cands {
+		if _, ok := p.macs[k]; !ok {
+			m := wireguard.NewMAC1Key(wireguard.PublicKey(k))
+			p.macs[k] = &m
+		}
+	}
+	p.tmu.Unlock()
+}
+
+// peerAddr is a peer and one of its addresses.
+type peerAddr struct {
+	k Key
+	a netip.AddrPort
 }
 
 // SetLocal tells Paths where this node is (see Local); peers' candidates
@@ -545,6 +573,22 @@ func (p *Paths) Evaluate(stats map[Key]PeerStats, now time.Time) map[Key]netip.A
 		}
 	}
 	p.pruneSent(now)
+	// Addresses more than one peer is at (or is being sent to at): sends
+	// there are counted per peer (see noteSent).
+	at := map[netip.AddrPort]Key{}
+	shared := map[netip.AddrPort]bool{}
+	for k, pp := range p.peers {
+		for _, a := range [2]netip.AddrPort{pp.endpoint, stats[k].Endpoint} {
+			if !a.IsValid() || IsVirtual(a) {
+				continue
+			}
+			if o, ok := at[a]; ok && o != k {
+				shared[a] = true
+			}
+			at[a] = k
+		}
+	}
+	p.shared = shared
 	changes := map[Key]netip.AddrPort{}
 	set := func(k Key, pp *pathPeer, ep netip.AddrPort, m Mode) {
 		pp.mode, pp.since = m, now
@@ -714,7 +758,7 @@ func (p *Paths) byTraffic(k Key, pp *pathPeer, st PeerStats, relayEP netip.AddrP
 		pp.endpoint, pp.mode, pp.since = st.Endpoint, modeOf(st.Endpoint), now
 		pp.streakAt, pp.streakN, pp.plan, pp.trial = time.Time{}, 0, nil, false
 	}
-	sent, answered := p.evidence(pp, st, relayEP, now)
+	sent, answered := p.evidence(k, pp, st, relayEP, now)
 	if answered {
 		// (Where the relay endpoint is a loopback socket of this process,
 		// the kernel datapath, another loopback endpoint is one an earlier
@@ -823,7 +867,7 @@ func (p *Paths) byTraffic(k Key, pp *pathPeer, st PeerStats, relayEP netip.AddrP
 // evidence takes what the datapath, the socket and the relay manager know
 // about sends to the peer and answers from it, and reports whether there
 // is a new send, a new answer, since the last look.
-func (p *Paths) evidence(pp *pathPeer, st PeerStats, relayEP netip.AddrPort, now time.Time) (sent, answered bool) {
+func (p *Paths) evidence(k Key, pp *pathPeer, st PeerStats, relayEP netip.AddrPort, now time.Time) (sent, answered bool) {
 	rx, tx := pp.lastRx, pp.lastTx
 	// A completed handshake is an answer; so is any authenticated message.
 	// Where the datapath gives no times, a counter that grew since the
@@ -845,8 +889,11 @@ func (p *Paths) evidence(pp *pathPeer, st PeerStats, relayEP netip.AddrPort, now
 	}
 	// The userspace datapath counts no handshake messages, and a daemon may
 	// not pass on when it last sent: what the socket saw go to the endpoint,
-	// and what went through the relay, are sends too.
-	if t := p.sentTo(pp.endpoint); t.After(tx) {
+	// and what went through the relay, are sends too. An address another
+	// peer is at too counts only the initiations made for this one: the
+	// other's handshakes there used to count against an idle peer and move
+	// it off a path that worked (R10-06).
+	if t := p.sentTo(k, pp.endpoint, p.shared[pp.endpoint]); t.After(tx) {
 		tx = t
 	}
 	if (pp.endpoint == relayEP || IsVirtual(pp.endpoint)) && pp.wgAsk.After(tx) {
@@ -933,19 +980,36 @@ func (p *Paths) planFor(k Key, pp *pathPeer, relayEP netip.AddrPort, session boo
 	return plan
 }
 
-// noteSent records that the socket sent a datagram to a direct address
-// (the userspace datapath's every packet passes here).
-func (p *Paths) noteSent(to netip.AddrPort, now time.Time) {
+// noteSent records that the socket sent datagram b to a direct address
+// (the userspace datapath's every packet passes here). A handshake
+// initiation is also recorded for the peer it is made for, which costs a
+// MAC per peer until it is found; there is one every few seconds per peer
+// at most.
+func (p *Paths) noteSent(to netip.AddrPort, b []byte, now time.Time) {
 	p.tmu.Lock()
+	defer p.tmu.Unlock()
 	if t, ok := p.dtx[to]; !ok || now.Sub(t) > 250*time.Millisecond {
 		p.dtx[to] = now
 	}
-	p.tmu.Unlock()
+	if len(b) != wireguard.MessageInitiationSize || b[0] != wireguard.MessageInitiationType {
+		return
+	}
+	for k, m := range p.macs {
+		if m.Initiates(b) {
+			p.dinit[peerAddr{k, to}] = now
+			return
+		}
+	}
 }
 
-func (p *Paths) sentTo(ep netip.AddrPort) time.Time {
+// sentTo returns when the socket last sent to ep, for peer k; shared: ep is
+// another peer's address too, and only initiations made for k count.
+func (p *Paths) sentTo(k Key, ep netip.AddrPort, shared bool) time.Time {
 	p.tmu.Lock()
 	defer p.tmu.Unlock()
+	if shared {
+		return p.dinit[peerAddr{k, ep}]
+	}
 	return p.dtx[ep]
 }
 
@@ -954,6 +1018,11 @@ func (p *Paths) pruneSent(now time.Time) {
 	for a, t := range p.dtx {
 		if d := now.Sub(t); d > time.Minute || d < -time.Minute {
 			delete(p.dtx, a)
+		}
+	}
+	for a, t := range p.dinit {
+		if d := now.Sub(t); d > time.Minute || d < -time.Minute {
+			delete(p.dinit, a)
 		}
 	}
 	p.tmu.Unlock()

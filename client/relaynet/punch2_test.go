@@ -410,7 +410,7 @@ func TestSockTellsPathsWhatItSends(t *testing.T) {
 	if _, err := a.sock.WriteToUDPAddrPort([]byte{1, 0, 0, 0}, peer.addr); err != nil {
 		t.Fatal(err)
 	}
-	if got := a.paths.sentTo(peer.addr); got.Before(before) {
+	if got := a.paths.sentTo(peer.key, peer.addr, false); got.Before(before) {
 		t.Fatalf("direct send not noted (%v)", got)
 	}
 	a.sock.rel.cfg.SendUDP = func([]byte, netip.AddrPort) error { return nil }

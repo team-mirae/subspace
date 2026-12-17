@@ -312,7 +312,7 @@ func TestTrafficFromTimesAndSocket(t *testing.T) {
 	s = newSim(t, c, "aws")
 	for i := range 9 {
 		if i%5 == 0 {
-			s.p.noteSent(s.st.Endpoint, s.now.Add(500*time.Millisecond))
+			s.p.noteSent(s.st.Endpoint, nil, s.now.Add(500*time.Millisecond))
 		}
 		s.tick(false, false)
 	}

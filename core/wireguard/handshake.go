@@ -485,6 +485,28 @@ func (l *Local) CheckMAC2(msg, src []byte) bool {
 	return subtle.ConstantTimeCompare(want[:], msg[off+16:off+32]) == 1
 }
 
+// MAC1Key is the key of mac1 on handshake messages to one peer. Unlike the
+// handshake state, it says nothing secret: it is derived from the peer's
+// public key alone.
+type MAC1Key [32]byte
+
+// NewMAC1Key returns the mac1 key of messages to remote.
+func NewMAC1Key(remote PublicKey) MAC1Key {
+	return MAC1Key(hashOf([]byte(labelMAC1), remote[:]))
+}
+
+// Initiates reports whether msg is a handshake initiation made for the peer
+// whose key k is (its mac1 is right for k). A socket that sees initiations
+// go out can tell by it which peer each is for, where several peers share
+// an address.
+func (k *MAC1Key) Initiates(msg []byte) bool {
+	if len(msg) != MessageInitiationSize || msg[0] != MessageInitiationType {
+		return false
+	}
+	want := macOf(k[:], msg[:initMAC1])
+	return subtle.ConstantTimeCompare(want[:], msg[initMAC1:initMAC1+16]) == 1
+}
+
 // macOffset returns the mac1 offset for a handshake message, or -1.
 func macOffset(msg []byte) int {
 	switch {

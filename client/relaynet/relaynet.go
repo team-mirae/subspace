@@ -1131,10 +1131,13 @@ func (r *relay) hearsLocked(peer [relayproto.KeyLen]byte, now time.Time) {
 	r.heard[peer] = now
 }
 
-// via reports when a frame for peer last went to the named relay and when
-// that relay last delivered one from peer or answered for it, as far back
-// as that is remembered (zero: not within the last seconds, or minutes).
-func (m *Manager) via(name string, peer Key) (sent, heard time.Time) {
+// via reports when a frame for peer last went to the named relay, when
+// that relay last delivered one from peer or answered for it, and when it
+// last answered for it (said the peer can't be reached), as far back as
+// that is remembered (zero: not within the last seconds, or minutes). A
+// delivery is the relay's word until the datapath authenticates it; an
+// answer is the relay's to give.
+func (m *Manager) via(name string, peer Key) (sent, heard, said time.Time) {
 	m.mu.Lock()
 	r := m.relays[name]
 	m.mu.Unlock()
@@ -1143,7 +1146,10 @@ func (m *Manager) via(name string, peer Key) (sent, heard time.Time) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.sentTo[peer], r.heard[peer]
+	if until, ok := r.unreachable[peer]; ok {
+		said = until.Add(-unreachableFor)
+	}
+	return r.sentTo[peer], r.heard[peer], said
 }
 
 // udpWorks reports whether UDP gets through to any relay. Where it

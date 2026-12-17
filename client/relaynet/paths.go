@@ -606,7 +606,7 @@ func (p *Paths) Evaluate(stats map[Key]PeerStats, now time.Time) map[Key]netip.A
 		relayEP := p.relayEndpoint(k)
 		onRelay := st.Endpoint == relayEP || IsVirtual(st.Endpoint)
 		if pp.mode == ModeRelay || onRelay {
-			p.passOver(k, pp, now)
+			p.passOver(k, pp, st, now)
 		}
 		if p.traffic {
 			p.byTraffic(k, pp, st, relayEP, now, set)
@@ -664,18 +664,30 @@ func (p *Paths) Evaluate(stats map[Key]PeerStats, now time.Time) map[Key]netip.A
 
 // passOver watches what goes to a peer through its relay and what comes
 // back, whatever the handshakes say. A round is tryRelayFor of frames going
-// out with nothing delivered from the peer and no answer about it from the
-// relay; after passOverAfter rounds in a row the relay is passed over for
-// that peer, if another can take it. A handshake that was merely late used
-// to do that after one round, for up to an hour, and a relay of lower
-// priority then carried the peer although nothing was wrong. A peer that is
-// offline doesn't come here at all: the relay says so (NotRegistered),
-// which is an answer.
-func (p *Paths) passOver(k Key, pp *pathPeer, now time.Time) {
+// out with nothing authenticated arriving from the peer and no answer about
+// it from the relay; after passOverAfter rounds in a row the relay is
+// passed over for that peer, if another can take it. A handshake that was
+// merely late used to do that after one round, for up to an hour, and a
+// relay of lower priority then carried the peer although nothing was
+// wrong. A peer that is offline doesn't come here at all: the relay says
+// so (NotRegistered), which is an answer.
+//
+// What the relay delivers counts once the datapath has authenticated it:
+// a relay that dropped a peer's frames used to keep itself chosen by
+// delivering one frame of junk "from" the peer per round (R10-05).
+func (p *Paths) passOver(k Key, pp *pathPeer, st PeerStats, now time.Time) {
 	if pp.relay == "" {
 		return
 	}
-	sent, heard := p.rel.via(pp.relay, k)
+	sent, _, heard := p.rel.via(pp.relay, k)
+	for _, t := range []time.Time{st.LastHandshake, st.LastRx, pp.lastRx} {
+		if t.After(heard) && !t.After(now) {
+			heard = t
+		}
+	}
+	if pp.counted && st.RxBytes > pp.rxBytes && st.LastRx.IsZero() {
+		heard = now // a counter that grew since the last look: just now
+	}
 	// Rounds in a row start over when the relay delivers (anything heard
 	// since the round began, or since the last one ended), and when the
 	// sending stopped for a while.
@@ -1334,7 +1346,7 @@ func (p *Paths) rounds(now time.Time) map[Key]Round {
 		}
 		heard := false
 		if calls && pp.relay != "" {
-			_, at := p.rel.via(pp.relay, k)
+			_, at, _ := p.rel.via(pp.relay, k)
 			heard = !at.IsZero() && now.Sub(at) < handshakeLive
 		}
 		// A little early is on time: whoever calls does so on a timer of

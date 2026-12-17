@@ -425,18 +425,33 @@ func TestRelayPassedOverAfterSilentRounds(t *testing.T) {
 	}
 	now := time.Now()
 	// second is one second in which every peer's frames go to its relay.
-	// fine's peer answers through it; for offline the relay answers
-	// (NotRegistered); for silent nothing comes back.
+	// fine's peer answers through it (the datapath authenticates what
+	// arrives); for offline the relay answers (NotRegistered); for silent
+	// the relay delivers only junk "from" the peer, which the datapath
+	// drops (R10-05).
 	second := func() {
 		now = now.Add(time.Second)
 		for _, k := range all {
 			r := m.relays[relayFor(k)]
 			r.sentTo[k] = now
-			if k != silent {
-				r.heard[k] = now
+			r.heard[k] = now
+			switch k {
+			case fine:
+				st := stats[k]
+				st.LastRx = now
+				stats[k] = st
+			case offline:
+				r.unreachable[k] = now.Add(unreachableFor)
 			}
 		}
 		p.Evaluate(stats, now)
+	}
+	relayFor = func(k Key) string {
+		if k == offline {
+			return "aws" // the relay says it can't reach the peer: it stays put
+		}
+		name, _ := p.RelayFor(k)
+		return name
 	}
 	for range 2*tryRelayFor/time.Second + 5 {
 		second()
@@ -450,8 +465,11 @@ func TestRelayPassedOverAfterSilentRounds(t *testing.T) {
 	if got := relayFor(silent); got != "cafe24" {
 		t.Fatalf("after three silent rounds the next relay should carry the peer, got %q", got)
 	}
-	if a, b := relayFor(fine), relayFor(offline); a != "aws" || b != "aws" {
-		t.Fatalf("only the peer the relay is silent for moves: answering peer on %q, offline peer on %q", a, b)
+	p.mu.Lock()
+	_, offAvoided := p.peers[offline].avoid["aws"]
+	p.mu.Unlock()
+	if a := relayFor(fine); a != "aws" || offAvoided {
+		t.Fatalf("only the peer the relay is silent for moves: answering peer on %q, offline peer's relay avoided: %v", a, offAvoided)
 	}
 	// The mark runs out: back to the best relay. Failing again doubles it.
 	p.mu.Lock()

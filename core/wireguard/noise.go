@@ -51,16 +51,28 @@ const (
 	HandshakeInitiationRate = time.Second / 50
 )
 
-// Elapsed is how long ago then was, as of now: the larger of what the
-// monotonic clock and the wall clock say. Go's monotonic clock stops while
-// the system sleeps, so after a sleep now.Sub(then) leaves the sleep out,
-// and a session or a PSK looks as young as when the lid closed although the
-// peer dropped it long ago (findings P1). The wall clock counts the sleep.
-// A wall clock set forward makes a key look older than it is (one early
-// rekey); set back, it can't make one look younger than the monotonic clock
-// says. Whoever judges the age of a key uses this, not Sub.
+// Elapsed is how long ago then was, as of now. Whoever judges the age of a
+// key uses this, not Sub. Go's monotonic clock stops while the system
+// sleeps, so after a sleep now.Sub(then) leaves the sleep out, and a
+// session or a PSK looks as young as when the lid closed although the peer
+// dropped it long ago (findings P1). The wall clock counts the sleep, so
+// the wall clock's answer is taken where it is the larger, but only as far
+// as the sleep the boot clock saw in between explains it (clock.go): a wall
+// clock set forward used to age every key at once, and a node whose clock
+// was stepped failed closed with every peer within a minute (round 10,
+// R10-02). Set back, the wall clock can't make a key younger than the
+// monotonic clock says. Without a boot clock, or for a time without a
+// monotonic reading (read back from storage, or a test's), the wall clock
+// is taken as it is.
 func Elapsed(now, then time.Time) time.Duration {
-	return max(now.Sub(then), now.Round(0).Sub(then.Round(0)))
+	d, wall := now.Sub(then), now.Round(0).Sub(then.Round(0))
+	if d >= wall {
+		return d
+	}
+	if slept, ok := sleptBetween(then, now); ok {
+		return min(wall, d+slept)
+	}
+	return wall
 }
 
 // Precomputed initial chain key and hash: C = HASH(construction),

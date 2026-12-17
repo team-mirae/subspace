@@ -180,6 +180,7 @@ func (s *sim) sleep(n *simNode, d time.Duration) {
 	n.mu.Lock()
 	n.slept += d
 	n.mu.Unlock()
+	wireguard.SimulateSleep(d)
 }
 
 // Findings P1: a node that slept longer than a PSK lives believed its PSKs

@@ -171,6 +171,7 @@ func TestPathPaceCountersAfterSleep(t *testing.T) {
 	}
 	p = newPathPace(times, now)
 	p.look(now, onePeer(1000, 1000), false, false, false)
+	wireguard.SimulateSleep(time.Hour)
 	if w := p.look(wallMoved(now.Add(times.fast), time.Hour), onePeer(1100, 1100), false, false, false); w != times.slow {
 		t.Fatalf("100 bytes over an hour's sleep: next look in %v, want %v", w, times.slow)
 	}

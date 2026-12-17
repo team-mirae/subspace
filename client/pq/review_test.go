@@ -52,6 +52,7 @@ func TestWakeIsNoticedWithoutTheTimer(t *testing.T) {
 			_, installs := ka.last(sb.WG)
 			ticks := a.ticks.Load()
 			slept.Store(int64(11 * time.Minute)) // longer than a PSK lives
+			wireguard.SimulateSleep(11 * time.Minute)
 
 			// The timer knows nothing of it.
 			time.Sleep(300 * time.Millisecond)
@@ -428,10 +429,13 @@ func TestClockWarningIsNotDrawnByAReplay(t *testing.T) {
 		deliver(sealedInit(t, i, sr), "192.0.2.9:41821")
 		deliver(recorded, "203.0.113.50:9")
 	}
-	if n := out.count("PQ exchange refused"); n != 0 {
+	if n := out.count("more than 2 minutes apart"); n != 0 {
 		t.Fatalf("%d warnings about the peer's clock in half an hour, for a peer whose clock is right", n)
 	}
-	// A peer whose clock is wrong is still reported, once an hour.
+	// One Init an hour ahead, however often it comes, is one message: it
+	// could be a recording, and draws no line either (R10-PQ-c). A peer
+	// whose clock is really off sends Init after Init, each newer, and is
+	// reported (TestClockSkewIsReported).
 	step(time.Second)
 	ahead := sealedInit(t, i, sr)
 	step(-time.Hour) // as this node sees it, the peer is now an hour ahead
@@ -440,8 +444,8 @@ func TestClockWarningIsNotDrawnByAReplay(t *testing.T) {
 		deliver(sealedInit(t, i, sr), "192.0.2.9:41821")
 		step(time.Minute)
 	}
-	if n := out.count("PQ exchange refused"); n != 1 {
-		t.Fatalf("%d warnings about a peer whose clock is an hour ahead, want 1", n)
+	if n := out.count("more than 2 minutes apart"); n != 0 {
+		t.Fatalf("%d warnings drawn by one Init sent again and again", n)
 	}
 }
 

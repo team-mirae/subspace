@@ -482,6 +482,13 @@ type sleepClock struct{ ahead atomic.Int64 }
 
 func (c *sleepClock) now() time.Time { return afterSleep(time.Now(), time.Duration(c.ahead.Load())) }
 
+// sleep has the system sleep d: the wall clock moves on, and so does the
+// boot clock by which ages tell a sleep from a step of the wall clock.
+func (c *sleepClock) sleep(d time.Duration) {
+	c.ahead.Add(int64(d))
+	wireguard.SimulateSleep(d)
+}
+
 func (c *sleepClock) ok() bool {
 	now := time.Now()
 	s := afterSleep(now, time.Hour)
@@ -558,7 +565,7 @@ func TestSessionEndedByAClockStepIsReplaced(t *testing.T) {
 		defer a.dev.Close()
 		defer b.dev.Close()
 		old := a.session(b)
-		c.ahead.Store(int64(time.Hour)) // a's clock is set an hour on; b knows nothing of it
+		c.sleep(time.Hour) // a slept an hour; b knows nothing of it
 		n.reset()
 		b.tun.in <- udpPacket(ipB, ipA, []byte("into the session a no longer accepts"))
 		replaced(t, n, a, b, old)
@@ -570,7 +577,7 @@ func TestSessionEndedByAClockStepIsReplaced(t *testing.T) {
 		defer a.dev.Close()
 		defer b.dev.Close()
 		old := a.session(b)
-		c.ahead.Store(int64(time.Hour))
+		c.sleep(time.Hour)
 		n.reset()
 		a.dev.arm(a.dev.now()) // the timer pass, which would come with the next thing due
 		replaced(t, n, a, b, old)
@@ -582,7 +589,7 @@ func TestSessionEndedByAClockStepIsReplaced(t *testing.T) {
 		defer a.dev.Close()
 		defer b.dev.Close()
 		old := a.session(b)
-		c.ahead.Store(int64(5 * time.Minute))
+		c.sleep(5 * time.Minute)
 		n.reset()
 		if got := a.dev.DropStaleSessions(); got != 1 {
 			t.Fatalf("DropStaleSessions ended %d sessions, want 1", got)
@@ -601,6 +608,7 @@ func TestSessionEndedByAClockStepIsReplaced(t *testing.T) {
 		n.reset()
 		p := a.dev.peer(b.key.Public())
 		later := afterSleep(time.Now().Add(wireguard.RejectAfterTime-time.Second), 2*time.Second)
+		wireguard.SimulateSleep(2 * time.Second)
 		p.mu.Lock()
 		ended, jumped := p.expire(later)
 		p.mu.Unlock()

@@ -274,6 +274,16 @@ type peerState struct {
 	dupFrom    []netip.AddrPort // copies that arrived before lastResp existed
 	respTo     []netip.AddrPort // where lastResp went: each source is answered once
 	skewLogged time.Time        // when this peer's clock was last reported as off
+	// skewTS is the newest Init of the peer's whose time was more than
+	// maxInitSkew off ours, skewSeen how many such came in a row, each
+	// newer than the one before (two are needed to report the clocks).
+	skewTS   int64
+	skewSeen int
+	// wrongTS: the newest Init taken from the peer while one clock was
+	// ahead, dropped as the replay mark once the clocks were put right (the
+	// peer's Inits since are older). Inits up to it whose time is off ours
+	// are still refused as replays.
+	wrongTS int64
 
 	// What we may still send this peer through a relay (see relayEvery).
 	relayResp, relayAck, relayReAck, relayInit bucket

@@ -157,18 +157,22 @@ func TestClockSkewIsReported(t *testing.T) {
 	if err := r.SetIdentity(kr); err != nil {
 		t.Fatal(err)
 	}
-	// i's clock is five minutes behind r's.
-	i, si, _ := manager(t, func() time.Time { return rnow().Add(-5 * time.Minute) })
+	// i's clock is two hours behind r's: too far for a first Init
+	// (firstContactSkew), so it is refused and the skew said.
+	i, si, _ := manager(t, func() time.Time { return rnow().Add(-2 * time.Hour) })
 	from := netip.MustParseAddrPort("192.0.2.9:41821")
 	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), Endpoints: []netip.AddrPort{from}}})
-	const line = "PQ exchange refused"
-	for range 3 {
+	const line = "more than 2 minutes apart"
+	for range 3 { // each a second after the one before, as the peer's retries are
 		r.handle(sealedInit(t, i, sr), from, false, false)
+		mu.Lock()
+		offset += time.Second
+		mu.Unlock()
 	}
 	if n := out.count(line); n != 1 {
 		t.Fatalf("%d lines about the peer's clock after three refused Inits, want 1:\n%s", n, out.buf.String())
 	}
-	if !strings.Contains(out.buf.String(), "5m0s behind") || !strings.Contains(out.buf.String(), si.WG.String()) {
+	if !strings.Contains(out.buf.String(), "2h0m0s behind") || !strings.Contains(out.buf.String(), si.WG.String()) {
 		t.Fatalf("the line doesn't name the peer and the difference:\n%s", out.buf.String())
 	}
 	r.mu.Lock()
@@ -385,5 +389,44 @@ func TestRetransmissionAnswersAreBounded(t *testing.T) {
 	}
 	if _, n := kr.last(si.WG); n != 1 {
 		t.Fatal("a retransmitted InitConf installed again")
+	}
+}
+
+// R10-PQ-b: once a peer's clock that was ahead is put right, the Init it
+// sent while ahead no longer sets the replay floor, so its new Inits are
+// taken. The ones sent while it was ahead must stay replays.
+func TestAheadInitsStayReplaysAfterCorrection(t *testing.T) {
+	base := time.Now()
+	var mu sync.Mutex
+	elapsed, ahead := time.Duration(0), time.Duration(0)
+	rnow := func() time.Time { mu.Lock(); defer mu.Unlock(); return base.Add(elapsed) }
+	inow := func() time.Time { mu.Lock(); defer mu.Unlock(); return base.Add(elapsed + ahead) }
+	set := func(e, a time.Duration) { mu.Lock(); elapsed, ahead = e, a; mu.Unlock() }
+	r, sr, _ := manager(t, rnow)
+	i, si, _ := manager(t, inow)
+	from := netip.MustParseAddrPort("192.0.2.9:41821")
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), Endpoints: []netip.AddrPort{from}}})
+	take := func(msg []byte) bool {
+		_, ok := r.openInit(msg, from, false)
+		return ok
+	}
+	if !take(sealedInit(t, i, sr)) {
+		t.Fatal("first Init with agreeing clocks refused")
+	}
+	set(5*time.Second, 10*time.Minute)
+	wrong := sealedInit(t, i, sr)
+	if !take(wrong) {
+		t.Fatal("a newer Init from a peer already taken was refused for skew")
+	}
+	set(10*time.Second, 0)
+	if !take(sealedInit(t, i, sr)) {
+		t.Fatal("a rightly dated Init after the correction was refused")
+	}
+	set(15*time.Second, 0)
+	if take(wrong) {
+		t.Fatal("the Init sent while the clock was ahead was taken again after the correction")
+	}
+	if !take(sealedInit(t, i, sr)) {
+		t.Fatal("a fresh Init was refused after the replay")
 	}
 }

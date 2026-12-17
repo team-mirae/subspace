@@ -191,27 +191,66 @@ func wallShifted(t time.Time, d time.Duration) (shifted time.Time, ok bool) {
 	return shifted, shifted.Sub(t) == 0 && shifted.Round(0).Sub(t.Round(0)) == d
 }
 
-// Elapsed is the larger of the two clocks' answers (findings P1): a sleep,
-// which only the wall clock counts, makes a key older; a wall clock set
-// back can't make one younger than the monotonic clock says.
+// fakeSleeps has sleepTotal answer *total (ok: a boot clock can be read)
+// until the test ends, with the log started over a second before from.
+func fakeSleeps(t *testing.T, from time.Time, total *time.Duration, ok bool) {
+	t.Helper()
+	saved := sleepTotal
+	sleepTotal = func() (time.Duration, bool) { return *total, ok }
+	sleeps.Lock()
+	sleeps.ok, sleeps.at, sleeps.total, sleeps.read = ok, []time.Time{from.Add(-time.Second)}, []time.Duration{*total}, time.Time{}
+	sleeps.Unlock()
+	t.Cleanup(func() { sleepTotal = saved; resetSleeps() })
+}
+
+// Elapsed (findings P1, round 10 R10-02): a sleep, which only the wall
+// clock and the boot clock count, makes a key older; a wall clock set
+// forward with no sleep doesn't; set back, it can't make one younger than
+// the monotonic clock says.
 func TestElapsed(t *testing.T) {
 	now := time.Now()
 	if d := Elapsed(now.Add(90*time.Second), now); d != 90*time.Second {
 		t.Fatalf("90 s later: %v", d)
 	}
 	created := now.Add(-time.Minute) // a key made a minute ago
-	if woke, ok := wallShifted(now, 8*time.Hour); !ok {
+	woke, ok := wallShifted(now, 8*time.Hour)
+	if !ok {
 		t.Log("time.Time is not laid out as wallShifted assumes: the two clocks can't be set apart here")
 	} else {
 		if d := woke.Sub(created); d != time.Minute {
 			t.Fatalf("the monotonic clock counted the sleep: %v", d)
 		}
+		var slept time.Duration
+		fakeSleeps(t, created, &slept, true)
+		if d := Elapsed(woke, created); d != time.Minute {
+			t.Fatalf("a wall clock set 8 h forward made a minute-old key %v old", d)
+		}
+		slept = 8 * time.Hour
+		sleeps.Lock()
+		sleeps.read = time.Time{} // a real sleep moves the wall clock, which reads again
+		sleeps.Unlock()
 		if d := Elapsed(woke, created); d != 8*time.Hour+time.Minute {
 			t.Fatalf("a key made a minute before an 8 h sleep is %v old on waking, want 8h1m", d)
+		}
+		// The sleep is logged now: a key made after it is as old as the
+		// monotonic clock says, whatever the wall clock is set to next.
+		made := time.Now()
+		if later, _ := wallShifted(made, 15*time.Minute); Elapsed(later, made) != 0 {
+			t.Fatalf("a key made after the sleep, the wall clock then set 15 min forward: %v old", Elapsed(later, made))
+		}
+		// A sleep can't make a key older than the wall clock says.
+		short, _ := wallShifted(now, time.Hour)
+		if d := Elapsed(short, created); d != time.Hour+time.Minute {
+			t.Fatalf("an 8 h sleep with the wall clock an hour on: %v, want 1h1m", d)
 		}
 		back, _ := wallShifted(now, -8*time.Hour) // the wall clock was set back
 		if d := Elapsed(back, created); d != time.Minute {
 			t.Fatalf("a wall clock set back made a minute-old key %v old", d)
+		}
+		// No boot clock: the wall clock as it is.
+		fakeSleeps(t, created, &slept, false)
+		if d := Elapsed(woke, created); d != 8*time.Hour+time.Minute {
+			t.Fatalf("without a boot clock: %v, want 8h1m", d)
 		}
 	}
 	// A time read back from storage (no monotonic reading) is judged by the
@@ -258,5 +297,19 @@ func BenchmarkTransport(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// The boot clock is read where the system has one, and two readings a
+// moment apart agree: nothing slept in between.
+func TestSleepTotalReads(t *testing.T) {
+	a, ok := readSleepTotal()
+	if !ok {
+		t.Skip("no boot clock here")
+	}
+	time.Sleep(20 * time.Millisecond)
+	b, _ := readSleepTotal()
+	if d := b - a; d < -50*time.Millisecond || d > 50*time.Millisecond {
+		t.Fatalf("sleep total moved %v in 20 ms awake", d)
 	}
 }

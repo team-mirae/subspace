@@ -23,6 +23,14 @@ const (
 	TypeInitAuth  = 7
 	initAuthExtra = 1 + 8 + 16
 	maxInitSkew   = 2 * time.Minute
+	// firstContactSkew is how far apart the clocks may be at the first
+	// Init this node takes from a peer since it started (or since the peer
+	// was added). After that the peer's Inits need only be newer than the
+	// last one taken, whatever our clock says: two clocks drifting or set
+	// apart don't end the PSKs of a pair that already agree (R10-PQ-a). A
+	// replay gets no PSK either way; the window only bounds which recorded
+	// Inits a restarted node answers.
+	firstContactSkew = time.Hour
 )
 
 // Finding who sent an Init means trying one HMAC over the whole 3.5 kB
@@ -322,6 +330,7 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool) (opene
 			break
 		}
 	}
+	atKnown := found // from an address the peer is known at
 	if !found {
 		if !m.trials.allow(src, m.now()) {
 			return opened{}, false
@@ -345,23 +354,28 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool) (opene
 	if p == nil {
 		return opened{}, false // removed meanwhile
 	}
-	if d := now.Sub(time.Unix(0, t)); d > maxInitSkew || d < -maxInitSkew {
-		// The message is the peer's own, and its time isn't ours: with the
-		// two clocks more than two minutes apart no exchange can succeed,
-		// and until this line nothing said why (findings #126). Not for a
-		// message no newer than one we took: that is an old one sent again
-		// by whoever recorded it, and says nothing of the peer's clock. And
-		// not more than once an hour.
-		if t > p.lastTS && (p.skewLogged.IsZero() || m.since(now, p.skewLogged) >= skewLogEvery) {
+	d := now.Sub(time.Unix(0, t))
+	skewed := d > maxInitSkew || d < -maxInitSkew
+	if skewed && t > p.lastTS && atKnown && t > p.skewTS {
+		// The message is the peer's own, newer than any taken, and the
+		// clocks are more than two minutes apart, which until findings
+		// #126 nothing said. One message doesn't blame the clocks: anyone
+		// who recorded an Init can send it again later, and its age then
+		// reads as skew (R10-PQ-c). Two in a row from where the peer is
+		// known, each newer than the last, do; and not more than once an
+		// hour.
+		p.skewTS = t
+		p.skewSeen++
+		if p.skewSeen >= 2 && (p.skewLogged.IsZero() || m.since(now, p.skewLogged) >= skewLogEvery) {
 			p.skewLogged = now
 			off := d.Round(time.Second).String() + " behind this node's"
 			if d < 0 {
 				off = (-d).Round(time.Second).String() + " ahead of this node's"
 			}
-			m.log.Warn("PQ exchange refused: the peer's clock and this node's are more than 2 minutes apart (or an old message was sent again); no PSK with this peer until the clocks agree",
-				"peer", who.String(), "peer_clock", off)
+			m.log.Warn("the peer's clock and this node's are more than 2 minutes apart", "peer", who.String(), "peer_clock", off)
 		}
-		return opened{}, false
+	} else if !skewed && t > p.lastTS {
+		p.skewSeen = 0
 	}
 	// Another copy of the Init we took last, while the exchange it started
 	// can still complete. After that it is a replay like any other: it used
@@ -370,7 +384,26 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool) (opene
 	if t == p.lastTS && hmac.Equal(mac, p.lastMAC) && m.since(now, p.lastInit) < confirmTTL {
 		return opened{peer: who, dup: true}, true
 	}
-	if t <= p.lastTS || m.since(now, p.lastInit) < minInitInterval {
+	// Which Inits are taken: once the peer has one taken in this run, any
+	// newer one, so a skew that comes up while the pair agree doesn't stop
+	// their renewals. The first needs the clocks within firstContactSkew.
+	// The last one taken stops counting once it is more than maxInitSkew
+	// ahead of our clock: the peer's clock was ahead and has been put right
+	// (or ours back), and its Inits, rightly dated now, would otherwise be
+	// replays until our clock caught up (R10-PQ-b). Then an Init dated
+	// within maxInitSkew of now is taken as well.
+	floor := p.lastTS
+	switch {
+	case floor == 0:
+		if d > firstContactSkew || d < -firstContactSkew {
+			return opened{}, false
+		}
+	case floor > now.Add(maxInitSkew).UnixNano() && t <= floor && !skewed:
+		// The high-water mark of a clock that was wrong. Kept as wrongTS:
+		// the Inits sent while it was are still replays.
+		p.wrongTS, floor = max(p.wrongTS, floor), 0
+	}
+	if t <= floor || (skewed && t <= p.wrongTS) || m.since(now, p.lastInit) < minInitInterval {
 		return opened{}, false // replay, or more than one per second
 	}
 	was := initState{ts: p.lastTS, at: p.lastInit, mac: p.lastMAC, resp: p.lastResp, dupFrom: p.dupFrom, respTo: p.respTo}

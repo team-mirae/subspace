@@ -506,6 +506,7 @@ func TestSessionAgeCountsSleep(t *testing.T) {
 	// further apart than the 20 ms a responder insists on.)
 	time.Sleep(50 * time.Millisecond)
 	slept.Store(int64(time.Hour))
+	wireguard.SimulateSleep(time.Hour)
 	b.dev.DropSessions(a.key.Public())
 	if n := a.dev.DropStaleSessions(); n != 1 {
 		t.Fatalf("after an hour asleep DropStaleSessions ended %d sessions, want 1", n)
@@ -521,6 +522,7 @@ func TestSessionAgeCountsSleep(t *testing.T) {
 	old = a.session(b)
 	time.Sleep(50 * time.Millisecond)
 	slept.Store(int64(3 * time.Hour))
+	wireguard.SimulateSleep(2 * time.Hour)
 	b.dev.DropSessions(a.key.Public())
 	deliver("after a second sleep")
 	if a.session(b) == old {

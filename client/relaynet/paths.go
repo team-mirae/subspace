@@ -195,6 +195,7 @@ type pathPeer struct {
 	punchedRank, rank int
 	relay             string               // relay last used
 	lastAsk           time.Time            // when a packet last went to it (RelayFor)
+	movedAt           time.Time            // when a move to another relay last started the rounds over
 	wgAsk             time.Time            // ... a WireGuard packet
 	avoid             map[string]relayMark // relays passed over for this peer
 	why               string               // why direct failed
@@ -1001,6 +1002,14 @@ func (p *Paths) relayFor(peer Key, wg bool) (name string, also netip.AddrPort, o
 		}
 		if name != pp.relay {
 			pp.roundAt, pp.roundEnd, pp.fails = time.Time{}, time.Time{}, 0 // rounds are one relay's
+			if pp.relay != "" && pp.mode == ModeRelay && (pp.movedAt.IsZero() || now.Sub(pp.movedAt) > roundsGap()) {
+				// A move to another relay is a change on the path (a
+				// relay or the peer went away): punching starts over.
+				// Not more than once a longest wait, so relays that
+				// trade places don't keep the rounds at the first.
+				pp.roundsAgain(now)
+				pp.movedAt = now
+			}
 		}
 		pp.relay, pp.lastAsk = name, now
 		if wg {
@@ -1180,10 +1189,16 @@ func (p *Paths) probed(peer Key, now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if pp := p.peers[peer]; pp != nil && pp.mode == ModeRelay {
-		pp.probeStep = 0
-		if pp.probeAt.After(now.Add(probeSteps[0])) {
-			pp.probeAt = now
-		}
+		pp.roundsAgain(now)
+	}
+}
+
+// roundsAgain starts a relayed peer's rounds over: the waits between them go
+// back to the first, and one due further off than that comes now.
+func (pp *pathPeer) roundsAgain(now time.Time) {
+	pp.probeStep = 0
+	if pp.probeAt.After(now.Add(probeSteps[0])) {
+		pp.probeAt = now
 	}
 }
 
@@ -1233,7 +1248,10 @@ func (p *Paths) rounds(now time.Time) map[Key]Round {
 	out := map[Key]Round{}
 	for k, pp := range p.peers {
 		if pp.mode != ModeRelay {
-			pp.probeAt, pp.probeStep, pp.callOwed = time.Time{}, 0, false // its rounds start over when it is relayed again
+			// Its rounds, and the copies' waits, start over when it is
+			// relayed again.
+			pp.probeAt, pp.probeStep, pp.callOwed = time.Time{}, 0, false
+			pp.copyAt, pp.copyStep = time.Time{}, 0
 			continue
 		}
 		info := p.info[k]
@@ -1256,15 +1274,18 @@ func (p *Paths) rounds(now time.Time) map[Key]Round {
 		if now.Before(pp.probeAt) && !(busy && now.Sub(pp.probeLast) >= probeBusy-time.Second) {
 			if pp.callOwed && heard {
 				pp.callOwed = false
+				pp.probeStep++ // the owed round has gone out now
 				out[k] = Round{Call: true}
 			}
 			continue
 		}
 		pp.probeAt = now.Add(probeSteps[min(pp.probeStep, len(probeSteps)-1)] - time.Second)
 		pp.probeLast = now
-		pp.probeStep++
 		pp.callOwed = calls && !heard
+		// The waits grow only with rounds that went out: one with nothing
+		// to probe and its call owed hasn't, yet.
 		if len(probe) > 0 || heard {
+			pp.probeStep++
 			out[k] = Round{Probe: slices.Clone(probe), Call: heard}
 		}
 	}
@@ -1347,9 +1368,21 @@ func (p *Paths) called(peer Key, now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if pp := p.peers[peer]; pp != nil {
+		// A call after a longer silence than any wait between rounds is
+		// the peer starting its search over (it restarted, moved or came
+		// back to the relay): this node's rounds start over with it. Calls
+		// within the waits are the peer's rounds going on, and must not
+		// restart them, or two nodes would keep each other at the first
+		// wait for as long as there is no direct path.
+		if pp.mode == ModeRelay && (pp.calledAt.IsZero() || now.Sub(pp.calledAt) > roundsGap()) {
+			pp.roundsAgain(now)
+		}
 		pp.calledAt = now
 	}
 }
+
+// roundsGap is longer than any wait between one node's rounds.
+func roundsGap() time.Duration { return probeSteps[len(probeSteps)-1] + time.Minute }
 
 // PathInfo describes how a peer is reached, for status.
 type PathInfo struct {

@@ -233,6 +233,57 @@ func TestSSHPrincipals(t *testing.T) {
 	}
 }
 
+// ssh_as counts only from rules whose ports reach tcp/22: another rule
+// opening the port doesn't turn the logins of a rule for, say, a metrics
+// port into SSH principals.
+func TestSSHAsNeedsPort22InItsRule(t *testing.T) {
+	s, n := world()
+	s.Policy.Rules = append(s.Policy.Rules,
+		Rule{From: "user:bob", To: "tranche:cloud", Ports: []model.PortRange{tcp(22)}, SSHAs: []string{"deploy"}},
+		Rule{From: "user:bob", To: "node:vps", Ports: []model.PortRange{tcp(8443)}, SSHAs: []string{"root"}, SSHForwarding: true, RequireTouch: true},
+	)
+	// A stored policy like this still loads; setting it is refused.
+	if err := s.Policy.Validate(); err != nil {
+		t.Fatalf("stored policy refused: %v", err)
+	}
+	if err := s.Policy.CheckNew(); err == nil || !strings.Contains(err.Error(), "rule 3") {
+		t.Fatalf("new policy with ssh_as on a rule without tcp/22: %v", err)
+	}
+	g, err := s.SSHAccess(n["bobvps"], n["vps"])
+	if err != nil || strings.Join(g.Principals, ",") != "deploy" || len(g.Forwarding) != 0 || g.Allows("root") {
+		t.Fatalf("%+v %v", g, err)
+	}
+	// The touch such a rule asks for still holds.
+	if !g.Touch {
+		t.Fatal("require_touch of a stored rule without tcp/22 dropped")
+	}
+
+	// tcp/22 from a rule without logins, logins from a rule without tcp/22:
+	// no principal.
+	s.Policy.Rules = s.Policy.Rules[:len(s.Policy.Rules)-2]
+	s.Policy.Rules = append(s.Policy.Rules,
+		Rule{From: "*", To: "tranche:cloud", Ports: []model.PortRange{tcp(22)}},
+		Rule{From: "user:bob", To: "node:vps", Ports: []model.PortRange{tcp(8443)}, SSHAs: []string{"root"}},
+	)
+	if g, err := s.SSHAccess(n["bobvps"], n["vps"]); err == nil || g.Allows("root") {
+		t.Fatalf("login from a rule without tcp/22: %+v %v", g, err)
+	}
+
+	// Ranges and "*" that include 22 count; udp/22 doesn't.
+	for _, pr := range [][]model.PortRange{{{Proto: "tcp", From: 1, To: 1024}}, AllPorts, {tcp(22), tcp(8443)}} {
+		p := Policy{Rules: []Rule{{From: "user:bob", To: "node:vps", Ports: pr, SSHAs: []string{"root"}}}}
+		if err := p.CheckNew(); err != nil {
+			t.Errorf("%v: %v", pr, err)
+		}
+	}
+	for _, pr := range [][]model.PortRange{{{Proto: "udp", From: 22, To: 22}}, {{Proto: "tcp", From: 23, To: 65535}}} {
+		p := Policy{Rules: []Rule{{From: "user:bob", To: "node:vps", Ports: pr, SSHForwarding: true, SSHAs: []string{"root"}}}}
+		if p.CheckNew() == nil {
+			t.Errorf("%v accepted with ssh_as", pr)
+		}
+	}
+}
+
 // A route is an HTTP path for midway, never SSH: even with a route on
 // tcp/22 and a rule granting the gate node's owner ssh_as everywhere, a
 // gate node gets no principals on the target (round-6 #184).

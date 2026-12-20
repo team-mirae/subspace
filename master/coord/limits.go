@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/ratelimit"
 )
 
@@ -149,6 +150,19 @@ func (s *sentMaps) put(nodeID string, sm sentMap) {
 	s.m[nodeID] = sm
 }
 
+// prune forgets the maps sent to nodes that are no longer in nodes
+// (deleted, or enrolled again under a new id): nothing would ever look
+// them up again.
+func (s *sentMaps) prune(nodes map[string]model.Node) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id := range s.m {
+		if _, ok := nodes[id]; !ok {
+			delete(s.m, id)
+		}
+	}
+}
+
 // mapDigest hashes what a map tells its node: everything but the version
 // and the issue and lease times, with the relay tickets as they will say
 // (plan) in place of the signed ones (the peer set again, under those
@@ -156,9 +170,10 @@ func (s *sentMaps) put(nodeID string, sm sentMap) {
 func mapDigest(m *api.NetMap, plan *ticketPlan) [sha256.Size]byte {
 	c := *m
 	c.Version, c.Issued, c.LeaseExpires, c.Tickets, c.RelayTickets = 0, time.Time{}, time.Time{}, nil, nil
-	b, _ := json.Marshal(&c)
+	// Encoded straight into the hash: no copy of the whole map. (The
+	// digest is only ever compared with others made here.)
 	h := sha256.New()
-	h.Write(b)
+	json.NewEncoder(h).Encode(&c)
 	if plan != nil {
 		list := func(dsts [][]byte) {
 			binary.Write(h, binary.BigEndian, uint32(len(dsts)))

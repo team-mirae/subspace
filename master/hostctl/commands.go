@@ -564,7 +564,7 @@ var commands = map[string]command{
 		e.printf("%s\n", b)
 		return nil
 	}},
-	"policy set": {usage: "<file.json>   (names, e.g. {\"rules\":[{\"from\":\"*\",\"to\":\"self\",\"ports\":[\"*\"]}]})", run: func(e *env, _ *flag.FlagSet, a []string) error {
+	"policy set": {usage: "<file.json>   (a file holding one JSON policy, entities by name, e.g. {\"rules\":[{\"from\":\"*\",\"to\":\"self\",\"ports\":[\"*\"]}]})", run: func(e *env, _ *flag.FlagSet, a []string) error {
 		if err := need(a, 1, "policy set <file.json>"); err != nil {
 			return err
 		}

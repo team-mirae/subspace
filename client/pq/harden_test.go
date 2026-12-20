@@ -430,3 +430,39 @@ func TestAheadInitsStayReplaysAfterCorrection(t *testing.T) {
 		t.Fatal("a fresh Init was refused after the replay")
 	}
 }
+
+// The initiator has one exchange in flight. A responder that answered two
+// of its Inits kept the older one awaiting after the newer one completed,
+// so an InitConf of the older one held back by someone on the path and
+// sent later installed the older PSK over the one both ends agreed on.
+// A valid InitConf ends the peer's other exchanges.
+func TestHeldBackInitConfOfAnOlderExchange(t *testing.T) {
+	var mu sync.Mutex
+	clk := time.Now()
+	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clk }
+	step := func(d time.Duration) { mu.Lock(); clk = clk.Add(d); mu.Unlock() }
+	r, sr, kr := manager(t, now)
+	i, si, _ := manager(t, now)
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public()}})
+	from := netip.MustParseAddrPort("192.0.2.10:4000")
+
+	_, confX := exchangeTo(t, i, si, r, sr, from) // its InitConf is held back
+	step(1100 * time.Millisecond)
+	_, confY := exchangeTo(t, i, si, r, sr, from)
+	r.handle(confY, from, false, false)
+	pskY, n := kr.last(si.WG)
+	if n != 1 {
+		t.Fatal("the newer exchange did not install")
+	}
+	r.mu.Lock()
+	left := len(r.peers[si.WG].awaiting)
+	r.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d exchanges still await an InitConf after the peer confirmed a newer one", left)
+	}
+	step(2 * time.Second)
+	r.handle(confX, from, false, false)
+	if psk, n := kr.last(si.WG); psk != pskY || n != 1 {
+		t.Fatalf("a held-back InitConf of an older exchange installed its PSK (installs: %d)", n)
+	}
+}

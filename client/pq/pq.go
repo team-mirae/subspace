@@ -1436,7 +1436,16 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 		}
 		return
 	}
-	delete(st.awaiting, sid)
+	// The initiator has one exchange in flight, and this InitConf shows
+	// which: the others it began are given up, so they go with this one.
+	// Left awaiting, a held-back InitConf of an older one would install
+	// its PSK over the one both ends agreed on here.
+	for s, x := range st.awaiting {
+		if s != sid {
+			x.c.Wipe()
+		}
+		delete(st.awaiting, s)
+	}
 	if m.ownWins(st) {
 		// An Init we answered before starting our own exchange: ours
 		// wins, so this one must not install here either (the peer gets

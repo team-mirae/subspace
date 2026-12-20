@@ -362,7 +362,10 @@ type kernel struct {
 	noExtras bool
 	// recheck: the rules changed, or a peer source appeared, and the
 	// connections the rules don't allow have not been cut yet (SetInbound).
+	// gapCut: the same cut, owed because the table was gone for a while
+	// (checkTable), which the table check itself tries until it is done.
 	recheck bool
+	gapCut  bool
 	// The table as this process last installed it, and the ruleset
 	// generation that commit produced (applyLocked). tableErr is why the
 	// table for the current rules and address is not in place.
@@ -468,7 +471,8 @@ func (k *kernel) watchTable(every time.Duration) {
 // changed since this process last committed it, or the last attempt
 // failed. Most changes are other programs' commits to their own tables,
 // and installing an unchanged table again is harmless; a table that is
-// gone is logged, and counted for status.
+// gone is logged, and counted for status, and the connections opened while
+// it was gone are judged by the rules again.
 func (k *kernel) checkTable() {
 	k.fmu.Lock()
 	defer k.fmu.Unlock()
@@ -483,11 +487,14 @@ func (k *kernel) checkTable() {
 		if k.leaseDue() {
 			k.renewLeaseLocked(gen)
 		}
+		if k.gapCut {
+			k.cutAfterGapLocked()
+		}
 		return
 	}
-	missing := false
+	missing, known := false, false
 	if names, err := k.nl.Tables(); err == nil {
-		missing = !slices.Contains(names, TableName)
+		missing, known = !slices.Contains(names, TableName), true
 	}
 	failed := k.tableErr != nil
 	if err := k.applyLocked(); err != nil {
@@ -502,6 +509,28 @@ func (k *kernel) checkTable() {
 			k.log.Warn("another program removed the nftables policy table (a flushed ruleset?); it is installed again", "times", k.restored)
 		}
 	}
+	// While the table was gone every peer could open a connection to any
+	// port, and the restored table passes established connections: cut
+	// what the rules don't allow, as a change of rules does.
+	if missing || failed || !known || k.gapCut {
+		k.cutAfterGapLocked()
+	}
+}
+
+// cutAfterGapLocked does the cut SetInbound does on a change of rules
+// (recheckLocked) for checkTable, which has no caller to return an error
+// to: a cut that fails stays owed, and the next look tries again. k.fmu is
+// held.
+func (k *kernel) cutAfterGapLocked() {
+	k.recheck = true
+	if err := k.recheckLocked(); err != nil {
+		if !k.gapCut && k.log != nil {
+			k.log.Warn("cutting the connections opened while the policy table was gone failed; trying again", "err", err)
+		}
+		k.gapCut = true
+		return
+	}
+	k.gapCut = false
 }
 
 func (k *kernel) Kind() string      { return "kernel" }
@@ -770,7 +799,14 @@ func (k *kernel) SetInbound(rules []api.InboundRule) error {
 	if err := k.applyLocked(); err != nil {
 		return err
 	}
+	return k.recheckLocked()
+}
+
+// recheckLocked does the cut SetInbound owes (k.recheck): the connections
+// peers opened to this node that k.rules don't allow. k.fmu is held.
+func (k *kernel) recheckLocked() error {
 	if k.recheck && k.local.IsValid() {
+		rules := k.rules
 		if err := k.flushLocked(func(f netlink.Flow) bool {
 			return f.Dst.Addr() == k.local && !filter.Allows(rules, f.Proto, f.Src.Addr(), f.Dst.Port())
 		}); err != nil {

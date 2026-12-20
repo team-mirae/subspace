@@ -78,6 +78,63 @@ func TestFlushedRulesetIsRestored(t *testing.T) {
 	}
 }
 
+// Any peer could open a connection to any port while the table was gone,
+// and the restored table passes established connections: putting it back
+// cuts what the rules don't allow, as a change of rules does. A commit to
+// another table, which leaves this one in place, cuts nothing; a cut that
+// fails is tried again on the next look.
+func TestRestoredTableCutsConnectionsOpenedWithout(t *testing.T) {
+	k, nl := testKernel(t)
+	if err := k.SetAddress(netip.MustParseAddr("10.97.0.1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.SetPeers([]Peer{peer(2, "192.0.2.2:41820")}); err != nil {
+		t.Fatal(err)
+	}
+	rules := []api.InboundRule{{Sources: []netip.Prefix{netip.MustParsePrefix("10.96.0.2/32")},
+		Ports: []model.PortRange{{Proto: "tcp", From: 443, To: 443}}}}
+	if err := k.SetInbound(rules); err != nil {
+		t.Fatal(err)
+	}
+	cuts := func() int { return nl.called("MarkConntrack") + nl.called("DeleteConntrack") }
+
+	n := cuts()
+	nl.gen++ // another program's commit to its own table
+	k.checkTable()
+	if cuts() != n {
+		t.Fatal("a commit to another table cut connections")
+	}
+
+	delete(nl.tables, TableName)
+	nl.gen++
+	k.checkTable()
+	if _, ok := nl.tables[TableName]; !ok {
+		t.Fatal("table not restored")
+	}
+	if cuts() == n {
+		t.Fatal("the table was restored without judging the connections opened while it was gone")
+	}
+
+	// The cut fails: owed, and done on the next look even with nothing changed.
+	nl.fail["MarkConntrack"] = errFakeClosed
+	nl.fail["DeleteConntrack"] = errFakeClosed
+	delete(nl.tables, TableName)
+	nl.gen++
+	k.checkTable()
+	delete(nl.fail, "MarkConntrack")
+	delete(nl.fail, "DeleteConntrack")
+	n = nl.called("MarkConntrack")
+	k.checkTable()
+	if nl.called("MarkConntrack") != n+1 {
+		t.Fatal("a failed cut was not tried again")
+	}
+	n = nl.called("MarkConntrack")
+	k.checkTable()
+	if nl.called("MarkConntrack") != n {
+		t.Fatal("a cut that was done is done again")
+	}
+}
+
 // The watch runs on its own and ends with Close.
 func TestTableWatchEndsWithClose(t *testing.T) {
 	tableCheckEvery = 5 * time.Millisecond

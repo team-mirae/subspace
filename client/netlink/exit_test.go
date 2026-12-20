@@ -42,6 +42,7 @@ func TestExitTableBatch(t *testing.T) {
 		"add rule: iifname subspace0 meta nfproto ipv6 counter drop",
 		"add rule: iifname subspace0 ip daddr @blocked counter drop",
 		"add rule: iifname subspace0 ct status dnat counter drop",
+		"add rule: iifname subspace0 ct state invalid counter drop",
 		"add rule: iifname subspace0 ip saddr @clients accept",
 		"add rule: iifname subspace0 counter drop",
 		"add rule: oifname subspace0 ct state established,related accept",
@@ -124,6 +125,12 @@ func TestExitTableBatch(t *testing.T) {
 	dnat := byOp("add rule: iifname subspace0 ct status dnat counter drop", 0)
 	if !bytes.Contains(dnat.data, enc(func(x *exprList) { x.ctStatus(ctStatusDstNAT) })) || !bytes.Contains(dnat.data, dropV) {
 		t.Errorf("rewritten destinations: %x", dnat.data)
+	}
+	// Invalid packets have no conntrack entry, so no NAT: dropped before
+	// the clients' accept, or they would leave with mesh source addresses.
+	invalid := byOp("add rule: iifname subspace0 ct state invalid counter drop", 0)
+	if !bytes.Contains(invalid.data, iif) || !bytes.Contains(invalid.data, enc(func(x *exprList) { x.ctState(ctStateInvalid) })) || !bytes.Contains(invalid.data, dropV) {
+		t.Errorf("invalid packets from the tunnel: %x", invalid.data)
 	}
 	if rest := byOp("add rule: iifname subspace0 counter drop", 0); !bytes.Contains(rest.data, dropV) || bytes.Contains(rest.data, []byte("lookup\x00")) {
 		t.Errorf("the rest from the tunnel: %x", rest.data)

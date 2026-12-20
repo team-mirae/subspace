@@ -280,7 +280,9 @@ func (s *Server) Update(m *api.NetMap) {
 	recs := map[string][]netip.Addr{}
 	for _, r := range m.DNS {
 		n := strings.ToLower(r.Name)
-		recs[n] = append(recs[n], r.Addr)
+		// An IPv4-mapped address is an IPv4 one: it answers A queries,
+		// not AAAA ones.
+		recs[n] = append(recs[n], r.Addr.Unmap())
 	}
 	domain := strings.ToLower(strings.TrimSuffix(m.MeshDomain, "."))
 	tranches := map[string]bool{}

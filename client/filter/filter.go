@@ -412,7 +412,7 @@ func (f *Filter) Restore(b []byte, maxAge time.Duration) int {
 		}
 		// (The peers are not known yet: what this node opened to an address
 		// that is not one of theirs is held with the flows beyond them.)
-		fl = f.add(k, s.Inbound, !s.Inbound && !f.hosts[s.Remote.Addr()])
+		fl = f.add(k, s.Inbound, !s.Inbound && !f.hosts[s.Remote.Addr()], now)
 		fl.exp, fl.closing, fl.revoked = exp, s.Closing, s.Inbound
 		fl.in, fl.out = s.Est, s.Est
 		f.place(fl)
@@ -556,6 +556,8 @@ func (f *Filter) Inbound(pkt []byte) bool {
 	p := parse(pkt)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// The clock is read once per packet, and never kept for the next one.
+	now := f.now()
 	if p.ok && !p.options && f.exitOpen && !slices.Contains(f.local, p.dst.Addr()) && len(f.exit.Clients) > 0 &&
 		slices.Contains(f.exit.Clients, p.src.Addr()) && ExitDestination(p.dst.Addr(), f.exit.Mesh, f.exit.Host) {
 		// Through this exit node: the OS forwards and NATs it, and its own
@@ -573,7 +575,7 @@ func (f *Filter) Inbound(pkt []byte) bool {
 		// An ICMP error passes only if it quotes a packet this node sent
 		// to that same peer on a live flow. It changes no flow.
 		if p.errOK && p.errDst.Addr() == p.src.Addr() && slices.Contains(f.local, p.errSrc.Addr()) {
-			if fl := f.lookup(flowKey{p.errProto, p.errDst, p.errSrc}); fl != nil && !fl.revoked {
+			if fl := f.lookup(flowKey{p.errProto, p.errDst, p.errSrc}, now); fl != nil && !fl.revoked {
 				return true
 			}
 		}
@@ -581,7 +583,7 @@ func (f *Filter) Inbound(pkt []byte) bool {
 		return false
 	}
 	k := flowKey{p.proto, p.src, p.dst}
-	fl := f.lookup(k)
+	fl := f.lookup(k, now)
 	opening := p.proto == protoTCP && p.syn && !p.ack
 	switch {
 	case p.isEchoReply && (fl == nil || fl.inbound || fl.revoked):
@@ -611,7 +613,7 @@ func (f *Filter) Inbound(pkt []byte) bool {
 		fl.closing, fl.revoked = false, false
 		fl.in, fl.out = true, false
 		fl.opening = true
-		f.touch(fl, false)
+		f.touch(fl, false, now)
 		return true
 	case fl != nil:
 		if p.proto == protoTCP && p.rst {
@@ -635,14 +637,14 @@ func (f *Filter) Inbound(pkt []byte) bool {
 		}
 		if p.proto == protoTCP && p.fin && !fl.closing {
 			fl.closing = true
-			fl.exp = f.now().Add(closingTimeout)
+			fl.exp = now.Add(closingTimeout)
 		}
 		return true
 	case f.newAllowed(p):
-		fl = f.add(k, true, false)
+		fl = f.add(k, true, false, now)
 		fl.in = true
 		fl.opening = p.proto == protoTCP
-		f.touch(fl, false)
+		f.touch(fl, false, now)
 		return true
 	}
 	f.dropped++
@@ -681,10 +683,10 @@ func Allows(rules []api.InboundRule, proto uint8, src netip.Addr, dstPort uint16
 
 // ---- flow table ----
 
-// lookup returns the live flow for k, removing it if it has expired.
-func (f *Filter) lookup(k flowKey) *flow {
+// lookup returns the live flow for k, removing it if it has expired by now.
+func (f *Filter) lookup(k flowKey, now time.Time) *flow {
 	fl := f.flows[k]
-	if fl != nil && !f.now().Before(fl.exp) {
+	if fl != nil && !now.Before(fl.exp) {
 		f.remove(fl)
 		return nil
 	}
@@ -697,7 +699,7 @@ func (f *Filter) lookup(k flowKey) *flow {
 // first the holder's own, else expired entries, else one of whoever holds
 // the most. Among the flows this node opened an unanswered one goes
 // before an answered one, and the least recently used first.
-func (f *Filter) add(k flowKey, inbound, far bool) *flow {
+func (f *Filter) add(k flowKey, inbound, far bool, now time.Time) *flow {
 	peer := k.remote.Addr()
 	h := &f.far
 	if !far {
@@ -731,9 +733,9 @@ func (f *Filter) add(k flowKey, inbound, far bool) *flow {
 		f.remove(oldest(h))
 	}
 	if total() >= maxFlows {
-		if now := f.now(); now.Sub(f.lastGC) > time.Second {
+		if now.Sub(f.lastGC) > time.Second {
 			f.lastGC = now
-			f.gc()
+			f.gc(now)
 		}
 	}
 	if total() >= maxFlows {
@@ -788,11 +790,11 @@ func (f *Filter) place(fl *flow) {
 // the short closing time: a connection one side has finished sending on
 // lives while this node still sends or acknowledges, and ends soon after
 // its last packet.
-func (f *Filter) touch(fl *flow, fin bool) {
+func (f *Filter) touch(fl *flow, fin bool, now time.Time) {
 	if fin {
 		fl.closing = true
 	}
-	fl.exp = f.now().Add(lifetime(fl))
+	fl.exp = now.Add(lifetime(fl))
 	fl.list.MoveToBack(fl.elem)
 }
 
@@ -816,8 +818,7 @@ func (f *Filter) remove(fl *flow) {
 	}
 }
 
-func (f *Filter) gc() {
-	now := f.now()
+func (f *Filter) gc(now time.Time) {
 	for _, fl := range f.flows {
 		if !now.Before(fl.exp) {
 			f.remove(fl)

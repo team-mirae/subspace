@@ -558,3 +558,38 @@ func TestHalfOpenInboundExpiresSoon(t *testing.T) {
 		t.Fatal("an established connection expired early")
 	}
 }
+
+// The filter reads the clock once per packet it tracks, and a packet never
+// sees the time read for the one before it.
+func TestClockReadOncePerPacket(t *testing.T) {
+	f := newFilter()
+	f.SetLocal(self)
+	f.SetRules(rules)
+	reads, t0 := 0, time.Now()
+	f.now = func() time.Time { reads++; return t0.Add(time.Duration(reads) * time.Second) }
+	packets := []struct {
+		in  bool
+		pkt []byte
+	}{
+		{false, tcp(self, edge, 50000, 443, syn)},
+		{true, tcp(edge, self, 443, 50000, synack)},
+		{false, tcp(self, edge, 50000, 443, ack)},
+		{true, tcp(edge, self, 443, 50000, ack)},
+		{true, udp(core, self, 40000, 53)},
+		{false, udp(self, core, 53, 40000)},
+		{true, tcp(edge, self, 443, 50000, 0x11)}, // FIN+ACK
+	}
+	for i, p := range packets {
+		before := reads
+		if p.in {
+			if !f.Inbound(p.pkt) {
+				t.Fatalf("packet %d dropped", i)
+			}
+		} else {
+			f.Outbound(p.pkt)
+		}
+		if reads-before != 1 {
+			t.Fatalf("packet %d read the clock %d times", i, reads-before)
+		}
+	}
+}

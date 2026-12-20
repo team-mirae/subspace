@@ -11,6 +11,20 @@ import (
 	"testing"
 )
 
+// An IPv4-mapped IPv6 address is answered as the IPv4 address it is: an A
+// record of 4 bytes, never an A record carrying 16, which resolvers refuse.
+func TestReplyUnmapsIPv4MappedAddresses(t *testing.T) {
+	q, err := ParseQuery(BuildQuery(1, "vps.cloud.mesh.test", TypeA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := q.Reply(RcodeSuccess, 30, []netip.Addr{netip.MustParseAddr("::ffff:192.0.2.7"), netip.MustParseAddr("2001:db8::7")})
+	_, addrs, err := ParseAnswers(resp)
+	if err != nil || len(addrs) != 2 || addrs[0].String() != "192.0.2.7" || addrs[1].String() != "2001:db8::7" {
+		t.Fatalf("%v %v", addrs, err)
+	}
+}
+
 func TestQueryAndReply(t *testing.T) {
 	q, err := ParseQuery(BuildQuery(0x1234, "Vps.Cloud.Mesh.Test.", TypeA))
 	if err != nil || q.ID != 0x1234 || q.Name != "vps.cloud.mesh.test" || q.Type != TypeA || q.Class != ClassIN {

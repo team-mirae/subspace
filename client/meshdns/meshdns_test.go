@@ -284,6 +284,25 @@ func TestLocalOnly(t *testing.T) {
 	}
 }
 
+// A record the map gives as an IPv4-mapped IPv6 address is an IPv4 one: it
+// answers A queries, and AAAA queries get nothing from it.
+func TestMappedRecordsAreIPv4(t *testing.T) {
+	s, err := Listen(netip.MustParseAddrPort("127.0.0.1:0"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.Update(&api.NetMap{MeshDomain: "subspace.example.com", DNS: []api.DNSRecord{
+		{Name: "vps.cloud.subspace.example.com", Addr: netip.MustParseAddr("::ffff:10.97.0.2")},
+	}})
+	if rc, a := query(t, s.Addr(), "vps.cloud.subspace.example.com", dns.TypeA); rc != 0 || len(a) != 1 || a[0].String() != "10.97.0.2" {
+		t.Fatalf("A: %d %v", rc, a)
+	}
+	if rc, a := query(t, s.Addr(), "vps.cloud.subspace.example.com", dns.TypeAAAA); rc != 0 || len(a) != 0 {
+		t.Fatalf("AAAA: %d %v", rc, a)
+	}
+}
+
 // Names the public resolvers don't know, and local names, still resolve
 // through the system's own resolvers.
 func TestLocalNames(t *testing.T) {

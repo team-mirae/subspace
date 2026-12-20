@@ -5,7 +5,11 @@
 package web
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"html/template"
@@ -37,6 +41,10 @@ var assets embed.FS
 // browser insist on Secure, Path=/ and no Domain attribute.
 const SessionCookie = "__Host-hs_session"
 
+// routeSignInCookie marks a browser that a route sent to sign in: see
+// midwayAuthorize.
+const routeSignInCookie = "__Host-hs_route_signin"
+
 // An API request body is at most maxBody bytes and has bodyWithin to
 // arrive (a variable only so tests can shorten it).
 const maxBody = 64 << 10
@@ -61,6 +69,7 @@ type Server struct {
 	// ones that don't (a ceremony start, a code lookup).
 	changes, asks *ratelimit.Limiter
 	health        healthLog
+	routeKey      []byte // HMAC key of routeSignInCookie
 }
 
 // Without a session, per client address: beginStart ceremony starts at
@@ -165,7 +174,9 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 	}
 	s := &Server{Auth: a, Origin: origin, Log: log, tmpl: t, mux: http.NewServeMux(),
 		begins:  ratelimit.NewTiered(beginEvery, beginBurst, beginStart, 50000),
-		changes: ratelimit.New(changeEvery, changeBurst, 100000), asks: ratelimit.New(askEvery, askBurst, 100000)}
+		changes: ratelimit.New(changeEvery, changeBurst, 100000), asks: ratelimit.New(askEvery, askBurst, 100000),
+		routeKey: make([]byte, 32)}
+	rand.Read(s.routeKey)
 	for _, o := range opts {
 		o(s)
 	}
@@ -1062,18 +1073,33 @@ func sshApprovalError(err error) error {
 // midwayAuthorize is where midway sends browsers for user-access routes
 // (spec §3e): after sign-in, it returns a signed assertion to the route by
 // a form POST (never in a URL). The form submits itself only when the
-// browser came from that route's own origin or from this site
-// (midwayFromRoute); a navigation from anywhere else (another route, another
-// site) gets the form with a button, so nobody signs a user in to a route
-// they never asked for without a click on this page (round-8 #39, as the
-// gate does for its own sign-in).
+// browser came from that route's own origin (midwayFromRoute); a navigation
+// from anywhere else (another route, another site) gets the form with a
+// button, so nobody signs a user in to a route they never asked for without
+// a click on this page (round-8 #39, as the gate does for its own sign-in).
+//
+// A browser without a session goes to the sign-in page first, which sends
+// it back here from this site: that says nothing of where it came from
+// before, and any page can start the same trip with a link (to here or to
+// the sign-in page with this page as next). So only the request that sends
+// it to sign in is judged, and when it came from the route a short-lived
+// cookie bound to the route and its state says so to the return trip.
 func (s *Server) midwayAuthorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	host, state, ret := q.Get("host"), q.Get("state"), q.Get("return")
 	sess, u, ok := s.session(r)
 	if !ok {
+		if midwayFromRoute(r, host) {
+			http.SetCookie(w, &http.Cookie{Name: routeSignInCookie, Value: s.routeSignInMark(host, state), Path: "/",
+				MaxAge: 600, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		}
 		http.Redirect(w, r, "/?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
 		return
+	}
+	auto := midwayFromRoute(r, host)
+	if c, err := r.Cookie(routeSignInCookie); err == nil { // used once
+		auto = auto || hmac.Equal([]byte(c.Value), []byte(s.routeSignInMark(host, state)))
+		http.SetCookie(w, &http.Cookie{Name: routeSignInCookie, Value: "", Path: "/", MaxAge: -1, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 	}
 	if !plainPath(ret) {
 		ret = "/"
@@ -1095,20 +1121,31 @@ func (s *Server) midwayAuthorize(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "origin")
 	w.Header().Set("Cache-Control", "no-store")
 	d := pageData{Title: "Signing you in", PostURL: cb, PostTok: tok, PostState: state, PostReturn: ret, PostHost: host, User: &u}
-	if !midwayFromRoute(r, host) {
+	if !auto {
 		d.Title, d.PostConfirm = "Sign in to "+host, true
 	}
 	s.render(w, "midway_post.html", d, http.StatusOK)
 }
 
-// midwayFromRoute reports whether a request for /midway/authorize is a navigation
-// from route host's own origin, or from this site: Sec-Fetch-Site says
-// this site (or the user typed the address), or the Referer is the
-// route's origin (which no other page can make a browser send). A browser
-// that sends neither header is taken at its word, as the gate does.
+// routeSignInMark is the value of routeSignInCookie for a sign-in that
+// route host started with state.
+func (s *Server) routeSignInMark(host, state string) string {
+	m := hmac.New(sha256.New, s.routeKey)
+	m.Write([]byte(host))
+	m.Write([]byte{0})
+	m.Write([]byte(state))
+	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+}
+
+// midwayFromRoute reports whether a request for /midway/authorize is a
+// navigation from route host's own origin: the Referer is the route's
+// origin (which no other page can make a browser send), or the user typed
+// the address. A browser that sends no Sec-Fetch-Site is taken at its
+// word, as the gate does. A navigation from this site is not: sign-in
+// returns here from this site whoever sent the browser to it.
 func midwayFromRoute(r *http.Request, host string) bool {
 	switch r.Header.Get("Sec-Fetch-Site") {
-	case "", "same-origin", "none":
+	case "", "none":
 		return true
 	}
 	ref, err := url.Parse(r.Referer())

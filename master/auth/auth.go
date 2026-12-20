@@ -7,6 +7,7 @@ package auth
 
 import (
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/rand"
@@ -80,8 +81,8 @@ type Service struct {
 	// (identity.Classify). With none, no new key is a hardware key.
 	HardwareAAGUIDs [][16]byte
 
-	secret   []byte // HMAC key for decoy credential ids (SetDecoyKey)
-	decoyKey []byte // COSE key that assertions for unknown credentials are checked against
+	secret    []byte     // HMAC key for decoy credential ids (SetDecoyKey)
+	decoyKeys []decoyKey // keys nobody holds, one per algorithm (keysToCheck)
 
 	pending ceremonies
 	creds   tableCache[*credIndex]
@@ -97,7 +98,7 @@ func New(s *store.Store, wa *webauthn.Config, env *hostenv.Env, origin string) *
 	sec := make([]byte, 32)
 	rand.Read(sec)
 	return &Service{Store: s, WA: wa, Env: env, RPName: "subspace", Origin: origin, Now: time.Now,
-		secret: sec, decoyKey: newDecoyKey(), uses: ratelimit.New(useEvery, useBurst, 100000)}
+		secret: sec, decoyKeys: newDecoyKeys(), uses: ratelimit.New(useEvery, useBurst, 100000)}
 }
 
 // SetDecoyKey sets the secret the made-up credentials of unknown usernames
@@ -108,9 +109,15 @@ func New(s *store.Store, wa *webauthn.Config, env *hostenv.Env, origin string) *
 // start and after a restore.
 func (s *Service) SetDecoyKey(key []byte) { s.secret = append([]byte(nil), key...) }
 
-// newDecoyKey returns a P-256 public key as a COSE_Key, whose private half
-// is thrown away: nothing can be signed for it.
-func newDecoyKey() []byte {
+// decoyKey is a public key, as a COSE_Key, whose private half was thrown
+// away: nothing can be signed for it.
+type decoyKey struct {
+	alg int
+	key []byte
+}
+
+// newDecoyKeys returns a decoy key for each algorithm a key may use.
+func newDecoyKeys() []decoyKey {
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		panic(err)
@@ -120,10 +127,47 @@ func newDecoyKey() []byte {
 		panic(err)
 	}
 	// {1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: x, -3: y}
-	out := []byte{0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20}
-	out = append(out, pt[1:33]...)
-	out = append(out, 0x22, 0x58, 0x20)
-	return append(out, pt[33:65]...)
+	es := []byte{0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20}
+	es = append(es, pt[1:33]...)
+	es = append(es, 0x22, 0x58, 0x20)
+	es = append(es, pt[33:65]...)
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	// {1: 1 (OKP), 3: -8 (EdDSA), -1: 6 (Ed25519), -2: x}
+	ed := append([]byte{0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20}, pub...)
+	return []decoyKey{{webauthn.AlgES256, es}, {webauthn.AlgEdDSA, ed}}
+}
+
+// checkedKey is a key an assertion is checked against.
+type checkedKey struct {
+	key    []byte // COSE_Key
+	stored bool   // the credential's own key: the one whose answer counts
+}
+
+// keysToCheck returns the keys an assertion naming cred is checked against
+// (cred is nil for a credential id nobody has): one of each algorithm, the
+// stored key for its own and decoy keys for the others. Every assertion
+// then costs the same whichever algorithm the named key uses, and whether
+// there is one: checked against a P-256 decoy alone, an assertion naming a
+// made-up credential was turned down at once when its signature was 64 raw
+// bytes, which a real Ed25519 key spends a whole verification on.
+func (s *Service) keysToCheck(cred *model.Credential) []checkedKey {
+	out := make([]checkedKey, 0, len(s.decoyKeys)+1)
+	stored := false
+	for _, d := range s.decoyKeys {
+		if cred != nil && cred.COSEAlg == d.alg {
+			out = append(out, checkedKey{cred.PublicKey, true})
+			stored = true
+		} else {
+			out = append(out, checkedKey{d.key, false})
+		}
+	}
+	if cred != nil && !stored { // an algorithm without a decoy key
+		out = append(out, checkedKey{cred.PublicKey, true})
+	}
+	return out
 }
 
 func randToken(n int) string {
@@ -574,11 +618,13 @@ func (s *Service) FinishLogin(ceremonyID string, resp AssertionResponse) (string
 
 // FinishLoginReplacing is FinishLogin for a browser that already holds a
 // session cookie (its token is replaces): a step-up (spec §3a), where a
-// signed-in user touches their key again. If that session is this user's,
-// it ends in the commit that creates the new one. Step-ups used to leave
-// it alive, one more 12-hour session per touch (finding #67); and the new
-// token takes the old one's place rather than the old one being made fresh,
-// so a copy of the old cookie gains nothing from the user's touch.
+// signed-in user touches their key again. That session ends in the commit
+// that creates the new one. Step-ups used to leave it alive, one more
+// 12-hour session per touch (finding #67); and the new token takes the old
+// one's place rather than the old one being made fresh, so a copy of the
+// old cookie gains nothing from the user's touch. Another user's session
+// ends too (someone else signing in on a shared browser): its cookie is
+// overwritten, and the row would only serve a copy of it.
 func (s *Service) FinishLoginReplacing(ceremonyID string, resp AssertionResponse, replaces string) (string, model.Session, model.User, error) {
 	c, err := s.takeCeremony(ceremonyID, "login")
 	if err != nil {
@@ -598,8 +644,15 @@ func (s *Service) FinishLoginReplacing(ceremonyID string, resp AssertionResponse
 		sess.ExpiresAt = s.Env.Cutoff
 	}
 	err = s.Store.Update(store.Actor{UserID: user.ID, CredentialID: cred.ID, AuthClass: sess.AuthClass}, "session.create", func(tx *store.Tx) error {
+		// The user and the key are read again here: a suspension (or a
+		// key removed or flagged) that committed since the assertion was
+		// checked has ended every session the user had, and must not
+		// leave this one behind, to come back when the user is resumed.
+		if !mayHoldSession(tx, user.ID, cred.ID) {
+			return ErrSignInFailed
+		}
 		if replaces != "" {
-			if old, ok := store.Get(tx, db.Sessions, hashToken(replaces)); ok && old.UserID == user.ID {
+			if old, ok := store.Get(tx, db.Sessions, hashToken(replaces)); ok {
 				if err := store.Delete(tx, db.Sessions, old.ID); err != nil {
 					return err
 				}
@@ -612,6 +665,17 @@ func (s *Service) FinishLoginReplacing(ceremonyID string, resp AssertionResponse
 	}
 	s.recent.add(user.ID, SignIn{Time: cred.LastUsedAt, CredentialID: cred.ID})
 	return tok, sess, user, nil
+}
+
+// mayHoldSession reports whether a session for the user, made with the
+// credential, may exist as tx stands.
+func mayHoldSession(tx *store.Tx, userID, credID string) bool {
+	u, ok := store.Get(tx, db.Users, userID)
+	if !ok || u.Status != model.UserActive || u.Role() == model.RoleService {
+		return false
+	}
+	c, ok := store.Get(tx, db.Credentials, credID)
+	return ok && c.Status == model.CredentialActive && c.Flagged == ""
 }
 
 // testHookBeforeUse, if set, runs between an assertion's verification and
@@ -652,12 +716,24 @@ func (s *Service) verifyAssertion(c *ceremony, resp AssertionResponse, action st
 		}
 		return nil
 	})
+	// The same checks whether a key is on file or not, and whichever
+	// algorithm it uses (keysToCheck).
+	var named *model.Credential
+	if known {
+		named = &cred
+	}
+	var as *webauthn.Assertion
+	err := error(ErrSignInFailed)
+	for _, k := range s.keysToCheck(named) {
+		if k.stored {
+			as, err = s.WA.VerifyAssertion(c.challenge, cd, ad, sig, k.key, cred.SignCount)
+		} else {
+			s.WA.VerifyAssertion(c.challenge, cd, ad, sig, k.key, 0)
+		}
+	}
 	if !known {
-		// The same check a key on file gets, against a key nobody holds.
-		s.WA.VerifyAssertion(c.challenge, cd, ad, sig, s.decoyKey, 0)
 		return model.Credential{}, model.User{}, ErrSignInFailed
 	}
-	as, err := s.WA.VerifyAssertion(c.challenge, cd, ad, sig, cred.PublicKey, cred.SignCount)
 	if err != nil {
 		return cred, user, ErrSignInFailed
 	}
@@ -780,13 +856,20 @@ func (s *Service) Session(token string) (model.Session, model.User, error) {
 // Fresh reports whether a session was created within the step-up window.
 func (s *Service) Fresh(sess model.Session) bool { return s.Now().Sub(sess.IssuedAt) <= StepUpWindow }
 
-// Logout deletes the session.
+// Logout deletes the session, live or not: one refused only for now (its
+// key flagged, the hardware-key rule enforced, the classical cutoff
+// reached) would come back for any copy of the cookie when that is undone.
 func (s *Service) Logout(token string) error {
-	sess, user, err := s.Session(token)
-	if err != nil {
+	var sess model.Session
+	var ok bool
+	s.Store.View(func(v *store.View) error {
+		sess, ok = store.Get(v, db.Sessions, hashToken(token))
+		return nil
+	})
+	if !ok {
 		return nil
 	}
-	return s.Store.Update(store.Actor{UserID: user.ID, CredentialID: sess.CredentialID, AuthClass: sess.AuthClass}, "session.logout", func(tx *store.Tx) error {
+	return s.Store.Update(store.Actor{UserID: sess.UserID, CredentialID: sess.CredentialID, AuthClass: sess.AuthClass}, "session.logout", func(tx *store.Tx) error {
 		if _, ok := store.Get(tx, db.Sessions, sess.ID); !ok {
 			return nil // ended meanwhile
 		}

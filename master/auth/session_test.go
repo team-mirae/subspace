@@ -72,8 +72,10 @@ func TestStepUpReplacesTheSession(t *testing.T) {
 		t.Fatalf("the new session: %v", err)
 	}
 
-	// Another user's cookie in the same browser is not this user's to end,
-	// and a cookie that names nothing is ignored.
+	// Another user's session ends too when someone else signs in over its
+	// cookie (a shared browser): the cookie is overwritten, and the row
+	// would live on only for a copy of it. A cookie that names nothing is
+	// ignored.
 	e.a.Store.Update(host, "user.add", func(tx *store.Tx) error {
 		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleUser}, CreatedAt: tx.Now()})
 	})
@@ -85,7 +87,7 @@ func TestStepUpReplacesTheSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := e.a.Session(tok); err != nil {
+	if _, _, err := e.a.Session(tok); !errors.Is(err, auth.ErrNoSession) {
 		t.Fatalf("admin's session after bob signed in over its cookie: %v", err)
 	}
 	if _, _, err := e.stepUp("bob", kb, "no-such-token"); err != nil {
@@ -193,6 +195,95 @@ func userNamed(r store.Reader, name string) (model.User, bool) {
 		}
 	}
 	return model.User{}, false
+}
+
+// A suspension that commits while a sign-in is between the check of its
+// assertion and the commit of its session ends the user's sessions before
+// that one exists. The sign-in must not leave it behind: it would be
+// refused while the user is suspended, and live again on resume.
+func TestSuspensionDuringSignInLeavesNoSession(t *testing.T) {
+	e := setup(t)
+	k := webauthntest.New(rpID, origin, false)
+	if _, err := e.register("admin", k); err != nil {
+		t.Fatal(err)
+	}
+	set := func(status string) {
+		t.Helper()
+		if err := e.a.Store.Update(host, "user."+status, func(tx *store.Tx) error {
+			u, _ := userNamed(tx, "admin")
+			u.Status = status
+			if status == model.UserSuspended {
+				if err := auth.EndUserAccess(tx, u.ID); err != nil {
+					return err
+				}
+			}
+			return store.Put(tx, db.Users, u)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	auth.SetHookBeforeUse(func() {
+		auth.SetHookBeforeUse(nil)
+		set(model.UserSuspended)
+	})
+	defer auth.SetHookBeforeUse(nil)
+	if _, _, err := e.login("admin", k); !errors.Is(err, auth.ErrSignInFailed) {
+		t.Fatalf("a sign-in the suspension overtook: %v, want ErrSignInFailed", err)
+	}
+	if n := len(e.sessions()); n != 0 {
+		t.Fatalf("%d sessions after the suspension, want none", n)
+	}
+	set(model.UserActive)
+	if n := len(e.sessions()); n != 0 {
+		t.Fatalf("%d sessions after resume, want none", n)
+	}
+	if _, _, err := e.login("admin", k); err != nil {
+		t.Fatalf("sign-in after resume: %v", err)
+	}
+}
+
+// Signing out ended only a session that was live at that moment. One
+// refused for a reason that can be undone (here its key flagged, then
+// cleared) stayed on file, and came back for any copy of its cookie.
+func TestLogoutEndsASessionRefusedForNow(t *testing.T) {
+	e := setup(t)
+	k := webauthntest.New(rpID, origin, false)
+	cred, err := e.register("admin", k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := e.login("admin", k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flag := func(reason string) {
+		t.Helper()
+		if err := e.a.Store.Update(host, "credential.flag", func(tx *store.Tx) error {
+			c, _ := store.Get(tx, db.Credentials, cred.ID)
+			c.Flagged = reason
+			return store.Put(tx, db.Credentials, c)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flag("test")
+	if _, _, err := e.a.Session(tok); !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("a session of a flagged key: %v", err)
+	}
+	if err := e.a.Logout(tok); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.sessions()); n != 0 {
+		t.Fatalf("%d sessions after signing out, want none", n)
+	}
+	flag("")
+	if _, _, err := e.a.Session(tok); !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("the signed-out session after the flag was cleared: %v", err)
+	}
+	// A token that names nothing is no error.
+	if err := e.a.Logout("no-such-token"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // Finding #44: expired sessions and spent links were never removed.

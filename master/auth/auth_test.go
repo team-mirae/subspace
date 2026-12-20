@@ -290,6 +290,77 @@ func TestDecoysSurviveARestart(t *testing.T) {
 	}
 }
 
+// An assertion naming a made-up credential was checked against a P-256
+// key alone, which turns a raw 64-byte signature down at parsing, while a
+// real Ed25519 key runs the whole verification: a failing sign-in took
+// measurably longer for a username whose key is Ed25519. Every assertion
+// is now checked once per algorithm, against the stored key for its own,
+// whatever key it names.
+func TestEveryAssertionIsCheckedOncePerAlgorithm(t *testing.T) {
+	e := setup(t)
+	kec, ked := webauthntest.New(rpID, origin, false), webauthntest.New(rpID, origin, true)
+	ec, err := e.register("admin", kec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.a.Store.Update(host, "user.add", func(tx *store.Tx) error {
+		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleUser}, CreatedAt: tx.Now()})
+	})
+	ed, err := e.register("bob", ked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ec.COSEAlg != webauthn.AlgES256 || ed.COSEAlg != webauthn.AlgEdDSA {
+		t.Fatalf("test bug: keys of algorithms %d and %d", ec.COSEAlg, ed.COSEAlg)
+	}
+	want := []int{webauthn.AlgEdDSA, webauthn.AlgES256}
+	for _, tc := range []struct {
+		name string
+		cred *model.Credential
+	}{{"no such credential", nil}, {"an ES256 key", &ec}, {"an Ed25519 key", &ed}} {
+		keys, err := e.a.KeysToCheck(tc.cred)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		var algs []int
+		stored := 0
+		for _, k := range keys {
+			algs = append(algs, k.Alg)
+			if k.Stored {
+				stored++
+				if tc.cred == nil || k.Alg != tc.cred.COSEAlg || !slices.Equal(k.Key, tc.cred.PublicKey) {
+					t.Errorf("%s: the stored key is %+v", tc.name, k)
+				}
+			} else if tc.cred != nil && slices.Equal(k.Key, tc.cred.PublicKey) {
+				t.Errorf("%s: the stored key is checked as a decoy", tc.name)
+			}
+		}
+		slices.Sort(algs)
+		if !slices.Equal(algs, want) {
+			t.Errorf("%s: checked against algorithms %v, want %v", tc.name, algs, want)
+		}
+		if want := map[bool]int{true: 1, false: 0}[tc.cred != nil]; stored != want {
+			t.Errorf("%s: %d stored keys checked, want %d", tc.name, stored, want)
+		}
+	}
+	// Both kinds still sign in, and a made-up credential id still doesn't.
+	if _, _, err := e.login("admin", kec); err != nil {
+		t.Fatalf("ES256 sign-in: %v", err)
+	}
+	if _, _, err := e.login("bob", ked); err != nil {
+		t.Fatalf("Ed25519 sign-in: %v", err)
+	}
+	id, opts, err := e.a.BeginLogin("ghost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ghost := webauthntest.New(rpID, origin, true)
+	ghost.CredentialID = unb64(opts.AllowCredentials[0].ID)
+	if _, _, _, err := e.a.FinishLogin(id, assertion(ghost, opts.Challenge, false)); !errors.Is(err, auth.ErrSignInFailed) {
+		t.Fatalf("an assertion naming a decoy credential: %v", err)
+	}
+}
+
 // Finding #66: sign-in finish answered "flagged" or "sunset passed" for a
 // real credential id before any signature was checked, which told anyone
 // which ids (and so which usernames) exist and in what state. Until the

@@ -88,6 +88,29 @@ func (p Policy) Validate() error {
 	return nil
 }
 
+// CheckNew is what a policy being set must pass on top of Validate. A
+// stored policy is held to Validate only, so one written before these
+// checks still loads; the master warns about it at start.
+func (p Policy) CheckNew() error {
+	for i, r := range p.Rules {
+		if (len(r.SSHAs) > 0 || r.SSHForwarding) && !r.coversSSH() {
+			return fmt.Errorf("rule %d: ssh_as and ssh_forwarding need tcp/22 in the rule's ports", i+1)
+		}
+	}
+	return nil
+}
+
+// coversSSH reports whether the rule's ports include tcp/22: only such a
+// rule grants SSH logins.
+func (r Rule) coversSSH() bool {
+	for _, pr := range r.Ports {
+		if pr.Proto == "tcp" && pr.From <= 22 && 22 <= pr.To {
+			return true
+		}
+	}
+	return false
+}
+
 func checkRef(ref string, kinds []string, star, self bool) error {
 	if ref == "*" && star || ref == "self" && self {
 		return nil
@@ -505,6 +528,13 @@ func (s *Snapshot) SSHAccess(src, dst *model.Node) (SSHGrant, error) {
 		if len(r.SSHAs) == 0 || !s.subjectMatches(r.From, src.OwnerUserID) || !s.targetMatches(r.To, src, dst) {
 			continue
 		}
+		// A rule that doesn't reach tcp/22 grants no logins, whatever
+		// other rule opens the port. Its require_touch still counts, so a
+		// policy stored with such a rule asks for no less than before.
+		g.Touch = g.Touch || r.RequireTouch
+		if !r.coversSSH() {
+			continue
+		}
 		for _, p := range r.SSHAs {
 			if !slices.Contains(g.Principals, p) {
 				g.Principals = append(g.Principals, p)
@@ -513,7 +543,6 @@ func (s *Snapshot) SSHAccess(src, dst *model.Node) (SSHGrant, error) {
 				g.Forwarding = append(g.Forwarding, p)
 			}
 		}
-		g.Touch = g.Touch || r.RequireTouch
 	}
 	if t, ok := s.Tranches[dst.TrancheID]; ok && t.Exposed {
 		g.Touch = true // default for exposed tranches (spec §3c)

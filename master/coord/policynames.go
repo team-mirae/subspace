@@ -3,9 +3,12 @@
 package coord
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -147,7 +150,22 @@ func PolicyFromNamed(r store.Reader, np NamedPolicy) (policy.Policy, error) {
 		}
 		p.Rules = append(p.Rules, policy.Rule{From: from, To: to, Ports: ports, SSHAs: nr.SSHAs, RequireTouch: nr.RequireTouch, SSHForwarding: nr.SSHForwarding})
 	}
-	return p, p.Validate()
+	if err := p.Validate(); err != nil {
+		return p, err
+	}
+	return p, p.CheckNew()
+}
+
+// StoredPolicyProblem says what in the stored policy a new one may not
+// have, nil when nothing: the master still uses it, and warns at start.
+func (c *Coordinator) StoredPolicyProblem() error {
+	var p policy.Policy
+	c.Store.View(func(v *store.View) error {
+		row, _ := store.Get(v, db.Policies, db.PolicyID)
+		p = row.Policy
+		return nil
+	})
+	return p.CheckNew()
 }
 
 // PolicyToNamed renders the stored policy with names.
@@ -201,13 +219,86 @@ func RestrictScopeNames(r store.Reader, scope string) []string {
 	return out
 }
 
-// ParseNamedPolicy decodes JSON strictly.
+// ParseNamedPolicy decodes JSON strictly: one JSON value and nothing after
+// it, every key spelled exactly as a field (encoding/json alone matches
+// keys whatever their case) and none given twice in an object, so the
+// policy set is the one a reader of the file sees.
 func ParseNamedPolicy(b []byte) (NamedPolicy, error) {
 	var np NamedPolicy
-	dec := json.NewDecoder(strings.NewReader(string(b)))
+	if err := strictJSON(b, namedPolicyKeys); err != nil {
+		return np, fmt.Errorf("policy JSON: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&np); err != nil {
 		return np, fmt.Errorf("policy JSON: %w", err)
 	}
 	return np, nil
+}
+
+// namedPolicyKeys are the JSON keys of NamedPolicy and NamedRule.
+var namedPolicyKeys = func() []string {
+	var out []string
+	for _, t := range []reflect.Type{reflect.TypeFor[NamedPolicy](), reflect.TypeFor[NamedRule]()} {
+		for i := range t.NumField() {
+			name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+			out = append(out, name)
+		}
+	}
+	return out
+}()
+
+// strictJSON checks that b holds one JSON value with nothing but space
+// after it, whose objects use only keys from names, exactly as spelled,
+// each at most once. Where a key may appear is left to the decoder.
+func strictJSON(b []byte, names []string) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if err := strictValue(dec, names, 0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("data after the first JSON value")
+	}
+	return nil
+}
+
+func strictValue(dec *json.Decoder, names []string, depth int) error {
+	if depth > 16 {
+		return errors.New("nested too deep")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch tok {
+	case json.Delim('{'):
+		seen := map[string]bool{}
+		for dec.More() {
+			tok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, _ := tok.(string)
+			if !slices.Contains(names, key) {
+				return fmt.Errorf("unknown key %q", key)
+			}
+			if seen[key] {
+				return fmt.Errorf("key %q given twice", key)
+			}
+			seen[key] = true
+			if err := strictValue(dec, names, depth+1); err != nil {
+				return err
+			}
+		}
+	case json.Delim('['):
+		for dec.More() {
+			if err := strictValue(dec, names, depth+1); err != nil {
+				return err
+			}
+		}
+	default:
+		return nil
+	}
+	_, err = dec.Token() // the closing delimiter
+	return err
 }

@@ -322,6 +322,9 @@ func cmdServe(args []string) error {
 	if problem := hostenv.ClockProblem(time.Now(), rep.LastTime, synced, known); problem != "" {
 		log.Warn("the host clock looks wrong: sign-in cutoffs, certificate lifetimes and leases depend on it", "problem", problem)
 	}
+	if err := c.StoredPolicyProblem(); err != nil {
+		log.Warn("the stored policy is in use, but `master policy set` would refuse it as it is", "problem", err)
+	}
 	hostActor := store.Actor{Host: "host:" + caller()}
 	if err := c.EnsureRouteKey(hostActor); err != nil {
 		return err

@@ -4,6 +4,7 @@ package keyx
 
 import (
 	"bytes"
+	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -90,6 +91,70 @@ func TestExchange(t *testing.T) {
 	t.Logf("sx1: Init %d bytes, Resp %d, Conf/Ack %d", initSize, respSize, ConfSize)
 	if Rotate.Seconds() != 30 {
 		t.Fatal("rotation is 30 s")
+	}
+}
+
+// keptKeys is a suite that remembers the keys of the AEADs it made, and the
+// AEADs, to see what is left of them after an exchange.
+type keptKeys struct {
+	suite.Suite
+	keys  [][]byte
+	aeads []*wipeSeen
+}
+
+// wipeSeen is an AEAD that notes whether it was used and wiped.
+type wipeSeen struct {
+	cipher.AEAD
+	used, wiped bool
+}
+
+func (w *wipeSeen) Wipe() { w.wiped = true; w.AEAD.(interface{ Wipe() }).Wipe() }
+
+func (w *wipeSeen) Seal(dst, nonce, plaintext, ad []byte) []byte {
+	w.used = true
+	return w.AEAD.Seal(dst, nonce, plaintext, ad)
+}
+
+func (w *wipeSeen) Open(dst, nonce, ciphertext, ad []byte) ([]byte, error) {
+	w.used = true
+	return w.AEAD.Open(dst, nonce, ciphertext, ad)
+}
+
+func (k *keptKeys) NewAEAD(key []byte) (cipher.AEAD, error) {
+	a, err := k.Suite.NewAEAD(key)
+	if err != nil {
+		return nil, err
+	}
+	k.keys = append(k.keys, key)
+	w := &wipeSeen{AEAD: a}
+	k.aeads = append(k.aeads, w)
+	return w, nil
+}
+
+// The key that hides the initiator's identity in an Init was left in
+// memory on both sides, and so was the AEAD made from it, unlike every
+// other secret of an exchange.
+func TestIdentityKeyIsWiped(t *testing.T) {
+	a, b := newNode(t, 1), newNode(t, 2)
+	ka, kb := &keptKeys{Suite: a.st.suite}, &keptKeys{Suite: b.st.suite}
+	a.st.suite, b.st.suite = ka, kb
+	exchange(t, a, b)
+	for side, k := range map[string]*keptKeys{"initiator": ka, "responder": kb} {
+		used := 0
+		for n, key := range k.keys {
+			if !bytes.Equal(key, make([]byte, len(key))) {
+				t.Errorf("%s: a key an AEAD was made from is still in memory", side)
+			}
+			if a := k.aeads[n]; a.used {
+				used++
+				if !a.wiped {
+					t.Errorf("%s: the identity AEAD was not wiped", side)
+				}
+			}
+		}
+		if used != 1 {
+			t.Fatalf("%s: %d AEADs used, expected 1", side, used)
+		}
 	}
 }
 

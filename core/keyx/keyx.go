@@ -40,6 +40,7 @@ package keyx
 
 import (
 	"bytes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
@@ -223,6 +224,21 @@ func (s *Static) idKey(ssR, sid []byte) []byte {
 	return k
 }
 
+// idAEAD is the AEAD that hides the initiator's identity in an Init. Its
+// key is cleared once the AEAD holds it; the caller wipes the AEAD.
+func (s *Static) idAEAD(ssR, sid []byte) (cipher.AEAD, error) {
+	k := s.idKey(ssR, sid)
+	defer clear(k)
+	return s.suite.NewAEAD(k)
+}
+
+// wipeAEAD overwrites the key an AEAD holds, if it can.
+func wipeAEAD(a cipher.AEAD) {
+	if w, ok := a.(interface{ Wipe() }); ok {
+		w.Wipe()
+	}
+}
+
 // respKey is the key of a Resp2's tag: from ss_R, which the responder and
 // the initiator of this one exchange share and nobody else can learn from the
 // Init, and the session id. Both are new with every Init, so a tag made for
@@ -282,11 +298,12 @@ func (s *Static) initiate(t byte, peerWG wireguard.PublicKey, peerSPK []byte) ([
 	msg := header(t, s.suite.ID(), p.SessionID[:])
 	msg = append(msg, esk.EncapsulationKey().Bytes()...)
 	msg = append(msg, ctR...)
-	a, err := s.suite.NewAEAD(s.idKey(ssR, p.SessionID[:]))
+	a, err := s.idAEAD(ssR, p.SessionID[:])
 	if err != nil {
 		return nil, nil, err
 	}
 	msg = a.Seal(msg, make([]byte, a.NonceSize()), s.WG[:], msg)
+	wipeAEAD(a)
 	p.init = msg
 	return msg, p, nil
 }
@@ -336,10 +353,11 @@ func (s *Static) Respond(msg []byte, lookup Lookup) ([]byte, *Confirmed, error) 
 		return nil, nil, ErrMalformed
 	}
 	defer clear(ssR)
-	a, err := s.suite.NewAEAD(s.idKey(ssR, sid))
+	a, err := s.idAEAD(ssR, sid)
 	if err != nil {
 		return nil, nil, err
 	}
+	defer wipeAEAD(a)
 	id, err := a.Open(nil, make([]byte, a.NonceSize()), msg[off:], msg[:off])
 	if err != nil {
 		return nil, nil, ErrAuth

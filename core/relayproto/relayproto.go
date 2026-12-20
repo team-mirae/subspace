@@ -278,19 +278,21 @@ func ParseBindCheck(b []byte) (nonce [NonceLen]byte, err error) {
 // session id, counter and MAC; over the TLS stream (key == nil) none of
 // them.
 func Data(session [SessionLen]byte, key []byte, ctr uint64, dst [KeyLen]byte, channel byte, payload []byte) []byte {
-	var b []byte
 	if key != nil {
-		b = upHeader(TypeData, session, ctr, KeyLen+1+len(payload))
-	} else {
-		b = start(TypeData, KeyLen+1+len(payload))
+		return NewMACer(key).Data(session, ctr, dst, channel, payload)
 	}
+	b := start(TypeData, KeyLen+1+len(payload))
 	b = append(b, dst[:]...)
 	b = append(b, channel)
-	b = append(b, payload...)
-	if key != nil {
-		b = sealed(key, b)
-	}
-	return b
+	return append(b, payload...)
+}
+
+// Data is Data over UDP with m's session key.
+func (m *MACer) Data(session [SessionLen]byte, ctr uint64, dst [KeyLen]byte, channel byte, payload []byte) []byte {
+	b := upHeader(TypeData, session, ctr, KeyLen+1+len(payload))
+	b = append(b, dst[:]...)
+	b = append(b, channel)
+	return m.Seal(append(b, payload...))
 }
 
 // SessionOf returns the session id and counter of a UDP Bind, Keepalive,
@@ -523,6 +525,26 @@ func ParseDeliver(b, key []byte) (ctr uint64, src [KeyLen]byte, channel byte, pa
 	if err != nil {
 		return 0, src, 0, nil, err
 	}
+	return parseDeliverBody(ctr, body)
+}
+
+// ParseDeliver is ParseDeliver over UDP, checking the MAC with m's session
+// key.
+func (m *MACer) ParseDeliver(b []byte) (ctr uint64, src [KeyLen]byte, channel byte, payload []byte, err error) {
+	if !IsFrame(b) || Type(b) != TypeDeliver {
+		return 0, src, 0, nil, ErrMalformed
+	}
+	body := b[header:]
+	if len(body) < CounterLen+MACLen {
+		return 0, src, 0, nil, ErrMalformed
+	}
+	if !m.Check(b) {
+		return 0, src, 0, nil, ErrBadMAC
+	}
+	return parseDeliverBody(binary.BigEndian.Uint64(body), body[CounterLen:len(body)-MACLen])
+}
+
+func parseDeliverBody(ctr uint64, body []byte) (_ uint64, src [KeyLen]byte, channel byte, payload []byte, err error) {
 	if len(body) < KeyLen+1 || len(body)-KeyLen-1 > MaxPayload {
 		return 0, src, 0, nil, ErrMalformed
 	}

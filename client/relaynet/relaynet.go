@@ -147,6 +147,7 @@ type relay struct {
 	sendq      chan []byte // frames for conn's writer (see serve)
 	session    [relayproto.SessionLen]byte
 	key        []byte
+	macs       *macers           // for key (nil if it is empty)
 	tx         uint64            // counter of the last UDP frame sent on this session
 	rx         relayproto.Replay // counters of UDP frames from the relay
 	registered time.Time
@@ -620,7 +621,7 @@ func (r *relay) install(conn *tls.Conn, rr api.RelayRegistered, used bundle) cha
 	r.mu.Lock()
 	r.conn, r.sendq = conn, q
 	copy(r.session[:], rr.Session)
-	r.key = rr.Key
+	r.key, r.macs = rr.Key, newMACers(rr.Key)
 	r.tx, r.rx = 0, relayproto.Replay{}
 	r.registered = time.Now()
 	r.reg = used
@@ -980,6 +981,22 @@ func (m *Manager) relayAt(from netip.AddrPort) *relay {
 	return nil
 }
 
+// macers lends MACers for one session key. Frames are sent from many
+// goroutines and a MACer is for one at a time; setting one up for every
+// frame would cost more than the MAC itself.
+type macers struct{ p sync.Pool }
+
+func newMACers(key []byte) *macers {
+	if len(key) == 0 {
+		return nil
+	}
+	key = append([]byte(nil), key...)
+	return &macers{p: sync.Pool{New: func() any { return relayproto.NewMACer(key) }}}
+}
+
+func (m *macers) get() *relayproto.MACer  { return m.p.Get().(*relayproto.MACer) }
+func (m *macers) put(x *relayproto.MACer) { m.p.Put(x) }
+
 // handleFrame handles a Deliver, Status or BindAck from r. Over UDP (udp)
 // the frame must carry a valid MAC with r's current session key and a fresh
 // counter, else it is dropped: anyone can send us datagrams from the
@@ -990,9 +1007,10 @@ func (m *Manager) handleFrame(r *relay, f []byte, udp bool) {
 		return
 	}
 	var key []byte
+	var macs *macers
 	if udp {
 		r.mu.Lock()
-		key = r.key
+		key, macs = r.key, r.macs
 		r.mu.Unlock()
 		if key == nil {
 			return
@@ -1000,7 +1018,18 @@ func (m *Manager) handleFrame(r *relay, f []byte, udp bool) {
 	}
 	switch relayproto.Type(f) {
 	case relayproto.TypeDeliver:
-		ctr, src, ch, payload, err := relayproto.ParseDeliver(f, key)
+		var ctr uint64
+		var src [relayproto.KeyLen]byte
+		var ch byte
+		var payload []byte
+		var err error
+		if macs != nil {
+			mac := macs.get()
+			ctr, src, ch, payload, err = mac.ParseDeliver(f)
+			macs.put(mac)
+		} else {
+			ctr, src, ch, payload, err = relayproto.ParseDeliver(f, key)
+		}
 		if err != nil || (udp && !r.accept(key, ctr)) {
 			return
 		}
@@ -1188,7 +1217,7 @@ func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, p
 	}
 	now := time.Now()
 	r.mu.Lock()
-	q, s, key, addr := r.sendq, r.session, r.key, r.udpAddr
+	q, s, key, macs, addr := r.sendq, r.session, r.key, r.macs, r.udpAddr
 	udp := now.Sub(r.udpOK) < udpFresh && addr.IsValid() && !r.registered.IsZero()
 	var ctr uint64
 	if udp {
@@ -1199,6 +1228,12 @@ func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, p
 		r.sent(dst, now)
 	}
 	r.mu.Unlock()
+	if udp && macs != nil {
+		mac := macs.get()
+		f := mac.Data(s, ctr, dst, channel, payload)
+		macs.put(mac)
+		return m.cfg.SendUDP(f, addr)
+	}
 	if udp {
 		return m.cfg.SendUDP(relayproto.Data(s, key, ctr, dst, channel, payload), addr)
 	}

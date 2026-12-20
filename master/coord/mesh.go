@@ -113,6 +113,9 @@ func (c *Coordinator) mesh() *meshView {
 		mv = c.newMeshView(v, now)
 		return nil
 	})
+	if mv != nil && (c.meshCur == nil || c.meshCur.seq != seq) {
+		c.sent.prune(mv.snap.Nodes) // nodes go only with a commit
+	}
 	if mv == nil { // the store is closed (shutdown): an empty mesh
 		mv = &meshView{at: now, snap: &policy.Snapshot{Tranches: map[string]model.Tranche{}, Users: map[string]model.User{}, Nodes: map[string]model.Node{}, Now: now},
 			dyn: map[string]nodeState{}}

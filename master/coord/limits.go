@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/ratelimit"
 )
 
@@ -147,6 +148,19 @@ func (s *sentMaps) put(nodeID string, sm sentMap) {
 		s.m = map[string]sentMap{}
 	}
 	s.m[nodeID] = sm
+}
+
+// prune forgets the maps sent to nodes that are no longer in nodes
+// (deleted, or enrolled again under a new id): nothing would ever look
+// them up again.
+func (s *sentMaps) prune(nodes map[string]model.Node) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id := range s.m {
+		if _, ok := nodes[id]; !ok {
+			delete(s.m, id)
+		}
+	}
 }
 
 // mapDigest hashes what a map tells its node: everything but the version

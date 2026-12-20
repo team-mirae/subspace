@@ -170,9 +170,10 @@ func (s *sentMaps) prune(nodes map[string]model.Node) {
 func mapDigest(m *api.NetMap, plan *ticketPlan) [sha256.Size]byte {
 	c := *m
 	c.Version, c.Issued, c.LeaseExpires, c.Tickets, c.RelayTickets = 0, time.Time{}, time.Time{}, nil, nil
-	b, _ := json.Marshal(&c)
+	// Encoded straight into the hash: no copy of the whole map. (The
+	// digest is only ever compared with others made here.)
 	h := sha256.New()
-	h.Write(b)
+	json.NewEncoder(h).Encode(&c)
 	if plan != nil {
 		list := func(dsts [][]byte) {
 			binary.Write(h, binary.BigEndian, uint32(len(dsts)))

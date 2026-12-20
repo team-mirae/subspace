@@ -101,3 +101,31 @@ func TestUserspaceDropSessions(t *testing.T) {
 		t.Errorf("%d stale sessions dropped on a device without sessions", n)
 	}
 }
+
+// The kernel is never sent an all-zero PSK, which it would take as none:
+// a peer given one gets a random key instead, which it keeps when its
+// sessions are dropped.
+func TestKernelNeverSendsAZeroPSK(t *testing.T) {
+	k, nl := testKernel(t)
+	p := peer(1, "203.0.113.1:41820")
+	if err := k.SetPeers([]Peer{p}); err != nil {
+		t.Fatal(err)
+	}
+	first := nl.peers[netlink.Key{1}].PresharedKey
+	if first == (netlink.Key{}) {
+		t.Fatal("SetPeers configured the peer without a PSK")
+	}
+	if err := k.SetPSK(p.PublicKey, wireguard.PresharedKey{}, false); err != nil {
+		t.Fatal(err)
+	}
+	set := nl.peers[netlink.Key{1}].PresharedKey
+	if set == (netlink.Key{}) || set == first {
+		t.Fatal("SetPSK with a zero key left the peer without a new PSK")
+	}
+	if err := k.DropSessions(p.PublicKey); err != nil {
+		t.Fatal(err)
+	}
+	if got := nl.peers[netlink.Key{1}].PresharedKey; got != set {
+		t.Fatal("the peer was configured again with another PSK")
+	}
+}

@@ -170,7 +170,7 @@ func (u *userspace) SetPeers(peers []Peer) error {
 		if len(p.ExitIPs) > 0 {
 			allowed = slices.Concat(p.AllowedIPs, p.ExitIPs)
 		}
-		cfgs[i] = wgdev.PeerConfig{PublicKey: p.PublicKey, PSK: p.PSK, Endpoint: p.Endpoint, AllowedIPs: allowed, Keepalive: p.Keepalive, Candidates: p.Candidates}
+		cfgs[i] = wgdev.PeerConfig{PublicKey: p.PublicKey, PSK: nonZeroPSK(p.PSK), Endpoint: p.Endpoint, AllowedIPs: allowed, Keepalive: p.Keepalive, Candidates: p.Candidates}
 		reach = append(reach, allowed...)
 		for _, a := range p.AllowedIPs {
 			if a.Bits() > 0 { // never a default route from a peer's list
@@ -200,7 +200,7 @@ func (u *userspace) FailedRoutes() []*RouteError { return u.routes.failures() }
 func (u *userspace) RemoveBackstops() error { return u.routes.removeBackstops(u.os) }
 
 func (u *userspace) SetPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) error {
-	u.dev.SetPSK(peer, psk, rekey)
+	u.dev.SetPSK(peer, nonZeroPSK(psk), rekey)
 	return nil
 }
 

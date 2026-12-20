@@ -586,6 +586,7 @@ func (k *kernel) SetPeers(peers []Peer) error {
 	for _, p := range peers {
 		key := netlink.Key(p.PublicKey)
 		keep[key] = true
+		p.PSK = nonZeroPSK(p.PSK)
 		k.peers[key] = p
 		psk := netlink.Key(p.PSK)
 		ka := p.Keepalive
@@ -701,6 +702,7 @@ func (k *kernel) RemoveBackstops() error { return k.routes.removeBackstops(k.net
 // SetPSK updates only this peer's PSK; the kernel uses it from the next
 // handshake (at most RekeyAfterTime later while traffic flows).
 func (k *kernel) SetPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, _ bool) error {
+	psk = nonZeroPSK(psk)
 	k.pmu.Lock()
 	defer k.pmu.Unlock()
 	if p, ok := k.peers[netlink.Key(peer)]; ok {

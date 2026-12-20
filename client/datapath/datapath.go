@@ -7,6 +7,7 @@
 package datapath
 
 import (
+	"crypto/rand"
 	"fmt"
 	"log/slog"
 	"net"
@@ -20,6 +21,18 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
+
+// nonZeroPSK returns psk, or a random key in place of an all-zero one.
+// WireGuard takes a zero PSK as none, which would leave the tunnel without
+// its post-quantum half; the daemon never passes one (it gives a peer a
+// random placeholder until the PQ exchange completes), and a caller that
+// forgot to gets a peer that can't handshake rather than a classical one.
+func nonZeroPSK(psk wireguard.PresharedKey) wireguard.PresharedKey {
+	if psk == (wireguard.PresharedKey{}) {
+		rand.Read(psk[:])
+	}
+	return psk
+}
 
 // Peer is one configured WireGuard peer.
 type Peer struct {

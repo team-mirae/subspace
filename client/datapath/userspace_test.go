@@ -193,3 +193,52 @@ func TestUserspaceDatapath(t *testing.T) {
 		t.Fatal("the TUN was left open")
 	}
 }
+
+// A peer given an all-zero PSK runs with a random one, not with none:
+// WireGuard reads zero as no PSK, which would leave the tunnel classical.
+// A handshake made with no PSK fails.
+func TestUserspaceNeverRunsWithoutAPSK(t *testing.T) {
+	priv, _ := wireguard.GeneratePrivateKey(nil)
+	u, err := newUserspaceOn(Options{Private: priv, Log: quiet()}, &fakeNet{}, newIdleTUN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	sock, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+	remote := netip.MustParseAddr("10.96.0.9")
+	for _, set := range []string{"SetPeers", "SetPSK"} {
+		// A new peer each time: the device waits a while before it answers
+		// a peer's next initiation.
+		peerPriv, _ := wireguard.GeneratePrivateKey(nil)
+		local, _ := wireguard.NewLocal(peerPriv)
+		if err := u.SetPeers([]Peer{{PublicKey: peerPriv.Public(), Endpoint: sock.LocalAddr().(*net.UDPAddr).AddrPort(),
+			AllowedIPs: []netip.Prefix{netip.PrefixFrom(remote, 32)}}}); err != nil {
+			t.Fatal(err)
+		}
+		if set == "SetPSK" {
+			u.SetPSK(peerPriv.Public(), wireguard.PresharedKey{1}, false)
+			u.SetPSK(peerPriv.Public(), wireguard.PresharedKey{}, false)
+		}
+		hp := local.NewPeer(priv.Public())
+		init, err := hp.CreateInitiation(7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sock.WriteToUDPAddrPort(init, netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), u.Port())); err != nil {
+			t.Fatal(err)
+		}
+		sock.SetReadDeadline(time.Now().Add(5 * time.Second))
+		buf := make([]byte, 1500)
+		n, err := sock.Read(buf)
+		if err != nil {
+			t.Fatalf("%s: no response to the initiation: %v", set, err)
+		}
+		if _, err := hp.ConsumeResponse(buf[:n]); err == nil {
+			t.Fatalf("%s: a handshake with no PSK completed", set)
+		}
+	}
+}

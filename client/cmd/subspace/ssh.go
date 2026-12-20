@@ -310,7 +310,30 @@ func cmdSSHSetupHost(args []string) error {
 		}
 	}
 	fmt.Printf("sshd now presents a host certificate (valid until %s) and trusts this tranche's user CA.\nRe-run before then to renew.\n", r.SSHHost.ValidBefore.Local().Format(time.DateOnly))
+	if *meshOnly {
+		for _, gap := range meshOnlyGaps(effective, st.MeshIP, sshSocketListener()) {
+			fmt.Fprintf(os.Stderr, "warning: %s\n", gap)
+		}
+	}
 	return nil
+}
+
+// meshOnlyGaps says where sshd stays reachable other than on mesh after
+// --mesh-only, which only adds a ListenAddress: other ListenAddress lines
+// in effect, and listener, a socket that listens for sshd on addresses of
+// its own (sshSocketListener).
+func meshOnlyGaps(effective func(args ...string) (string, error), mesh, listener string) []string {
+	var gaps []string
+	if out, err := effective("-T"); err != nil {
+		gaps = append(gaps, fmt.Sprintf("could not check where sshd listens (%s); --mesh-only may not have taken effect", clean(err.Error())))
+	} else if other := sshd.ListensElsewhere(out, mesh); len(other) > 0 {
+		gaps = append(gaps, fmt.Sprintf("sshd still listens on %s besides the mesh address %s: --mesh-only adds a ListenAddress and another sshd configuration file has its own, which stays in effect. Remove it there and re-run.",
+			clean(strings.Join(other, ", ")), mesh))
+	}
+	if listener != "" {
+		gaps = append(gaps, listener)
+	}
+	return gaps
 }
 
 // maxCheckedUsers bounds the users setup-host checks for Match blocks

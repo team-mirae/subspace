@@ -726,6 +726,28 @@ func MissingDirectives(effective string, want []string) []string {
 	return miss
 }
 
+// ListensElsewhere returns the addresses that effective, the output of
+// `sshd -T`, has sshd listen on other than only (an IP address). sshd adds
+// up the ListenAddress lines of every file it reads, so one in the main
+// sshd_config (0.0.0.0, ::, a public address) stays in effect beside the
+// one setup-host --mesh-only writes.
+func ListensElsewhere(effective, only string) []string {
+	want, werr := netip.ParseAddr(only)
+	var other []string
+	for _, l := range strings.Split(effective, "\n") {
+		k, v, _ := strings.Cut(strings.TrimSpace(l), " ")
+		if !strings.EqualFold(k, "listenaddress") {
+			continue
+		}
+		addr, _, _ := strings.Cut(strings.TrimSpace(v), " ") // an rdomain may follow
+		if ap, err := netip.ParseAddrPort(addr); werr == nil && err == nil && ap.Addr().Unmap() == want.Unmap() {
+			continue
+		}
+		other = append(other, addr)
+	}
+	return other
+}
+
 // validFQDN reports whether s is a lowercase DNS name, safe in sshd_config.
 func validFQDN(s string) bool {
 	if s == "" || len(s) > 253 || strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {

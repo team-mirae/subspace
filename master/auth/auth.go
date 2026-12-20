@@ -574,11 +574,13 @@ func (s *Service) FinishLogin(ceremonyID string, resp AssertionResponse) (string
 
 // FinishLoginReplacing is FinishLogin for a browser that already holds a
 // session cookie (its token is replaces): a step-up (spec §3a), where a
-// signed-in user touches their key again. If that session is this user's,
-// it ends in the commit that creates the new one. Step-ups used to leave
-// it alive, one more 12-hour session per touch (finding #67); and the new
-// token takes the old one's place rather than the old one being made fresh,
-// so a copy of the old cookie gains nothing from the user's touch.
+// signed-in user touches their key again. That session ends in the commit
+// that creates the new one. Step-ups used to leave it alive, one more
+// 12-hour session per touch (finding #67); and the new token takes the old
+// one's place rather than the old one being made fresh, so a copy of the
+// old cookie gains nothing from the user's touch. Another user's session
+// ends too (someone else signing in on a shared browser): its cookie is
+// overwritten, and the row would only serve a copy of it.
 func (s *Service) FinishLoginReplacing(ceremonyID string, resp AssertionResponse, replaces string) (string, model.Session, model.User, error) {
 	c, err := s.takeCeremony(ceremonyID, "login")
 	if err != nil {
@@ -606,7 +608,7 @@ func (s *Service) FinishLoginReplacing(ceremonyID string, resp AssertionResponse
 			return ErrSignInFailed
 		}
 		if replaces != "" {
-			if old, ok := store.Get(tx, db.Sessions, hashToken(replaces)); ok && old.UserID == user.ID {
+			if old, ok := store.Get(tx, db.Sessions, hashToken(replaces)); ok {
 				if err := store.Delete(tx, db.Sessions, old.ID); err != nil {
 					return err
 				}

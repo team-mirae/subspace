@@ -72,8 +72,10 @@ func TestStepUpReplacesTheSession(t *testing.T) {
 		t.Fatalf("the new session: %v", err)
 	}
 
-	// Another user's cookie in the same browser is not this user's to end,
-	// and a cookie that names nothing is ignored.
+	// Another user's session ends too when someone else signs in over its
+	// cookie (a shared browser): the cookie is overwritten, and the row
+	// would live on only for a copy of it. A cookie that names nothing is
+	// ignored.
 	e.a.Store.Update(host, "user.add", func(tx *store.Tx) error {
 		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleUser}, CreatedAt: tx.Now()})
 	})
@@ -85,7 +87,7 @@ func TestStepUpReplacesTheSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := e.a.Session(tok); err != nil {
+	if _, _, err := e.a.Session(tok); !errors.Is(err, auth.ErrNoSession) {
 		t.Fatalf("admin's session after bob signed in over its cookie: %v", err)
 	}
 	if _, _, err := e.stepUp("bob", kb, "no-such-token"); err != nil {

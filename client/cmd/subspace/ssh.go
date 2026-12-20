@@ -221,6 +221,9 @@ func cmdSSHSetupHost(args []string) error {
 	if r.Error != "" {
 		return errors.New(r.Error)
 	}
+	if err := sshd.CheckHostAnswer(strings.TrimSpace(string(pub)), r.SSHHost.Certificate, r.SSHHost.UserCA); err != nil {
+		return fmt.Errorf("%w; nothing was written", err)
+	}
 	certFile := *hostKey + "-cert.pub"
 	if err := os.WriteFile(certFile, []byte(r.SSHHost.Certificate+"\n"), 0o644); err != nil {
 		return err

@@ -154,3 +154,43 @@ func TestSetupHostSeesMatchBlocks(t *testing.T) {
 		t.Fatal("a failed sshd -T -C passed as a clean configuration")
 	}
 }
+
+// --mesh-only only adds a ListenAddress. sshd adds up those of every file
+// it reads, so one elsewhere (here the main sshd_config's 0.0.0.0) keeps
+// sshd on the internet: setup-host says so, as it does for a socket that
+// listens for sshd on addresses of its own, instead of assuming the
+// hardening took effect.
+func TestMeshOnlyGaps(t *testing.T) {
+	want := sshd.SystemDirectives("/etc/ssh/ssh_host_ed25519_key-cert.pub", sshd.SystemCAFile, "host.mesh.example")
+	sshdT := func(listen ...string) func(args ...string) (string, error) {
+		return func(args ...string) (string, error) {
+			return strings.Join(want, "\n") + "\n" + strings.Join(listen, "\n") + "\n", nil
+		}
+	}
+	for _, c := range []struct {
+		name, mesh string
+		listen     []string
+		gap        string // "" for none
+	}{
+		{"mesh only", "100.64.0.5", []string{"listenaddress 100.64.0.5:22"}, ""},
+		{"mesh only, IPv6", "fd7a:115c:a1e0::5", []string{"listenaddress [fd7a:115c:a1e0::5]:22"}, ""},
+		{"main config's 0.0.0.0", "100.64.0.5", []string{"listenaddress 0.0.0.0:22", "listenaddress 100.64.0.5:22"}, "0.0.0.0:22"},
+		{"every IPv6 address", "100.64.0.5", []string{"listenaddress 100.64.0.5:22", "listenaddress [::]:22"}, "[::]:22"},
+		{"a public address in an rdomain", "100.64.0.5", []string{"listenaddress 100.64.0.5:22", "listenaddress 192.0.2.7:22 rdomain public"}, "192.0.2.7:22"},
+	} {
+		gaps := meshOnlyGaps(sshdT(c.listen...), c.mesh, "")
+		switch {
+		case c.gap == "" && len(gaps) != 0:
+			t.Errorf("%s: %q", c.name, gaps)
+		case c.gap != "" && (len(gaps) != 1 || !strings.Contains(gaps[0], c.gap)):
+			t.Errorf("%s: want a warning naming %s, got %q", c.name, c.gap, gaps)
+		}
+	}
+	if gaps := meshOnlyGaps(sshdT("listenaddress 100.64.0.5:22"), "100.64.0.5", "socket listens elsewhere"); len(gaps) != 1 || gaps[0] != "socket listens elsewhere" {
+		t.Errorf("a socket-activated sshd: %q", gaps)
+	}
+	failing := func(args ...string) (string, error) { return "", errors.New("sshd: not found") }
+	if gaps := meshOnlyGaps(failing, "100.64.0.5", ""); len(gaps) != 1 || !strings.Contains(gaps[0], "could not check") {
+		t.Errorf("sshd -T failing: %q", gaps)
+	}
+}

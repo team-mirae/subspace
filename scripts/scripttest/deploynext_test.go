@@ -478,6 +478,44 @@ func TestInstallMasterUpgradeNeverInits(t *testing.T) {
 	}
 }
 
+// The attestation roots, uploaded apart from the build, are installed only
+// when they are the file whose hash came with the command: one replaced in
+// the bucket, or given without a hash, is refused and the file on the host
+// left as it was.
+func TestInstallMasterChecksTheRootsItWasGiven(t *testing.T) {
+	const roots = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+	const other = "-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----\n"
+	for _, c := range []struct {
+		name, inBucket, hash string
+		ok                   bool
+	}{
+		{"no hash", roots, "", false},
+		{"not a hash", roots, "zz" + sha([]byte(roots))[2:], false},
+		{"replaced in the bucket", other, sha([]byte(roots)), false},
+		{"the uploaded file", roots, sha([]byte(roots)), true},
+	} {
+		b := masterBox(t)
+		b.touch("mounted")
+		b.touch("var/lib/master/log")
+		writeExec(t, filepath.Join(b.root, "bucket/artifacts/v1/attestation-roots.pem"), c.inBucket)
+		args := append(append([]string{}, masterArgs...), "enforce", "", "attestation-roots.pem", c.hash)
+		out, err := b.run("install-master.sh", args, "SUMS_SHA256="+sha([]byte(b.sums)))
+		gotInstalled := strings.Contains(b.log(), "attestation-roots.pem "+b.root+"/etc/master/attestation-roots.pem")
+		if c.ok {
+			if err != nil || !gotInstalled {
+				t.Errorf("%s: not installed: %v\n%s\n%s", c.name, err, out, b.log())
+			}
+			continue
+		}
+		if err == nil || gotInstalled {
+			t.Errorf("%s: installed (err %v):\n%s\n%s", c.name, err, out, b.log())
+		}
+		if c.hash != sha([]byte(roots)) && strings.Contains(b.log(), "built-master") {
+			t.Errorf("%s: the host was changed before the arguments were checked:\n%s", c.name, b.log())
+		}
+	}
+}
+
 const builtTool = "#!/bin/sh\necho \"built-$(basename \"$0\") $*\" >> \"$ROOT/log\"\n[ \"$(basename \"$0\")\" = relay ] && mkdir -p \"$ROOT/etc/relay\"\nexit 0\n"
 
 // Each install script believes the bucket's SHA256SUMS only if it is the
@@ -554,6 +592,42 @@ func TestInstallRelayAndMidway(t *testing.T) {
 	}
 	if strings.Contains(readFile(t, "../../deploy/next/install-midway.sh"), "[Service]\nUser=") {
 		t.Error("install-midway.sh writes a unit of its own again")
+	}
+}
+
+// midway's enrollment log holds the code that makes whoever enters it first
+// the gate node's owner: it is written readable by root alone, under
+// systemd's default umask and over a log an earlier run left readable by
+// everyone.
+func TestInstallMidwayEnrollLogIsRootsAlone(t *testing.T) {
+	unit := readFile(t, "../../deploy/midway.service")
+	m := newHostBox(t, map[string]string{"linux-arm64/subspace": builtTool, "linux-arm64/midway": builtTool, "midway.service": unit})
+	m.touch("mounted")
+	// A host not enrolled yet, and a systemd-run that runs the command here
+	// with the umask of a transient unit.
+	writeExec(t, filepath.Join(m.root, "stubs/subspace"), "#!/bin/sh\n[ \"$1\" = up ] && echo 'code ABCD-EFGH'\nexit 0\n")
+	writeExec(t, filepath.Join(m.root, "stubs/systemd-run"), `#!/bin/sh
+while :; do case $1 in --unit) shift 2 ;; --*) shift ;; *) break ;; esac; done
+umask 022
+exec "$@"
+`)
+	log := filepath.Join(m.root, "var/log/midway-enroll.log")
+	if err := os.WriteFile(log, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(log, 0o644)
+	if out, err := m.run("install-midway.sh", []string{"bucket", "v1", "master.example.com", "midway"}, "SUMS_SHA256="+sha([]byte(m.sums))); err != nil {
+		t.Fatalf("install-midway.sh: %v\n%s", err, out)
+	}
+	fi, err := os.Stat(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, log); !strings.Contains(got, "code ABCD-EFGH") {
+		t.Fatalf("the enrollment did not write its log: %q", got)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("the enrollment log has mode %v, want 0600", fi.Mode().Perm())
 	}
 }
 

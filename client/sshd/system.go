@@ -41,6 +41,37 @@ func SystemDropInContent(certFile, caFile, fqdn, listen string) string {
 	return conf
 }
 
+// CheckHostAnswer reports why a coordinator's answer to a host certificate
+// request for hostKey (an authorized_keys line) must not be written into
+// /etc/ssh: the certificate is to be one line, a host certificate for that
+// key, and the user CA one line, a public key. A second line in the CA file
+// would be one more CA the system sshd trusts.
+func CheckHostAnswer(hostKey, certificate, userCA string) error {
+	if strings.ContainsAny(certificate+userCA, "\n\r") {
+		return errors.New("malformed host certificate answer: more than one line")
+	}
+	c, err := sshcert.Parse([]byte(certificate))
+	if err != nil {
+		return fmt.Errorf("malformed host certificate answer: %w", err)
+	}
+	if c.Type != sshcert.HostCert {
+		return errors.New("malformed host certificate answer: not a host certificate")
+	}
+	pub, _, err := sshcert.ParseAuthorizedKey([]byte(hostKey))
+	if err != nil {
+		return fmt.Errorf("host key: %w", err)
+	}
+	want, err1 := sshcert.MarshalPublicKey(pub)
+	got, err2 := sshcert.MarshalPublicKey(c.Key)
+	if err1 != nil || err2 != nil || !bytes.Equal(want, got) {
+		return errors.New("the host certificate answer is for another host key")
+	}
+	if _, _, err := sshcert.ParseAuthorizedKey([]byte(userCA)); err != nil {
+		return fmt.Errorf("malformed user CA answer: %w", err)
+	}
+	return nil
+}
+
 // systemSetup is what a setup-host drop-in says.
 type systemSetup struct {
 	certFile, caFile, fqdn, listen string

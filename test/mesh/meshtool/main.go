@@ -146,7 +146,7 @@ func approver(origin, caFile, username, link string) {
 	pool.AppendCertsFromPEM(pemBytes)
 	jar, _ := cookiejar.New(nil)
 	c := &client{origin: origin, http: &http.Client{Jar: jar, Timeout: 30 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}}
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool}}}}
 	host := strings.TrimPrefix(origin, "https://")
 	key := webauthntest.New(host, origin, false)
 

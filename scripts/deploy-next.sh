@@ -178,17 +178,22 @@ install-master)
 	kek=$(output "$BASE_STACK" KekArn)
 	case $HARDWARE_KEYS in enforce | warn) ;; *) die "HARDWARE_KEYS must be enforce or warn" ;; esac
 	case $ALLOWED_AAGUIDS in *[!0-9a-fA-F,-]*) die "ALLOWED_AAGUIDS: AAGUIDs (UUIDs) separated by commas, nothing else" ;; esac
-	roots=
+	roots= roots_sha=
 	if [ -n "$ATTESTATION_ROOTS" ]; then
 		[ -f "$ATTESTATION_ROOTS" ] || die "ATTESTATION_ROOTS: no file $ATTESTATION_ROOTS"
 		grep -q 'BEGIN CERTIFICATE' "$ATTESTATION_ROOTS" || die "ATTESTATION_ROOTS: $ATTESTATION_ROOTS holds no certificate"
+		# Like every other file the host installs, the roots are checked
+		# there against a hash taken here, not believed for being in the
+		# bucket.
+		roots_sha=$(shasum -a 256 "$ATTESTATION_ROOTS" | cut -d' ' -f1)
+		[ ${#roots_sha} -eq 64 ] || die "can't hash $ATTESTATION_ROOTS"
 		roots=attestation-roots.pem
 		aws s3 cp --only-show-errors "$ATTESTATION_ROOTS" "s3://$b/artifacts/$VERSION/$roots"
 	fi
 	if [ -z "$ATTESTATION_ROOTS" ] || [ -z "$ALLOWED_AAGUIDS" ]; then
 		say "ATTESTATION_ROOTS or ALLOWED_AAGUIDS is not set in $ENVFILE: the files on the master host stay as they are (/etc/master/attestation-roots.pem, /etc/master/allowed-aaguids); until both hold something, no key counts as a hardware key"
 	fi
-	ssm master "aws s3 cp --only-show-errors s3://$b/artifacts/$VERSION/install-master.sh /root/install-master.sh && sh /root/install-master.sh '$b' '$VERSION' '$kek' '$CONTROL_HOST' '$MESH_DOMAIN' '$GATE_DOMAIN' '$MESH_CIDR' '$ADMIN' '$HARDWARE_KEYS' '$ALLOWED_AAGUIDS' '$roots'"
+	ssm master "aws s3 cp --only-show-errors s3://$b/artifacts/$VERSION/install-master.sh /root/install-master.sh && sh /root/install-master.sh '$b' '$VERSION' '$kek' '$CONTROL_HOST' '$MESH_DOMAIN' '$GATE_DOMAIN' '$MESH_CIDR' '$ADMIN' '$HARDWARE_KEYS' '$ALLOWED_AAGUIDS' '$roots' '$roots_sha'"
 	ssm master "master config set relay_domain '$RELAY_DOMAIN' 2>&1 || true"
 	;;
 install-relay)

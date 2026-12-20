@@ -7,9 +7,9 @@
 # host whose store is empty, it initializes a new network instead.
 #
 # install-master.sh BUCKET VERSION KEK_ARN CONTROL_HOST MESH_DOMAIN GATE_DOMAIN MESH_CIDR ADMIN \
-#                   [HARDWARE_KEYS [ALLOWED_AAGUIDS [ROOTS_OBJECT]]]
+#                   [HARDWARE_KEYS [ALLOWED_AAGUIDS [ROOTS_OBJECT ROOTS_SHA256]]]
 #
-# The last three are about the hardware-key rule for superadmins and admins
+# The last four are about the hardware-key rule for superadmins and admins
 # (docs/operations.md, "Hardware keys"):
 #   HARDWARE_KEYS    enforce (default) or warn: a new network's setting. On
 #                    an upgrade it is not read: the network keeps its own
@@ -21,10 +21,18 @@
 #                    vendors' attestation roots; installed as
 #                    /etc/master/attestation-roots.pem. Empty: the file on
 #                    the host is left as it is.
+#   ROOTS_SHA256     the SHA-256 of that file, taken on the machine that
+#                    uploaded it: a file in the bucket with another hash is
+#                    refused. Required with ROOTS_OBJECT.
 set -eu
 B=$1 V=$2 KEK=$3 CONTROL=$4 MESH=$5 GATE=$6 CIDR=$7 ADMIN=$8
-HARDWARE_KEYS=${9:-enforce} AAGUIDS=${10:-} ROOTS=${11:-}
+HARDWARE_KEYS=${9:-enforce} AAGUIDS=${10:-} ROOTS=${11:-} ROOTS_SHA256=${12:-}
 case $HARDWARE_KEYS in enforce | warn) ;; *) echo "master: HARDWARE_KEYS must be enforce or warn, not '$HARDWARE_KEYS'" >&2; exit 1 ;; esac
+if [ -n "$ROOTS" ]; then
+	case $ROOTS_SHA256 in *[!0-9a-f]*) ROOTS_SHA256= ;; esac
+	[ ${#ROOTS_SHA256} -eq 64 ] ||
+		{ echo "master: no SHA-256 for $ROOTS (scripts/deploy-next.sh passes it); nothing was changed" >&2; exit 1; }
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -91,6 +99,8 @@ roots_file=/etc/master/attestation-roots.pem
 models_file=/etc/master/allowed-aaguids
 if [ -n "$ROOTS" ]; then
 	aws s3 cp --only-show-errors "s3://$B/artifacts/$V/$ROOTS" attestation-roots.pem
+	echo "$ROOTS_SHA256  attestation-roots.pem" | sha256sum -c - >/dev/null ||
+		{ echo "master: $ROOTS in the bucket is not the file deploy-next.sh uploaded" >&2; exit 1; }
 	grep -q 'BEGIN CERTIFICATE' attestation-roots.pem || { echo "master: $ROOTS holds no certificate" >&2; exit 1; }
 	roots_file=attestation-roots.pem
 fi

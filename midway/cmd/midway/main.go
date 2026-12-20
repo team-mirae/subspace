@@ -62,6 +62,9 @@ func main() {
 	case "version", "--version":
 		fmt.Println("midway", core.Version)
 	case "serve":
+		if err := core.Undumpable(); err != nil {
+			fmt.Fprintln(os.Stderr, "midway: warning: memory stays open to same-user processes:", err)
+		}
 		err = serve(os.Args[2:])
 	case "routes":
 		err = routes(os.Args[2:])

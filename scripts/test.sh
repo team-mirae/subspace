@@ -63,21 +63,30 @@ fuzz() {
 	tmp=$(mktemp -d)
 	pids=""
 	run() { # dir target pkg
-		name=$(echo "$2$3" | tr '/.' '__')
+		name=$(echo "$2_${3#github.com/team-mirae/subspace/}" | tr '/.' '__')
 		(cd "$1" && go test -run '^$' -fuzz "^$2\$" -fuzztime "$FUZZTIME" -parallel 2 "$3" >"$tmp/$name.log" 2>&1 \
 			&& echo ok >"$tmp/$name.ok") &
 		pids="$pids $!"
 	}
-	for t in FuzzChaCha20 FuzzHChaCha20 FuzzPoly1305 FuzzChaCha20Poly1305 FuzzXChaCha20Poly1305 FuzzBLAKE2s; do
-		run core/xref "$t" .
-	done
-	run . FuzzParse ./core/wireguard/
-	run . FuzzParse ./core/dotenv/
-	run . FuzzParse ./core/crypto/suite/
-	run . FuzzRespond ./core/keyx/
-	run . FuzzReplay ./master/store/
-	run . FuzzDecode ./core/cbor/
-	run . FuzzParse ./core/sshcert/
+	# Every Fuzz function in both modules: go test -list prints a package's
+	# matching names, then "ok <import path> <time>".
+	found() { # dir
+		list_f=$(mktemp)
+		(cd "$1" && go test -list '^Fuzz' ./...) >"$list_f" 2>&1 || { cat "$list_f" >&2; rm -f "$list_f"; echo "FAIL: go test -list in $1" >&2; exit 1; }
+		awk -v d="$1" '/^Fuzz/ { n[++c] = $1; next } /^ok/ { for (i = 1; i <= c; i++) print d, n[i], $2; c = 0 }' "$list_f"
+		rm -f "$list_f"
+	}
+	targets=$(found .; found core/xref)
+	count=$(printf '%s\n' "$targets" | grep -c .)
+	# A Fuzz function the list missed (a build tag, a package that failed to
+	# list) would silently never run.
+	declared=$(git ls-files '*_test.go' | xargs grep -h '^func Fuzz' | wc -l | tr -d ' ')
+	[ "$count" -eq "$declared" ] || { echo "FAIL: $declared Fuzz functions declared, $count found by go test -list"; exit 1; }
+	while read -r dir target pkg; do
+		run "$dir" "$target" "$pkg"
+	done <<EOF
+$targets
+EOF
 	for p in $pids; do wait "$p" || true; done
 	failed=0
 	for f in "$tmp"/*.log; do
@@ -90,7 +99,7 @@ fuzz() {
 	done
 	rm -rf "$tmp"
 	[ $failed -eq 0 ] || exit 1
-	note "fuzz: 11 targets x $FUZZTIME"
+	note "fuzz: $count targets x $FUZZTIME"
 }
 
 full() {

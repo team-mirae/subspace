@@ -461,7 +461,7 @@ func TestInstallPathsTurnTheHardwareKeyRuleOn(t *testing.T) {
 	deploy := readFile(t, "../../scripts/deploy-next.sh")
 	for _, want := range []string{
 		"HARDWARE_KEYS=${HARDWARE_KEYS:-enforce}",
-		`'$ADMIN' '$HARDWARE_KEYS' '$ALLOWED_AAGUIDS' '$roots'"`,
+		`'$ADMIN' '$HARDWARE_KEYS' '$ALLOWED_AAGUIDS' '$roots' '$roots_sha'"`,
 	} {
 		if !strings.Contains(deploy, want) {
 			t.Errorf("deploy-next.sh: no %s", want)

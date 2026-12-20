@@ -65,5 +65,9 @@ if subspace status 2>/dev/null | grep -q "tranche gate"; then
 fi
 echo "== enrolling $NAME into the gate tranche with https://$CONTROL (approve the code on the device page)"
 cd /
+# The log holds the enrollment code, which makes whoever enters it first the
+# node's owner: it is root's alone (one left by an earlier run goes first, as
+# it may be readable by everyone).
+rm -f /var/log/midway-enroll.log
 systemd-run --unit midway-enroll --collect \
-	sh -c "subspace up --server https://$CONTROL --tranche gate --name $NAME > /var/log/midway-enroll.log 2>&1"
+	sh -c "umask 077; subspace up --server https://$CONTROL --tranche gate --name $NAME > /var/log/midway-enroll.log 2>&1"

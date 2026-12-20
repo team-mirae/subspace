@@ -11,6 +11,9 @@
 #      (master, midway, core/crypto/suite callers): they use core/crypto/suite
 #   5. every .go file starts with the SPDX header
 #   6. gofmt clean
+#   7. code that ships (not _test.go) keeps TLS verification on, sets a TLS
+#      MinVersion of 1.3 (1.2 where it must) and imports unsafe only where
+#      listed
 set -eu
 cd "$(dirname "$0")/.."
 MOD=github.com/team-mirae/subspace
@@ -63,6 +66,52 @@ done
 
 for f in $(git ls-files --cached --others --exclude-standard '*.go'); do
 	head -n 1 "$f" | grep -qx '// SPDX-License-Identifier: BSD-2-Clause' || err "missing SPDX header: $f"
+done
+
+# Guard-rails for code that ships; tests may skip verification or poke at
+# internals. Every tls.Config literal names its MinVersion: TLS 1.3, or 1.2
+# in TLS12_OK (browsers, arbitrary upstreams, a first contact through the
+# public web PKI). Only SKIPVERIFY_OK turns standard certificate verification
+# off (and must verify in VerifyConnection instead), and only UNSAFE_OK
+# imports unsafe (syscall structures, the alias check, the monotonic clock).
+# Shrink these lists; grow them only with a reason in the file.
+TLS12_OK='midway/cmd/midway/main.go midway/gate/proxy.go relay/coordclient/coordclient.go'
+SKIPVERIFY_OK='midway/gate/proxy.go'
+UNSAFE_OK='client/daemon/peercred_darwin.go client/tun/tun_darwin.go client/tun/tun_linux.go
+core/crypto/internal/alias/alias.go core/wireguard/clock_linux.go master/hostctl/peercred_darwin.go'
+listed() { # $1 = file, $2 = list
+	for ok in $2; do [ "$1" = "$ok" ] && return 0; done
+	return 1
+}
+for f in $(git ls-files --cached --others --exclude-standard '*.go' | grep -v '_test\.go$'); do
+	if grep -q 'InsecureSkipVerify' "$f" && ! listed "$f" "$SKIPVERIFY_OK"; then
+		err "$f: InsecureSkipVerify outside SKIPVERIFY_OK"
+	fi
+	if grep -Eq '^[[:space:]]*(import[[:space:]]+)?(_[[:space:]]+)?"unsafe"' "$f" && ! listed "$f" "$UNSAFE_OK"; then
+		err "$f: imports unsafe outside UNSAFE_OK"
+	fi
+	if grep -Eq 'tls\.Version(SSL30|TLS10|TLS11)\b' "$f"; then
+		err "$f: a TLS version below 1.2"
+	fi
+	if grep -q 'tls\.VersionTLS12' "$f" && ! listed "$f" "$TLS12_OK"; then
+		err "$f: TLS 1.2 outside TLS12_OK"
+	fi
+	# A tls.Config literal, followed to its closing brace, must set MinVersion.
+	nomin=$(awk '
+		!inlit && (i = index($0, "tls.Config{")) {
+			inlit = 1; depth = 0; body = ""; at = FNR; $0 = substr($0, i + length("tls.Config"))
+		}
+		inlit {
+			for (j = 1; j <= length($0); j++) {
+				ch = substr($0, j, 1); body = body ch
+				if (ch == "{") depth++
+				else if (ch == "}" && --depth == 0) {
+					if (body !~ /MinVersion/) print at
+					inlit = 0; break
+				}
+			}
+		}' "$f")
+	for at in $nomin; do err "$f:$at: tls.Config without MinVersion"; done
 done
 
 unformatted=$(gofmt -l $(git ls-files --cached --others --exclude-standard '*.go'))

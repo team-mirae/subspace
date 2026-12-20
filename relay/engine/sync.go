@@ -23,10 +23,10 @@ var ErrUnchanged = errors.New("relay configuration unchanged")
 const SyncInterval = 30 * time.Second
 
 // RunSync reports usage to the coordinator and applies its configuration
-// until ctx ends. If the coordinator holds the request (long-poll) the next
-// one follows at once; a quick unchanged answer is repeated every
-// SyncInterval, a changed one after a second (so pushed changes keep
-// flowing). Errors back off from 5 s to 60 s; the relay keeps serving on its
+// until ctx ends. If the coordinator holds the request (long-poll) for
+// SyncInterval or longer the next one follows at once; a quicker unchanged
+// answer is repeated SyncInterval after it started, a changed one after a
+// second (so pushed changes keep flowing). Errors back off from 5 s to 60 s; the relay keeps serving on its
 // cached configuration meanwhile (tickets still expire). result is called
 // after every attempt, with the configuration to cache on success.
 func (r *Relay) RunSync(ctx context.Context, version string, fetch SyncFunc, result func(*state.Config, error)) {
@@ -41,9 +41,11 @@ func (r *Relay) RunSync(ctx context.Context, version string, fetch SyncFunc, res
 		if errors.Is(err, ErrUnchanged) {
 			backoff = 5 * time.Second
 			result(nil, nil)
-			continue // poll again at once: the coordinator holds the request
-		}
-		if err != nil {
+			// A request held for SyncInterval or longer is followed at once;
+			// one answered sooner waits out the rest of it, whatever the
+			// coordinator does.
+			wait = SyncInterval - time.Since(start)
+		} else if err != nil {
 			result(nil, err)
 			wait = backoff
 			backoff = min(backoff*2, 60*time.Second)

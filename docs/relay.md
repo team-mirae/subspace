@@ -138,8 +138,10 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
     configured offset; persisted (day + counter) and fsynced at least every 10 s and on exit;
     at the cap answer LimitReached with the next day boundary; control traffic exempt.
   - Master connection: `relay/sync`, reporting usage. The master holds each request until the
-    configuration changes or its long-poll deadline passes, and the relay asks again at once;
-    a master that answers at once is asked every 30 s, errors back off from 5 s to 60 s. The
+    configuration changes or its long-poll deadline passes. The relay asks again a second
+    after a change, at once after a wait of 30 s or more, and otherwise 30 s after the last
+    request started, so a master that answers at once is asked every 30 s; errors back off
+    from 5 s to 60 s. The
     relay applies ticket keys (drops registrations made under a key no longer accepted),
     denylist (drops registrations of denylisted keys), revoked certificate serials (refuses
     registrations with a revoked client certificate and drops live ones; cached with the

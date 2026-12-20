@@ -240,6 +240,50 @@ func TestSuspensionDuringSignInLeavesNoSession(t *testing.T) {
 	}
 }
 
+// Signing out ended only a session that was live at that moment. One
+// refused for a reason that can be undone (here its key flagged, then
+// cleared) stayed on file, and came back for any copy of its cookie.
+func TestLogoutEndsASessionRefusedForNow(t *testing.T) {
+	e := setup(t)
+	k := webauthntest.New(rpID, origin, false)
+	cred, err := e.register("admin", k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := e.login("admin", k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flag := func(reason string) {
+		t.Helper()
+		if err := e.a.Store.Update(host, "credential.flag", func(tx *store.Tx) error {
+			c, _ := store.Get(tx, db.Credentials, cred.ID)
+			c.Flagged = reason
+			return store.Put(tx, db.Credentials, c)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flag("test")
+	if _, _, err := e.a.Session(tok); !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("a session of a flagged key: %v", err)
+	}
+	if err := e.a.Logout(tok); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.sessions()); n != 0 {
+		t.Fatalf("%d sessions after signing out, want none", n)
+	}
+	flag("")
+	if _, _, err := e.a.Session(tok); !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("the signed-out session after the flag was cleared: %v", err)
+	}
+	// A token that names nothing is no error.
+	if err := e.a.Logout("no-such-token"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Finding #44: expired sessions and spent links were never removed.
 func TestPruneRemovesWhatCanNoLongerBeUsed(t *testing.T) {
 	e := setup(t)

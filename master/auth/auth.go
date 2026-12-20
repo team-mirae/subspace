@@ -798,13 +798,20 @@ func (s *Service) Session(token string) (model.Session, model.User, error) {
 // Fresh reports whether a session was created within the step-up window.
 func (s *Service) Fresh(sess model.Session) bool { return s.Now().Sub(sess.IssuedAt) <= StepUpWindow }
 
-// Logout deletes the session.
+// Logout deletes the session, live or not: one refused only for now (its
+// key flagged, the hardware-key rule enforced, the classical cutoff
+// reached) would come back for any copy of the cookie when that is undone.
 func (s *Service) Logout(token string) error {
-	sess, user, err := s.Session(token)
-	if err != nil {
+	var sess model.Session
+	var ok bool
+	s.Store.View(func(v *store.View) error {
+		sess, ok = store.Get(v, db.Sessions, hashToken(token))
+		return nil
+	})
+	if !ok {
 		return nil
 	}
-	return s.Store.Update(store.Actor{UserID: user.ID, CredentialID: sess.CredentialID, AuthClass: sess.AuthClass}, "session.logout", func(tx *store.Tx) error {
+	return s.Store.Update(store.Actor{UserID: sess.UserID, CredentialID: sess.CredentialID, AuthClass: sess.AuthClass}, "session.logout", func(tx *store.Tx) error {
 		if _, ok := store.Get(tx, db.Sessions, sess.ID); !ok {
 			return nil // ended meanwhile
 		}

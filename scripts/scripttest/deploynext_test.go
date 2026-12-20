@@ -478,6 +478,44 @@ func TestInstallMasterUpgradeNeverInits(t *testing.T) {
 	}
 }
 
+// The attestation roots, uploaded apart from the build, are installed only
+// when they are the file whose hash came with the command: one replaced in
+// the bucket, or given without a hash, is refused and the file on the host
+// left as it was.
+func TestInstallMasterChecksTheRootsItWasGiven(t *testing.T) {
+	const roots = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+	const other = "-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----\n"
+	for _, c := range []struct {
+		name, inBucket, hash string
+		ok                   bool
+	}{
+		{"no hash", roots, "", false},
+		{"not a hash", roots, "zz" + sha([]byte(roots))[2:], false},
+		{"replaced in the bucket", other, sha([]byte(roots)), false},
+		{"the uploaded file", roots, sha([]byte(roots)), true},
+	} {
+		b := masterBox(t)
+		b.touch("mounted")
+		b.touch("var/lib/master/log")
+		writeExec(t, filepath.Join(b.root, "bucket/artifacts/v1/attestation-roots.pem"), c.inBucket)
+		args := append(append([]string{}, masterArgs...), "enforce", "", "attestation-roots.pem", c.hash)
+		out, err := b.run("install-master.sh", args, "SUMS_SHA256="+sha([]byte(b.sums)))
+		gotInstalled := strings.Contains(b.log(), "attestation-roots.pem "+b.root+"/etc/master/attestation-roots.pem")
+		if c.ok {
+			if err != nil || !gotInstalled {
+				t.Errorf("%s: not installed: %v\n%s\n%s", c.name, err, out, b.log())
+			}
+			continue
+		}
+		if err == nil || gotInstalled {
+			t.Errorf("%s: installed (err %v):\n%s\n%s", c.name, err, out, b.log())
+		}
+		if c.hash != sha([]byte(roots)) && strings.Contains(b.log(), "built-master") {
+			t.Errorf("%s: the host was changed before the arguments were checked:\n%s", c.name, b.log())
+		}
+	}
+}
+
 const builtTool = "#!/bin/sh\necho \"built-$(basename \"$0\") $*\" >> \"$ROOT/log\"\n[ \"$(basename \"$0\")\" = relay ] && mkdir -p \"$ROOT/etc/relay\"\nexit 0\n"
 
 // Each install script believes the bucket's SHA256SUMS only if it is the

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/team-mirae/subspace/core/relayproto"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -129,5 +130,57 @@ func TestForwarderDropsRelabelledDatagrams(t *testing.T) {
 	f.mu.Unlock()
 	if ok {
 		t.Fatal("a removed peer's index was kept")
+	}
+}
+
+// What the kernel sends a relayed peer goes to the relay, up to the most a
+// relay carries; anything larger is dropped at the forwarder, whole, and
+// what comes after it still goes.
+func TestForwarderSendsWhatARelayCarries(t *testing.T) {
+	m, r, _, _, _ := relayFrames(t, nil)
+	r.udpOK = time.Now().Add(time.Hour)
+	sent := make(chan int, 8)
+	m.cfg.SendUDP = func(b []byte, _ netip.AddrPort) error {
+		d, err := relayproto.ParseData(b, true)
+		if err != nil {
+			t.Error(err)
+		}
+		sent <- len(d.Payload)
+		return nil
+	}
+	kernel, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kernel.Close()
+	var peer Key
+	peer[0] = 1
+	var paths *Paths
+	f := NewForwarder(uint16(kernel.LocalAddr().(*net.UDPAddr).Port), m, func() *Paths { return paths })
+	defer f.Close()
+	paths = NewPaths(m, f.Endpoint)
+	paths.SetPeers(map[Key][]netip.AddrPort{peer: nil})
+
+	for _, n := range []int{relayproto.MaxPayload, relayproto.MaxPayload + 1, 9000, 200} {
+		msg := make([]byte, n)
+		msg[0] = wireguard.MessageTransportType
+		if _, err := kernel.WriteToUDPAddrPort(msg, f.Endpoint(peer)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []int{relayproto.MaxPayload, 200} {
+		select {
+		case n := <-sent:
+			if n != want {
+				t.Fatalf("a %d-byte payload went to the relay, want %d", n, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("the %d-byte datagram did not go to the relay", want)
+		}
+	}
+	select {
+	case n := <-sent:
+		t.Fatalf("a %d-byte payload went to the relay", n)
+	case <-time.After(100 * time.Millisecond):
 	}
 }

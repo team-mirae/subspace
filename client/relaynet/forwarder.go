@@ -149,25 +149,36 @@ func (f *Forwarder) fromPeer(src Key, msg []byte) bool {
 
 // Endpoint returns (creating if needed) the loopback endpoint for peer.
 func (f *Forwarder) Endpoint(peer Key) netip.AddrPort {
+	if c := f.sock(peer); c != nil {
+		return c.LocalAddr().(*net.UDPAddr).AddrPort()
+	}
+	return netip.AddrPort{}
+}
+
+// sock returns (creating if needed) peer's loopback socket; nil after
+// Close or if none can be made.
+func (f *Forwarder) sock(peer Key) *net.UDPConn {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if c, ok := f.socks[peer]; ok {
-		return c.LocalAddr().(*net.UDPAddr).AddrPort()
+		return c
 	}
 	if f.shut {
-		return netip.AddrPort{}
+		return nil
 	}
 	c, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), 0)))
 	if err != nil {
-		return netip.AddrPort{}
+		return nil
 	}
 	f.socks[peer] = c
 	go f.pump(peer, c)
-	return c.LocalAddr().(*net.UDPAddr).AddrPort()
+	return c
 }
 
 func (f *Forwarder) pump(peer Key, c *net.UDPConn) {
-	buf := make([]byte, 65535)
+	// One byte more than a relay carries: a read that fills it was
+	// larger, and no relay would take it.
+	buf := make([]byte, relayproto.MaxPayload+1)
 	for {
 		n, from, err := c.ReadFromUDPAddrPort(buf)
 		if err != nil {
@@ -175,6 +186,9 @@ func (f *Forwarder) pump(peer Key, c *net.UDPConn) {
 		}
 		if from.Addr().Unmap() != f.wg.Addr() || from.Port() != f.wg.Port() {
 			continue // only the kernel may use this socket
+		}
+		if n > relayproto.MaxPayload {
+			continue
 		}
 		f.learn(peer, buf[:n])
 		p := f.paths()
@@ -198,11 +212,7 @@ func (f *Forwarder) Deliver(src Key, payload []byte) {
 	if !f.fromPeer(src, payload) {
 		return
 	}
-	f.Endpoint(src) // make sure the socket exists
-	f.mu.Lock()
-	c := f.socks[src]
-	f.mu.Unlock()
-	if c != nil {
+	if c := f.sock(src); c != nil {
 		c.WriteToUDPAddrPort(payload, f.wg)
 	}
 }

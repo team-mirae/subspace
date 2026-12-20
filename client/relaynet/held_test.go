@@ -123,7 +123,7 @@ func TestSockDropsVirtualSources(t *testing.T) {
 	read := func() (string, netip.AddrPort, bool) {
 		select {
 		case pkt := <-s.in:
-			return string(pkt.b), pkt.from, true
+			return string(*pkt.b), pkt.from, true
 		case <-time.After(100 * time.Millisecond):
 			return "", netip.AddrPort{}, false
 		}

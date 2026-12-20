@@ -138,8 +138,10 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
     configured offset; persisted (day + counter) and fsynced at least every 10 s and on exit;
     at the cap answer LimitReached with the next day boundary; control traffic exempt.
   - Master connection: `relay/sync`, reporting usage. The master holds each request until the
-    configuration changes or its long-poll deadline passes, and the relay asks again at once;
-    a master that answers at once is asked every 30 s, errors back off from 5 s to 60 s. The
+    configuration changes or its long-poll deadline passes. The relay asks again a second
+    after a change, at once after a wait of 30 s or more, and otherwise 30 s after the last
+    request started, so a master that answers at once is asked every 30 s; errors back off
+    from 5 s to 60 s. The
     relay applies ticket keys (drops registrations made under a key no longer accepted),
     denylist (drops registrations of denylisted keys), revoked certificate serials (refuses
     registrations with a revoked client certificate and drops live ones; cached with the
@@ -147,7 +149,9 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
     echoes.
   - Certificate: renewed when less than three days are left (checked hourly), and at once when
     the master answers 409; the new chain is saved to `identity.json` and used for new
-    connections.
+    connections. A chain that is not for the relay's own key, does not chain to the pinned root
+    for client and server use, or names no relay in the relay's own domain is refused, and the
+    relay keeps the certificate it has.
 - `relay status`: cap usage, registrations, ticket key age, master reachability, certificate
   expiry, and a few `relay_*` metric lines at the end; `--json` prints the raw status file. It
   says the relay is not running when the status file is more than 30 s old.

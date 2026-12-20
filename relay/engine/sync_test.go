@@ -54,3 +54,20 @@ func TestRunSync(t *testing.T) {
 		t.Fatalf("status after failed sync %+v", s)
 	}
 }
+
+// A coordinator that answers "unchanged" at once, instead of holding the
+// request, gets one request per SyncInterval, not a busy loop.
+func TestRunSyncPacesQuickUnchanged(t *testing.T) {
+	h := newHarness(t, hopt{cap: 1e9})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	calls := 0
+	fetch := func(ctx context.Context, req api.RelaySyncRequest) (*api.RelaySyncResponse, error) {
+		calls++
+		return nil, ErrUnchanged
+	}
+	h.r.RunSync(ctx, "v9", fetch, func(*state.Config, error) {})
+	if calls != 1 {
+		t.Fatalf("%d sync requests in 300 ms against a coordinator that does not hold them", calls)
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -73,6 +74,59 @@ func (id *Identity) Certificate() (*tls.Certificate, error) {
 		return nil, err
 	}
 	return &tls.Certificate{Certificate: id.CertChain, PrivateKey: k, Leaf: leaf}, nil
+}
+
+// Renewed returns the identity with chain, a renewal answer, in place of its
+// own, and that identity as a TLS certificate. The chain is refused unless
+// its leaf is for this identity's key, chains to the pinned root for TLS
+// client and server use, and names a relay in the same domain as this one
+// (an admin may rename a relay, so the first label may change). A chain that
+// fails any of these would leave the relay unable to serve nodes or to
+// reach the coordinator to renew again, so the caller keeps what it has.
+// The clock is not checked: a leaf the CA just issued is taken as current.
+func (id Identity) Renewed(chain [][]byte) (Identity, *tls.Certificate, error) {
+	nid := id
+	nid.CertChain = chain
+	c, err := nid.Certificate()
+	if err != nil {
+		return id, nil, err
+	}
+	k := c.PrivateKey.(*ecdsa.PrivateKey)
+	if pub, ok := c.Leaf.PublicKey.(*ecdsa.PublicKey); !ok || !pub.Equal(k.Public()) {
+		return id, nil, errors.New("state: renewed certificate is not for this relay's key")
+	}
+	roots, err := id.Roots()
+	if err != nil {
+		return id, nil, err
+	}
+	inter := x509.NewCertPool()
+	at := c.Leaf.NotBefore // a moment when every certificate given is valid
+	for _, der := range chain[1:] {
+		ic, err := x509.ParseCertificate(der)
+		if err != nil {
+			return id, nil, fmt.Errorf("state: renewed chain: %w", err)
+		}
+		inter.AddCert(ic)
+		if ic.NotBefore.After(at) {
+			at = ic.NotBefore
+		}
+	}
+	for _, eku := range []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth} {
+		if _, err := c.Leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter,
+			CurrentTime: at, KeyUsages: []x509.ExtKeyUsage{eku}}); err != nil {
+			return id, nil, fmt.Errorf("state: renewed certificate does not chain to the mesh root: %w", err)
+		}
+	}
+	_, domain, _ := strings.Cut(id.FQDN, ".")
+	if len(c.Leaf.DNSNames) == 0 || domain == "" {
+		return id, nil, errors.New("state: renewed certificate names no relay")
+	}
+	label, rest, _ := strings.Cut(c.Leaf.DNSNames[0], ".")
+	if label == "" || rest != domain {
+		return id, nil, fmt.Errorf("state: renewed certificate is for %q, not a relay under %s", c.Leaf.DNSNames[0], domain)
+	}
+	nid.FQDN = c.Leaf.DNSNames[0]
+	return nid, c, nil
 }
 
 // Roots returns a pool holding only the pinned mesh root.

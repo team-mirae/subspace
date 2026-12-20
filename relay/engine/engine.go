@@ -1004,8 +1004,8 @@ func (s *stream) run() {
 		case <-s.done:
 			return
 		case b := <-s.q:
-			s.c.SetWriteDeadline(time.Now().Add(writeTimeout))
-			if _, err := s.c.Write(b); err != nil {
+			// With what else is already queued, in as few writes as fit.
+			if err := relayproto.WriteQueued(s.c, writeTimeout, b, s.q); err != nil {
 				s.close()
 				return
 			}

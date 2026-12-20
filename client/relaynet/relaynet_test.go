@@ -4,6 +4,7 @@ package relaynet
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -271,5 +272,29 @@ func TestStalledRelayNeverBlocksSend(t *testing.T) {
 	r.mu.Unlock()
 	if conn != nil || stalled <= 0 || stalled > stallHold {
 		t.Fatalf("after the write failed: conn %v, stalled for %v", conn != nil, stalled)
+	}
+}
+
+// Frames read into one buffer come out whole and in order, each only until
+// the next read; a frame larger than the buffer gets one of its own.
+func TestReadStreamIntoReusesBuffer(t *testing.T) {
+	var wire []byte
+	frames := [][]byte{bytes.Repeat([]byte{1}, 100), bytes.Repeat([]byte{2}, 50), bytes.Repeat([]byte{3}, 300)}
+	for _, f := range frames {
+		wire, _ = relayproto.AppendStream(wire, f)
+	}
+	br := bufio.NewReader(bytes.NewReader(wire))
+	buf := make([]byte, 200)
+	for i, want := range frames {
+		f, err := readStreamInto(br, buf)
+		if err != nil || !bytes.Equal(f, want) {
+			t.Fatalf("frame %d: %v", i, err)
+		}
+		if reused := &f[0] == &buf[0]; reused != (len(want) <= len(buf)) {
+			t.Fatalf("frame %d of %d bytes: buffer reused %v", i, len(want), reused)
+		}
+	}
+	if _, err := readStreamInto(br, buf); err == nil {
+		t.Fatal("read past the end")
 	}
 }

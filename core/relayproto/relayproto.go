@@ -38,6 +38,7 @@ import (
 	"hash"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/team-mirae/subspace/core/crypto/chacha20poly1305"
@@ -277,19 +278,21 @@ func ParseBindCheck(b []byte) (nonce [NonceLen]byte, err error) {
 // session id, counter and MAC; over the TLS stream (key == nil) none of
 // them.
 func Data(session [SessionLen]byte, key []byte, ctr uint64, dst [KeyLen]byte, channel byte, payload []byte) []byte {
-	var b []byte
 	if key != nil {
-		b = upHeader(TypeData, session, ctr, KeyLen+1+len(payload))
-	} else {
-		b = start(TypeData, KeyLen+1+len(payload))
+		return NewMACer(key).Data(session, ctr, dst, channel, payload)
 	}
+	b := start(TypeData, KeyLen+1+len(payload))
 	b = append(b, dst[:]...)
 	b = append(b, channel)
-	b = append(b, payload...)
-	if key != nil {
-		b = sealed(key, b)
-	}
-	return b
+	return append(b, payload...)
+}
+
+// Data is Data over UDP with m's session key.
+func (m *MACer) Data(session [SessionLen]byte, ctr uint64, dst [KeyLen]byte, channel byte, payload []byte) []byte {
+	b := upHeader(TypeData, session, ctr, KeyLen+1+len(payload))
+	b = append(b, dst[:]...)
+	b = append(b, channel)
+	return m.Seal(append(b, payload...))
 }
 
 // SessionOf returns the session id and counter of a UDP Bind, Keepalive,
@@ -522,6 +525,26 @@ func ParseDeliver(b, key []byte) (ctr uint64, src [KeyLen]byte, channel byte, pa
 	if err != nil {
 		return 0, src, 0, nil, err
 	}
+	return parseDeliverBody(ctr, body)
+}
+
+// ParseDeliver is ParseDeliver over UDP, checking the MAC with m's session
+// key.
+func (m *MACer) ParseDeliver(b []byte) (ctr uint64, src [KeyLen]byte, channel byte, payload []byte, err error) {
+	if !IsFrame(b) || Type(b) != TypeDeliver {
+		return 0, src, 0, nil, ErrMalformed
+	}
+	body := b[header:]
+	if len(body) < CounterLen+MACLen {
+		return 0, src, 0, nil, ErrMalformed
+	}
+	if !m.Check(b) {
+		return 0, src, 0, nil, ErrBadMAC
+	}
+	return parseDeliverBody(binary.BigEndian.Uint64(body), body[CounterLen:len(body)-MACLen])
+}
+
+func parseDeliverBody(ctr uint64, body []byte) (_ uint64, src [KeyLen]byte, channel byte, payload []byte, err error) {
 	if len(body) < KeyLen+1 || len(body)-KeyLen-1 > MaxPayload {
 		return 0, src, 0, nil, ErrMalformed
 	}
@@ -838,6 +861,56 @@ func AppendStream(dst, b []byte) ([]byte, error) {
 	}
 	dst = binary.BigEndian.AppendUint16(dst, uint16(len(b)))
 	return append(dst, b...), nil
+}
+
+// StreamBatch bounds how many bytes of queued stream frames WriteQueued
+// puts in one Write.
+const StreamBatch = 16 << 10
+
+var batchPool = sync.Pool{New: func() any { b := make([]byte, 0, StreamBatch); return &b }}
+
+// WriteQueued writes frame, which carries its stream framing and was taken
+// from q, to c along with the frames already waiting in q: as many as fit
+// in StreamBatch bytes go out in one Write under one deadline, the rest in
+// the next. It never waits for a frame to fill a batch, so a frame on its
+// own goes out as before. A write error ends it.
+func WriteQueued(c net.Conn, timeout time.Duration, frame []byte, q <-chan []byte) error {
+	var bp *[]byte
+	defer func() {
+		if bp != nil {
+			batchPool.Put(bp)
+		}
+	}()
+	for frame != nil {
+		out, batched := frame, false
+		frame = nil
+	fill:
+		for len(out) < StreamBatch {
+			var f []byte
+			select {
+			case f = <-q:
+			default:
+				break fill
+			}
+			if len(out)+len(f) > StreamBatch {
+				frame = f // starts the next write
+				break
+			}
+			if !batched {
+				if bp == nil {
+					bp = batchPool.Get().(*[]byte)
+				}
+				*bp, batched = append((*bp)[:0], out...), true
+			}
+			*bp = append(*bp, f...)
+			out = *bp
+		}
+		c.SetWriteDeadline(time.Now().Add(timeout))
+		if _, err := c.Write(out); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ---- address encoding: 1 byte family (4|6) + addr + 2 byte port ----

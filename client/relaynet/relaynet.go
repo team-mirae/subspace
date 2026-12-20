@@ -658,8 +658,8 @@ func (r *relay) serve(conn *tls.Conn, br *bufio.Reader, q <-chan []byte) <-chan 
 			case <-gone:
 				return
 			case f := <-q:
-				conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-				if _, err := conn.Write(f); err != nil {
+				// With what else is already queued, in as few writes as fit.
+				if err := relayproto.WriteQueued(conn, writeTimeout, f, q); err != nil {
 					r.writeFailed(conn, err)
 					return
 				}

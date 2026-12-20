@@ -38,6 +38,7 @@ import (
 	"hash"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/team-mirae/subspace/core/crypto/chacha20poly1305"
@@ -838,6 +839,56 @@ func AppendStream(dst, b []byte) ([]byte, error) {
 	}
 	dst = binary.BigEndian.AppendUint16(dst, uint16(len(b)))
 	return append(dst, b...), nil
+}
+
+// StreamBatch bounds how many bytes of queued stream frames WriteQueued
+// puts in one Write.
+const StreamBatch = 16 << 10
+
+var batchPool = sync.Pool{New: func() any { b := make([]byte, 0, StreamBatch); return &b }}
+
+// WriteQueued writes frame, which carries its stream framing and was taken
+// from q, to c along with the frames already waiting in q: as many as fit
+// in StreamBatch bytes go out in one Write under one deadline, the rest in
+// the next. It never waits for a frame to fill a batch, so a frame on its
+// own goes out as before. A write error ends it.
+func WriteQueued(c net.Conn, timeout time.Duration, frame []byte, q <-chan []byte) error {
+	var bp *[]byte
+	defer func() {
+		if bp != nil {
+			batchPool.Put(bp)
+		}
+	}()
+	for frame != nil {
+		out, batched := frame, false
+		frame = nil
+	fill:
+		for len(out) < StreamBatch {
+			var f []byte
+			select {
+			case f = <-q:
+			default:
+				break fill
+			}
+			if len(out)+len(f) > StreamBatch {
+				frame = f // starts the next write
+				break
+			}
+			if !batched {
+				if bp == nil {
+					bp = batchPool.Get().(*[]byte)
+				}
+				*bp, batched = append((*bp)[:0], out...), true
+			}
+			*bp = append(*bp, f...)
+			out = *bp
+		}
+		c.SetWriteDeadline(time.Now().Add(timeout))
+		if _, err := c.Write(out); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ---- address encoding: 1 byte family (4|6) + addr + 2 byte port ----

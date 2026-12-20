@@ -190,7 +190,7 @@ func TestPunchCallAuthenticated(t *testing.T) {
 	// Nothing of this is the device's to read.
 	select {
 	case p := <-n.sock.in:
-		t.Fatalf("a %d-byte frame reached the device", len(p.b))
+		t.Fatalf("a %d-byte frame reached the device", len(*p.b))
 	default:
 	}
 	// A frame of a type this release doesn't know is dropped too.

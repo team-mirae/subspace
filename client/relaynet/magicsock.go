@@ -71,8 +71,32 @@ type Sock struct {
 }
 
 type inPacket struct {
-	b    []byte
+	b    *[]byte
 	from netip.AddrPort
+}
+
+// inBufSize fits every WireGuard datagram of a usual MTU. The queued
+// datagrams' buffers are reused: one goes back to inPool once the device
+// has read it, or when it is dropped, never while it is still queued.
+// A larger datagram gets a buffer of its own that is not kept.
+const inBufSize = 2048
+
+var inPool = sync.Pool{New: func() any { b := make([]byte, 0, inBufSize); return &b }}
+
+func queued(b []byte) *[]byte {
+	if len(b) > inBufSize {
+		c := append([]byte(nil), b...)
+		return &c
+	}
+	bp := inPool.Get().(*[]byte)
+	*bp = append((*bp)[:0], b...)
+	return bp
+}
+
+func unqueued(bp *[]byte) {
+	if cap(*bp) == inBufSize {
+		inPool.Put(bp)
+	}
 }
 
 type probe struct {
@@ -225,14 +249,18 @@ func (s *Sock) received(b []byte, from netip.AddrPort) {
 		s.handleControl(b, from)
 		return
 	}
-	s.push(append([]byte(nil), b...), from)
+	s.push(b, from)
 }
 
+// push queues a copy of b for the device to read.
 func (s *Sock) push(b []byte, from netip.AddrPort) {
+	bp := queued(b)
 	select {
-	case s.in <- inPacket{b, from}:
+	case s.in <- inPacket{bp, from}:
 	case <-s.closed:
+		unqueued(bp)
 	default: // queue full: drop, like a busy socket would
+		unqueued(bp)
 	}
 }
 
@@ -463,7 +491,7 @@ func (s *Sock) Deliver(src Key, payload []byte) {
 		}
 		return
 	}
-	s.push(append([]byte(nil), payload...), paths.DeliverFrom(src))
+	s.push(payload, paths.DeliverFrom(src))
 }
 
 // SetCallAddrs sets where the addresses of this node's punch calls come
@@ -653,7 +681,9 @@ func (s *Sock) probe(peer Key, cands []netip.AddrPort, tagged bool) {
 func (s *Sock) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
 	select {
 	case p := <-s.in:
-		return copy(b, p.b), p.from, nil
+		n := copy(b, *p.b)
+		unqueued(p.b)
+		return n, p.from, nil
 	case <-s.closed:
 		return 0, netip.AddrPort{}, ErrClosed
 	}

@@ -100,7 +100,8 @@ type Config struct {
 	// SendUDP sends a datagram to a relay from the socket whose NAT mapping
 	// matters (the userspace WireGuard socket). Nil: the Manager uses its own.
 	SendUDP func(b []byte, to netip.AddrPort) error
-	// Deliver receives a payload a relay forwarded from src.
+	// Deliver receives a payload a relay forwarded from src. payload is
+	// only good during the call: copy what is kept.
 	Deliver func(src [relayproto.KeyLen]byte, channel byte, payload []byte)
 	// Revoked returns the certificates to refuse (from the current map).
 	Revoked func() api.RevokedSet
@@ -644,8 +645,11 @@ func (r *relay) serve(conn *tls.Conn, br *bufio.Reader, q <-chan []byte) <-chan 
 	gone := make(chan struct{})
 	go func() {
 		defer close(gone)
+		// One buffer for every frame: what handleFrame passes on is
+		// copied by whatever keeps it.
+		buf := make([]byte, relayproto.MaxStreamFrame)
 		for {
-			f, err := readStream(br)
+			f, err := readStreamInto(br, buf)
 			if err != nil {
 				done <- err
 				return
@@ -811,7 +815,11 @@ func (r *relay) uninstall(conn *tls.Conn) {
 	r.mu.Unlock()
 }
 
-func readStream(br *bufio.Reader) ([]byte, error) {
+func readStream(br *bufio.Reader) ([]byte, error) { return readStreamInto(br, nil) }
+
+// readStreamInto reads one stream frame into buf if it is large enough;
+// the frame is then only good until the next read.
+func readStreamInto(br *bufio.Reader, buf []byte) ([]byte, error) {
 	var l [2]byte
 	if _, err := io.ReadFull(br, l[:]); err != nil {
 		return nil, err
@@ -820,9 +828,11 @@ func readStream(br *bufio.Reader) ([]byte, error) {
 	if n == 0 || n > relayproto.MaxStreamFrame {
 		return nil, errors.New("bad frame length")
 	}
-	b := make([]byte, n)
-	_, err := io.ReadFull(br, b)
-	return b, err
+	if n > len(buf) {
+		buf = make([]byte, n)
+	}
+	_, err := io.ReadFull(br, buf[:n])
+	return buf[:n], err
 }
 
 // udpTick is one beat towards the relay's UDP address: it keeps the NAT

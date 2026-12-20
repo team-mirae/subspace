@@ -154,8 +154,10 @@ func (q *Query) Reply(rcode int, ttl uint32, addrs []netip.Addr) []byte {
 	b = append(b, q.question...)
 	for _, a := range addrs {
 		b = appendName(b, q.Name)
-		typ, data := uint16(TypeA), a.AsSlice()
-		if a.Is6() && !a.Is4In6() {
+		// The type follows the data: an IPv4-mapped IPv6 address is an
+		// A record of 4 bytes, never one of 16.
+		typ, data := uint16(TypeA), a.Unmap().AsSlice()
+		if len(data) == 16 {
 			typ = TypeAAAA
 		}
 		b = binary.BigEndian.AppendUint16(b, typ)

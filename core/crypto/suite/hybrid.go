@@ -13,8 +13,10 @@ import (
 	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/asn1"
 	"encoding/binary"
 	"hash"
+	"math/big"
 )
 
 // params describes a hybrid suite. sx1 is the only production instance; tests
@@ -379,6 +381,9 @@ func (k *hpriv) Sign(context string, message []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if ecSig, err = lowS(ecSig, k.ec.Curve.Params().N); err != nil {
+		return nil, err
+	}
 	pqSig, err := k.pq.Sign(nil, m, &mldsa.Options{Context: context})
 	if err != nil {
 		return nil, err
@@ -387,6 +392,22 @@ func (k *hpriv) Sign(context string, message []byte) ([]byte, error) {
 	binary.BigEndian.PutUint16(out, uint16(len(ecSig)))
 	out = append(out, ecSig...)
 	return append(out, pqSig...), nil
+}
+
+// lowS returns an ECDSA signature with s in the lower half of the group
+// order. (r, s) and (r, n-s) both verify, so of each signature there is a
+// second one anybody can make; signing only the lower one leaves no choice
+// to the signer. Verify still takes either, as signers before this did not.
+func lowS(sig []byte, n *big.Int) ([]byte, error) {
+	var rs struct{ R, S *big.Int }
+	if rest, err := asn1.Unmarshal(sig, &rs); err != nil || len(rest) != 0 {
+		return nil, ErrMalformed
+	}
+	if rs.S.Cmp(new(big.Int).Rsh(n, 1)) <= 0 {
+		return sig, nil
+	}
+	rs.S.Sub(n, rs.S)
+	return asn1.Marshal(rs)
 }
 
 type hpub struct {

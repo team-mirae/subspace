@@ -10,9 +10,12 @@ import (
 	"crypto/mlkem"
 	"crypto/mlkem/mlkemtest"
 	"crypto/sha256"
+	"encoding/asn1"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"flag"
+	"math/big"
 	"os"
 	"strings"
 	"testing"
@@ -216,6 +219,35 @@ func TestSignature(t *testing.T) {
 				t.Error("verified a truncated signature")
 			}
 		})
+	}
+}
+
+// An ECDSA signature (r, s) has a twin, (r, n-s), that verifies as well and
+// that anybody can make from it. Signers give only the one with the lower s.
+func TestSignaturesHaveLowS(t *testing.T) {
+	for _, s := range suites() {
+		sk, err := s.Signature().GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		half := new(big.Int).Rsh(sk.(*hpriv).ec.Curve.Params().N, 1)
+		for i := range 64 {
+			sg, err := sk.Sign("map", []byte{byte(i)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := int(binary.BigEndian.Uint16(sg))
+			var rs struct{ R, S *big.Int }
+			if _, err := asn1.Unmarshal(sg[2:2+n], &rs); err != nil {
+				t.Fatal(err)
+			}
+			if rs.S.Cmp(half) > 0 {
+				t.Fatalf("%s: a signature with s above n/2", s.Name())
+			}
+			if err := sk.Public().Verify("map", []byte{byte(i)}, sg); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }
 

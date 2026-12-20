@@ -1269,6 +1269,7 @@ func TestIntegrationExitTable(t *testing.T) {
 		"iifname \"nltest0\" oifname \"nltest0\" counter packets 0 bytes 0 drop",
 		"iifname \"nltest0\" ip daddr @blocked counter packets 0 bytes 0 drop",
 		"iifname \"nltest0\" ct status dnat counter packets 0 bytes 0 drop",
+		"iifname \"nltest0\" ct state invalid counter packets 0 bytes 0 drop",
 		"iifname \"nltest0\" ip saddr @clients accept",
 		"iifname \"nltest0\" counter packets 0 bytes 0 drop",
 		"oifname \"nltest0\" ct state established,related accept",

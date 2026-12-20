@@ -40,6 +40,7 @@ const (
 //		iifname IF meta nfproto ipv6 counter drop
 //		iifname IF ip daddr @blocked counter drop
 //		iifname IF ct status dnat counter drop
+//		iifname IF ct state invalid counter drop
 //		iifname IF ip saddr @clients accept
 //		iifname IF counter drop
 //		oifname IF ct state established,related accept
@@ -53,13 +54,15 @@ const (
 // From the tunnel, only the clients' IPv4 packets leave by another
 // interface, masqueraded, and only to a destination outside Blocked as it
 // stands after any rewriting by the host's own rules (a published port
-// leads to a private address; a destination rewritten at all is refused).
-// Into the tunnel go only the replies. What arrives through the tunnel for
-// the host itself is for Local, its mesh address, or it is dropped: the
-// host's other addresses are no part of what an exit serves. The daemon's
-// own filter decides all of this first; the table is the second check, and
-// the one that holds for what the host's routing and NAT make of a packet
-// after the daemon passed it.
+// leads to a private address; a destination rewritten at all is refused),
+// and never a packet conntrack calls invalid: having no entry, it would
+// leave unmasqueraded, with its mesh source address. Into the tunnel go
+// only the replies. What arrives through the tunnel for the host itself
+// is for Local, its mesh address, or it is dropped: the host's other
+// addresses are no part of what an exit serves. The daemon's own filter
+// decides all of this first; the table is the second check, and the one
+// that holds for what the host's routing and NAT make of a packet after
+// the daemon passed it.
 type ExitSpec struct {
 	Interface string // the mesh interface, e.g. "subspace0"
 	// Local is the node's IPv4 mesh address on the interface.
@@ -201,6 +204,11 @@ func exitTableRequests(name string, spec *ExitSpec) []request {
 	b.rule(chainForward, "add rule: iifname "+ifname+" ct status dnat counter drop", func(x *exprList) {
 		in(x)
 		x.ctStatus(ctStatusDstNAT)
+		drop(x)
+	})
+	b.rule(chainForward, "add rule: iifname "+ifname+" ct state invalid counter drop", func(x *exprList) {
+		in(x)
+		x.ctState(ctStateInvalid)
 		drop(x)
 	})
 	b.rule(chainForward, "add rule: iifname "+ifname+" ip saddr @"+setExitClients+" accept", func(x *exprList) {

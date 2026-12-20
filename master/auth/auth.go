@@ -7,6 +7,7 @@ package auth
 
 import (
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/rand"
@@ -80,8 +81,8 @@ type Service struct {
 	// (identity.Classify). With none, no new key is a hardware key.
 	HardwareAAGUIDs [][16]byte
 
-	secret   []byte // HMAC key for decoy credential ids (SetDecoyKey)
-	decoyKey []byte // COSE key that assertions for unknown credentials are checked against
+	secret    []byte     // HMAC key for decoy credential ids (SetDecoyKey)
+	decoyKeys []decoyKey // keys nobody holds, one per algorithm (keysToCheck)
 
 	pending ceremonies
 	creds   tableCache[*credIndex]
@@ -97,7 +98,7 @@ func New(s *store.Store, wa *webauthn.Config, env *hostenv.Env, origin string) *
 	sec := make([]byte, 32)
 	rand.Read(sec)
 	return &Service{Store: s, WA: wa, Env: env, RPName: "subspace", Origin: origin, Now: time.Now,
-		secret: sec, decoyKey: newDecoyKey(), uses: ratelimit.New(useEvery, useBurst, 100000)}
+		secret: sec, decoyKeys: newDecoyKeys(), uses: ratelimit.New(useEvery, useBurst, 100000)}
 }
 
 // SetDecoyKey sets the secret the made-up credentials of unknown usernames
@@ -108,9 +109,15 @@ func New(s *store.Store, wa *webauthn.Config, env *hostenv.Env, origin string) *
 // start and after a restore.
 func (s *Service) SetDecoyKey(key []byte) { s.secret = append([]byte(nil), key...) }
 
-// newDecoyKey returns a P-256 public key as a COSE_Key, whose private half
-// is thrown away: nothing can be signed for it.
-func newDecoyKey() []byte {
+// decoyKey is a public key, as a COSE_Key, whose private half was thrown
+// away: nothing can be signed for it.
+type decoyKey struct {
+	alg int
+	key []byte
+}
+
+// newDecoyKeys returns a decoy key for each algorithm a key may use.
+func newDecoyKeys() []decoyKey {
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		panic(err)
@@ -120,10 +127,47 @@ func newDecoyKey() []byte {
 		panic(err)
 	}
 	// {1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: x, -3: y}
-	out := []byte{0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20}
-	out = append(out, pt[1:33]...)
-	out = append(out, 0x22, 0x58, 0x20)
-	return append(out, pt[33:65]...)
+	es := []byte{0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20}
+	es = append(es, pt[1:33]...)
+	es = append(es, 0x22, 0x58, 0x20)
+	es = append(es, pt[33:65]...)
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	// {1: 1 (OKP), 3: -8 (EdDSA), -1: 6 (Ed25519), -2: x}
+	ed := append([]byte{0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20}, pub...)
+	return []decoyKey{{webauthn.AlgES256, es}, {webauthn.AlgEdDSA, ed}}
+}
+
+// checkedKey is a key an assertion is checked against.
+type checkedKey struct {
+	key    []byte // COSE_Key
+	stored bool   // the credential's own key: the one whose answer counts
+}
+
+// keysToCheck returns the keys an assertion naming cred is checked against
+// (cred is nil for a credential id nobody has): one of each algorithm, the
+// stored key for its own and decoy keys for the others. Every assertion
+// then costs the same whichever algorithm the named key uses, and whether
+// there is one: checked against a P-256 decoy alone, an assertion naming a
+// made-up credential was turned down at once when its signature was 64 raw
+// bytes, which a real Ed25519 key spends a whole verification on.
+func (s *Service) keysToCheck(cred *model.Credential) []checkedKey {
+	out := make([]checkedKey, 0, len(s.decoyKeys)+1)
+	stored := false
+	for _, d := range s.decoyKeys {
+		if cred != nil && cred.COSEAlg == d.alg {
+			out = append(out, checkedKey{cred.PublicKey, true})
+			stored = true
+		} else {
+			out = append(out, checkedKey{d.key, false})
+		}
+	}
+	if cred != nil && !stored { // an algorithm without a decoy key
+		out = append(out, checkedKey{cred.PublicKey, true})
+	}
+	return out
 }
 
 func randToken(n int) string {
@@ -672,12 +716,24 @@ func (s *Service) verifyAssertion(c *ceremony, resp AssertionResponse, action st
 		}
 		return nil
 	})
+	// The same checks whether a key is on file or not, and whichever
+	// algorithm it uses (keysToCheck).
+	var named *model.Credential
+	if known {
+		named = &cred
+	}
+	var as *webauthn.Assertion
+	err := error(ErrSignInFailed)
+	for _, k := range s.keysToCheck(named) {
+		if k.stored {
+			as, err = s.WA.VerifyAssertion(c.challenge, cd, ad, sig, k.key, cred.SignCount)
+		} else {
+			s.WA.VerifyAssertion(c.challenge, cd, ad, sig, k.key, 0)
+		}
+	}
 	if !known {
-		// The same check a key on file gets, against a key nobody holds.
-		s.WA.VerifyAssertion(c.challenge, cd, ad, sig, s.decoyKey, 0)
 		return model.Credential{}, model.User{}, ErrSignInFailed
 	}
-	as, err := s.WA.VerifyAssertion(c.challenge, cd, ad, sig, cred.PublicKey, cred.SignCount)
 	if err != nil {
 		return cred, user, ErrSignInFailed
 	}

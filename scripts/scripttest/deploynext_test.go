@@ -595,6 +595,42 @@ func TestInstallRelayAndMidway(t *testing.T) {
 	}
 }
 
+// midway's enrollment log holds the code that makes whoever enters it first
+// the gate node's owner: it is written readable by root alone, under
+// systemd's default umask and over a log an earlier run left readable by
+// everyone.
+func TestInstallMidwayEnrollLogIsRootsAlone(t *testing.T) {
+	unit := readFile(t, "../../deploy/midway.service")
+	m := newHostBox(t, map[string]string{"linux-arm64/subspace": builtTool, "linux-arm64/midway": builtTool, "midway.service": unit})
+	m.touch("mounted")
+	// A host not enrolled yet, and a systemd-run that runs the command here
+	// with the umask of a transient unit.
+	writeExec(t, filepath.Join(m.root, "stubs/subspace"), "#!/bin/sh\n[ \"$1\" = up ] && echo 'code ABCD-EFGH'\nexit 0\n")
+	writeExec(t, filepath.Join(m.root, "stubs/systemd-run"), `#!/bin/sh
+while :; do case $1 in --unit) shift 2 ;; --*) shift ;; *) break ;; esac; done
+umask 022
+exec "$@"
+`)
+	log := filepath.Join(m.root, "var/log/midway-enroll.log")
+	if err := os.WriteFile(log, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(log, 0o644)
+	if out, err := m.run("install-midway.sh", []string{"bucket", "v1", "master.example.com", "midway"}, "SUMS_SHA256="+sha([]byte(m.sums))); err != nil {
+		t.Fatalf("install-midway.sh: %v\n%s", err, out)
+	}
+	fi, err := os.Stat(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, log); !strings.Contains(got, "code ABCD-EFGH") {
+		t.Fatalf("the enrollment did not write its log: %q", got)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("the enrollment log has mode %v, want 0600", fi.Mode().Perm())
+	}
+}
+
 // deploy/midway.service: the sandbox of the relay's unit, the gate socket
 // and the state directory.
 func TestMidwayUnit(t *testing.T) {

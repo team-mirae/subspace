@@ -598,6 +598,13 @@ func (s *Service) FinishLoginReplacing(ceremonyID string, resp AssertionResponse
 		sess.ExpiresAt = s.Env.Cutoff
 	}
 	err = s.Store.Update(store.Actor{UserID: user.ID, CredentialID: cred.ID, AuthClass: sess.AuthClass}, "session.create", func(tx *store.Tx) error {
+		// The user and the key are read again here: a suspension (or a
+		// key removed or flagged) that committed since the assertion was
+		// checked has ended every session the user had, and must not
+		// leave this one behind, to come back when the user is resumed.
+		if !mayHoldSession(tx, user.ID, cred.ID) {
+			return ErrSignInFailed
+		}
 		if replaces != "" {
 			if old, ok := store.Get(tx, db.Sessions, hashToken(replaces)); ok && old.UserID == user.ID {
 				if err := store.Delete(tx, db.Sessions, old.ID); err != nil {
@@ -612,6 +619,17 @@ func (s *Service) FinishLoginReplacing(ceremonyID string, resp AssertionResponse
 	}
 	s.recent.add(user.ID, SignIn{Time: cred.LastUsedAt, CredentialID: cred.ID})
 	return tok, sess, user, nil
+}
+
+// mayHoldSession reports whether a session for the user, made with the
+// credential, may exist as tx stands.
+func mayHoldSession(tx *store.Tx, userID, credID string) bool {
+	u, ok := store.Get(tx, db.Users, userID)
+	if !ok || u.Status != model.UserActive || u.Role() == model.RoleService {
+		return false
+	}
+	c, ok := store.Get(tx, db.Credentials, credID)
+	return ok && c.Status == model.CredentialActive && c.Flagged == ""
 }
 
 // testHookBeforeUse, if set, runs between an assertion's verification and

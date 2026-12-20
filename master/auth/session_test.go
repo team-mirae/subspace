@@ -195,6 +195,51 @@ func userNamed(r store.Reader, name string) (model.User, bool) {
 	return model.User{}, false
 }
 
+// A suspension that commits while a sign-in is between the check of its
+// assertion and the commit of its session ends the user's sessions before
+// that one exists. The sign-in must not leave it behind: it would be
+// refused while the user is suspended, and live again on resume.
+func TestSuspensionDuringSignInLeavesNoSession(t *testing.T) {
+	e := setup(t)
+	k := webauthntest.New(rpID, origin, false)
+	if _, err := e.register("admin", k); err != nil {
+		t.Fatal(err)
+	}
+	set := func(status string) {
+		t.Helper()
+		if err := e.a.Store.Update(host, "user."+status, func(tx *store.Tx) error {
+			u, _ := userNamed(tx, "admin")
+			u.Status = status
+			if status == model.UserSuspended {
+				if err := auth.EndUserAccess(tx, u.ID); err != nil {
+					return err
+				}
+			}
+			return store.Put(tx, db.Users, u)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	auth.SetHookBeforeUse(func() {
+		auth.SetHookBeforeUse(nil)
+		set(model.UserSuspended)
+	})
+	defer auth.SetHookBeforeUse(nil)
+	if _, _, err := e.login("admin", k); !errors.Is(err, auth.ErrSignInFailed) {
+		t.Fatalf("a sign-in the suspension overtook: %v, want ErrSignInFailed", err)
+	}
+	if n := len(e.sessions()); n != 0 {
+		t.Fatalf("%d sessions after the suspension, want none", n)
+	}
+	set(model.UserActive)
+	if n := len(e.sessions()); n != 0 {
+		t.Fatalf("%d sessions after resume, want none", n)
+	}
+	if _, _, err := e.login("admin", k); err != nil {
+		t.Fatalf("sign-in after resume: %v", err)
+	}
+}
+
 // Finding #44: expired sessions and spent links were never removed.
 func TestPruneRemovesWhatCanNoLongerBeUsed(t *testing.T) {
 	e := setup(t)

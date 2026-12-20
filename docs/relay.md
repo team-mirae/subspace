@@ -147,7 +147,9 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
     echoes.
   - Certificate: renewed when less than three days are left (checked hourly), and at once when
     the master answers 409; the new chain is saved to `identity.json` and used for new
-    connections.
+    connections. A chain that is not for the relay's own key, does not chain to the pinned root
+    for client and server use, or names no relay in the relay's own domain is refused, and the
+    relay keeps the certificate it has.
 - `relay status`: cap usage, registrations, ticket key age, master reachability, certificate
   expiry, and a few `relay_*` metric lines at the end; `--json` prints the raw status file. It
   says the relay is not running when the status file is more than 30 s old.

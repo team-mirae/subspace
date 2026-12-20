@@ -324,14 +324,9 @@ func runServe(parent context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		nid := id
-		nid.CertChain = cr.CertChain
-		c, err := nid.Certificate()
+		nid, c, err := id.Renewed(cr.CertChain)
 		if err != nil {
 			return err
-		}
-		if len(c.Leaf.DNSNames) > 0 {
-			nid.FQDN = c.Leaf.DNSNames[0]
 		}
 		if err := state.Save(*dir, state.IdentityFile, nid); err != nil {
 			return err

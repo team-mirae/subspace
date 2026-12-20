@@ -446,14 +446,17 @@ func (tx *Tx) checkConstraints() error {
 				}
 			}
 		}
-		for idx, val := range def.uniqueKeys(after) {
+		// Each other row is decoded once for all of the unique indexes.
+		if mine := def.uniqueKeys(after); len(mine) > 0 {
 			for _, oid := range tx.ids(k.table) {
 				if oid == k.id {
 					continue
 				}
 				ob, _ := tx.get(k.table, oid)
-				if ov, ok := def.uniqueKeys(ob)[idx]; ok && ov == val {
-					fail("%s %q: %s %q already used by %q", k.table, k.id, idx, val, oid)
+				for idx, ov := range def.uniqueKeys(ob) {
+					if val, ok := mine[idx]; ok && ov == val {
+						fail("%s %q: %s %q already used by %q", k.table, k.id, idx, val, oid)
+					}
 				}
 			}
 		}

@@ -69,6 +69,9 @@ func main() {
 	case "version", "--version":
 		fmt.Println("subspace", core.Version)
 	case "daemon":
+		if err := core.Undumpable(); err != nil {
+			fmt.Fprintln(os.Stderr, "subspace: warning: memory stays open to same-user processes:", err)
+		}
 		err = cmdDaemon(args)
 	case oshook.DNSWatchdogCmd:
 		err = cmdDNSWatchdog(args)

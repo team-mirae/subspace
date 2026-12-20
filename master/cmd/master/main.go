@@ -74,6 +74,9 @@ func main() {
 	case "init":
 		err = cmdInit(os.Args[2:])
 	case "serve":
+		if err := core.Undumpable(); err != nil {
+			fmt.Fprintln(os.Stderr, "master: warning: memory stays open to same-user processes:", err)
+		}
 		err = cmdServe(os.Args[2:])
 	case "restore":
 		err = cmdRestore(os.Args[2:])

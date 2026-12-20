@@ -70,6 +70,9 @@ func main() {
 	case "enroll":
 		err = enroll(os.Args[2:])
 	case "serve":
+		if err := core.Undumpable(); err != nil {
+			fmt.Fprintln(os.Stderr, "relay: warning: memory stays open to same-user processes:", err)
+		}
 		err = serve(os.Args[2:])
 	case "status":
 		err = status(os.Args[2:])

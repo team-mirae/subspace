@@ -111,6 +111,56 @@ SUBSPACE_RELEASE_GO_OWNER=self scripts/release.sh ...` (it warns). Rebuilding on
 machine and comparing the hashes still covers a toolchain that was changed before it got
 there.
 
+### The same build in a container
+
+`scripts/release-docker.sh` runs the same `scripts/release.sh`, unchanged, in a container:
+for a machine that has Docker but not that Go, and as the second build to compare a release
+with. It needs Docker 25 or later and git.
+
+```sh
+scripts/release-docker.sh vX.Y.Z                                     # HEAD, into dist/docker/vX.Y.Z; prints SHA256SUMS
+scripts/release-docker.sh -r vX.Y.Z -c dist/next/vX.Y.Z/SHA256SUMS   # the tag, compared with what deploy-next.sh built
+scripts/release-docker.sh -r COMMIT -o dist/docker/again vX.Y.Z      # another commit, another directory
+scripts/release-docker.sh --compare A/SHA256SUMS B/SHA256SUMS        # two lists, nothing built
+scripts/release-docker.sh --image                                    # only the image
+```
+
+- **The image** (`deploy/build/Dockerfile`) is busybox and the Go toolchain from go.dev at
+  `/usr/local/go`, root's, and nothing else: no package is installed. The base image is
+  named by its digest and the Go archive (linux/amd64 or linux/arm64, whichever the Docker
+  host is) by the SHA-256 go.dev publishes, so Docker Hub and go.dev can only hand over the
+  bytes the Dockerfile names. It is built on first use and kept under a tag that carries the
+  Dockerfile's hash (`subspace-build:<hash>`); building it is the only step that uses the
+  network.
+- **Its Go version follows the `go` line of `go.mod`.** When that line is raised, change the
+  version in both URLs of the Dockerfile and both checksums (`https://go.dev/dl/?mode=json`
+  lists them); `scripts/test.sh quick` fails while the image's Go is older than `go.mod`'s,
+  or when the base or an archive is no longer pinned. To rebuild an old release with the Go
+  its manifest names, use the Dockerfile of that time.
+- **What is built is a commit**, HEAD or the one `-r` names, exported with `git archive`
+  and passed to the container as a stream: uncommitted and untracked files are not in it
+  (the script says so when there are any), and neither the Go on the machine nor its
+  settings and caches can reach it. No directory is mounted; the container has no network
+  (`--network none`), no capabilities, and the build is not root in it. The `release.sh`
+  that runs is that commit's own, with all its checks: the toolchain is root's, the cache
+  is new, and two builds must give the same bytes.
+- **The result** comes back as a stream, is checked file by file against its `SHA256SUMS`,
+  and only then goes to the output directory: `dist/docker/<version>`, or the directory
+  under `dist` that `-o` names. The script removes nothing but its own temporary directory.
+  An output directory that is already there is refused; remove it yourself, or name another.
+- **Comparing** (`-c FILE` after a build, or `--compare A B`): every file listed in the
+  first list must be in the second with the same hash, or the lines that differ are shown
+  and the exit status is 1. Names are compared without a leading `./` and with
+  `<os>-<arch>/` read as `<os>_<arch>/`, so a list from `deploy-next.sh build` compares
+  with one from `release.sh`; files only the second list has (the install scripts) are
+  named and are not a difference.
+
+`scripts/publish.sh` and `deploy-next.sh build` do not use the image: they build on the
+machine itself, as above. The same commit and the same Go version give the same nine
+binaries either way (for v0.5.18: the image on linux/arm64 and linux/amd64, and the go.dev
+package on macOS), which is the check: a build in the image that differs from the one about
+to be signed or deployed means one of the two environments is not what it seems.
+
 ## 1. The stack
 
 `deploy/aws/hyperspace.yaml` creates the coordinator instance (t4g, AL2023 arm64, IMDSv2,

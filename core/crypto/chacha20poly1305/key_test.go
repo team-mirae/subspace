@@ -126,7 +126,7 @@ func TestOverlapPanics(t *testing.T) {
 func BenchmarkKey(b *testing.B) {
 	k, _ := testKey()
 	var nonce [NonceSize]byte
-	for _, n := range []int{64, 1280} {
+	for _, n := range []int{0, 64, 256, 1280} { // a keepalive, a TCP ack, a full packet
 		pkt := make([]byte, n)
 		buf := make([]byte, 0, n+Overhead)
 		b.Run("Seal/"+strconv.Itoa(n), func(b *testing.B) {

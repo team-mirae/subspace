@@ -20,9 +20,12 @@ import (
 func fixed32(b []byte) (k [32]byte) { copy(k[:], b); return }
 
 func FuzzChaCha20(f *testing.F) {
-	f.Add(make([]byte, 32), make([]byte, 12), uint32(0), []byte("hello"), uint8(7))
-	f.Add(bytes.Repeat([]byte{0xff}, 32), bytes.Repeat([]byte{1}, 12), uint32(0xfffffff0), make([]byte, 300), uint8(64))
-	f.Fuzz(func(t *testing.T, key, nonce []byte, counter uint32, msg []byte, chunk uint8) {
+	f.Add(make([]byte, 32), make([]byte, 12), uint32(0), []byte("hello"), uint16(7))
+	f.Add(bytes.Repeat([]byte{0xff}, 32), bytes.Repeat([]byte{1}, 12), uint32(0xfffffff0), make([]byte, 300), uint16(64))
+	// Long enough for the code that computes several blocks at once.
+	f.Add(bytes.Repeat([]byte{7}, 32), bytes.Repeat([]byte{8}, 12), uint32(1), make([]byte, 1500), uint16(1500))
+	f.Add(bytes.Repeat([]byte{9}, 32), bytes.Repeat([]byte{8}, 12), uint32(0xffffffe8), bytes.Repeat([]byte{3}, 24*64), uint16(700))
+	f.Fuzz(func(t *testing.T, key, nonce []byte, counter uint32, msg []byte, chunk uint16) {
 		k := fixed32(key)
 		var n [12]byte
 		copy(n[:], nonce)
@@ -118,6 +121,8 @@ func fuzzAEAD(t *testing.T, ours, ref interface {
 func FuzzChaCha20Poly1305(f *testing.F) {
 	f.Add(make([]byte, 32), make([]byte, 12), []byte("hello"), []byte("ad"), uint16(0))
 	f.Add(make([]byte, 32), make([]byte, 12), []byte{}, []byte{}, uint16(5))
+	f.Add(bytes.Repeat([]byte{7}, 32), bytes.Repeat([]byte{8}, 12), bytes.Repeat([]byte{3}, 1280), []byte{}, uint16(9001))
+	f.Add(bytes.Repeat([]byte{7}, 32), bytes.Repeat([]byte{9}, 12), bytes.Repeat([]byte{3}, 1427), []byte("ad"), uint16(77))
 	f.Fuzz(func(t *testing.T, key, nonce, msg, ad []byte, flip uint16) {
 		k := fixed32(key)
 		var n [12]byte
@@ -130,6 +135,7 @@ func FuzzChaCha20Poly1305(f *testing.F) {
 
 func FuzzXChaCha20Poly1305(f *testing.F) {
 	f.Add(make([]byte, 32), make([]byte, 24), []byte("hello"), []byte("ad"), uint16(0))
+	f.Add(bytes.Repeat([]byte{7}, 32), bytes.Repeat([]byte{9}, 24), bytes.Repeat([]byte{3}, 900), []byte("ad"), uint16(77))
 	f.Fuzz(func(t *testing.T, key, nonce, msg, ad []byte, flip uint16) {
 		k := fixed32(key)
 		var n [24]byte

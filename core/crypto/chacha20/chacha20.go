@@ -6,6 +6,12 @@
 //
 // ChaCha20 on its own provides no authentication; use it only to build
 // authenticated constructions such as chacha20poly1305.
+//
+// On arm64 and amd64, xorWide computes several blocks at once in assembly
+// (wide_arm64.s, wide_amd64.s) with instructions that every such CPU has.
+// The Go code here computes the blocks left over, and all blocks on other
+// architectures or with the build tag purego. Neither has a branch or a
+// memory address that depends on the key or on data.
 package chacha20
 
 import (
@@ -76,24 +82,31 @@ func rounds(x *[16]uint32) {
 	x[12], x[13], x[14], x[15] = x12, x13, x14, x15
 }
 
+// wideSize is how many bytes xorWide handles in one call.
+const wideSize = wideBlocks * BlockSize
+
 // Cipher is a ChaCha20 keystream positioned at a block counter and an offset
 // within the current block. It is not safe for concurrent use. The zero
 // value has no key and panics when used: make one with New, or with Init on
 // a value the caller holds (on its stack, for a state that never reaches
 // the heap).
 type Cipher struct {
-	key     [8]uint32
-	nonce   [3]uint32
-	counter uint32
+	// state is the input of the block function (RFC 8439 §2.3): constants,
+	// key, block counter and nonce. Word 12, the counter, is set from
+	// counter before each use.
+	state [16]uint32
+	// counter is the next block to compute, and 2^32 once there is none
+	// left: any further keystream would repeat, so XORKeyStream panics.
+	counter uint64
 	// ready is set by New and Init. Without it a zero Cipher would run on
 	// the all-zero key.
 	ready bool
-	// done is set once the block with counter 2^32-1 has been generated; any
-	// further keystream would repeat the counter, so XORKeyStream panics.
-	done bool
 
-	buf  [BlockSize]byte // current keystream block
-	left int             // bytes at the end of buf not used yet; 0 = none buffered
+	// buf ends with the left bytes of keystream that were computed but not
+	// used yet, those of the blocks just before counter. All before them
+	// is zero: keystream is overwritten as it is used.
+	buf  [wideSize]byte
+	left int
 }
 
 // New returns a Cipher for a 32-byte key and a 12-byte nonce, starting at
@@ -113,13 +126,31 @@ func New(key, nonce []byte) (*Cipher, error) {
 // Init makes c a cipher for key and nonce at block counter 0, like New but
 // in place: whatever c held is overwritten and nothing is allocated.
 func (c *Cipher) Init(key *[KeySize]byte, nonce *[NonceSize]byte) {
-	*c = Cipher{ready: true}
-	for i := range c.key {
-		c.key[i] = binary.LittleEndian.Uint32(key[4*i:])
+	if c.ready { // or else it is all zero already
+		c.Wipe()
 	}
-	for i := range c.nonce {
-		c.nonce[i] = binary.LittleEndian.Uint32(nonce[4*i:])
+	c.state[0], c.state[1], c.state[2], c.state[3] = c0, c1, c2, c3
+	for i := range 8 {
+		c.state[4+i] = binary.LittleEndian.Uint32(key[4*i:])
 	}
+	for i := range 3 {
+		c.state[13+i] = binary.LittleEndian.Uint32(nonce[4*i:])
+	}
+	c.ready = true
+}
+
+// InitAEAD is Init for a message of size bytes that is authenticated with
+// Poly1305 (RFC 8439 §2.8): it writes the one-time key, which is the first
+// half of block 0 (§2.6), to polyKey and leaves c at the start of block 1.
+// size only decides how much keystream is computed at once; a wrong one
+// costs time, not correctness.
+func (c *Cipher) InitAEAD(polyKey *[32]byte, key *[KeySize]byte, nonce *[NonceSize]byte, size int) {
+	c.Init(key, nonce)
+	c.fill(BlockSize + size)
+	block := c.buf[wideSize-c.left:][:BlockSize]
+	copy(polyKey[:], block)
+	clear(block)
+	c.left -= BlockSize
 }
 
 // Wipe overwrites the key and any buffered keystream. c is unusable until
@@ -131,39 +162,58 @@ func (c *Cipher) Wipe() { *c = Cipher{} }
 // before the block already reached would produce the same keystream twice,
 // and SetCounter panics instead.
 func (c *Cipher) SetCounter(n uint32) {
-	if c.done || n < c.counter {
+	// Whole blocks still in buf were computed but never given out.
+	if uint64(n) < c.counter-uint64(c.left/BlockSize) {
 		panic("chacha20: SetCounter would repeat keystream")
 	}
-	c.counter = n
+	c.counter = uint64(n)
+	clear(c.buf[wideSize-c.left:])
 	c.left = 0
 }
 
-// block computes the keystream block for the current counter into out.
-func (c *Cipher) block(out *[BlockSize]byte) {
-	s := [16]uint32{
-		c0, c1, c2, c3,
-		c.key[0], c.key[1], c.key[2], c.key[3],
-		c.key[4], c.key[5], c.key[6], c.key[7],
-		c.counter, c.nonce[0], c.nonce[1], c.nonce[2],
-	}
-	x := s
-	rounds(&x)
-	for i := range x {
-		binary.LittleEndian.PutUint32(out[4*i:], x[i]+s[i])
+// canWide reports whether the next wideBlocks blocks can be computed in one
+// call: the counter doesn't wrap within them.
+func (c *Cipher) canWide() bool { return c.counter+wideBlocks <= 1<<32 }
+
+// xorWide XORs the next wideBlocks blocks onto src into dst.
+func (c *Cipher) xorWide(dst, src *[wideSize]byte) {
+	c.state[12] = uint32(c.counter)
+	xorWide(dst, src, &c.state)
+	c.counter += wideBlocks
+}
+
+// xorBlocks XORs the next len(src)/BlockSize whole blocks onto src into dst.
+func (c *Cipher) xorBlocks(dst, src []byte) {
+	for len(src) >= BlockSize {
+		c.state[12] = uint32(c.counter)
+		xorBlock((*[BlockSize]byte)(dst), (*[BlockSize]byte)(src), &c.state)
+		c.counter++
+		dst, src = dst[BlockSize:], src[BlockSize:]
 	}
 }
 
-// next produces the keystream block for the current counter and advances it.
-// It panics if the 32-bit counter space is exhausted.
-func (c *Cipher) next(out *[BlockSize]byte) {
-	if c.done {
-		panic("chacha20: block counter exhausted")
+// fill computes keystream into buf, which must have none left: wideBlocks
+// blocks if that pays for the want bytes about to be used, otherwise one.
+// The caller has checked that there is a block left.
+func (c *Cipher) fill(want int) {
+	b := c.buf[wideSize-BlockSize:]
+	if want > wideMin && c.canWide() {
+		b = c.buf[:]
+		c.xorWide((*[wideSize]byte)(b), (*[wideSize]byte)(b)) // onto zeros
+	} else {
+		c.xorBlocks(b, b)
 	}
-	c.block(out)
-	c.counter++
-	if c.counter == 0 {
-		c.done = true
-	}
+	c.left = len(b)
+}
+
+// drain XORs buffered keystream onto as much of src as there is of it, and
+// returns that length.
+func (c *Cipher) drain(dst, src []byte) int {
+	ks := c.buf[wideSize-c.left:]
+	n := subtle.XORBytes(dst, src, ks)
+	clear(ks[:n])
+	c.left -= n
+	return n
 }
 
 // XORKeyStream XORs each byte of src with the keystream and writes the result
@@ -181,23 +231,39 @@ func (c *Cipher) XORKeyStream(dst, src []byte) {
 	if alias.InexactOverlap(dst, src) {
 		panic("chacha20: invalid buffer overlap")
 	}
-	// Drain any buffered keystream first.
+	if n := len(src) - c.left; n > 0 && (uint64(n)+BlockSize-1)/BlockSize > 1<<32-c.counter {
+		panic("chacha20: block counter exhausted")
+	}
 	if c.left > 0 {
-		n := subtle.XORBytes(dst, src, c.buf[BlockSize-c.left:])
-		c.left -= n
+		n := c.drain(dst, src)
 		dst, src = dst[n:], src[n:]
 	}
-	var ks [BlockSize]byte
-	for len(src) >= BlockSize {
-		c.next(&ks)
-		subtle.XORBytes(dst, src[:BlockSize], ks[:])
-		dst, src = dst[BlockSize:], src[BlockSize:]
+	for len(src) >= wideSize && c.canWide() {
+		c.xorWide((*[wideSize]byte)(dst), (*[wideSize]byte)(src))
+		dst, src = dst[wideSize:], src[wideSize:]
 	}
-	clear(ks[:]) // keystream of the message just processed
+	if len(src) <= wideMin || !c.canWide() {
+		n := len(src) &^ (BlockSize - 1)
+		c.xorBlocks(dst[:n], src[:n])
+		dst, src = dst[n:], src[n:]
+	}
 	if len(src) > 0 {
-		c.next(&c.buf)
-		c.left = BlockSize - subtle.XORBytes(dst, src, c.buf[:])
+		c.fill(len(src))
+		c.drain(dst, src)
 	}
+}
+
+// xorBlock XORs one keystream block, computed from state, onto src into dst
+// (RFC 8439 §2.3 and §2.4).
+func xorBlock(dst, src *[BlockSize]byte, state *[16]uint32) {
+	x := *state
+	rounds(&x)
+	// Two words at a time: the keystream is never in memory on its own.
+	for i := 0; i < 16; i += 2 {
+		ks := uint64(x[i]+state[i]) | uint64(x[i+1]+state[i+1])<<32
+		binary.LittleEndian.PutUint64(dst[4*i:], binary.LittleEndian.Uint64(src[4*i:])^ks)
+	}
+	clear(x[:]) // with the keystream, it gives the key
 }
 
 // Block writes the keystream block for key, nonce and counter into out
@@ -205,8 +271,9 @@ func (c *Cipher) XORKeyStream(dst, src []byte) {
 func Block(out *[BlockSize]byte, key *[KeySize]byte, nonce *[NonceSize]byte, counter uint32) {
 	var c Cipher
 	c.Init(key, nonce)
-	c.counter = counter
-	c.block(out)
+	c.counter = uint64(counter)
+	clear(out[:])
+	c.xorBlocks(out[:], out[:])
 	c.Wipe()
 }
 

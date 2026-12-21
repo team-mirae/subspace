@@ -100,6 +100,12 @@ The `us-east-1` IAM alert stack (`deploy/aws/iam-alerts.yaml`), if deployed: abo
   of the account. Traffic into AWS is free.
 - Direct node-to-node traffic never touches AWS. Only **relayed** traffic does: each relayed
   byte enters the relay and leaves it once (billed once, as egress).
+- **A relayed pair costs something while idle too**: nodes agree on a new PSK every 30 s, used or
+  not, and through a relay each exchange is about 7.8 KB of egress. With WireGuard's own handshakes
+  that is about 0.7 GB a month per pair. A pair with a direct path costs nothing here, as long as
+  the exchange uses that path as well: `subspace status --json` shows `pq_path` `wireguard` or
+  `direct`, not `relay`. Clients that don't list `pq-wg-port` yet, and kernel WireGuard, need the
+  exchange's own port (WireGuard's + 1) open for that where WireGuard's is.
 - The relay's **daily cap** bounds what it forwards. `deploy-next.sh` sets it from `RELAY_CAP`,
   **default `10GB`** (the relay's own default, without deploy-next, is `1GB`): up to about
   300 GB/month. At that the bill grows by 200 GB × the egress price: +$25.20 in Seoul, +$22.80

@@ -249,6 +249,7 @@ type reg struct {
 	echo     srcBucket // Echo answers to udpAddr
 	pkt      srcBucket // UDP frames that passed the MAC
 	fail     srcBucket // UDP frames that named the session and failed it
+	own      srcBucket // frames from udpAddr checked while fail is over its pace
 	// The address the last BindAck went to and the nonce it carried: a
 	// BindCheck from there with that nonce confirms the address.
 	pendAddr  netip.AddrPort
@@ -1109,9 +1110,21 @@ func (r *Relay) handleUDP(b []byte, from netip.AddrPort) {
 	// While the session's MAC failures are within their pace, its frames
 	// are checked; beyond it (someone who knows the session id sending
 	// junk with it), only within the budget of the address they come from.
+	//
+	// What comes from the address the session is bound to is the
+	// exception: that binding is set only by the node's authenticated
+	// frames, and its frames are checked at a pace of their own. Charged
+	// to the source's budget like the rest, they were dropped unchecked
+	// whenever someone who had seen the session id kept that budget empty
+	// with junk from the node's address, which another host behind the
+	// same NAT can do without forging anything (round 11).
 	ok, bySource := g.pkt.take(sessionRate, sessionBurst, nano, 1), false
 	if ok && !g.fail.has(failRate, failBurst, nano, 1) {
-		ok, bySource = r.sourceLim.allow(src, now, 1), true
+		if r.byAddr[from] == g && now.Sub(g.lastSeen) < BindFresh {
+			ok = g.own.take(sessionRate, sessionBurst, nano, 1)
+		} else {
+			ok, bySource = r.sourceLim.allow(src, now, 1), true
+		}
 		if !ok {
 			g.pkt.give(1)
 		}

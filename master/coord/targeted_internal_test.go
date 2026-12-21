@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -189,6 +191,59 @@ func TestACommitBuildsOnlyTheMapsItShowsIn(t *testing.T) {
 		built := c.mapBuilds.Load() != before
 		if shows := i%4 == 0 || i == 1; built != shows {
 			t.Errorf("node %d's map was built again: %v, want %v", i, built, shows)
+		}
+	}
+}
+
+// The same with syncs that are woken while commits go on, as they are in
+// the master: whichever view a map was built from, once it is quiet a map
+// that is said to stand is the one the node would be sent.
+func TestMapsThatStandAfterSyncsRanBesideCommits(t *testing.T) {
+	const syncs = 4
+	w := newBenchMesh(t, 24, 3)
+	c := w.c
+	for round := range 40 {
+		var quiet atomic.Bool
+		var wg sync.WaitGroup
+		for g := range syncs {
+			wg.Go(func() {
+				for i := g; ; i += syncs {
+					last := quiet.Load() // one more after the last commit
+					c.wake(t, w.nodes[i%len(w.nodes)].ID)
+					if last {
+						return
+					}
+				}
+			})
+		}
+		for i := range 6 {
+			n := &w.nodes[(round*7+i*5)%len(w.nodes)]
+			switch (round + i) % 4 {
+			case 0: // no map shows it
+				n.LastCredentialID = db.NewID()
+			case 1:
+				n.OwnerUserID = w.nodes[(round+i)%3].OwnerUserID
+			case 2:
+				n.RestrictScope = [2]string{"", "node:" + w.nodes[i].ID}[round%2]
+			case 3:
+				n.ExitUsers = [2][]string{nil, {w.nodes[i%3].OwnerUserID}}[round/2%2]
+			}
+			w.put(t, *n)
+		}
+		quiet.Store(true)
+		wg.Wait()
+		for _, nd := range w.nodes {
+			last, ok := c.sent.get(nd.ID)
+			if !ok || !c.mapStands(nd.ID, &last, c.storeView()) {
+				continue
+			}
+			m, plan, err := c.buildNetMap(c.mesh(), nd.ID, 1, c.Now().UTC())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mapDigest(m, plan) != last.digest {
+				t.Fatalf("round %d: a map that is an old one is said to stand", round)
+			}
 		}
 	}
 }

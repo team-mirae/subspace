@@ -51,7 +51,14 @@ func Open(name string) (Device, error) {
 		syscall.Close(fd)
 		return nil, err
 	}
-	t := &linuxTUN{f: os.NewFile(uintptr(fd), "tun"), name: string(ifr[:n])}
+	return newLinuxTUN(fd, string(ifr[:n]))
+}
+
+// newLinuxTUN makes a Device of fd, which is non-blocking and gives and
+// takes a packet at a time.
+func newLinuxTUN(fd int, name string) (*linuxTUN, error) {
+	t := &linuxTUN{f: os.NewFile(uintptr(fd), "tun"), name: name}
+	var err error
 	if t.rc, err = t.f.SyscallConn(); err != nil {
 		t.f.Close()
 		return nil, err

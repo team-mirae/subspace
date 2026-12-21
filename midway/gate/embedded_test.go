@@ -42,13 +42,10 @@ func TestEmbeddedIPv4CountsAsIPv4(t *testing.T) {
 	// One IPv4 address gets one client's allowance through 6to4 however
 	// many /64s it rotates through.
 	l := NewConnLimiter(0, 0, 0)
-	n := 0
 	for i := range 2 * DefaultMaxPerSource {
-		if _, _, ok := l.testAdmit(fmt.Sprintf("[2002:c633:6401:%x::1]:443", i)); ok {
-			n++
-		}
+		l.testAdmit(fmt.Sprintf("[2002:c633:6401:%x::1]:443", i))
 	}
-	if n != DefaultMaxPerSource {
+	if n := l.Conns(); n != DefaultMaxPerSource {
 		t.Fatalf("one IPv4 address held %d connections through 6to4, want %d", n, DefaultMaxPerSource)
 	}
 

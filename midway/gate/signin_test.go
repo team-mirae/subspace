@@ -177,11 +177,23 @@ func TestConnLimiter(t *testing.T) {
 			t.Fatal("refused within the per-client limit")
 		}
 	}
+	// (Busy ones: a client or a site at its share makes room with an idle
+	// connection of its own, TestConnLimiterMakesRoomWithinAClientsShare.)
+	busy := func() {
+		for _, c := range conns {
+			l.ConnState(c, http.StateActive)
+		}
+	}
+	busy()
 	if admit("198.51.100.1:2") {
-		t.Fatal("a fourth connection of one client admitted")
+		t.Fatal("a fourth connection of one client admitted while its three are busy")
 	}
 	// The /24 is a site: four in all.
-	if !admit("198.51.100.2:1") || admit("198.51.100.3:1") {
+	if !admit("198.51.100.2:1") {
+		t.Fatal("per-site limit")
+	}
+	busy()
+	if admit("198.51.100.3:1") {
 		t.Fatal("per-site limit")
 	}
 	// IPv6: the /64 is one client.
@@ -190,6 +202,9 @@ func TestConnLimiter(t *testing.T) {
 	}
 	if l.Conns() != 6 {
 		t.Fatalf("%d connections", l.Conns())
+	}
+	for _, c := range conns {
+		l.ConnState(c, http.StateIdle)
 	}
 	// Full. Every connection is idle (no request yet): the oldest of the
 	// biggest holder (198.51.100.1, three) makes room.

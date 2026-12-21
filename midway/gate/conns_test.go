@@ -254,3 +254,56 @@ func TestWebSocketsPerSite(t *testing.T) {
 	}
 	t.Fatalf("a place given back is not taken again: %q", status)
 }
+
+// Round 11: an address is often many people's (a carrier's NAT), and one of
+// them holding the address's share of connections idle kept everyone else
+// behind it off every route, at the cost of a connection every two seconds.
+// A client at its share makes room with its own longest-idle connection;
+// the newcomer is refused only when all of them are busy. A site likewise.
+func TestConnLimiterMakesRoomWithinAClientsShare(t *testing.T) {
+	l := NewConnLimiter(0, 4, 6)
+	clk := time.Unix(1000, 0)
+	l.now = func() time.Time { clk = clk.Add(time.Millisecond); return clk }
+	type held struct {
+		c  *limitedConn
+		tc *testConn
+	}
+	var idle []held
+	for i := range 4 { // the address's whole share, held idle
+		lc, tc, ok := l.testAdmit(fmt.Sprintf("198.51.100.7:%d", 1000+i))
+		if !ok {
+			t.Fatal("refused within the share")
+		}
+		idle = append(idle, held{lc, tc})
+	}
+	v, _, ok := l.testAdmit("198.51.100.7:2000")
+	if !ok {
+		t.Fatal("another connection from an address whose share is held idle was refused")
+	}
+	if !idle[0].tc.closed || idle[1].tc.closed {
+		t.Fatal("room was not made with the address's longest-idle connection")
+	}
+	if l.Conns() != 4 {
+		t.Fatalf("%d connections, want the share of 4", l.Conns())
+	}
+	// All of the share busy: nothing to close, the newcomer goes.
+	l.ConnState(v, http.StateActive)
+	for _, h := range idle[1:] {
+		l.ConnState(h.c, http.StateActive)
+	}
+	if _, _, ok := l.testAdmit("198.51.100.7:2001"); ok {
+		t.Fatal("a connection past a share that is all busy was admitted")
+	}
+	// The site's share: three more addresses of the /24 fill it (4 + 2),
+	// and the next one makes room with the site's longest-idle connection.
+	a, atc, _ := l.testAdmit("198.51.100.8:1")
+	if _, _, ok := l.testAdmit("198.51.100.9:1"); !ok || a == nil {
+		t.Fatal("refused within the site's share")
+	}
+	if _, _, ok := l.testAdmit("198.51.100.10:1"); !ok || !atc.closed {
+		t.Fatalf("at the site's share: admitted %v, its longest-idle connection closed %v", ok, atc.closed)
+	}
+	if l.Conns() != 6 {
+		t.Fatalf("%d connections, want the site's 6", l.Conns())
+	}
+}

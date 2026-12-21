@@ -29,8 +29,13 @@ const (
 )
 
 // ConnLimiter bounds the connections of a listener, per client, per site
-// and in all. A connection over a client's or a site's share is closed on
-// arrival. When the listener is full, a new connection is not refused:
+// and in all. A client or a site that holds its share makes room for its
+// next connection with its own longest-idle one; only when none of them is
+// idle is the newcomer closed on arrival. (It used to be refused whatever
+// the others were doing, and an address is often many people's: one of
+// them holding its share of idle connections kept the rest of a carrier's
+// NAT off every route; round 11.) When the listener is full, a new
+// connection is not refused:
 // the longest-idle connection of whoever holds the most is closed to make
 // room (or, if they have none idle, the longest-idle one of anyone), so
 // that holding connections open can't lock everyone else out; a browser
@@ -159,7 +164,10 @@ func embeddedIPv4(a netip.Addr) netip.Addr {
 func (l *ConnLimiter) admit(c *limitedConn) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.bySrc[c.src] >= l.perSource || l.bySite[c.site] >= l.perSite {
+	if l.bySrc[c.src] >= l.perSource && !l.makeRoomLocked(func(o *limitedConn) bool { return o.src == c.src }) {
+		return false
+	}
+	if l.bySite[c.site] >= l.perSite && !l.makeRoomLocked(func(o *limitedConn) bool { return o.site == c.site }) {
 		return false
 	}
 	if len(l.conns) >= l.max {
@@ -174,6 +182,23 @@ func (l *ConnLimiter) admit(c *limitedConn) bool {
 	l.conns[c] = struct{}{}
 	l.bySrc[c.src]++
 	l.bySite[c.site]++
+	return true
+}
+
+// makeRoomLocked closes the longest-idle of the connections that are
+// among (one client's, one site's), and reports whether there was one.
+func (l *ConnLimiter) makeRoomLocked(among func(*limitedConn) bool) bool {
+	var old *limitedConn
+	for o := range l.conns {
+		if o.idle && among(o) && (old == nil || o.since.Before(old.since)) {
+			old = o
+		}
+	}
+	if old == nil {
+		return false
+	}
+	l.dropLocked(old)
+	old.Conn.Close() // the server's read fails, and it lets go of it
 	return true
 }
 

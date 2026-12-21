@@ -321,10 +321,13 @@ docker run -d --name www$rid --network inet$rid --ip 198.51.100.80 subspace-mesh
 docker network connect inet$rid ss$rid-n4
 ping_ok n3 198.51.100.80 && fail "n3 reaches the outside network without an exit"
 echo "ok  without an exit, n3 can't reach 198.51.100.80"
-out=$(docker exec ss$rid-n3 /w/subspace exit -socket /tmp/ss.sock n4 2>&1)
-echo "$out" | grep -q 'not in use' || fail "exit before the master allows it: $out"
-echo "ok  exit not in use before the master allows it: $out"
+# An exit the map doesn't offer this node is refused, not saved for later.
+out=$(docker exec ss$rid-n3 /w/subspace exit -socket /tmp/ss.sock n4 2>&1) && fail "exit chosen before the master allows it: $out"
+echo "$out" | grep -q 'not chosen' || fail "exit before the master allows it: $out"
+echo "ok  exit refused before the master allows it: $out"
 hs node exit n4 admin | sed 's/^/  /'
+# Chosen once the map that offers it has arrived.
+for _ in $(seq 40); do docker exec ss$rid-n3 /w/subspace exit -socket /tmp/ss.sock n4 >/dev/null 2>&1 && break; sleep 0.25; done
 for _ in $(seq 40); do docker exec ss$rid-n3 /w/subspace status -socket /tmp/ss.sock | grep -q 'through exit node n4' && break; sleep 0.25; done
 docker exec ss$rid-n3 /w/subspace status -socket /tmp/ss.sock | grep -q 'through exit node n4' || fail "exit not in use: $(docker exec ss$rid-n3 /w/subspace status -socket /tmp/ss.sock)"
 wait_ping n3 198.51.100.80 || fail "n3 can't reach the outside through n4: $(docker exec ss$rid-n3 ip route) / $(docker exec ss$rid-n4 tail -5 /tmp/daemon.log)"

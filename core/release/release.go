@@ -39,7 +39,43 @@ type Manifest struct {
 	// LegacyManifestCutoff.
 	Expires  time.Time `json:"expires,omitzero"`
 	Sequence uint64    `json:"sequence,omitempty"`
-	Files    []File    `json:"files"`
+	// Commit is the git commit the binaries this repository builds were
+	// built from, and Go the toolchain that built them (round 11): signed
+	// with the rest, so that anyone can build that commit with that
+	// toolchain and compare the hashes below. Manifests made before have
+	// neither, and a client built elsewhere (the release tool's add) is
+	// not covered by them.
+	Commit string `json:"commit,omitempty"`
+	Go     string `json:"go,omitempty"`
+	Files  []File `json:"files"`
+}
+
+// ValidProvenance reports whether commit and goVersion are what a manifest
+// may carry: a full git object name in lower-case hex (or none), and a Go
+// version as the toolchain prints it (or none). They are shown to the
+// user, so nothing else is taken.
+func ValidProvenance(commit, goVersion string) bool {
+	if commit != "" {
+		if len(commit) != 40 && len(commit) != 64 {
+			return false
+		}
+		for _, c := range commit {
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return false
+			}
+		}
+	}
+	if goVersion != "" {
+		if len(goVersion) > 32 || !strings.HasPrefix(goVersion, "go1.") {
+			return false
+		}
+		for _, c := range goVersion {
+			if (c < '0' || c > '9') && (c < 'a' || c > 'z') && c != '.' && c != '-' && c != '+' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // DefaultManifestLife is how long a manifest stays current (Expires -
@@ -165,6 +201,9 @@ func Verify(s Signed, keys Keys) (*Manifest, error) {
 		return nil, err
 	}
 	if !m.Expires.IsZero() && !m.Expires.After(m.Created) {
+		return nil, ErrManifest
+	}
+	if !ValidProvenance(m.Commit, m.Go) {
 		return nil, ErrManifest
 	}
 	for _, f := range m.Files {

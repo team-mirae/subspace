@@ -2,7 +2,7 @@
 // of the root module, so shipped binaries stay dependency-free.
 module github.com/team-mirae/subspace/core/xref
 
-go 1.27
+go 1.27.5
 
 require (
 	github.com/team-mirae/subspace v0.0.0

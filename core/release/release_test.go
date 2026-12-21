@@ -96,6 +96,27 @@ func TestVerify(t *testing.T) {
 	if _, err := Verify(s.sign(t, []byte(`{"version":"v1.0.0","files":[{"os":"../x","arch":"a","name":"n","sha256":"`+hex.EncodeToString(make([]byte, 32))+`","size":1}]}`)), s.keys); err == nil {
 		t.Error("path-like platform accepted")
 	}
+	// The commit and the toolchain a manifest names (round 11) are shown
+	// to the user: a full commit id and a Go version, or the manifest is
+	// not one. A manifest without them is one from before.
+	commit := strings.Repeat("0123456789abcdef", 3)[:40]
+	for prov, want := range map[string]bool{
+		`"commit":"` + commit + `","go":"go1.27.5"`:                            true,
+		`"commit":"` + commit + commit[:24] + `","go":"go1.28rc1"`:             true,
+		`"commit":"` + commit + `"`:                                            true,
+		`"commit":"abc1234","go":"go1.27.5"`:                                   false,
+		`"commit":"` + strings.ToUpper(commit) + `","go":"go1.27.5"`:           false,
+		`"commit":"` + commit + `","go":"devel +abc (not a release)"`:          false,
+		`"commit":"` + commit + `","go":"go1.` + strings.Repeat("9", 40) + `"`: false,
+	} {
+		got, err := Verify(s.sign(t, []byte(`{"version":"v1.0.0",`+prov+`,"files":[]}`)), s.keys)
+		if (err == nil) != want {
+			t.Errorf("manifest with %s: %v, want accepted %v", prov, err, want)
+		}
+		if want && err == nil && got.Commit == "" {
+			t.Errorf("manifest with %s: the commit is not read", prov)
+		}
+	}
 }
 
 // A manifest's expiry and sequence are signed with it and checked: an

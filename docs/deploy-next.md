@@ -50,7 +50,7 @@ an address. Only `takeover` moves one, with `associate-address`; nothing here re
   `-midway`), `VERSION` (`git describe --tags --always --dirty`). For the hardware-key rule
   ([below](#hardware-keys)): `ATTESTATION_ROOTS`, `ALLOWED_AAGUIDS`, `HARDWARE_KEYS`
   (`enforce`).
-- Go 1.27 and Python 3 on this machine.
+- Go 1.27.5 or later (the `go` line of `go.mod`; the release build refuses an older toolchain) and Python 3 on this machine.
 
 ## First deployment
 

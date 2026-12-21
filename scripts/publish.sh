@@ -527,7 +527,7 @@ else
 			exit 1
 		}
 	done
-	releasetool manifest "$version" "$out"
+	releasetool manifest "$version" "$out" "$(git rev-parse HEAD)"
 fi
 
 # What is about to be signed (or, with --signed, was signed in the console): every

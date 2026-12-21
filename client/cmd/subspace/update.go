@@ -107,6 +107,10 @@ func cmdUpdate(args []string) error {
 	if !ok {
 		return fmt.Errorf("release %s has no build for %s/%s", m.Version, runtime.GOOS, runtime.GOARCH)
 	}
+	if m.Commit != "" {
+		// Signed with the rest: what to build to check this release.
+		fmt.Printf("release %s: built from commit %s with %s\n", m.Version, m.Commit, m.Go)
+	}
 	staged, err := os.Open(r.Release.Staged)
 	if err != nil {
 		return err

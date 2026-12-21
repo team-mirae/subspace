@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -83,12 +84,24 @@ func TestShowListsWhatIsSigned(t *testing.T) {
 	if err := show(&bytes.Buffer{}, rel); err == nil {
 		t.Fatal("no manifest, no error")
 	}
-	if err := manifest("v1.2.3", rel); err != nil {
+	// The commit it is built from is a full commit id, or the manifest is
+	// not written.
+	for _, bad := range []string{"363c891", "HEAD", strings.Repeat("g", 40), strings.Repeat("A", 40)} {
+		if err := manifest("v1.2.3", rel, bad); err == nil {
+			t.Fatalf("a manifest was written for commit %q", bad)
+		}
+	}
+	commit := strings.Repeat("0123456789abcdef", 3)[:40]
+	if err := manifest("v1.2.3", rel, commit); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
 	if err := show(&out, rel); err != nil {
 		t.Fatal(err)
+	}
+	// The commit and the toolchain are in what is signed, and shown.
+	if !strings.Contains(out.String(), "built from commit "+commit+" with "+runtime.Version()) {
+		t.Errorf("the commit and the Go version aren't shown:\n%s", &out)
 	}
 	if !strings.Contains(out.String(), "release v1.2.3 ") || !strings.Contains(out.String(), "sequence ") {
 		t.Errorf("the version or sequence isn't shown:\n%s", &out)
@@ -98,6 +111,9 @@ func TestShowListsWhatIsSigned(t *testing.T) {
 	var m release.Manifest
 	if json.Unmarshal(mb, &m) != nil || m.Sequence == 0 || !m.Expires.After(m.Created) {
 		t.Errorf("manifest without expiry or sequence: %s", mb)
+	}
+	if m.Commit != commit || m.Go != runtime.Version() {
+		t.Errorf("manifest's commit %q and Go version %q, want %q and %q", m.Commit, m.Go, commit, runtime.Version())
 	}
 	for plat, b := range bins {
 		var line string

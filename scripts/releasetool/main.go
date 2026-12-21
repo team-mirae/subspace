@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -46,8 +47,12 @@ func run(a []string) error {
 	switch {
 	case len(a) == 3 && a[0] == "add":
 		return add(a[1], a[2])
-	case len(a) == 3 && a[0] == "manifest":
-		return manifest(a[1], a[2])
+	case (len(a) == 3 || len(a) == 4) && a[0] == "manifest":
+		commit := ""
+		if len(a) == 4 {
+			commit = a[3]
+		}
+		return manifest(a[1], a[2], commit)
 	case len(a) == 2 && a[0] == "show":
 		return show(os.Stdout, a[1])
 	case len(a) == 2 && a[0] == "verify":
@@ -57,7 +62,7 @@ func run(a []string) error {
 	case len(a) == 3 && a[0] == "testsign":
 		return testSign(a[1], a[2])
 	}
-	return fmt.Errorf("usage: releasetool add <dir> <os>-<arch>=<file>@<sha256> | manifest <version> <dir> | show <dir> | verify <dir>")
+	return fmt.Errorf("usage: releasetool add <dir> <os>-<arch>=<file>@<sha256> | manifest <version> <dir> [<commit>] | show <dir> | verify <dir>")
 }
 
 var platformRE = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
@@ -150,17 +155,36 @@ func show(w io.Writer, dir string) error {
 	for _, f := range m.Files {
 		fmt.Fprintf(w, "  %-16s %s  %9d bytes\n", f.OS+"-"+f.Arch, f.SHA256, f.Size)
 	}
+	switch {
+	case !release.ValidProvenance(m.Commit, m.Go):
+		return errors.New("the manifest's commit or Go version is not one")
+	case m.Commit != "":
+		fmt.Fprintf(w, "built from commit %s with %s (clients added from other builds are not)\n", m.Commit, m.Go)
+	default:
+		fmt.Fprintln(w, "the manifest names no commit")
+	}
 	return nil
 }
 
-func manifest(version, dir string) error {
+func manifest(version, dir, commit string) error {
 	if _, err := release.ParseVersion(version); err != nil {
 		return err
+	}
+	// What the binaries were built from, and with: this tool runs under
+	// the toolchain that built them (scripts/release.sh --releasetool).
+	goVersion := ""
+	if commit != "" {
+		if !release.ValidProvenance(commit, "") {
+			return fmt.Errorf("%q is not a full commit id (git rev-parse HEAD)", commit)
+		}
+		if goVersion = runtime.Version(); !release.ValidProvenance("", goVersion) {
+			return fmt.Errorf("this toolchain calls itself %q, which is no Go release: a release is built with one", goVersion)
+		}
 	}
 	// Sequence: the signing time, which grows with every manifest; Expires:
 	// when nodes start warning that nothing newer has been offered.
 	now := time.Now().UTC().Truncate(time.Second)
-	m := release.Manifest{Version: version, Created: now, Expires: now.Add(release.DefaultManifestLife), Sequence: uint64(now.Unix())}
+	m := release.Manifest{Version: version, Created: now, Expires: now.Add(release.DefaultManifestLife), Sequence: uint64(now.Unix()), Commit: commit, Go: goVersion}
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return err

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Builds release binaries (static, CGO_ENABLED=0, reproducible -trimpath)
-# into dist/ with SHA256SUMS. macOS binaries are unsigned here; signing and
+# into dist/ with SHA256SUMS, twice, and refuses to leave them there unless
+# both builds gave the same bytes. macOS binaries are unsigned here; signing and
 # notarization happen on the owner's Mac (spec §1a, scripts/release-macos.sh).
 # Usage: scripts/release.sh [version]
 #        scripts/release.sh --check-env           check the build environment and stop
@@ -151,6 +152,11 @@ for v in GOFLAGS GOENV GOWORK GOTOOLCHAIN GOPROXY CGO_ENABLED GOCACHE GOROOT; do
 	[ "$have" = "$want" ] || { [ "$want" = off ] && [ "$v" != GOPROXY ] && [ -z "$have" ]; } ||
 		die "go env $v is '$have', want '$want'; not building"
 done
+# And it is at least the release go.mod asks for (its go line is the oldest toolchain a
+# release may be built with: the one whose standard library has the fixes this code relies
+# on). With GOTOOLCHAIN=local an older one is not replaced by a download; it refuses.
+"$GO" list -m > /dev/null 2>&1 ||
+	die "$GO is $("$GO" env GOVERSION), and go.mod asks for at least go $(sed -n 's/^go //p' go.mod); install that release from go.dev (none is downloaded: GOTOOLCHAIN=local)"
 case ${1:-} in
 --check-env)
 	echo "release: build environment is clean ($("$GO" version), GOROOT $goroot, fresh GOCACHE, tools from $PATH)"
@@ -171,19 +177,37 @@ dist | dist/*) ;;
 *) die "SUBSPACE_RELEASE_DIST must be dist or a directory under it, not '$dist'" ;;
 esac
 case $dist/ in */../* | *//* | */./*) die "SUBSPACE_RELEASE_DIST must be a plain path under dist, not '$dist'" ;; esac
-rm -rf "$dist" && mkdir -p "$dist"
-for target in linux/amd64 linux/arm64 darwin/arm64; do
-	os=${target%/*} arch=${target#*/}
-	out=$dist/${os}_${arch}
-	mkdir -p "$out"
-	for cmd in client/cmd/subspace master/cmd/master relay/cmd/relay midway/cmd/midway; do
-		# coordinator, relay and gate are Linux-only
-		[ "$os" = darwin ] && [ "$cmd" != client/cmd/subspace ] && continue
-		GOOS=$os GOARCH=$arch "$GO" build -trimpath -buildvcs=false \
-			-ldflags "-s -w -X github.com/team-mirae/subspace/core.Version=$version" \
-			-o "$out/$(basename $cmd)" "./$cmd"
+# build DIR: every binary into DIR, and their hashes into DIR/SHA256SUMS.
+build() {
+	for target in linux/amd64 linux/arm64 darwin/arm64; do
+		os=${target%/*} arch=${target#*/}
+		out=$1/${os}_${arch}
+		mkdir -p "$out"
+		for cmd in client/cmd/subspace master/cmd/master relay/cmd/relay midway/cmd/midway; do
+			# coordinator, relay and gate are Linux-only
+			[ "$os" = darwin ] && [ "$cmd" != client/cmd/subspace ] && continue
+			GOOS=$os GOARCH=$arch "$GO" build -trimpath -buildvcs=false \
+				-ldflags "-s -w -X github.com/team-mirae/subspace/core.Version=$version" \
+				-o "$out/$(basename $cmd)" "./$cmd"
+		done
 	done
-done
-(cd "$dist" && find . -type f ! -name SHA256SUMS | sort | xargs shasum -a 256 > SHA256SUMS)
-echo "built $version:"
+	(cd "$1" && find . -type f ! -name SHA256SUMS | sort | xargs shasum -a 256 > SHA256SUMS)
+}
+rm -rf "$dist" && mkdir -p "$dist"
+build "$dist"
+# The same again, from nothing: into another directory, with another empty build cache.
+# The build is meant to give the same bytes every time (-trimpath, no VCS stamp, no cgo),
+# which is what lets anyone check a release by building its commit (the manifest names it,
+# and the toolchain). If two builds here already differ, something in this build is not
+# the tree and the toolchain, and nothing is released from it.
+GOCACHE=$cache/build2
+export GOCACHE
+mkdir "$cache/second"
+build "$cache/second"
+cmp -s "$dist/SHA256SUMS" "$cache/second/SHA256SUMS" || {
+	diff "$dist/SHA256SUMS" "$cache/second/SHA256SUMS" >&2 || :
+	rm -rf "$dist"
+	die "two builds of the same tree gave different binaries (above); nothing is left in $dist"
+}
+echo "built $version, twice with the same result:"
 cat "$dist/SHA256SUMS"

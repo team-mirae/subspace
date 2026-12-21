@@ -562,6 +562,14 @@ func TestRedirectHandler(t *testing.T) {
 	if rec := do("app.midway.test", "//evil.example/"); rec.Code != 400 {
 		t.Fatalf("scheme-relative path: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
+	// Past the configuration's lease nothing is said of any name, as over
+	// HTTPS (round 10: known names were still redirected, others 404).
+	w.now = w.now.Add(3 * time.Hour)
+	for _, name := range []string{"app.midway.test", "midway.test", "evil.example"} {
+		if rec := do(name, "/"); rec.Code != 503 {
+			t.Errorf("%s after the lease: %d, want 503", name, rec.Code)
+		}
+	}
 }
 
 // Only a WebSocket upgrade reaches the upstream as an upgrade: anything

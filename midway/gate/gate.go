@@ -685,7 +685,14 @@ func (g *Gate) RedirectHandler() http.Handler {
 		g.mu.RLock()
 		cfg, rt := g.cfg, g.routes[host]
 		g.mu.RUnlock()
-		if rt == nil && (cfg == nil || host != cfg.GateDomain) {
+		// Without a configuration in force nothing is said of any name,
+		// as on the HTTPS side: the table it would be said from is one
+		// the gate no longer serves.
+		if cfg == nil || g.now().After(cfg.LeaseExpires) {
+			http.Error(w, "gate configuration unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if rt == nil && host != cfg.GateDomain {
 			http.NotFound(w, r)
 			return
 		}

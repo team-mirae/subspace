@@ -185,6 +185,11 @@ const (
 	// entry in its peers' maps, for as long as the node's reports list it;
 	// one that doesn't ignores it, and the node's peers go on as before.
 	SyncCapPQRespTag = "pq-resp-tag"
+	// SyncCapPQWGPort is likewise the client's word about its own key
+	// exchange, that it has what PeerCapPQWGPort names. A client lists it
+	// only while its WireGuard socket is its own (the userspace datapath):
+	// kernel WireGuard takes nothing but its own messages there.
+	SyncCapPQWGPort = "pq-wg-port"
 )
 
 // SyncReportNeeded is the HTTP status a coordinator answers a sync with when
@@ -582,6 +587,16 @@ const (
 	// reports), never for a deployment as a whole and never by its version:
 	// a client that doesn't have it ignores an Init2.
 	PeerCapPQRespTag = "pq-resp-tag"
+	// PeerCapPQWGPort: the peer takes key-exchange frames at its WireGuard
+	// port too, from the address its WireGuard session with the sender is
+	// at. While WireGuard has a direct path to such a peer, a node offers it
+	// the exchange on that path, from its own WireGuard port, beside the
+	// other ways. That path is one a NAT or a firewall lets through already;
+	// the exchange's own port may be shut there, and the exchange was then
+	// left to a relay for good (docs/spec.md §2). Like PeerCapPQRespTag it
+	// is there only on the peer's own word (SyncCapPQWGPort): a client
+	// without it, and kernel WireGuard, drop such a frame.
+	PeerCapPQWGPort = "pq-wg-port"
 )
 
 // InboundRule admits new connections from Sources to Ports.

@@ -465,30 +465,11 @@ func (c *Coordinator) expiredCh() <-chan struct{} {
 	return c.expired
 }
 
-// Snapshot builds the policy evaluation input from a consistent view.
+// Snapshot builds the policy evaluation input from a consistent view. It
+// shares the store's rows (store.Rows): nothing in it may be modified.
 func Snapshot(r store.Reader, now time.Time) *policy.Snapshot {
-	s := &policy.Snapshot{Tranches: map[string]model.Tranche{}, Users: map[string]model.User{}, Nodes: map[string]model.Node{}, Now: now}
-	for _, t := range store.List(r, db.Tranches) {
-		s.Tranches[t.ID] = t
-	}
-	for _, u := range store.List(r, db.Users) {
-		s.Users[u.ID] = u
-	}
-	for _, n := range store.List(r, db.Nodes) {
-		s.Nodes[n.ID] = n
-	}
-	s.Groups = store.List(r, db.Groups)
-	s.Pinholes = store.List(r, db.Pinholes)
-	s.Routes = store.List(r, db.Routes)
-	s.DNSRecords = store.List(r, db.DNSRecords)
-	s.DNSUpstreams = db.DNSUpstreams(r)
-	for _, c := range store.List(r, db.RetiredCerts) {
-		s.RetiredCerts = append(s.RetiredCerts, model.IssuedCert{Serial: c.Serial, NotAfter: c.NotAfter})
-	}
-	if p, ok := store.Get(r, db.Policies, db.PolicyID); ok {
-		s.Policy = p.Policy
-	}
-	return s
+	rows := readMapRows(r)
+	return rows.snapshot(now)
 }
 
 // AddrHold is how long a mesh address stays out of use after its node was
@@ -548,7 +529,7 @@ func AllocIP4(tx *store.Tx, t model.Tranche) (netip.Addr, error) {
 			held[a] = until
 		}
 	}
-	for _, n := range store.List(tx, db.Nodes) {
+	for _, n := range store.Rows(tx, db.Nodes) {
 		used[n.MeshIP4] = true
 		if !t.LastIP4.IsValid() && isHost(n.MeshIP4) && (!last.IsValid() || last.Less(n.MeshIP4)) {
 			last = n.MeshIP4
@@ -557,7 +538,7 @@ func AllocIP4(tx *store.Tx, t model.Tranche) (netip.Addr, error) {
 			hold(h.IP, h.Until)
 		}
 	}
-	for _, tb := range store.List(tx, db.Tombstones) {
+	for _, tb := range store.Rows(tx, db.Tombstones) {
 		for _, a := range tb.HeldIP4 {
 			hold(a, tb.Until)
 		}
@@ -705,13 +686,14 @@ func observedChanges(a, b []api.ObservedEndpoint) []string {
 }
 
 // mapStands reports whether the map a node was last sent (last) is still
-// what it would be sent now: it was built from the store at this sequence,
-// at a time whose view still holds, and nothing has changed since in the
-// live state of the node or of a peer the map holds. Who the peers are
-// follows from the store alone, so a change of live state can't add one.
-// When in doubt it says no, and the map is built and compared as before.
-func (c *Coordinator) mapStands(nodeID string, last *sentMap, seq uint64, now time.Time) bool {
-	if !last.based || last.seq != seq || now.Before(last.at) || (!last.until.IsZero() && !now.Before(last.until)) {
+// what it would be sent now, from mv, the view of now: since the snapshot
+// and the count of live-state changes it was made from, nothing changed
+// that may show in any map, or in this node's, or that shows of one of the
+// peers in it. (A commit that gives it another peer, or changes or takes
+// away one it has, shows in its own map: visCache.revised.) When in doubt
+// it says no, and the map is built and compared as before.
+func (c *Coordinator) mapStands(nodeID string, last *sentMap, mv *meshView) bool {
+	if last.gen == 0 || last.gen < mv.allGen || last.gen > mv.gen || mv.touched[nodeID] > last.gen {
 		return false
 	}
 	c.dynMu.Lock()
@@ -719,8 +701,11 @@ func (c *Coordinator) mapStands(nodeID string, last *sentMap, seq uint64, now ti
 	if c.dynAll > last.mark || c.dynTouched[nodeID] > last.mark {
 		return false
 	}
+	if c.dynMark == last.mark && len(mv.moved) == 0 {
+		return true // no need to ask for each peer
+	}
 	for peer := range last.peers {
-		if c.dynTouched[peer] > last.mark {
+		if c.dynTouched[peer] > last.mark || mv.moved[peer] > last.gen {
 			return false
 		}
 	}

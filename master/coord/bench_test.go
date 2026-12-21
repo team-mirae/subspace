@@ -33,9 +33,15 @@ type benchMesh struct {
 // live state a node typically reports.
 func newBenchMesh(tb testing.TB, n, users int) *benchMesh {
 	tb.Helper()
+	return newBenchMeshAt(tb, n, users, time.Now)
+}
+
+// newBenchMeshAt is newBenchMesh with a clock of the test's own.
+func newBenchMeshAt(tb testing.TB, n, users int, clock func() time.Time) *benchMesh {
+	tb.Helper()
 	const rp = "master.example.com"
 	actor := store.Actor{Host: "host:bench"}
-	s, _, err := store.Open(tb.TempDir(), db.Schema, store.Options{SnapshotEvery: 1 << 30})
+	s, _, err := store.Open(tb.TempDir(), db.Schema, store.Options{SnapshotEvery: 1 << 30, Now: clock})
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -46,7 +52,7 @@ func newBenchMesh(tb testing.TB, n, users int) *benchMesh {
 		tb.Fatal(err)
 	}
 	kek, _ := ca.NewKEK(make([]byte, 32))
-	if err := InitPKI(s, actor, kek, d, time.Now()); err != nil {
+	if err := InitPKI(s, actor, kek, d, clock()); err != nil {
 		tb.Fatal(err)
 	}
 	authority, err := LoadAuthority(s, kek)
@@ -57,6 +63,7 @@ func newBenchMesh(tb testing.TB, n, users int) *benchMesh {
 	a := auth.New(s, &webauthn.Config{RPID: rp, Origin: "https://" + rp, RequireUV: true}, he, "https://"+rp)
 	c := New(s, a, authority, kek, d, "https://"+rp, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	c.StartHold, c.ResendEvery = 0, 0
+	c.Now = clock
 	if err := c.EnsureRelay(actor); err != nil {
 		tb.Fatal(err)
 	}
@@ -134,6 +141,49 @@ func benchState(i int) nodeState {
 		Mapped: []netip.AddrPort{netip.AddrPortFrom(pub, uint16(20000+i))}}
 }
 
+// wake does what a waiting sync of the node does when something wakes it
+// (the loop of handleSync), but for the pacing and for signing and sending
+// the map: it builds the map if it may have changed, and reports whether it
+// did. A node that holds no map yet gets its first.
+func (c *Coordinator) wake(tb testing.TB, id string) (changed bool) {
+	seq, dynv, mark, _, _ := c.versions()
+	last, _ := c.sent.get(id)
+	if mv := c.storeView(); c.mapStands(id, &last, mv) {
+		c.sent.confirm(id, last.version, mv.gen, mark)
+		return false
+	}
+	mv := c.mesh()
+	m, plan, err := c.buildNetMap(mv, id, seq+dynv, c.Now().UTC())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	digest := mapDigest(m, plan)
+	if digest == last.digest {
+		c.sent.confirm(id, last.version, mv.gen, mark)
+		return false
+	}
+	peers := make(map[string]struct{}, len(m.Peers))
+	for _, p := range m.Peers {
+		peers[p.NodeID] = struct{}{}
+	}
+	c.sent.put(id, sentMap{version: seq + dynv, digest: digest, peers: peers, gen: mv.gen, mark: mark})
+	return true
+}
+
+// put commits a node's row.
+func (w *benchMesh) put(tb testing.TB, n model.Node) {
+	tb.Helper()
+	if err := w.c.Store.Update(store.Actor{Host: "host:bench"}, "bench", func(tx *store.Tx) error { return store.Put(tx, db.Nodes, n) }); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+func (w *benchMesh) wakeAll(tb testing.TB) {
+	for _, nd := range w.nodes {
+		w.c.wake(tb, nd.ID)
+	}
+}
+
 // BenchmarkSync measures what the node API's map building costs (finding
 // P7), for meshes of 10, 100 and 500 nodes:
 //
@@ -142,7 +192,11 @@ func benchState(i int) nodeState {
 //	        for it: its map from the shared view, and the map's digest
 //	send    a wake that ends in a map: plus the relay tickets and the
 //	        map's signature
-//	change  one change with every node waiting: a view and a wake each
+//	change  one change of a node's live state with every node waiting
+//
+// BenchmarkCommit measures the same for changes of the store, and
+// BenchmarkLiveChange for a mesh whose nodes report where they see their
+// peers.
 func BenchmarkSync(b *testing.B) {
 	for _, cfg := range []struct{ n, users int }{{10, 1}, {100, 1}, {100, 10}, {500, 5}, {500, 50}} {
 		for _, what := range []string{"view", "wake", "send", "change"} {
@@ -170,20 +224,7 @@ func BenchmarkSync(b *testing.B) {
 				}
 				c.mesh()
 				if what == "change" {
-					// Every node holds its map, as when all of them wait.
-					seq, _, mark, _, _ := c.versions()
-					mv := c.mesh()
-					for _, nd := range w.nodes {
-						m, plan, err := c.buildNetMap(mv, nd.ID, ver, c.Now().UTC())
-						if err != nil {
-							b.Fatal(err)
-						}
-						peers := make(map[string]struct{}, len(m.Peers))
-						for _, p := range m.Peers {
-							peers[p.NodeID] = struct{}{}
-						}
-						c.sent.put(nd.ID, sentMap{version: ver, digest: mapDigest(m, plan), peers: peers, based: true, seq: seq, mark: mark, at: mv.at, until: mv.until})
-					}
+					w.wakeAll(b) // every node holds its map, as when all of them wait
 				}
 				if what == "send" {
 					// What a map costs on the wire: with every ML-KEM key,
@@ -220,19 +261,7 @@ func BenchmarkSync(b *testing.B) {
 						c.dynGen++
 						c.touchLocked(id)
 						c.dynMu.Unlock()
-						// Every waiting sync is woken, and builds its map if
-						// the change can show in it (the sync handler's loop).
-						seq, _, mark, _, _ := c.versions()
-						now := c.Now().UTC()
-						for _, nd := range w.nodes {
-							last, _ := c.sent.get(nd.ID)
-							if c.mapStands(nd.ID, &last, seq, now) {
-								continue
-							}
-							wake(nd.ID, false)
-							mv := c.mesh()
-							c.sent.confirm(nd.ID, last.version, seq, mark, mv.at, mv.until)
-						}
+						w.wakeAll(b)
 					}
 				}
 			})

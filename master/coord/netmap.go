@@ -367,7 +367,7 @@ func (c *Coordinator) OldClients() []string {
 	live := c.ClientVersions()
 	var out []string
 	c.Store.View(func(v *store.View) error {
-		for _, n := range store.List(v, db.Nodes) {
+		for _, n := range store.Rows(v, db.Nodes) {
 			version := n.ClientVersion
 			if lv, ok := live[n.ID]; ok {
 				version = lv
@@ -392,7 +392,8 @@ func versionSince(version, since string) bool {
 // that count as candidates (confirms). An observation counts only if the
 // observer is an active mesh node that may exchange traffic with the
 // observed one, so nodes can't plant candidates for strangers.
-func observedIndex(snap *policy.Snapshot, dyn map[string]nodeState) map[string][]netip.AddrPort {
+func (mv *meshView) observedIndex() map[string][]netip.AddrPort {
+	snap, dyn := mv.snap, mv.dyn
 	idx := map[string][]netip.AddrPort{}
 	observers := make([]string, 0, len(dyn))
 	for id := range dyn {
@@ -419,7 +420,7 @@ func observedIndex(snap *policy.Snapshot, dyn map[string]nodeState) map[string][
 			if !ok || !pd.confirms(ob.Addr) {
 				continue
 			}
-			if snap.Grants(&o, &p).Empty() && snap.Grants(&p, &o).Empty() {
+			if !mv.mayTalk(&o, &p) {
 				continue
 			}
 			if mine[p.ID] == nil {

@@ -293,9 +293,17 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		lost := !holds || req.NeedKEM || (last.hashed && !kemByHash)
 		// Any difference, not just newer: a node holding a version from
 		// before a restart must still get the current map.
-		if ver != known && holds && !lost && !stale && c.mapStands(id, &last, seq, c.Now().UTC()) {
-			// Another node's live state changed, and that node is in no
-			// part of this one's map: the map it holds is the current one.
+		stands := false
+		if ver != known && holds && !lost && !stale {
+			mv := c.storeView()
+			if stands = c.mapStands(id, &last, mv); stands {
+				c.sent.confirm(id, last.version, mv.gen, mark)
+			}
+		}
+		if stands {
+			// What changed (another node's live state, or a commit) is in
+			// no part of this node's map: the one it holds is the current
+			// one.
 			known = ver
 		} else if ver != known || ((lost || stale) && !limited) {
 			// Pace what one node makes the coordinator build, not only what
@@ -334,7 +342,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case same && !lost && !stale:
 				known = ver // nothing new for this node: keep waiting
-				c.sent.confirm(id, last.version, seq, mark, mv.at, mv.until)
+				c.sent.confirm(id, last.version, mv.gen, mark)
 			case same && lost && last.resent && now.Sub(last.sentAt) < c.ResendEvery:
 				// The node says it doesn't hold the map it was sent last,
 				// and was sent it again already: once more only when
@@ -370,7 +378,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 					peers[p.NodeID] = struct{}{}
 				}
 				c.sent.put(id, sentMap{version: ver, digest: digest, lease: m.LeaseExpires, sentAt: now, resent: same && lost, peers: peers, hashed: hashed != 0,
-					based: true, seq: seq, mark: mark, at: mv.at, until: mv.until})
+					gen: mv.gen, mark: mark})
 				writeJSON(w, http.StatusOK, sm)
 				return
 			}

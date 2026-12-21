@@ -289,10 +289,21 @@ func Data(session [SessionLen]byte, key []byte, ctr uint64, dst [KeyLen]byte, ch
 
 // Data is Data over UDP with m's session key.
 func (m *MACer) Data(session [SessionLen]byte, ctr uint64, dst [KeyLen]byte, channel byte, payload []byte) []byte {
-	b := upHeader(TypeData, session, ctr, KeyLen+1+len(payload))
+	return AppendData(make([]byte, 0, header+SessionLen+CounterLen+KeyLen+1+len(payload)+MACLen), m, session, ctr, dst, channel, payload)
+}
+
+// AppendData appends the frame that m's Data builds to b, which a node's
+// send path reuses between packets. payload must not overlap b.
+func AppendData(b []byte, m *MACer, session [SessionLen]byte, ctr uint64, dst [KeyLen]byte, channel byte, payload []byte) []byte {
+	at := len(b)
+	b = append(b, Magic[:]...)
+	b = append(b, TypeData)
+	b = append(b, session[:]...)
+	b = binary.BigEndian.AppendUint64(b, ctr)
 	b = append(b, dst[:]...)
 	b = append(b, channel)
-	return m.Seal(append(b, payload...))
+	b = append(b, payload...)
+	return append(b, m.mac(b[at:])...)
 }
 
 // SessionOf returns the session id and counter of a UDP Bind, Keepalive,
@@ -861,6 +872,22 @@ func AppendStream(dst, b []byte) ([]byte, error) {
 	}
 	dst = binary.BigEndian.AppendUint16(dst, uint16(len(b)))
 	return append(dst, b...), nil
+}
+
+// StreamData is a Data frame for the TLS stream with its stream framing, as
+// AppendStream frames what Data builds without a key, in one buffer.
+func StreamData(dst [KeyLen]byte, channel byte, payload []byte) ([]byte, error) {
+	n := header + KeyLen + 1 + len(payload)
+	if n > 0xffff {
+		return nil, ErrTooLong
+	}
+	b := make([]byte, 0, 2+n)
+	b = binary.BigEndian.AppendUint16(b, uint16(n))
+	b = append(b, Magic[:]...)
+	b = append(b, TypeData)
+	b = append(b, dst[:]...)
+	b = append(b, channel)
+	return append(b, payload...), nil
 }
 
 // StreamBatch bounds how many bytes of queued stream frames WriteQueued

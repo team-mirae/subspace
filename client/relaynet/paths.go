@@ -172,7 +172,7 @@ type Paths struct {
 	// their source (DeliverFrom), each with the peer it was given for and
 	// until when it counts as that peer's alone (PunchHeld). heldUntil is
 	// the latest of those times in Unix nanoseconds, read without the lock:
-	// most of the time there is none.
+	// most of the time there is none, and it is zero.
 	// shared are the direct addresses more than one peer is at, as of the
 	// last Evaluate (see noteSent).
 	shared    map[netip.AddrPort]bool
@@ -578,6 +578,7 @@ func (p *Paths) Evaluate(stats map[Key]PeerStats, now time.Time) map[Key]netip.A
 		}
 	}
 	p.pruneSent(now)
+	p.pruneHeldLocked(now)
 	// Addresses more than one peer is at (or is being sent to at): sends
 	// there are counted per peer (see noteSent).
 	at := map[netip.AddrPort]Key{}
@@ -1048,7 +1049,7 @@ func (p *Paths) pruneSent(now time.Time) {
 // RelayFor returns the relay to send through for peer: the best usable one
 // not passed over for it (see passOver), or the best usable when all are.
 func (p *Paths) RelayFor(peer Key) (string, bool) {
-	name, _, ok := p.relayFor(peer, false)
+	name, _, ok := p.relayFor(peer, false, time.Now())
 	return name, ok
 }
 
@@ -1074,18 +1075,20 @@ const copyFor = time.Second
 // would take the peer back there before its answer got here. Punch probes
 // can't do this for a peer whose datapath owns its socket (kernel
 // WireGuard), which otherwise stays on the relay for good.
-func (p *Paths) relayFor(peer Key, wg bool) (name string, also netip.AddrPort, ok bool) {
-	us := p.rel.Usable(peer)
-	if len(us) == 0 {
+//
+// It runs for every relayed datagram, and allocates nothing.
+func (p *Paths) relayFor(peer Key, wg bool, now time.Time) (name string, also netip.AddrPort, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pp := p.peers[peer]
+	var avoid map[string]relayMark
+	if pp != nil {
+		avoid = pp.avoid
+	}
+	if name, ok = p.rel.choose(peer, avoid, now); !ok {
 		return "", also, false
 	}
-	now := time.Now()
-	name = us[0]
-	p.mu.Lock()
-	if pp := p.peers[peer]; pp != nil {
-		if n := pp.pick(us, now); n != "" {
-			name = n
-		}
+	if pp != nil {
 		if name != pp.relay {
 			pp.roundAt, pp.roundEnd, pp.fails = time.Time{}, time.Time{}, 0 // rounds are one relay's
 			if pp.relay != "" && pp.mode == ModeRelay && (pp.movedAt.IsZero() || now.Sub(pp.movedAt) > roundsGap()) {
@@ -1115,7 +1118,6 @@ func (p *Paths) relayFor(peer Key, wg bool) (name string, also netip.AddrPort, o
 			also = pp.copyTo
 		}
 	}
-	p.mu.Unlock()
 	return name, also, true
 }
 
@@ -1185,14 +1187,23 @@ func (p *Paths) holdLocked(peer Key, addr netip.AddrPort, now time.Time) {
 	if p.held == nil {
 		p.held = map[netip.AddrPort]heldAddr{}
 	}
+	p.pruneHeldLocked(now)
+	p.held[addr] = heldAddr{peer, until}
+	if ns := until.UnixNano(); ns > p.heldUntil.Load() {
+		p.heldUntil.Store(ns)
+	}
+}
+
+// pruneHeldLocked drops the holds that are over; with none left, PunchHeld
+// needn't look at the clock either. p.mu is held.
+func (p *Paths) pruneHeldLocked(now time.Time) {
 	for a, h := range p.held {
 		if !now.Before(h.until) {
 			delete(p.held, a)
 		}
 	}
-	p.held[addr] = heldAddr{peer, until}
-	if ns := until.UnixNano(); ns > p.heldUntil.Load() {
-		p.heldUntil.Store(ns)
+	if len(p.held) == 0 {
+		p.heldUntil.Store(0)
 	}
 }
 
@@ -1212,13 +1223,17 @@ func (p *Paths) holdLocked(peer Key, addr netip.AddrPort, now time.Time) {
 // packets come from there too, so nothing of its is refused.
 //
 // It is called per packet: while no address is held, which is nearly
-// always, it takes no lock.
+// always, it takes no lock and doesn't read the clock.
 func (p *Paths) PunchHeld(addr netip.AddrPort) (Key, bool) {
 	if p == nil {
 		return Key{}, false
 	}
+	until := p.heldUntil.Load()
+	if until == 0 {
+		return Key{}, false
+	}
 	now := time.Now()
-	if now.UnixNano() >= p.heldUntil.Load() {
+	if now.UnixNano() >= until {
 		return Key{}, false
 	}
 	addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())

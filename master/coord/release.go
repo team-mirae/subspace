@@ -431,8 +431,8 @@ func (c *Coordinator) handleReleaseFile(w http.ResponseWriter, r *http.Request) 
 	p := filepath.Join(c.ReleaseDir, v, platform, name)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Add("Vary", "Accept-Encoding, "+api.HeaderDeltaFrom)
-	// A delta from the binary the node has, if there is one: a seventh of
-	// the gzip copy or less.
+	// A delta from the binary the node has, if there is one: from the
+	// release before, about a sixth of the gzip copy or less.
 	if from := r.Header.Get(api.HeaderDeltaFrom); from != "" && r.Header.Get("Range") == "" {
 		if delta, err := readDelta(p, from); err == nil {
 			w.Header().Set(api.HeaderDeltaFrom, from)

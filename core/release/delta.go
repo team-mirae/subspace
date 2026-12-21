@@ -20,7 +20,7 @@ import (
 // offset, but for the addresses and relative jumps in them, which differ by
 // a little. So a delta says which stretches of the old file to take, what
 // to add to the few bytes of them that differ, and what is new. It is about
-// a seventh of the gzip-compressed binary, and less after a small change
+// a sixth of the gzip-compressed binary, and less after a small change
 // (docs/spec.md §8).
 //
 // A delta is not signed and needs no signature: what it makes is checked

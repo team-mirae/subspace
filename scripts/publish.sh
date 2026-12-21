@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Publish a client release for `subspace update` (spec §8):
-#   1. build (scripts/release.sh), 2. write the manifest and show every
+#   1. build (scripts/release-docker.sh: scripts/release.sh in the pinned build image),
+#      2. write the manifest and show every
 #      platform's SHA-256, which is what gets signed,
 #   3. sign it with both KMS release keys (Ed25519 + ML-DSA-65) as the MFA-gated
 #      release role, 4. verify locally,
@@ -82,7 +83,12 @@
 # MASTER_INSTANCE (default: MASTER_STACK's InstanceId output), EXTRA_BINARIES; for --mesh
 # MASTER_NODE (default coordinator) and MASTER_SSH_USER (default ec2-user); for
 # --instance-connect MASTER_SSH_USER and OPERATOR_PROFILE; for
-# the build, SUBSPACE_RELEASE_GO and SUBSPACE_RELEASE_GO_OWNER (scripts/release.sh).
+# the build, SUBSPACE_RELEASE_BUILD: docker (the default) builds the binaries and runs
+# releasetool in the build image (deploy/build/Dockerfile: busybox and the Go toolchain,
+# both pinned by hash), from the commit alone, so the release does not depend on the Go of
+# this machine; native builds with scripts/release.sh and the toolchain named by
+# SUBSPACE_RELEASE_GO and SUBSPACE_RELEASE_GO_OWNER, as before. Both give the same bytes
+# (scripts/release-docker.sh --compare).
 set -eu
 # Nor a shell function from the environment: macOS's /bin/sh is bash, which defines a
 # function for every exported one it finds there (BASH_FUNC_name%%), and a function named
@@ -107,13 +113,15 @@ BASH_FUNC_"*)
 esac
 # The system's own tools, not whatever a process running as you put first on $PATH: a cp,
 # tar, grep or git there could change what is built, shown, signed or uploaded. The AWS
-# CLI, ykman and subspace live elsewhere (Homebrew, ~/.local/bin, /usr/local/bin): each is
-# looked up once on your $PATH, here, and then called by that path. They are only as safe
-# as the directories they are in; the build itself (scripts/release.sh) uses none of them.
+# CLI, ykman, subspace and docker live elsewhere (Homebrew, ~/.local/bin, /usr/local/bin):
+# each is looked up once on your $PATH, here, and then called by that path. They are only
+# as safe as the directories they are in. The native build (scripts/release.sh) uses none
+# of them; the build in the image is run by that docker, which is then as much a part of
+# what is built as the toolchain is.
 user_path=$PATH
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
-for tool in aws ykman subspace; do
+for tool in aws ykman subspace docker; do
 	found=$(PATH=$user_path; command -v "$tool" 2>/dev/null) || found=""
 	case $found in /*) ;; *) found="" ;; esac
 	eval "${tool}_bin=\$found"
@@ -160,12 +168,29 @@ node=${MASTER_NODE:-coordinator}
 ssh_user=${MASTER_SSH_USER:-ec2-user}
 out=dist/release/$version
 
-# releasetool writes and checks the manifest that gets signed: scripts/release.sh runs it
-# with the build's own toolchain, emptied Go environment and fresh cache, so that GOFLAGS,
-# `go env -w` settings, a go.work, a planted cache entry or another `go` on $PATH can't
-# swap its sources.
+# Where the release is built: see the header.
+build=${SUBSPACE_RELEASE_BUILD:-docker}
+case $build in
+docker | native) ;;
+*) echo "publish: SUBSPACE_RELEASE_BUILD is docker or native, not '$build'" >&2; exit 2 ;;
+esac
+release_docker() {
+	SUBSPACE_DOCKER=${docker_bin:?publish: no docker on \$PATH: the release is built in a container (SUBSPACE_RELEASE_BUILD=native builds with the Go of this machine)} \
+		scripts/release-docker.sh "$@"
+}
+
+# releasetool writes and checks the manifest that gets signed. It runs where the build
+# does: in the image, from the commit alone, with the image's toolchain
+# (scripts/release-docker.sh --releasetool); or, for a native build, by scripts/release.sh
+# with the build's own toolchain, emptied Go environment and fresh cache. Either way
+# GOFLAGS, `go env -w` settings, a go.work, a planted cache entry or another `go` on $PATH
+# can't swap its sources.
 releasetool() {
-	scripts/release.sh --releasetool "$@"
+	if [ "$build" = docker ]; then
+		release_docker --releasetool "$@"
+	else
+		scripts/release.sh --releasetool "$@"
+	fi
 }
 
 # sign_args KEY-ALIAS ALGORITHM MANIFEST: the `aws kms sign` arguments, one per line.
@@ -497,15 +522,20 @@ EOF
 	fi
 	;;
 esac
-# The toolchain that builds the release and runs releasetool (scripts/release.sh).
-scripts/release.sh --check-env >/dev/null
+# What builds the release and runs releasetool: the image (built now if it is not there
+# yet), or the toolchain of this machine (scripts/release.sh).
+if [ "$build" = docker ]; then
+	release_docker --image >/dev/null
+else
+	scripts/release.sh --check-env >/dev/null
+fi
 
 if [ "$mode" = --signed ]; then
 	for f in manifest.json manifest.sig.ed25519 manifest.sig.mldsa65; do
 		[ -s "$out/$f" ] || { echo "publish: $out/$f is missing; run --manifest-only first and sign the manifest" >&2; exit 1; }
 	done
 else
-	[ -z "$(git status --porcelain -- core client go.mod go.sum scripts/release.sh scripts/releasetool)" ] ||
+	[ -z "$(git status --porcelain -- core client go.mod go.sum scripts/release.sh scripts/release-docker.sh scripts/releasetool deploy/build)" ] ||
 		{ echo "uncommitted changes in what the release is built from (core, client, go.mod, go.sum, the release scripts); commit first"; exit 1; }
 	[ ! -e go.work ] && [ ! -e go.work.sum ] ||
 		{ echo "publish: remove go.work: a release is built from this module alone"; exit 1; }
@@ -514,13 +544,23 @@ else
 	check_tag
 	[ "$mode" = --manifest-only ] || pick_signer
 
-	scripts/release.sh "$version" >/dev/null
+	if [ "$build" = docker ]; then
+		# HEAD, into a directory of this build's own: nothing else under dist is emptied
+		# for it (scripts/release.sh, building natively, empties dist).
+		built=dist/release/.build-$version
+		rm -rf "$built"
+		release_docker -o "$built" "$version" >/dev/null
+	else
+		scripts/release.sh "$version" >/dev/null
+		built=dist
+	fi
 	rm -rf "$out" && mkdir -p "$out"
-	for d in dist/*_*/; do
+	for d in "$built"/*_*/; do
 		plat=$(basename "$d" | tr _ -)
 		[ -f "$d/subspace" ] || continue
 		mkdir -p "$out/$plat" && cp "$d/subspace" "$out/$plat/subspace"
 	done
+	[ "$build" != docker ] || rm -rf "$built"
 	for e in ${EXTRA_BINARIES:-}; do
 		releasetool add "$out" "$e" || {
 			echo "publish: EXTRA_BINARIES entries are <os>-<arch>=<file>@<sha256>; the hash is the one the file's own build reported" >&2

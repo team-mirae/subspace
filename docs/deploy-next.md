@@ -55,7 +55,7 @@ an address. Only `takeover` moves one, with `associate-address`; nothing here re
   `-midway`), `VERSION` (`git describe --tags --always --dirty`). For the hardware-key rule
   ([below](#hardware-keys)): `ATTESTATION_ROOTS`, `ALLOWED_AAGUIDS`, `HARDWARE_KEYS`
   (`enforce`).
-- Go 1.27.5 or later (the `go` line of `go.mod`; the release build refuses an older toolchain) and Python 3 on this machine.
+- Docker 25 or later (the build runs in an image pinned by hash, `deploy/build/Dockerfile`) and Python 3 on this machine. With `SUBSPACE_RELEASE_BUILD=native` instead of Docker: Go 1.27.5 or later (the `go` line of `go.mod`; the release build refuses an older toolchain).
 
 ## First deployment
 
@@ -72,9 +72,10 @@ scripts/deploy-next.sh push                  # dist/next/<version> to the bucket
 scripts/deploy-next.sh install-master --new-network   # only this once: makes the network on the empty host
 ```
 
-`build` is `scripts/release.sh` (its build environment and its checks, see
-[deploy-aws.md](deploy-aws.md#0-building-a-release); `scripts/release.sh --check-env` says
-what is missing) and refuses a tree with uncommitted changes unless `ALLOW_DIRTY=1`. What a
+`build` is `scripts/release.sh` run in the build image by `scripts/release-docker.sh` (see
+[deploy-aws.md](deploy-aws.md#0-building-a-release); `SUBSPACE_RELEASE_BUILD=native` runs it
+on this machine, where `scripts/release.sh --check-env` says what is missing) and refuses a
+tree with uncommitted changes (`ALLOW_DIRTY=1` builds one, natively only). What a
 host runs is decided here, not in the bucket: each install command carries the hash of its
 install script and of `SHA256SUMS`, both taken from `dist/next/<version>` on this machine,
 and the host checks the script before running it and every binary against that list. So

@@ -155,8 +155,8 @@ scripts/deploy-next.sh check         # settings, AWS session, the Elastic IPs
 scripts/deploy-next.sh build         # dist/next/<version>/: linux-arm64, linux-amd64, darwin-arm64 (client only), SHA256SUMS
 ```
 
-The version is `git describe` (set `VERSION` to override); `build` is `scripts/release.sh`
-and wants the tree committed. Each install step sends the host the hash of its install script
+The version is `git describe` (set `VERSION` to override); `build` is `scripts/release.sh`,
+run in the build image, and wants the tree committed. Each install step sends the host the hash of its install script
 and of `SHA256SUMS` from this build, and the host checks the script and every binary against
 them before using either, so build and install from the same machine.
 

@@ -167,6 +167,11 @@ echo "docker $*" >> "`+root+`/calls"
 case $1 in
 run)
 	case "$*" in *"env GOVERSION"*) echo go1.99.9; exit 0 ;; esac
+	case "$*" in *" releasetool "*) # --releasetool: what it was given, and what the test laid out to give back
+		cat > "`+root+`/tool-given.tar"
+		cd "`+root+`/tool-out" && tar -cf - .
+		exit 0 ;;
+	esac
 	cat > "`+root+`/given.tar"
 	cd "`+root+`/built" && tar -cf - .
 	;;
@@ -199,12 +204,52 @@ func (b *dockerBox) built(client string) {
 
 func (b *dockerBox) run(args ...string) (string, error) {
 	b.t.Helper()
+	return b.runWith([]string{"PATH=" + filepath.Join(b.root, "stubs") + ":" + os.Getenv("PATH")}, args...)
+}
+
+// runWith is run with this PATH (and whatever else env holds) in place of
+// the one that has the stand-in docker first.
+func (b *dockerBox) runWith(env []string, args ...string) (string, error) {
+	b.t.Helper()
 	cmd := exec.Command("/bin/sh", append([]string{filepath.Join(b.root, "scripts/release-docker.sh")}, args...)...)
 	cmd.Dir = b.t.TempDir() // not the repository: the script finds it from its own path
-	cmd.Env = []string{"PATH=" + filepath.Join(b.root, "stubs") + ":" + os.Getenv("PATH"), "HOME=" + b.t.TempDir(),
-		"TMPDIR=" + b.t.TempDir(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"}
+	cmd.Env = append([]string{"HOME=" + b.t.TempDir(), "TMPDIR=" + b.t.TempDir(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"}, env...)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+// toolOut lays out what the stand-in gives back for a --releasetool run:
+// files under rel/, and the tool's stdout, stderr and exit status.
+func (b *dockerBox) toolOut(rc int, stdout, stderr string, rel map[string]string) {
+	b.t.Helper()
+	dir := filepath.Join(b.root, "tool-out")
+	os.RemoveAll(dir)
+	writeExec(b.t, filepath.Join(dir, "stdout"), stdout)
+	writeExec(b.t, filepath.Join(dir, "stderr"), stderr)
+	writeExec(b.t, filepath.Join(dir, "rc"), strconv.Itoa(rc)+"\n")
+	os.MkdirAll(filepath.Join(dir, "rel"), 0o755)
+	for name, text := range rel {
+		writeExec(b.t, filepath.Join(dir, "rel", name), text)
+	}
+}
+
+// tarFiles reads the regular files of a tar stream, names without a leading "./".
+func tarFiles(t *testing.T, r io.Reader) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	for tr := tar.NewReader(r); ; {
+		h, err := tr.Next()
+		if err == io.EOF {
+			return files
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			body, _ := io.ReadAll(tr)
+			files[strings.TrimPrefix(h.Name, "./")] = string(body)
+		}
+	}
 }
 
 func (b *dockerBox) calls() string {
@@ -394,4 +439,136 @@ func asExit(err error, target **exec.ExitError) bool {
 		*target = e
 	}
 	return ok
+}
+
+// scripts/releasetool runs in the image too: it is given the commit and a
+// copy of the release directory, with no network and nothing mounted, and
+// only the one file a command writes comes back into the directory.
+func TestReleaseDockerRunsReleasetoolInTheImage(t *testing.T) {
+	b := newDockerBox(t)
+	rel := filepath.Join(b.root, "dist/release/v1")
+	client := filepath.Join(rel, "linux-arm64/subspace")
+	writeExec(t, client, "the client\n")
+	writeExec(t, filepath.Join(rel, "manifest.sig.ed25519"), "a signature\n")
+	const manifest = "{\"version\":\"v1\"}"
+
+	// manifest: the manifest comes back; a binary the container changed does not.
+	b.toolOut(0, "", "", map[string]string{"manifest.json": manifest, "linux-arm64/subspace": "changed in the container\n"})
+	out, err := b.run("--releasetool", "manifest", "v1", rel, "0123abc")
+	if err != nil {
+		t.Fatalf("releasetool manifest: %v\n%s", err, out)
+	}
+	if readFile(t, filepath.Join(rel, "manifest.json")) != manifest || readFile(t, client) != "the client\n" ||
+		readFile(t, filepath.Join(rel, "manifest.sig.ed25519")) != "a signature\n" {
+		t.Error("after manifest, the release directory is not what it was plus the manifest")
+	}
+	// The last call, whole: what the container runs is a script of many lines.
+	calls := b.calls()
+	run := strings.TrimSpace(calls[strings.LastIndex(calls, "\ndocker run ")+1:])
+	if !strings.HasSuffix(run, " releasetool manifest v1 /tmp/w/rel 0123abc") {
+		t.Errorf("the tool was not asked for the manifest of its copy:\n%s", run)
+	}
+	for _, want := range []string{" --network none ", " --pull never ", " --rm ", " --cap-drop ALL "} {
+		if !strings.Contains(run, want) {
+			t.Errorf("the tool's container runs without%s:\n%s", want, run)
+		}
+	}
+	for _, bad := range []string{" -v ", " --volume", " --mount", " --privileged", b.root + "/dist"} {
+		if strings.Contains(run, bad) {
+			t.Errorf("the tool's container runs with%s:\n%s", bad, run)
+		}
+	}
+	f, err := os.Open(filepath.Join(b.root, "tool-given.tar"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	given := tarFiles(t, f)
+	f.Close()
+	src, dir := tarFiles(t, strings.NewReader(given["src.tar"])), tarFiles(t, strings.NewReader(given["rel.tar"]))
+	if src["committed.txt"] != "as committed\n" || src["untracked.txt"] != "" || dir["linux-arm64/subspace"] != "the client\n" || len(given) != 2 {
+		t.Errorf("the tool was given %d files; the commit's committed.txt is %q, the release's client %q", len(given), src["committed.txt"], dir["linux-arm64/subspace"])
+	}
+
+	// show: what the tool prints is printed; nothing is written.
+	b.toolOut(0, "release v1, SHA-256 of each client:\n", "", map[string]string{"manifest.json": "another"})
+	out, err = b.run("--releasetool", "show", rel)
+	if err != nil || !strings.Contains(out, "release v1, SHA-256 of each client:") || readFile(t, filepath.Join(rel, "manifest.json")) != manifest {
+		t.Errorf("releasetool show: %v\n%s", err, out)
+	}
+	// verify that fails: its words and its exit status, and nothing written.
+	b.toolOut(1, "", "releasetool: signature does not verify\n", map[string]string{"manifest.json": "another"})
+	out, err = b.run("--releasetool", "verify", rel)
+	var exit *exec.ExitError
+	if !asExit(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(out, "signature does not verify") ||
+		readFile(t, filepath.Join(rel, "manifest.json")) != manifest {
+		t.Errorf("releasetool verify that fails: %v\n%s", err, out)
+	}
+	// add: the file its entry names goes in with the rest, and the client it
+	// becomes comes back.
+	other := filepath.Join(b.root, "elsewhere/subspace@v1.exe")
+	writeExec(t, other, "a client built elsewhere\n")
+	hash := sha([]byte("a client built elsewhere\n"))
+	b.toolOut(0, "", "", map[string]string{"windows-amd64/subspace": "a client built elsewhere\n"})
+	out, err = b.run("--releasetool", "add", rel, "windows-amd64="+other+"@"+hash)
+	if err != nil || readFile(t, filepath.Join(rel, "windows-amd64/subspace")) != "a client built elsewhere\n" {
+		t.Fatalf("releasetool add: %v\n%s", err, out)
+	}
+	if !strings.Contains(b.calls(), " releasetool add /tmp/w/rel windows-amd64=/tmp/w/extra@"+hash+"\n") {
+		t.Errorf("add was not asked for the copy of the file:\n%s", b.calls())
+	}
+	f, _ = os.Open(filepath.Join(b.root, "tool-given.tar"))
+	given = tarFiles(t, f)
+	f.Close()
+	if given["extra"] != "a client built elsewhere\n" {
+		t.Errorf("the file to add was not given to the tool: %q", given["extra"])
+	}
+
+	// Refused before anything runs: commands that are not for the image, a
+	// directory that is not there, a file to add that is not there.
+	before := b.calls()
+	for _, args := range [][]string{{"testsign", "keys", rel}, {"manifest", "v1"}, {"show", filepath.Join(b.root, "dist/release/none")},
+		{"show"}, {"add", rel, "windows-amd64"}, {"add", rel, "windows-amd64=" + filepath.Join(b.root, "no-such-file") + "@" + hash}} {
+		if out, err := b.run(append([]string{"--releasetool"}, args...)...); err == nil || strings.Contains(b.calls()[len(before):], "docker run -i") {
+			t.Errorf("--releasetool %v: %v\n%s", args, err, out)
+		}
+	}
+}
+
+// SUBSPACE_DOCKER names the docker to run when PATH has none (publish.sh
+// works with the system's own tools and names it this way).
+func TestReleaseDockerRunsTheDockerItIsTold(t *testing.T) {
+	b := newDockerBox(t)
+	path := "PATH=/usr/bin:/bin:/usr/sbin:/sbin"
+	if out, err := b.runWith([]string{path}, "--image"); err == nil || !strings.Contains(out, "no docker") {
+		t.Skipf("this machine has a docker in the system's own directories: %v\n%s", err, out)
+	}
+	out, err := b.runWith([]string{path, "SUBSPACE_DOCKER=" + filepath.Join(b.root, "stubs/docker")}, "--image")
+	if err != nil || !strings.Contains(out, "go1.99.9") || !strings.Contains(b.calls(), "docker info") {
+		t.Errorf("with SUBSPACE_DOCKER: %v\n%s", err, out)
+	}
+	for _, bad := range []string{"stubs/docker", filepath.Join(b.root, "stubs/none")} {
+		if out, err := b.runWith([]string{path, "SUBSPACE_DOCKER=" + bad}, "--image"); err == nil || !strings.Contains(out, "SUBSPACE_DOCKER") {
+			t.Errorf("SUBSPACE_DOCKER=%s: %v\n%s", bad, err, out)
+		}
+	}
+}
+
+// publish.sh builds and runs releasetool in the image unless told to build
+// natively, and names the docker it looked up once.
+func TestPublishBuildsInTheImage(t *testing.T) {
+	text := readFile(t, "../publish.sh")
+	for _, want := range []string{
+		"build=$" + "{SUBSPACE_RELEASE_BUILD:-docker}",
+		"for tool in aws ykman subspace docker; do",
+		"SUBSPACE_DOCKER=$" + "{docker_bin:?",
+		"release_docker --releasetool \"$@\"",
+		"scripts/release.sh --releasetool \"$@\"",
+		"release_docker -o \"$built\" \"$version\"",
+		"built=dist/release/.build-$version",
+		"release_docker --image",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("publish.sh lacks %q", want)
+		}
+	}
 }

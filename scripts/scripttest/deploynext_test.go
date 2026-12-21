@@ -691,7 +691,16 @@ func deployNext(t *testing.T, built bool, env []string, args ...string) (string,
 	}
 	root := t.TempDir()
 	writeExec(t, filepath.Join(root, "scripts/deploy-next.sh"), readFile(t, "../deploy-next.sh"))
-	writeExec(t, filepath.Join(root, "scripts/release.sh"), "#!/bin/sh\necho \"release.sh $*\" >> \""+root+"/calls\"\n")
+	// The two builds: each says how it was called and leaves a client per
+	// platform where it was told to build, marked with which of them it was.
+	platforms := `for p in linux_arm64 linux_amd64 darwin_arm64; do mkdir -p "$out/$p"; echo "$kind" > "$out/$p/subspace"; done` + "\n"
+	writeExec(t, filepath.Join(root, "scripts/release.sh"), "#!/bin/sh\necho \"release.sh $*\" >> \""+root+"/calls\"\n"+
+		"kind=native out=${SUBSPACE_RELEASE_DIST:-}\n[ -z \"$out\" ] && exit 0\n"+platforms)
+	writeExec(t, filepath.Join(root, "scripts/release-docker.sh"), "#!/bin/sh\necho \"release-docker.sh $*\" >> \""+root+"/calls\"\n"+
+		"kind=image out=\nwhile [ $# -gt 1 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n[ -z \"$out\" ] && exit 0\n"+platforms)
+	for _, f := range []string{"deploy/next/install-master.sh", "deploy/next/install-relay.sh", "deploy/next/install-midway.sh", "deploy/midway.service"} {
+		writeExec(t, filepath.Join(root, f), "as committed: "+f+"\n")
+	}
 	writeExec(t, filepath.Join(root, "env"), `REGION=REGION VPC_ID=vpc-0 SUBNET_ID=subnet-0 IMAGE_ID=ami-0
 CONTROL_HOST=master.example.com MESH_DOMAIN=subspace.example.com GATE_DOMAIN=midway.example.net
 MESH_CIDR=10.96.0.0/12 ADMIN=alice RELAY_DOMAIN=relay.example.com RELAY_NAME=aws
@@ -799,8 +808,49 @@ func TestDeployNextKeepsLinksOutOfCommandOutput(t *testing.T) {
 // stack is told which stack the master is.
 func TestDeployNextBuildAndBase(t *testing.T) {
 	out, calls, _, err := deployNext(t, false, []string{"VERSION=v1-3-gabc-dirty"}, "build")
-	if err == nil || strings.Contains(calls, "release.sh") || !strings.Contains(out, "uncommitted changes") {
+	if err == nil || strings.Contains(calls, "release") || !strings.Contains(out, "uncommitted changes") {
 		t.Errorf("a dirty tree was built: %v\n%s", err, out)
+	}
+	// The build is the release build in the image, of the commit, into a
+	// directory of its own; the binaries end up named as the hosts ask for
+	// them, beside the install scripts and the list of hashes.
+	out, calls, dist, err := deployNext(t, false, nil, "build")
+	if err != nil || !strings.Contains(calls, "release-docker.sh -o dist/next/v1/.build v1\n") || strings.Contains(calls, "release.sh ") {
+		t.Fatalf("build: %v\n%s\n%s", err, out, calls)
+	}
+	sums := readFile(t, filepath.Join(dist, "SHA256SUMS"))
+	if readFile(t, filepath.Join(dist, "linux-arm64/subspace")) != "image\n" || !strings.Contains(sums, "  darwin-arm64/subspace\n") ||
+		!strings.Contains(sums, "  install-master.sh\n") || strings.Contains(sums, ".build") {
+		t.Errorf("what the build left in %s:\n%s", dist, sums)
+	}
+	if _, err := os.Stat(filepath.Join(dist, ".build")); err == nil {
+		t.Error("the build's own directory was left behind")
+	}
+	// SUBSPACE_RELEASE_BUILD=native: scripts/release.sh on this machine, as before.
+	native := []string{"SUBSPACE_RELEASE_BUILD=native"}
+	out, calls, dist, err = deployNext(t, false, native, "build")
+	if err != nil || !strings.Contains(calls, "release.sh v1\n") || strings.Contains(calls, "release-docker.sh") ||
+		readFile(t, filepath.Join(dist, "linux-arm64/subspace")) != "native\n" {
+		t.Fatalf("native build: %v\n%s\n%s", err, out, calls)
+	}
+	// The image is given the commit, so what is on disk and not committed is
+	// built natively or not at all.
+	dirty := []string{"VERSION=v1-3-gabc-dirty", "ALLOW_DIRTY=1"}
+	if out, calls, _, err := deployNext(t, false, dirty, "build"); err == nil || strings.Contains(calls, "release") || !strings.Contains(out, "built natively only") {
+		t.Errorf("a dirty tree was built in the image: %v\n%s", err, out)
+	}
+	if out, calls, _, err := deployNext(t, false, append(dirty, native...), "build"); err != nil || !strings.Contains(calls, "release.sh v1-3-gabc-dirty\n") {
+		t.Errorf("a dirty tree, natively, when asked: %v\n%s", err, out)
+	}
+	if out, calls, _, err := deployNext(t, false, []string{"SUBSPACE_RELEASE_BUILD=podman"}, "build"); err == nil || calls != "" || !strings.Contains(out, "docker or native") {
+		t.Errorf("SUBSPACE_RELEASE_BUILD=podman: %v\n%s", err, out)
+	}
+	// check looks at what will build: the image, or this machine's toolchain.
+	if out, calls, _, err := deployNext(t, false, nil, "check"); err != nil || !strings.Contains(calls, "release-docker.sh --image\n") || strings.Contains(calls, "release.sh ") {
+		t.Errorf("check: %v\n%s\n%s", err, out, calls)
+	}
+	if out, calls, _, err := deployNext(t, false, native, "check"); err != nil || !strings.Contains(calls, "release.sh --check-env\n") {
+		t.Errorf("check, native: %v\n%s\n%s", err, out, calls)
 	}
 	for _, v := range []string{"../v1", "v1 x", "v1'x", ".hidden"} {
 		if out, calls, _, err := deployNext(t, false, []string{"VERSION=" + v}, "status"); err == nil || calls != "" {
@@ -808,8 +858,9 @@ func TestDeployNextBuildAndBase(t *testing.T) {
 		}
 	}
 	text := readFile(t, "../deploy-next.sh")
-	if !strings.Contains(text, `SUBSPACE_RELEASE_DIST="dist/next/$VERSION/.build" scripts/release.sh "$VERSION"`) || strings.Contains(text, "go build") {
-		t.Error("deploy-next.sh build doesn't go through scripts/release.sh")
+	if !strings.Contains(text, `SUBSPACE_RELEASE_DIST="dist/next/$VERSION/.build" scripts/release.sh "$VERSION"`) ||
+		!strings.Contains(text, `scripts/release-docker.sh -o "dist/next/$VERSION/.build" "$VERSION"`) || strings.Contains(text, "go build") {
+		t.Error("deploy-next.sh build doesn't go through scripts/release.sh, in the image or on this machine")
 	}
 	if !strings.Contains(text, "deploy/midway.service \"$DIST/\"") {
 		t.Error("deploy-next.sh build doesn't ship deploy/midway.service")

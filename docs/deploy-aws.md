@@ -155,11 +155,31 @@ scripts/release-docker.sh --image                                    # only the 
   with one from `release.sh`; files only the second list has (the install scripts) are
   named and are not a difference.
 
-`scripts/publish.sh` and `deploy-next.sh build` do not use the image: they build on the
-machine itself, as above. The same commit and the same Go version give the same nine
-binaries either way (for v0.5.18: the image on linux/arm64 and linux/amd64, and the go.dev
-package on macOS), which is the check: a build in the image that differs from the one about
-to be signed or deployed means one of the two environments is not what it seems.
+**`scripts/publish.sh` and `deploy-next.sh build` build in the image** unless
+`SUBSPACE_RELEASE_BUILD=native` is set, which builds on the machine itself, as above
+(`deploy-next.sh check` and `publish.sh` then check that toolchain instead of the image).
+
+- `publish.sh` also runs `releasetool` there (`scripts/release-docker.sh --releasetool`),
+  so the manifest that gets signed is written and checked by a tool built from the commit
+  with the image's toolchain, and its `go` field names that toolchain. The release
+  directory goes in and out as a stream; only the file a command writes comes back
+  (`manifest.json`, or the client that `add` copies). No Go is needed on the machine.
+- `publish.sh` works with the system's own tools, so it looks `docker` up once on your
+  `$PATH` and runs that one. With this build the Docker client and daemon are as much a
+  part of what is built as the toolchain is: the image's contents are pinned by hash, the
+  Docker that runs it is whatever is installed. The native build depends on a root-owned
+  Go instead.
+- A build in the image goes into a directory of its own (`dist/next/<version>`,
+  `dist/release/<version>`): nothing else under `dist` is emptied for it, as the native
+  build does.
+- What is on disk and not committed is not in an image build: `ALLOW_DIRTY=1` needs
+  `SUBSPACE_RELEASE_BUILD=native`.
+
+The same commit and the same Go version give the same nine binaries either way (for
+v0.5.18: the image on linux/arm64 and linux/amd64, and the go.dev package on macOS), which
+is a check to make now and then: `SUBSPACE_RELEASE_BUILD=native scripts/release.sh` into one
+directory, `scripts/release-docker.sh -c` against it. A difference means one of the two
+environments is not what it seems.
 
 ## 1. The stack
 

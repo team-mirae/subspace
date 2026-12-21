@@ -5,7 +5,7 @@
 # no SSH. Everything goes through the aws CLI (CloudFormation, S3, SSM).
 #
 #   scripts/deploy-next.sh check                 settings, AWS session, tools
-#   scripts/deploy-next.sh build                 the release build (scripts/release.sh) into dist/next/<version>
+#   scripts/deploy-next.sh build                 the release build (scripts/release.sh, in the build image) into dist/next/<version>
 #   scripts/deploy-next.sh base                  bucket + KEK stack (once)
 #   scripts/deploy-next.sh host master|relay|midway  a new instance with its data volume
 #   scripts/deploy-next.sh push                  upload the build to the bucket
@@ -46,6 +46,10 @@ HARDWARE_KEYS=${HARDWARE_KEYS:-enforce}
 ATTESTATION_ROOTS=${ATTESTATION_ROOTS:-}
 ALLOWED_AAGUIDS=${ALLOWED_AAGUIDS:-}
 VERSION=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}
+# Where the hosts' binaries are built: docker (the default: the build image,
+# deploy/build/Dockerfile) or native (scripts/release.sh on this machine).
+BUILD=${SUBSPACE_RELEASE_BUILD:-docker}
+case $BUILD in docker | native) ;; *) echo "deploy-next: SUBSPACE_RELEASE_BUILD is docker or native, not '$BUILD'" >&2; exit 2 ;; esac
 DIST=$ROOT/dist/next/$VERSION
 export AWS_REGION=$REGION AWS_PAGER=""
 
@@ -132,19 +136,32 @@ cmd=${1:-}
 case $cmd in
 check)
 	aws sts get-caller-identity --query Arn --output text || die "no AWS session: run aws login"
-	scripts/release.sh --check-env || die "the release build environment is not ready (scripts/release.sh header)"
+	if [ "$BUILD" = docker ]; then
+		scripts/release-docker.sh --image || die "the build image is not ready (scripts/release-docker.sh header; SUBSPACE_RELEASE_BUILD=native builds with the Go of this machine)"
+	else
+		scripts/release.sh --check-env || die "the release build environment is not ready (scripts/release.sh header)"
+	fi
 	command -v python3 >/dev/null || die "no python3"
 	aws ec2 describe-addresses --allocation-ids "$EIP_MASTER" "$EIP_RELAY" --query 'Addresses[].[AllocationId,PublicIp,InstanceId]' --output text
 	echo "version $VERSION; settings $ENVFILE; ok"
 	;;
 build)
 	# What the hosts run is what is committed, built as a release is: by
-	# scripts/release.sh, with its toolchain, its empty cache and none of
-	# this account's Go settings (see its header).
+	# scripts/release.sh in the build image (scripts/release-docker.sh: the
+	# commit alone, a toolchain pinned by hash), or, with
+	# SUBSPACE_RELEASE_BUILD=native, by scripts/release.sh with this machine's
+	# toolchain, its empty cache and none of this account's Go settings (see
+	# its header). The two give the same bytes.
 	case $VERSION in *-dirty) [ "${ALLOW_DIRTY:-}" = 1 ] || die "uncommitted changes ($VERSION): commit them, or set ALLOW_DIRTY=1 to build what is on disk" ;; esac
+	# The image is given the commit, never what is on disk.
+	case $BUILD:$VERSION in docker:*-dirty) die "what is on disk and not committed ($VERSION) is built natively only: SUBSPACE_RELEASE_BUILD=native ALLOW_DIRTY=1" ;; esac
 	rm -rf "$DIST"
 	mkdir -p "$DIST"
-	SUBSPACE_RELEASE_DIST="dist/next/$VERSION/.build" scripts/release.sh "$VERSION" >/dev/null
+	if [ "$BUILD" = docker ]; then
+		scripts/release-docker.sh -o "dist/next/$VERSION/.build" "$VERSION" >/dev/null
+	else
+		SUBSPACE_RELEASE_DIST="dist/next/$VERSION/.build" scripts/release.sh "$VERSION" >/dev/null
+	fi
 	for t in linux/arm64 linux/amd64 darwin/arm64; do
 		mv "$DIST/.build/${t%/*}_${t#*/}" "$DIST/${t%/*}-${t#*/}"
 	done

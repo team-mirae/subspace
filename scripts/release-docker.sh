@@ -9,6 +9,9 @@
 # Usage: scripts/release-docker.sh [-r COMMIT] [-o DIR] [-c SHA256SUMS] [version]
 #        scripts/release-docker.sh --image          build the image if it is not there, and stop
 #        scripts/release-docker.sh --compare A B    compare two SHA256SUMS files, and stop
+#        scripts/release-docker.sh --releasetool ARGS...
+#                                                   run scripts/releasetool in the image
+#                                                   (scripts/publish.sh does)
 #
 #   -r COMMIT      the commit to build (a tag, a branch, a hash); default HEAD
 #   -o DIR         where the binaries go: a new directory under dist, named from the
@@ -39,6 +42,19 @@
 # name is compared without its leading ./ and with <os>-<arch>/ read as <os>_<arch>/, the
 # way scripts/deploy-next.sh names the directories. Files only B lists are named but are
 # not a difference (a deploy directory lists its install scripts as well).
+#
+# --releasetool add DIR ENTRY | manifest VERSION DIR [COMMIT] | show DIR | verify DIR runs
+# scripts/releasetool of HEAD with the image's toolchain, on a copy of the release
+# directory DIR passed in and out as tar streams like the build's tree: what writes and
+# checks the manifest that gets signed is then built by the toolchain that built the
+# binaries, and the manifest names that toolchain. add also takes the file its entry
+# names; add and manifest bring back the one file each of them writes, show and verify
+# change nothing.
+#
+# SUBSPACE_DOCKER, an absolute path, is the docker to run, with its directory first on
+# $PATH for it (its credential helper lives beside it); scripts/publish.sh, which works
+# with the system's own tools only, looks docker up once and names it this way. Without it
+# the docker on $PATH is run.
 #
 # SUBSPACE_BUILD_PLATFORM (linux/amd64 or linux/arm64) builds and runs the image for a
 # platform other than the Docker host's own, where Docker can emulate it: slower, and a
@@ -90,7 +106,7 @@ compare() {
 	}' A="$1" B="$2" "$2" "$1"
 }
 
-ref=HEAD out='' other='' image_only=''
+ref=HEAD out='' other='' image_only='' tool=''
 while [ $# -gt 0 ]; do
 	case $1 in
 	-r | -o | -c)
@@ -107,12 +123,30 @@ while [ $# -gt 0 ]; do
 		compare "$(from_start "$2")" "$(from_start "$3")"
 		exit $?
 		;;
+	--releasetool)
+		tool=1
+		shift
+		break
+		;;
 	-*) usage ;;
 	*) break ;;
 	esac
 done
-[ $# -le 1 ] || usage
-version=${1:-}
+[ -n "$tool" ] || [ $# -le 1 ] || usage
+version=
+[ -n "$tool" ] || version=${1:-}
+# What releasetool is asked, checked before anything is started.
+tool_dir=''
+if [ -n "$tool" ]; then
+	case ${1:-} in
+	add) [ $# -eq 3 ] || usage; tool_dir=$2 ;;
+	manifest) [ $# -eq 3 ] || [ $# -eq 4 ] || usage; tool_dir=$3 ;;
+	show | verify) [ $# -eq 2 ] || usage; tool_dir=$2 ;;
+	*) die "releasetool '${1:-}' is not run in the image: add, manifest, show and verify are" ;;
+	esac
+	tool_dir=$(from_start "$tool_dir")
+	[ -d "$tool_dir" ] && [ ! -L "$tool_dir" ] || die "no release directory $tool_dir"
+fi
 
 # The checks that need neither git nor Docker come first.
 case $out in
@@ -134,15 +168,23 @@ case $platform in
 *) die "SUBSPACE_BUILD_PLATFORM is linux/amd64 or linux/arm64, not '$platform'" ;;
 esac
 
-for tool in git docker tar awk; do
-	command -v "$tool" >/dev/null 2>&1 || die "no $tool on this machine"
+case ${SUBSPACE_DOCKER:-} in
+'') ;;
+/*)
+	[ -x "$SUBSPACE_DOCKER" ] || die "SUBSPACE_DOCKER: no docker at $SUBSPACE_DOCKER"
+	docker() { PATH="$(dirname "$SUBSPACE_DOCKER"):$PATH" "$SUBSPACE_DOCKER" "$@"; }
+	;;
+*) die "SUBSPACE_DOCKER must be an absolute path, not '$SUBSPACE_DOCKER'" ;;
+esac
+for t in git docker tar awk; do
+	command -v "$t" >/dev/null 2>&1 || die "no $t on this machine"
 done
 dockerfile=deploy/build/Dockerfile
 [ -f "$dockerfile" ] || die "no $dockerfile next to this script"
 image=subspace-build:$(git hash-object "$dockerfile" | cut -c 1-12)${platform:+-${platform#linux/}}
 [ "${#image}" -ge 27 ] || die "can't hash $dockerfile"
 
-if [ -z "$image_only" ]; then
+if [ -z "$image_only" ] && [ -z "$tool" ]; then
 	commit=$(git rev-parse --verify --quiet "$ref^{commit}") || die "'$ref' is not a commit of this repository"
 	if [ -z "$version" ]; then
 		version=$(git describe --tags --always "$commit")
@@ -174,13 +216,81 @@ if [ -n "$image_only" ]; then
 	exit 0
 fi
 
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/subspace-release-docker.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# releasetool CMD ARGS...: see the header. The release directory goes in whole and is not
+# replaced: what comes back is the one file the command writes.
+releasetool() {
+	cmd=$1
+	commit=$(git rev-parse --verify --quiet "HEAD^{commit}") || die "this repository has no commit"
+	mkdir "$tmp/in" "$tmp/out"
+	git archive --format=tar -o "$tmp/in/src.tar" "$commit" || die "git archive $commit failed"
+	# (COPYFILE_DISABLE: macOS's tar would add a ._ file for each file's attributes.)
+	COPYFILE_DISABLE=1 tar -cf "$tmp/in/rel.tar" -C "$tool_dir" . || die "can't read $tool_dir"
+	plat=''
+	case $cmd in
+	add)
+		entry=$3
+		case $entry in ?*=?*@?*) ;; *) die "releasetool add: '$entry' is not <os>-<arch>=<file>@<sha256>" ;; esac
+		plat=${entry%%=*}
+		file=${entry#*=}
+		file=$(from_start "${file%@*}")
+		[ -f "$file" ] || die "releasetool add: no file $file"
+		cp "$file" "$tmp/in/extra" || die "can't read $file"
+		set -- add /tmp/w/rel "$plat=/tmp/w/extra@${entry##*@}"
+		;;
+	manifest) set -- manifest "$2" /tmp/w/rel ${4+"$4"} ;;
+	*) set -- "$cmd" /tmp/w/rel ;;
+	esac
+	COPYFILE_DISABLE=1 tar -cf "$tmp/in.tar" -C "$tmp/in" . || die "can't pack what releasetool is given"
+	# In the container: the tree and the release directory from standard input, the tool
+	# built from that tree alone (no network, an empty cache), and back what it wrote, said
+	# and returned.
+	inside='set -eu
+umask 022
+mkdir /tmp/w
+cd /tmp/w
+tar -xf -
+mkdir src rel
+tar -xf src.tar -C src
+tar -xf rel.tar -C rel
+cd src
+rc=0
+GOFLAGS= GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOCACHE=/tmp/w/cache GOPATH=/tmp/w/gopath \
+	/usr/local/go/bin/go run ./scripts/releasetool "$@" > /tmp/w/stdout 2> /tmp/w/stderr || rc=$?
+echo "$rc" > /tmp/w/rc
+cd /tmp/w
+tar -cf - rel stdout stderr rc'
+	run -i "$image" /bin/sh -c "$inside" releasetool "$@" < "$tmp/in.tar" > "$tmp/out.tar" ||
+		die "releasetool $cmd did not run in the image"
+	tar -xof "$tmp/out.tar" -C "$tmp/out" || die "can't unpack what releasetool gave back"
+	cat "$tmp/out/stderr" >&2
+	cat "$tmp/out/stdout"
+	rc=$(cat "$tmp/out/rc")
+	case $rc in 0) ;; *[!0-9]* | '') die "releasetool $cmd gave no exit status" ;; *) return "$rc" ;; esac
+	case $cmd in
+	add)
+		[ -f "$tmp/out/rel/$plat/subspace" ] || die "releasetool add wrote no $plat/subspace"
+		mkdir -p "$tool_dir/$plat" && cp "$tmp/out/rel/$plat/subspace" "$tool_dir/$plat/subspace" ||
+			die "can't write $tool_dir/$plat/subspace"
+		;;
+	manifest)
+		[ -s "$tmp/out/rel/manifest.json" ] || die "releasetool manifest wrote no manifest.json"
+		cp "$tmp/out/rel/manifest.json" "$tool_dir/manifest.json" || die "can't write $tool_dir/manifest.json"
+		;;
+	esac
+}
+if [ -n "$tool" ]; then
+	releasetool "$@"
+	exit $?
+fi
+
 [ -z "$(git status --porcelain)" ] ||
 	say "note: this checkout has uncommitted changes or untracked files; they are not in the build"
 say "building $version from commit $commit with $goversion in $image"
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/subspace-release-docker.XXXXXXXX")
-trap 'rm -rf "$tmp"' EXIT
-trap 'exit 1' HUP INT TERM
 # To a file first, not through a pipe: a pipe would hide a git archive that failed.
 git archive --format=tar -o "$tmp/src.tar" "$commit" || die "git archive $commit failed"
 files=$(git ls-tree -r "$commit" | wc -l | tr -d ' ')

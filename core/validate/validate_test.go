@@ -96,6 +96,21 @@ func TestRelayDomainAndHosts(t *testing.T) {
 			t.Errorf("relay_domain %q accepted", bad)
 		}
 	}
+	// The RP ID covers the relays' names no more than the mesh's or the
+	// gate's (round 11): a relay host could ask for assertions under it.
+	wide := Deployment{ControlHost: "master.example.com", RPID: "example.com", MeshDomain: "subspace.example.net",
+		GateDomain: "midway.example.org", MeshCIDR: base.MeshCIDR}
+	if err := wide.Check(); err != nil {
+		t.Fatalf("an RP ID above the control host, without relays: %v", err)
+	}
+	wide.RelayDomain = "relay.example.net"
+	if err := wide.Check(); err != nil {
+		t.Fatalf("relays outside the RP ID: %v", err)
+	}
+	wide.RelayDomain = "relay.example.com"
+	if wide.Check() == nil {
+		t.Error("webauthn_rp_id example.com accepted with relay_domain relay.example.com")
+	}
 	for _, h := range []string{"aws.relay.example.com", "cafe24.relay.example.com", "203.0.113.171", "2001:db8::1"} {
 		if err := RelayHost(h, "relay.example.com"); err != nil {
 			t.Errorf("%s: %v", h, err)

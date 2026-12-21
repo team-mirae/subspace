@@ -204,6 +204,13 @@ func (d Deployment) Check() error {
 		if Within(d.ControlHost, d.RelayDomain) {
 			errs = append(errs, fmt.Errorf("relay_domain %q must not contain control_host %q", d.RelayDomain, d.ControlHost))
 		}
+		// Nor may the RP ID cover the relays' names, as it may not the
+		// mesh's or the gate's: a relay serves HTTPS under its name on a
+		// host trusted less than the master, and a page there could ask
+		// users' keys for assertions in the master's name.
+		if Within(d.RelayDomain, d.RPID) {
+			errs = append(errs, fmt.Errorf("webauthn_rp_id %q must not contain relay_domain %q", d.RPID, d.RelayDomain))
+		}
 	}
 	return errors.Join(errs...)
 }

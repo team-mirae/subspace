@@ -83,8 +83,10 @@ type tableDef interface {
 	tableName() string
 	decode([]byte) (any, error)
 	validateRow(Reader, []byte, []byte) error // (view, old, new)
-	uniqueKeys([]byte) map[string]string      // index name -> key
-	refs([]byte) map[string][]string          // table -> ids
+	uniqueKeys(*row) []uniqueKey              // one for each unique index
+	uniqueName(i int) string                  // the name of index i
+	refs(*row) []rowRef
+	intact(*row) bool
 	appendOnly() bool
 	journal() bool
 	unwatched() bool
@@ -170,36 +172,6 @@ func (t *Table[T]) validateRow(v Reader, old, new []byte) error {
 	return nil
 }
 
-func (t *Table[T]) uniqueKeys(b []byte) map[string]string {
-	if len(t.Unique) == 0 || b == nil {
-		return nil
-	}
-	r := t.row(b)
-	m := map[string]string{}
-	for _, u := range t.Unique {
-		if k, ok := u.Key(r); ok {
-			m[u.Name] = k
-		}
-	}
-	return m
-}
-
-func (t *Table[T]) refs(b []byte) map[string][]string {
-	if len(t.Refs) == 0 || b == nil {
-		return nil
-	}
-	r := t.row(b)
-	m := map[string][]string{}
-	for _, ref := range t.Refs {
-		for _, id := range ref.IDs(r) {
-			if id != "" {
-				m[ref.Table] = append(m[ref.Table], id)
-			}
-		}
-	}
-	return m
-}
-
 func (t *Table[T]) redact(b []byte) json.RawMessage {
 	if b == nil {
 		return nil
@@ -217,8 +189,8 @@ func (t *Table[T]) redact(b []byte) json.RawMessage {
 // Reader is a consistent read view: a View, or a Tx (which sees its own
 // writes).
 type Reader interface {
-	get(table, id string) ([]byte, bool)
-	ids(table string) []string
+	get(table, id string) (*row, bool)
+	ids(table string) []string // in order; shared, not to be modified
 	version(table string) (uint64, bool)
 	// Now is the commit time of the transaction, or the current time for a
 	// plain view.
@@ -238,12 +210,11 @@ func TableVersion[T any](r Reader, t *Table[T]) (ver uint64, ok bool) {
 // View is a read-only view of committed state.
 type View struct{ s *Store }
 
-func (v *View) get(table, id string) ([]byte, bool) {
-	b, ok := v.s.tables[table][id]
-	return b, ok
+func (v *View) get(table, id string) (*row, bool) {
+	return v.s.tables[table].get(id)
 }
 
-func (v *View) ids(table string) []string { return sortedIDs(v.s.tables[table]) }
+func (v *View) ids(table string) []string { return v.s.tables[table].ids() }
 
 func (v *View) version(table string) (uint64, bool) { return v.s.vers[table], true }
 
@@ -254,33 +225,39 @@ func (v *View) Now() time.Time { return v.s.opts.Now().UTC() }
 type Tx struct {
 	s      *Store
 	now    time.Time
-	writes map[string]map[string][]byte // nil value = delete
+	writes map[string]map[string]*row // a row without bytes = delete
 	order  []key
 }
 
-func (tx *Tx) get(table, id string) ([]byte, bool) {
-	if w, ok := tx.writes[table]; ok {
-		if b, ok := w[id]; ok {
-			return b, b != nil
-		}
+func (tx *Tx) get(table, id string) (*row, bool) {
+	if r, ok := tx.writes[table][id]; ok {
+		return r, r.b != nil
 	}
-	b, ok := tx.s.tables[table][id]
-	return b, ok
+	return tx.s.tables[table].get(id)
 }
 
 func (tx *Tx) ids(table string) []string {
-	m := map[string][]byte{}
-	for id, b := range tx.s.tables[table] {
-		m[id] = b
+	t, w := tx.s.tables[table], tx.writes[table]
+	if len(w) == 0 {
+		return t.ids()
 	}
-	for id, b := range tx.writes[table] {
-		if b == nil {
-			delete(m, id)
-		} else {
-			m[id] = b
+	old := t.ids()
+	ids := make([]string, 0, len(old)+len(w))
+	for _, id := range old {
+		if r, ok := w[id]; !ok || r.b != nil {
+			ids = append(ids, id)
 		}
 	}
-	return sortedIDs(m)
+	kept := len(ids)
+	for id, r := range w {
+		if _, had := t.get(id); !had && r.b != nil {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) > kept {
+		sort.Strings(ids)
+	}
+	return ids
 }
 
 func (tx *Tx) version(table string) (uint64, bool) {
@@ -296,13 +273,13 @@ func (tx *Tx) Now() time.Time { return tx.now }
 func (tx *Tx) set(table, id string, b []byte) {
 	w := tx.writes[table]
 	if w == nil {
-		w = map[string][]byte{}
+		w = map[string]*row{}
 		tx.writes[table] = w
 	}
 	if _, seen := w[id]; !seen {
 		tx.order = append(tx.order, key{table, id})
 	}
-	w[id] = b
+	w[id] = &row{b: b}
 }
 
 // Errors for constraint violations.
@@ -311,7 +288,7 @@ var (
 	ErrConstraint = errors.New("store: constraint violated")
 )
 
-// Get returns the row with id, if present.
+// Get returns the row with id, if present: a copy of the caller's own.
 func Get[T any](r Reader, t *Table[T], id string) (T, bool) {
 	mustNotJournal(t)
 	b, ok := r.get(t.Name, id)
@@ -319,17 +296,18 @@ func Get[T any](r Reader, t *Table[T], id string) (T, bool) {
 		var zero T
 		return zero, false
 	}
-	return *t.row(b), true
+	return *t.row(b.b), true
 }
 
-// List returns every row of t, ordered by id.
+// List returns every row of t, ordered by id, decoded anew for the caller:
+// Rows is far cheaper for one that only reads them.
 func List[T any](r Reader, t *Table[T]) []T {
 	mustNotJournal(t)
 	ids := r.ids(t.Name)
 	out := make([]T, 0, len(ids))
 	for _, id := range ids {
 		if b, ok := r.get(t.Name, id); ok {
-			out = append(out, *t.row(b))
+			out = append(out, *t.row(b.b))
 		}
 	}
 	return out
@@ -343,12 +321,15 @@ func mustNotJournal[T any](t *Table[T]) {
 	}
 }
 
-// Filter returns the rows of t for which keep returns true, ordered by id.
+// Filter returns the rows of t for which keep returns true, ordered by id:
+// copies of the caller's own. keep is shown the shared rows (Rows) and must
+// not modify them.
 func Filter[T any](r Reader, t *Table[T], keep func(*T) bool) []T {
+	mustNotJournal(t)
 	var out []T
-	for _, v := range List(r, t) {
-		if keep(&v) {
-			out = append(out, v)
+	for _, id := range r.ids(t.Name) {
+		if b, ok := r.get(t.Name, id); ok && keep(t.shared(b)) {
+			out = append(out, *t.row(b.b))
 		}
 	}
 	return out
@@ -413,21 +394,21 @@ func (tx *Tx) checkConstraints() error {
 	for _, k := range tx.order {
 		def := sch.tables[k.table]
 		after := tx.writes[k.table][k.id]
-		before, existed := tx.s.tables[k.table][k.id]
-		if bytes.Equal(before, after) {
+		before, existed := tx.s.tables[k.table].get(k.id)
+		if bytes.Equal(before.bytes(), after.b) {
 			continue
 		}
 		if def.appendOnly() && existed {
 			fail("%s is append-only; %q can't be changed or deleted", k.table, k.id)
 			continue
 		}
-		if after == nil {
+		if after.b == nil {
 			// Delete: nothing may still refer to this row.
 			for _, rt := range sch.referrers[k.table] {
 				for _, rid := range tx.ids(rt) {
-					b, _ := tx.get(rt, rid)
-					for _, id := range sch.tables[rt].refs(b)[k.table] {
-						if id == k.id {
+					r, _ := tx.get(rt, rid)
+					for _, ref := range sch.tables[rt].refs(r) {
+						if ref.table == k.table && ref.id == k.id {
 							fail("%s %q is still referenced by %s %q", k.table, k.id, rt, rid)
 						}
 					}
@@ -435,27 +416,26 @@ func (tx *Tx) checkConstraints() error {
 			}
 			continue
 		}
-		if err := def.validateRow(tx, before, after); err != nil {
+		if err := def.validateRow(tx, before.bytes(), after.b); err != nil {
 			fail("%s %q: %v", k.table, k.id, err)
 			continue
 		}
-		for table, ids := range def.refs(after) {
-			for _, id := range ids {
-				if _, ok := tx.get(table, id); !ok {
-					fail("%s %q refers to missing %s %q", k.table, k.id, table, id)
-				}
+		for _, ref := range def.refs(after) {
+			if _, ok := tx.get(ref.table, ref.id); !ok {
+				fail("%s %q refers to missing %s %q", k.table, k.id, ref.table, ref.id)
 			}
 		}
-		// Each other row is decoded once for all of the unique indexes.
+		// Against every other row, each of which says what its keys are:
+		// there is no index beside the rows that could disagree with them.
 		if mine := def.uniqueKeys(after); len(mine) > 0 {
 			for _, oid := range tx.ids(k.table) {
 				if oid == k.id {
 					continue
 				}
-				ob, _ := tx.get(k.table, oid)
-				for idx, ov := range def.uniqueKeys(ob) {
-					if val, ok := mine[idx]; ok && ov == val {
-						fail("%s %q: %s %q already used by %q", k.table, k.id, idx, val, oid)
+				other, _ := tx.get(k.table, oid)
+				for i, theirs := range def.uniqueKeys(other) {
+					if mine[i].ok && theirs == mine[i] {
+						fail("%s %q: %s %q already used by %q", k.table, k.id, def.uniqueName(i), theirs.key, oid)
 					}
 				}
 			}

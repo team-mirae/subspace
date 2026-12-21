@@ -42,8 +42,7 @@ is still everything.
 - [ ] `master user list`: suspend people who left (`user suspend`); each person has two keys,
       each superadmin and admin two hardware keys.
 - [ ] `master ca status`: intermediates rotate automatically; nothing overdue.
-- [ ] Security updates on each host, one at a time:
-      `scripts/deploy-next.sh run ROLE 'dnf upgrade --security -y && (needs-restarting -r || reboot)'`.
+- [ ] Operating-system updates on each host, one at a time ([Host operating system](#host-operating-system)).
       Any one instance can reboot on its own: nodes keep their last map while the master is
       away, and move to another path while a relay is.
 
@@ -318,6 +317,30 @@ Going back means putting the `.prev` binary in place and restarting. For the mas
 only safe if the new version did not change the store's format; otherwise restore the backup
 taken before the upgrade with the old binary ([below](#disaster-recovery)).
 
+### Host operating system
+
+Amazon Linux 2023 holds `dnf` to the release its image was built from: on a host that is
+some months old, `dnf upgrade` and `dnf upgrade --security` find less and less, and then
+nothing, while fixes keep coming out in later releases. The updates have to be asked for by
+release:
+
+```sh
+# what the host runs, and how much a newer release would change
+scripts/deploy-next.sh run ROLE 'cat /etc/amazon-linux-release; dnf -q --releasever=latest check-update | grep -c .'
+# move it to the newest release; reboot if the kernel or a library in use changed
+scripts/deploy-next.sh run ROLE 'dnf upgrade --releasever=latest -y && { command -v needs-restarting >/dev/null || dnf install -y dnf-utils; } && { needs-restarting -r || systemctl reboot; }'
+```
+
+- One host at a time: relay, then midway, then master. After each, `scripts/deploy-next.sh
+  status` and a look at `subspace status` on a node, before the next.
+- `needs-restarting -r` exits non-zero when a reboot is needed; it comes with `dnf-utils`,
+  which the command installs where it is missing (without it, `cmd || reboot` would reboot the
+  host every time).
+- A command that ends in a reboot may be reported as failed or timed out by Systems Manager:
+  the host went away under it. Check with `status` once it is back.
+- When a host is rebuilt, give it a current image: `IMAGE_ID` in the deployment's settings is
+  an image id, and stays what it was until you change it.
+
 ### Nodes
 
 Until client releases are published to the new master
@@ -472,9 +495,53 @@ redo the ones that still apply.
 | An exit node may be compromised | `node exit <node> off` and quarantine it. It saw its clients' internet traffic as it left the mesh. |
 | A relay host may be compromised | `relay disable <name>`, `relay rotate-ticket-key --overlap 0`, rebuild the host, enroll a new relay. Relays only ever see ciphertext. |
 | A midway host may be compromised | `route disable` its routes (or quarantine the gate node), rebuild the host. It saw the plaintext of the routes it served. |
+| The master host may be compromised | Stop the instance (don't terminate it), then follow [The master host is compromised](#the-master-host-is-compromised). Everything the host held is exposed, and the way back is a new network. |
 | Your AWS credentials may be exposed | Revoke them. A session with MFA could read the KEK and the backups and open shells on every host: treat the CA keys as exposed and plan a new network. Credentials without MFA (an access key, an `aws login` session) are refused the KEK and the backups by their own policies, but not a shell unless the operator guard is attached ([deploy-aws.md](deploy-aws.md)): check CloudTrail for Systems Manager commands and sessions, and for changes to the bucket's or the secret's policy, before deciding. |
 | Someone lost both keys | On the master host: `user reset-keys <name>` (removes the lost keys too) or `recover <name>` (admins and superadmins only; just a new link), and send the link safely. |
 | No superadmin can sign in (the hardware-key rule was enforced before any had a hardware key) | On the master host: `recover <name>` and register a hardware key through the link; or `config set hardware_keys warn`, which lets their other keys sign in again at once. |
+
+### The master host is compromised
+
+Someone with a root shell on the master host controls the mesh while they have it
+([spec §3d](spec.md)): they can sign maps, issue node and SSH certificates, add accounts and
+change policy and routes. Work from this list rather than from what seems right at the time.
+
+1. **Contain.** Stop the instance from the AWS console or CLI; don't terminate it, and don't
+   log in to it to look around first. Snapshot its root and data volumes for examination
+   later. Nodes run on with the map they hold until its lease ends, then fail closed: the
+   mesh goes quiet, which is what you want here.
+2. **Assume exposed:** every key in the store and the KEK that wraps them (the root and
+   intermediate CAs, the SSH CAs, the key that signs maps, the relay ticket key, route and
+   gate keys), every account's sessions, and whatever the instance role reads (the KEK
+   secret, the backups). **Not exposed:** the release keys (they are in KMS behind the
+   release role, never on the host), people's security keys, and traffic recorded before the
+   break-in ([spec §2](spec.md)).
+3. **Find out how far it went.**
+   - CloudTrail: Systems Manager sessions and commands on the host, reads of the KEK secret,
+     reads of the backups, changes to the stacks, the bucket policy or the roles. This is
+     also how to tell a host break-in from exposed AWS credentials (the row above).
+   - The audit log, read from a snapshot on another machine, not on the host: it shows
+     what was done through the master's own commands, and nothing done around them.
+   - On nodes: `subspace status`. A node remembers the keys each peer first had and leaves
+     out a peer whose keys changed (`LEFT OUT (keys changed)`); that line on any node means
+     maps were signed with other keys for known peers. No such line doesn't clear the host:
+     a node that was new to its peers is taken on first sight.
+   - Hosts that take mesh SSH logins (`subspace ssh`): their login records, for sessions
+     nobody remembers. The SSH CA could sign for any login it allows.
+4. **Rebuild as a new network.** There is no way to replace the root CA in place, and a
+   backup restores the same exposed keys, so nothing from the old store comes along:
+   - new stacks and a new host from a current image, with a new KEK secret
+     ([setup.md](setup.md), `install-master --new-network`);
+   - every person registers their keys again; every node runs `subspace logout` (which also
+     forgets the peer keys and the exit node it had pinned) and `subspace up` with the new
+     coordinator's fingerprint, read to them over another channel;
+   - relays and the gate are rebuilt and enrolled again: they trusted the old coordinator.
+5. **Before the old stacks are deleted:** keep the volume snapshots and the CloudTrail
+   records for as long as the examination may take, and delete the old KEK secret and the
+   old backups only after that.
+6. **Releases** need nothing: the master offers them but can't sign one, and a node refuses
+   a manifest older than one it was offered before. Publish the current release to the new
+   master as usual.
 
 ## Troubleshooting
 

@@ -365,9 +365,11 @@ func (p *peer) handshakeFrom(src netip.AddrPort) {
 }
 
 // work is one goroutine's scratch space: packets are sealed into out and
-// ICMP errors built in icmp, both used again for the next packet.
+// ICMP errors built in icmp, both used again for the next packet. With a
+// batch, packets go there instead, until the goroutine flushes it.
 type work struct {
 	out, icmp []byte
+	batch     *sendBatch
 }
 
 // bucket is a token bucket.
@@ -795,6 +797,8 @@ func (d *Device) readTUN() {
 	defer d.wg.Done()
 	buf := make([]byte, maxPacketSize)
 	w := &work{}
+	var waiting WaitingTUN
+	waiting, w.batch = d.newSendBatch()
 	fails := 0
 	for {
 		n, err := d.tun.Read(buf)
@@ -806,21 +810,35 @@ func (d *Device) readTUN() {
 			continue
 		}
 		fails = 0
-		pkt := buf[:n]
-		dst, ok := dstAddr(pkt)
-		if !ok {
-			continue
+		d.outbound(buf[:n], w)
+		if w.batch != nil {
+			// With what is already behind it, as far as it goes at once.
+			for i := 1; i < maxSendBatch; i++ {
+				if n = waiting.ReadWaiting(buf); n == 0 {
+					break
+				}
+				d.outbound(buf[:n], w)
+			}
+			w.batch.flush()
 		}
-		p := d.route(dst)
-		if p == nil {
-			d.unreachable(pkt, w) // no peer for this destination
-			continue
-		}
-		if d.opt.Filter != nil {
-			d.opt.Filter(p.key, pkt, false)
-		}
-		p.send(pkt, w, false)
 	}
+}
+
+// outbound sends a packet read from the TUN to the peer it is for.
+func (d *Device) outbound(pkt []byte, w *work) {
+	dst, ok := dstAddr(pkt)
+	if !ok {
+		return
+	}
+	p := d.route(dst)
+	if p == nil {
+		d.unreachable(pkt, w) // no peer for this destination
+		return
+	}
+	if d.opt.Filter != nil {
+		d.opt.Filter(p.key, pkt, false)
+	}
+	p.send(pkt, w, false)
 }
 
 // route finds the peer whose allowed IPs contain dst (longest prefix): the
@@ -881,18 +899,28 @@ func (p *peer) send(pkt []byte, w *work, owned bool) {
 }
 
 // sealAndSend encrypts pkt (nil: a keepalive) into the caller's scratch
-// buffer and sends it.
+// buffer and sends it, with the rest of the caller's batch if it has one.
 func (p *peer) sealAndSend(kp *wireguard.Keypair, ep netip.AddrPort, pkt []byte, w *work, now time.Time) {
+	if w.batch != nil {
+		w.batch.seal(p, kp, ep, pkt, now)
+		return
+	}
 	msg, err := kp.SealMTU(w.out[:0], pkt, p.d.mtu)
 	if err != nil {
 		return
 	}
 	w.out = msg[:0] // keep what it grew to
 	_, err = p.d.conn.WriteToUDPAddrPort(msg, ep)
+	p.wrote(len(msg), err, now)
+}
+
+// wrote notes that a message of n bytes was sent to the peer at now, or
+// failed to be.
+func (p *peer) wrote(n int, err error, now time.Time) {
 	p.mu.Lock()
 	p.lastSent, p.unanswered = now, time.Time{} // sent or not: see lastSent
 	if err == nil {
-		p.tx += uint64(len(msg))
+		p.tx += uint64(n)
 	}
 	p.mu.Unlock()
 }

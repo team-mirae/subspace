@@ -10,6 +10,7 @@ import (
 	"github.com/team-mirae/subspace/client/datapath"
 	"github.com/team-mirae/subspace/client/relaynet"
 	"github.com/team-mirae/subspace/client/wgdev"
+	"github.com/team-mirae/subspace/core/udpio"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -334,4 +335,22 @@ func (c watchedConn) WriteToUDPAddrPort(b []byte, to netip.AddrPort) (int, error
 		c.l.noteBegan()
 	}
 	return n, err
+}
+
+// Batches implements wgdev.BatchConn.
+func (c watchedConn) Batches() bool {
+	bc, ok := c.PacketConn.(wgdev.BatchConn)
+	return ok && bc.Batches()
+}
+
+// WriteBatch implements wgdev.BatchConn: only transport messages come in
+// batches, so there is no handshake to note.
+func (c watchedConn) WriteBatch(ds []udpio.Datagram) {
+	c.PacketConn.(wgdev.BatchConn).WriteBatch(ds)
+	for i := range ds {
+		if trafficMessage(ds[i].B) {
+			c.l.noteTraffic()
+			return
+		}
+	}
 }

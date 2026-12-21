@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/relayproto"
+	"github.com/team-mirae/subspace/core/udpio"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -45,6 +46,9 @@ type Sock struct {
 	in     chan inPacket
 	closed chan struct{}
 	once   sync.Once
+
+	batchMu sync.Mutex
+	out     batch // what WriteBatch sends; batchMu
 
 	mu        sync.Mutex
 	onFatal   func(error) // told when reading the socket keeps failing (SetOnFatal)
@@ -134,6 +138,7 @@ func NewSock(udp *net.UDPConn, priv wireguard.PrivateKey) *Sock {
 		probes: map[[relayproto.TxIDLen]byte]probe{}, punchKeys: map[Key][]byte{},
 		seen: map[Key]*relayproto.Replay{}, lastMs: map[Key]uint64{}, ackPeer: map[Key]*tokens{}, ackSrc: map[netip.Addr]*tokens{},
 		callSeen: map[Key]*relayproto.Replay{}, callPace: map[Key]*tokens{}}
+	s.out.w = udpio.NewWriter(udp)
 	go s.read()
 	return s
 }
@@ -187,11 +192,10 @@ func (s *Sock) SetOnFatal(f func(error)) {
 }
 
 func (s *Sock) read() {
-	buf := make([]byte, 65535)
+	in := udpio.NewReader(s.udp, 65535)
 	fails := 0
 	for {
-		n, from, err := s.udp.ReadFromUDPAddrPort(buf)
-		if err != nil {
+		if err := in.Read(s.received); err != nil {
 			fails++
 			if !s.readFailed(err, fails) {
 				return
@@ -199,7 +203,6 @@ func (s *Sock) read() {
 			continue
 		}
 		fails = 0
-		s.received(buf[:n], from)
 	}
 }
 
@@ -702,21 +705,11 @@ func (s *Sock) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
 func (s *Sock) WriteToUDPAddrPort(b []byte, to netip.AddrPort) (int, error) {
 	rel, paths := s.relays()
 	if IsVirtual(to) {
-		if rel == nil {
-			return 0, ErrNoRelay
-		}
-		peer, ok := paths.PeerOf(to)
-		if !ok {
-			return 0, ErrNoRelay
-		}
-		name, also, ok := paths.relayFor(peer, true)
-		if !ok {
-			return 0, ErrNoRelay
+		peer, name, also, err := relayPath(rel, paths, to)
+		if err != nil {
+			return 0, err
 		}
 		if also.IsValid() {
-			// A try at a direct path: the same datagram goes there too
-			// (see Paths.relayFor). Whether it arrives is the peer's to
-			// show.
 			s.udp.WriteToUDPAddrPort(b, also)
 		}
 		return len(b), rel.Send(name, peer, relayproto.ChannelWG, b)
@@ -727,6 +720,92 @@ func (s *Sock) WriteToUDPAddrPort(b []byte, to netip.AddrPort) (int, error) {
 		paths.noteSent(to, b, time.Now())
 	}
 	return s.udp.WriteToUDPAddrPort(b, to)
+}
+
+// relayPath is the way of a WireGuard datagram for the virtual address to:
+// the peer it stands for and the relay to send it through. also, if valid,
+// is a try at a direct path: the same datagram goes there too (see
+// Paths.relayFor). Whether it arrives is the peer's to show.
+func relayPath(rel *Manager, paths *Paths, to netip.AddrPort) (peer Key, name string, also netip.AddrPort, err error) {
+	if rel == nil {
+		return peer, "", also, ErrNoRelay
+	}
+	peer, ok := paths.PeerOf(to)
+	if ok {
+		name, also, ok = paths.relayFor(peer, true)
+	}
+	if !ok {
+		return peer, "", netip.AddrPort{}, ErrNoRelay
+	}
+	return peer, name, also, nil
+}
+
+// batch is the datagrams one WriteBatch puts on the socket. frames holds
+// those made for it, the relay's, whose buffers are used again.
+type batch struct {
+	w      *udpio.Writer
+	ds     []udpio.Datagram
+	of     []int // which of the caller's datagrams each is; -1: a copy sent beside it
+	frames [][]byte
+}
+
+func (b *batch) add(d []byte, to netip.AddrPort, of int) {
+	b.ds, b.of = append(b.ds, udpio.Datagram{B: d, Addr: to}), append(b.of, of)
+}
+
+// addFrame is add for a datagram that is not the batch's to keep.
+func (b *batch) addFrame(d []byte, to netip.AddrPort, of int) {
+	i := len(b.ds)
+	for len(b.frames) <= i {
+		b.frames = append(b.frames, nil)
+	}
+	b.frames[i] = append(b.frames[i][:0], d...)
+	b.add(b.frames[i], to, of)
+}
+
+// Batches implements wgdev.BatchConn.
+func (s *Sock) Batches() bool { return s.out.w.Batches() }
+
+// WriteBatch implements wgdev.BatchConn: it does for each datagram what
+// WriteToUDPAddrPort does, and puts what goes out over UDP on the socket
+// together, relayed and direct.
+func (s *Sock) WriteBatch(ds []udpio.Datagram) {
+	rel, paths := s.relays()
+	now := time.Now()
+	s.batchMu.Lock()
+	defer s.batchMu.Unlock()
+	o := &s.out
+	for i := range ds {
+		d := &ds[i]
+		if !IsVirtual(d.Addr) {
+			if paths != nil {
+				paths.noteSent(d.Addr, d.B, now)
+			}
+			o.add(d.B, d.Addr, i)
+			continue
+		}
+		var peer Key
+		var name string
+		var also netip.AddrPort
+		if peer, name, also, d.Err = relayPath(rel, paths, d.Addr); d.Err != nil {
+			continue
+		}
+		if also.IsValid() {
+			o.add(d.B, also, -1)
+		}
+		d.Err = rel.send(name, peer, relayproto.ChannelWG, d.B, func(f []byte, to netip.AddrPort) error {
+			o.addFrame(f, to, i)
+			return nil
+		})
+	}
+	o.w.Send(o.ds)
+	for i, of := range o.of {
+		if of >= 0 {
+			ds[of].Err = o.ds[i].Err
+		}
+	}
+	clear(o.ds) // the caller's again
+	o.ds, o.of = o.ds[:0], o.of[:0]
 }
 
 // LocalAddr implements wgdev.PacketConn.

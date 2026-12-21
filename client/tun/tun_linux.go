@@ -20,6 +20,12 @@ const (
 type linuxTUN struct {
 	f    *os.File
 	name string
+
+	// For ReadWaiting: the one read it does, into p, and what came of it.
+	rc  syscall.RawConn
+	try func(fd uintptr) bool
+	p   []byte
+	n   int
 }
 
 // Open creates (or attaches to) a TUN interface named name ("" lets the
@@ -45,10 +51,32 @@ func Open(name string) (Device, error) {
 		syscall.Close(fd)
 		return nil, err
 	}
-	return &linuxTUN{f: os.NewFile(uintptr(fd), "tun"), name: string(ifr[:n])}, nil
+	t := &linuxTUN{f: os.NewFile(uintptr(fd), "tun"), name: string(ifr[:n])}
+	if t.rc, err = t.f.SyscallConn(); err != nil {
+		t.f.Close()
+		return nil, err
+	}
+	t.try = func(fd uintptr) bool {
+		t.n, _ = syscall.Read(int(fd), t.p)
+		return true // whatever came of it: never wait
+	}
+	return t, nil
 }
 
-func (t *linuxTUN) Read(p []byte) (int, error)  { return t.f.Read(p) }
+func (t *linuxTUN) Read(p []byte) (int, error) { return t.f.Read(p) }
+
+// ReadWaiting reads a packet into p if one is waiting, and returns 0 at
+// once if none is, or if it can't be read: the next Read says why. It is
+// for the goroutine that reads.
+func (t *linuxTUN) ReadWaiting(p []byte) int {
+	t.p, t.n = p, 0
+	if err := t.rc.Read(t.try); err != nil {
+		t.n = 0
+	}
+	t.p = nil
+	return max(t.n, 0)
+}
+
 func (t *linuxTUN) Write(p []byte) (int, error) { return t.f.Write(p) }
 func (t *linuxTUN) Close() error                { return t.f.Close() }
 func (t *linuxTUN) Name() string                { return t.name }

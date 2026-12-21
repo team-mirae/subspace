@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/team-mirae/subspace/client/filter"
+	"github.com/team-mirae/subspace/client/wgdev"
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/wireguard"
@@ -56,6 +57,54 @@ func (q *queueTUN) Read(p []byte) (int, error) {
 func (q *queueTUN) Write(p []byte) (int, error) { return len(p), nil }
 func (q *queueTUN) Close() error                { return nil }
 func (q *queueTUN) Name() string                { return "tun-test" }
+
+// waitingTUN is a queueTUN that can be asked for a packet that is there.
+type waitingTUN struct{ queueTUN }
+
+func (q *waitingTUN) ReadWaiting(p []byte) int {
+	n, _ := q.Read(p)
+	return n
+}
+
+// The packets the device reads ahead (wgdev.WaitingTUN) pass the filter
+// like the one it waits for: what this node may not send is skipped, and
+// what is behind it still comes.
+func TestReadWaitingIsFiltered(t *testing.T) {
+	const syn, ack, synack = 0x02, 0x10, 0x12
+	self, remote := netip.MustParseAddr("10.96.0.5"), netip.MustParseAddr("10.96.0.9")
+	f := filter.New()
+	f.SetLocal(self)
+	f.SetRules([]api.InboundRule{{Peer: "db-client", Sources: []netip.Prefix{netip.PrefixFrom(remote, 32)},
+		Ports: []model.PortRange{{Proto: "tcp", From: 5432, To: 5432}}}})
+	f.SetPeers([]netip.Prefix{netip.PrefixFrom(remote, 32)})
+	q := &waitingTUN{}
+	dev := filteredTUN{q, f}
+	var _ wgdev.WaitingTUN = dev
+	buf := make([]byte, 2048)
+	read := func() []byte { return bytes.Clone(buf[:dev.ReadWaiting(buf)]) }
+	if !f.Inbound(tcpPacket(remote, self, 40000, 5432, syn)) {
+		t.Fatal("an allowed connection didn't pass")
+	}
+	theirs, own := tcpPacket(self, remote, 5432, 40000, synack), tcpPacket(self, remote, 50000, 443, syn)
+	q.queue = [][]byte{theirs, own}
+	if !bytes.Equal(read(), theirs) || !bytes.Equal(read(), own) || len(read()) != 0 {
+		t.Fatal("allowed packets were not read ahead as they are")
+	}
+	f.SetRules(nil) // the peer's access is revoked
+	theirs = tcpPacket(self, remote, 5432, 40000, ack)
+	spoofed := udpPacket(netip.MustParseAddr("10.96.0.7"), remote, 1, 2)
+	q.queue = [][]byte{theirs, spoofed, theirs, own, theirs}
+	if got := read(); !bytes.Equal(got, own) {
+		t.Fatalf("read ahead %x, want this node's own packet alone", got)
+	}
+	if got := read(); len(got) != 0 {
+		t.Fatalf("a packet on a revoked connection was read ahead: %x", got)
+	}
+	// A TUN that can't be asked has nothing waiting.
+	if n := (filteredTUN{&queueTUN{queue: [][]byte{own}}, f}).ReadWaiting(buf); n != 0 {
+		t.Fatalf("%d bytes from a TUN that can't be asked", n)
+	}
+}
 
 // Once the rules stop allowing a connection a peer opened, this node's own
 // packets on it no longer leave the userspace datapath (finding #61): a

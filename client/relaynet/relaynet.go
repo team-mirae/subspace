@@ -1219,6 +1219,12 @@ var errQueueFull = errors.New("relay send queue full")
 // the datapath's goroutines): frames for the TLS stream are queued for the
 // connection's writer and dropped when the queue is full.
 func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, payload []byte) error {
+	return m.send(name, dst, channel, payload, m.cfg.SendUDP)
+}
+
+// send is Send with the function that sends the frame if it goes over UDP;
+// that one doesn't keep the frame.
+func (m *Manager) send(name string, dst [relayproto.KeyLen]byte, channel byte, payload []byte, udpSend func([]byte, netip.AddrPort) error) error {
 	m.mu.Lock()
 	r := m.relays[name]
 	m.mu.Unlock()
@@ -1242,10 +1248,10 @@ func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, p
 		mac := macs.get()
 		f := mac.Data(s, ctr, dst, channel, payload)
 		macs.put(mac)
-		return m.cfg.SendUDP(f, addr)
+		return udpSend(f, addr)
 	}
 	if udp {
-		return m.cfg.SendUDP(relayproto.Data(s, key, ctr, dst, channel, payload), addr)
+		return udpSend(relayproto.Data(s, key, ctr, dst, channel, payload), addr)
 	}
 	if q == nil {
 		return ErrNoRelay

@@ -246,6 +246,10 @@ func (g *Gate) newProxy(rt *route) *httputil.ReverseProxy {
 			case x != nil && x.waitCut.Load():
 				g.log.Info("upstream slow to answer; the site's long waits are taken", "route", rt.Host, "client", x.ip, "after", g.waitAfter)
 				http.Error(w, "upstream timeout", http.StatusGatewayTimeout)
+			case x != nil && x.endCut.Load():
+				// Its session, its route or the configuration lease ended
+				// before the upstream answered: what a new request gets.
+				http.Error(w, "request ended with its session or route", http.StatusServiceUnavailable)
 			case x != nil && x.slowBody.Load():
 				g.log.Info("request body stalled", "route", rt.Host, "client", x.ip)
 				http.Error(w, "request timeout", http.StatusRequestTimeout)

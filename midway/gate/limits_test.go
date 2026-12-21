@@ -3,6 +3,7 @@
 package gate
 
 import (
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -363,5 +364,41 @@ func TestStrikeWindow(t *testing.T) {
 	// Three windows later nothing is left of them.
 	if n := s.add(t0.Add(5*time.Minute), win); n != 1 {
 		t.Fatalf("strike after a quiet time counts %v", n)
+	}
+}
+
+// Round 10: the lookups an MCP client makes before its first request (OAuth
+// protected-resource and authorization-server metadata, OIDC discovery)
+// were each a strike on a route that serves only /mcp. A few connects
+// jailed the address, which for a hosted connector is shared by everyone
+// who uses it. They are answered 404 and are no strikes; other paths
+// outside the route's, and writes under /.well-known/, still are.
+func TestDiscoveryProbesAreNoStrikes(t *testing.T) {
+	const host = "mcp.midway.test"
+	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/mcp"}, Methods: []string{"GET", "POST"}})
+	const egress = "192.0.2.10:40000"
+	for connect := 0; connect < 20; connect++ {
+		w.now = w.now.Add(5 * time.Second) // within the route's rate
+		for _, p := range []string{"/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource",
+			"/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"} {
+			if rec := w.doFrom(egress, "GET", host, p, nil, ""); rec.Code != http.StatusNotFound {
+				t.Fatalf("GET %s: %d, want 404", p, rec.Code)
+			}
+		}
+		if rec := w.doFrom(egress, "POST", host, "/mcp", nil, "{}"); rec.Code != http.StatusOK {
+			t.Fatalf("after %d connects /mcp answers %d", connect+1, rec.Code)
+		}
+	}
+	// Anything else outside the route still counts.
+	const scanner = "192.0.2.11:40000"
+	jailed := false
+	for i := 0; i < 40 && !jailed; i++ {
+		w.now = w.now.Add(5 * time.Second)
+		w.doFrom(scanner, "POST", host, "/.well-known/x", nil, "{}")
+		w.doFrom(scanner, "GET", host, "/admin", nil, "")
+		jailed = w.doFrom(scanner, "POST", host, "/mcp", nil, "{}").Code == http.StatusForbidden
+	}
+	if !jailed {
+		t.Fatal("requests outside the route's paths no longer jail")
 	}
 }

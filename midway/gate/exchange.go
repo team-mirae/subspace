@@ -104,7 +104,10 @@ type exchange struct {
 	wait      int
 	waitTimer *time.Timer
 	waitCut   atomic.Bool
-	tooLarge  atomic.Bool // the body ran into the route's limit
+	// endCut is set when the request was ended because what admitted it
+	// did: its session, its route or the configuration lease (upgrades).
+	endCut   atomic.Bool
+	tooLarge atomic.Bool // the body ran into the route's limit
 }
 
 type exchangeKey struct{}
@@ -169,8 +172,8 @@ func (x *exchange) FlushError() error {
 
 // Hijack hands the connection to the proxy for an upgraded (WebSocket)
 // connection. The server clears the connection's deadlines; nothing here
-// sets one again. From here on the connection is one of the gate's open
-// upgraded connections (see upgrades).
+// sets one again. The exchange is among the gate's open requests already
+// (proxy, see upgrades) and stays there until the connection ends.
 func (x *exchange) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	c, brw, err := x.rc.Hijack()
 	if err == nil {
@@ -178,10 +181,9 @@ func (x *exchange) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		x.closed = true
 		x.mu.Unlock()
 		x.hijacked = true
-		x.g.upgrades.add(x)
 		// The route may have ended between the checks and now.
 		if x.g.routeEnded(x.rt) {
-			x.cancel()
+			x.end()
 		}
 	}
 	return c, brw, err
@@ -245,7 +247,6 @@ func (x *exchange) finish() {
 	x.closed = true
 	x.mu.Unlock()
 	if x.hijacked {
-		x.g.upgrades.remove(x)
 		return
 	}
 	// What the server still does for the request is bounded too. It flushes
@@ -350,6 +351,13 @@ func (x *exchange) proxy(r *http.Request) {
 	ctx, cancel := context.WithCancel(context.WithValue(r.Context(), exchangeKey{}, x))
 	defer cancel()
 	x.cancel = cancel
+	// From here until the answer is over it ends with the session, the
+	// route or the configuration lease, whichever goes first (upgrades).
+	x.g.upgrades.add(x)
+	defer x.g.upgrades.remove(x)
+	if x.g.routeEnded(x.rt) { // between the checks and now
+		x.end()
+	}
 	x.watchWait()
 	defer x.stopWait()
 	x.rt.proxy.ServeHTTP(x, r.WithContext(ctx))

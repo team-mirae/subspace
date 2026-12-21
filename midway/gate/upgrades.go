@@ -11,14 +11,17 @@ import (
 	"github.com/team-mirae/subspace/core/api"
 )
 
-// An upgraded connection (a WebSocket) is checked once, when it is opened,
-// and then copied byte for byte for as long as both ends like. The gate
-// keeps track of the open ones so that they end when what admitted them
-// does: the visitor's session, the route as it was, or the gate's lease on
-// its configuration (finding #91). An ordinary request is not cut short
-// that way; it was allowed when it started and ends by itself.
+// A proxied request is checked once, when it starts, and its answer is then
+// copied for as long as both ends like: an upgraded connection (a
+// WebSocket) byte for byte, an event stream, a chunked body or a long poll
+// just the same. The gate keeps track of the open ones so that they end
+// when what admitted them does: the visitor's session, the route as it
+// was, or the gate's lease on its configuration (finding #91). Only
+// upgraded connections used to be tracked, and a stream that was no
+// upgrade went on after all three (round 10). A request that is over
+// before any of them is not affected.
 
-// upgrades are the open upgraded connections.
+// upgrades are the proxied requests in progress, upgraded or not.
 type upgrades struct {
 	mu   sync.Mutex
 	open map[*exchange]struct{}
@@ -50,7 +53,7 @@ func (u *upgrades) unreserve(site netip.Addr) {
 	u.mu.Unlock()
 }
 
-// add registers an upgraded connection and starts its session's clock.
+// add registers a proxied request and starts its session's clock.
 func (u *upgrades) add(x *exchange) {
 	u.mu.Lock()
 	if u.open == nil {
@@ -58,7 +61,7 @@ func (u *upgrades) add(x *exchange) {
 	}
 	u.open[x] = struct{}{}
 	if !x.until.IsZero() {
-		x.timer = time.AfterFunc(x.until.Sub(x.g.now()), x.cancel)
+		x.timer = time.AfterFunc(x.until.Sub(x.g.now()), x.end)
 	}
 	u.mu.Unlock()
 }
@@ -72,19 +75,25 @@ func (u *upgrades) remove(x *exchange) {
 	u.mu.Unlock()
 }
 
-// close ends the connections of the route filed under key, or all of them
-// if key is empty, and returns how many.
+// close ends the requests of the route filed under key, or all of them if
+// key is empty, and returns how many.
 func (u *upgrades) close(key string) int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	n := 0
 	for x := range u.open {
 		if key == "" || x.rt.key() == key {
-			x.cancel() // the proxy closes both ends, and the exchange removes itself
+			x.end() // the proxy ends the answer (closes both ends of an upgraded connection), and the exchange removes itself
 			n++
 		}
 	}
 	return n
+}
+
+// end ends a request in progress because what admitted it has ended.
+func (x *exchange) end() {
+	x.endCut.Store(true)
+	x.cancel()
 }
 
 // continues reports whether a connection admitted on the route as it was
@@ -110,19 +119,19 @@ func (g *Gate) routeEnded(was *route) bool {
 	return cfg == nil || g.now().After(cfg.LeaseExpires) || !continues(was, now)
 }
 
-// endRoutes closes the upgraded connections of every route in old that
+// endRoutes ends the requests in progress on every route in old that
 // doesn't continue in the routes now served.
 func (g *Gate) endRoutes(old, routes map[string]*route) {
 	for host, was := range old {
 		if !continues(was, routes[host]) {
 			if n := g.upgrades.close(was.key()); n > 0 {
-				g.log.Info("upgraded connections closed: the route ended or changed", "route", host, "connections", n)
+				g.log.Info("open requests ended: the route ended or changed", "route", host, "requests", n)
 			}
 		}
 	}
 }
 
-// watchLease arranges for the upgraded connections to end with cfg's lease,
+// watchLease arranges for the requests in progress to end with cfg's lease,
 // unless a later configuration replaces it first. Called with installMu
 // held.
 func (g *Gate) watchLease(cfg *api.GateConfig) {
@@ -140,7 +149,7 @@ func (g *Gate) watchLease(cfg *api.GateConfig) {
 			return
 		}
 		if n := g.upgrades.close(""); n > 0 {
-			g.log.Info("upgraded connections closed: the configuration lease ended", "connections", n)
+			g.log.Info("open requests ended: the configuration lease ended", "requests", n)
 		}
 	})
 }

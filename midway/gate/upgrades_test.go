@@ -151,7 +151,7 @@ func TestUpgradedConnectionEndsWithRoute(t *testing.T) {
 	// them rather than look once (under load the registry was looked at
 	// before the last exchange had removed itself).
 	eventually(t, "every upstream end closes", func() bool { return opened.Load() == ended.Load() })
-	if !strings.Contains(w.log.String(), "upgraded connections closed") {
+	if !strings.Contains(w.log.String(), "open requests ended") {
 		t.Errorf("not logged:\n%s", w.log)
 	}
 	eventually(t, "every closed connection leaves the registry", func() bool {
@@ -161,22 +161,131 @@ func TestUpgradedConnectionEndsWithRoute(t *testing.T) {
 	})
 }
 
-// An ordinary request is not cut short when its route goes away: it was
-// allowed when it started.
-func TestPlainRequestOutlivesRoute(t *testing.T) {
+// A request the upstream has not answered yet ends with its route too (a
+// long poll would otherwise be answered whenever the upstream liked, to
+// someone the route no longer admits), and one on a route that changed
+// nothing it was admitted by is left alone.
+func TestPlainRequestEndsWithRoute(t *testing.T) {
 	const host = "app.midway.test"
 	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
 	done := make(chan int)
 	go func() { done <- w.do("GET", host, "/hold", nil, "").Code }()
 	eventually(t, "the request reaches the upstream", func() bool { return w.held.Load() == 1 })
+	w.cfg.Version++
+	w.cfg.Routes[0].Rate = "7/s"
+	w.refresh(t)
+	select {
+	case code := <-done:
+		t.Fatalf("ended by a change of rate: %d", code)
+	case <-time.After(100 * time.Millisecond):
+	}
+	w.cfg.Version++
 	w.cfg.Routes = nil
 	w.refresh(t)
-	w.letGo()
-	if code := <-done; code != 200 {
-		t.Fatalf("a request in flight when its route was removed: %d", code)
+	select {
+	case code := <-done:
+		if code != http.StatusServiceUnavailable {
+			t.Fatalf("a request in flight when its route was removed: %d, want 503", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a request in flight when its route was removed is still waiting")
 	}
+	w.letGo()
 	if rec := w.do("GET", host, "/", nil, ""); rec.Code != 404 {
 		t.Fatalf("a new request for the removed route: %d", rec.Code)
+	}
+}
+
+// tickAnswer makes /stream an event stream that sends an event every
+// 20 ms for as long as the request lives (an MCP streamable-HTTP GET
+// stream, any page's event source).
+func tickAnswer(rw http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Path != "/stream" {
+		return false
+	}
+	rw.Header().Set("Content-Type", "text/event-stream")
+	for {
+		if _, err := io.WriteString(rw, "data: tick\n\n"); err != nil {
+			return true
+		}
+		rw.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+			return true
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// Round 10: a response that streams without an upgrade (server-sent
+// events, a chunked body, a long poll) went on after the session that
+// opened it, after its route was removed and after the configuration
+// lease, each of which ended a WebSocket. It ends with each of them, on
+// HTTP/1.1 and HTTP/2.
+func TestStreamEndsWithSessionRouteAndLease(t *testing.T) {
+	const host = "app.midway.test"
+	for name, end := range map[string]func(t *testing.T, w *world){
+		"the session": func(t *testing.T, w *world) {}, // its clock runs by itself
+		"the route": func(t *testing.T, w *world) {
+			w.cfg.Version++
+			w.cfg.Routes = nil
+			w.refresh(t)
+		},
+		"the lease": func(t *testing.T, w *world) {
+			w.cfg.Version++
+			w.cfg.LeaseExpires = time.Now().Add(100 * time.Millisecond)
+			w.refresh(t)
+		},
+	} {
+		for _, h2 := range []bool{false, true} {
+			t.Run(name+"/"+protoName(h2), func(t *testing.T) {
+				w := newWorld(t, api.GateRoute{Host: host, Access: "user", Paths: []string{"/"}})
+				w.g.now = time.Now // the session's and the lease's clocks are real timers
+				w.cfg.LeaseExpires = time.Now().Add(time.Hour)
+				w.cfg.Version++
+				w.refresh(t)
+				w.answer = tickAnswer
+				srv, client := w.serve(t, h2)
+				exp := time.Now().Add(time.Hour)
+				if name == "the session" {
+					exp = time.Now().Add(300 * time.Millisecond)
+				}
+				req := w.request(t, srv, "GET", host, "/stream", nil)
+				req.AddCookie(&http.Cookie{Name: sessionCookie, Value: w.g.signSession(session{Sub: "u1", Name: "alice", Aud: host, Exp: exp})})
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != 200 {
+					t.Fatalf("status %d", resp.StatusCode)
+				}
+				br := bufio.NewReader(resp.Body)
+				if l, err := br.ReadString('\n'); err != nil || !strings.HasPrefix(l, "data:") {
+					t.Fatalf("first event: %q %v", l, err)
+				}
+				end(t, w)
+				over := make(chan struct{})
+				go func() {
+					defer close(over)
+					for {
+						if _, err := br.ReadString('\n'); err != nil {
+							return
+						}
+					}
+				}()
+				select {
+				case <-over:
+				case <-time.After(3 * time.Second):
+					t.Fatalf("the stream still delivers 3 s after %s ended", name)
+				}
+				eventually(t, "the stream leaves the registry", func() bool {
+					w.g.upgrades.mu.Lock()
+					defer w.g.upgrades.mu.Unlock()
+					return len(w.g.upgrades.open) == 0
+				})
+			})
+		}
 	}
 }
 
@@ -283,7 +392,7 @@ func TestUpgradedConnectionSurvivesOtherRevocations(t *testing.T) {
 	if u.closes(200 * time.Millisecond) {
 		t.Fatal("closed by the revocation of another certificate")
 	}
-	if strings.Contains(w.log.String(), "upgraded connections closed") {
+	if strings.Contains(w.log.String(), "open requests ended") {
 		t.Fatalf("closed by the revocation of another certificate:\n%s", w.log)
 	}
 	// A second connection, while the first is open, is checked against the

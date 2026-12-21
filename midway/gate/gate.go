@@ -615,7 +615,14 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !pathAllowed(rt.Paths, r.URL.Path) || !methodAllowed(rt.Methods, r.Method) {
-		x.strike(false)
+		// Not a strike for a look under /.well-known/: clients that are
+		// behaving ask there before their first request (an MCP client
+		// for OAuth metadata, four paths per connect), and the address
+		// they come from is often shared, so a few connects jailed it for
+		// everyone behind it (round 10). The answer is the same 404.
+		if !discoveryProbe(r) {
+			x.strike(false)
+		}
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -684,6 +691,11 @@ func (g *Gate) RedirectHandler() http.Handler {
 		}
 		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusMovedPermanently)
 	})
+}
+
+// discoveryProbe reports whether r reads a well-known location (RFC 8615).
+func discoveryProbe(r *http.Request) bool {
+	return (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/.well-known/")
 }
 
 // pathAllowed checks a canonical path (see canonicalPath) against the

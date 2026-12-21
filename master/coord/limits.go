@@ -28,6 +28,7 @@ const (
 	limitHostCert
 	limitServiceCert
 	limitSSHCert
+	limitSSHCertOwner
 	limitSyncMap
 	limitSyncChange
 	limitSyncIdentity
@@ -51,7 +52,15 @@ var limitSpecs = [numLimits]struct {
 	limitHostCert:    {10 * time.Minute, 10}, // on daemon start and sshd changes
 	limitServiceCert: {5 * time.Minute, 10},  // per service, weekly
 	limitSSHCert:     {2 * time.Second, 30},  // interactive logins and scripts
-	limitSyncMap:     {3 * time.Second, 30},  // network maps built for one node; paced, never refused
+	// The certificates issued to all of one owner's nodes together, on top
+	// of the per-node limit. Each is recorded in the journal (an audit row
+	// and an SSH log row, about 1 KiB), which no journal budget counts, so
+	// that no certificate goes unrecorded: with the per-node limit alone, a
+	// user with a hundred nodes could push everything else out of the
+	// journal within hours (round 11). Sustained, one owner gets what one
+	// node does: about 43 000 certificates, some 45 MiB of journal, a day.
+	limitSSHCertOwner: {2 * time.Second, 1000},
+	limitSyncMap:      {3 * time.Second, 30}, // network maps built for one node; paced, never refused
 	// Changes to what a node reports about itself (endpoints, ports,
 	// observations): each one re-sends every node's map. Past the burst a
 	// change is held back until the node's next sync, never refused.

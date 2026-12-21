@@ -31,3 +31,15 @@ func SetPublishHook(f func()) (restore func()) {
 	testHookPublishVerified = f
 	return func() { testHookPublishVerified = nil }
 }
+
+// SpendSSHCertsOf uses up what is left of the SSH certificates the nodes
+// of owner may be issued together, and returns how many that was.
+func (c *Coordinator) SpendSSHCertsOf(owner string) int {
+	n := 0
+	for {
+		if ok, _ := c.take(limitSSHCertOwner, owner); !ok {
+			return n
+		}
+		n++
+	}
+}

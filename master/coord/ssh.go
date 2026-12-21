@@ -362,6 +362,11 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusInternalServerError, errors.New("no SSH user CA for the target tranche"))
 		return
 	}
+	// Counted where a certificate is about to be issued, not per request:
+	// a refusal, or a wait for a touch, writes nothing to the journal.
+	if !c.allow(w, limitSSHCertOwner, src.OwnerUserID) {
+		return
+	}
 	now := c.Now()
 	reqID := randID()
 	fqdn := c.FQDN(dst, dstT)

@@ -100,6 +100,11 @@ The `us-east-1` IAM alert stack (`deploy/aws/iam-alerts.yaml`), if deployed: abo
   of the account. Traffic into AWS is free.
 - Direct node-to-node traffic never touches AWS. Only **relayed** traffic does: each relayed
   byte enters the relay and leaves it once (billed once, as egress).
+- What leaves the relay per packet, IPv4 and UDP headers included, for a node that takes the
+  compact form (relay and node on the release after v0.5.18, [`relay.md`](relay.md) "Compact
+  Deliver"; before it in brackets): a full 1280-byte packet 1352 bytes (1401), a TCP ACK 135
+  (185). A pair that stays on the relay costs about 0.7 GB a month even when it says nothing: its
+  keys are exchanged anew every 30 s.
 - The relay's **daily cap** bounds what it forwards. `deploy-next.sh` sets it from `RELAY_CAP`,
   **default `10GB`** (the relay's own default, without deploy-next, is `1GB`): up to about
   300 GB/month. At that the bill grows by 200 GB × the egress price: +$25.20 in Seoul, +$22.80

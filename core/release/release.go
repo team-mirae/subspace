@@ -33,8 +33,8 @@ type Manifest struct {
 	// release: past it, a node that is still offered it warns that no
 	// newer signed release has been offered since (whoever serves releases
 	// may be withholding them). Sequence grows with every manifest signed;
-	// a node remembers the highest it was offered and warns when offered a
-	// lower one. Both are signed with the rest. Manifests made before
+	// a node remembers the highest it was offered and refuses a lower one
+	// (ErrOlder). Both are signed with the rest. Manifests made before
 	// v0.5.11 have neither: they are accepted, with a warning, until
 	// LegacyManifestCutoff.
 	Expires  time.Time `json:"expires,omitzero"`
@@ -50,13 +50,26 @@ const DefaultManifestLife = 180 * 24 * time.Hour
 // being accepted.
 var LegacyManifestCutoff = time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC)
 
-// Freshness checks m's expiry at now. warning, if not empty, is for the
-// user (an old-format manifest before the cutoff, or one past its expiry);
-// err refuses an old-format manifest after the cutoff. lastSeq is the
-// highest sequence this node was offered before (0: none): a lower one is
-// warned about.
+// ErrOlder: the manifest was signed before one this node was offered
+// already.
+var ErrOlder = errors.New("release: an older release than this node was offered before")
+
+// Freshness checks m's expiry at now and its sequence. warning, if not
+// empty, is for the user (an old-format manifest before the cutoff, or one
+// past its expiry: a node that was off for long must still be able to
+// update). err refuses an old-format manifest after the cutoff, and a
+// manifest with a lower sequence than lastSeq, the highest this node was
+// offered before (0: none), with ErrOlder: every manifest is signed, the
+// one the node saw as much as this one, so whoever offers the older one now
+// is taking the node back to a release that was replaced (round 11; a
+// warning until then).
 func (m *Manifest) Freshness(now time.Time, lastSeq uint64) (warnings []string, err error) {
 	if m.Expires.IsZero() || m.Sequence == 0 {
+		// Every manifest with a sequence was signed after every one
+		// without.
+		if lastSeq != 0 {
+			return nil, fmt.Errorf("%w: the offered %s has no sequence (signed before v0.5.11), and this node was offered sequence %d; not installing", ErrOlder, m.Version, lastSeq)
+		}
 		if !now.Before(LegacyManifestCutoff) {
 			return nil, fmt.Errorf("release: the manifest of %s has no expiry or sequence, and such manifests are not accepted after %s", m.Version, LegacyManifestCutoff.Format(time.DateOnly))
 		}
@@ -67,7 +80,7 @@ func (m *Manifest) Freshness(now time.Time, lastSeq uint64) (warnings []string, 
 		warnings = append(warnings, fmt.Sprintf("the offered release %s expired on %s: no newer signed release has been offered since, so updates may be withheld", m.Version, m.Expires.Format(time.DateOnly)))
 	}
 	if lastSeq != 0 && m.Sequence < lastSeq {
-		warnings = append(warnings, fmt.Sprintf("the offered release %s is older (sequence %d) than one offered to this node before (sequence %d): updates may be withheld", m.Version, m.Sequence, lastSeq))
+		return nil, fmt.Errorf("%w: the offered %s has sequence %d, and this node was offered sequence %d; not installing (whoever serves releases may be rolling nodes back)", ErrOlder, m.Version, m.Sequence, lastSeq)
 	}
 	return warnings, nil
 }

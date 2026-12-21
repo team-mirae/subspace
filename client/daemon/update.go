@@ -30,8 +30,12 @@ type ReleaseInfo struct {
 	// replaced by one (UpgradeOrder).
 	DevUpdate bool `json:"dev_update,omitempty"`
 	// Warnings about the offered manifest (release.Manifest.Freshness): an
-	// expired one, one older than offered before, an old-format one.
+	// expired one, an old-format one.
 	Warnings []string `json:"warnings,omitempty"`
+	// Sequence is the highest manifest sequence this node has been
+	// offered, this manifest's included: the CLI, which checks the
+	// manifest again before it installs, refuses a lower one too.
+	Sequence uint64 `json:"sequence,omitempty"`
 }
 
 // releaseSeqFile holds the highest manifest sequence this node was offered.
@@ -39,15 +43,15 @@ func (d *Daemon) releaseSeqFile() string { return filepath.Join(d.cfg.StateDir, 
 
 // releaseFreshness checks m's expiry and sequence (release.Manifest.Freshness)
 // against the highest sequence this node was offered before, and
-// remembers m's if it is higher.
-func (d *Daemon) releaseFreshness(m *release.Manifest, now time.Time) ([]string, error) {
+// remembers m's if it is higher. seen is the highest after that.
+func (d *Daemon) releaseFreshness(m *release.Manifest, now time.Time) (warnings []string, seen uint64, err error) {
 	var last uint64
 	if b, err := os.ReadFile(d.releaseSeqFile()); err == nil {
 		last, _ = strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
 	}
-	warnings, err := m.Freshness(now, last)
+	warnings, err = m.Freshness(now, last)
 	if err != nil {
-		return nil, err
+		return nil, last, err
 	}
 	if m.Sequence > last {
 		tmp := d.releaseSeqFile() + ".tmp"
@@ -55,7 +59,7 @@ func (d *Daemon) releaseFreshness(m *release.Manifest, now time.Time) ([]string,
 			os.Rename(tmp, d.releaseSeqFile())
 		}
 	}
-	return warnings, nil
+	return warnings, max(last, m.Sequence), nil
 }
 
 // maxBinary bounds a release download.
@@ -88,11 +92,11 @@ func (d *Daemon) FetchRelease(checkOnly bool) (*ReleaseInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	warnings, err := d.releaseFreshness(m, time.Now())
+	warnings, seen, err := d.releaseFreshness(m, time.Now())
 	if err != nil {
 		return nil, err
 	}
-	info := &ReleaseInfo{Running: core.Version, Offered: m.Version, Signed: signed, DevUpdate: d.cfg.AllowDevUpdate, Warnings: warnings}
+	info := &ReleaseInfo{Running: core.Version, Offered: m.Version, Signed: signed, DevUpdate: d.cfg.AllowDevUpdate, Warnings: warnings, Sequence: seen}
 	if checkOnly {
 		return info, nil
 	}

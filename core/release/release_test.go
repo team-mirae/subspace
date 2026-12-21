@@ -125,11 +125,17 @@ func TestManifestFreshness(t *testing.T) {
 	if w, err := m.Freshness(created.Add(DefaultManifestLife), 0); err != nil || len(w) != 1 || !strings.Contains(w[0], "expired") {
 		t.Fatalf("expired manifest: %q %v", w, err)
 	}
-	if w, _ := m.Freshness(created.Add(time.Hour), 101); len(w) != 1 || !strings.Contains(w[0], "older") {
-		t.Fatalf("lower sequence: %q", w)
+	// A lower sequence than the node was offered before is refused (round
+	// 11; it used to be a warning): the same one again is not.
+	if _, err := m.Freshness(created.Add(time.Hour), 101); !errors.Is(err, ErrOlder) {
+		t.Fatalf("lower sequence: %v", err)
 	}
-	if w, _ := m.Freshness(created.Add(time.Hour), 100); len(w) != 0 {
-		t.Fatalf("same sequence: %q", w)
+	if w, err := m.Freshness(created.Add(time.Hour), 100); err != nil || len(w) != 0 {
+		t.Fatalf("same sequence: %q %v", w, err)
+	}
+	// Expired and older: refused for being older.
+	if _, err := m.Freshness(created.Add(DefaultManifestLife), 101); !errors.Is(err, ErrOlder) {
+		t.Fatalf("expired manifest with a lower sequence: %v", err)
 	}
 
 	legacy := mk(time.Time{}, 0)
@@ -138,6 +144,10 @@ func TestManifestFreshness(t *testing.T) {
 	}
 	if _, err := legacy.Freshness(LegacyManifestCutoff, 0); err == nil {
 		t.Fatal("old format accepted after the cutoff")
+	}
+	// A manifest without a sequence is older than any with one.
+	if _, err := legacy.Freshness(LegacyManifestCutoff.Add(-time.Hour), 100); !errors.Is(err, ErrOlder) {
+		t.Fatalf("old format offered to a node that saw a sequence: %v", err)
 	}
 
 	// An expiry before creation is malformed.

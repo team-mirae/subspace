@@ -93,7 +93,7 @@ func cmdUpdate(args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := m.Freshness(time.Now(), 0); err != nil {
+	if _, err := m.Freshness(time.Now(), r.Release.Sequence); err != nil {
 		os.Remove(r.Release.Staged)
 		return err
 	}

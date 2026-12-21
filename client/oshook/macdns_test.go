@@ -650,6 +650,9 @@ func TestWatchdogRestoreAfterDaemon(t *testing.T) {
 			flushed = append(flushed, strings.TrimSpace(name+" "+strings.Join(args, " ")))
 			return nil, nil
 		}
+		if name == "/sbin/pfctl" { // the anchor holds no exit rules (dropStaleExitGuard)
+			return nil, nil
+		}
 		return fake(stdin, name, args...)
 	}
 	stateDir := filepath.Dir(r.state)
@@ -671,5 +674,44 @@ func TestWatchdogRestoreAfterDaemon(t *testing.T) {
 	}
 	if len(flushed) != 0 || len(f.ran) != 0 {
 		t.Fatalf("with nothing to restore, ran %q and %q", f.ran, flushed)
+	}
+}
+
+// A daemon that died while an exit node carried its traffic leaves the pf
+// rules that keep traffic in its tunnel; with the tunnel gone they would
+// drop everything the Mac sends to the internet. The watchdog empties the
+// anchor then, and leaves alone rules whose tunnel is there (a daemon that
+// is running again) and an anchor without them.
+func TestWatchdogDropsAStaleExitGuard(t *testing.T) {
+	old := command
+	t.Cleanup(func() { command = old })
+	const guard = "block drop in quick on ! utun7 inet from any to 10.96.0.5\npass out quick on lo0 all no state\nblock drop out quick on ! utun7 all\n"
+	for name, c := range map[string]struct {
+		anchor string
+		tunnel bool
+		flush  bool
+	}{
+		"the tunnel is gone":      {guard, false, true},
+		"the tunnel is there":     {guard, true, false},
+		"only the address guard":  {"block drop in quick on ! utun7 inet from any to 10.96.0.5\n", false, false},
+		"an empty anchor":         {"", false, false},
+		"another tunnel's number": {strings.ReplaceAll(guard, "utun7", "utun12"), false, true},
+	} {
+		var ran []string
+		command = func(_, name string, args ...string) ([]byte, error) {
+			line := name + " " + strings.Join(args, " ")
+			ran = append(ran, line)
+			switch {
+			case line == "/sbin/pfctl -a "+ExitGuardAnchor+" -s rules":
+				return []byte(c.anchor), nil
+			case name == "/sbin/ifconfig" && !c.tunnel:
+				return []byte("ifconfig: interface does not exist"), errors.New("exit status 1")
+			}
+			return nil, nil
+		}
+		dropStaleExitGuard()
+		if got := slices.Contains(ran, "/sbin/pfctl -a "+ExitGuardAnchor+" -F rules"); got != c.flush {
+			t.Errorf("%s: emptied the anchor %v, want %v (ran %q)", name, got, c.flush, ran)
+		}
 	}
 }

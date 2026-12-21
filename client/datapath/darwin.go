@@ -42,12 +42,17 @@ type darwinNet struct {
 	// The pf guard (finding #62): rules in an anchor under com.apple/*,
 	// which the stock /etc/pf.conf evaluates, drop packets for the mesh
 	// addresses that arrive on any interface but the utun (and lo0).
-	ifname   string
-	addr4    netip.Addr
-	addr6    netip.Addr
-	pfErr    error  // why the guard is not in place; nil when it is
-	pfSaid   string // the last pfErr logged
-	pfToken  string // our reference on pf being enabled (pfctl -E)
+	ifname  string
+	addr4   netip.Addr
+	addr6   netip.Addr
+	pfErr   error  // why the guard is not in place; nil when it is
+	pfSaid  string // the last pfErr logged
+	pfToken string // our reference on pf being enabled (pfctl -E)
+	// exitOn: an exit node carries this node's traffic, and the anchor
+	// holds the rules that keep it in the tunnel (pfExitRules), for the
+	// mesh ranges exitMesh.
+	exitOn   bool
+	exitMesh []netip.Prefix
 	restored int
 	stop     chan struct{}
 	watching sync.WaitGroup

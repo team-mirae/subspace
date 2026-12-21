@@ -159,3 +159,50 @@ func TestExitSpecValidate(t *testing.T) {
 		t.Error("a bad table name was accepted")
 	}
 }
+
+// Round 11: forwarding is one switch for the whole host, and an exit node
+// that turned it on for its clients routed between the host's other
+// networks too. With the other interfaces named, nothing is forwarded from
+// one of them to one of them; without, the table is as before.
+func TestExitTableOthers(t *testing.T) {
+	spec := testExitSpec()
+	spec.Others = []string{"eth1", "eth0", "eth1"}
+	if err := spec.validate(); err != nil {
+		t.Fatal(err)
+	}
+	var ops []string
+	rs := exitTableRequests("subspace_exit", &spec)
+	for _, r := range rs {
+		ops = append(ops, r.op)
+	}
+	got := strings.Join(ops, "\n")
+	for _, w := range []string{
+		"add set blocked\nadd elements to set blocked\nadd set others\nadd elements to set others\nadd chain input",
+		"add rule: oifname subspace0 counter drop\nadd rule: iifname @others oifname @others counter drop\nadd rule: iifname subspace0 ip saddr @clients masquerade",
+	} {
+		if !strings.Contains(got, w) {
+			t.Errorf("the batch lacks\n%s\nin\n%s", w, got)
+		}
+	}
+	for _, r := range rs {
+		if r.op == "add elements to set others" {
+			eth0, eth1 := ifnameBytes("eth0"), ifnameBytes("eth1")
+			if bytes.Count(r.data, eth0) != 1 || bytes.Count(r.data, eth1) != 1 {
+				t.Errorf("others' elements: %x", r.data)
+			}
+		}
+	}
+	plain := testExitSpec()
+	for _, r := range exitTableRequests("subspace_exit", &plain) {
+		if strings.Contains(r.op, "others") {
+			t.Errorf("a host that forwarded already got %q", r.op)
+		}
+	}
+	for _, bad := range [][]string{{"subspace0"}, {"eth0; flush ruleset"}, {""}} {
+		s := testExitSpec()
+		s.Others = bad
+		if s.validate() == nil {
+			t.Errorf("others %q accepted", bad)
+		}
+	}
+}

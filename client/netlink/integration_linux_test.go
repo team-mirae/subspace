@@ -1301,3 +1301,163 @@ func TestIntegrationExitTable(t *testing.T) {
 		t.Errorf("another table changed:\n%s", after)
 	}
 }
+
+// The exit table's rule for the host's other networks, against the running
+// kernel (round 11): with forwarding on, one network reaches another
+// through the host; with both interfaces among the table's others it no
+// longer does; and a table without others leaves the host forwarding as it
+// did.
+func TestIntegrationExitTableOthers(t *testing.T) {
+	c := needRoot(t)
+	const table = "subspace_exit_oth"
+	clean := func() {
+		shQuiet("nft", "delete", "table", "inet", table)
+		shQuiet("ip", "link", "del", "nloa0")
+		shQuiet("ip", "link", "del", "nlob0")
+		shQuiet("ip", "netns", "del", "nloa")
+		shQuiet("ip", "netns", "del", "nlob")
+	}
+	clean()
+	t.Cleanup(clean)
+	const fwd = "/proc/sys/net/ipv4/ip_forward"
+	was, err := os.ReadFile(fwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fwd, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.WriteFile(fwd, was, 0o644) })
+	for _, n := range []struct{ ns, host, peer, net string }{{"nloa", "nloa0", "nloa1", "10.250.1"}, {"nlob", "nlob0", "nlob1", "10.250.2"}} {
+		sh(t, "ip", "netns", "add", n.ns)
+		sh(t, "ip", "link", "add", n.host, "type", "veth", "peer", "name", n.peer, "netns", n.ns)
+		sh(t, "ip", "addr", "add", n.net+".1/24", "dev", n.host)
+		sh(t, "ip", "link", "set", n.host, "up")
+		sh(t, "ip", "-n", n.ns, "addr", "add", n.net+".2/24", "dev", n.peer)
+		sh(t, "ip", "-n", n.ns, "link", "set", n.peer, "up")
+		sh(t, "ip", "-n", n.ns, "link", "set", "lo", "up")
+		sh(t, "ip", "-n", n.ns, "route", "add", "default", "via", n.net+".1")
+	}
+	across := func() bool {
+		return exec.Command("ip", "netns", "exec", "nloa", "ping", "-c", "1", "-W", "1", "10.250.2.2").Run() == nil
+	}
+	if !across() {
+		t.Fatal("the host doesn't forward between the two networks to begin with")
+	}
+	spec := ExitSpec{Interface: testIf, Local: netip.MustParseAddr("10.253.0.1"), Clients: []netip.Addr{netip.MustParseAddr("10.253.0.2")},
+		Blocked: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, Others: []string{"nloa0", "nlob0"}}
+	if err := c.ApplyExitTable(table, spec); err != nil {
+		t.Fatal(err)
+	}
+	text := sh(t, "nft", "list", "table", "inet", table)
+	t.Logf("nft list table:\n%s", text)
+	if !strings.Contains(text, "oifname \""+testIf+"\" counter packets 0 bytes 0 drop\n\t\tiifname @others oifname @others counter") {
+		t.Errorf("nft list lacks the rule for the other interfaces")
+	}
+	if across() {
+		t.Error("with both interfaces among the others, one network still reaches the other through the host")
+	}
+	// Only one of the two is the host's own business: still forwarded.
+	spec.Others = []string{"nloa0"}
+	if err := c.ApplyExitTable(table, spec); err != nil {
+		t.Fatal(err)
+	}
+	if !across() {
+		t.Error("an interface that is not among the others is kept from forwarding")
+	}
+	spec.Others = nil
+	if err := c.ApplyExitTable(table, spec); err != nil {
+		t.Fatal(err)
+	}
+	if !across() {
+		t.Error("a table without others stops the host's own forwarding")
+	}
+}
+
+// The out guard against the running kernel (round 11): with routes that
+// take a public address and a mesh address out by another interface than
+// the tunnel, as a DHCP server or a router advertisement can hand a node,
+// a socket's packets there are refused, while the daemon's marked socket,
+// the tunnel itself and addresses off the internet pass; and once the
+// lease is over everything passes again.
+func TestIntegrationOutGuard(t *testing.T) {
+	c := needRoot(t)
+	const tun, lan, table, mark = "nlogtun", "nloglan", "subspace_ogtest", 1 << 29
+	for _, l := range []string{tun, lan} {
+		shQuiet("ip", "link", "del", l)
+		sh(t, "ip", "link", "add", l, "type", "dummy")
+		t.Cleanup(func() { shQuiet("ip", "link", "del", l) })
+		sh(t, "ip", "link", "set", l, "up")
+	}
+	sh(t, "ip", "addr", "add", "10.253.9.1/32", "dev", tun)
+	sh(t, "ip", "addr", "add", "192.0.2.1/24", "dev", lan)
+	sh(t, "ip", "route", "add", "198.51.100.0/24", "dev", tun) // what goes to the exit
+	sh(t, "ip", "route", "add", "203.0.113.0/24", "dev", lan)  // a route the network handed over
+	sh(t, "ip", "route", "add", "10.96.0.0/12", "dev", lan)    // and one for the mesh's range
+	sh(t, "ip", "route", "add", "172.16.5.0/24", "dev", lan)   // the LAN next door
+	t.Cleanup(func() { c.DeleteTable(table) })
+	spec := OutGuardSpec{Interface: tun, Mark: mark, Mesh: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")},
+		Local: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("172.16.0.0/12"), netip.MustParsePrefix("192.168.0.0/16"),
+			netip.MustParsePrefix("224.0.0.0/3"), netip.MustParsePrefix("fe80::/10"), netip.MustParsePrefix("ff00::/8")},
+		Expires: time.Now().Add(time.Hour).Truncate(time.Second)}
+	if err := c.ApplyOutGuard(table, spec); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("nft list table:\n%s", sh(t, "nft", "list", "table", "inet", table))
+	send := func(dst string, marked bool) error {
+		conn, err := net.Dial("udp4", dst)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		if marked {
+			rc, _ := conn.(*net.UDPConn).SyscallConn()
+			var serr error
+			rc.Control(func(fd uintptr) { serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, mark) })
+			if serr != nil {
+				t.Fatalf("SO_MARK: %v", serr)
+			}
+		}
+		_, err = conn.Write([]byte("x"))
+		return err
+	}
+	for _, tc := range []struct {
+		what   string
+		dst    string
+		marked bool
+		passes bool
+	}{
+		{"a public address through the tunnel", "198.51.100.5:9", false, true},
+		{"a public address by the route the network handed over", "203.0.113.5:9", false, false},
+		{"the same from the daemon's marked socket", "203.0.113.5:9", true, true},
+		{"a mesh address beside the tunnel", "10.96.0.9:9", false, false},
+		{"the LAN next door", "172.16.5.5:9", false, true},
+		{"loopback", "127.0.0.1:9", false, true},
+	} {
+		err := send(tc.dst, tc.marked)
+		if tc.passes && err != nil {
+			t.Errorf("%s: refused (%v)", tc.what, err)
+		}
+		if !tc.passes && !errors.Is(err, syscall.EPERM) {
+			t.Errorf("%s: sent (%v), want it refused", tc.what, err)
+		}
+	}
+	// The lease moves on while the daemon lives...
+	later := time.Now().Add(2 * time.Hour).Truncate(time.Second)
+	if err := c.RenewLease(table, spec.Expires, later); err != nil {
+		t.Fatalf("renewing the guard's lease: %v", err)
+	}
+	if err := send("203.0.113.5:9", false); !errors.Is(err, syscall.EPERM) {
+		t.Errorf("after a renewal the guard passes a public address beside the tunnel (%v)", err)
+	}
+	// ...and once it is over (the daemon died), the table passes everything.
+	if err := c.RenewLease(table, later, time.Now().Add(-time.Minute).Truncate(time.Second)); err != nil {
+		t.Fatalf("ending the lease: %v", err)
+	}
+	if err := send("203.0.113.5:9", false); err != nil {
+		t.Errorf("with the lease over the guard still refuses: %v", err)
+	}
+	if err := c.ApplyOutGuard(table, OutGuardSpec{Interface: tun, Mark: mark, Local: spec.Local}); err == nil {
+		t.Error("a guard without a lease was installed")
+	}
+}

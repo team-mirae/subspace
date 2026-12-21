@@ -27,6 +27,9 @@ func bind(fd int, ifc Iface) error {
 
 func unbind(fd int) error { return bind(fd, Iface{Name: "any", Index: 0}) }
 
+// CanMark: sockets are not marked on macOS (pf goes by who owns them).
+func CanMark() error { return errors.New("bypass: sockets are not marked on this platform") }
+
 // Default finds the interface of the IPv4 default route, skipping the
 // tunnel interfaces (utun*): routes for 0/1 and 128/1 into the tunnel
 // leave the default route in place.

@@ -528,3 +528,48 @@ func testUDP(src, dst netip.Addr) []byte {
 	p[25] = 8
 	return p
 }
+
+// Round 11: an exit node that itself turned IPv4 forwarding on must not
+// become a router between the host's other networks. The table names the
+// interfaces that were there when the role began and forwards nothing
+// between them; a host that forwarded already (a container runtime's, a
+// router) is left as it was, and the interfaces are the ones of the role's
+// beginning for as long as it lasts.
+func TestExitRoleKeepsOtherNetworksApart(t *testing.T) {
+	was := otherIfaces
+	t.Cleanup(func() { otherIfaces = was })
+	ifaces := []string{"eth0", "eth1"}
+	otherIfaces = func(skip string) []string {
+		if skip != "subspace0" {
+			t.Errorf("the mesh interface to leave out: %q", skip)
+		}
+		return slices.Clone(ifaces)
+	}
+	h := newExitHost(t, "0")
+	if err := h.ln.setExit("subspace0", h.want(exitClientA)); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.nl.exits[ExitTableName].Others; !slices.Equal(got, []string{"eth0", "eth1"}) {
+		t.Fatalf("others on a host that did not forward: %q", got)
+	}
+	// A bridge that appears later is someone else's, and the clients
+	// changing doesn't look again.
+	ifaces = append(ifaces, "docker0")
+	if err := h.ln.setExit("subspace0", h.want(exitClientA, exitClientB)); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.nl.exits[ExitTableName].Others; !slices.Equal(got, []string{"eth0", "eth1"}) {
+		t.Fatalf("others after the clients changed: %q", got)
+	}
+	if err := h.ln.setExit("subspace0", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	router := newExitHost(t, "1")
+	if err := router.ln.setExit("subspace0", router.want(exitClientA)); err != nil {
+		t.Fatal(err)
+	}
+	if got := router.nl.exits[ExitTableName].Others; len(got) != 0 {
+		t.Fatalf("a host that forwarded already is kept from forwarding between %q", got)
+	}
+}

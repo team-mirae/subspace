@@ -10,11 +10,14 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/team-mirae/subspace/client/oshook"
 )
 
 // fakePF stands in for pfctl: pf's enabled state, whether the main
@@ -29,6 +32,7 @@ type fakePF struct {
 	ifaces     string // what pfctl -s Interfaces -v prints
 	enableErr  bool   // pfctl -E hands out a token but exits non-zero
 	enables    int
+	loads      int // anchors loaded
 }
 
 func (p *fakePF) run(stdin string, args ...string) ([]byte, error) {
@@ -38,6 +42,7 @@ func (p *fakePF) run(stdin string, args ...string) ([]byte, error) {
 			return []byte("pfctl: /dev/pf: Permission denied"), errors.New("exit status 1")
 		}
 		p.anchors[args[1]] = stdin
+		p.loads++
 	case len(args) == 4 && args[0] == "-a" && args[2] == "-F":
 		delete(p.anchors, args[1])
 	case len(args) == 4 && args[0] == "-a" && args[2] == "-s":
@@ -531,5 +536,104 @@ func TestDarwinPFOldAnchor(t *testing.T) {
 	}
 	if len(pf.anchors) != 0 {
 		t.Fatalf("anchors left: %v", pf.anchors)
+	}
+}
+
+// The watchdog that empties the anchor after a daemon that died names it
+// by itself (it can't import this package's build-tagged file).
+func TestWatchdogKnowsTheAnchor(t *testing.T) {
+	if oshook.ExitGuardAnchor != PFAnchor {
+		t.Fatalf("oshook.ExitGuardAnchor is %q, the datapath's anchor %q", oshook.ExitGuardAnchor, PFAnchor)
+	}
+}
+
+// Round 11: an exit's client sends everything into the utun by routes, and
+// a more specific route from the network (DHCP option 121, an IPv6 router
+// advertisement) took traffic out beside the exit. While an exit is used
+// the anchor also holds rules that keep traffic in the tunnel: out by
+// another interface goes what root's sockets send (the daemon's own) and
+// what is addressed off the internet; mesh addresses and everything public
+// do not. The rules go when the exit does, come back when another program
+// empties the anchor, and are rules the real pfctl takes.
+func TestDarwinPFExitGuard(t *testing.T) {
+	_, pf := fakeToolsPF(t, nil)
+	d := &darwinNet{}
+	mesh := []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12"), netip.MustParsePrefix("fd00:96::/48")}
+	if err := d.setExitGuard("utun9", mesh, true); err == nil {
+		t.Fatal("exit rules loaded before the tunnel had an address")
+	}
+	if err := d.setAddress("utun9", netip.MustParseAddr("10.96.0.5")); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(pf.anchors[PFAnchor], " out ") {
+		t.Fatalf("exit rules without an exit:\n%s", pf.anchors[PFAnchor])
+	}
+	if err := d.setExitGuard("utun9", mesh, true); err != nil {
+		t.Fatal(err)
+	}
+	got := pf.anchors[PFAnchor]
+	want := []string{
+		"block drop in quick on ! utun9 inet from any to 10.96.0.5\n", // the address guard stays
+		"pass out quick on lo0 all no state\n",
+		"block drop out quick on ! utun9 inet from any to { 10.96.0.0/12 }\n",
+		"block drop out quick on ! utun9 inet6 from any to { fd00:96::/48 }\n",
+		"pass out quick on ! utun9 proto { tcp udp } from any to any user root\n",
+		"192.168.0.0/16",
+		"fe80::/10",
+		"block drop out quick on ! utun9 all\n",
+	}
+	at := 0
+	for _, w := range want {
+		i := strings.Index(got[at:], w)
+		if i < 0 {
+			t.Fatalf("the anchor lacks %q after the rules before it:\n%s", w, got)
+		}
+		at += i + len(w)
+	}
+	if !strings.HasSuffix(got, "block drop out quick on ! utun9 all\n") {
+		t.Fatalf("the last rule is not the drop:\n%s", got)
+	}
+	// Nothing public is among what may leave beside the tunnel.
+	for _, l := range strings.Split(got, "\n") {
+		if strings.HasPrefix(l, "pass out quick on ! utun9 inet") && (strings.Contains(l, " 0.0.0.0/0") || strings.Contains(l, "::/0") || strings.Contains(l, " any }")) {
+			t.Errorf("a rule passes everything: %s", l)
+		}
+	}
+	// The real pfctl parses them (no root needed to parse).
+	if _, err := os.Stat(pfctl); err == nil {
+		cmd := exec.Command(pfctl, "-n", "-f", "-")
+		cmd.Stdin = strings.NewReader(got)
+		if out, _ := cmd.CombinedOutput(); strings.Contains(string(out), "syntax error") || strings.Contains(string(out), "unknown") {
+			t.Fatalf("pfctl refuses the rules:\n%s\n%s", out, got)
+		}
+	}
+
+	// Asked again with the same ranges: not loaded again.
+	loads := pf.loads
+	if err := d.setExitGuard("utun9", mesh, true); err != nil || pf.loads != loads {
+		t.Fatalf("asked again: %v, %d more loads", err, pf.loads-loads)
+	}
+	// Another program empties the anchor: put back on the next check.
+	delete(pf.anchors, PFAnchor)
+	d.checkPF()
+	if !hasExitBlock(pf.anchors[PFAnchor], "utun9") {
+		t.Fatalf("the exit rules were not put back:\n%s", pf.anchors[PFAnchor])
+	}
+	// Only the exit rules gone (someone loaded the address guard alone).
+	pf.anchors[PFAnchor] = pfRules("utun9", netip.MustParseAddr("10.96.0.5"))
+	d.checkPF()
+	if !hasExitBlock(pf.anchors[PFAnchor], "utun9") {
+		t.Fatal("exit rules missing from the anchor were not noticed")
+	}
+	// No longer on an exit: the rules go, the address guard stays.
+	if err := d.setExitGuard("utun9", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := pf.anchors[PFAnchor]; strings.Contains(got, " out ") || !strings.Contains(got, "10.96.0.5") {
+		t.Fatalf("with the exit off:\n%s", got)
+	}
+	// As pfctl prints the rule back.
+	if !hasExitBlock("pass out quick on lo0 all no state\nblock drop out quick on ! utun9 all\n", "utun9") || hasExitBlock("block drop out quick on ! utun9 all", "utun8") {
+		t.Fatal("hasExitBlock")
 	}
 }

@@ -244,7 +244,7 @@ func TestExitRouteFailures(t *testing.T) {
 	ts.dp.exitWarn = errors.New("::/1 is not routed into the tunnel: permission denied")
 	ts.dp.mu.Unlock()
 	st := chooseExit(t, d, "exit1")
-	if !st.ExitActive || !strings.Contains(st.ExitWarning, "IPv6") || st.ExitError != "" || strings.Contains(st.Error, "trying again") {
+	if !st.ExitActive || !strings.Contains(st.ExitWarning, "::/1 is not routed into the tunnel") || st.ExitError != "" || strings.Contains(st.Error, "trying again") {
 		t.Fatalf("with an IPv6 route missing: %+v", st)
 	}
 	eventually(t, 5*time.Second, "the reconnect for the routes", func() bool { return ts.kicks.Load() == 1 })

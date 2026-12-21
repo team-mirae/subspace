@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/team-mirae/subspace/client/filter"
 )
 
 // PFAnchor holds the mesh-address guard on macOS. The stock /etc/pf.conf
@@ -65,6 +67,91 @@ func pfRules(ifname string, addrs ...netip.Addr) string {
 	return b.String()
 }
 
+// pfExitRules keep a node's traffic in the tunnel while an exit node
+// carries it (round 11): routes into the utun alone do not, since a more
+// specific route wins, and the network the Mac is on can hand it such
+// routes (DHCP option 121, IPv6 router advertisements). Out by any
+// interface but the utun goes only:
+//
+//   - what root's sockets send (TCP and UDP): pf can't tell the daemon's
+//     own sockets (WireGuard, the coordinator, relays, its lookups), which
+//     must leave by the network, from other sockets, but it knows whose a
+//     socket is, and the daemon is root's. Other root processes are not
+//     held to the tunnel;
+//   - what is addressed to something that is not the public internet's
+//     (the LAN, link-local, multicast), which no exit carries either.
+//
+// An address in the mesh's ranges goes through the utun or nowhere, and
+// everything else, which is what an exit is for, is dropped unless it
+// goes through the tunnel.
+func pfExitRules(ifname string, mesh []netip.Prefix) string {
+	list := func(v4 bool, ps []netip.Prefix) string {
+		var out []string
+		for _, p := range ps {
+			if p.IsValid() && p.Addr().Is4() == v4 {
+				out = append(out, p.Masked().String())
+			}
+		}
+		return strings.Join(out, " ")
+	}
+	var b strings.Builder
+	b.WriteString("pass out quick on lo0 all no state\n")
+	for _, v4 := range []bool{true, false} {
+		fam := "inet"
+		if !v4 {
+			fam = "inet6"
+		}
+		if l := list(v4, mesh); l != "" {
+			fmt.Fprintf(&b, "block drop out quick on ! %s %s from any to { %s }\n", ifname, fam, l)
+		}
+	}
+	fmt.Fprintf(&b, "pass out quick on ! %s proto { tcp udp } from any to any user root\n", ifname)
+	for _, v4 := range []bool{true, false} {
+		fam := "inet"
+		if !v4 {
+			fam = "inet6"
+		}
+		fmt.Fprintf(&b, "pass out quick on ! %s %s from any to { %s }\n", ifname, fam, list(v4, filter.OffInternet()))
+	}
+	fmt.Fprintf(&b, "block drop out quick on ! %s all\n", ifname)
+	return b.String()
+}
+
+// hasExitBlock looks for the last of pfExitRules as pfctl prints it back.
+func hasExitBlock(rules, ifname string) bool {
+	for _, l := range strings.Split(rules, "\n") {
+		if strings.Join(strings.Fields(l), " ") == "block drop out quick on ! "+ifname+" all" {
+			return true
+		}
+	}
+	return false
+}
+
+// setExitGuard puts the rules that keep traffic in the tunnel into the
+// anchor (on), or takes them out; the address guard stays either way. The
+// watch (checkPF) puts back what another program removed.
+func (d *darwinNet) setExitGuard(ifname string, mesh []netip.Prefix, on bool) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed || d.ifname == "" {
+		if on {
+			return errors.New("no pf rules: the tunnel has no address yet")
+		}
+		return nil
+	}
+	if !on {
+		mesh = nil
+	}
+	if d.exitOn != on || !slices.Equal(d.exitMesh, mesh) {
+		d.exitOn, d.exitMesh = on, slices.Clone(mesh)
+		d.applyPFLocked()
+	}
+	if on {
+		return d.pfErr
+	}
+	return nil
+}
+
 var pfTokenRE = regexp.MustCompile(`Token\s*:\s*([0-9]+)`)
 
 // errPFNoComApple: the main ruleset doesn't evaluate com.apple/*, so
@@ -109,7 +196,11 @@ func (d *darwinNet) loadPFLocked() error {
 	if !evaluatesComApple(string(out)) {
 		return errPFNoComApple
 	}
-	if out, err := commandIn(pfRules(d.ifname, d.addr4, d.addr6), pfctl, "-a", pfAnchor, "-f", "-"); err != nil {
+	rules := pfRules(d.ifname, d.addr4, d.addr6)
+	if d.exitOn {
+		rules += pfExitRules(d.ifname, d.exitMesh)
+	}
+	if out, err := commandIn(rules, pfctl, "-a", pfAnchor, "-f", "-"); err != nil {
 		return fmt.Errorf("no pf guard: loading anchor %s: %v: %s", pfAnchor, err, strings.TrimSpace(string(out)))
 	}
 	// pfctl -d disables pf and drops every reference with it: ours is
@@ -190,6 +281,9 @@ func (d *darwinNet) checkPFLocked() error {
 		if !hasBlockRule(string(out), d.ifname, a) {
 			return fmt.Errorf("no pf guard: anchor %s has no rule for %s on %s", pfAnchor, a, d.ifname)
 		}
+	}
+	if d.exitOn && !hasExitBlock(string(out), d.ifname) {
+		return fmt.Errorf("no pf guard: anchor %s has no rule that keeps traffic in %s while an exit node carries it", pfAnchor, d.ifname)
 	}
 	// An interface pf skips sees no rule at all. (An error here says
 	// nothing either way: the guard is taken to be in place.)

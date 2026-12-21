@@ -71,6 +71,7 @@ const (
 
 	nftaMetaDreg   = 1
 	nftaMetaKey    = 2
+	nftMetaMark    = 3
 	nftMetaNFProto = 15
 	nftMetaL4Proto = 16
 	nftMetaIifname = 6
@@ -708,6 +709,24 @@ func (x *exprList) ctMark(bits uint32) {
 		e.be32(nftaBitwiseLen, 4)
 		m := e.nest(nftaBitwiseMask)
 		e.attr(nftaDataValue, ne.AppendUint32(nil, bits)) // ct mark is host order
+		e.end(m)
+		z := e.nest(nftaBitwiseXor)
+		e.attr(nftaDataValue, make([]byte, 4))
+		e.end(z)
+	})
+	x.cmp(nftCmpNeq, make([]byte, 4))
+}
+
+// metaMark matches when any of the given packet mark bits (the socket's
+// SO_MARK, for a packet this host sends) is set.
+func (x *exprList) metaMark(bits uint32) {
+	x.meta(nftMetaMark)
+	x.expr("bitwise", func(e *encoder) {
+		e.be32(nftaBitwiseSreg, nftReg1)
+		e.be32(nftaBitwiseDreg, nftReg1)
+		e.be32(nftaBitwiseLen, 4)
+		m := e.nest(nftaBitwiseMask)
+		e.attr(nftaDataValue, ne.AppendUint32(nil, bits)) // meta mark is host order
 		e.end(m)
 		z := e.nest(nftaBitwiseXor)
 		e.attr(nftaDataValue, make([]byte, 4))

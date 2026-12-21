@@ -48,6 +48,23 @@ type exitWant struct {
 	gate func(open bool)
 }
 
+// otherIfaces lists the host's interfaces but loopback and skip (tests
+// replace it): those an exit node that turned forwarding on itself must not
+// start routing between.
+var otherIfaces = func(skip string) []string {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, i := range ifs {
+		if i.Name != skip && i.Flags&net.FlagLoopback == 0 && len(out) < 64 {
+			out = append(out, i.Name)
+		}
+	}
+	return out
+}
+
 // exitRole is the exit role of a host as linuxNet keeps it (l.mu).
 type exitRole struct {
 	ifname string
@@ -57,6 +74,12 @@ type exitRole struct {
 	tableErr, err error
 	open          bool // what gate was last told
 	restored      int
+	// others are the host's other interfaces as they were when the role
+	// began, if IPv4 forwarding was off then: turning it on for the
+	// clients must not make the host a router between them (round 11).
+	// Interfaces that appear later (a container runtime's bridge) are not
+	// among them, and a host that forwarded already has none.
+	others []string
 }
 
 // gateLocked tells the role's gate, if that is news to it.
@@ -92,7 +115,9 @@ func (l *linuxNet) setExit(ifname string, want *exitWant) error {
 	if old := l.exit; old != nil {
 		// The table is replaced in one step, and the filter already holds
 		// the new clients: nothing closes in between.
-		x.open, x.restored = old.open, old.restored
+		x.open, x.restored, x.others = old.open, old.restored, old.others
+	} else if l.fwd.wasOff() {
+		x.others = otherIfaces(ifname)
 	}
 	l.exit = x
 	l.applyTablesLocked(false)
@@ -242,6 +267,16 @@ func (f *forwarding) noted() bool {
 	}
 	os.Remove(f.marker)
 	return false
+}
+
+// wasOff reports whether forwarding is off, or on only because an exit
+// node of this boot turned it on: the host is no router of its own.
+func (f *forwarding) wasOff() bool {
+	if f.ours || f.noted() {
+		return true
+	}
+	cur, err := os.ReadFile(f.procPath())
+	return err == nil && strings.TrimSpace(string(cur)) == "0"
 }
 
 // enable turns forwarding on. If it was off, that is noted first: a

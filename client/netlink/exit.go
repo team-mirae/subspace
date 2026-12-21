@@ -3,9 +3,11 @@
 package netlink
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 )
 
 // nfInetPostRouting is NF_INET_POST_ROUTING.
@@ -22,7 +24,11 @@ const (
 const (
 	setExitClients = "clients"
 	setExitBlocked = "blocked"
+	setExitOthers  = "others"
 )
+
+// nftTypeIfname is nft's ifname data type (an interface name, 16 bytes).
+const nftTypeIfname = 41
 
 // ExitSpec is the table of an exit node (ApplyExitTable): what the host
 // forwards and NATs for the mesh interface, and for whom.
@@ -45,6 +51,7 @@ const (
 //		iifname IF counter drop
 //		oifname IF ct state established,related accept
 //		oifname IF counter drop
+//		iifname @others oifname @others counter drop    (with Others)
 //	}
 //	chain postrouting {
 //		type nat hook postrouting priority 100; policy accept;
@@ -63,6 +70,13 @@ const (
 // decides all of this first; the table is the second check, and the one
 // that holds for what the host's routing and NAT make of a packet after
 // the daemon passed it.
+//
+// Forwarding is one switch for the whole host: turned on for the exit's
+// clients, it would also make the host a router between every other
+// network it is on (a second LAN, a management interface), which it was
+// not before. Others names those interfaces where the switch was off
+// before the exit role, and nothing is forwarded from one of them to one
+// of them.
 type ExitSpec struct {
 	Interface string // the mesh interface, e.g. "subspace0"
 	// Local is the node's IPv4 mesh address on the interface.
@@ -71,6 +85,9 @@ type ExitSpec struct {
 	Clients []netip.Addr
 	// Blocked are the IPv4 ranges nothing is forwarded to.
 	Blocked []netip.Prefix
+	// Others are the host's other interfaces, between which nothing is
+	// forwarded (none: the host forwards between them as it did before).
+	Others []string
 }
 
 func (s *ExitSpec) validate() error {
@@ -93,6 +110,14 @@ func (s *ExitSpec) validate() error {
 	}
 	if err := checkPrefixes(IPv4, s.Blocked); err != nil {
 		return fmt.Errorf("netlink: %w", err)
+	}
+	for _, o := range s.Others {
+		if err := validIfname(o); err != nil {
+			return err
+		}
+		if o == s.Interface {
+			return fmt.Errorf("netlink: the mesh interface %s among the others", o)
+		}
 	}
 	return nil
 }
@@ -153,6 +178,15 @@ func exitTableRequests(name string, spec *ExitSpec) []request {
 	}
 	clients := set(setExitClients, hosts)
 	blocked := set(setExitBlocked, spec.Blocked)
+	var others uint32
+	if len(spec.Others) > 0 {
+		others = b.newSet(setExitOthers, 0, nftTypeIfname, ifnamsiz)
+		var elems []setElem
+		for _, o := range slices.Sorted(slices.Values(spec.Others)) {
+			elems = append(elems, setElem{key: ifnameBytes(o)})
+		}
+		b.setElems(nftMsgNewSetElem, setExitOthers, others, slices.CompactFunc(elems, func(a, b setElem) bool { return bytes.Equal(a.key, b.key) }))
+	}
 	b.baseChain(chainInput, nfInetLocalIn, 0)
 	b.baseChain(chainForward, nfInetForward, 0)
 	b.natChain("postrouting", nfInetPostRouting, 100)
@@ -232,6 +266,15 @@ func exitTableRequests(name string, spec *ExitSpec) []request {
 		out(x)
 		drop(x)
 	})
+	if len(spec.Others) > 0 {
+		b.rule(chainForward, "add rule: iifname @"+setExitOthers+" oifname @"+setExitOthers+" counter drop", func(x *exprList) {
+			x.meta(nftMetaIifname)
+			x.lookup(setExitOthers, others)
+			x.meta(nftMetaOifname)
+			x.lookup(setExitOthers, others)
+			drop(x)
+		})
+	}
 	b.rule("postrouting", "add rule: iifname "+ifname+" ip saddr @"+setExitClients+" masquerade", func(x *exprList) {
 		in(x)
 		x.nfproto(true)

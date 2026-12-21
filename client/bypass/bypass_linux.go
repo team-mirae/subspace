@@ -18,10 +18,31 @@ func bind(fd int, ifc Iface) error {
 	if err := syscall.BindToDevice(fd, ifc.Name); err != nil {
 		return fmt.Errorf("binding a socket to %s: %w", ifc.Name, err)
 	}
+	if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_MARK, int(Mark)); err != nil {
+		return fmt.Errorf("marking a socket: %w", err)
+	}
 	return nil
 }
 
-func unbind(fd int) error { return syscall.BindToDevice(fd, "") }
+func unbind(fd int) error {
+	syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_MARK, 0)
+	return syscall.BindToDevice(fd, "")
+}
+
+// CanMark reports whether this process can mark its sockets (it needs
+// CAP_NET_ADMIN): without that the daemon's own traffic could not be told
+// from the rest, and nothing may drop the rest on the way out.
+func CanMark() error {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+	if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_MARK, int(Mark)); err != nil {
+		return fmt.Errorf("marking a socket: %w", err)
+	}
+	return nil
+}
 
 // Default finds the interface of the IPv4 default route with the lowest
 // metric, skipping skip (the mesh interface).

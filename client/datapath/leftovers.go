@@ -59,7 +59,7 @@ func removeLeftovers(nl leftoverNL, iface string, backstops []netip.Prefix) ([]s
 	case err != nil:
 		errs = append(errs, err)
 	default:
-		for _, t := range []string{TableName, ExitTableName} {
+		for _, t := range []string{TableName, ExitTableName, OutGuardTableName} {
 			if !slices.Contains(names, t) {
 				continue
 			}

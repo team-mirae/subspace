@@ -335,6 +335,18 @@ echo "ok  n3 -> n4 (exit) -> 198.51.100.80: ping"
 got=$(docker exec ss$rid-n3 sh -c 'nc -w 3 198.51.100.80 80 </dev/null')
 [ "$got" = www ] || fail "tcp through the exit: '$got'"
 echo "ok  tcp through the exit"
+# What holds n3's traffic to the tunnel is a table, not the routes alone: a
+# more specific route, as the network n3 is on could hand it (DHCP option
+# 121, a router advertisement), takes nothing out beside the exit.
+docker exec ss$rid-n3 nft list table inet subspace_out >/dev/null 2>&1 || fail "n3 uses an exit without its out guard: $(docker exec ss$rid-n3 /w/subspace status -socket /tmp/ss.sock | grep -i 'exit\|held')"
+docker exec ss$rid-n3 /w/subspace status -socket /tmp/ss.sock | grep -qi 'not everything is held' && fail "n3 warns about its exit: $(docker exec ss$rid-n3 /w/subspace status -socket /tmp/ss.sock | grep -i held)"
+docker exec ss$rid-n3 ip route add 198.51.100.80/32 dev eth0
+docker exec ss$rid-n3 ping -c1 -W1 198.51.100.80 >/dev/null 2>&1 && fail "n3 reached the outside by a route beside the tunnel"
+docker exec ss$rid-n3 nft list chain inet subspace_out output | grep -q 'counter packets [1-9][0-9]* bytes [0-9]* drop' || fail "the out guard dropped nothing: $(docker exec ss$rid-n3 nft list chain inet subspace_out output)"
+docker exec ss$rid-n3 ip route del 198.51.100.80/32 dev eth0
+wait_ping n3 198.51.100.80 || fail "n3 can't reach the outside through n4 after the route went"
+wait_ping n1 $ip3 || fail "the mesh broke under the out guard (n1 -> n3)"
+echo "ok  a more specific route from the network takes nothing out beside the exit (out guard)"
 docker exec ss$rid-n4 /w/subspace status -socket /tmp/ss.sock | grep -q 'exit node for' || fail "n4 doesn't report being an exit"
 wait_ping n1 $ip3 || fail "the mesh broke while n3 uses an exit (n1 -> n3)"
 echo "ok  the mesh still works with the exit on (n1 -> n3)"
@@ -350,6 +362,7 @@ echo "ok  the exit doesn't forward to private addresses (192.168.77.80, which n4
 docker exec ss$rid-n3 /w/subspace exit -socket /tmp/ss.sock off >/dev/null
 ping_ok n3 198.51.100.80 && fail "exit off: n3 still reaches the outside"
 wait_ping n1 $ip3 || fail "n3 unreachable after the exit was turned off"
+docker exec ss$rid-n3 nft list table inet subspace_out >/dev/null 2>&1 && fail "the out guard outlives the exit"
 echo "ok  exit off: back to direct, mesh fine"
 hs node exit n4 off >/dev/null
 

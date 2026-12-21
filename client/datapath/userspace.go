@@ -36,6 +36,9 @@ type userspace struct {
 	exitMu     sync.Mutex
 	exitServe  bool // this host forwards for exit clients (setExit on)
 	exitRouted []netip.Prefix
+	// meshRanges are the mesh's ranges as last set (SetMeshRanges), for
+	// the exit guard.
+	meshRanges []netip.Prefix
 }
 
 // flowFileMaxAge is how old a saved flow table may be to be taken over: a
@@ -190,6 +193,9 @@ func (u *userspace) SetPeers(peers []Peer) error {
 // address, an exit node's included). On Linux, unreachable routes that
 // outlive the TUN go beneath them (routes.backstop).
 func (u *userspace) SetMeshRanges(ranges []netip.Prefix) error {
+	u.exitMu.Lock()
+	u.meshRanges = slices.Clone(ranges)
+	u.exitMu.Unlock()
 	err := u.routes.add(u.os, u.tun.Name(), rangeRoutes, ranges)
 	u.routes.backstop(u.os, ranges, u.log)
 	return err
@@ -327,7 +333,15 @@ func (u *userspace) SetExitRoute(on bool) (warning, err error) {
 	u.exitMu.Lock()
 	defer u.exitMu.Unlock()
 	var errs []error
+	guard, guarded := u.os.(exitGuard)
 	if !on {
+		// The guard goes first: with the routes gone and it still there,
+		// nothing would leave at all.
+		if guarded {
+			if err := guard.setExitGuard(u.tun.Name(), nil, false); err != nil {
+				errs = append(errs, fmt.Errorf("removing the exit guard: %w", err))
+			}
+		}
 		var left []netip.Prefix
 		for _, p := range u.exitRouted {
 			if err := u.os.deleteRoute(u.tun.Name(), p); err != nil {
@@ -350,6 +364,13 @@ func (u *userspace) SetExitRoute(on bool) (warning, err error) {
 			continue
 		}
 		u.exitRouted = append(u.exitRouted, p)
+	}
+	// The routes take traffic into the tunnel only until the network
+	// offers a more specific one: what holds it there is the guard.
+	if guarded {
+		if err := guard.setExitGuard(u.tun.Name(), u.meshRanges, true); err != nil {
+			errs = append(errs, fmt.Errorf("traffic is not held to the tunnel (a route from the network this node is on can take it out beside the exit): %w", err))
+		}
 	}
 	return joinErrors(errs...), nil
 }

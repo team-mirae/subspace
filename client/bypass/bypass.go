@@ -15,6 +15,13 @@ import (
 	"syscall"
 )
 
+// Mark is the packet mark (SO_MARK) a pinned socket also carries on Linux:
+// by it the table that keeps everything else in the tunnel while an exit
+// is used (netlink.OutGuardSpec) knows the daemon's own traffic, which
+// must leave by the network. One bit, which nothing else on the host is
+// known to use.
+const Mark uint32 = 1 << 29
+
 // Iface is the interface the daemon's sockets are pinned to.
 type Iface struct {
 	Name  string

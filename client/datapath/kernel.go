@@ -38,6 +38,7 @@ type nlClient interface {
 	AddRoute(name string, r netlink.Route) error
 	DeleteRoute(name string, r netlink.Route) error
 	ApplyExitTable(name string, spec netlink.ExitSpec) error
+	ApplyOutGuard(name string, spec netlink.OutGuardSpec) error
 	AddUnreachableRoute(r netlink.Route) error
 	DeleteUnreachableRoute(r netlink.Route) error
 	ConfigureDevice(name string, cfg netlink.DeviceConfig) error
@@ -113,6 +114,9 @@ type linuxNet struct {
 	swept bool
 	// exit is the exit role this host has (setExit); nil for none.
 	exit *exitRole
+	// out is the table that keeps this node's traffic in the tunnel while
+	// an exit carries it (setExitGuard, outguard.go); nil for none.
+	out *outGuard
 
 	stop     chan struct{} // closed by close: the watch ends
 	wake     chan struct{} // the watch's interval changed
@@ -181,8 +185,13 @@ func (l *linuxNet) applyTablesLocked(warn bool) {
 		l.gerr = err
 	}
 	if x := l.exit; x != nil {
-		spec := netlink.ExitSpec{Interface: x.ifname, Local: l.addr, Clients: x.clients, Blocked: x.blocked}
+		spec := netlink.ExitSpec{Interface: x.ifname, Local: l.addr, Clients: x.clients, Blocked: x.blocked, Others: x.others}
 		x.tableErr = commit(func() error { return l.nl.ApplyExitTable(ExitTableName, spec) })
+	}
+	if o := l.out; o != nil {
+		o.until = leaseEnd(outGuardLease)
+		o.err = commit(func() error { return l.nl.ApplyOutGuard(OutGuardTableName, o.spec()) })
+		o.said(l.log)
 	}
 	l.ok, l.gen = alone, gen
 }
@@ -226,7 +235,20 @@ func (l *linuxNet) checkGuard() {
 		return
 	}
 	gen, err := l.nl.Generation()
-	if err != nil || (l.ok && gen == l.gen && l.gerr == nil && (l.exit == nil || l.exit.err == nil)) {
+	if err == nil && l.ok && gen == l.gen && l.out != nil && l.out.err == nil && l.out.leaseDue() {
+		// Nothing changed but the time: the out guard's lease moves on, one
+		// element of its table.
+		until := leaseEnd(outGuardLease)
+		if l.nl.RenewLease(OutGuardTableName, l.out.until, until) == nil {
+			l.out.until = until
+			if after, err := l.nl.Generation(); err == nil && after == gen+1 {
+				gen, l.gen = after, after
+			}
+		} else {
+			l.ok = false // installed again whole, below
+		}
+	}
+	if err != nil || (l.ok && gen == l.gen && l.gerr == nil && (l.exit == nil || l.exit.err == nil) && (l.out == nil || l.out.err == nil)) {
 		return
 	}
 	if l.exit != nil {
@@ -312,6 +334,10 @@ func (l *linuxNet) close(string) {
 	l.mu.Lock()
 	if err := l.endExitLocked(); err != nil && l.log != nil {
 		l.log.Warn("ending the exit node role", "err", err)
+	}
+	if l.out != nil {
+		l.out = nil
+		l.nl.DeleteTable(OutGuardTableName)
 	}
 	l.mu.Unlock()
 	if l.guard {

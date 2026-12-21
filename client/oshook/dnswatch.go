@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sync"
 	"syscall"
@@ -159,6 +160,7 @@ func restoreAfterDaemon(goos, stateDir string) error {
 	if goos != "darwin" {
 		return RestoreDNS(stateDir)
 	}
+	dropStaleExitGuard()
 	r := newResolverDir(stateDir)
 	if len(r.ourResolverFiles("")) == 0 && !fileExists(r.state) {
 		return nil // the daemon put it back itself (or never set it)
@@ -167,4 +169,32 @@ func restoreAfterDaemon(goos, stateDir string) error {
 	command("", "/usr/bin/dscacheutil", "-flushcache")
 	command("", "/usr/bin/killall", "-HUP", "mDNSResponder")
 	return err
+}
+
+// ExitGuardAnchor is the pf anchor the macOS datapath keeps its rules in
+// (datapath.PFAnchor; a test there holds the two together).
+const ExitGuardAnchor = "com.apple/000.subspace"
+
+var exitGuardRule = regexp.MustCompile("(?m)^block drop out quick on ! (utun[0-9]+) all\\s*$")
+
+// dropStaleExitGuard empties the datapath's pf anchor if it still holds the
+// rules that keep traffic in the tunnel of an exit's client, for a tunnel
+// that is gone: a daemon that ended without closing its datapath (a crash,
+// a kill) leaves them, and with the utun gone they would drop everything
+// this Mac sends to the internet until a reboot. A daemon that stops in
+// order empties the anchor itself, and one that is running again has its
+// tunnel and its own rules: those are left alone.
+func dropStaleExitGuard() {
+	out, err := command("", "/sbin/pfctl", "-a", ExitGuardAnchor, "-s", "rules")
+	if err != nil {
+		return
+	}
+	m := exitGuardRule.FindStringSubmatch(string(out))
+	if m == nil {
+		return
+	}
+	if _, err := command("", "/sbin/ifconfig", m[1]); err == nil {
+		return // the tunnel is there: its daemon's rules
+	}
+	command("", "/sbin/pfctl", "-a", ExitGuardAnchor, "-F", "rules")
 }

@@ -732,3 +732,50 @@ func TestParseUnreachableRoutes(t *testing.T) {
 		t.Fatalf("routes through the interface: %+v", got)
 	}
 }
+
+// The out guard's batch: what leaves by the tunnel, the daemon's marked
+// sockets and addresses off the internet pass, in that order, before the
+// drop; mesh addresses are dropped before anything lets them out; and the
+// forward chain leaves alone what comes out of the tunnel.
+func TestOutGuardBatch(t *testing.T) {
+	spec := OutGuardSpec{Interface: "subspace0", Mark: 1 << 29, Mesh: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")},
+		Local:   []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.168.0.0/16"), netip.MustParsePrefix("fe80::/10")},
+		Expires: time.Unix(2000000000, 0)}
+	if err := spec.validate(); err != nil {
+		t.Fatal(err)
+	}
+	var ops []string
+	for _, r := range outGuardRequests("subspace_out", &spec) {
+		if r.typ>>8 != nfnlSubsysNFTables {
+			t.Fatalf("message type %#x outside nf_tables", r.typ)
+		}
+		ops = append(ops, r.op)
+	}
+	got := strings.Join(ops, "\n")
+	for _, w := range []string{
+		"add set lease\nadd elements to set lease\nadd set mesh4\nadd elements to set mesh4\nadd set local4\nadd elements to set local4\nadd set local6\nadd elements to set local6\n",
+		"add chain output\nadd chain forward\n" +
+			"add rule: meta time past lease accept\nadd rule: oifname subspace0 accept\nadd rule: oifname lo accept\nadd rule: meta mark daemon accept\n" +
+			"add rule: ip daddr @mesh4 counter drop\nadd rule: udp sport 68 dport 67 accept\n" +
+			"add rule: ip daddr @local4 accept\nadd rule: ip6 daddr @local6 accept\nadd rule: counter drop\n" +
+			"add rule: meta time past lease accept\nadd rule: iifname subspace0 accept\nadd rule: oifname subspace0 accept\n" +
+			"add rule: ip daddr @mesh4 counter drop\nadd rule: ip daddr @local4 accept\nadd rule: ip6 daddr @local6 accept\nadd rule: counter drop",
+	} {
+		if !strings.Contains(got, w) {
+			t.Errorf("the batch lacks\n%s\nin\n%s", w, got)
+		}
+	}
+	if strings.Contains(got, "mesh6") {
+		t.Errorf("a set for a family the mesh has no range in:\n%s", got)
+	}
+	for name, bad := range map[string]OutGuardSpec{
+		"no mark":       {Interface: "subspace0", Local: spec.Local, Expires: spec.Expires},
+		"no lease":      {Interface: "subspace0", Mark: 1, Local: spec.Local},
+		"no IPv4 local": {Interface: "subspace0", Mark: 1, Local: []netip.Prefix{netip.MustParsePrefix("fe80::/10")}, Expires: spec.Expires},
+		"no interface":  {Mark: 1, Local: spec.Local, Expires: spec.Expires},
+	} {
+		if bad.validate() == nil {
+			t.Errorf("an out guard with %s was accepted", name)
+		}
+	}
+}

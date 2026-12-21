@@ -267,6 +267,16 @@ var nonPublic = []netip.Prefix{
 	netip.MustParsePrefix("224.0.0.0/3"),
 }
 
+// OffInternet are the address ranges, IPv4 and IPv6, that are not the
+// public internet's: what a node that sends everything else through an
+// exit node may still send by the network it is on (its LAN, link-local
+// and multicast neighbours).
+func OffInternet() []netip.Prefix {
+	return append(slices.Clone(nonPublic),
+		netip.MustParsePrefix("::1/128"), netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("fc00::/7"), netip.MustParsePrefix("ff00::/8"))
+}
+
 // ExitBlocked are the IPv4 ranges an exit node never forwards to: the
 // ranges that are not the public internet, and the mesh ranges. (The
 // exit's packet filter table holds them a second time.)

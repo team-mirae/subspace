@@ -228,7 +228,7 @@ func (s *session) useExitLocked(pick exitPick, exitPeer, why string, fail func(s
 	}
 	st.routed = true
 	if warn != nil {
-		st.warn = "IPv6 is not kept off the other interfaces: " + warn.Error()
+		st.warn = "not everything is held to the exit node: " + warn.Error()
 	}
 	st.on = exitPeer != "" && st.pinned && perr == nil
 	switch {

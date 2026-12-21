@@ -47,7 +47,9 @@ type fakeNL struct {
 	applies    int
 	afterApply func() // runs right after a successful ApplyTable
 	// exits are the exit tables as applied (each is in tables too).
-	exits          map[string]netlink.ExitSpec
+	exits map[string]netlink.ExitSpec
+	// outs are the out guards as applied (each is in tables too).
+	outs           map[string]netlink.OutGuardSpec
 	afterExitApply func() // runs right after a successful ApplyExitTable
 }
 
@@ -115,6 +117,19 @@ func (f *fakeNL) DeleteRoute(_ string, r netlink.Route) error {
 		return err
 	}
 	f.routes = slices.DeleteFunc(f.routes, func(p netip.Prefix) bool { return p == r.Dst })
+	return nil
+}
+
+func (f *fakeNL) ApplyOutGuard(name string, spec netlink.OutGuardSpec) error {
+	if err := f.call("ApplyOutGuard"); err != nil {
+		return err
+	}
+	if f.outs == nil {
+		f.outs = map[string]netlink.OutGuardSpec{}
+	}
+	f.outs[name] = spec
+	f.tables[name] = netlink.TableSpec{Interface: spec.Interface, Expires: spec.Expires}
+	f.gen++
 	return nil
 }
 

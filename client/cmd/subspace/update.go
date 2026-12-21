@@ -84,6 +84,9 @@ func cmdUpdate(args []string) error {
 	if r.Error != "" {
 		return errors.New(r.Error)
 	}
+	if r.Release.Delta > 0 {
+		fmt.Printf("downloaded what changed since %s: %d kB\n", running, (r.Release.Delta+999)/1000)
+	}
 	// Verify again here: don't trust the daemon's word, or the staged file.
 	keys, err := release.Trusted()
 	if err != nil {

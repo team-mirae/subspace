@@ -662,7 +662,7 @@ func TestIntegrationNFTables(t *testing.T) {
 			kinds[k]++
 		}
 	}
-	if kinds["table"] != 1 || kinds["chain"] != 5 || kinds["set"] != 7 || kinds["rule"] != 34 {
+	if kinds["table"] != 1 || kinds["chain"] != 5 || kinds["set"] != 7 || kinds["rule"] != 36 {
 		t.Fatalf("nft -j inventory %v", kinds)
 	}
 	tables, err := c.Tables()

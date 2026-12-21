@@ -19,8 +19,13 @@ it is ready.
   reads the KEK), an encrypted 8 GiB data volume mounted at `/var/lib/<role>` and kept when
   the stack goes, and an alarm that recovers the instance when its system check fails. No
   role may read Parameter Store, and the `master`, `relay` and `midway` services can't
-  reach the instance metadata service, so they can't use the role at all (the install
-  scripts and the backup upload, which run as root, do).
+  reach the instance metadata service, so they can't use the role at all. Nor can any other
+  user of the host but root: the install scripts load an nftables table (`imds_guard`,
+  `/etc/imds-guard.nft`, loaded at boot by `imds-guard.service`) that refuses the service's
+  addresses to every user id but root's, and on the master host the `master` user's, as
+  which the backup unit uploads. What runs as root (the SSM agent and the commands it runs,
+  the install scripts) uses the role as before. To check: `scripts/deploy-next.sh run ROLE
+  'nft list table inet imds_guard; runuser -u nobody -- curl -sS -m 2 http://169.254.169.254/ || echo refused'`.
 
 No stack references an Elastic IP: creating, updating or deleting one can't release or move
 an address. Only `takeover` moves one, with `associate-address`; nothing here releases one.

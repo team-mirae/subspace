@@ -37,6 +37,59 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 
+# imds_guard [USER...]: only root, and the users named, reach the instance
+# metadata service, and with it the instance role's credentials. The units
+# above are kept from it one by one; this covers everything else that does
+# not run as root on this host (a session's shell user, a service that was
+# broken into, anything installed later): an nftables table of its own that
+# refuses their packets to the service's two addresses, loaded again at
+# every boot by imds-guard.service. Root is not held by it, and what runs
+# as root (the SSM agent, cloud-init, this script) goes on as before. A
+# host without nft, where nftables can't be installed either, is left as it
+# was, with a warning: the install does not fail for it.
+imds_guard() {
+	uids=0
+	for u in "$@"; do uids="$uids, $(id -u "$u")"; done
+	PATH=$PATH:/usr/sbin:/sbin
+	command -v nft > /dev/null 2>&1 || dnf -y -q install nftables > /dev/null 2>&1 || :
+	nft=$(command -v nft 2> /dev/null) || {
+		echo "warning: no nft on this host, and nftables could not be installed: every local user still reaches the instance metadata service" >&2
+		return 0
+	}
+	cat > /etc/imds-guard.nft << NFT
+table inet imds_guard
+delete table inet imds_guard
+table inet imds_guard {
+	chain output {
+		type filter hook output priority filter; policy accept;
+		ip daddr 169.254.169.254 meta skuid != { $uids } counter reject
+		ip6 daddr fd00:ec2::254 meta skuid != { $uids } counter reject
+	}
+}
+NFT
+	cat > /etc/systemd/system/imds-guard.service << UNIT
+[Unit]
+Description=only root reaches the instance metadata service (/etc/imds-guard.nft)
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$nft -f /etc/imds-guard.nft
+
+[Install]
+WantedBy=sysinit.target
+UNIT
+	systemctl daemon-reload
+	systemctl enable imds-guard.service > /dev/null 2>&1 ||
+		echo "warning: imds-guard.service could not be enabled: the rule holds until the next boot only" >&2
+	"$nft" -f /etc/imds-guard.nft ||
+		echo "warning: the rule that keeps other users from the instance metadata service could not be loaded (above)" >&2
+}
+
 aws s3 cp --only-show-errors "s3://$B/artifacts/$V/linux-arm64/master" master
 aws s3 cp --only-show-errors "s3://$B/artifacts/$V/SHA256SUMS" SHA256SUMS
 # SUMS_SHA256 comes with the command, from the machine that built the files
@@ -79,6 +132,9 @@ rmdir /var/lib/master/lost+found 2>/dev/null || true
 # uploads with that role and is left as it is.
 mkdir -p /etc/systemd/system/master.service.d
 printf '[Service]\nIPAddressDeny=169.254.169.254 fd00:ec2::254\n' > /etc/systemd/system/master.service.d/no-imds.conf
+# Nor does any other user of this host reach it, but for master's: the
+# backup unit runs as that user and uploads with the instance role.
+imds_guard master
 
 if [ ! -s /etc/master/kek ]; then
 	aws secretsmanager get-secret-value --secret-id "$KEK" --query SecretString --output text |

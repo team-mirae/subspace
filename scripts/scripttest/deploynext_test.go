@@ -332,6 +332,10 @@ status) echo "master: running" ;;
 esac
 `,
 		"subspace": log + `[ "$1" = status ] && echo "node midway, tranche gate"; exit 0` + "\n",
+		// A user's id where it is asked for (imds_guard); whether there is
+		// such a user is the system's to say, as before.
+		"id":  `[ "$1" = -u ] && { echo 993; exit 0; }; exec /usr/bin/id "$@"` + "\n",
+		"nft": log + `[ ! -f "$ROOT/nft-fails" ]` + "\n",
 	}
 	for _, name := range []string{"systemctl", "chgrp", "chown", "useradd", "groupadd", "getent", "sleep", "systemd-run"} {
 		stubs[name] = log
@@ -347,7 +351,7 @@ esac
 func (b *hostBox) run(script string, args []string, env ...string) (string, error) {
 	b.t.Helper()
 	text := readFile(b.t, "../../deploy/next/"+script)
-	for _, p := range []string{"/var/lib/", "/etc/master", "/etc/relay", "/etc/systemd/", "/usr/local/bin/", "/var/log/"} {
+	for _, p := range []string{"/var/lib/", "/etc/master", "/etc/relay", "/etc/systemd/", "/etc/imds-guard", "/usr/local/bin/", "/var/log/"} {
 		text = strings.ReplaceAll(text, p, b.root+p)
 	}
 	path := filepath.Join(b.root, script)
@@ -451,7 +455,7 @@ func TestInstallMasterFailedInitHidesTheLink(t *testing.T) {
 	if strings.Contains(out, "TOKEN123") || !strings.Contains(out, "Initialized.") || !strings.Contains(out, "link withheld") {
 		t.Errorf("after a failed init:\n%s", out)
 	}
-	if strings.Contains(b.log(), "systemctl enable") {
+	if strings.Contains(b.log(), "systemctl enable --now master") {
 		t.Error("the server was started after a failed init")
 	}
 }

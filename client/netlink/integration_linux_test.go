@@ -1237,6 +1237,103 @@ func TestIntegrationGeneration(t *testing.T) {
 	}
 }
 
+// RulesetChanges tells of every commit, another program's and this
+// Client's, and the generation read on the word has moved; nothing is said
+// while nothing is committed, more than the socket takes is still told, and
+// Close closes the channel.
+func TestIntegrationRulesetChanges(t *testing.T) {
+	c := needRoot(t)
+	shQuiet("nft", "delete", "table", "inet", "nl_gen")
+	t.Cleanup(func() { shQuiet("nft", "delete", "table", "inet", "nl_gen") })
+	w, err := Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	changes, err := w.RulesetChanges()
+	if err != nil {
+		t.Fatal(err)
+	}
+	quietFor := func(d time.Duration) {
+		t.Helper()
+		select {
+		case <-changes:
+			t.Fatal("told of a commit nobody made")
+		case <-time.After(d):
+		}
+	}
+	quietFor(300 * time.Millisecond)
+	was, err := c.Generation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := func(what string) {
+		t.Helper()
+		select {
+		case _, ok := <-changes:
+			if !ok {
+				t.Fatalf("%s: the channel is closed", what)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: not told", what)
+		}
+		g, err := c.Generation()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g == was {
+			t.Fatalf("%s: told before the generation moved", what)
+		}
+		was = g
+		time.Sleep(50 * time.Millisecond) // a commit is announced in several messages
+		for len(changes) > 0 {
+			<-changes
+		}
+	}
+	sh(t, "nft", "add", "table", "inet", "nl_gen")
+	moved("nft add table")
+	if err := w.ApplyTable(testTable, testSpec(testIf)); err != nil {
+		t.Fatal(err)
+	}
+	moved("ApplyTable")
+	sh(t, "nft", "delete", "table", "inet", testTable)
+	moved("nft delete table")
+	quietFor(200 * time.Millisecond)
+
+	// Far more than the socket's buffer takes, in one commit.
+	var b strings.Builder
+	b.WriteString("table inet nl_gen {\n\tset s {\n\t\ttype ipv4_addr\n\t\telements = { ")
+	for i := range 60000 {
+		fmt.Fprintf(&b, "10.%d.%d.%d, ", i>>16, i>>8&255, i&255)
+	}
+	b.WriteString("}\n\t}\n}\n")
+	cmd := exec.Command("nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(b.String())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("nft -f: %v: %s", err, out)
+	}
+	moved("a set of 60000 addresses")
+	time.Sleep(300 * time.Millisecond)
+	for len(changes) > 0 {
+		<-changes
+	}
+	sh(t, "nft", "delete", "table", "inet", "nl_gen")
+	moved("nft delete table, after that")
+
+	w.Close()
+	select {
+	case _, ok := <-changes:
+		for ok {
+			_, ok = <-changes
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the channel is open after Close")
+	}
+	if _, err := w.RulesetChanges(); err == nil {
+		t.Fatal("RulesetChanges after Close")
+	}
+}
+
 // The exit node's table loads into the kernel as nft(8) reads it back: the
 // input rule for the mesh address, the clients' set held to by the forward
 // accept and the masquerade, the destinations never forwarded to, and the

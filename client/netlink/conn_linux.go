@@ -7,6 +7,7 @@ package netlink
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"syscall"
 	"time"
@@ -66,6 +67,22 @@ func openConn(proto int) (*conn, error) {
 }
 
 func (c *conn) close() error { return syscall.Close(c.fd) }
+
+// openRulesetEvents opens a socket that receives what the kernel announces
+// to the group NFNLGRP_NFTABLES (linux/netfilter/nfnetlink.h). It is not
+// blocking, so the runtime's poller waits for it and Close ends a Read.
+func openRulesetEvents() (io.ReadCloser, error) {
+	const nfnlgrpNFTables = 7
+	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK, protoNetfilter)
+	if err != nil {
+		return nil, os.NewSyscallError("socket", err)
+	}
+	if err := syscall.Bind(fd, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK, Groups: 1 << (nfnlgrpNFTables - 1)}); err != nil {
+		syscall.Close(fd)
+		return nil, os.NewSyscallError("bind", err)
+	}
+	return os.NewFile(uintptr(fd), "nf_tables events"), nil
+}
 
 func (c *conn) nextSeq() uint32 {
 	c.seq++

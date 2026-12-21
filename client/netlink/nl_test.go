@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/netip"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -777,5 +778,42 @@ func TestOutGuardBatch(t *testing.T) {
 		if bad.validate() == nil {
 			t.Errorf("an out guard with %s was accepted", name)
 		}
+	}
+}
+
+// script is a socket that returns what a test wrote down for each read.
+type script []error
+
+func (s *script) Read(b []byte) (int, error) {
+	if len(*s) == 0 {
+		return 0, os.ErrClosed
+	}
+	err := (*s)[0]
+	*s = (*s)[1:]
+	if err != nil {
+		return 0, err
+	}
+	return copy(b, "an event"), nil
+}
+
+// Any message is a value, and so is the kernel's word that the socket lost
+// some; any other error ends it. A reader that is behind finds one value
+// waiting, whatever the number of messages.
+func TestForwardEvents(t *testing.T) {
+	overrun := &os.PathError{Op: "read", Path: "nf_tables events", Err: syscall.ENOBUFS}
+	for _, s := range []script{{nil}, {overrun}, {nil, overrun, nil}} {
+		out := make(chan struct{}, 1)
+		forwardEvents(&s, out)
+		if _, ok := <-out; !ok {
+			t.Fatal("no value")
+		}
+		if _, ok := <-out; ok {
+			t.Fatal("more than one value waiting")
+		}
+	}
+	out := make(chan struct{}, 1)
+	forwardEvents(&script{&os.PathError{Op: "read", Err: syscall.EIO}, nil}, out)
+	if _, ok := <-out; ok {
+		t.Fatal("a value after the socket failed")
 	}
 }

@@ -111,6 +111,11 @@ The `us-east-1` IAM alert stack (`deploy/aws/iam-alerts.yaml`), if deployed: abo
 - **midway**: every byte it sends, to a browser or on to a node, is egress. Public routes
   that serve large downloads or uploads count in full.
 - The master sends maps, sign-in pages and releases: a few GB a month, inside the free tier.
+  Maps go to a node as what changed in the one it holds, about 6 kB each on the wire, most of it
+  the signature. With two nodes in three changing networks 12 times and sleeping 8 times a day,
+  that is about 0.1 GB a month for 12 nodes of one owner, 1 GB for 100 nodes of ten owners and
+  5 GB for 100 nodes of one owner. Clients older than this take maps whole: about 0.35, 3 and
+  100 GB.
 - Egress prices for the first 10 TB/month: Seoul $0.126, Tokyo/Osaka/Sydney $0.114,
   Singapore/Hong Kong $0.120, Mumbai $0.1093, US/EU regions $0.090 per GB.
 

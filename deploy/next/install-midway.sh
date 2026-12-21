@@ -7,9 +7,16 @@
 # approval code goes to /var/log/midway-enroll.log (scripts/deploy-next.sh
 # shows it), and midway serve starts once approved (midway-approved).
 #
-# install-midway.sh BUCKET VERSION CONTROL_HOST NAME
+# install-midway.sh BUCKET VERSION CONTROL_HOST NAME [FINGERPRINT]
+#
+# FINGERPRINT is the coordinator's (master fingerprint, which
+# scripts/deploy-next.sh asks the master host for): a first enrollment is
+# made only with the coordinator that has it, so what this host pins for good
+# is not whatever answered for CONTROL_HOST with a certificate the web PKI
+# takes. Not needed for an upgrade.
 set -eu
-B=$1 V=$2 CONTROL=$3 NAME=$4
+B=$1 V=$2 CONTROL=$3 NAME=$4 FP=${5:-}
+case $FP in *[!0-9A-Fa-f-]*) echo "midway: the coordinator fingerprint has characters no fingerprint has" >&2; exit 1 ;; esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -63,11 +70,12 @@ if subspace status 2>/dev/null | grep -q "tranche gate"; then
 	subspace status | head -3
 	exit 0
 fi
-echo "== enrolling $NAME into the gate tranche with https://$CONTROL (approve the code on the device page)"
+[ -n "$FP" ] || { echo "midway: no coordinator fingerprint to enroll with (scripts/deploy-next.sh passes it); not enrolling" >&2; exit 1; }
+echo "== enrolling $NAME into the gate tranche with https://$CONTROL, fingerprint $FP (approve the code on the device page)"
 cd /
 # The log holds the enrollment code, which makes whoever enters it first the
 # node's owner: it is root's alone (one left by an earlier run goes first, as
 # it may be readable by everyone).
 rm -f /var/log/midway-enroll.log
 systemd-run --unit midway-enroll --collect \
-	sh -c "umask 077; subspace up --server https://$CONTROL --tranche gate --name $NAME > /var/log/midway-enroll.log 2>&1"
+	sh -c "umask 077; subspace up --server https://$CONTROL --fingerprint $FP --tranche gate --name $NAME > /var/log/midway-enroll.log 2>&1"

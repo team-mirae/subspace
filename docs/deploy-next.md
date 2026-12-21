@@ -44,7 +44,8 @@ an address. Only `takeover` moves one, with `associate-address`; nothing here re
   `CONTROL_HOST`, `MESH_DOMAIN`, `GATE_DOMAIN`, `MESH_CIDR`, `ADMIN` (the first
   superadmin's username), `RELAY_DOMAIN`, `RELAY_NAME`, `EIP_MASTER`, `EIP_RELAY`;
   `EIP_MIDWAY` for `takeover midway`. Optional, with their defaults: `RELAY_CAP` (`10GB` a
-  day), `MIDWAY_NAME` (`midway`), `MIDWAY_OWNER` (`svc-midway`), `BASE_STACK`,
+  day), `MIDWAY_NAME` (`midway-1`; a deployment whose gate node is called `midway`, a name
+  no new node can take, sets `MIDWAY_NAME=midway`), `MIDWAY_OWNER` (`svc-midway`), `BASE_STACK`,
   `MASTER_STACK`, `RELAY_STACK`, `MIDWAY_STACK` (`subspace-base`, `-master`, `-relay`,
   `-midway`), `VERSION` (`git describe --tags --always --dirty`). For the hardware-key rule
   ([below](#hardware-keys)): `ATTESTATION_ROOTS`, `ALLOWED_AAGUIDS`, `HARDWARE_KEYS`
@@ -126,7 +127,8 @@ scripts/deploy-next.sh takeover midway
 
 `install-midway` first lets you (`ADMIN`) enroll into `gate`, and creates `MIDWAY_OWNER`
 (role `service`, allowed into `gate`) if it doesn't exist. On the host it installs `subspace`
-and `midway` and starts enrolling node `MIDWAY_NAME`. `midway-approved` runs
+and `midway` and starts enrolling node `MIDWAY_NAME`, with the coordinator fingerprint the
+master host gives (`master fingerprint`), as `install-relay` does for the relay. `midway-approved` runs
 `master node transfer MIDWAY_NAME MIDWAY_OWNER`, starts `midway serve` and shows
 `midway routes`. Midway gets a certificate for each route once the names point at it.
 

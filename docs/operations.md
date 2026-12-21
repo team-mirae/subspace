@@ -358,7 +358,10 @@ mesh TLS name; it is off by default.
 instance. A replaced instance keeps the data volume (`/var/lib/ROLE`) but not its root volume,
 and loses its Elastic IP. Run `install-ROLE` and `takeover ROLE` again afterwards. On the
 midway host the `subspace` node state is on the root volume: delete the old gate node
-(`master node delete`) before `install-midway` enrolls it again.
+(`master node delete`) before `install-midway` enrolls it again. A node enrolled now can't be
+called `midway` (the name is reserved; one that has it keeps it): give the new one another
+`MIDWAY_NAME`, and for 24 hours after the old node's deletion one that isn't its old name if
+the new node has another owner.
 
 ## Keys and certificates: what expires
 

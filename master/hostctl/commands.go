@@ -66,6 +66,16 @@ func ago(t time.Time, now time.Time) string {
 
 var commands = map[string]command{
 	"status": {usage: "", run: cmdStatus},
+	// What a node pins at enrollment (subspace up --fingerprint, relay
+	// enroll --fingerprint), for scripts that enroll one from this host's
+	// word instead of the web PKI's.
+	"fingerprint": {usage: "", run: func(e *env, _ *flag.FlagSet, _ []string) error {
+		if e.offline {
+			return errors.New("fingerprint: needs the running server")
+		}
+		e.printf("%s\n", e.c.Fingerprint())
+		return nil
+	}},
 
 	"user add": {
 		usage: "<username> [-role superadmin|admin|user|service] [-display NAME] [-ttl 1h]",

@@ -6,9 +6,16 @@
 # background: the approval code goes to /var/lib/relay/enroll.log
 # (scripts/deploy-next.sh shows it), and the relay starts once approved.
 #
-# install-relay.sh BUCKET VERSION CONTROL_HOST NAME DAILY_CAP
+# install-relay.sh BUCKET VERSION CONTROL_HOST NAME DAILY_CAP [FINGERPRINT]
+#
+# FINGERPRINT is the coordinator's (master fingerprint, which
+# scripts/deploy-next.sh asks the master host for): a first enrollment is
+# made only with the coordinator that has it, so what this host pins for good
+# is not whatever answered for CONTROL_HOST with a certificate the web PKI
+# takes. Not needed for an upgrade.
 set -eu
-B=$1 V=$2 CONTROL=$3 NAME=$4 CAP=$5
+B=$1 V=$2 CONTROL=$3 NAME=$4 CAP=$5 FP=${6:-}
+case $FP in *[!0-9A-Fa-f-]*) echo "relay: the coordinator fingerprint has characters no fingerprint has" >&2; exit 1 ;; esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -57,8 +64,9 @@ if [ -n "$(ls -A /var/lib/relay 2>/dev/null | grep -v enroll.log)" ] && relay st
 	relay status --state /var/lib/relay | head -15
 	exit 0
 fi
-echo "== enrolling relay $NAME with https://$CONTROL (approve the code on the device page)"
+[ -n "$FP" ] || { echo "relay: no coordinator fingerprint to enroll with (scripts/deploy-next.sh passes it); not enrolling" >&2; exit 1; }
+echo "== enrolling relay $NAME with https://$CONTROL, fingerprint $FP (approve the code on the device page)"
 # Started apart from this SSM command, which would otherwise wait for it.
 cd /
 systemd-run --unit relay-enroll --uid relay --gid relay --collect \
-	sh -c "relay enroll --server https://$CONTROL --name $NAME --state /var/lib/relay > /var/lib/relay/enroll.log 2>&1"
+	sh -c "relay enroll --server https://$CONTROL --fingerprint $FP --name $NAME --state /var/lib/relay > /var/lib/relay/enroll.log 2>&1"

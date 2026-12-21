@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -558,19 +559,33 @@ func TestInstallRelayAndMidway(t *testing.T) {
 	deny := "[Service]\nIPAddressDeny=169.254.169.254 fd00:ec2::254\n"
 
 	r := newHostBox(t, map[string]string{"linux-arm64/relay": builtTool})
+	const fp = "56E1-2AAB-A489-8E06"
 	rargs := []string{"bucket", "v1", "master.example.com", "aws", "10GB"}
 	sums := "SUMS_SHA256=" + sha([]byte(r.sums))
 	if out, err := r.run("install-relay.sh", rargs, sums); err == nil || !strings.Contains(out, "not a mount point") || strings.Contains(r.log(), "built-relay") {
 		t.Fatalf("install-relay.sh without the data volume: %v\n%s", err, out)
 	}
 	r.touch("mounted")
+	// A first enrollment is made only with the coordinator whose
+	// fingerprint came with the command (round 11): without one, or with
+	// something that is none, nothing is enrolled.
+	for _, none := range [][]string{nil, {"x; touch /tmp/pwned"}} {
+		r0 := newHostBox(t, map[string]string{"linux-arm64/relay": builtTool})
+		r0.touch("mounted")
+		if out, err := r0.run("install-relay.sh", append(slices.Clone(rargs), none...), "SUMS_SHA256="+sha([]byte(r0.sums))); err == nil ||
+			!strings.Contains(out, "fingerprint") || strings.Contains(r0.log(), "relay-enroll") {
+			t.Fatalf("install-relay.sh enrolled with the fingerprint %q: %v\n%s", none, err, out)
+		}
+	}
+	rargs = append(rargs, fp)
 	if out, err := r.run("install-relay.sh", rargs, sums); err != nil {
 		t.Fatalf("install-relay.sh: %v\n%s", err, out)
 	}
 	if conf, _ := os.ReadFile(filepath.Join(r.root, "etc/systemd/system/relay.service.d/no-imds.conf")); string(conf) != deny {
 		t.Errorf("relay no-imds.conf: %q", conf)
 	}
-	if l := r.log(); !strings.Contains(l, "built-relay install") || !strings.Contains(l, "systemd-run --unit relay-enroll") {
+	if l := r.log(); !strings.Contains(l, "built-relay install") || !strings.Contains(l, "systemd-run --unit relay-enroll") ||
+		!strings.Contains(l, "relay enroll --server https://master.example.com --fingerprint "+fp+" ") {
 		t.Errorf("install-relay.sh ran:\n%s", l)
 	}
 
@@ -581,7 +596,7 @@ func TestInstallRelayAndMidway(t *testing.T) {
 		t.Fatalf("install-midway.sh without the data volume: %v\n%s", err, out)
 	}
 	m.touch("mounted")
-	if out, err := m.run("install-midway.sh", margs, sums); err != nil {
+	if out, err := m.run("install-midway.sh", margs, sums); err != nil { // an upgrade: no enrollment, no fingerprint needed
 		t.Fatalf("install-midway.sh: %v\n%s", err, out)
 	}
 	if got, _ := os.ReadFile(filepath.Join(m.root, "etc/systemd/system/midway.service")); string(got) != unit {
@@ -605,7 +620,8 @@ func TestInstallMidwayEnrollLogIsRootsAlone(t *testing.T) {
 	m.touch("mounted")
 	// A host not enrolled yet, and a systemd-run that runs the command here
 	// with the umask of a transient unit.
-	writeExec(t, filepath.Join(m.root, "stubs/subspace"), "#!/bin/sh\n[ \"$1\" = up ] && echo 'code ABCD-EFGH'\nexit 0\n")
+	asked := filepath.Join(m.root, "subspace-asked")
+	writeExec(t, filepath.Join(m.root, "stubs/subspace"), "#!/bin/sh\necho \"$*\" >> \""+asked+"\"\n[ \"$1\" = up ] && echo 'code ABCD-EFGH'\nexit 0\n")
 	writeExec(t, filepath.Join(m.root, "stubs/systemd-run"), `#!/bin/sh
 while :; do case $1 in --unit) shift 2 ;; --*) shift ;; *) break ;; esac; done
 umask 022
@@ -616,8 +632,17 @@ exec "$@"
 		t.Fatal(err)
 	}
 	os.Chmod(log, 0o644)
-	if out, err := m.run("install-midway.sh", []string{"bucket", "v1", "master.example.com", "midway"}, "SUMS_SHA256="+sha([]byte(m.sums))); err != nil {
+	// A first enrollment is made only with the coordinator whose
+	// fingerprint came with the command (round 11).
+	if out, err := m.run("install-midway.sh", []string{"bucket", "v1", "master.example.com", "midway"}, "SUMS_SHA256="+sha([]byte(m.sums))); err == nil ||
+		!strings.Contains(out, "no coordinator fingerprint") || strings.Contains(readFile(t, asked), "up ") {
+		t.Fatalf("install-midway.sh enrolled without a fingerprint: %v\n%s", err, out)
+	}
+	if out, err := m.run("install-midway.sh", []string{"bucket", "v1", "master.example.com", "midway", "56E1-2AAB-A489-8E06"}, "SUMS_SHA256="+sha([]byte(m.sums))); err != nil {
 		t.Fatalf("install-midway.sh: %v\n%s", err, out)
+	}
+	if got := readFile(t, asked); !strings.Contains(got, "up --server https://master.example.com --fingerprint 56E1-2AAB-A489-8E06 --tranche gate --name midway") {
+		t.Errorf("the enrollment was started as:\n%s", got)
 	}
 	fi, err := os.Stat(log)
 	if err != nil {
@@ -679,13 +704,14 @@ echo "aws $*" >> "`+root+`/calls"
 case "$1 $2" in
 "cloudformation describe-stacks")
 	case "$*" in *BucketName*) echo bucket ;; *KekArn*) echo arn:kek ;; *InstanceId*) echo i-00000000000000000 ;; esac ;;
-"ssm send-command") echo cid ;;
-"ssm get-command-invocation") case "$*" in *Status*) echo Success ;; *StandardOutput*) echo "approval code 1234" ;; esac ;;
+"ssm send-command") case "$*" in *'"master fingerprint"'*) echo fp ;; *) echo other ;; esac > "`+root+`/asked"; echo cid ;;
+"ssm get-command-invocation") case "$*" in *Status*) echo Success ;; *StandardOutput*)
+	if [ "$(cat "`+root+`/asked")" = fp ]; then echo "$MASTER_FINGERPRINT"; else echo "approval code 1234"; fi ;; esac ;;
 esac
 `)
 	cmd := exec.Command("/bin/sh", append([]string{filepath.Join(root, "scripts/deploy-next.sh")}, args...)...)
 	cmd.Env = append([]string{"PATH=" + filepath.Join(root, "stubs") + ":" + os.Getenv("PATH"), "DEPLOY_ENV=" + filepath.Join(root, "env"), "VERSION=v1",
-		"HOME=" + root}, env...)
+		"HOME=" + root, "MASTER_FINGERPRINT=56E1-2AAB-A489-8E06"}, env...)
 	out, err := cmd.CombinedOutput()
 	calls, _ := os.ReadFile(filepath.Join(root, "calls"))
 	return string(out), string(calls), dist, err
@@ -720,8 +746,14 @@ func TestDeployNextPinsInstallScripts(t *testing.T) {
 	}
 	_, calls, _, err = deployNext(t, true, nil, "install-relay")
 	if err != nil || !strings.Contains(calls, "echo '"+sha([]byte("the relay script as built\n"))+"  /root/install-relay.sh' | sha256sum -c -") ||
-		!strings.Contains(calls, "SUMS_SHA256="+sums+" NEW_NETWORK=no sh /root/install-relay.sh 'bucket' 'v1'") {
+		!strings.Contains(calls, "SUMS_SHA256="+sums+" NEW_NETWORK=no sh /root/install-relay.sh 'bucket' 'v1' 'master.example.com' 'aws' '10GB' '56E1-2AAB-A489-8E06'") {
 		t.Errorf("install-relay: %v\n%s", err, calls)
+	}
+	// The relay enrolls with the fingerprint the master host gives; a
+	// master that gives none gets no relay installed.
+	if out, calls, _, err := deployNext(t, true, []string{"MASTER_FINGERPRINT=not one"}, "install-relay"); err == nil || strings.Contains(calls, "install-relay.sh") ||
+		!strings.Contains(out, "no coordinator fingerprint") {
+		t.Errorf("install-relay without a fingerprint from the master: %v\n%s\n%s", err, out, calls)
 	}
 
 	// Without this machine's build there is nothing to check against: no

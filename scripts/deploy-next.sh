@@ -38,7 +38,7 @@ BASE_STACK=${BASE_STACK:-subspace-base}
 MASTER_STACK=${MASTER_STACK:-subspace-master}
 RELAY_STACK=${RELAY_STACK:-subspace-relay}
 MIDWAY_STACK=${MIDWAY_STACK:-subspace-midway}
-MIDWAY_NAME=${MIDWAY_NAME:-midway}
+MIDWAY_NAME=${MIDWAY_NAME:-midway-1}
 MIDWAY_OWNER=${MIDWAY_OWNER:-svc-midway}
 RELAY_CAP=${RELAY_CAP:-10GB}
 # The hardware-key rule for superadmins and admins (docs/deploy-next.md).
@@ -107,6 +107,15 @@ ssm() {
 	err=$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$id" --query StandardErrorContent --output text)
 	[ -z "$err" ] || [ "$err" = None ] || printf '%s\n' "$err" >&2
 	[ "$st" = Success ] || die "$role: command $st"
+}
+
+# fingerprint prints the coordinator's fingerprint as the master host gives
+# it: what a relay or a midway host enrolls with, so its first contact
+# trusts this deployment's master and not the web PKI's word for the name.
+fingerprint() {
+	fp=$(ssm master "master fingerprint" | tr -d '[:space:]')
+	case $fp in '' | *[!0-9A-F-]*) die "the master gave no coordinator fingerprint (master fingerprint): '$fp'" ;; esac
+	printf '%s' "$fp"
 }
 
 wait_ssm() { # role: until the instance answers SSM
@@ -198,7 +207,8 @@ install-master)
 	;;
 install-relay)
 	b=$(output "$BASE_STACK" BucketName)
-	ssm relay "aws s3 cp --only-show-errors s3://$b/artifacts/$VERSION/install-relay.sh /root/install-relay.sh && sh /root/install-relay.sh '$b' '$VERSION' '$CONTROL_HOST' '$RELAY_NAME' '$RELAY_CAP'"
+	fp=$(fingerprint) || exit 1
+	ssm relay "aws s3 cp --only-show-errors s3://$b/artifacts/$VERSION/install-relay.sh /root/install-relay.sh && sh /root/install-relay.sh '$b' '$VERSION' '$CONTROL_HOST' '$RELAY_NAME' '$RELAY_CAP' '$fp'"
 	for _ in $(seq 20); do
 		out=$(ssm relay "cat /var/lib/relay/enroll.log 2>/dev/null" || true)
 		echo "$out" | grep -qi 'code\|approve\|enrolled' && break
@@ -216,7 +226,8 @@ install-midway)
 	# The admin enrolls it (approval with their key); then it is handed to a
 	# service account, which never signs in.
 	ssm master "master user tranches '$ADMIN' +gate >/dev/null; master user list | awk '\$1 == \"$MIDWAY_OWNER\"' | grep -q . || master user add '$MIDWAY_OWNER' -role service; master user tranches '$MIDWAY_OWNER' +gate"
-	ssm midway "aws s3 cp --only-show-errors s3://$b/artifacts/$VERSION/install-midway.sh /root/install-midway.sh && sh /root/install-midway.sh '$b' '$VERSION' '$CONTROL_HOST' '$MIDWAY_NAME'"
+	fp=$(fingerprint) || exit 1
+	ssm midway "aws s3 cp --only-show-errors s3://$b/artifacts/$VERSION/install-midway.sh /root/install-midway.sh && sh /root/install-midway.sh '$b' '$VERSION' '$CONTROL_HOST' '$MIDWAY_NAME' '$fp'"
 	for _ in $(seq 20); do
 		out=$(ssm midway "cat /var/log/midway-enroll.log 2>/dev/null" || true)
 		echo "$out" | grep -qi 'code\|approve\|enrolled\|tranche gate' && break

@@ -162,3 +162,16 @@ func TestConfigSetHardwareKeysBeforeAnyKey(t *testing.T) {
 	}
 	mustRun(t, c, "config set", "hardware_keys", "warn")
 }
+
+// The fingerprint command prints what a node pins at enrollment, for
+// scripts that enroll one on this host's word (deploy-next.sh).
+func TestFingerprintCommand(t *testing.T) {
+	c, _ := relayWorld(t)
+	out := strings.TrimSpace(mustRun(t, c, "fingerprint"))
+	if out == "" || out != c.Fingerprint() {
+		t.Fatalf("fingerprint prints %q, the coordinator's is %q", out, c.Fingerprint())
+	}
+	if r := ExecuteOffline(c, Request{Cmd: "fingerprint", Caller: "test"}); r.Error == "" {
+		t.Fatal("fingerprint answered with no server running")
+	}
+}

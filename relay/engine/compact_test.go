@@ -141,6 +141,7 @@ func TestCompactSharesCounter(t *testing.T) {
 	h.bindConfirmed(a)
 	h.bind(b)
 	for i := range 3 {
+		h.clk.Add(time.Second)
 		h.sendUDP(b, b.data(a.key, relayproto.ChannelWG, wgData(uint64(i), 40)))
 		if _, _, _, ok := a.parseCompact(readUDP(t, a.udp), b.key, gone.key); !ok {
 			t.Fatalf("delivery %d", i)

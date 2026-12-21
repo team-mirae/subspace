@@ -249,6 +249,7 @@ type reg struct {
 	bindCtr  uint64            // counter of the Bind/Keepalive/BindCheck handled last
 	udpAddr  netip.AddrPort    // where deliveries go (bind-check: once confirmed)
 	lastSeen time.Time
+	refused  refusal   // the last Status sent
 	echo     srcBucket // Echo answers to udpAddr
 	pkt      srcBucket // UDP frames that passed the MAC
 	fail     srcBucket // UDP frames that named the session and failed it
@@ -936,7 +937,7 @@ func (r *Relay) handleConn(c *tls.Conn, pc *preConn) {
 			// every count the relay keeps (finding #95). A node believes
 			// one answer for seconds, so nothing is lost.
 			r.mu.Lock()
-			ok := r.statusLim.allow(g.nodeID, r.now(), 1)
+			ok := r.answersLocked(g, code, d.Dst, r.now())
 			r.mu.Unlock()
 			if ok {
 				st.send(relayproto.Status(nil, 0, code, d.Dst, resume))
@@ -1207,7 +1208,7 @@ func (r *Relay) handleUDP(b []byte, from netip.AddrPort) {
 		}
 		dl, code, resume := r.planLocked(now, g, d)
 		var sctr uint64
-		if code != 0 && r.statusLim.allow(g.nodeID, now, 1) {
+		if code != 0 && r.answersLocked(g, code, d.Dst, now) {
 			g.tx++
 			sctr = g.tx
 		}

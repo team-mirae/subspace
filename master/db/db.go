@@ -356,6 +356,11 @@ func init() {
 				if !slices.Equal(o.MeshCIDR, n.MeshCIDR) || (o.ControlHost != n.ControlHost || o.RPID != n.RPID || o.MeshDomain != n.MeshDomain) {
 					return errors.New("deployment variables other than relay_domain and gate_domain can't be changed yet")
 				}
+				if new.RelayDomain != old.RelayDomain {
+					if err := new.Deployment.CheckNewRelayDomain(); err != nil {
+						return err
+					}
+				}
 				if g := new.GateDomain; g != old.GateDomain {
 					// A DNS override at or above the new gate domain
 					// would answer for its routes (checkDNSRecord).

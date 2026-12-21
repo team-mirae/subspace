@@ -86,7 +86,7 @@ MESH_DOMAIN                      mesh-only zone, internal CAs only, no public re
 - Only `relay_domain`, `gate_domain` and `hardware_keys` can change after init (`master config set relay_domain|gate_domain <domain>`, `master config set hardware_keys enforce|warn`). The store refuses changes to the others.
 - **`hardware_keys`:** takes effect with the commit, no restart (§3a "Key policy").
 - **`gate_domain`:** checked like the deployment at init and against DNS overrides that would cover the new domain. The running master reads the deployment once, at start, so restart it afterwards; point `*.<new domain>` at midway first. midway gets certificates for the new names at its next route poll; user-route sessions start again. The root CA keeps the old gate domain among its excluded names, which is harmless: it permits nothing outside `mesh_domain`.
-- **`relay_domain`:** every relay endpoint name must stay under the new domain.
+- **`relay_domain`:** every relay endpoint name must stay under the new domain. A new one may not lie inside `webauthn_rp_id` (a relay host could then ask users' keys for assertions in the master's name); one set before that rule stays.
 - **`control_host` and `webauthn_rp_id`** can't change. Every registered credential is bound to the RP ID, so a new RP ID means every user registers keys again. Clients pin the master's identity key and root, not its hostname.
 - **`mesh_domain` and `mesh_cidr`** can't change: a new network means new enrollments.
 

@@ -204,15 +204,22 @@ func (d Deployment) Check() error {
 		if Within(d.ControlHost, d.RelayDomain) {
 			errs = append(errs, fmt.Errorf("relay_domain %q must not contain control_host %q", d.RelayDomain, d.ControlHost))
 		}
-		// Nor may the RP ID cover the relays' names, as it may not the
-		// mesh's or the gate's: a relay serves HTTPS under its name on a
-		// host trusted less than the master, and a page there could ask
-		// users' keys for assertions in the master's name.
-		if Within(d.RelayDomain, d.RPID) {
-			errs = append(errs, fmt.Errorf("webauthn_rp_id %q must not contain relay_domain %q", d.RPID, d.RelayDomain))
-		}
 	}
 	return errors.Join(errs...)
+}
+
+// CheckNewRelayDomain is what a relay_domain being set must pass on top of
+// Check: the RP ID may not cover the relays' names, as it may not the
+// mesh's or the gate's. A relay serves HTTPS under its name on a host
+// trusted less than the master, and a page there could ask users' keys for
+// assertions in the master's name. A deployment that has such a
+// relay_domain already keeps it through every other write (Check), as a
+// rule made later must not stop a network that runs.
+func (d Deployment) CheckNewRelayDomain() error {
+	if d.RelayDomain != "" && Within(d.RelayDomain, d.RPID) {
+		return fmt.Errorf("webauthn_rp_id %q must not contain relay_domain %q", d.RPID, d.RelayDomain)
+	}
+	return nil
 }
 
 // RelayHost checks a relay endpoint host: an IP literal, or a name strictly

@@ -355,9 +355,15 @@ func cmdConfigSet(e *env, fs *flag.FlagSet, a []string) error {
 			e.printf("gate_domain = %s (restart master to publish routes under it; point *.%s at the gates first)\n", val, val)
 			return store.Put(tx, db.Config, c)
 		}
+		changed := c.RelayDomain != val
 		c.RelayDomain = val
 		if err := c.Deployment.Check(); err != nil {
 			return err
+		}
+		if changed {
+			if err := c.Deployment.CheckNewRelayDomain(); err != nil {
+				return err
+			}
 		}
 		// Every configured relay name must stay under the new domain.
 		for _, rl := range store.List(tx, db.Relays) {

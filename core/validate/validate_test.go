@@ -107,9 +107,16 @@ func TestRelayDomainAndHosts(t *testing.T) {
 	if err := wide.Check(); err != nil {
 		t.Fatalf("relays outside the RP ID: %v", err)
 	}
+	if err := wide.CheckNewRelayDomain(); err != nil {
+		t.Fatalf("relays outside the RP ID, as a new relay_domain: %v", err)
+	}
 	wide.RelayDomain = "relay.example.com"
-	if wide.Check() == nil {
-		t.Error("webauthn_rp_id example.com accepted with relay_domain relay.example.com")
+	if wide.CheckNewRelayDomain() == nil {
+		t.Error("webauthn_rp_id example.com accepted with a new relay_domain relay.example.com")
+	}
+	// One that is there already stays through every other write.
+	if err := wide.Check(); err != nil {
+		t.Errorf("a relay_domain set before the rule stops the deployment's other writes: %v", err)
 	}
 	for _, h := range []string{"aws.relay.example.com", "cafe24.relay.example.com", "203.0.113.171", "2001:db8::1"} {
 		if err := RelayHost(h, "relay.example.com"); err != nil {

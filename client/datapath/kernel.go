@@ -803,12 +803,17 @@ func (k *kernel) SetInbound(rules []api.InboundRule) error {
 }
 
 // recheckLocked does the cut SetInbound owes (k.recheck): the connections
-// peers opened to this node that k.rules don't allow. k.fmu is held.
+// peers opened that the table would not admit. It admits a peer's new
+// connection only to this node's mesh address, on a port k.rules allow; one
+// to another address of the host, or through the host to somewhere else,
+// can only have been opened while no table stood in the way (a flushed
+// ruleset, a daemon not yet started), and is cut like one the rules stopped
+// allowing. k.fmu is held.
 func (k *kernel) recheckLocked() error {
 	if k.recheck && k.local.IsValid() {
-		rules := k.rules
+		rules, local := k.rules, k.local
 		if err := k.flushLocked(func(f netlink.Flow) bool {
-			return f.Dst.Addr() == k.local && !filter.Allows(rules, f.Proto, f.Src.Addr(), f.Dst.Port())
+			return f.Dst.Addr() != local || !filter.Allows(rules, f.Proto, f.Src.Addr(), f.Dst.Port())
 		}); err != nil {
 			return err
 		}

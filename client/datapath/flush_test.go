@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/team-mirae/subspace/client/netlink"
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 )
@@ -132,6 +133,55 @@ func TestRestoredTableCutsConnectionsOpenedWithout(t *testing.T) {
 	k.checkTable()
 	if nl.called("MarkConntrack") != n {
 		t.Fatal("a cut that was done is done again")
+	}
+}
+
+// While the table was gone a peer could also open a connection to another
+// address of the host (its LAN address, a bridge's), or through the host to
+// somewhere else where it forwards (containers, virtual machines). The
+// table admits neither, yet passes what is established: the cut after a
+// restore takes every connection a mesh source opened that the table would
+// not admit, not only those to the mesh address.
+func TestRestoredTableCutsWhatWasOpenedBeyondTheMeshAddress(t *testing.T) {
+	k, nl := testKernel(t)
+	if err := k.SetAddress(netip.MustParseAddr("10.97.0.1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.SetPeers([]Peer{peer(2, "192.0.2.2:41820")}); err != nil {
+		t.Fatal(err)
+	}
+	rules := []api.InboundRule{{Sources: []netip.Prefix{netip.MustParsePrefix("10.96.0.2/32")},
+		Ports: []model.PortRange{{Proto: "tcp", From: 443, To: 443}}}}
+	if err := k.SetInbound(rules); err != nil {
+		t.Fatal(err)
+	}
+	delete(nl.tables, TableName)
+	nl.gen++
+	nl.cut = nil
+	k.checkTable()
+	if nl.cut == nil {
+		t.Fatal("no cut after the table was restored")
+	}
+	flow := func(src, dst string) netlink.Flow {
+		return netlink.Flow{Proto: 6, Src: netip.MustParseAddrPort(src), Dst: netip.MustParseAddrPort(dst)}
+	}
+	for _, tc := range []struct {
+		what string
+		f    netlink.Flow
+		cut  bool
+	}{
+		{"a peer to an allowed port of the mesh address", flow("10.96.0.2:40000", "10.97.0.1:443"), false},
+		{"a peer to another port of the mesh address", flow("10.96.0.2:40000", "10.97.0.1:22"), true},
+		{"a peer to the host's LAN address", flow("10.96.0.2:40000", "192.168.1.5:22"), true},
+		{"a peer to the host's LAN address, on a port the rules allow on mesh", flow("10.96.0.2:40000", "192.168.1.5:443"), true},
+		{"a peer through the host to a container", flow("10.96.0.2:40000", "172.17.0.2:80"), true},
+		{"this node to a peer", flow("10.97.0.1:40000", "10.96.0.2:22"), false},
+		{"a container through the host to a peer", flow("172.17.0.2:40000", "10.96.0.2:22"), false},
+		{"nothing to do with the mesh", flow("198.51.100.7:40000", "192.168.1.5:22"), false},
+	} {
+		if got := nl.cut(tc.f); got != tc.cut {
+			t.Errorf("%s: cut %v, want %v", tc.what, got, tc.cut)
+		}
 	}
 }
 

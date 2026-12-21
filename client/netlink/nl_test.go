@@ -555,6 +555,8 @@ func TestApplyTableBatch(t *testing.T) {
 		"add rule: iifname subspace0 jump mesh",
 		"add rule: daddr 10.97.0.2 not from subspace0 or lo: drop", "add rule: daddr fd00::2 not from subspace0 or lo: drop",
 		"add rule: oifname subspace0 ct mark cut counter drop",
+		"add rule: iifname subspace0 ct mark cut counter drop",
+		"add rule: oifname subspace0 ct mark cut counter drop",
 		"add rule: iifname subspace0 ct state established accept",
 		"add rule: iifname subspace0 ct state related ip saddr . ct original saddr in peers accept",
 		"add rule: iifname subspace0 ct state related ip saddr . ct original daddr in peers accept",
@@ -590,6 +592,7 @@ func TestApplyTableBatch(t *testing.T) {
 			"add rule: ct state new add saddr to newsrc6 ct count over 100 counter drop\nadd rule: daddr 10.97.0.2 jump allow\n",
 		"add rule: oifname subspace0 meta time past lease counter drop\nadd rule: oifname subspace0 ct mark cut counter drop\n" +
 			"add rule: iifname subspace0 meta time past lease counter drop\nadd rule: oifname subspace0 meta time past lease counter drop\n" +
+			"add rule: iifname subspace0 ct mark cut counter drop\nadd rule: oifname subspace0 ct mark cut counter drop\n" +
 			"add rule: iifname subspace0 ct state established accept\n",
 	} {
 		if !strings.Contains(got, w) {

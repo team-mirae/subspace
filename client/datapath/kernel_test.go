@@ -40,7 +40,9 @@ type fakeNL struct {
 	// oldKernel: tables with a per-source limit or a lease are refused.
 	oldKernel bool
 
-	tables     map[string]netlink.TableSpec
+	tables map[string]netlink.TableSpec
+	// cut is the selector of the last MarkConntrack.
+	cut        func(netlink.Flow) bool
 	gen        uint32
 	applies    int
 	afterApply func() // runs right after a successful ApplyTable
@@ -281,7 +283,8 @@ func (f *fakeNL) Tables() ([]string, error) {
 	return out, nil
 }
 
-func (f *fakeNL) MarkConntrack(func(netlink.Flow) bool, uint32) (int, error) {
+func (f *fakeNL) MarkConntrack(sel func(netlink.Flow) bool, _ uint32) (int, error) {
+	f.cut = sel
 	return 0, f.call("MarkConntrack")
 }
 

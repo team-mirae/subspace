@@ -631,6 +631,8 @@ func TestIntegrationNFTables(t *testing.T) {
 		"chain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n" +
 			"\t\tiifname \"nltest0\" meta time != @lease counter packets 0 bytes 0 drop\n" +
 			"\t\toifname \"nltest0\" meta time != @lease counter packets 0 bytes 0 drop\n" +
+			"\t\tiifname \"nltest0\" ct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n" +
+			"\t\toifname \"nltest0\" ct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n" +
 			"\t\tiifname \"nltest0\" ct state established accept\n" +
 			"\t\tiifname \"nltest0\" ct state related ip saddr . ct original ip saddr @peers4 accept\n" +
 			"\t\tiifname \"nltest0\" ct state related ip saddr . ct original ip daddr @peers4 accept\n" +

@@ -267,6 +267,8 @@ func (a *Allow) icmpTypes() []uint8 {
 //		type filter hook forward priority P; policy accept;
 //		iifname IF meta time > E counter drop    (with Expires)
 //		oifname IF meta time > E counter drop    (with Expires)
+//		iifname IF ct mark & CutMark != 0 counter drop
+//		oifname IF ct mark & CutMark != 0 counter drop
 //		iifname IF ct state established accept
 //		iifname IF ct state related ip saddr . ct original ip saddr @peers4 accept
 //		iifname IF ct state related ip saddr . ct original ip daddr @peers4 accept    (ip6 likewise)
@@ -291,7 +293,11 @@ func (a *Allow) icmpTypes() []uint8 {
 // marked entry passes nothing in either direction and lives for as long as
 // either side keeps sending. Deleted, it would come back with the node's
 // own next packet (a retransmission, a keepalive), as a connection this
-// node opened, whose "replies" are then accepted.
+// node opened, whose "replies" are then accepted. The forward chain drops
+// marked entries too: the table lets a peer open nothing through the host,
+// but one could while the table was gone (another program flushed the
+// ruleset), and the established rule would pass that connection for as
+// long as it lived.
 //
 // An ICMP error passes as related to a connection only if it comes from
 // the connection's far end, a peer (Peers), and, arriving at the node, is
@@ -1092,6 +1098,19 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 				x.verdict(nfDrop, "")
 			})
 		}
+	}
+	for _, key := range []uint32{nftMetaIifname, nftMetaOifname} {
+		dir := "iifname "
+		if key == nftMetaOifname {
+			dir = "oifname "
+		}
+		b.rule(chainForward, "add rule: "+dir+spec.Interface+" ct mark cut counter drop", func(x *exprList) {
+			x.meta(key)
+			x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
+			x.ctMark(CutMark)
+			x.counter()
+			x.verdict(nfDrop, "")
+		})
 	}
 	b.rule(chainForward, "add rule: iifname "+spec.Interface+" ct state established accept", func(x *exprList) {
 		x.meta(nftMetaIifname)

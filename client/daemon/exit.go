@@ -457,15 +457,26 @@ func (d *Daemon) SetExit(name string, hold bool) (Status, error) {
 			return d.Status(), errors.New("exit node " + name + " not chosen: " + why)
 		}
 	}
-	oldName, oldHold := d.st.ExitNode, d.st.ExitHold
-	d.st.ExitNode, d.st.ExitHold = pick.name, pick.hold
+	// The node the name stands for now ("" with no session: the first map
+	// that has the name says).
+	id := ""
+	if s != nil && name != "" {
+		s.mu.Lock()
+		if p, _ := exitChoice(s.netmap, s.netmap != nil && !s.lapsed && !s.netmap.Quarantined, name); p != nil {
+			id = p.NodeID
+		}
+		s.mu.Unlock()
+	}
+	oldName, oldHold, oldID := d.st.ExitNode, d.st.ExitHold, d.st.ExitNodeID
+	d.st.ExitNode, d.st.ExitHold, d.st.ExitNodeID = pick.name, pick.hold, id
 	err := d.st.Save()
 	if err != nil && name != "" {
-		d.st.ExitNode, d.st.ExitHold = oldName, oldHold
+		d.st.ExitNode, d.st.ExitHold, d.st.ExitNodeID = oldName, oldHold, oldID
 		d.mu.Unlock()
 		return d.Status(), fmt.Errorf("the choice of exit node could not be saved, and is not in effect: %w", err)
 	}
 	d.exitChoice.Store(&pick)
+	d.exitID.Store(&id)
 	d.mu.Unlock()
 	if s != nil {
 		s.mu.Lock()

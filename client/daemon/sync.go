@@ -204,7 +204,10 @@ func (s *session) syncRequest(needKEM bool) api.SyncRequest {
 		// This session's token, part of the report: the coordinator passes
 		// it to the peers that may open connections here, which re-key at
 		// once when it is another one (this daemon started over).
-		Instance: s.instance}
+		Instance: s.instance,
+		// The peers this node left out of its map because their keys are
+		// not the ones their node id had before (pinStore).
+		KeyChanges: s.d.pins.changed()}
 	if s.sock != nil {
 		req.Mapped, req.NAT = s.rel.Mapped()
 	}
@@ -408,10 +411,14 @@ func (s *session) takeMap(sm *api.SignedNetMap) (refused string, missing int) {
 		s.d.log.Info("the network map names ML-KEM keys this node doesn't hold; asking for them", "peers", len(lacking))
 		return "", len(lacking)
 	}
-	s.apply(m)
+	s.apply(s.pinned(m))
 	keys := s.kem.Keys()
 	s.d.mu.Lock()
 	s.d.st.NetMap, s.d.st.KEMKeys = sm, keys
+	if pins, changed := s.d.pins.snapshot(); changed {
+		s.d.st.Pins = pins
+	}
+	s.d.st.ExitNodeID = *s.d.exitID.Load()
 	err = s.d.st.Save()
 	s.d.mu.Unlock()
 	if err != nil {

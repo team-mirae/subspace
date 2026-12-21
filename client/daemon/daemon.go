@@ -89,7 +89,12 @@ type Daemon struct {
 	// readable without d.mu (applyLocked). It is a copy: whatever changes
 	// the choice in the state (SetExit, Logout) stores it here too.
 	exitChoice atomic.Pointer[exitPick]
-	log        *slog.Logger
+	// exitID is the node id of the exit node chosen (state.ExitNodeID): ""
+	// until the name has been seen in a map. pins are the peers' keys as
+	// first seen (pinStore).
+	exitID atomic.Pointer[string]
+	pins   *pinStore
+	log    *slog.Logger
 	// peerUID reads a socket caller's uid (tests replace it).
 	peerUID func(net.Conn) (int, error)
 	// openSession brings the tunnel up (newSession; tests replace it).
@@ -187,8 +192,9 @@ func New(cfg Config) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &Daemon{cfg: cfg, log: cfg.Log, st: st}
+	d := &Daemon{cfg: cfg, log: cfg.Log, st: st, pins: newPinStore(st.Pins)}
 	d.exitChoice.Store(&exitPick{name: st.ExitNode, hold: st.ExitHold})
+	d.exitID.Store(&st.ExitNodeID)
 	return d, nil
 }
 
@@ -621,7 +627,7 @@ func (s *session) applyStored(sm *api.SignedNetMap) {
 		s.mu.Unlock()
 		m = closedMap(m, until)
 	}
-	s.apply(m)
+	s.apply(s.pinned(m))
 }
 
 func (s *session) installPSK(peer wireguard.PublicKey, psk wireguard.PresharedKey, rekey bool) {
@@ -1420,6 +1426,8 @@ func (d *Daemon) Logout() Status {
 	// here as in the state: the next network's map may name an exit of the
 	// same name, and nobody chose that one.
 	d.exitChoice.Store(&exitPick{})
+	d.exitID.Store(new(string))
+	d.pins.clear()
 	d.st.Save()
 	return d.statusLocked()
 }
@@ -1472,6 +1480,10 @@ type Status struct {
 	// reachable through the tunnel only). On Linux the managed sshd is not
 	// started while this is set.
 	GuardError string `json:"guard_error,omitempty"`
+	// KeyChanges names the peers left out of the map because their keys
+	// are not the ones their node id had before (pinStore): the
+	// coordinator never changes a node's keys.
+	KeyChanges []string `json:"key_changes,omitempty"`
 	// Exit: the exit node chosen (subspace exit) and in effect. ExitHold:
 	// its traffic is held back while the exit is unavailable. ExitActive:
 	// internet traffic goes through it now. ExitBlocked: it does not, and
@@ -1573,6 +1585,7 @@ func (d *Daemon) statusLocked() Status {
 	if err := datapath.GuardErr(s.dp); err != nil {
 		st.GuardError = err.Error()
 	}
+	st.KeyChanges = d.pins.names()
 	// And whether an exit node's host still forwards for its clients.
 	serveErr := datapath.ExitErr(s.dp)
 	stats := s.dp.Stats()

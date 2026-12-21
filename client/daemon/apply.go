@@ -341,6 +341,18 @@ func (s *session) applyLocked(m *api.NetMap) {
 	pick := s.d.chosenExit()
 	want := pick.name
 	exitNode, exitWhy := exitChoice(m, open, want)
+	if exitNode != nil {
+		// The choice was of a machine, not of a name: under another node
+		// id the name is another machine's (the exit was enrolled again,
+		// or another exit took the name), and it carries this node's
+		// traffic only once the user has chosen it again.
+		switch id := *s.d.exitID.Load(); {
+		case id == "":
+			s.d.exitID.Store(&exitNode.NodeID) // chosen before it was seen: this is it
+		case id != exitNode.NodeID:
+			exitNode, exitWhy = nil, "the exit node "+want+" is now another node (it was enrolled again, or another node took the name): choose it again to use it (subspace exit "+want+")"
+		}
+	}
 	exitPeer, exitAt := "", -1
 	_, canExit := exitCapable(s.dp)
 	if open {

@@ -162,6 +162,12 @@ type SyncRequest struct {
 	// passes the token on to the peers that may open connections to this
 	// node (Peer.Instance), and they start one when it changes.
 	Instance string `json:"instance,omitempty"`
+	// KeyChanges are the node ids of the peers this node left out of the
+	// map it holds, because their keys are not the ones their node id was
+	// first seen with. A coordinator never changes a node's keys, so one
+	// that is told this logs it: either its store was tampered with, or
+	// the maps the node gets are not the ones it sends.
+	KeyChanges []string `json:"key_changes,omitempty"`
 }
 
 // Sync capabilities (SyncRequest.Caps).

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"syscall"
+	"time"
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/keyx"
@@ -75,7 +76,26 @@ type State struct {
 	// state files from before v0.5.8 simply have none.
 	KEMKeys map[string][]byte `json:"kem_keys,omitempty"`
 
+	// Pins are the keys each peer was first seen with, by node id, kept
+	// when the peer leaves the map: the coordinator never changes a node's
+	// keys (a node that enrolls again is another id), so a map that shows a
+	// known id with other keys is not taken for that peer (daemon.pinStore).
+	// ExitNodeID is the node id of the exit node the user chose (ExitNode
+	// names it): the same name under another id is another machine, and is
+	// used only once the user has chosen it again.
+	Pins       map[string]PeerPin `json:"pins,omitempty"`
+	ExitNodeID string             `json:"exit_node_id,omitempty"`
+
 	path string
+}
+
+// PeerPin is what is remembered of a peer's keys: the SHA-256 of its
+// WireGuard key and of its ML-KEM key (nil until one was seen), and when
+// the peer was last in a map.
+type PeerPin struct {
+	WG   []byte    `json:"wg"`
+	KEM  []byte    `json:"kem,omitempty"`
+	Seen time.Time `json:"seen"`
 }
 
 // Load reads the state file in dir, creating fresh keys if none exists.

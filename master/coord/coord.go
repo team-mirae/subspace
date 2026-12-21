@@ -73,6 +73,7 @@ type Coordinator struct {
 	limits  limits
 	syncs   syncSlots
 	sent    sentMaps
+	keySaid sync.Map // node id -> the key changes it last reported (noteKeyChanges)
 	// gatePolls is the same for gate configuration polls.
 	gatePolls syncSlots
 	started   time.Time // wall clock: the hold is real time, whatever Now says

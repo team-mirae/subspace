@@ -3,14 +3,17 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/netip"
@@ -674,15 +677,38 @@ func (ts *testSession) open(d *Daemon) {
 }
 
 // testPeer is a peer with keys of its own, as a map lists it.
+// testPeer is a peer's map entry. Its keys follow from its node id, as a
+// node's do for as long as it has that id: a map that shows the id with
+// other keys is one this node does not take the peer from (pinStore), and
+// rekeyed makes such an entry.
 func testPeer(t *testing.T, id string, ip string) api.Peer {
 	t.Helper()
-	priv, err := wireguard.GeneratePrivateKey(nil)
+	return peerWithKeys(t, id, ip, id)
+}
+
+// rekeyed is testPeer with keys that are not the node id's own.
+func rekeyed(t *testing.T, id string, ip string) api.Peer {
+	t.Helper()
+	return peerWithKeys(t, id, ip, id+" with other keys")
+}
+
+func peerWithKeys(t *testing.T, id, ip, seed string) api.Peer {
+	t.Helper()
+	// A stream that follows from the seed, for the keys.
+	stream := func(label string, n int) []byte {
+		var out []byte
+		for i := 0; len(out) < n; i++ {
+			h := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%d", seed, label, i)))
+			out = append(out, h[:]...)
+		}
+		return out[:n]
+	}
+	priv, err := wireguard.GeneratePrivateKey(bytes.NewReader(stream("wg", 32)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	pub := priv.Public()
-	kem := make([]byte, 1184) // an ML-KEM-768 key's size; nothing here uses it
-	rand.Read(kem)
+	kem := stream("kem", 1184) // an ML-KEM-768 key's size; nothing here uses it
 	return api.Peer{NodeID: id, Name: id, FQDN: id + ".core." + meshDomain, Tranche: "core", WGPublicKey: pub[:], MLKEMStatic: kem,
 		MeshIP4: netip.MustParseAddr(ip), PQPort: 41821, ClientVersion: "v0.5.7", MayOpen: true}
 }

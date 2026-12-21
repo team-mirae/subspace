@@ -499,6 +499,9 @@ func printStatus(st daemon.Status) {
 		if st.GuardError != "" {
 			fmt.Println("warning:", st.GuardError)
 		}
+		if len(st.KeyChanges) > 0 {
+			fmt.Printf("LEFT OUT (keys changed): %s. The coordinator never changes a node's keys, so these peers are not configured; if nobody re-enrolled them under a new name, the coordinator may be compromised.\n", strings.Join(st.KeyChanges, ", "))
+		}
 		if line, _ := exitLine(st); line != "" {
 			fmt.Println(line)
 		}

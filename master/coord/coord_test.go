@@ -316,6 +316,26 @@ func (w *world) enrollWith(name, tranche string, approve func(userCode string) e
 	return &node{name: name, key: k, result: &res, client: w.mtls(res.CertChain, k)}
 }
 
+// approveNew starts an enrollment for a node and returns what its approval
+// answers, for approvals that are to be refused.
+func (w *world) approveNew(name, tranche string, approve func(userCode string) error) error {
+	w.t.Helper()
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	wg := make([]byte, 32)
+	rand.Read(wg)
+	req := api.EnrollStart{Name: name, Tranche: tranche, OS: "linux", Arch: "arm64", WGPublicKey: wg,
+		MLKEMStatic: newKEMKey(), IdentityKey: pkix}
+	h := sha256.Sum256(req.SigningBytes())
+	req.Sig, _ = ecdsa.SignASN1(rand.Reader, k, h[:])
+	plain := &http.Client{Transport: fromAddr{w.srv.Client().Transport, nextEnrollAddr()}}
+	var start api.EnrollStartResponse
+	if code := post(w.t, plain, w.srv.URL+api.PathEnrollStart, req, &start); code != 200 {
+		w.t.Fatalf("enroll start: %d", code)
+	}
+	return approve(start.UserCode)
+}
+
 // enrollAddrs numbers the addresses enrollWith starts enrollments from.
 var enrollAddrs atomic.Uint32
 

@@ -419,6 +419,41 @@ type Node struct {
 	// another tranche, each until the time before which no other node is
 	// given it. Entries past their time are dropped at the next move.
 	HeldIP4 []HeldAddr `json:"held_ip4,omitempty"`
+	// HeldNames lists the names the node gave up in a rename, each until
+	// the time before which no other owner's node takes it: the host may
+	// still answer to the old name (its sshd accepts logins for it until
+	// the daemon has reconfigured it), and peers may still hold it in a
+	// map. Entries past their time are dropped at the next rename.
+	HeldNames []HeldName `json:"held_names,omitempty"`
+}
+
+// MaxHeldNames bounds Node.HeldNames: the most recent are kept.
+const MaxHeldNames = 32
+
+// HeldName is a node name a node no longer has and the time until which
+// it is kept from other owners' nodes.
+type HeldName struct {
+	Name  string    `json:"name"`
+	Until time.Time `json:"until"`
+}
+
+// HoldName records that the node is giving up its name (it is about to be
+// renamed to next), held until until; a held name it takes back is held
+// no longer. The caller sets the new name and writes the row.
+func (n *Node) HoldName(next string, now, until time.Time) {
+	held := n.HeldNames[:0:0]
+	for _, h := range n.HeldNames {
+		if now.Before(h.Until) && h.Name != next && h.Name != n.Name {
+			held = append(held, h)
+		}
+	}
+	if n.Name != "" && n.Name != next {
+		held = append(held, HeldName{Name: n.Name, Until: until})
+	}
+	if len(held) > MaxHeldNames {
+		held = held[len(held)-MaxHeldNames:]
+	}
+	n.HeldNames = held
 }
 
 // HeldAddr is a mesh address a node no longer uses and the time until

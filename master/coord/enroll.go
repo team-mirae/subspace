@@ -632,6 +632,11 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 			}
 			return fmt.Errorf("a node named %q already exists; pick another name (subspace up --name)", req.Name)
 		}
+		// Nor a name another owner's node had until not long ago: that
+		// host may still answer to it. (The same answer again.)
+		if _, held := db.NameHeld(tx, "", owner, req.Name); held {
+			return refused
+		}
 		// A node may not be named like a tranche: it would answer for the
 		// tranche's short and partial names in its peers' search domains.
 		// (The same answer as above: the approver learns no tranche names.)

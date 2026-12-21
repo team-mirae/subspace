@@ -171,9 +171,15 @@ type TombstoneRow struct {
 	TrancheID string `json:"tranche_id,omitempty"`
 	// HeldIP4 lists the mesh addresses the node left behind: no other node
 	// is given one of them while the row lasts. Empty in older rows.
-	HeldIP4   []netip.Addr `json:"held_ip4,omitempty"`
-	DeletedAt time.Time    `json:"deleted_at"`
-	Until     time.Time    `json:"until"`
+	HeldIP4 []netip.Addr `json:"held_ip4,omitempty"`
+	// HeldNames are the names the node left behind (its own, and any it
+	// gave up in a rename not long ago), and OwnerUserID whose it was: no
+	// other owner's node takes one of them before its time. Empty in
+	// older rows: nothing is held.
+	HeldNames   []model.HeldName `json:"held_names,omitempty"`
+	OwnerUserID string           `json:"owner_user_id,omitempty"`
+	DeletedAt   time.Time        `json:"deleted_at"`
+	Until       time.Time        `json:"until"`
 }
 
 // RenewalRow is a node's last certificate renewal: the chain that was
@@ -896,6 +902,9 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 		if err := checkNewNodeName(r, t, new.Name); err != nil {
 			return err
 		}
+		if err := checkNameNotHeld(r, new.ID, new.OwnerUserID, new.Name); err != nil {
+			return err
+		}
 	}
 	if old == nil || old.Name != new.Name || old.TrancheID != new.TrancheID {
 		if err := checkNodeDNSName(r, t, new.Name); err != nil {
@@ -1020,6 +1029,48 @@ func checkNodeDNSName(r store.Reader, t model.Tranche, name string) error {
 	return nil
 }
 
+// NameHeld reports whether name was, until not long ago, the name of a node
+// of another owner than ownerID (renamed since, or deleted), and until
+// when no node of ownerID's may take it. The host that had the name may
+// still answer to it: its sshd accepts certificates for <login>@<old FQDN>
+// until its daemon has heard of the change, and the next holder of the
+// name is who such certificates are issued to (round 11). The same owner
+// takes a name back at once. id is the node asking (its own held names
+// don't count); empty for one not yet made.
+func NameHeld(r store.Reader, id, ownerID, name string) (until time.Time, held bool) {
+	now := r.Now()
+	hold := func(owner string, h model.HeldName) {
+		if owner != ownerID && h.Name == name && now.Before(h.Until) && until.Before(h.Until) {
+			until, held = h.Until, true
+		}
+	}
+	for _, o := range store.List(r, Nodes) {
+		if o.ID == id {
+			continue
+		}
+		for _, h := range o.HeldNames {
+			hold(o.OwnerUserID, h)
+		}
+	}
+	for _, tb := range store.List(r, Tombstones) {
+		if tb.NodeID == id {
+			continue
+		}
+		for _, h := range tb.HeldNames {
+			hold(tb.OwnerUserID, h)
+		}
+	}
+	return until, held
+}
+
+func checkNameNotHeld(r store.Reader, id, ownerID, name string) error {
+	if until, held := NameHeld(r, id, ownerID, name); held {
+		return &nodeNameError{ErrNodeNameTaken, fmt.Sprintf("the name %q was another owner's node's until a rename or its deletion, and is kept from other owners until %s; pick another name or wait",
+			name, until.UTC().Format(time.RFC3339))}
+	}
+	return nil
+}
+
 // CheckNodeName reports whether node n may take name as its new name:
 // everything the store refuses of a new name at commit (checkNode, and the
 // unique index on names), with the reason. The error wraps
@@ -1039,7 +1090,7 @@ func CheckNodeName(r store.Reader, n *model.Node, name string) error {
 	if len(store.Filter(r, Nodes, func(o *model.Node) bool { return o.Name == name && o.ID != n.ID })) > 0 {
 		return &nodeNameError{ErrNodeNameTaken, fmt.Sprintf("a node named %q already exists", name)}
 	}
-	return nil
+	return checkNameNotHeld(r, n.ID, n.OwnerUserID, name)
 }
 
 // routableTranche reports whether routes may target nodes in t (spec §3e).

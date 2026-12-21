@@ -478,6 +478,12 @@ func Snapshot(r store.Reader, now time.Time) *policy.Snapshot {
 // go on using a map that still gives the address to the old node.
 const AddrHold = api.NetMapLeaseValid
 
+// NameHold is how long a node's name is kept from other owners' nodes
+// after a rename or the node's deletion (db.NameHeld): a map lease, the
+// longest a host that hears nothing of the change goes on serving peers
+// under the old name.
+const NameHold = api.NetMapLeaseValid
+
 // HoldIP4 records, in the node's own row, that n is giving up its mesh
 // address (it is about to be moved), so AllocIP4 gives the address to no
 // other node for AddrHold. The caller writes the row.

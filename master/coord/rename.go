@@ -51,7 +51,9 @@ func (e *renameError) Unwrap() error { return e.kind }
 // RenameNode gives node id the name name, in tx, and returns the node as
 // it was. A node that has the name already is left alone. Otherwise its
 // certificates are revoked at once: they name the old FQDN, which the next
-// node may take right away (finding #49). The node renews into the new name
+// node of the same owner may take right away (finding #49); from other
+// owners' nodes the old name is kept for NameHold, as the host may answer
+// to it that long (db.NameHeld). The node renews into the new name
 // on its next call (every call but a renewal is answered 409 until then).
 // The name is checked as the store checks it at commit (db.CheckNodeName),
 // so a refusal comes with its reason.
@@ -68,6 +70,7 @@ func RenameNode(tx *store.Tx, id, name string) (model.Node, error) {
 		return old, err
 	}
 	n.RetireCerts(tx.Now(), tx.Now().Add(ca.LeafLifetime))
+	n.HoldName(name, tx.Now(), tx.Now().Add(NameHold))
 	n.Name = name
 	return old, store.Put(tx, db.Nodes, n)
 }

@@ -604,8 +604,11 @@ func RetireNode(tx *store.Tx, n model.Node) error {
 			left = append(left, h.IP)
 		}
 	}
+	// So do its name and the names it gave up not long ago, from other
+	// owners' nodes (db.NameHeld).
+	n.HoldName("", now, now.Add(NameHold))
 	return store.Put(tx, db.Tombstones, db.TombstoneRow{NodeID: n.ID, NodeName: n.Name, WGPublicKey: n.WGPublicKey, TrancheID: n.TrancheID,
-		HeldIP4: left, DeletedAt: now, Until: now.Add(api.NetMapLeaseValid)})
+		HeldIP4: left, HeldNames: n.HeldNames, OwnerUserID: n.OwnerUserID, DeletedAt: now, Until: now.Add(api.NetMapLeaseValid)})
 }
 
 // RetireNodeCerts records the unexpired certificates of a node about to be

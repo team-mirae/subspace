@@ -274,3 +274,88 @@ func TestRenameOwnNode(t *testing.T) {
 		t.Fatalf("begin rename of a midway host: %v", err)
 	}
 }
+
+// Round 11: a name a rename freed could be taken at once by any other
+// node, over the node API and with no touch, and whoever held it then was
+// issued certificates for <login>@<the old FQDN>, which the renamed host's
+// sshd goes on accepting until its daemon has heard of the rename. A freed
+// name is kept from other owners' nodes for a map lease, after a rename
+// and after a deletion; the same owner takes it back at once.
+func TestFreedNameIsKeptFromOtherOwners(t *testing.T) {
+	w := setup(t)
+	web, spare := w.enroll("build-1", "cloud"), w.enroll("spare", "cloud") // alice's
+	bob := model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleUser},
+		EnrollTranches: []string{w.cloud.ID}, CreatedAt: time.Now()}
+	w.c.Store.Update(host, "user.add", func(tx *store.Tx) error { return store.Insert(tx, db.Users, bob) })
+	bobKey := w.registerKey("bob")
+	asBob := func(code string) error {
+		sess, u := w.sessionAs("bob", bobKey)
+		_, err := w.approve(sess, u, code)
+		return err
+	}
+	bobbox := w.enrollWith("bobbox", "cloud", asBob)
+
+	if _, err := w.renameAsAdmin(web.result.NodeID, "build-old"); err != nil {
+		t.Fatal(err)
+	}
+	// Bob's node can't take the name, from the node or by an admin's hand,
+	// and gets the answer any taken name gets.
+	_, code := w.rename(bobbox, api.RenameRequest{Name: "build-1"})
+	if code != http.StatusForbidden {
+		t.Fatalf("another owner's node takes a name freed a moment ago: %d, want 403", code)
+	}
+	if _, err := w.renameAsAdmin(bobbox.result.NodeID, "build-1"); !errors.Is(err, coord.ErrNameTaken) {
+		t.Fatalf("an admin gives another owner's node the freed name: %v", err)
+	}
+	// Nor can a node bob enrolls now.
+	if err := w.approveNew("build-1", "cloud", asBob); err == nil || !strings.Contains(err.Error(), "is taken") {
+		t.Fatalf("another owner enrolls a node under the freed name: %v", err)
+	}
+	// Alice's other node can, and the renamed node itself can take it back.
+	if _, code := w.rename(spare, api.RenameRequest{Name: "build-1"}); code != http.StatusOK {
+		t.Fatalf("the same owner's node takes the freed name: %d", code)
+	}
+	if _, err := w.renameAsAdmin(spare.result.NodeID, "spare"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.renameAsAdmin(web.result.NodeID, "build-1"); err != nil {
+		t.Fatalf("the node takes its own old name back: %v", err)
+	}
+
+	// A deleted node's name is kept the same way.
+	err := w.c.Store.Update(host, "node.delete", func(tx *store.Tx) error {
+		n, _ := store.Get(tx, db.Nodes, web.result.NodeID)
+		if err := coord.RetireNode(tx, n); err != nil {
+			return err
+		}
+		return store.Delete(tx, db.Nodes, n.ID)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"build-1", "build-old"} { // its last name, and the one it gave up before
+		if _, err := w.renameAsAdmin(bobbox.result.NodeID, name); !errors.Is(err, coord.ErrNameTaken) {
+			t.Fatalf("another owner's node takes the deleted node's name %q: %v", name, err)
+		}
+	}
+	held := func(name string) bool {
+		var is bool
+		w.c.Store.View(func(v *store.View) error {
+			_, is = db.NameHeld(v, bobbox.result.NodeID, bob.ID, name)
+			return nil
+		})
+		return is
+	}
+	if !held("build-1") {
+		t.Fatal("the deleted node's name is not held")
+	}
+	// A map lease later the names are free.
+	later := time.Now().Add(coord.NameHold + time.Minute)
+	w.setClock(func() time.Time { return later })
+	if held("build-1") || held("build-old") {
+		t.Fatal("a name is still held after the hold ran out")
+	}
+	if _, err := w.renameAsAdmin(bobbox.result.NodeID, "build-1"); err != nil {
+		t.Fatalf("the name after the hold: %v", err)
+	}
+}

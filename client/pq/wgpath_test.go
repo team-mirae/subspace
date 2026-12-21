@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package pq
+
+import (
+	"bytes"
+	"crypto/rand"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/team-mirae/subspace/core/keyx"
+	"github.com/team-mirae/subspace/core/relayproto"
+	"github.com/team-mirae/subspace/core/wireguard"
+)
+
+// A wgNet is two managers with three ways between them: the exchange's own
+// port, the path WireGuard has (from its own port), and a relay. It counts
+// what each way carries.
+type wgNet struct {
+	*sim
+	nodes [2]*simNode // lo, hi
+	relay [2]netip.AddrPort
+	wg    [2]netip.AddrPort
+	sent  [2][]wire
+
+	ports func(from int) bool // whether the exchange's own port gets through (nil: no)
+	path  [2]bool             // whether each node's WireGuard has a direct path
+	lossy bool                // what is sent on that path is lost
+	bytes map[string]int      // UDP payload, by way
+	inits map[string]int
+}
+
+// ways of a wgNet.
+const (
+	byPort  = "port"
+	byWG    = "wireguard"
+	byRelay = "relay"
+)
+
+func newWGNet(t *testing.T) *wgNet {
+	n := &wgNet{sim: newSim(t), path: [2]bool{true, true}, bytes: map[string]int{}, inits: map[string]int{}}
+	n.nodes = [2]*simNode{n.lo, n.hi}
+	for i := range n.nodes {
+		a := netip.MustParseAddr([]string{"fd73:7562:7370::1", "fd73:7562:7370::2"}[i])
+		n.relay[i], n.wg[i] = netip.AddrPortFrom(a, 2), netip.AddrPortFrom(a, 3)
+	}
+	for i, node := range n.nodes {
+		node.m.SetIsRelay(func(a netip.AddrPort) bool { return a == n.relay[0] || a == n.relay[1] })
+		node.m.SetWGPath(func(a netip.AddrPort) bool { return a.Port() == 3 },
+			func(k wireguard.PublicKey) bool { return n.path[i] })
+		node.m.SetVia(func(to netip.AddrPort, frame []byte) bool {
+			n.sent[i] = append(n.sent[i], wire{to, bytes.Clone(frame)})
+			return true
+		})
+	}
+	n.list(true, true)
+	return n
+}
+
+// list sets the peers: lo and hi say whether that node's client takes the
+// exchange at its WireGuard port (one that does not has no such path).
+func (n *wgNet) list(lo, hi bool) {
+	has := [2]bool{lo, hi}
+	for i, node := range n.nodes {
+		peer := n.nodes[1-i]
+		p := Peer{WG: peer.st.WG, SPK: peer.st.Public(), Endpoints: []netip.AddrPort{peer.addr, n.relay[1-i]}, RespTag: allTagged, LargeFragments: true}
+		if has[i] {
+			p.WGPath, p.WGPort = n.wg[1-i], has[1-i]
+		}
+		node.m.SetPeers([]Peer{p})
+	}
+}
+
+// idle waits until the manager's worker has done what it was handed.
+func idle(m *Manager) {
+	var k wireguard.PublicKey
+	rand.Read(k[:])
+	done := make(chan struct{})
+	m.work.add(k, func() { close(done) })
+	<-done
+}
+
+func (n *wgNet) pump() {
+	for range 100 {
+		sent := n.sent
+		n.sent = [2][]wire{}
+		if len(sent[0])+len(sent[1]) == 0 {
+			return
+		}
+		for from, ws := range sent {
+			to, peer := n.nodes[1-from], n.nodes[from]
+			for _, w := range ws {
+				way := byPort
+				switch w.to {
+				case n.wg[1-from]:
+					way = byWG
+				case n.relay[1-from]:
+					way = byRelay
+				case to.addr:
+				default:
+					n.t.Fatalf("a frame to %v", w.to)
+				}
+				n.bytes[way] += len(w.frame)
+				if way == byRelay {
+					n.bytes["relay egress"] += relayproto.DeliverLen(len(w.frame), true) + 28
+				}
+				if frameType(w.frame) == TypeInitAuth {
+					n.inits[way]++
+				}
+				switch {
+				case way == byWG && !n.path[from]:
+					n.t.Fatal("a frame on WireGuard's path while there is none")
+				case way == byWG && n.path[1-from] && !n.lossy:
+					// (The receiver takes it only from where its own
+					// WireGuard has the peer.)
+					to.m.InjectWG(peer.st.WG, w.frame)
+					idle(to.m)
+				case way == byRelay:
+					to.m.Inject(w.frame, n.relay[from])
+				case way == byPort && n.ports != nil && n.ports(from):
+					to.arrive(w.frame, peer.addr)
+				}
+			}
+		}
+	}
+	n.t.Fatal("messages still in flight after 100 rounds")
+}
+
+// rotations runs for d and returns how many PSKs lo installed. No PSK may
+// get older than within, and the pair must never fail closed.
+func (n *wgNet) rotations(d, within time.Duration) int {
+	n.t.Helper()
+	_, before := n.lo.sink.last(n.hi.st.WG)
+	for el := time.Duration(0); el < d; el += time.Second {
+		n.tick()
+		n.pump()
+		for i, x := range n.nodes {
+			k := n.nodes[1-i].st.WG
+			if x.m.FailedClosed(k) {
+				n.t.Fatalf("failed closed after %v", el)
+			}
+			if at := x.m.Established(k); el > 0 && x.now().Sub(at) > within {
+				n.t.Fatalf("after %v a PSK is %v old, want no more than %v", el, x.now().Sub(at), within)
+			}
+		}
+		n.advance(time.Second)
+	}
+	if !n.agreed() {
+		n.t.Fatal("the two ends hold different PSKs")
+	}
+	_, after := n.lo.sink.last(n.hi.st.WG)
+	return after - before
+}
+
+func (n *wgNet) reset() { clear(n.bytes); clear(n.inits) }
+
+func (n *wgNet) wantPath(want string) {
+	n.t.Helper()
+	for i, x := range n.nodes {
+		if got := x.m.Path(n.nodes[1-i].st.WG); got != want {
+			n.t.Fatalf("node %d says its exchange went by %q, want %q", i, got, want)
+		}
+	}
+}
+
+// A pair that WireGuard connected directly where the exchange's own port
+// gets through in neither direction (a hole punched for WireGuard's port, a
+// firewall that opens that one alone) had every exchange carried by a relay,
+// for as long as it was up. Now the exchange follows WireGuard: nothing of
+// it goes through the relay, one Init is sent per rotation, and no rotation
+// is later than before.
+func TestExchangeFollowsWireGuardsPath(t *testing.T) {
+	const run = 10 * time.Minute
+	due := int(run / Rotate)
+	n := newWGNet(t)
+	n.list(false, false) // two clients from before
+	n.rotations(2*time.Minute, Rotate)
+	n.reset()
+	before := n.rotations(run, Rotate)
+	n.wantPath(PathRelay)
+	was := n.bytes["relay egress"]
+	if was < due*7000 {
+		t.Fatalf("two older clients: %d bytes of relay egress in %v", was, run)
+	}
+
+	n = newWGNet(t)
+	n.rotations(2*time.Minute, Rotate)
+	n.reset()
+	got := n.rotations(run, Rotate)
+	n.wantPath(PathWireGuard)
+	if n.bytes[byRelay] != 0 || n.bytes[byPort] != 0 {
+		t.Fatalf("bytes by way: %v; want all of it on WireGuard's path", n.bytes)
+	}
+	if n.inits[byWG] > due+1 || got < before {
+		t.Fatalf("%d Inits and %d PSKs in %v (%d before)", n.inits[byWG], got, run, before)
+	}
+	t.Logf("relay egress per rotation: %d bytes before, 0 now; %d bytes on WireGuard's path", was/before, n.bytes[byWG]/got)
+}
+
+// A pair with an older client in it, on either side, goes on as it did: the
+// exchange is never sent to the WireGuard port of a client that doesn't
+// list it, and nothing is late.
+func TestWireGuardsPathWithAnOlderClient(t *testing.T) {
+	for _, has := range [][2]bool{{true, false}, {false, true}} {
+		n := newWGNet(t)
+		n.list(has[0], has[1])
+		n.rotations(5*time.Minute, Rotate)
+		n.wantPath(PathRelay)
+		if n.bytes[byWG] != 0 {
+			t.Fatalf("lists %v: %d bytes sent to the WireGuard port of a client that doesn't take them", has, n.bytes[byWG])
+		}
+	}
+}
+
+// The two sides may hear of each other's clients at different times (one
+// map is newer): the side that isn't told learns it from what the other
+// sends, and answers there.
+func TestWireGuardsPathLearnedFromThePeer(t *testing.T) {
+	n := newWGNet(t)
+	hi := Peer{WG: n.lo.st.WG, SPK: n.lo.st.Public(), Endpoints: []netip.AddrPort{n.lo.addr, n.relay[0]}, RespTag: allTagged, WGPath: n.wg[0]}
+	n.hi.m.SetPeers([]Peer{hi})
+	n.rotations(2*time.Minute, Rotate)
+	n.reset()
+	n.rotations(5*time.Minute, Rotate)
+	n.wantPath(PathWireGuard)
+	if n.bytes[byRelay] != 0 {
+		t.Fatalf("%d bytes still go through the relay", n.bytes[byRelay])
+	}
+}
+
+// Where the exchange's own port works, it is used as before, and by itself.
+func TestOwnPortStaysWhereItWorks(t *testing.T) {
+	n := newWGNet(t)
+	n.list(false, false)
+	n.ports = func(int) bool { return true }
+	n.rotations(2*time.Minute, Rotate)
+	n.wantPath(PathDirect)
+	n.list(true, true) // both are updated while the pair is up
+	n.reset()
+	n.rotations(5*time.Minute, Rotate)
+	n.wantPath(PathDirect)
+	if n.bytes[byWG] != 0 || n.bytes[byRelay] != 0 {
+		t.Fatalf("bytes by way: %v", n.bytes)
+	}
+}
+
+// WireGuard's path ends. When it knows (the peer is on a relay again) the
+// next rotation goes every other way at once and is no later than any. When
+// it doesn't know yet, or when the peer doesn't, the first Init is lost, and
+// the retry goes every way: one RetryEvery, as for any address that stopped
+// answering.
+func TestWireGuardsPathEnds(t *testing.T) {
+	n := newWGNet(t)
+	n.rotations(2*time.Minute, Rotate)
+	n.wantPath(PathWireGuard)
+	n.path = [2]bool{false, false}
+	n.rotations(5*time.Minute, Rotate)
+	n.wantPath(PathRelay)
+
+	n.path = [2]bool{true, true}
+	n.rotations(2*time.Minute, Rotate)
+	n.wantPath(PathWireGuard)
+	n.lossy = true // broken, and neither side has noticed
+	n.rotations(5*time.Minute, Rotate+RetryEvery)
+	n.wantPath(PathRelay)
+	n.lossy = false
+	n.rotations(2*time.Minute, Rotate)
+	n.wantPath(PathWireGuard)
+
+	for i := range n.path {
+		n.path = [2]bool{true, true}
+		n.path[i] = false // only the other side still has it
+		n.rotations(5*time.Minute, Rotate+RetryEvery)
+		n.path = [2]bool{true, true}
+		n.rotations(2*time.Minute, Rotate+RetryEvery)
+		n.wantPath(PathWireGuard)
+	}
+}
+
+// After a change of network the peer may not take what comes on WireGuard's
+// path until its own WireGuard has this node's new address: the next
+// rotation goes every way, and is on time.
+func TestWireGuardsPathAfterANetworkChange(t *testing.T) {
+	n := newWGNet(t)
+	n.rotations(2*time.Minute, Rotate)
+	n.wantPath(PathWireGuard)
+	n.lossy = true
+	n.lo.m.KickAll()
+	n.hi.m.KickAll()
+	n.rotations(2*Rotate, Rotate)
+	n.wantPath(PathRelay)
+	n.lossy = false
+	n.rotations(2*time.Minute, Rotate)
+	n.wantPath(PathWireGuard)
+	// And one that changed nothing costs one attempt on every way.
+	n.lo.m.KickAll()
+	n.hi.m.KickAll()
+	n.rotations(2*Rotate, Rotate)
+	n.reset()
+	n.rotations(2*time.Minute, Rotate)
+	n.wantPath(PathWireGuard)
+	if n.bytes[byRelay] != 0 {
+		t.Fatalf("%d bytes still go through the relay", n.bytes[byRelay])
+	}
+}
+
+// Confirmations nobody made, under the id of an exchange in progress, take
+// no place in the worker's lane, which holds two: the peer's own is not
+// dropped for them.
+func TestForgedConfirmationsTakeNoPlace(t *testing.T) {
+	n := newWGNet(t)
+	n.list(true, true)
+	forged := 0
+	for range 2000 {
+		n.tick()
+		sent := n.sent
+		n.sent = [2][]wire{}
+		for from, ws := range sent {
+			to, k := n.nodes[1-from], n.nodes[from].st.WG
+			for _, w := range ws {
+				if w.to != n.wg[1-from] {
+					continue
+				}
+				if typ := frameType(w.frame); typ == keyx.TypeConf || typ == keyx.TypeAck {
+					// The worker is busy with something else, and the
+					// forged ones come first.
+					hold, held := make(chan struct{}), make(chan struct{})
+					to.m.work.add(wireguard.PublicKey{9}, func() { close(held); <-hold })
+					<-held
+					for i := range 8 {
+						f := bytes.Clone(w.frame)
+						f[len(f)-1] ^= byte(i + 1)
+						f[4] ^= byte(i + 1) // a message of its own to put together
+						to.m.InjectWG(k, f)
+						forged++
+					}
+					to.m.work.mu.Lock()
+					waiting := len(to.m.work.lanes[k])
+					to.m.work.mu.Unlock()
+					if waiting != 0 {
+						t.Fatalf("%d forged confirmations wait in the peer's lane", waiting)
+					}
+					to.m.InjectWG(k, w.frame)
+					close(hold)
+				} else {
+					to.m.InjectWG(k, w.frame)
+				}
+				idle(to.m)
+			}
+		}
+		if at := n.lo.m.Established(n.hi.st.WG); !at.IsZero() && forged >= 16 {
+			break
+		}
+		n.advance(100 * time.Millisecond)
+	}
+	if forged < 16 || !n.agreed() {
+		t.Fatalf("%d forged confirmations, PSKs agreed: %v", forged, n.agreed())
+	}
+	for i, x := range n.nodes {
+		if d := x.m.work.dropped.Load(); d != 0 {
+			t.Fatalf("node %d dropped %d messages", i, d)
+		}
+	}
+}
+
+// What arrives as if on WireGuard's path to one peer and is another's own
+// message says nothing of where that other one is. (An address changed
+// hands, or somebody wrote it as the source of a message seen elsewhere.)
+func TestAnotherPeersPathIsNotLearned(t *testing.T) {
+	n := newWGNet(t)
+	_, third, _ := manager(t, n.lo.now)
+	other := netip.MustParseAddrPort("[fd73:7562:7370::3]:3")
+	n.hi.m.SetPeers([]Peer{
+		{WG: n.lo.st.WG, SPK: n.lo.st.Public(), Endpoints: []netip.AddrPort{n.relay[0]}, WGPath: n.wg[0]},
+		{WG: third.WG, SPK: third.Public(), WGPath: other}})
+	for _, f := range frames(sealedInit(t, n.lo.m, n.hi.st)) {
+		n.hi.m.InjectWG(third.WG, f)
+	}
+	idle(n.hi.m)
+	n.hi.m.mu.Lock()
+	defer n.hi.m.mu.Unlock()
+	st := n.hi.m.peers[n.lo.st.WG]
+	if st.lastInit.IsZero() {
+		t.Fatal("the Init was not taken at all: the test shows nothing")
+	}
+	if st.heard.IsValid() || st.lastDirect.IsValid() || st.listed(other) {
+		t.Fatalf("another peer's path was learned: heard %v, last %v", st.heard, st.lastDirect)
+	}
+}
+
+// A frame said to be on the path to nobody, or to a peer without one, is
+// dropped before anything is kept of it.
+func TestInjectWGWithoutAPath(t *testing.T) {
+	n := newWGNet(t)
+	n.list(true, false) // hi's datapath has no such path
+	f := frames(sealedInit(t, n.lo.m, n.hi.st))[0]
+	n.hi.m.InjectWG(n.lo.st.WG, f)
+	n.hi.m.InjectWG(wireguard.PublicKey{1}, f)
+	if total, _ := n.hi.m.frags.size(netip.Addr{}); total != 0 {
+		t.Fatalf("%d messages in assembly", total)
+	}
+}
+
+// Each path is a source of its own, however many peers there are: all the
+// virtual addresses are in one /64, and an Init from an address nobody is
+// known at costs a scan over every peer, of which a source has four a second.
+func TestWireGuardsPathsAreSourcesOfTheirOwn(t *testing.T) {
+	hi, his, _ := manager(t)
+	is := func(a netip.AddrPort) bool { return a.Port() == 3 }
+	hi.SetWGPath(is, func(wireguard.PublicKey) bool { return true })
+	const peers = 24
+	var ms []*Manager
+	var ps []Peer
+	for i := range peers {
+		m, st, _ := manager(t)
+		a := netip.MustParseAddr("fd73:7562:7370::").As16()
+		a[15] = byte(i + 1)
+		ms = append(ms, m)
+		ps = append(ps, Peer{WG: st.WG, SPK: st.Public(), WGPath: netip.AddrPortFrom(netip.AddrFrom16(a), 3)})
+	}
+	hi.SetPeers(ps)
+	for i, m := range ms {
+		for _, f := range frames(sealedInit(t, m, his)) {
+			hi.InjectWG(ps[i].WG, f)
+		}
+	}
+	hi.mu.Lock()
+	defer hi.mu.Unlock()
+	for i, p := range ps {
+		if hi.peers[p.WG].lastInit.IsZero() {
+			t.Fatalf("the Init of peer %d of %d was refused", i+1, peers)
+		}
+	}
+	if len(hi.trials.sources) != 0 {
+		t.Fatal("an Init on a peer's own path was looked for among all peers")
+	}
+}

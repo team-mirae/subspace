@@ -214,7 +214,11 @@ func (m *Manager) dispatch(msg []byte, from netip.AddrPort, large bool) {
 	}
 	switch msg[0] {
 	case TypeInitAuth:
-		o, ok := m.openInit(msg, from, false)
+		// (WireGuard's path to a peer counts whole as a source.)
+		m.mu.Lock()
+		whole := m.isWGPath != nil && m.isWGPath(from)
+		m.mu.Unlock()
+		o, ok := m.openInit(msg, from, whole)
 		if !ok {
 			return
 		}

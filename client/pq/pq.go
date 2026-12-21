@@ -141,6 +141,22 @@ type Peer struct {
 	// without it ignores an Init2; whichever form arrives from a peer is
 	// answered in kind, whatever this says.
 	RespTag bool
+	// WGPath stands for the direct path WireGuard has with the peer, as a
+	// way for the exchange: frames for it go out of the socket WireGuard
+	// uses, to where the peer's WireGuard is (SetVia), and what the peer
+	// sends the same way comes from it (InjectWG). It is a way whenever
+	// WireGuard has a direct path (SetWGPath), and only then. The
+	// exchange's own port is another one, which a firewall may keep shut
+	// and for which a NAT has another mapping, or none: a pair that
+	// WireGuard connected directly, by punching or because its port alone
+	// is open, had its exchanges carried by a relay for good, 8 kB every
+	// Rotate. Zero: the datapath's socket is not the daemon's (kernel
+	// WireGuard).
+	WGPath netip.AddrPort
+	// WGPort: the peer's client lists the capability "pq-wg-port" in the
+	// signed map, so an exchange with it may be started on WGPath. What
+	// comes from there is answered there whatever this says.
+	WGPort bool
 }
 
 // Installer receives each new PSK (and random ones on expiry). rekey asks
@@ -190,6 +206,8 @@ type Manager struct {
 	mu           sync.Mutex
 	via          func(to netip.AddrPort, frame []byte) bool
 	isRelay      func(netip.AddrPort) bool
+	isWGPath     func(netip.AddrPort) bool
+	wgDirect     func(wireguard.PublicKey) bool
 	onFatal      func(error)
 	onFailClosed func(wireguard.PublicKey)
 	fatalErr     error // the socket keeps failing (nil again once a read works)
@@ -229,11 +247,14 @@ type peerState struct {
 	failedAt time.Time // the PSK expired without renewal (failed closed); zero once renewed
 
 	// Where the peer is. lastDirect is the address it last answered from
-	// on a direct path (zero if the last exchange needed a relay), viaRelay
-	// its relay address as learned from what a relay delivered, heard the
-	// direct source of an authenticated message since the last completed
-	// exchange.
+	// on a direct path, which may be WGPath (zero if the last exchange
+	// needed a relay), viaRelay its relay address as learned from what a
+	// relay delivered, heard the direct source of an authenticated message
+	// since the last completed exchange.
 	lastDirect, viaRelay, heard netip.AddrPort
+	// wgMoved: this node changed networks or slept since the last completed
+	// exchange (KickAll), so WGPath may not lead to the peer as things are.
+	wgMoved bool
 
 	// v2 initiator. pending: Init sent, no response yet; pendingMsg is the
 	// Init as sent, pendingTo where it was sent again on the peer's
@@ -455,6 +476,46 @@ func (m *Manager) SetIsRelay(isRelay func(netip.AddrPort) bool) {
 	m.mu.Unlock()
 }
 
+// SetWGPath tells the manager of the paths WireGuard has (Peer.WGPath): is
+// says whether an address stands for one, direct whether WireGuard has a
+// direct path to a peer now. Without it there are none. Both are called with
+// the manager's lock held: they must not call back.
+func (m *Manager) SetWGPath(is func(netip.AddrPort) bool, direct func(wireguard.PublicKey) bool) {
+	m.mu.Lock()
+	m.isWGPath, m.wgDirect = is, direct
+	m.mu.Unlock()
+}
+
+// onWGPath reports whether st's peer can be reached on the path WireGuard
+// has with it now. m.mu is held.
+func (m *Manager) onWGPath(st *peerState) bool {
+	return st.WGPath.IsValid() && m.wgDirect != nil && m.wgDirect(st.WG)
+}
+
+// Ways an exchange was completed (Path).
+const (
+	PathWireGuard = "wireguard" // the direct path WireGuard has (Peer.WGPath)
+	PathDirect    = "direct"    // the exchange's own port
+	PathRelay     = "relay"
+)
+
+// Path says which way the last exchange with a peer went, for status: "" if
+// there is no PSK.
+func (m *Manager) Path(peer wireguard.PublicKey) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.peers[peer]
+	switch {
+	case !ok || st.pskAt.IsZero():
+		return ""
+	case !st.lastDirect.IsValid():
+		return PathRelay
+	case st.lastDirect == st.WGPath:
+		return PathWireGuard
+	}
+	return PathDirect
+}
+
 // SetOnFailClosed sets what is called after the manager replaced a peer's
 // PSK with a random one, because its static key changed or its PSK reached
 // MaxPSKAge. A new PSK only applies to the next WireGuard handshake: the
@@ -530,12 +591,15 @@ func (m *Manager) Renew(peer wireguard.PublicKey) {
 	}
 }
 
-// KickAll is Kick for every peer.
+// KickAll is Kick for every peer, after a change of network or a sleep. The
+// path WireGuard had with a peer is then not enough by itself for the next
+// attempt (wgMoved): the peer takes frames there only from where its own
+// WireGuard has this node, and that may be the address of a network it left.
 func (m *Manager) KickAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, st := range m.peers {
-		st.tries, st.kicked = 0, true
+		st.tries, st.kicked, st.wgMoved = 0, true, true
 	}
 	m.schedule()
 }
@@ -681,11 +745,11 @@ func (m *Manager) relayed(st *peerState, a netip.AddrPort) bool {
 }
 
 // listed reports whether a is an address the peer is known at: one of the
-// map's, where it last answered directly, its relay address, or where a
-// message of its own (not a copy of one) came from since the last
-// completed exchange. m.mu is held.
+// map's, the path WireGuard has with it, where it last answered directly, its
+// relay address, or where a message of its own (not a copy of one) came from
+// since the last completed exchange. m.mu is held.
 func (st *peerState) listed(a netip.AddrPort) bool {
-	return a.IsValid() && (a == st.lastDirect || a == st.viaRelay || a == st.heard || slices.Contains(st.Endpoints, a))
+	return a.IsValid() && (a == st.lastDirect || a == st.viaRelay || a == st.heard || a == st.WGPath || slices.Contains(st.Endpoints, a))
 }
 
 // admit reports whether from may join list, the addresses one message of an
@@ -721,7 +785,16 @@ func (m *Manager) targets(st *peerState) []netip.AddrPort {
 		}
 		return append(l, a)
 	}
-	direct = add(direct, st.lastDirect)
+	// The path WireGuard has is a way as long as it has one. Where the peer
+	// last answered comes first; then WireGuard's path, which carries the
+	// pair's packets as it is, before addresses that only might work.
+	wg := m.onWGPath(st)
+	if st.lastDirect != st.WGPath || wg {
+		direct = add(direct, st.lastDirect)
+	}
+	if wg && st.WGPort {
+		direct = add(direct, st.WGPath)
+	}
 	for _, e := range st.Endpoints {
 		if m.relayed(st, e) {
 			relay = add(relay, e)
@@ -736,7 +809,7 @@ func (m *Manager) targets(st *peerState) []netip.AddrPort {
 	// taught it can be a copy of the peer's own, sent first from anywhere
 	// by whoever saw it, and the rotation's one Init then went wherever
 	// they chose, with five seconds lost before the retry (round 11).
-	if st.sinceOK == 0 && !st.pskAt.IsZero() && st.lastDirect.IsValid() && m.vouched(st, st.lastDirect) {
+	if st.sinceOK == 0 && !st.pskAt.IsZero() && st.lastDirect.IsValid() && m.vouched(st, st.lastDirect) && !(st.wgMoved && st.lastDirect == st.WGPath) {
 		return direct[:1]
 	}
 	// Otherwise every path at once: a first exchange, a retry, or a
@@ -757,9 +830,13 @@ func (m *Manager) targets(st *peerState) []netip.AddrPort {
 // exchange says the peer is at a's address: the map lists an endpoint of
 // the peer's there (a NAT gives the exchange's socket a port of its own, so
 // the address is compared and not the port), or the peer's WireGuard
-// packets, which nobody can send for it, come from there (SetLive). m.mu is
+// packets, which nobody can send for it, come from there (SetLive). The path
+// WireGuard has is where they come from, for as long as it has one. m.mu is
 // held.
 func (m *Manager) vouched(st *peerState, a netip.AddrPort) bool {
+	if a == st.WGPath {
+		return m.onWGPath(st)
+	}
 	ip := a.Addr().Unmap()
 	if st.live.IsValid() && st.live == ip {
 		return true
@@ -791,7 +868,12 @@ func (m *Manager) SetLive(live map[wireguard.PublicKey]netip.Addr) {
 // (A recorded Init, sent again from an address of the sender's choosing,
 // used to become where the next rotation's only Init went.) m.mu is held.
 func (m *Manager) heardAt(st *peerState, from netip.AddrPort, relayed, copy bool) {
-	if copy && from != st.lastDirect && from != st.viaRelay && !slices.Contains(st.Endpoints, from) {
+	if copy && from != st.lastDirect && from != st.viaRelay && from != st.WGPath && !slices.Contains(st.Endpoints, from) {
+		return
+	}
+	// The path WireGuard has with another peer is no way to this one: the
+	// address a frame came from had just changed hands, or was made up.
+	if from != st.WGPath && m.isWGPath != nil && m.isWGPath(from) {
 		return
 	}
 	if !relayed {
@@ -820,7 +902,7 @@ func (m *Manager) heardAt(st *peerState, from netip.AddrPort, relayed, copy bool
 // completed records that an exchange with st just finished. m.mu is held.
 func (m *Manager) completed(st *peerState, now time.Time) {
 	st.pskAt, st.failedAt = now, time.Time{}
-	st.tries, st.sinceOK, st.kicked, st.renew = 0, 0, false, false
+	st.tries, st.sinceOK, st.kicked, st.renew, st.wgMoved = 0, 0, false, false, false
 	st.refused, st.crossTried = false, false
 	// The next rotation goes to where the peer answered directly during
 	// this exchange; if only the relay carried it, to every path again.
@@ -1140,6 +1222,68 @@ func (m *Manager) Inject(frame []byte, from netip.AddrPort) {
 	for _, msg := range msgs {
 		m.handle(msg, from, true, large)
 	}
+}
+
+// InjectWG handles a frame that arrived on the socket WireGuard uses, from
+// where WireGuard's direct path to peer leads (Peer.WGPath). As at the
+// exchange's own port, the address is no proof of the sender, and every
+// message is checked for itself. It is called on the reader of that socket,
+// which has the tunnel's packets to read: what takes time, or the caller's
+// locks, is left to the worker.
+func (m *Manager) InjectWG(peer wireguard.PublicKey, frame []byte) {
+	m.mu.Lock()
+	st := m.peers[peer]
+	var from netip.AddrPort
+	if st != nil {
+		from = st.WGPath
+	}
+	m.mu.Unlock()
+	if !from.IsValid() {
+		return
+	}
+	// (The address stands for this one peer: it is a source of its own,
+	// with room of its own, like a relay's address for a peer.)
+	msgs, large := m.frags.addAll(frame, from, true, m.now())
+	for _, msg := range msgs {
+		switch msg[0] {
+		case TypeInitAuth, keyx.TypeResp, keyx.TypeResp2:
+			m.dispatch(msg, from, large)
+		case keyx.TypeConf, keyx.TypeAck:
+			// (These end an exchange: the PSK is installed, under the
+			// datapath's and the daemon's locks.)
+			if k, ok := m.finishes(msg); ok {
+				m.work.add(k, func() { m.handle(msg, from, false, large) })
+			}
+		}
+	}
+}
+
+// finishes returns the peer whose exchange an InitConf or an Ack is part of.
+// One that nobody made must not take the place in the worker's lane that the
+// peer's own needs, like a response's (dispatch): the check is one
+// comparison, for a message under the id of an exchange in progress.
+func (m *Manager) finishes(msg []byte) (wireguard.PublicKey, bool) {
+	sid, ok := keyx.ConfSession(msg)
+	if !ok {
+		return wireguard.PublicKey{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.bySID(sid) {
+		if msg[0] == keyx.TypeAck {
+			if s.confirming != nil && s.confirming.SessionID == sid && s.confirming.CheckAck(msg) {
+				return s.WG, true
+			}
+			continue
+		}
+		if a, ok := s.awaiting[sid]; ok && a.c.CheckConf(msg) {
+			return s.WG, true
+		}
+		if a, ok := s.acked[sid]; ok && subtle.ConstantTimeCompare(a.conf, msg) == 1 {
+			return s.WG, true
+		}
+	}
+	return wireguard.PublicKey{}, false
 }
 
 // send cuts msg into fragments and sends them to to. large: the peer takes
@@ -1547,7 +1691,7 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 	if sendAck {
 		m.send(ack, from, false)
 	}
-	m.log.Debug("PQ PSK established (responder)", "peer", in.peer.String())
+	m.log.Debug("PQ PSK established (responder)", "peer", in.peer.String(), "path", m.Path(in.peer))
 }
 
 // handleResp takes a response to an Init of ours: a Resp, or the Resp2 an
@@ -1681,7 +1825,7 @@ func (m *Manager) handleAck(msg []byte, from netip.AddrPort, relayed bool) {
 	m.schedule()
 	m.mu.Unlock()
 	m.installIfCurrent(in)
-	m.log.Debug("PQ PSK established (initiator)", "peer", in.peer.String())
+	m.log.Debug("PQ PSK established (initiator)", "peer", in.peer.String(), "path", m.Path(in.peer))
 }
 
 type install struct {

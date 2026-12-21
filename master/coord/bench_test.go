@@ -169,6 +169,22 @@ func BenchmarkSync(b *testing.B) {
 					}
 				}
 				c.mesh()
+				if what == "change" {
+					// Every node holds its map, as when all of them wait.
+					seq, _, mark, _, _ := c.versions()
+					mv := c.mesh()
+					for _, nd := range w.nodes {
+						m, plan, err := c.buildNetMap(mv, nd.ID, ver, c.Now().UTC())
+						if err != nil {
+							b.Fatal(err)
+						}
+						peers := make(map[string]struct{}, len(m.Peers))
+						for _, p := range m.Peers {
+							peers[p.NodeID] = struct{}{}
+						}
+						c.sent.put(nd.ID, sentMap{version: ver, digest: mapDigest(m, plan), peers: peers, based: true, seq: seq, mark: mark, at: mv.at, until: mv.until})
+					}
+				}
 				if what == "send" {
 					// What a map costs on the wire: with every ML-KEM key,
 					// and as a client that holds them gets it (finding G2).
@@ -202,9 +218,20 @@ func BenchmarkSync(b *testing.B) {
 						c.dynMu.Lock() // a node's report, past the per-node change limit
 						c.dyn[id] = &st
 						c.dynGen++
+						c.touchLocked(id)
 						c.dynMu.Unlock()
+						// Every waiting sync is woken, and builds its map if
+						// the change can show in it (the sync handler's loop).
+						seq, _, mark, _, _ := c.versions()
+						now := c.Now().UTC()
 						for _, nd := range w.nodes {
+							last, _ := c.sent.get(nd.ID)
+							if c.mapStands(nd.ID, &last, seq, now) {
+								continue
+							}
 							wake(nd.ID, false)
+							mv := c.mesh()
+							c.sent.confirm(nd.ID, last.version, seq, mark, mv.at, mv.until)
 						}
 					}
 				}

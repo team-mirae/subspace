@@ -88,6 +88,18 @@ type Coordinator struct {
 	dynVersion uint64                // counts changes to what maps carry; part of the map version
 	dynGen     uint64                // counts every change to what dyn holds for maps (the view cache's key)
 	dynChanged chan struct{}
+	// What each change of live state can show in: dynMark counts the
+	// changes, dynTouched has for each node the count at the last change
+	// that shows in the maps that hold it (its own state, or what others
+	// see of it), and dynAll the count at the last change that may show in
+	// any map. A waiting sync asks them whether anything changed for its
+	// node since its map was last built (mapStands), and so builds a map
+	// only for a change that can be in it: every change still wakes every
+	// waiting sync (round 11: each of them then built its whole map, to
+	// find it the same).
+	dynMark    uint64
+	dynTouched map[string]uint64
+	dynAll     uint64
 	// dynNotifyPending: a debounced wake (ChangeDebounce) is scheduled.
 	dynNotifyPending bool
 	// expired is closed (and replaced) when an expiry instant passes
@@ -435,6 +447,7 @@ func (c *Coordinator) RunExpiries(stop <-chan struct{}) {
 				c.Log.Info("a pinhole, route review date or node key expired; sending new maps")
 				c.dynMu.Lock()
 				c.dynVersion++
+				c.touchAllLocked()
 				close(c.dynChanged)
 				c.dynChanged = make(chan struct{})
 				close(c.expired)
@@ -629,11 +642,89 @@ func (c *Coordinator) updateState(nodeID, ownerID string, st nodeState, quiet bo
 	c.dyn[nodeID] = &st
 	if changed {
 		c.dynGen++ // a quiet node's own map still shows its state
+		// It shows where the node does, and where the peers do that it
+		// sees at another address than before (netmap.go, observedIndex).
+		var was []api.ObservedEndpoint
+		if old != nil {
+			was = old.Observed
+		}
+		c.touchLocked(append(observedChanges(was, st.Observed), nodeID)...)
 	}
 	if changed && !quiet {
 		c.dynVersion++
 		c.notifyDynLocked()
 	}
+}
+
+// touchLocked records a change of live state that shows in the maps that
+// hold these nodes. Caller holds dynMu.
+func (c *Coordinator) touchLocked(ids ...string) {
+	if c.dynTouched == nil {
+		c.dynTouched = map[string]uint64{}
+	}
+	c.dynMark++
+	for _, id := range ids {
+		c.dynTouched[id] = c.dynMark
+	}
+}
+
+// touchAllLocked records a change that may show in every map. Caller holds
+// dynMu.
+func (c *Coordinator) touchAllLocked() {
+	c.dynMark++
+	c.dynAll = c.dynMark
+}
+
+// observedChanges lists the peers that a and b, two reports of one node,
+// say something different about: other addresses, or the same in another
+// order (the first few of each observer count).
+func observedChanges(a, b []api.ObservedEndpoint) []string {
+	if slices.Equal(a, b) {
+		return nil
+	}
+	by := func(list []api.ObservedEndpoint) map[string][]netip.AddrPort {
+		m := map[string][]netip.AddrPort{}
+		for _, o := range list {
+			m[o.Peer] = append(m[o.Peer], o.Addr)
+		}
+		return m
+	}
+	am, bm := by(a), by(b)
+	var out []string
+	for peer, addrs := range am {
+		if !slices.Equal(addrs, bm[peer]) {
+			out = append(out, peer)
+		}
+	}
+	for peer := range bm {
+		if _, ok := am[peer]; !ok {
+			out = append(out, peer)
+		}
+	}
+	return out
+}
+
+// mapStands reports whether the map a node was last sent (last) is still
+// what it would be sent now: it was built from the store at this sequence,
+// at a time whose view still holds, and nothing has changed since in the
+// live state of the node or of a peer the map holds. Who the peers are
+// follows from the store alone, so a change of live state can't add one.
+// When in doubt it says no, and the map is built and compared as before.
+func (c *Coordinator) mapStands(nodeID string, last *sentMap, seq uint64, now time.Time) bool {
+	if !last.based || last.seq != seq || now.Before(last.at) || (!last.until.IsZero() && !now.Before(last.until)) {
+		return false
+	}
+	c.dynMu.Lock()
+	defer c.dynMu.Unlock()
+	if c.dynAll > last.mark || c.dynTouched[nodeID] > last.mark {
+		return false
+	}
+	for peer := range last.peers {
+		if c.dynTouched[peer] > last.mark {
+			return false
+		}
+	}
+	return true
 }
 
 // notifyDynLocked wakes what waits for live-state changes: at once, or with
@@ -700,10 +791,18 @@ func (c *Coordinator) state(nodeID string) (nodeState, bool) {
 // version combines the store sequence and the live-state counter; both
 // only grow, so their sum does too.
 func (c *Coordinator) version() (uint64, <-chan struct{}, <-chan struct{}) {
-	seq, storeCh := c.Store.Watch()
+	seq, dyn, _, storeCh, dynCh := c.versions()
+	return seq + dyn, storeCh, dynCh
+}
+
+// versions is version in its parts, with the count of live-state changes
+// (dynMark) as it stood: a map built from a view made after this call
+// holds every change up to that count.
+func (c *Coordinator) versions() (seq, dyn, mark uint64, storeCh, dynCh <-chan struct{}) {
+	seq, storeCh = c.Store.Watch()
 	c.dynMu.Lock()
 	defer c.dynMu.Unlock()
-	return seq + c.dynVersion, storeCh, c.dynChanged
+	return seq, c.dynVersion, c.dynMark, storeCh, c.dynChanged
 }
 
 // dynSnapshot copies the live state of every node.

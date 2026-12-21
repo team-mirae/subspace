@@ -141,6 +141,13 @@ type sentMap struct {
 	// hashed: the map named keys by hash. Only a client that reads hashes
 	// holds such a map.
 	hashed bool
+	// What the map was last built from and found to be this one (based:
+	// the four are set): the store's sequence, the count of live-state
+	// changes, and the time span of the view. Coordinator.mapStands reads
+	// them.
+	based     bool
+	seq, mark uint64
+	at, until time.Time
 }
 
 func (s *sentMaps) get(nodeID string) (sentMap, bool) {
@@ -157,6 +164,17 @@ func (s *sentMaps) put(nodeID string, sm sentMap) {
 		s.m = map[string]sentMap{}
 	}
 	s.m[nodeID] = sm
+}
+
+// confirm records that the map sent to a node as version was built again
+// from a later state and found the same.
+func (s *sentMaps) confirm(nodeID string, version, seq, mark uint64, at, until time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sm, ok := s.m[nodeID]; ok && sm.version == version {
+		sm.based, sm.seq, sm.mark, sm.at, sm.until = true, seq, mark, at, until
+		s.m[nodeID] = sm
+	}
 }
 
 // prune forgets the maps sent to nodes that are no longer in nodes

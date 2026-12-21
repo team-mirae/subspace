@@ -129,6 +129,7 @@ func (c *Coordinator) RotateTicketKey(actor store.Actor, overlap time.Duration) 
 	// signs, as an expiry does.
 	c.dynMu.Lock()
 	c.dynVersion++
+	c.touchAllLocked()
 	close(c.dynChanged)
 	c.dynChanged = make(chan struct{})
 	close(c.expired)

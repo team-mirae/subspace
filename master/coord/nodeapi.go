@@ -275,7 +275,8 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	limited := false
 	var resend <-chan time.Time
 	for {
-		ver, storeCh, dynCh := c.version()
+		seq, dynv, mark, storeCh, dynCh := c.versions()
+		ver := seq + dynv
 		// holds: the node has the map this coordinator last sent it. Then
 		// a version that leaves its map as it is isn't sent (sentMaps),
 		// until the lease of the one it holds is half over. Without a
@@ -292,7 +293,11 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		lost := !holds || req.NeedKEM || (last.hashed && !kemByHash)
 		// Any difference, not just newer: a node holding a version from
 		// before a restart must still get the current map.
-		if ver != known || ((lost || stale) && !limited) {
+		if ver != known && holds && !lost && !stale && c.mapStands(id, &last, seq, c.Now().UTC()) {
+			// Another node's live state changed, and that node is in no
+			// part of this one's map: the map it holds is the current one.
+			known = ver
+		} else if ver != known || ((lost || stale) && !limited) {
 			// Pace what one node makes the coordinator build, not only what
 			// it is sent (finding #104): every commit and every change of
 			// any node's live state wakes every waiting sync, and each wake
@@ -329,6 +334,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case same && !lost && !stale:
 				known = ver // nothing new for this node: keep waiting
+				c.sent.confirm(id, last.version, seq, mark, mv.at, mv.until)
 			case same && lost && last.resent && now.Sub(last.sentAt) < c.ResendEvery:
 				// The node says it doesn't hold the map it was sent last,
 				// and was sent it again already: once more only when
@@ -363,7 +369,8 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 				for _, p := range m.Peers {
 					peers[p.NodeID] = struct{}{}
 				}
-				c.sent.put(id, sentMap{version: ver, digest: digest, lease: m.LeaseExpires, sentAt: now, resent: same && lost, peers: peers, hashed: hashed != 0})
+				c.sent.put(id, sentMap{version: ver, digest: digest, lease: m.LeaseExpires, sentAt: now, resent: same && lost, peers: peers, hashed: hashed != 0,
+					based: true, seq: seq, mark: mark, at: mv.at, until: mv.until})
 				writeJSON(w, http.StatusOK, sm)
 				return
 			}

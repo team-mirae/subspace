@@ -29,7 +29,14 @@ func TestCandidateRules(t *testing.T) {
 	}{
 		{"an IPv4 mapping on the address the syncs come from", with("endpoint-independent", "203.0.113.9:41000"), []string{"203.0.113.9:41000"}},
 		{"an IPv4 mapping on another address (a relay's echo is not authenticated)", with("endpoint-independent", "198.51.100.66:41000"), nil},
-		{"an IPv6 mapping", with("endpoint-independent", "[2001:db8::10]:41000"), []string{"[2001:db8::10]:41000"}},
+		// A public IPv6 address the node only says is its own is no more
+		// its mapping's than its endpoint's (round 11).
+		{"an IPv6 mapping beside a public address the node only reports", with("endpoint-independent", "[2001:db8::10]:41000"), nil},
+		{"an IPv6 mapping in the /64 its syncs come from", func() nodeState {
+			s := with("endpoint-independent", "[2001:db8::10]:41000")
+			s.Public = netip.MustParseAddr("2001:db8::77")
+			return s
+		}(), []string{"[2001:db8::10]:41000"}},
 		{"a symmetric NAT", with("symmetric", "203.0.113.9:41000"), nil},
 		{"a NAT of unknown kind", with("unknown", "203.0.113.9:41000"), nil},
 		{"no NAT report", with("", "203.0.113.9:41000"), nil},
@@ -61,10 +68,30 @@ func TestCandidateRules(t *testing.T) {
 	}
 	// Order: the node's own reports, its mappings, its public address,
 	// then what peers confirmed.
+	// A public address the node reports is passed on only where the node
+	// is seen (round 11: on its word alone its peers sent handshakes to
+	// any host it named); a private one is its to say.
 	es := with("endpoint-independent", "203.0.113.9:41000")
 	got := candidates(es, []netip.AddrPort{ap("203.0.113.9:42000"), ap("192.168.1.10:51820")})
-	want := []netip.AddrPort{ap("192.168.1.10:51820"), ap("[2001:db8::10]:51820"), ap("203.0.113.9:41000"), ap("203.0.113.9:51820"), ap("203.0.113.9:42000")}
+	want := []netip.AddrPort{ap("192.168.1.10:51820"), ap("203.0.113.9:41000"), ap("203.0.113.9:51820"), ap("203.0.113.9:42000")}
 	if !slices.Equal(got, want) {
 		t.Fatalf("candidate order %v, want %v", got, want)
+	}
+	// Confirmed by a peer, it comes back, after the rest.
+	got = candidates(es, []netip.AddrPort{ap("[2001:db8::10]:51820")})
+	want = []netip.AddrPort{ap("192.168.1.10:51820"), ap("203.0.113.9:41000"), ap("203.0.113.9:51820"), ap("[2001:db8::10]:51820")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("with a peer's confirmation %v, want %v", got, want)
+	}
+	// Syncs from that /64, or from that IPv4 address: passed on at once.
+	v6 := es
+	v6.Public = netip.MustParseAddr("2001:db8::1")
+	if got := candidates(v6, nil); !slices.Contains(got, ap("[2001:db8::10]:51820")) {
+		t.Fatalf("an address in the /64 the syncs come from was left out: %v", got)
+	}
+	v4 := es
+	v4.Endpoints = []netip.AddrPort{ap("203.0.113.9:7000"), ap("198.51.100.53:53"), ap("100.64.3.4:51820")}
+	if got, want := candidates(v4, nil), []netip.AddrPort{ap("203.0.113.9:7000"), ap("100.64.3.4:51820"), ap("203.0.113.9:41000"), ap("203.0.113.9:51820")}; !slices.Equal(got, want) {
+		t.Fatalf("public addresses on the node's word: %v, want %v", got, want)
 	}
 }

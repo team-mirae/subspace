@@ -265,7 +265,7 @@ func TestSyncReportByHash(t *testing.T) {
 	}
 	mm, _ := w.sync(mac, 0)
 	before := vpsIn(mm)
-	if len(before.Endpoints) != 3 || before.PQPort != 51821 || before.SSHPort != 41822 || before.ClientVersion != "v0.5.8" {
+	if len(before.Endpoints) != 2 || before.PQPort != 51821 || before.SSHPort != 41822 || before.ClientVersion != "v0.5.8" {
 		t.Fatalf("vps as mac sees it: %+v", before)
 	}
 	// By hash from now on: the report stands, nothing changes for anyone.
@@ -278,7 +278,7 @@ func TestSyncReportByHash(t *testing.T) {
 		t.Fatalf("mac was sent a map after vps synced by hash: %d", code)
 	}
 	mm2, _ := w.sync(mac, 0)
-	if after := vpsIn(mm2); len(after.Endpoints) != 3 || after.PQPort != 51821 || after.SSHPort != 41822 || after.ClientVersion != "v0.5.8" || after.Endpoints[0] != before.Endpoints[0] {
+	if after := vpsIn(mm2); len(after.Endpoints) != 2 || after.PQPort != 51821 || after.SSHPort != 41822 || after.ClientVersion != "v0.5.8" || after.Endpoints[0] != before.Endpoints[0] {
 		t.Fatalf("vps as mac sees it after syncs by hash: %+v", after)
 	}
 	// The hash is of the whole report: another one isn't on record.
@@ -308,7 +308,7 @@ func TestSyncReportByHash(t *testing.T) {
 	if _, code := w2.syncWith(vps, fullAgain); code != http.StatusOK {
 		t.Fatalf("the full report after a restart: %d", code)
 	}
-	if m, _ := w2.sync(mac, 0); len(vpsIn(m).Endpoints) != 3 {
+	if m, _ := w2.sync(mac, 0); len(vpsIn(m).Endpoints) != 2 {
 		t.Fatalf("vps as mac sees it after the restart: %+v", vpsIn(m))
 	}
 }

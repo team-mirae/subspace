@@ -475,6 +475,32 @@ func (s *nodeState) confirms(a netip.AddrPort) bool {
 	})
 }
 
+// sharedSpace is the address space carriers share behind their NATs (RFC
+// 6598): no public address, like the private ranges.
+var sharedSpace = netip.MustParsePrefix("100.64.0.0/10")
+
+// publicAddr reports whether a is an address of the public internet, as
+// far as an endpoint goes: not private (RFC 1918, fc00::/7) and not a
+// carrier's shared space.
+func publicAddr(a netip.Addr) bool {
+	a = a.Unmap()
+	return !a.IsPrivate() && !sharedSpace.Contains(a)
+}
+
+// atSource reports whether a is where the node's syncs come from: that
+// IPv4 address, or an address in that IPv6 /64 (a host has all of one).
+func (s *nodeState) atSource(a netip.Addr) bool {
+	pub, a := s.Public.Unmap(), a.Unmap()
+	if !pub.IsValid() {
+		return false
+	}
+	if pub.Is4() || a.Is4() {
+		return a == pub
+	}
+	p, _ := pub.Prefix(64)
+	return p.Contains(a)
+}
+
 // candidates orders a peer's endpoints (docs/relay.md, not sorted): what
 // the node reported, in its order (default-route address first); then its
 // own mappings as relays saw them, if its NAT is endpoint-independent; then
@@ -489,6 +515,14 @@ func candidates(ds nodeState, observed []netip.AddrPort) []netip.AddrPort {
 		}
 	}
 	for _, e := range ds.Endpoints {
+		// A public address is passed on only where the node itself is
+		// seen: on its word alone, its peers would send their handshakes
+		// to any host and port it names (round 11). One a peer confirms
+		// comes back below; private addresses (a LAN the peers may share)
+		// are the node's to say.
+		if publicAddr(e.Addr()) && !ds.atSource(e.Addr()) {
+			continue
+		}
 		add(e)
 	}
 	for _, e := range mapped {

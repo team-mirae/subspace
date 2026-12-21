@@ -50,7 +50,9 @@ func TestReportedEndpointsFiltered(t *testing.T) {
 	}
 	// (The last candidate is the address the coordinator sees: 127.0.0.1
 	// in tests, which a real sync never comes from.)
-	want := []netip.AddrPort{ap("192.168.1.1:53"), ap("10.0.0.255:137"), ap("[2001:db8:1:2::5]:51820"), ap("[2001:db8:1:2::77]:40000")}
+	// (And the public IPv6 address and the mapping beside it are not
+	// passed on: this node's syncs don't come from there.)
+	want := []netip.AddrPort{ap("192.168.1.1:53"), ap("10.0.0.255:137"), ap("127.0.0.1:51820")}
 	if got := p.Endpoints[:min(len(p.Endpoints), len(want))]; !slices.Equal(got, want) {
 		t.Errorf("web's candidates: %v, want %v first", p.Endpoints, want)
 	}
@@ -259,4 +261,42 @@ func TestPeerCapPQRespTag(t *testing.T) {
 	old.ClientVersion, old.Instance = "v0.5.7", ""
 	w.syncWith(vps, old)
 	seen("listed by an old client", []string{api.PeerCapPQRespTag})
+}
+
+// Round 11: a node's own word was enough for any public host and port to
+// be given to its peers as one of its endpoints, and they sent their
+// handshakes there. A public endpoint is passed on only where the node is
+// seen (the address its syncs come from) or once a peer has met the node
+// there; a private one, which peers on the same LAN need, as before.
+func TestReportedPublicEndpointsNeedTheNodeThere(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	vps := w.enroll("vps", "cloud")
+	ap := netip.MustParseAddrPort
+	victim, lanHost := ap("198.51.100.53:53"), ap("192.168.1.1:161")
+	if _, code := w.syncWith(vps, api.SyncRequest{WGPort: 51820, Endpoints: []netip.AddrPort{victim, lanHost}}); code != 200 {
+		t.Fatalf("vps sync: %d", code)
+	}
+	m, code := w.sync(mac, 0)
+	if code != 200 {
+		t.Fatalf("mac sync: %d", code)
+	}
+	p := peerByName(m, "vps")
+	if p == nil {
+		t.Fatal("vps not in mac's map")
+	}
+	if slices.Contains(p.Endpoints, victim) {
+		t.Fatalf("mac is told to reach vps at a public address vps only named: %v", p.Endpoints)
+	}
+	if !slices.Contains(p.Endpoints, lanHost) {
+		t.Fatalf("a private endpoint was left out: %v", p.Endpoints)
+	}
+	// mac met vps there (its handshake came from that address): confirmed.
+	m, code = w.syncWith(mac, api.SyncRequest{WGPort: 51820, Observed: []api.ObservedEndpoint{{Peer: vps.result.NodeID, Addr: victim}}})
+	if code != 200 {
+		t.Fatalf("mac sync: %d", code)
+	}
+	if p := peerByName(m, "vps"); p == nil || !slices.Contains(p.Endpoints, victim) {
+		t.Fatalf("an endpoint a peer confirmed is not passed on: %v", p.Endpoints)
+	}
 }

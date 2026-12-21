@@ -155,8 +155,8 @@ type nodeState struct {
 // whoever answers in its place) could otherwise name any host as the
 // node's mapping and have the node's peers send their handshakes there
 // (finding #36). An IPv6 mapping must be in the /64 of the address the
-// syncs come from or of an address the node reports as its own: the node
-// could otherwise name any IPv6 host and port as its mapping.
+// syncs come from, or of a private address the node reports as its own: the
+// node could otherwise name any IPv6 host and port as its mapping.
 func (s *nodeState) mappedCandidates() []netip.AddrPort {
 	if s.NAT != "endpoint-independent" {
 		return nil
@@ -174,8 +174,12 @@ func (s *nodeState) mappedCandidates() []netip.AddrPort {
 		a := m.Addr().Unmap()
 		switch {
 		case a.Is4() && s.Public.IsValid() && a == s.Public.Unmap():
+		// (A public address the node reports as its own counts only
+		// where the node is seen, as for the address itself: candidates.)
 		case a.Is6() && (s.Public.IsValid() && same64(a, s.Public) ||
-			slices.ContainsFunc(s.Endpoints, func(e netip.AddrPort) bool { return same64(a, e.Addr()) })):
+			slices.ContainsFunc(s.Endpoints, func(e netip.AddrPort) bool {
+				return same64(a, e.Addr()) && (!publicAddr(e.Addr()) || s.atSource(e.Addr()))
+			})):
 		default:
 			continue
 		}

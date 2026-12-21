@@ -73,12 +73,12 @@ func (m *MAC) Write(p []byte) (int, error) {
 		if m.n < blockSize {
 			return n, nil
 		}
-		m.block(m.buf[:], 1)
+		m.blocks(m.buf[:], 1)
 		m.n = 0
 	}
-	for len(p) >= blockSize {
-		m.block(p[:blockSize], 1)
-		p = p[blockSize:]
+	if whole := len(p) &^ (blockSize - 1); whole > 0 {
+		m.blocks(p[:whole], 1)
+		p = p[whole:]
 	}
 	if len(p) > 0 {
 		m.n = copy(m.buf[:], p)
@@ -86,48 +86,52 @@ func (m *MAC) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// block adds one 16-byte block (with the 2^128 bit set to hibit) to the
-// accumulator and multiplies by r, reducing mod 2^130-5.
-func (m *MAC) block(b []byte, hibit uint64) {
-	var c uint64
+// blocks absorbs the 16-byte blocks of p, each with the 2^128 bit set to
+// hibit: it adds the block to the accumulator and multiplies by r, reducing
+// mod 2^130-5. The accumulator stays in registers from one block to the
+// next.
+func (m *MAC) blocks(p []byte, hibit uint64) {
 	h0, h1, h2 := m.h0, m.h1, m.h2
-	h0, c = bits.Add64(h0, binary.LittleEndian.Uint64(b[0:8]), 0)
-	h1, c = bits.Add64(h1, binary.LittleEndian.Uint64(b[8:16]), c)
-	h2 += c + hibit
-
-	// h * r. h2 is at most 7 and r0, r1 are below 2^60, so h2*r0 and h2*r1
-	// fit in 64 bits, and each sum below fits in 128 bits.
 	r0, r1 := m.r0, m.r1
-	h0r0hi, h0r0lo := bits.Mul64(h0, r0)
-	h1r0hi, h1r0lo := bits.Mul64(h1, r0)
-	h0r1hi, h0r1lo := bits.Mul64(h0, r1)
-	h1r1hi, h1r1lo := bits.Mul64(h1, r1)
-	h2r0 := h2 * r0
-	h2r1 := h2 * r1
+	for len(p) >= blockSize {
+		var c uint64
+		h0, c = bits.Add64(h0, binary.LittleEndian.Uint64(p[0:8]), 0)
+		h1, c = bits.Add64(h1, binary.LittleEndian.Uint64(p[8:16]), c)
+		h2 += c + hibit
 
-	// m1 = h1*r0 + h0*r1, m2 = h1*r1 + h2*r0 (128-bit each).
-	m1lo, c := bits.Add64(h1r0lo, h0r1lo, 0)
-	m1hi, _ := bits.Add64(h1r0hi, h0r1hi, c)
-	m2lo, c := bits.Add64(h1r1lo, h2r0, 0)
-	m2hi, _ := bits.Add64(h1r1hi, 0, c)
+		// h * r. h2 is at most 7 and r0, r1 are below 2^60, so h2*r0 and
+		// h2*r1 fit in 64 bits, and each sum below fits in 128 bits.
+		h0r0hi, h0r0lo := bits.Mul64(h0, r0)
+		h1r0hi, h1r0lo := bits.Mul64(h1, r0)
+		h0r1hi, h0r1lo := bits.Mul64(h0, r1)
+		h1r1hi, h1r1lo := bits.Mul64(h1, r1)
+		h2r0 := h2 * r0
+		h2r1 := h2 * r1
 
-	// t = t3:t2:t1:t0 is the full product.
-	t0 := h0r0lo
-	t1, c := bits.Add64(m1lo, h0r0hi, 0)
-	t2, c := bits.Add64(m2lo, m1hi, c)
-	t3, _ := bits.Add64(h2r1, m2hi, c)
+		// m1 = h1*r0 + h0*r1, m2 = h1*r1 + h2*r0 (128-bit each).
+		m1lo, c := bits.Add64(h1r0lo, h0r1lo, 0)
+		m1hi, _ := bits.Add64(h1r0hi, h0r1hi, c)
+		m2lo, c := bits.Add64(h1r1lo, h2r0, 0)
+		m2hi, _ := bits.Add64(h1r1hi, 0, c)
 
-	// Reduce: t = lo + hi*2^130 with lo = t mod 2^130, and 2^130 = 5 mod p,
-	// so t = lo + 4*hi + hi. 4*hi is (t3:t2) with the low two bits cleared.
-	h0, c = bits.Add64(t0, t2&^3, 0)
-	h1, c = bits.Add64(t1, t3, c)
-	h2 = (t2 & 3) + c
-	hiLo := t2>>2 | t3<<62
-	hiHi := t3 >> 2
-	h0, c = bits.Add64(h0, hiLo, 0)
-	h1, c = bits.Add64(h1, hiHi, c)
-	h2 += c
+		// t = t3:t2:t1:t0 is the full product.
+		t0 := h0r0lo
+		t1, c := bits.Add64(m1lo, h0r0hi, 0)
+		t2, c := bits.Add64(m2lo, m1hi, c)
+		t3, _ := bits.Add64(h2r1, m2hi, c)
 
+		// Reduce: t = lo + hi*2^130 with lo = t mod 2^130, and 2^130 = 5
+		// mod p, so t = lo + 4*hi + hi. 4*hi is (t3:t2) with the low two
+		// bits cleared.
+		h0, c = bits.Add64(t0, t2&^3, 0)
+		h1, c = bits.Add64(t1, t3, c)
+		h2 = (t2 & 3) + c
+		h0, c = bits.Add64(h0, t2>>2|t3<<62, 0)
+		h1, c = bits.Add64(h1, t3>>2, c)
+		h2 += c
+
+		p = p[blockSize:]
+	}
 	m.h0, m.h1, m.h2 = h0, h1, h2
 }
 
@@ -142,7 +146,7 @@ func (m *MAC) Sum(out *[TagSize]byte) {
 		var b [blockSize]byte
 		copy(b[:], m.buf[:m.n])
 		b[m.n] = 1
-		m.block(b[:], 0)
+		m.blocks(b[:], 0)
 	}
 
 	// Fully reduce: h < 2p here, so subtract p once if h >= p. Compute

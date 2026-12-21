@@ -263,6 +263,7 @@ type peerState struct {
 	// v2 responder: Init2 answered, waiting for InitConf (by session id);
 	// acked keeps recent Acks to answer InitConf retransmissions.
 	awaiting   map[[8]byte]*awaitConf
+	answered   uint64 // Inits answered so far (awaitConf.n)
 	acked      map[[8]byte]*ackedConf
 	lastInit   time.Time
 	authKey    []byte // MAC key for authenticated Inits (from the X25519 static-static secret)
@@ -305,6 +306,8 @@ type peerState struct {
 type awaitConf struct {
 	c  *keyx.Confirmed
 	at time.Time
+	// n counts the peer's answered Inits: the highest is the newest.
+	n uint64
 }
 
 // ackedConf is a finished exchange, kept to acknowledge its InitConf again
@@ -1346,13 +1349,18 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool)
 		st.awaiting = map[[8]byte]*awaitConf{}
 	}
 	if len(st.awaiting) >= 4 { // keep the newest few
-		for sid := range st.awaiting {
-			st.awaiting[sid].c.Wipe()
-			delete(st.awaiting, sid)
-			break
+		var oldest [8]byte
+		first := true
+		for sid, x := range st.awaiting {
+			if first || x.n < st.awaiting[oldest].n {
+				oldest, first = sid, false
+			}
 		}
+		st.awaiting[oldest].c.Wipe()
+		delete(st.awaiting, oldest)
 	}
-	st.awaiting[c.SessionID] = &awaitConf{c: c, at: now}
+	st.answered++
+	st.awaiting[c.SessionID] = &awaitConf{c: c, at: now, n: st.answered}
 	m.noteSID(c.SessionID, st)
 	all := []netip.AddrPort{from}
 	// The response is what copies of the Init get, and copies that came by
@@ -1436,8 +1444,22 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 		}
 		return
 	}
-	// The initiator has one exchange in flight, and this InitConf shows
-	// which: the others it began are given up, so they go with this one.
+	// The initiator has one exchange in flight, the last it began: an
+	// InitConf of an older one is not its doing now. Someone on the path
+	// held it back; taken before the newer one's gets here, it would
+	// install the older PSK and end the exchange the initiator is
+	// confirming, and the two ends would differ until the next one. It
+	// ends only its own exchange.
+	for _, x := range st.awaiting {
+		if x.n > a.n {
+			a.c.Wipe()
+			delete(st.awaiting, sid)
+			m.mu.Unlock()
+			return
+		}
+	}
+	// And this InitConf shows which exchange that is: the others the
+	// initiator began are given up, so they go with this one.
 	// Left awaiting, a held-back InitConf of an older one would install
 	// its PSK over the one both ends agreed on here.
 	for s, x := range st.awaiting {

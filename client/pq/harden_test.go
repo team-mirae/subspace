@@ -466,3 +466,42 @@ func TestHeldBackInitConfOfAnOlderExchange(t *testing.T) {
 		t.Fatalf("a held-back InitConf of an older exchange installed its PSK (installs: %d)", n)
 	}
 }
+
+// The held-back InitConf sent before the newer exchange's own gets here:
+// taken, it installed the older PSK, and (once a valid InitConf ended the
+// peer's other exchanges) ended the one the initiator was confirming, so
+// the two ends differed until the next exchange. Only the newest exchange
+// answered is confirmed; the older InitConf ends its own and nothing else.
+func TestHeldBackInitConfAheadOfTheNewerOne(t *testing.T) {
+	var mu sync.Mutex
+	clk := time.Now()
+	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clk }
+	step := func(d time.Duration) { mu.Lock(); clk = clk.Add(d); mu.Unlock() }
+	r, sr, kr := manager(t, now)
+	i, si, _ := manager(t, now)
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public()}})
+	from := netip.MustParseAddrPort("192.0.2.10:4000")
+
+	sidX, confX := exchangeTo(t, i, si, r, sr, from) // its InitConf is held back
+	step(1100 * time.Millisecond)
+	sidY, confY := exchangeTo(t, i, si, r, sr, from)
+	r.handle(confX, from, false, false)
+	if _, n := kr.last(si.WG); n != 0 {
+		t.Fatalf("an InitConf of an exchange older than the newest answered installed its PSK (installs: %d)", n)
+	}
+	r.mu.Lock()
+	_, x := r.peers[si.WG].awaiting[sidX]
+	_, y := r.peers[si.WG].awaiting[sidY]
+	r.mu.Unlock()
+	if x || !y {
+		t.Fatalf("after the older InitConf: older exchange awaiting %v (want false), newer %v (want true)", x, y)
+	}
+	r.handle(confY, from, false, false)
+	if _, n := kr.last(si.WG); n != 1 {
+		t.Fatalf("the exchange the initiator is confirming did not install (installs: %d)", n)
+	}
+	r.handle(confX, from, false, false)
+	if _, n := kr.last(si.WG); n != 1 {
+		t.Fatalf("the older InitConf installed after all (installs: %d)", n)
+	}
+}

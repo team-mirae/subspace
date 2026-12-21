@@ -220,7 +220,12 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
     receiver index the kernel sent that peer through the forwarder (the last 48 per peer). A
     session made over a direct path that moves to a relay passes again after the next handshake
     through the relay, which WireGuard starts within 15 s of getting no answer.
-- PQ exchange messages to a relayed peer go through the same relay (channel PQ).
+- PQ exchange messages to a relayed peer go through the same relay (channel PQ). A pair whose
+  WireGuard path is direct doesn't need it, on the userspace datapath at both ends: the exchange
+  then uses that path, from WireGuard port to WireGuard port (`pq-wg-port`, spec §2), also where
+  the exchange's own port is not open. With kernel WireGuard at either end a relay carries the
+  exchange (about 8 KB every 30 s) unless the exchange's port gets through by itself.
+  `subspace status --json` shows which way it went: `pq_path` is `wireguard`, `direct` or `relay`.
 - While the node uses an exit node, its relay connections (TLS and UDP) are pinned to the
   physical interface with the default route (`client/bypass`), so they don't go into the tunnel
   they carry.

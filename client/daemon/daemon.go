@@ -593,6 +593,7 @@ type pqExchange interface {
 	Renew(peer wireguard.PublicKey)
 	KickAll()
 	Established(peer wireguard.PublicKey) time.Time
+	Path(peer wireguard.PublicKey) string
 	FailedClosed(peer wireguard.PublicKey) bool
 	Close()
 }
@@ -1537,8 +1538,12 @@ type PeerInfo struct {
 	LastHandshake time.Time `json:"last_handshake,omitzero"`
 	PQEstablished time.Time `json:"pq_established,omitzero"`
 	PQFailed      bool      `json:"pq_failed,omitempty"` // PSK expired without renewal: failed closed
-	Path          string    `json:"path"`                // direct | punched | relay | none
-	Relay         string    `json:"relay,omitempty"`
+	// PQPath is the way the last key exchange with the peer went: on the
+	// direct path WireGuard has (wireguard), between the exchange's own
+	// ports (direct) or through a relay.
+	PQPath string `json:"pq_path,omitempty"`
+	Path   string `json:"path"` // direct | punched | relay | none
+	Relay  string `json:"relay,omitempty"`
 	// PathWhy says why there is no path, or why it is the relay: "idle" for
 	// a peer nothing is being sent to, which says nothing about its path.
 	PathWhy string `json:"path_why,omitempty"`
@@ -1663,7 +1668,7 @@ func (st *Status) peersLocked(s *session, stats map[wireguard.PublicKey]datapath
 			// A peer this node may not open connections to comes without a
 			// name (v0.5.8): its mesh address stands for it.
 			pi := PeerInfo{Name: cmp.Or(p.Name, ip.String()), FQDN: p.FQDN, Tranche: p.Tranche, MeshIP: ip.String(), MayOpen: p.MayOpen,
-				LastHandshake: ps.LastHandshake, RxBytes: ps.RxBytes, TxBytes: ps.TxBytes, PQEstablished: s.pq.Established(pk)}
+				LastHandshake: ps.LastHandshake, RxBytes: ps.RxBytes, TxBytes: ps.TxBytes, PQEstablished: s.pq.Established(pk), PQPath: s.pq.Path(pk)}
 			if ps.Endpoint.IsValid() {
 				pi.Endpoint = ps.Endpoint.String()
 			}

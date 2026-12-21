@@ -417,6 +417,12 @@ func (s *session) wirePQ(m *pq.Manager) {
 		if !ok {
 			return false
 		}
+		if relaynet.IsWGPath(to) {
+			if s.sock != nil {
+				s.sock.SendExchange(peer, frame)
+			}
+			return true
+		}
 		if name, ok := paths.RelayFor(peer); ok {
 			rel.Send(name, peer, relayproto.ChannelPQ, frame)
 		}
@@ -425,9 +431,19 @@ func (s *session) wirePQ(m *pq.Manager) {
 	// What stands for a path through a relay: the manager then never
 	// leaves an exchange to a relay alone while the peer has addresses of
 	// its own (findings #97), and limits what it sends through one (#101).
-	// (Only the virtual addresses: an address the device holds for a
-	// punched peer is that peer's own.)
-	m.SetIsRelay(relaynet.IsVirtual)
+	// (Only the virtual addresses that stand for a relay: an address the
+	// device holds for a punched peer is that peer's own.)
+	m.SetIsRelay(relaynet.IsRelayPath)
+	if s.sock != nil {
+		// The direct path WireGuard has with a peer, from WireGuard's own
+		// port, is a way for the exchange as well (pq.Peer.WGPath). With
+		// kernel WireGuard that port isn't the daemon's to use.
+		m.SetWGPath(relaynet.IsWGPath, func(peer wireguard.PublicKey) bool {
+			_, ok := paths.Direct(relaynet.Key(peer))
+			return ok
+		})
+		s.sock.SetOnExchange(func(peer relaynet.Key, frame []byte) { m.InjectWG(wireguard.PublicKey(peer), frame) })
+	}
 	// A PSK that ended without a successor (it expired, or the peer's
 	// static key changed) has a random one in its place, which only applies
 	// to the next handshake: the sessions agreed under the old one go now

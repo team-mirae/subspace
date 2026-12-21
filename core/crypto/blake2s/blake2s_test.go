@@ -97,6 +97,28 @@ func TestHMAC(t *testing.T) {
 	}
 }
 
+// The two uses in WireGuard: HASH of one block, and mac1 over a handshake
+// initiation, which is what a forged one costs its receiver.
+func BenchmarkWireGuard(b *testing.B) {
+	msg, key := make([]byte, 116), make([]byte, MaxKeySize)
+	b.Run("HASH/64", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			Sum256(msg[:64])
+		}
+	})
+	b.Run("mac1/116", func(b *testing.B) {
+		b.ReportAllocs()
+		var out [Size]byte
+		for b.Loop() {
+			var d Digest
+			d.Init(Size128, key)
+			d.Write(msg)
+			d.Sum(out[:0])
+		}
+	})
+}
+
 func TestParams(t *testing.T) {
 	if _, err := New(0, nil); err == nil {
 		t.Error("size 0 accepted")

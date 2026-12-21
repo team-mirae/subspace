@@ -155,6 +155,15 @@ type SyncRequest struct {
 	// NeedKEM asks for every peer's ML-KEM key in full (SyncCapKEMHash):
 	// set after a map named a key by hash that this node doesn't hold.
 	NeedKEM bool `json:"need_kem,omitempty"`
+	// MapHash (SyncCapMapDelta) is the SHA-256 of the payload of the signed
+	// map this node has at hand, with its peers' ML-KEM keys: the
+	// coordinator may send the next one as what changed in it
+	// (ContentTypeMapDelta). It is the map of KnownVersion, or, when that
+	// is 0 because the map's lease ran out or the node was refused, the one
+	// the node held before: it stands for bytes the next map can be made
+	// from, and says nothing about the map being in force. Like the two
+	// fields above it is no part of the report (ReportDigest).
+	MapHash []byte `json:"map_hash,omitempty"`
 	// Instance is a random token the daemon makes each time it brings the
 	// tunnel up (v0.5.8). A node that started over holds no PQ PSKs and no
 	// WireGuard sessions, and towards peers it may only answer it has no
@@ -215,10 +224,10 @@ func HasCap(list []string, c string) bool {
 }
 
 // ReportDigest is the hash a client sends as ReportHash for the report in
-// r: SHA-256 over the JSON of r with KnownVersion, ReportHash and NeedKEM
-// cleared.
+// r: SHA-256 over the JSON of r with KnownVersion, ReportHash, NeedKEM and
+// MapHash cleared.
 func ReportDigest(r SyncRequest) []byte {
-	r.KnownVersion, r.ReportHash, r.NeedKEM = 0, nil, false
+	r.KnownVersion, r.ReportHash, r.NeedKEM, r.MapHash = 0, nil, false, nil
 	b, _ := json.Marshal(r)
 	h := sha256.Sum256(b)
 	return h[:]

@@ -3,15 +3,19 @@
 package coord
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http/httptest"
 	"net/netip"
 	"testing"
 	"time"
 
+	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/core/webauthn"
@@ -235,6 +239,63 @@ func BenchmarkSync(b *testing.B) {
 						}
 					}
 				}
+			})
+		}
+	}
+}
+
+// BenchmarkAnswer measures how a map that differs from the one a node holds
+// in one peer's address goes out: whole, as to a node that holds none that
+// is known here, or as what changed (mapdelta.go). The sizes are of the
+// answer's body, as it is and gzipped.
+func BenchmarkAnswer(b *testing.B) {
+	for _, n := range []int{12, 100} {
+		w := newBenchMesh(b, n, 1)
+		c := w.c
+		id := w.nodes[0].ID
+		sign := func() api.SignedNetMap {
+			ver, _, _ := c.version()
+			mv := c.mesh()
+			m, plan, err := c.buildNetMap(mv, id, ver, c.Now().UTC())
+			if err != nil {
+				b.Fatal(err)
+			}
+			fillKEM(m, mv, func(string) bool { return true })
+			if err := c.signTickets(m, plan); err != nil {
+				b.Fatal(err)
+			}
+			sm, err := c.CA.SignNetMap(m)
+			if err != nil {
+				b.Fatal(err)
+			}
+			return sm
+		}
+		before := sign()
+		moved := benchState(n / 2)
+		moved.Endpoints[0] = netip.MustParseAddrPort("10.20.30.40:41820")
+		c.updateState(w.nodes[n/2].ID, w.nodes[n/2].OwnerUserID, moved, false)
+		after := sign()
+		for _, how := range []string{"whole", "changes"} {
+			var base *heldMap
+			if how == "changes" {
+				base = &heldMap{payload: before.Payload}
+			}
+			b.Run(fmt.Sprintf("n=%d/%s", n, how), func(b *testing.B) {
+				b.ReportAllocs()
+				var size int
+				var body []byte
+				for b.Loop() {
+					rec := httptest.NewRecorder()
+					writeMap(rec, after, base)
+					body = rec.Body.Bytes()
+					size = len(body)
+				}
+				var z bytes.Buffer
+				zw := gzip.NewWriter(&z)
+				zw.Write(body)
+				zw.Close()
+				b.ReportMetric(float64(size), "bytes")
+				b.ReportMetric(float64(z.Len()), "gzip-bytes")
 			})
 		}
 	}

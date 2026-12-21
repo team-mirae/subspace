@@ -114,7 +114,7 @@ func TestEchoBudget(t *testing.T) {
 	// stays on this host). The test clock stands still.
 	req := relayproto.Echo([12]byte{1})
 	for i := range 5000 {
-		h.r.handleUDP(req, netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 9, byte(i >> 8), byte(i)}), 4000))
+		h.r.handleUDP(req, netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 9, byte(i >> 8), byte(i)}), 4000), nil)
 	}
 	h.r.mu.Lock()
 	spent := h.r.echoAll.b.debt

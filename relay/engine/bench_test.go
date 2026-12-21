@@ -65,7 +65,7 @@ func forwardBench(b testing.TB, payload int, sendto bool) (h *harness, one func(
 			h.r.byKey[dst.key].lastSeen = h.clk.Now() // the destination keeps its binding fresh
 			h.r.mu.Unlock()
 		}
-		h.r.handleUDP(frames[j], from)
+		h.r.handleUDP(frames[j], from, nil)
 	}
 }
 
@@ -106,7 +106,7 @@ func BenchmarkJunk(b *testing.B) {
 		if i%4096 == 0 {
 			h.clk.Add(time.Second)
 		}
-		h.r.handleUDP(f, from)
+		h.r.handleUDP(f, from, nil)
 	}
 }
 

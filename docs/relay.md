@@ -125,6 +125,10 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
     its last keepalive), else over its TLS stream. Over UDP, Deliver and Status are authenticated
     for the receiving node: `counter | … | MAC` with that node's session key (which only it and
     the relay know) and the relay's per-session counter; on the TLS stream they carry neither.
+  - On Linux the UDP listener reads the datagrams that are waiting with one system call and sends
+    the deliveries they cause together, 64 at a time at the most (`core/udpio`). Each frame is
+    still checked, counted and answered by itself, in the order of arrival, and none waits for
+    others to come.
   - Responses: forward silently on success; `Status(LimitReached, resume_at)`,
     `Status(NotRegistered)`, `Status(Denied)` to an authenticated frame (rate limited per node,
     never larger than the frame), `Status(BadSession)` on the TLS stream only. **Frames that fail

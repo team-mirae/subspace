@@ -28,8 +28,8 @@ func FuzzHandleUDP(f *testing.F) {
 		fr = binary.BigEndian.AppendUint64(fr, ctr)
 		fr = append(fr, body...)
 		fr = append(fr, relayproto.MAC(a.mac, fr)...)
-		h.r.handleUDP(fr, netip.MustParseAddrPort("127.0.0.1:9"))
-		h.r.handleUDP(fr[:len(fr)-1], netip.MustParseAddrPort("127.0.0.1:9"))
-		h.r.handleUDP(body, netip.MustParseAddrPort("[::1]:9"))
+		h.r.handleUDP(fr, netip.MustParseAddrPort("127.0.0.1:9"), nil)
+		h.r.handleUDP(fr[:len(fr)-1], netip.MustParseAddrPort("127.0.0.1:9"), nil)
+		h.r.handleUDP(body, netip.MustParseAddrPort("[::1]:9"), nil)
 	})
 }

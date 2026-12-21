@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 
 const base = process.env.HS_BASE;      // e.g. http://localhost:18443
 const link = process.env.HS_LINK;      // registration link for "admin"
-const code = process.env.HS_CODE;      // user code of a pending enrollment ("box" in core)
+const code = process.env.HS_CODE;      // user code of a pending enrollment ("box-1" in core)
 assert.ok(base && link && code, "HS_BASE, HS_LINK and HS_CODE must be set");
 
 const step = (m) => console.log(`- ${m}`);
@@ -134,12 +134,12 @@ try {
   await page.fill("#user-code", code.toLowerCase().replace("-", ""));
   await page.click("#lookup-button");
   await page.waitForSelector("#device:not([hidden])");
-  assert.equal(await page.getByTestId("enroll-name").textContent(), "box");
+  assert.equal(await page.getByTestId("enroll-name").textContent(), "box-1");
   assert.equal(await page.getByTestId("user-code").textContent(), code);
   assert.ok(await page.getByTestId("ip-warning").isHidden(), "same-network request: no warning");
   await page.click("#approve-button");
   await page.waitForFunction(() => document.getElementById("device").dataset.done === "1");
-  assert.match(await page.textContent("#status"), /Approved: box is enrolled with address 10\./);
+  assert.match(await page.textContent("#status"), /Approved: box-1 is enrolled with address 10\./);
   step("device approved after typing its code (link code ignored)");
 
   // 5. A key that can't verify the user (no PIN/biometric) is refused.

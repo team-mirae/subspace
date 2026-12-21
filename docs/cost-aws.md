@@ -110,7 +110,14 @@ The `us-east-1` IAM alert stack (`deploy/aws/iam-alerts.yaml`), if deployed: abo
   the bill.
 - **midway**: every byte it sends, to a browser or on to a node, is egress. Public routes
   that serve large downloads or uploads count in full.
-- The master sends maps, sign-in pages and releases: a few GB a month, inside the free tier.
+- The master sends maps, sign-in pages and releases: a few GB a month, inside the free tier. A
+  client update is about half a megabyte when the client runs one of the three releases before
+  the new one (it downloads the difference), and about 4 MB otherwise, for a first update from a
+  build of your own for example.
+- midway compresses what a `public` route sends only if the route says so (`-compress`,
+  [`spec.md`](spec.md)): text and JSON leave at a quarter of their size. Set it on public routes
+  whose upstream doesn't compress by itself and whose pages hold no secret next to text the
+  visitor chooses.
 - Egress prices for the first 10 TB/month: Seoul $0.126, Tokyo/Osaka/Sydney $0.114,
   Singapore/Hong Kong $0.120, Mumbai $0.1093, US/EU regions $0.090 per GB.
 

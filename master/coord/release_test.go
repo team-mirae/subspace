@@ -210,29 +210,29 @@ func TestReleaseServedCompressed(t *testing.T) {
 }
 
 // Finding #123: published versions stay on disk only while they can be
-// offered again: the newest three, and always the current one.
+// offered again: the newest four, and always the current one.
 func TestOldReleasesAreRemoved(t *testing.T) {
 	w := setup(t)
 	s := newTestSigner(t)
 	w.c.ReleaseDir, w.c.ReleaseKeys = t.TempDir(), &s.keys
-	for _, v := range []string{"v0.6.0", "v0.6.1", "v0.6.2", "v0.6.3", "v0.6.4"} {
+	for _, v := range []string{"v0.6.0", "v0.6.1", "v0.6.2", "v0.6.3", "v0.6.4", "v0.6.5"} {
 		if _, err := w.c.PublishRelease(s.writeRelease(t, v, []byte("bin "+v))); err != nil {
 			t.Fatal(err)
 		}
 	}
 	versions, current := w.c.Releases()
-	if current != "v0.6.4" || !slices.Equal(versions, []string{"v0.6.4", "v0.6.3", "v0.6.2"}) {
-		t.Fatalf("after five releases: %v, current %s", versions, current)
+	if current != "v0.6.5" || !slices.Equal(versions, []string{"v0.6.5", "v0.6.4", "v0.6.3", "v0.6.2"}) {
+		t.Fatalf("after six releases: %v, current %s", versions, current)
 	}
 	// Offering an older one again keeps it across the next publish.
 	if err := w.c.SetCurrentRelease("v0.6.2"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.c.PublishRelease(s.writeRelease(t, "v0.6.5", []byte("bin v0.6.5"))); err != nil {
+	if _, err := w.c.PublishRelease(s.writeRelease(t, "v0.6.6", []byte("bin v0.6.6"))); err != nil {
 		t.Fatal(err)
 	}
-	if versions, current = w.c.Releases(); current != "v0.6.5" || !slices.Equal(versions, []string{"v0.6.5", "v0.6.4", "v0.6.3"}) {
-		t.Fatalf("after a sixth: %v, current %s", versions, current)
+	if versions, current = w.c.Releases(); current != "v0.6.6" || !slices.Equal(versions, []string{"v0.6.6", "v0.6.5", "v0.6.4", "v0.6.3"}) {
+		t.Fatalf("after a seventh: %v, current %s", versions, current)
 	}
 }
 
@@ -428,12 +428,13 @@ func TestReleaseDeltas(t *testing.T) {
 	}
 
 	// An older binary that is no longer what its release signed gives no
-	// delta.
+	// delta, and one whose release is gone (four are kept) none either.
 	os.WriteFile(filepath.Join(w.c.ReleaseDir, "v0.6.2", "linux-arm64", "subspace"), v1, 0o644)
 	publish("v0.6.4", slices.Concat(v3, v4))
 	w.c.MakeDeltas()
 	wantWhole("v0.6.4", map[string]string{api.HeaderDeltaFrom: sum(v3)}, slices.Concat(v3, v4))
 	wantWhole("v0.6.4", map[string]string{api.HeaderDeltaFrom: sum(v1)}, slices.Concat(v3, v4))
+	wantDelta("v0.6.4", v2, slices.Concat(v3, v4))
 }
 
 // The deltas are made while the coordinator runs: at its start for the

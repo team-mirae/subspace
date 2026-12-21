@@ -419,20 +419,36 @@ out=$(docker exec ss$rid-n1 /usr/local/bin/subspace-n1 update -socket /tmp/ss.so
 echo "$out" | grep -q 'already up to date' || fail "second update: $out"
 echo "ok  same version: nothing to do"
 
+# From one release to the next only the difference is downloaded: the
+# coordinator makes a delta once the release is on offer. (n1's own build was
+# none it had, so the first update was the whole file.)
+(cd "$root" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -ldflags "$relflag -X github.com/team-mirae/subspace/core.Version=v9.0.2" -o "$work/subspace-v9.0.2" ./client/cmd/subspace)
+publish v9.0.2 "$work/subspace-v9.0.2"
+for _ in $(seq 100); do docker exec hs$rid sh -c "ls /var/lib/hs/releases/v9.0.2/linux-$goarch/subspace.*.delta" >/dev/null 2>&1 && break; sleep 0.2; done
+out=$(docker exec ss$rid-n1 /usr/local/bin/subspace-n1 update -socket /tmp/ss.sock 2>&1) || fail "update by a delta: $out"
+echo "$out" | sed 's/^/  n1: /'
+echo "$out" | grep -q 'downloaded what changed since v9.0.1' || fail "the update didn't use the delta: $out"
+docker exec ss$rid-n1 cmp /usr/local/bin/subspace-n1 /w/subspace-v9.0.2 || fail "the binary made from the delta isn't the release"
+wait_ping n1 $ip2 || fail "n1 didn't reconnect after the second update"
+echo "ok  n1 updated to v9.0.2 by a delta from v9.0.1"
+
 # A release whose binary doesn't come up is rolled back.
 printf '#!/bin/sh\nexit 1\n' > "$work/broken"; chmod +x "$work/broken"
-publish v9.0.2 "$work/broken"
+publish v9.0.3 "$work/broken"
 out=$(docker exec ss$rid-n1 /usr/local/bin/subspace-n1 update -socket /tmp/ss.sock --timeout 8s 2>&1) && fail "broken update reported success: $out"
 echo "$out" | tail -2 | sed 's/^/  n1: /'
-docker exec ss$rid-n1 /usr/local/bin/subspace-n1 version | grep -q v9.0.1 || fail "not rolled back"
+# (Not refused before it got that far: a node may ask for the manifest ten
+# times in a row, then once a minute, and this section does ask ten times.)
+echo "$out" | grep -q 'rolling back' || fail "the broken release was not installed and rolled back: $out"
+docker exec ss$rid-n1 /usr/local/bin/subspace-n1 version | grep -q v9.0.2 || fail "not rolled back"
 for _ in $(seq 40); do docker exec ss$rid-n1 /usr/local/bin/subspace-n1 status -socket /tmp/ss.sock 2>/dev/null | grep -q 'live session' && break; sleep 0.25; done
 wait_ping n1 $ip2 || fail "n1 not back after the rollback"
-echo "ok  broken release rolled back to v9.0.1; n1 reconnected"
+echo "ok  broken release rolled back to v9.0.2; n1 reconnected"
 
 # A tampered release never reaches nodes.
-cp -r "$work/rel-v9.0.1" "$work/rel-v9.0.3"
-sed -i.bak 's/v9.0.1/v9.0.3/' "$work/rel-v9.0.3/manifest.json"
-hs release publish /w/rel-v9.0.3 >/dev/null 2>&1 && fail "coordinator published a manifest with broken signatures"
+cp -r "$work/rel-v9.0.1" "$work/rel-v9.0.4"
+sed -i.bak 's/v9.0.1/v9.0.4/' "$work/rel-v9.0.4/manifest.json"
+hs release publish /w/rel-v9.0.4 >/dev/null 2>&1 && fail "coordinator published a manifest with broken signatures"
 echo "ok  coordinator refuses a tampered manifest"
 
 # An older signed release is refused where it is staged, not only by the
@@ -440,7 +456,7 @@ echo "ok  coordinator refuses a tampered manifest"
 publish v9.0.0 "$work/subspace-v9.0.1" >/dev/null
 out=$(echo '{"cmd":"release"}' | docker exec -i ss$rid-n1 nc -NU /tmp/ss.sock)
 echo "$out" | grep -q 'not downgrading' || fail "daemon staged an older release: $out"
-echo "ok  daemon refuses to stage an older signed release (v9.0.0 under v9.0.1)"
+echo "ok  daemon refuses to stage an older signed release (v9.0.0 under v9.0.2)"
 
 echo
 echo "mesh: PASS"

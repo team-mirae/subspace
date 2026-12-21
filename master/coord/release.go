@@ -221,10 +221,11 @@ func (c *Coordinator) fillRelease(tmp string, in *os.Root, signed release.Signed
 }
 
 // releasesKept is how many published versions stay on disk: the newest
-// ones, for rolling the offer back, and always the current one. Each is
-// every platform's binary twice (plain and gzip); kept forever they fill
-// the volume the store commits to (finding #123).
-const releasesKept = 3
+// ones, for rolling the offer back and for the deltas from the ones before
+// the current one, which is always kept (releasedelta.go). Each is every
+// platform's binary twice (plain and gzip), about 50 MB; kept forever they
+// fill the volume the store commits to (finding #123).
+const releasesKept = 4
 
 // pruneReleases removes published versions beyond the newest releasesKept,
 // never the one nodes are offered.

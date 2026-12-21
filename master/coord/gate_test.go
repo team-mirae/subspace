@@ -265,3 +265,29 @@ func TestMapMarksGateHostsForMappedOnlyCalls(t *testing.T) {
 		t.Errorf("the gate host that may open its route's port on the node: %+v", p)
 	}
 }
+
+// Round 11: an assertion was signed for a mesh-access route too, which the
+// gate takes from nobody; asking told a signed-in user that the route
+// exists and whether it lists them. Only a user route gets one, and every
+// other gets the answer of a route that doesn't exist.
+func TestRouteAssertionOnlyForUserRoutes(t *testing.T) {
+	w := setup(t)
+	vps := w.enroll("vps", "cloud")
+	_, gate := w.enrollGate("gw1")
+	if err := w.c.EnsureRouteKey(host); err != nil {
+		t.Fatal(err)
+	}
+	user := w.addRoute("wiki", gate, vps, func(r *model.Route) { r.Access, r.AllowedUsers = model.AccessUser, []string{w.alice.ID} })
+	mesh := w.addRoute("files", gate, vps, func(r *model.Route) { r.Access, r.AllowedUsers = model.AccessMesh, []string{w.alice.ID} })
+	sess, u := w.session()
+	if _, tok, err := w.c.RouteAuthorization(sess, u, w.c.RouteHost(user), "state-1"); err != nil || tok == "" {
+		t.Fatalf("a user route the user is on: %v", err)
+	}
+	_, _, gone := w.c.RouteAuthorization(sess, u, "nothing."+w.c.Deploy.GateDomain, "state-1")
+	if gone == nil {
+		t.Fatal("an assertion for a route that doesn't exist")
+	}
+	if _, tok, err := w.c.RouteAuthorization(sess, u, w.c.RouteHost(mesh), "state-1"); err == nil || tok != "" || err.Error() != gone.Error() {
+		t.Fatalf("a mesh route the user is listed on: token %q, %v (want the answer of no route: %v)", tok, err, gone)
+	}
+}

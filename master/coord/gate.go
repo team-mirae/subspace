@@ -205,7 +205,10 @@ func (c *Coordinator) RouteAuthorization(sess model.Session, user model.User, ho
 		groups = store.List(v, db.Groups)
 		return nil
 	})
-	if !found || rt.Access == model.AccessPublic {
+	// Only a route visitors sign in to: the gate takes an assertion for no
+	// other, and one for a mesh route told a signed-in user that the route
+	// exists and whether it lists them.
+	if !found || rt.Access != model.AccessUser {
 		return "", "", errors.New("no such protected route")
 	}
 	allowed := slices.Contains(rt.AllowedUsers, user.ID)

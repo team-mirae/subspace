@@ -40,7 +40,8 @@ type testCoord struct {
 	// certificate it was asked with at once. Otherwise that one stays good.
 	strict bool
 	// caps: list the sync capabilities with every answer to a sync, as a
-	// coordinator from v0.5.8 does.
+	// coordinator from v0.5.8 does, and send a map as what changed in the
+	// one a sync names, if it was sent before.
 	caps bool
 	// hold is how long a sync with nothing new is held before its 204.
 	hold time.Duration
@@ -60,6 +61,10 @@ type testCoord struct {
 	// ML-KEM key was sent in full.
 	reports map[string]api.SyncRequest
 	kemSent map[string]bool
+	// signed are the maps sent, by their hash; changes, if set, may replace
+	// what is sent for one of them.
+	signed  map[string]*api.SignedNetMap
+	changes func(delta []byte) []byte
 	gates   []api.GateConfigRequest
 	// gate answers gate calls (nil: 403).
 	gate func(n int, req api.GateConfigRequest, r *http.Request) *answer
@@ -73,6 +78,7 @@ type syncCall struct {
 	req    api.SyncRequest
 	report api.SyncRequest // the report it stands for: req, or the one its hash names
 	byHash bool            // the report came as its hash
+	base   uint64          // the version of the map it names (0: none that was sent)
 	serial string          // of the certificate it came with
 	at     time.Time
 }
@@ -227,6 +233,12 @@ func (tc *testCoord) handleSync(w http.ResponseWriter, r *http.Request) {
 		}
 		tc.reports[string(api.ReportDigest(req))] = req
 	}
+	base := tc.signed[string(req.MapHash)]
+	if base != nil {
+		var m api.NetMap
+		json.Unmarshal(base.Payload, &m)
+		call.base = m.Version
+	}
 	tc.syncs = append(tc.syncs, call)
 	n, hook, caps, hold := len(tc.syncs), tc.onSync, tc.caps, tc.hold
 	tc.mu.Unlock()
@@ -235,7 +247,7 @@ func (tc *testCoord) handleSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if caps {
-		w.Header().Set(api.HeaderSyncCaps, api.SyncCapKEMHash+", "+api.SyncCapReportHash)
+		w.Header().Set(api.HeaderSyncCaps, api.SyncCapKEMHash+", "+api.SyncCapReportHash+", "+api.SyncCapMapDelta)
 	}
 	if needed {
 		apiError(api.SyncReportNeeded, "no report on record under this hash; send the report in full").write(w)
@@ -258,7 +270,7 @@ func (tc *testCoord) handleSync(w http.ResponseWriter, r *http.Request) {
 			if sent != nil {
 				m = sent(call, m)
 			}
-			(&answer{status: http.StatusOK, body: tc.pki.sign(m)}).write(w)
+			tc.writeMap(w, call, tc.pki.sign(m), base)
 			return
 		}
 		select {
@@ -270,6 +282,28 @@ func (tc *testCoord) handleSync(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// writeMap answers a sync with sm: as what changed in base, the map the
+// call names, if there is one and the caller reads that.
+func (tc *testCoord) writeMap(w http.ResponseWriter, call syncCall, sm, base *api.SignedNetMap) {
+	tc.mu.Lock()
+	if tc.signed == nil {
+		tc.signed = map[string]*api.SignedNetMap{}
+	}
+	tc.signed[string(api.MapHash(sm.Payload))] = sm
+	caps, changes := tc.caps, tc.changes
+	tc.mu.Unlock()
+	if !caps || base == nil || !api.HasCap(call.req.Caps, api.SyncCapMapDelta) {
+		(&answer{status: http.StatusOK, body: sm}).write(w)
+		return
+	}
+	body := sm.Delta(base.Payload)
+	if changes != nil {
+		body = changes(body)
+	}
+	w.Header().Set("Content-Type", api.ContentTypeMapDelta)
+	w.Write(body)
 }
 
 func (tc *testCoord) handleRenew(w http.ResponseWriter, r *http.Request) {

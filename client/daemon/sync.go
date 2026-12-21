@@ -296,8 +296,12 @@ func (s *session) syncLoop(ctx context.Context) {
 		start := time.Now()
 		// The report in full, or by its hash when it is the one the
 		// coordinator took last (finding G5): the client keeps track, and is
-		// the same one from sync to sync for that.
-		sm, err := c.SyncReport(rctx, req)
+		// the same one from sync to sync for that. The map comes back whole
+		// and signed, however much of it was sent.
+		s.mu.Lock()
+		held := s.signed
+		s.mu.Unlock()
+		sm, err := c.SyncReport(rctx, req, held)
 		cut := rctx.Err() != nil && ctx.Err() == nil
 		rcancel()
 		took := time.Since(start)
@@ -412,6 +416,9 @@ func (s *session) takeMap(sm *api.SignedNetMap) (refused string, missing int) {
 		return "", len(lacking)
 	}
 	s.apply(s.pinned(m))
+	s.mu.Lock()
+	s.signed = sm
+	s.mu.Unlock()
 	keys := s.kem.Keys()
 	s.d.mu.Lock()
 	s.d.st.NetMap, s.d.st.KEMKeys = sm, keys

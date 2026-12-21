@@ -85,7 +85,7 @@ func TestSyncReport(t *testing.T) {
 		Observed: []api.ObservedEndpoint{{Peer: "peer1", Addr: netip.MustParseAddrPort("203.0.113.7:51820")}}}
 	sync := func(req api.SyncRequest) {
 		t.Helper()
-		if _, err := c.SyncReport(ctx, req); !errors.Is(err, ErrNoChange) {
+		if _, err := c.SyncReport(ctx, req, nil); !errors.Is(err, ErrNoChange) {
 			t.Fatalf("SyncReport: %v", err)
 		}
 	}
@@ -145,7 +145,7 @@ func TestSyncReport(t *testing.T) {
 	mu.Lock()
 	down = true
 	mu.Unlock()
-	if _, err := c.SyncReport(ctx, report); err == nil || errors.Is(err, ErrNoChange) {
+	if _, err := c.SyncReport(ctx, report, nil); err == nil || errors.Is(err, ErrNoChange) {
 		t.Fatalf("a failed sync: %v", err)
 	}
 	sync(report)
@@ -190,7 +190,7 @@ func TestSyncReport(t *testing.T) {
 	mu.Lock()
 	advertise, down = false, true
 	mu.Unlock()
-	c.SyncReport(ctx, report)
+	c.SyncReport(ctx, report, nil)
 	sync(report)
 	sync(report)
 	sync(report)
@@ -230,7 +230,7 @@ func TestSyncReport(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	for range 3 {
-		if _, err := old.SyncReport(ctx, report); !errors.Is(err, ErrNoChange) {
+		if _, err := old.SyncReport(ctx, report, nil); !errors.Is(err, ErrNoChange) {
 			t.Fatal(err)
 		}
 	}

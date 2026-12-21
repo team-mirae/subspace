@@ -73,11 +73,12 @@ done
 # in TLS12_OK (browsers, arbitrary upstreams, a first contact through the
 # public web PKI). Only SKIPVERIFY_OK turns standard certificate verification
 # off (and must verify in VerifyConnection instead), and only UNSAFE_OK
-# imports unsafe (syscall structures, the alias check, the monotonic clock).
+# imports unsafe (syscall structures, the alias check, the monotonic clock,
+# the timer that tells of the wall clock's jumps).
 # Shrink these lists; grow them only with a reason in the file.
 TLS12_OK='midway/cmd/midway/main.go midway/gate/proxy.go relay/coordclient/coordclient.go'
 SKIPVERIFY_OK='midway/gate/proxy.go'
-UNSAFE_OK='client/daemon/peercred_darwin.go client/tun/tun_darwin.go client/tun/tun_linux.go
+UNSAFE_OK='client/daemon/peercred_darwin.go client/datapath/clockset_linux.go client/tun/tun_darwin.go client/tun/tun_linux.go
 core/crypto/internal/alias/alias.go core/wireguard/clock_linux.go master/hostctl/peercred_darwin.go'
 listed() { # $1 = file, $2 = list
 	for ok in $2; do [ "$1" = "$ok" ] && return 0; done

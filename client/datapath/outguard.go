@@ -81,6 +81,7 @@ var canMark = bypass.CanMark
 func (l *linuxNet) setExitGuard(ifname string, mesh []netip.Prefix, on bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	defer l.wakeOwedLocked()
 	if !on || l.closed {
 		if l.out == nil {
 			return nil

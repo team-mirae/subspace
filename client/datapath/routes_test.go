@@ -22,6 +22,7 @@ func (f *fakeNet) setAddress(_ string, ip netip.Addr) error { f.addr = ip; retur
 func (f *fakeNet) up(string) error                          { return nil }
 func (f *fakeNet) close(string)                             { f.closed = true }
 func (f *fakeNet) guardErr() error                          { return f.guard }
+func (f *fakeNet) guardChanges() <-chan struct{}            { return nil }
 func (f *fakeNet) deleteRoute(_ string, p netip.Prefix) error {
 	f.added = slices.DeleteFunc(f.added, func(x netip.Prefix) bool { return x == p })
 	return nil

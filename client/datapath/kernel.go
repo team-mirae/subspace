@@ -48,6 +48,7 @@ type nlClient interface {
 	RenewLease(name string, old, until time.Time) error
 	DeleteTable(name string) error
 	Generation() (uint32, error)
+	RulesetChanges() (<-chan struct{}, error)
 	Tables() ([]string, error)
 	MarkConntrack(match func(netlink.Flow) bool, bits uint32) (int, error)
 	DeleteConntrack(match func(netlink.Flow) bool) (int, error)
@@ -100,9 +101,9 @@ type linuxNet struct {
 	// exit node's (exit) beside it. gen is the ruleset generation the last
 	// of those commits produced, and ok that each moved it by exactly one,
 	// so they were this process's commits alone. Like the kernel datapath's
-	// table, both are looked at again every few seconds and whenever status
-	// asks (checkGuard): a flushed ruleset took them away for good, and
-	// status went on saying they were in place (round 8).
+	// table, both are looked at again when the ruleset changes (watchTables)
+	// and whenever status asks (checkGuard): a flushed ruleset took them
+	// away for good, and status went on saying they were in place (round 8).
 	ifname   string
 	addr     netip.Addr
 	ok       bool
@@ -118,8 +119,9 @@ type linuxNet struct {
 	// an exit carries it (setExitGuard, outguard.go); nil for none.
 	out *outGuard
 
+	signal   guardSignal
 	stop     chan struct{} // closed by close: the watch ends
-	wake     chan struct{} // the watch's interval changed
+	wake     chan struct{} // the watch's interval changed, or something is owed
 	stopOnce sync.Once
 	watching sync.WaitGroup
 }
@@ -146,6 +148,7 @@ func (l *linuxNet) setAddress(ifname string, ip netip.Addr) error {
 			l.stop, l.wake = make(chan struct{}), make(chan struct{}, 1)
 			l.watching.Add(1)
 			go l.watchGuard(tableCheckEvery, exitCheckEvery, l.stop, l.wake)
+			l.wakeOwedLocked()
 		}
 	}
 	return nil
@@ -194,31 +197,35 @@ func (l *linuxNet) applyTablesLocked(warn bool) {
 		o.said(l.log)
 	}
 	l.ok, l.gen = alone, gen
+	l.signal.set(l.gerr != nil)
+	l.wakeOwedLocked()
 }
 
-// watchGuard runs checkGuard every interval until close: every, or fast
-// while this host is an exit node.
+// watchGuard runs checkGuard when the ruleset or the clock changed, until
+// close (watchTables). Where nothing tells, it looks every interval: every,
+// or fast while this host is an exit node.
 func (l *linuxNet) watchGuard(every, fast time.Duration, stop, wake chan struct{}) {
 	defer l.watching.Done()
-	interval := func() time.Duration {
+	watchTables(l.nl, func() time.Duration {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		if l.exit != nil && fast > 0 && fast < every {
 			return fast
 		}
 		return every
-	}
-	t := time.NewTimer(interval())
-	defer t.Stop()
-	for {
-		select {
-		case <-stop:
-			return
-		case <-wake:
-		case <-t.C:
-			l.checkGuard()
-		}
-		t.Reset(interval())
+	}, l.checkGuard, stop, wake)
+}
+
+// owedLocked reports whether a table is not in place, or not known to be
+// as this process installed it: the watch tries again. l.mu is held.
+func (l *linuxNet) owedLocked() bool {
+	return !l.ok || l.gerr != nil || (l.exit != nil && l.exit.err != nil) || (l.out != nil && l.out.err != nil)
+}
+
+// wakeOwedLocked tells the watch of something owed. l.mu is held.
+func (l *linuxNet) wakeOwedLocked() {
+	if l.owedLocked() {
+		poke(l.wake)
 	}
 }
 
@@ -228,11 +235,11 @@ func (l *linuxNet) watchGuard(every, fast time.Duration, stop, wake chan struct{
 // Whatever changed the ruleset may have taken the exit table with it: from
 // the moment that is seen until the table is in place again, the filter
 // passes nothing for exit clients (settleExitLocked).
-func (l *linuxNet) checkGuard() {
+func (l *linuxNet) checkGuard() tableLook {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.guard || !l.addr.IsValid() || l.closed {
-		return
+		return tableLook{}
 	}
 	gen, err := l.nl.Generation()
 	if err == nil && l.ok && gen == l.gen && l.out != nil && l.out.err == nil && l.out.leaseDue() {
@@ -248,8 +255,11 @@ func (l *linuxNet) checkGuard() {
 			l.ok = false // installed again whole, below
 		}
 	}
-	if err != nil || (l.ok && gen == l.gen && l.gerr == nil && (l.exit == nil || l.exit.err == nil) && (l.out == nil || l.out.err == nil)) {
-		return
+	if err != nil {
+		return tableLook{owed: true}
+	}
+	if gen == l.gen && !l.owedLocked() {
+		return tableLook{}
 	}
 	if l.exit != nil {
 		l.exit.gateLocked(false)
@@ -283,6 +293,7 @@ func (l *linuxNet) checkGuard() {
 			}
 		}
 	}
+	return tableLook{changed: true, owed: l.owedLocked()}
 }
 
 // guardErr looks at the guard table first (checkGuard), so status never
@@ -292,6 +303,12 @@ func (l *linuxNet) guardErr() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.gerr
+}
+
+func (l *linuxNet) guardChanges() <-chan struct{} {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.signal.changes()
 }
 
 func (l *linuxNet) addRoute(ifname string, p netip.Prefix) error {
@@ -402,17 +419,21 @@ type kernel struct {
 	// program and installed again (checkTable); closed: Close was called.
 	restored int
 	closed   bool
+	signal   guardSignal
 
 	stop     chan struct{} // closed by Close: the table watch ends
+	wake     chan struct{} // something is owed that the watch is to try again
 	stopOnce sync.Once
 	watching sync.WaitGroup
 }
 
 // tableCheckEvery is how often the kernel datapath looks whether another
 // program changed the nftables ruleset since its own last commit, and
-// installs its table again if so (0: never). A flushed ruleset ("nft flush
-// ruleset", a reload of nftables.service) takes the table with it, and with
-// no table every peer reaches every port; the next map could be hours away.
+// installs its table again if so (0: never), where nothing tells it when to
+// look, and how soon it tries again what failed (watchTables). A flushed
+// ruleset ("nft flush ruleset", a reload of nftables.service) takes the
+// table with it, and with no table every peer reaches every port; the next
+// map could be hours away.
 var tableCheckEvery = 3 * time.Second
 
 const (
@@ -455,7 +476,7 @@ func newKernel(nl nlClient, o Options) (*kernel, error) {
 		return nil, err
 	}
 	k := &kernel{nl: nl, net: &linuxNet{nl: nl, log: o.Log, fwd: forwarding{marker: o.ForwardFile}}, name: o.Interface, port: o.Port, log: o.Log,
-		configured: map[netlink.Key]bool{}, sources: map[netip.Prefix]bool{}, stop: make(chan struct{})}
+		configured: map[netlink.Key]bool{}, sources: map[netip.Prefix]bool{}, stop: make(chan struct{}), wake: make(chan struct{}, 1)}
 	switch {
 	case o.Lease == 0:
 		k.lease = DefaultLease
@@ -478,20 +499,17 @@ func newKernel(nl nlClient, o Options) (*kernel, error) {
 	return k, nil
 }
 
-// watchTable runs checkTable every interval until Close.
+// watchTable runs checkTable when the ruleset or the clock changed, until
+// Close (watchTables); every interval where nothing tells.
 func (k *kernel) watchTable(every time.Duration) {
 	defer k.watching.Done()
-	t := time.NewTicker(every)
-	defer t.Stop()
-	for {
-		select {
-		case <-k.stop:
-			return
-		case <-t.C:
-			k.checkTable()
-		}
-	}
+	watchTables(k.nl, func() time.Duration { return every }, k.checkTable, k.stop, k.wake)
 }
+
+// owedLocked reports whether the table is not in place, or not known to be
+// as this process installed it, or a cut has not been done: the watch tries
+// again. k.fmu is held.
+func (k *kernel) owedLocked() bool { return k.applied == nil || k.tableErr != nil || k.gapCut }
 
 // checkTable installs the policy table again if the nftables ruleset
 // changed since this process last committed it, or the last attempt
@@ -499,15 +517,15 @@ func (k *kernel) watchTable(every time.Duration) {
 // and installing an unchanged table again is harmless; a table that is
 // gone is logged, and counted for status, and the connections opened while
 // it was gone are judged by the rules again.
-func (k *kernel) checkTable() {
+func (k *kernel) checkTable() tableLook {
 	k.fmu.Lock()
 	defer k.fmu.Unlock()
 	if k.closed {
-		return
+		return tableLook{}
 	}
 	gen, err := k.nl.Generation()
 	if err != nil {
-		return
+		return tableLook{owed: true}
 	}
 	if k.applied != nil && gen == k.appliedGen && k.tableErr == nil {
 		if k.leaseDue() {
@@ -516,7 +534,7 @@ func (k *kernel) checkTable() {
 		if k.gapCut {
 			k.cutAfterGapLocked()
 		}
-		return
+		return tableLook{owed: k.owedLocked()}
 	}
 	missing, known := false, false
 	if names, err := k.nl.Tables(); err == nil {
@@ -527,7 +545,7 @@ func (k *kernel) checkTable() {
 		if !failed && k.log != nil {
 			k.log.Error("the nftables ruleset changed and the policy table could not be installed again; peers may reach every port", "err", err)
 		}
-		return
+		return tableLook{changed: true, owed: true}
 	}
 	if missing {
 		k.restored++
@@ -541,6 +559,7 @@ func (k *kernel) checkTable() {
 	if missing || failed || !known || k.gapCut {
 		k.cutAfterGapLocked()
 	}
+	return tableLook{changed: true, owed: k.owedLocked()}
 }
 
 // cutAfterGapLocked does the cut SetInbound does on a change of rules
@@ -596,6 +615,13 @@ func (k *kernel) GuardErr() error {
 		return fmt.Errorf("the mesh address is reachable from other interfaces: the nftables table is not in place: %w", k.tableErr)
 	}
 	return nil
+}
+
+// GuardChanges tells when the table was lost or is in place again.
+func (k *kernel) GuardChanges() <-chan struct{} {
+	k.fmu.Lock()
+	defer k.fmu.Unlock()
+	return k.signal.changes()
 }
 
 // TableRestored is how many times another program removed the policy
@@ -898,6 +924,12 @@ func (k *kernel) flushLocked(match func(netlink.Flow) bool) error {
 // generation can't be read, nothing is remembered and the next call
 // applies again. k.fmu is held.
 func (k *kernel) applyLocked() error {
+	defer func() {
+		k.signal.set(k.tableErr != nil)
+		if k.owedLocked() {
+			poke(k.wake)
+		}
+	}()
 	if k.leaseDue() {
 		k.leaseUntil = leaseEnd(k.lease)
 	}

@@ -147,6 +147,23 @@ func GuardErr(dp Datapath) error {
 	return nil
 }
 
+// GuardWatcher is implemented by the datapaths that look after the guard
+// themselves and say when they found it otherwise than before: a value on
+// the channel means that GuardErr may answer nil now and didn't before, or
+// the other way round. There is one reader per datapath. The channel is
+// nil if the datapath can't tell, and it is never closed.
+type GuardWatcher interface {
+	GuardChanges() <-chan struct{}
+}
+
+// GuardChanges is dp's GuardChanges; nil for a datapath that can't tell.
+func GuardChanges(dp Datapath) <-chan struct{} {
+	if g, ok := dp.(GuardWatcher); ok {
+		return g.GuardChanges()
+	}
+	return nil
+}
+
 // ExitServer is implemented by the datapath that can be an exit node:
 // ExitErr says why this node, as an exit node, is not forwarding for its
 // clients right now (nil: it is, or it is no exit node). Like GuardErr it

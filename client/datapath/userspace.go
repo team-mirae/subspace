@@ -56,6 +56,9 @@ type osNet interface {
 	// guardErr says why the address set last is not shielded from the
 	// machine's other interfaces (Guarded); nil when it is.
 	guardErr() error
+	// guardChanges tells when guardErr may answer otherwise than before
+	// (GuardWatcher); nil if it can't.
+	guardChanges() <-chan struct{}
 }
 
 // filteredTUN is the TUN as the device reads it: without the packets this
@@ -155,6 +158,8 @@ func (u *userspace) SetAddress(ip netip.Addr) error {
 // GuardErr: the filter sees only what comes through the TUN, so keeping the
 // address off the other interfaces is the OS's part (osNet).
 func (u *userspace) GuardErr() error { return u.os.guardErr() }
+
+func (u *userspace) GuardChanges() <-chan struct{} { return u.os.guardChanges() }
 
 func (u *userspace) SetEndpoint(peer wireguard.PublicKey, ep netip.AddrPort) error {
 	u.dev.SetEndpoint(peer, ep)

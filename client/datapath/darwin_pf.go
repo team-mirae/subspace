@@ -49,6 +49,11 @@ var pfTokenFile = "/var/run/subspace-pf.token"
 // another program reloaded pf without it or disabled pf (tests set it).
 var pfCheckEvery = 10 * time.Second
 
+// switchCheckEvery is how often the kernel's own switches (guardErr) are
+// read while the anchor is not in place and they alone decide whether the
+// mesh address is shielded (tests set it).
+var switchCheckEvery = 5 * time.Second
+
 // pfRules: loopback traffic to the mesh address passes (a local program
 // talking to it), and any other interface but the utun is refused.
 func pfRules(ifname string, addrs ...netip.Addr) string {
@@ -165,6 +170,10 @@ var errPFNoComApple = errors.New(`no pf guard: the main pf ruleset does not eval
 func (d *darwinNet) applyPFLocked() {
 	d.pfErr = d.loadPFLocked()
 	d.logPFLocked()
+	d.signal.set(d.guardErrLocked() != nil)
+	if d.pfErr != nil {
+		poke(d.wake)
+	}
 }
 
 // logPFLocked logs d.pfErr once for each distinct error: the check runs
@@ -338,19 +347,40 @@ func validIfname(s string) bool {
 	return true
 }
 
-// watchPF runs checkPF every interval until close.
-func (d *darwinNet) watchPF(every time.Duration, stop chan struct{}) {
+// watchPF runs checkPF every interval until close. While the anchor is not
+// in place it also reads the kernel's switches, which other programs turn
+// without a word (Internet Sharing, a virtual machine), every
+// switchCheckEvery.
+func (d *darwinNet) watchPF(every time.Duration, stop, wake chan struct{}) {
 	defer d.watching.Done()
 	t := time.NewTicker(every)
 	defer t.Stop()
+	switches := time.NewTimer(switchCheckEvery)
+	defer switches.Stop()
 	for {
 		select {
 		case <-stop:
 			return
 		case <-t.C:
 			d.checkPF()
+		case <-switches.C:
+		case <-wake:
+		}
+		if d.tellGuard() {
+			switches.Stop()
+		} else {
+			switches.Reset(switchCheckEvery)
 		}
 	}
+}
+
+// tellGuard tells the daemon if the guard was put in place or lost since
+// the last time, and reports whether the anchor is in place.
+func (d *darwinNet) tellGuard() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.signal.set(d.guardErrLocked() != nil)
+	return d.pfErr == nil
 }
 
 // checkPF installs the guard again if another program reloaded pf without

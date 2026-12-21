@@ -54,7 +54,9 @@ type darwinNet struct {
 	exitOn   bool
 	exitMesh []netip.Prefix
 	restored int
+	signal   guardSignal
 	stop     chan struct{}
+	wake     chan struct{} // the anchor could not be put in place
 	watching sync.WaitGroup
 	closed   bool
 }
@@ -108,9 +110,9 @@ func (d *darwinNet) setAddress(ifname string, ip netip.Addr) error {
 		if !d.closed {
 			d.applyPFLocked()
 			if d.stop == nil && pfCheckEvery > 0 {
-				d.stop = make(chan struct{})
+				d.stop, d.wake = make(chan struct{}), make(chan struct{}, 1)
 				d.watching.Add(1)
-				go d.watchPF(pfCheckEvery, d.stop)
+				go d.watchPF(pfCheckEvery, d.stop, d.wake)
 			}
 		}
 		d.mu.Unlock()
@@ -173,8 +175,12 @@ func (d *darwinNet) close(string) {
 // address, past the filter, which only sees the tunnel.
 func (d *darwinNet) guardErr() error {
 	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.guardErrLocked()
+}
+
+func (d *darwinNet) guardErrLocked() error {
 	v4, v6, pfErr := d.v4, d.v6, d.pfErr
-	d.mu.Unlock()
 	if (v4 || v6) && pfErr == nil {
 		return nil
 	}
@@ -198,4 +204,13 @@ func (d *darwinNet) guardErr() error {
 		}
 	}
 	return nil
+}
+
+// guardChanges tells when guardErr may answer otherwise than before: the
+// watch found the anchor gone or put it back, or, while the anchor is not in
+// place, the kernel's switches were changed (watchPF).
+func (d *darwinNet) guardChanges() <-chan struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.signal.changes()
 }

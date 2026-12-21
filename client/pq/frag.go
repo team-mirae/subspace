@@ -5,6 +5,7 @@ package pq
 import (
 	"bytes"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -29,6 +30,16 @@ const (
 	maxFragPayload = largeFragPayload
 
 	reassemblyTTL = 10 * time.Second
+	// maxAltFrags is how many fragments a message in assembly keeps beside
+	// the first that came for their place, and maxCandidates how many
+	// messages are made of one assembly (see reassembly.alts). A message
+	// that is complete is kept for lateTTL more, among the last maxLate of
+	// its pool, for the fragment that comes after the one that completed
+	// it (fragTable.late).
+	maxAltFrags   = 2
+	maxCandidates = 4
+	lateTTL       = 2 * time.Second
+	maxLate       = 16
 	// maxFragsPerSrc is how many messages one source may have in assembly.
 	// A source is an address and port a peer is known at, and for anything
 	// else an IPv4 address or an IPv6 /64, whatever the port: one host used
@@ -67,6 +78,10 @@ type fragTable struct {
 	byKey map[fragKey]*reassembly
 	bySrc map[fragSrc]fragList // per source, oldest first
 	pools [3]fragList          // per pool, oldest first
+	// late are the messages completed last, per pool and oldest first:
+	// out of the table and its counts, and still there for a fragment
+	// that differs from the one they were completed with.
+	late [3][]*reassembly
 }
 
 // Pools of the fragment table.
@@ -101,9 +116,26 @@ type reassembly struct {
 	parts   [][]byte
 	got     int
 	expires time.Time
+	// alts are fragments that came for a place that was taken, with other
+	// bytes. Fragments carry no authentication (the message they make up
+	// does), and the first to come for a place used to be the only one
+	// kept: whoever saw a message's id could send one forged fragment
+	// ahead of the real one, the message then failed its check, and with
+	// that kept up no exchange completed until the tunnel failed closed
+	// (round 11). Both are kept now, and every message they make is
+	// handed on for its own check to pick the real one. A complete
+	// assembly leaves the table and is kept a moment longer (fragTable.late)
+	// for the real fragment that comes after the forged one completed it.
+	alts []altFrag
 
 	prev, next   *reassembly // in fragTable.pools[pool]
 	sprev, snext *reassembly // in fragTable.bySrc[src]
+}
+
+// altFrag is a second fragment for a place of a message in assembly.
+type altFrag struct {
+	idx int
+	b   []byte
 }
 
 // fragList is a list of reassemblies in order of arrival.
@@ -132,11 +164,31 @@ func sourceOf(from netip.AddrPort, relayed bool) netip.Addr {
 // the message came in fewer fragments than the old size makes of it, so
 // its sender cuts at the larger size (and takes it).
 func (t *fragTable) add(f []byte, from netip.AddrPort, relayed bool, now time.Time) (msg []byte, large bool) {
-	msg = t.assemble(f, from, relayed, now)
-	return msg, msg != nil && int(f[8]) < fragCount(len(msg), fragPayload)
+	msgs, large := t.addAll(f, from, relayed, now)
+	if len(msgs) == 0 {
+		return nil, false
+	}
+	return msgs[0], large
 }
 
+// addAll is add for a frame that may complete more than one message: the
+// one made of the fragments that came first, and those made with a second
+// fragment that came for a place (reassembly.alts). At most one of them is
+// what the sender sent; the caller's checks say which.
+func (t *fragTable) addAll(f []byte, from netip.AddrPort, relayed bool, now time.Time) (msgs [][]byte, large bool) {
+	msgs = t.assembleAll(f, from, relayed, now)
+	return msgs, len(msgs) > 0 && int(f[8]) < fragCount(len(msgs[0]), fragPayload)
+}
+
+// assemble is assembleAll's first message, or nil.
 func (t *fragTable) assemble(f []byte, from netip.AddrPort, relayed bool, now time.Time) []byte {
+	if msgs := t.assembleAll(f, from, relayed, now); len(msgs) > 0 {
+		return msgs[0]
+	}
+	return nil
+}
+
+func (t *fragTable) assembleAll(f []byte, from netip.AddrPort, relayed bool, now time.Time) [][]byte {
 	if len(f) < frameHeader || f[0] != 'S' || f[1] != 'Q' || f[2] != 1 {
 		return nil
 	}
@@ -151,7 +203,7 @@ func (t *fragTable) assemble(f []byte, from netip.AddrPort, relayed bool, now ti
 		return nil
 	}
 	if count == 1 {
-		return bytes.Clone(payload)
+		return [][]byte{bytes.Clone(payload)}
 	}
 	if len(payload) > maxFragPayload {
 		return nil
@@ -183,6 +235,20 @@ func (t *fragTable) assemble(f []byte, from netip.AddrPort, relayed bool, now ti
 	}
 	r := t.byKey[key]
 	if r == nil {
+		// A fragment of a message that was complete a moment ago: nothing
+		// new if it is one the message was made of, and otherwise the
+		// messages it makes with the rest.
+		for _, d := range t.late[pool] {
+			if d.key != key {
+				continue
+			}
+			if now.After(d.expires) || len(d.parts) != count || bytes.Equal(d.parts[idx], payload) || len(d.alts) >= maxAltFrags ||
+				slices.ContainsFunc(d.alts, func(a altFrag) bool { return a.idx == idx && bytes.Equal(a.b, payload) }) {
+				return nil
+			}
+			d.alts = append(d.alts, altFrag{idx, bytes.Clone(payload)})
+			return d.candidates(len(d.alts) - 1)
+		}
 		// Make room by evicting the oldest, of this source first, so a
 		// flood of first fragments can't lock everyone out, and a source
 		// that floods only loses its own; then the oldest of the source's
@@ -205,7 +271,7 @@ func (t *fragTable) assemble(f []byte, from netip.AddrPort, relayed bool, now ti
 			for len(parts) < count {
 				parts = append(parts, nil)
 			}
-			r.parts, r.got = parts[:count], 0
+			r.parts, r.got, r.alts = parts[:count], 0, nil
 		} else {
 			r = &reassembly{parts: make([][]byte, count)}
 		}
@@ -232,8 +298,18 @@ func (t *fragTable) assemble(f []byte, from netip.AddrPort, relayed bool, now ti
 		l.n++
 		t.bySrc[src] = l
 	}
-	if len(r.parts) != count || len(r.parts[idx]) != 0 {
+	if len(r.parts) != count {
 		return nil
+	}
+	if len(r.parts[idx]) != 0 {
+		// The place is taken: the same fragment again is nothing new, and
+		// another one for it is kept beside the first, up to a few.
+		if bytes.Equal(r.parts[idx], payload) || len(r.alts) >= maxAltFrags ||
+			slices.ContainsFunc(r.alts, func(a altFrag) bool { return a.idx == idx && bytes.Equal(a.b, payload) }) {
+			return nil
+		}
+		r.alts = append(r.alts, altFrag{idx, bytes.Clone(payload)})
+		return nil // with the rest, when the last place is filled
 	}
 	r.parts[idx] = append(r.parts[idx][:0], payload...)
 	r.got++
@@ -241,11 +317,48 @@ func (t *fragTable) assemble(f []byte, from netip.AddrPort, relayed bool, now ti
 		return nil
 	}
 	t.remove(r)
-	msg := bytes.Join(r.parts, nil)
-	if !countOK(msg[0], count) {
-		return nil
+	msgs := r.candidates(-1)
+	if len(msgs) > 0 {
+		// Kept a moment longer, outside the table: see late.
+		r.expires = now.Add(lateTTL)
+		l := append(t.late[pool], r)
+		if len(l) > maxLate {
+			l = l[1:]
+		}
+		t.late[pool] = l
 	}
-	return msg
+	return msgs
+}
+
+// candidates are the messages a complete assembly makes: of the fragments
+// that came first, and of each choice among the second ones (two for one
+// place are never in the same message). must >= 0: only those that use
+// alts[must], the fragment that has just come. Those whose first byte
+// doesn't go with the fragment count are left out.
+func (r *reassembly) candidates(must int) [][]byte {
+	var out [][]byte
+	n := len(r.alts)
+choices:
+	for mask := 0; mask < 1<<n && len(out) < maxCandidates; mask++ {
+		if must >= 0 && mask&(1<<must) == 0 {
+			continue
+		}
+		parts := slices.Clone(r.parts)
+		used := map[int]bool{}
+		for i, a := range r.alts {
+			if mask&(1<<i) == 0 {
+				continue
+			}
+			if used[a.idx] {
+				continue choices
+			}
+			used[a.idx], parts[a.idx] = true, a.b
+		}
+		if msg := bytes.Join(parts, nil); countOK(msg[0], len(r.parts)) {
+			out = append(out, msg)
+		}
+	}
+	return out
 }
 
 // remove takes r out of the table. t.mu is held.

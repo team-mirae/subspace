@@ -251,6 +251,17 @@ func (s *session) pathLook(pace *pathPace, now time.Time) time.Duration {
 	for k, st := range stats {
 		seen[relaynet.Key(k)] = pathStats(st)
 	}
+	// The key exchange is told where each peer's WireGuard packets come
+	// from: what vouches for an address it only heard a message from.
+	if m := s.links.pq.Load(); m != nil {
+		live := make(map[wireguard.PublicKey]netip.Addr, len(stats))
+		for k, st := range stats {
+			if st.Endpoint.IsValid() && !relaynet.IsVirtual(st.Endpoint) {
+				live[k] = st.Endpoint.Addr()
+			}
+		}
+		m.SetLive(live)
+	}
 	for k, ep := range s.paths.Evaluate(seen, now) {
 		if err := s.dp.SetEndpoint(wireguard.PublicKey(k), ep); err != nil {
 			s.d.log.Debug("set endpoint", "err", err)

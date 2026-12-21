@@ -262,6 +262,9 @@ type peerState struct {
 
 	// v2 responder: Init2 answered, waiting for InitConf (by session id);
 	// acked keeps recent Acks to answer InitConf retransmissions.
+	// live is the address the peer's WireGuard packets come from now, if
+	// it has a direct endpoint (SetLive).
+	live       netip.Addr
 	awaiting   map[[8]byte]*awaitConf
 	answered   uint64 // Inits answered so far (awaitConf.n)
 	acked      map[[8]byte]*ackedConf
@@ -728,8 +731,12 @@ func (m *Manager) targets(st *peerState) []netip.AddrPort {
 	}
 	relay = add(relay, st.viaRelay)
 	// A rotation goes first only to where the peer last answered directly:
-	// one Init instead of four, and no relay sees it.
-	if st.sinceOK == 0 && !st.pskAt.IsZero() && st.lastDirect.IsValid() {
+	// one Init instead of four, and no relay sees it. Only if something
+	// else says the peer is at that address, though: the message that
+	// taught it can be a copy of the peer's own, sent first from anywhere
+	// by whoever saw it, and the rotation's one Init then went wherever
+	// they chose, with five seconds lost before the retry (round 11).
+	if st.sinceOK == 0 && !st.pskAt.IsZero() && st.lastDirect.IsValid() && m.vouched(st, st.lastDirect) {
 		return direct[:1]
 	}
 	// Otherwise every path at once: a first exchange, a retry, or a
@@ -744,6 +751,36 @@ func (m *Manager) targets(st *peerState) []netip.AddrPort {
 		return append(direct, relay[0])
 	}
 	return direct[:min(len(direct), maxTargets)]
+}
+
+// vouched reports whether something other than a message of the key
+// exchange says the peer is at a's address: the map lists an endpoint of
+// the peer's there (a NAT gives the exchange's socket a port of its own, so
+// the address is compared and not the port), or the peer's WireGuard
+// packets, which nobody can send for it, come from there (SetLive). m.mu is
+// held.
+func (m *Manager) vouched(st *peerState, a netip.AddrPort) bool {
+	ip := a.Addr().Unmap()
+	if st.live.IsValid() && st.live == ip {
+		return true
+	}
+	for _, e := range st.Endpoints {
+		if !m.relayed(st, e) && e.Addr().Unmap() == ip {
+			return true
+		}
+	}
+	return false
+}
+
+// SetLive says where each peer's WireGuard packets come from now (the
+// address of its current endpoint, for the peers that have a direct one):
+// see vouched. A peer that is not named has none.
+func (m *Manager) SetLive(live map[wireguard.PublicKey]netip.Addr) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, st := range m.peers {
+		st.live = live[k].Unmap()
+	}
 }
 
 // heardAt records where an authenticated message of the peer's came from.
@@ -1099,7 +1136,8 @@ func (m *Manager) tick() {
 // it came from from: the sender's virtual address, which the relay code
 // derives from the peer the relay named.
 func (m *Manager) Inject(frame []byte, from netip.AddrPort) {
-	if msg, large := m.frags.add(frame, from, true, m.now()); msg != nil {
+	msgs, large := m.frags.addAll(frame, from, true, m.now())
+	for _, msg := range msgs {
 		m.handle(msg, from, true, large)
 	}
 }
@@ -1178,7 +1216,8 @@ func (m *Manager) read() {
 		}
 		fails = 0
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
-		if msg, large := m.frags.add(buf[:n], from, false, m.now()); msg != nil {
+		msgs, large := m.frags.addAll(buf[:n], from, false, m.now())
+		for _, msg := range msgs {
 			m.dispatch(msg, from, large)
 		}
 	}

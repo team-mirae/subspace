@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -503,5 +504,174 @@ func TestHeldBackInitConfAheadOfTheNewerOne(t *testing.T) {
 	r.handle(confX, from, false, false)
 	if _, n := kr.last(si.WG); n != 1 {
 		t.Fatalf("the older InitConf installed after all (installs: %d)", n)
+	}
+}
+
+// Round 11: a copy of the peer's genuine InitConf, sent first from an
+// address of the sender's choosing, completed the exchange there, and the
+// next rotation's one Init went to that address: five seconds lost each
+// rotation, and a 3.5 kB datagram to whoever was named. A rotation goes to
+// the last address alone only when the map lists the peer there or its
+// WireGuard packets come from there; otherwise to every path.
+func TestRotationGoesAloneOnlyToAVouchedAddress(t *testing.T) {
+	var mu sync.Mutex
+	clk := time.Now()
+	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clk }
+	r, sr, _ := manager(t, now)
+	i, si, _ := manager(t, now)
+	genuine := netip.MustParseAddrPort("192.0.2.10:4000")
+	spoofed := netip.MustParseAddrPort("203.0.113.66:9999")
+	listed := netip.MustParseAddrPort("192.0.2.10:41821") // the map's endpoint: the peer's address, its own port
+	// (The endpoint is listed after the exchange: with an address to send
+	// to, r would start an exchange of its own and might refuse this one.)
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public()}})
+
+	_, conf := exchangeTo(t, i, si, r, sr, genuine)
+	r.handle(conf, spoofed, false, false) // the copy, first
+	r.handle(conf, genuine, false, false) // the genuine one, later
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), Endpoints: []netip.AddrPort{listed}}})
+	r.mu.Lock()
+	if got := r.peers[si.WG].lastDirect; got != spoofed {
+		r.mu.Unlock()
+		t.Fatalf("the last address is %v, want the copy's (%v) for this test to say anything", got, spoofed)
+	}
+	r.mu.Unlock()
+	targets := func() []netip.AddrPort {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		st := r.peers[si.WG]
+		st.sinceOK = 0 // the next attempt is a rotation's first
+		return slices.Clone(r.targets(st))
+	}
+	if got := targets(); len(got) < 2 || !slices.Contains(got, listed) {
+		t.Fatalf("after a raced copy the rotation goes to %v, want every path (the listed %v among them)", got, listed)
+	}
+	// The peer's WireGuard packets come from that address: it is the peer's.
+	r.SetLive(map[wireguard.PublicKey]netip.Addr{si.WG: spoofed.Addr()})
+	if got := targets(); !slices.Equal(got, []netip.AddrPort{spoofed}) {
+		t.Fatalf("with the peer's WireGuard endpoint at the address: %v", got)
+	}
+	r.SetLive(nil)
+	// And one at the listed address (another port: a NAT's mapping).
+	r.mu.Lock()
+	r.peers[si.WG].lastDirect = genuine
+	r.mu.Unlock()
+	if got := targets(); !slices.Equal(got, []netip.AddrPort{genuine}) {
+		t.Fatalf("with the last address at a listed endpoint's: %v", got)
+	}
+}
+
+// Round 11: fragments carry no authentication, and the first to come for a
+// place was the only one kept. Whoever saw a message's id sent one forged
+// fragment ahead of the real one; the message failed its check, the real
+// fragment was dropped as a duplicate, and with that kept up no exchange
+// completed. A second, different fragment for a place is kept beside the
+// first, and every message the fragments make is handed on: the real one is
+// among them whether the forged fragment came before the message was
+// complete or was the one that completed it.
+func TestForgedFragmentDoesNotDisplaceTheRealOne(t *testing.T) {
+	msg := make([]byte, keyx.InitSize+initAuthExtra)
+	msg[0] = TypeInitAuth
+	for i := 1; i < len(msg); i++ {
+		msg[i] = byte(i)
+	}
+	fr := frames(msg)
+	if len(fr) < 3 {
+		t.Fatalf("%d fragments", len(fr))
+	}
+	from := netip.MustParseAddrPort("192.0.2.1:5000")
+	now := time.Now()
+	forge := func(i int) []byte {
+		f := bytes.Clone(fr[i])
+		f[frameHeader] ^= 0xff
+		return f
+	}
+	has := func(msgs [][]byte) bool {
+		return slices.ContainsFunc(msgs, func(m []byte) bool { return bytes.Equal(m, msg) })
+	}
+
+	// Ahead of the real fragment, in the middle of the message.
+	var ft fragTable
+	ft.addAll(fr[0], from, false, now)
+	ft.addAll(forge(1), from, false, now)
+	var got [][]byte
+	for _, f := range fr[1:] {
+		msgs, _ := ft.addAll(f, from, false, now)
+		got = append(got, msgs...)
+	}
+	if !has(got) || len(got) != 2 {
+		t.Fatalf("a forged fragment ahead of the real one: %d messages, the real one among them %v", len(got), has(got))
+	}
+
+	// As the fragment that completes the message: the real one comes after.
+	ft = fragTable{}
+	last := len(fr) - 1
+	for _, f := range fr[:last] {
+		ft.addAll(f, from, false, now)
+	}
+	bad, _ := ft.addAll(forge(last), from, false, now)
+	if len(bad) != 1 || has(bad) {
+		t.Fatalf("the forged last fragment made %d messages", len(bad))
+	}
+	good, _ := ft.addAll(fr[last], from, false, now)
+	if len(good) != 1 || !has(good) {
+		t.Fatalf("the real last fragment after a forged one: %d messages, the real one among them %v", len(good), has(good))
+	}
+	// The same fragments again are nothing new, and what is kept beside
+	// the first is bounded.
+	if again, _ := ft.addAll(fr[last], from, false, now); len(again) != 0 {
+		t.Fatal("a repeated fragment made a message again")
+	}
+	n := 0
+	for i := 0; i < 20; i++ {
+		f := bytes.Clone(fr[last])
+		f[frameHeader+1] = byte(i + 1)
+		msgs, _ := ft.addAll(f, from, false, now)
+		n += len(msgs)
+	}
+	if n > maxCandidates {
+		t.Fatalf("20 more fragments for one place made %d messages", n)
+	}
+	// One frame is still one message, and the first answer is the old one.
+	one, _ := (&fragTable{}).add(frames([]byte{keyx.TypeAck, 1, 2, 3})[0], from, false, now)
+	if len(one) != 4 {
+		t.Fatalf("a message in one frame: %x", one)
+	}
+}
+
+// With a forged fragment raced in, the exchange still completes: the
+// message made with it fails its MAC and costs nothing more, and the real
+// one is answered.
+func TestExchangeSurvivesAForgedFragment(t *testing.T) {
+	r, sr, _ := manager(t)
+	i, si, _ := manager(t)
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public()}})
+	from := netip.MustParseAddrPort("192.0.2.10:4000")
+	init, pend, err := si.Initiate(sr.WG, sr.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.mu.Lock()
+	key := i.initKey(sr.WG)
+	i.mu.Unlock()
+	fr := frames(i.sealInit(key, init))
+	forged := bytes.Clone(fr[len(fr)-1])
+	forged[len(forged)-1] ^= 1
+	deliver := func(f []byte) {
+		msgs, large := r.frags.addAll(f, from, false, r.now())
+		for _, m := range msgs {
+			r.handle(m, from, false, large)
+		}
+	}
+	for _, f := range fr[:len(fr)-1] {
+		deliver(f)
+	}
+	deliver(forged)        // ahead of the real last fragment
+	deliver(fr[len(fr)-1]) // the real one
+	r.mu.Lock()
+	a := r.peers[si.WG].awaiting[pend.SessionID]
+	r.mu.Unlock()
+	if a == nil {
+		t.Fatal("the Init was not answered after a forged fragment was raced in")
 	}
 }

@@ -230,3 +230,38 @@ func TestGateConfigOnePollPerNode(t *testing.T) {
 		t.Fatal("the current poll didn't see the change")
 	}
 }
+
+// Round 10: a gate host that may only answer a node is given none of the
+// node's addresses, and a punch call told it those of the node's
+// interfaces all the same. The map marks such a peer, and the node then
+// lists only its mappings for it. A gate host that may open connections to
+// the node (a route's target) has the node's addresses from the map and is
+// not marked; nor is any other peer that may only answer, which may be
+// behind a NAT on the node's own network.
+func TestMapMarksGateHostsForMappedOnlyCalls(t *testing.T) {
+	w := setup(t)
+	mac, vps := w.enroll("mac", "core"), w.enroll("vps", "cloud")
+	_, gate := w.enrollGate("gw1")
+	w.addRoute("app", gate, vps, nil)
+	m, code := w.sync(mac, 0)
+	if code != 200 {
+		t.Fatalf("sync: %d", code)
+	}
+	gw := peerByName(m, "gw1")
+	if gw == nil || !gw.MayOpen {
+		t.Fatalf("mac's entry for the gate host: %+v", gw)
+	}
+	if !gw.CallMappedOnly {
+		t.Error("a gate host that may only answer the node is not marked")
+	}
+	if p := peerByName(m, "vps"); p == nil || p.CallMappedOnly {
+		t.Errorf("a peer outside a gate tranche that may only answer: %+v", p)
+	}
+	m, code = w.sync(vps, 0)
+	if code != 200 {
+		t.Fatalf("sync: %d", code)
+	}
+	if p := peerByName(m, "gw1"); p == nil || p.CallMappedOnly {
+		t.Errorf("the gate host that may open its route's port on the node: %+v", p)
+	}
+}

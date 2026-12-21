@@ -144,6 +144,11 @@ type PeerInfo struct {
 	// (relayproto.PunchCall): while it is reached through a relay it is
 	// asked to probe this node's addresses (see Rounds).
 	Call bool
+	// MappedOnly: a punch call to the peer, and an answer to one of its
+	// calls, lists only the mappings relays showed this node and none of
+	// its interfaces' addresses (api.Peer.CallMappedOnly: a gate host that
+	// the map gives none of this node's addresses).
+	MappedOnly bool
 }
 
 // Paths chooses, per peer, a direct endpoint or a relay.

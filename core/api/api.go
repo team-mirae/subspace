@@ -549,6 +549,15 @@ type Peer struct {
 	// node it is allowed to use). The node does so only when its user
 	// chose that exit (subspace exit NAME).
 	Exit bool `json:"exit,omitempty"`
+	// CallMappedOnly: in a punch call to the peer, and in the answer to
+	// one of its calls, this node lists only the mappings relays showed it,
+	// none of its interfaces' addresses. Set for a gate host that may not
+	// open connections to this node: the map gives such a host none of
+	// this node's addresses, and a call would hand it those of the node's
+	// LAN, bridges and other tunnels all the same. A gate host is on the
+	// public internet, so the mapping is all it could use. A client that
+	// doesn't know the field lists everything, as before it existed.
+	CallMappedOnly bool `json:"call_mapped_only,omitempty"`
 }
 
 // Peer capabilities (Peer.Caps): forms a client takes from v0.5.8 on.

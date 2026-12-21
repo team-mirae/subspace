@@ -64,7 +64,7 @@ type Sock struct {
 	// Punch calls: where this node is (SetCallAddrs), which of a caller's
 	// addresses are probed (SetCallFilter), the time values already taken
 	// per caller and the pace calls are acted on.
-	callAddrs  func() []netip.AddrPort
+	callAddrs  func(mappedOnly bool) []netip.AddrPort
 	callFilter func([]netip.AddrPort) []netip.AddrPort
 	callSeen   map[Key]*relayproto.Replay
 	callPace   map[Key]*tokens
@@ -496,9 +496,10 @@ func (s *Sock) Deliver(src Key, payload []byte) {
 
 // SetCallAddrs sets where the addresses of this node's punch calls come
 // from: the addresses a peer may reach it at, best first (its interfaces',
-// the mappings relays showed it). Without it no call is sent or answered
-// with one.
-func (s *Sock) SetCallAddrs(f func() []netip.AddrPort) {
+// the mappings relays showed it), or with mappedOnly the mappings alone
+// (PeerInfo.MappedOnly).
+// Without it no call is sent or answered with one.
+func (s *Sock) SetCallAddrs(f func(mappedOnly bool) []netip.AddrPort) {
 	s.mu.Lock()
 	s.callAddrs = f
 	s.mu.Unlock()
@@ -527,7 +528,14 @@ func (s *Sock) call(peer Key, flags byte) {
 	if rel == nil || paths == nil || addrs == nil || key == nil {
 		return
 	}
-	list := addrs()
+	// A gate host that the map gives none of this node's addresses is told
+	// none of its interfaces' here either (PeerInfo.MappedOnly): a call,
+	// which this node sends unasked while the peer is on a relay and in
+	// answer to any call of the peer's, handed a host on the public
+	// internet the addresses of the node's LAN, bridges and other tunnels
+	// (round 10). Any other peer that may only answer gets them: it may be
+	// behind a NAT on this node's own network, where only they lead.
+	list := addrs(paths.peerInfo(peer).MappedOnly)
 	if len(list) > relayproto.MaxCallAddrs {
 		list = list[:relayproto.MaxCallAddrs]
 	}

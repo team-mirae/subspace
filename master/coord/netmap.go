@@ -209,6 +209,9 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 		}
 		if p.MayOpen || !bare || useExit {
 			p.Name, p.FQDN, p.Tranche, p.Ports = other.Name, c.FQDN(other, ot), ot.Name, out.Ranges()
+			// A gate host that may only answer this node is given none of
+			// its addresses, and is to be told none in a punch call either.
+			p.CallMappedOnly = ot.Gate && in.Empty()
 			if live {
 				p.Endpoints, p.PQPort, p.SSHPort = candidates(ods, mv.observed[other.ID]), ods.PQPort, ods.SSHPort
 				p.ClientVersion = ods.Version

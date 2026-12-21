@@ -402,7 +402,10 @@ func (s *session) applyLocked(m *api.NetMap) {
 			cands[key] = eps
 			// (Punch calls go by the peer's release, as frame types do:
 			// core/relayproto.)
-			info[key] = relaynet.PeerInfo{Punch2: peerHas(p, aware, api.PeerCapPunch2), Call: peerSince(p.ClientVersion, "v0.5.16")}
+			// The peer is told this node's interface addresses in a call
+			// only if the map gives it this node's addresses too, which it
+			// does for a peer that may open connections here.
+			info[key] = relaynet.PeerInfo{Punch2: peerHas(p, aware, api.PeerCapPunch2), Call: peerSince(p.ClientVersion, "v0.5.16"), Addrs: opens(p)}
 			if p.Tranche != "" {
 				tranches[key] = p.Tranche
 			}

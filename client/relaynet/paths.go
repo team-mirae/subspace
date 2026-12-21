@@ -144,6 +144,13 @@ type PeerInfo struct {
 	// (relayproto.PunchCall): while it is reached through a relay it is
 	// asked to probe this node's addresses (see Rounds).
 	Call bool
+	// Addrs: the map gives the peer this node's addresses (it may open
+	// connections to this node). A peer that may only answer this node is
+	// given none of them, and a punch call to it, or an answer to one of
+	// its calls, lists no interface address either: only the mappings
+	// relays showed this node, which is where the peer would see this
+	// node's packets come from anyway (Sock.call).
+	Addrs bool
 }
 
 // Paths chooses, per peer, a direct endpoint or a relay.

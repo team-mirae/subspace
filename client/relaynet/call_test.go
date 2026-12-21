@@ -79,9 +79,9 @@ func TestPunchCallOpensThePathFromBehind(t *testing.T) {
 	a.relayed(b.key)
 	b.relayed(a.key)
 	keep := func(in []netip.AddrPort) []netip.AddrPort { return in }
-	a.sock.SetCallAddrs(func() []netip.AddrPort { return []netip.AddrPort{dead.addr, a.addr} })
+	a.sock.SetCallAddrs(func(bool) []netip.AddrPort { return []netip.AddrPort{dead.addr, a.addr} })
 	a.sock.SetCallFilter(keep)
-	b.sock.SetCallAddrs(func() []netip.AddrPort { return []netip.AddrPort{b.addr} })
+	b.sock.SetCallAddrs(func(bool) []netip.AddrPort { return []netip.AddrPort{b.addr} })
 	b.sock.SetCallFilter(keep)
 	var told atomic.Int32
 	b.paths.SetNotify(func() { told.Add(1) })
@@ -443,5 +443,89 @@ func TestProbeFromAnUnlistedAddressIsProbedBack(t *testing.T) {
 	}
 	if b := peer.recv(); b != nil {
 		t.Fatal("a direct peer's probe was probed back")
+	}
+}
+
+// calls returns the address lists of the calls n queued for the relay,
+// opened with the key of n's calls to the peer.
+func (n *punchNode) calls(t *testing.T, callKey []byte) [][]netip.AddrPort {
+	t.Helper()
+	q := n.sock.rel.relays["r"].sendq
+	var out [][]netip.AddrPort
+	for {
+		select {
+		case f := <-q:
+			d, err := relayproto.ParseData(f[2:], false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if relayproto.IsFrame(d.Payload) && relayproto.Type(d.Payload) == relayproto.TypePunchCall {
+				_, _, addrs, err := relayproto.ParsePunchCall(d.Payload, callKey)
+				if err != nil {
+					t.Fatalf("a call the peer can't open: %v", err)
+				}
+				out = append(out, addrs)
+			}
+		default:
+			return out
+		}
+	}
+}
+
+// Round 10: the map gives a peer that may only answer this node none of
+// its addresses, and a punch call handed them over all the same: the
+// node's own call each round while the peer is on a relay, and its answer
+// to any call the peer sent, listed the addresses of its LAN, bridges and
+// other tunnels. Such a peer is told the mappings relays showed the node
+// and nothing else; a peer the map gives the addresses gets them as before.
+func TestPunchCallKeepsInterfaceAddressesFromAnAnswerOnlyPeer(t *testing.T) {
+	home := newPunchNode(t)
+	gate := newRawPeer(t) // may only answer home: the map gives it none of home's addresses
+	mapping := netip.MustParseAddrPort("198.51.100.77:41820")
+	all := []netip.AddrPort{
+		netip.MustParseAddrPort("192.168.10.23:41820"), // LAN
+		netip.MustParseAddrPort("172.17.0.1:41820"),    // a bridge
+		netip.MustParseAddrPort("10.8.0.6:41820"),      // another tunnel
+		mapping,
+	}
+	home.paths.SetPeers(map[Key][]netip.AddrPort{gate.key: {netip.MustParseAddrPort("203.0.113.10:41820")}})
+	home.relayed(gate.key)
+	home.sock.SetCallAddrs(func(mappedOnly bool) []netip.AddrPort {
+		if mappedOnly {
+			return []netip.AddrPort{mapping}
+		}
+		return all
+	})
+	home.sock.SetCallFilter(func(in []netip.AddrPort) []netip.AddrPort { return in })
+	pair := gate.punchKey(home.key)
+	mine := relayproto.PunchCallKey(pair, home.key)
+	calls := 0
+	pull := func() [][]netip.AddrPort { // a call of the gate's own, which home answers with one
+		calls++ // each call carries a later time than the one before
+		call, err := relayproto.PunchCall(relayproto.PunchCallKey(pair, gate.key), uint64(time.Now().UnixMilli())+uint64(calls), 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		home.sock.Deliver(gate.key, call)
+		return home.calls(t, mine)
+	}
+
+	for _, tc := range []struct {
+		what string
+		info PeerInfo
+		want []netip.AddrPort
+	}{
+		{"a peer that may only answer", PeerInfo{Punch2: true, Call: true}, []netip.AddrPort{mapping}},
+		{"a peer the map says nothing of", PeerInfo{}, []netip.AddrPort{mapping}},
+		{"a peer that may open connections here", PeerInfo{Punch2: true, Call: true, Addrs: true}, all},
+	} {
+		home.paths.SetPeerInfo(map[Key]PeerInfo{gate.key: tc.info})
+		home.sock.Call(gate.key)
+		if got := home.calls(t, mine); len(got) != 1 || !slices.Equal(got[0], tc.want) {
+			t.Errorf("the node's own call to %s lists %v, want %v", tc.what, got, tc.want)
+		}
+		if got := pull(); len(got) != 1 || !slices.Equal(got[0], tc.want) {
+			t.Errorf("the answer to a call from %s lists %v, want %v", tc.what, got, tc.want)
+		}
 	}
 }

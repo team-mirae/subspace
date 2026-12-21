@@ -299,8 +299,13 @@ func (s *session) setupRelays() error {
 		// relayed peer to probe it, and which of a caller's addresses it
 		// probes. What a probe confirms moves an endpoint at once, not at
 		// the path loop's next look.
-		sock.SetCallAddrs(func() []netip.AddrPort {
+		sock.SetCallAddrs(func(mappedOnly bool) []netip.AddrPort {
 			mapped, _ := rel.Mapped()
+			if mappedOnly {
+				// For a peer that may only answer this node: no address
+				// of an interface, which the map withholds from it.
+				return callAddrs(nil, netip.Addr{}, mapped, s.dp.Port())
+			}
 			return callAddrs(localPrefixes(), defaultSource(), mapped, s.dp.Port())
 		})
 		sock.SetCallFilter(l.callFilter)

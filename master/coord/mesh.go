@@ -5,6 +5,7 @@ package coord
 import (
 	"net/netip"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
@@ -44,6 +45,77 @@ type meshView struct {
 	dyn      map[string]nodeState
 	observed map[string][]netip.AddrPort // node id -> where peers confirm it
 	revoked  []string                    // revokedSerials, for every map and config
+	// vis is who each node is a peer of, and with what grants, as asked for
+	// so far: what the policy says of the snapshot, which no live state
+	// changes. The views of one snapshot share it (mesh).
+	vis *visCache
+}
+
+// visEntry is one peer of a node: the ports the node may open on it (out)
+// and it on the node (in), and whether the node may use it as an exit
+// node, or serves it as one. The sets are shared by every map built from
+// them and are never added to.
+type visEntry struct {
+	id                 string
+	out, in            policy.PortSet
+	useExit, serveExit bool
+}
+
+// visCache holds the peers of the nodes of one snapshot (visEntry).
+//
+// What it keeps is the answer of the authorization rules, so it lives
+// exactly as long as what they read: one decoded snapshot, whose answers
+// hold from the view's at to its until (policy.Snapshot reads the store's
+// rows and its Now, and NextExpiry, which bounds until, is the first
+// instant at which time alone changes an answer). A commit, or the passing
+// of until, makes a new snapshot and with it an empty cache; nothing is
+// carried from one snapshot to another (round 11: the rules were evaluated
+// for every pair of nodes each time any node's address changed).
+type visCache struct {
+	mu sync.Mutex
+	m  map[string][]visEntry
+}
+
+// visible returns self's peers in the order of mv.peers.
+func (mv *meshView) visible(self *model.Node) []visEntry {
+	if mv.vis == nil {
+		return mv.computeVisible(self)
+	}
+	mv.vis.mu.Lock()
+	v, ok := mv.vis.m[self.ID]
+	mv.vis.mu.Unlock()
+	if ok {
+		return v
+	}
+	// Outside the lock: two syncs of one node don't run at once, and two
+	// answers for one node would be the same answer.
+	v = mv.computeVisible(self)
+	mv.vis.mu.Lock()
+	mv.vis.m[self.ID] = v
+	mv.vis.mu.Unlock()
+	return v
+}
+
+func (mv *meshView) computeVisible(self *model.Node) []visEntry {
+	snap := mv.snap
+	out := []visEntry{}
+	for _, id := range mv.peers {
+		if id == self.ID {
+			continue
+		}
+		other := snap.Nodes[id]
+		e := visEntry{id: id, out: snap.Grants(self, &other), in: snap.Grants(&other, self),
+			// An exit node and the nodes that may use it are peers whatever
+			// the rules say about connections between them: the exit carries
+			// their internet traffic, and its own address stays as closed to
+			// them as the rules have it.
+			useExit: snap.MayUseExit(self, &other), serveExit: snap.MayUseExit(&other, self)}
+		if e.out.Empty() && e.in.Empty() && !e.useExit && !e.serveExit {
+			continue // not visible at all: no keys, no address, no name
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 // holdsAt reports whether the view answers for now.
@@ -54,7 +126,7 @@ func (mv *meshView) holdsAt(now time.Time) bool {
 // newMeshView decodes a view from a consistent read of the store.
 func (c *Coordinator) newMeshView(r store.Reader, now time.Time) *meshView {
 	c.meshBuilds.Add(1)
-	mv := &meshView{at: now, snap: Snapshot(r, now), relays: store.List(r, db.Relays), dyn: c.dynSnapshot()}
+	mv := &meshView{at: now, snap: Snapshot(r, now), relays: store.List(r, db.Relays), dyn: c.dynSnapshot(), vis: &visCache{m: map[string][]visEntry{}}}
 	mv.kemHash = make(map[string][]byte, len(mv.snap.Nodes))
 	for id, n := range mv.snap.Nodes {
 		if !mv.snap.IsRelay(&n) { // relays are never peers (docs/relay.md)
@@ -107,6 +179,22 @@ func (c *Coordinator) mesh() *meshView {
 	c.dynMu.Unlock()
 	if mv := c.meshCur; mv != nil && mv.seq == seq && mv.dynGen == gen && mv.holdsAt(now) {
 		return mv
+	}
+	if old := c.meshCur; old != nil && old.seq == seq && old.vis != nil && old.holdsAt(now) {
+		// Only the live state changed, and the view at hand still answers
+		// for the store at this sequence and for this moment: the next view
+		// is that one with the live state of now. Nothing of the store is
+		// read again, so what it holds of the store, and what was worked
+		// out from that alone (vis), is the same as a whole, never part
+		// one snapshot and part another. (A view decoded while a commit
+		// landed holds the later state under the earlier sequence; then the
+		// sequence read above is not its own, and it is not taken here.)
+		mv := *old
+		mv.dyn = c.dynSnapshot()
+		mv.observed = observedIndex(mv.snap, mv.dyn)
+		mv.dynGen = gen
+		c.meshCur = &mv
+		return &mv
 	}
 	var mv *meshView
 	c.Store.View(func(v *store.View) error {

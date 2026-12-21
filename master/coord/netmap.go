@@ -165,22 +165,13 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 	selfSSH := dyn[self.ID].SSHPort
 	var peerTranches []string               // tranche id of each of m.Peers
 	reach := map[string]bool{self.ID: true} // nodes this node may open connections to
-	for _, id := range mv.peers {
-		if id == self.ID {
-			continue
-		}
-		other := snap.Nodes[id]
-		out := snap.Grants(&self, &other)
-		in := snap.Grants(&other, &self)
-		// An exit node and the nodes that may use it are peers whatever
-		// the rules say about connections between them: the exit carries
-		// their internet traffic, and its own address stays as closed to
-		// them as the rules have it.
-		useExit, serveExit := snap.MayUseExit(&self, &other), snap.MayUseExit(&other, &self)
-		if out.Empty() && in.Empty() && !useExit && !serveExit {
-			continue // not visible at all: no keys, no address, no name
-		}
-		out, in = withSSHPort(out, dyn[other.ID].SSHPort), withSSHPort(in, selfSSH)
+	// Who this node's peers are, and with what grants, is the policy's
+	// answer for the snapshot (meshView.visible, kept per snapshot); what
+	// follows adds the live state to it.
+	for _, ve := range mv.visible(&self) {
+		other := snap.Nodes[ve.id]
+		useExit, serveExit := ve.useExit, ve.serveExit
+		out, in := withSSHPort(ve.out, dyn[other.ID].SSHPort), withSSHPort(ve.in, selfSSH)
 		ot := snap.Tranches[other.TrancheID]
 		// A peer this node may not open connections to (it only answers
 		// one that may open them here) gets what answering needs: the

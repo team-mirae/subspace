@@ -201,6 +201,14 @@ const SyncReportNeeded = 428
 // after a sync that failed the coordinator may be another one by now.
 const HeaderSyncCaps = "Subspace-Sync-Caps"
 
+// HeaderDeltaFrom names the binary a release delta is from, by its SHA-256
+// in lower-case hex. A node that downloads a release binary sends it with the
+// one it has; a coordinator that holds a delta from that one to the binary
+// asked for answers with the delta (release.ApplyDelta) and the same header.
+// Any other answer, and any from a coordinator that doesn't know the header,
+// is without it and holds the binary itself.
+const HeaderDeltaFrom = "Subspace-Delta-From"
+
 // HasCap reports whether a capability list (SyncRequest.Caps, or the
 // value of HeaderSyncCaps) names c.
 func HasCap(list []string, c string) bool {

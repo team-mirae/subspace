@@ -32,6 +32,10 @@ func SetPublishHook(f func()) (restore func()) {
 	return func() { testHookPublishVerified = nil }
 }
 
+// MakeDeltas makes the missing deltas to the release on offer, as
+// RunReleaseDeltas does.
+func (c *Coordinator) MakeDeltas() { c.makeDeltas() }
+
 // SpendSSHCertsOf uses up what is left of the SSH certificates the nodes
 // of owner may be issued together, and returns how many that was.
 func (c *Coordinator) SpendSSHCertsOf(owner string) int {

@@ -22,8 +22,9 @@ import (
 )
 
 // Release files: <ReleaseDir>/<version>/ holds manifest.json, its two
-// signatures and <os>-<arch>/<name> binaries; <ReleaseDir>/current names
-// the version nodes are offered. The coordinator only stores and serves
+// signatures and <os>-<arch>/<name> binaries, each with a gzip copy and the
+// deltas to it (releasedelta.go); <ReleaseDir>/current names the version
+// nodes are offered. The coordinator only stores and serves
 // them: it can't sign, and nodes verify everything themselves (spec §8).
 const (
 	manifestFile = "manifest.json"
@@ -134,15 +135,26 @@ func (c *Coordinator) PublishRelease(src string) (*release.Manifest, error) {
 		os.RemoveAll(tmp)
 		return nil, err
 	}
+	if err := c.installRelease(tmp, dst, m.Version); err != nil {
+		return nil, err
+	}
+	c.wakeDeltas()
+	return m, nil
+}
+
+// installRelease puts the release built in tmp in its place and offers it.
+func (c *Coordinator) installRelease(tmp, dst, version string) error {
+	c.relFiles.Lock()
+	defer c.relFiles.Unlock()
 	os.RemoveAll(dst)
 	if err := os.Rename(tmp, dst); err != nil {
-		return nil, err
+		return err
 	}
-	if err := c.setCurrentRelease(m.Version); err != nil {
-		return nil, err
+	if err := c.setCurrentRelease(version); err != nil {
+		return err
 	}
 	c.pruneReleases()
-	return m, nil
+	return nil
 }
 
 // fillRelease writes a verified release into the new directory tmp: the
@@ -384,7 +396,11 @@ func (c *Coordinator) SetCurrentRelease(v string) error {
 	if _, err := release.Verify(signed, keys); err != nil {
 		return err
 	}
-	return c.setCurrentRelease(v)
+	if err := c.setCurrentRelease(v); err != nil {
+		return err
+	}
+	c.wakeDeltas()
+	return nil
 }
 
 var errNoRelease = errors.New("no release published")
@@ -413,7 +429,17 @@ func (c *Coordinator) handleReleaseFile(w http.ResponseWriter, r *http.Request) 
 	}
 	p := filepath.Join(c.ReleaseDir, v, platform, name)
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Add("Vary", "Accept-Encoding")
+	w.Header().Add("Vary", "Accept-Encoding, "+api.HeaderDeltaFrom)
+	// A delta from the binary the node has, if there is one: a seventh of
+	// the gzip copy or less.
+	if from := r.Header.Get(api.HeaderDeltaFrom); from != "" && r.Header.Get("Range") == "" {
+		if delta, err := readDelta(p, from); err == nil {
+			w.Header().Set(api.HeaderDeltaFrom, from)
+			w.Header().Set("Content-Length", strconv.Itoa(len(delta)))
+			w.Write(delta)
+			return
+		}
+	}
 	// The gzip copy made at publish, for a client that takes it and wants
 	// the whole file (a range is of the file itself). Releases published
 	// before there was one are served as they are.

@@ -377,6 +377,7 @@ func cmdServe(args []string) error {
 	defer stop()
 	go c.RunMaintenance(ctx.Done())
 	go c.RunExpiries(ctx.Done())
+	go c.RunReleaseDeltas(ctx.Done())
 	go c.Auth.RunMaintenance(ctx.Done()) // expired sessions, spent links
 
 	srv := publicServer(h, log)

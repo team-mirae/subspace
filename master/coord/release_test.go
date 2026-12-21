@@ -13,10 +13,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	mrand "math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -308,4 +310,169 @@ func TestPublishCreatesReleaseDir(t *testing.T) {
 	if _, _, err := w.c.CurrentRelease(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// A node that says which binary it has is sent a delta from it, if that is
+// the binary of an earlier release that is still here; every other request
+// gets the whole file, as before.
+func TestReleaseDeltas(t *testing.T) {
+	w := setup(t)
+	s := newTestSigner(t)
+	w.c.ReleaseDir, w.c.ReleaseKeys = t.TempDir(), &s.keys
+	n := w.enroll("mac", "core")
+	rng := mrand.New(mrand.NewPCG(1, 2))
+	noise := func(n int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte(rng.Uint32())
+		}
+		return b
+	}
+	v1 := noise(200 << 10)
+	v2 := slices.Concat(v1[:50<<10], noise(700), v1[50<<10:])
+	v3 := slices.Concat(v2[:120<<10], noise(300), v2[121<<10:])
+	sum := func(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+	publish := func(v string, bin []byte) {
+		t.Helper()
+		if _, err := w.c.PublishRelease(s.writeRelease(t, v, bin)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	asked := 0
+	get := func(c *http.Client, v string, hdr map[string]string) (*http.Response, []byte) {
+		t.Helper()
+		// (Downloads are limited to a few per node per half hour.)
+		asked++
+		w.c.Now = func() time.Time { return time.Now().Add(time.Duration(asked) * time.Hour) }
+		req, _ := http.NewRequest("GET", w.srv.URL+api.PathReleaseFiles+v+"/linux-arm64/subspace", nil)
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, b
+	}
+	// wantDelta asks for v as a node with the binary have does.
+	wantDelta := func(v string, have, want []byte) {
+		t.Helper()
+		resp, b := get(n.client, v, map[string]string{api.HeaderDeltaFrom: sum(have)})
+		if resp.StatusCode != 200 || resp.Header.Get(api.HeaderDeltaFrom) != sum(have) || resp.Header.Get("Content-Encoding") != "" || len(b) > 4<<10 {
+			t.Fatalf("%s: %d, a delta from %q, %d bytes", v, resp.StatusCode, resp.Header.Get(api.HeaderDeltaFrom), len(b))
+		}
+		var made bytes.Buffer
+		if err := release.ApplyDelta(&made, bytes.NewReader(have), int64(len(have)), b, int64(len(want))); err != nil || !bytes.Equal(made.Bytes(), want) {
+			t.Fatalf("%s: the delta doesn't give the published binary: %v", v, err)
+		}
+	}
+	wantWhole := func(v string, hdr map[string]string, want []byte) {
+		t.Helper()
+		if resp, b := get(n.client, v, hdr); resp.StatusCode != 200 || resp.Header.Get(api.HeaderDeltaFrom) != "" || !bytes.Equal(b, want) {
+			t.Fatalf("%s with %v: %d, a delta from %q, %d bytes; want the whole file", v, hdr, resp.StatusCode, resp.Header.Get(api.HeaderDeltaFrom), len(b))
+		}
+	}
+
+	publish("v0.6.0", v1)
+	publish("v0.6.1", v2)
+	// On offer at once, without waiting for the delta.
+	wantWhole("v0.6.1", map[string]string{api.HeaderDeltaFrom: sum(v1)}, v2)
+	w.c.MakeDeltas()
+	wantDelta("v0.6.1", v1, v2)
+	publish("v0.6.2", v3)
+	w.c.MakeDeltas()
+	wantDelta("v0.6.2", v2, v3)
+	wantDelta("v0.6.2", v1, v3)
+
+	// A node that doesn't say, has another binary, or says something that
+	// is no hash.
+	for _, from := range []string{"", sum(v3), sum([]byte("a build of its own")), strings.ToUpper(sum(v2)), "../subspace." + sum(v2), "x"} {
+		wantWhole("v0.6.2", map[string]string{api.HeaderDeltaFrom: from}, v3)
+	}
+	if resp, b := get(n.client, "v0.6.2", map[string]string{api.HeaderDeltaFrom: sum(v2), "Range": "bytes=10-19"}); resp.StatusCode != http.StatusPartialContent || !bytes.Equal(b, v3[10:20]) {
+		t.Fatalf("a range of the file: %d, %d bytes", resp.StatusCode, len(b))
+	}
+	// Enrolled nodes only, and not by the name of its file.
+	if resp, _ := get(w.srv.Client(), "v0.6.2", map[string]string{api.HeaderDeltaFrom: sum(v2)}); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("anonymous: %d", resp.StatusCode)
+	}
+	dir := filepath.Join(w.c.ReleaseDir, "v0.6.2", "linux-arm64")
+	names, _ := filepath.Glob(filepath.Join(dir, "*"))
+	if len(names) != 4 { // the binary, its gzip copy, two deltas
+		t.Fatalf("files of the release: %q", names)
+	}
+	for _, p := range names {
+		if name := filepath.Base(p); name != "subspace" {
+			if resp, err := n.client.Get(w.srv.URL + api.PathReleaseFiles + "v0.6.2/linux-arm64/" + name); err != nil || resp.StatusCode == 200 {
+				t.Errorf("%s is served by name (%v)", name, err)
+			}
+		}
+	}
+
+	// Nothing in common with the release before: the whole file is
+	// smaller, and that is only found out once.
+	v4 := bytes.Repeat([]byte("another program "), 1000)
+	publish("v0.6.3", v4)
+	w.c.MakeDeltas()
+	wantWhole("v0.6.3", map[string]string{api.HeaderDeltaFrom: sum(v3)}, v4)
+	tried := filepath.Join(w.c.ReleaseDir, "v0.6.3", "linux-arm64", "subspace."+sum(v3)+".delta")
+	before, err := os.Stat(tried)
+	if err != nil || before.Size() != 0 {
+		t.Fatalf("no note of the delta that wasn't worth it: %v", err)
+	}
+	w.c.MakeDeltas()
+	if after, err := os.Stat(tried); err != nil || !after.ModTime().Equal(before.ModTime()) {
+		t.Errorf("a delta that is there was made again (%v)", err)
+	}
+
+	// An older binary that is no longer what its release signed gives no
+	// delta.
+	os.WriteFile(filepath.Join(w.c.ReleaseDir, "v0.6.2", "linux-arm64", "subspace"), v1, 0o644)
+	publish("v0.6.4", slices.Concat(v3, v4))
+	w.c.MakeDeltas()
+	wantWhole("v0.6.4", map[string]string{api.HeaderDeltaFrom: sum(v3)}, slices.Concat(v3, v4))
+	wantWhole("v0.6.4", map[string]string{api.HeaderDeltaFrom: sum(v1)}, slices.Concat(v3, v4))
+}
+
+// The deltas are made while the coordinator runs: at its start for the
+// release on offer then, and for each one offered later.
+func TestReleaseDeltasAreMade(t *testing.T) {
+	w := setup(t)
+	s := newTestSigner(t)
+	w.c.ReleaseDir, w.c.ReleaseKeys = t.TempDir(), &s.keys
+	bins := map[string][]byte{}
+	for i, v := range []string{"v0.7.0", "v0.7.1", "v0.7.2"} {
+		bins[v] = append(bytes.Repeat([]byte("the same in every release "), 100), byte(i))
+	}
+	publish := func(v string) {
+		t.Helper()
+		if _, err := w.c.PublishRelease(s.writeRelease(t, v, bins[v])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	made := func(from, to string) {
+		t.Helper()
+		sum := sha256.Sum256(bins[from])
+		p := filepath.Join(w.c.ReleaseDir, to, "linux-arm64", "subspace."+hex.EncodeToString(sum[:])+".delta")
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			if _, err := os.Stat(p); err == nil {
+				return
+			}
+			if time.Now().After(end) {
+				t.Fatalf("no delta from %s to %s", from, to)
+			}
+		}
+	}
+	publish("v0.7.0")
+	publish("v0.7.1")
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() { w.c.RunReleaseDeltas(stop); close(done) }()
+	made("v0.7.0", "v0.7.1")
+	publish("v0.7.2")
+	made("v0.7.1", "v0.7.2")
+	made("v0.7.0", "v0.7.2")
+	close(stop)
+	<-done
 }

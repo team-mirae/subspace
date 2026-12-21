@@ -249,6 +249,12 @@ func (s *Sock) received(b []byte, from netip.AddrPort) {
 		s.handleControl(b, from)
 		return
 	}
+	if relayproto.IsCompact(b) { // no WireGuard message starts so
+		if rel, _ := s.relays(); rel != nil {
+			rel.HandleUDP(b, from)
+		}
+		return
+	}
 	s.push(b, from)
 }
 

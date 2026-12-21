@@ -27,6 +27,7 @@ type testRelay struct {
 	ln        net.Listener
 	udp       *net.UDPConn
 	bindCheck bool                                // answers the bind-check capability
+	compact   bool                                // ... and the compact-deliver one
 	expires   func() time.Time                    // RelayRegistered.Expires (default: an hour from now)
 	hangUp    bool                                // close every connection right after registering it
 	onUDP     func(typ byte, from netip.AddrPort) // every authenticated or echo datagram
@@ -97,6 +98,9 @@ func (f *testRelay) serve(c net.Conn) {
 	}
 	if f.bindCheck && slices.Contains(req.Caps, api.RelayCapBindCheck) {
 		resp.Caps = []string{api.RelayCapBindCheck}
+	}
+	if f.bindCheck && f.compact && slices.Contains(req.Caps, api.RelayCapCompactDeliver) {
+		resp.Caps = append(resp.Caps, api.RelayCapCompactDeliver)
 	}
 	f.mu.Lock()
 	old := f.cur

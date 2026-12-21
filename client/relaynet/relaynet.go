@@ -159,6 +159,7 @@ type relay struct {
 	nonce          [relayproto.NonceLen]byte
 	bindSent       time.Time
 	rebinds        int
+	senders        []Key // whom compact Delivers name (nil: the session has none)
 	udpAddr        netip.AddrPort
 	udpOK          time.Time
 	rtt            time.Duration
@@ -321,6 +322,7 @@ type bundle struct {
 	srcKey  string
 	relay   string
 	dsts    map[Key]struct{}
+	places  []Key // the destinations by their places (relayproto.SenderKeys)
 	issued  time.Time
 	expires time.Time
 }
@@ -338,6 +340,7 @@ func readBundle(t *api.SignedTickets) bundle {
 			b.dsts[Key(d)] = struct{}{}
 		}
 	}
+	b.places = relayproto.SenderKeys(tk.Dsts)
 	return b
 }
 
@@ -560,7 +563,11 @@ func (r *relay) register(ctx context.Context) (*tls.Conn, *bufio.Reader, api.Rel
 	if used.raw == nil {
 		return closing(errors.New("no tickets"))
 	}
-	reg, _ := json.Marshal(api.RelayRegister{Tickets: *used.raw, Caps: []string{api.RelayCapBindCheck}})
+	caps := []string{api.RelayCapBindCheck}
+	if used.ok { // its destinations are what a compact Deliver refers to
+		caps = append(caps, api.RelayCapCompactDeliver)
+	}
+	reg, _ := json.Marshal(api.RelayRegister{Tickets: *used.raw, Caps: caps})
 	// A bundle too large for one frame (well over a thousand peers) is an
 	// error here, not a frame cut short that the relay can't read.
 	msg, err := relayproto.AppendStream(nil, reg)
@@ -616,6 +623,15 @@ func (r *relay) setUDPAddr(addr netip.AddrPort) {
 	r.mu.Unlock()
 }
 
+// compactSenders is whom compact Delivers name in a session registered with
+// b, or nil if the relay didn't take the capability.
+func (b bundle) compactSenders(rr api.RelayRegistered) []Key {
+	if !b.ok || !slices.Contains(rr.Caps, api.RelayCapCompactDeliver) {
+		return nil
+	}
+	return b.places
+}
+
 // install makes conn the relay's registration and returns its send queue.
 func (r *relay) install(conn *tls.Conn, rr api.RelayRegistered, used bundle) chan []byte {
 	q := make(chan []byte, sendQueue)
@@ -629,6 +645,7 @@ func (r *relay) install(conn *tls.Conn, rr api.RelayRegistered, used bundle) cha
 	// The relay names the capabilities it uses with this session; one
 	// from before v0.5.8 names none, and gets Bind and Echo as before.
 	r.bindCheck = slices.Contains(rr.Caps, api.RelayCapBindCheck)
+	r.senders = used.compactSenders(rr)
 	r.nonce, r.bindSent, r.rebinds = [relayproto.NonceLen]byte{}, time.Time{}, 0
 	r.lastErr = ""
 	r.mu.Unlock()
@@ -639,8 +656,9 @@ func (r *relay) install(conn *tls.Conn, rr api.RelayRegistered, used bundle) cha
 // serve starts conn's reader and writer. The reader handles frames until
 // conn fails; the error arrives on the returned channel. The writer sends
 // what Send queued on q, so a relay that stops reading its stream never
-// blocks the datapath, and stops with the reader.
-func (r *relay) serve(conn *tls.Conn, br *bufio.Reader, q <-chan []byte) <-chan error {
+// blocks the datapath, and stops with the reader. senders is whom compact
+// Delivers name in this registration.
+func (r *relay) serve(conn *tls.Conn, br *bufio.Reader, q <-chan []byte, senders []Key) <-chan error {
 	done := make(chan error, 1)
 	gone := make(chan struct{})
 	go func() {
@@ -654,7 +672,11 @@ func (r *relay) serve(conn *tls.Conn, br *bufio.Reader, q <-chan []byte) <-chan 
 				done <- err
 				return
 			}
-			r.m.handleFrame(r, f, false)
+			if relayproto.IsCompact(f) {
+				r.m.handleStreamCompact(r, f, senders)
+			} else {
+				r.m.handleFrame(r, f, false)
+			}
 		}
 	}()
 	go func() {
@@ -753,7 +775,7 @@ func (r *relay) session1(ctx context.Context) (registered bool, err error) {
 	since := time.Now()
 	r.m.cfg.Log.Info("relay registered", "relay", r.name, "until", rr.Expires)
 	r.udpTick() // bind + echo right away
-	readErr := r.serve(conn, br, q)
+	readErr := r.serve(conn, br, q, used.compactSenders(rr))
 	retry := time.Duration(0) // after a failed re-registration
 	for {
 		wait := r.renewIn(rr.Expires, since)
@@ -798,7 +820,7 @@ func (r *relay) session1(ctx context.Context) (registered bool, err error) {
 		}
 		retry = 0
 		nq := r.install(nconn, nrr, nused)
-		nreadErr := r.serve(nconn, nbr, nq)
+		nreadErr := r.serve(nconn, nbr, nq, nused.compactSenders(nrr))
 		conn.Close()
 		<-readErr
 		conn, rr, readErr, since = nconn, nrr, nreadErr, time.Now()
@@ -940,6 +962,12 @@ func sameAddr(a, b netip.AddrPort) bool {
 // HandleUDP processes a relay datagram that arrived on the shared socket.
 // It returns false if b isn't a relay frame (the caller handles it).
 func (m *Manager) HandleUDP(b []byte, from netip.AddrPort) bool {
+	if relayproto.IsCompact(b) {
+		if r := m.relayAt(from); r != nil {
+			m.handleCompact(r, b)
+		}
+		return true
+	}
 	if !relayproto.IsFrame(b) {
 		return false
 	}
@@ -1043,10 +1071,7 @@ func (m *Manager) handleFrame(r *relay, f []byte, udp bool) {
 		if err != nil || (udp && !r.accept(key, ctr)) {
 			return
 		}
-		if m.cfg.Deliver != nil && m.cfg.IsPeer != nil && m.cfg.IsPeer(src) {
-			r.hears(src, time.Now())
-			m.cfg.Deliver(src, ch, payload)
-		}
+		m.delivered(r, src, ch, payload)
 	case relayproto.TypeStatus:
 		ctr, code, dst, resume, err := relayproto.ParseStatus(f, key)
 		if err != nil || (udp && !r.accept(key, ctr)) {

@@ -75,6 +75,26 @@ func Elapsed(now, then time.Time) time.Duration {
 	return wall
 }
 
+// Passed reports whether limit or more has passed since then, as of now: the
+// same as Elapsed(now, then) >= limit, for whoever asks for every packet.
+//
+// Elapsed is never less than the monotonic clock's answer and never more
+// than the larger of the two clocks', so where both are on the same side of
+// the limit, that settles it. The sleep log, which has a lock that every
+// packet of every peer would take, is asked only while the limit lies
+// between them: after a sleep, or a step of the wall clock, for a key that
+// is over by one clock and not by the other. (The two always differ by a
+// little, so Elapsed itself asks the log most of the time.)
+func Passed(now, then time.Time, limit time.Duration) bool {
+	if now.Sub(then) >= limit {
+		return true
+	}
+	if now.Round(0).Sub(then.Round(0)) < limit {
+		return false
+	}
+	return Elapsed(now, then) >= limit
+}
+
 // Precomputed initial chain key and hash: C = HASH(construction),
 // H = HASH(C || identifier).
 var initialChainKey, initialHash = func() ([32]byte, [32]byte) {

@@ -374,6 +374,7 @@ func (p *Peer) CreateResponse(localIndex uint32) ([]byte, *Keypair, error) {
 	// Responder: receive with T_send_i, send with T_recv_i. (newKeypair
 	// overwrites ti and tr.)
 	ti, tr := kdf2(c[:], nil)
+	noteSleeps()
 	kp := newKeypair(&tr, &ti, false, localIndex, p.remoteIdx, l.Now())
 	clear(c[:])
 	p.reset()
@@ -429,6 +430,7 @@ func (p *Peer) ConsumeResponse(msg []byte) (*Keypair, error) {
 	}
 
 	ti, tr := kdf2(c[:], nil)
+	noteSleeps()
 	kp := newKeypair(&ti, &tr, true, p.localIndex, binary.LittleEndian.Uint32(msg[4:8]), l.Now())
 	clear(c[:])
 	p.reset()

@@ -67,7 +67,10 @@ func TestMac2InitiationsArePerSourceLimited(t *testing.T) {
 	}
 	took := time.Since(start).Seconds()
 	got := p.b.hsWorked.Load() - before
-	if limit := uint64(initSourceBurst + initSourceRate*took + 2); got > limit {
+	// (Each time the load window starts over, the next loadThreshold
+	// initiations are not held to the limit: a run slower than the window,
+	// under the race detector on a busy machine, sees that.)
+	if limit := uint64(initSourceBurst+initSourceRate*took+2) + loadThreshold*uint64(took/loadWindow.Seconds()); got > limit {
 		t.Fatalf("%d initiations from one source worked on in %.2fs, want at most %d", got, took, limit)
 	}
 	// Another IPv6 address in the same /64 shares the limit; another

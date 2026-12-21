@@ -79,10 +79,15 @@ const probeBusy = time.Minute
 // fd73:7562:7370::/48 is ULA space, never routed.
 var virtualPrefix = netip.MustParsePrefix("fd73:7562:7370::/48")
 
-// Ports of virtual addresses.
+// Ports of virtual addresses. The first two stand for the peer through a
+// relay. The third stands for the direct path WireGuard has with the peer,
+// as a way for the key exchange: what is sent to it leaves by the Sock, the
+// socket WireGuard uses, for wherever the peer's WireGuard is
+// (Sock.SendExchange).
 const (
-	VirtualWGPort = 1
-	VirtualPQPort = 2
+	VirtualWGPort   = 1
+	VirtualPQPort   = 2
+	VirtualPQWGPort = 3
 )
 
 // Mode is how a peer is reached.
@@ -178,6 +183,9 @@ type Paths struct {
 	shared    map[netip.AddrPort]bool
 	held      map[netip.AddrPort]heldAddr
 	heldUntil atomic.Int64
+	// direct are the direct paths WireGuard has (noteDirectLocked), read
+	// without the lock.
+	direct atomic.Pointer[directPaths]
 
 	tmu sync.Mutex // direct sends the Sock saw (separate: taken per packet)
 	dtx map[netip.AddrPort]time.Time
@@ -305,6 +313,87 @@ func (p *Paths) PeerOf(ap netip.AddrPort) (Key, bool) {
 // IsVirtual reports whether ap is a virtual address.
 func IsVirtual(ap netip.AddrPort) bool { return virtualPrefix.Contains(ap.Addr()) }
 
+// IsWGPath reports whether ap is a virtual address that stands for the
+// direct path WireGuard has with a peer (VirtualPQWGPort).
+func IsWGPath(ap netip.AddrPort) bool { return ap.Port() == VirtualPQWGPort && IsVirtual(ap) }
+
+// IsRelayPath reports whether ap is a virtual address that stands for a
+// peer through a relay.
+func IsRelayPath(ap netip.AddrPort) bool { return IsVirtual(ap) && ap.Port() != VirtualPQWGPort }
+
+// directPaths are the direct paths WireGuard has, as of the last Evaluate:
+// for each peer that has one, the address that last answered, if that is
+// where the datapath sends. It is made anew when it changes, never changed.
+type directPaths struct {
+	at map[Key]netip.AddrPort
+	// of is the other way round, without addresses two peers are at.
+	of map[netip.AddrPort]Key
+}
+
+// noteDirectLocked makes p.direct what the peers' states say. p.mu is held.
+func (p *Paths) noteDirectLocked() {
+	was, n, same := p.direct.Load(), 0, true
+	for k, pp := range p.peers {
+		if a, ok := pp.direct(); ok {
+			n++
+			same = same && was != nil && was.at[k] == a
+		}
+	}
+	if same && (was == nil && n == 0 || was != nil && n == len(was.at)) {
+		return
+	}
+	d := &directPaths{at: make(map[Key]netip.AddrPort, n), of: make(map[netip.AddrPort]Key, n)}
+	twice := map[netip.AddrPort]bool{}
+	for k, pp := range p.peers {
+		a, ok := pp.direct()
+		if !ok {
+			continue
+		}
+		d.at[k] = a
+		if _, dup := d.of[a]; dup {
+			twice[a] = true
+		}
+		d.of[a] = k
+	}
+	for a := range twice {
+		delete(d.of, a)
+	}
+	p.direct.Store(d)
+}
+
+// direct returns the address of the direct path WireGuard has with the peer:
+// where its messages last were answered, as long as it sends there. An
+// address that is only being tried, or guessed for a peer nothing was heard
+// from, is none.
+func (pp *pathPeer) direct() (netip.AddrPort, bool) {
+	if !pp.good.IsValid() || pp.goodRelay || pp.endpoint != pp.good || IsVirtual(pp.good) {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(pp.good.Addr().Unmap(), pp.good.Port()), true
+}
+
+// Direct returns the address of the direct path WireGuard has with peer, if
+// it has one, as of the last Evaluate. It takes no lock.
+func (p *Paths) Direct(peer Key) (netip.AddrPort, bool) {
+	d := p.direct.Load()
+	if d == nil {
+		return netip.AddrPort{}, false
+	}
+	a, ok := d.at[peer]
+	return a, ok
+}
+
+// directPeer returns the peer whose direct path (Direct) is at addr, if that
+// is one peer. It takes no lock: it is asked per datagram of a flood.
+func (p *Paths) directPeer(addr netip.AddrPort) (Key, bool) {
+	d := p.direct.Load()
+	if d == nil {
+		return Key{}, false
+	}
+	k, ok := d.of[addr]
+	return k, ok
+}
+
 // SetPeers updates candidates (direct addresses, best first) per peer.
 // Once SetLocal has said where this node is, the candidates are put in
 // order of use before any are left out (see arrange).
@@ -317,6 +406,7 @@ func (p *Paths) SetPeers(cands map[Key][]netip.AddrPort) {
 			p.gen++
 		}
 	}
+	p.noteDirectLocked()
 	for k, c := range cands {
 		pp, ok := p.peers[k]
 		if !ok {
@@ -577,6 +667,7 @@ func (p *Paths) Evaluate(stats map[Key]PeerStats, now time.Time) map[Key]netip.A
 			}
 		}
 	}
+	defer p.noteDirectLocked()
 	p.pruneSent(now)
 	// Addresses more than one peer is at (or is being sent to at): sends
 	// there are counted per peer (see noteSent).

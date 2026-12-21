@@ -82,13 +82,20 @@ func compressible(resp *http.Response) bool {
 	return compressibleType(h.Get("Content-Type"))
 }
 
+// compressibleType reports whether a content type is of the kind that
+// shrinks: text in its many names, and the binary formats of the web that
+// are not compressed in themselves (WebAssembly to a third or less, TrueType
+// and OpenType fonts to a little over half). WOFF, images and archives are.
 func compressibleType(ct string) bool {
 	ct, _, _ = strings.Cut(ct, ";")
 	ct = strings.ToLower(strings.TrimSpace(ct))
 	switch ct {
 	case "text/event-stream":
 		return false
-	case "application/json", "application/javascript", "application/xml":
+	case "application/json", "application/javascript", "application/xml",
+		"application/x-ndjson", "application/x-javascript",
+		"application/wasm", "font/ttf", "font/otf", "font/sfnt", "font/collection", "application/vnd.ms-fontobject",
+		"image/bmp", "image/x-icon", "image/vnd.microsoft.icon":
 		return true
 	}
 	return strings.HasPrefix(ct, "text/") || strings.HasSuffix(ct, "+json") || strings.HasSuffix(ct, "+xml")

@@ -245,6 +245,19 @@ func TestOwnPortStaysWhereItWorks(t *testing.T) {
 	}
 }
 
+// A way that carries one direction only finishes no exchange, and neither end
+// says it did: the peer's Init arrives there, and a relay carries the rest.
+func TestPathSaysWhatFinishedTheExchange(t *testing.T) {
+	n := newWGNet(t)
+	n.list(false, false)
+	n.ports = func(from int) bool { return from == 0 } // only from lo to hi
+	n.rotations(5*time.Minute, Rotate)
+	n.wantPath(PathRelay)
+	n.ports = func(int) bool { return true }
+	n.rotations(2*time.Minute, Rotate)
+	n.wantPath(PathDirect)
+}
+
 // WireGuard's path ends. When it knows (the peer is on a relay again) the
 // next rotation goes every other way at once and is no later than any. When
 // it doesn't know yet, or when the peer doesn't, the first Init is lost, and

@@ -233,6 +233,7 @@ type Manager struct {
 type peerState struct {
 	Peer
 	pskAt       time.Time // when the current PSK was established (zero = none)
+	pskPath     string    // which way that was (Path)
 	lastAttempt time.Time
 	// tries counts attempts since the peer last showed itself, for the
 	// retry backoff (retryWait). sinceOK counts them since an exchange
@@ -492,28 +493,23 @@ func (m *Manager) onWGPath(st *peerState) bool {
 	return st.WGPath.IsValid() && m.wgDirect != nil && m.wgDirect(st.WG)
 }
 
-// Ways an exchange was completed (Path).
+// Ways an exchange was finished (Path).
 const (
 	PathWireGuard = "wireguard" // the direct path WireGuard has (Peer.WGPath)
 	PathDirect    = "direct"    // the exchange's own port
 	PathRelay     = "relay"
 )
 
-// Path says which way the last exchange with a peer went, for status: "" if
-// there is no PSK.
+// Path says which way the message came that finished the last exchange with a
+// peer, for status: "" if there is no PSK. (Not where an Init came from: on a
+// path that carries one direction only, a relay carries the rest.)
 func (m *Manager) Path(peer wireguard.PublicKey) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	st, ok := m.peers[peer]
-	switch {
-	case !ok || st.pskAt.IsZero():
-		return ""
-	case !st.lastDirect.IsValid():
-		return PathRelay
-	case st.lastDirect == st.WGPath:
-		return PathWireGuard
+	if st, ok := m.peers[peer]; ok && !st.pskAt.IsZero() {
+		return st.pskPath
 	}
-	return PathDirect
+	return ""
 }
 
 // SetOnFailClosed sets what is called after the manager replaced a peer's
@@ -899,9 +895,18 @@ func (m *Manager) heardAt(st *peerState, from netip.AddrPort, relayed, copy bool
 	}
 }
 
-// completed records that an exchange with st just finished. m.mu is held.
-func (m *Manager) completed(st *peerState, now time.Time) {
+// completed records that an exchange with st just finished, with a message
+// that came from from. m.mu is held.
+func (m *Manager) completed(st *peerState, from netip.AddrPort, relayed bool, now time.Time) {
 	st.pskAt, st.failedAt = now, time.Time{}
+	switch {
+	case relayed || m.relayed(st, from):
+		st.pskPath = PathRelay
+	case m.isWGPath != nil && m.isWGPath(from):
+		st.pskPath = PathWireGuard
+	default:
+		st.pskPath = PathDirect
+	}
 	st.tries, st.sinceOK, st.kicked, st.renew, st.wgMoved = 0, 0, false, false, false
 	st.refused, st.crossTried = false, false
 	// The next rotation goes to where the peer answered directly during
@@ -1670,7 +1675,7 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 	}
 	st.confirming, st.confResp, st.confTo = nil, nil, nil
 	m.heardAt(st, from, relayed, false)
-	m.completed(st, now)
+	m.completed(st, from, relayed, now)
 	// Older ones go now: on a pair that rotates on time nothing else
 	// would ever come due for this side, and they would pile up.
 	st.forgetAcked(m, now)
@@ -1819,7 +1824,7 @@ func (m *Manager) handleAck(msg []byte, from netip.AddrPort, relayed bool) {
 		delete(st.awaiting, sid)
 	}
 	m.heardAt(st, from, relayed, false)
-	m.completed(st, m.now())
+	m.completed(st, from, relayed, m.now())
 	in := m.decide(st, c.PSK, true, false)
 	c.Wipe()
 	m.schedule()

@@ -159,8 +159,8 @@ func (s *State) Reset() error {
 }
 
 // Save writes the state atomically with mode 0600, and durably: the new
-// contents reach the disk before the rename, and the rename before Save
-// returns. The file holds the node's keys and is rewritten on every map, so
+// contents reach the disk before the rename (orderFile), and both have
+// before Save returns. The file holds the node's keys and is rewritten on every map, so
 // a crash or power loss between a plain write and rename could leave it
 // empty (the identity gone, the node must re-enroll) or leave the old one
 // after a certificate renewal (finding #113).
@@ -181,12 +181,9 @@ func (s *State) Save() error {
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(b)
-	if err == nil {
-		err = syncFile(f)
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
+	defer f.Close()
+	if _, err = f.Write(b); err == nil {
+		err = orderFile(f)
 	}
 	if err == nil {
 		err = rename(tmp, s.path)
@@ -195,18 +192,27 @@ func (s *State) Save() error {
 		os.Remove(tmp)
 		return err
 	}
-	return syncDir(dir)
+	err = syncDir(dir)
+	if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) {
+		// A file system that can't sync a directory has nothing to offer for
+		// the rename. The contents may only have been put in order before it.
+		return syncFile(f)
+	}
+	return err
 }
 
-// syncFile and rename are what Save calls (tests record their order).
+// orderFile, syncFile and rename are what Save calls (tests record their
+// order). orderFile returns once f's contents are certain to be on the disk
+// before anything that is written after it: a crash can't leave the new name
+// on contents that never arrived. syncFile returns once they are there.
 var (
-	syncFile = (*os.File).Sync
-	rename   = os.Rename
+	orderFile = writeBarrier
+	syncFile  = (*os.File).Sync
+	rename    = os.Rename
 )
 
-// syncDir makes a rename inside dir durable. A file system that can't sync
-// a directory (EINVAL, ENOTSUP) has nothing more to offer; that is not an
-// error.
+// syncDir makes a rename inside dir durable, and what was put in order
+// before it.
 func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
@@ -215,9 +221,6 @@ func syncDir(dir string) error {
 	err = syncFile(d)
 	if cerr := d.Close(); err == nil {
 		err = cerr
-	}
-	if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) {
-		return nil
 	}
 	return err
 }

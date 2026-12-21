@@ -6,16 +6,21 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/team-mirae/subspace/core/api"
 )
 
 // Save makes the new contents durable before they replace the old ones,
 // and the replacement durable before it returns (finding #113): the
-// temporary file is synced, renamed, and then the directory is synced.
+// temporary file is put in order ahead of what follows, renamed, and then
+// the directory is synced, and the file's contents with it.
 func TestSaveSyncsBeforeAndAfterRename(t *testing.T) {
 	dir := t.TempDir()
 	s, err := Load(dir)
@@ -23,24 +28,32 @@ func TestSaveSyncsBeforeAndAfterRename(t *testing.T) {
 		t.Fatal(err)
 	}
 	var steps []string
-	oldSync, oldRename := syncFile, rename
-	t.Cleanup(func() { syncFile, rename = oldSync, oldRename })
+	oldOrder, oldSync, oldRename := orderFile, syncFile, rename
+	t.Cleanup(func() { orderFile, syncFile, rename = oldOrder, oldSync, oldRename })
+	var noDirSync bool
 	syncFile = func(f *os.File) error {
 		fi, err := f.Stat()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if fi.IsDir() {
-			steps = append(steps, "sync dir "+f.Name())
-		} else {
-			// What is synced is the whole new state, not an empty file.
-			b, err := os.ReadFile(f.Name())
-			if err != nil || !json.Valid(b) || !bytes.Contains(b, []byte(`"wg_private"`)) {
-				t.Errorf("synced before the contents were written: %q (%v)", b, err)
-			}
+		if !fi.IsDir() {
 			steps = append(steps, "sync file "+filepath.Base(f.Name()))
+			return oldSync(f)
+		}
+		steps = append(steps, "sync dir "+f.Name())
+		if noDirSync {
+			return &os.PathError{Op: "sync", Path: f.Name(), Err: syscall.EINVAL}
 		}
 		return oldSync(f)
+	}
+	orderFile = func(f *os.File) error {
+		// What is put in order is the whole new state, not an empty file.
+		b, err := os.ReadFile(f.Name())
+		if err != nil || !json.Valid(b) || !bytes.Contains(b, []byte(`"wg_private"`)) {
+			t.Errorf("put in order before the contents were written: %q (%v)", b, err)
+		}
+		steps = append(steps, "order file "+filepath.Base(f.Name()))
+		return oldOrder(f)
 	}
 	rename = func(from, to string) error {
 		steps = append(steps, "rename "+filepath.Base(from)+" "+filepath.Base(to))
@@ -49,9 +62,17 @@ func TestSaveSyncsBeforeAndAfterRename(t *testing.T) {
 	if err := s.Save(); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"sync file state.json.tmp", "rename state.json.tmp state.json", "sync dir " + dir}
+	want := []string{"order file state.json.tmp", "rename state.json.tmp state.json", "sync dir " + dir}
 	if !slices.Equal(steps, want) {
 		t.Fatalf("steps %q, want %q", steps, want)
+	}
+	// Where a directory can't be synced, the file is, once it has its name.
+	steps, noDirSync = nil, true
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if want = append(want, "sync file state.json.tmp"); !slices.Equal(steps, want) {
+		t.Fatalf("steps without directory syncs %q, want %q", steps, want)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "state.json.tmp")); !os.IsNotExist(err) {
 		t.Fatalf("temporary file left behind: %v", err)
@@ -72,14 +93,14 @@ func TestSaveKeepsOldFileWhenSyncFails(t *testing.T) {
 	if err := s.Save(); err != nil {
 		t.Fatal(err)
 	}
-	oldSync := syncFile
-	t.Cleanup(func() { syncFile = oldSync })
-	syncFile = func(*os.File) error { return errors.New("input/output error") }
+	oldOrder := orderFile
+	t.Cleanup(func() { orderFile = oldOrder })
+	orderFile = func(*os.File) error { return errors.New("input/output error") }
 	s.Name = "after"
 	if err := s.Save(); err == nil {
 		t.Fatal("a failed sync was not reported")
 	}
-	syncFile = oldSync
+	orderFile = oldOrder
 	got, err := Load(dir)
 	if err != nil || got.Name != "before" {
 		t.Fatalf("state after a failed save: %+v, %v", got, err)
@@ -190,5 +211,23 @@ func TestOldNetworkStateStartsOver(t *testing.T) {
 	}
 	if _, err := s.Static(); err != nil {
 		t.Fatalf("fresh keyx key: %v", err)
+	}
+}
+
+// BenchmarkSave writes a state of the size a node with ten peers has.
+func BenchmarkSave(b *testing.B) {
+	s, err := Load(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	s.NetMap = &api.SignedNetMap{Payload: make([]byte, 12<<10), Sig: make([]byte, 64)}
+	s.KEMKeys = map[string][]byte{}
+	for i := range 10 {
+		s.KEMKeys[fmt.Sprintf("node-%d", i)] = make([]byte, 1184)
+	}
+	for b.Loop() {
+		if err := s.Save(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

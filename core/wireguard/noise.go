@@ -106,7 +106,10 @@ var initialChainKey, initialHash = func() ([32]byte, [32]byte) {
 // The digests below are values on the stack, wiped before returning: what
 // they hash is mostly secret (chaining keys, DH results), and a digest made
 // with New, or an HMAC from crypto/hmac, leaves its state on the heap for
-// the garbage collector (findings #48).
+// the garbage collector (findings #48). What comes out of the KDF is secret
+// too, so hmacOf and kdf write it to where the caller keeps it, and the
+// caller wipes that: an array returned by value stays behind in the stack
+// frames it was passed through, where nothing wipes it.
 
 // hashOf is HASH(parts...) = BLAKE2s-256 over the concatenation.
 func hashOf(parts ...[]byte) (out [32]byte) {
@@ -134,10 +137,10 @@ func macOf(key []byte, parts ...[]byte) (out [16]byte) {
 	return
 }
 
-// hmacOf is HMAC-BLAKE2s-256(key, parts...) (RFC 2104), which is what
-// WireGuard's KDF is built on. Every key here is 32 bytes, shorter than a
-// block, so it is used as it is.
-func hmacOf(key []byte, parts ...[]byte) (out [32]byte) {
+// hmacOf sets out to HMAC-BLAKE2s-256(key, parts...) (RFC 2104), which is
+// what WireGuard's KDF is built on. Every key here is 32 bytes, shorter than
+// a block, so it is used as it is.
+func hmacOf(out *[32]byte, key []byte, parts ...[]byte) {
 	if len(key) > blake2s.BlockSize {
 		panic("wireguard: HMAC key longer than a block")
 	}
@@ -164,32 +167,21 @@ func hmacOf(key []byte, parts ...[]byte) (out [32]byte) {
 	clear(ipad[:])
 	clear(opad[:])
 	clear(inner[:])
-	return
 }
 
-// kdf returns the first n outputs of the HKDF-like KDF_n(key, input).
-func kdf(n int, key, input []byte) [3][32]byte {
-	var out [3][32]byte
-	t0 := hmacOf(key, input)
-	prev := []byte{}
-	for i := 0; i < n; i++ {
-		out[i] = hmacOf(t0[:], prev, []byte{byte(i + 1)})
+// kdf sets the arrays of out to the outputs of the HKDF-like KDF_n(key,
+// input), n being how many there are. key and input are read before the
+// first is written, so one of them may be the chaining key they replace:
+// kdf(c[:], x, &c, &k) is (C, k) = KDF_2(C, x).
+func kdf(key, input []byte, out ...*[32]byte) {
+	var t0 [32]byte
+	hmacOf(&t0, key, input)
+	var prev []byte
+	for i := range out {
+		hmacOf(out[i], t0[:], prev, []byte{byte(i + 1)})
 		prev = out[i][:]
 	}
 	clear(t0[:])
-	return out
-}
-
-func kdf1(key, input []byte) [32]byte { return kdf(1, key, input)[0] }
-
-func kdf2(key, input []byte) ([32]byte, [32]byte) {
-	o := kdf(2, key, input)
-	return o[0], o[1]
-}
-
-func kdf3(key, input []byte) ([32]byte, [32]byte, [32]byte) {
-	o := kdf(3, key, input)
-	return o[0], o[1], o[2]
 }
 
 // mixHash sets h = HASH(h || data).

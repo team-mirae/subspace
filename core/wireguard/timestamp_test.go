@@ -37,15 +37,16 @@ func (c *clocks) initiation(t *testing.T) ([]byte, [tai64nSize]byte) {
 	// What the responder reads (whitepaper §5.4.2), up to the timestamp.
 	ck, h := initialChainKey, c.b.responderHash
 	epub := msg[initEphemeral:initStatic]
-	ck = kdf1(ck[:], epub)
+	kdf(ck[:], epub, &ck)
 	mixHash(&h, epub)
 	es, err := dh(c.b.static, epub)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ck, _ = kdf2(ck[:], es[:])
+	kdf(ck[:], es[:], &ck)
 	mixHash(&h, msg[initStatic:initTimestamp])
-	_, key := kdf2(ck[:], c.pb.ss[:])
+	var key [32]byte
+	kdf(ck[:], c.pb.ss[:], &ck, &key)
 	var ts [tai64nSize]byte
 	if err := aeadOpen(ts[:], &key, msg[initTimestamp:initMAC1], h[:]); err != nil {
 		t.Fatal(err)

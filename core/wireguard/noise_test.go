@@ -32,7 +32,8 @@ func TestHMACMatchesStandardLibrary(t *testing.T) {
 		m.Write(b)
 		var want [32]byte
 		m.Sum(want[:0])
-		if got := hmacOf(key, a, b); got != want {
+		var got [32]byte
+		if hmacOf(&got, key, a, b); got != want {
 			t.Fatalf("key %d bytes, message %d+%d bytes: HMAC differs", len(key), len(a), len(b))
 		}
 	}
@@ -43,7 +44,8 @@ func TestHMACMatchesStandardLibrary(t *testing.T) {
 	m.Write([]byte("x"))
 	var want [32]byte
 	m.Sum(want[:0])
-	if hmacOf(key, []byte("x")) != want {
+	var got [32]byte
+	if hmacOf(&got, key, []byte("x")); got != want {
 		t.Fatal("block-sized key: HMAC differs")
 	}
 }
@@ -52,10 +54,11 @@ func TestHMACMatchesStandardLibrary(t *testing.T) {
 func TestKDFDoesNotAllocate(t *testing.T) {
 	key, in := make([]byte, 32), make([]byte, 32)
 	if n := testing.AllocsPerRun(100, func() {
-		c, k := kdf2(key, in)
+		var c, k, x [32]byte
+		kdf(key, in, &c, &k)
 		h := hashOf(c[:], k[:])
 		m := macOf(key, h[:])
-		_, _, _ = kdf3(c[:], m[:])
+		kdf(c[:], m[:], &c, &k, &x)
 	}); n != 0 {
 		t.Fatalf("the KDF allocates %v times", n)
 	}

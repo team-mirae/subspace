@@ -231,7 +231,7 @@ func (p *Peer) CreateInitiation(localIndex uint32) ([]byte, error) {
 
 	epub := eph.PublicKey().Bytes()
 	copy(msg[initEphemeral:], epub)
-	c = kdf1(c[:], epub)
+	kdf(c[:], epub, &c)
 	mixHash(&h, epub)
 
 	es, err := dh(eph, p.remote[:])
@@ -239,11 +239,11 @@ func (p *Peer) CreateInitiation(localIndex uint32) ([]byte, error) {
 		return nil, err
 	}
 	var key [32]byte
-	c, key = kdf2(c[:], es[:])
+	kdf(c[:], es[:], &c, &key)
 	aeadSeal(msg[initStatic:initTimestamp], &key, l.public[:], h[:])
 	mixHash(&h, msg[initStatic:initTimestamp])
 
-	c, key = kdf2(c[:], p.ss[:])
+	kdf(c[:], p.ss[:], &c, &key)
 	// Later than the last one, whatever the clock says: a clock that was
 	// ahead and has been set back would otherwise have every peer refuse
 	// this node's initiations as replays until it gets there again.
@@ -260,7 +260,9 @@ func (p *Peer) CreateInitiation(localIndex uint32) ([]byte, error) {
 	p.addMACs(msg, initMAC1)
 
 	p.state = hsInitiationCreated
-	p.hash, p.chainKey = h, c
+	p.hash = h
+	p.chainKey = c // by itself: assigned in pairs, arrays go through a copy
+	clear(c[:])
 	p.ephemeral = eph
 	p.localIndex = localIndex
 	return msg, nil
@@ -281,7 +283,7 @@ func (l *Local) ConsumeInitiation(msg []byte, lookup func(PublicKey) *Peer) (*Pe
 	h := l.responderHash
 
 	epub := msg[initEphemeral:initStatic]
-	c = kdf1(c[:], epub)
+	kdf(c[:], epub, &c)
 	mixHash(&h, epub)
 
 	es, err := dh(l.static, epub)
@@ -289,7 +291,12 @@ func (l *Local) ConsumeInitiation(msg []byte, lookup func(PublicKey) *Peer) (*Pe
 		return nil, err
 	}
 	var key [32]byte
-	c, key = kdf2(c[:], es[:])
+	defer func() { // a replayed or unknown peer's initiation ends below too
+		clear(c[:])
+		clear(key[:])
+		clear(es[:])
+	}()
+	kdf(c[:], es[:], &c, &key)
 	var remote PublicKey
 	if err := aeadOpen(remote[:], &key, msg[initStatic:initTimestamp], h[:]); err != nil {
 		return nil, err
@@ -305,14 +312,12 @@ func (l *Local) ConsumeInitiation(msg []byte, lookup func(PublicKey) *Peer) (*Pe
 	if p.ssErr != nil {
 		return nil, p.ssErr
 	}
-	c, key = kdf2(c[:], p.ss[:])
+	kdf(c[:], p.ss[:], &c, &key)
 	var ts [tai64nSize]byte
 	if err := aeadOpen(ts[:], &key, msg[initTimestamp:initMAC1], h[:]); err != nil {
 		return nil, err
 	}
 	mixHash(&h, msg[initTimestamp:initMAC1])
-	clear(key[:])
-	clear(es[:])
 
 	// Only now, with the message fully authenticated, apply replay and flood
 	// checks and touch the peer's state.
@@ -327,7 +332,8 @@ func (l *Local) ConsumeInitiation(msg []byte, lookup func(PublicKey) *Peer) (*Pe
 	p.lastInitiation = now
 
 	p.state = hsInitiationConsumed
-	p.hash, p.chainKey = h, c
+	p.hash = h
+	p.chainKey = c
 	copy(p.remoteEph[:], epub)
 	p.remoteIdx = binary.LittleEndian.Uint32(msg[4:8])
 	p.ephemeral = nil
@@ -405,24 +411,24 @@ func (p *Peer) CreateResponse(localIndex uint32) ([]byte, *Keypair, error) {
 	c, h := p.chainKey, p.hash
 	epub := eph.PublicKey().Bytes()
 	copy(msg[respEphemeral:], epub)
-	c = kdf1(c[:], epub)
+	kdf(c[:], epub, &c)
 	mixHash(&h, epub)
 
 	ee, err := dh(eph, p.remoteEph[:])
 	if err != nil {
 		return nil, nil, err
 	}
-	c = kdf1(c[:], ee[:])
+	kdf(c[:], ee[:], &c)
 	se, err := dh(eph, p.remote[:])
 	if err != nil {
 		return nil, nil, err
 	}
-	c = kdf1(c[:], se[:])
+	kdf(c[:], se[:], &c)
 	clear(ee[:])
 	clear(se[:])
 
 	var tau, key [32]byte
-	c, tau, key = kdf3(c[:], p.psk[:])
+	kdf(c[:], p.psk[:], &c, &tau, &key)
 	mixHash(&h, tau[:])
 	aeadSeal(msg[respEmpty:respMAC1], &key, nil, h[:])
 	mixHash(&h, msg[respEmpty:respMAC1])
@@ -433,7 +439,8 @@ func (p *Peer) CreateResponse(localIndex uint32) ([]byte, *Keypair, error) {
 
 	// Responder: receive with T_send_i, send with T_recv_i. (newKeypair
 	// overwrites ti and tr.)
-	ti, tr := kdf2(c[:], nil)
+	var ti, tr [32]byte
+	kdf(c[:], nil, &ti, &tr)
 	noteSleeps()
 	kp := newKeypair(&tr, &ti, false, localIndex, p.remoteIdx, l.Now())
 	clear(c[:])
@@ -462,24 +469,24 @@ func (p *Peer) ConsumeResponse(msg []byte) (*Keypair, error) {
 	c, h := p.chainKey, p.hash
 
 	epub := msg[respEphemeral:respEmpty]
-	c = kdf1(c[:], epub)
+	kdf(c[:], epub, &c)
 	mixHash(&h, epub)
 
 	ee, err := dh(p.ephemeral, epub)
 	if err != nil {
 		return nil, err
 	}
-	c = kdf1(c[:], ee[:])
+	kdf(c[:], ee[:], &c)
 	se, err := dh(l.static, epub)
 	if err != nil {
 		return nil, err
 	}
-	c = kdf1(c[:], se[:])
+	kdf(c[:], se[:], &c)
 	clear(ee[:])
 	clear(se[:])
 
 	var tau, key [32]byte
-	c, tau, key = kdf3(c[:], p.psk[:])
+	kdf(c[:], p.psk[:], &c, &tau, &key)
 	mixHash(&h, tau[:])
 	err = aeadOpen(nil, &key, msg[respEmpty:respMAC1], h[:])
 	clear(tau[:])
@@ -489,7 +496,8 @@ func (p *Peer) ConsumeResponse(msg []byte) (*Keypair, error) {
 		return nil, err
 	}
 
-	ti, tr := kdf2(c[:], nil)
+	var ti, tr [32]byte
+	kdf(c[:], nil, &ti, &tr)
 	noteSleeps()
 	kp := newKeypair(&ti, &tr, true, p.localIndex, binary.LittleEndian.Uint32(msg[4:8]), l.Now())
 	clear(c[:])

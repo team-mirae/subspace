@@ -84,6 +84,17 @@ func hChaCha20Residue(r *registers.Residue, out, key *[KeySize]byte, nonce *[HNo
 	registers.Read(r)
 }
 
+// afterRounds returns words 4 to 11 of state after the rounds, as they are in
+// memory. It is called once the look at the stack is done.
+func afterRounds(state *[16]uint32) (b []byte) {
+	var x [16]uint32
+	rounds(&x, state)
+	for _, w := range x[4:12] {
+		b = binary.NativeEndian.AppendUint32(b, w)
+	}
+	return b
+}
+
 // HChaCha20 doesn't leave its state after the rounds in the memory of its
 // frame. The rounds can be undone, so that state is the key: words 4 to 11,
 // which the output doesn't have, must be gone.
@@ -95,19 +106,14 @@ func TestHChaCha20LeavesNoState(t *testing.T) {
 		var out [KeySize]byte
 		hChaCha20Residue(&r, &out, &key, &nonce)
 
-		x := [16]uint32{c0, c1, c2, c3}
+		state := [16]uint32{c0, c1, c2, c3}
 		for i := range 8 {
-			x[4+i] = binary.LittleEndian.Uint32(key[4*i:])
+			state[4+i] = binary.LittleEndian.Uint32(key[4*i:])
 		}
 		for i := range 4 {
-			x[12+i] = binary.LittleEndian.Uint32(nonce[4*i:])
+			state[12+i] = binary.LittleEndian.Uint32(nonce[4*i:])
 		}
-		rounds(&x, &x)
-		var secret []byte
-		for _, w := range x[4:12] {
-			secret = binary.LittleEndian.AppendUint32(secret, w)
-		}
-		if !bytes.Contains(r.Stack[:], secret) {
+		if !bytes.Contains(r.Stack[:], afterRounds(&state)) {
 			return
 		}
 	}
@@ -127,8 +133,9 @@ func xorBlockResidue(r *registers.Residue, dst, src *[BlockSize]byte, state *[16
 }
 
 // xorBlock leaves no word of the key in the vector registers: it takes the
-// state's words one by one and makes no copy of the array.
-func TestXorBlockLeavesNoKeyInRegisters(t *testing.T) {
+// state's words one by one and makes no copy of the array. Nor does it leave
+// the block before the input state was added in the memory of its frame.
+func TestXorBlockLeavesNoKey(t *testing.T) {
 	var found []string
 	for seed := range uint64(10) { // tries, as in TestXorWideLeavesNothingBehind
 		key, nonce, msg := testInput(300+seed, BlockSize)
@@ -147,6 +154,9 @@ func TestXorBlockLeavesNoKeyInRegisters(t *testing.T) {
 					found = append(found, fmt.Sprintf("vector register %d holds word %d of the key", i, w))
 				}
 			}
+		}
+		if bytes.Contains(r.Stack[:], afterRounds(&c.state)) {
+			found = append(found, "the block before the state was added is on the stack")
 		}
 		if len(found) == 0 {
 			return

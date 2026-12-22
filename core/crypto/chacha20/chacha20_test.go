@@ -108,10 +108,16 @@ func TestCounterExhaustion(t *testing.T) {
 }
 
 func TestBadSizes(t *testing.T) {
-	if _, err := New(make([]byte, 31), make([]byte, NonceSize)); err == nil {
-		t.Error("short key accepted")
+	for _, n := range []int{0, 16, KeySize - 1, KeySize + 1, 2 * KeySize} {
+		if _, err := New(make([]byte, n), make([]byte, NonceSize)); err == nil {
+			t.Errorf("%d-byte key accepted", n)
+		}
 	}
-	if _, err := New(make([]byte, KeySize), make([]byte, 8)); err == nil {
-		t.Error("8-byte nonce accepted")
+	// A longer nonce is refused too, not cut: two that differ only in the
+	// part left out would give the same keystream.
+	for _, n := range []int{0, 8, NonceSize - 1, NonceSize + 1, HNonceSize, 24} {
+		if _, err := New(make([]byte, KeySize), make([]byte, n)); err == nil {
+			t.Errorf("%d-byte nonce accepted", n)
+		}
 	}
 }

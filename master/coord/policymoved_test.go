@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"strings"
 	"testing"
@@ -181,13 +182,18 @@ func TestNoRuleMovesWithAName(t *testing.T) {
 	for _, n := range names[:3] {
 		ids = append(ids, w.enroll(n, "edge").result.NodeID)
 	}
-	// Every policy of three rules, each for one of the nodes and one of two
-	// ports.
+	// Every policy of three different rules, each for one of the nodes and one
+	// of two ports.
 	var files []coord.NamedPolicy
-	for i := range 6 * 6 * 6 {
+	for set := range 1 << 6 {
+		if bits.OnesCount(uint(set)) != 3 {
+			continue
+		}
 		var np coord.NamedPolicy
-		for _, k := range []int{i % 6, i / 6 % 6, i / 36} {
-			np.Rules = append(np.Rules, coord.NamedRule{From: "*", To: "node:" + names[k/2], Ports: []string{fmt.Sprintf("tcp/%d", 80+k%2)}})
+		for k := range 6 {
+			if set&(1<<k) != 0 {
+				np.Rules = append(np.Rules, coord.NamedRule{From: "*", To: "node:" + names[k/2], Ports: []string{fmt.Sprintf("tcp/%d", 80+k%2)}})
+			}
 		}
 		files = append(files, np)
 	}

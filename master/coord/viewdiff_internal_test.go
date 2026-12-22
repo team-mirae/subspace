@@ -77,6 +77,28 @@ func TestViewsAgreeWithOnesMadeFromNothing(t *testing.T) {
 	}
 }
 
+// The same for each thing a node reports, alone: among several differences,
+// as a random report has them, the one that sameForMaps doesn't know goes
+// unnoticed. Every node holds the map of just before.
+func TestViewsAgreeOnEachThingReported(t *testing.T) {
+	w := newViewWorld(t, 1)
+	ids := w.ids(func(*model.Node) bool { return true })
+	for _, id := range ids {
+		w.reported(id, w.state(id))
+	}
+	typ := reflect.TypeFor[nodeState]()
+	for i := range typ.NumField() {
+		for _, id := range ids {
+			for _, id := range ids {
+				w.c.wake(t, id)
+			}
+			if w.reportOneThing(id, i) == nil {
+				w.check("a report with another " + typ.Field(i).Name)
+			}
+		}
+	}
+}
+
 type viewWorld struct {
 	*testing.T
 	c        *Coordinator
@@ -394,7 +416,7 @@ func (w *viewWorld) changes() map[string]func() error {
 			for range w.rng.IntN(4) {
 				p.Rules = append(p.Rules, policy.Rule{From: w.ref(tx, true), To: w.ref(tx, false), Ports: w.ports()})
 			}
-			return store.Put(tx, db.Policies, db.PolicyRow{ID: db.PolicyID, Policy: p})
+			return store.Put(tx, db.Policies, db.NewPolicyRow(tx, p))
 		}),
 		"pinhole": commit(func(tx *store.Tx) error {
 			if ids := rowIDs(tx, db.Pinholes, nil); len(ids) > 4 {
@@ -503,6 +525,9 @@ func (w *viewWorld) changes() map[string]func() error {
 		"clock set back": func() error { w.now = w.now.Add(-time.Duration(w.rng.IntN(100)) * time.Minute); return nil },
 		"report":         w.report,
 		"another report": w.report,
+		"one thing": func() error {
+			return w.reportOneThing(pick(w, w.ids(func(*model.Node) bool { return true })), w.rng.IntN(reflect.TypeFor[nodeState]().NumField()))
+		},
 	}
 }
 
@@ -513,10 +538,41 @@ func (w *viewWorld) idsIn(r store.Reader) []string {
 // report is a sync's effect on the live state of a random node.
 func (w *viewWorld) report() error {
 	id := pick(w, w.ids(func(*model.Node) bool { return true }))
+	w.reported(id, w.state(id))
+	return nil
+}
+
+// reportOneThing is a report by node id that differs from its last in the
+// i-th field of nodeState and nothing else.
+func (w *viewWorld) reportOneThing(id string, i int) error {
+	st, ok := w.c.dynSnapshot()[id]
+	if !ok {
+		return errNothing
+	}
+	switch f := reflect.ValueOf(&st).Elem().Field(i); f.Kind() {
+	case reflect.Bool:
+		f.SetBool(!f.Bool())
+	case reflect.Uint16:
+		f.SetUint(f.Uint() + 1)
+	default:
+		was := f.Interface()
+		for range 100 {
+			if f.Set(reflect.ValueOf(w.state(id)).Field(i)); !reflect.DeepEqual(f.Interface(), was) {
+				break
+			}
+		}
+	}
+	w.reported(id, st)
+	return nil
+}
+
+// state is what a node might report.
+func (w *viewWorld) state(id string) nodeState {
 	st := benchState(w.rng.IntN(5))
 	st.WGPort, st.SSHPort, st.LastSeen = uint16(41820+w.rng.IntN(2)), pick(w, []uint16{0, 22, 41822}), w.now
 	st.Instance, st.Version = pick(w, []string{"", "a", "b"}), pick(w, []string{"v0.5.7", "v0.5.18"})
-	st.NAT, st.PQRespTag = pick(w, []string{"", "endpoint-independent"}), w.rng.IntN(2) == 0
+	st.NAT = pick(w, []string{"", "endpoint-independent"})
+	st.PQRespTag, st.PQSealed, st.PQWGPort = w.rng.IntN(2) == 0, w.rng.IntN(2) == 0, w.rng.IntN(2) == 0
 	dyn := w.c.dynSnapshot()
 	for _, peer := range some(w, w.ids(func(n *model.Node) bool { return n.ID != id }), 6) {
 		ds, ok := dyn[peer]
@@ -529,10 +585,13 @@ func (w *viewWorld) report() error {
 		}
 		st.Observed = append(st.Observed, api.ObservedEndpoint{Peer: peer, Addr: at})
 	}
+	return st
+}
+
+func (w *viewWorld) reported(id string, st nodeState) {
 	mv := w.c.mesh()
 	n := mv.snap.Nodes[id]
 	w.c.updateState(id, n.OwnerUserID, st, !mv.snap.Active(&n))
-	return nil
 }
 
 var errNothing = fmt.Errorf("nothing to change")
@@ -548,7 +607,7 @@ func (w *viewWorld) change() string {
 	// Two in three show in few maps or none, as most do in a real mesh:
 	// after the others there is little to take over.
 	few := []string{"renew", "renewal used", "service certificate", "touch", "node status", "restrict", "exit", "transfer", "demote",
-		"key expiry", "enroll", "relay's node", "something no map has", "report", "another report", "moment"}
+		"key expiry", "enroll", "relay's node", "something no map has", "report", "another report", "one thing", "one thing", "moment"}
 	for {
 		name := pick(w, names)
 		if w.rng.IntN(3) > 0 {

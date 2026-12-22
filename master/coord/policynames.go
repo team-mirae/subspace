@@ -171,32 +171,61 @@ func policyNodes(r store.Reader, p policy.Policy) []model.Node {
 	return out
 }
 
-// CheckNamesNotMoved refuses a policy p, read from names, in which a name
-// stands for another node than it did in the stored policy old. Nodes are
-// renamed by their owners and by whoever has root on them, and a freed name
-// can be taken by a node of someone else: the same file set again would
-// then move a rule from the node it was written for to that one (round 10).
+// CheckNamesNotMoved refuses a policy p, read from names, in which a rule's
+// node:NAME stands for another node than it did in the stored policy old.
+// Nodes are renamed by their owners and by whoever has root on them, and a
+// freed name can be taken by a node of someone else: the same file set
+// again would then move a rule from the node it was written for to that one
+// (round 10).
 //
 // What a name stood for is what the row recorded when it was set. A row
 // from before names were recorded has the names its nodes are known to have
 // given up. (A node the policy names can't be deleted, so the one that had
 // the name is there to be named.)
+//
+// A rule that old has as it is moves nothing, as long as the node that had
+// the name before keeps all of its own: so what policy show prints can be
+// set. If that node loses one, the two nodes may only have had the same
+// rule, and the file be from before the name changed hands.
 func CheckNamesNotMoved(r store.Reader, old db.PolicyRow, p policy.Policy) error {
 	before := policyNodes(r, old.Policy)
-	for _, n := range policyNodes(r, p) {
-		i := slices.IndexFunc(before, func(b model.Node) bool {
-			if name, ok := old.NodeNames[b.ID]; ok {
-				return b.ID != n.ID && name == n.Name
+	for i, rule := range p.Rules {
+		id, _ := strings.CutPrefix(rule.To, "node:") // no From is a node
+		n, ok := store.Get(r, db.Nodes, id)
+		if !ok {
+			continue
+		}
+		for _, b := range before {
+			if b.ID == n.ID || !hadName(old, b, n.Name) || hasRule(old.Policy, rule) && keepsRules(old.Policy, p, "node:"+b.ID) {
+				continue
 			}
-			return !slices.ContainsFunc(before, func(b model.Node) bool { return b.ID == n.ID }) &&
-				slices.ContainsFunc(b.HeldNames, func(h model.HeldName) bool { return h.Name == n.Name })
-		})
-		if i >= 0 {
-			return fmt.Errorf("node:%s is another node than when the policy was last set: then it was the one now called %s (%s), now it is %s. "+
-				"Write node:%s to keep the rule on the node it was made for", n.Name, before[i].Name, NodeWhose(r, before[i]), NodeWhose(r, n), before[i].Name)
+			return fmt.Errorf("rule %d: node:%s is another node than before. The one that had the name is now called %s (%s); the one that has it now is %s. "+
+				"If the rule is for the first of them, write node:%s", i+1, n.Name, b.Name, NodeWhose(r, b), NodeWhose(r, n), b.Name)
 		}
 	}
 	return nil
+}
+
+// hadName reports whether name stood for b when old was set, as far as is
+// known (see CheckNamesNotMoved).
+func hadName(old db.PolicyRow, b model.Node, name string) bool {
+	if was, ok := old.NodeNames[b.ID]; ok {
+		return was == name
+	}
+	return slices.ContainsFunc(b.HeldNames, func(h model.HeldName) bool { return h.Name == name })
+}
+
+// hasRule reports whether p has rule in the same form: as it is stored, so
+// that no field is left out.
+func hasRule(p policy.Policy, rule policy.Rule) bool {
+	form := func(x policy.Rule) string { b, _ := json.Marshal(x); return string(b) }
+	want := form(rule)
+	return slices.ContainsFunc(p.Rules, func(x policy.Rule) bool { return form(x) == want })
+}
+
+// keepsRules reports whether p has every rule to target that old has.
+func keepsRules(old, p policy.Policy, target string) bool {
+	return !slices.ContainsFunc(old.Rules, func(x policy.Rule) bool { return x.To == target && !hasRule(p, x) })
 }
 
 // NodeWhose says whose node n is and in which tranche: "alice's, in cloud".

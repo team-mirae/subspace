@@ -225,9 +225,10 @@ master pinhole revoke <id-prefix>
 ```
 
 A rule for `node:NAME` stays with its node when the node is renamed; `master policy show` prints
-the name it has now. If another node has taken the old name since, `master policy set` with the
-old file is refused and says which node is which: correct the file, or add `-moved` if the rule
-is meant for the node that has the name now.
+the name it has now, and what it prints can be set again. If another node has taken the old name
+since, `master policy set` with the old file is refused and says which node is which: write the
+name the node you mean has now. If every name in the file is of now (it came from
+`master policy show` after the renames, and you changed a rule), add `-moved`.
 
 Prefer pinholes with `-expires` over widening the policy for temporary needs. SSH is
 `tcp/22` with `ssh_as` (the logins) and optionally `require_touch`; in `-exposed` tranches a

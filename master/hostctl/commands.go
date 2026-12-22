@@ -1047,7 +1047,7 @@ func cmdPolicySet(e *env, fs *flag.FlagSet, a []string) error {
 		old, _ := store.Get(tx, db.Policies, db.PolicyID)
 		if !fs.Lookup("moved").Value.(flag.Getter).Get().(bool) {
 			if err := coord.CheckNamesNotMoved(tx, old, p); err != nil {
-				return fmt.Errorf("%w; or run it again with -moved to have the rule follow the name", err)
+				return fmt.Errorf("%w. If every name in the file is the one its node has now, as policy show prints them, run it again with -moved", err)
 			}
 		}
 		e.printf("policy updated: %d rules\n", len(p.Rules))

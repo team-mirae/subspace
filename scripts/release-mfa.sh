@@ -43,7 +43,32 @@
 # on the YubiKeys, default subspace-release), RELEASE_STACK (the stack with the
 # ReleaseRoleArn output, default hyperspace), RELEASE_REGION
 # (the stack's region; default: the AWS CLI's own).
+#
+# Like scripts/publish.sh it works with the system's own tools, not with ones put first on
+# $PATH, and refuses an environment with exported shell functions: the secret passes
+# through them. The AWS CLI and ykman are looked up on $PATH once and called by that path.
 set -eu
+case "
+$(/usr/bin/env)" in
+*"
+BASH_FUNC_"*)
+	/bin/echo "release-mfa: the environment holds exported shell functions (BASH_FUNC_...); start scripts/release-mfa.sh from a shell without them" >&2
+	exit 1
+	;;
+"
+")
+	/bin/echo "release-mfa: can't read the environment with /usr/bin/env" >&2
+	exit 1
+	;;
+esac
+aws_bin=$(command -v aws 2>/dev/null) || aws_bin=""
+ykman_bin=$(command -v ykman 2>/dev/null) || ykman_bin=""
+case $aws_bin in /*) ;; *) aws_bin="" ;; esac
+case $ykman_bin in /*) ;; *) ykman_bin="" ;; esac
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+aws() { "${aws_bin:?release-mfa: no aws CLI on \$PATH}" "$@"; }
+ykman() { "${ykman_bin:?release-mfa: no ykman on \$PATH}" "$@"; }
 cd "$(dirname "$0")/.."
 # The region of the master's stack: RELEASE_REGION, else the AWS CLI's own (AWS_REGION,
 # AWS_DEFAULT_REGION, the profile in use), else the one release-mfa.sh saved in the
@@ -66,7 +91,7 @@ for a in "$@"; do
 done
 [ $keep_old = no ] || [ $replace = yes ] || { echo "release-mfa: --keep-old goes with --replace" >&2; exit 2; }
 
-command -v ykman >/dev/null || { echo "release-mfa: needs ykman (brew install ykman)" >&2; exit 1; }
+[ -n "$ykman_bin" ] || { echo "release-mfa: needs ykman (brew install ykman)" >&2; exit 1; }
 user=$(aws iam get-user --query User.UserName --output text) ||
 	{ echo "release-mfa: no AWS session (aws login first)" >&2; exit 1; }
 role_arn=${RELEASE_ROLE_ARN:-$(aws cloudformation describe-stacks --region "$region" --stack-name "$stack" \
@@ -103,7 +128,7 @@ trap 'exit 1' INT TERM HUP
 # aws_mfa runs the AWS CLI with the MFA session, once there is one (never exported).
 aws_mfa() {
 	if [ -n "$mk" ]; then
-		AWS_ACCESS_KEY_ID=$mk AWS_SECRET_ACCESS_KEY=$ms AWS_SESSION_TOKEN=$mt aws "$@"
+		AWS_ACCESS_KEY_ID=$mk AWS_SECRET_ACCESS_KEY=$ms AWS_SESSION_TOKEN=$mt "$aws_bin" "$@"
 	else
 		aws "$@"
 	fi

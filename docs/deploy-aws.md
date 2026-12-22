@@ -88,15 +88,17 @@ comes from `/usr/bin:/bin:/usr/sbin:/sbin`, never from your `$PATH`, whose first
 (`~/.local/bin`, Homebrew's) a process running as you can write: a planted `mktemp` could
 hand the build a cache filled in advance. `scripts/publish.sh` also runs `releasetool` that
 way, refuses a `go.work` and uncommitted changes to `go.mod` or `go.sum`, and uses the same
-system directories for its own tools; only the AWS CLI, `ykman` and `subspace` are looked up
-on your `$PATH`, once, and called by the path found.
+system directories for its own tools; only the AWS CLI, `ykman`, `subspace` and `docker` are
+looked up on your `$PATH`, once, and called by the path found. `scripts/release-docker.sh`,
+`scripts/deploy-next.sh` and `scripts/release-mfa.sh` do the same.
 
 macOS's `/bin/sh` is bash, which turns exported shell functions in its environment
 (`BASH_FUNC_name%%`) into functions that run in place of a tool or builtin of that name,
 whatever `$PATH` says. `scripts/release.sh` therefore starts itself again through
 `/usr/bin/env -i` before running anything a function could stand in for, and refuses an
 environment set up to look like that emptied one; `scripts/publish.sh`, which needs your AWS
-settings, refuses exported functions outright. Run both as `scripts/...` from a shell you
+settings, refuses exported functions outright, and so do `release-docker.sh`,
+`deploy-next.sh` and `release-mfa.sh`. Run them all as `scripts/...` from a shell you
 trust (not through `bash`): no script can defend against a caller that sets the variables a
 shell acts on before its first line, such as bash's `SHELLOPTS` and `PS4`.
 
@@ -129,21 +131,42 @@ scripts/release-docker.sh --image                                    # only the 
   `/usr/local/go`, root's, and nothing else: no package is installed. The base image is
   named by its digest and the Go archive (linux/amd64 or linux/arm64, whichever the Docker
   host is) by the SHA-256 go.dev publishes, so Docker Hub and go.dev can only hand over the
-  bytes the Dockerfile names. It is built on first use and kept under a tag that carries the
-  Dockerfile's hash (`subspace-build:<hash>`); building it is the only step that uses the
-  network.
+  bytes the Dockerfile names. It is built on first use, without Docker's build cache;
+  that is the only step that uses the network.
+- **It is run by its id**, the hash of what it holds, never by its name. The name
+  (`subspace-build:<hash of the Dockerfile>`) is there for people to read: a compose file of
+  another project, a `docker load` or a container with the Docker socket can put any image
+  under it. The id is the one Docker gave when the script built the image, kept in this
+  repository's git directory (`subspace-build-image`, one line per Dockerfile). Without that
+  line, or once the image is gone (`docker rmi`, a prune, the name moved by something else),
+  the script builds the image again: about 10 seconds plus the download of the Go archive.
+  An image under the name that it did not build is mentioned and left alone. Each clone of
+  the repository has its own record (worktrees share one).
 - **Its Go version follows the `go` line of `go.mod`.** When that line is raised, change the
   version in both URLs of the Dockerfile and both checksums (`https://go.dev/dl/?mode=json`
   lists them); `scripts/test.sh quick` fails while the image's Go is older than `go.mod`'s,
   or when the base or an archive is no longer pinned. To rebuild an old release with the Go
   its manifest names, use the Dockerfile of that time.
-- **What is built is a commit**, HEAD or the one `-r` names, exported with `git archive`
-  and passed to the container as a stream: uncommitted and untracked files are not in it
+- **What is built is a commit**, HEAD or the one `-r` names. git copies it into an empty
+  repository first, which computes the hash of every object it takes, and `git archive`
+  exports it from there: attributes, filters and replacement refs in this repository's
+  `.git`, which change what `git archive` writes while `HEAD` and `git status` stay the
+  same, have no part in it. It goes to the container as a stream: uncommitted and
+  untracked files are not in it
   (the script says so when there are any), and neither the Go on the machine nor its
   settings and caches can reach it. No directory is mounted; the container has no network
   (`--network none`), no capabilities, and the build is not root in it. The `release.sh`
   that runs is that commit's own, with all its checks: the toolchain is root's, the cache
   is new, and two builds must give the same bytes.
+- **It is built a second time on the machine itself**, when that has a Go toolchain
+  `scripts/release.sh` accepts (root's, at `/usr/local/go` or `SUBSPACE_RELEASE_GO`) of the
+  image's version: the same export, in a temporary directory. When the two builds differ in
+  any file, both lists are shown and nothing is written. So with the go.dev package
+  installed, neither the image and Docker nor that toolchain is believed on its own word.
+  `SUBSPACE_RELEASE_CROSSCHECK=require` refuses to go on without this second build, `no`
+  leaves it out, and `auto`, the default, says when it could not be made and why. A commit
+  whose `scripts/release.sh` is not this checkout's is not built again: another commit's
+  script runs in the container only.
 - **The result** comes back as a stream, is checked file by file against its `SHA256SUMS`,
   and only then goes to the output directory: `dist/docker/<version>`, or the directory
   under `dist` that `-o` names. The script removes nothing but its own temporary directory.
@@ -164,11 +187,22 @@ scripts/release-docker.sh --image                                    # only the 
   with the image's toolchain, and its `go` field names that toolchain. The release
   directory goes in and out as a stream; only the file a command writes comes back
   (`manifest.json`, or the client that `add` copies). No Go is needed on the machine.
+- `publish.sh` does not take that manifest on trust either. With the system's own tools it
+  writes the manifest it expects, from the version, the commit, and the hash and size each
+  file of the release directory has here, and compares the whole text; it also compares the
+  time in it, which is the sequence nodes go by, with this machine's clock (Docker's
+  virtual machine has a clock of its own; when that is off, restart Docker). Anything else
+  is refused before a key is asked for. The text that passed is what goes to the release
+  keys, so a file changed between the hashes on the screen and your touch isn't signed.
+- The commit is read once, when `publish.sh` or `deploy-next.sh build` starts, and every
+  step is told it: what is built, what `releasetool` is built from, what the manifest names,
+  and the install scripts the hosts run. `deploy-next.sh build` warns when `VERSION` is a tag
+  of another commit.
 - `publish.sh` works with the system's own tools, so it looks `docker` up once on your
-  `$PATH` and runs that one. With this build the Docker client and daemon are as much a
-  part of what is built as the toolchain is: the image's contents are pinned by hash, the
-  Docker that runs it is whatever is installed. The native build depends on a root-owned
-  Go instead.
+  `$PATH` and runs that one. Without the second build above, the Docker client and daemon
+  are as much a part of what is built as the toolchain is: the image's contents are pinned
+  by hash, the Docker that runs it is whatever is installed. The native build depends on a
+  root-owned Go instead.
 - A build in the image goes into a directory of its own (`dist/next/<version>`,
   `dist/release/<version>`): nothing else under `dist` is emptied for it, as the native
   build does.
@@ -176,10 +210,10 @@ scripts/release-docker.sh --image                                    # only the 
   `SUBSPACE_RELEASE_BUILD=native`.
 
 The same commit and the same Go version give the same nine binaries either way (for
-v0.5.18: the image on linux/arm64 and linux/amd64, and the go.dev package on macOS), which
-is a check to make now and then: `SUBSPACE_RELEASE_BUILD=native scripts/release.sh` into one
-directory, `scripts/release-docker.sh -c` against it. A difference means one of the two
-environments is not what it seems.
+v0.5.18: the image on linux/arm64 and linux/amd64, and the go.dev package on macOS). The
+second build above checks this on one machine at every build; between two machines, compare
+their lists with `scripts/release-docker.sh -c`. A difference means one of the environments
+is not what it seems.
 
 ## 1. The stack
 
@@ -935,7 +969,7 @@ After signing, `publish.sh` asks nothing more. With the current AWS session it:
 2. has Systems Manager run one command on the master host (`MASTER_STACK`'s `InstanceId`
    output, default stack `subspace-master`). The host fetches the archive, checks it against
    the SHA-256 written into the command, unpacks it as the `master` user under
-   `/var/lib/master/incoming` and runs `master release publish`, which checks both
+   `/var/lib/master/incoming` (which that user makes and removes itself, not root) and runs `master release publish`, which checks both
    signatures and every hash again before nodes are offered the release;
 3. prints `master release list`.
 

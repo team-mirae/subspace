@@ -98,7 +98,15 @@ func TestReleaseMFAReplace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	script, _ := filepath.Abs("../release-mfa.sh")
+	// The script takes aws and ykman from PATH and every other tool from the
+	// system's directories; the stand-in for date is put before those, in a copy.
+	const system = "\nPATH=/usr/bin:/bin:/usr/sbin:/sbin\n"
+	text := readFile(t, "../release-mfa.sh")
+	if strings.Count(text, system) != 1 {
+		t.Fatal("release-mfa.sh does not set PATH to the system's directories")
+	}
+	script := filepath.Join(t.TempDir(), "scripts/release-mfa.sh")
+	writeExec(t, script, strings.Replace(text, system, "\nPATH="+bin+":/usr/bin:/bin:/usr/sbin:/sbin\n", 1))
 	cmd := exec.Command("/bin/sh", script, "--replace")
 	cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "HOME=" + fake, "FAKE=" + fake, "TMPDIR=" + fake, "AWS_REGION=us-west-2",
 		"FAKE_OLD=arn:aws:iam::111122223333:mfa/old"}

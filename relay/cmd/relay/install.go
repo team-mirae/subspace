@@ -141,12 +141,7 @@ func install(args []string) error {
 		return err
 	}
 	// The state may have been created by "relay enroll" run as root.
-	if err := filepath.WalkDir(*dir, func(p string, _ fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		return os.Lchown(p, uid, gid)
-	}); err != nil {
+	if err := chownTree(*dir, uid, gid); err != nil {
 		return err
 	}
 	if err := os.WriteFile(unitPath, []byte(unitFile(*bin, *dir)), 0o644); err != nil {
@@ -167,6 +162,27 @@ func install(args []string) error {
 	}
 	fmt.Println("relay.service enabled and (re)started; check with: relay status")
 	return nil
+}
+
+// chownTree gives dir and what is in it to uid and gid. An upgrade runs it
+// as root over the state of a running relay, which owns that directory and
+// can change it meanwhile: os.Root keeps every step inside dir, also when a
+// directory on the way has become a link. A file that went away is skipped.
+func chownTree(dir string, uid, gid int) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return fs.WalkDir(root.FS(), ".", func(p string, _ fs.DirEntry, err error) error {
+		if err == nil {
+			err = root.Lchown(p, uid, gid)
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	})
 }
 
 func copyFile(src, dst string, mode os.FileMode) error {

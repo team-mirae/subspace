@@ -75,7 +75,8 @@ scripts/deploy-next.sh install-master --new-network   # only this once: makes th
 `build` is `scripts/release.sh` run in the build image by `scripts/release-docker.sh` (see
 [deploy-aws.md](deploy-aws.md#0-building-a-release); `SUBSPACE_RELEASE_BUILD=native` runs it
 on this machine, where `scripts/release.sh --check-env` says what is missing) and refuses a
-tree with uncommitted changes (`ALLOW_DIRTY=1` builds one, natively only). What a
+tree with uncommitted changes (`ALLOW_DIRTY=1` builds one, natively only). The install
+scripts and `midway.service` come from the commit the binaries are built from. What a
 host runs is decided here, not in the bucket: each install command carries the hash of its
 install script and of `SHA256SUMS`, both taken from `dist/next/<version>` on this machine,
 and the host checks the script before running it and every binary against that list. So
@@ -107,7 +108,7 @@ scripts/deploy-next.sh link                  # the superadmin's registration lin
 Open the registration link `install-master` printed and register your hardware key, then a
 second one (account page). When the browser asks whether the site may see the key's make and
 model, allow it: that is the attestation the master checks. The link lasts 24 hours; a new
-one: `scripts/deploy-next.sh run master 'master user register-link ADMIN'`.
+one: `scripts/deploy-next.sh link`.
 
 Then the relay (it enrolls with the master, so after the takeover above):
 

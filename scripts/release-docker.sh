@@ -9,7 +9,7 @@
 # Usage: scripts/release-docker.sh [-r COMMIT] [-o DIR] [-c SHA256SUMS] [version]
 #        scripts/release-docker.sh --image          build the image if it is not there, and stop
 #        scripts/release-docker.sh --compare A B    compare two SHA256SUMS files, and stop
-#        scripts/release-docker.sh --releasetool ARGS...
+#        scripts/release-docker.sh [-r COMMIT] --releasetool ARGS...
 #                                                   run scripts/releasetool in the image
 #                                                   (scripts/publish.sh does)
 #
@@ -20,18 +20,38 @@
 #   version        default: git describe --tags --always of the commit
 #
 # What it does:
-#   - builds the image from deploy/build/Dockerfile, the one next to this script, unless an
-#     image of that very file is already there (the tag carries the file's hash). Only this
-#     step uses the network: Docker Hub for the base, go.dev for the toolchain;
-#   - exports the commit with git archive and passes it to the container as a tar stream.
-#     No directory of this machine is mounted, and the container has no network
-#     (--network none), no capabilities and is not root: uncommitted and untracked files,
-#     the Go on this machine and its settings and caches cannot reach the build;
+#   - builds the image from deploy/build/Dockerfile, the one next to this script, unless
+#     this script has built that very file here before and the image is still there. Only
+#     this step uses the network: Docker Hub for the base, go.dev for the toolchain. The
+#     image is run by its id, which is the hash of what it holds, and the id is the one
+#     Docker gave when this script built it, kept in the repository's git directory
+#     (subspace-build-image). The tag (subspace-build:<hash of the Dockerfile>) is there for
+#     people to read: anything that may use this machine's Docker can give any image that
+#     name (another project's compose file, a docker load, a container with the socket);
+#   - has git copy the commit into an empty repository, which computes the hash of every
+#     object it takes, and exports it from there with git archive. This repository's own
+#     attributes, filters, configuration and replacement refs, which can change what git
+#     archive writes while HEAD and git status stay the same, are not in that copy;
+#   - passes that to the container as a tar stream. No directory of this machine is
+#     mounted, and the container has no network (--network none), no capabilities and is
+#     not root: uncommitted and untracked files, the Go on this machine and its settings
+#     and caches cannot reach the build;
 #   - runs scripts/release.sh of that commit there, with the checks it always makes (its
 #     toolchain is root's, its cache is new, two builds give the same bytes), and takes its
 #     dist back as a tar stream;
-#   - checks every file against the SHA256SUMS that came with it, and only then puts the
-#     result in the output directory.
+#   - checks every file against the SHA256SUMS that came with it;
+#   - builds the same export a second time on this machine itself, with its own Go
+#     toolchain (the one scripts/release.sh takes: root's, never the first on $PATH), and
+#     refuses the result unless the two builds gave the same files. The image and the
+#     Docker that runs it are then not believed on their own word;
+#   - and only then puts the result in the output directory.
+#
+# SUBSPACE_RELEASE_CROSSCHECK is about that second build. auto (the default): it is made
+# when this machine has a toolchain that scripts/release.sh takes, of the image's Go
+# version (another version gives other bytes), and the commit's scripts/release.sh is this
+# checkout's (another commit's script runs in the container only, never on this machine);
+# it is left out, saying so, when not. require: without that second build, no build. no: it
+# is never made.
 #
 # It removes nothing but its own temporary directory. scripts/release.sh empties the
 # directory it builds into; here that is a directory inside the container. The output
@@ -44,22 +64,44 @@
 # not a difference (a deploy directory lists its install scripts as well).
 #
 # --releasetool add DIR ENTRY | manifest VERSION DIR [COMMIT] | show DIR | verify DIR runs
-# scripts/releasetool of HEAD with the image's toolchain, on a copy of the release
-# directory DIR passed in and out as tar streams like the build's tree: what writes and
-# checks the manifest that gets signed is then built by the toolchain that built the
-# binaries, and the manifest names that toolchain. add also takes the file its entry
-# names; add and manifest bring back the one file each of them writes, show and verify
-# change nothing.
+# scripts/releasetool of HEAD (or of the commit -r names, given before it) with the
+# image's toolchain, on a copy of the release directory DIR passed in and out as tar
+# streams like the build's tree: what writes and checks the manifest that gets signed is
+# then built by the toolchain that built the binaries, and the manifest names that
+# toolchain. add also takes the file its entry names; add and manifest bring back the one
+# file each of them writes, show and verify change nothing.
 #
+# Like scripts/publish.sh it works with the system's own tools (git, tar, shasum...), not
+# with ones put first on $PATH, and refuses an environment with exported shell functions.
 # SUBSPACE_DOCKER, an absolute path, is the docker to run, with its directory first on
-# $PATH for it (its credential helper lives beside it); scripts/publish.sh, which works
-# with the system's own tools only, looks docker up once and names it this way. Without it
-# the docker on $PATH is run.
+# $PATH for it (its credential helper lives beside it); scripts/publish.sh and
+# scripts/deploy-next.sh look docker up once and name it this way. Without it the docker on
+# $PATH is run, looked up once.
 #
 # SUBSPACE_BUILD_PLATFORM (linux/amd64 or linux/arm64) builds and runs the image for a
 # platform other than the Docker host's own, where Docker can emulate it: slower, and a
 # way to see that both toolchains give the same binaries.
 set -eu
+# As in scripts/publish.sh, which says why.
+case "
+$(/usr/bin/env)" in
+*"
+BASH_FUNC_"*)
+	/bin/echo "release-docker: the environment holds exported shell functions (BASH_FUNC_...); start scripts/release-docker.sh from a shell without them" >&2
+	exit 1
+	;;
+"
+")
+	/bin/echo "release-docker: can't read the environment with /usr/bin/env" >&2
+	exit 1
+	;;
+esac
+if [ -z "${SUBSPACE_DOCKER:-}" ]; then
+	SUBSPACE_DOCKER=$(command -v docker 2>/dev/null) || SUBSPACE_DOCKER=''
+	case $SUBSPACE_DOCKER in /*) ;; *) SUBSPACE_DOCKER='' ;; esac
+fi
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
 start=$PWD
 cd "$(dirname "$0")/.."
 say() { echo "release-docker: $*" >&2; }
@@ -167,6 +209,11 @@ case $platform in
 '' | linux/amd64 | linux/arm64) ;;
 *) die "SUBSPACE_BUILD_PLATFORM is linux/amd64 or linux/arm64, not '$platform'" ;;
 esac
+crosscheck=${SUBSPACE_RELEASE_CROSSCHECK:-auto}
+case $crosscheck in
+auto | require | no) ;;
+*) die "SUBSPACE_RELEASE_CROSSCHECK is auto, require or no, not '$crosscheck'" ;;
+esac
 
 case ${SUBSPACE_DOCKER:-} in
 '') ;;
@@ -184,8 +231,10 @@ dockerfile=deploy/build/Dockerfile
 image=subspace-build:$(git hash-object "$dockerfile" | cut -c 1-12)${platform:+-${platform#linux/}}
 [ "${#image}" -ge 27 ] || die "can't hash $dockerfile"
 
-if [ -z "$image_only" ] && [ -z "$tool" ]; then
+if [ -z "$image_only" ]; then
 	commit=$(git rev-parse --verify --quiet "$ref^{commit}") || die "'$ref' is not a commit of this repository"
+fi
+if [ -z "$image_only" ] && [ -z "$tool" ]; then
 	if [ -z "$version" ]; then
 		version=$(git describe --tags --always "$commit")
 		check_version "$version"
@@ -199,34 +248,61 @@ if [ -z "$image_only" ] && [ -z "$tool" ]; then
 	[ -z "$other" ] || [ -f "$other" ] || die "no file $other to compare with"
 fi
 
-docker info >/dev/null 2>&1 || die "the Docker daemon does not answer"
-if docker image inspect "$image" >/dev/null 2>&1; then
-	say "image $image is there"
-else
-	say "building image $image from $dockerfile"
-	# The Dockerfile alone, on standard input: no file of this machine is in the build.
-	docker build ${platform:+--platform "$platform"} --tag "$image" - < "$dockerfile" >&2 ||
-		die "the image did not build"
-fi
-run() { docker run --rm --pull never --network none --cap-drop ALL --security-opt no-new-privileges \
-	${platform:+--platform "$platform"} "$@"; }
-goversion=$(run "$image" /usr/local/go/bin/go env GOVERSION) || die "image $image does not run"
-if [ -n "$image_only" ]; then
-	echo "$image ($goversion)"
-	exit 0
-fi
-
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/subspace-release-docker.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
+
+docker info >/dev/null 2>&1 || die "the Docker daemon does not answer"
+# The image, by the id of the one this script built (see the header). The record has a line
+# "<tag> <id>" for each Dockerfile (and platform) built here; the last one counts.
+record=$(git rev-parse --git-common-dir)/subspace-build-image
+valid_id() { case $1 in sha256:*[!0-9a-f]*) return 1 ;; sha256:????????????????????????????????????????????????????????????????) return 0 ;; esac; return 1; }
+id_of() { docker image inspect --format '{{.Id}}' "$1" 2>/dev/null || :; }
+id=''
+[ ! -f "$record" ] || id=$(awk -v tag="$image" '$1 == tag { id = $2 } END { print id }' "$record")
+named=$(id_of "$image")
+[ -z "$named" ] || [ "$named" = "$id" ] ||
+	say "NOTE: the image that is named $image now ($named) is not one this script built for this repository; it is not used"
+if valid_id "$id" && [ "$(id_of "$id")" = "$id" ]; then
+	say "image $image is there ($id, built here)"
+else
+	say "building image $image from $dockerfile"
+	# The Dockerfile alone, on standard input: no file of this machine is in the build. And
+	# from nothing (--no-cache): a layer in Docker's build cache may have come from elsewhere.
+	docker build --no-cache ${platform:+--platform "$platform"} --iidfile "$tmp/id" --tag "$image" - < "$dockerfile" >&2 ||
+		die "the image did not build"
+	id=$(cat "$tmp/id" 2>/dev/null || :)
+	valid_id "$id" || die "docker build gave no image id (Docker 25 or later is needed)"
+	{ [ ! -f "$record" ] || awk -v tag="$image" '$1 != tag' "$record"; echo "$image $id"; } > "$tmp/record" &&
+		cp "$tmp/record" "$record.$$" && mv "$record.$$" "$record" || die "can't write $record"
+fi
+run() { docker run --rm --pull never --network none --cap-drop ALL --security-opt no-new-privileges \
+	${platform:+--platform "$platform"} "$@"; }
+goversion=$(run "$id" /usr/local/go/bin/go env GOVERSION) || die "image $image ($id) does not run"
+if [ -n "$image_only" ]; then
+	echo "$image ($goversion) $id"
+	exit 0
+fi
+
+# export_commit FILE: the tree of $commit as a tar file, by way of an empty repository that
+# git copies the commit into (see the header). git runs with an environment and a home
+# directory of its own there, so no setting of the user's or of this repository applies.
+clean_git() { env -i "PATH=$PATH" "HOME=$tmp/home" ${TMPDIR:+"TMPDIR=$TMPDIR"} GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 git "$@"; }
+export_commit() {
+	mkdir "$tmp/home"
+	clean_git init -q --bare "$tmp/repo" &&
+		clean_git --git-dir="$tmp/repo" fetch -q --depth=1 --no-tags "$PWD" "$commit" ||
+		die "can't copy commit $commit out of this repository"
+	# To a file first, not through a pipe: a pipe would hide a git archive that failed.
+	clean_git --git-dir="$tmp/repo" archive --format=tar -o "$1" "$commit" || die "git archive $commit failed"
+}
 
 # releasetool CMD ARGS...: see the header. The release directory goes in whole and is not
 # replaced: what comes back is the one file the command writes.
 releasetool() {
 	cmd=$1
-	commit=$(git rev-parse --verify --quiet "HEAD^{commit}") || die "this repository has no commit"
 	mkdir "$tmp/in" "$tmp/out"
-	git archive --format=tar -o "$tmp/in/src.tar" "$commit" || die "git archive $commit failed"
+	export_commit "$tmp/in/src.tar"
 	# (COPYFILE_DISABLE: macOS's tar would add a ._ file for each file's attributes.)
 	COPYFILE_DISABLE=1 tar -cf "$tmp/in/rel.tar" -C "$tool_dir" . || die "can't read $tool_dir"
 	plat=''
@@ -263,7 +339,7 @@ GOFLAGS= GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOCACH
 echo "$rc" > /tmp/w/rc
 cd /tmp/w
 tar -cf - rel stdout stderr rc'
-	run -i "$image" /bin/sh -c "$inside" releasetool "$@" < "$tmp/in.tar" > "$tmp/out.tar" ||
+	run -i "$id" /bin/sh -c "$inside" releasetool "$@" < "$tmp/in.tar" > "$tmp/out.tar" ||
 		die "releasetool $cmd did not run in the image"
 	tar -xof "$tmp/out.tar" -C "$tmp/out" || die "can't unpack what releasetool gave back"
 	cat "$tmp/out/stderr" >&2
@@ -289,11 +365,10 @@ fi
 
 [ -z "$(git status --porcelain)" ] ||
 	say "note: this checkout has uncommitted changes or untracked files; they are not in the build"
-say "building $version from commit $commit with $goversion in $image"
+say "building $version from commit $commit with $goversion in $image ($id)"
 
-# To a file first, not through a pipe: a pipe would hide a git archive that failed.
-git archive --format=tar -o "$tmp/src.tar" "$commit" || die "git archive $commit failed"
-files=$(git ls-tree -r "$commit" | wc -l | tr -d ' ')
+export_commit "$tmp/src.tar"
+files=$(clean_git --git-dir="$tmp/repo" ls-tree -r "$commit" | wc -l | tr -d ' ')
 # What the container runs: the tree from standard input into a new directory (and all of
 # it: the count is of files and links), the release build of that tree, and its dist to
 # standard output. The build's own list of hashes goes nowhere; ours is printed below.
@@ -307,19 +382,52 @@ n=$(find . ! -type d | wc -l)
 scripts/release.sh "$1" >/dev/null
 cd dist
 tar -cf - .'
-run -i "$image" /bin/sh -c "$inside" release-docker "$version" "$files" < "$tmp/src.tar" > "$tmp/out.tar" ||
+run -i "$id" /bin/sh -c "$inside" release-docker "$version" "$files" < "$tmp/src.tar" > "$tmp/out.tar" ||
 	die "the build failed; nothing was written to $out"
 
 mkdir "$tmp/out"
 tar -xof "$tmp/out.tar" -C "$tmp/out" || die "can't unpack what the container built"
 (
 	cd "$tmp/out" || exit 1
+	[ -z "$(find . ! -type f ! -type d)" ] || die "the container gave back something that is neither a file nor a directory"
 	[ -s SHA256SUMS ] || die "the build came without SHA256SUMS"
 	if command -v shasum >/dev/null 2>&1; then shasum -a 256 -c SHA256SUMS; else sha256sum -c SHA256SUMS; fi >/dev/null ||
 		die "a file from the container does not match its line in SHA256SUMS"
 	[ "$(cut -c 67- SHA256SUMS | LC_ALL=C sort)" = "$(find . -type f ! -name SHA256SUMS | LC_ALL=C sort)" ] ||
 		die "the files from the container are not the ones SHA256SUMS lists"
 ) || exit 1
+
+# The second build, on this machine (see the header): of the same export, in a directory of
+# its own, by that commit's own scripts/release.sh. It says which Go it would use, and
+# whether it takes it, before anything is built.
+cross_check() {
+	mkdir "$tmp/native" && tar -xf "$tmp/src.tar" -C "$tmp/native" || die "can't unpack the commit"
+	if ! cmp -s scripts/release.sh "$tmp/native/scripts/release.sh"; then
+		why="scripts/release.sh of that commit is not this checkout's, and another one is run in the container only"
+	elif ! has=$(cd "$tmp/native" && SUBSPACE_RELEASE_DIST='' scripts/release.sh --check-env 2>&1); then
+		why="this machine has no toolchain scripts/release.sh takes: $(printf '%s\n' "$has" | sed -e 's/^release: *//' -e q)"
+	else
+		case "$has " in
+		*"(go version $goversion "*) why='' ;;
+		*) why="the image has $goversion and this machine another version (scripts/release.sh --check-env)" ;;
+		esac
+	fi
+	if [ -n "$why" ]; then
+		[ "$crosscheck" != require ] || die "SUBSPACE_RELEASE_CROSSCHECK=require: $why; nothing was written to $out"
+		say "NOT cross-checked, the image's word alone: $why"
+		return 0
+	fi
+	say "building it again with this machine's own $goversion, to compare"
+	(cd "$tmp/native" && SUBSPACE_RELEASE_DIST='' scripts/release.sh "$version" >/dev/null) ||
+		die "the build on this machine failed; nothing was written to $out"
+	cmp -s "$tmp/out/SHA256SUMS" "$tmp/native/dist/SHA256SUMS" || {
+		compare "$tmp/out/SHA256SUMS" "$tmp/native/dist/SHA256SUMS" >&2 || :
+		die "the image and this machine's own toolchain built different files from commit $commit (above): one of the two is not what it should be. Nothing was written to $out"
+	}
+	say "cross-checked: the image and this machine's own $goversion gave the same files"
+}
+[ "$crosscheck" = no ] || cross_check
+
 mkdir -p "$(dirname "$out")"
 # A second look, now that minutes have passed; rmdir removes only an empty directory.
 [ ! -d "$out" ] || [ -L "$out" ] || rmdir "$out" 2>/dev/null || :

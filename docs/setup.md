@@ -216,7 +216,7 @@ settings and run `install-master` again.
 **Add another key**. Two keys before you go on. The browser asks to share the key's make and
 model with the site: allow it, or the key registers as nothing the master can vouch for and is
 refused. A new link if the first one expired:
-`scripts/deploy-next.sh run master 'master user register-link ADMIN -ttl 24h'`.
+`scripts/deploy-next.sh link`.
 
 **A first policy.** `init` installs one rule: every user's nodes may reach each other on all
 ports (`{"from":"*","to":"self","ports":["*"]}`). Rules are by name; `self` is the requester's

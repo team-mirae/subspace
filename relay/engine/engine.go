@@ -342,8 +342,14 @@ func (r *Relay) SetCertificate(c *tls.Certificate) { r.id.Store(newIdentity(c)) 
 func (r *Relay) TLSConfig() *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS13,
-		ClientAuth: tls.RequireAndVerifyClientCert,
+		// VerifyConnection does the verifying, for a resumed session too:
+		// crypto/tls would do the same without a limit on the length of the
+		// chain, and that is the most a stranger can have the relay work.
+		ClientAuth: tls.RequireAnyClientCert,
 		ClientCAs:  r.opt.Roots,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			return api.VerifyPeerChain(cs.PeerCertificates, r.opt.Roots, x509.ExtKeyUsageClientAuth, time.Now())
+		},
 		GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			id := r.id.Load()
 			if id == nil {

@@ -19,6 +19,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/team-mirae/subspace/client/netlink"
 )
 
 // ExitTableName is the nftables table of an exit node (forwarding, NAT).
@@ -43,6 +45,9 @@ type exitWant struct {
 	// ranges nothing is forwarded to.
 	clients []netip.Addr
 	blocked []netip.Prefix
+	// ports are the UDP ports of the node's own sockets, which the NAT
+	// gives to no client.
+	ports netlink.PortRange
 	// gate is told whether forwarding and NAT for the clients are in
 	// place: at once, and whenever that changes. Nothing may be handed to
 	// the OS for them while they are not.
@@ -109,10 +114,10 @@ func (l *linuxNet) setExit(ifname string, want *exitWant) error {
 		return errors.New("an exit node needs its mesh address first")
 	}
 	if x := l.exit; x != nil && x.err == nil && x.open && x.ifname == ifname &&
-		slices.Equal(x.clients, want.clients) && slices.Equal(x.blocked, want.blocked) {
+		slices.Equal(x.clients, want.clients) && slices.Equal(x.blocked, want.blocked) && x.ports == want.ports {
 		return nil // as it is; the watch looks after it
 	}
-	x := &exitRole{ifname: ifname, exitWant: exitWant{clients: slices.Clone(want.clients), blocked: slices.Clone(want.blocked), gate: want.gate}}
+	x := &exitRole{ifname: ifname, exitWant: exitWant{clients: slices.Clone(want.clients), blocked: slices.Clone(want.blocked), ports: want.ports, gate: want.gate}}
 	if old := l.exit; old != nil {
 		// The table is replaced in one step, and the filter already holds
 		// the new clients: nothing closes in between.

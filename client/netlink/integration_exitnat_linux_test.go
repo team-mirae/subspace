@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+//go:build linux
+
+package netlink
+
+import (
+	"net"
+	"net/netip"
+	"os"
+	"runtime"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// udpIn is a UDP socket bound to addr in the network namespace ns ("": this
+// one). A socket stays in the namespace it was made in, whichever thread
+// uses it.
+func udpIn(t *testing.T, ns, addr string) *net.UDPConn {
+	t.Helper()
+	type result struct {
+		c   *net.UDPConn
+		err error
+	}
+	made := make(chan result)
+	go func() {
+		if ns != "" {
+			runtime.LockOSThread() // for good: the thread ends with the goroutine
+			setns := uintptr(268)
+			if runtime.GOARCH == "amd64" {
+				setns = 308
+			}
+			f, err := os.Open("/var/run/netns/" + ns)
+			if err != nil {
+				made <- result{nil, err}
+				return
+			}
+			defer f.Close()
+			if _, _, e := syscall.RawSyscall(setns, f.Fd(), syscall.CLONE_NEWNET, 0); e != 0 {
+				made <- result{nil, e}
+				return
+			}
+		}
+		c, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.MustParseAddrPort(addr)))
+		made <- result{c, err}
+	}()
+	r := <-made
+	if r.err != nil {
+		t.Fatalf("a socket on %s in %q: %v", addr, ns, r.err)
+	}
+	t.Cleanup(func() { r.c.Close() })
+	return r.c
+}
+
+// The exit's NAT and the exit's own UDP ports, against the running kernel.
+// A client's packets leave with the exit's address, and a source port the
+// client chose where that is free. If that could be the port the exit's own
+// WireGuard is on, the replies to it, which are whatever the remote host
+// sends to that port, would be the client's: a peer whose endpoint a client
+// sent such a packet to could not reach the exit any more.
+func TestIntegrationExitNATKeepsOwnPorts(t *testing.T) {
+	c := needRoot(t)
+	const table, port = "subspace_exit_nat", 41820
+	clean := func() {
+		shQuiet("nft", "delete", "table", "inet", table)
+		shQuiet("ip", "link", "del", "nlxc0")
+		shQuiet("ip", "link", "del", "nlxo0")
+		shQuiet("ip", "netns", "del", "nlxc")
+		shQuiet("ip", "netns", "del", "nlxo")
+	}
+	clean()
+	t.Cleanup(clean)
+	const fwd = "/proc/sys/net/ipv4/ip_forward"
+	was, err := os.ReadFile(fwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fwd, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.WriteFile(fwd, was, 0o644) })
+	// nlxc0 plays the mesh interface, with a client behind it in nlxc;
+	// nlxo0 is the way out, with a remote host in nlxo.
+	for _, n := range []struct{ ns, host, peer, net string }{{"nlxc", "nlxc0", "nlxc1", "10.253.7"}, {"nlxo", "nlxo0", "nlxo1", "198.51.100"}} {
+		sh(t, "ip", "netns", "add", n.ns)
+		sh(t, "ip", "link", "add", n.host, "type", "veth", "peer", "name", n.peer, "netns", n.ns)
+		sh(t, "ip", "addr", "add", n.net+".1/24", "dev", n.host)
+		sh(t, "ip", "link", "set", n.host, "up")
+		sh(t, "ip", "-n", n.ns, "addr", "add", n.net+".2/24", "dev", n.peer)
+		sh(t, "ip", "-n", n.ns, "link", "set", n.peer, "up")
+		sh(t, "ip", "-n", n.ns, "link", "set", "lo", "up")
+	}
+	sh(t, "ip", "-n", "nlxc", "route", "add", "default", "via", "10.253.7.1")
+	spec := ExitSpec{Interface: "nlxc0", Local: netip.MustParseAddr("10.253.7.1"), Clients: []netip.Addr{netip.MustParseAddr("10.253.7.2")},
+		Blocked: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, OwnPorts: PortRange{port, port + 1}}
+	if err := c.ApplyExitTable(table, spec); err != nil {
+		t.Fatal(err)
+	}
+	text := sh(t, "nft", "list", "table", "inet", table)
+	t.Logf("nft list table:\n%s", text)
+	for _, want := range []string{
+		"iifname \"nlxc0\" ip saddr @clients udp sport 1024-41819 masquerade to :1024-41819\n",
+		"iifname \"nlxc0\" ip saddr @clients udp sport 41820-65535 masquerade to :41822-65535\n",
+		"iifname \"nlxc0\" ip saddr @clients masquerade\n",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the table lacks\n%s", want)
+		}
+	}
+
+	own := udpIn(t, "", "0.0.0.0:41820")        // the exit's WireGuard
+	remote := udpIn(t, "nlxo", "0.0.0.0:41820") // a peer's, on the usual port
+	recv := func(c *net.UDPConn) (string, netip.AddrPort) {
+		b := make([]byte, 100)
+		c.SetReadDeadline(time.Now().Add(time.Second))
+		n, from, err := c.ReadFromUDPAddrPort(b)
+		if err != nil {
+			return "", from
+		}
+		return string(b[:n]), from
+	}
+	send := func(c *net.UDPConn, what, to string) {
+		t.Helper()
+		if _, err := c.WriteToUDPAddrPort([]byte(what), netip.MustParseAddrPort(to)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := udpIn(t, "nlxc", "10.253.7.2:41820")
+	send(client, "from the client", "198.51.100.2:41820")
+	got, from := recv(remote)
+	if got != "from the client" || from.Addr() != netip.MustParseAddr("198.51.100.1") {
+		t.Fatalf("the client's packet arrived as %q from %v", got, from)
+	}
+	if from.Port() == port {
+		t.Errorf("the client's packet left from the port the exit's own socket is on")
+	}
+	send(remote, "for the client", from.String())
+	if got, _ := recv(client); got != "for the client" {
+		t.Errorf("the reply to the client's packet: %q", got)
+	}
+	send(remote, "for the exit", "198.51.100.1:41820")
+	if got, _ := recv(own); got != "for the exit" {
+		stolen, _ := recv(client)
+		t.Errorf("the exit's socket got %q of what the remote host sent it (the client got %q)", got, stolen)
+	}
+
+	// Every other source port is kept, as before, and the rest of what a
+	// client sends passes too.
+	for _, p := range []uint16{53, 1023, 1024, 5000, 41819, 41822, 65535} {
+		cl := udpIn(t, "nlxc", netip.AddrPortFrom(netip.MustParseAddr("10.253.7.2"), p).String())
+		send(cl, "kept", "198.51.100.2:41820")
+		if got, from := recv(remote); got != "kept" || from.Port() != p {
+			t.Errorf("a packet from port %d arrived as %q from %v", p, got, from)
+		}
+		send(remote, "back", netip.AddrPortFrom(netip.MustParseAddr("198.51.100.1"), p).String())
+		if got, _ := recv(cl); got != "back" {
+			t.Errorf("the reply to port %d: %q", p, got)
+		}
+	}
+	sh(t, "ip", "netns", "exec", "nlxc", "ping", "-c", "1", "-W", "2", "198.51.100.2")
+}

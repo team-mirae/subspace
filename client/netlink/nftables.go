@@ -84,7 +84,9 @@ const (
 	nftaCmpData = 3
 	nftCmpEq    = 0
 	nftCmpNeq   = 1
+	nftCmpLte   = 3
 	nftCmpGt    = 4
+	nftCmpGte   = 5
 
 	nftaPayloadDreg     = 1
 	nftaPayloadBase     = 2
@@ -137,8 +139,14 @@ const (
 	nftaImmediateDreg = 1
 	nftaImmediateData = 2
 
+	nftaMasqFlags       = 1
+	nftaMasqRegProtoMin = 2
+	nftaMasqRegProtoMax = 3
+	nfNatProtoSpecified = 1 << 1 // NF_NAT_RANGE_PROTO_SPECIFIED
+
 	nftRegVerdict = 0
 	nftReg1       = 1
+	nftReg2       = 2
 	nftReg32_00   = 8 // the 4-byte registers; NFT_REG32_00 is where reg 1 starts
 
 	nfDrop   = 0

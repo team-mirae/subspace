@@ -30,7 +30,8 @@ type wgNet struct {
 	// slow: what goes directly is handled after all that a relay carries.
 	slow  bool
 	held  [2][]wire
-	bytes map[string]int // UDP payload, by way
+	bytes map[string]int                 // UDP payload, by way
+	watch func(way string, frame []byte) // sees each frame, if set
 	inits map[string]int
 }
 
@@ -111,6 +112,9 @@ func (n *wgNet) pump() {
 				if n.slow && way != byRelay && !held {
 					n.held[from] = append(n.held[from], w)
 					continue
+				}
+				if n.watch != nil {
+					n.watch(way, w.frame)
 				}
 				n.bytes[way] += len(w.frame)
 				if way == byRelay {
@@ -329,6 +333,60 @@ func TestLateResponseTeachesLittle(t *testing.T) {
 		if got := st(); got.IsValid() != tc.want || tc.want && got != from {
 			t.Errorf("%s: the next rotation's first address is %v, want it learned: %v", tc.what, got, tc.want)
 		}
+	}
+}
+
+// All of this holds for pairs that seal their frames, and nothing of an
+// exchange on WireGuard's path is in the clear then: what arrives there is
+// opened as at the exchange's own port and answered in the form it came in.
+func TestWireGuardsPathWithSealedFrames(t *testing.T) {
+	sealPairs(t)
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{"ExchangeFollowsWireGuardsPath", TestExchangeFollowsWireGuardsPath},
+		{"WireGuardsPathWithAnOlderClient", TestWireGuardsPathWithAnOlderClient},
+		{"WireGuardsPathLearnedFromThePeer", TestWireGuardsPathLearnedFromThePeer},
+		{"OwnPortStaysWhereItWorks", TestOwnPortStaysWhereItWorks},
+		{"DirectWayIsFoundBehindAFasterRelay", TestDirectWayIsFoundBehindAFasterRelay},
+		{"LateResponseTeachesLittle", TestLateResponseTeachesLittle},
+		{"PathSaysWhatFinishedTheExchange", TestPathSaysWhatFinishedTheExchange},
+		{"WireGuardsPathEnds", TestWireGuardsPathEnds},
+		{"WireGuardsPathAfterANetworkChange", TestWireGuardsPathAfterANetworkChange},
+		{"ForgedConfirmationsTakeNoPlace", TestForgedConfirmationsTakeNoPlace},
+	} {
+		t.Run(tc.name, tc.run)
+	}
+	n := newWGNet(t)
+	n.watch = func(way string, f []byte) {
+		if !isSealed(f) {
+			t.Fatalf("a frame by %s in the clear", way)
+		}
+	}
+	n.rotations(5*time.Minute, Rotate)
+	n.wantPath(PathWireGuard)
+}
+
+// A pair in which only one side seals (the other's client is older, or its
+// map doesn't say yet that this one does) agrees on WireGuard's path as well:
+// each exchange goes in the form of the side that started it.
+func TestWireGuardsPathWithOneSideThatSeals(t *testing.T) {
+	tagPairs(t)
+	for i := range 2 {
+		n := newWGNet(t)
+		old, other := n.nodes[i], n.nodes[1-i]
+		old.m.mu.Lock()
+		old.m.unsealed = true
+		old.m.peers[other.st.WG].Sealed = true // not that it could
+		old.m.mu.Unlock()
+		n.watch = func(way string, f []byte) {
+			if isSealed(f) {
+				t.Fatalf("a sealed frame by %s, to or from a client that has none", way)
+			}
+		}
+		n.rotations(5*time.Minute, Rotate)
+		n.wantPath(PathWireGuard)
 	}
 }
 

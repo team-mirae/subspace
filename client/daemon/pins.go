@@ -20,7 +20,9 @@ import (
 // map with thousands of new node ids must not be a way to make the node
 // forget the keys of the peers it has (a peer in the map is seen with
 // every map). When there is no such peer, a new one is taken without being
-// remembered, as it would be on first sight anyway.
+// remembered, as it would be on first sight anyway. A peer of the map at
+// hand is never the one forgotten, however long it was away: it would come
+// back with whatever keys that map shows.
 const (
 	maxPins = 4096
 	pinKeep = 90 * 24 * time.Hour
@@ -60,6 +62,7 @@ func (p *pinStore) filter(m *api.NetMap, now time.Time) (*api.NetMap, []string) 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	refused := map[string]string{}
+	var here map[string]bool // the map's node ids, made when room is needed
 	for i := range m.Peers {
 		peer := &m.Peers[i]
 		if peer.NodeID == "" || len(peer.WGPublicKey) == 0 {
@@ -75,8 +78,16 @@ func (p *pinStore) filter(m *api.NetMap, now time.Time) (*api.NetMap, []string) 
 		learned := false
 		switch {
 		case !known:
-			if len(p.pins) >= maxPins && !p.forgetStaleLocked(now) {
-				continue
+			if len(p.pins) >= maxPins {
+				if here == nil {
+					here = make(map[string]bool, len(m.Peers))
+					for j := range m.Peers {
+						here[m.Peers[j].NodeID] = true
+					}
+				}
+				if !p.forgetStaleLocked(now, here) {
+					continue
+				}
 			}
 			pin, learned = state.PeerPin{WG: wg[:], KEM: kem}, true
 		case !bytes.Equal(pin.WG, wg[:]) || (pin.KEM != nil && kem != nil && !bytes.Equal(pin.KEM, kem)):
@@ -128,11 +139,12 @@ func (p *pinStore) filter(m *api.NetMap, now time.Time) (*api.NetMap, []string) 
 }
 
 // forgetStaleLocked forgets the peer that was in a map longest ago, if
-// that is more than pinKeep ago, and reports whether it did.
-func (p *pinStore) forgetStaleLocked(now time.Time) bool {
+// that is more than pinKeep ago and it is not in here, the map being taken,
+// and reports whether it did.
+func (p *pinStore) forgetStaleLocked(now time.Time, here map[string]bool) bool {
 	oldest, at := "", now.Add(-pinKeep)
 	for id, pin := range p.pins {
-		if pin.Seen.Before(at) {
+		if pin.Seen.Before(at) && !here[id] {
 			oldest, at = id, pin.Seen
 		}
 	}

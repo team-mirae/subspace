@@ -140,6 +140,34 @@ func TestPinStoreFullKeepsWhatItHas(t *testing.T) {
 	}
 }
 
+// A peer that comes back after longer than pinKeep, in a map whose new peers
+// need room in a full store, is still held to the keys it had, wherever in
+// the map it stands.
+func TestPinStoreFullKeepsAPeerThatComesBack(t *testing.T) {
+	now := time.Now()
+	p := newPinStore(nil)
+	p.filter(testMap(1, testPeer(t, "back", "10.96.0.9")), now.Add(-pinKeep-2*time.Hour))
+	p.filter(testMap(2, testPeer(t, "gone", "10.96.0.8")), now.Add(-pinKeep-time.Hour))
+	one := testPeer(t, "fill", "10.96.1.1")
+	fill := func(prefix string, n int) (out []api.Peer) {
+		for i := range n {
+			f := one
+			f.NodeID = prefix + strconv.Itoa(i)
+			out = append(out, f)
+		}
+		return out
+	}
+	p.filter(testMap(3, fill("fill-", maxPins-2)...), now)
+	got, refused := p.filter(testMap(4, append(fill("new-", 2), rekeyed(t, "back", "10.96.0.9"))...), now)
+	if !slices.Equal(refused, []string{"back"}) || len(got.Peers) != 2 {
+		t.Fatalf("a peer back with other keys: refused %v, %d peers taken", refused, len(got.Peers))
+	}
+	pins, _ := p.snapshot()
+	if _, ok := pins["gone"]; ok || len(pins) != maxPins {
+		t.Errorf("%d pins held, the peer in no map among them: %v", len(pins), ok)
+	}
+}
+
 // Through a session: the peer is not configured, status names it, the
 // coordinator is told, and the pins are in the state file.
 func TestKeyChangeLeavesThePeerOut(t *testing.T) {

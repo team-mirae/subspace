@@ -1,0 +1,40 @@
+; Sub, the subspace mascot. Copyright (c) 2026, Mirae Research. All rights
+; reserved. Not under the BSD license of the code: see TRADEMARKS.md.
+;
+; Drawn by mascot.go. In the first two, one character is one pixel, half a
+; terminal cell high: # the body, e an eye, . nothing. The ascii ones are for
+; terminals without UTF-8. With this file empty nothing is drawn.
+[awake]
+############
+############
+##ee####ee##
+##ee####ee##
+############
+##.######.##
+##........##
+############
+..##....##..
+..##....##..
+[asleep]
+............
+############
+############
+############
+##ee####ee##
+############
+############
+####....####
+############
+..##....##..
+[awake ascii]
+.--------.
+| o    o |
+|  |__|  |
+'--------'
+   |  |
+[asleep ascii]
+.--------.
+| -    - |
+|   __   |
+'--------'
+   |  |

@@ -109,6 +109,7 @@ MESH_DOMAIN                      mesh-only zone, internal CAs only, no public re
 ./scripts   check.sh, test.sh, release.sh, release-docker.sh, publish.sh, deploy-next.sh
 ./test      Docker tests: mesh (test/mesh/run.sh), nat, relay
 ./docs      this spec and the runbooks
+./brand     the logo and the mascot (all rights reserved: TRADEMARKS.md)
 ```
 
 | Folder | Holds |
@@ -644,6 +645,7 @@ subspace ping [ping options] node
 subspace update [--check] [--force]  # (root) install the master's signed release and reconnect
 subspace daemon [-userspace|-kernel] [-log FILE] [-v] [-allow-dev-update]
 ```
+- On a terminal, a first enrollment, `subspace` without a command, `subspace version` and `subspace down` also show the mascot (`client/cmd/subspace/art/sub.txt`). `status`, `peers`, `--json` and anything written to a pipe or a file never do.
 - Node ↔ master traffic uses mTLS with the node identity certificate. Security keys are used only for user actions.
 - **Enrolled nodes never trust the public web PKI for the master.** The master serves the node API under two certificates chosen by SNI: the public one for `control_host` (browsers, first contact) and one from the mesh root for `master.<mesh_domain>` (30 days, renewed automatically, key only in memory). Enrolled nodes and relays dial `control_host`, send the mesh name as SNI and verify only against the root pinned at enrollment. `master serve -node-api-mesh-only` refuses node and relay API requests that don't use the mesh name.
 - **First contact** (`subspace up`, `relay enroll`) can only use the public PKI. Both print the master's fingerprint (128 bits of SHA-256 over the mesh root and the master's identity key); the approval page shows the same value, and the client refuses to pin a root and key that don't match it. A master that sends no fingerprint is refused. `--fingerprint F` enrolls only with the master whose fingerprint is F.

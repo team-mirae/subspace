@@ -61,12 +61,14 @@ Common flag: --socket PATH (default /var/run/subspace.sock)
 
 func main() {
 	if len(os.Args) < 2 {
+		greet(os.Stderr, "awake")
 		usage()
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	var err error
 	switch cmd {
 	case "version", "--version":
+		greet(os.Stdout, "awake")
 		fmt.Println("subspace", core.Version)
 	case "daemon":
 		if err := core.Undumpable(); err != nil {
@@ -282,6 +284,7 @@ func cmdUp(args []string) error {
 		if !st.Enrolled {
 			return fmt.Errorf("not enrolled: %s", st.Error)
 		}
+		greet(os.Stdout, "awake")
 		fmt.Printf("Enrolled as %s.\n", st.FQDN)
 	}
 	for i := 0; i < 20 && st.MeshIP == ""; i++ {
@@ -417,6 +420,9 @@ func cmdSimple(cmd string, args []string) error {
 	st, err := call(*socket, daemon.Request{Cmd: cmd})
 	if err != nil {
 		return err
+	}
+	if cmd == "down" && st.Enrolled && !st.Running {
+		greet(os.Stdout, "asleep")
 	}
 	printStatus(st)
 	return nil

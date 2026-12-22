@@ -71,6 +71,27 @@ func optionValue(argv []string, name string) string {
 	return ""
 }
 
+// The tranche's host CA is the only thing that vouches for the target: every
+// other source of host keys ssh_config can name is off, and the caller's
+// options don't bring one back.
+func TestSSHArgvHostKeySources(t *testing.T) {
+	resp := &api.SSHCertResponse{Address: "10.96.1.2", FQDN: "n.cloud.mesh.test"}
+	want := map[string]string{"UserKnownHostsFile": "/tmp/k/kh", "GlobalKnownHostsFile": "/dev/null", "KnownHostsCommand": "none",
+		"VerifyHostKeyDNS": "no", "StrictHostKeyChecking": "yes", "HostKeyAlias": "n.cloud.mesh.test", "UpdateHostKeys": "no"}
+	var other []string
+	for k := range want {
+		other = append(other, "-o", k+"=other")
+	}
+	for _, opts := range [][]string{nil, other} {
+		argv := sshArgv("/tmp/k/id", "/tmp/k/kh", "root", resp, sshInvocation{sshOpts: opts})
+		for k, v := range want {
+			if got := optionValue(argv, k); got != v {
+				t.Errorf("with %q: %s=%q, want %q", opts, k, got, v)
+			}
+		}
+	}
+}
+
 // The key made for one login is never handed to the user's ssh-agent,
 // whatever ssh_config or the caller's options say.
 func TestSSHArgvKeyStaysOutOfAgent(t *testing.T) {

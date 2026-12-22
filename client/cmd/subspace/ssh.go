@@ -168,6 +168,11 @@ const (
 // sshArgv builds the ssh command line. The destination comes after "--",
 // so nothing the coordinator returns can be read as an option.
 //
+// The target is known by the tranche's host CA in the known_hosts file kh and
+// by nothing else: no other known_hosts file, no KnownHostsCommand (OpenSSH
+// 8.5 and later, which every supported platform has) and no host key
+// fingerprints from DNS, whatever ssh_config names.
+//
 // AddKeysToAgent=no: the key is for this login and is deleted with it. An
 // ssh_config with AddKeysToAgent yes (often under Host *) would leave a copy
 // of each one in the user's agent, which then offers them all to every
@@ -177,6 +182,7 @@ func sshArgv(keyFile, kh, login string, resp *api.SSHCertResponse, inv sshInvoca
 		"-i", keyFile, "-o", "CertificateFile=" + keyFile + "-cert.pub", "-o", "IdentitiesOnly=yes",
 		"-o", "AddKeysToAgent=no",
 		"-o", "UserKnownHostsFile=" + kh, "-o", "GlobalKnownHostsFile=/dev/null",
+		"-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no",
 		"-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=" + resp.FQDN,
 		"-o", "UpdateHostKeys=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
 		"-l", login}

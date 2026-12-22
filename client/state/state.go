@@ -160,10 +160,11 @@ func (s *State) Reset() error {
 
 // Save writes the state atomically with mode 0600, and durably: the new
 // contents reach the disk before the rename (orderFile), and both have
-// before Save returns. The file holds the node's keys and is rewritten on every map, so
-// a crash or power loss between a plain write and rename could leave it
-// empty (the identity gone, the node must re-enroll) or leave the old one
-// after a certificate renewal (finding #113).
+// before Save returns. The file holds the node's keys and is rewritten on
+// every map, so a crash or power loss between a plain write and rename could
+// leave it empty (the identity gone, the node must re-enroll) or leave the
+// old one after a certificate renewal (finding #113). After an error in
+// writing the new file, that of closing it included, the old one stays.
 func (s *State) Save() error {
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -181,9 +182,12 @@ func (s *State) Save() error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if _, err = f.Write(b); err == nil {
+	_, err = f.Write(b)
+	if err == nil {
 		err = orderFile(f)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
 	}
 	if err == nil {
 		err = rename(tmp, s.path)
@@ -192,11 +196,11 @@ func (s *State) Save() error {
 		os.Remove(tmp)
 		return err
 	}
-	err = syncDir(dir)
+	err = syncPath(dir)
 	if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) {
 		// A file system that can't sync a directory has nothing to offer for
 		// the rename. The contents may only have been put in order before it.
-		return syncFile(f)
+		return syncPath(s.path)
 	}
 	return err
 }
@@ -211,15 +215,15 @@ var (
 	rename    = os.Rename
 )
 
-// syncDir makes a rename inside dir durable, and what was put in order
-// before it.
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
+// syncPath makes a file's contents durable, or the renames inside a
+// directory, and what was put in order before either.
+func syncPath(path string) error {
+	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	err = syncFile(d)
-	if cerr := d.Close(); err == nil {
+	err = syncFile(f)
+	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	return err

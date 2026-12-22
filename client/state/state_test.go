@@ -71,7 +71,7 @@ func TestSaveSyncsBeforeAndAfterRename(t *testing.T) {
 	if err := s.Save(); err != nil {
 		t.Fatal(err)
 	}
-	if want = append(want, "sync file state.json.tmp"); !slices.Equal(steps, want) {
+	if want = append(want, "sync file state.json"); !slices.Equal(steps, want) {
 		t.Fatalf("steps without directory syncs %q, want %q", steps, want)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "state.json.tmp")); !os.IsNotExist(err) {
@@ -211,6 +211,37 @@ func TestOldNetworkStateStartsOver(t *testing.T) {
 	}
 	if _, err := s.Static(); err != nil {
 		t.Fatalf("fresh keyx key: %v", err)
+	}
+}
+
+// An error of closing the new file is reported, and the old one stays: some
+// file systems say only then that the contents didn't arrive.
+func TestSaveKeepsOldFileWhenCloseFails(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Name = "before"
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	oldOrder := orderFile
+	t.Cleanup(func() { orderFile = oldOrder })
+	orderFile = func(f *os.File) error {
+		f.Close() // Save's own Close fails then
+		return nil
+	}
+	s.Name = "after"
+	if err := s.Save(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Save returned %v, want the error of Close", err)
+	}
+	got, err := Load(dir)
+	if err != nil || got.Name != "before" {
+		t.Fatalf("state after a failed save: %+v, %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "state.json.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("temporary file left behind: %v", err)
 	}
 }
 

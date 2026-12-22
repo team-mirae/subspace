@@ -99,7 +99,7 @@ func Sum256(data []byte) [Size]byte {
 	d, _ := New(Size, nil)
 	d.Write(data)
 	var out [Size]byte
-	d.checkSum(out[:])
+	d.checkSum(&out)
 	return out
 }
 
@@ -143,24 +143,27 @@ func (d *Digest) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// Sum appends the digest to b without changing the state.
+// Sum appends the digest to b without changing the state. It keeps no copy
+// of the digest, which may be a key (HMAC, WireGuard's KDF).
 func (d *Digest) Sum(b []byte) []byte {
 	var out [Size]byte
 	dd := *d
-	dd.checkSum(out[:])
+	dd.checkSum(&out)
 	dd.Wipe() // the copy held the key and everything hashed so far
-	return append(b, out[:d.size]...)
+	b = append(b, out[:d.size]...)
+	clear(out[:])
+	return b
 }
 
-func (d *Digest) checkSum(out []byte) {
+// checkSum ends the hash and writes all of its state to out; the digest is
+// the first d.size bytes of it.
+func (d *Digest) checkSum(out *[Size]byte) {
 	d.t += uint64(d.n)
 	clear(d.buf[d.n:])
 	d.compress(d.buf[:], true)
-	var full [Size]byte
-	for i, v := range d.h {
-		binary.LittleEndian.PutUint32(full[4*i:], v)
+	for i := range d.h { // not its values: that ranges over a copy
+		binary.LittleEndian.PutUint32(out[4*i:], d.h[i])
 	}
-	copy(out, full[:d.size])
 }
 
 // compress is the BLAKE2s compression function F (RFC 7693 §3.2).
@@ -198,6 +201,7 @@ func (d *Digest) compress(block []byte, final bool) {
 	d.h[5] ^= v5 ^ v13
 	d.h[6] ^= v6 ^ v14
 	d.h[7] ^= v7 ^ v15
+	clear(m[:]) // a key block, or what an HMAC or a KDF hashes
 }
 
 // g is the BLAKE2s mixing function G with rotations 16, 12, 8, 7.

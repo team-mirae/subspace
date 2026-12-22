@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/team-mirae/subspace/core/relayproto"
@@ -43,9 +44,10 @@ type Sock struct {
 	priv  Key // our WireGuard private key (punch authentication)
 	self  Key
 
-	in     chan inPacket
-	closed chan struct{}
-	once   sync.Once
+	in      chan inPacket
+	inBytes atomic.Int64 // what the datagrams in it take (queueBytes)
+	closed  chan struct{}
+	once    sync.Once
 
 	batchMu sync.Mutex
 	out     batch // what WriteBatch sends; batchMu
@@ -78,6 +80,24 @@ type inPacket struct {
 	b    *[]byte
 	from netip.AddrPort
 }
+
+// inQueue is how many datagrams may wait for the device, and maxInBytes how
+// much memory they may take: all of them in the usual buffers, or fewer
+// larger ones (anyone can send this socket 64 KiB).
+//
+// One read of the socket can bring a thousand (package udpio: 16 messages
+// of 64) while the device is still busy with the first, so the queue has
+// room for more than that. The reader doesn't wait for room instead: the
+// answers that show this node which relays and direct paths work arrive
+// among the same datagrams, and would be held up, and in the end lost, with
+// them whenever the device falls behind.
+const (
+	inQueue    = 2048
+	maxInBytes = inQueue * inBufSize
+)
+
+// queueBytes is what a datagram of n bytes counts for in maxInBytes.
+func queueBytes(n int) int64 { return int64(max(n, inBufSize)) }
 
 // inBufSize fits every WireGuard datagram of a usual MTU. The queued
 // datagrams' buffers are reused: one goes back to inPool once the device
@@ -134,7 +154,7 @@ var ErrClosed = errors.New("relaynet: socket closed")
 // NewSock wraps udp; priv is the node's WireGuard private key, which
 // authenticates punch probes. Call SetRelay before relayed traffic flows.
 func NewSock(udp *net.UDPConn, priv wireguard.PrivateKey) *Sock {
-	s := &Sock{udp: udp, priv: Key(priv), self: Key(priv.Public()), in: make(chan inPacket, 256), closed: make(chan struct{}),
+	s := &Sock{udp: udp, priv: Key(priv), self: Key(priv.Public()), in: make(chan inPacket, inQueue), closed: make(chan struct{}),
 		probes: map[[relayproto.TxIDLen]byte]probe{}, punchKeys: map[Key][]byte{},
 		seen: map[Key]*relayproto.Replay{}, lastMs: map[Key]uint64{}, ackPeer: map[Key]*tokens{}, ackSrc: map[netip.Addr]*tokens{},
 		callSeen: map[Key]*relayproto.Replay{}, callPace: map[Key]*tokens{}}
@@ -255,16 +275,23 @@ func (s *Sock) received(b []byte, from netip.AddrPort) {
 	s.push(b, from)
 }
 
-// push queues a copy of b for the device to read.
+// push queues a copy of b for the device to read. It never waits: with the
+// queue full b is dropped, like a busy socket would.
 func (s *Sock) push(b []byte, from netip.AddrPort) {
+	size := queueBytes(len(b))
+	if s.inBytes.Add(size) > maxInBytes {
+		s.inBytes.Add(-size)
+		return
+	}
 	bp := queued(b)
 	select {
 	case s.in <- inPacket{bp, from}:
+		return
 	case <-s.closed:
-		unqueued(bp)
-	default: // queue full: drop, like a busy socket would
-		unqueued(bp)
+	default:
 	}
+	s.inBytes.Add(-size)
+	unqueued(bp)
 }
 
 func (s *Sock) handleControl(b []byte, from netip.AddrPort) {
@@ -693,6 +720,7 @@ func (s *Sock) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
 	select {
 	case p := <-s.in:
 		n := copy(b, *p.b)
+		s.inBytes.Add(-queueBytes(len(*p.b)))
 		unqueued(p.b)
 		return n, p.from, nil
 	case <-s.closed:

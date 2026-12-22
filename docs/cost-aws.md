@@ -105,11 +105,10 @@ The `us-east-1` IAM alert stack (`deploy/aws/iam-alerts.yaml`), if deployed: abo
   Deliver"; before it in brackets): a full 1280-byte packet 1352 bytes (1401), a TCP ACK 135
   (185).
 - **A relayed pair costs something while idle too**: nodes agree on a new PSK every 30 s, used or
-  not, and through a relay each exchange is 7.5 to 7.8 KB of egress, depending on the forms its two
+  not, and through a relay each exchange is 7.5 to 8.0 KB of egress, depending on the forms its two
   nodes and the relay take. With WireGuard's own handshakes that is about 0.7 GB a month per pair.
-  A pair with a direct path costs nothing here, as long as
-  the exchange uses that path as well: `subspace status --json` shows `pq_path` `wireguard` or
-  `direct`, not `relay`. Clients that don't list `pq-wg-port` yet, and kernel WireGuard, need the
+  A pair with a direct path costs nothing here, as long as the exchange uses that path as well:
+  `subspace status --json` shows `pq_path` `wireguard` or `direct`, not `relay`. Clients that don't list `pq-wg-port` yet, and kernel WireGuard, need the
   exchange's own port (WireGuard's + 1) open for that where WireGuard's is.
 - The relay's **daily cap** bounds what it forwards. `deploy-next.sh` sets it from `RELAY_CAP`,
   **default `10GB`** (the relay's own default, without deploy-next, is `1GB`): up to about
@@ -126,6 +125,7 @@ The `us-east-1` IAM alert stack (`deploy/aws/iam-alerts.yaml`), if deployed: abo
   the new one (it downloads the difference), and about 4 MB otherwise, for a first update from a
   build of your own for example.
 - Maps go to a node as what changed in the one it holds, about 6 kB each on the wire, most of it
+  the signature. With two nodes in three changing networks 12 times and sleeping 8 times a day,
   that is about 0.1 GB a month for 12 nodes of one owner, 1 GB for 100 nodes of ten owners and
   5 GB for 100 nodes of one owner. Clients older than this take maps whole, gzipped: about 0.2,
   1.5 and 30 GB.

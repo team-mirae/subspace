@@ -369,6 +369,13 @@ type session struct {
 	kem *control.KEMKeys
 
 	mu sync.Mutex
+	// signed is the last map taken from the coordinator, or from the state
+	// at the start, as it was signed: the one whose peers' keys kem keeps.
+	// The coordinator may send the next as what changed in it
+	// (syncRequest). It stays when the map in force is given up (its lease
+	// ran out, the node was refused): it is what the next map is made from,
+	// not a map to go by.
+	signed *api.SignedNetMap
 	// client is the control client for every call to the coordinator, and
 	// clientLeaf the node certificate it was made with. A renewal replaces
 	// both, and so does anything that wants new connections (newClient).
@@ -620,6 +627,10 @@ func (s *session) applyStored(sm *api.SignedNetMap) {
 	if len(lacking) > 0 {
 		s.d.log.Warn("the stored network map names ML-KEM keys that are not stored with it; starting without peers until the coordinator sends them", "peers", len(lacking))
 		until = time.Now()
+	} else {
+		s.mu.Lock()
+		s.signed = sm
+		s.mu.Unlock()
 	}
 	if !time.Now().Before(until) {
 		s.mu.Lock()

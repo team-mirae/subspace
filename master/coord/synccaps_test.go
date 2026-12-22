@@ -165,7 +165,8 @@ func TestMLKEMKeysByHash(t *testing.T) {
 		t.Fatal("a client without the capability was sent a key hash")
 	}
 
-	// A restarted coordinator doesn't know what the client holds: keys.
+	// A restarted coordinator doesn't know what the client holds: keys, for
+	// peers that enrolled within a day (TestMapAfterRestart has the others).
 	m5, _ := w.syncWith(mac, func() api.SyncRequest { r := req; r.KnownVersion = 0; return r }())
 	w2 := w.restart()
 	req.KnownVersion = m5.Version

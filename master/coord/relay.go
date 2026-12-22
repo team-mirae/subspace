@@ -403,7 +403,7 @@ func (c *Coordinator) handleRelaySync(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if resp.Version != req.KnownVersion {
-			writeJSON(w, http.StatusOK, resp)
+			writeLargeJSON(w, r, resp)
 			return
 		}
 		select {

@@ -51,6 +51,9 @@ var (
 	// for the report twice in a row (SyncReport), and what is added for
 	// each time more.
 	hashRetry = 15 * time.Minute
+	// deltaRetry is how long maps are asked for whole after one that came as
+	// what changed didn't fit the map held (SyncReport).
+	deltaRetry = time.Hour
 )
 
 const (
@@ -84,6 +87,8 @@ type Client struct {
 	accepted  []byte
 	needed    int
 	fullUntil time.Time
+	// wholeUntil is until when maps are asked for whole (deltaRetry).
+	wholeUntil time.Time
 }
 
 // ErrNoChange means a long-poll ended without a new map.
@@ -229,6 +234,9 @@ func (c *Client) post(ctx context.Context, path string, in, out any) (int, error
 	}
 	switch {
 	case resp.StatusCode == http.StatusOK:
+		if a, ok := out.(*syncAnswer); ok {
+			return resp.StatusCode, a.read(resp.Header.Get("Content-Type"), body)
+		}
 		if out != nil {
 			return resp.StatusCode, json.Unmarshal(body, out)
 		}
@@ -317,19 +325,55 @@ func (c *Client) PollEnroll(ctx context.Context, device string, every time.Durat
 // may name ML-KEM keys by hash if req lists api.SyncCapKEMHash: see
 // KEMKeys.
 func (c *Client) Sync(ctx context.Context, req api.SyncRequest) (*api.SignedNetMap, error) {
-	var out api.SignedNetMap
-	if _, err := c.post(ctx, api.PathSync, req, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return c.sync(ctx, req, nil)
 }
 
-// SyncReport is Sync for a client that takes care of the report hash
-// (api.SyncCapReportHash, which it adds to req.Caps): req is always the
-// full request, and when its report is the one the coordinator last took
-// from this client, only the report's hash is sent in its place. An idle
-// node's report, with one observation per peer, is most of what it sends
-// (finding G5).
+// sync is Sync for a request that names held, a map this node has, in
+// MapHash (nil: it names none).
+func (c *Client) sync(ctx context.Context, req api.SyncRequest, held *api.SignedNetMap) (*api.SignedNetMap, error) {
+	a := syncAnswer{held: held}
+	if _, err := c.post(ctx, api.PathSync, req, &a); err != nil {
+		return nil, err
+	}
+	return &a.sm, nil
+}
+
+// syncAnswer reads the signed map in an answer to a sync: whole, or as what
+// changed in held (api.ContentTypeMapDelta).
+type syncAnswer struct {
+	held *api.SignedNetMap
+	sm   api.SignedNetMap
+}
+
+func (a *syncAnswer) read(contentType string, body []byte) error {
+	if contentType != api.ContentTypeMapDelta {
+		return json.Unmarshal(body, &a.sm)
+	}
+	if a.held == nil {
+		return api.ErrMapDelta // none was named
+	}
+	sm, err := api.ApplyMapDelta(a.held.Payload, body, maxAnswer)
+	if err != nil {
+		return err
+	}
+	a.sm = *sm
+	return nil
+}
+
+// SyncReport is Sync for a client that takes care of what need not be sent
+// again, in either direction. req is always the full request. held is the
+// signed map the node has, whose ML-KEM keys it keeps (nil: none).
+//
+// The map: held is named by its hash (api.SyncCapMapDelta, which is added
+// to req.Caps), and the coordinator may then send only what changed in it.
+// What is returned is the whole signed map either way, not verified. When
+// the changes don't fit held, the same call asks for the map whole, and so
+// do the calls after it for deltaRetry.
+//
+// The report (api.SyncCapReportHash, added too): when it is the one the
+// coordinator last took from this client, only its hash is sent in its
+// place. An idle node's report, with one observation per peer, is most of
+// what it sends (finding G5).
 //
 // The hash goes only where the sync before this one shows it will be
 // read: that sync was answered (with a map or "no change"), by a
@@ -343,10 +387,34 @@ func (c *Client) Sync(ctx context.Context, req api.SyncRequest) (*api.SignedNetM
 // that answers that way twice in a row may not compute the hash as this
 // client does: it gets full reports for hashRetry, longer each time it
 // happens again.
-func (c *Client) SyncReport(ctx context.Context, req api.SyncRequest) (*api.SignedNetMap, error) {
-	if !api.HasCap(req.Caps, api.SyncCapReportHash) {
-		req.Caps = append(slices.Clone(req.Caps), api.SyncCapReportHash)
+func (c *Client) SyncReport(ctx context.Context, req api.SyncRequest, held *api.SignedNetMap) (*api.SignedNetMap, error) {
+	for _, name := range []string{api.SyncCapReportHash, api.SyncCapMapDelta} {
+		if !api.HasCap(req.Caps, name) {
+			req.Caps = append(slices.Clone(req.Caps), name)
+		}
 	}
+	c.mu.Lock()
+	if time.Now().Before(c.wholeUntil) {
+		held = nil
+	}
+	c.mu.Unlock()
+	req.MapHash = nil
+	if held != nil {
+		req.MapHash = api.MapHash(held.Payload)
+	}
+	sm, err := c.syncReport(ctx, req, held)
+	if errors.Is(err, api.ErrMapDelta) {
+		c.mu.Lock()
+		c.wholeUntil = time.Now().Add(deltaRetry)
+		c.mu.Unlock()
+		req.MapHash = nil
+		sm, err = c.syncReport(ctx, req, nil)
+	}
+	return sm, err
+}
+
+// syncReport is SyncReport for one way of asking for the map.
+func (c *Client) syncReport(ctx context.Context, req api.SyncRequest, held *api.SignedNetMap) (*api.SignedNetMap, error) {
 	req.ReportHash = nil
 	digest := api.ReportDigest(req)
 	c.mu.Lock()
@@ -356,7 +424,7 @@ func (c *Client) SyncReport(ctx context.Context, req api.SyncRequest) (*api.Sign
 	// answered notes a sync that came back with a map or "no change": the
 	// coordinator has the report.
 	answered := func(err error) {
-		if err == nil || errors.Is(err, ErrNoChange) {
+		if err == nil || errors.Is(err, ErrNoChange) || errors.Is(err, api.ErrMapDelta) {
 			c.mu.Lock()
 			c.accepted = digest
 			if byHash {
@@ -366,7 +434,7 @@ func (c *Client) SyncReport(ctx context.Context, req api.SyncRequest) (*api.Sign
 		}
 	}
 	if byHash {
-		sm, err := c.Sync(ctx, api.SyncRequest{KnownVersion: req.KnownVersion, Caps: req.Caps, ReportHash: digest, NeedKEM: req.NeedKEM})
+		sm, err := c.sync(ctx, api.SyncRequest{KnownVersion: req.KnownVersion, Caps: req.Caps, ReportHash: digest, NeedKEM: req.NeedKEM, MapHash: req.MapHash}, held)
 		var he *HTTPError
 		if !errors.As(err, &he) || he.Status != api.SyncReportNeeded {
 			answered(err)
@@ -379,7 +447,7 @@ func (c *Client) SyncReport(ctx context.Context, req api.SyncRequest) (*api.Sign
 		c.mu.Unlock()
 		byHash = false
 	}
-	sm, err := c.Sync(ctx, req)
+	sm, err := c.sync(ctx, req, held)
 	answered(err)
 	return sm, err
 }

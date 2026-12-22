@@ -61,7 +61,8 @@ The master is the coordinator of a network. The relay's own code and output stil
   `Tickets` signed per node. Relay-tranche nodes never appear as peers.
 - `POST /api/v1/relay/sync` (node mTLS, active relay-tranche node only; others get 403): stores the
   usage report (in memory; persisted at most hourly, or at once on a new day / new cap hit),
-  answers `RelaySyncResponse{TicketKey, Denylist, RevokedSerials, Enabled, Version}`. Long-poll like node sync:
+  answers `RelaySyncResponse{TicketKey, Denylist, RevokedSerials, Enabled, Version}` (gzipped from 1 KiB up, if
+  the relay's `Accept-Encoding` takes it, as Go's client's does). Long-poll like node sync:
   answers at once when `RelaySyncRequest.KnownVersion` isn't the current `Version` (0 never is),
   else when the config changes, else 204 at the deadline, so quarantine/disable reach relays within
   seconds. `Version` is a digest of the configuration (ticket keys, enabled, denylist, revoked

@@ -4,6 +4,7 @@ package coord
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -181,7 +182,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	}
 	// What this coordinator can do, for clients to rely on (a client sends
 	// its report by hash only to a coordinator that says it reads one).
-	w.Header().Set(api.HeaderSyncCaps, api.SyncCapKEMHash+", "+api.SyncCapReportHash)
+	w.Header().Set(api.HeaderSyncCaps, api.SyncCapKEMHash+", "+api.SyncCapReportHash+", "+api.SyncCapMapDelta)
 	var req api.SyncRequest
 	if err := readJSON(w, r, &req); err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
@@ -235,6 +236,9 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "1")
 		apiErr(w, http.StatusTooManyRequests, errors.New("replaced by a newer sync from this node"))
 	}
+	// The map the node holds, for the next one to be sent as what changed
+	// in it (mapdelta.go); nil if it names none, or none that is known here.
+	base := c.held.named(id, req.MapHash)
 	deadline := time.NewTimer(c.LongPoll)
 	defer deadline.Stop()
 	// pause waits for d and reports whether the request goes on: it ends
@@ -335,12 +339,14 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 			case same && !lost && !stale:
 				known = ver // nothing new for this node: keep waiting
 				c.sent.confirm(id, last.version, seq, mark, mv.at, mv.until)
-			case same && lost && last.resent && now.Sub(last.sentAt) < c.ResendEvery:
+			case same && lost && last.resent && now.Sub(last.sentAt) < c.ResendEvery && !(req.NeedKEM && last.hashed):
 				// The node says it doesn't hold the map it was sent last,
 				// and was sent it again already: once more only when
 				// ResendEvery has passed (finding #105). A node could
 				// otherwise have a full signed map every few seconds for as
-				// long as it asked.
+				// long as it asked. (Asking for the keys that map named by
+				// hash is not asking for the same again: it gets them now,
+				// in a map that names none.)
 				known, limited = ver, true
 				// (At least a moment: a clock that stands still, as in a
 				// test, must not make this a busy loop.)
@@ -350,12 +356,14 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 			default:
 				// Only now: most builds end above, and tickets and the map
 				// each cost a signature. The ML-KEM keys go in here too: by
-				// hash for the peers whose keys the node was sent in the map
-				// it holds, if it can take that and hasn't said it lacks one.
-				hashed := fillKEM(m, mv, func(peer string) bool {
-					_, held := last.peers[peer]
-					return held && kemByHash && !lost
-				})
+				// hash for the peers whose keys the node has, if it can take
+				// that and hasn't said it lacks one.
+				hashed := 0
+				if kemByHash && !req.NeedKEM {
+					hashed = fillKEM(m, mv, func(peer string) bool { return hasKey(&req, &last, holds, base, mv.snap.Nodes[peer], now) })
+				} else {
+					fillKEM(m, mv, nil)
+				}
 				if err := c.signTickets(m, plan); err != nil {
 					apiErr(w, http.StatusInternalServerError, c.publicErr("relay tickets", err))
 					return
@@ -371,7 +379,10 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 				}
 				c.sent.put(id, sentMap{version: ver, digest: digest, lease: m.LeaseExpires, sentAt: now, resent: same && lost, peers: peers, hashed: hashed != 0,
 					based: true, seq: seq, mark: mark, at: mv.at, until: mv.until})
-				writeJSON(w, http.StatusOK, sm)
+				if api.HasCap(req.Caps, api.SyncCapMapDelta) {
+					c.held.keep(id, heldMap{hash: sha256.Sum256(sm.Payload), payload: sm.Payload, peers: peers, sent: now})
+				}
+				writeMap(w, r, sm, base)
 				return
 			}
 		}

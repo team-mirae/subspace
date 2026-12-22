@@ -198,15 +198,28 @@ func mixHash(h *[32]byte, data []byte) { *h = hashOf(h[:], data) }
 // tai64nSize is the size of a TAI64N timestamp.
 const tai64nSize = 12
 
-// tai64n encodes t as TAI64N, with the nanoseconds rounded down to about
-// 16 ms so the timestamp leaks less about the sender's clock (as in
+// tai64nStep is what the nanoseconds of a timestamp are rounded down to:
+// about 16 ms, so that it says less about the sender's clock (as in
 // wireguard-go and the kernel).
+const tai64nStep = 1 << 24
+
+// tai64n encodes t as TAI64N, rounded down to tai64nStep.
 func tai64n(t time.Time) (out [tai64nSize]byte) {
 	const base = uint64(0x400000000000000a) // 2^62 + 10
-	const whitener = uint32(0x1000000 - 1)
 	binary.BigEndian.PutUint64(out[0:8], base+uint64(t.Unix()))
-	binary.BigEndian.PutUint32(out[8:12], uint32(t.Nanosecond())&^whitener)
+	binary.BigEndian.PutUint32(out[8:12], uint32(t.Nanosecond())&^(tai64nStep-1))
 	return
+}
+
+// tai64nNext is the first timestamp tai64n can make after ts.
+func tai64nNext(ts [tai64nSize]byte) [tai64nSize]byte {
+	ns := binary.BigEndian.Uint32(ts[8:12]) + tai64nStep
+	if ns >= 1e9 {
+		ns = 0
+		binary.BigEndian.PutUint64(ts[0:8], binary.BigEndian.Uint64(ts[0:8])+1)
+	}
+	binary.BigEndian.PutUint32(ts[8:12], ns)
+	return ts
 }
 
 // tai64nAfter reports whether a is strictly later than b. Both are big-endian

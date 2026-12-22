@@ -137,6 +137,9 @@ type Peer struct {
 	localIndex uint32
 	remoteIdx  uint32
 
+	// Initiator: the timestamp of the last initiation made.
+	sentTimestamp [tai64nSize]byte
+
 	// Responder: replay and flood protection for initiations.
 	latestTimestamp [tai64nSize]byte
 	lastInitiation  time.Time
@@ -239,7 +242,14 @@ func (p *Peer) CreateInitiation(localIndex uint32) ([]byte, error) {
 	mixHash(&h, msg[initStatic:initTimestamp])
 
 	c, key = kdf2(c[:], p.ss[:])
+	// Later than the last one, whatever the clock says: a clock that was
+	// ahead and has been set back would otherwise have every peer refuse
+	// this node's initiations as replays until it gets there again.
 	ts := tai64n(l.Now())
+	if !tai64nAfter(ts, p.sentTimestamp) {
+		ts = tai64nNext(p.sentTimestamp)
+	}
+	p.sentTimestamp = ts
 	aeadSeal(msg[initTimestamp:initMAC1], &key, ts[:], h[:])
 	mixHash(&h, msg[initTimestamp:initMAC1])
 	clear(key[:])

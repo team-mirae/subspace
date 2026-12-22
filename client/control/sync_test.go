@@ -316,7 +316,7 @@ func TestDownloadRelease(t *testing.T) {
 	}))
 	c.http.Timeout = 100 * time.Millisecond
 	var out bytes.Buffer
-	if err := c.DownloadRelease(context.Background(), "v0.5.8", "linux-arm64", "subspace", &out, int64(len(bin))+1); err != nil {
+	if delta, err := c.DownloadRelease(context.Background(), "v0.5.8", "linux-arm64", "subspace", "", &out, int64(len(bin))+1); err != nil || delta != nil {
 		t.Fatalf("download: %v", err)
 	}
 	if !bytes.Equal(out.Bytes(), bin) {
@@ -328,15 +328,70 @@ func TestDownloadRelease(t *testing.T) {
 	// Still bounded: by its context.
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	if err := c.DownloadRelease(ctx, "v0.5.8", "linux-arm64", "subspace", io.Discard, int64(len(bin))+1); err == nil {
+	if _, err := c.DownloadRelease(ctx, "v0.5.8", "linux-arm64", "subspace", "", io.Discard, int64(len(bin))+1); err == nil {
 		t.Fatal("a download outlived its context")
 	}
 	// And by max: what is written never exceeds it, however small the
 	// compressed form.
 	out.Reset()
-	c.DownloadRelease(context.Background(), "v0.5.8", "linux-arm64", "subspace", &out, 1000)
+	c.DownloadRelease(context.Background(), "v0.5.8", "linux-arm64", "subspace", "", &out, 1000)
 	if out.Len() > 1000 {
 		t.Fatalf("a download limited to 1000 bytes wrote %d", out.Len())
+	}
+}
+
+// A node that names a binary it has may be sent a delta from that one; it is
+// told apart from the binary by the header alone, which an older coordinator
+// neither reads nor sends.
+func TestDownloadReleaseDelta(t *testing.T) {
+	const have = "5994471abb01112afcc18159f6cc74b4f511b99806da59b3caf5a9c173cacfc5"
+	var asked, says string
+	cut := false // the answer breaks off
+	answer := []byte("what the coordinator sends")
+	_, c, _ := meshServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = r.Header.Get(api.HeaderDeltaFrom)
+		if says != "" {
+			w.Header().Set(api.HeaderDeltaFrom, says)
+		}
+		w.Write(answer)
+		if cut {
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		}
+	}))
+	get := func(from string, max int64) (delta []byte, whole string, err error) {
+		var out bytes.Buffer
+		delta, err = c.DownloadRelease(context.Background(), "v0.6.0", "linux-arm64", "subspace", from, &out, max)
+		if asked != from {
+			t.Fatalf("asked for a delta from %q, want %q", asked, from)
+		}
+		return delta, out.String(), err
+	}
+	says = have
+	if delta, whole, err := get(have, 100); err != nil || !bytes.Equal(delta, answer) || whole != "" {
+		t.Fatalf("a delta: %q, written %q, %v", delta, whole, err)
+	}
+	// One that can't be used is an error, and still told apart from a binary
+	// that can't.
+	if delta, whole, err := get(have, int64(len(answer))-1); err == nil || delta == nil || whole != "" {
+		t.Fatalf("a delta over the limit: %q, written %q, %v", delta, whole, err)
+	}
+	cut = true
+	if delta, whole, err := get(have, 100); err == nil || delta == nil || whole != "" {
+		t.Fatalf("a delta that breaks off: %q, written %q, %v", delta, whole, err)
+	}
+	says = ""
+	if delta, _, err := get(have, 100); err == nil || delta != nil {
+		t.Fatalf("a binary that breaks off: delta %q, %v", delta, err)
+	}
+	cut = false
+	// The binary itself: no such header, one about another binary, or one
+	// that wasn't asked for.
+	for from, header := range map[string]string{have: "", have[1:] + "0": have, "": have} {
+		says = header
+		if delta, whole, err := get(from, 100); err != nil || delta != nil || whole != string(answer) {
+			t.Fatalf("asked from %q, answered %q: delta %q, written %q, %v", from, header, delta, whole, err)
+		}
 	}
 }
 

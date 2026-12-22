@@ -4,8 +4,11 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -36,6 +39,10 @@ type ReleaseInfo struct {
 	// offered, this manifest's included: the CLI, which checks the
 	// manifest again before it installs, refuses a lower one too.
 	Sequence uint64 `json:"sequence,omitempty"`
+	// Delta is the size of the delta Staged was made with from this
+	// daemon's own binary; 0 if the whole file was downloaded, or nothing
+	// was (stageBinary).
+	Delta int64 `json:"delta,omitempty"`
 }
 
 // releaseSeqFile holds the highest manifest sequence this node was offered.
@@ -66,9 +73,9 @@ func (d *Daemon) releaseFreshness(m *release.Manifest, now time.Time) (warnings 
 const maxBinary = 256 << 20
 
 // FetchRelease gets the current release from the coordinator, verifies it
-// with the compiled-in keys and, unless checkOnly, downloads this
-// platform's binary into the state directory and checks it against the
-// signed manifest. Installing is the (root) CLI's job.
+// with the compiled-in keys and, unless checkOnly, puts this platform's
+// binary into the state directory, checked against the signed manifest
+// (stageBinary). Installing is the (root) CLI's job.
 func (d *Daemon) FetchRelease(checkOnly bool) (*ReleaseInfo, error) {
 	s, err := d.session()
 	if err != nil {
@@ -115,33 +122,102 @@ func (d *Daemon) FetchRelease(checkOnly bool) (*ReleaseInfo, error) {
 		return nil, err
 	}
 	dst := filepath.Join(dir, "subspace-"+m.Version)
-	tmp := dst + ".part"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o700)
-	if err != nil {
-		return nil, err
-	}
+	have, _ := Executable()
 	// (Not through call: what a first try wrote would stay in the file. The
 	// manifest was just fetched with this certificate.)
-	err = s.currentClient().DownloadRelease(ctx, m.Version, f.OS+"-"+f.Arch, f.Name, out, maxBinary)
-	if cerr := out.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		var in *os.File
-		if in, err = os.Open(tmp); err == nil {
-			err = f.Check(in)
-			in.Close()
-		}
-	}
+	info.Delta, err = d.stageBinary(f, have, dst, func(from string, w io.Writer) ([]byte, error) {
+		return s.currentClient().DownloadRelease(ctx, m.Version, f.OS+"-"+f.Arch, f.Name, from, w, min(f.Size+1, maxBinary))
+	})
 	if err != nil {
-		os.Remove(tmp)
-		return nil, err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
 		return nil, err
 	}
 	info.Staged = dst
 	return info, nil
+}
+
+// stageBinary puts the release binary f at dst, with as little downloaded as
+// it can: nothing if it is there already (an update that didn't get to the
+// end) or is the file at have, this daemon's own binary (a reinstall);
+// otherwise a delta from that one, if the coordinator has it (its size is
+// returned); otherwise the whole file, which is asked for once at most: a
+// whole download that fails is not repeated here. However it came, what is
+// at dst afterwards has been checked against f, which the release keys
+// signed.
+//
+// get is control.Client.DownloadRelease for f.
+func (d *Daemon) stageBinary(f release.File, have, dst string, get func(from string, w io.Writer) (delta []byte, err error)) (delta int64, err error) {
+	check := func(p string) error {
+		in, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		return f.Check(in)
+	}
+	if check(dst) == nil {
+		return 0, nil
+	}
+	// put writes the file with fill and moves it to dst if it is f.
+	put := func(fill func(io.Writer) error) error {
+		tmp := dst + ".part"
+		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o700)
+		if err != nil {
+			return err
+		}
+		err = fill(out)
+		if cerr := out.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil {
+			err = check(tmp)
+		}
+		if err == nil {
+			err = os.Rename(tmp, dst)
+		}
+		if err != nil {
+			os.Remove(tmp)
+		}
+		return err
+	}
+	whole := func(w io.Writer) error {
+		_, err := get("", w)
+		return err
+	}
+
+	old, err := os.Open(have)
+	if err != nil {
+		return 0, put(whole)
+	}
+	defer old.Close()
+	h := sha256.New()
+	size, err := io.Copy(h, old)
+	if err != nil {
+		return 0, put(whole)
+	}
+	from := hex.EncodeToString(h.Sum(nil))
+	if from == f.SHA256 && put(func(w io.Writer) error {
+		_, err := io.Copy(w, io.NewSectionReader(old, 0, size))
+		return err
+	}) == nil {
+		return 0, nil
+	}
+	isDelta := false // whether that is what the coordinator answered with
+	err = put(func(w io.Writer) error {
+		b, err := get(from, w)
+		isDelta = b != nil
+		if err != nil || !isDelta {
+			return err
+		}
+		delta = int64(len(b))
+		return release.ApplyDelta(w, old, size, b, f.Size)
+	})
+	// Whatever is wrong with a delta, the whole file doesn't depend on it.
+	// Without one, what failed was the whole file, or it was refused.
+	if err != nil && isDelta {
+		d.log.Warn("the delta didn't make the release binary; downloading the whole file", "err", err)
+		delta, err = 0, put(whole)
+	}
+	return delta, err
 }
 
 // UpgradeOrder places an offered release against the version that is

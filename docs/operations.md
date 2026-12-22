@@ -369,6 +369,11 @@ installs the offered one. Do a canary node, then the rest. Nodes never install a
 version: `master release offer <older>` only stops further nodes from taking the new one; an
 affected node is downgraded by hand.
 
+A node that runs one of the three releases before the new one downloads only what changed, and
+`subspace update` says how much that was. The master makes these deltas in the first seconds
+after a release is published (`release delta made` in its log, once for each earlier release
+and platform); a node that updates before that, or runs another build, gets the whole file.
+
 ### Compatibility switches
 
 A new network has no clients older than v0.5.8, so `install-master` starts the master with

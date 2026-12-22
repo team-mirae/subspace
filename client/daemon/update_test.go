@@ -3,12 +3,96 @@
 package daemon
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/team-mirae/subspace/client/control"
 	"github.com/team-mirae/subspace/core/release"
 )
+
+// How a release binary gets into the state directory: with nothing
+// downloaded, as a delta, or whole, and never anything but the file the
+// manifest lists.
+func TestStageBinary(t *testing.T) {
+	sum := func(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+	running := bytes.Repeat([]byte("the binary this daemon runs "), 3000)
+	offered := slices.Concat(running[:30000], []byte("with a change"), running[30000:])
+	f := release.File{OS: "linux", Arch: "arm64", Name: "subspace", SHA256: sum(offered), Size: int64(len(offered))}
+	delta := release.MakeDelta(running, offered)
+	refused := &control.HTTPError{Status: http.StatusTooManyRequests}
+	cut := errors.New("connection reset")
+
+	type reply struct { // to one download
+		delta, whole []byte
+		err          error
+	}
+	for name, c := range map[string]struct {
+		have    []byte // the daemon's binary (nil: can't be read)
+		staged  []byte // what an earlier update left (nil: nothing)
+		replies []reply
+		asked   []string // the binary each download says this node has
+		delta   int64
+		fails   bool
+	}{
+		"a delta":                        {have: running, replies: []reply{{delta: delta}}, asked: []string{sum(running)}, delta: int64(len(delta))},
+		"no delta from this binary":      {have: running, replies: []reply{{whole: offered}}, asked: []string{sum(running)}},
+		"its own binary can't be read":   {replies: []reply{{whole: offered}}, asked: []string{""}},
+		"a delta that is cut off":        {have: running, replies: []reply{{delta: delta[:len(delta)/2]}, {whole: offered}}, asked: []string{sum(running), ""}},
+		"an empty delta":                 {have: running, replies: []reply{{delta: []byte{}}, {whole: offered}}, asked: []string{sum(running), ""}},
+		"a delta to something else":      {have: running, replies: []reply{{delta: release.MakeDelta(running, running[:len(offered)-len(running)])}, {whole: offered}}, asked: []string{sum(running), ""}},
+		"a delta to a file of that size": {have: running, replies: []reply{{delta: release.MakeDelta(running, bytes.Repeat([]byte{7}, len(offered)))}, {whole: offered}}, asked: []string{sum(running), ""}},
+		"a delta that breaks off":        {have: running, replies: []reply{{delta: delta[:len(delta)/2], err: cut}, {whole: offered}}, asked: []string{sum(running), ""}},
+		"a delta, then broken off":       {have: running, replies: []reply{{delta: []byte{}}, {whole: offered[:100], err: cut}}, asked: []string{sum(running), ""}, fails: true},
+		// The whole file is asked for once: what fails without a delta fails.
+		"no answer":           {have: running, replies: []reply{{err: cut}}, asked: []string{sum(running)}, fails: true},
+		"broken off":          {have: running, replies: []reply{{whole: offered[:100], err: cut}}, asked: []string{sum(running)}, fails: true},
+		"another binary":      {have: running, replies: []reply{{whole: running}}, asked: []string{sum(running)}, fails: true},
+		"refused":             {have: running, replies: []reply{{err: refused}}, asked: []string{sum(running)}, fails: true},
+		"staged already":      {have: running, staged: offered},
+		"another file staged": {have: running, staged: running, replies: []reply{{delta: delta}}, asked: []string{sum(running)}, delta: int64(len(delta))},
+		"the binary it runs":  {have: offered},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := testDaemon(t)
+			have, dst := filepath.Join(t.TempDir(), "subspace"), filepath.Join(t.TempDir(), "subspace-v9.0.0")
+			if c.have != nil {
+				os.WriteFile(have, c.have, 0o755)
+			}
+			if c.staged != nil {
+				os.WriteFile(dst, c.staged, 0o700)
+			}
+			var asked []string
+			got, err := d.stageBinary(f, have, dst, func(from string, w io.Writer) ([]byte, error) {
+				asked = append(asked, from)
+				if len(asked) > len(c.replies) {
+					t.Fatalf("download %d, saying it has %q", len(asked), from)
+				}
+				r := c.replies[len(asked)-1]
+				w.Write(r.whole)
+				return r.delta, r.err
+			})
+			if (err != nil) != c.fails || got != c.delta || !slices.Equal(asked, c.asked) {
+				t.Fatalf("delta of %d bytes, downloads from %q, %v; want %d, %q, failure %v", got, asked, err, c.delta, c.asked, c.fails)
+			}
+			b, err := os.ReadFile(dst)
+			if c.fails && err == nil || !c.fails && !bytes.Equal(b, offered) {
+				t.Fatalf("staged %d bytes, %v", len(b), err)
+			}
+			if _, err := os.Stat(dst + ".part"); err == nil {
+				t.Error("a part of a download is left")
+			}
+		})
+	}
+}
 
 func TestCheckUpgrade(t *testing.T) {
 	cases := []struct {

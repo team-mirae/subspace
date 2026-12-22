@@ -616,7 +616,14 @@ func (c *Client) Release(ctx context.Context) (*release.Signed, error) {
 // not by the timeout of the other calls. A coordinator from v0.5.8 on
 // sends the binary gzip-compressed; it is decoded on the way, and the
 // caller checks what was written against the signed manifest as before.
-func (c *Client) DownloadRelease(ctx context.Context, version, platform, name string, w io.Writer, max int64) error {
+//
+// from, if not empty, is the SHA-256 (lower-case hex) of a binary this node
+// has. A coordinator that holds a delta from that one to the one asked for
+// sends the delta: then it is returned (it, too, is at most max bytes) and
+// nothing is written to w. See release.ApplyDelta. Not nil together with an
+// error, delta says that the answer was one, which didn't come whole or is
+// larger than max.
+func (c *Client) DownloadRelease(ctx context.Context, version, platform, name, from string, w io.Writer, max int64) (delta []byte, err error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, downloadTimeout)
@@ -624,16 +631,26 @@ func (c *Client) DownloadRelease(ctx context.Context, version, platform, name st
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", c.Server+api.PathReleaseFiles+version+"/"+platform+"/"+name, nil)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if from != "" {
+		req.Header.Set(api.HeaderDeltaFrom, from)
 	}
 	resp, err := c.dl.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return &HTTPError{Status: resp.StatusCode, Msg: http.StatusText(resp.StatusCode)}
+		return nil, &HTTPError{Status: resp.StatusCode, Msg: http.StatusText(resp.StatusCode)}
+	}
+	if from != "" && resp.Header.Get(api.HeaderDeltaFrom) == from {
+		delta, err = io.ReadAll(io.LimitReader(resp.Body, max+1))
+		if err == nil && int64(len(delta)) > max {
+			err = errors.New("control: a delta larger than the binary it is for")
+		}
+		return delta, err
 	}
 	_, err = io.Copy(w, io.LimitReader(resp.Body, max))
-	return err
+	return nil, err
 }

@@ -81,6 +81,10 @@ type Coordinator struct {
 
 	relMu    sync.Mutex
 	relCache *releaseCache
+	// relFiles is held while files of a published release are put in place
+	// or removed; relDeltas wakes RunReleaseDeltas.
+	relFiles  sync.Mutex
+	relDeltas chan struct{}
 
 	// dynMu guards the live state. Like relayMu it is a leaf lock: nothing
 	// may call the store while holding it.
@@ -227,7 +231,7 @@ func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, 
 		// memory: start it at the clock (ms) so versions keep growing across
 		// restarts (nodes ask for "newer than what I have").
 		dynVersion: uint64(time.Now().UnixMilli()),
-		relays:     map[string]*relayState{}}
+		relays:     map[string]*relayState{}, relDeltas: make(chan struct{}, 1)}
 }
 
 // problem is something wrong with the running coordinator that an operator

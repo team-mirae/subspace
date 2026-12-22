@@ -107,11 +107,12 @@ func TestCompression(t *testing.T) {
 			t.Errorf("%s: compressed (%v)", name, h)
 		}
 	}
-	for _, ct := range []string{"image/png", "application/octet-stream", "text/event-stream", "text/event-stream; charset=utf-8", "application/zip", ""} {
+	for _, ct := range []string{"image/png", "font/woff2", "application/octet-stream", "text/event-stream", "text/event-stream; charset=utf-8", "application/zip", ""} {
 		answer = http.Header{"Content-Type": {ct}}
 		plain("type " + ct)
 	}
-	for _, ct := range []string{"text/html; charset=utf-8", "text/plain", "TEXT/CSS", "application/javascript", "application/xml", "application/problem+json", "image/svg+xml", " application/json ;x=y"} {
+	for _, ct := range []string{"text/html; charset=utf-8", "text/plain", "TEXT/CSS", "application/javascript", "application/xml", "application/problem+json", "image/svg+xml", " application/json ;x=y",
+		"application/x-ndjson", "application/x-javascript", "application/wasm", "font/ttf", "Font/OTF", "application/vnd.ms-fontobject", "image/x-icon"} {
 		answer = http.Header{"Content-Type": {ct}}
 		if rec := get(host, "GET", gz); rec.Result().Header.Get("Content-Encoding") != "gzip" || gunzip(t, rec.Body.Bytes()) != body {
 			t.Errorf("type %q not compressed", ct)

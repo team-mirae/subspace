@@ -117,8 +117,19 @@ func (c *Coordinator) RotateTicketKey(actor store.Actor, overlap time.Duration) 
 	if err != nil {
 		return err
 	}
-	k.NotBefore = now.Add(overlap) // when the previous key stops being accepted
-	if err := c.Store.Update(actor, "ca.relay-ticket-key.rotate", func(tx *store.Tx) error { return store.Insert(tx, db.Keys, *k) }); err != nil {
+	if overlap > 0 { // zero: the previous key is not accepted, whatever the clock says later
+		k.NotBefore = now.Add(overlap) // when the previous key stops being accepted
+	}
+	if err := c.Store.Update(actor, "ca.relay-ticket-key.rotate", func(tx *store.Tx) error {
+		// The newest key signs, so the new one must be: a key made while
+		// the clock ran ahead would otherwise go on signing.
+		for _, o := range store.List(tx, db.Keys) {
+			if o.Purpose == ca.PurposeRelayTicket && !k.CreatedAt.After(o.CreatedAt) {
+				k.CreatedAt = o.CreatedAt.Add(time.Nanosecond)
+			}
+		}
+		return store.Insert(tx, db.Keys, *k)
+	}); err != nil {
 		return err
 	}
 	if err := c.CA.AddKey(k); err != nil {

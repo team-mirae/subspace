@@ -101,11 +101,13 @@ var poolCap = [3]int{poolUnknown: maxUnknownFrags, poolNear: maxNearFrags, poolK
 
 // fragSrc is what a message in assembly counts against: an address and port
 // a peer is known at (exact), or else the sender's address without the port
-// (sourceOf).
+// (sourceOf); and of a sealed frame, who sealed it, so that what one peer
+// sends pushes nothing of another's out that comes from the same address.
 type fragSrc struct {
 	addr  netip.Addr
 	port  uint16
 	exact bool
+	peer  wireguard.PublicKey // zero for frames in the clear
 }
 
 // fragKey names a message in assembly: who sent it (peer: who sealed it,
@@ -244,6 +246,7 @@ func (t *fragTable) place(fr fragment, from netip.AddrPort, relayed bool, now ti
 	case t.near != nil && t.near(from, relayed):
 		pool = poolNear
 	}
+	src.peer = fr.peer
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -276,6 +279,8 @@ func (t *fragTable) place(fr fragment, from netip.AddrPort, relayed bool, now ti
 		// flood of first fragments can't lock everyone out, and a source
 		// that floods only loses its own; then the oldest of the source's
 		// pool, so sources no peer is known at only push out each other.
+		// (An address that sends sealed frames of several peers is as many
+		// sources, and two of those fill the pool for unknown addresses.)
 		// The evicted entry and its buffers are used again: a flood on a
 		// full table allocates nothing.
 		perSrc, caps := maxFragsPerSrc, poolCap

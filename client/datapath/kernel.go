@@ -195,7 +195,7 @@ func (l *linuxNet) applyTablesLocked(warn bool) {
 		l.gerr = err
 	}
 	if x := l.exit; x != nil {
-		spec := netlink.ExitSpec{Interface: x.ifname, Local: l.addr, Clients: x.clients, Blocked: x.blocked, Others: x.others}
+		spec := netlink.ExitSpec{Interface: x.ifname, Local: l.addr, Clients: x.clients, Blocked: x.blocked, Others: x.others, OwnPorts: x.ports}
 		x.tableErr = commit(func() error { return l.nl.ApplyExitTable(ExitTableName, spec) })
 	}
 	if o := l.out; o != nil {

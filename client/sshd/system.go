@@ -42,10 +42,10 @@ func SystemDropInContent(certFile, caFile, fqdn, listen string) string {
 }
 
 // CheckHostAnswer reports why a coordinator's answer to a host certificate
-// request for hostKey (an authorized_keys line) must not be written into
-// /etc/ssh: the certificate is to be one line, a host certificate for that
-// key, and the user CA one line, a public key. A second line in the CA file
-// would be one more CA the system sshd trusts.
+// request for hostKey (an authorized_keys line) must not be written where an
+// sshd reads it, the managed one or the system's: the certificate is to be
+// one line, a host certificate for that key, and the user CA one line, a
+// public key. A second line in the CA file would be one more CA sshd trusts.
 func CheckHostAnswer(hostKey, certificate, userCA string) error {
 	if strings.ContainsAny(certificate+userCA, "\n\r") {
 		return errors.New("malformed host certificate answer: more than one line")
@@ -304,8 +304,9 @@ func (s *SystemSync) Sync(ctx context.Context, fqdn string, addr netip.Addr) (Sy
 		return disable(fmt.Errorf("host certificate: %w", err))
 	case r.FQDN != fqdn:
 		return disable(fmt.Errorf("the coordinator named this host %q, the map %q", r.FQDN, fqdn))
-	case strings.ContainsAny(r.Certificate+r.UserCA, "\n\r") || strings.TrimSpace(r.UserCA) == "":
-		return disable(errors.New("malformed host certificate answer"))
+	}
+	if err := CheckHostAnswer(strings.TrimSpace(string(pub)), r.Certificate, r.UserCA); err != nil {
+		return disable(err)
 	}
 	if err := s.replace(cur.caFile, nil, 0o644); err != nil {
 		return disable(err)

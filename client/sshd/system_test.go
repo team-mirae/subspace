@@ -6,14 +6,18 @@ package sshd
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/sshcert"
 )
 
 // systemWorld is a setup-host configuration in a temporary directory, as
@@ -24,6 +28,8 @@ type systemWorld struct {
 	hostErr, checkErr          error
 	noAddr                     bool   // the host has no address at all
 	fqdn                       string // what the coordinator answers
+	hostKey, newCert           string // this host's key line, and the last certificate answered
+	mangle                     func(r *api.SSHHostResponse)
 	sync                       *SystemSync
 }
 
@@ -31,7 +37,12 @@ const oldFQDN, newFQDN = "web.cloud.mesh.example", "renamed.cloud.mesh.example"
 
 func newSystemWorld(t *testing.T) *systemWorld {
 	t.Helper()
-	w := &systemWorld{dir: t.TempDir(), fqdn: newFQDN}
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	hostKey, err := sshcert.MarshalAuthorizedKey(pub, "root@web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &systemWorld{dir: t.TempDir(), fqdn: newFQDN, hostKey: hostKey}
 	os.Chmod(w.dir, 0o755)
 	os.Mkdir(filepath.Join(w.dir, "sshd_config.d"), 0o755)
 	w.dropIn = filepath.Join(w.dir, "sshd_config.d", "50-subspace.conf")
@@ -39,7 +50,7 @@ func newSystemWorld(t *testing.T) *systemWorld {
 	for p, c := range map[string]string{
 		w.dropIn: SystemDropInContent(w.cert, w.ca, oldFQDN, "100.64.0.5"),
 		w.ca:     "ssh-ed25519 OLDCA subspace cloud user CA\n",
-		w.key:    "ssh-ed25519 HOSTKEY root@web\n",
+		w.key:    hostKey + "\n",
 		w.cert:   "ssh-ed25519-cert-v01@openssh.com OLDCERT\n",
 	} {
 		if err := os.WriteFile(p, []byte(c), 0o644); err != nil {
@@ -50,13 +61,18 @@ func newSystemWorld(t *testing.T) *systemWorld {
 	w.sync = &SystemSync{DropIn: w.dropIn, Owner: os.Getuid(),
 		HostCert: func(_ context.Context, pub string) (*api.SSHHostResponse, error) {
 			w.calls++
-			if pub != "ssh-ed25519 HOSTKEY root@web" {
+			if pub != hostKey {
 				t.Errorf("host certificate asked for %q", pub)
 			}
 			if w.hostErr != nil {
 				return nil, w.hostErr
 			}
-			return &api.SSHHostResponse{Certificate: "ssh-ed25519-cert-v01@openssh.com NEWCERT", UserCA: "ssh-ed25519 NEWCA subspace cloud user CA", FQDN: w.fqdn}, nil
+			r := hostCert(t, pub, time.Now().Add(30*24*time.Hour))
+			r.FQDN, r.UserCA, w.newCert = w.fqdn, r.UserCA+" NEWCA", r.Certificate
+			if w.mangle != nil {
+				w.mangle(r)
+			}
+			return r, nil
 		},
 		Check:   func() error { w.checks++; return w.checkErr },
 		Reload:  func() { w.reloads++ },
@@ -125,7 +141,7 @@ func TestSystemSyncFollowsRename(t *testing.T) {
 	if strings.Contains(conf, oldFQDN) || !strings.Contains(conf, "ListenAddress "+meshAddr.String()+"\n") {
 		t.Fatalf("drop-in:\n%s", conf)
 	}
-	if ca, cert := w.read(t, w.ca), w.read(t, w.cert); !strings.Contains(ca, "NEWCA") || !strings.Contains(cert, "NEWCERT") {
+	if ca, cert := w.read(t, w.ca), w.read(t, w.cert); !strings.Contains(ca, "NEWCA") || cert != w.newCert+"\n" {
 		t.Fatalf("CA %q, certificate %q", ca, cert)
 	}
 	if w.checks == 0 || w.reloads == 0 {
@@ -146,6 +162,16 @@ func TestSystemSyncDisablesOnFailure(t *testing.T) {
 		"coordinator":  func(w *systemWorld) { w.hostErr = errors.New("node is not active") },
 		"another name": func(w *systemWorld) { w.fqdn = "elsewhere.cloud.mesh.example" },
 		"sshd -t":      func(w *systemWorld) { w.checkErr = errors.New("bad configuration") },
+		"a certificate as the CA": func(w *systemWorld) {
+			w.mangle = func(r *api.SSHHostResponse) { r.UserCA = r.Certificate }
+		},
+		"no certificate": func(w *systemWorld) { w.mangle = func(r *api.SSHHostResponse) { r.Certificate = "" } },
+		"another host's certificate": func(w *systemWorld) {
+			w.mangle = func(r *api.SSHHostResponse) {
+				other, _, _ := ed25519.GenerateKey(rand.Reader)
+				r.Certificate = signedHostCert(t, other, time.Now(), time.Now().Add(time.Hour))
+			}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newSystemWorld(t)
@@ -161,7 +187,7 @@ func TestSystemSyncDisablesOnFailure(t *testing.T) {
 				t.Fatal("sshd not reloaded")
 			}
 			// Fixed: the next Sync, with the same name, refreshes it.
-			w.hostErr, w.checkErr, w.fqdn = nil, nil, newFQDN
+			w.hostErr, w.checkErr, w.mangle, w.fqdn = nil, nil, nil, newFQDN
 			if res, err := w.sync.Sync(ctx, newFQDN, meshAddr); res != SystemRefreshed || err != nil {
 				t.Fatalf("retry: %v %v", res, err)
 			}

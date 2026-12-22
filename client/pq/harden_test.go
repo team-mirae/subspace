@@ -507,6 +507,94 @@ func TestHeldBackInitConfAheadOfTheNewerOne(t *testing.T) {
 	}
 }
 
+// An exchange that is not finished in time is over on both ends, whether or
+// not the timer has had its turn: it doesn't run while the system sleeps. An
+// InitConf or an Ack held back until the node it is for woke up used to
+// install a PSK agreed before the sleep, as if it were new, which the other
+// end had long given up.
+func TestHeldBackConfirmationAfterASleep(t *testing.T) {
+	for _, typ := range []byte{keyx.TypeConf, keyx.TypeAck} {
+		for _, timerFirst := range []bool{false, true} {
+			s := newSim(t)
+			sleeper, other := s.hi, s.lo // an InitConf goes to the higher side
+			if typ == keyx.TypeAck {
+				sleeper, other = s.lo, s.hi
+			}
+			// The pair's first exchange, but for the message that ends it.
+			// (The first: the sleep is logged at the real time, which the
+			// simulated clocks must not have run ahead of; Elapsed.)
+			var held []byte
+			s.tick(s.lo)
+			for range 6 {
+				for _, x := range [][2]*simNode{{s.lo, s.hi}, {s.hi, s.lo}} {
+					for _, f := range x[0].q.drain() {
+						if x[1] == sleeper && frameType(f) == typ {
+							held = f
+							continue
+						}
+						x[1].arrive(f, x[0].addr)
+					}
+				}
+			}
+			if held == nil {
+				t.Fatalf("no message of type %#x in the exchange", typ)
+			}
+			s.sleep(sleeper, 2*time.Hour)
+			if timerFirst {
+				sleeper.m.tick()
+			}
+			sleeper.arrive(held, other.addr)
+			if _, n := sleeper.sink.last(other.st.WG); n != 0 {
+				t.Errorf("type %#x, the timer pass first %v: a PSK agreed two hours ago was installed", typ, timerFirst)
+			}
+			sleeper.m.KickAll()
+			if took, ok := s.run(time.Minute, s.agreed); !ok || took > RetryEvery {
+				t.Errorf("type %#x, the timer pass first %v: the pair agreed %v after the sleep (%v)", typ, timerFirst, took, ok)
+			}
+		}
+	}
+}
+
+// A node that has started over takes the first Inits it sees that are not
+// too old, so old ones sent again get through one a second. They don't keep
+// the peer waiting: an Init dated now is taken in the same second. Still at
+// most two in one second, whatever their dates.
+func TestRecordedInitsDoNotHoldUpTheNextOne(t *testing.T) {
+	start := time.Now()
+	var elapsed, off time.Duration
+	r, sr, _ := manager(t, func() time.Time { return start.Add(elapsed) })
+	i, si, _ := manager(t, func() time.Time { return start.Add(elapsed + off) })
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public()}})
+	r.manual, i.manual = true, true
+	from := netip.MustParseAddrPort("192.0.2.9:41821")
+	take := func(dated time.Duration) bool {
+		off = dated
+		_, ok := r.openInit(sealedInit(t, i, sr), from, false, nil)
+		return ok
+	}
+	for _, x := range []struct {
+		at, dated time.Duration
+		want      bool
+		what      string
+	}{
+		{0, -50 * time.Minute, true, "an Init from before, first after a start"},
+		{300 * time.Millisecond, -45 * time.Minute, false, "another in the same second"},
+		{400 * time.Millisecond, 0, true, "one dated now in that second"},
+		{500 * time.Millisecond, 0, false, "a second one dated now"},
+		{600 * time.Millisecond, 3 * time.Minute, false, "one dated ahead"},
+		{1500 * time.Millisecond, 3 * time.Minute, true, "one dated ahead, a second later"},
+		{1600 * time.Millisecond, 0, true, "one dated now after it"},
+		{1700 * time.Millisecond, 0, false, "a second one dated now after it"},
+		{1800 * time.Millisecond, 4 * time.Minute, false, "one more dated ahead"},
+		{2700 * time.Millisecond, 0, true, "one dated now, a second later"},
+	} {
+		elapsed = x.at
+		if got := take(x.dated); got != x.want {
+			t.Errorf("at %v, %s: taken %v, want %v", x.at, x.what, got, x.want)
+		}
+	}
+}
+
 // Round 11: a copy of the peer's genuine InitConf, sent first from an
 // address of the sender's choosing, completed the exchange there, and the
 // next rotation's one Init went to that address: five seconds lost each

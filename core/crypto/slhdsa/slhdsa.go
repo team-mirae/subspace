@@ -9,14 +9,15 @@
 // cryptography would take both. core/crypto/suite uses it as a third signature
 // on long-lived keys (root CA, release key, master identity).
 //
-// Signatures are 29,792 bytes and signing takes seconds: it is for keys that
-// sign rarely. Checked against NIST's ACVP vectors (testdata/).
+// Signatures are 29,792 bytes and signing takes seconds (each signature is
+// computed twice, see sign): it is for keys that sign rarely. Checked against NIST's ACVP vectors (testdata/).
 //
 // The algorithm and function names follow FIPS 205 so the code can be read
 // against it section by section.
 package slhdsa
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha3"
 	"crypto/subtle"
@@ -56,6 +57,7 @@ const (
 var (
 	ErrKey     = errors.New("slhdsa: malformed key")
 	ErrContext = errors.New("slhdsa: context longer than 255 bytes")
+	ErrFault   = errors.New("slhdsa: two computations of one signature differ")
 )
 
 // PrivateKey is an SLH-DSA private key: SK.seed || SK.prf || PK.seed || PK.root.
@@ -71,6 +73,7 @@ type PublicKey struct {
 // GenerateKey returns a new random key (FIPS 205 Algorithm 21).
 func GenerateKey() (*PrivateKey, error) {
 	var s [3 * n]byte
+	defer clear(s[:])
 	if _, err := rand.Read(s[:]); err != nil {
 		return nil, err
 	}
@@ -160,12 +163,27 @@ func (sk *PrivateKey) SignDeterministic(message []byte, context string) ([]byte,
 	return sk.sign(message, context, nil)
 }
 
+// signOnce computes one signature (tests put a faulty computation in its place).
+var signOnce = (*PrivateKey).signInternal
+
+// sign computes the signature twice and gives it out only if both are the
+// same. After a computing error in one of the lower trees (a flipped bit,
+// say), a one-time key signs another value than in every other signature, which
+// it must never do. The result verifies all the same, because a verifier
+// computes with the values it is given, so verifying it here would not tell
+// (FIPS 205 §3.2; the security considerations of RFC 9814 and RFC 9909).
 func (sk *PrivateKey) sign(message []byte, context string, addrnd []byte) ([]byte, error) {
 	mp, err := externalMessage(message, context)
 	if err != nil {
 		return nil, err
 	}
-	return sk.signInternal(mp, addrnd), nil
+	sig, again := signOnce(sk, mp, addrnd), signOnce(sk, mp, addrnd)
+	if subtle.ConstantTimeCompare(sig, again) != 1 {
+		clear(sig)
+		clear(again)
+		return nil, ErrFault
+	}
+	return sig, nil
 }
 
 // Verify checks a signature on message under context (FIPS 205 Algorithm 24).
@@ -281,7 +299,9 @@ func (x *address) treeIndex() uint32      { return binary.BigEndian.Uint32(x[28:
 
 // ---------------------------------------------------------------- hashing
 
-// ctx carries the seeds and a reusable SHAKE state (FIPS 205 §11.1).
+// ctx carries the seeds and a reusable SHAKE state (FIPS 205 §11.1). The state
+// is cleared after every use: the one PRF leaves would give SK.seed away, as
+// the permutation can be run backwards.
 type ctx struct {
 	pkSeed, skSeed []byte
 	s              *sha3.SHAKE
@@ -292,11 +312,11 @@ func newCtx(pkSeed, skSeed []byte) *ctx {
 }
 
 func (c *ctx) shake(out []byte, parts ...[]byte) []byte {
-	c.s.Reset()
 	for _, p := range parts {
 		c.s.Write(p)
 	}
 	c.s.Read(out)
+	c.s.Reset()
 	return out
 }
 
@@ -325,7 +345,6 @@ func (c *ctx) h(adrs *address, l, r []byte) []byte {
 }
 
 func (c *ctx) t(adrs *address, msgs [][]byte) []byte {
-	c.s.Reset()
 	c.s.Write(c.pkSeed)
 	c.s.Write(adrs[:])
 	for _, x := range msgs {
@@ -333,6 +352,7 @@ func (c *ctx) t(adrs *address, msgs [][]byte) []byte {
 	}
 	out := make([]byte, n)
 	c.s.Read(out)
+	c.s.Reset()
 	return out
 }
 
@@ -354,12 +374,13 @@ func base2b(x []byte, b, outLen int) []uint32 {
 
 // ---------------------------------------------------------------- WOTS+
 
-// chain is Algorithm 5.
+// chain is Algorithm 5. The values between x and the result are secret when
+// signing, so each overwrites the one before it.
 func (c *ctx) chain(x []byte, i, s uint32, adrs *address) []byte {
-	tmp := x
+	tmp := bytes.Clone(x)
 	for j := i; j < i+s; j++ {
 		adrs.setHash(j)
-		tmp = c.f(adrs, tmp)
+		c.shake(tmp, c.pkSeed, adrs[:], tmp)
 	}
 	return tmp
 }
@@ -388,6 +409,7 @@ func (c *ctx) wotsPKGen(adrs *address) []byte {
 		s := c.prf(&sk)
 		adrs.setChain(i)
 		tmp[i] = c.chain(s, 0, w-1, adrs)
+		clear(s)
 	}
 	pk := *adrs
 	pk.setTypeAndClear(wotsPK)
@@ -407,6 +429,7 @@ func (c *ctx) wotsSign(msg []byte, adrs *address) []byte {
 		s := c.prf(&sk)
 		adrs.setChain(i)
 		sig = append(sig, c.chain(s, 0, lens[i], adrs)...)
+		clear(s)
 	}
 	return sig
 }
@@ -532,7 +555,9 @@ func (c *ctx) forsNode(i, z uint32, adrs *address) []byte {
 		sk := c.forsSKGen(adrs, i)
 		adrs.setTreeHeight(0)
 		adrs.setTreeIndex(i)
-		return c.f(adrs, sk)
+		leaf := c.f(adrs, sk)
+		clear(sk)
+		return leaf
 	}
 	l := c.forsNode(2*i, z-1, adrs)
 	r := c.forsNode(2*i+1, z-1, adrs)

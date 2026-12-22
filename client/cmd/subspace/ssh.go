@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -98,6 +99,14 @@ func cmdSSH(args []string) error {
 		return err
 	}
 
+	// From here on a signal that would end this process goes to ssh instead
+	// (runPassing), and the key below is removed when ssh ends.
+	sig := make(chan os.Signal, 4)
+	for _, s := range []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT} {
+		if !signal.Ignored(s) { // nohup: stays ignored, for ssh too
+			signal.Notify(sig, s)
+		}
+	}
 	dir, err := os.MkdirTemp("", "subspace-ssh-")
 	if err != nil {
 		return err
@@ -126,16 +135,56 @@ func cmdSSH(args []string) error {
 	// Run ssh as a child (not exec) so the temporary key is removed after.
 	cmd := exec.Command(sshPath, argv[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	err = cmd.Run()
+	err = runPassing(cmd, sig)
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
 		os.RemoveAll(dir)
 		if ws, ok := ee.Sys().(syscall.WaitStatus); ok {
+			if ws.Signaled() {
+				endBy(ws.Signal())
+			}
 			os.Exit(ws.ExitStatus())
 		}
 		os.Exit(1)
 	}
 	return err
+}
+
+// endBy ends this process the way ssh ended, by the signal s, so that the
+// caller sees it too: a shell stops a loop at Ctrl-C only if the command it
+// ran died of it. Of other signals than these three (SIGQUIT would have the
+// Go runtime print its goroutines) it gets the status that a shell gives them.
+func endBy(s syscall.Signal) {
+	switch s {
+	case syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP:
+		signal.Reset(s)
+		if syscall.Kill(os.Getpid(), s) == nil {
+			time.Sleep(time.Second) // it may reach another thread, a moment later
+		}
+	}
+	os.Exit(128 + int(s))
+}
+
+// runPassing runs cmd and passes it the signals that arrive on sig. This
+// process catches them, so it is still there to clean up when cmd has ended
+// by one: a closed terminal, a Ctrl-C while ssh connects, a kill.
+func runPassing(cmd *exec.Cmd, sig <-chan os.Signal) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			select {
+			case s := <-sig:
+				cmd.Process.Signal(s)
+			case <-done:
+				return
+			}
+		}
+	}()
+	return cmd.Wait()
 }
 
 // checkSSHTarget checks the coordinator-supplied parts of the ssh command
@@ -167,10 +216,22 @@ const (
 
 // sshArgv builds the ssh command line. The destination comes after "--",
 // so nothing the coordinator returns can be read as an option.
+//
+// The target is known by the tranche's host CA in the known_hosts file kh and
+// by nothing else: no other known_hosts file, no KnownHostsCommand (OpenSSH
+// 8.5 and later, which every supported platform has) and no host key
+// fingerprints from DNS, whatever ssh_config names.
+//
+// AddKeysToAgent=no: the key is for this login and is deleted with it. An
+// ssh_config with AddKeysToAgent yes (often under Host *) would leave a copy
+// of each one in the user's agent, which then offers them all to every
+// server the user logs in to.
 func sshArgv(keyFile, kh, login string, resp *api.SSHCertResponse, inv sshInvocation) []string {
 	argv := []string{"ssh",
 		"-i", keyFile, "-o", "CertificateFile=" + keyFile + "-cert.pub", "-o", "IdentitiesOnly=yes",
+		"-o", "AddKeysToAgent=no",
 		"-o", "UserKnownHostsFile=" + kh, "-o", "GlobalKnownHostsFile=/dev/null",
+		"-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no",
 		"-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=" + resp.FQDN,
 		"-o", "UpdateHostKeys=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
 		"-l", login}

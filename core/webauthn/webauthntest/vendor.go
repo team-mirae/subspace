@@ -3,6 +3,7 @@
 package webauthntest
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -43,8 +44,10 @@ type Vendor struct {
 	// certificate of the vendor (not a CA) and sends both.
 	ViaLeaf bool
 	// Intermediate signs it with an intermediate CA of the vendor and
-	// sends both, as vendors with one CA per model do.
-	Intermediate bool
+	// sends both, as vendors with one CA per model do. IntermediateKey, if
+	// set, is that CA's key (default: a new P-256 one).
+	Intermediate    bool
+	IntermediateKey crypto.Signer
 }
 
 // NewVendor makes a vendor with a fresh attestation root.
@@ -124,12 +127,14 @@ func (v *Vendor) statement(aaguid [16]byte, ad, cd []byte) map[string]any {
 	}
 	// What signs the attestation certificate: the root, or a certificate
 	// the root signed (a CA, or one that is not).
-	parent, parentKey := v.Root, v.key
+	parent, parentKey := v.Root, crypto.Signer(v.key)
 	var chain []any
 	if v.ViaLeaf || v.Intermediate {
-		mk, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			panic(err)
+		mk := v.IntermediateKey
+		if mk == nil {
+			if mk, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader); err != nil {
+				panic(err)
+			}
 		}
 		mid := &x509.Certificate{
 			SerialNumber: big.NewInt(2), Subject: pkix.Name{Organization: v.Root.Subject.Organization, CommonName: "test issuer"},
@@ -139,7 +144,7 @@ func (v *Vendor) statement(aaguid [16]byte, ad, cd []byte) map[string]any {
 		if v.Intermediate {
 			mid.KeyUsage = x509.KeyUsageCertSign
 		}
-		mder, err := x509.CreateCertificate(rand.Reader, mid, v.Root, &mk.PublicKey, v.key)
+		mder, err := x509.CreateCertificate(rand.Reader, mid, v.Root, mk.Public(), v.key)
 		if err != nil {
 			panic(err)
 		}

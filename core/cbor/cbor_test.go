@@ -7,6 +7,7 @@ import (
 	"math"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -70,14 +71,18 @@ func TestRejects(t *testing.T) {
 			t.Errorf("%s (%s): accepted", name, h)
 		}
 	}
-	// Deep nesting.
-	deep := make([]byte, MaxDepth+2)
-	for i := range deep {
-		deep[i] = 0x81
-	}
-	deep[len(deep)-1] = 0x00
-	if _, err := Decode(deep); err == nil {
-		t.Error("over-deep nesting accepted")
+	// Deep nesting, of everything that holds another item: MaxDepth levels
+	// decode, one more does not, nor does as long a run as a request holds.
+	for name, level := range map[string]string{"arrays": "\x81", "map values": "\xa1\x00", "tags": "\xc1", "tags in arrays": "\x81\xc1"} {
+		per := strings.Count(level, "\x81") + strings.Count(level, "\xc1") + strings.Count(level, "\xa1")
+		if _, err := Decode([]byte(strings.Repeat(level, MaxDepth/per) + "\x00")); err != nil {
+			t.Errorf("%s nested %d deep: %v", name, MaxDepth, err)
+		}
+		for _, n := range []int{MaxDepth/per + 1, 48 << 10 / len(level)} {
+			if _, err := Decode([]byte(strings.Repeat(level, n) + "\x00")); err == nil {
+				t.Errorf("%s nested %d deep: accepted", name, n*per)
+			}
+		}
 	}
 }
 

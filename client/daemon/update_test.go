@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/team-mirae/subspace/client/control"
 	"github.com/team-mirae/subspace/core/release"
@@ -87,10 +88,74 @@ func TestStageBinary(t *testing.T) {
 			if c.fails && err == nil || !c.fails && !bytes.Equal(b, offered) {
 				t.Fatalf("staged %d bytes, %v", len(b), err)
 			}
-			if _, err := os.Stat(dst + ".part"); err == nil {
-				t.Error("a part of a download is left")
+			if parts, _ := filepath.Glob(dst + ".*"); len(parts) != 0 {
+				t.Errorf("a part of a download is left: %q", parts)
 			}
 		})
+	}
+}
+
+// Two updates at once, the first of them interrupted and still downloading:
+// each writes a file of its own, and what the second one staged stays what
+// it was when it was checked.
+func TestStagedBinaryHasOneWriter(t *testing.T) {
+	d := testDaemon(t)
+	offered, other := bytes.Repeat([]byte("release "), 1000), bytes.Repeat([]byte("another "), 1000)
+	h := sha256.Sum256(offered)
+	f := release.File{OS: "linux", Arch: "arm64", Name: "subspace", SHA256: hex.EncodeToString(h[:]), Size: int64(len(offered))}
+	dst := filepath.Join(t.TempDir(), "subspace-v9.0.0")
+	stage := func(get func(w io.Writer) error) error {
+		_, err := d.stageBinary(f, filepath.Join(t.TempDir(), "none"), dst, func(_ string, w io.Writer) ([]byte, error) {
+			return nil, get(w)
+		})
+		return err
+	}
+	begun, goOn, first := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		first <- stage(func(w io.Writer) error {
+			close(begun)
+			<-goOn
+			_, err := w.Write(other)
+			return err
+		})
+	}()
+	<-begun
+	if err := stage(func(w io.Writer) error { _, err := w.Write(offered); return err }); err != nil {
+		t.Fatal(err)
+	}
+	close(goOn)
+	if err := <-first; err == nil {
+		t.Error("a download of another binary was taken")
+	}
+	if b, err := os.ReadFile(dst); err != nil || !bytes.Equal(b, offered) {
+		t.Fatalf("the staged binary changed after it was checked: %.16q, %v", b, err)
+	}
+	if parts, _ := filepath.Glob(dst + ".*"); len(parts) != 0 {
+		t.Errorf("a part of a download is left: %q", parts)
+	}
+}
+
+// What a daemon left that was stopped in the middle of a download goes with
+// the next one; what may still be written, and staged binaries, stay.
+func TestRemoveOldParts(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-time.Hour)
+	for name, at := range map[string]time.Time{
+		"subspace-v9.0.0.part-12": old, "subspace-v8.0.0.part": old, "subspace-v9.0.0.part-34": time.Now(), "subspace-v9.0.0": old,
+	} {
+		p := filepath.Join(dir, name)
+		os.WriteFile(p, nil, 0o600)
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removeOldParts(dir)
+	left, _ := filepath.Glob(filepath.Join(dir, "*"))
+	for i := range left {
+		left[i] = filepath.Base(left[i])
+	}
+	if !slices.Equal(left, []string{"subspace-v9.0.0", "subspace-v9.0.0.part-34"}) {
+		t.Fatalf("left: %q", left)
 	}
 }
 

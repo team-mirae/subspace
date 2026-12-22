@@ -60,12 +60,12 @@ func quarterRound(a, b, c, d uint32) (uint32, uint32, uint32, uint32) {
 }
 
 // rounds applies the 20 ChaCha rounds (10 column + 10 diagonal double rounds)
-// to x in place.
-func rounds(x *[16]uint32) {
-	x0, x1, x2, x3 := x[0], x[1], x[2], x[3]
-	x4, x5, x6, x7 := x[4], x[5], x[6], x[7]
-	x8, x9, x10, x11 := x[8], x[9], x[10], x[11]
-	x12, x13, x14, x15 := x[12], x[13], x[14], x[15]
+// to in and writes the result to x, which may be in itself.
+func rounds(x, in *[16]uint32) {
+	x0, x1, x2, x3 := in[0], in[1], in[2], in[3]
+	x4, x5, x6, x7 := in[4], in[5], in[6], in[7]
+	x8, x9, x10, x11 := in[8], in[9], in[10], in[11]
+	x12, x13, x14, x15 := in[12], in[13], in[14], in[15]
 	for i := 0; i < 10; i++ {
 		x0, x4, x8, x12 = quarterRound(x0, x4, x8, x12)
 		x1, x5, x9, x13 = quarterRound(x1, x5, x9, x13)
@@ -256,8 +256,8 @@ func (c *Cipher) XORKeyStream(dst, src []byte) {
 // xorBlock XORs one keystream block, computed from state, onto src into dst
 // (RFC 8439 §2.3 and §2.4).
 func xorBlock(dst, src *[BlockSize]byte, state *[16]uint32) {
-	x := *state
-	rounds(&x)
+	var x [16]uint32 // no copy of state: that would leave the key in vector registers
+	rounds(&x, state)
 	// Two words at a time: the keystream is never in memory on its own.
 	for i := 0; i < 16; i += 2 {
 		ks := uint64(x[i]+state[i]) | uint64(x[i+1]+state[i+1])<<32
@@ -287,11 +287,12 @@ func HChaCha20(key *[KeySize]byte, nonce *[HNonceSize]byte) [KeySize]byte {
 	for i := 0; i < 4; i++ {
 		x[12+i] = binary.LittleEndian.Uint32(nonce[4*i:])
 	}
-	rounds(&x)
+	rounds(&x, &x)
 	var out [KeySize]byte
 	for i := 0; i < 4; i++ {
 		binary.LittleEndian.PutUint32(out[4*i:], x[i])
 		binary.LittleEndian.PutUint32(out[16+4*i:], x[12+i])
 	}
+	clear(x[:]) // the rounds can be undone: all of x gives the key
 	return out
 }

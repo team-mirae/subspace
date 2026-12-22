@@ -108,6 +108,7 @@ func (l *Local) ephemeral() (*ecdh.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer clear(k[:]) // crypto/ecdh has a copy of its own
 	return ecdh.X25519().NewPrivateKey(k[:])
 }
 
@@ -137,9 +138,14 @@ type Peer struct {
 	localIndex uint32
 	remoteIdx  uint32
 
-	// Responder: replay and flood protection for initiations.
-	latestTimestamp [tai64nSize]byte
-	lastInitiation  time.Time
+	// Initiator: the timestamp of the last initiation made.
+	sentTimestamp [tai64nSize]byte
+
+	// Responder: replay and flood protection for initiations. (See
+	// freshTimestamp; aheadFirst and aheadLast are zero for none.)
+	latestTimestamp       [tai64nSize]byte
+	aheadFirst, aheadLast [tai64nSize]byte
+	lastInitiation        time.Time
 
 	// Towards the remote: mac1/cookie keys derived from its public key, the
 	// latest cookie it sent us, and the mac1 of our last handshake message.
@@ -226,7 +232,7 @@ func (p *Peer) CreateInitiation(localIndex uint32) ([]byte, error) {
 
 	epub := eph.PublicKey().Bytes()
 	copy(msg[initEphemeral:], epub)
-	c = kdf1(c[:], epub)
+	kdf(c[:], epub, &c)
 	mixHash(&h, epub)
 
 	es, err := dh(eph, p.remote[:])
@@ -234,12 +240,19 @@ func (p *Peer) CreateInitiation(localIndex uint32) ([]byte, error) {
 		return nil, err
 	}
 	var key [32]byte
-	c, key = kdf2(c[:], es[:])
+	kdf(c[:], es[:], &c, &key)
 	aeadSeal(msg[initStatic:initTimestamp], &key, l.public[:], h[:])
 	mixHash(&h, msg[initStatic:initTimestamp])
 
-	c, key = kdf2(c[:], p.ss[:])
+	kdf(c[:], p.ss[:], &c, &key)
+	// Later than the last one, whatever the clock says: a clock that was
+	// ahead and has been set back would otherwise have every peer refuse
+	// this node's initiations as replays until it gets there again.
 	ts := tai64n(l.Now())
+	if !tai64nAfter(ts, p.sentTimestamp) {
+		ts = tai64nNext(p.sentTimestamp)
+	}
+	p.sentTimestamp = ts
 	aeadSeal(msg[initTimestamp:initMAC1], &key, ts[:], h[:])
 	mixHash(&h, msg[initTimestamp:initMAC1])
 	clear(key[:])
@@ -248,7 +261,9 @@ func (p *Peer) CreateInitiation(localIndex uint32) ([]byte, error) {
 	p.addMACs(msg, initMAC1)
 
 	p.state = hsInitiationCreated
-	p.hash, p.chainKey = h, c
+	p.hash = h
+	p.chainKey = c // by itself: assigned in pairs, arrays go through a copy
+	clear(c[:])
 	p.ephemeral = eph
 	p.localIndex = localIndex
 	return msg, nil
@@ -269,7 +284,7 @@ func (l *Local) ConsumeInitiation(msg []byte, lookup func(PublicKey) *Peer) (*Pe
 	h := l.responderHash
 
 	epub := msg[initEphemeral:initStatic]
-	c = kdf1(c[:], epub)
+	kdf(c[:], epub, &c)
 	mixHash(&h, epub)
 
 	es, err := dh(l.static, epub)
@@ -277,7 +292,12 @@ func (l *Local) ConsumeInitiation(msg []byte, lookup func(PublicKey) *Peer) (*Pe
 		return nil, err
 	}
 	var key [32]byte
-	c, key = kdf2(c[:], es[:])
+	defer func() { // a replayed or unknown peer's initiation ends below too
+		clear(c[:])
+		clear(key[:])
+		clear(es[:])
+	}()
+	kdf(c[:], es[:], &c, &key)
 	var remote PublicKey
 	if err := aeadOpen(remote[:], &key, msg[initStatic:initTimestamp], h[:]); err != nil {
 		return nil, err
@@ -293,33 +313,80 @@ func (l *Local) ConsumeInitiation(msg []byte, lookup func(PublicKey) *Peer) (*Pe
 	if p.ssErr != nil {
 		return nil, p.ssErr
 	}
-	c, key = kdf2(c[:], p.ss[:])
+	kdf(c[:], p.ss[:], &c, &key)
 	var ts [tai64nSize]byte
 	if err := aeadOpen(ts[:], &key, msg[initTimestamp:initMAC1], h[:]); err != nil {
 		return nil, err
 	}
 	mixHash(&h, msg[initTimestamp:initMAC1])
-	clear(key[:])
-	clear(es[:])
 
 	// Only now, with the message fully authenticated, apply replay and flood
 	// checks and touch the peer's state.
-	if !tai64nAfter(ts, p.latestTimestamp) {
+	now := l.Now()
+	if !p.freshTimestamp(ts, now) {
 		return nil, ErrReplayedHS
 	}
-	now := l.Now()
 	if !p.lastInitiation.IsZero() && now.Sub(p.lastInitiation) < HandshakeInitiationRate {
 		return nil, ErrFlood
 	}
-	p.latestTimestamp = ts
+	p.noteTimestamp(ts, now)
 	p.lastInitiation = now
 
 	p.state = hsInitiationConsumed
-	p.hash, p.chainKey = h, c
+	p.hash = h
+	p.chainKey = c
 	copy(p.remoteEph[:], epub)
 	p.remoteIdx = binary.LittleEndian.Uint32(msg[4:8])
 	p.ephemeral = nil
 	return p, nil
+}
+
+// maxClockAhead is how far ahead of this node's clock the timestamp of an
+// initiation may be for both clocks to pass for right.
+const maxClockAhead = 2 * time.Minute
+
+// freshTimestamp reports whether an initiation with the timestamp ts may be
+// taken: whether it is later than every one taken before.
+//
+// Timestamps far ahead of this node's clock are the exception: one of the
+// two clocks was wrong when they were taken. If it was the peer's, all that
+// it sends once its clock is right comes before them, and it would be kept
+// out until that time comes. So they are counted apart: nothing between the
+// first and the last of them is taken again, and a timestamp that is not
+// ahead is held against the latest of the others. If it was this node's
+// clock, it gets to them when it is put right, and they count like any
+// other. No timestamp is taken twice either way. p.mu is held.
+func (p *Peer) freshTimestamp(ts [tai64nSize]byte, now time.Time) bool {
+	limit := tai64n(now.Add(maxClockAhead))
+	if tai64nAfter(p.aheadLast, p.latestTimestamp) && !tai64nAfter(p.aheadLast, limit) {
+		p.latestTimestamp = p.aheadLast
+		clear(p.aheadFirst[:])
+		clear(p.aheadLast[:])
+	}
+	switch {
+	case !tai64nAfter(ts, p.latestTimestamp):
+		return false
+	case tai64nAfter(ts, limit):
+		return tai64nAfter(ts, p.aheadLast)
+	}
+	return p.aheadLast == [tai64nSize]byte{} || tai64nAfter(p.aheadFirst, ts)
+}
+
+// noteTimestamp records that an initiation with the timestamp ts, which
+// freshTimestamp let through, was taken. p.mu is held.
+func (p *Peer) noteTimestamp(ts [tai64nSize]byte, now time.Time) {
+	if !tai64nAfter(ts, tai64n(now.Add(maxClockAhead))) {
+		p.latestTimestamp = ts
+		return
+	}
+	if p.aheadLast == [tai64nSize]byte{} {
+		p.aheadFirst = ts
+		if p.latestTimestamp == [tai64nSize]byte{} {
+			// The first from this peer: what it sent before now is old.
+			p.latestTimestamp = tai64n(now)
+		}
+	}
+	p.aheadLast = ts
 }
 
 // CreateResponse answers a consumed initiation, using localIndex as the
@@ -345,24 +412,24 @@ func (p *Peer) CreateResponse(localIndex uint32) ([]byte, *Keypair, error) {
 	c, h := p.chainKey, p.hash
 	epub := eph.PublicKey().Bytes()
 	copy(msg[respEphemeral:], epub)
-	c = kdf1(c[:], epub)
+	kdf(c[:], epub, &c)
 	mixHash(&h, epub)
 
 	ee, err := dh(eph, p.remoteEph[:])
 	if err != nil {
 		return nil, nil, err
 	}
-	c = kdf1(c[:], ee[:])
+	kdf(c[:], ee[:], &c)
 	se, err := dh(eph, p.remote[:])
 	if err != nil {
 		return nil, nil, err
 	}
-	c = kdf1(c[:], se[:])
+	kdf(c[:], se[:], &c)
 	clear(ee[:])
 	clear(se[:])
 
 	var tau, key [32]byte
-	c, tau, key = kdf3(c[:], p.psk[:])
+	kdf(c[:], p.psk[:], &c, &tau, &key)
 	mixHash(&h, tau[:])
 	aeadSeal(msg[respEmpty:respMAC1], &key, nil, h[:])
 	mixHash(&h, msg[respEmpty:respMAC1])
@@ -373,7 +440,8 @@ func (p *Peer) CreateResponse(localIndex uint32) ([]byte, *Keypair, error) {
 
 	// Responder: receive with T_send_i, send with T_recv_i. (newKeypair
 	// overwrites ti and tr.)
-	ti, tr := kdf2(c[:], nil)
+	var ti, tr [32]byte
+	kdf(c[:], nil, &ti, &tr)
 	noteSleeps()
 	kp := newKeypair(&tr, &ti, false, localIndex, p.remoteIdx, l.Now())
 	clear(c[:])
@@ -402,24 +470,24 @@ func (p *Peer) ConsumeResponse(msg []byte) (*Keypair, error) {
 	c, h := p.chainKey, p.hash
 
 	epub := msg[respEphemeral:respEmpty]
-	c = kdf1(c[:], epub)
+	kdf(c[:], epub, &c)
 	mixHash(&h, epub)
 
 	ee, err := dh(p.ephemeral, epub)
 	if err != nil {
 		return nil, err
 	}
-	c = kdf1(c[:], ee[:])
+	kdf(c[:], ee[:], &c)
 	se, err := dh(l.static, epub)
 	if err != nil {
 		return nil, err
 	}
-	c = kdf1(c[:], se[:])
+	kdf(c[:], se[:], &c)
 	clear(ee[:])
 	clear(se[:])
 
 	var tau, key [32]byte
-	c, tau, key = kdf3(c[:], p.psk[:])
+	kdf(c[:], p.psk[:], &c, &tau, &key)
 	mixHash(&h, tau[:])
 	err = aeadOpen(nil, &key, msg[respEmpty:respMAC1], h[:])
 	clear(tau[:])
@@ -429,7 +497,8 @@ func (p *Peer) ConsumeResponse(msg []byte) (*Keypair, error) {
 		return nil, err
 	}
 
-	ti, tr := kdf2(c[:], nil)
+	var ti, tr [32]byte
+	kdf(c[:], nil, &ti, &tr)
 	noteSleeps()
 	kp := newKeypair(&ti, &tr, true, p.localIndex, binary.LittleEndian.Uint32(msg[4:8]), l.Now())
 	clear(c[:])
@@ -447,6 +516,17 @@ func (p *Peer) reset() {
 	clear(p.chainKey[:])
 	clear(p.remoteEph[:])
 	p.ephemeral = nil
+}
+
+// Forget gives up the initiation p made and still waits for an answer to, if
+// there is one: what the handshake left is wiped (see reset), and a response
+// that comes after all is refused.
+func (p *Peer) Forget() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state == hsInitiationCreated {
+		p.reset()
+	}
 }
 
 // addMACs fills mac1 (and mac2 if we hold a fresh cookie) at offset off.

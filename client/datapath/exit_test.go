@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/client/filter"
+	"github.com/team-mirae/subspace/client/netlink"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -397,6 +398,11 @@ func TestUserspaceExitNode(t *testing.T) {
 	}
 	if u.ExitErr() != nil {
 		t.Fatal(u.ExitErr())
+	}
+	// No client's packet is to leave from the ports WireGuard and the key
+	// exchange are on.
+	if got, want := h.nl.exits[ExitTableName].OwnPorts, (netlink.PortRange{From: u.Port(), To: u.Port() + 1}); got != want || got.From == 0 {
+		t.Fatalf("the node's own ports in the exit table: %v, want %v", got, want)
 	}
 	// The host's addresses are read again with every call.
 	second := netip.MustParseAddr("198.51.100.6")

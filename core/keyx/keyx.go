@@ -310,7 +310,10 @@ func (s *Static) initiate(t byte, peerWG wireguard.PublicKey, peerSPK []byte) ([
 
 // derive returns the PSK and the three tags.
 func (s *Static) derive(ssE, ssR, ssI, th []byte) (psk wireguard.PresharedKey, confirm, conf, ack []byte) {
-	ikm := append(append(append([]byte{}, ssE...), ssR...), ssI...)
+	// (Room for all three from the start: a buffer that grows leaves the
+	// one it outgrew behind, uncleared.)
+	ikm := make([]byte, 0, len(ssE)+len(ssR)+len(ssI))
+	ikm = append(append(append(ikm, ssE...), ssR...), ssI...)
 	defer clear(ikm)
 	out, err := s.suite.KDF(ikm, th, "keyx psk", PSKSize+3*tagSize)
 	if err != nil {

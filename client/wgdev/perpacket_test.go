@@ -68,6 +68,9 @@ func benchDevices(b testing.TB, n int) (d *Device, p *peer, far *wireguard.Keypa
 	if err != nil {
 		b.Fatal(err)
 	}
+	p.mu.Lock()
+	p.pendingIndex = idx // the initiation in flight, as initiate leaves it
+	p.mu.Unlock()
 	if _, err := lb.ConsumeInitiation(init, func(wireguard.PublicKey) *wireguard.Peer { return hb }); err != nil {
 		b.Fatal(err)
 	}

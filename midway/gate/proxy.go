@@ -176,15 +176,8 @@ func (u *upstream) admit(revoked api.RevokedSet, revKey string) bool {
 // chains to the mesh root, is valid now and is not revoked.
 func verifyUpstream(cs tls.ConnectionState, roots *x509.CertPool, revoked api.RevokedSet, fqdn string) error {
 	certs := cs.PeerCertificates
-	if len(certs) == 0 {
-		return errors.New("no upstream certificate")
-	}
-	inter := x509.NewCertPool()
-	for _, c := range certs[1:] {
-		inter.AddCert(c)
-	}
-	if _, err := certs[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter}); err != nil {
-		return err
+	if err := api.VerifyPeerChain(certs, roots, x509.ExtKeyUsageServerAuth, time.Now()); err != nil {
+		return fmt.Errorf("upstream certificate: %w", err)
 	}
 	if revoked.Has(certs[0]) {
 		return errors.New("upstream certificate is revoked")

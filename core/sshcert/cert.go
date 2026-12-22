@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -249,8 +250,10 @@ func signatureBlob(sig []byte) []byte {
 // Sign fills in the nonce (if empty), the signature key and the signature.
 // It refuses certificates OpenSSH would treat as dangerously broad or
 // malformed: no principals (OpenSSH reads that as "any principal"), an empty
-// principal, a bad type, an empty validity window, or critical options on a
-// host certificate.
+// principal, one that some reader could take for a list or a pattern (a
+// comma, *, ?, !, a space or a control character: a principal is always one
+// login or one host name here), a bad type, an empty validity window, or
+// critical options on a host certificate.
 func Sign(c *Certificate, ca ed25519.PrivateKey) error {
 	if len(ca) != ed25519.PrivateKeySize {
 		return errors.New("sshcert: bad CA private key")
@@ -264,6 +267,9 @@ func Sign(c *Certificate, ca ed25519.PrivateKey) error {
 	for _, p := range c.ValidPrincipals {
 		if p == "" {
 			return errors.New("sshcert: empty principal")
+		}
+		if strings.ContainsFunc(p, func(r rune) bool { return r <= ' ' || r == 0x7f || strings.ContainsRune(",*?!", r) }) {
+			return fmt.Errorf("sshcert: principal %q is not one plain name", p)
 		}
 	}
 	if c.ValidAfter >= c.ValidBefore {
@@ -443,8 +449,8 @@ func ParseBlob(blob []byte) (*Certificate, error) {
 // (ValidAfter <= now < ValidBefore, as OpenSSH checks it), lists principal
 // among its principals (exact match; an empty principal list matches
 // nothing), and carries no critical option this package doesn't know. It
-// does not evaluate the value of source-address or force-command: those are
-// for sshd at connection time.
+// does not evaluate source-address, force-command or verify-required: those
+// are for sshd at connection time.
 func (c *Certificate) Verify(ca ed25519.PublicKey, now time.Time, principal string, want CertType) error {
 	if len(ca) != ed25519.PublicKeySize {
 		return errors.New("sshcert: bad CA public key")

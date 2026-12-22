@@ -4,6 +4,8 @@ package sshd
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"io"
 	"log/slog"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/sshcert"
 )
 
 // coordinator is a stand-in for one coordinator's host certificate call:
@@ -211,6 +214,63 @@ func TestRebindFailureStopsSSHD(t *testing.T) {
 			cfg, _ := os.ReadFile(filepath.Join(m.Dir, "sshd_config"))
 			if in := m.Info(); in.State != "running" || !strings.Contains(string(cfg), " %u@"+tc.next.FQDN+"\n") {
 				t.Fatalf("after the coordinator answered: %+v\n%s", in, cfg)
+			}
+		})
+	}
+}
+
+// The managed sshd starts only on an answer that is one host certificate for
+// its key and one user CA key; the files it reads never hold anything else.
+// While an sshd runs on a current answer, a malformed one changes nothing.
+func TestManagerRefusesMalformedAnswer(t *testing.T) {
+	other := hostCert(t, func() string {
+		pub, _, _ := ed25519.GenerateKey(rand.Reader)
+		l, _ := sshcert.MarshalAuthorizedKey(pub, "")
+		return l
+	}(), time.Now().Add(time.Hour))
+	for name, mangle := range map[string]func(r *api.SSHHostResponse){
+		"no certificate":             func(r *api.SSHHostResponse) { r.Certificate = "" },
+		"another host's certificate": func(r *api.SSHHostResponse) { r.Certificate = other.Certificate },
+		"no user CA":                 func(r *api.SSHHostResponse) { r.UserCA = "" },
+		"two user CAs":               func(r *api.SSHHostResponse) { r.UserCA += "\n" + other.UserCA },
+		"a certificate as the CA":    func(r *api.SSHHostResponse) { r.UserCA = r.Certificate },
+	} {
+		t.Run(name, func(t *testing.T) {
+			log := fakeSSHD(t)
+			co := &coordinator{t: t, fqdn: "web.core.mesh.test"}
+			bad := true
+			m := &Manager{Dir: filepath.Join(t.TempDir(), "sshd"), Log: quietLog(), Enrollment: "e1",
+				HostCert: func(ctx context.Context, pub string) (*api.SSHHostResponse, error) {
+					r, err := co.hostCert(ctx, pub)
+					if err == nil && bad {
+						mangle(r)
+					}
+					return r, err
+				}}
+			defer m.Stop()
+			ctx := context.Background()
+			want := Want{On: true, Addr: loopback, Tranche: "core", FQDN: co.fqdn}
+			m.Reconcile(ctx, want)
+			if in := m.Info(); in.State != "error" || in.Port != 0 || runs(t, log) != 0 || fileExists(filepath.Join(m.Dir, "user_ca.pub")) {
+				t.Fatalf("on a malformed answer: %+v, %d starts", in, runs(t, log))
+			}
+
+			bad = false
+			m.mu.Lock()
+			m.nextTry = time.Time{}
+			m.mu.Unlock()
+			m.Reconcile(ctx, want)
+			waitFor(t, "sshd to start", func() bool { return runs(t, log) == 1 })
+			ca := co.ca
+
+			bad = true
+			m.mu.Lock()
+			m.certUntil = time.Now().Add(time.Hour) // due for renewal
+			m.mu.Unlock()
+			m.Reconcile(ctx, want)
+			got, _ := os.ReadFile(filepath.Join(m.Dir, "user_ca.pub"))
+			if in := m.Info(); in.State != "running" || !strings.Contains(in.Error, "still serving") || string(got) != ca || runs(t, log) != 1 {
+				t.Fatalf("a malformed renewal: %+v, user CA %q", in, got)
 			}
 		})
 	}

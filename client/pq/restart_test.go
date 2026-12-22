@@ -12,6 +12,62 @@ import (
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
+// A restarted node that may only answer its peer (the map gives it no
+// address) gets its PSK from the peer's next Init, at once, also while
+// somebody sends it the peer's Inits from before the restart.
+func TestRestartedNodeAnswersAmongRecordedInits(t *testing.T) {
+	a := &attacked{net2: netOfForm(t, true, true)}
+	peer := func(n *simNode, at ...netip.AddrPort) []Peer {
+		return []Peer{{WG: n.st.WG, SPK: n.st.Public(), Endpoints: at, RespTag: true, Sealed: true}}
+	}
+	a.lo.m.SetPeers(peer(a.hi, a.hi.addr))
+	a.hi.m.SetPeers(peer(a.lo))
+	var tape [][]inFlight // the frames of each Init
+	for range 600 {
+		a.tick()
+		a.collect()
+		var init []inFlight
+		for _, f := range a.queue {
+			if len(f.frame) > keyx.ConfSize+sealedOverhead {
+				init = append(init, f)
+			}
+		}
+		if len(init) > 0 {
+			tape = append(tape, init)
+		}
+		a.deliverAll()
+		a.advance(time.Second)
+	}
+	if len(tape) < 15 {
+		t.Fatalf("%d Inits in ten minutes", len(tape))
+	}
+	// (Later, so that all of them are dated too long ago to be new.)
+	for range 150 {
+		a.second()
+	}
+	a.restart(1)
+	a.lo.m.Renew(a.hi.st.WG)
+	_, before := a.hi.sink.last(a.lo.st.WG)
+	for n, frames := range tape {
+		for _, f := range frames {
+			a.deliver(f, elsewhere[0])
+		}
+		a.tick()
+		a.collect()
+		a.deliverAll()
+		if _, after := a.hi.sink.last(a.lo.st.WG); after > before {
+			if !a.agreed() {
+				t.Fatal("the restarted node installed a PSK the peer doesn't hold")
+			}
+			return
+		}
+		if n == 3 {
+			t.Fatalf("no PSK %d s after the peer began the exchange", n)
+		}
+		a.advance(time.Second)
+	}
+}
+
 // A daemon restart (subspace update re-executes the daemon) makes a new
 // manager with the node's keys and no PSKs, while the peer still holds the
 // one from before. The pair must agree on a new PSK at once, whichever of

@@ -137,6 +137,72 @@ func TestExitTableBatch(t *testing.T) {
 	}
 }
 
+// The clients' UDP packets leave from none of the node's own ports, and from
+// the port they came with where that is another. All of it holds for
+// whatever port the node is configured with.
+func TestExitTableOwnPorts(t *testing.T) {
+	spec := testExitSpec()
+	spec.OwnPorts = PortRange{41820, 41821}
+	if err := spec.validate(); err != nil {
+		t.Fatal(err)
+	}
+	var nat []request
+	for _, r := range exitTableRequests("subspace_exit", &spec) {
+		if strings.HasSuffix(r.op, "masquerade") || strings.Contains(r.op, "masquerade to") {
+			nat = append(nat, r)
+		}
+	}
+	var ops []string
+	for _, r := range nat {
+		ops = append(ops, r.op)
+		if !bytes.Contains(r.data, []byte("clients\x00")) || !bytes.Contains(r.data, ifnameBytes("subspace0")) {
+			t.Errorf("%s: not held to the clients", r.op)
+		}
+	}
+	const from = "add rule: iifname subspace0 ip saddr @clients "
+	if got, want := strings.Join(ops, "\n"), from+"udp sport 1024-41819 masquerade to :1024-41819\n"+
+		from+"udp sport 41820-65535 masquerade to :41822-65535\n"+from+"masquerade"; got != want {
+		t.Fatalf("NAT rules:\n%s\nwant\n%s", got, want)
+	}
+	x := exprList{&encoder{}}
+	x.udpSource(PortRange{41820, 65535})
+	x.masqueradeTo(PortRange{41822, 65535})
+	if !bytes.Contains(nat[1].data, x.e.b) {
+		t.Errorf("the rule for the node's own ports: %x", nat[1].data)
+	}
+
+	for own := 1; own < 65535; own++ {
+		s := ExitSpec{OwnPorts: PortRange{uint16(own), uint16(own) + 1}}
+		maps := s.udpPorts()
+		next := 1024 // the first source port not looked at yet
+		if own < 1024 {
+			next = 0
+		}
+		for _, m := range maps {
+			if int(m.from.From) != next || m.from.To < m.from.From {
+				t.Fatalf("own port %d: source ports %v follow %d", own, m.from, next)
+			}
+			next = int(m.from.To) + 1
+			if m.to.From < 1024 || int(m.to.To)-int(m.to.From) < 4000 {
+				t.Fatalf("own port %d: %v leave from %v", own, m.from, m.to)
+			}
+			if int(m.to.From) <= own+1 && own <= int(m.to.To) {
+				t.Fatalf("own port %d: %v leave from %v, with the node's own ports", own, m.from, m.to)
+			}
+		}
+		if next != 65536 {
+			t.Fatalf("own port %d: source ports from %d on are left out", own, next)
+		}
+	}
+	if maps := new(ExitSpec).udpPorts(); maps != nil {
+		t.Errorf("without own ports: %v", maps)
+	}
+	spec.OwnPorts = PortRange{41821, 41820}
+	if spec.validate() == nil {
+		t.Error("own ports that end before they begin were accepted")
+	}
+}
+
 func TestExitSpecValidate(t *testing.T) {
 	for name, mutate := range map[string]func(s *ExitSpec){
 		"no interface":    func(s *ExitSpec) { s.Interface = "" },

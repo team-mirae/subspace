@@ -58,12 +58,12 @@ func (c *Client) Reconnect() {
 
 // New returns a client for first contact (relay enroll), before anything is
 // pinned: the coordinator is authenticated by the public web PKI for
-// control_host (server, https://control_host). caFile optionally adds a CA
-// for that certificate; cert, if non-nil, returns the relay identity for
-// mTLS (called per handshake, so renewals take effect). Enrolled relays use
-// NewPinned.
+// control_host (server, https://control_host), over TLS 1.3, the only
+// version it serves. caFile optionally adds a CA for that certificate;
+// cert, if non-nil, returns the relay identity for mTLS (called per
+// handshake, so renewals take effect). Enrolled relays use NewPinned.
 func New(server, caFile string, cert func() *tls.Certificate) (*Client, error) {
-	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13}
 	if caFile != "" {
 		pem, err := os.ReadFile(caFile)
 		if err != nil {

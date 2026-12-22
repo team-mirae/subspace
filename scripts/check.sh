@@ -73,15 +73,14 @@ done
 
 # Guard-rails for code that ships; tests may skip verification or poke at
 # internals. Every tls.Config literal names its MinVersion: TLS 1.3, or 1.2
-# in TLS12_OK (browsers, arbitrary upstreams, a first contact through the
-# public web PKI). Only SKIPVERIFY_OK turns standard certificate verification
-# off (and must verify in VerifyConnection instead), and only UNSAFE_OK
-# imports unsafe (syscall structures, the alias check, the monotonic clock,
-# the timer that tells of the wall clock's jumps).
+# in TLS12_OK (browsers, arbitrary upstreams). Only SKIPVERIFY_OK turns
+# standard certificate verification off (and must verify in VerifyConnection
+# instead), and only UNSAFE_OK imports unsafe (syscall structures, the alias
+# check, the monotonic clock, the timer that tells of the wall clock's jumps).
 # core/udpio/mmsg_linux.go is recvmmsg and sendmmsg, which package syscall
 # has no functions for: message headers, and addresses in the kernel's form.
 # Shrink these lists; grow them only with a reason in the file.
-TLS12_OK='midway/cmd/midway/main.go midway/gate/proxy.go relay/coordclient/coordclient.go'
+TLS12_OK='midway/cmd/midway/main.go midway/gate/proxy.go'
 SKIPVERIFY_OK='midway/gate/proxy.go'
 UNSAFE_OK='client/daemon/peercred_darwin.go client/datapath/clockset_linux.go client/tun/tun_darwin.go client/tun/tun_linux.go
 core/crypto/internal/alias/alias.go core/udpio/mmsg_linux.go core/wireguard/clock_linux.go master/hostctl/peercred_darwin.go'

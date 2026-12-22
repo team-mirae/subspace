@@ -18,6 +18,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
@@ -332,6 +333,13 @@ func (c *Config) VerifyRegistration(challenge, clientDataJSON, attestationObject
 	return reg, nil
 }
 
+// maxRSABits is the largest RSA key of an intermediate certificate that an
+// attestation chain is followed through: crypto/tls's limit for a peer's
+// certificates. The client sends these certificates, crypto/x509 has no limit
+// of its own, and checking a signature takes time that grows with the square
+// of the key's size.
+const maxRSABits = 8192
+
 // Attestation certificate extension carrying the AAGUID.
 var oidFIDOAAGUID = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 45724, 1, 1, 4}
 
@@ -403,6 +411,9 @@ func (c *Config) verifyPacked(reg *Registration, stmt map[any]any, cred *PublicK
 	if c.AttestationRoots != nil {
 		inter := x509.NewCertPool()
 		for _, ic := range certs[1:] {
+			if k, ok := ic.PublicKey.(*rsa.PublicKey); ok && k.N.BitLen() > maxRSABits {
+				continue // a chain that needs it is not trusted
+			}
 			inter.AddCert(ic)
 		}
 		if _, err := leaf.Verify(x509.VerifyOptions{Roots: c.AttestationRoots, Intermediates: inter, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err == nil {

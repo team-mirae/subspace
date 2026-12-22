@@ -284,3 +284,34 @@ func TestTicketKeyRotation(t *testing.T) {
 		t.Fatal("previous key not restored from the cache")
 	}
 }
+
+// What a bundle under a retired ticket key said about when it was issued
+// goes with that key: the bundles of the new key register, whatever time
+// the old one named.
+func TestRetiredTicketKeyLeavesNoIssueTime(t *testing.T) {
+	h := newHarness(t, hopt{cap: 1e9})
+	oldPub := h.ticketKey.Public().(ed25519.PublicKey)
+	newPub, newKey, _ := ed25519.GenerateKey(rand.Reader)
+	a, b := h.node("node-a"), h.node("node-b")
+	under := func(key ed25519.PrivateKey, src *node, srcKey [32]byte, issued time.Time) api.SignedTickets {
+		return bundle(key, api.Tickets{SrcNode: src.id, SrcKey: srcKey[:], Issued: issued, Expires: t0.Add(1000 * time.Hour)})
+	}
+	// Under the old key, both register bundles dated far ahead.
+	h.registerWith(a, under(h.ticketKey, a, a.key, t0.Add(500*time.Hour)))
+	h.registerWith(b, under(h.ticketKey, b, b.key, t0.Add(500*time.Hour)))
+
+	// While the old key overlaps, the newest bundle of either counts.
+	h.r.Apply(api.RelaySyncResponse{TicketKey: newPub, PreviousTicketKeys: [][]byte{oldPub}, Enabled: true})
+	if _, resp, _ := h.dial(a.cert, under(newKey, a, a.key, t0)); resp.Error == "" {
+		t.Fatal("an older bundle registered during the overlap")
+	}
+	// Once it is retired, a bundle under the new key registers, and from
+	// then on only that key's bundles count.
+	h.r.Apply(api.RelaySyncResponse{TicketKey: newPub, Enabled: true})
+	h.registerWith(a, under(newKey, a, a.key, t0))
+	h.registerWith(b, under(newKey, b, b.key, t0.Add(time.Minute)))
+	h.r.Apply(api.RelaySyncResponse{TicketKey: newPub, Enabled: true})
+	if _, resp, _ := h.dial(b.cert, under(newKey, b, b.key, t0)); resp.Error == "" {
+		t.Fatal("an older bundle registered after a newer one under the new key")
+	}
+}

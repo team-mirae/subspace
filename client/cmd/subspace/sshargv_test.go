@@ -57,6 +57,53 @@ func TestSSHArgvKeepalive(t *testing.T) {
 	}
 }
 
+// optionValue is the value ssh uses for the option name in argv: the first
+// one given before the destination.
+func optionValue(argv []string, name string) string {
+	for i, a := range argv {
+		if a == "--" {
+			break
+		}
+		if k, v, ok := strings.Cut(a, "="); ok && i > 0 && argv[i-1] == "-o" && strings.EqualFold(k, name) {
+			return v
+		}
+	}
+	return ""
+}
+
+// The tranche's host CA is the only thing that vouches for the target: every
+// other source of host keys ssh_config can name is off, and the caller's
+// options don't bring one back.
+func TestSSHArgvHostKeySources(t *testing.T) {
+	resp := &api.SSHCertResponse{Address: "10.96.1.2", FQDN: "n.cloud.mesh.test"}
+	want := map[string]string{"UserKnownHostsFile": "/tmp/k/kh", "GlobalKnownHostsFile": "/dev/null", "KnownHostsCommand": "none",
+		"VerifyHostKeyDNS": "no", "StrictHostKeyChecking": "yes", "HostKeyAlias": "n.cloud.mesh.test", "UpdateHostKeys": "no"}
+	var other []string
+	for k := range want {
+		other = append(other, "-o", k+"=other")
+	}
+	for _, opts := range [][]string{nil, other} {
+		argv := sshArgv("/tmp/k/id", "/tmp/k/kh", "root", resp, sshInvocation{sshOpts: opts})
+		for k, v := range want {
+			if got := optionValue(argv, k); got != v {
+				t.Errorf("with %q: %s=%q, want %q", opts, k, got, v)
+			}
+		}
+	}
+}
+
+// The key made for one login is never handed to the user's ssh-agent,
+// whatever ssh_config or the caller's options say.
+func TestSSHArgvKeyStaysOutOfAgent(t *testing.T) {
+	resp := &api.SSHCertResponse{Address: "10.96.1.2", FQDN: "n.cloud.mesh.test"}
+	for _, opts := range [][]string{nil, {"-o", "AddKeysToAgent=yes"}} {
+		argv := sshArgv("/tmp/k/id", "/tmp/k/kh", "root", resp, sshInvocation{sshOpts: opts})
+		if v := optionValue(argv, "AddKeysToAgent"); v != "no" {
+			t.Errorf("with %q: AddKeysToAgent=%q: %q", opts, v, argv)
+		}
+	}
+}
+
 // Agent, X11 and port forwarding, credential delegation, tunnels and
 // connection sharing are off unless the command line itself asks for them:
 // the user's ssh_config doesn't turn them on for a mesh target.

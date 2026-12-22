@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"runtime"
 	"testing"
 )
 
@@ -175,6 +176,27 @@ func TestApplyDelta(t *testing.T) {
 	// What can't be written is an error too.
 	if err := ApplyDelta(failing{}, bytes.NewReader(old), 12, good, 12); !errors.Is(err, io.ErrShortWrite) {
 		t.Errorf("a failing writer: %v", err)
+	}
+}
+
+// What a delta unpacks to is bounded by the file it is asked for, and not by
+// what its sections hold: only as much of them is unpacked as the file takes.
+func TestApplyDeltaUnpacksNoMoreThanItNeeds(t *testing.T) {
+	const huge = 64 << 20
+	old := []byte("the old file")
+	bomb := deltaOf(12, []int64{0, 4, 8}, nil, nil, make([]byte, huge))
+	if len(bomb) > huge/100 {
+		t.Fatalf("the delta is %d bytes", len(bomb))
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, err := apply(old, bomb, 12)
+	runtime.ReadMemStats(&after)
+	if err != nil || !bytes.Equal(got, append([]byte("the "), make([]byte, 8)...)) {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if n := after.TotalAlloc - before.TotalAlloc; n > 4<<20 {
+		t.Errorf("%d bytes allocated for a file of 12", n)
 	}
 }
 

@@ -6,9 +6,15 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"crypto/sha3"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strings"
 	"testing"
 )
 
@@ -158,5 +164,167 @@ func TestRoundTrip(t *testing.T) {
 	corrupt[len(corrupt)-1] ^= 1
 	if _, err := NewPrivateKey(corrupt); err == nil {
 		t.Fatal("accepted a private key whose root doesn't match its seeds")
+	}
+}
+
+// A signature computed with an error is not given out, whichever of the two
+// computations had it. The error here is one that verifying does not show: a
+// wrong node in the FORS part, which the rest of the signature then signs.
+func TestFaultySignatureIsNotGivenOut(t *testing.T) {
+	seed := bytes.Repeat([]byte{7}, SeedSize)
+	sk, err := NewKeyFromSeeds(seed, seed, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	faulty := func(sk *PrivateKey, msg, addrnd []byte) []byte {
+		c := newCtx(sk.pkSeed[:], sk.skSeed[:])
+		r := c.prfMsg(sk.skPRF[:], addrnd, msg)
+		md, idxTree, idxLeaf := splitDigest(c.hMsg(r, sk.pkRoot[:], msg))
+		var adrs address
+		adrs.setTree(idxTree)
+		adrs.setTypeAndClear(forsTree)
+		adrs.setKeyPair(idxLeaf)
+		sigFors := c.forsSign(md, &adrs)
+		sigFors[n] ^= 1 // the first node of the first authentication path
+		pkFors := c.forsPKFromSig(sigFors, md, &adrs)
+		return append(append(r, sigFors...), c.htSign(pkFors, idxTree, idxLeaf)...)
+	}
+	mp, _ := externalMessage([]byte("m"), "ctx")
+	if !sk.PublicKey().verifyInternal(mp, faulty(sk, mp, seed)) {
+		t.Fatal("the faulty signature does not verify: this test needs another fault")
+	}
+
+	defer func() { signOnce = (*PrivateKey).signInternal }()
+	for bad := 1; bad <= 2; bad++ {
+		calls := 0
+		signOnce = func(sk *PrivateKey, msg, addrnd []byte) []byte {
+			if calls++; calls == bad {
+				return faulty(sk, msg, addrnd)
+			}
+			return sk.signInternal(msg, addrnd)
+		}
+		if sig, err := sk.Sign([]byte("m"), "ctx"); sig != nil || !errors.Is(err, ErrFault) {
+			t.Errorf("fault in computation %d: a signature of %d bytes, error %v", bad, len(sig), err)
+		}
+	}
+}
+
+// What signing computes on the way and doesn't put into the signature is
+// secret: it would extend the signature to other messages. The garbage
+// collector is off here, so every buffer that signing used is in the heap dump.
+// What to look for is computed after the dump.
+func TestSigningClearsItsSecrets(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes and searches a dump of the heap")
+	}
+	seed := bytes.Repeat([]byte{7}, SeedSize)
+	sk, err := NewKeyFromSeeds(seed, seed, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mp, _ := externalMessage([]byte("m"), "ctx")
+	runtime.GC()
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	sig := sk.signInternal(mp, seed)
+	f, err := os.Create(filepath.Join(t.TempDir(), "heap"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	debug.WriteHeapDump(f.Fd())
+	dump, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(dump, sig) {
+		t.Fatal("the signature is not in the dump, so this test sees nothing")
+	}
+
+	c := newCtx(sk.pkSeed[:], sk.skSeed[:])
+	md, idxTree, idxLeaf := splitDigest(c.hMsg(sig[:n], sk.pkRoot[:], mp))
+	look := func(what string, secret []byte) {
+		if bytes.Contains(dump, secret) {
+			t.Errorf("signing left %s in memory", what)
+		}
+	}
+	// The one-time key beside the one that signs, and a FORS leaf beside one
+	// that the signature opens.
+	var adrs address
+	adrs.setTree(idxTree)
+	adrs.setKeyPair(idxLeaf ^ 1)
+	prf := adrs
+	prf.setTypeAndClear(wotsPRF)
+	prf.setKeyPair(idxLeaf ^ 1)
+	start := c.prf(&prf)
+	look("the start of a WOTS+ chain", start)
+	look("a value inside a WOTS+ chain", c.chain(start, 0, 7, &adrs))
+	adrs.setTypeAndClear(forsTree)
+	adrs.setKeyPair(idxLeaf)
+	look("a FORS secret", c.forsSKGen(&adrs, base2b(md, a, k)[0]^1))
+}
+
+// The hash state holds nothing between two calls.
+func TestHashStateIsCleared(t *testing.T) {
+	fresh, err := sha3.NewSHAKE256().MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := bytes.Repeat([]byte{7}, SeedSize)
+	c := newCtx(seed, seed)
+	for name, call := range map[string]func(){
+		"PRF": func() { c.prf(&address{}) },
+		"T_l": func() { c.t(&address{}, [][]byte{seed}) },
+	} {
+		call()
+		if got, err := c.s.MarshalBinary(); err != nil || !bytes.Equal(got, fresh) {
+			t.Errorf("a state is left after %s (%v)", name, err)
+		}
+	}
+}
+
+// Verify refuses a signature of any other length, down to one too short for
+// its first field, and both sides refuse a context whose length does not fit
+// the byte it is encoded in.
+func TestLengthsAreChecked(t *testing.T) {
+	v := load(t)
+	for _, c := range v.SigVer {
+		if !c.TestPassed {
+			continue
+		}
+		pk, err := NewPublicKey(hx(t, c.Pk))
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, ctx, sig := hx(t, c.Message), string(hx(t, c.Context)), hx(t, c.Signature)
+		if !pk.Verify(msg, ctx, sig) {
+			t.Fatalf("tcId %d does not verify", c.TcID)
+		}
+		for _, l := range []int{0, 1, n - 1, n, n + forsSigSize, SignatureSize - xmssSigSize, SignatureSize - n, SignatureSize - 1} {
+			if pk.Verify(msg, ctx, sig[:l:l]) {
+				t.Errorf("verified the first %d bytes of a signature", l)
+			}
+		}
+		if pk.Verify(msg, ctx, append(sig[:SignatureSize:SignatureSize], 0)) {
+			t.Error("verified a signature with a byte after it")
+		}
+	}
+
+	long := strings.Repeat("x", 256)
+	sk := &PrivateKey{}
+	if sig, err := sk.Sign(nil, long); sig != nil || !errors.Is(err, ErrContext) {
+		t.Errorf("signing under a context of 256 bytes: %v", err)
+	}
+	if sk.PublicKey().Verify(nil, long, make([]byte, SignatureSize)) {
+		t.Error("verified under a context of 256 bytes")
+	}
+	for _, l := range []int{0, PublicKeySize - 1, PublicKeySize + 1} {
+		if _, err := NewPublicKey(make([]byte, l)); !errors.Is(err, ErrKey) {
+			t.Errorf("public key of %d bytes: %v", l, err)
+		}
+	}
+	for _, l := range []int{0, PrivateKeySize - 1, PrivateKeySize + 1} {
+		if _, err := NewPrivateKey(make([]byte, l)); !errors.Is(err, ErrKey) {
+			t.Errorf("private key of %d bytes: %v", l, err)
+		}
 	}
 }

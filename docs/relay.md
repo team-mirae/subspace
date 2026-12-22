@@ -275,7 +275,7 @@ Everything here is optional and negotiated: a v0.5.8 relay still serves v0.5.7 n
 - Echo: 10 a second, burst 20, per source, and 100 a second, burst 200, for the whole relay; a registered node's bound address has its own bucket. Per-source limits are a fixed hashed table that cannot fill.
 - Status: 20 a second per node, UDP and stream together. Since v0.5.19 also one per burst: frames for the same destination refused for the same reason within 250 ms of an answer get none of their own (the fragments of a key exchange message to a peer that is away drew three or four, at every retry). A node believes one answer for 5 s, or until the cap resets. Until v0.5.7 Status answers on the stream were unlimited and uncounted.
 - A stream frame of 0 or more than 65,535 bytes is an error. A relay's `Expires` brings a node back at most once a minute.
-- The relay's certificate and its client-certificate request are sent only when the SNI is one of the certificate's DNS names. That name, `<name>.relay.<mesh_domain>`, is not secret and can be guessed from the relay's public name and the mesh domain: this keeps the relay out of indiscriminate scans and is not access control. The accept loop survives transient errors. The cap day only moves forward, except from a day more than one day ahead of the clock (v0.5.11).
+- The relay's certificate and its client-certificate request are sent only when the SNI is one of the certificate's DNS names. That name, `<name>.relay.<mesh_domain>`, is not secret and can be guessed from the relay's public name and the mesh domain: this keeps the relay out of indiscriminate scans and is not access control. A client may present at most four certificates (a node sends two); a longer chain is refused before any of it is verified. The accept loop survives transient errors. The cap day only moves forward, except from a day more than one day ahead of the clock (v0.5.11).
 - TCP keep-alive is 45 s idle, 45 s interval, 4 probes on node ↔ relay and relay ↔ master connections (Go's default is 15 s).
 
 ### Path selection on the node (findings P3, W6)
@@ -306,7 +306,7 @@ As in v0.5.8, everything here works with older relays, nodes and masters: new fi
 - The unit `relay install` writes starts after `time-sync.target` (and wants it).
 
 ### Ticket bundles
-- A relay remembers, per WireGuard key, when the newest bundle it registered was issued (until that bundle expires) and refuses an older one. Clients register a newer bundle as soon as it allows something else, and never go back.
+- A relay remembers, per WireGuard key, when the newest bundle it registered was issued (until that bundle expires) and refuses an older one. Clients register a newer bundle as soon as it allows something else, and never go back. What it remembers of a bundle goes when the ticket key that signed it is retired.
 - Peer sets are mutual, so a pair is relayed only if the newer of the two registered bundles lists it: when the destination registered a bundle issued after the sender's and it doesn't list the sender, the frame is answered `Status(Denied)`. A pair removed from the policy stops at a relay as soon as either side registers its new bundle, not when the other side's old one expires.
 - `RELAY_REFUSE_ANY_RELAY_TICKETS` (on unless set to `false`) refuses bundles that name no relay (the legacy `tickets` bundle) with `tickets name no relay; update the client`. Clients since v0.5.8 register the per-relay bundle, and the master puts one in the map for every relay it lists, so no current client registers the legacy one. Set it to `false` only on a network that still has older clients. The master still signs the legacy bundle into every map; it is to be dropped later.
 - Bundle lifetime stays the map lease (24 h): clients get new maps only at half-lease when nothing changes, so shorter bundles would need maps renewed as often.
@@ -314,7 +314,8 @@ As in v0.5.8, everything here works with older relays, nodes and masters: new fi
 ### Ticket key rotation
 - `master relay rotate-ticket-key [--overlap D]` (default and maximum: the map lease, 24 h) stores a new ticket key, which signs from then on. Every node is sent a map with tickets under it at once.
 - `RelaySyncResponse.previous_ticket_keys` lists the key before it until the overlap ends (the new key's `not_before`). A relay accepts bundles signed with the current key or a listed previous one, and drops registrations whose bundle verifies under neither as soon as it applies a configuration without that key. Relays before v0.5.11 accept the current key only.
-- `--overlap 0` is for a key that must not be trusted any more: relays drop registrations made under it at their next sync, and nodes register again with their new maps.
+- `--overlap 0` is for a key that must not be trusted any more: relays drop registrations made under it at their next sync, and nodes register again with their new maps. The new key has no `not_before` then, so the old one is not listed again if the clock is set back.
+- The newest key by creation time signs. A rotation dates the new key after every ticket key before it, so it signs even if one of those was made while the master's clock ran ahead.
 
 ### Relay sync on the master
 - One waiting poll per relay: a newer one ends the older with 429 (Retry-After 1), as for node sync and gate polls.

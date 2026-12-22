@@ -477,3 +477,120 @@ func TestPunchCall(t *testing.T) {
 		t.Fatalf("as a Data payload: %v", err)
 	}
 }
+
+// Every authenticated frame opens as its receiver opens it, and as nothing
+// else: not with any bit changed, cut or longer, not under another key or
+// none, and not as a frame of another type or direction under the same key
+// (a session has one key for both ways, a pair one for both ends' probes).
+func TestFramesAuthenticated(t *testing.T) {
+	key, other := bytes.Repeat([]byte{7}, 32), bytes.Repeat([]byte{8}, 32)
+	session, node := [SessionLen]byte{1, 2, 3}, [KeyLen]byte{4, 5, 6}
+	nonce, tx := [NonceLen]byte{9, 9}, [TxIDLen]byte{10, 11}
+	v4, v6 := netip.MustParseAddrPort("192.0.2.1:41820"), netip.MustParseAddrPort("[2001:db8::1]:41820")
+	at := time.Unix(1_800_000_000, 0)
+
+	up := func(typ byte) func(b, key []byte) bool {
+		return func(b, key []byte) bool {
+			_, _, ok := SessionOf(b)
+			checked := ok && CheckMAC(key, b)
+			if len(key) > 0 && ok && checked != NewMACer(key).Check(b) {
+				t.Fatalf("CheckMAC and MACer disagree on % x", b)
+			}
+			return checked && Type(b) == typ
+		}
+	}
+	openers := map[string]func(b, key []byte) bool{
+		"Bind":      up(TypeBind),
+		"Keepalive": up(TypeKeepalive),
+		"BindCheck": func(b, key []byte) bool {
+			_, err := ParseBindCheck(b)
+			return err == nil && up(TypeBindCheck)(b, key)
+		},
+		"Data": func(b, key []byte) bool {
+			_, err := ParseData(b, true)
+			return err == nil && up(TypeData)(b, key)
+		},
+		"BindAck": func(b, key []byte) bool {
+			_, _, _, _, err := ParseBindAck(b, key)
+			return err == nil
+		},
+		"Deliver": func(b, key []byte) bool {
+			_, _, _, _, err := ParseDeliver(b, key)
+			_, _, _, _, merr := NewMACer(key).ParseDeliver(b)
+			if (err == nil) != (merr == nil) {
+				t.Fatalf("ParseDeliver and MACer disagree on % x: %v, %v", b, err, merr)
+			}
+			return err == nil
+		},
+		"Status": func(b, key []byte) bool {
+			_, _, _, _, err := ParseStatus(b, key)
+			return err == nil
+		},
+		"Punch": func(b, key []byte) bool {
+			_, _, err := ParsePunch(b)
+			return err == nil && CheckMAC(key, b)
+		},
+		"Punch2": func(b, key []byte) bool {
+			_, _, _, err := ParsePunch2(b)
+			return err == nil && CheckMAC(key, b)
+		},
+		"PunchAck": func(b, key []byte) bool {
+			_, _, err := ParsePunchAck(b)
+			return err == nil && CheckMAC(key, b)
+		},
+	}
+	for _, f := range []struct {
+		opener string
+		frame  []byte
+	}{
+		{"Bind", Bind(session, key, 1)},
+		{"Keepalive", Keepalive(session, key, 1)},
+		{"BindCheck", BindCheck(session, key, 1, nonce)},
+		{"Data", Data(session, key, 1, node, ChannelWG, []byte("payload"))},
+		{"Data", Data(session, key, 1, node, ChannelPQ, nil)},
+		{"BindAck", BindAck(key, 1, BindConfirmed, nonce, v4)},
+		{"BindAck", BindAck(key, 1, 0, nonce, v6)},
+		{"Deliver", Deliver(key, 1, node, ChannelWG, []byte("payload"))},
+		{"Deliver", Deliver(key, 1, node, ChannelPQ, nil)},
+		{"Status", Status(key, 1, StatusLimitReached, node, at)},
+		{"Punch", Punch(key, node, tx)},
+		{"Punch2", Punch2(key, PunchTag(key, 1, node), uint64(at.UnixMilli()), tx)},
+		{"PunchAck", PunchAck(key, tx, v4)},
+		{"PunchAck", PunchAck(key, tx, v6)},
+	} {
+		for name, open := range openers {
+			if got := open(f.frame, key); got != (name == f.opener) {
+				t.Errorf("a %s frame opened as %s: %v", f.opener, name, got)
+			}
+			// A receiver has no other check than its own opener's, so none
+			// may take a changed frame, whatever it became.
+			for bit := range 8 * len(f.frame) {
+				g := bytes.Clone(f.frame)
+				g[bit/8] ^= 1 << (bit % 8)
+				if open(g, key) {
+					t.Errorf("a %s frame with bit %d changed opened as %s", f.opener, bit, name)
+				}
+			}
+			for n := range len(f.frame) {
+				if open(f.frame[:n:n], key) {
+					t.Errorf("a %s frame cut to %d bytes opened as %s", f.opener, n, name)
+				}
+			}
+			for _, tail := range [][]byte{{0}, {0, 0, 0, 0}, make([]byte, MACLen), f.frame} {
+				if open(append(bytes.Clone(f.frame), tail...), key) {
+					t.Errorf("a %s frame with %d more bytes opened as %s", f.opener, len(tail), name)
+				}
+			}
+			if open(f.frame, other) {
+				t.Errorf("a %s frame opened as %s under another key", f.opener, name)
+			}
+		}
+		if CheckMAC(nil, f.frame) || CheckMAC([]byte{}, f.frame) {
+			t.Errorf("a %s frame passed without a key", f.opener)
+		}
+	}
+	// A frame MAC'd with the empty key passes nowhere either.
+	if f := Bind(session, nil, 1); CheckMAC(nil, f) {
+		t.Error("a frame made and checked without a key passed")
+	}
+}

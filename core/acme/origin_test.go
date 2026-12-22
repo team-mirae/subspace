@@ -5,6 +5,7 @@ package acme
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -65,3 +66,36 @@ func TestServerURLsStayOnTheDirectoryOrigin(t *testing.T) {
 		t.Fatalf("%d requests went to a host other than the directory's", n)
 	}
 }
+
+// The client talks to an ACME server over https only, unless the server is
+// on this host: with another directory URL no request is sent at all.
+func TestDirectoryURLIsHTTPS(t *testing.T) {
+	for dir, ok := range map[string]bool{
+		"https://acme.example.org/dir":          true,
+		"HTTPS://acme.example.org/dir":          true,
+		"http://127.0.0.1:14000/dir":            true,
+		"http://[::1]:14000/dir":                true,
+		"http://localhost:14000/dir":            true,
+		"http://acme.example.org/dir":           false,
+		"http://192.0.2.1/dir":                  false,
+		"http://[2001:db8::1]/dir":              false,
+		"http://localhost.example.org/dir":      false,
+		"http://127.0.0.1.example.org/dir":      false,
+		"http://127.0.0.1@acme.example.org/dir": false,
+		"ftp://acme.example.org/dir":            false,
+	} {
+		var sent atomic.Int32
+		c := &Client{DirectoryURL: dir, Key: mustKey(t), HTTPClient: &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+			sent.Add(1)
+			return nil, errors.New("sent")
+		})}}
+		_, err := c.Discover(context.Background())
+		if err == nil || (sent.Load() == 1) != ok || !ok && !strings.Contains(err.Error(), "must be https") {
+			t.Errorf("%s: %d requests sent, %v", dir, sent.Load(), err)
+		}
+	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

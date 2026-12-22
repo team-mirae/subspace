@@ -449,6 +449,75 @@ func TestForeignCertificatesRefused(t *testing.T) {
 	}
 }
 
+// Only the first certificate of a chain says who the client is, the one
+// whose key the handshake proves: another node's certificate behind it, for
+// anybody to copy, lends nothing.
+func TestIdentityIsTheFirstCertificates(t *testing.T) {
+	w := setup(t)
+	mac, vps := w.enroll("mac", "core"), w.enroll("vps", "core")
+	leaf, _ := x509.ParseCertificate(vps.result.CertChain[0])
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: leaf.SerialNumber, Subject: leaf.Subject, DNSNames: leaf.DNSNames, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	own, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]struct {
+		chain [][]byte
+		key   *ecdsa.PrivateKey
+		id    string // "" means refused
+	}{
+		"a stranger's, then a node's chain": {[][]byte{own, vps.result.CertChain[0], vps.result.CertChain[1]}, k, ""},
+		"a node's, then another's":          {[][]byte{mac.result.CertChain[0], vps.result.CertChain[0], vps.result.CertChain[1]}, mac.key, mac.result.NodeID},
+		"a node's chain, another's key":     {vps.result.CertChain, mac.key, ""},
+	} {
+		if code := postQuiet(&node{client: w.mtls(c.chain, c.key)}, w.srv.URL+api.PathSync, api.SyncRequest{WGPort: 51820, PQPort: 51821}); (code == http.StatusOK) != (c.id != "") {
+			t.Errorf("%s: %d", name, code)
+		}
+		if c.key == mac.key && c.id == "" {
+			continue // its certificates are in order; the handshake is what refuses it
+		}
+		var certs []*x509.Certificate
+		for _, der := range c.chain {
+			cert, _ := x509.ParseCertificate(der)
+			certs = append(certs, cert)
+		}
+		if id, _, err := w.c.CA.VerifyNode(certs, time.Now()); (err == nil) != (c.id != "") || id.NodeID != c.id {
+			t.Errorf("%s: %q, %v; want %q", name, id.NodeID, err, c.id)
+		}
+	}
+}
+
+// A client presents a few certificates at most: a longer chain is refused
+// in the handshake, and for a request that got past it, even when the
+// node's own valid chain is what it starts with.
+func TestLongCertificateChainRefused(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	padded := slices.Clone(mac.result.CertChain)
+	for len(padded) <= api.MaxPeerChain {
+		padded = append(padded, mac.result.CertChain[1])
+	}
+	for n, want := range map[int]int{len(mac.result.CertChain): http.StatusOK, api.MaxPeerChain: http.StatusOK, len(padded): 0} {
+		c := &node{name: "mac", key: mac.key, client: w.mtls(padded[:n], mac.key), result: mac.result}
+		if code := postQuiet(c, w.srv.URL+api.PathSync, api.SyncRequest{WGPort: 51820, PQPort: 51821}); code != want {
+			t.Errorf("a sync with %d certificates: %d, want %d", n, code, want)
+		}
+		var certs []*x509.Certificate
+		for _, der := range padded[:n] {
+			cert, err := x509.ParseCertificate(der)
+			if err != nil {
+				t.Fatal(err)
+			}
+			certs = append(certs, cert)
+		}
+		if _, _, err := w.c.CA.VerifyNode(certs, time.Now()); (err == nil) != (want != 0) {
+			t.Errorf("VerifyNode with %d certificates: %v", n, err)
+		}
+	}
+}
+
 // restoreFrom stands for disaster recovery: a new coordinator on a store
 // restored from backup, as `master restore` leaves it (stamp) or as it
 // did before the restore was recorded.

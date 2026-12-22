@@ -3,6 +3,7 @@
 package netlink
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -53,6 +54,8 @@ const nftTypeIfname = 41
 //	}
 //	chain postrouting {
 //		type nat hook postrouting priority 100; policy accept;
+//		iifname IF ip saddr @clients udp sport 1024-(P-1) masquerade to :1024-(P-1)    (with OwnPorts P to Q)
+//		iifname IF ip saddr @clients udp sport P-65535 masquerade to :(Q+1)-65535      (with OwnPorts)
 //		iifname IF ip saddr @clients masquerade
 //	}
 //
@@ -68,6 +71,13 @@ const nftTypeIfname = 41
 // decides all of this first; the table is the second check, and the one
 // that holds for what the host's routing and NAT make of a packet after
 // the daemon passed it.
+//
+// What a remote host sends to the address and port a client's packets left
+// from goes to that client. A NAT that keeps the client's own source port
+// where it is free would hand out the ports the node's own sockets are on
+// too, and what a peer of the node sends there would then be the client's.
+// So a client's UDP packet never leaves from one of OwnPorts: it gets
+// another port, and every other one is kept as before (udpPorts).
 //
 // Forwarding is one switch for the whole host: turned on for the exit's
 // clients, it would also make the host a router between every other
@@ -86,6 +96,38 @@ type ExitSpec struct {
 	// Others are the host's other interfaces, between which nothing is
 	// forwarded (none: the host forwards between them as it did before).
 	Others []string
+	// OwnPorts are the UDP ports of the node's own sockets (WireGuard, the
+	// key exchange), which no client's packet leaves from (zero: none).
+	OwnPorts PortRange
+}
+
+// portMap says which ports packets from the source ports in from leave
+// from: the same one if it is in to and free, or another one in to.
+type portMap struct{ from, to PortRange }
+
+// udpPorts divides the source ports of the clients' UDP packets so that
+// none leaves from one of OwnPorts. The ports below them and those above
+// keep to their own side, so that a port is only changed if it is one of
+// the node's own, or taken. A side with few ports isn't used: there would
+// be too few for many connections to one place. Source ports below 1024 are
+// not listed unless OwnPorts are among them: the kernel gives those another
+// port below 1024 if it gives them another.
+func (s *ExitSpec) udpPorts() []portMap {
+	const lowest, highest, enough = 1024, 65535, 4096
+	own := s.OwnPorts
+	if own == (PortRange{}) {
+		return nil
+	}
+	below, above := PortRange{lowest, own.From - 1}, PortRange{max(own.To, lowest-1) + 1, highest}
+	switch {
+	case own.From < lowest:
+		return []portMap{{PortRange{0, highest}, above}}
+	case int(own.From)-lowest < enough:
+		return []portMap{{PortRange{lowest, highest}, above}}
+	case highest-int(own.To) < enough:
+		return []portMap{{PortRange{lowest, highest}, below}}
+	}
+	return []portMap{{below, below}, {PortRange{own.From, highest}, above}}
 }
 
 func (s *ExitSpec) validate() error {
@@ -108,6 +150,9 @@ func (s *ExitSpec) validate() error {
 	}
 	if err := checkPrefixes(IPv4, s.Blocked); err != nil {
 		return fmt.Errorf("netlink: %w", err)
+	}
+	if p := s.OwnPorts; p.To < p.From || p.To-p.From >= 1024 {
+		return fmt.Errorf("netlink: invalid own ports %d-%d for an exit table", p.From, p.To)
 	}
 	for _, o := range s.Others {
 		if err := validIfname(o); err != nil {
@@ -152,6 +197,34 @@ func (x *exprList) ctStatus(bits uint32) {
 		e.end(z)
 	})
 	x.cmp(nftCmpNeq, make([]byte, 4))
+}
+
+// udpSource matches UDP packets with a source port in r.
+func (x *exprList) udpSource(r PortRange) {
+	x.meta(nftMetaL4Proto)
+	x.cmp(nftCmpEq, []byte{17})
+	x.payload(nftPayloadTransport, 0, 2)
+	x.cmp(nftCmpGte, binary.BigEndian.AppendUint16(nil, r.From))
+	x.cmp(nftCmpLte, binary.BigEndian.AppendUint16(nil, r.To))
+}
+
+// masqueradeTo is a masquerade that uses the ports in r.
+func (x *exprList) masqueradeTo(r PortRange) {
+	load := func(reg uint32, port uint16) {
+		x.expr("immediate", func(e *encoder) {
+			e.be32(nftaImmediateDreg, reg)
+			d := e.nest(nftaImmediateData)
+			e.attr(nftaDataValue, binary.BigEndian.AppendUint16(nil, port))
+			e.end(d)
+		})
+	}
+	load(nftReg1, r.From)
+	load(nftReg2, r.To)
+	x.expr("masq", func(e *encoder) {
+		e.be32(nftaMasqFlags, nfNatProtoSpecified)
+		e.be32(nftaMasqRegProtoMin, nftReg1)
+		e.be32(nftaMasqRegProtoMax, nftReg2)
+	})
 }
 
 // exitTableRequests builds the table of an exit node (ApplyExitTable).
@@ -268,11 +341,22 @@ func exitTableRequests(name string, spec *ExitSpec) []request {
 			drop(x)
 		})
 	}
-	b.rule("postrouting", "add rule: iifname "+ifname+" ip saddr @"+setExitClients+" masquerade", func(x *exprList) {
+	fromClient := func(x *exprList) {
 		in(x)
 		x.nfproto(true)
 		x.saddr(true)
 		x.lookup(setExitClients, clients)
+	}
+	for _, m := range spec.udpPorts() {
+		b.rule("postrouting", fmt.Sprintf("add rule: iifname %s ip saddr @%s udp sport %d-%d masquerade to :%d-%d",
+			ifname, setExitClients, m.from.From, m.from.To, m.to.From, m.to.To), func(x *exprList) {
+			fromClient(x)
+			x.udpSource(m.from)
+			x.masqueradeTo(m.to)
+		})
+	}
+	b.rule("postrouting", "add rule: iifname "+ifname+" ip saddr @"+setExitClients+" masquerade", func(x *exprList) {
+		fromClient(x)
 		x.expr("masq", nil)
 	})
 	return b.rs

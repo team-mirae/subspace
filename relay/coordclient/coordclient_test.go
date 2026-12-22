@@ -104,6 +104,28 @@ func TestAgainstFakeCoordinator(t *testing.T) {
 	}
 }
 
+// First contact is over TLS 1.3, like everything after it: the coordinator
+// offers nothing older.
+func TestFirstContactTLS13(t *testing.T) {
+	for version, ok := range map[uint16]bool{tls.VersionTLS12: false, tls.VersionTLS13: true} {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(api.EnrollStartResponse{DeviceCode: "dc"})
+		}))
+		srv.TLS = &tls.Config{MaxVersion: version}
+		srv.StartTLS()
+		defer srv.Close()
+		caFile := filepath.Join(t.TempDir(), "ca.pem")
+		os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+		c, err := New(srv.URL, caFile, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.StartEnroll(context.Background(), api.EnrollStart{}); (err == nil) != ok {
+			t.Errorf("a coordinator with at most %s: %v", tls.VersionName(version), err)
+		}
+	}
+}
+
 // Finding #11: an enrolled relay (NewPinned) accepts only the coordinator's
 // mesh certificate (master.<mesh> from the pinned root), never a
 // certificate from another CA, even one naming the mesh name; the ticket key

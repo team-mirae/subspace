@@ -216,8 +216,12 @@ func newIdentity(c *tls.Certificate) *identity {
 	return id
 }
 
-// issuedAt is when the newest bundle of a key was issued, and when it ends.
-type issuedAt struct{ issued, expires time.Time }
+// issuedAt is when the newest bundle of a key was issued, when it ends, and
+// the ticket key that says so.
+type issuedAt struct {
+	issued, expires time.Time
+	signer          ed25519.PublicKey
+}
 
 // reg is one node registration, bound to its TLS connection.
 type reg struct {
@@ -338,8 +342,14 @@ func (r *Relay) SetCertificate(c *tls.Certificate) { r.id.Store(newIdentity(c)) 
 func (r *Relay) TLSConfig() *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS13,
-		ClientAuth: tls.RequireAndVerifyClientCert,
+		// VerifyConnection does the verifying, for a resumed session too:
+		// crypto/tls would do the same without a limit on the length of the
+		// chain, and that is the most a stranger can have the relay work.
+		ClientAuth: tls.RequireAnyClientCert,
 		ClientCAs:  r.opt.Roots,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			return api.VerifyPeerChain(cs.PeerCertificates, r.opt.Roots, x509.ExtKeyUsageClientAuth, time.Now())
+		},
 		GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			id := r.id.Load()
 			if id == nil {
@@ -433,6 +443,13 @@ func (r *Relay) applyLocked(key []byte, prev [][]byte, deny [][]byte, revoked, s
 			// accepts: the node registers again with a newer one.
 			r.log.Info("dropping registration made under a retired ticket key", "node", g.nodeID)
 			closed = append(closed, r.dropLocked(g))
+		}
+	}
+	// Nor does the retired key say any longer which bundles are too old: no
+	// bundle under it registers now, and those of the new key are newer.
+	for k, at := range r.issued {
+		if !r.acceptsKeyLocked(at.signer) {
+			delete(r.issued, k)
 		}
 	}
 	return closed
@@ -698,7 +715,7 @@ func (r *Relay) register(id api.NodeIdentity, leaf *x509.Certificate, req api.Re
 		return nil, api.RelayRegistered{}, errors.New("tickets are older than ones already registered; use the newest")
 	}
 	if at := r.issued[g.key]; !g.issued.Before(at.issued) || !now.Before(at.expires) {
-		r.issued[g.key] = issuedAt{issued: g.issued, expires: g.expires}
+		r.issued[g.key] = issuedAt{issued: g.issued, expires: g.expires, signer: g.signer}
 	}
 	var old *stream
 	if prev := r.byKey[g.key]; prev != nil {

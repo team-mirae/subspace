@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -178,6 +179,10 @@ func TestSignRefuses(t *testing.T) {
 		"nil key":          func(c *Certificate) { c.Key = nil },
 		"rsa-ish key type": func(c *Certificate) { c.Key = "not a key" },
 	}
+	// A principal is one login or host name, never a list or a pattern.
+	for _, p := range []string{"*", "root@*", "web?.core.subspace.example.com", "!root", "alice,root", "alice root", "alice\nroot", "alice\x00", "alice\x7f"} {
+		bad[fmt.Sprintf("principal %q", p)] = func(c *Certificate) { c.ValidPrincipals = append(c.ValidPrincipals, p) }
+	}
 	for name, mut := range bad {
 		c := base()
 		mut(c)
@@ -295,6 +300,13 @@ func TestParseStrict(t *testing.T) {
 		"ecdsa CA": func(f map[string][]byte) {
 			k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 			f["sigkey"] = appendString(nil, mustBlob(&k.PublicKey))
+		},
+		// A CA key is a plain key, never a certificate, not even one for the
+		// key that made the signature.
+		"certificate as CA": func(f map[string][]byte) {
+			f["sigkey"] = appendString(nil, rawCert(t, func(in map[string][]byte) {
+				in["key"] = appendString(nil, seededKey(1).Public().(ed25519.PublicKey))
+			}))
 		},
 		"sigkey trailing": func(f map[string][]byte) { f["sigkey"] = appendString(nil, append(mustBlob(seededKey(1).Public()), 0)) },
 		"sig wrong format": func(f map[string][]byte) {

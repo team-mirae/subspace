@@ -587,16 +587,8 @@ func minTime(a, b time.Time) time.Time {
 // VerifyNode verifies a presented node certificate chain against the root
 // and returns the identity it asserts.
 func (a *Authority) VerifyNode(chain []*x509.Certificate, now time.Time) (api.NodeIdentity, *x509.Certificate, error) {
-	if len(chain) == 0 {
-		return api.NodeIdentity{}, nil, errors.New("ca: no certificate")
-	}
-	inter := x509.NewCertPool()
-	for _, c := range chain[1:] {
-		inter.AddCert(c)
-	}
-	if _, err := chain[0].Verify(x509.VerifyOptions{Roots: a.rootPool, Intermediates: inter, CurrentTime: now,
-		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
-		return api.NodeIdentity{}, nil, err
+	if err := api.VerifyPeerChain(chain, a.rootPool, x509.ExtKeyUsageClientAuth, now); err != nil {
+		return api.NodeIdentity{}, nil, fmt.Errorf("ca: %w", err)
 	}
 	id, err := api.ParseIdentity(chain[0])
 	return id, chain[0], err

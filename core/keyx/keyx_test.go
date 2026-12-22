@@ -158,6 +158,65 @@ func TestIdentityKeyIsWiped(t *testing.T) {
 	}
 }
 
+// keptInputs is a suite that remembers what each PSK was derived from.
+type keptInputs struct {
+	suite.Suite
+	ikm [][]byte
+}
+
+func (k *keptInputs) KDF(secret, salt []byte, info string, n int) ([]byte, error) {
+	if info == "keyx psk" {
+		k.ikm = append(k.ikm, secret)
+	}
+	return k.Suite.KDF(secret, salt, info, n)
+}
+
+// The three shared secrets are joined in one buffer of just their size,
+// which is cleared once the PSK is derived. One that grew as they were
+// appended left the smaller ones it outgrew behind, with ss_E and ss_R in
+// them; its size tells the two apart.
+func TestJoinedSecretsAreWiped(t *testing.T) {
+	a, b := newNode(t, 1), newNode(t, 2)
+	size := 3 * a.st.suite.KEM().SharedKeySize()
+	ka, kb := &keptInputs{Suite: a.st.suite}, &keptInputs{Suite: b.st.suite}
+	a.st.suite, b.st.suite = ka, kb
+	exchange(t, a, b)
+	for side, k := range map[string]*keptInputs{"initiator": ka, "responder": kb} {
+		if len(k.ikm) != 1 {
+			t.Fatalf("%s: %d PSKs derived, expected 1", side, len(k.ikm))
+		}
+		if ikm := k.ikm[0]; !bytes.Equal(ikm, make([]byte, size)) {
+			t.Errorf("%s: the shared secrets are still in memory", side)
+		} else if cap(ikm) != size {
+			t.Errorf("%s: %d bytes of secrets in a buffer of %d: it grew, and left copies behind", side, size, cap(ikm))
+		}
+	}
+}
+
+// Which two nodes an exchange is between is part of the PSK. A node that
+// lists another's static key as its own can pass on the Inits it gets for
+// it; the other answers, and the initiator, which meant the first, must not
+// take that for an answer.
+func TestStaticKeyOfAnotherNodeIsNoAnswer(t *testing.T) {
+	a, b, c := newNode(t, 1), newNode(t, 2), newNode(t, 3)
+	for _, initiate := range []func(wireguard.PublicKey, []byte) ([]byte, *Pending, error){a.st.Initiate, a.st.Initiate2} {
+		init, p, err := initiate(c.st.WG, b.ek) // c, listed with b's static key
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, rc, err := b.st.Respond(init, lookupOf(a, b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.st.Finish(p, resp); !errors.Is(err, ErrAuth) {
+			t.Errorf("an answer from another node than the one meant: %v", err)
+		}
+		if rc.CheckConf((&Confirmed{SessionID: rc.SessionID, suite: rc.suite, conf: rc.ack}).Conf()) {
+			t.Error("the tag of an Ack passed for that of a Conf")
+		}
+	}
+}
+
 func TestRejects(t *testing.T) {
 	a, b, c := newNode(t, 1), newNode(t, 2), newNode(t, 3)
 

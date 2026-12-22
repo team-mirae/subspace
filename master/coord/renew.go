@@ -75,6 +75,9 @@ func (c *Coordinator) TLSClientAuth(cfg *tls.Config) {
 		if len(raw) == 0 {
 			return nil // a browser: no client certificate
 		}
+		if err := api.CheckPeerChainLen(len(raw)); err != nil {
+			return err
+		}
 		chain := make([]*x509.Certificate, 0, len(raw))
 		for _, der := range raw {
 			cert, err := x509.ParseCertificate(der)

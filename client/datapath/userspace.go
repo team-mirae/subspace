@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/client/filter"
+	"github.com/team-mirae/subspace/client/netlink"
 	"github.com/team-mirae/subspace/client/tun"
 	"github.com/team-mirae/subspace/client/wgdev"
 	"github.com/team-mirae/subspace/core/api"
@@ -321,7 +322,9 @@ func (u *userspace) SetExitClients(clients []netip.Addr, mesh []netip.Prefix) er
 	}
 	u.filter.SetExit(filter.Exit{Clients: clients, Mesh: mesh, Host: host})
 	u.exitServe = true
-	if err := en.setExit(u.tun.Name(), &exitWant{clients: clients, blocked: filter.ExitBlocked(mesh), gate: u.filter.SetExitOpen}); err != nil {
+	// (The key exchange is on the port after WireGuard's.)
+	ports := netlink.PortRange{From: u.Port(), To: max(u.Port(), u.Port()+1)}
+	if err := en.setExit(u.tun.Name(), &exitWant{clients: clients, blocked: filter.ExitBlocked(mesh), ports: ports, gate: u.filter.SetExitOpen}); err != nil {
 		return off(err)
 	}
 	return nil

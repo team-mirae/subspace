@@ -292,6 +292,7 @@ func (f *fakeNL) Generation() (uint32, error) {
 // RulesetChanges: this kernel announces nothing (tellingNL's does), so the
 // tables are looked at every tableCheckEvery.
 func (f *fakeNL) RulesetChanges() (<-chan struct{}, error) { return nil, netlink.ErrNotSupported }
+func (f *fakeNL) LinkChanges() (<-chan struct{}, error)    { return nil, netlink.ErrNotSupported }
 
 func (f *fakeNL) Tables() ([]string, error) {
 	if err := f.call("Tables"); err != nil {

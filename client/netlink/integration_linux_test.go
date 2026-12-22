@@ -1343,6 +1343,80 @@ func TestIntegrationRulesetChanges(t *testing.T) {
 	}
 }
 
+// LinkChanges tells of an interface that comes, is made a port of a bridge,
+// and goes; Links read on the word shows it; nothing is said in between.
+func TestIntegrationLinkChanges(t *testing.T) {
+	c := needRoot(t)
+	drop := func() { shQuiet("ip", "link", "del", "nlbr0"); shQuiet("ip", "link", "del", "nlveth0") }
+	drop()
+	t.Cleanup(drop)
+	w, err := Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	changes, err := w.LinkChanges()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := func(what string, is func([]Link) bool) {
+		t.Helper()
+		for {
+			select {
+			case _, ok := <-changes:
+				if !ok {
+					t.Fatalf("%s: the channel is closed", what)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: not told", what)
+			}
+			links, err := c.Links()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if is(links) {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond) // one change is announced in several messages
+		for len(changes) > 0 {
+			<-changes
+		}
+		select {
+		case <-changes:
+			t.Fatalf("after %s: told of a change nobody made", what)
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	find := func(links []Link, name string) *Link {
+		for i := range links {
+			if links[i].Name == name {
+				return &links[i]
+			}
+		}
+		return nil
+	}
+	sh(t, "ip", "link", "add", "nlbr0", "type", "bridge")
+	seen("a new bridge", func(l []Link) bool { return find(l, "nlbr0") != nil })
+	sh(t, "ip", "link", "add", "nlveth0", "type", "veth", "peer", "name", "nlveth1")
+	seen("a new pair", func(l []Link) bool { return find(l, "nlveth0") != nil && find(l, "nlveth1") != nil })
+	sh(t, "ip", "link", "set", "nlveth0", "master", "nlbr0")
+	seen("a port of the bridge", func(l []Link) bool { return find(l, "nlveth0").Master == find(l, "nlbr0").Index })
+	sh(t, "ip", "link", "set", "nlveth0", "nomaster")
+	seen("no port any more", func(l []Link) bool { return find(l, "nlveth0").Master == 0 })
+	sh(t, "ip", "link", "del", "nlbr0")
+	seen("the bridge gone", func(l []Link) bool { return find(l, "nlbr0") == nil })
+	w.Close()
+	select {
+	case _, ok := <-changes:
+		for ok {
+			_, ok = <-changes
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the channel is open after Close")
+	}
+}
+
 // The exit node's table loads into the kernel as nft(8) reads it back: the
 // input rule for the mesh address, the clients' set held to by the forward
 // accept and the masquerade, the destinations never forwarded to, and the

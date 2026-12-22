@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,17 +20,24 @@ import (
 )
 
 // tellingNL is a fake kernel that announces its commits, this process's as
-// well as those a test makes (do).
+// well as those a test makes (do), and the changes of its interfaces
+// (setLinks).
 type tellingNL struct {
 	*lockedNL
-	commits chan struct{}
+	commits, links chan struct{}
 }
 
 func newTellingNL() *tellingNL {
-	return &tellingNL{lockedNL: &lockedNL{fakeNL: newFakeNL()}, commits: make(chan struct{}, 1)}
+	return &tellingNL{lockedNL: &lockedNL{fakeNL: newFakeNL()}, commits: make(chan struct{}, 1), links: make(chan struct{}, 1)}
 }
 
 func (l *tellingNL) RulesetChanges() (<-chan struct{}, error) { return l.commits, nil }
+func (l *tellingNL) LinkChanges() (<-chan struct{}, error)    { return l.links, nil }
+
+func (l *tellingNL) setLinks(links []netlink.Link) {
+	l.lockedNL.do(func(f *fakeNL) { f.links = links })
+	poke(l.links)
+}
 
 func (l *tellingNL) told(err error) error {
 	if err == nil {
@@ -98,15 +106,18 @@ func startWatch(t *testing.T, nl nlClient, poll time.Duration) (*looks, chan str
 	l, stop, wake, ended := &looks{}, make(chan struct{}), make(chan struct{}, 1), make(chan struct{})
 	go func() {
 		defer close(ended)
-		watchTables(nl, quiet(), func() time.Duration { return poll }, l.look, stop, wake)
+		watchTables(nl, quiet(), func() time.Duration { return poll }, l.look, new(bridgeList), stop, wake)
 	}()
 	t.Cleanup(func() { close(stop); <-ended })
 	return l, wake
 }
 
-// Where the kernel announces commits and jumps of the clock, the tables
-// are looked at when it does and not in between.
+// Where the kernel announces commits, changes of the interfaces and jumps of
+// the clock, the tables are looked at when it does and not in between.
 func TestTablesLookedAtWhenTold(t *testing.T) {
+	every := bridgeCheckEvery
+	bridgeCheckEvery = 5 * time.Millisecond
+	t.Cleanup(func() { bridgeCheckEvery = every })
 	clock, nl := tellClock(t), newTellingNL()
 	l, _ := startWatch(t, nl, 5*time.Millisecond)
 	l.wait(t, 1, "the first look, for a commit before the watch began")
@@ -118,9 +129,38 @@ func TestTablesLookedAtWhenTold(t *testing.T) {
 	l.wait(t, 2, "after a commit")
 	poke(clock)
 	l.wait(t, 3, "after the clock jumped")
+	poke(nl.links)
+	l.wait(t, 4, "after an interface changed")
 	time.Sleep(100 * time.Millisecond)
-	if n := l.n(); n != 3 {
-		t.Fatalf("%d looks, want 3", n)
+	if n := l.n(); n != 4 {
+		t.Fatalf("%d looks, want 4", n)
+	}
+}
+
+// Changes of the interfaces have the tables looked at once per
+// bridgeCheckEvery at most, however many there are, and the last of them is
+// not missed.
+func TestTablesLookedAtOnceForManyInterfaces(t *testing.T) {
+	every := bridgeCheckEvery
+	bridgeCheckEvery = 300 * time.Millisecond
+	t.Cleanup(func() { bridgeCheckEvery = every })
+	tellClock(t)
+	nl := newTellingNL()
+	l, _ := startWatch(t, nl, time.Hour)
+	first := l.wait(t, 1, "the first look")
+	for time.Since(first) < bridgeCheckEvery/2 {
+		poke(nl.links)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := l.n(); n != 1 {
+		t.Fatalf("%d looks within half the interval, want 1", n)
+	}
+	if d := l.wait(t, 2, "once the interval is over").Sub(first); d < bridgeCheckEvery-5*time.Millisecond || d > 5*bridgeCheckEvery {
+		t.Fatalf("looked again after %v, want %v", d, bridgeCheckEvery)
+	}
+	time.Sleep(2 * bridgeCheckEvery)
+	if n := l.n(); n != 2 {
+		t.Fatalf("%d looks, want 2", n)
 	}
 }
 
@@ -202,6 +242,14 @@ func TestTablesPolledWithoutAnnouncements(t *testing.T) {
 		close(nl.commits)
 		l.wait(t, 5, "polling")
 	})
+	t.Run("the interfaces' socket fails", func(t *testing.T) {
+		tellClock(t)
+		nl := newTellingNL()
+		l, _ := startWatch(t, nl, 5*time.Millisecond)
+		l.wait(t, 1, "the first look")
+		close(nl.links)
+		l.wait(t, 5, "polling")
+	})
 	t.Run("the clock's word ends", func(t *testing.T) {
 		clock := tellClock(t)
 		l, _ := startWatch(t, newTellingNL(), 5*time.Millisecond)
@@ -219,13 +267,16 @@ func TestPollingIsLogged(t *testing.T) {
 	for _, c := range []struct {
 		name             string
 		noCommits, clock error
+		noLinks          error
 		during           func(nl *tellingNL, clock chan struct{})
 		want             string // in the one line; "" for no line
 	}{
 		{name: "told"},
 		{name: "commits not announced", noCommits: refuse, want: "operation not permitted"},
+		{name: "interfaces not announced", noLinks: refuse, want: "operation not permitted"},
 		{name: "clock not announced", clock: refuse, want: "operation not permitted"},
 		{name: "the socket fails", during: func(nl *tellingNL, _ chan struct{}) { close(nl.commits) }, want: "the socket for the ruleset's commits failed"},
+		{name: "the interfaces' socket fails", during: func(nl *tellingNL, _ chan struct{}) { close(nl.links) }, want: "the socket for the interfaces' changes failed"},
 		{name: "the timer fails, then the socket", during: func(nl *tellingNL, clock chan struct{}) {
 			close(clock)
 			time.Sleep(20 * time.Millisecond)
@@ -245,7 +296,7 @@ func TestPollingIsLogged(t *testing.T) {
 			l, stop, ended := &looks{}, make(chan struct{}), make(chan struct{})
 			go func() {
 				defer close(ended)
-				watchTables(refusingNL{nl, c.noCommits}, slog.New(slog.NewTextHandler(&logged, nil)), func() time.Duration { return 5 * time.Millisecond }, l.look, stop, nil)
+				watchTables(refusingNL{nl, c.noCommits, c.noLinks}, slog.New(slog.NewTextHandler(&logged, nil)), func() time.Duration { return 5 * time.Millisecond }, l.look, new(bridgeList), stop, nil)
 			}()
 			l.wait(t, 1, "the first look")
 			if c.during != nil {
@@ -282,7 +333,7 @@ func TestPollingIsLogged(t *testing.T) {
 			}
 			go func() {
 				defer close(ended)
-				watchTables(newTellingNL(), slog.New(slog.NewTextHandler(&logged, nil)), func() time.Duration { return time.Hour }, look, stop, nil)
+				watchTables(newTellingNL(), slog.New(slog.NewTextHandler(&logged, nil)), func() time.Duration { return time.Hour }, look, new(bridgeList), stop, nil)
 			}()
 			<-looking
 			close(stop)
@@ -295,10 +346,18 @@ func TestPollingIsLogged(t *testing.T) {
 	})
 }
 
-// refusingNL is a kernel that announces no commits if err is set.
+// refusingNL is a kernel that announces no commits if err is set, and no
+// changes of its interfaces if links is.
 type refusingNL struct {
 	*tellingNL
-	err error
+	err, links error
+}
+
+func (l refusingNL) LinkChanges() (<-chan struct{}, error) {
+	if l.links != nil {
+		return nil, l.links
+	}
+	return l.tellingNL.LinkChanges()
 }
 
 func (l refusingNL) RulesetChanges() (<-chan struct{}, error) {
@@ -391,6 +450,67 @@ func TestExitTableRestoredWhenTold(t *testing.T) {
 			t.Error("the guard is not back")
 		}
 	})
+}
+
+// The guard follows the host's own bridges as they change, with an interval
+// nobody would wait for: a container's bridge gets through once it is there,
+// and one that a network card was made a port of no longer. The table is
+// replaced for those two alone. It is so with the change announced just after
+// somebody else had the tables looked at (status), which read the interfaces
+// as they were before.
+func TestGuardFollowsHostBridgesWhenTold(t *testing.T) {
+	every := bridgeCheckEvery
+	tableCheckEvery, bridgeCheckEvery = time.Hour, 200*time.Millisecond
+	defer func() { tableCheckEvery, bridgeCheckEvery = 0, every }()
+	docker0 := []netlink.Link{{Index: 2, Name: "eth0"}, {Index: 3, Name: "docker0", Kind: "bridge"}, {Index: 4, Name: "veth1", Kind: "veth", Master: 3}}
+	withCard := append(slices.Clone(docker0), netlink.Link{Index: 5, Name: "eth1", Master: 3})
+	for _, kind := range []string{"kernel", "userspace"} {
+		t.Run(kind, func(t *testing.T) {
+			tellClock(t)
+			nl := newTellingNL()
+			nl.fakeNL.links = docker0[:1]
+			var guardErr func() error
+			if kind == "kernel" {
+				k, err := newKernel(nl, Options{Interface: "subspace0", Port: 41820, Log: quiet()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer k.Close()
+				if err := k.SetAddress(netip.MustParseAddr("10.97.0.1")); err != nil {
+					t.Fatal(err)
+				}
+				guardErr = k.GuardErr
+			} else {
+				ln := &linuxNet{nl: nl, guard: true, log: quiet()}
+				if err := ln.setAddress("subspace0", netip.MustParseAddr("10.97.0.1")); err != nil {
+					t.Fatal(err)
+				}
+				defer ln.close("subspace0")
+				guardErr = ln.guardErr
+			}
+			now := func() (bridges []string, applies int) {
+				nl.lockedNL.do(func(f *fakeNL) { bridges, applies = f.tables[TableName].HostBridges, f.applies })
+				return bridges, applies
+			}
+			follows := func(what string, links []netlink.Link, want ...string) {
+				t.Helper()
+				_, before := now()
+				time.Sleep(bridgeCheckEvery / 2)
+				if err := guardErr(); err != nil {
+					t.Fatal(err)
+				}
+				nl.setLinks(links)
+				waitFor(t, what, func() bool { got, _ := now(); return slices.Equal(got, want) })
+				time.Sleep(2 * bridgeCheckEvery)
+				if _, n := now(); n != before+1 {
+					t.Fatalf("%s: the table was installed %d times, want once", what, n-before)
+				}
+			}
+			follows("a container's bridge appeared", docker0, "docker0")
+			follows("a network card on the bridge", withCard)
+			follows("and taken off it", docker0, "docker0")
+		})
+	}
 }
 
 // GuardChanges tells when the guard is lost and when it is back, for both

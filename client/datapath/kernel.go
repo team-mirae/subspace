@@ -49,6 +49,7 @@ type nlClient interface {
 	DeleteTable(name string) error
 	Generation() (uint32, error)
 	RulesetChanges() (<-chan struct{}, error)
+	LinkChanges() (<-chan struct{}, error)
 	Tables() ([]string, error)
 	Links() ([]netlink.Link, error)
 	MarkConntrack(match func(netlink.Flow) bool, bits uint32) (int, error)
@@ -207,8 +208,8 @@ func (l *linuxNet) applyTablesLocked(warn bool) {
 	l.wakeOwedLocked()
 }
 
-// watchGuard runs checkGuard when the ruleset or the clock changed, until
-// close (watchTables). Where nothing tells, it looks every interval: every,
+// watchGuard runs checkGuard when the ruleset, the interfaces or the clock
+// changed, until close (watchTables). Where nothing tells, it looks every interval: every,
 // or fast while this host is an exit node.
 func (l *linuxNet) watchGuard(every, fast time.Duration, stop, wake chan struct{}) {
 	defer l.watching.Done()
@@ -219,7 +220,7 @@ func (l *linuxNet) watchGuard(every, fast time.Duration, stop, wake chan struct{
 			return fast
 		}
 		return every
-	}, l.checkGuard, stop, wake)
+	}, l.checkGuard, &l.bridges, stop, wake)
 }
 
 // owedLocked reports whether a table is not in place, or not known to be
@@ -508,11 +509,11 @@ func newKernel(nl nlClient, o Options) (*kernel, error) {
 	return k, nil
 }
 
-// watchTable runs checkTable when the ruleset or the clock changed, until
-// Close (watchTables); every interval where nothing tells.
+// watchTable runs checkTable when the ruleset, the interfaces or the clock
+// changed, until Close (watchTables); every interval where nothing tells.
 func (k *kernel) watchTable(every time.Duration) {
 	defer k.watching.Done()
-	watchTables(k.nl, k.log, func() time.Duration { return every }, k.checkTable, k.stop, k.wake)
+	watchTables(k.nl, k.log, func() time.Duration { return every }, k.checkTable, &k.bridges, k.stop, k.wake)
 }
 
 // owedLocked reports whether the table is not in place, or not known to be

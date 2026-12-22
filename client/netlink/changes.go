@@ -19,13 +19,20 @@ import (
 // The channel is closed when the Client is, or if the socket fails. A
 // caller that needs to know of commits then has to look by itself, as it
 // does when there is an error (no nf_tables, no privileges).
-func (c *Client) RulesetChanges() (<-chan struct{}, error) {
+func (c *Client) RulesetChanges() (<-chan struct{}, error) { return c.changes(openRulesetEvents) }
+
+// LinkChanges is the same for the namespace's interfaces: one that came or
+// went, or changed its state, its name or what it is a port of. Links read on
+// a value show it.
+func (c *Client) LinkChanges() (<-chan struct{}, error) { return c.changes(openLinkEvents) }
+
+func (c *Client) changes(open func() (io.ReadCloser, error)) (<-chan struct{}, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return nil, errClosed
 	}
-	r, err := openRulesetEvents()
+	r, err := open()
 	if err != nil {
 		return nil, err
 	}

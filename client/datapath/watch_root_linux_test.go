@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -107,6 +108,75 @@ func TestRootTablesRestoredWhenTold(t *testing.T) {
 		}
 		waitFor(t, "forwarding again", func() bool { return u.ExitErr() == nil })
 	})
+}
+
+// The guard's set of the host's own bridges against the running kernel: a
+// bridge with a container's link on it is in the set as soon as there is
+// one, and out of it as soon as a way out of the host is made a port of it.
+// The intervals the watch would look at by itself are an hour.
+func TestRootHostBridgesFollowedWhenTold(t *testing.T) {
+	if os.Getenv("DATAPATH_ROOT") != "1" {
+		t.Skip("set DATAPATH_ROOT=1 to run against the kernel (needs root)")
+	}
+	every, backstop := bridgeCheckEvery, tableBackstop
+	tableCheckEvery, tableBackstop, bridgeCheckEvery = time.Hour, time.Hour, 200*time.Millisecond
+	defer func() { tableCheckEvery, tableBackstop, bridgeCheckEvery = 0, backstop, every }()
+	ip := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+			t.Fatalf("ip %v: %v: %s", args, err, out)
+		}
+	}
+	drop := func() {
+		exec.Command("ip", "link", "del", "dpbr0").Run()
+		exec.Command("ip", "link", "del", "dpveth0").Run()
+	}
+	drop()
+	defer drop()
+	for _, userspace := range []bool{false, true} {
+		priv, err := wireguard.GeneratePrivateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dp, err := Open(Options{Interface: "dpwatch0", Port: 41899, Private: priv, ForceUserspace: userspace, Log: quiet()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dp.Close()
+		if err := dp.SetAddress(netip.MustParseAddr("10.97.0.1")); err != nil {
+			t.Fatal(err)
+		}
+		inSet := func() bool {
+			out, err := exec.Command("nft", "list", "set", "inet", TableName, "hostbridges").CombinedOutput()
+			if err != nil {
+				t.Fatalf("nft list set: %v: %s", err, out)
+			}
+			return strings.Contains(string(out), "dpbr0")
+		}
+		// follows waits for the set to have the bridge or not, with nothing
+		// asking the datapath.
+		follows := func(what string, want bool) {
+			t.Helper()
+			start := time.Now()
+			waitFor(t, what, func() bool { return inSet() == want })
+			t.Logf("%s datapath, %s: %v", dp.Kind(), what, time.Since(start).Round(time.Millisecond))
+		}
+		ip("link", "add", "dpbr0", "type", "bridge")
+		ip("link", "add", "dpveth0", "type", "veth", "peer", "name", "dpveth1")
+		if inSet() {
+			t.Fatal("a bridge without ports is in the set")
+		}
+		ip("link", "set", "dpveth0", "master", "dpbr0")
+		follows("a container's link on the bridge", true)
+		ip("link", "add", "link", "dpveth1", "name", "dpvlan0", "type", "vlan", "id", "7")
+		ip("link", "set", "dpvlan0", "master", "dpbr0")
+		follows("a VLAN on the bridge", false)
+		ip("link", "del", "dpvlan0")
+		follows("the VLAN gone", true)
+		drop()
+		follows("the bridge gone", false)
+		dp.Close()
+	}
 }
 
 // jump sets the wall clock forward by one nanosecond, which the kernel

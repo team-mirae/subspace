@@ -20,7 +20,7 @@ type Client struct {
 	genl     *conn
 	nft      *conn
 	wgFamily uint16
-	events   []io.Closer // the sockets of RulesetChanges
+	events   []io.Closer // the sockets of RulesetChanges and LinkChanges
 }
 
 // Open returns a Client. It opens the rtnetlink socket immediately so

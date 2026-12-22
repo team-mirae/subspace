@@ -19,6 +19,7 @@ type conn struct{}
 func openConn(int) (*conn, error) { return nil, ErrNotSupported }
 
 func openRulesetEvents() (io.ReadCloser, error) { return nil, ErrNotSupported }
+func openLinkEvents() (io.ReadCloser, error)    { return nil, ErrNotSupported }
 
 func (*conn) close() error                            { return ErrNotSupported }
 func (*conn) do(request) ([]message, error)           { return nil, ErrNotSupported }

@@ -15,6 +15,10 @@ import (
 // as the daemon ran. Now the kernel says when there was a commit
 // (netlink.Client.RulesetChanges), and the look follows at once.
 //
+// The host's own bridges are part of the guard (hostbridges.go), so a change
+// of the interfaces, which the kernel announces as well
+// (netlink.Client.LinkChanges), has the tables looked at too.
+//
 // The clock counts as well. The kernel datapath's table and the out guard
 // have a lease that the wall clock ends, so they are looked at when it
 // jumps (a sleep, a time service's first step), and every tableBackstop,
@@ -48,21 +52,30 @@ type tableLook struct {
 // more often than before. So every change is seen no later than a look every
 // poll would see it.
 //
+// bridges is told when an interface changed; look then reads them again. That
+// comes at once as well, but no sooner than bridgeCheckEvery after the last
+// look: most changes of interfaces are no change of the host's bridges, and
+// starting one container makes several.
+//
 // wake says that poll became shorter, or that something is owed since the
 // last look.
-func watchTables(nl nlClient, log *slog.Logger, poll func() time.Duration, look func() tableLook, stop, wake <-chan struct{}) {
+func watchTables(nl nlClient, log *slog.Logger, poll func() time.Duration, look func() tableLook, bridges *bridgeList, stop, wake <-chan struct{}) {
 	commits, err := nl.RulesetChanges()
 	if err != nil {
 		commits = nil
+	}
+	links, lerr := nl.LinkChanges()
+	if lerr != nil {
+		links = nil
 	}
 	clock, cerr := clockChanges(stop)
 	if cerr != nil {
 		clock = nil
 	}
-	told := func() bool { return commits != nil && clock != nil }
+	told := func() bool { return commits != nil && links != nil && clock != nil }
 	polling := func(why error) {
 		if log != nil {
-			log.Info("the kernel doesn't tell of every change of the nftables ruleset or the clock; looking at the tables at intervals as well", "every", poll(), "err", why)
+			log.Info("the kernel doesn't tell of every change of the nftables ruleset, the interfaces or the clock; looking at the tables at intervals as well", "every", poll(), "err", why)
 		}
 	}
 	// ended is for a channel that was closed: nothing more is told. It is
@@ -81,9 +94,9 @@ func watchTables(nl nlClient, log *slog.Logger, poll func() time.Duration, look 
 
 	first := poll()
 	if told() {
-		first = 0 // for a commit made before the kernel was asked to tell
+		first = 0 // for a change made before the kernel was asked to tell
 	} else {
-		polling(errors.Join(err, cerr))
+		polling(errors.Join(err, lerr, cerr))
 	}
 	t := time.NewTimer(first)
 	defer t.Stop()
@@ -92,7 +105,7 @@ func watchTables(nl nlClient, log *slog.Logger, poll func() time.Duration, look 
 		due = time.Now().Add(d)
 		t.Reset(d)
 	}
-	var found time.Time // the last look that found a change
+	var looked, found time.Time // the last look, and the last that found a change
 	for {
 		select {
 		case <-stop:
@@ -112,6 +125,17 @@ func watchTables(nl nlClient, log *slog.Logger, poll func() time.Duration, look 
 				}
 				continue
 			}
+		case _, ok := <-links:
+			if !ok {
+				ended(&links, "the socket for the interfaces' changes failed")
+			}
+			bridges.changed.Store(true)
+			if wait := bridgeCheckEvery - time.Since(looked); wait > 0 {
+				if time.Until(due) > wait {
+					arm(wait)
+				}
+				continue
+			}
 		case _, ok := <-clock:
 			if !ok {
 				ended(&clock, "the timer that tells of the clock's jumps failed")
@@ -119,8 +143,9 @@ func watchTables(nl nlClient, log *slog.Logger, poll func() time.Duration, look 
 		case <-t.C:
 		}
 		l := look()
+		looked = time.Now()
 		if l.changed {
-			found = time.Now()
+			found = looked
 		}
 		if told() && !l.owed {
 			arm(max(tableBackstop, poll()))

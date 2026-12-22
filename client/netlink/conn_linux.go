@@ -69,19 +69,29 @@ func openConn(proto int) (*conn, error) {
 func (c *conn) close() error { return syscall.Close(c.fd) }
 
 // openRulesetEvents opens a socket that receives what the kernel announces
-// to the group NFNLGRP_NFTABLES (linux/netfilter/nfnetlink.h). It is not
-// blocking, so the runtime's poller waits for it and Close ends a Read.
+// to the group NFNLGRP_NFTABLES (linux/netfilter/nfnetlink.h).
 func openRulesetEvents() (io.ReadCloser, error) {
-	const nfnlgrpNFTables = 7
-	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK, protoNetfilter)
+	return openEvents(protoNetfilter, 7, "nf_tables events")
+}
+
+// openLinkEvents is the same for the group RTNLGRP_LINK (linux/rtnetlink.h).
+func openLinkEvents() (io.ReadCloser, error) {
+	return openEvents(protoRoute, 1, "interface events")
+}
+
+// openEvents opens a socket that receives what the kernel announces to one
+// of a protocol's groups. It is not blocking, so the runtime's poller waits
+// for it and Close ends a Read.
+func openEvents(proto, group int, name string) (io.ReadCloser, error) {
+	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK, proto)
 	if err != nil {
 		return nil, os.NewSyscallError("socket", err)
 	}
-	if err := syscall.Bind(fd, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK, Groups: 1 << (nfnlgrpNFTables - 1)}); err != nil {
+	if err := syscall.Bind(fd, &syscall.SockaddrNetlink{Family: syscall.AF_NETLINK, Groups: 1 << (group - 1)}); err != nil {
 		syscall.Close(fd)
 		return nil, os.NewSyscallError("bind", err)
 	}
-	return os.NewFile(uintptr(fd), "nf_tables events"), nil
+	return os.NewFile(uintptr(fd), name), nil
 }
 
 func (c *conn) nextSeq() uint32 {

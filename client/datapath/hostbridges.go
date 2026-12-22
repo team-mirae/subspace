@@ -10,6 +10,7 @@ package datapath
 
 import (
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/team-mirae/subspace/client/netlink"
@@ -46,22 +47,30 @@ func hostBridges(links []netlink.Link) []string {
 	return out
 }
 
-// bridgeCheckEvery is how often the host's bridges are looked at again
-// while nothing says that they changed.
+// bridgeCheckEvery is how often the host's bridges are looked at again: at
+// most, when the kernel says that an interface changed (watchTables: a host
+// that starts many containers changes many), and at least, when a look at
+// the tables comes by.
 var bridgeCheckEvery = 3 * time.Second
 
 // bridgeList is the host's own bridges as last seen.
 type bridgeList struct {
 	names []string
 	at    time.Time
+	// changed: the kernel announced a change of the interfaces since the
+	// last look. The watch sets it, without the lock that guards the rest.
+	changed atomic.Bool
 }
 
-// look returns the host's own bridges, from the kernel if the last look is
-// bridgeCheckEvery ago or now is set. While the interfaces can't be read
-// it is what was seen last, and none before there was a first time: what
-// comes from a bridge is then dropped like the rest.
+// look returns the host's own bridges, from the kernel if an interface
+// changed since the last look, that is bridgeCheckEvery ago, or now is set.
+// While the interfaces can't be read it is what was seen last, and none
+// before there was a first time: what comes from a bridge is then dropped
+// like the rest.
 func (b *bridgeList) look(nl nlClient, now bool) []string {
-	if t := time.Now(); now || b.at.IsZero() || t.Sub(b.at) >= bridgeCheckEvery || t.Before(b.at) {
+	// (Taken back before the interfaces are read: a change from here on is
+	// announced again.)
+	if t := time.Now(); b.changed.Swap(false) || now || b.at.IsZero() || t.Sub(b.at) >= bridgeCheckEvery || t.Before(b.at) {
 		b.at = t
 		if links, err := nl.Links(); err == nil {
 			b.names = hostBridges(links)

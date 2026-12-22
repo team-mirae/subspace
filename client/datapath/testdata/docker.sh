@@ -3,8 +3,9 @@
 #
 # Runs the client/datapath tests that need the Linux kernel in a privileged
 # Debian container, like client/netlink/testdata/docker.sh: the tables are
-# put back when nft(8) flushes the ruleset, and a jump of the wall clock is
-# seen (one of a nanosecond, forward).
+# put back when nft(8) flushes the ruleset, the guard follows the host's
+# bridges, and a jump of the wall clock is seen (one of a nanosecond,
+# forward).
 #
 # Usage: client/datapath/testdata/docker.sh [test binary flags]
 #
@@ -20,5 +21,5 @@ CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go test -c -o "$out/datapath.test" .
 echo "== kernel $(docker info --format '{{.KernelVersion}}') linux/$goarch"
 docker run --rm --privileged -v "$out:/w:ro" debian:13-slim sh -c '
 	apt-get update -qq >/dev/null &&
-	apt-get install -y -qq nftables >/dev/null 2>&1 &&
+	apt-get install -y -qq nftables iproute2 >/dev/null 2>&1 &&
 	cd /tmp && DATAPATH_ROOT=1 /w/datapath.test -test.v -test.count=1 -test.run=TestRoot "$@"' sh "$@"

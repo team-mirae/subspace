@@ -301,6 +301,13 @@ func TestParseStrict(t *testing.T) {
 			k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 			f["sigkey"] = appendString(nil, mustBlob(&k.PublicKey))
 		},
+		// A CA key is a plain key, never a certificate, not even one for the
+		// key that made the signature.
+		"certificate as CA": func(f map[string][]byte) {
+			f["sigkey"] = appendString(nil, rawCert(t, func(in map[string][]byte) {
+				in["key"] = appendString(nil, seededKey(1).Public().(ed25519.PublicKey))
+			}))
+		},
 		"sigkey trailing": func(f map[string][]byte) { f["sigkey"] = appendString(nil, append(mustBlob(seededKey(1).Public()), 0)) },
 		"sig wrong format": func(f map[string][]byte) {
 			f["sig"] = appendString(nil, appendString(appendString(nil, []byte("ssh-rsa")), make([]byte, 64)))

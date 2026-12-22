@@ -449,8 +449,8 @@ func ParseBlob(blob []byte) (*Certificate, error) {
 // (ValidAfter <= now < ValidBefore, as OpenSSH checks it), lists principal
 // among its principals (exact match; an empty principal list matches
 // nothing), and carries no critical option this package doesn't know. It
-// does not evaluate the value of source-address or force-command: those are
-// for sshd at connection time.
+// does not evaluate source-address, force-command or verify-required: those
+// are for sshd at connection time.
 func (c *Certificate) Verify(ca ed25519.PublicKey, now time.Time, principal string, want CertType) error {
 	if len(ca) != ed25519.PublicKeySize {
 		return errors.New("sshcert: bad CA public key")

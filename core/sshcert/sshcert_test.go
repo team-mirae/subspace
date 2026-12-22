@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -177,6 +178,10 @@ func TestSignRefuses(t *testing.T) {
 		"short nonce":      func(c *Certificate) { c.Nonce = []byte{1, 2, 3} },
 		"nil key":          func(c *Certificate) { c.Key = nil },
 		"rsa-ish key type": func(c *Certificate) { c.Key = "not a key" },
+	}
+	// A principal is one login or host name, never a list or a pattern.
+	for _, p := range []string{"*", "root@*", "web?.core.subspace.example.com", "!root", "alice,root", "alice root", "alice\nroot", "alice\x00", "alice\x7f"} {
+		bad[fmt.Sprintf("principal %q", p)] = func(c *Certificate) { c.ValidPrincipals = append(c.ValidPrincipals, p) }
 	}
 	for name, mut := range bad {
 		c := base()

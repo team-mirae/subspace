@@ -303,7 +303,8 @@ type peerState struct {
 	confResp   []byte
 	confTo     []netip.AddrPort
 	confForm   form
-	confSent   time.Time
+	confAt     time.Time // when the first one was sent
+	confSent   time.Time // and the last
 	confCount  int
 	// checking is held while a response to our Init is checked and what came
 	// of it recorded (takeResp). It is taken before Manager.mu.
@@ -1197,7 +1198,8 @@ func (m *Manager) tick() {
 		// when the next exchange is acknowledged.)
 		st.forgetAcked(m, now)
 		if c := st.confirming; c != nil && m.since(now, st.confSent) >= confResend {
-			if st.confCount >= confTries {
+			// (Too long since the first: the system slept meanwhile.)
+			if st.confCount >= confTries || m.since(now, st.confAt) >= confirmTTL {
 				c.Wipe()
 				st.confirming, st.confResp, st.confTo = nil, nil, nil // the next attempt starts over
 				// This one was answered and its confirmation sent: the peer
@@ -1678,7 +1680,9 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool, 
 	// peers that have an exchange under this id are looked at (bySID): a
 	// 43-byte message no longer walks every peer under the lock.
 	for _, s := range m.bySID(sid) {
-		if x, ok := s.awaiting[sid]; ok && x.c.CheckConf(msg) {
+		// (One that was not finished in time is over although the timer has
+		// yet to clear it away: it doesn't run while the system sleeps.)
+		if x, ok := s.awaiting[sid]; ok && m.since(now, x.at) < confirmTTL && x.c.CheckConf(msg) {
 			st, a = s, x
 			break
 		}
@@ -1887,7 +1891,8 @@ func (m *Manager) takeResp(st *peerState, pend *keyx.Pending, gen uint64, msg []
 		st.confirming.Wipe()
 	}
 	st.confirming, st.confResp, st.confTo = c, bytes.Clone(msg), []netip.AddrPort{from}
-	st.confForm, st.confSent, st.confCount = how, m.now(), 1
+	st.confForm, st.confAt, st.confCount = how, m.now(), 1
+	st.confSent = st.confAt
 	// The peer answered, so it is there: should this exchange not finish
 	// (its Ack lost), the next attempt needn't wait out a backoff that grew
 	// while the peer was away. Without this a pair whose first exchange
@@ -1907,10 +1912,12 @@ func (m *Manager) handleAck(msg []byte, from netip.AddrPort, relayed bool) {
 	if !ok {
 		return
 	}
+	now := m.now()
 	m.mu.Lock()
 	var st *peerState
 	for _, s := range m.bySID(sid) {
-		if s.confirming != nil && s.confirming.SessionID == sid && s.confirming.CheckAck(msg) {
+		// (Not one the peer has long given up: see handleInitConf.)
+		if s.confirming != nil && s.confirming.SessionID == sid && m.since(now, s.confAt) < confirmTTL && s.confirming.CheckAck(msg) {
 			st = s
 			break
 		}
@@ -1933,7 +1940,7 @@ func (m *Manager) handleAck(msg []byte, from netip.AddrPort, relayed bool) {
 		delete(st.awaiting, sid)
 	}
 	m.heardAt(st, from, relayed, false)
-	m.completed(st, from, relayed, m.now())
+	m.completed(st, from, relayed, now)
 	in := m.decide(st, c.PSK, true, false)
 	c.Wipe()
 	m.schedule()

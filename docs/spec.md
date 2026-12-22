@@ -224,7 +224,7 @@ There is no master secret anywhere: keys are agreed node to node and never pass 
 1. I → R (**Init**): suite id, session id, `epk_I`, `ct_R = Encaps(spk_R)`, and I's WireGuard key sealed under a key derived from `ss_R`, so a passive observer can't tell who started the exchange.
 2. R → I (**Resp**): `ct_E = Encaps(epk_I)`, `ct_I = Encaps(spk_I)`, `confirm`. R keeps the PSK pending.
 3. I → R (**Conf**): a tag from the derived key. I resends it every second until acknowledged (5 tries).
-4. R → I (**Ack**): R installs the PSK only on a valid Conf, then acknowledges; I installs on the Ack.
+4. R → I (**Ack**): R installs the PSK only on a valid Conf, then acknowledges; I installs on the Ack. Each gives the other 10 s, the time it was asleep counted: a Conf or an Ack that comes later installs nothing.
 
 An Init and a Resp have a second form, **Init2** and **Resp2** (type bytes `0x15` and `0x16`; an Init is `0x11`, a Resp `0x12`). An Init2 is an Init under the other type byte. A Resp2 is a Resp followed by a 32-byte tag over everything before it: `key = KDF(ss_R, session id, "keyx resp auth")`, `tag = KDF(key, Hash("keyx resp tag", Resp2 without the tag), "keyx resp tag")`, with the suite's KDF and hash. Only the responder the Init was made for can make the tag, and the initiator checks it with one hash before any KEM work. An Init2 is answered with a Resp2 and an Init with a Resp; the type byte is covered by the Init's MAC, its AEAD and the transcript, so the form can't be changed on the way. An initiator sends Init2 to a peer that lists `pq-resp-tag` (§10) and Init to any other, on every attempt, and takes only the form it asked for: there is no falling back from one to the other.
 

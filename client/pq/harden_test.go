@@ -507,6 +507,54 @@ func TestHeldBackInitConfAheadOfTheNewerOne(t *testing.T) {
 	}
 }
 
+// An exchange that is not finished in time is over on both ends, whether or
+// not the timer has had its turn: it doesn't run while the system sleeps. An
+// InitConf or an Ack held back until the node it is for woke up used to
+// install a PSK agreed before the sleep, as if it were new, which the other
+// end had long given up.
+func TestHeldBackConfirmationAfterASleep(t *testing.T) {
+	for _, typ := range []byte{keyx.TypeConf, keyx.TypeAck} {
+		for _, timerFirst := range []bool{false, true} {
+			s := newSim(t)
+			sleeper, other := s.hi, s.lo // an InitConf goes to the higher side
+			if typ == keyx.TypeAck {
+				sleeper, other = s.lo, s.hi
+			}
+			// The pair's first exchange, but for the message that ends it.
+			// (The first: the sleep is logged at the real time, which the
+			// simulated clocks must not have run ahead of; Elapsed.)
+			var held []byte
+			s.tick(s.lo)
+			for range 6 {
+				for _, x := range [][2]*simNode{{s.lo, s.hi}, {s.hi, s.lo}} {
+					for _, f := range x[0].q.drain() {
+						if x[1] == sleeper && frameType(f) == typ {
+							held = f
+							continue
+						}
+						x[1].arrive(f, x[0].addr)
+					}
+				}
+			}
+			if held == nil {
+				t.Fatalf("no message of type %#x in the exchange", typ)
+			}
+			s.sleep(sleeper, 2*time.Hour)
+			if timerFirst {
+				sleeper.m.tick()
+			}
+			sleeper.arrive(held, other.addr)
+			if _, n := sleeper.sink.last(other.st.WG); n != 0 {
+				t.Errorf("type %#x, the timer pass first %v: a PSK agreed two hours ago was installed", typ, timerFirst)
+			}
+			sleeper.m.KickAll()
+			if took, ok := s.run(time.Minute, s.agreed); !ok || took > RetryEvery {
+				t.Errorf("type %#x, the timer pass first %v: the pair agreed %v after the sleep (%v)", typ, timerFirst, took, ok)
+			}
+		}
+	}
+}
+
 // A node that has started over takes the first Inits it sees that are not
 // too old, so old ones sent again get through one a second. They don't keep
 // the peer waiting: an Init dated now is taken in the same second. Still at

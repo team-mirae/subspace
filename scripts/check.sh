@@ -14,8 +14,9 @@
 #   7. code that ships (not _test.go) keeps TLS verification on, sets a TLS
 #      MinVersion of 1.3 (1.2 where it must) and imports unsafe only where
 #      listed
-#   8. there is assembly only where listed, and the plain ciphers that tests
-#      compare with are in no binary
+#   8. there is assembly only where listed, and what only tests may import
+#      (the plain ciphers they compare with, the look at the registers) is in
+#      no binary
 set -eu
 cd "$(dirname "$0")/.."
 MOD=github.com/team-mirae/subspace
@@ -119,15 +120,20 @@ done
 # Assembly is outside what the compiler, the race detector and most reviewers
 # can check, so each file is listed here: only functions on fixed-size arrays
 # with no branch on data, that a Go implementation computes too (build tag
-# purego) and tests compare with it. No objects and no C.
-ASM_OK='core/crypto/chacha20/wide_arm64.s core/crypto/chacha20/wide_amd64.s'
+# purego) and tests compare with it. The two in internal/registers are in no
+# binary: with them a test sees that the others leave no key in the registers
+# or on the stack. No objects and no C.
+ASM_OK='core/crypto/chacha20/wide_arm64.s core/crypto/chacha20/wide_amd64.s
+core/crypto/internal/registers/read_arm64.s core/crypto/internal/registers/read_amd64.s'
 for f in $(git ls-files --cached --others --exclude-standard '*.s' '*.S' '*.c' '*.h' '*.syso' '*.a' '*.o'); do
 	listed "$f" "$ASM_OK" || err "$f: assembly, C or an object outside ASM_OK"
 	head -n 1 "$f" | grep -qx '// SPDX-License-Identifier: BSD-2-Clause' || err "missing SPDX header: $f"
 done
-hit=$(go list -f '{{.ImportPath}}: {{join .Imports " "}}' ./... | grep " $MOD/core/crypto/internal/reference\( \|\$\)" || true)
-[ -z "$hit" ] || err "core/crypto/internal/reference is for tests only:
+for p in reference registers; do
+	hit=$(go list -f '{{.ImportPath}}: {{join .Imports " "}}' ./... | grep " $MOD/core/crypto/internal/$p\( \|\$\)" || true)
+	[ -z "$hit" ] || err "core/crypto/internal/$p is for tests only:
 $hit"
+done
 
 unformatted=$(gofmt -l $(git ls-files --cached --others --exclude-standard '*.go'))
 [ -z "$unformatted" ] || err "gofmt needed:

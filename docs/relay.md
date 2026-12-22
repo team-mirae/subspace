@@ -61,7 +61,7 @@ The master is the coordinator of a network. The relay's own code and output stil
   `Tickets` signed per node. Relay-tranche nodes never appear as peers.
 - `POST /api/v1/relay/sync` (node mTLS, active relay-tranche node only; others get 403): stores the
   usage report (in memory; persisted at most hourly, or at once on a new day / new cap hit),
-  answers `RelaySyncResponse{TicketKey, Denylist, RevokedSerials, Enabled, Version}` (gzipped from 1 KiB up, if
+  answers `RelaySyncResponse{TicketKey, PreviousTicketKeys, Denylist, RevokedSerials, Serves, Enabled, Version}` (gzipped from 1 KiB up, if
   the relay's `Accept-Encoding` takes it, as Go's client's does). Long-poll like node sync:
   answers at once when `RelaySyncRequest.KnownVersion` isn't the current `Version` (0 never is),
   else when the config changes, else 204 at the deadline, so quarantine/disable reach relays within
@@ -103,7 +103,8 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
   `RELAY_NODE_SHARE` (part of the cap the nodes of one owner may use together per day,
   default `25%`, or a fraction such as `0.25`), `RELAY_DAY_UTC_OFFSET` (default `+09:00`),
   `RELAY_REQUIRE_BIND_CHECK`, `RELAY_REFUSE_ANY_RELAY_TICKETS` (both `true` unless set to
-  `false`; see below). A value that doesn't parse, or is out of range, NaN or infinite, stops the relay at
+  `false`; see below), `SUBSPACE_UDP_BATCH` (`false` sends and reads UDP datagrams one at a time
+  on Linux; [operations](operations.md) says when). A value of the `RELAY_*` variables that doesn't parse, or is out of range, NaN or infinite, stops the relay at
   startup. Besides `identity.json` it keeps `usage.json` (the cap counter), `config.json` (the
   last configuration from the master, so it serves on it while the master can't be reached)
   and `status.json` (written every 5 s, read by `relay status`).

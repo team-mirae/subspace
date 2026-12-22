@@ -315,7 +315,8 @@ approved models (AAGUIDs) in the second (existing files are kept), then restart 
 Until both are filled in, no key counts as a hardware key (docs/operations.md, Hardware keys).
 
 Next, on a new host:
-  master init -chown master -data /var/lib/master -env /etc/master/.env -admin <you> -mesh-cidr <cidr>
+  master init -chown master -data /var/lib/master -env /etc/master/.env -admin <you> \
+    -control-host <host> -mesh-domain <domain> -gate-domain <domain> -mesh-cidr <cidr>
   systemctl enable --now master master-backup.timer
 See docs/deploy-next.md (scripts/deploy-next.sh does these steps on AWS).
 `)

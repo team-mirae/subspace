@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// hyperspace sign-in: WebAuthn ceremonies for registration, sign-in and
+// subspace sign-in: WebAuthn ceremonies for registration, sign-in and
 // adding keys. No dependencies; served with a strict CSP.
 "use strict";
 
@@ -234,7 +234,7 @@ document.addEventListener("DOMContentLoaded", () => {
         device.querySelectorAll("button").forEach((b) => b.remove());
         status(res.ip
           ? `Approved: ${res.node} is enrolled with address ${res.ip}. You can close this page.`
-          : `Approved: relay ${res.node} is enrolled (disabled until configured with hyperspace relay set). You can close this page.`);
+          : `Approved: relay ${res.node} is enrolled (disabled until configured with master relay set). You can close this page.`);
         device.dataset.done = "1";
       });
     });

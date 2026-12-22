@@ -195,7 +195,7 @@ func serve(args []string) error {
 	maxPerSite := fs.Int("max-conns-per-site", gate.DefaultMaxPerSite, "most connections of one IPv4 /24 or IPv6 /48")
 	maxWSPerSite := fs.Int("max-websockets-per-site", gate.DefaultMaxUpgradesPerSite, "most WebSockets one IPv4 /24 or IPv6 /48 may have open; 0 for no limit")
 	headerWait := fs.Duration("upstream-header-timeout", gate.UpstreamHeaderTimeout, "longest an upstream may take to start its answer (how long a long poll may hold back its headers); at least 1s")
-	maxHeader := fs.Int("max-header-bytes", defaultMaxHeader, "most a request's headers may hold, in bytes; a larger request gets 431")
+	maxHeader := fs.Int("max-header-bytes", defaultMaxHeader, "most a request's headers may hold, in bytes; a larger request gets 431 or, over HTTP/2, mostly a closed connection")
 	maxMemory := fs.Int("max-memory", 0, "MiB of memory midway may hold; over it, requests wait and connections are closed until it is under it again; 0 for a quarter of the host's")
 	maxLongWaits := fs.Int("max-long-waits-per-site", gate.DefaultMaxLongWaitsPerSite, "most requests of one IPv4 /24 or IPv6 /48 that may wait longer than a minute for their upstream to start an answer (long polls); others end with 504 then; 0 for no limit")
 	fs.Parse(args)

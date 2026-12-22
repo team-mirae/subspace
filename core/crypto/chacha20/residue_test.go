@@ -102,7 +102,7 @@ func TestHChaCha20LeavesNoState(t *testing.T) {
 		for i := range 4 {
 			x[12+i] = binary.LittleEndian.Uint32(nonce[4*i:])
 		}
-		rounds(&x)
+		rounds(&x, &x)
 		var secret []byte
 		for _, w := range x[4:12] {
 			secret = binary.LittleEndian.AppendUint32(secret, w)
@@ -112,4 +112,47 @@ func TestHChaCha20LeavesNoState(t *testing.T) {
 		}
 	}
 	t.Error("the state after the rounds is still on the stack")
+}
+
+// xorBlockResidue calls xorBlock and looks at what it left. Go copies arrays
+// through vector registers, so the test's own copies of the key may still be
+// there: xorWide, on another state, sets them all to zero first.
+//
+//go:norace
+//go:noinline
+func xorBlockResidue(r *registers.Residue, dst, src *[BlockSize]byte, state *[16]uint32, wide *[wideSize]byte, other *[16]uint32) {
+	xorWide(wide, wide, other)
+	xorBlock(dst, src, state)
+	registers.Read(r)
+}
+
+// xorBlock leaves no word of the key in the vector registers: it takes the
+// state's words one by one and makes no copy of the array.
+func TestXorBlockLeavesNoKeyInRegisters(t *testing.T) {
+	var found []string
+	for seed := range uint64(10) { // tries, as in TestXorWideLeavesNothingBehind
+		key, nonce, msg := testInput(300+seed, BlockSize)
+		var c Cipher
+		c.Init(&key, &nonce)
+		var r registers.Residue
+		var out [BlockSize]byte
+		var wide [wideSize]byte
+		var other [16]uint32
+		xorBlockResidue(&r, &out, (*[BlockSize]byte)(msg), &c.state, &wide, &other)
+
+		found = nil
+		for i, v := range r.Vectors {
+			for w := range 8 {
+				if bytes.Contains(v[:], key[4*w:4*w+4]) {
+					found = append(found, fmt.Sprintf("vector register %d holds word %d of the key", i, w))
+				}
+			}
+		}
+		if len(found) == 0 {
+			return
+		}
+	}
+	for _, f := range found {
+		t.Error(f)
+	}
 }

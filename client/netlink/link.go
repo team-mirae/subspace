@@ -27,6 +27,7 @@ const (
 
 	iflaIfname   = 3
 	iflaMTU      = 4
+	iflaMaster   = 10
 	iflaLinkInfo = 18
 	iflaInfoKind = 1
 
@@ -59,6 +60,9 @@ type Link struct {
 	MTU   int
 	Up    bool // administratively up (IFF_UP)
 	Flags uint32
+	// Master is the index of the interface this one is a port of (a
+	// bridge, a bond, a VRF); 0 for none.
+	Master int
 }
 
 // Route is a route through a device.
@@ -136,6 +140,7 @@ func parseLink(m message) (Link, error) {
 	}
 	l.Name = getStr(am, iflaIfname)
 	l.MTU = int(getU32(am, iflaMTU))
+	l.Master = int(getU32(am, iflaMaster))
 	if li, ok := am[iflaLinkInfo]; ok {
 		if im, err := attrMap(li); err == nil {
 			l.Kind = getStr(im, iflaInfoKind)

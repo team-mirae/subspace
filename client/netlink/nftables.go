@@ -42,14 +42,15 @@ const (
 	nftaExprName  = 1
 	nftaExprData  = 2
 
-	nftaSetTable   = 1
-	nftaSetName    = 2
-	nftaSetFlags   = 3
-	nftaSetKeyType = 4
-	nftaSetKeyLen  = 5
-	nftaSetDesc    = 9
-	nftaSetID      = 10
-	nftaSetDescSz  = 1
+	nftaSetTable    = 1
+	nftaSetName     = 2
+	nftaSetFlags    = 3
+	nftaSetKeyType  = 4
+	nftaSetKeyLen   = 5
+	nftaSetDesc     = 9
+	nftaSetID       = 10
+	nftaSetUserdata = 13
+	nftaSetDescSz   = 1
 
 	nftSetAnonymous = 0x1
 	nftSetConstant  = 0x2
@@ -144,9 +145,15 @@ const (
 	nfAccept = 1
 	nftJump  = 0xfffffffd // NFT_JUMP (-3)
 
-	nfInetLocalIn  = 1
-	nfInetForward  = 2
-	nfInetLocalOut = 3
+	nfInetPreRouting = 0
+	nfInetLocalIn    = 1
+	nfInetForward    = 2
+	nfInetLocalOut   = 3
+
+	// prioBeforeNAT is NF_IP_PRI_RAW_BEFORE_DEFRAG: a prerouting chain with
+	// it sees a packet, or each fragment of one, as it arrived, before
+	// connection tracking and any rule that rewrites its destination.
+	prioBeforeNAT = -450
 
 	ctStateInvalid     = 1
 	ctStateEstablished = 2
@@ -164,20 +171,22 @@ const (
 	maxNameLen     = 64
 	setElemsPerMsg = 512
 
+	chainGuard   = "guard"
 	chainInput   = "input"
 	chainOutput  = "output"
 	chainForward = "forward"
 	chainMesh    = "mesh"
 	chainAllow   = "allow"
 
-	// The table's own sets (TableSpec.Peers, PerSourceLimit); no Set in
-	// a TableSpec may have these names.
-	setPeers4 = "peers4"
-	setPeers6 = "peers6"
-	setMeter4 = "newsrc4"
-	setMeter6 = "newsrc6"
-	setLease  = "lease"
-	meterSize = 65536
+	// The table's own sets (TableSpec.Peers, PerSourceLimit, HostBridges);
+	// no Set in a TableSpec may have these names.
+	setPeers4  = "peers4"
+	setPeers6  = "peers6"
+	setMeter4  = "newsrc4"
+	setMeter6  = "newsrc6"
+	setLease   = "lease"
+	setBridges = "hostbridges"
+	meterSize  = 65536
 )
 
 // Family selects the address family of a source set.
@@ -254,6 +263,11 @@ func (a *Allow) icmpTypes() []uint8 {
 //
 //	set peers4 { type ipv4_addr . ipv4_addr; elements = { P . P, ... } }    (per Peers address; peers6 likewise)
 //	set newsrc4 { type ipv4_addr; size 65536; flags dynamic }    (with PerSourceLimit; newsrc6 likewise)
+//	set hostbridges { type ifname; elements = { B, ... } }
+//	chain guard {
+//		type filter hook prerouting priority -450; policy accept;
+//		ip daddr L iifname != IF iifname != "lo" iifname != @hostbridges counter drop    (per Local address)
+//	}
 //	chain input {
 //		type filter hook input priority P; policy accept;
 //		iifname IF jump mesh
@@ -312,8 +326,15 @@ func (a *Allow) icmpTypes() []uint8 {
 //
 // The node's own addresses are reachable only through the interface (and
 // from the host itself): Linux answers for any local address on any
-// interface, so without the input drop a host on the same link as another
-// interface could reach them with no policy applied.
+// interface, so without a drop a host on the same link as another
+// interface could reach them with no policy applied. The drop is made
+// twice. The guard chain comes before the host's own NAT: a container
+// published on a Local address is reached by a rule that rewrites the
+// destination in prerouting, after which the packet is forwarded and the
+// input chain never sees it, nor the address it was sent to. The input
+// chain then holds what the host's own bridges (HostBridges), which the
+// guard chain lets through to published containers, send to the host
+// itself, and what a rule rewrote to a Local address.
 //
 // New connections are accepted only to the node's own addresses (Local);
 // nothing new is forwarded from the interface to elsewhere (there are no
@@ -341,6 +362,11 @@ type TableSpec struct {
 	// is dropped, so one peer can't fill the kernel's conntrack table
 	// (nf_conntrack_max), and with it every other connection the host has.
 	PerSourceLimit int
+	// HostBridges are the interfaces, besides Interface and lo, from which
+	// a Local address may be sent to a container or virtual machine that
+	// the host publishes on it: the bridges that have nothing but those on
+	// them. A service of the host itself is not reachable from them.
+	HostBridges []string
 	// Expires, if not zero, is when the table stops passing anything
 	// through the interface, in either direction, by the kernel's wall
 	// clock: a lease its owner renews by applying the table again. Kernel
@@ -348,10 +374,10 @@ type TableSpec struct {
 	// the lease ends what they would go on carrying with no one left to
 	// apply revocations and policy changes.
 	Expires time.Time
-	// GuardOnly leaves out everything but the input chain's drop of the
-	// Local addresses on other interfaces: for the userspace datapath,
-	// whose own filter judges what arrives through the interface but
-	// never sees what arrives beside it.
+	// GuardOnly leaves out everything but the drops of the Local addresses
+	// on other interfaces (chains guard and input): for the userspace
+	// datapath, whose own filter judges what arrives through the interface
+	// but never sees what arrives beside it.
 	GuardOnly bool
 }
 
@@ -393,6 +419,11 @@ func validateSpec(name string, spec *TableSpec) error {
 			return fmt.Errorf("netlink: invalid peer address %v", p)
 		}
 	}
+	for _, n := range spec.HostBridges {
+		if err := validIfname(n); err != nil {
+			return err
+		}
+	}
 	if spec.PerSourceLimit < 0 || spec.PerSourceLimit > 1<<30 {
 		return fmt.Errorf("netlink: invalid per-source limit %d", spec.PerSourceLimit)
 	}
@@ -405,7 +436,7 @@ func validateSpec(name string, spec *TableSpec) error {
 		if err := validName("set", s.Name); err != nil {
 			return err
 		}
-		if len(s.Name) >= 2 && s.Name[:2] == "__" || slices.Contains([]string{setPeers4, setPeers6, setMeter4, setMeter6, setLease}, s.Name) {
+		if len(s.Name) >= 2 && s.Name[:2] == "__" || slices.Contains([]string{setPeers4, setPeers6, setMeter4, setMeter6, setLease, setBridges}, s.Name) {
 			return fmt.Errorf("netlink: set name %q is reserved", s.Name)
 		}
 		if sets[s.Name] != nil {
@@ -589,6 +620,13 @@ func (b *nftBuilder) newSetSized(name string, flags, keyType uint32, keyLen int,
 			e.end(d)
 		}
 		e.be32(nftaSetID, id)
+		if keyType == nftTypeIfname {
+			// The kernel keeps this for nft(8) and doesn't read it: a record
+			// (type, length, value) that says the keys are in the host's byte
+			// order. Without it nft lists every interface name as "".
+			const keyByteOrder, hostEndian = 0, 1
+			e.attr(nftaSetUserdata, ne.AppendUint32([]byte{keyByteOrder, 4}, hostEndian))
+		}
 	})
 	return id
 }
@@ -743,6 +781,16 @@ func (x *exprList) lookup(set string, id uint32) {
 	})
 }
 
+// lookupNot matches when reg 1 is not in the set.
+func (x *exprList) lookupNot(set string, id uint32) {
+	x.expr("lookup", func(e *encoder) {
+		e.str(nftaLookupSet, set)
+		e.be32(nftaLookupSreg, nftReg1)
+		e.be32(nftaLookupSetID, id)
+		e.be32(nftaLookupFlags, nftLookupFInv)
+	})
+}
+
 func (x *exprList) verdict(code uint32, chain string) {
 	x.expr("immediate", func(e *encoder) {
 		e.be32(nftaImmediateDreg, nftRegVerdict)
@@ -828,12 +876,7 @@ func (x *exprList) expired(id uint32) {
 		e.be32(nftaByteorderLen, 8)
 		e.be32(nftaByteorderSize, 8)
 	})
-	x.expr("lookup", func(e *encoder) {
-		e.str(nftaLookupSet, setLease)
-		e.be32(nftaLookupSreg, nftReg1)
-		e.be32(nftaLookupSetID, id)
-		e.be32(nftaLookupFlags, nftLookupFInv)
-	})
+	x.lookupNot(setLease, id)
 }
 
 // leaseElems are the lease set's elements for a lease that ends at t: the
@@ -875,9 +918,11 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 	b.addTable()
 	b.delTable()
 	b.addTable()
+	bridges := b.ifnameSet(setBridges, spec.HostBridges)
+	b.baseChain(chainGuard, nfInetPreRouting, prioBeforeNAT)
+	b.baseChain(chainInput, nfInetLocalIn, spec.Priority)
 	if spec.GuardOnly {
-		b.baseChain(chainInput, nfInetLocalIn, spec.Priority)
-		b.guardRules(spec)
+		b.guardRules(spec, bridges)
 		return b.rs
 	}
 
@@ -936,7 +981,6 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 
 	b.regularChain(chainMesh)
 	b.regularChain(chainAllow)
-	b.baseChain(chainInput, nfInetLocalIn, spec.Priority)
 	b.baseChain(chainOutput, nfInetLocalOut, spec.Priority)
 	b.baseChain(chainForward, nfInetForward, spec.Priority)
 
@@ -1086,7 +1130,7 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 		x.cmp(nftCmpEq, ifnameBytes(spec.Interface))
 		x.verdict(nftJump, chainMesh)
 	})
-	b.guardRules(spec)
+	b.guardRules(spec, bridges)
 	if !spec.Expires.IsZero() {
 		b.rule(chainOutput, "add rule: oifname "+spec.Interface+" meta time past lease counter drop", func(x *exprList) {
 			x.meta(nftMetaOifname)
@@ -1167,10 +1211,37 @@ func applyTableRequests(name string, spec *TableSpec) []request {
 	return b.rs
 }
 
-// guardRules adds, to the input chain, the drop of each Local address
-// arriving on any interface but spec.Interface and lo.
-func (b *nftBuilder) guardRules(spec *TableSpec) {
+// ifnameSet adds a set of interface names and returns its id.
+func (b *nftBuilder) ifnameSet(name string, ifnames []string) uint32 {
+	id := b.newSet(name, 0, nftTypeIfname, ifnamsiz)
+	var elems []setElem
+	for _, n := range slices.Compact(slices.Sorted(slices.Values(ifnames))) {
+		elems = append(elems, setElem{key: ifnameBytes(n)})
+	}
+	b.setElems(nftMsgNewSetElem, name, id, elems)
+	return id
+}
+
+// guardRules adds the drop of each Local address arriving on any interface
+// but spec.Interface and lo: to the guard chain, which passes the host's
+// own bridges (the set bridges), and to the input chain.
+func (b *nftBuilder) guardRules(spec *TableSpec, bridges uint32) {
 	for _, l := range spec.Local {
+		b.rule(chainGuard, "add rule: daddr "+l.String()+" not from "+spec.Interface+", lo or the host's bridges: drop", func(x *exprList) {
+			// The address first: nearly every packet the host receives is
+			// for another one, and is done with after this comparison.
+			x.nfproto(l.Is4())
+			x.daddr(l.Is4())
+			x.cmp(nftCmpEq, l.AsSlice())
+			x.meta(nftMetaIifname)
+			x.cmp(nftCmpNeq, ifnameBytes(spec.Interface))
+			x.meta(nftMetaIifname)
+			x.cmp(nftCmpNeq, ifnameBytes("lo"))
+			x.meta(nftMetaIifname)
+			x.lookupNot(setBridges, bridges)
+			x.counter()
+			x.verdict(nfDrop, "")
+		})
 		b.rule(chainInput, "add rule: daddr "+l.String()+" not from "+spec.Interface+" or lo: drop", func(x *exprList) {
 			x.meta(nftMetaIifname)
 			x.cmp(nftCmpNeq, ifnameBytes(spec.Interface))

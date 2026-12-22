@@ -571,6 +571,7 @@ func testSpec(dev string) TableSpec {
 		Peers: []netip.Addr{netip.MustParseAddr("10.253.0.2"), netip.MustParseAddr("10.253.0.3"),
 			netip.MustParseAddr("fd00:253::2"), netip.MustParseAddr("fd00:253::3")},
 		PerSourceLimit: 64,
+		HostBridges:    []string{"nlbra", "nlbrb"},
 		Expires:        time.Now().Add(time.Hour),
 		Sets: []Set{
 			{Name: "trusted4", Family: IPv4, Prefixes: []netip.Prefix{netip.MustParsePrefix("10.253.0.2/32"), netip.MustParsePrefix("10.96.0.0/16"), netip.MustParsePrefix("10.97.0.0/16"), netip.MustParsePrefix("10.96.4.0/24")}},
@@ -610,6 +611,10 @@ func TestIntegrationNFTables(t *testing.T) {
 		"set peers6 {\n\t\ttype ipv6_addr . ipv6_addr\n\t\telements = { fd00:253::2 . fd00:253::2,\n\t\t\t     fd00:253::3 . fd00:253::3 }",
 		"set newsrc4 {\n\t\ttype ipv4_addr\n\t\tsize 65536\n\t\tflags dynamic\n",
 		"set newsrc6 {\n\t\ttype ipv6_addr\n\t\tsize 65536\n\t\tflags dynamic\n",
+		"set hostbridges {\n\t\ttype ifname\n\t\telements = { \"nlbra\",\n\t\t\t     \"nlbrb\" }",
+		"chain guard {\n\t\ttype filter hook prerouting priority -450; policy accept;\n" +
+			"\t\tip daddr 10.253.0.1 iifname != \"nltest0\" iifname != \"lo\" iifname != @hostbridges counter packets 0 bytes 0 drop\n" +
+			"\t\tip6 daddr fd00:253::1 iifname != \"nltest0\" iifname != \"lo\" iifname != @hostbridges counter packets 0 bytes 0 drop\n\t}",
 		"chain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tiifname \"nltest0\" jump mesh\n" +
 			"\t\tiifname != \"nltest0\" iifname != \"lo\" ip daddr 10.253.0.1 counter packets 0 bytes 0 drop\n" +
 			"\t\tiifname != \"nltest0\" iifname != \"lo\" ip6 daddr fd00:253::1 counter packets 0 bytes 0 drop\n\t}",
@@ -662,7 +667,7 @@ func TestIntegrationNFTables(t *testing.T) {
 			kinds[k]++
 		}
 	}
-	if kinds["table"] != 1 || kinds["chain"] != 5 || kinds["set"] != 7 || kinds["rule"] != 36 {
+	if kinds["table"] != 1 || kinds["chain"] != 6 || kinds["set"] != 8 || kinds["rule"] != 38 {
 		t.Fatalf("nft -j inventory %v", kinds)
 	}
 	tables, err := c.Tables()
@@ -985,7 +990,11 @@ func TestHelperProcess(t *testing.T) {
 			if err != nil {
 				os.Exit(1)
 			}
-			conn.Write([]byte("hello"))
+			say := os.Getenv("NL_SAY")
+			if say == "" {
+				say = "hello"
+			}
+			conn.Write([]byte(say))
 			conn.Close()
 		}
 	default:
@@ -1353,6 +1362,9 @@ func TestIntegrationExitTableOthers(t *testing.T) {
 	t.Logf("nft list table:\n%s", text)
 	if !strings.Contains(text, "oifname \""+testIf+"\" counter packets 0 bytes 0 drop\n\t\tiifname @others oifname @others counter") {
 		t.Errorf("nft list lacks the rule for the other interfaces")
+	}
+	if !strings.Contains(text, "\"nloa0\"") || !strings.Contains(text, "\"nlob0\"") {
+		t.Errorf("nft doesn't list the names of the other interfaces")
 	}
 	if across() {
 		t.Error("with both interfaces among the others, one network still reaches the other through the host")

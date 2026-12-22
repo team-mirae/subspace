@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -502,6 +503,8 @@ func TestValidateSpec(t *testing.T) {
 		"4in6 peer":        func(s *TableSpec) string { s.Peers = []netip.Addr{netip.MustParseAddr("::ffff:10.0.0.1")}; return "t" },
 		"own set name":     func(s *TableSpec) string { s.Sets[0].Name = "peers4"; return "t" },
 		"meter set name":   func(s *TableSpec) string { s.Sets[0].Name = "newsrc6"; return "t" },
+		"bridge set name":  func(s *TableSpec) string { s.Sets[0].Name = "hostbridges"; return "t" },
+		"bad bridge name":  func(s *TableSpec) string { s.HostBridges = []string{"br/0"}; return "t" },
 		"negative limit":   func(s *TableSpec) string { s.PerSourceLimit = -1; return "t" },
 		"expiry pre-epoch": func(s *TableSpec) string { s.Expires = time.Unix(-5, 0); return "t" },
 	}
@@ -525,6 +528,8 @@ func TestApplyTableBatch(t *testing.T) {
 		Peers:     []netip.Addr{netip.MustParseAddr("10.97.0.3"), netip.MustParseAddr("10.97.0.3"), netip.MustParseAddr("fd00::3")},
 		Sets:      []Set{{Name: "core", Family: IPv4, Prefixes: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/16")}}},
 		Allow:     []Allow{{Source: "core", Proto: ProtoTCP, Ports: []PortRange{{22, 22}, {80, 90}}}},
+
+		HostBridges: []string{"docker0", "br-1", "docker0"},
 	}
 	ops := func(spec TableSpec) []string {
 		var ops []string
@@ -538,9 +543,11 @@ func TestApplyTableBatch(t *testing.T) {
 	}
 	want := []string{
 		"add table inet subspace", "delete table inet subspace", "add table inet subspace",
+		"add set hostbridges", "add elements to set hostbridges",
+		"add chain guard", "add chain input",
 		"add set core", "add elements to set core",
 		"add set peers4", "add elements to set peers4", "add set peers6", "add elements to set peers6",
-		"add chain mesh", "add chain allow", "add chain input", "add chain output", "add chain forward",
+		"add chain mesh", "add chain allow", "add chain output", "add chain forward",
 		"add rule: ct mark cut counter drop",
 		"add rule: ct state established accept",
 		"add rule: ct state related daddr 10.97.0.2 saddr . ct original saddr in peers accept",
@@ -553,7 +560,8 @@ func TestApplyTableBatch(t *testing.T) {
 		"add rule: counter drop",
 		"add set __set%d", "add elements to set __set%d", "add rule: allow 0",
 		"add rule: iifname subspace0 jump mesh",
-		"add rule: daddr 10.97.0.2 not from subspace0 or lo: drop", "add rule: daddr fd00::2 not from subspace0 or lo: drop",
+		"add rule: daddr 10.97.0.2 not from subspace0, lo or the host's bridges: drop", "add rule: daddr 10.97.0.2 not from subspace0 or lo: drop",
+		"add rule: daddr fd00::2 not from subspace0, lo or the host's bridges: drop", "add rule: daddr fd00::2 not from subspace0 or lo: drop",
 		"add rule: oifname subspace0 ct mark cut counter drop",
 		"add rule: iifname subspace0 ct mark cut counter drop",
 		"add rule: oifname subspace0 ct mark cut counter drop",
@@ -577,6 +585,41 @@ func TestApplyTableBatch(t *testing.T) {
 			pair := append(netip.MustParseAddr("10.97.0.3").AsSlice(), netip.MustParseAddr("10.97.0.3").AsSlice()...)
 			if bytes.Count(r.data, pair) != 1 {
 				t.Errorf("peers4 elements: %x", r.data)
+			}
+		}
+	}
+
+	// The guard alone: the two chains that drop the node's own addresses on
+	// other interfaces, the first of them before anything rewrites a
+	// destination.
+	guard := spec
+	guard.GuardOnly = true
+	if got, want := ops(guard), slices.Concat(want[:7], []string{
+		"add rule: daddr 10.97.0.2 not from subspace0, lo or the host's bridges: drop", "add rule: daddr 10.97.0.2 not from subspace0 or lo: drop",
+		"add rule: daddr fd00::2 not from subspace0, lo or the host's bridges: drop", "add rule: daddr fd00::2 not from subspace0 or lo: drop",
+	}); !slices.Equal(got, want) {
+		t.Fatalf("the guard's batch:\n%s", strings.Join(got, "\n"))
+	}
+	for _, r := range rs {
+		switch r.op {
+		case "add elements to set hostbridges":
+			if bytes.Count(r.data, ifnameBytes("docker0")) != 1 || bytes.Count(r.data, ifnameBytes("br-1")) != 1 {
+				t.Errorf("hostbridges elements: %x", r.data)
+			}
+		case "add set hostbridges", "add set core":
+			// Interface names are in the host's byte order, which nft(8) is
+			// told so that it lists them; addresses are not.
+			order := encoder{}
+			order.attr(nftaSetUserdata, ne.AppendUint32([]byte{0, 4}, 1))
+			if bytes.Contains(r.data, order.b) != (r.op == "add set hostbridges") {
+				t.Errorf("%s: %x", r.op, r.data)
+			}
+		case "add chain guard":
+			hook := encoder{}
+			hook.be32(nftaHookHooknum, 0)               // prerouting
+			hook.be32(nftaHookPrio, uint32(0xfffffe3e)) // -450
+			if !bytes.Contains(r.data, hook.b) {
+				t.Errorf("the guard chain's hook: %x lacks %x", r.data, hook.b)
 			}
 		}
 	}

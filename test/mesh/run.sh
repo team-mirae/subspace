@@ -17,7 +17,7 @@ net=subspace-mesh-$rid
 arch=$(docker info --format '{{.Architecture}}'); case $arch in aarch64|arm64) goarch=arm64;; *) goarch=amd64;; esac
 log() { printf '\n== %s\n' "$*"; }
 fail() { echo "FAIL: $*"; echo "--- master log"; docker logs hs$rid 2>&1 | tail -30; for n in n1 n2 n3; do echo "--- $n daemon"; docker exec ss$rid-$n tail -20 /tmp/daemon.log 2>/dev/null; done; exit 1; }
-cleanup() { docker rm -f www$rid lan$rid hs$rid ss$rid-n1 ss$rid-n2 ss$rid-n3 ss$rid-n4 ss$rid-n5 ss$rid-n6 ss$rid-n7 ss$rid-n8 >/dev/null 2>&1 || true; docker network rm $net inet$rid lan$rid >/dev/null 2>&1 || true; rm -rf "$work"; }
+cleanup() { docker rm -f www$rid lan$rid nbr$rid hs$rid ss$rid-n1 ss$rid-n2 ss$rid-n3 ss$rid-n4 ss$rid-n5 ss$rid-n6 ss$rid-n7 ss$rid-n8 >/dev/null 2>&1 || true; docker network rm $net inet$rid lan$rid >/dev/null 2>&1 || true; rm -rf "$work"; }
 trap cleanup EXIT
 
 log "build (linux/$goarch)"
@@ -105,6 +105,48 @@ docker exec -d ss$rid-n1 sh -c "nc -lk -p 7777 >/dev/null 2>&1"
 sleep 0.3
 docker exec ss$rid-n1 sh -c "echo hi | timeout 3 nc -N -w 2 $ip2 7777" || fail "positive control: core could not reach tcp/7777 on cloud"; echo "ok  n1 -> n2 tcp/7777 (positive control)"
 docker exec ss$rid-n2 sh -c "echo hi | timeout 3 nc -N -w 2 $ip1 7777" && fail "cloud reached a TCP port on core"; echo "ok  n2 -/-> n1 tcp/7777"
+
+log "a container published on a node's mesh address is reached through the mesh only"
+# As a container runtime does it: a rule of n3's own rewrites what comes for
+# port 5432 of its mesh address to a "container" behind a bridge.
+was_fwd=$(docker exec ss$rid-n3 cat /proc/sys/net/ipv4/ip_forward)
+docker exec ss$rid-n3 sh -ec '
+	echo 1 > /proc/sys/net/ipv4/ip_forward
+	for n in 1 2; do
+		ip netns add box$n
+		ip link add br-box$n type bridge
+		ip link add vbox$n type veth peer name eth0 netns box$n
+		ip link set vbox$n master br-box$n
+		ip addr add 203.0.113.$((n * 16 + 1))/28 dev br-box$n
+		ip link set vbox$n up
+		ip link set br-box$n up
+		ip -n box$n addr add 203.0.113.$((n * 16 + 2))/28 dev eth0
+		ip -n box$n link set lo up
+		ip -n box$n link set eth0 up
+		ip -n box$n route add default via 203.0.113.$((n * 16 + 1))
+	done
+	nft "add table ip publish; add chain ip publish pre { type nat hook prerouting priority -100; }; add rule ip publish pre ip daddr '$ip3' tcp dport 5432 dnat to 203.0.113.18"'
+docker exec -d ss$rid-n3 ip netns exec box1 sh -c 'while :; do echo box | nc -l -p 5432 -q 1; done'
+published() { docker exec $1 sh -c "${2:-} nc -w 2 $ip3 5432 </dev/null" 2>/dev/null || true; }
+reaches() { for _ in $(seq 10); do [ "$(published "$@")" = box ] && return 0; sleep 0.5; done; return 1; }
+reaches ss$rid-n1 || fail "n1 can't reach the container published on n3's mesh address"
+echo "ok  n1 -> n3 tcp/5432 reaches the container behind it"
+# The daemon finds the containers' bridges itself, within a few seconds.
+reaches ss$rid-n3 'ip netns exec box2' || fail "a container on n3 can't reach the published port: $(docker exec ss$rid-n3 nft list table inet subspace)"
+echo "ok  another container on n3 does too"
+# A neighbour on n3's own network that sends the mesh address to n3.
+docker run -d --name nbr$rid --network $net --privileged subspace-mesh sleep infinity >/dev/null
+docker exec nbr$rid ip route add $ip3/32 via $(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" ss$rid-n3)
+dropped() { docker exec ss$rid-n3 nft list chain inet subspace guard | grep -q 'counter packets [1-9][0-9]* bytes [0-9]* drop'; }
+for _ in 1 2 3; do # (the counter starts over when the daemon installs the table again)
+	got=$(published nbr$rid)
+	[ -z "$got" ] || fail "a neighbour on n3's network reached the container published on its mesh address: $got"
+	dropped && break
+done
+dropped || fail "the guard dropped nothing: $(docker exec ss$rid-n3 nft list table inet subspace)"
+echo "ok  a neighbour on n3's own network doesn't (dropped before n3's NAT)"
+docker rm -f nbr$rid >/dev/null
+docker exec ss$rid-n3 sh -c "pkill -f '[n]c -l -p 5432'; nft delete table ip publish; ip netns del box1; ip netns del box2; ip link del br-box1; ip link del br-box2; echo $was_fwd > /proc/sys/net/ipv4/ip_forward"
 
 log "a daemon restart on a userspace node keeps the connections into it (the filter's flow table is carried over)"
 docker exec -d ss$rid-n3 sh -c "nc -l -p 7900 >/tmp/held 2>&1"

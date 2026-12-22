@@ -48,6 +48,8 @@ type fakeNL struct {
 	afterApply func() // runs right after a successful ApplyTable
 	// exits are the exit tables as applied (each is in tables too).
 	exits map[string]netlink.ExitSpec
+	// links are the host's interfaces.
+	links []netlink.Link
 	// outs are the out guards as applied (each is in tables too).
 	outs           map[string]netlink.OutGuardSpec
 	afterExitApply func() // runs right after a successful ApplyExitTable
@@ -296,6 +298,13 @@ func (f *fakeNL) Tables() ([]string, error) {
 		out = append(out, name)
 	}
 	return out, nil
+}
+
+func (f *fakeNL) Links() ([]netlink.Link, error) {
+	if err := f.call("Links"); err != nil {
+		return nil, err
+	}
+	return slices.Clone(f.links), nil
 }
 
 func (f *fakeNL) MarkConntrack(sel func(netlink.Flow) bool, _ uint32) (int, error) {

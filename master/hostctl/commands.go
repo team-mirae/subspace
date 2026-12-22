@@ -1014,10 +1014,14 @@ func hostUserID(r store.Reader) (string, error) {
 	return "", errors.New("no admin user")
 }
 
+// maxDays is the longest time a command takes in days, a hundred years. A
+// time.Duration ends at 292, and past that wraps around to any length.
+const maxDays = 36500
+
 func parseDays(s string) (time.Duration, error) {
 	if d, ok := strings.CutSuffix(s, "d"); ok {
 		var n int
-		if _, err := fmt.Sscan(d, &n); err != nil || n <= 0 {
+		if _, err := fmt.Sscan(d, &n); err != nil || n <= 0 || n > maxDays {
 			return 0, fmt.Errorf("bad duration %q", s)
 		}
 		return time.Duration(n) * 24 * time.Hour, nil
@@ -1163,7 +1167,7 @@ func cmdNodeReauthorize(e *env, fs *flag.FlagSet, a []string) error {
 		most := coord.KeyLifetime(t)
 		life := most
 		if days != 0 {
-			if life = time.Duration(days) * 24 * time.Hour; days < 0 || life > most {
+			if life = time.Duration(days) * 24 * time.Hour; days < 0 || days > maxDays || life > most {
 				return fmt.Errorf("-days must be 1 to %d for a node in tranche %s", int(most/(24*time.Hour)), t.Name)
 			}
 		}

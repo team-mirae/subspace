@@ -3,8 +3,6 @@
 package coord
 
 import (
-	"bytes"
-	"compress/gzip"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -246,8 +244,8 @@ func BenchmarkSync(b *testing.B) {
 
 // BenchmarkAnswer measures how a map that differs from the one a node holds
 // in one peer's address goes out: whole, as to a node that holds none that
-// is known here, or as what changed (mapdelta.go). The sizes are of the
-// answer's body, as it is and gzipped.
+// is known here, plain or gzipped (gzip.go), or as what changed
+// (mapdelta.go). The size is the answer's body, on average: it is padded.
 func BenchmarkAnswer(b *testing.B) {
 	for _, n := range []int{12, 100} {
 		w := newBenchMesh(b, n, 1)
@@ -275,27 +273,24 @@ func BenchmarkAnswer(b *testing.B) {
 		moved.Endpoints[0] = netip.MustParseAddrPort("10.20.30.40:41820")
 		c.updateState(w.nodes[n/2].ID, w.nodes[n/2].OwnerUserID, moved, false)
 		after := sign()
-		for _, how := range []string{"whole", "changes"} {
+		for _, how := range []string{"whole", "gzip", "changes"} {
 			var base *heldMap
-			if how == "changes" {
+			req := httptest.NewRequest("POST", api.PathSync, nil)
+			switch how {
+			case "gzip":
+				req.Header.Set("Accept-Encoding", "gzip")
+			case "changes":
 				base = &heldMap{payload: before.Payload}
 			}
 			b.Run(fmt.Sprintf("n=%d/%s", n, how), func(b *testing.B) {
 				b.ReportAllocs()
-				var size int
-				var body []byte
+				size := 0
 				for b.Loop() {
 					rec := httptest.NewRecorder()
-					writeMap(rec, after, base)
-					body = rec.Body.Bytes()
-					size = len(body)
+					writeMap(rec, req, after, base)
+					size += rec.Body.Len()
 				}
-				var z bytes.Buffer
-				zw := gzip.NewWriter(&z)
-				zw.Write(body)
-				zw.Close()
-				b.ReportMetric(float64(size), "bytes")
-				b.ReportMetric(float64(z.Len()), "gzip-bytes")
+				b.ReportMetric(float64(size)/float64(b.N), "bytes")
 			})
 		}
 	}

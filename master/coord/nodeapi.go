@@ -382,7 +382,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 				if api.HasCap(req.Caps, api.SyncCapMapDelta) {
 					c.held.keep(id, heldMap{hash: sha256.Sum256(sm.Payload), payload: sm.Payload, peers: peers, sent: now})
 				}
-				writeMap(w, sm, base)
+				writeMap(w, r, sm, base)
 				return
 			}
 		}

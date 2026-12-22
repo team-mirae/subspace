@@ -299,7 +299,8 @@ func (s SignedNetMap) Verify(pinned []byte) (*NetMap, error) {
 
 // NetMap is everything a node needs to configure its datapath. It only
 // contains peers the node may exchange traffic with (spec §3c peer
-// visibility).
+// visibility). It holds no secret, and may hold none: it travels compressed
+// (docs/spec.md §10, "Compression").
 type NetMap struct {
 	Version      uint64    `json:"version"`
 	Issued       time.Time `json:"issued"`
@@ -459,7 +460,8 @@ type RelaySyncRequest struct {
 	KnownVersion uint64 `json:"known_version"`
 }
 
-// RelaySyncResponse configures a relay.
+// RelaySyncResponse configures a relay. It holds no secret, and may hold
+// none: it travels compressed (docs/spec.md §10, "Compression").
 type RelaySyncResponse struct {
 	TicketKey []byte `json:"ticket_key"` // Ed25519 public key tickets are signed with
 	// PreviousTicketKeys are ticket keys the coordinator retired but still
@@ -797,7 +799,9 @@ type GateRoute struct {
 }
 
 // GateConfig is a gate node's view: its routes, the key that signs user
-// assertions, and the mesh root for verifying upstream service certs.
+// assertions, and the mesh root for verifying upstream service certs. It
+// holds no secret, and may hold none: it travels compressed (docs/spec.md
+// §10, "Compression").
 type GateConfig struct {
 	// Version identifies the configuration apart from its times (routes,
 	// keys, revoked serials): never 0, and since v0.5.8 a digest, so

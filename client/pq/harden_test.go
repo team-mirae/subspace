@@ -507,6 +507,46 @@ func TestHeldBackInitConfAheadOfTheNewerOne(t *testing.T) {
 	}
 }
 
+// A node that has started over takes the first Inits it sees that are not
+// too old, so old ones sent again get through one a second. They don't keep
+// the peer waiting: an Init dated now is taken in the same second. Still at
+// most two in one second, whatever their dates.
+func TestRecordedInitsDoNotHoldUpTheNextOne(t *testing.T) {
+	start := time.Now()
+	var elapsed, off time.Duration
+	r, sr, _ := manager(t, func() time.Time { return start.Add(elapsed) })
+	i, si, _ := manager(t, func() time.Time { return start.Add(elapsed + off) })
+	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public()}})
+	r.manual, i.manual = true, true
+	from := netip.MustParseAddrPort("192.0.2.9:41821")
+	take := func(dated time.Duration) bool {
+		off = dated
+		_, ok := r.openInit(sealedInit(t, i, sr), from, false, nil)
+		return ok
+	}
+	for _, x := range []struct {
+		at, dated time.Duration
+		want      bool
+		what      string
+	}{
+		{0, -50 * time.Minute, true, "an Init from before, first after a start"},
+		{300 * time.Millisecond, -45 * time.Minute, false, "another in the same second"},
+		{400 * time.Millisecond, 0, true, "one dated now in that second"},
+		{500 * time.Millisecond, 0, false, "a second one dated now"},
+		{600 * time.Millisecond, 3 * time.Minute, false, "one dated ahead"},
+		{1500 * time.Millisecond, 3 * time.Minute, true, "one dated ahead, a second later"},
+		{1600 * time.Millisecond, 0, true, "one dated now after it"},
+		{1700 * time.Millisecond, 0, false, "a second one dated now after it"},
+		{1800 * time.Millisecond, 4 * time.Minute, false, "one more dated ahead"},
+		{2700 * time.Millisecond, 0, true, "one dated now, a second later"},
+	} {
+		elapsed = x.at
+		if got := take(x.dated); got != x.want {
+			t.Errorf("at %v, %s: taken %v, want %v", x.at, x.what, got, x.want)
+		}
+	}
+}
+
 // Round 11: a copy of the peer's genuine InitConf, sent first from an
 // address of the sender's choosing, completed the exchange there, and the
 // next rotation's one Init went to that address: five seconds lost each

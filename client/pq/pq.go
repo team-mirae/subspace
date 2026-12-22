@@ -65,7 +65,7 @@ const (
 	lateResp        = 5 * time.Second  // initiator: how long after an exchange its response, come again, says anything
 	confResend      = time.Second      // initiator: resend InitConf until acked
 	confTries       = 5
-	minInitInterval = time.Second // responder: at most one Init per peer per second
+	minInitInterval = time.Second // responder: at most one Init per peer per second (but see openInit)
 	// answerWait is how long an exchange of our own waits after we took an
 	// Init of the peer's: as long as the peer goes on sending the InitConf
 	// that completes its exchange (see attemptIn).
@@ -322,6 +322,7 @@ type peerState struct {
 	answered   uint64 // Inits answered so far (awaitConf.n)
 	acked      map[[8]byte]*ackedConf
 	lastInit   time.Time
+	lastSkewed bool       // that Init's time was more than maxInitSkew off ours
 	authKey    []byte     // MAC key for authenticated Inits (from the X25519 static-static secret)
 	frames     *frameKeys // keys for sealed frames (from the same)
 	lastTS     int64      // newest authenticated Init timestamp seen from this peer (replay guard)

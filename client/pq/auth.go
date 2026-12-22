@@ -268,6 +268,7 @@ type opened struct {
 type initState struct {
 	ts              int64
 	at              time.Time
+	skewed          bool
 	mac, resp       []byte
 	dupFrom, respTo []netip.AddrPort
 }
@@ -288,7 +289,7 @@ func (m *Manager) unopen(o opened) {
 		return
 	}
 	w := o.was
-	p.lastTS, p.lastInit, p.lastMAC = w.ts, w.at, w.mac
+	p.lastTS, p.lastInit, p.lastSkewed, p.lastMAC = w.ts, w.at, w.skewed, w.mac
 	p.lastResp, p.dupFrom, p.respTo = w.resp, w.dupFrom, w.respTo
 }
 
@@ -399,11 +400,19 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool, by *fr
 		// the Inits sent while it was are still replays.
 		p.wrongTS, floor = max(p.wrongTS, floor), 0
 	}
-	if t <= floor || (skewed && t <= p.wrongTS) || m.since(now, p.lastInit) < minInitInterval {
-		return opened{}, false // replay, or more than one per second
+	if t <= floor || (skewed && t <= p.wrongTS) {
+		return opened{}, false // replay
 	}
-	was := initState{ts: p.lastTS, at: p.lastInit, mac: p.lastMAC, resp: p.lastResp, dupFrom: p.dupFrom, respTo: p.respTo}
-	p.lastTS, p.lastInit, p.lastMAC = t, now, append([]byte(nil), mac...)
+	// One a second. But an Init dated now doesn't wait for one that was
+	// not: after a start, Inits recorded in the hour before get through,
+	// and sent again one a second they kept the peer's own from being
+	// taken for as long as they lasted. (So two a second, at most: of
+	// those dated now each still waits for the one before it.)
+	if m.since(now, p.lastInit) < minInitInterval && (skewed || !p.lastSkewed) {
+		return opened{}, false
+	}
+	was := initState{ts: p.lastTS, at: p.lastInit, skewed: p.lastSkewed, mac: p.lastMAC, resp: p.lastResp, dupFrom: p.dupFrom, respTo: p.respTo}
+	p.lastTS, p.lastInit, p.lastSkewed, p.lastMAC = t, now, skewed, append([]byte(nil), mac...)
 	p.lastResp, p.dupFrom, p.respTo = nil, nil, nil
 	return opened{peer: who, inner: inner, ts: t, mac: p.lastMAC, was: was}, true
 }

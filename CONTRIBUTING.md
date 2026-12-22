@@ -28,4 +28,5 @@ scripts/test.sh full    # for changes to the client, the gate or the deployment 
 
 `scripts/check.sh` alone checks the rules above that a script can check.
 
-Contributions are taken under the repository's license, BSD 2-Clause.
+Contributions are taken under the repository's license, BSD 2-Clause. The logo and the mascot are not under
+it ([`TRADEMARKS.md`](TRADEMARKS.md)): don't change them in a pull request.

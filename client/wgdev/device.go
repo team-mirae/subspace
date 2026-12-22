@@ -813,8 +813,10 @@ func (d *Device) readTUN() {
 		d.outbound(buf[:n], w)
 		if w.batch != nil {
 			// With what is already behind it, as far as it goes at once.
+			// (A packet that is not to be sent is empty, and counts.)
 			for i := 1; i < maxSendBatch; i++ {
-				if n = waiting.ReadWaiting(buf); n == 0 {
+				n, ok := waiting.ReadWaiting(buf)
+				if !ok {
 					break
 				}
 				d.outbound(buf[:n], w)

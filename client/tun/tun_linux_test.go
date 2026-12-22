@@ -32,8 +32,8 @@ func TestReadWaiting(t *testing.T) {
 	buf := make([]byte, 2048)
 	waiting := func(want string) {
 		t.Helper()
-		if n := d.ReadWaiting(buf); string(buf[:n]) != want {
-			t.Fatalf("got %q, want %q", buf[:n], want)
+		if n, ok := d.ReadWaiting(buf); string(buf[:n]) != want || ok != (want != "") {
+			t.Fatalf("got %q (%v), want %q", buf[:n], ok, want)
 		}
 	}
 	waiting("")
@@ -69,7 +69,7 @@ func TestReadWaiting(t *testing.T) {
 	}
 
 	d.Close()
-	if n := d.ReadWaiting(buf); n != 0 {
-		t.Fatalf("%d bytes from a closed device", n)
+	if n, ok := d.ReadWaiting(buf); n != 0 || ok {
+		t.Fatalf("%d bytes from a closed device (%v)", n, ok)
 	}
 }

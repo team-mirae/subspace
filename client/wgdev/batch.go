@@ -25,15 +25,18 @@ type BatchConn interface {
 // WaitingTUN is a TUN that can say whether another packet is there.
 type WaitingTUN interface {
 	TUN
-	// ReadWaiting is Read if a packet is waiting, and returns 0 at once if
-	// none is. The goroutine that calls Read calls it.
-	ReadWaiting(p []byte) int
+	// ReadWaiting is Read if a packet is waiting, and returns false at once
+	// if none is. It takes one packet. One that this node may not send
+	// comes as n 0: what waits for the batch to be sent waits for that one
+	// too, so the device has to count it. The goroutine that calls Read
+	// calls it.
+	ReadWaiting(p []byte) (n int, ok bool)
 }
 
-// maxSendBatch is how many packets of the TUN are read and encrypted before
-// the first of them leaves, at the most: those that were waiting behind it.
-// (At a few microseconds each that is less than what sending them one by
-// one took.)
+// maxSendBatch is how many packets of the TUN are read, and encrypted if
+// they are to be sent, before the first of them leaves, at the most: those
+// that were waiting behind it. (At a few microseconds each that is less than
+// what sending them one by one took.)
 const maxSendBatch = 32
 
 // sendBatch is transport messages to be sent together. It belongs to one

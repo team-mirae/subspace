@@ -42,13 +42,13 @@ type waitingTUN struct {
 	asked atomic.Int64
 }
 
-func (t *waitingTUN) ReadWaiting(b []byte) int {
+func (t *waitingTUN) ReadWaiting(b []byte) (int, bool) {
 	t.asked.Add(1)
 	select {
 	case p := <-t.in:
-		return copy(b, p)
+		return copy(b, p), true
 	default:
-		return 0
+		return 0, false
 	}
 }
 

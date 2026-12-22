@@ -72,16 +72,17 @@ func newLinuxTUN(fd int, name string) (*linuxTUN, error) {
 
 func (t *linuxTUN) Read(p []byte) (int, error) { return t.f.Read(p) }
 
-// ReadWaiting reads a packet into p if one is waiting, and returns 0 at
+// ReadWaiting reads a packet into p if one is waiting, and returns false at
 // once if none is, or if it can't be read: the next Read says why. It is
 // for the goroutine that reads.
-func (t *linuxTUN) ReadWaiting(p []byte) int {
+func (t *linuxTUN) ReadWaiting(p []byte) (int, bool) {
 	t.p, t.n = p, 0
-	if err := t.rc.Read(t.try); err != nil {
-		t.n = 0
-	}
+	err := t.rc.Read(t.try)
 	t.p = nil
-	return max(t.n, 0)
+	if err != nil || t.n <= 0 {
+		return 0, false
+	}
+	return t.n, true
 }
 
 func (t *linuxTUN) Write(p []byte) (int, error) { return t.f.Write(p) }

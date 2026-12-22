@@ -66,7 +66,7 @@ func (g *Gate) compress(rt *route, resp *http.Response) {
 
 // compressible reports whether a response may be compressed: it has a body
 // of a type that shrinks, in full (not a byte range), that nobody encoded
-// already and that may be transformed. An event stream is left alone.
+// already and that may be transformed.
 func compressible(resp *http.Response) bool {
 	switch c := resp.StatusCode; {
 	case c < 200, c == http.StatusNoContent, c == http.StatusResetContent, c == http.StatusPartialContent, c == http.StatusNotModified:
@@ -86,6 +86,12 @@ func compressible(resp *http.Response) bool {
 // shrinks: text in its many names, and the binary formats of the web that
 // are not compressed in themselves (WebAssembly to a third or less, TrueType
 // and OpenType fonts to a little over half). WOFF, images and archives are.
+//
+// Event streams shrink too, and the gate would hold no event back
+// (gzipBody). They are left alone for their readers' sake: each event is
+// meant to be acted on as it comes, and a client that decodes gzip in larger
+// pieces would see it late. JSON by lines may come as slowly, but is mostly
+// a result read to its end, so it is compressed.
 func compressibleType(ct string) bool {
 	ct, _, _ = strings.Cut(ct, ";")
 	ct = strings.ToLower(strings.TrimSpace(ct))

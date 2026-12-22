@@ -9,8 +9,8 @@
 // cryptography would take both. core/crypto/suite uses it as a third signature
 // on long-lived keys (root CA, release key, master identity).
 //
-// Signatures are 29,792 bytes and signing takes seconds: it is for keys that
-// sign rarely. Checked against NIST's ACVP vectors (testdata/).
+// Signatures are 29,792 bytes and signing takes seconds (each signature is
+// computed twice, see sign): it is for keys that sign rarely. Checked against NIST's ACVP vectors (testdata/).
 //
 // The algorithm and function names follow FIPS 205 so the code can be read
 // against it section by section.
@@ -56,6 +56,7 @@ const (
 var (
 	ErrKey     = errors.New("slhdsa: malformed key")
 	ErrContext = errors.New("slhdsa: context longer than 255 bytes")
+	ErrFault   = errors.New("slhdsa: two computations of one signature differ")
 )
 
 // PrivateKey is an SLH-DSA private key: SK.seed || SK.prf || PK.seed || PK.root.
@@ -160,12 +161,27 @@ func (sk *PrivateKey) SignDeterministic(message []byte, context string) ([]byte,
 	return sk.sign(message, context, nil)
 }
 
+// signOnce computes one signature (tests put a faulty computation in its place).
+var signOnce = (*PrivateKey).signInternal
+
+// sign computes the signature twice and gives it out only if both are the
+// same. After a computing error in one of the lower trees (a flipped bit,
+// say), a one-time key signs another value than in every other signature, which
+// it must never do. The result verifies all the same, because a verifier
+// computes with the values it is given, so verifying it here would not tell
+// (FIPS 205 §3.2; the security considerations of RFC 9814 and RFC 9909).
 func (sk *PrivateKey) sign(message []byte, context string, addrnd []byte) ([]byte, error) {
 	mp, err := externalMessage(message, context)
 	if err != nil {
 		return nil, err
 	}
-	return sk.signInternal(mp, addrnd), nil
+	sig, again := signOnce(sk, mp, addrnd), signOnce(sk, mp, addrnd)
+	if subtle.ConstantTimeCompare(sig, again) != 1 {
+		clear(sig)
+		clear(again)
+		return nil, ErrFault
+	}
+	return sig, nil
 }
 
 // Verify checks a signature on message under context (FIPS 205 Algorithm 24).

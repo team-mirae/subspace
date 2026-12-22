@@ -54,7 +54,7 @@ type Suite interface {
 	// RootSignature adds a hash-based signature (SLH-DSA) to Signature, for
 	// keys that sign rarely and must outlast a break of lattice cryptography:
 	// the root CA, the release key, the master's identity. All three halves
-	// must verify. Signing takes about a second; signatures are about 35 KB.
+	// must verify. Signing takes a second or more; signatures are about 35 KB.
 	RootSignature() Signature
 	// NewAEAD returns the suite's AEAD for a key of AEADKeySize bytes.
 	NewAEAD(key []byte) (cipher.AEAD, error)

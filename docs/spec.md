@@ -191,7 +191,7 @@ The one package meant to name public-key algorithms (enforced for `master` and `
 
 - **Hybrid KEM:** an encapsulation does both; the shared key is a SHA-512 hash over both shared secrets, both ciphertexts and the ECDH public key, so recovering it needs both broken. Encapsulation keys are 1701 bytes (1568 + 133).
 - **Hybrid signature:** both halves sign a SHA-512 digest of a domain label, a context string and the message; both must verify. A context (at most 255 bytes) separates purposes: a signature made for one never verifies for another. Signing gives the ECDSA half an s no larger than half the group order; verification still accepts either s, as older signers made both.
-- **Root signature:** the hybrid signature under its own label plus SLH-DSA over the same digest; all three must verify. It is implemented for keys that sign rarely (root CA, release key, master identity) but **not used yet**: those keys are still as listed below.
+- **Root signature:** the hybrid signature under its own label plus SLH-DSA over the same digest; all three must verify. The SLH-DSA half is computed twice and given out only if both results are the same: a computing error inside can leave a signature that verifies and still weakens the key. It is implemented for keys that sign rarely (root CA, release key, master identity) but **not used yet**: those keys are still as listed below.
 
 **Where the suite is used today:**
 - the node key exchange (`core/keyx`, below) and every node's static key;

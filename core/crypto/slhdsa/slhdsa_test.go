@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"testing"
 )
@@ -158,5 +159,47 @@ func TestRoundTrip(t *testing.T) {
 	corrupt[len(corrupt)-1] ^= 1
 	if _, err := NewPrivateKey(corrupt); err == nil {
 		t.Fatal("accepted a private key whose root doesn't match its seeds")
+	}
+}
+
+// A signature computed with an error is not given out, whichever of the two
+// computations had it. The error here is one that verifying does not show: a
+// wrong node in the FORS part, which the rest of the signature then signs.
+func TestFaultySignatureIsNotGivenOut(t *testing.T) {
+	seed := bytes.Repeat([]byte{7}, SeedSize)
+	sk, err := NewKeyFromSeeds(seed, seed, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	faulty := func(sk *PrivateKey, msg, addrnd []byte) []byte {
+		c := newCtx(sk.pkSeed[:], sk.skSeed[:])
+		r := c.prfMsg(sk.skPRF[:], addrnd, msg)
+		md, idxTree, idxLeaf := splitDigest(c.hMsg(r, sk.pkRoot[:], msg))
+		var adrs address
+		adrs.setTree(idxTree)
+		adrs.setTypeAndClear(forsTree)
+		adrs.setKeyPair(idxLeaf)
+		sigFors := c.forsSign(md, &adrs)
+		sigFors[n] ^= 1 // the first node of the first authentication path
+		pkFors := c.forsPKFromSig(sigFors, md, &adrs)
+		return append(append(r, sigFors...), c.htSign(pkFors, idxTree, idxLeaf)...)
+	}
+	mp, _ := externalMessage([]byte("m"), "ctx")
+	if !sk.PublicKey().verifyInternal(mp, faulty(sk, mp, seed)) {
+		t.Fatal("the faulty signature does not verify: this test needs another fault")
+	}
+
+	defer func() { signOnce = (*PrivateKey).signInternal }()
+	for bad := 1; bad <= 2; bad++ {
+		calls := 0
+		signOnce = func(sk *PrivateKey, msg, addrnd []byte) []byte {
+			if calls++; calls == bad {
+				return faulty(sk, msg, addrnd)
+			}
+			return sk.signInternal(msg, addrnd)
+		}
+		if sig, err := sk.Sign([]byte("m"), "ctx"); sig != nil || !errors.Is(err, ErrFault) {
+			t.Errorf("fault in computation %d: a signature of %d bytes, error %v", bad, len(sig), err)
+		}
 	}
 }

@@ -262,12 +262,14 @@ func (c *Coordinator) handleSSHCert(w http.ResponseWriter, r *http.Request) {
 		if snap.Tranches[src.TrancheID].Gate {
 			return errors.New("gate nodes get no SSH certificates")
 		}
-		// One answer for "no such node" and for a node this caller isn't
-		// shown in its map (no grant in either direction): the reason a
-		// connection is refused names the target's tranche, level and
-		// status, and a node must not learn those about nodes it can't see
-		// (spec §3c), by name or by sweeping mesh addresses.
-		if dst, ok = c.findTarget(mv, req.Target); !ok || snap.Grants(&src, &dst).Empty() && snap.Grants(&dst, &src).Empty() {
+		// One answer for "no such node" and for every node this caller may
+		// open nothing on: the reason a connection is refused names the
+		// target's tranche, level and status, and a node must not learn
+		// those about nodes it can't see (spec §3c), by name or by sweeping
+		// mesh addresses. That goes for a node that may open connections
+		// here too: the caller has its mesh address in its map, but
+		// neither its name nor its tranche (buildNetMap, finding #37).
+		if dst, ok = c.findTarget(mv, req.Target); !ok || snap.Grants(&src, &dst).Empty() {
 			return fmt.Errorf("no node %q that this node can reach", req.Target)
 		}
 		dstT, owner = snap.Tranches[dst.TrancheID], snap.Users[src.OwnerUserID]

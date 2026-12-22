@@ -591,6 +591,9 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 	if err != nil {
 		return model.Node{}, err
 	}
+	if testHookApproved != nil {
+		testHookApproved()
+	}
 	pub, _ := x509.ParsePKIXPublicKey(req.IdentityKey)
 
 	var node model.Node
@@ -603,6 +606,11 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 	refused := fmt.Errorf("this enrollment can't be approved: you may not enroll nodes into tranche %q, or the name %q is taken; "+
 		"pick another name (subspace up --name) or ask an admin", req.Tranche, req.Name)
 	err = c.Store.Update(actor, "node.enroll", func(tx *store.Tx) error {
+		// A node enrolled after its owner was suspended, or on a key that
+		// was removed meanwhile, would be there when they come back.
+		if !c.Auth.Stands(tx, actor) {
+			return auth.ErrSignInFailed
+		}
 		u, _ := store.Get(tx, db.Users, user.ID)
 		ts := store.Filter(tx, db.Tranches, func(t *model.Tranche) bool { return t.Name == req.Tranche })
 		if len(ts) != 1 {
@@ -632,16 +640,16 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 			}
 			return fmt.Errorf("a node named %q already exists; pick another name (subspace up --name)", req.Name)
 		}
-		// Nor a name another owner's node had until not long ago: that
-		// host may still answer to it. (The same answer again.)
-		if _, held := db.NameHeld(tx, "", owner, req.Name); held {
+		// Nor a name another owner's node had until not long ago (that host
+		// may still answer to it), a tranche's name, or the short name of an
+		// operator's DNS record (the node would answer for either in its
+		// peers' search domains). The same answer again: the approver learns
+		// no names from it. The log says which it was.
+		if err := db.CheckNodeName(tx, &model.Node{OwnerUserID: owner, TrancheID: t.ID}, req.Name); errors.Is(err, db.ErrNodeNameTaken) {
+			c.Log.Info("enrollment refused", "user", u.Username, "name", req.Name, "tranche", t.Name, "why", err)
 			return refused
-		}
-		// A node may not be named like a tranche: it would answer for the
-		// tranche's short and partial names in its peers' search domains.
-		// (The same answer as above: the approver learns no tranche names.)
-		if len(store.Filter(tx, db.Tranches, func(o *model.Tranche) bool { return o.Name == req.Name })) > 0 {
-			return refused
+		} else if err != nil {
+			return err
 		}
 		// Each node has keys of its own. The store holds WireGuard keys
 		// unique; ML-KEM keys are held so here. (Its answer would name the
@@ -707,6 +715,10 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 	c.enroll.mu.Unlock()
 	return node, nil
 }
+
+// testHookApproved, if set, runs between an approval's verification and the
+// commit it is for.
+var testHookApproved func()
 
 // errKeysInUse refuses an enrollment whose keys another node holds.
 var errKeysInUse = errors.New("this enrollment can't be approved: the device's WireGuard or ML-KEM key is another node's; " +

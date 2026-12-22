@@ -513,12 +513,10 @@ func cmdHost(argv []string) error {
 			args = append(args, a)
 		}
 	}
-	if name == "policy set" && len(args) == 1 {
-		b, err := os.ReadFile(args[0]) // send the content: the server may not read our files
-		if err != nil {
+	if name == "policy set" {
+		if err := inlineFile(args); err != nil {
 			return err
 		}
-		args[0] = string(b)
 	}
 	req := hostctl.Request{Cmd: name, Args: args, Caller: caller()}
 	resp, err := hostctl.Call(filepath.Join(data, socketName), req)
@@ -543,6 +541,23 @@ func cmdHost(argv []string) error {
 	fmt.Print(resp.Output)
 	if resp.Error != "" {
 		return errors.New(resp.Error)
+	}
+	return nil
+}
+
+// inlineFile puts the content of the file a command names in its place, the
+// first argument that is no flag: the server may not read our files.
+func inlineFile(args []string) error {
+	for i, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		b, err := os.ReadFile(a)
+		if err != nil {
+			return err
+		}
+		args[i] = string(b)
+		return nil
 	}
 	return nil
 }

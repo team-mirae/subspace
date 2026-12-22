@@ -231,6 +231,46 @@ func TestSSHCertDoesNotRevealHiddenNodes(t *testing.T) {
 	}
 }
 
+// Round 12: nor about a node that may open connections to it while it may
+// open none back. The box has that node's mesh address (its map needs it,
+// to answer) and is told neither its name nor its tranche; asking for a
+// certificate for that address, or for a guessed name, told it the tranche
+// and both levels, and that the name was right.
+func TestSSHCertDoesNotNameReplyOnlyPeers(t *testing.T) {
+	w := setup(t)
+	w.c.WithholdFromOldClients = true
+	mac, box := w.enroll("mac", "core"), w.enroll("box1", "edge") // both alice's: mac may open connections to the box
+	m, code := w.sync(box, 0)
+	if code != 200 || len(m.Peers) != 1 || m.Peers[0].MayOpen || m.Peers[0].Name != "" {
+		t.Fatalf("the box's map (%d) should have one peer, unnamed: %+v", code, m)
+	}
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	line, _ := sshcert.MarshalAuthorizedKey(pub, "test")
+	ask := func(n *node, target string) (int, string) {
+		t.Helper()
+		b, _ := json.Marshal(api.SSHCertRequest{Target: target, Principal: "root", PublicKey: line})
+		resp, err := n.client.Post(w.srv.URL+api.PathSSHCert, "application/json", bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		var e api.Error
+		json.Unmarshal(body, &e)
+		return resp.StatusCode, e.Error
+	}
+	codeNone, msgNone := ask(box, "nosuchnode")
+	for _, target := range []string{m.Peers[0].MeshIP4.String(), "mac", "mac.core.subspace.example.com"} {
+		if code, msg := ask(box, target); code != codeNone || msg != strings.Replace(msgNone, "nosuchnode", target, 1) {
+			t.Errorf("target %q: %d %q; a node that doesn't exist gets %d %q", target, code, msg, codeNone, msgNone)
+		}
+	}
+	// The other way the reason is given: the box is in mac's map by name.
+	if _, msg := ask(mac, "box1"); !strings.Contains(msg, "no policy rule grants an SSH principal") {
+		t.Errorf("mac asks for the box, which it may reach: %q, want the reason", msg)
+	}
+}
+
 // A gate node (midway) with a route to a target's tcp/22, whose owner a
 // rule lets log in anywhere, gets no user certificate: routes carry HTTP
 // for midway and nothing else (round-6 #184). The owner's own node does.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/validate"
+	"github.com/team-mirae/subspace/master/coord"
 	"github.com/team-mirae/subspace/master/db"
 	"github.com/team-mirae/subspace/master/store"
 )
@@ -145,6 +146,7 @@ func cmdDNSSet(e *env, fs *flag.FlagSet, a []string) error {
 			verb = "created"
 		}
 		e.printf("%s %s -> %s\n", verb, name, dnsTargetText(tx, r))
+		e.dnsHiddenNote(tx, &r)
 		return store.Put(tx, db.DNSRecords, r)
 	})
 }
@@ -194,8 +196,22 @@ func dnsEditTargets(e *env, a []string, add bool) error {
 		}
 		r.UpdatedBy, r.UpdatedAt = e.actor().Host, tx.Now()
 		e.printf("%s -> %s\n", name, dnsTargetText(tx, r))
+		e.dnsHiddenNote(tx, &r)
 		return store.Put(tx, db.DNSRecords, r)
 	})
+}
+
+// dnsHiddenNote says which nodes answer for a record's short name before it
+// does. Only a node that had its name first can: a new name that would hide
+// a record is refused (db.HiddenRecord).
+func (e *env) dnsHiddenNote(r store.Reader, rec *model.DNSRecord) {
+	for _, n := range db.NodesHidingRecord(r, rec) {
+		e.printf("  note: %s\n", hiddenText(r, rec, n))
+	}
+}
+
+func hiddenText(r store.Reader, rec *model.DNSRecord, n model.Node) string {
+	return fmt.Sprintf("node %s (%s) answers for this record's short name on the nodes that reach it: rename the node, or use the full name %s", n.Name, coord.NodeWhose(r, n), rec.Name)
 }
 
 func cmdDNSComment(e *env, _ *flag.FlagSet, a []string) error {

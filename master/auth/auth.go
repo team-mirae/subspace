@@ -643,12 +643,13 @@ func (s *Service) FinishLoginReplacing(ceremonyID string, resp AssertionResponse
 	if sess.AuthClass == model.AuthClassical && sess.ExpiresAt.After(s.Env.Cutoff) {
 		sess.ExpiresAt = s.Env.Cutoff
 	}
-	err = s.Store.Update(store.Actor{UserID: user.ID, CredentialID: cred.ID, AuthClass: sess.AuthClass}, "session.create", func(tx *store.Tx) error {
+	by := store.Actor{UserID: user.ID, CredentialID: cred.ID, AuthClass: sess.AuthClass}
+	err = s.Store.Update(by, "session.create", func(tx *store.Tx) error {
 		// The user and the key are read again here: a suspension (or a
 		// key removed or flagged) that committed since the assertion was
 		// checked has ended every session the user had, and must not
 		// leave this one behind, to come back when the user is resumed.
-		if !mayHoldSession(tx, user.ID, cred.ID) {
+		if !s.Stands(tx, by) {
 			return ErrSignInFailed
 		}
 		if replaces != "" {
@@ -667,15 +668,19 @@ func (s *Service) FinishLoginReplacing(ceremonyID string, resp AssertionResponse
 	return tok, sess, user, nil
 }
 
-// mayHoldSession reports whether a session for the user, made with the
-// credential, may exist as tx stands.
-func mayHoldSession(tx *store.Tx, userID, credID string) bool {
-	u, ok := store.Get(tx, db.Users, userID)
+// Stands reports whether what by, a user and the key they touched, signed
+// for still counts as r has them: the user is active, and the key one they
+// could sign in with now. An assertion is checked before the transaction
+// that acts on it, and another commit may come in between (the user
+// suspended, their keys reset, this one removed or flagged): whatever acts
+// on one asks again in its own transaction.
+func (s *Service) Stands(r store.Reader, by store.Actor) bool {
+	u, ok := store.Get(r, db.Users, by.UserID)
 	if !ok || u.Status != model.UserActive || u.Role() == model.RoleService {
 		return false
 	}
-	c, ok := store.Get(tx, db.Credentials, credID)
-	return ok && c.Status == model.CredentialActive && c.Flagged == ""
+	c, ok := store.Get(r, db.Credentials, by.CredentialID)
+	return ok && c.UserID == u.ID && s.usableBy(r, u, &c)
 }
 
 // testHookBeforeUse, if set, runs between an assertion's verification and
@@ -905,13 +910,22 @@ type Approval struct {
 var ErrApprovalNeeded = errors.New("this page is out of date; reload it and try again")
 
 // Approve verifies ap, made in a ceremony BeginBound started for purpose
-// and binding, and returns who approved (FinishBound).
+// and binding, and returns who approved (FinishBound). The transaction that
+// makes the change asks Stands whether that still counts.
 func (s *Service) Approve(sess model.Session, ap Approval, purpose string, binding []byte) (store.Actor, error) {
 	if ap.Ceremony == "" {
 		return store.Actor{}, ErrApprovalNeeded
 	}
-	return s.FinishBound(sess, ap.Ceremony, ap.Assertion, purpose, binding)
+	by, err := s.FinishBound(sess, ap.Ceremony, ap.Assertion, purpose, binding)
+	if err == nil && testHookApproved != nil {
+		testHookApproved()
+	}
+	return by, err
 }
+
+// testHookApproved, if set, runs once an approval has been verified, before
+// the commit it is for (tests put another commit there).
+var testHookApproved func()
 
 // BeginAddKey starts registering an additional key: id and opts are the
 // new key's registration, and approval and approvalOpts the assertion by
@@ -981,6 +995,10 @@ func (s *Service) FinishAddKey(sess model.Session, ceremonyID string, resp Regis
 		return model.Credential{}, err
 	}
 	err = s.Store.Update(approver, "credential.add", func(tx *store.Tx) error {
+		// A key added after its user was cut off would outlast it.
+		if !s.Stands(tx, approver) {
+			return ErrSignInFailed
+		}
 		if err := s.mayAddKey(tx, cred.UserID); err != nil {
 			return err
 		}

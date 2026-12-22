@@ -862,7 +862,7 @@ func (s *Server) renameError(u model.User, err error) error {
 		return &apiError{http.StatusConflict, err.Error()}
 	case errors.Is(err, coord.ErrRenameRefused):
 		return &apiError{http.StatusForbidden, err.Error()}
-	case errors.Is(err, coord.ErrRenameTooOften):
+	case errors.Is(err, coord.ErrRenameTooOften), errors.Is(err, coord.ErrNameTries):
 		return &apiError{http.StatusTooManyRequests, err.Error()}
 	case isStoreError(err):
 		s.Log.Warn("node rename failed", "user", u.Username, "err", err)

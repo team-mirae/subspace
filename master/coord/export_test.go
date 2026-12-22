@@ -32,6 +32,10 @@ func SetPublishHook(f func()) (restore func()) {
 	return func() { testHookPublishVerified = nil }
 }
 
+// SetHookApproved sets a function to run between an approval's
+// verification and the commit it is for.
+func SetHookApproved(fn func()) { testHookApproved = fn }
+
 // SpendSSHCertsOf uses up what is left of the SSH certificates the nodes
 // of owner may be issued together, and returns how many that was.
 func (c *Coordinator) SpendSSHCertsOf(owner string) int {

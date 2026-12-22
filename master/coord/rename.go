@@ -37,6 +37,8 @@ var (
 	ErrRenameRefused = errors.New("this node can't be renamed by its owner")
 	// ErrRenameTooOften: the node was renamed too often lately.
 	ErrRenameTooOften = errors.New("this node was renamed too often lately; try again later")
+	// ErrNameTries: the user asked for too many names in a short time.
+	ErrNameTries = errors.New("you tried too many names in a short time; try again in a few minutes")
 )
 
 // renameError is a refused rename: its text for the caller, and the kind.
@@ -180,6 +182,14 @@ func (c *Coordinator) BeginRenameNode(sess model.Session, user model.User, id, n
 	if sess.UserID != user.ID {
 		return "", auth.RequestOptions{}, auth.ErrNoSession
 	}
+	// What is refused here says that the name exists, whoever has it and
+	// wherever it is, before any touch. So a user asks for a few names at a
+	// time, free ones counted too: the page must not answer for a word
+	// list, with the names of nodes, tranches and DNS records that the user
+	// is shown nowhere (round 10).
+	if ok, _ := c.take(limitNameAsk, user.ID); !ok {
+		return "", auth.RequestOptions{}, ErrNameTries
+	}
 	var err error
 	c.Store.View(func(v *store.View) error {
 		_, _, err = checkOwnRename(v, id, user.ID, name, c.Now())
@@ -205,6 +215,9 @@ func (c *Coordinator) RenameOwnNode(sess model.Session, user model.User, id, nam
 	if err != nil {
 		return "", err
 	}
+	if testHookApproved != nil {
+		testHookApproved()
+	}
 	// The node is the user's before a token of its limit is taken.
 	c.Store.View(func(v *store.View) error {
 		_, _, err = checkOwnRename(v, id, user.ID, name, c.Now())
@@ -218,6 +231,9 @@ func (c *Coordinator) RenameOwnNode(sess model.Session, user model.User, id, nam
 	}
 	var old model.Node
 	err = c.Store.Update(actor, "node.rename", func(tx *store.Tx) error {
+		if !c.Auth.Stands(tx, actor) {
+			return auth.ErrSignInFailed
+		}
 		var err error
 		old, _, err = renameOwn(tx, id, user.ID, name)
 		return err

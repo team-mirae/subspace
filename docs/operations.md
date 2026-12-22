@@ -207,6 +207,7 @@ so the move is approved with a key.
 Owners rename their own nodes without an admin: `sudo subspace rename <new-name>` on the node,
 or the Rename button on the account page (a key touch). Relay and midway hosts are renamed
 with `master node rename` only. Each node can be renamed twice in 2 hours by its owner.
+The account page takes 20 names from one user, then one more every 5 minutes.
 
 On the device itself: `subspace down` / `subspace up` (stay enrolled), `sudo subspace logout`
 (leave and discard keys), `sudo subspace uninstall`, `subspace exit [--fallback] NODE|off` (internet traffic
@@ -223,6 +224,12 @@ master pinhole add web1 db1 tcp/5432 -reason "migration" -expires 1d   # one exc
 master pinhole revoke <id-prefix>
 ```
 
+A rule for `node:NAME` stays with its node when the node is renamed; `master policy show` prints
+the name it has now, and what it prints can be set again. If another node has taken the old name
+since, `master policy set` with the old file is refused and says which node is which: write the
+name the node you mean has now. If every name in the file is of now (it came from
+`master policy show` after the renames, and you changed a rule), add `-moved`.
+
 Prefer pinholes with `-expires` over widening the policy for temporary needs. SSH is
 `tcp/22` with `ssh_as` (the logins) and optionally `require_touch`; in `-exposed` tranches a
 touch is required anyway. A superadmin's own level-0 devices reach every node's SSH without a
@@ -236,6 +243,12 @@ master dns list
 master dns preview <node>                          # what a node actually sees
 master dns upstream set 1.1.1.1,9.9.9.9            # resolvers every node uses first
 ```
+
+A record's short name belongs to it: no node can newly take the name `grafana` while
+`grafana.MESH_DOMAIN` exists, unless the record points at that node alone. A node that had the
+name first keeps it, and answers for the short name on the nodes that reach it. `master dns set`
+and `master status` say so (`node ... answers for this record's short name`): rename the node, or
+use the record's full name.
 
 ### Relays
 

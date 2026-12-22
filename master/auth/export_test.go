@@ -34,6 +34,10 @@ func (s *Service) IndexBuilds(r store.Reader) (creds, users any) {
 // verification and the commit that records its use.
 func SetHookBeforeUse(fn func()) { testHookBeforeUse = fn }
 
+// SetHookApproved sets a function to run between an approval's
+// verification and the commit it is for.
+func SetHookApproved(fn func()) { testHookApproved = fn }
+
 // CheckedKey is a key an assertion is checked against: its algorithm, and
 // whether it is the credential's own.
 type CheckedKey struct {

@@ -58,6 +58,16 @@ func ParseQuery(b []byte) (*Query, error) {
 	if err != nil || off+4 > len(b) {
 		return nil, errMalformed
 	}
+	// The question comes first, so a compression pointer in it could only
+	// lead into the header: a name that changes with the id and the flags,
+	// and is another one in the reply, which echoes the question.
+	size := len(name) + 2 // written out: a length per label, and the root
+	if name == "" {
+		size = 1
+	}
+	if off-12 != size {
+		return nil, errMalformed
+	}
 	q.Name = name
 	q.Type = binary.BigEndian.Uint16(b[off : off+2])
 	q.Class = binary.BigEndian.Uint16(b[off+2 : off+4])
@@ -71,7 +81,9 @@ const maxPointers = 8
 // readName reads a name at off and returns it in lower case, labels joined
 // with dots, and the offset after it. A label that contains a dot is
 // refused: joined, it would read as two labels, and the name would be
-// classified and answered as another one than the one asked.
+// classified and answered as another one than the one asked. For the same
+// reason only A to Z change case (RFC 4343): any other byte is what it is,
+// never part of a character that has a lower case, or of none.
 //
 // The 255 bytes a name may take are counted over the whole name, the parts
 // that compression pointers lead to included: counted for each part alone,
@@ -91,7 +103,12 @@ func readName(b []byte, off int) (string, int, error) {
 			if end < 0 {
 				end = off + 1
 			}
-			return strings.ToLower(string(name[:n])), end, nil
+			for i, c := range name[:n] {
+				if 'A' <= c && c <= 'Z' {
+					name[i] = c + 'a' - 'A'
+				}
+			}
+			return string(name[:n]), end, nil
 		case l&0xc0 == 0xc0:
 			if off+1 >= len(b) {
 				return "", 0, errMalformed

@@ -336,6 +336,10 @@ func TestParseRetryAfter(t *testing.T) {
 		"3":                             3 * time.Second,
 		"0":                             minPoll,
 		"86400":                         maxPoll,
+		"-5":                            minPoll,
+		"9223372036854775807":           maxPoll, // in seconds, more than a time.Duration holds
+		"-9223372036854775808":          minPoll,
+		"18446744074":                   maxPoll, // 2^64 ns and a fraction of a second
 		"junk":                          defaultPoll,
 		"Thu, 01 Jan 2026 00:00:10 GMT": 10 * time.Second,
 	} {

@@ -272,3 +272,48 @@ func TestExitTableOthers(t *testing.T) {
 		}
 	}
 }
+
+// With a limit, a client's new connections are counted before they are
+// accepted, and only the clients': nothing else gets into the set of counts.
+func TestExitTableLimit(t *testing.T) {
+	spec := testExitSpec()
+	spec.PerClientLimit = 100
+	if err := spec.validate(); err != nil {
+		t.Fatal(err)
+	}
+	const rule = "add rule: iifname subspace0 ct state new ip saddr @clients add saddr to newsrc4 ct count over 100 counter drop"
+	var ops []string
+	for _, r := range exitTableRequests("subspace_exit", &spec) {
+		ops = append(ops, r.op)
+		if r.op == rule {
+			x := exprList{&encoder{}}
+			x.meta(nftMetaIifname)
+			x.cmp(nftCmpEq, ifnameBytes("subspace0"))
+			x.ctState(ctStateNew)
+			x.nfproto(true)
+			x.saddr(true)
+			x.lookup(setExitClients, 1)
+			x.countOver(setMeter4, 3, 100)
+			x.counter()
+			x.verdict(nfDrop, "")
+			if !bytes.Contains(r.data, x.e.b) || !bytes.Contains(r.data, []byte("forward\x00")) {
+				t.Errorf("the limit: %x", r.data)
+			}
+		}
+	}
+	got := strings.Join(ops, "\n")
+	for _, w := range []string{
+		"add elements to set blocked\nadd set newsrc4\nadd chain input",
+		"ct state invalid counter drop\n" + rule + "\nadd rule: iifname subspace0 ip saddr @clients accept",
+	} {
+		if !strings.Contains(got, w) {
+			t.Errorf("the batch lacks\n%s\nin\n%s", w, got)
+		}
+	}
+	for _, n := range []int{-1, 1<<30 + 1} {
+		spec.PerClientLimit = n
+		if spec.validate() == nil {
+			t.Errorf("a limit of %d was accepted", n)
+		}
+	}
+}

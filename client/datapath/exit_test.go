@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -577,5 +578,45 @@ func TestExitRoleKeepsOtherNetworksApart(t *testing.T) {
 	}
 	if got := router.nl.exits[ExitTableName].Others; len(got) != 0 {
 		t.Fatalf("a host that forwarded already is kept from forwarding between %q", got)
+	}
+}
+
+// One client of an exit may hold as many connections as one peer of the
+// kernel datapath, and no more. A kernel that can't count them gets the
+// table without the limit, once and for all; one that refuses the table for
+// another reason has no exit.
+func TestExitClientsAreLimited(t *testing.T) {
+	h := newExitHost(t, "0")
+	if err := h.ln.setExit("subspace0", h.want(exitClientA)); err != nil {
+		t.Fatal(err)
+	}
+	if n := h.nl.exits[ExitTableName].PerClientLimit; n != perSourceConns {
+		t.Fatalf("a client may have %d connections, want %d", n, perSourceConns)
+	}
+
+	h = newExitHost(t, "0")
+	h.nl.oldKernel = true
+	for i, clients := range [][]netip.Addr{{exitClientA}, {exitClientA, exitClientB}} {
+		if err := h.ln.setExit("subspace0", h.want(clients...)); err != nil {
+			t.Fatal(err)
+		}
+		spec := h.nl.exits[ExitTableName]
+		if spec.PerClientLimit != 0 || !slices.Equal(spec.Clients, clients) || !h.open() || h.ln.exitErr() != nil {
+			t.Fatalf("on an old kernel: %+v, gate %v, error %v", spec, h.gates, h.ln.exitErr())
+		}
+		if n := h.nl.called("ApplyExitTable"); n != 2+i {
+			t.Fatalf("the exit table was sent %d times for %d changes", n, i+1)
+		}
+	}
+	applies := h.nl.called("ApplyExitTable")
+	h.ln.checkGuard()
+	if h.nl.called("ApplyExitTable") != applies {
+		t.Error("the table without the limit is taken for someone else's")
+	}
+
+	h = newExitHost(t, "0")
+	h.nl.fail["ApplyExitTable"] = syscall.EINVAL
+	if err := h.ln.setExit("subspace0", h.want(exitClientA)); !errors.Is(err, syscall.EINVAL) || h.open() || h.ln.noExitLimit {
+		t.Fatalf("a refused table: error %v, gate %v, no limit %v", err, h.gates, h.ln.noExitLimit)
 	}
 }

@@ -121,6 +121,9 @@ type linuxNet struct {
 	swept bool
 	// exit is the exit role this host has (setExit); nil for none.
 	exit *exitRole
+	// noExitLimit: the kernel refused the exit table with a limit on each
+	// client's connections, and took it without.
+	noExitLimit bool
 	// out is the table that keeps this node's traffic in the tunnel while
 	// an exit carries it (setExitGuard, outguard.go); nil for none.
 	out *outGuard
@@ -196,7 +199,26 @@ func (l *linuxNet) applyTablesLocked(warn bool) {
 	}
 	if x := l.exit; x != nil {
 		spec := netlink.ExitSpec{Interface: x.ifname, Local: l.addr, Clients: x.clients, Blocked: x.blocked, Others: x.others, OwnPorts: x.ports}
-		x.tableErr = commit(func() error { return l.nl.ApplyExitTable(ExitTableName, spec) })
+		if !l.noExitLimit {
+			spec.PerClientLimit = perSourceConns
+		}
+		x.tableErr = commit(func() error {
+			err := l.nl.ApplyExitTable(ExitTableName, spec)
+			if err == nil || spec.PerClientLimit == 0 || !unsupported(err) {
+				return err
+			}
+			// As for the kernel datapath's table: a kernel that can't count
+			// connections gets the table without the limit.
+			spec.PerClientLimit = 0
+			if l.nl.ApplyExitTable(ExitTableName, spec) != nil {
+				return err
+			}
+			l.noExitLimit = true
+			if l.log != nil {
+				l.log.Warn("the kernel refused the exit clients' connection limit; the exit goes without it", "err", err)
+			}
+			return nil
+		})
 	}
 	if o := l.out; o != nil {
 		o.until = leaseEnd(outGuardLease)
@@ -459,7 +481,7 @@ const (
 	// lease+leaseRenewEvery (the clock was set back).
 	leaseRenewEvery = time.Minute
 	// perSourceConns is how many connections one peer address may have
-	// open through the kernel datapath: the userspace filter's per-peer
+	// open through the kernel datapath, and one client through an exit node: the userspace filter's per-peer
 	// share of its flow table, applied to the kernel's conntrack table,
 	// which one peer with one open port could otherwise fill.
 	perSourceConns = 4096

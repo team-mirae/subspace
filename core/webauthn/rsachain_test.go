@@ -70,6 +70,25 @@ func (k *bigRSA) Sign(_ io.Reader, digest []byte, opts crypto.SignerOpts) ([]byt
 	return m.Exp(m, k.d, k.pub.N).FillBytes(em), nil
 }
 
+// How many certificates a statement carries is the client's choice too, and
+// has a limit well above what keys send.
+func TestAttestationChainLength(t *testing.T) {
+	v := webauthntest.NewVendor("Example Keys")
+	v.Intermediate = true
+	cfg := &Config{RPID: attRP, Origin: attOrigin, RequireUV: true, AttestationRoots: v.Pool()}
+	for extra, ok := range map[int]bool{0: true, 1: true, maxAttestationCerts - 2: true, maxAttestationCerts - 1: false, 100: false} {
+		k := webauthntest.New(attRP, attOrigin, false)
+		v.Extra = extra
+		k.Vendor, k.AAGUID = v, attModel
+		reg, err := attRegister(cfg, k)
+		if (err == nil) != ok {
+			t.Errorf("%d certificates: %v", 2+extra, err)
+		} else if ok && !reg.AttestationTrusted {
+			t.Errorf("%d certificates: not trusted", 2+extra)
+		}
+	}
+}
+
 // The certificates between the attestation certificate and the root come
 // from the client, and so does the size of their keys. A chain is followed
 // through RSA keys of up to 8192 bits; one that needs a larger key is not

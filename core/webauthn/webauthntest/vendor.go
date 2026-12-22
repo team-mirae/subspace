@@ -48,6 +48,9 @@ type Vendor struct {
 	// set, is that CA's key (default: a new P-256 one).
 	Intermediate    bool
 	IntermediateKey crypto.Signer
+	// Extra is how many more certificates are sent after those needed (the
+	// root, again and again).
+	Extra int
 }
 
 // NewVendor makes a vendor with a fresh attestation root.
@@ -166,6 +169,9 @@ func (v *Vendor) statement(aaguid [16]byte, ad, cd []byte) map[string]any {
 	alg := int64(-7)
 	if v.Alg != 0 {
 		alg = v.Alg
+	}
+	for range v.Extra {
+		chain = append(chain, v.Root.Raw)
 	}
 	return map[string]any{"alg": alg, "sig": sig, "x5c": append([]any{der}, chain...)}
 }

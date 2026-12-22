@@ -161,3 +161,89 @@ func TestIntegrationExitNATKeepsOwnPorts(t *testing.T) {
 	}
 	sh(t, "ip", "netns", "exec", "nlxc", "ping", "-c", "1", "-W", "2", "198.51.100.2")
 }
+
+// One client of an exit holds PerClientLimit connections and no more, and
+// what it holds is not in another client's way, or the host's own.
+func TestIntegrationExitClientLimit(t *testing.T) {
+	c := needRoot(t)
+	const table, limit = "subspace_exit_limit", 20
+	clean := func() {
+		shQuiet("nft", "delete", "table", "inet", table)
+		shQuiet("ip", "link", "del", "nlxc0")
+		shQuiet("ip", "link", "del", "nlxo0")
+		shQuiet("ip", "netns", "del", "nlxc")
+		shQuiet("ip", "netns", "del", "nlxo")
+	}
+	clean()
+	t.Cleanup(clean)
+	const fwd = "/proc/sys/net/ipv4/ip_forward"
+	was, err := os.ReadFile(fwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fwd, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.WriteFile(fwd, was, 0o644) })
+	for _, n := range []struct{ ns, host, peer, net string }{{"nlxc", "nlxc0", "nlxc1", "10.253.7"}, {"nlxo", "nlxo0", "nlxo1", "198.51.100"}} {
+		sh(t, "ip", "netns", "add", n.ns)
+		sh(t, "ip", "link", "add", n.host, "type", "veth", "peer", "name", n.peer, "netns", n.ns)
+		sh(t, "ip", "addr", "add", n.net+".1/24", "dev", n.host)
+		sh(t, "ip", "link", "set", n.host, "up")
+		sh(t, "ip", "-n", n.ns, "addr", "add", n.net+".2/24", "dev", n.peer)
+		sh(t, "ip", "-n", n.ns, "link", "set", n.peer, "up")
+		sh(t, "ip", "-n", n.ns, "link", "set", "lo", "up")
+	}
+	sh(t, "ip", "-n", "nlxc", "addr", "add", "10.253.7.3/24", "dev", "nlxc1")
+	sh(t, "ip", "-n", "nlxc", "addr", "add", "10.253.7.4/24", "dev", "nlxc1")
+	sh(t, "ip", "-n", "nlxc", "route", "add", "default", "via", "10.253.7.1")
+	spec := ExitSpec{Interface: "nlxc0", Local: netip.MustParseAddr("10.253.7.1"), PerClientLimit: limit,
+		Clients: []netip.Addr{netip.MustParseAddr("10.253.7.2"), netip.MustParseAddr("10.253.7.3")},
+		Blocked: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, OwnPorts: PortRange{41820, 41821}}
+	if err := c.ApplyExitTable(table, spec); err != nil {
+		t.Fatal(err)
+	}
+	text := sh(t, "nft", "list", "table", "inet", table)
+	t.Logf("nft list table:\n%s", text)
+	for _, want := range []string{
+		"iifname \"nlxc0\" ct state new ip saddr @clients add @newsrc4 { ip saddr ct count over 20 } counter packets 0 bytes 0 drop\n",
+		"set newsrc4 {\n\t\ttype ipv4_addr\n\t\tsize 65536\n\t\tflags dynamic\n",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the table lacks\n%s", want)
+		}
+	}
+
+	remote := udpIn(t, "nlxo", "0.0.0.0:7000")
+	passes := func(cl *net.UDPConn) bool {
+		t.Helper()
+		if _, err := cl.WriteToUDPAddrPort([]byte("x"), netip.MustParseAddrPort("198.51.100.2:7000")); err != nil {
+			t.Fatal(err)
+		}
+		b := make([]byte, 10)
+		remote.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		_, _, err := remote.ReadFromUDPAddrPort(b)
+		return err == nil
+	}
+	greedy := make([]*net.UDPConn, limit+5)
+	for i := range greedy {
+		greedy[i] = udpIn(t, "nlxc", "10.253.7.2:0")
+		if got := passes(greedy[i]); got != (i < limit) {
+			t.Fatalf("connection %d of a client that may have %d: passed %v", i+1, limit, got)
+		}
+	}
+	// What it has goes on; the other client is not affected.
+	if !passes(greedy[0]) || !passes(greedy[limit-1]) {
+		t.Error("a connection within the limit was cut")
+	}
+	other := udpIn(t, "nlxc", "10.253.7.3:0")
+	if !passes(other) {
+		t.Error("another client's first connection was refused")
+	}
+	if passes(udpIn(t, "nlxc", "10.253.7.4:0")) {
+		t.Error("an address that is no client's got through")
+	}
+	if text := sh(t, "nft", "list", "set", "inet", table, "newsrc4"); strings.Contains(text, "10.253.7.4") {
+		t.Errorf("an address that is no client's is counted:\n%s", text)
+	}
+}

@@ -37,7 +37,8 @@ type fakeNL struct {
 	routes []netip.Prefix
 	// backstops are the unreachable routes added.
 	backstops []netlink.Route
-	// oldKernel: tables with a per-source limit or a lease are refused.
+	// oldKernel: tables with a per-source limit or a lease are refused, and
+	// exit tables with a per-client limit.
 	oldKernel bool
 
 	tables map[string]netlink.TableSpec
@@ -138,6 +139,9 @@ func (f *fakeNL) ApplyOutGuard(name string, spec netlink.OutGuardSpec) error {
 func (f *fakeNL) ApplyExitTable(name string, spec netlink.ExitSpec) error {
 	if err := f.call("ApplyExitTable"); err != nil {
 		return err
+	}
+	if f.oldKernel && spec.PerClientLimit > 0 {
+		return syscall.EOPNOTSUPP
 	}
 	if f.exits == nil {
 		f.exits = map[string]netlink.ExitSpec{}

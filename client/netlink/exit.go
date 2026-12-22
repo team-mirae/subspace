@@ -34,6 +34,7 @@ const nftTypeIfname = 41
 //
 //	set clients { type ipv4_addr; flags interval; elements = { C, ... } }
 //	set blocked { type ipv4_addr; flags interval; elements = { B, ... } }
+//	set newsrc4 { type ipv4_addr; size 65536; flags dynamic }    (with PerClientLimit)
 //	chain input {
 //		type filter hook input priority filter; policy accept;
 //		iifname IF ip daddr != L counter drop
@@ -46,6 +47,7 @@ const nftTypeIfname = 41
 //		iifname IF ip daddr @blocked counter drop
 //		iifname IF ct status dnat counter drop
 //		iifname IF ct state invalid counter drop
+//		iifname IF ct state new ip saddr @clients add @newsrc4 { ip saddr ct count over N } counter drop    (with PerClientLimit)
 //		iifname IF ip saddr @clients accept
 //		iifname IF counter drop
 //		oifname IF ct state established,related accept
@@ -96,6 +98,11 @@ type ExitSpec struct {
 	// Others are the host's other interfaces, between which nothing is
 	// forwarded (none: the host forwards between them as it did before).
 	Others []string
+	// PerClientLimit, if not 0, is how many connections one client may have
+	// open through the exit: a new one beyond that is dropped, so one client
+	// can't fill the kernel's conntrack table, and with it stop the other
+	// clients' connections and the host's own.
+	PerClientLimit int
 	// OwnPorts are the UDP ports of the node's own sockets (WireGuard, the
 	// key exchange), which no client's packet leaves from (zero: none).
 	OwnPorts PortRange
@@ -144,6 +151,9 @@ func (s *ExitSpec) validate() error {
 		if !c.Is4() {
 			return fmt.Errorf("netlink: invalid exit client %v", c)
 		}
+	}
+	if s.PerClientLimit < 0 || s.PerClientLimit > 1<<30 {
+		return fmt.Errorf("netlink: invalid per-client limit %d for an exit table", s.PerClientLimit)
 	}
 	if len(s.Blocked) == 0 {
 		return errors.New("netlink: an exit table needs the ranges it never forwards to")
@@ -249,6 +259,10 @@ func exitTableRequests(name string, spec *ExitSpec) []request {
 	}
 	clients := set(setExitClients, hosts)
 	blocked := set(setExitBlocked, spec.Blocked)
+	var meter uint32
+	if spec.PerClientLimit > 0 {
+		meter = b.newSetSized(setMeter4, nftSetEval, nftTypeIPAddr, 4, meterSize)
+	}
 	var others uint32
 	if len(spec.Others) > 0 {
 		others = b.ifnameSet(setExitOthers, spec.Others)
@@ -311,6 +325,17 @@ func exitTableRequests(name string, spec *ExitSpec) []request {
 		x.ctState(ctStateInvalid)
 		drop(x)
 	})
+	if spec.PerClientLimit > 0 {
+		b.rule(chainForward, fmt.Sprintf("add rule: iifname %s ct state new ip saddr @%s add saddr to %s ct count over %d counter drop", ifname, setExitClients, setMeter4, spec.PerClientLimit), func(x *exprList) {
+			in(x)
+			x.ctState(ctStateNew)
+			x.nfproto(true)
+			x.saddr(true)
+			x.lookup(setExitClients, clients)
+			x.countOver(setMeter4, meter, spec.PerClientLimit)
+			drop(x)
+		})
+	}
 	b.rule(chainForward, "add rule: iifname "+ifname+" ip saddr @"+setExitClients+" accept", func(x *exprList) {
 		in(x)
 		x.nfproto(true)

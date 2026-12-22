@@ -123,6 +123,8 @@ type Manager struct {
 	// now is the clock that decides whether a certificate is due (tests
 	// set it; nil means time.Now).
 	now func() time.Time
+	// pause waits between Run's rounds (tests set it; init makes it sleep).
+	pause func(context.Context, time.Duration) error
 	// TLSALPN answers TLS-ALPN-01 through GetCertificate. Nil means a
 	// private solver; set it to share one solver between Managers.
 	TLSALPN *TLSALPN01Solver
@@ -147,6 +149,9 @@ func (m *Manager) init() {
 		m.alpn = m.TLSALPN
 		if m.alpn == nil {
 			m.alpn = &TLSALPN01Solver{}
+		}
+		if m.pause == nil {
+			m.pause = sleep
 		}
 	})
 }
@@ -241,6 +246,11 @@ func (m *Manager) Obtain(ctx context.Context) (renewAt time.Time, err error) {
 	if err != nil {
 		return time.Time{}, err
 	}
+	// One for other names is no use to anyone who connects: the certificate
+	// held, if any, goes on being served, and stays the one in Storage.
+	if err := m.covers(c.Leaf); err != nil {
+		return time.Time{}, fmt.Errorf("acme: the CA issued a certificate that is not for every name asked for: %w", err)
+	}
 	if err := m.Storage.Put(ctx, m.certName(), bundle); err != nil {
 		return time.Time{}, err
 	}
@@ -264,16 +274,32 @@ func (m *Manager) Run(ctx context.Context) error {
 			m.logf("acme: %s: %v (retrying in %s)", strings.Join(m.Names, ", "), err, backoff)
 			wait = backoff
 			backoff = min(2*backoff, time.Hour)
+		} else if left := next.Sub(m.time()); left <= 0 {
+			// Just issued, and due for renewal already: this host's clock is
+			// ahead, or the CA dated it in the past. It is served, but
+			// asking for another a minute later, and again, would only use
+			// up the CA's rate limit.
+			m.logf("acme: %s: the certificate just issued is already due for renewal; is this host's clock right? (trying again in %s)", strings.Join(m.Names, ", "), backoff)
+			wait = backoff
+			backoff = min(2*backoff, time.Hour)
 		} else {
 			backoff = time.Minute
 			// Re-check at least twice a day so clock jumps and storage
 			// changes by another process are picked up.
-			wait = min(max(time.Until(next), time.Minute), 12*time.Hour)
+			wait = min(max(left, time.Minute), 12*time.Hour)
 		}
-		if err := sleep(ctx, wait); err != nil {
+		if err := m.pause(ctx, wait); err != nil {
 			return err
 		}
 	}
+}
+
+// time is the time by which a certificate is due.
+func (m *Manager) time() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
 }
 
 func (m *Manager) set(c *tls.Certificate) {
@@ -288,19 +314,17 @@ func (m *Manager) renewAt(leaf *x509.Certificate) time.Time {
 
 // good reports whether leaf covers every name and isn't due for renewal.
 func (m *Manager) good(leaf *x509.Certificate) bool {
-	now := time.Now()
-	if m.now != nil {
-		now = m.now()
-	}
-	if leaf == nil || !now.Before(m.renewAt(leaf)) {
-		return false
-	}
+	return leaf != nil && m.time().Before(m.renewAt(leaf)) && m.covers(leaf) == nil
+}
+
+// covers reports the first of Names that leaf is not for.
+func (m *Manager) covers(leaf *x509.Certificate) error {
 	for _, n := range m.Names {
-		if leaf.VerifyHostname(n) != nil {
-			return false
+		if err := leaf.VerifyHostname(n); err != nil {
+			return err
 		}
 	}
-	return true
+	return nil
 }
 
 // account returns a registered Client: its own, or the shared account's.

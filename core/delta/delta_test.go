@@ -118,6 +118,25 @@ func TestRoundTripRandom(t *testing.T) {
 	}
 }
 
+// Zero bytes after a patch change nothing, however many there are and
+// however the patch ends.
+func TestZerosAfterPatch(t *testing.T) {
+	old := doc(20, nil)
+	for what, new := range map[string][]byte{
+		"a patch that ends with a copy":    append([]byte("new"), old...),
+		"a patch that ends with new bytes": append(bytes.Clone(old), "new"...),
+		"a patch that makes nothing":       nil,
+	} {
+		patch := roundTrip(t, old, new)
+		for n := range 300 {
+			got, err := Apply(old, append(bytes.Clone(patch), make([]byte, n)...), len(new))
+			if err != nil || !bytes.Equal(got, new) {
+				t.Fatalf("%s, and %d zero bytes: %d bytes, want %d; %v", what, n, len(got), len(new), err)
+			}
+		}
+	}
+}
+
 func TestApplyRefuses(t *testing.T) {
 	old := []byte("0123456789")
 	step := func(n ...uint64) (b []byte) {
@@ -161,7 +180,8 @@ func FuzzDelta(f *testing.F) {
 	f.Add(doc(3, nil), doc(4, nil))
 	f.Add([]byte("0123456789"), []byte{0, 10, 0, 0, 10, 0})
 	f.Fuzz(func(t *testing.T, a, b []byte) {
-		got, err := Apply(a, Make(a, b), len(b))
+		patch := append(Make(a, b), make([]byte, len(a)%256)...)
+		got, err := Apply(a, patch, len(b))
 		if err != nil || !bytes.Equal(got, b) {
 			t.Fatalf("round trip: %v", err)
 		}

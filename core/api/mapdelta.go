@@ -38,7 +38,8 @@ const SyncCapMapDelta = "map-delta"
 //	32 bytes         SHA-256 of the payload it makes
 //	uvarint n        the length of the signature
 //	n bytes          the signature over the payload it makes (SignedNetMap.Sig)
-//	the rest         the change (core/delta)
+//	the rest         the change (core/delta), and after it a random number of
+//	                 zero bytes (MapPad), which are steps that do nothing
 const ContentTypeMapDelta = "application/vnd.subspace.map-delta"
 
 // ErrMapDelta means that an answer of type ContentTypeMapDelta doesn't make
@@ -54,13 +55,14 @@ func MapHash(payload []byte) []byte {
 // Delta returns s as what changed in base, the payload of an earlier map:
 // the body of an answer of type ContentTypeMapDelta.
 func (s SignedNetMap) Delta(base []byte) []byte {
-	change := delta.Make(base, s.Payload)
-	out := make([]byte, 0, 2*sha256.Size+binary.MaxVarintLen32+len(s.Sig)+len(change))
+	change, pad := delta.Make(base, s.Payload), MapPad()
+	out := make([]byte, 0, 2*sha256.Size+binary.MaxVarintLen32+len(s.Sig)+len(change)+pad)
 	out = append(out, MapHash(base)...)
 	out = append(out, MapHash(s.Payload)...)
 	out = binary.AppendUvarint(out, uint64(len(s.Sig)))
 	out = append(out, s.Sig...)
-	return append(out, change...)
+	out = append(out, change...)
+	return append(out, make([]byte, pad)...)
 }
 
 // ApplyMapDelta makes the signed map that body, an answer of type

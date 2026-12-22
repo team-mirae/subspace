@@ -11,7 +11,9 @@
 //	uvarint m, uvarint offset       m bytes of the old string, from offset
 //
 // with the uvarints of encoding/binary. The last step may end after its new
-// bytes; a step with m = 0 has no offset.
+// bytes; a step with m = 0 has no offset. So zero bytes after a patch, any
+// number of them, are steps that do nothing: a patch may be made longer that
+// way, and whoever applies one must take it.
 //
 // A patch carries no check of its own: it makes whatever it says of whatever
 // it is applied to. Who applies one checks what came out (a map's hash, and

@@ -19,8 +19,8 @@ import (
 // Nothing that carries a secret goes through here, and nothing secret is to
 // be added to what does: the three hold public keys, names, addresses and
 // serials, and tickets that only the node they are made for can use. What
-// the other calls answer stays plain: an enrollment has its device code, an
-// SSH certificate its window token.
+// the other calls answer in JSON stays plain: an enrollment has its device
+// code, an SSH certificate its window token.
 
 const (
 	// gzipMin is the least answer worth compressing.

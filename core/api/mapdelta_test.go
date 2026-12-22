@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/team-mirae/subspace/core/crypto/suite"
+	"github.com/team-mirae/subspace/core/delta"
 )
 
 // A map sent as what changed in the one before it is, once made, the map
@@ -40,7 +41,26 @@ func TestMapDelta(t *testing.T) {
 	a, b, c := sign(1, "ada", "bob", "cyd", "dan"), sign(2, "ada", "bob", "cyd", "dan"), sign(3, "ada", "bob", "dan", "eve")
 	const max = 1 << 20
 
-	body := b.Delta(a.Payload)
+	// An answer ends in a random number of zero bytes; body is one with none.
+	size := 2*32 + len(binary.AppendUvarint(nil, uint64(len(b.Sig)))) + len(b.Sig) + len(delta.Make(a.Payload, b.Payload))
+	body := b.Delta(a.Payload)[:size]
+	sizes := map[int]bool{}
+	for range 100 {
+		d := b.Delta(a.Payload)
+		if !bytes.Equal(d[:size], body) || len(d) > size+255 || !bytes.Equal(d[size:], make([]byte, len(d)-size)) {
+			t.Fatalf("an answer of %d bytes: want the same %d, and up to 255 zero bytes", len(d), size)
+		}
+		sizes[len(d)] = true
+	}
+	if len(sizes) < 10 {
+		t.Errorf("100 answers with the same change have %d lengths", len(sizes))
+	}
+	for n := range 256 {
+		if got, err := ApplyMapDelta(a.Payload, append(bytes.Clone(body), make([]byte, n)...), max); err != nil || !bytes.Equal(got.Payload, b.Payload) || !bytes.Equal(got.Sig, b.Sig) {
+			t.Fatalf("an answer with %d zero bytes at its end: %v", n, err)
+		}
+	}
+
 	got, err := ApplyMapDelta(a.Payload, body, max)
 	if err != nil || !bytes.Equal(got.Payload, b.Payload) || !bytes.Equal(got.Sig, b.Sig) {
 		t.Fatalf("the map made of the one before it is not the one that was signed: %v", err)

@@ -324,6 +324,18 @@ func TestUpstreamVerification(t *testing.T) {
 		if err := verifyUpstream(tls.ConnectionState{DidResume: resumed}, ca.pool(), revoked, fqdn); err == nil {
 			t.Errorf("no certificate at all accepted (resumed %v)", resumed)
 		}
+		// A target presents a few certificates at most.
+		long := state(ca.leaf(t, 12, hour, fqdn), resumed)
+		for len(long.PeerCertificates) < api.MaxPeerChain {
+			long.PeerCertificates = append(long.PeerCertificates, ca.cert)
+		}
+		if err := verifyUpstream(long, ca.pool(), revoked, fqdn); err != nil {
+			t.Errorf("%d certificates (resumed %v): %v", api.MaxPeerChain, resumed, err)
+		}
+		long.PeerCertificates = append(long.PeerCertificates, ca.cert)
+		if err := verifyUpstream(long, ca.pool(), revoked, fqdn); err == nil {
+			t.Errorf("%d certificates accepted (resumed %v)", len(long.PeerCertificates), resumed)
+		}
 	}
 }
 

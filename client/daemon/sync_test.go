@@ -574,13 +574,13 @@ func TestSyncRetriesAndResyncs(t *testing.T) {
 	mu.Lock()
 	fail = false
 	mu.Unlock()
-	ts.kicks.Add(1) // the network changed (kick): now
+	n := tc.syncCount() // before the kick: the long-poll may start before the map is seen below
+	ts.kicks.Add(1)     // the network changed (kick): now
 	poke(ts.resync)
 	eventually(t, 5*time.Second, "the resync after a change of network brought the map", func() bool { return len(ts.dp.peerKeys()) == 1 })
 
 	// And a resync during a long-poll ends it and starts another.
-	n := tc.syncCount()
-	eventually(t, 5*time.Second, "the long-poll is under way", func() bool { return tc.syncCount() == n+1 })
+	eventually(t, 5*time.Second, "the long-poll is under way", func() bool { return tc.syncCount() == n+2 })
 	poke(ts.resync)
-	eventually(t, 5*time.Second, "a resync replaced the long-poll", func() bool { return tc.syncCount() == n+2 })
+	eventually(t, 5*time.Second, "a resync replaced the long-poll", func() bool { return tc.syncCount() == n+3 })
 }

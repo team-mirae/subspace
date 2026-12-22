@@ -101,7 +101,7 @@ The `us-east-1` IAM alert stack (`deploy/aws/iam-alerts.yaml`), if deployed: abo
 - Direct node-to-node traffic never touches AWS. Only **relayed** traffic does: each relayed
   byte enters the relay and leaves it once (billed once, as egress).
 - What leaves the relay per packet, IPv4 and UDP headers included, for a node that takes the
-  compact form (relay and node on the release after v0.5.18, [`relay.md`](relay.md) "Compact
+  compact form (relay and node on v0.5.19 or later, [`relay.md`](relay.md) "Compact
   Deliver"; before it in brackets): a full 1280-byte packet 1352 bytes (1401), a TCP ACK 135
   (185).
 - **A relayed pair costs something while idle too**: nodes agree on a new PSK every 30 s, used or

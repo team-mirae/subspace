@@ -243,7 +243,7 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
 Everything here is optional and negotiated: a v0.5.8 relay still serves v0.5.7 nodes, and a v0.5.8 node still works with a v0.5.7 relay. Unknown capability names and unknown frame types are ignored, never fatal.
 
 ### Capabilities
-- `RelayRegister.caps` lists what the node understands; `RelayRegistered.caps` lists what the relay uses with the session. There are two: `bind-check` and, since the release after v0.5.18, `compact-deliver` ("Compact Deliver" below).
+- `RelayRegister.caps` lists what the node understands; `RelayRegistered.caps` lists what the relay uses with the session. There are two: `bind-check` and, since v0.5.19, `compact-deliver` ("Compact Deliver" below).
 
 ### Bind check (`bind-check`; findings #100, #36)
 - **BindCheck**, type 0x12, node → relay, UDP: `magic | type | session(16) | counter(8) | nonce(8) | zero(4) | MAC(16)`, 56 bytes. Counter and MAC as for Bind. The nonce is the one from the relay's last BindAck, all zero before the first.
@@ -272,7 +272,7 @@ Everything here is optional and negotiated: a v0.5.8 relay still serves v0.5.7 n
 ### Limits on the relay (findings #95, #102, #59)
 - Accepted connections: 4 a second, burst 32, per source, and 16 a second, burst 128, per IPv6 /48, before any TLS work. Pre-handshake slots: 8 per source, 32 per /48, 256 in all; eviction takes from the source holding most.
 - Echo: 10 a second, burst 20, per source, and 100 a second, burst 200, for the whole relay; a registered node's bound address has its own bucket. Per-source limits are a fixed hashed table that cannot fill.
-- Status: 20 a second per node, UDP and stream together. Since the release after v0.5.18 also one per burst: frames for the same destination refused for the same reason within 250 ms of an answer get none of their own (the fragments of a key exchange message to a peer that is away drew three or four, at every retry). A node believes one answer for 5 s, or until the cap resets. Until v0.5.7 Status answers on the stream were unlimited and uncounted.
+- Status: 20 a second per node, UDP and stream together. Since v0.5.19 also one per burst: frames for the same destination refused for the same reason within 250 ms of an answer get none of their own (the fragments of a key exchange message to a peer that is away drew three or four, at every retry). A node believes one answer for 5 s, or until the cap resets. Until v0.5.7 Status answers on the stream were unlimited and uncounted.
 - A stream frame of 0 or more than 65,535 bytes is an error. A relay's `Expires` brings a node back at most once a minute.
 - The relay's certificate and its client-certificate request are sent only when the SNI is one of the certificate's DNS names. That name, `<name>.relay.<mesh_domain>`, is not secret and can be guessed from the relay's public name and the mesh domain: this keeps the relay out of indiscriminate scans and is not access control. The accept loop survives transient errors. The cap day only moves forward, except from a day more than one day ahead of the clock (v0.5.11).
 - TCP keep-alive is 45 s idle, 45 s interval, 4 probes on node ↔ relay and relay ↔ master connections (Go's default is 15 s).
@@ -350,7 +350,7 @@ A valid probe from a relayed peer that arrives from an address is answered as be
 ### What stays on a relay
 Two peers that are both behind such a NAT with nothing between them that either can open, for example two containers on different bridge networks of one host: neither probe gets in, and their shared public address would need the router to hairpin. Put them on one network, or let the host forward to them.
 
-## Compact Deliver (`compact-deliver`, since the release after v0.5.18)
+## Compact Deliver (`compact-deliver`, since v0.5.19)
 
 What a relay sends is what it costs. A full Deliver over UDP spends 61 bytes around the payload: magic and type (4), counter (8), the sender's WireGuard key (32), channel (1), MAC (16). The compact form says the same in 21, and leaves out the bytes of a WireGuard transport header that are always the same.
 

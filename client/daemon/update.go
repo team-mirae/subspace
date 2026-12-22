@@ -69,8 +69,24 @@ func (d *Daemon) releaseFreshness(m *release.Manifest, now time.Time) (warnings 
 	return warnings, max(last, m.Sequence), nil
 }
 
-// maxBinary bounds a release download.
-const maxBinary = 256 << 20
+const (
+	// maxBinary bounds a release download.
+	maxBinary = 256 << 20
+	// fetchTime bounds FetchRelease, which goes on without the caller: a
+	// `subspace update` that is interrupted doesn't end it.
+	fetchTime = 5 * time.Minute
+)
+
+// removeOldParts removes the unfinished downloads in dir that no daemon is
+// writing any more: what one that was stopped in the middle left there.
+func removeOldParts(dir string) {
+	parts, _ := filepath.Glob(filepath.Join(dir, "*.part*"))
+	for _, p := range parts {
+		if fi, err := os.Lstat(p); err == nil && time.Since(fi.ModTime()) > 2*fetchTime {
+			os.Remove(p)
+		}
+	}
+}
 
 // FetchRelease gets the current release from the coordinator, verifies it
 // with the compiled-in keys and, unless checkOnly, puts this platform's
@@ -85,7 +101,7 @@ func (d *Daemon) FetchRelease(checkOnly bool) (*ReleaseInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), fetchTime)
 	defer cancel()
 	var signed *release.Signed
 	err = s.call(ctx, func(c *control.Client) (err error) {
@@ -121,6 +137,7 @@ func (d *Daemon) FetchRelease(checkOnly bool) (*ReleaseInfo, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	removeOldParts(dir)
 	dst := filepath.Join(dir, "subspace-"+m.Version)
 	have, _ := Executable()
 	// (Not through call: what a first try wrote would stay in the file. The
@@ -157,13 +174,16 @@ func (d *Daemon) stageBinary(f release.File, have, dst string, get func(from str
 	if check(dst) == nil {
 		return 0, nil
 	}
-	// put writes the file with fill and moves it to dst if it is f.
+	// put writes the file with fill and moves it to dst if it is f. It is a
+	// new file every time: another download of the same release may still be
+	// going on (FetchRelease doesn't end with its caller), and what is at dst
+	// has been written by one of them, which is done with it.
 	put := func(fill func(io.Writer) error) error {
-		tmp := dst + ".part"
-		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o700)
+		out, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".part-*") // 0600
 		if err != nil {
 			return err
 		}
+		tmp := out.Name()
 		err = fill(out)
 		if cerr := out.Close(); err == nil {
 			err = cerr

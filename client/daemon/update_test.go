@@ -50,13 +50,16 @@ func TestStageBinary(t *testing.T) {
 		"an empty delta":                 {have: running, replies: []reply{{delta: []byte{}}, {whole: offered}}, asked: []string{sum(running), ""}},
 		"a delta to something else":      {have: running, replies: []reply{{delta: release.MakeDelta(running, running[:len(offered)-len(running)])}, {whole: offered}}, asked: []string{sum(running), ""}},
 		"a delta to a file of that size": {have: running, replies: []reply{{delta: release.MakeDelta(running, bytes.Repeat([]byte{7}, len(offered)))}, {whole: offered}}, asked: []string{sum(running), ""}},
-		"broken off once":                {have: running, replies: []reply{{err: cut}, {whole: offered}}, asked: []string{sum(running), ""}},
-		"broken off twice":               {have: running, replies: []reply{{err: cut}, {whole: offered[:100], err: cut}}, asked: []string{sum(running), ""}, fails: true},
-		"another binary, twice":          {have: running, replies: []reply{{whole: running}, {whole: running}}, asked: []string{sum(running), ""}, fails: true},
-		"refused":                        {have: running, replies: []reply{{err: refused}}, asked: []string{sum(running)}, fails: true},
-		"staged already":                 {have: running, staged: offered},
-		"another file staged":            {have: running, staged: running, replies: []reply{{delta: delta}}, asked: []string{sum(running)}, delta: int64(len(delta))},
-		"the binary it runs":             {have: offered},
+		"a delta that breaks off":        {have: running, replies: []reply{{delta: delta[:len(delta)/2], err: cut}, {whole: offered}}, asked: []string{sum(running), ""}},
+		"a delta, then broken off":       {have: running, replies: []reply{{delta: []byte{}}, {whole: offered[:100], err: cut}}, asked: []string{sum(running), ""}, fails: true},
+		// The whole file is asked for once: what fails without a delta fails.
+		"no answer":           {have: running, replies: []reply{{err: cut}}, asked: []string{sum(running)}, fails: true},
+		"broken off":          {have: running, replies: []reply{{whole: offered[:100], err: cut}}, asked: []string{sum(running)}, fails: true},
+		"another binary":      {have: running, replies: []reply{{whole: running}}, asked: []string{sum(running)}, fails: true},
+		"refused":             {have: running, replies: []reply{{err: refused}}, asked: []string{sum(running)}, fails: true},
+		"staged already":      {have: running, staged: offered},
+		"another file staged": {have: running, staged: running, replies: []reply{{delta: delta}}, asked: []string{sum(running)}, delta: int64(len(delta))},
+		"the binary it runs":  {have: offered},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := testDaemon(t)

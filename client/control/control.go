@@ -552,7 +552,9 @@ func (c *Client) Release(ctx context.Context) (*release.Signed, error) {
 // from, if not empty, is the SHA-256 (lower-case hex) of a binary this node
 // has. A coordinator that holds a delta from that one to the one asked for
 // sends the delta: then it is returned (it, too, is at most max bytes) and
-// nothing is written to w. See release.ApplyDelta.
+// nothing is written to w. See release.ApplyDelta. Not nil together with an
+// error, delta says that the answer was one, which didn't come whole or is
+// larger than max.
 func (c *Client) DownloadRelease(ctx context.Context, version, platform, name, from string, w io.Writer, max int64) (delta []byte, err error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -579,10 +581,7 @@ func (c *Client) DownloadRelease(ctx context.Context, version, platform, name, f
 		if err == nil && int64(len(delta)) > max {
 			err = errors.New("control: a delta larger than the binary it is for")
 		}
-		if err != nil {
-			return nil, err
-		}
-		return delta, nil
+		return delta, err
 	}
 	_, err = io.Copy(w, io.LimitReader(resp.Body, max))
 	return nil, err

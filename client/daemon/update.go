@@ -139,8 +139,10 @@ func (d *Daemon) FetchRelease(checkOnly bool) (*ReleaseInfo, error) {
 // it can: nothing if it is there already (an update that didn't get to the
 // end) or is the file at have, this daemon's own binary (a reinstall);
 // otherwise a delta from that one, if the coordinator has it (its size is
-// returned); otherwise the whole file. However it came, what is at dst
-// afterwards has been checked against f, which the release keys signed.
+// returned); otherwise the whole file, which is asked for once at most: a
+// whole download that fails is not repeated here. However it came, what is
+// at dst afterwards has been checked against f, which the release keys
+// signed.
 //
 // get is control.Client.DownloadRelease for f.
 func (d *Daemon) stageBinary(f release.File, have, dst string, get func(from string, w io.Writer) (delta []byte, err error)) (delta int64, err error) {
@@ -199,19 +201,20 @@ func (d *Daemon) stageBinary(f release.File, have, dst string, get func(from str
 	}) == nil {
 		return 0, nil
 	}
+	isDelta := false // whether that is what the coordinator answered with
 	err = put(func(w io.Writer) error {
 		b, err := get(from, w)
-		if err != nil || b == nil {
+		isDelta = b != nil
+		if err != nil || !isDelta {
 			return err
 		}
 		delta = int64(len(b))
 		return release.ApplyDelta(w, old, size, b, f.Size)
 	})
-	// A refusal stands. Anything else may be the delta's fault, which the
-	// whole file doesn't depend on.
-	var refused *control.HTTPError
-	if err != nil && !errors.As(err, &refused) {
-		d.log.Warn("the release binary didn't come right; downloading the whole file", "delta", delta, "err", err)
+	// Whatever is wrong with a delta, the whole file doesn't depend on it.
+	// Without one, what failed was the whole file, or it was refused.
+	if err != nil && isDelta {
+		d.log.Warn("the delta didn't make the release binary; downloading the whole file", "err", err)
 		delta, err = 0, put(whole)
 	}
 	return delta, err

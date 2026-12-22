@@ -346,6 +346,7 @@ func TestDownloadRelease(t *testing.T) {
 func TestDownloadReleaseDelta(t *testing.T) {
 	const have = "5994471abb01112afcc18159f6cc74b4f511b99806da59b3caf5a9c173cacfc5"
 	var asked, says string
+	cut := false // the answer breaks off
 	answer := []byte("what the coordinator sends")
 	_, c, _ := meshServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		asked = r.Header.Get(api.HeaderDeltaFrom)
@@ -353,6 +354,10 @@ func TestDownloadReleaseDelta(t *testing.T) {
 			w.Header().Set(api.HeaderDeltaFrom, says)
 		}
 		w.Write(answer)
+		if cut {
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		}
 	}))
 	get := func(from string, max int64) (delta []byte, whole string, err error) {
 		var out bytes.Buffer
@@ -366,9 +371,20 @@ func TestDownloadReleaseDelta(t *testing.T) {
 	if delta, whole, err := get(have, 100); err != nil || !bytes.Equal(delta, answer) || whole != "" {
 		t.Fatalf("a delta: %q, written %q, %v", delta, whole, err)
 	}
-	if delta, whole, err := get(have, int64(len(answer))-1); err == nil || delta != nil || whole != "" {
+	// One that can't be used is an error, and still told apart from a binary
+	// that can't.
+	if delta, whole, err := get(have, int64(len(answer))-1); err == nil || delta == nil || whole != "" {
 		t.Fatalf("a delta over the limit: %q, written %q, %v", delta, whole, err)
 	}
+	cut = true
+	if delta, whole, err := get(have, 100); err == nil || delta == nil || whole != "" {
+		t.Fatalf("a delta that breaks off: %q, written %q, %v", delta, whole, err)
+	}
+	says = ""
+	if delta, _, err := get(have, 100); err == nil || delta != nil {
+		t.Fatalf("a binary that breaks off: delta %q, %v", delta, err)
+	}
+	cut = false
 	// The binary itself: no such header, one about another binary, or one
 	// that wasn't asked for.
 	for from, header := range map[string]string{have: "", have[1:] + "0": have, "": have} {

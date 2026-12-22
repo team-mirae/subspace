@@ -624,3 +624,73 @@ func TestSessionEndedByAClockStepIsReplaced(t *testing.T) {
 		}
 	})
 }
+
+// A response completes the initiation it answers. If a new one was made for
+// the peer (the handshake for a new PSK) just after the response was
+// accepted and before its session was in place, that initiation is the one
+// in flight: the session, whose index went with the initiation it came of,
+// is not kept, and the response to the new one is waited for.
+func TestSessionOfAReplacedInitiationIsNotKept(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newMemNet()
+		a, b := memPair(t, n, Options{}, Options{})
+		defer a.dev.Close()
+		defer b.dev.Close()
+		var mu sync.Mutex
+		var held []byte // b's first response
+		hold := true
+		n.mu.Lock()
+		n.via = func(from, to netip.AddrPort, m []byte) (netip.AddrPort, netip.AddrPort, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			if hold && kindOf(m) == "response" {
+				held, hold = m, false
+				return from, to, false
+			}
+			return from, to, true
+		}
+		n.mu.Unlock()
+		pkt := udpPacket(ipA, ipB, []byte("waits for the session"))
+		a.tun.in <- pkt
+		synctest.Wait()
+		mu.Lock()
+		resp := held
+		mu.Unlock()
+		p := a.dev.peer(b.key.Public())
+		drops := p.dropCount()
+		kp, err := p.hs.ConsumeResponse(resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		p.initiate(initForced)
+		a.dev.sessionMade(p, kp, drops, b.conn.addr, &work{})
+		synctest.Wait()
+
+		s := a.session(b)
+		if s == nil || s == kp {
+			t.Fatalf("the session in place is not the one of the initiation in flight (none at all: %v)", s == nil)
+		}
+		if a.dev.peerByIndex(s.LocalIndex) != p {
+			t.Error("what the peer sends on the session finds no peer")
+		}
+		if _, err := kp.Seal(nil, nil); err != wireguard.ErrWiped {
+			t.Error("the session that was not kept still holds its keys")
+		}
+		if got := b.tun.got(); !bytes.Equal(got, pkt) {
+			t.Errorf("the packet that waited: %x", got)
+		}
+		back := udpPacket(ipB, ipA, []byte("and back"))
+		b.tun.in <- back
+		synctest.Wait()
+		if got := a.tun.got(); !bytes.Equal(got, back) {
+			t.Errorf("the answer: %x", got)
+		}
+		a.dev.idxMu.RLock()
+		left := len(a.dev.byIndex)
+		a.dev.idxMu.RUnlock()
+		if left != 1 {
+			t.Errorf("%d session indexes for one session", left)
+		}
+	})
+}

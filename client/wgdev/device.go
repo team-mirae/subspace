@@ -1465,8 +1465,10 @@ func (d *Device) sessionMade(p *peer, kp *wireguard.Keypair, drops uint64, src n
 	now := d.now()
 	direct := !d.isRelay(src)
 	p.mu.Lock()
-	if p.gone || p.drops != drops {
-		// (The handshake goes on being tried, under the PSK there is now.)
+	if p.gone || p.drops != drops || p.pendingIndex != kp.LocalIndex {
+		// (The handshake goes on being tried, under the PSK there is now;
+		// or an initiation made since the response was accepted took the
+		// place of the one it answers, and its index, and goes on.)
 		p.mu.Unlock()
 		d.dropIndex(kp.LocalIndex)
 		kp.Wipe()

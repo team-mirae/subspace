@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +24,7 @@ type wgNet struct {
 	relay [2]netip.AddrPort
 	wg    [2]netip.AddrPort
 	sent  [2][]wire
+	mu    sync.Mutex // for sent, while two handlers send at once
 
 	ports func(from int) bool // whether the exchange's own port gets through (nil: no)
 	path  [2]bool             // whether each node's WireGuard has a direct path
@@ -54,6 +56,8 @@ func newWGNet(t *testing.T) *wgNet {
 		node.m.SetWGPath(func(a netip.AddrPort) bool { return a.Port() == 3 },
 			func(k wireguard.PublicKey) bool { return n.path[i] })
 		node.m.SetVia(func(to netip.AddrPort, frame []byte) bool {
+			n.mu.Lock()
+			defer n.mu.Unlock()
 			n.sent[i] = append(n.sent[i], wire{to, bytes.Clone(frame)})
 			return true
 		})
@@ -284,6 +288,92 @@ func TestDirectWayIsFoundBehindAFasterRelay(t *testing.T) {
 		if n.bytes[byRelay] != 0 {
 			t.Fatalf("%s: %d bytes still go through the relay", way, n.bytes[byRelay])
 		}
+	}
+}
+
+// The two can also be handled at the same time: a direct copy of the response
+// gets as far as finding its exchange, and then a relay's copy finishes it, or
+// is being checked. The direct one says that the way works then, too: the next
+// rotation goes there alone. It used to be dropped, and pairs whose copies met
+// like this in every rotation stayed on the relay.
+func TestDirectWayIsFoundBesideARelaysCopy(t *testing.T) {
+	setup := func() (n *wgNet, resp []byte, how form) {
+		n = newWGNet(t)
+		n.path = [2]bool{false, false}
+		n.rotations(time.Minute, Rotate)
+		n.wantPath(PathRelay)
+		n.path = [2]bool{true, true}
+		// The next rotation, up to the response.
+		n.lo.m.mu.Lock()
+		st := n.lo.m.peers[n.hi.st.WG]
+		n.lo.m.mu.Unlock()
+		for range int(2 * Rotate / time.Second) {
+			n.advance(time.Second)
+			n.lo.m.tick()
+			n.lo.m.mu.Lock()
+			begun := st.pending != nil
+			n.lo.m.mu.Unlock()
+			if begun {
+				break
+			}
+		}
+		for _, w := range n.sent[0] {
+			if w.to == n.relay[1] {
+				n.hi.m.Inject(w.frame, n.relay[0])
+			}
+		}
+		n.sent = [2][]wire{}
+		n.hi.m.mu.Lock()
+		p := n.hi.m.peers[n.lo.st.WG]
+		resp, how = bytes.Clone(p.lastResp), p.respForm
+		n.hi.m.mu.Unlock()
+		how.keys = st.frames
+		if resp == nil {
+			t.Fatal("no response was made")
+		}
+		return n, resp, how
+	}
+	learned := func(n *wgNet, what string) {
+		t.Helper()
+		n.pump() // what the two copies drew: the InitConf, and its Ack
+		n.lo.m.mu.Lock()
+		got := n.lo.m.peers[n.hi.st.WG].lastDirect
+		n.lo.m.mu.Unlock()
+		if got != n.wg[1] {
+			t.Fatalf("%s: the next rotation's first address is %v, want %v", what, got, n.wg[1])
+		}
+		n.reset()
+		n.rotations(5*time.Minute, Rotate)
+		n.wantPath(PathWireGuard)
+		if n.bytes[byRelay] != 0 {
+			t.Fatalf("%s: %d bytes still go through the relay", what, n.bytes[byRelay])
+		}
+	}
+
+	// The relay's copy is taken whole after the direct one found the
+	// exchange: when that one reads the clock.
+	n, resp, how := setup()
+	clock, met := n.lo.m.now, false
+	n.lo.m.now = func() time.Time {
+		if !met {
+			met = true
+			n.lo.m.handleResp(resp, n.relay[1], true, how)
+		}
+		return clock()
+	}
+	n.lo.m.handleResp(resp, n.wg[1], false, how)
+	n.lo.m.now = clock
+	learned(n, "finished meanwhile")
+
+	// And both at once.
+	for range 20 {
+		n, resp, how := setup()
+		var wg sync.WaitGroup
+		for _, from := range []netip.AddrPort{n.relay[1], n.wg[1]} {
+			wg.Go(func() { n.lo.m.handleResp(resp, from, from == n.relay[1], how) })
+		}
+		wg.Wait()
+		learned(n, "at once")
 	}
 }
 

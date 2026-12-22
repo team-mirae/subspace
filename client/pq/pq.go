@@ -305,6 +305,9 @@ type peerState struct {
 	confForm   form
 	confSent   time.Time
 	confCount  int
+	// checking is held while a response to our Init is checked and what came
+	// of it recorded (takeResp). It is taken before Manager.mu.
+	checking sync.Mutex
 	// doneSID and doneResp are the id of the exchange of ours that finished
 	// last and the hash of its response (lateResponse).
 	doneSID  [8]byte
@@ -1823,11 +1826,41 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool, how 
 		m.log.Debug("PQ response refused unchecked: not this exchange's", "from", from)
 		return
 	}
+	conf, again := m.takeResp(st, pend, gen, msg, from, relayed, how)
+	if again {
+		m.handleResp(msg, from, relayed, how) // now a copy, or a late one
+		return
+	}
+	if conf != nil {
+		m.send(conf, from, how)
+	}
+}
+
+// takeResp checks msg in full as the answer to pend, st's exchange when its
+// key was of generation gen, and returns the InitConf to send. again: the
+// exchange went on while msg waited for its turn, and msg is to be looked at
+// anew.
+//
+// Copies of a response come by several ways at once, and are handled at once:
+// what a relay delivers on that relay's reader, what comes directly on the
+// worker. So they take turns. A direct copy that came while a relay's was
+// being checked used to find the exchange taken and was dropped, as if it
+// were nobody's; that the direct way works was then not learned, and with a
+// pair whose copies always met like this every rotation went through the
+// relay.
+func (m *Manager) takeResp(st *peerState, pend *keyx.Pending, gen uint64, msg []byte, from netip.AddrPort, relayed bool, how form) (conf []byte, again bool) {
 	now := m.now()
+	st.checking.Lock()
+	defer st.checking.Unlock()
 	m.mu.Lock()
-	if m.peers[st.WG] != st || st.pending != pend || !m.mayCheckResp(st, from, relayed, now) {
+	if m.peers[st.WG] != st || st.pending != pend {
+		again = m.peers[st.WG] == st
 		m.mu.Unlock()
-		return // the exchange ended meanwhile, or there is no room
+		return nil, again
+	}
+	if !m.mayCheckResp(st, from, relayed, now) {
+		m.mu.Unlock()
+		return nil, false // there is no room
 	}
 	m.mu.Unlock()
 	// The pending state survives a failed check: a forged response
@@ -1838,13 +1871,13 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool, how 
 	c, err := m.static.Finish(pend, msg)
 	if err != nil {
 		m.log.Debug("PQ response rejected", "from", from, "err", err)
-		return
+		return nil, false
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.peers[c.Peer] != st || st.gen != gen {
-		m.mu.Unlock()
 		c.Wipe()
-		return // the peer went, or its key changed, while this was checked
+		return nil, false // the peer went, or its key changed, while this was checked
 	}
 	if st.pending == pend {
 		st.pending, st.pendingMsg, st.pendingTo = nil, nil, nil
@@ -1864,10 +1897,8 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool, how 
 	// confirmations no longer gets the attempts to itself by it.
 	st.tries = 0
 	m.heardAt(st, from, relayed, false)
-	conf := c.Conf()
 	m.schedule()
-	m.mu.Unlock()
-	m.send(conf, from, how)
+	return c.Conf(), false
 }
 
 func (m *Manager) handleAck(msg []byte, from netip.AddrPort, relayed bool) {

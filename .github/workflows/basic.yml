@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: BSD-2-Clause
+name: basic
+
+# The two checks that run by themselves: does this tree still keep the
+# published contract, and does everything that needs a credential refuse a
+# caller without one. The rest is scripts/test.sh, run locally, and ci.yml,
+# started by hand.
+#
+# One job, because each job is billed as at least a whole minute, and a new
+# push ends the run before it. Like ci.yml it holds no secrets and reads the
+# repository only; keep it that way, and never give it a pull_request_target
+# trigger. Actions are pinned to a commit, with the tag they came from beside it.
+on:
+  pull_request:
+    paths-ignore: ["**.md", "docs/**", "brand/**"]
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**", "brand/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: basic-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CGO_ENABLED: "0"
+
+jobs:
+  basic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Contract (the vectors of the latest release)
+        run: go test -count=1 -v ./test/contract
+      # Whole packages, not a list of test names that a new test would be
+      # missing from: sign-in and sessions, node certificates and enrollment,
+      # the gate, the daemon's socket, relay tickets.
+      - name: Authentication and authorization
+        if: ${{ !cancelled() }}
+        run: go test -count=1 ./master/... ./midway/... ./relay/... ./client/daemon ./client/control ./core/webauthn/... ./core/sshcert/...

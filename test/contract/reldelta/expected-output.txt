@@ -1,0 +1,56 @@
+=== the files (ASCII)
+old (78) "subspace 1: the quick brown fox jumps over the lazy dog; ABCDEFGHIJKLMNOP; end"
+old_hex 737562737061636520313a2074686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f673b204142434445464748494a4b4c4d4e4f503b20656e64
+Subspace-Delta-From: 1e03c01e376e118e203f250c83d21b7feb0332d12a130b219a8fd258e56f744a
+new (86) "subspace 2: ABCDEFGHijKLMNOP; over the lazy cat; new text at last; the quick brown fox"
+new_hex 737562737061636520323a204142434445464748696a4b4c4d4e4f503b206f76657220746865206c617a79206361743b206e65772074657874206174206c6173743b2074686520717569636b2062726f776e20666f78
+new_sha256 (what the signed manifest would say) ada80f4496273888e0f5736f1c797db4b50ca79e9679477ee53d4f900f144290
+=== a delta written by hand
+step 1  seek 0    copy 12  insert 0   000c00     old[0:12] = "subspace 1: "  fresh ""   # from the start; one byte differs: '1' + 1 = '2'
+step 2  seek 45   copy 18  insert 0   5a1200     old[57:75] = "ABCDEFGHIJKLMNOP; "  fresh ""   # forward; two bytes differ: 'I', 'J' + 0x20
+step 3  seek -37  copy 14  insert 4   490e04     old[38:52] = "over the lazy "  fresh "cat;"   # back; then new bytes
+step 4  seek 0    copy 0   insert 19  000013     old[52:52] = ""  fresh " new text at last; "   # new bytes only
+step 5  seek -40  copy 19  insert 0   4f1300     old[12:31] = "the quick brown fox"  fresh ""   # back, over a part that was used already
+all copied bytes end to end (63) "subspace 1: ABCDEFGHIJKLMNOP; over the lazy the quick brown fox"
+of them these differ, counted from 0: number 9 (after 9 equal ones), number 20 (after 10 more), number 21 (after 0 more)
+steps 000c005a1200490e040000134f1300
+gaps  090a00
+diffs 012020
+fresh 6361743b206e65772074657874206174206c6173743b20 "cat; new text at last; "
+each section here is one stored DEFLATE block: 01 | length (2, little-endian) | its complement (2) | the bytes
+delta (77) 535344454c544131561408081c010f00f0ff000c005a1200490e040000134f1300010300fcff090a00010300fcff012020011700e8ff6361743b206e65772074657874206174206c6173743b20
+applied: the new file; SHA-256 ada80f4496273888e0f5736f1c797db4b50ca79e9679477ee53d4f900f144290
+with bytes after the fourth section: the same file
+with the size written as d600 (longer than needed): the same file
+=== a delta made by upstream (release.MakeDelta; compressed sections. The bytes depend on the compressor's version, what they make doesn't)
+the files: program(1) and program(2); program(v) is, for i = 0, 1, ... 59 in order, the 32 bytes SHA-256("block <i in decimal>")
+  followed by the 4-byte little-endian number 0x1000*v + 64*i; for v = 2, before block 20 also the 13 bytes "inserted here"
+old 2160 bytes, SHA-256 e24559b0b49ea083b291d5b32b659be33c5e8c5fc6ce9dc89c3b14d169d6dae9
+new 2173 bytes, SHA-256 0cf89f65fdd0e41a6ef68385d2ff04ddbb135b7887253b2bd637a2290e2d202f
+delta (54) 535344454c544131fd100b07061062b8c0cacbb0809b0130005254261f00060012a000000600cacc2b4e2d2a494d51c8482d4a050c00
+size 2173; sections compressed 11 7 6 16
+steps decompressed (8) 00d0050d00a00b00
+gaps  decompressed (60) 212323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323
+diffs decompressed (60) 101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010
+fresh decompressed (13) 696e7365727465642068657265
+=== refused (old as in the delta by hand; size is what the manifest says)
+another magic                                    size 86  another magic                        535344454c544132561408081c010f00f0ff000c005a1200490e040000134f1300010300fcff090a00010300fcff012020011700e8ff6361743b206e65772074657874206174206c6173743b20
+cut short in the header                          size 86  a number cut short                   535344454c5441315614
+cut short in the last section                    size 86  a section longer than what is left   535344454c544131561408081c010f00f0ff000c005a1200490e040000134f1300010300fcff090a00010300fcff012020011700e8ff6361743b206e65772074657874206174206c6173743b
+the manifest says one byte more                  size 87  another size than the manifest's     535344454c544131561408081c010f00f0ff000c005a1200490e040000134f1300010300fcff090a00010300fcff012020011700e8ff6361743b206e65772074657874206174206c6173743b20
+a position before the start                      size 3   a position outside the old file      535344454c5441310308050505010300fcff010300010000ffff010000ffff010000ffff
+a position past the end                          size 3   a position outside the old file      535344454c5441310309050508010400fbff9e010003010000ffff010000ffff010300fcff616263
+a copy past the end                              size 3   a copy past the end of the old file  535344454c5441310309050505010400fbff98010300010000ffff010000ffff010000ffff
+a step that does nothing                         size 3   a step that does nothing             535344454c544131030b050505010600f9ff000000000300010000ffff010000ffff010000ffff
+a copy of more than size                         size 3   more than size                       535344454c5441310308050505010300fcff000400010000ffff010000ffff010000ffff
+copy and insert together more than size          size 3   more than size                       535344454c5441310308050507010300fcff000202010000ffff010000ffff010200fdff6162
+steps end too early                              size 4   steps cut short                      535344454c5441310408050505010300fcff000300010000ffff010000ffff010000ffff
+a gap and no diff for it                         size 3   diffs cut short                      535344454c5441310308060505010300fcff000300010100feff01010000ffff010000ffff
+a gap cut short                                  size 3   gaps cut short                       535344454c5441310308060605010300fcff000300010100feff80010100feff01010000ffff
+gaps break off after the last byte that differs  size 3   gaps cut short                       535344454c5441310308070605010300fcff000300010200fdff0280010100feff01010000ffff
+gaps of zero bytes: no DEFLATE stream            size 3   gaps cut short                       535344454c5441310308000505010300fcff000300010000ffff010000ffff
+fresh ends too early                             size 3   fresh cut short                      535344454c5441310308050507010300fcff000003010000ffff010000ffff010200fdff6162
+a section that is no DEFLATE stream              size 3   steps cut short                      535344454c5441310301050505ff010000ffff010000ffff010000ffff
+a well-formed delta that makes another file: SHA-256 2b610e6711152bace7e825635838c5638d08a1918fd871f3af2e4acf0f9d3d61 is not the manifest's; discard it and download the whole file
+   535344454c544131561408081c010f00f0ff000c005a1200490e040000134f1300010300fcff090a00010300fcff022020011700e8ff6361743b206e65772074657874206174206c6173743b20
+ALL CROSS-CHECKS PASSED

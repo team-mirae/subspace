@@ -1,0 +1,161 @@
+=== session
+session_key 202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+dsts: 300 entries; entry i is SHA-256("subspace compact vector key <i in decimal>"); of entry 3 only the first 31 bytes (no key)
+dsts[0] 5f2cd9bf8187a6c517663ea24309dbd8c88bfcbd133feb582b05cea367058de4
+dsts[1] 85fb41508551baca9620ba5ee8e8ec8a48e501bc3f4396e530f8e89f3d80beca
+dsts[2] 753a8f3310abac326a6e1660ed6b2ea393ec5fb13ffe8aedacc0015e7789a93a
+dsts[3] 15e825def9bf6cf873e4f9904015723f6b32054ab0fbad7c71844b1d33df6a
+dsts[255] e7da7600c03c614c78614c9df718f3bfe015e070c7130d3f7325d8f853a99e40
+dsts[256] 6b16a233b75d2618e75a51cfd5c2d880d2ced92acbca7bdaf6354294234e61c7
+dsts[299] 396c14add4410c3a935274e5a7512971000d93a5427f2f677b87bc418f267e55
+=== frames: over UDP, and on the TLS stream with the 2-byte length prefix of 07 §3.11
+--- WireGuard keepalive, WireGuard counter 7 (1 byte kept)
+payload (32) 04000000a1b2c3d40700000000000000e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+channel 1  sender dsts[0]  counter 1  last accepted 0
+lead 82  kkk 2  body (21) a1b2c3d407e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+mac_input 8200000001a1b2c3d407e0e1e2e3e4e5e6e7e8e9eaebecedeeef00000000000000015f2cd9bf8187a6c517663ea24309dbd8c88bfcbd133feb582b05cea367058de4
+mac f64fc4bc500dd32ff86217073e919981
+udp (42; full Deliver: 93) 8200000001a1b2c3d407e0e1e2e3e4e5e6e7e8e9eaebecedeeeff64fc4bc500dd32ff86217073e919981
+stream (23; with length prefix 25) 00178200a1b2c3d407e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+--- transport message, WireGuard counter 0 (1 byte kept: the least is one)
+payload (48) 04000000a1b2c3d40000000000000000000102030405060708090a0b0c0d0e0fe0e1e2e3e4e5e6e7e8e9eaebecedeeef
+channel 1  sender dsts[1]  counter 2  last accepted 1
+lead 82  kkk 2  body (37) a1b2c3d400000102030405060708090a0b0c0d0e0fe0e1e2e3e4e5e6e7e8e9eaebecedeeef
+mac_input 8201000002a1b2c3d400000102030405060708090a0b0c0d0e0fe0e1e2e3e4e5e6e7e8e9eaebecedeeef000000000000000285fb41508551baca9620ba5ee8e8ec8a48e501bc3f4396e530f8e89f3d80beca
+mac 3181219c8d83d74454fdbdde0dd4b4c6
+udp (58; full Deliver: 109) 8201000002a1b2c3d400000102030405060708090a0b0c0d0e0fe0e1e2e3e4e5e6e7e8e9eaebecedeeef3181219c8d83d74454fdbdde0dd4b4c6
+stream (39; with length prefix 41) 00278201a1b2c3d400000102030405060708090a0b0c0d0e0fe0e1e2e3e4e5e6e7e8e9eaebecedeeef
+--- transport message, WireGuard counter 0x0102 (2 bytes kept)
+payload (48) 04000000a1b2c3d40201000000000000000102030405060708090a0b0c0d0e0fe0e1e2e3e4e5e6e7e8e9eaebecedeeef
+channel 1  sender dsts[1]  counter 3  last accepted 2
+lead 83  kkk 3  body (38) a1b2c3d40201000102030405060708090a0b0c0d0e0fe0e1e2e3e4e5e6e7e8e9eaebecedeeef
+mac_input 8301000003a1b2c3d40201000102030405060708090a0b0c0d0e0fe0e1e2e3e4e5e6e7e8e9eaebecedeeef000000000000000385fb41508551baca9620ba5ee8e8ec8a48e501bc3f4396e530f8e89f3d80beca
+mac ee16081b4006c32efcf47571fbb644a9
+udp (59; full Deliver: 109) 8301000003a1b2c3d40201000102030405060708090a0b0c0d0e0fe0e1e2e3e4e5e6e7e8e9eaebecedeeefee16081b4006c32efcf47571fbb644a9
+stream (40; with length prefix 42) 00288301a1b2c3d40201000102030405060708090a0b0c0d0e0fe0e1e2e3e4e5e6e7e8e9eaebecedeeef
+--- transport message, WireGuard counter 0x010000 (3 bytes kept)
+payload (32) 04000000a1b2c3d40000010000000000e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+channel 1  sender dsts[1]  counter 4  last accepted 3
+lead 84  kkk 4  body (23) a1b2c3d4000001e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+mac_input 8401000004a1b2c3d4000001e0e1e2e3e4e5e6e7e8e9eaebecedeeef000000000000000485fb41508551baca9620ba5ee8e8ec8a48e501bc3f4396e530f8e89f3d80beca
+mac 711a306f6f97364339cbfab87282d947
+udp (44; full Deliver: 93) 8401000004a1b2c3d4000001e0e1e2e3e4e5e6e7e8e9eaebecedeeef711a306f6f97364339cbfab87282d947
+stream (25; with length prefix 27) 00198401a1b2c3d4000001e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+--- transport message, WireGuard counter 0xffffffff (4 bytes kept)
+payload (32) 04000000a1b2c3d4ffffffff00000000e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+channel 1  sender dsts[1]  counter 5  last accepted 4
+lead 85  kkk 5  body (24) a1b2c3d4ffffffffe0e1e2e3e4e5e6e7e8e9eaebecedeeef
+mac_input 8501000005a1b2c3d4ffffffffe0e1e2e3e4e5e6e7e8e9eaebecedeeef000000000000000585fb41508551baca9620ba5ee8e8ec8a48e501bc3f4396e530f8e89f3d80beca
+mac a042741189ad063e21cf77e58ee2ac36
+udp (45; full Deliver: 93) 8501000005a1b2c3d4ffffffffe0e1e2e3e4e5e6e7e8e9eaebecedeeefa042741189ad063e21cf77e58ee2ac36
+stream (26; with length prefix 28) 001a8501a1b2c3d4ffffffffe0e1e2e3e4e5e6e7e8e9eaebecedeeef
+--- transport message, WireGuard counter 0x100000000 (5 bytes: sent as it is)
+payload (32) 04000000a1b2c3d40000000001000000e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+channel 1  sender dsts[1]  counter 6  last accepted 5
+lead 80  kkk 0  body (32) 04000000a1b2c3d40000000001000000e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+mac_input 800100000604000000a1b2c3d40000000001000000e0e1e2e3e4e5e6e7e8e9eaebecedeeef000000000000000685fb41508551baca9620ba5ee8e8ec8a48e501bc3f4396e530f8e89f3d80beca
+mac 13ee2107a992ab5851fa2836e5d3806d
+udp (53; full Deliver: 93) 800100000604000000a1b2c3d40000000001000000e0e1e2e3e4e5e6e7e8e9eaebecedeeef13ee2107a992ab5851fa2836e5d3806d
+stream (34; with length prefix 36) 0022800104000000a1b2c3d40000000001000000e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+--- a payload whose reserved bytes are not zero: sent as it is
+payload (32) 04000100101112131415161718191a1b1c1d1e1f202122232425262728292a2b
+channel 1  sender dsts[1]  counter 7  last accepted 6
+lead 80  kkk 0  body (32) 04000100101112131415161718191a1b1c1d1e1f202122232425262728292a2b
+mac_input 800100000704000100101112131415161718191a1b1c1d1e1f202122232425262728292a2b000000000000000785fb41508551baca9620ba5ee8e8ec8a48e501bc3f4396e530f8e89f3d80beca
+mac 00e56ca2d47f2bea4f2a63bd2f2ad8a6
+udp (53; full Deliver: 93) 800100000704000100101112131415161718191a1b1c1d1e1f202122232425262728292a2b00e56ca2d47f2bea4f2a63bd2f2ad8a6
+stream (34; with length prefix 36) 0022800104000100101112131415161718191a1b1c1d1e1f202122232425262728292a2b
+--- a payload of 15 bytes: sent as it is
+payload (15) 04000000101112131415161718191a
+channel 1  sender dsts[1]  counter 8  last accepted 7
+lead 80  kkk 0  body (15) 04000000101112131415161718191a
+mac_input 800100000804000000101112131415161718191a000000000000000885fb41508551baca9620ba5ee8e8ec8a48e501bc3f4396e530f8e89f3d80beca
+mac b555415d82405cd08d318a21189618fa
+udp (36; full Deliver: 76) 800100000804000000101112131415161718191ab555415d82405cd08d318a21189618fa
+stream (17; with length prefix 19) 0011800104000000101112131415161718191a
+--- a key-exchange frame (channel 2)
+payload (52) 535101deadbeef0001131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d
+channel 2  sender dsts[2]  counter 9  last accepted 8
+lead 81  kkk 1  body (52) 535101deadbeef0001131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d
+mac_input 8102000009535101deadbeef0001131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d0000000000000009753a8f3310abac326a6e1660ed6b2ea393ec5fb13ffe8aedacc0015e7789a93a
+mac 9abafa2bd1576740c82d4a6adc3c027f
+udp (73; full Deliver: 113) 8102000009535101deadbeef0001131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d9abafa2bd1576740c82d4a6adc3c027f
+stream (54; with length prefix 56) 00368102535101deadbeef0001131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d
+--- place 255: one byte
+payload (32) 04000000a1b2c3d40900000000000000e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+channel 1  sender dsts[255]  counter 10  last accepted 9
+lead 82  kkk 2  body (21) a1b2c3d409e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+mac_input 82ff00000aa1b2c3d409e0e1e2e3e4e5e6e7e8e9eaebecedeeef000000000000000ae7da7600c03c614c78614c9df718f3bfe015e070c7130d3f7325d8f853a99e40
+mac 240a8180cc7c2f50a61ab34472617aa5
+udp (42; full Deliver: 93) 82ff00000aa1b2c3d409e0e1e2e3e4e5e6e7e8e9eaebecedeeef240a8180cc7c2f50a61ab34472617aa5
+stream (23; with length prefix 25) 001782ffa1b2c3d409e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+--- place 256: two bytes
+payload (32) 04000000a1b2c3d40900000000000000e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+channel 1  sender dsts[256]  counter 11  last accepted 10
+lead 8a  kkk 2  body (21) a1b2c3d409e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+mac_input 8a010000000ba1b2c3d409e0e1e2e3e4e5e6e7e8e9eaebecedeeef000000000000000b6b16a233b75d2618e75a51cfd5c2d880d2ced92acbca7bdaf6354294234e61c7
+mac b73c7705f6c77949bb51cc3d5687ffed
+udp (43; full Deliver: 93) 8a010000000ba1b2c3d409e0e1e2e3e4e5e6e7e8e9eaebecedeeefb73c7705f6c77949bb51cc3d5687ffed
+stream (24; with length prefix 26) 00188a0100a1b2c3d409e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+--- place 299: two bytes; session counter 0x123456789a, of which 24 bits are sent
+payload (32) 04000000a1b2c3d40900000000000000e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+channel 1  sender dsts[299]  counter 78187493530  last accepted 78187493529
+lead 8a  kkk 2  body (21) a1b2c3d409e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+mac_input 8a012b56789aa1b2c3d409e0e1e2e3e4e5e6e7e8e9eaebecedeeef000000123456789a396c14add4410c3a935274e5a7512971000d93a5427f2f677b87bc418f267e55
+mac e507b44eebe638fda68290c6153a456d
+udp (43; full Deliver: 93) 8a012b56789aa1b2c3d409e0e1e2e3e4e5e6e7e8e9eaebecedeeefe507b44eebe638fda68290c6153a456d
+stream (24; with length prefix 26) 00188a012ba1b2c3d409e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+--- empty payload on channel 1
+payload (0) 
+channel 1  sender dsts[0]  counter 13  last accepted 12
+lead 80  kkk 0  body (0) 
+mac_input 800000000d000000000000000d5f2cd9bf8187a6c517663ea24309dbd8c88bfcbd133feb582b05cea367058de4
+mac 998d04ff29442d2a244a7a455a498307
+udp (21; full Deliver: 61) 800000000d998d04ff29442d2a244a7a455a498307
+stream (2; with length prefix 4) 00028000
+=== not the shortest form, but valid
+udp, counter 20 8d0001000014a1b2c3d407000000e0e1e2e3e4e5e6e7e8e9eaebecedeeef390535507357478fbe6bd364a693943d
+payload 04000000a1b2c3d40700000000000000e0e1e2e3e4e5e6e7e8e9eaebecedeeef
+=== the counter: last accepted, 24 bits received -> counter
+last 0x0 low 0x000001 -> 0x1
+last 0x0 low 0x000005 -> 0x5
+last 0x0 low 0x000000 -> 0x0
+last 0x0 low 0x800000 -> 0x800000
+last 0x0 low 0x800001 -> 0x800001
+last 0x0 low 0x800002 -> 0x800002
+last 0x0 low 0xffffff -> 0xffffff
+last 0xfffffe low 0xffffff -> 0xffffff
+last 0xffffff low 0x000000 -> 0x1000000
+last 0xffffff low 0xfffff0 -> 0xfffff0
+last 0x1000000 low 0xffffff -> 0xffffff
+last 0x17fffff low 0x000000 -> 0x2000000
+last 0x1800000 low 0x000000 -> 0x2000000
+last 0x1800000 low 0x000001 -> 0x2000001
+last 0x1800000 low 0x000002 -> 0x1000002
+last 0x1234567899 low 0x56789a -> 0x123456789a
+last 0x12345fffff low 0x700000 -> 0x1234700000
+last 0x12345fffff low 0xdfffff -> 0x1234dfffff
+last 0x12345fffff low 0xe00000 -> 0x1234e00000
+last 0x12345fffff low 0xe00001 -> 0x1233e00001
+=== refused (over UDP; last accepted counter 0 unless said)
+bit 0 of the last byte (MAC) flipped                           bad MAC   8200000001a1b2c3d407e0e1e2e3e4e5e6e7e8e9eaebecedeeeff64fc4bc500dd32ff86217073e919980
+bit 0 of byte 6 (body) flipped                                 bad MAC   8200000001a1b3c3d407e0e1e2e3e4e5e6e7e8e9eaebecedeeeff64fc4bc500dd32ff86217073e919981
+sender 0 changed to 1                                          bad MAC   8201000001a1b2c3d407e0e1e2e3e4e5e6e7e8e9eaebecedeeeff64fc4bc500dd32ff86217073e919981
+kind 2 changed to 3                                            bad MAC   8300000001a1b2c3d407e0e1e2e3e4e5e6e7e8e9eaebecedeeeff64fc4bc500dd32ff86217073e919981
+the counter changed from 1 to 0                                bad MAC   8200000000a1b2c3d407e0e1e2e3e4e5e6e7e8e9eaebecedeeeff64fc4bc500dd32ff86217073e919981
+the first frame again, last accepted 2^24 + 1 (reads 2^24 + 1) bad MAC   8200000001a1b2c3d407e0e1e2e3e4e5e6e7e8e9eaebecedeeeff64fc4bc500dd32ff86217073e919981
+the next seven have the MAC of the sender they name (place 3: made with its 31 bytes; place 300: with dsts[0])
+kind 6, body 00 01 02 ... 13                                   malformed 8600000001000102030405060708090a0b0c0d0e0f10111213b31d8e757d415801bdce837a4dff70a4
+kind 7, the same body                                          malformed 8700000001000102030405060708090a0b0c0d0e0f10111213a2dc656756d8b165a3f457dabd3c60de
+place 3, which is no key                                       malformed 8003000001e0e1e2e3e4e5e6e7e8e9eaebecedeeefc8ce41fd10e0b1f7b26831e556ff0521
+place 300, past the end                                        malformed 88012c000001e0e1e2e3e4e5e6e7e8e9eaebecedeeefbdd4acb2a3449bd680c5f3b7772cb5aa
+kind 3 with the body 00 01 02 03 04 (6 bytes are the least)    malformed 8300000001000102030432e1f65e64d68e02b2a41a19254e0b20
+kind 0, a payload of 1501 zero bytes                           malformed 8000000001000000000000000000000000000000000000000000000000000000... (1522 bytes, SHA-256 01508154c79577ff406b2ae54658130baeab745beb235f2a283fb1368305044d)
+kind 2, a body of 1494 zero bytes: a payload of 1505           malformed 8200000001000000000000000000000000000000000000000000000000000000... (1515 bytes, SHA-256 4147fbfaab6566da1808e0f97e1c4683c9de35fea7eac894e5100455acd1c1a3)
+shorter than lead, sender, counter and MAC                     malformed 8200000001a1b2c3d407e0e1e2e3e4e5e6e7e8e9
+lead alone                                                     malformed 82
+no compact Deliver (0x90)                                      malformed 9200000001a1b2c3d407e0e1e2e3e4e5e6e7e8e9eaebecedeeeff64fc4bc500dd32ff86217073e919981
+=== the replay window is the session's (07 §3.12): the first frame twice
+counter 1 accepted true
+counter 1 accepted false
+ALL CROSS-CHECKS PASSED

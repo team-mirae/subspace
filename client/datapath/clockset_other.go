@@ -4,5 +4,7 @@
 
 package datapath
 
+import "errors"
+
 // systemClockChanges: only Linux has tables with a lease.
-func systemClockChanges(<-chan struct{}) <-chan struct{} { return nil }
+func systemClockChanges(<-chan struct{}) (<-chan struct{}, error) { return nil, errors.ErrUnsupported }

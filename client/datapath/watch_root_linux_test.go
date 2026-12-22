@@ -126,9 +126,9 @@ func TestRootClockChanges(t *testing.T) {
 		t.Skip("set DATAPATH_ROOT=1 to run against the kernel (needs root)")
 	}
 	done := make(chan struct{})
-	changes := systemClockChanges(done)
-	if changes == nil {
-		t.Fatal("no word on the clock")
+	changes, err := systemClockChanges(done)
+	if err != nil {
+		t.Fatal(err)
 	}
 	for range 3 {
 		select {

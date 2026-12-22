@@ -3,10 +3,13 @@
 package datapath
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -53,7 +56,7 @@ func (l *tellingNL) RenewLease(n string, old, until time.Time) error {
 func tellClock(t *testing.T) chan struct{} {
 	t.Helper()
 	c := make(chan struct{}, 1)
-	clockChanges = func(<-chan struct{}) <-chan struct{} { return c }
+	clockChanges = func(<-chan struct{}) (<-chan struct{}, error) { return c, nil }
 	t.Cleanup(func() { clockChanges = systemClockChanges })
 	return c
 }
@@ -95,7 +98,7 @@ func startWatch(t *testing.T, nl nlClient, poll time.Duration) (*looks, chan str
 	l, stop, wake, ended := &looks{}, make(chan struct{}), make(chan struct{}, 1), make(chan struct{})
 	go func() {
 		defer close(ended)
-		watchTables(nl, func() time.Duration { return poll }, l.look, stop, wake)
+		watchTables(nl, quiet(), func() time.Duration { return poll }, l.look, stop, wake)
 	}()
 	t.Cleanup(func() { close(stop); <-ended })
 	return l, wake
@@ -186,7 +189,7 @@ func TestTablesPolledWithoutAnnouncements(t *testing.T) {
 		l.wait(t, 5, "polling")
 	})
 	t.Run("clock not announced", func(t *testing.T) {
-		clockChanges = func(<-chan struct{}) <-chan struct{} { return nil }
+		clockChanges = func(<-chan struct{}) (<-chan struct{}, error) { return nil, errors.New("no timer") }
 		t.Cleanup(func() { clockChanges = systemClockChanges })
 		l, _ := startWatch(t, newTellingNL(), 5*time.Millisecond)
 		l.wait(t, 5, "polling")
@@ -206,6 +209,103 @@ func TestTablesPolledWithoutAnnouncements(t *testing.T) {
 		close(clock)
 		l.wait(t, 5, "polling")
 	})
+}
+
+// Looking at intervals instead of being told is logged, once and with the
+// reason. A watch that is told logs nothing, and neither does the end of a
+// watch, with which the clock's channel ends too.
+func TestPollingIsLogged(t *testing.T) {
+	refuse := errors.New("operation not permitted")
+	for _, c := range []struct {
+		name             string
+		noCommits, clock error
+		during           func(nl *tellingNL, clock chan struct{})
+		want             string // in the one line; "" for no line
+	}{
+		{name: "told"},
+		{name: "commits not announced", noCommits: refuse, want: "operation not permitted"},
+		{name: "clock not announced", clock: refuse, want: "operation not permitted"},
+		{name: "the socket fails", during: func(nl *tellingNL, _ chan struct{}) { close(nl.commits) }, want: "the socket for the ruleset's commits failed"},
+		{name: "the timer fails, then the socket", during: func(nl *tellingNL, clock chan struct{}) {
+			close(clock)
+			time.Sleep(20 * time.Millisecond)
+			close(nl.commits)
+		}, want: "the timer that tells of the clock's jumps failed"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			nl, clock := newTellingNL(), make(chan struct{}, 1)
+			t.Cleanup(func() { clockChanges = systemClockChanges })
+			clockChanges = func(<-chan struct{}) (<-chan struct{}, error) {
+				if c.clock != nil {
+					return nil, c.clock
+				}
+				return clock, nil
+			}
+			var logged bytes.Buffer
+			l, stop, ended := &looks{}, make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(ended)
+				watchTables(refusingNL{nl, c.noCommits}, slog.New(slog.NewTextHandler(&logged, nil)), func() time.Duration { return 5 * time.Millisecond }, l.look, stop, nil)
+			}()
+			l.wait(t, 1, "the first look")
+			if c.during != nil {
+				c.during(nl, clock)
+			}
+			if c.want != "" {
+				l.wait(t, l.n()+3, "polling")
+			}
+			close(stop)
+			<-ended
+			out := logged.String()
+			if c.want == "" {
+				if out != "" {
+					t.Fatalf("logged %q", out)
+				}
+				return
+			}
+			if strings.Count(out, "\n") != 1 || !strings.Contains(out, c.want) || !strings.Contains(out, "every=5ms") {
+				t.Fatalf("logged %q, want one line with %q", out, c.want)
+			}
+		})
+	}
+	t.Run("the watch ends", func(t *testing.T) {
+		// Both are closed when the watch comes back from its look, and it
+		// may take either first.
+		for range 40 {
+			clock := tellClock(t)
+			var logged bytes.Buffer
+			var once sync.Once
+			looking, stop, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			look := func() tableLook {
+				once.Do(func() { close(looking); <-clock }) // (until it is closed)
+				return tableLook{}
+			}
+			go func() {
+				defer close(ended)
+				watchTables(newTellingNL(), slog.New(slog.NewTextHandler(&logged, nil)), func() time.Duration { return time.Hour }, look, stop, nil)
+			}()
+			<-looking
+			close(stop)
+			close(clock)
+			<-ended
+			if logged.Len() > 0 {
+				t.Fatalf("logged %q", logged.String())
+			}
+		}
+	})
+}
+
+// refusingNL is a kernel that announces no commits if err is set.
+type refusingNL struct {
+	*tellingNL
+	err error
+}
+
+func (l refusingNL) RulesetChanges() (<-chan struct{}, error) {
+	if l.err != nil {
+		return nil, l.err
+	}
+	return l.tellingNL.RulesetChanges()
 }
 
 // waitFor waits for cond.

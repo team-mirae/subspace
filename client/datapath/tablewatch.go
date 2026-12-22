@@ -2,7 +2,11 @@
 
 package datapath
 
-import "time"
+import (
+	"errors"
+	"log/slog"
+	"time"
+)
 
 // The Linux datapaths' nftables tables are looked at again whenever the
 // ruleset may no longer be what this process last made it: another program
@@ -36,7 +40,8 @@ type tableLook struct {
 // stop is closed.
 //
 // poll is how often it would look if nothing told it when to. It does so
-// where the kernel can't be asked, and while something is owed. Otherwise
+// where the kernel can't be asked, which it logs (log may be nil), and while
+// something is owed. Otherwise
 // it is the least time between a look that found a change and the next one:
 // the look after a commit comes at once, but a program that commits all the
 // time, or one that answers each of this process's commits with one of its
@@ -45,17 +50,40 @@ type tableLook struct {
 //
 // wake says that poll became shorter, or that something is owed since the
 // last look.
-func watchTables(nl nlClient, poll func() time.Duration, look func() tableLook, stop, wake <-chan struct{}) {
+func watchTables(nl nlClient, log *slog.Logger, poll func() time.Duration, look func() tableLook, stop, wake <-chan struct{}) {
 	commits, err := nl.RulesetChanges()
 	if err != nil {
 		commits = nil
 	}
-	clock := clockChanges(stop)
+	clock, cerr := clockChanges(stop)
+	if cerr != nil {
+		clock = nil
+	}
 	told := func() bool { return commits != nil && clock != nil }
+	polling := func(why error) {
+		if log != nil {
+			log.Info("the kernel doesn't say when the nftables ruleset or the clock changes; looking at the tables at intervals instead", "every", poll(), "err", why)
+		}
+	}
+	// ended is for a channel that was closed: nothing more is told. It is
+	// logged once, and not when it is the end of the watch.
+	ended := func(c *<-chan struct{}, why string) {
+		was := told()
+		*c = nil
+		select {
+		case <-stop:
+		default:
+			if was {
+				polling(errors.New(why))
+			}
+		}
+	}
 
 	first := poll()
 	if told() {
 		first = 0 // for a commit made before the kernel was asked to tell
+	} else {
+		polling(errors.Join(err, cerr))
 	}
 	t := time.NewTimer(first)
 	defer t.Stop()
@@ -76,7 +104,7 @@ func watchTables(nl nlClient, poll func() time.Duration, look func() tableLook, 
 			continue
 		case _, ok := <-commits:
 			if !ok {
-				commits = nil
+				ended(&commits, "the socket for the ruleset's commits failed")
 			}
 			if wait := poll() - time.Since(found); wait > 0 {
 				if time.Until(due) > wait {
@@ -86,7 +114,7 @@ func watchTables(nl nlClient, poll func() time.Duration, look func() tableLook, 
 			}
 		case _, ok := <-clock:
 			if !ok {
-				clock = nil
+				ended(&clock, "the timer that tells of the clock's jumps failed")
 			}
 		case <-t.C:
 		}

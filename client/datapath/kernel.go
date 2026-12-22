@@ -206,7 +206,7 @@ func (l *linuxNet) applyTablesLocked(warn bool) {
 // or fast while this host is an exit node.
 func (l *linuxNet) watchGuard(every, fast time.Duration, stop, wake chan struct{}) {
 	defer l.watching.Done()
-	watchTables(l.nl, func() time.Duration {
+	watchTables(l.nl, l.log, func() time.Duration {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		if l.exit != nil && fast > 0 && fast < every {
@@ -503,7 +503,7 @@ func newKernel(nl nlClient, o Options) (*kernel, error) {
 // Close (watchTables); every interval where nothing tells.
 func (k *kernel) watchTable(every time.Duration) {
 	defer k.watching.Done()
-	watchTables(k.nl, func() time.Duration { return every }, k.checkTable, k.stop, k.wake)
+	watchTables(k.nl, k.log, func() time.Duration { return every }, k.checkTable, k.stop, k.wake)
 }
 
 // owedLocked reports whether the table is not in place, or not known to be

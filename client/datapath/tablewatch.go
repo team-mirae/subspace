@@ -41,12 +41,12 @@ type tableLook struct {
 //
 // poll is how often it would look if nothing told it when to. It does so
 // where the kernel can't be asked, which it logs (log may be nil), and while
-// something is owed. Otherwise
-// it is the least time between a look that found a change and the next one:
-// the look after a commit comes at once, but a program that commits all the
-// time, or one that answers each of this process's commits with one of its
-// own, has the tables installed again no more often than before. So every
-// change is seen no later than a look every poll would see it.
+// something is owed. Otherwise it is the least time between a look that found
+// a change and the next one: the look after a commit comes at once, but a
+// program that commits all the time, or one that answers each of this
+// process's commits with one of its own, has the tables installed again no
+// more often than before. So every change is seen no later than a look every
+// poll would see it.
 //
 // wake says that poll became shorter, or that something is owed since the
 // last look.
@@ -62,7 +62,7 @@ func watchTables(nl nlClient, log *slog.Logger, poll func() time.Duration, look 
 	told := func() bool { return commits != nil && clock != nil }
 	polling := func(why error) {
 		if log != nil {
-			log.Info("the kernel doesn't say when the nftables ruleset or the clock changes; looking at the tables at intervals instead", "every", poll(), "err", why)
+			log.Info("the kernel doesn't tell of every change of the nftables ruleset or the clock; looking at the tables at intervals as well", "every", poll(), "err", why)
 		}
 	}
 	// ended is for a channel that was closed: nothing more is told. It is

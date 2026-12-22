@@ -73,7 +73,7 @@ func TestSyncMapDeltas(t *testing.T) {
 	}
 
 	tc.setMap(testMap(1, db, moved(1001)))
-	go ts.syncLoop(ts.ctx)
+	ts.startSync(t)
 	follows(1, 1001)
 	if n := count(); n != 0 {
 		t.Fatalf("%d maps sent as changes to a node that held none", n)
@@ -160,7 +160,7 @@ func TestStoredMapIsNamed(t *testing.T) {
 			if n := len(ts.dp.peerKeys()); n != 0 {
 				t.Fatalf("%d peers from a stored map whose lease is over", n)
 			}
-			go ts.syncLoop(ts.ctx)
+			ts.startSync(t)
 			eventually(t, 5*time.Second, "the coordinator's map was applied", func() bool { return len(ts.dp.peerKeys()) == 1 })
 			if syncs, _ := tc.calls(); syncs[0].req.KnownVersion != 0 || syncs[0].base != c.base {
 				t.Fatalf("the first sync goes by version %d and names map %d; want 0 and %d", syncs[0].req.KnownVersion, syncs[0].base, c.base)

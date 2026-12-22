@@ -570,6 +570,21 @@ func newTestSession(t *testing.T, d *Daemon) *testSession {
 	return newTestSessionOn(t, d, "userspace")
 }
 
+// startSync runs the session's sync loop, and waits for its end when the
+// test is over: it may be writing the state file then, in a directory the
+// test is about to remove.
+func (ts *testSession) startSync(t *testing.T) {
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		ts.syncLoop(ts.ctx)
+	}()
+	t.Cleanup(func() {
+		ts.cancel()
+		<-ended
+	})
+}
+
 // newTestSessionOn is newTestSession for a datapath of the given kind. The
 // userspace kind has the shared socket (on loopback) and virtual addresses
 // for relayed peers; the kernel kind has the loopback forwarder instead.

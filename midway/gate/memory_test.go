@@ -204,6 +204,12 @@ func TestWebSocketDoesNotRest(t *testing.T) {
 			t.Fatalf("%d %v", code, err)
 		}
 	}
+	// The server hears of a connection the client closed a moment later.
+	eventually(t, "the other connections are gone", func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return len(l.conns) == 1
+	})
 	if cs := l.closeSome(true); len(cs) != 0 {
 		t.Fatalf("%d connections rest, with only a WebSocket open", len(cs))
 	}

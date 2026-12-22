@@ -28,7 +28,7 @@ func TestSyncFollowsMaps(t *testing.T) {
 	d, ts, serial := coordSession(t, tc, time.Now().Add(week))
 	db := testPeer(t, "db", "10.96.0.9")
 	tc.setMap(testMap(1, db))
-	go ts.syncLoop(ts.ctx)
+	ts.startSync(t)
 	eventually(t, 5*time.Second, "the first map was applied", func() bool { return len(ts.dp.peerKeys()) == 1 })
 	tc.setMap(testMap(2, db, testPeer(t, "web", "10.96.0.10")))
 	eventually(t, 5*time.Second, "the next map was applied", func() bool { return len(ts.dp.peerKeys()) == 2 })
@@ -64,7 +64,7 @@ func TestSyncReportsByHash(t *testing.T) {
 	tc.hold = 100 * time.Millisecond
 	_, ts, _ := coordSession(t, tc, time.Now().Add(week))
 	tc.setMap(testMap(1))
-	go ts.syncLoop(ts.ctx)
+	ts.startSync(t)
 	eventually(t, 5*time.Second, "five syncs went by", func() bool { return tc.syncCount() >= 5 })
 	syncs, _ := tc.calls()
 	if syncs[0].byHash || len(syncs[0].req.ReportHash) != 0 || syncs[0].req.WGPort != 41820 {
@@ -100,7 +100,7 @@ func TestSyncReportsByHash(t *testing.T) {
 	old.caps, old.hold = false, 50*time.Millisecond
 	_, ts2, _ := coordSession(t, old, time.Now().Add(week))
 	old.setMap(testMap(1))
-	go ts2.syncLoop(ts2.ctx)
+	ts2.startSync(t)
 	eventually(t, 5*time.Second, "four syncs went by", func() bool { return old.syncCount() >= 4 })
 	syncs, _ = old.calls()
 	for i, c := range syncs {
@@ -141,7 +141,7 @@ func TestSyncKEMKeysByHash(t *testing.T) {
 		return out
 	}
 	tc.setMap(testMap(1, db, web))
-	go ts.syncLoop(ts.ctx)
+	ts.startSync(t)
 	eventually(t, 5*time.Second, "the first map was applied", func() bool { return len(ts.dp.peerKeys()) == 2 })
 
 	// The next map names both keys by hash: completed from the keys kept.
@@ -262,7 +262,7 @@ func TestSyncKEMKeysNeverSent(t *testing.T) {
 		return m
 	}
 	tc.setMap(testMap(1, testPeer(t, "db", "10.96.0.9")))
-	go ts.syncLoop(ts.ctx)
+	ts.startSync(t)
 	eventually(t, 5*time.Second, "the status says the keys are missing", func() bool { return strings.Contains(d.Status().Error, "ML-KEM") })
 	time.Sleep(300 * time.Millisecond)
 	if n := tc.syncCount(); n > 10 {
@@ -283,7 +283,7 @@ func TestSyncSurvivesRefusal(t *testing.T) {
 	tc := newTestCoord(t)
 	d, ts, serial := coordSession(t, tc, time.Now().Add(week))
 	tc.setMap(testMap(1, testPeer(t, "db", "10.96.0.9")))
-	go ts.syncLoop(ts.ctx)
+	ts.startSync(t)
 	eventually(t, 5*time.Second, "the map was applied", func() bool { return len(ts.dp.peerKeys()) == 1 })
 
 	// The certificate is no longer on record: a restore from a backup, a
@@ -338,7 +338,7 @@ func TestSyncRenewsWhenTold(t *testing.T) {
 	d, ts, serial := coordSession(t, tc, time.Now().Add(week))
 	tc.setCert(serial, certRenewOnly) // the node was renamed, or its certificate superseded
 	tc.setMap(testMap(1, testPeer(t, "db", "10.96.0.9")))
-	go ts.syncLoop(ts.ctx)
+	ts.startSync(t)
 	eventually(t, 5*time.Second, "the map was applied after a renewal", func() bool { return len(ts.dp.peerKeys()) == 1 })
 	syncs, renews := tc.calls()
 	if len(renews) != 1 || renews[0] != serial {
@@ -387,7 +387,7 @@ func TestRenewalEndsLongPollAndSavesFirst(t *testing.T) {
 		return nil
 	}
 	tc.setMap(testMap(1, testPeer(t, "db", "10.96.0.9")))
-	go ts.syncLoop(ts.ctx)
+	ts.startSync(t)
 	eventually(t, 5*time.Second, "the map was applied", func() bool { return len(ts.dp.peerKeys()) == 1 })
 	eventually(t, 5*time.Second, "the long-poll for the next map is under way", func() bool { return tc.syncCount() == 2 })
 
@@ -497,7 +497,7 @@ func TestSyncDoesNotSpin(t *testing.T) {
 	tc.hold = 0 // 204 at once, every time
 	_, ts, _ := coordSession(t, tc, time.Now().Add(week))
 	tc.setMap(testMap(1))
-	go ts.syncLoop(ts.ctx)
+	ts.startSync(t)
 	time.Sleep(700 * time.Millisecond)
 	// One for the map, then 204s after waits from 20 to 80 ms (jittered).
 	if n := tc.syncCount(); n > 30 || n < 4 {
@@ -516,7 +516,7 @@ func TestSyncDoesNotSpin(t *testing.T) {
 	tc2.hold = 150 * time.Millisecond
 	_, ts2, _ := coordSession(t, tc2, time.Now().Add(week))
 	tc2.setMap(testMap(1))
-	go ts2.syncLoop(ts2.ctx)
+	ts2.startSync(t)
 	eventually(t, 5*time.Second, "four long-polls went by", func() bool { return tc2.syncCount() >= 5 })
 	syncs, _ = tc2.calls()
 	for i := 2; i < 5; i++ {
@@ -535,7 +535,7 @@ func TestSyncRetriesAndResyncs(t *testing.T) {
 	_, ts0, _ := coordSession(t, tc0, time.Now().Add(week))
 	ts0.syncTimes.retryMin, ts0.syncTimes.retryMax = time.Hour, time.Hour
 	tc0.onSync = func(int, syncCall) *answer { return apiError(http.StatusInternalServerError, "store unavailable") }
-	go ts0.syncLoop(ts0.ctx)
+	ts0.startSync(t)
 	eventually(t, 5*time.Second, "the failed sync shows in the session's error", func() bool {
 		ts0.mu.Lock()
 		defer ts0.mu.Unlock()
@@ -563,7 +563,7 @@ func TestSyncRetriesAndResyncs(t *testing.T) {
 		return nil
 	}
 	tc.setMap(testMap(1, testPeer(t, "db", "10.96.0.9")))
-	go ts.syncLoop(ts.ctx)
+	ts.startSync(t)
 	eventually(t, 5*time.Second, "the failed sync shows in the session's error", func() bool {
 		ts.mu.Lock()
 		defer ts.mu.Unlock()

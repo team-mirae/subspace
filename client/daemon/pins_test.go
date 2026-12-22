@@ -175,7 +175,7 @@ func TestKeyChangeLeavesThePeerOut(t *testing.T) {
 	d, ts, _ := coordSession(t, tc, time.Now().Add(week))
 	db := testPeer(t, "db", "10.96.0.9")
 	tc.setMap(testMap(1, db))
-	go ts.syncLoop(ts.ctx)
+	ts.startSync(t)
 	eventually(t, 5*time.Second, "the map was applied", func() bool { return len(ts.dp.peerKeys()) == 1 })
 	if st := d.Status(); len(st.KeyChanges) != 0 {
 		t.Fatalf("key changes with none: %v", st.KeyChanges)

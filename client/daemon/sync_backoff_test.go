@@ -59,7 +59,7 @@ func TestSyncHonoursRateLimitedRenewal(t *testing.T) {
 				a.retryAfter = tt.retryAfter
 				return a
 			}
-			go ts.syncLoop(ts.ctx)
+			ts.startSync(t)
 			time.Sleep(2 * time.Second)
 			syncs, renews := tc.calls()
 			if len(syncs) < 1 || len(syncs) > tt.most || len(renews) > tt.most {

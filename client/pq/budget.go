@@ -257,6 +257,7 @@ func (m *Manager) dispatch(msg []byte, from netip.AddrPort, large bool) {
 		}
 		m.mu.Unlock()
 		if !found {
+			m.lateResponse(sid, msg, from)
 			return // no exchange of ours is waiting for it
 		}
 		if pend != nil && !m.static.PreCheck(pend, msg) {

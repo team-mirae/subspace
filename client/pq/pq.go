@@ -25,6 +25,7 @@ import (
 	"crypto/ecdh"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"fmt"
 	"github.com/team-mirae/subspace/client/bypass"
@@ -61,6 +62,7 @@ const (
 
 	pendingTTL      = 10 * time.Second // initiator: give up waiting for a Resp
 	confirmTTL      = 10 * time.Second // responder: wait this long for InitConf
+	lateResp        = 5 * time.Second  // initiator: how long after an exchange its response, come again, says anything
 	confResend      = time.Second      // initiator: resend InitConf until acked
 	confTries       = 5
 	minInitInterval = time.Second // responder: at most one Init per peer per second
@@ -219,6 +221,9 @@ type Manager struct {
 	known map[netip.Addr][]authKey
 	// sids finds the peers with an exchange under a session id (bySID).
 	sids map[[8]byte][]*peerState
+	// done finds the peer whose exchange finished last under an id
+	// (lateResponse).
+	done map[[8]byte]*peerState
 	// failClose lists peers whose static key changed: tick installs a
 	// random PSK for them (SetPeers runs under the daemon's lock, where
 	// installing would deadlock).
@@ -281,6 +286,10 @@ type peerState struct {
 	confTo     []netip.AddrPort
 	confSent   time.Time
 	confCount  int
+	// doneSID and doneResp are the id of the exchange of ours that finished
+	// last and the hash of its response (lateResponse).
+	doneSID  [8]byte
+	doneResp [sha256.Size]byte
 
 	// v2 responder: Init2 answered, waiting for InitConf (by session id);
 	// acked keeps recent Acks to answer InitConf retransmissions.
@@ -441,6 +450,7 @@ func (m *Manager) SetPeers(peers []Peer) {
 			if st.pending != nil {
 				wipe = append(wipe, st.pending)
 			}
+			delete(m.done, st.doneSID)
 			st.dropExchanges()
 			delete(m.peers, k)
 		}
@@ -635,6 +645,7 @@ func (st *peerState) dropExchanges() {
 		st.confirming.Wipe()
 	}
 	st.confirming, st.confResp, st.confTo = nil, nil, nil
+	st.doneSID = [8]byte{}
 	for _, a := range st.awaiting {
 		a.c.Wipe()
 	}
@@ -893,6 +904,33 @@ func (m *Manager) heardAt(st *peerState, from netip.AddrPort, relayed, copy bool
 		st.viaRelay = from
 		m.reindex() // its Inits are expected from there
 	}
+}
+
+// lateResponse takes a response that no exchange of ours waits for. It can be
+// the one our last exchange took, come again by a direct way after a relay
+// carried that exchange to its end: what comes directly waits for the worker,
+// behind other peers' exchanges, and what a relay delivers doesn't. The
+// response went where our Init had come from, so the way works in both
+// directions, and the next rotation begins there. (Without this it went every
+// way again, was finished through the relay again, and so on for as long as
+// the relay's copies were handled first.) As in heardAt, a copy says this only
+// of an address the peer is known at.
+func (m *Manager) lateResponse(sid [8]byte, msg []byte, from netip.AddrPort) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.done[sid]
+	if st == nil || !m.isDone(sid, st, m.now()) || st.lastDirect.IsValid() || m.relayed(st, from) ||
+		from != st.WGPath && !slices.Contains(st.Endpoints, from) || sha256.Sum256(msg) != st.doneResp {
+		return
+	}
+	st.lastDirect = from
+	m.reindex()
+}
+
+// isDone reports whether the last exchange with st finished under sid, not
+// more than lateResp ago. m.mu is held.
+func (m *Manager) isDone(sid [8]byte, st *peerState, now time.Time) bool {
+	return m.peers[st.WG] == st && st.doneSID == sid && !st.pskAt.IsZero() && m.since(now, st.pskAt) < lateResp
 }
 
 // completed records that an exchange with st just finished, with a message
@@ -1173,6 +1211,11 @@ func (m *Manager) tick() {
 		}
 	}
 	m.sweepSIDs() // ids of what ended above
+	for sid, st := range m.done {
+		if !m.isDone(sid, st, now) {
+			delete(m.done, sid)
+		}
+	}
 	m.schedule()
 	m.mu.Unlock()
 	for _, p := range wipe {
@@ -1740,6 +1783,9 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool) {
 	}
 	if st == nil {
 		m.mu.Unlock()
+		if !relayed {
+			m.lateResponse(sid, msg, from)
+		}
 		return
 	}
 	pend, gen := st.pending, st.gen
@@ -1816,6 +1862,11 @@ func (m *Manager) handleAck(msg []byte, from netip.AddrPort, relayed bool) {
 		return
 	}
 	c := st.confirming
+	st.doneSID, st.doneResp = sid, sha256.Sum256(st.confResp)
+	if m.done == nil {
+		m.done = map[[8]byte]*peerState{}
+	}
+	m.done[sid] = st
 	st.confirming, st.confResp, st.confTo = nil, nil, nil
 	// Our exchange is the one both ends hold now: an Init of the peer's
 	// that we answered meanwhile must not complete after it.

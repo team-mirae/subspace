@@ -27,7 +27,10 @@ type wgNet struct {
 	ports func(from int) bool // whether the exchange's own port gets through (nil: no)
 	path  [2]bool             // whether each node's WireGuard has a direct path
 	lossy bool                // what is sent on that path is lost
-	bytes map[string]int      // UDP payload, by way
+	// slow: what goes directly is handled after all that a relay carries.
+	slow  bool
+	held  [2][]wire
+	bytes map[string]int // UDP payload, by way
 	inits map[string]int
 }
 
@@ -83,8 +86,12 @@ func idle(m *Manager) {
 
 func (n *wgNet) pump() {
 	for range 100 {
-		sent := n.sent
+		sent, held := n.sent, false
 		n.sent = [2][]wire{}
+		if len(sent[0])+len(sent[1]) == 0 {
+			sent, held = n.held, true
+			n.held = [2][]wire{}
+		}
 		if len(sent[0])+len(sent[1]) == 0 {
 			return
 		}
@@ -100,6 +107,10 @@ func (n *wgNet) pump() {
 				case to.addr:
 				default:
 					n.t.Fatalf("a frame to %v", w.to)
+				}
+				if n.slow && way != byRelay && !held {
+					n.held[from] = append(n.held[from], w)
+					continue
 				}
 				n.bytes[way] += len(w.frame)
 				if way == byRelay {
@@ -242,6 +253,100 @@ func TestOwnPortStaysWhereItWorks(t *testing.T) {
 	n.wantPath(PathDirect)
 	if n.bytes[byWG] != 0 || n.bytes[byRelay] != 0 {
 		t.Fatalf("bytes by way: %v", n.bytes)
+	}
+}
+
+// What comes directly waits for the worker, behind other peers' exchanges,
+// and what a relay delivers doesn't: the relay's copies of an exchange can
+// all be handled first. The exchange is then finished through the relay every
+// time, and the initiator used to look for the direct way in vain for as long
+// as it went on like this. The response's direct copy says that the way works
+// when it is handled after the exchange, too.
+func TestDirectWayIsFoundBehindAFasterRelay(t *testing.T) {
+	for _, way := range []string{PathWireGuard, PathDirect} {
+		n := newWGNet(t)
+		n.slow, n.path = true, [2]bool{false, false}
+		n.rotations(2*time.Minute, Rotate) // before there is a direct way
+		n.wantPath(PathRelay)
+		if way == PathDirect {
+			n.ports = func(int) bool { return true }
+		} else {
+			n.path = [2]bool{true, true}
+		}
+		n.rotations(2*time.Minute, Rotate)
+		n.reset()
+		n.rotations(5*time.Minute, Rotate)
+		n.wantPath(way)
+		if n.bytes[byRelay] != 0 {
+			t.Fatalf("%s: %d bytes still go through the relay", way, n.bytes[byRelay])
+		}
+	}
+}
+
+// Only the response of the exchange that finished last says so, for a few
+// seconds, from an address the peer is known at, and only while no direct way
+// is known. Anyone can send a copy of it, from anywhere.
+func TestLateResponseTeachesLittle(t *testing.T) {
+	stranger := netip.MustParseAddrPort("198.51.100.77:41821")
+	for _, tc := range []struct {
+		what  string
+		from  func(n *wgNet) netip.AddrPort
+		wait  time.Duration
+		spoil bool
+		want  bool
+	}{
+		{"from the peer's address", func(n *wgNet) netip.AddrPort { return n.hi.addr }, 0, false, true},
+		{"on WireGuard's path", func(n *wgNet) netip.AddrPort { return n.wg[1] }, 0, false, true},
+		{"from a stranger's address", func(n *wgNet) netip.AddrPort { return stranger }, 0, false, false},
+		{"through a relay", func(n *wgNet) netip.AddrPort { return n.relay[1] }, 0, false, false},
+		{"another message under its id", func(n *wgNet) netip.AddrPort { return n.hi.addr }, 0, true, false},
+		{"long after", func(n *wgNet) netip.AddrPort { return n.hi.addr }, 2 * lateResp, false, false},
+	} {
+		n := newWGNet(t)
+		n.path = [2]bool{false, false}
+		n.rotations(time.Minute, Rotate) // through the relay
+		n.wantPath(PathRelay)
+		n.hi.m.mu.Lock()
+		resp := bytes.Clone(n.hi.m.peers[n.lo.st.WG].lastResp)
+		n.hi.m.mu.Unlock()
+		if tc.spoil {
+			resp[len(resp)-1] ^= 1
+		}
+		st := func() (at netip.AddrPort) {
+			n.lo.m.mu.Lock()
+			defer n.lo.m.mu.Unlock()
+			return n.lo.m.peers[n.hi.st.WG].lastDirect
+		}
+		n.lo.m.mu.Lock()
+		n.lo.m.peers[n.hi.st.WG].pskAt = n.lo.now().Add(-tc.wait)
+		n.lo.m.mu.Unlock()
+		if st().IsValid() {
+			t.Fatal("a direct way is known already: the test shows nothing")
+		}
+		from := tc.from(n)
+		n.lo.m.dispatch(resp, from, false)
+		idle(n.lo.m)
+		if got := st(); got.IsValid() != tc.want || tc.want && got != from {
+			t.Errorf("%s: the next rotation's first address is %v, want it learned: %v", tc.what, got, tc.want)
+		}
+	}
+}
+
+// What is kept for that is one exchange per peer, and goes with the peer.
+func TestFinishedExchangesAreForgotten(t *testing.T) {
+	n := newWGNet(t)
+	n.rotations(10*time.Minute, Rotate)
+	n.lo.m.mu.Lock()
+	kept := len(n.lo.m.done)
+	n.lo.m.mu.Unlock()
+	if kept != 1 {
+		t.Fatalf("%d finished exchanges are kept for one peer", kept)
+	}
+	n.lo.m.SetPeers(nil)
+	n.lo.m.mu.Lock()
+	defer n.lo.m.mu.Unlock()
+	if len(n.lo.m.done) != 0 {
+		t.Fatal("the exchange of a peer that is gone is kept")
 	}
 }
 

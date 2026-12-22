@@ -88,7 +88,15 @@
 # both pinned by hash), from the commit alone, so the release does not depend on the Go of
 # this machine; native builds with scripts/release.sh and the toolchain named by
 # SUBSPACE_RELEASE_GO and SUBSPACE_RELEASE_GO_OWNER, as before. Both give the same bytes
-# (scripts/release-docker.sh --compare).
+# (scripts/release-docker.sh --compare), and where this machine has a toolchain of its own
+# that scripts/release.sh takes, the image's build is checked against a native one before
+# anything is signed (SUBSPACE_RELEASE_CROSSCHECK, scripts/release-docker.sh).
+#
+# What is signed. One commit, HEAD when the script starts, is what is built, what
+# releasetool is built from and what the manifest names. The manifest is read once: that
+# text is checked here, with the system's own tools, against the version, the commit, this
+# machine's clock and the hash of every file in the release directory; and that text, not
+# the file, goes to the release keys.
 set -eu
 # Nor a shell function from the environment: macOS's /bin/sh is bash, which defines a
 # function for every exported one it finds there (BASH_FUNC_name%%), and a function named
@@ -130,6 +138,9 @@ aws() { "${aws_bin:?publish: no aws CLI on \$PATH}" "$@"; }
 ykman() { "${ykman_bin:?publish: no ykman on \$PATH}" "$@"; }
 subspace() { "${subspace_bin:?publish: no subspace CLI on \$PATH}" "$@"; }
 cd "$(dirname "$0")/.."
+# The commit this run is about: read once, and passed to every step that needs one. (HEAD
+# can move while a build of minutes runs.)
+commit=$(git rev-parse --verify --quiet "HEAD^{commit}") || { echo "publish: this repository has no commit" >&2; exit 1; }
 usage="usage: scripts/publish.sh vX.Y.Z [--no-upload | --manifest-only | --signed] [--mesh | --instance-connect]"
 version=${1:?$usage}
 shift
@@ -187,10 +198,55 @@ release_docker() {
 # can't swap its sources.
 releasetool() {
 	if [ "$build" = docker ]; then
-		release_docker --releasetool "$@"
+		release_docker -r "$commit" --releasetool "$@"
 	else
 		scripts/release.sh --releasetool "$@"
 	fi
+}
+
+# take_manifest reads the manifest of $out into $manifest and checks it: the one place that
+# decides what the release keys may be asked to sign. It is releasetool's work, which may
+# have run in a container; here it must be, to the letter, the manifest this machine makes
+# of the version, the commit and the files of $out (their hashes and sizes as they are
+# here), with the time releasetool gave it, and that time must be now by this machine's
+# clock: it is the sequence nodes compare, so a manifest from a clock that is ahead would
+# make them refuse the releases after it, and one from a clock that is behind would be
+# refused itself. (Its Go version is what releasetool says of itself; only its form is
+# checked.)
+utc() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+manifest_life=$((180 * 86400)) # core/release: DefaultManifestLife
+manifest=""
+take_manifest() {
+	manifest=$(cat "$out/manifest.json") && [ -n "$manifest" ] || { echo "publish: no manifest in $out" >&2; exit 1; }
+	seq=${manifest#*'"sequence":'} seq=${seq%%,*}
+	gov=${manifest#*'"go":"'} gov=${gov%%'"'*}
+	case $seq in [1-9]?????????) case $seq in *[!0-9]*) seq=0 ;; esac ;; *) seq=0 ;; esac
+	case $gov in *[!0-9a-z.]*) gov=none ;; go1.*) ;; *) gov=none ;; esac
+	# The files in the order releasetool lists them, by name.
+	files=$(
+		LC_ALL=C
+		export LC_ALL
+		sep=""
+		for f in "$out"/*-*/subspace; do
+			p=$(basename "$(dirname "$f")")
+			h=$(shasum -a 256 "$f")
+			printf '%s{"os":"%s","arch":"%s","name":"subspace","sha256":"%s","size":%s}' \
+				"$sep" "${p%%-*}" "${p#*-}" "${h%% *}" "$(wc -c <"$f" | tr -d ' ')"
+			sep=,
+		done
+	)
+	want=$(printf '{"version":"%s","created":"%s","expires":"%s","sequence":%s,"commit":"%s","go":"%s","files":[%s]}' \
+		"$version" "$(utc "$seq")" "$(utc $((seq + manifest_life)))" "$seq" "$commit" "$gov" "$files")
+	[ "$manifest" = "$want" ] || {
+		printf 'publish: %s is not the manifest of what is in %s; nothing was signed\n  it is:     %s\n  should be: %s\n' \
+			"$out/manifest.json" "$out" "$manifest" "$want" >&2
+		exit 1
+	}
+	now=$(date +%s)
+	[ "$seq" -ge $((now - 900)) ] && [ "$seq" -le $((now + 60)) ] || {
+		echo "publish: the manifest was made at $(utc "$seq") by the clock where releasetool ran, and this machine's clock says $(utc "$now"); nothing was signed. If this machine is right, the clock of Docker's virtual machine is not: restart Docker and publish again" >&2
+		exit 1
+	}
 }
 
 # sign_args KEY-ALIAS ALGORITHM MANIFEST: the `aws kms sign` arguments, one per line.
@@ -348,13 +404,16 @@ confirm_signer() {
 	esac
 }
 
+# sign asks a release key to sign $manifest, the text take_manifest read and checked: the
+# AWS CLI gets it on standard input. It used to be given the file's name, and whatever the
+# file held by the time of the touch was signed.
 sign() { # key-alias algorithm out
 	f=$out/$3
-	set -- $(sign_args "$1" "$2" "$out/manifest.json")
+	set -- $(sign_args "$1" "$2" /dev/stdin)
 	case $signer in
-	profile) sig=$(aws --profile "$RELEASE_PROFILE" "$@") ;;
-	role) sig=$(AWS_ACCESS_KEY_ID=$k AWS_SECRET_ACCESS_KEY=$s AWS_SESSION_TOKEN=$t "$aws_bin" "$@") ;;
-	*) sig=$(aws "$@") ;;
+	profile) sig=$(printf %s "$manifest" | aws --profile "$RELEASE_PROFILE" "$@") ;;
+	role) sig=$(printf %s "$manifest" | AWS_ACCESS_KEY_ID=$k AWS_SECRET_ACCESS_KEY=$s AWS_SESSION_TOKEN=$t "$aws_bin" "$@") ;;
+	*) sig=$(printf %s "$manifest" | aws "$@") ;;
 	esac || {
 		echo "publish: signing failed (above). If the key policy refused it, the stack now requires the release role: see the header of this script." >&2
 		exit 1
@@ -366,7 +425,7 @@ sign() { # key-alias algorithm out
 # warning: a first release of a version is often built before its tag is pushed. But a
 # version is all a node knows about what it runs, so the operator should know too.
 check_tag() {
-	head=$(git rev-parse HEAD)
+	head=$commit
 	tagged=$(git rev-parse -q --verify "refs/tags/$version^{commit}" 2>/dev/null || true)
 	[ "$tagged" != "$head" ] || return 0
 	if [ -n "$tagged" ]; then
@@ -381,7 +440,7 @@ check_tag() {
 publish: ########################################################################
 publish: WARNING: HEAD is not the tag being published.
 publish:   publishing as   $version
-publish:   building        $(git rev-parse --short HEAD)  ($(git describe --tags --always --dirty 2>/dev/null || echo "no description"))
+publish:   building        $(git rev-parse --short "$commit")  ($(git describe --tags --always --dirty 2>/dev/null || echo "no description"))
 publish:   but             $tagline
 publish: Nodes will run this commit under the name $version, and nothing ties the
 publish: name to it. $advice
@@ -398,10 +457,10 @@ remote_script() {
 	cat <<EOF
 set -eu
 incoming=/var/lib/master/incoming
-sudo install -d -o master -g master -m 0750 "\$incoming"
+sudo -u master mkdir -p -m 0750 "\$incoming"
 dir=\$(sudo -u master mktemp -d "\$incoming/publish.XXXXXXXX")
-case \$dir in "\$incoming"/publish.????????) ;; *) echo "publish: unexpected staging directory '\$dir'" >&2; exit 1 ;; esac
-trap 'sudo rm -rf "\$dir"' EXIT
+case \${dir#"\$incoming"/publish.} in "\$dir" | *[!A-Za-z0-9]* | "") echo "publish: unexpected staging directory '\$dir'" >&2; exit 1 ;; esac
+trap 'sudo -u master rm -rf "\$dir"' EXIT
 sudo -u master tar -xzf - -C "\$dir"
 sudo master release publish "\$dir/$version"
 sudo master release list
@@ -411,20 +470,22 @@ EOF
 # ssm_script KEY SHA256 prints what the master host runs as root. The archive is fetched
 # to a file of root's, checked against the hash from this machine, and only then handed to
 # tar, which runs as the master user in a directory that mktemp -d makes under master's own
-# incoming directory.
+# incoming directory. Root changes nothing in there: the master user owns /var/lib/master
+# and could have put a link where root expects a directory, so that user makes and removes
+# these directories itself.
 ssm_script() {
 	cat <<EOF
 set -eu
 umask 077
 incoming=/var/lib/master/incoming
+dir=
 tgz=\$(mktemp)
-trap 'rm -f "\$tgz"' EXIT
+trap 'rm -f "\$tgz"; [ -z "\$dir" ] || runuser -u master -- rm -rf "\$dir"' EXIT
 aws s3 cp --only-show-errors "s3://$bucket/$1" "\$tgz"
 echo "$2  \$tgz" | sha256sum -c - >/dev/null
-install -d -o master -g master -m 0750 "\$incoming"
+runuser -u master -- mkdir -p -m 0750 "\$incoming"
 dir=\$(runuser -u master -- mktemp -d "\$incoming/publish.XXXXXXXX")
-case \$dir in "\$incoming"/publish.????????) ;; *) echo "publish: unexpected staging directory '\$dir'" >&2; exit 1 ;; esac
-trap 'rm -rf "\$tgz" "\$dir"' EXIT
+case \${dir#"\$incoming"/publish.} in "\$dir" | *[!A-Za-z0-9]* | "") echo "publish: unexpected staging directory '\$dir'" >&2; exit 1 ;; esac
 runuser -u master -- tar -xzf - -C "\$dir" <"\$tgz"
 master release publish "\$dir/$version"
 master release list
@@ -535,7 +596,8 @@ if [ "$mode" = --signed ]; then
 		[ -s "$out/$f" ] || { echo "publish: $out/$f is missing; run --manifest-only first and sign the manifest" >&2; exit 1; }
 	done
 else
-	[ -z "$(git status --porcelain -- core client go.mod go.sum scripts/release.sh scripts/release-docker.sh scripts/releasetool deploy/build)" ] ||
+	build_changes() { git status --porcelain -- core client go.mod go.sum scripts/release.sh scripts/release-docker.sh scripts/releasetool deploy/build; }
+	[ -z "$(build_changes)" ] ||
 		{ echo "uncommitted changes in what the release is built from (core, client, go.mod, go.sum, the release scripts); commit first"; exit 1; }
 	[ ! -e go.work ] && [ ! -e go.work.sum ] ||
 		{ echo "publish: remove go.work: a release is built from this module alone"; exit 1; }
@@ -545,14 +607,17 @@ else
 	[ "$mode" = --manifest-only ] || pick_signer
 
 	if [ "$build" = docker ]; then
-		# HEAD, into a directory of this build's own: nothing else under dist is emptied
-		# for it (scripts/release.sh, building natively, empties dist).
+		# Into a directory of this build's own: nothing else under dist is emptied for it
+		# (scripts/release.sh, building natively, empties dist).
 		built=dist/release/.build-$version
 		rm -rf "$built"
-		release_docker -o "$built" "$version" >/dev/null
+		release_docker -r "$commit" -o "$built" "$version" >/dev/null
 	else
 		scripts/release.sh "$version" >/dev/null
 		built=dist
+		# This build is of what is on disk: it must still be the commit.
+		[ "$(git rev-parse HEAD)" = "$commit" ] && [ -z "$(build_changes)" ] ||
+			{ echo "publish: the checkout changed during the build; nothing was signed" >&2; exit 1; }
 	fi
 	rm -rf "$out" && mkdir -p "$out"
 	for d in "$built"/*_*/; do
@@ -566,8 +631,13 @@ else
 			echo "publish: EXTRA_BINARIES entries are <os>-<arch>=<file>@<sha256>; the hash is the one the file's own build reported" >&2
 			exit 1
 		}
+		# releasetool compared the hash, perhaps in the image; what it left here has it too.
+		h=$(shasum -a 256 "$out/${e%%=*}/subspace")
+		[ "${h%% *}" = "$(printf %s "${e##*@}" | tr A-F a-f)" ] ||
+			{ echo "publish: $out/${e%%=*}/subspace is not the file with the hash given for it; nothing was signed" >&2; exit 1; }
 	done
-	releasetool manifest "$version" "$out" "$(git rev-parse HEAD)"
+	releasetool manifest "$version" "$out" "$commit"
+	take_manifest
 fi
 
 # What is about to be signed (or, with --signed, was signed in the console): every

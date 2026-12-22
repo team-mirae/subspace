@@ -800,9 +800,9 @@ func TestPublishBuildsInTheImage(t *testing.T) {
 		"build=$" + "{SUBSPACE_RELEASE_BUILD:-docker}",
 		"for tool in aws ykman subspace docker; do",
 		"SUBSPACE_DOCKER=$" + "{docker_bin:?",
-		"release_docker --releasetool \"$@\"",
+		"release_docker -r \"$commit\" --releasetool \"$@\"",
 		"scripts/release.sh --releasetool \"$@\"",
-		"release_docker -o \"$built\" \"$version\"",
+		"release_docker -r \"$commit\" -o \"$built\" \"$version\"",
 		"built=dist/release/.build-$version",
 		"release_docker --image",
 	} {

@@ -50,23 +50,63 @@ func (d *Daemon) releaseSeqFile() string { return filepath.Join(d.cfg.StateDir, 
 
 // releaseFreshness checks m's expiry and sequence (release.Manifest.Freshness)
 // against the highest sequence this node was offered before, and
-// remembers m's if it is higher. seen is the highest after that.
+// remembers m's if it is higher. seen is the highest after that. Without the
+// record, a file that is damaged or can't be written, an update still works,
+// but an older release would pass unnoticed: that is one of the warnings.
 func (d *Daemon) releaseFreshness(m *release.Manifest, now time.Time) (warnings []string, seen uint64, err error) {
-	var last uint64
-	if b, err := os.ReadFile(d.releaseSeqFile()); err == nil {
-		last, _ = strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
-	}
+	d.relMu.Lock() // the record only grows, whoever asks at the same time
+	defer d.relMu.Unlock()
+	last, rerr := d.readReleaseSeq()
 	warnings, err = m.Freshness(now, last)
 	if err != nil {
 		return nil, last, err
 	}
+	if rerr != nil {
+		warnings = append(warnings, fmt.Sprintf("the record of the releases this node was offered before can't be read, so this one is not compared with them: %v", rerr))
+	}
 	if m.Sequence > last {
-		tmp := d.releaseSeqFile() + ".tmp"
-		if os.WriteFile(tmp, []byte(strconv.FormatUint(m.Sequence, 10)+"\n"), 0o644) == nil {
-			os.Rename(tmp, d.releaseSeqFile())
+		if err := d.writeReleaseSeq(m.Sequence); err != nil {
+			warnings = append(warnings, fmt.Sprintf("this node can't remember that it was offered %s, and won't notice when it is offered an older release: %v", m.Version, err))
 		}
 	}
 	return warnings, max(last, m.Sequence), nil
+}
+
+// readReleaseSeq returns what releaseSeqFile holds; 0 if there is none yet.
+func (d *Daemon) readReleaseSeq() (uint64, error) {
+	b, err := os.ReadFile(d.releaseSeqFile())
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	seq, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", d.releaseSeqFile(), err)
+	}
+	return seq, nil
+}
+
+// writeReleaseSeq replaces releaseSeqFile; a crash leaves the old one or the
+// whole new one.
+func (d *Daemon) writeReleaseSeq(seq uint64) error {
+	tmp := d.releaseSeqFile() + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(f, seq)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, d.releaseSeqFile())
+	}
+	return err
 }
 
 const (

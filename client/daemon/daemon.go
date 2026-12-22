@@ -124,6 +124,10 @@ type Daemon struct {
 	callMu  sync.Mutex
 	callers [callerKinds]int
 
+	// relMu is held while the highest release sequence offered is compared
+	// and replaced (releaseFreshness).
+	relMu sync.Mutex
+
 	// gate is what midway was last given, and the long-poll for what
 	// comes after it (GateConfig).
 	gate gateState

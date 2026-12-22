@@ -13,8 +13,8 @@ import (
 )
 
 // What is kept of the maps nodes were sent: per node the one it says it
-// holds and the ones sent since, all together within a bound, and nothing of
-// nodes that are gone.
+// holds and the last one sent since, all together within a bound, and
+// nothing of nodes that are gone.
 func TestHeldMaps(t *testing.T) {
 	now := time.Now()
 	mk := func(b byte, size int, at time.Time) heldMap {
@@ -31,12 +31,10 @@ func TestHeldMaps(t *testing.T) {
 		}
 		sum := 0
 		for _, n := range nodes {
-			if len(h.m[n]) == 0 {
+			if h.m[n].size() == 0 {
 				t.Fatalf("%s: nothing of %s", what, n)
 			}
-			for _, m := range h.m[n] {
-				sum += len(m.payload)
-			}
+			sum += h.m[n].size()
 		}
 		if sum != bytes {
 			t.Fatalf("%s: counts %d bytes, holds %d", what, bytes, sum)
@@ -46,6 +44,7 @@ func TestHeldMaps(t *testing.T) {
 		t.Fatal("a map out of nothing")
 	}
 	h.keep("n1", a)
+	h.named("n1", a.hash[:])
 	h.keep("n1", b)
 	check("a map held and one sent", 500, "n1")
 	// It never got b.
@@ -58,6 +57,21 @@ func TestHeldMaps(t *testing.T) {
 		t.Fatal("the map the node took is gone")
 	}
 	check("it holds the next", 100, "n1")
+	// Two syncs of it that both send a map before it asks again (the newer
+	// one ended the older one, which was about to answer): the newer map is
+	// kept, whichever comes first.
+	older, newer := mk('o', 150, now), mk('n', 250, now.Add(time.Millisecond))
+	for _, order := range [][]heldMap{{older, newer}, {newer, older}} {
+		h.named("n1", c.hash[:])
+		for _, m := range order {
+			h.keep("n1", m)
+		}
+		check("the map held and the newer one sent", 350, "n1")
+		if h.m["n1"].held.payload[0] != 'c' || h.m["n1"].sent.payload[0] != 'n' {
+			t.Fatal("not the map held and the newer one sent")
+		}
+	}
+	h.named("n1", c.hash[:])
 	// Another node's map is not this one's, and asking for it says that this
 	// node holds none of its own.
 	h.keep("n2", b)

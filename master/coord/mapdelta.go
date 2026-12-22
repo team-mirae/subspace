@@ -21,18 +21,41 @@ import (
 // that the signature, say anything new.
 //
 // A node has at most two here: the one it holds, as its last request said,
-// and one sent since. Which of the two it holds is known only when it asks
-// again, by the hash in its request: a map sent to a laptop that had just
-// gone to sleep never arrived, and the next one is then made from the one
-// before it.
+// and the last one sent since. Which of the two it holds is known only when
+// it asks again, by the hash in its request: a map sent to a laptop that had
+// just gone to sleep never arrived, and the next one is then made from the
+// one before it.
 //
 // They are in memory only. What is not here (a restart, no room) costs
 // bytes and nothing else: the node's next map goes out whole.
 type heldMaps struct {
 	mu    sync.Mutex
-	m     map[string][]heldMap
+	m     map[string]nodeMaps
 	bytes int // of all payloads
 	max   int // the most bytes to keep (0: maxHeldMaps)
+}
+
+// nodeMaps are one node's maps; either may be missing (nil).
+type nodeMaps struct {
+	held *heldMap // the one it said it holds
+	sent *heldMap // the last one sent since
+}
+
+func (n nodeMaps) size() (bytes int) {
+	for _, m := range []*heldMap{n.held, n.sent} {
+		if m != nil {
+			bytes += len(m.payload)
+		}
+	}
+	return bytes
+}
+
+// last is when the newer of the two was sent.
+func (n nodeMaps) last() time.Time {
+	if n.sent != nil {
+		return n.sent.sent
+	}
+	return n.held.sent
 }
 
 type heldMap struct {
@@ -53,47 +76,47 @@ const maxHeldMaps = 64 << 20
 func (h *heldMaps) named(nodeID string, hash []byte) *heldMap {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	n := h.m[nodeID]
 	var held *heldMap
-	for _, m := range h.m[nodeID] {
-		if held == nil && bytes.Equal(m.hash[:], hash) {
-			held = &m
-		} else {
-			h.bytes -= len(m.payload)
+	for _, m := range []*heldMap{n.held, n.sent} {
+		if m != nil && bytes.Equal(m.hash[:], hash) {
+			held = m
 		}
 	}
-	if held == nil {
-		delete(h.m, nodeID)
-		return nil
-	}
-	h.m[nodeID] = []heldMap{*held}
+	h.setLocked(nodeID, nodeMaps{held: held})
 	return held
 }
 
-// keep adds a map that is about to be sent to a node. Without room for it,
-// the maps of nodes that were sent nothing for a lease go first (they are
-// away, or gone); if that is not enough, the map isn't kept.
+// keep adds a map that is about to be sent to a node, in place of one sent
+// since the node last said what it holds. (Two syncs of a node can both come
+// here after that: a newer one ends the one before it, which may be about to
+// answer. The newer map stays then, whichever comes first.) Without room
+// for it, the maps of nodes that were sent nothing for a lease go first
+// (they are away, or gone); if that is not enough, the map isn't kept.
 func (h *heldMaps) keep(nodeID string, m heldMap) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if n := h.m[nodeID]; n.sent != nil {
+		if n.sent.sent.After(m.sent) {
+			return
+		}
+		h.setLocked(nodeID, nodeMaps{held: n.held})
+	}
 	most := h.max
 	if most == 0 {
 		most = maxHeldMaps
 	}
 	if h.bytes+len(m.payload) > most {
-		for id, l := range h.m {
-			if m.sent.Sub(l[len(l)-1].sent) >= api.NetMapLeaseValid {
-				h.forgetLocked(id)
+		for id, n := range h.m {
+			if m.sent.Sub(n.last()) >= api.NetMapLeaseValid {
+				h.setLocked(id, nodeMaps{})
 			}
 		}
 		if h.bytes+len(m.payload) > most {
 			return
 		}
 	}
-	if h.m == nil {
-		h.m = map[string][]heldMap{}
-	}
-	h.m[nodeID] = append(h.m[nodeID], m)
-	h.bytes += len(m.payload)
+	h.setLocked(nodeID, nodeMaps{held: h.m[nodeID].held, sent: &m})
 }
 
 // prune forgets the maps of nodes that are no longer in nodes.
@@ -102,16 +125,22 @@ func (h *heldMaps) prune(nodes map[string]model.Node) {
 	defer h.mu.Unlock()
 	for id := range h.m {
 		if _, ok := nodes[id]; !ok {
-			h.forgetLocked(id)
+			h.setLocked(id, nodeMaps{})
 		}
 	}
 }
 
-func (h *heldMaps) forgetLocked(nodeID string) {
-	for _, m := range h.m[nodeID] {
-		h.bytes -= len(m.payload)
+// setLocked makes n all there is here of a node, and counts it.
+func (h *heldMaps) setLocked(nodeID string, n nodeMaps) {
+	h.bytes += n.size() - h.m[nodeID].size()
+	if n == (nodeMaps{}) {
+		delete(h.m, nodeID)
+		return
 	}
-	delete(h.m, nodeID)
+	if h.m == nil {
+		h.m = map[string]nodeMaps{}
+	}
+	h.m[nodeID] = n
 }
 
 // hasKey reports whether the node that made a sync request holds the ML-KEM

@@ -182,7 +182,7 @@ func seal(key *[KeySize]byte, nonce *[NonceSize]byte, dst, plaintext, ad []byte)
 	// and is overwritten before returning.
 	var c chacha20.Cipher
 	var polyKey [poly1305.KeySize]byte
-	setup(&c, &polyKey, key, nonce)
+	c.InitAEAD(&polyKey, key, nonce, len(plaintext))
 	c.XORKeyStream(ct, plaintext)
 	c.Wipe()
 
@@ -216,7 +216,7 @@ func open(key *[KeySize]byte, nonce *[NonceSize]byte, dst, ciphertext, ad []byte
 
 	var c chacha20.Cipher
 	var polyKey [poly1305.KeySize]byte
-	setup(&c, &polyKey, key, nonce)
+	c.InitAEAD(&polyKey, key, nonce, len(ct))
 	var want [poly1305.TagSize]byte
 	authenticate(&want, &polyKey, ad, ct)
 	clear(polyKey[:])
@@ -229,17 +229,6 @@ func open(key *[KeySize]byte, nonce *[NonceSize]byte, dst, ciphertext, ad []byte
 	c.XORKeyStream(out, ct)
 	c.Wipe()
 	return ret, nil
-}
-
-// setup positions c at block 1 for key and nonce, and writes the Poly1305
-// key, the first 32 bytes of block 0 (RFC 8439 §2.6), to polyKey.
-func setup(c *chacha20.Cipher, polyKey *[poly1305.KeySize]byte, key *[KeySize]byte, nonce *[NonceSize]byte) {
-	c.Init(key, nonce)
-	var block [chacha20.BlockSize]byte
-	c.XORKeyStream(block[:], block[:])
-	copy(polyKey[:], block[:])
-	clear(block[:])
-	c.SetCounter(1)
 }
 
 // authenticate computes the RFC 8439 §2.8 tag over

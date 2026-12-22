@@ -53,6 +53,14 @@ quick() {
 	(cd core/xref && go vet ./...)
 	log "unit tests"
 	go test -count=1 ./...
+	log "ciphers: the Go code that assembly stands in for, and the amd64 assembly"
+	go test -count=1 -tags purego ./core/crypto/chacha20 ./core/crypto/chacha20poly1305
+	GOARCH=amd64 go vet ./core/crypto/chacha20 ./core/crypto/internal/registers
+	GOARCH=arm64 go vet ./core/crypto/chacha20 ./core/crypto/internal/registers
+	# An Apple silicon Mac runs amd64 test binaries under Rosetta, where it is installed.
+	if [ "$(uname -s)/$(uname -m)" = Darwin/arm64 ] && arch -x86_64 /usr/bin/true 2>/dev/null; then
+		GOARCH=amd64 go test -count=1 ./core/crypto/chacha20 ./core/crypto/chacha20poly1305 ./core/crypto/poly1305
+	fi
 	log "core/xref (wireguard-go interop, fuzz seeds)"
 	(cd core/xref && go test -count=1 ./...)
 	note "quick: policy, vet, unit tests, wireguard-go interop"

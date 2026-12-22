@@ -169,38 +169,46 @@ func (d *Digest) compress(block []byte, final bool) {
 	for i := range m {
 		m[i] = binary.LittleEndian.Uint32(block[4*i:])
 	}
-	v := [16]uint32{
-		d.h[0], d.h[1], d.h[2], d.h[3], d.h[4], d.h[5], d.h[6], d.h[7],
-		iv[0], iv[1], iv[2], iv[3],
-		iv[4] ^ uint32(d.t), iv[5] ^ uint32(d.t>>32), iv[6], iv[7],
-	}
+	// The working vector is in variables, not in an array, so that it stays
+	// in registers.
+	v0, v1, v2, v3 := d.h[0], d.h[1], d.h[2], d.h[3]
+	v4, v5, v6, v7 := d.h[4], d.h[5], d.h[6], d.h[7]
+	v8, v9, v10, v11 := iv[0], iv[1], iv[2], iv[3]
+	v12, v13, v14, v15 := iv[4]^uint32(d.t), iv[5]^uint32(d.t>>32), iv[6], iv[7]
 	if final {
-		v[14] = ^v[14]
+		v14 = ^v14
 	}
-	for r := 0; r < 10; r++ {
+	for r := range sigma {
+		// Every index in sigma is below 16; the mask tells the compiler.
 		s := &sigma[r]
-		g(&v, 0, 4, 8, 12, m[s[0]], m[s[1]])
-		g(&v, 1, 5, 9, 13, m[s[2]], m[s[3]])
-		g(&v, 2, 6, 10, 14, m[s[4]], m[s[5]])
-		g(&v, 3, 7, 11, 15, m[s[6]], m[s[7]])
-		g(&v, 0, 5, 10, 15, m[s[8]], m[s[9]])
-		g(&v, 1, 6, 11, 12, m[s[10]], m[s[11]])
-		g(&v, 2, 7, 8, 13, m[s[12]], m[s[13]])
-		g(&v, 3, 4, 9, 14, m[s[14]], m[s[15]])
+		v0, v4, v8, v12 = g(v0, v4, v8, v12, m[s[0]&15], m[s[1]&15])
+		v1, v5, v9, v13 = g(v1, v5, v9, v13, m[s[2]&15], m[s[3]&15])
+		v2, v6, v10, v14 = g(v2, v6, v10, v14, m[s[4]&15], m[s[5]&15])
+		v3, v7, v11, v15 = g(v3, v7, v11, v15, m[s[6]&15], m[s[7]&15])
+		v0, v5, v10, v15 = g(v0, v5, v10, v15, m[s[8]&15], m[s[9]&15])
+		v1, v6, v11, v12 = g(v1, v6, v11, v12, m[s[10]&15], m[s[11]&15])
+		v2, v7, v8, v13 = g(v2, v7, v8, v13, m[s[12]&15], m[s[13]&15])
+		v3, v4, v9, v14 = g(v3, v4, v9, v14, m[s[14]&15], m[s[15]&15])
 	}
-	for i := range d.h {
-		d.h[i] ^= v[i] ^ v[i+8]
-	}
+	d.h[0] ^= v0 ^ v8
+	d.h[1] ^= v1 ^ v9
+	d.h[2] ^= v2 ^ v10
+	d.h[3] ^= v3 ^ v11
+	d.h[4] ^= v4 ^ v12
+	d.h[5] ^= v5 ^ v13
+	d.h[6] ^= v6 ^ v14
+	d.h[7] ^= v7 ^ v15
 }
 
 // g is the BLAKE2s mixing function G with rotations 16, 12, 8, 7.
-func g(v *[16]uint32, a, b, c, d int, x, y uint32) {
-	v[a] += v[b] + x
-	v[d] = bits.RotateLeft32(v[d]^v[a], -16)
-	v[c] += v[d]
-	v[b] = bits.RotateLeft32(v[b]^v[c], -12)
-	v[a] += v[b] + y
-	v[d] = bits.RotateLeft32(v[d]^v[a], -8)
-	v[c] += v[d]
-	v[b] = bits.RotateLeft32(v[b]^v[c], -7)
+func g(a, b, c, d, x, y uint32) (uint32, uint32, uint32, uint32) {
+	a += b + x
+	d = bits.RotateLeft32(d^a, -16)
+	c += d
+	b = bits.RotateLeft32(b^c, -12)
+	a += b + y
+	d = bits.RotateLeft32(d^a, -8)
+	c += d
+	b = bits.RotateLeft32(b^c, -7)
+	return a, b, c, d
 }

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"testing"
 )
 
@@ -277,6 +278,53 @@ func TestHashStateIsCleared(t *testing.T) {
 		call()
 		if got, err := c.s.MarshalBinary(); err != nil || !bytes.Equal(got, fresh) {
 			t.Errorf("a state is left after %s (%v)", name, err)
+		}
+	}
+}
+
+// Verify refuses a signature of any other length, down to one too short for
+// its first field, and both sides refuse a context whose length does not fit
+// the byte it is encoded in.
+func TestLengthsAreChecked(t *testing.T) {
+	v := load(t)
+	for _, c := range v.SigVer {
+		if !c.TestPassed {
+			continue
+		}
+		pk, err := NewPublicKey(hx(t, c.Pk))
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, ctx, sig := hx(t, c.Message), string(hx(t, c.Context)), hx(t, c.Signature)
+		if !pk.Verify(msg, ctx, sig) {
+			t.Fatalf("tcId %d does not verify", c.TcID)
+		}
+		for _, l := range []int{0, 1, n - 1, n, n + forsSigSize, SignatureSize - xmssSigSize, SignatureSize - n, SignatureSize - 1} {
+			if pk.Verify(msg, ctx, sig[:l:l]) {
+				t.Errorf("verified the first %d bytes of a signature", l)
+			}
+		}
+		if pk.Verify(msg, ctx, append(sig[:SignatureSize:SignatureSize], 0)) {
+			t.Error("verified a signature with a byte after it")
+		}
+	}
+
+	long := strings.Repeat("x", 256)
+	sk := &PrivateKey{}
+	if sig, err := sk.Sign(nil, long); sig != nil || !errors.Is(err, ErrContext) {
+		t.Errorf("signing under a context of 256 bytes: %v", err)
+	}
+	if sk.PublicKey().Verify(nil, long, make([]byte, SignatureSize)) {
+		t.Error("verified under a context of 256 bytes")
+	}
+	for _, l := range []int{0, PublicKeySize - 1, PublicKeySize + 1} {
+		if _, err := NewPublicKey(make([]byte, l)); !errors.Is(err, ErrKey) {
+			t.Errorf("public key of %d bytes: %v", l, err)
+		}
+	}
+	for _, l := range []int{0, PrivateKeySize - 1, PrivateKeySize + 1} {
+		if _, err := NewPrivateKey(make([]byte, l)); !errors.Is(err, ErrKey) {
+			t.Errorf("private key of %d bytes: %v", l, err)
 		}
 	}
 }

@@ -442,6 +442,28 @@ func TestRootAndEverydaySeparate(t *testing.T) {
 	if rk.Public().Verify("manifest", msg, rs) != nil {
 		t.Error("root signature does not verify")
 	}
+	// The length in front of the hybrid half decides where the other begins:
+	// whatever it says, only the encoding the signer made verifies.
+	withLen := func(l int) []byte {
+		return append([]byte{byte(l >> 8), byte(l)}, rs[2:]...)
+	}
+	for name, bad := range map[string][]byte{
+		"empty":                      {},
+		"one byte":                   rs[:1:1],
+		"a length alone":             rs[:2:2],
+		"no SLH-DSA half":            rs[: 2+n : 2+n],
+		"one byte short":             rs[: len(rs)-1 : len(rs)-1],
+		"one byte more":              append(bytes.Clone(rs), 0),
+		"a length of 0":              withLen(0),
+		"a length one too small":     withLen(n - 1),
+		"a length one too large":     withLen(n + 1),
+		"the largest length":         withLen(0xffff),
+		"an SLH-DSA half on its own": append([]byte{0, 0}, rs[2+n:]...),
+	} {
+		if rk.Public().Verify("manifest", msg, bad) == nil {
+			t.Errorf("verified a root signature with %s", name)
+		}
+	}
 	if len(rs) > sx1.RootSignature().MaxSignatureSize() {
 		t.Errorf("root signature %d > max %d", len(rs), sx1.RootSignature().MaxSignatureSize())
 	}

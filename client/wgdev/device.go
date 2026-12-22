@@ -126,8 +126,9 @@ type Device struct {
 	respLoadCount int
 
 	// Lock order: mu, then a peer's mu, then idxMu or timerMu. Those two
-	// are leaves: nothing else is taken while one is held, so the session
-	// code can retire an index or set the timer with the peer locked. (When
+	// are leaves, as is the lock of a peer's handshake state (peer.hs):
+	// nothing else is taken while one is held, so the session code can
+	// retire an index or set the timer with the peer locked. (When
 	// the index table shared mu, that inverted the order against Stats and
 	// SetPeers and hung the device.) Options' functions are called with no
 	// device lock held.
@@ -497,6 +498,7 @@ func (d *Device) Close() error {
 	for _, p := range d.peers {
 		p.mu.Lock()
 		p.dropSessions()
+		p.forgetInitiation()
 		p.queue = nil
 		p.mu.Unlock()
 	}
@@ -556,11 +558,7 @@ func (d *Device) SetPeers(cfgs []PeerConfig) {
 			p.gone = true
 			p.dropSessions()
 			p.queue = nil
-			if p.pendingIndex != 0 {
-				d.dropIndex(p.pendingIndex)
-				p.pendingIndex = 0
-			}
-			p.pendingInit = nil
+			p.forgetInitiation()
 			p.handshakeStarted = time.Time{}
 			p.mu.Unlock()
 			delete(d.peers, k)
@@ -582,6 +580,17 @@ func (p *peer) dropSessions() {
 	}
 	p.unanswered, p.rekeyHeld = time.Time{}, time.Time{}
 	p.drops++
+}
+
+// forgetInitiation gives up the initiation in flight, if there is one: its
+// index is retired, and the state a response to it needs is wiped. p.mu is
+// held.
+func (p *peer) forgetInitiation() {
+	if p.pendingIndex != 0 {
+		p.d.dropIndex(p.pendingIndex)
+	}
+	p.pendingIndex, p.pendingInit = 0, nil
+	p.hs.Forget()
 }
 
 // dropCount is how often the peer's sessions were dropped. A handshake
@@ -961,6 +970,7 @@ func (p *peer) initiate(why int) {
 	if p.gone {
 		p.mu.Unlock()
 		d.dropIndex(idx)
+		p.hs.Forget()
 		return
 	}
 	if p.pendingIndex != 0 {
@@ -1707,6 +1717,11 @@ func (p *peer) tick(now time.Time, w *work) time.Time {
 	if inHandshake && d.since(now, p.handshakeStarted) >= wireguard.RekeyAttemptTime {
 		p.handshakeStarted, p.queue, inHandshake = time.Time{}, nil, false
 	}
+	// The last initiation of a handshake that is not tried again has the
+	// time to be answered that one followed by another has.
+	if p.pendingIndex != 0 && !inHandshake && d.since(now, p.lastInitiation) >= p.retryAfter {
+		p.forgetInitiation()
+	}
 	retry := inHandshake && p.endpoint.IsValid() && d.since(now, p.lastInitiation) >= p.retryAfter
 	// A session past RejectAfterTime is over in both directions: its keys
 	// are overwritten. One that a jump of the clock ended is replaced.
@@ -1772,6 +1787,8 @@ func (p *peer) deadline(now time.Time) time.Time {
 		if p.endpoint.IsValid() {
 			want(p.retryAfter - d.since(now, p.lastInitiation))
 		}
+	} else if p.pendingIndex != 0 {
+		want(p.retryAfter - d.since(now, p.lastInitiation)) // forgotten then
 	}
 	for _, kp := range []*wireguard.Keypair{p.current, p.previous, p.next} {
 		if kp != nil {

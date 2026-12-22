@@ -509,6 +509,17 @@ func (p *Peer) reset() {
 	p.ephemeral = nil
 }
 
+// Forget gives up the initiation p made and still waits for an answer to, if
+// there is one: what the handshake left is wiped (see reset), and a response
+// that comes after all is refused.
+func (p *Peer) Forget() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state == hsInitiationCreated {
+		p.reset()
+	}
+}
+
 // addMACs fills mac1 (and mac2 if we hold a fresh cookie) at offset off.
 // Caller holds p.mu.
 func (p *Peer) addMACs(msg []byte, off int) {

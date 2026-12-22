@@ -694,3 +694,71 @@ func TestSessionOfAReplacedInitiationIsNotKept(t *testing.T) {
 		}
 	})
 }
+
+// An initiation nothing answered holds an ephemeral key and the state of
+// its handshake. They go when it is given up, when the peer is removed and
+// when the device is closed, and a response that comes after that is
+// refused.
+func TestUnansweredInitiationIsForgotten(t *testing.T) {
+	for _, tc := range []struct {
+		what string
+		end  func(a *node)
+		late bool // the response still finds the device
+	}{
+		{"given up", func(*node) { time.Sleep(wireguard.RekeyAttemptTime + 2*wireguard.RekeyTimeout) }, true},
+		{"peer removed", func(a *node) { a.dev.SetPeers(nil) }, true},
+		{"device closed", func(a *node) { a.dev.Close() }, false},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := newMemNet()
+				a, b := memPair(t, n, Options{}, Options{})
+				defer a.dev.Close()
+				defer b.dev.Close()
+				var mu sync.Mutex
+				var resp []byte // b's latest response, which doesn't arrive
+				n.mu.Lock()
+				n.via = func(from, to netip.AddrPort, m []byte) (netip.AddrPort, netip.AddrPort, bool) {
+					if kindOf(m) != "response" {
+						return from, to, true
+					}
+					mu.Lock()
+					resp = m
+					mu.Unlock()
+					return from, to, false
+				}
+				n.mu.Unlock()
+				p := a.dev.peer(b.key.Public())
+				a.tun.in <- udpPacket(ipA, ipB, []byte("unanswered"))
+				synctest.Wait()
+				tc.end(a)
+				synctest.Wait()
+				mu.Lock()
+				last := resp
+				mu.Unlock()
+				if last == nil {
+					t.Fatal("b answered nothing")
+				}
+				if tc.late {
+					a.conn.in <- memPacket{last, b.conn.addr}
+					synctest.Wait()
+				}
+				if kp, err := p.hs.ConsumeResponse(last); err != wireguard.ErrUnexpectedState {
+					t.Errorf("the state of the handshake is still there (session made: %v, %v)", kp != nil, err)
+				}
+				p.mu.Lock()
+				made, pending, init := p.current != nil, p.pendingIndex, p.pendingInit
+				p.mu.Unlock()
+				if made || pending != 0 || init != nil {
+					t.Errorf("session made: %v, index %d and message %v kept", made, pending, init != nil)
+				}
+				a.dev.idxMu.RLock()
+				left := len(a.dev.byIndex)
+				a.dev.idxMu.RUnlock()
+				if left != 0 {
+					t.Errorf("%d session indexes left", left)
+				}
+			})
+		})
+	}
+}

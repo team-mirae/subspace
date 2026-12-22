@@ -786,6 +786,7 @@ Details of how the parts behave, by component. Relay frames and limits are in do
 - An initiation is taken if its timestamp is later than any taken from the peer before. Timestamps more than 2 minutes ahead of this node's clock are counted apart: once the peer's clock is right again, its initiations are held against the latest of the others, and nothing between the first and the last of those ahead is taken again. When this node's clock gets to them they count like any other.
 - A packet from a relay address is accepted, and moves the endpoint, only for the peer that address stands for.
 - A session past 180 s by either clock is ended and its keys overwritten.
+- An initiation that is not followed by another has 5 s (and the retry's random part) to be answered, like one that is; then, and when its peer is removed or the device closed, the state of its handshake is wiped and a response to it refused.
 - A packet for a mesh address no peer has gets an ICMP unreachable (up to 10 a second).
 - Persistent keepalive (25 s) goes only to peers that may open connections to a node without a public address.
 

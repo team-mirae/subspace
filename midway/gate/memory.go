@@ -25,8 +25,8 @@ import (
 // them net/http answers itself (headers over the limit) and no handler ever
 // hears of. The limits on connections, on requests per connection and on
 // headers bound each of these, but their product, over all the connections
-// a listener may hold, is more than a small host has. So the process keeps
-// what it holds under a bound (SetMemory):
+// a listener may hold, is more than a small host has. So what the process
+// holds has a bound (SetMemory), over which it makes room:
 //
 //   - While it is over it, and until GuardMemory is done, an HTTP/2
 //     connection doesn't read its next request (tlsConn, waitForMemory).
@@ -38,6 +38,11 @@ import (
 //     done with a request of its own in well under a millisecond and these
 //     are slow clients or ones that won't finish; then all those of the
 //     site that has the most, and so on. The others read on.
+//
+// The bound is not a ceiling. What isn't an HTTP/2 request or upload counts
+// towards it but doesn't wait, so until enough connections are closed the
+// process can hold more, by an amount that goes with their number: hence
+// DefaultConns, and a default bound well below what the host has.
 //
 // A gate that closes connections for this still serves; one the kernel has
 // killed for its memory serves nobody.
@@ -81,8 +86,8 @@ type memoryBound struct {
 	looked   chan struct{} // closed when GuardMemory has looked
 }
 
-// SetMemory bounds what the process may hold to max bytes. Call it before
-// serving, and run GuardMemory.
+// SetMemory sets the bound of what the process may hold, in bytes. Call it
+// before serving, and run GuardMemory.
 func (l *ConnLimiter) SetMemory(max uint64) {
 	l.maxMemory, l.looked = max, make(chan struct{})
 }
@@ -148,8 +153,8 @@ func (l *ConnLimiter) waitForMemory(c *limitedConn) error {
 	}
 }
 
-// GuardMemory keeps what the process holds under SetMemory's bound until ctx
-// ends.
+// GuardMemory brings what the process holds back under SetMemory's bound
+// whenever it is over it, until ctx ends.
 func (l *ConnLimiter) GuardMemory(ctx context.Context, log *slog.Logger) {
 	if l.maxMemory == 0 {
 		return

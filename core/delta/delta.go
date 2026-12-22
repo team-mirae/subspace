@@ -2,7 +2,7 @@
 
 // Package delta says how to make one byte string from another that is much
 // like it: which parts of the old one to copy, and what is new. The master
-// sends a node its next network map this way (docs/spec.md §8 "Network maps
+// sends a node its next network map this way (docs/spec.md §10 "Network maps
 // and sync"): most of a map is the one before it.
 //
 // A patch is a sequence of steps, each of

@@ -7,11 +7,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -292,6 +295,65 @@ func TestServerNameCantWriteLogLines(t *testing.T) {
 // Finding #91: a certificate is managed for the names the route table has,
 // and no longer once a route is gone. Finding #126: every name's manager
 // uses the one account.
+// The public server refuses headers past the limit, and says on HTTP/2 what
+// that is and how many requests a connection may have open.
+func TestPublicServerLimits(t *testing.T) {
+	srv := httptest.NewUnstartedServer(nil)
+	srv.Config = publicServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}), nil, 16<<10, slog.New(slog.DiscardHandler))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	defer tr.CloseIdleConnections()
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	for size, want := range map[int]int{8 << 10: 200, 24 << 10: http.StatusRequestHeaderFieldsTooLarge} {
+		r, _ := http.NewRequest("GET", srv.URL, nil)
+		r.Header.Set("Cookie", "a="+strings.Repeat("b", size))
+		resp, err := (&http.Client{Transport: tr}).Do(r)
+		if err != nil {
+			t.Fatalf("%d bytes: %v", size, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("%d bytes of headers: %d, want %d", size, resp.StatusCode, want)
+		}
+	}
+
+	c, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	io.WriteString(c, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+	h := make([]byte, 9)
+	if _, err := io.ReadFull(c, h); err != nil || h[3] != 4 {
+		t.Fatalf("no SETTINGS first: %x %v", h, err)
+	}
+	p := make([]byte, int(h[1])<<8|int(h[2]))
+	if _, err := io.ReadFull(c, p); err != nil {
+		t.Fatal(err)
+	}
+	settings := map[uint16]uint32{}
+	for ; len(p) >= 6; p = p[6:] {
+		settings[binary.BigEndian.Uint16(p)] = binary.BigEndian.Uint32(p[2:])
+	}
+	// SETTINGS_MAX_CONCURRENT_STREAMS and SETTINGS_MAX_HEADER_LIST_SIZE (the
+	// server allows a little for the encoding).
+	if settings[3] != maxStreams || settings[6] < 16<<10 || settings[6] > 17<<10 {
+		t.Errorf("the server advertises %d streams and %d bytes of headers, want %d and about %d", settings[3], settings[6], maxStreams, 16<<10)
+	}
+}
+
+func TestLimitFlags(t *testing.T) {
+	for _, a := range []string{"-max-header-bytes=100", "-max-header-bytes=-5"} {
+		if err := serve([]string{a}); err == nil || !strings.Contains(err.Error(), strings.Split(a, "=")[0]) {
+			t.Errorf("%s: %v", a, err)
+		}
+	}
+}
+
 func TestCertManagerFollowsRoutes(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(&syncBuf{}, nil))
 	// Nothing listens on port 1: each manager fails to reach the CA and

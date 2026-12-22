@@ -650,6 +650,7 @@ subspace daemon [-userspace|-kernel] [-log FILE] [-v] [-allow-dev-update]
 midway serve [-socket PATH] [-listen :443] [-http-listen :80] [-data /var/lib/midway] [-acme-directory URL]
              [-tls-cert F -tls-key F] [-refresh 30s] [-max-conns N] [-max-conns-per-ip N] [-max-conns-per-site N]
              [-max-websockets-per-site N] [-upstream-header-timeout D] [-max-long-waits-per-site N]
+             [-max-header-bytes N]
 midway routes
 midway version
 ```
@@ -836,6 +837,7 @@ Details of how the parts behave, by component. Relay frames and limits are in do
 - **Routes share a site:** every route is a name under the gate domain, so script on one route can set cookies for the gate domain that the browser sends to every route. Upstreams behind `user` routes should keep sessions and CSRF tokens in `__Host-` cookies and check `Origin`; the gate domain should be a registrable domain of its own.
 - **Host and server name:** a TLS request whose `Host` isn't the connection's server name gets 421.
 - **Connections:** at most 4096 on the HTTPS listener, 64 per client and 256 per IPv4 /24 or IPv6 /48 (`-max-conns`, `-max-conns-per-ip`, `-max-conns-per-site`); the HTTP listener a quarter of that. A client or a site that holds its share makes room for its next connection with its own longest-idle one, and the newcomer is refused only when all of them are busy (an address is often many people's). A full listener closes the longest-idle connection of whoever holds the most, or a busy one of a site over its fair share. One site may hold at most 64 WebSockets (`-max-websockets-per-site`). A proxied request in progress, upgraded or not (a WebSocket, an event stream, a chunked download, a long poll), ends when the session that opened it does, when its route is removed or changes what it admits or where it leads, and when the gate's lease on its configuration runs out; one the upstream had not answered yet gets 503.
+- **Requests:** a request's headers may hold 64 KiB (`-max-header-bytes`; more gets 431), and an HTTP/2 connection may have 100 requests open.
 - An upgraded connection ends with the session that admitted it, with the gate's lease, when its route changes, or when the certificate its upstream presented is revoked. Upstream connections are kept across configuration refreshes while target, scheme, certificate name and mesh root are unchanged; upstream TLS sessions are resumed with every check repeated.
 - With `-compress` on a `public` route, the gate gzips text, JSON, JavaScript and XML responses of at least 1 KiB when the client accepts gzip and the upstream sent no `Content-Encoding`. `user` routes are never compressed (BREACH).
 - Each sign-in on a `user` route writes one log line: user, route, client address, auth class, expiry.

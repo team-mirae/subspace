@@ -10,3 +10,6 @@ Data files only; none of this is code. Each file is used unmodified except `rfc8
 | `wycheproof_xchacha20_poly1305.json` | https://github.com/C2SP/wycheproof `testvectors_v1/xchacha20_poly1305_test.json` | Apache 2.0 |
 
 Fetched 2026-11-20.
+
+The Wycheproof files are the C2SP Wycheproof project's, under the Apache License 2.0
+([`LICENSE-APACHE-2.0`](LICENSE-APACHE-2.0)). The rest of the repository is under the BSD 2-Clause license.

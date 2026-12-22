@@ -5,6 +5,15 @@ exchange, a built-in internal PKI, a user directory where every node has an owne
 tranches instead of separate tailnets, hardware-key sign-in, identity-based SSH, a built-in
 inbound gate for publishing mesh services, and exit nodes.
 
+> **Before you rely on it:** subspace is young, has had no independent security audit, and
+> implements WireGuard's protocol and its own post-quantum key exchange itself.
+> [`SECURITY.md`](SECURITY.md) says what that means and how to report a problem.
+
+Clients run on macOS (Apple silicon) and Linux (amd64, arm64); the server side runs on Linux.
+You run the whole network yourself: there is no hosted service. The wire formats and APIs are
+specified, release by release, in
+[subspace-compatible](https://github.com/team-mirae/subspace-compatible).
+
 | Binary | Path | Role |
 |---|---|---|
 | `subspace` | `client/cmd/subspace` | Node daemon and CLI on every device and server |
@@ -57,6 +66,10 @@ releases up to v0.5.14): every device enrolls again. Done and still to do:
   (enrollment, network maps, routes, exits), `master/identity` (who may do what),
   `client/daemon` (the node), `midway/gate` (the gate).
 - Running a test network locally: `test/mesh/run.sh` (a master and nodes in Docker).
+- Running your own network's client updates: `subspace update` takes only releases signed with
+  the keys in `core/release/keys.go`, which are this project's. A network of your own needs its
+  own keys there and its own build
+  ([`docs/setup.md`](docs/setup.md#client-releases-and-release-keys)).
 
 ## Layout
 
@@ -121,6 +134,15 @@ scripts/deploy-next.sh build   # the release build for the AWS hosts, in dist/ne
 scripts/release.sh vX.Y.Z      # reproducible release builds for every platform into dist/
 ```
 
+## Contributing
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md). Report security problems privately, as
+[`SECURITY.md`](SECURITY.md) says.
+
 ## License
 
-BSD 2-Clause. See [`LICENSE`](LICENSE).
+BSD 2-Clause. See [`LICENSE`](LICENSE). Some test vectors come from others under their own terms;
+the README beside them says which.
+
+WireGuard is a registered trademark of Jason A. Donenfeld. subspace is not affiliated with or
+endorsed by the WireGuard project.

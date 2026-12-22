@@ -158,6 +158,41 @@ func TestIdentityKeyIsWiped(t *testing.T) {
 	}
 }
 
+// keptInputs is a suite that remembers what each PSK was derived from.
+type keptInputs struct {
+	suite.Suite
+	ikm [][]byte
+}
+
+func (k *keptInputs) KDF(secret, salt []byte, info string, n int) ([]byte, error) {
+	if info == "keyx psk" {
+		k.ikm = append(k.ikm, secret)
+	}
+	return k.Suite.KDF(secret, salt, info, n)
+}
+
+// The three shared secrets are joined in one buffer of just their size,
+// which is cleared once the PSK is derived. One that grew as they were
+// appended left the smaller ones it outgrew behind, with ss_E and ss_R in
+// them; its size tells the two apart.
+func TestJoinedSecretsAreWiped(t *testing.T) {
+	a, b := newNode(t, 1), newNode(t, 2)
+	size := 3 * a.st.suite.KEM().SharedKeySize()
+	ka, kb := &keptInputs{Suite: a.st.suite}, &keptInputs{Suite: b.st.suite}
+	a.st.suite, b.st.suite = ka, kb
+	exchange(t, a, b)
+	for side, k := range map[string]*keptInputs{"initiator": ka, "responder": kb} {
+		if len(k.ikm) != 1 {
+			t.Fatalf("%s: %d PSKs derived, expected 1", side, len(k.ikm))
+		}
+		if ikm := k.ikm[0]; !bytes.Equal(ikm, make([]byte, size)) {
+			t.Errorf("%s: the shared secrets are still in memory", side)
+		} else if cap(ikm) != size {
+			t.Errorf("%s: %d bytes of secrets in a buffer of %d: it grew, and left copies behind", side, size, cap(ikm))
+		}
+	}
+}
+
 func TestRejects(t *testing.T) {
 	a, b, c := newNode(t, 1), newNode(t, 2), newNode(t, 3)
 

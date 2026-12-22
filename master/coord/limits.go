@@ -39,6 +39,7 @@ const (
 	limitRelease
 	limitReleaseFile
 	limitRename
+	limitNameAsk
 	numLimits
 )
 
@@ -87,6 +88,10 @@ var limitSpecs = [numLimits]struct {
 	// after each: kept below limitRenew, a node is never renamed out of the
 	// renewals it needs to stay connected.
 	limitRename: {2 * time.Hour, 2},
+	// Names one user asks for on the account page, to rename a node to
+	// (BeginRenameNode), whatever the answer: enough to rename every device
+	// one has, too few to find out what the mesh has.
+	limitNameAsk: {5 * time.Minute, 20},
 }
 
 const limitMaxKeys = 20000

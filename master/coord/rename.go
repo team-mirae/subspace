@@ -37,6 +37,8 @@ var (
 	ErrRenameRefused = errors.New("this node can't be renamed by its owner")
 	// ErrRenameTooOften: the node was renamed too often lately.
 	ErrRenameTooOften = errors.New("this node was renamed too often lately; try again later")
+	// ErrNameTries: the user asked for too many names in a short time.
+	ErrNameTries = errors.New("you tried too many names in a short time; try again in a few minutes")
 )
 
 // renameError is a refused rename: its text for the caller, and the kind.
@@ -179,6 +181,14 @@ func renameBinding(id, name string) []byte {
 func (c *Coordinator) BeginRenameNode(sess model.Session, user model.User, id, name string) (string, auth.RequestOptions, error) {
 	if sess.UserID != user.ID {
 		return "", auth.RequestOptions{}, auth.ErrNoSession
+	}
+	// What is refused here says that the name exists, whoever has it and
+	// wherever it is, before any touch. So a user asks for a few names at a
+	// time, free ones counted too: the page must not answer for a word
+	// list, with the names of nodes, tranches and DNS records that the user
+	// is shown nowhere (round 10).
+	if ok, _ := c.take(limitNameAsk, user.ID); !ok {
+		return "", auth.RequestOptions{}, ErrNameTries
 	}
 	var err error
 	c.Store.View(func(v *store.View) error {

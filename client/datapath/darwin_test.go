@@ -715,3 +715,50 @@ func TestDarwinGuardChangesTold(t *testing.T) {
 	told("the anchor is back", true)
 	silent("the anchor is back")
 }
+
+// Whoever asks reads the kernel's switches as they are, before the watch
+// has looked at them again. What was answered is noted, so that the guard's
+// return is a change that is told: the ssh loop had stopped sshd on that
+// answer, and nothing else would start it again.
+func TestDarwinGuardAnswerIsNoted(t *testing.T) {
+	sysctls := map[string]uint32{"net.inet.ip.forwarding": 0, "net.inet.ip.check_interface": 1}
+	_, pf := fakeToolsPF(t, sysctls) // (no watch: the test looks in its place)
+	pf.loadFails = true
+	d := &darwinNet{}
+	u := &userspace{os: d}
+	if err := d.setAddress("utun9", netip.MustParseAddr("10.96.0.5")); err != nil {
+		t.Fatal(err)
+	}
+	defer d.close("utun9")
+	changes := GuardChanges(u)
+	told := func() bool {
+		select {
+		case <-changes:
+			return true
+		default:
+			return false
+		}
+	}
+	if err := GuardErr(u); err != nil || told() {
+		t.Fatalf("a Mac that doesn't forward: %v, or told of a change", err)
+	}
+	sysctls["net.inet.ip.forwarding"] = 1
+	if GuardErr(u) == nil {
+		t.Fatal("guarded without the anchor on a Mac that forwards")
+	}
+	if !told() {
+		t.Error("not told: the answer was another than before")
+	}
+	if GuardErr(u) == nil || told() {
+		t.Error("told again, or guarded, with nothing changed")
+	}
+	pf.loadFails = false
+	d.checkPF()
+	d.tellGuard()
+	if err := GuardErr(u); err != nil {
+		t.Fatal(err)
+	}
+	if !told() {
+		t.Error("not told that the guard is back")
+	}
+}

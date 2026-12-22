@@ -207,8 +207,8 @@ func (d *tellingDP) setGuard(err error) {
 }
 
 // A datapath that says when its guard changed is not asked in between: sshd
-// stops when it says that the guard is lost and starts when it is back. A
-// change before anyone listened is seen as well.
+// stops when it says that the guard is lost and starts when it is back, also
+// if only the ssh loop itself had seen it lost.
 func TestSSHLoopToldOfTheGuard(t *testing.T) {
 	old := guardPoll
 	guardPoll = time.Millisecond // (what it would be asked at if it couldn't tell)
@@ -242,17 +242,13 @@ func TestSSHLoopToldOfTheGuard(t *testing.T) {
 	dp.setGuard(nil)
 	wantOn(true, "sshd started again once the guard was back")
 
-	// Lost between the caller's look and the watch's first.
-	dp.setGuard(errors.New("lost"))
-	wantOn(false, "sshd stopped")
-	for len(ts.sshPoke) > 0 {
-		<-ts.sshPoke
-	}
-	ts2 := &session{dp: &tellingDP{fakeDP: ts.dp, changes: make(chan struct{}, 1)}, sshNeedsGuard: true, sshPoke: make(chan struct{}, 1)}
-	go ts2.watchGuard(ctx, true)
-	select {
-	case <-ts2.sshPoke:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a guard lost before the watch began was not seen")
-	}
+	// The loop reconciles for another reason while the guard is lost, and
+	// stops sshd. By the time the datapath's word is heard, the guard is back.
+	dp.mu.Lock()
+	dp.guard = errors.New("lost")
+	dp.mu.Unlock()
+	poke(ts.sshPoke)
+	wantOn(false, "sshd stopped by a reconcile that asked for itself")
+	dp.setGuard(nil)
+	wantOn(true, "sshd started again, though the guard was back before anyone else saw it lost")
 }

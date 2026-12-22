@@ -176,9 +176,21 @@ func (d *darwinNet) close(string) {
 func (d *darwinNet) guardErr() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.guardErrLocked()
+	return d.noteGuardLocked()
 }
 
+// noteGuardLocked is guardErr for who holds d.mu. It notes the answer and
+// tells if it is another than the last one (guardChanges), whoever asked: the
+// kernel's switches are read here as they are now, so the ssh loop or status
+// may see a change before the watch does.
+func (d *darwinNet) noteGuardLocked() error {
+	err := d.guardErrLocked()
+	d.signal.set(err != nil)
+	return err
+}
+
+// guardErrLocked works the answer out; everything but noteGuardLocked asks
+// that one.
 func (d *darwinNet) guardErrLocked() error {
 	v4, v6, pfErr := d.v4, d.v6, d.pfErr
 	if (v4 || v6) && pfErr == nil {
@@ -208,7 +220,8 @@ func (d *darwinNet) guardErrLocked() error {
 
 // guardChanges tells when guardErr may answer otherwise than before: the
 // watch found the anchor gone or put it back, or, while the anchor is not in
-// place, the kernel's switches were changed (watchPF).
+// place, the kernel's switches were changed (watchPF), or guardErr itself
+// gave another answer than the time before.
 func (d *darwinNet) guardChanges() <-chan struct{} {
 	d.mu.Lock()
 	defer d.mu.Unlock()

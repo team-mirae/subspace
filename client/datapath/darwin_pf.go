@@ -170,7 +170,7 @@ var errPFNoComApple = errors.New(`no pf guard: the main pf ruleset does not eval
 func (d *darwinNet) applyPFLocked() {
 	d.pfErr = d.loadPFLocked()
 	d.logPFLocked()
-	d.signal.set(d.guardErrLocked() != nil)
+	d.noteGuardLocked()
 	if d.pfErr != nil {
 		poke(d.wake)
 	}
@@ -379,7 +379,7 @@ func (d *darwinNet) watchPF(every time.Duration, stop, wake chan struct{}) {
 func (d *darwinNet) tellGuard() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.signal.set(d.guardErrLocked() != nil)
+	d.noteGuardLocked()
 	return d.pfErr == nil
 }
 

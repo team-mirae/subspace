@@ -35,6 +35,7 @@ type staticFile struct {
 var contentTypes = map[string]string{
 	".js":  "text/javascript; charset=utf-8",
 	".css": "text/css; charset=utf-8",
+	".svg": "image/svg+xml",
 }
 
 // loadStatic reads the embedded static files and returns them by both of

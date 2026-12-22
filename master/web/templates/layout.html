@@ -4,12 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}} · subspace</title>
+<link rel="icon" type="image/svg+xml" href="{{static "favicon.svg"}}">
 <link rel="stylesheet" href="{{static "app.css"}}">
 <script src="{{static "app.js"}}" defer></script>
 </head>
 <body>
 <main>
-<header><span class="mark">subspace</span><span class="sub">control plane</span></header>
+<header><picture><source srcset="{{static "logo-on-dark.svg"}}" media="(prefers-color-scheme: dark)"><img src="{{static "logo.svg"}}" alt="subspace" height="32"></picture><span class="sub">control plane</span></header>
 {{end}}
 
 {{define "sunset"}}

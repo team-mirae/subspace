@@ -4,6 +4,7 @@ package web_test
 
 import (
 	"net/http"
+	"path"
 	"regexp"
 	"strings"
 	"testing"
@@ -23,22 +24,22 @@ func TestStaticAssetsAreCachedPagesAreNot(t *testing.T) {
 		t.Fatalf("sign-in page Cache-Control %q, want no-store", cc)
 	}
 	links := assetLink.FindAllStringSubmatch(body, -1)
-	if len(links) != 2 {
-		t.Fatalf("the sign-in page links %d static files, want its style sheet and script:\n%s", len(links), body)
+	if len(links) != 4 {
+		t.Fatalf("the sign-in page links %d static files, want its icon, style sheet, logo and script:\n%s", len(links), body)
 	}
 	for _, m := range links {
 		link := m[1]
-		if !regexp.MustCompile(`^/static/app\.[0-9a-f]{12}\.(js|css)$`).MatchString(link) {
+		if !regexp.MustCompile(`^/static/[a-z-]+\.[0-9a-f]{12}\.(js|css|svg)$`).MatchString(link) {
 			t.Fatalf("asset link %q carries no content hash", link)
 		}
 		resp, content := h.get(link)
-		if resp.StatusCode != 200 || len(content) < 500 {
+		if resp.StatusCode != 200 || len(content) < 300 {
 			t.Fatalf("GET %s: %d, %d bytes", link, resp.StatusCode, len(content))
 		}
 		if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "max-age=31536000") || !strings.Contains(cc, "immutable") {
 			t.Errorf("%s Cache-Control %q, want a year and immutable", link, cc)
 		}
-		wantType := map[bool]string{true: "text/javascript; charset=utf-8", false: "text/css; charset=utf-8"}[strings.HasSuffix(link, ".js")]
+		wantType := map[string]string{".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}[path.Ext(link)]
 		if ct := resp.Header.Get("Content-Type"); ct != wantType || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
 			t.Errorf("%s Content-Type %q (nosniff %q), want %q", link, ct, resp.Header.Get("X-Content-Type-Options"), wantType)
 		}
@@ -56,13 +57,14 @@ func TestStaticAssetsAreCachedPagesAreNot(t *testing.T) {
 		}
 		// The plain name still answers, with the same bytes, and is not
 		// to be kept: its content changes with a release.
-		plain := "/static/app" + link[strings.LastIndex(link, "."):]
+		name := link[:strings.Index(link, ".")]
+		plain := name + path.Ext(link)
 		resp, same := h.get(plain)
 		if resp.StatusCode != 200 || same != content || resp.Header.Get("Cache-Control") != "no-store" {
 			t.Errorf("GET %s: %d, same bytes %v, Cache-Control %q", plain, resp.StatusCode, same == content, resp.Header.Get("Cache-Control"))
 		}
 		// Another hash is another file: there is none.
-		stale := "/static/app.000000000000" + link[strings.LastIndex(link, "."):]
+		stale := name + ".000000000000" + path.Ext(link)
 		if resp, _ := h.get(stale); resp.StatusCode != http.StatusNotFound {
 			t.Errorf("GET %s (a hash of no file): %d, want 404", stale, resp.StatusCode)
 		}
@@ -78,7 +80,7 @@ func TestStaticAssetsAreCachedPagesAreNot(t *testing.T) {
 	}
 	h.signUp(webauthntest.New("127.0.0.1", h.origin, false), "")
 	resp, body = h.get("/home")
-	if resp.Header.Get("Cache-Control") != "no-store" || len(assetLink.FindAllString(body, -1)) != 2 {
+	if resp.Header.Get("Cache-Control") != "no-store" || len(assetLink.FindAllString(body, -1)) != 4 {
 		t.Errorf("account page: Cache-Control %q, %d asset links", resp.Header.Get("Cache-Control"), len(assetLink.FindAllString(body, -1)))
 	}
 	if resp, _ := h.get("/healthz"); resp.Header.Get("Cache-Control") != "no-store" {

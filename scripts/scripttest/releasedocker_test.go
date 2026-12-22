@@ -138,7 +138,9 @@ func TestBuildImageIsPinned(t *testing.T) {
 // dockerBox is a tree of its own with a copy of release-docker.sh, a git
 // repository (one commit, then an uncommitted change and an untracked file)
 // and a stand-in for docker, first on PATH, that keeps what it was called
-// with and the tree it was given, and "builds" the files of built/.
+// with and the tree it was given, and "builds" the files of built/. Its
+// images are files: images/<name> holds the id that name stands for, ids
+// lists the ids there are; an image it builds gets the next number as id.
 type dockerBox struct {
 	t    *testing.T
 	root string
@@ -164,9 +166,26 @@ func newDockerBox(t *testing.T) *dockerBox {
 	writeExec(t, filepath.Join(root, "untracked.txt"), "never added\n")
 	writeExec(t, filepath.Join(root, "stubs/docker"), `#!/bin/sh
 echo "docker $*" >> "`+root+`/calls"
+cd "`+root+`"
 case $1 in
+build)
+	while [ $# -gt 0 ]; do
+		case $1 in --iidfile) iid=$2 ;; --tag) tag=$2 ;; esac
+		shift
+	done
+	cat > /dev/null
+	n=$(($(cat ids 2>/dev/null | wc -l) + 1))
+	printf 'sha256:%064d\n' $n | tee -a ids > "$iid"
+	mkdir -p images && cp "$iid" "images/$tag"
+	;;
+image) # image inspect --format {{.Id}} NAME
+	case $5 in
+	sha256:*) grep -x "$5" ids 2>/dev/null ;;
+	*) cat "images/$5" 2>/dev/null ;;
+	esac
+	;;
 run)
-	case "$*" in *"env GOVERSION"*) echo go1.99.9; exit 0 ;; esac
+	case "$*" in *"env GOVERSION"*) cat goversion 2>/dev/null || echo go1.99.9; exit 0 ;; esac
 	case "$*" in *" releasetool "*) # --releasetool: what it was given, and what the test laid out to give back
 		cat > "`+root+`/tool-given.tar"
 		cd "`+root+`/tool-out" && tar -cf - .
@@ -196,6 +215,7 @@ func (b *dockerBox) git(args ...string) {
 func (b *dockerBox) built(client string) {
 	b.t.Helper()
 	dir := filepath.Join(b.root, "built")
+	os.RemoveAll(dir)
 	writeExec(b.t, filepath.Join(dir, "linux_arm64/subspace"), "the client\n")
 	writeExec(b.t, filepath.Join(dir, "linux_arm64/master"), "the master\n")
 	writeExec(b.t, filepath.Join(dir, "SHA256SUMS"),
@@ -367,6 +387,14 @@ func TestReleaseDockerChecksWhatTheContainerBuilt(t *testing.T) {
 		t.Error("a build that failed its check left something in dist")
 	}
 	b.built("the client\n")
+	if err := os.Symlink("subspace", filepath.Join(b.root, "built/linux_arm64/link")); err != nil {
+		t.Fatal(err)
+	}
+	out, err = b.run("v0-test")
+	if err == nil || !strings.Contains(out, "neither a file nor a directory") {
+		t.Fatalf("a link among the files: %v\n%s", err, out)
+	}
+	os.Remove(filepath.Join(b.root, "built/linux_arm64/link"))
 	writeExec(t, filepath.Join(b.root, "built/linux_arm64/extra"), "not listed\n")
 	out, err = b.run("v0-test")
 	if err == nil || !strings.Contains(out, "not the ones SHA256SUMS lists") {
@@ -531,6 +559,217 @@ func TestReleaseDockerRunsReleasetoolInTheImage(t *testing.T) {
 		if out, err := b.run(append([]string{"--releasetool"}, args...)...); err == nil || strings.Contains(b.calls()[len(before):], "docker run -i") {
 			t.Errorf("--releasetool %v: %v\n%s", args, err, out)
 		}
+	}
+}
+
+// planted gives the image name a build would use to an image with this id,
+// as a compose file or a docker load could, and returns the name.
+func (b *dockerBox) planted(id string) string {
+	b.t.Helper()
+	out, err := b.run("--image")
+	name, _, _ := strings.Cut(out[strings.LastIndex(strings.TrimSpace(out), "\n")+1:], " ")
+	if err != nil || !strings.HasPrefix(name, "subspace-build:") {
+		b.t.Fatalf("--image: %v\n%s", err, out)
+	}
+	writeExec(b.t, filepath.Join(b.root, "images", name), id+"\n")
+	ids, _ := os.ReadFile(filepath.Join(b.root, "ids"))
+	writeExec(b.t, filepath.Join(b.root, "ids"), string(ids)+id+"\n")
+	return name
+}
+
+// The image is run by the id it had when the script built it, never by its
+// name: another image that has the name is not used.
+func TestReleaseDockerRunsTheImageItBuilt(t *testing.T) {
+	b := newDockerBox(t)
+	const first, other = "sha256:0000000000000000000000000000000000000000000000000000000000000001", "sha256:00000000000000000000000000000000000000000000000000000000000000ff"
+	builds := func() int { return strings.Count(b.calls(), "docker build ") }
+	// Nothing is run by name, and nothing but the image given.
+	ranOnly := func(when, calls, id string) {
+		t.Helper()
+		n := 0
+		for _, c := range strings.Split(calls, "\n") {
+			if strings.HasPrefix(c, "docker run ") {
+				n++
+				if !strings.Contains(c, " "+id+" ") || strings.Contains(c, "subspace-build:") {
+					t.Errorf("%s: a container of another image:\n%s", when, c)
+				}
+			}
+		}
+		if n == 0 {
+			t.Errorf("%s: nothing ran", when)
+		}
+	}
+
+	// An image that has the name before the script ever built one.
+	name := b.planted(other)
+	os.Remove(filepath.Join(b.root, ".git/subspace-build-image"))
+	os.Remove(filepath.Join(b.root, "ids"))
+	os.Remove(filepath.Join(b.root, "calls"))
+	writeExec(t, filepath.Join(b.root, "images", name), other+"\n")
+	out, err := b.run("v0-first")
+	if err != nil || !strings.Contains(out, "("+other+") is not one this script built") || builds() != 1 {
+		t.Fatalf("a name that was there first: %v, %d builds\n%s", err, builds(), out)
+	}
+	ranOnly("a name that was there first", b.calls(), first)
+	if !strings.Contains(b.calls(), "docker build --no-cache ") {
+		t.Error("the image was built from Docker's cache")
+	}
+
+	// Built and recorded: not built again.
+	if out, err := b.run("v0-second"); err != nil || builds() != 1 {
+		t.Errorf("a second build: %v, %d builds of the image\n%s", err, builds(), out)
+	}
+	// The name moved to another image afterwards: said, and not used.
+	b.planted(other)
+	before := len(b.calls())
+	out, err = b.run("v0-third")
+	if err != nil || builds() != 1 || !strings.Contains(out, "named "+name+" now ("+other+") is not one this script built") {
+		t.Errorf("a name that moved: %v, %d builds\n%s", err, builds(), out)
+	}
+	ranOnly("a name that moved", b.calls()[before:], first)
+	before = len(b.calls())
+	b.toolOut(0, "shown\n", "", nil)
+	writeExec(t, filepath.Join(b.root, "dist/release/v1/linux-arm64/subspace"), "the client\n")
+	if out, err := b.run("--releasetool", "show", filepath.Join(b.root, "dist/release/v1")); err != nil {
+		t.Errorf("releasetool: %v\n%s", err, out)
+	}
+	ranOnly("releasetool, a name that moved", b.calls()[before:], first)
+
+	// The image is gone (docker rmi), or the record is not an id: built again.
+	os.Remove(filepath.Join(b.root, "ids"))
+	if out, err := b.run("v0-fourth"); err != nil || builds() != 2 {
+		t.Errorf("after the image was removed: %v, %d builds\n%s", err, builds(), out)
+	}
+	writeExec(t, filepath.Join(b.root, ".git/subspace-build-image"), name+" "+name+"\n")
+	before = len(b.calls())
+	if out, err := b.run("v0-fifth"); err != nil || builds() != 3 {
+		t.Errorf("a record that is not an id: %v, %d builds\n%s", err, builds(), out)
+	}
+	ranOnly("a record that is not an id", b.calls()[before:], "sha256:0000000000000000000000000000000000000000000000000000000000000002")
+	if rec := readFile(t, filepath.Join(b.root, ".git/subspace-build-image")); strings.Count(rec, "\n") != 1 {
+		t.Errorf("the record holds more than the one image:\n%s", rec)
+	}
+}
+
+// The tree the container gets is the commit's, whatever this repository's
+// own settings make of it: attributes and filters in .git, a replacement
+// for the commit, an object file whose content was changed.
+func TestReleaseDockerExportsTheCommitItself(t *testing.T) {
+	b := newDockerBox(t)
+	given := func(version string) string {
+		t.Helper()
+		if out, err := b.run(version); err != nil {
+			t.Fatalf("%s: %v\n%s", version, err, out)
+		}
+		f, err := os.Open(filepath.Join(b.root, "given.tar"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		return tarFiles(t, f)["committed.txt"]
+	}
+	b.git("config", "filter.x.smudge", "sed s/committed/filtered/")
+	b.git("config", "filter.x.clean", "cat")
+	writeExec(t, filepath.Join(b.root, ".git/info/attributes"), "committed.txt filter=x\n")
+	if got := given("v0-filter"); got != "as committed\n" {
+		t.Errorf("with a filter in .git the container was given %q", got)
+	}
+	os.Remove(filepath.Join(b.root, ".git/info/attributes"))
+
+	b.git("-c", "user.name=test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false", "commit", "-q", "-am", "two")
+	b.git("replace", "HEAD~1", "HEAD")
+	b.git("reset", "-q", "--soft", "HEAD~1")
+	if got := given("v0-replaced"); got != "as committed\n" {
+		t.Errorf("with a replacement for the commit the container was given %q", got)
+	}
+	b.git("replace", "-d", "HEAD")
+
+	// An object file is named by the hash of its content; one that is not
+	// what its name says is refused.
+	object := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = b.root
+		id, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(b.root, ".git/objects", string(id[:2]), strings.TrimSpace(string(id[2:])))
+	}
+	writeExec(t, filepath.Join(b.root, "committed.txt"), "changed since\n")
+	changed, err := os.ReadFile(object("hash-object", "-w", "committed.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	was := object("rev-parse", "HEAD:committed.txt")
+	os.Chmod(was, 0o644)
+	if err := os.WriteFile(was, changed, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := b.run("v0-object"); err == nil || !strings.Contains(out, "can't copy commit") {
+		t.Errorf("an object that is not what its name says: %v\n%s", err, out)
+	}
+}
+
+// What the image built is compared with a build by this machine's own
+// toolchain, where it has one scripts/release.sh takes, before any of it is
+// put under dist.
+func TestReleaseDockerChecksTheImageAgainstThisMachine(t *testing.T) {
+	b := newDockerBox(t)
+	goBin := fakeToolchain(t, "same")
+	writeExec(t, filepath.Join(b.root, "scripts/release.sh"), readFile(t, "../release.sh"))
+	writeExec(t, filepath.Join(b.root, "go.mod"), "module example.test\n\ngo 1.99.9\n")
+	b.git("add", "scripts/release.sh", "go.mod")
+	b.git("-c", "user.name=test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "release.sh")
+	writeExec(t, filepath.Join(b.root, "goversion"), "go1.0.0\n") // as the toolchain's
+	path := "PATH=" + filepath.Join(b.root, "stubs") + ":" + os.Getenv("PATH")
+	env := []string{path, "SUBSPACE_RELEASE_GO=" + goBin, "SUBSPACE_RELEASE_GO_OWNER=self"}
+	inDist := func(version string) bool {
+		_, err := os.Stat(filepath.Join(b.root, "dist/docker", version))
+		return err == nil
+	}
+
+	// The image gives what this machine builds.
+	native, out, err := runRelease(t, goBin, "v0-test")
+	if err != nil {
+		t.Fatalf("release.sh: %v\n%s", err, out)
+	}
+	os.RemoveAll(filepath.Join(b.root, "built"))
+	if err := os.CopyFS(filepath.Join(b.root, "built"), os.DirFS(filepath.Join(native, "dist"))); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := b.runWith(env, "v0-same"); err != nil || !strings.Contains(out, "cross-checked: ") || !inDist("v0-same") {
+		t.Errorf("the same files from both: %v\n%s", err, out)
+	}
+
+	// The image gives something else, with a list of hashes to match.
+	b.built("the client\n")
+	out, err = b.runWith(env, "v0-other")
+	if err == nil || !strings.Contains(out, "built different files") || !strings.Contains(out, "DIFFERENT") || inDist("v0-other") {
+		t.Errorf("other files from the image: %v\n%s", err, out)
+	}
+	if out, err := b.runWith(append(env, "SUBSPACE_RELEASE_CROSSCHECK=no"), "v0-unasked"); err != nil || strings.Contains(out, "cross-checked") {
+		t.Errorf("SUBSPACE_RELEASE_CROSSCHECK=no: %v\n%s", err, out)
+	}
+
+	// Without a toolchain of the image's version, or for a commit with
+	// another release.sh, there is nothing to compare with: said, and
+	// refused if the comparison was asked for.
+	left := func(why, version string, env []string, args ...string) {
+		t.Helper()
+		if out, err := b.runWith(env, append(args, version)...); err != nil || !strings.Contains(out, "NOT cross-checked") || !strings.Contains(out, why) {
+			t.Errorf("%s: %v\n%s", why, err, out)
+		}
+		out, err := b.runWith(append(env, "SUBSPACE_RELEASE_CROSSCHECK=require"), append(args, version+"-required")...)
+		if err == nil || !strings.Contains(out, why) || inDist(version+"-required") {
+			t.Errorf("%s, SUBSPACE_RELEASE_CROSSCHECK=require: %v\n%s", why, err, out)
+		}
+	}
+	left("not this checkout's", "v0-older-commit", env, "-r", "HEAD~1")
+	left("no toolchain", "v0-no-go", []string{path, "SUBSPACE_RELEASE_GO=" + filepath.Join(b.root, "no-go")})
+	writeExec(t, filepath.Join(b.root, "goversion"), "go1.0.1\n")
+	left("another version", "v0-other-go", env)
+	if out, err := b.runWith(append(env, "SUBSPACE_RELEASE_CROSSCHECK=yes"), "v0-bad"); err == nil || !strings.Contains(out, "auto, require or no") {
+		t.Errorf("SUBSPACE_RELEASE_CROSSCHECK=yes: %v\n%s", err, out)
 	}
 }
 

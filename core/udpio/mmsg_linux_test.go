@@ -7,9 +7,13 @@ package udpio
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
+	"os"
+	"os/exec"
 	"slices"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -209,6 +213,67 @@ func TestReadBuffer(t *testing.T) {
 	}
 	if before, after := size(4 * readBuffer); after != before {
 		t.Errorf("a buffer of %d became %d", before, after)
+	}
+}
+
+// Without the privilege to pass net.core.rmem_max, a socket that has a
+// larger buffer than that allows keeps it, and one that has less gets what
+// is allowed. (The test runs itself again as another user, with sockets it
+// was given.)
+func TestReadBufferUnprivileged(t *testing.T) {
+	const child = "UDPIO_TEST_RMEM_MAX"
+	get := func(fd int) int {
+		n, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if limit, err := strconv.Atoi(os.Getenv(child)); err == nil {
+		large, small := get(3), get(4)
+		growBuffer(3, 2*limit)
+		growBuffer(4, 2*limit)
+		if n := get(3); n != large {
+			t.Errorf("a buffer of %d became %d", large, n)
+		}
+		if n := get(4); n != 2*limit || n <= small {
+			t.Errorf("a buffer of %d became %d, want %d", small, n, 2*limit)
+		}
+		return
+	}
+	if os.Getuid() != 0 {
+		t.Skip("takes root, to give a socket a buffer that another user can't")
+	}
+	var files []*os.File
+	for range 2 {
+		c, _ := listen(t, "udp4", "127.0.0.1:0")
+		f, err := c.File()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		files = append(files, f)
+	}
+	large, small := int(files[0].Fd()), int(files[1].Fd())
+	// (Root is held to net.core.rmem_max too, this way. What is set is half
+	// of what is read.)
+	syscall.SetsockoptInt(small, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 1<<30)
+	limit := get(small) / 2
+	syscall.SetsockoptInt(small, syscall.SOL_SOCKET, syscall.SO_RCVBUF, limit/2)
+	if err := syscall.SetsockoptInt(large, syscall.SOL_SOCKET, syscall.SO_RCVBUFFORCE, limit+limit/2); err != nil {
+		t.Skip("setting a larger buffer: ", err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestReadBufferUnprivileged$")
+	cmd.Env = append(os.Environ(), child+"="+strconv.Itoa(limit))
+	cmd.Dir = "/"
+	cmd.ExtraFiles = files
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
+	out, err := cmd.CombinedOutput()
+	if errors.Is(err, os.ErrPermission) {
+		t.Skip("the other user can't run this test: ", err)
+	}
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
 	}
 }
 

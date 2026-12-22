@@ -103,12 +103,7 @@ func newSysReader(c *net.UDPConn, size int) *sysReader {
 	s := &sysReader{c: c, rc: rc, size: size, n: readMsgs}
 	each := size
 	rc.Control(func(fd uintptr) {
-		// (The kernel counts, and reports, double what it is asked for.)
-		if n, err := syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF); err == nil && n < 2*readBuffer {
-			if syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUFFORCE, readBuffer) != nil {
-				syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, readBuffer)
-			}
-		}
+		growBuffer(int(fd), readBuffer)
 		if syscall.SetsockoptInt(int(fd), solUDP, udpGRO, 1) == nil {
 			each = max(size, groSize)
 		}
@@ -137,6 +132,28 @@ func newSysReader(c *net.UDPConn, size int) *sysReader {
 		}
 	}
 	return s
+}
+
+// growBuffer gives the socket a receive buffer of size bytes, or of what the
+// system lets this process have, unless it has more already.
+func growBuffer(fd, size int) {
+	// (The kernel counts, and reports, double what it is asked for.)
+	has, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+	if err != nil || has >= 2*size || syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUFFORCE, size) == nil {
+		return
+	}
+	// Without the privilege net.core.rmem_max is the limit, and that can be
+	// less than the socket has: from net.core.rmem_default, or from whoever
+	// made it. There would be no way back, so another socket tries it first.
+	try, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	defer syscall.Close(try)
+	syscall.SetsockoptInt(try, syscall.SOL_SOCKET, syscall.SO_RCVBUF, size)
+	if n, err := syscall.GetsockoptInt(try, syscall.SOL_SOCKET, syscall.SO_RCVBUF); err == nil && n > has {
+		syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, size)
+	}
 }
 
 func (s *sysReader) read(each func([]byte, netip.AddrPort)) error {

@@ -284,6 +284,20 @@ func DefaultMemory() uint64 {
 	return defaultMemory
 }
 
+// connMemory is what the bound must have for each connection of the
+// listener, so that a small host doesn't take more connections than it has
+// room for. An idle one takes 32 KiB, one kept as busy as can be about 300.
+// The bound is a quarter of the host's memory, so there are four times this
+// for each: room for that, and for the host's other processes.
+const connMemory = 112 << 10
+
+// DefaultConns is how many connections a listener holds where no number was
+// chosen: DefaultMaxConns, or as many as the bound memory has room for, but
+// no fewer than one site may have.
+func DefaultConns(memory uint64) int {
+	return int(min(DefaultMaxConns, max(DefaultMaxPerSite, memory/connMemory)))
+}
+
 // memoryOf is the smaller of the host's memory and the control group's
 // limit (cgroup v2), read with read; 0 where neither can be told (not
 // Linux).

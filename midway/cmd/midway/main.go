@@ -190,7 +190,7 @@ func serve(args []string) error {
 	certFile := fs.String("tls-cert", "", "static certificate (e.g. a wildcard for the gate domain) instead of ACME")
 	keyFile := fs.String("tls-key", "", "static certificate key")
 	refresh := fs.Duration("refresh", 30*time.Second, "how often to fetch routes at most; a daemon that waits for changes is asked again as soon as it answers")
-	maxConns := fs.Int("max-conns", gate.DefaultMaxConns, "most connections the HTTPS listener holds (the HTTP one a quarter of it); when full, an idle one makes room, or a busy one of a site over its fair share")
+	maxConns := fs.Int("max-conns", 0, fmt.Sprintf("most connections the HTTPS listener holds (the HTTP one a quarter of it); when full, an idle one makes room, or a busy one of a site over its fair share; 0 for %d, or fewer if the memory midway may hold has no room for them", gate.DefaultMaxConns))
 	maxPerIP := fs.Int("max-conns-per-ip", gate.DefaultMaxPerSource, "most connections of one client (IPv4 address or IPv6 /64)")
 	maxPerSite := fs.Int("max-conns-per-site", gate.DefaultMaxPerSite, "most connections of one IPv4 /24 or IPv6 /48")
 	maxWSPerSite := fs.Int("max-websockets-per-site", gate.DefaultMaxUpgradesPerSite, "most WebSockets one IPv4 /24 or IPv6 /48 may have open; 0 for no limit")
@@ -204,6 +204,9 @@ func serve(args []string) error {
 	}
 	if *maxHeader < 4<<10 {
 		return fmt.Errorf("-max-header-bytes %d: at least 4096", *maxHeader)
+	}
+	if *maxConns < 0 {
+		return fmt.Errorf("-max-conns %d: at least 1, or 0 for what the memory has room for", *maxConns)
 	}
 	if *maxMemory != 0 && *maxMemory < 64 {
 		return fmt.Errorf("-max-memory %d: at least 64 (MiB)", *maxMemory)
@@ -257,13 +260,10 @@ func serve(args []string) error {
 	// Connections are bounded per client, per site and in all (see
 	// gate.ConnLimiter): the TLS layer goes on top, so a connection over a
 	// limit costs no handshake.
-	limit := gate.NewConnLimiter(*maxConns, *maxPerIP, *maxPerSite)
+	conns, memory := bounds(*maxConns, *maxMemory)
+	limit := gate.NewConnLimiter(conns, *maxPerIP, *maxPerSite)
 	srv := publicServer(g, cfg, *maxHeader, log)
 	limit.Attach(srv)
-	memory := uint64(*maxMemory) << 20
-	if memory == 0 {
-		memory = gate.DefaultMemory()
-	}
 	limit.SetMemory(memory)
 	if os.Getenv("GOMEMLIMIT") == "" {
 		// The collector otherwise waits until the heap is twice what was
@@ -277,7 +277,7 @@ func serve(args []string) error {
 	go limit.GuardMemory(ctx, log)
 	ln := limit.TLSListener(tcp, cfg)
 	if *httpListen != "" {
-		redirLimit := gate.NewConnLimiter(max(*maxConns/4, 1), *maxPerIP, *maxPerSite)
+		redirLimit := gate.NewConnLimiter(max(conns/4, 1), *maxPerIP, *maxPerSite)
 		redir := &http.Server{Handler: g.RedirectHandler(), ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
 			ErrorLog: errorLog(log)}
@@ -293,7 +293,7 @@ func serve(args []string) error {
 		}()
 		defer redir.Close()
 	}
-	log.Info("midway serving", "addr", ln.Addr().String(), "version", core.Version, "memory_limit_mb", memory>>20)
+	log.Info("midway serving", "addr", ln.Addr().String(), "version", core.Version, "max_conns", conns, "memory_limit_mb", memory>>20)
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 	select {
@@ -315,6 +315,19 @@ const (
 	// (net/http allows 250; RFC 9113 advises no fewer than 100).
 	maxStreams = 100
 )
+
+// bounds are the most connections and the most memory midway holds: what
+// the operator chose with -max-conns and -max-memory (in MiB), or for one
+// that is 0 what the host has room for.
+func bounds(maxConns, maxMemory int) (conns int, memory uint64) {
+	if memory = uint64(maxMemory) << 20; memory == 0 {
+		memory = gate.DefaultMemory()
+	}
+	if conns = maxConns; conns == 0 {
+		conns = gate.DefaultConns(memory)
+	}
+	return conns, memory
+}
 
 // publicServer is the HTTPS server for h. It has no ReadTimeout or
 // WriteTimeout: they would end every long download, upload and stream. The

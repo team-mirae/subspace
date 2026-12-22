@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -343,8 +345,65 @@ func TestPublicServerLimits(t *testing.T) {
 	}
 }
 
+// What the operator chose holds, whatever the host has; the default for
+// connections goes by the memory midway may hold.
+func TestBounds(t *testing.T) {
+	host := gate.DefaultMemory()
+	for _, c := range []struct {
+		maxConns, maxMemory int
+		conns               int
+		memory              uint64
+	}{
+		{0, 0, gate.DefaultConns(host), host},
+		{0, 512, gate.DefaultMaxConns, 512 << 20},
+		{0, 64, gate.DefaultConns(64 << 20), 64 << 20},
+		{10000, 64, 10000, 64 << 20},
+		{10000, 0, 10000, host},
+		{1, 512, 1, 512 << 20},
+	} {
+		if conns, memory := bounds(c.maxConns, c.maxMemory); conns != c.conns || memory != c.memory {
+			t.Errorf("-max-conns %d -max-memory %d: %d connections and %d bytes, want %d and %d", c.maxConns, c.maxMemory, conns, memory, c.conns, c.memory)
+		}
+	}
+	if few := gate.DefaultConns(64 << 20); few >= gate.DefaultMaxConns {
+		t.Errorf("%d connections by default with 64 MiB: not fewer", few)
+	}
+}
+
+// serve goes by them: a process of its own says at start what it took.
+func TestServeTakesTheBounds(t *testing.T) {
+	if args := os.Getenv("MIDWAY_TEST_SERVE"); args != "" {
+		t.Fatal(serve(strings.Fields(args)))
+	}
+	dir := t.TempDir()
+	for args, want := range map[string]string{
+		"-max-memory 64":                  fmt.Sprintf("max_conns=%d memory_limit_mb=64", gate.DefaultConns(64<<20)),
+		"-max-memory 64 -max-conns 10000": "max_conns=10000 memory_limit_mb=64",
+	} {
+		ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestServeTakesTheBounds$")
+		cmd.Env = append(os.Environ(), "MIDWAY_TEST_SERVE=-listen 127.0.0.1:0 -http-listen= -acme-directory http://127.0.0.1:1/ -data "+dir+" -socket "+dir+"/none "+args)
+		out, err := cmd.StderrPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		line := ""
+		for sc := bufio.NewScanner(out); !strings.Contains(line, "midway serving") && sc.Scan(); {
+			line = sc.Text()
+		}
+		stop()
+		cmd.Wait()
+		if !strings.Contains(line, want) {
+			t.Errorf("midway serve %s: %q, want %s", args, line, want)
+		}
+	}
+}
+
 func TestLimitFlags(t *testing.T) {
-	for _, a := range []string{"-max-header-bytes=100", "-max-memory=1", "-max-memory=-5"} {
+	for _, a := range []string{"-max-header-bytes=100", "-max-memory=1", "-max-memory=-5", "-max-conns=-1"} {
 		if err := serve([]string{a}); err == nil || !strings.Contains(err.Error(), strings.Split(a, "=")[0]) {
 			t.Errorf("%s: %v", a, err)
 		}

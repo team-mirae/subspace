@@ -16,7 +16,8 @@ import (
 // bound one client could take every descriptor the process has, and the
 // gate would refuse everyone.
 const (
-	// DefaultMaxConns bounds the connections a listener holds;
+	// DefaultMaxConns bounds the connections a listener holds (midway takes
+	// fewer on a host with little memory: DefaultConns);
 	// DefaultMaxPerSource those of one client (an IPv4 address or an IPv6
 	// /64) and DefaultMaxPerSite those of an IPv4 /24 or an IPv6 /48 (one
 	// party's addresses, usually).

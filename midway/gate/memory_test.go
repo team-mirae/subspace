@@ -175,6 +175,20 @@ func TestHostMemory(t *testing.T) {
 	}
 }
 
+// The default number of connections follows the memory there is for them: as
+// ever on a host with 2 GB, fewer on a small one, never fewer than one site
+// may have.
+func TestDefaultConns(t *testing.T) {
+	for _, c := range []struct {
+		host uint64 // MiB; the bound is a quarter of it
+		want int
+	}{{64, 256}, {128, 292}, {460, 1051}, {950, 2171}, {1792, 4096}, {1900, 4096}, {64 << 10, 4096}} {
+		if n := DefaultConns(c.host << 20 / 4); n != c.want {
+			t.Errorf("a host with %d MiB: %d connections, want %d", c.host, n, c.want)
+		}
+	}
+}
+
 // A WebSocket has its request at the upstream for as long as it is open:
 // it is not among what is closed first when memory runs out.
 func TestWebSocketDoesNotRest(t *testing.T) {

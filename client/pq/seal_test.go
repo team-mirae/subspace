@@ -276,6 +276,38 @@ func TestReplayedFramesDoNotEvictASealedMessage(t *testing.T) {
 	}
 }
 
+// Nor do the frames of another peer, sent from the same address: a sealed
+// frame counts against who sealed it there. The two can be behind one NAT.
+func TestAnotherPeersFramesDoNotEvictASealedMessage(t *testing.T) {
+	for name, at := range map[string][]netip.AddrPort{"unknown": nil, "known": {anywhere}} {
+		r, sr, _ := manager(t)
+		var peers []Peer
+		var keys []*frameKeys
+		for range 2 {
+			m, st, _ := manager(t)
+			m.SetPeers([]Peer{{WG: sr.WG, SPK: sr.Public()}})
+			peers = append(peers, Peer{WG: st.WG, SPK: st.Public()})
+			keys = append(keys, m.peers[sr.WG].frames)
+		}
+		peers[0].Endpoints = at
+		r.SetPeers(peers)
+		msg := make([]byte, keyx.InitSize+initAuthExtra)
+		msg[0] = TypeInitAuth
+		fr := form{large: true, keys: keys[0]}.frames(msg)
+		r.receive(fr[0], anywhere, false)
+		for range 2 * maxSealedPerSrc {
+			r.receive(form{large: true, keys: keys[1]}.frames(msg)[0], anywhere, false)
+		}
+		if n := len(r.sealedFrags.byKey); n > maxSealedPerSrc+1 {
+			t.Fatalf("%s address: %d messages in assembly, %d of them one peer's", name, n, n-1)
+		}
+		r.receive(fr[1], anywhere, false)
+		if got, how := r.receive(fr[2], anywhere, false); len(got) != 1 || how.keys == nil || how.keys.peer != peers[0].WG {
+			t.Errorf("%s address: %d messages after %d frames of another peer's", name, len(got), 2*maxSealedPerSrc)
+		}
+	}
+}
+
 // The sender of a sealed Init is known from its frames, at an address it
 // isn't listed at too, and however much else arrives: the search that Inits
 // in the clear need, and the budget of that search, have no part in it.

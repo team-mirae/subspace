@@ -67,7 +67,7 @@ const (
 	// Reassembly of sealed frames holds more than that of frames in the
 	// clear: only the pair can make one, so what these bound is recorded
 	// frames sent again, each of full size, between two fragments of a real
-	// message.
+	// message. (Per source: of one peer's from there, see fragSrc.)
 	maxSealedPerSrc = 128
 	maxSealedKnown  = 512
 	maxSealedOther  = 256

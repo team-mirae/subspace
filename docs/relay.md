@@ -306,7 +306,7 @@ As in v0.5.8, everything here works with older relays, nodes and masters: new fi
 - The unit `relay install` writes starts after `time-sync.target` (and wants it).
 
 ### Ticket bundles
-- A relay remembers, per WireGuard key, when the newest bundle it registered was issued (until that bundle expires) and refuses an older one. Clients register a newer bundle as soon as it allows something else, and never go back.
+- A relay remembers, per WireGuard key, when the newest bundle it registered was issued (until that bundle expires) and refuses an older one. Clients register a newer bundle as soon as it allows something else, and never go back. What it remembers of a bundle goes when the ticket key that signed it is retired.
 - Peer sets are mutual, so a pair is relayed only if the newer of the two registered bundles lists it: when the destination registered a bundle issued after the sender's and it doesn't list the sender, the frame is answered `Status(Denied)`. A pair removed from the policy stops at a relay as soon as either side registers its new bundle, not when the other side's old one expires.
 - `RELAY_REFUSE_ANY_RELAY_TICKETS` (on unless set to `false`) refuses bundles that name no relay (the legacy `tickets` bundle) with `tickets name no relay; update the client`. Clients since v0.5.8 register the per-relay bundle, and the master puts one in the map for every relay it lists, so no current client registers the legacy one. Set it to `false` only on a network that still has older clients. The master still signs the legacy bundle into every map; it is to be dropped later.
 - Bundle lifetime stays the map lease (24 h): clients get new maps only at half-lease when nothing changes, so shorter bundles would need maps renewed as often.

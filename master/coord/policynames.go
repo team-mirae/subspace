@@ -156,11 +156,62 @@ func PolicyFromNamed(r store.Reader, np NamedPolicy) (policy.Policy, error) {
 	return p, p.CheckNew()
 }
 
+// policyNodes lists the nodes p names, each once, in the order of its rules.
+func policyNodes(r store.Reader, p policy.Policy) []model.Node {
+	var out []model.Node
+	for _, ref := range p.Refs() {
+		id, ok := strings.CutPrefix(ref, "node:")
+		if !ok || slices.ContainsFunc(out, func(n model.Node) bool { return n.ID == id }) {
+			continue
+		}
+		if n, ok := store.Get(r, db.Nodes, id); ok {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// CheckNamesNotMoved refuses a policy p, read from names, in which a name
+// stands for another node than it did in the stored policy old. Nodes are
+// renamed by their owners and by whoever has root on them, and a freed name
+// can be taken by a node of someone else: the same file set again would
+// then move a rule from the node it was written for to that one (round 10).
+//
+// What a name stood for is what the row recorded when it was set. A row
+// from before names were recorded has the names its nodes are known to have
+// given up. (A node the policy names can't be deleted, so the one that had
+// the name is there to be named.)
+func CheckNamesNotMoved(r store.Reader, old db.PolicyRow, p policy.Policy) error {
+	before := policyNodes(r, old.Policy)
+	for _, n := range policyNodes(r, p) {
+		i := slices.IndexFunc(before, func(b model.Node) bool {
+			if name, ok := old.NodeNames[b.ID]; ok {
+				return b.ID != n.ID && name == n.Name
+			}
+			return !slices.ContainsFunc(before, func(b model.Node) bool { return b.ID == n.ID }) &&
+				slices.ContainsFunc(b.HeldNames, func(h model.HeldName) bool { return h.Name == n.Name })
+		})
+		if i >= 0 {
+			return fmt.Errorf("node:%s is another node than when the policy was last set: then it was the one now called %s (%s), now it is %s. "+
+				"Write node:%s to keep the rule on the node it was made for", n.Name, before[i].Name, NodeWhose(r, before[i]), NodeWhose(r, n), before[i].Name)
+		}
+	}
+	return nil
+}
+
 // NodeWhose says whose node n is and in which tranche: "alice's, in cloud".
 func NodeWhose(r store.Reader, n model.Node) string {
 	u, _ := store.Get(r, db.Users, n.OwnerUserID)
 	t, _ := store.Get(r, db.Tranches, n.TrancheID)
 	return u.Username + "'s, in " + t.Name
+}
+
+// NodesNewInPolicy lists the nodes p names that the policy before it didn't.
+func NodesNewInPolicy(r store.Reader, before, p policy.Policy) []model.Node {
+	had := policyNodes(r, before)
+	return slices.DeleteFunc(policyNodes(r, p), func(n model.Node) bool {
+		return slices.ContainsFunc(had, func(o model.Node) bool { return o.ID == n.ID })
+	})
 }
 
 // StoredPolicyProblem says what in the stored policy a new one may not

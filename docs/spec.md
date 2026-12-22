@@ -599,7 +599,7 @@ master node restrict NODE [TARGET,...|none]   # self, user:NAME, group:NAME, nod
 master node reauthorize NODE [-days N]
 master node exit NODE [USER,...|off]
 master pinhole add|list|revoke
-master policy set FILE.json | show | test FROM TO tcp/PORT
+master policy set FILE.json [-moved] | show | test FROM TO tcp/PORT
 master route add|list|edit|enable|disable|renew|delete
 master dns list|get|set|add|remove|comment|delete|preview|upstream
 master relay list|show|set|enable|disable|rotate-ticket-key
@@ -806,7 +806,7 @@ Details of how the parts behave, by component. Relay frames and limits are in do
 ### Master: enrollment, policy, host commands
 - Nothing opens out of a gate tranche but a route. Nodes can't be moved into or out of a gate or relay tranche, and a route's target can't be moved to a non-routable tranche.
 - `ssh_as` and requested principals must be POSIX login names.
-- `master policy set` refuses `ssh_as` and `ssh_forwarding` on a rule whose ports leave out tcp/22 (a stored policy with such a rule still loads, its logins count for nothing, and `master serve` warns at start), and takes one JSON value, nothing after it, with every key spelled exactly as documented and none twice in an object.
+- `master policy set` refuses `ssh_as` and `ssh_forwarding` on a rule whose ports leave out tcp/22 (a stored policy with such a rule still loads, its logins count for nothing, and `master serve` warns at start), and takes one JSON value, nothing after it, with every key spelled exactly as documented and none twice in an object. The file names nodes, the stored policy means them, and owners rename their nodes: when a `node:NAME` stands for another node than when the policy was last set, the command refuses and names both, unless `-moved` says that the rule is to follow the name. It lists the nodes that the policy names for the first time, with owner and tranche.
 - Route rate, jail and methods are checked when a route is stored; an active route whose rules don't parse is left out of the gate configuration and shown by `master status` as NOT SERVED.
 - If the store can't record an SSH certificate, the certificate is still issued, its record goes to the process log at error level, and the master reports itself unhealthy until restarted.
 

@@ -574,23 +574,11 @@ var commands = map[string]command{
 		e.printf("%s\n", b)
 		return nil
 	}},
-	"policy set": {usage: "<file.json>   (a file holding one JSON policy, entities by name, e.g. {\"rules\":[{\"from\":\"*\",\"to\":\"self\",\"ports\":[\"*\"]}]})", run: func(e *env, _ *flag.FlagSet, a []string) error {
-		if err := need(a, 1, "policy set <file.json>"); err != nil {
-			return err
-		}
-		np, err := coord.ParseNamedPolicy([]byte(a[0]))
-		if err != nil {
-			return err
-		}
-		return e.update("policy.set", func(tx *store.Tx) error {
-			p, err := coord.PolicyFromNamed(tx, np)
-			if err != nil {
-				return err
-			}
-			e.printf("policy updated: %d rules\n", len(p.Rules))
-			return store.Put(tx, db.Policies, db.PolicyRow{ID: db.PolicyID, Policy: p})
-		})
-	}},
+	"policy set": {
+		usage: "<file.json> [-moved]   (a file holding one JSON policy, entities by name, e.g. {\"rules\":[{\"from\":\"*\",\"to\":\"self\",\"ports\":[\"*\"]}]}; -moved: a node name means the node that has it now, whichever had it when the policy was last set)",
+		flags: func(fs *flag.FlagSet) { fs.Bool("moved", false, "") },
+		run:   cmdPolicySet,
+	},
 	"policy test": {usage: "<from-node> <to-node> <tcp/PORT|udp/PORT>", run: func(e *env, _ *flag.FlagSet, a []string) error {
 		if err := need(a, 3, "policy test <from-node> <to-node> tcp/22"); err != nil {
 			return err
@@ -1035,6 +1023,39 @@ func parseDays(s string) (time.Duration, error) {
 		return time.Duration(n) * 24 * time.Hour, nil
 	}
 	return time.ParseDuration(s)
+}
+
+// cmdPolicySet stores the policy in a file, which names nodes: names their
+// owners can change, while the stored policy means the nodes themselves. A
+// name that has passed to another node since the policy was last set would
+// quietly move its rule there (the file is the same one as last time), so
+// that is refused unless -moved says it is meant. Nodes the policy names
+// for the first time are listed, for the same reason.
+func cmdPolicySet(e *env, fs *flag.FlagSet, a []string) error {
+	if err := need(a, 1, "policy set <file.json> [-moved]"); err != nil {
+		return err
+	}
+	np, err := coord.ParseNamedPolicy([]byte(a[0]))
+	if err != nil {
+		return err
+	}
+	return e.update("policy.set", func(tx *store.Tx) error {
+		p, err := coord.PolicyFromNamed(tx, np)
+		if err != nil {
+			return err
+		}
+		old, _ := store.Get(tx, db.Policies, db.PolicyID)
+		if !fs.Lookup("moved").Value.(flag.Getter).Get().(bool) {
+			if err := coord.CheckNamesNotMoved(tx, old, p); err != nil {
+				return fmt.Errorf("%w; or run it again with -moved to have the rule follow the name", err)
+			}
+		}
+		e.printf("policy updated: %d rules\n", len(p.Rules))
+		for _, n := range coord.NodesNewInPolicy(tx, old.Policy, p) {
+			e.printf("  node:%s is new in it: %s, %v\n", n.Name, coord.NodeWhose(tx, n), n.MeshIP4)
+		}
+		return store.Put(tx, db.Policies, db.NewPolicyRow(tx, p))
+	})
 }
 
 func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {

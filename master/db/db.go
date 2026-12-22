@@ -246,6 +246,25 @@ type SSHLogRow struct {
 type PolicyRow struct {
 	ID     string        `json:"id"` // always "policy"
 	Policy policy.Policy `json:"policy"`
+	// NodeNames holds, for each node the policy names (by id), the name it
+	// had when the policy was set. The policy means the nodes; these are
+	// for the next time the file it came from, which has names, is set
+	// (coord.CheckNamesNotMoved). Rows from before it was recorded have none.
+	NodeNames map[string]string `json:"node_names,omitempty"`
+}
+
+// NewPolicyRow is the row that stores p, set now.
+func NewPolicyRow(r store.Reader, p policy.Policy) PolicyRow {
+	row := PolicyRow{ID: PolicyID, Policy: p}
+	for _, id := range policyRefs(&row, "node") {
+		if n, ok := store.Get(r, Nodes, id); ok {
+			if row.NodeNames == nil {
+				row.NodeNames = map[string]string{}
+			}
+			row.NodeNames[id] = n.Name
+		}
+	}
+	return row
 }
 
 // PolicyID is the id of the single policy row.

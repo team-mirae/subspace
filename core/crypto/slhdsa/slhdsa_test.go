@@ -6,10 +6,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"crypto/sha3"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"testing"
 )
 
@@ -200,6 +204,79 @@ func TestFaultySignatureIsNotGivenOut(t *testing.T) {
 		}
 		if sig, err := sk.Sign([]byte("m"), "ctx"); sig != nil || !errors.Is(err, ErrFault) {
 			t.Errorf("fault in computation %d: a signature of %d bytes, error %v", bad, len(sig), err)
+		}
+	}
+}
+
+// What signing computes on the way and doesn't put into the signature is
+// secret: it would extend the signature to other messages. The garbage
+// collector is off here, so every buffer that signing used is in the heap dump.
+// What to look for is computed after the dump.
+func TestSigningClearsItsSecrets(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes and searches a dump of the heap")
+	}
+	seed := bytes.Repeat([]byte{7}, SeedSize)
+	sk, err := NewKeyFromSeeds(seed, seed, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mp, _ := externalMessage([]byte("m"), "ctx")
+	runtime.GC()
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	sig := sk.signInternal(mp, seed)
+	f, err := os.Create(filepath.Join(t.TempDir(), "heap"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	debug.WriteHeapDump(f.Fd())
+	dump, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(dump, sig) {
+		t.Fatal("the signature is not in the dump, so this test sees nothing")
+	}
+
+	c := newCtx(sk.pkSeed[:], sk.skSeed[:])
+	md, idxTree, idxLeaf := splitDigest(c.hMsg(sig[:n], sk.pkRoot[:], mp))
+	look := func(what string, secret []byte) {
+		if bytes.Contains(dump, secret) {
+			t.Errorf("signing left %s in memory", what)
+		}
+	}
+	// The one-time key beside the one that signs, and a FORS leaf beside one
+	// that the signature opens.
+	var adrs address
+	adrs.setTree(idxTree)
+	adrs.setKeyPair(idxLeaf ^ 1)
+	prf := adrs
+	prf.setTypeAndClear(wotsPRF)
+	prf.setKeyPair(idxLeaf ^ 1)
+	start := c.prf(&prf)
+	look("the start of a WOTS+ chain", start)
+	look("a value inside a WOTS+ chain", c.chain(start, 0, 7, &adrs))
+	adrs.setTypeAndClear(forsTree)
+	adrs.setKeyPair(idxLeaf)
+	look("a FORS secret", c.forsSKGen(&adrs, base2b(md, a, k)[0]^1))
+}
+
+// The hash state holds nothing between two calls.
+func TestHashStateIsCleared(t *testing.T) {
+	fresh, err := sha3.NewSHAKE256().MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := bytes.Repeat([]byte{7}, SeedSize)
+	c := newCtx(seed, seed)
+	for name, call := range map[string]func(){
+		"PRF": func() { c.prf(&address{}) },
+		"T_l": func() { c.t(&address{}, [][]byte{seed}) },
+	} {
+		call()
+		if got, err := c.s.MarshalBinary(); err != nil || !bytes.Equal(got, fresh) {
+			t.Errorf("a state is left after %s (%v)", name, err)
 		}
 	}
 }

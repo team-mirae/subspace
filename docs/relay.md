@@ -125,7 +125,8 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
     binding moves it. Deliveries go to the destination's bound UDP address if fresh (< 60 s since
     its last keepalive), else over its TLS stream. Over UDP, Deliver and Status are authenticated
     for the receiving node: `counter | … | MAC` with that node's session key (which only it and
-    the relay know) and the relay's per-session counter; on the TLS stream they carry neither.
+    the relay know) and the relay's per-session counter; on the TLS stream they carry neither. In a
+    session that agreed on `compact-deliver`, Deliver has a shorter form ("Compact Deliver").
   - Responses: forward silently on success; `Status(LimitReached, resume_at)`,
     `Status(NotRegistered)`, `Status(Denied)` to an authenticated frame (rate limited per node,
     never larger than the frame), `Status(BadSession)` on the TLS stream only. **Frames that fail
@@ -233,7 +234,7 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
 Everything here is optional and negotiated: a v0.5.8 relay still serves v0.5.7 nodes, and a v0.5.8 node still works with a v0.5.7 relay. Unknown capability names and unknown frame types are ignored, never fatal.
 
 ### Capabilities
-- `RelayRegister.caps` lists what the node understands; `RelayRegistered.caps` lists what the relay uses with the session. Only `bind-check` exists.
+- `RelayRegister.caps` lists what the node understands; `RelayRegistered.caps` lists what the relay uses with the session. There are two: `bind-check` and, since the release after v0.5.18, `compact-deliver` ("Compact Deliver" below).
 
 ### Bind check (`bind-check`; findings #100, #36)
 - **BindCheck**, type 0x12, node → relay, UDP: `magic | type | session(16) | counter(8) | nonce(8) | zero(4) | MAC(16)`, 56 bytes. Counter and MAC as for Bind. The nonce is the one from the relay's last BindAck, all zero before the first.
@@ -262,7 +263,7 @@ Everything here is optional and negotiated: a v0.5.8 relay still serves v0.5.7 n
 ### Limits on the relay (findings #95, #102, #59)
 - Accepted connections: 4 a second, burst 32, per source, and 16 a second, burst 128, per IPv6 /48, before any TLS work. Pre-handshake slots: 8 per source, 32 per /48, 256 in all; eviction takes from the source holding most.
 - Echo: 10 a second, burst 20, per source, and 100 a second, burst 200, for the whole relay; a registered node's bound address has its own bucket. Per-source limits are a fixed hashed table that cannot fill.
-- Status: 20 a second per node, UDP and stream together. Until v0.5.7 Status answers on the stream were unlimited and uncounted.
+- Status: 20 a second per node, UDP and stream together. Since the release after v0.5.18 also one per burst: frames for the same destination refused for the same reason within 250 ms of an answer get none of their own (the fragments of a key exchange message to a peer that is away drew three or four, at every retry). A node believes one answer for 5 s, or until the cap resets. Until v0.5.7 Status answers on the stream were unlimited and uncounted.
 - A stream frame of 0 or more than 65,535 bytes is an error. A relay's `Expires` brings a node back at most once a minute.
 - The relay's certificate and its client-certificate request are sent only when the SNI is one of the certificate's DNS names. That name, `<name>.relay.<mesh_domain>`, is not secret and can be guessed from the relay's public name and the mesh domain: this keeps the relay out of indiscriminate scans and is not access control. The accept loop survives transient errors. The cap day only moves forward, except from a day more than one day ahead of the clock (v0.5.11).
 - TCP keep-alive is 45 s idle, 45 s interval, 4 probes on node ↔ relay and relay ↔ master connections (Go's default is 15 s).
@@ -322,7 +323,7 @@ A punch probe finds only a path the prober can open. Two cases had none, and sta
 ### Punch call
 - **PunchCall**, type 0x33, node → node **through a relay**, as the payload of a Data frame on channel 1: `magic | type | time(8) | nonce(12) | sealed(flags(1) | count(1) | addresses) | tag(16)`. Addresses are `family(1) addr(4|16) port(2)` each, 8 at the most, best first. Flag bit 1: this call answers one.
 - Sealed with ChaCha20-Poly1305. Key: HMAC-SHA256(PunchKey, `"subspace-punch-call"` | sender's WireGuard public key), so each direction of a pair has its own. Nonce: 12 random bytes. Additional data: magic, type and time. The relay that carries a call can't read it, make one up or turn one round.
-- Channel 1 now means "what a node would send to the peer's WireGuard port". A payload that starts with the relay magic is a frame of this protocol and is never handed to WireGuard; a WireGuard message can't start with it. The relay is not changed and doesn't look.
+- Channel 1 now means "what a node would send to the peer's WireGuard port". A payload that starts with the relay magic is a frame of this protocol and is never handed to WireGuard; a WireGuard message can't start with it. The relay is not changed and doesn't look for one.
 - **Sending.** With each round of punch probes to a relayed peer (30 s, 1, 2, 5 min; at least once a minute while traffic goes through the relay), once the relay has delivered something from that peer in the last 150 s. A round that came earlier leaves the call owed, and it goes as soon as the peer is heard. A peer with no candidate to probe has rounds for the call alone. Only on the userspace datapath: kernel WireGuard owns the port the answers would come to.
 - **What it lists:** the node's interface addresses with its WireGuard port, those on a point-to-point subnet first (IPv4 /30 and /31, IPv6 /126 and /127), then the default route's, then the rest; then up to two mappings relays showed it, which always have a place.
 - **Receiving.** The sender must be a current peer and the call must open under that peer's key. Its time must be within 2 minutes of the clock and not taken before (a 1024-wide window per peer). At most one call per 10 s per peer is acted on, burst 3. The node then sends a Punch2 to each listed address that it would accept as a map candidate (nothing inside the mesh, no loopback, link-local, multicast or relay path), and, unless the call was an answer, sends a call of its own with the answer flag. So both ends probe the other's mapping at the same moment, with addresses no map listed.
@@ -340,26 +341,37 @@ A valid probe from a relayed peer that arrives from an address is answered as be
 ### What stays on a relay
 Two peers that are both behind such a NAT with nothing between them that either can open, for example two containers on different bridge networks of one host: neither probe gets in, and their shared public address would need the router to hairpin. Put them on one network, or let the host forward to them.
 
-## Planned: compact Data/Deliver header
+## Compact Deliver (`compact-deliver`, since the release after v0.5.18)
 
-Not built yet; kept here so that the change stays compatible when it is.
+What a relay sends is what it costs. A full Deliver over UDP spends 61 bytes around the payload: magic and type (4), counter (8), the sender's WireGuard key (32), channel (1), MAC (16). The compact form says the same in 21, and leaves out the bytes of a WireGuard transport header that are always the same.
 
-- **Today.** A UDP Data frame names the destination by its WireGuard key and a Deliver frame
-  names the source by its key (32 bytes each, in clear; the session id names the sender of a
-  Data frame). The payload is WireGuard ciphertext or a PQ exchange message, but the keys
-  themselves let an observer of the node ↔ relay hop link the two ends of a relayed pair.
-- **Design.** A new capability `compact` in `RelayRegister.caps` / `RelayRegistered.caps`.
-  In a session that negotiated it, the relay assigns a 4-byte peer index per (session, peer
-  key) and announces the mapping over the TLS stream (an authenticated `PeerIndex` frame: index,
-  key, ticket expiry); the node does the same for the peers it sends to by asking for an index
-  on the stream. New frame types `DataC` (0x23) and `DeliverC` (0x24) carry
-  `session | counter | index(4) | channel | payload | MAC` and
-  `counter | index(4) | channel | payload | MAC`, MACed as Data and Deliver are now. An index
-  is valid until the ticket that admitted the pair expires or the session ends; an unknown
-  index gets `Status(NotRegistered)` as an unknown key does today.
-- **Compatibility.** Without the capability on both ends nothing changes: v0.5.13 nodes and
-  relays keep the full frames, and a node uses the compact ones only with a relay that
-  confirmed `compact` for the session. The TLS stream keeps the full form (it is encrypted).
-- **Why not yet.** It touches `core/relayproto`, the relay engine's hot path and the node's
-  relay manager together, and needs relays updated before nodes can use it; it is scheduled
-  for a release that ships both, with interop tests against the previous relay and client.
+- **Agreed per session.** A node lists `compact-deliver` in `RelayRegister.caps`; a relay that has it lists it in `RelayRegistered.caps` and may then use the form in that session. It takes it only together with `bind-check` (see *counter*). Without both ends, nothing changes. The node goes on accepting the full form in every session.
+- **Over UDP:** `lead(1) | sender(1 or 2) | counter(3) | body | MAC(16)`. **On the TLS stream** (inside the usual 2-byte length): `lead(1) | sender(1 or 2) | body`.
+- **lead** is binary `1000wkkk` (0x80 to 0x8f). WireGuard messages start with 1 to 4, everything else on the socket with `S`. With `w` set, sender takes two bytes, big-endian, else one. `kkk` is what body is:
+
+  | kkk | Payload | Body |
+  |---|---|---|
+  | 0 | channel 1 | the payload |
+  | 1 | channel 2 | the payload |
+  | 2 to 5 | channel 1, a WireGuard transport message (`04 00 00 00`, receiver(4), counter(8) little-endian, rest) whose counter fits in kkk − 1 bytes | receiver(4), the low kkk − 1 bytes of the counter, rest |
+  | 6, 7 | not used; dropped | |
+
+  The node puts the payload together again byte for byte before anything reads it. A transport message whose reserved bytes aren't zero, or whose counter needs more than 4 bytes, goes as 0.
+- **sender** is the place, from 0, of the sender's key in `dsts` of the ticket bundle the session was registered with. Both ends read the list from the same signed payload before the first frame, and it stands as long as the session does, so no mapping is announced that could be lost, late or stale. While one registration replaces another, each TLS stream goes by its own bundle. A sender the bundle doesn't name (only a newer bundle does, see "Ticket bundles") is delivered in the full form.
+- **counter** is the low 24 bits, big-endian, of the per-session counter that Deliver, Status and BindAck share. The node takes the value nearest to the one after the highest it has accepted (the later of two equally near), then checks the replay window as for any frame. That could go wrong only after 2^23 frames in a row that never arrived. A binding is good for 60 s without a BindCheck, and the BindAck of the next beat carries the counter in full: that is why the form needs `bind-check`.
+- **MAC** is HMAC-SHA256/128 with the session key over `the frame before the MAC | the whole counter(8, big-endian) | the sender's key(32)`: what the full form's covers. A frame whose counter or sender the node would work out wrong fails it. The first byte of the input differs from every other frame's under that key, so no form passes for another.
+- **What an observer sees.** The hop from the relay to the node no longer shows the sender's WireGuard key, only a number that means something in that session. (Data frames still name the destination's key: see below.)
+
+| Payload | Full form | Compact | IPv4 packet |
+|---|---|---|---|
+| Full packet: 1312 bytes of WireGuard | 1373 | 1324 | 1401 → 1352 (−3.5%) |
+| TCP ACK: 96 bytes | 157 | 107 | 185 → 135 (−27%) |
+| WireGuard keepalive: 32 bytes | 93 | 42 | 121 → 70 (−42%) |
+| Handshake initiation: 148 bytes | 209 | 169 | 237 → 197 (−17%) |
+| PQ exchange fragment: 1209 bytes | 1270 | 1230 | 1298 → 1258 (−3.1%) |
+
+The daily cap counts the frames as they are sent, so the same cap carries that much more.
+
+## Planned: compact Data header
+
+The other direction, node → relay, still has the full form: a UDP Data frame names the session (16 bytes) and the destination's WireGuard key (32). Bytes into the relay are free on AWS, so this is for the node's own link, and so that the destination's key is no longer in clear there. The same scheme fits: a capability of its own, the first bytes 0x90 to 0x9f, the destination by its place in the node's bundle, a short session number the relay hands out in `RelayRegistered`, the counter's low 24 bits and the MAC over all of it in full. A full Data frame has 77 bytes around the payload; such a one would have 25.

@@ -232,7 +232,10 @@ type reg struct {
 	session   [relayproto.SessionLen]byte
 	mac       []byte
 	bindCheck bool // the session confirms UDP bindings (api.RelayCapBindCheck)
-	stream    *stream
+	// places is, in a session that takes compact deliveries
+	// (api.RelayCapCompactDeliver), the place of each sender in its bundle.
+	places map[[relayproto.KeyLen]byte]uint16
+	stream *stream
 
 	// macer is the session key's keyed hash, for checking the node's
 	// frames and sealing deliveries to it. It has its own lock so that
@@ -246,6 +249,7 @@ type reg struct {
 	bindCtr  uint64            // counter of the Bind/Keepalive/BindCheck handled last
 	udpAddr  netip.AddrPort    // where deliveries go (bind-check: once confirmed)
 	lastSeen time.Time
+	refused  refusal   // the last Status sent
 	echo     srcBucket // Echo answers to udpAddr
 	pkt      srcBucket // UDP frames that passed the MAC
 	fail     srcBucket // UDP frames that named the session and failed it
@@ -659,6 +663,12 @@ func (r *Relay) register(id api.NodeIdentity, leaf *x509.Certificate, req api.Re
 		g.bindCheck = true
 		resp.Caps = append(resp.Caps, api.RelayCapBindCheck)
 	}
+	// Only together with bind-check: its BindAcks carry the counter that a
+	// compact Deliver has the low bits of in full.
+	if g.bindCheck && slices.Contains(req.Caps, api.RelayCapCompactDeliver) {
+		g.places = relayproto.SenderPlaces(t.Dsts)
+		resp.Caps = append(resp.Caps, api.RelayCapCompactDeliver)
+	}
 
 	r.mu.Lock()
 	if r.denylist[g.key] {
@@ -927,7 +937,7 @@ func (r *Relay) handleConn(c *tls.Conn, pc *preConn) {
 			// every count the relay keeps (finding #95). A node believes
 			// one answer for seconds, so nothing is lost.
 			r.mu.Lock()
-			ok := r.statusLim.allow(g.nodeID, r.now(), 1)
+			ok := r.answersLocked(g, code, d.Dst, r.now())
 			r.mu.Unlock()
 			if ok {
 				st.send(relayproto.Status(nil, 0, code, d.Dst, resume))
@@ -1198,7 +1208,7 @@ func (r *Relay) handleUDP(b []byte, from netip.AddrPort) {
 		}
 		dl, code, resume := r.planLocked(now, g, d)
 		var sctr uint64
-		if code != 0 && r.statusLim.allow(g.nodeID, now, 1) {
+		if code != 0 && r.answersLocked(g, code, d.Dst, now) {
 			g.tx++
 			sctr = g.tx
 		}
@@ -1220,6 +1230,9 @@ type delivery struct {
 	to   netip.AddrPort // dst's UDP binding; invalid: its TLS stream
 	ctr  uint64         // dst's counter for the frame (UDP)
 	size int            // bytes reserved against the cap
+	// compact: in the compact form, naming the sender by its place.
+	compact bool
+	place   uint16
 }
 
 // forward delivers d from src, or returns the status code to answer with.
@@ -1255,11 +1268,12 @@ func (r *Relay) planLocked(now time.Time, src *reg, d relayproto.DataFrame) (del
 		return delivery{}, relayproto.StatusDenied, time.Time{}
 	}
 	dl := delivery{dst: dst}
+	dl.address(src.key)
 	if dst.udpAddr.IsValid() && now.Sub(dst.lastSeen) < BindFresh {
 		// Over UDP, authenticated for dst with its session key.
-		dl.to, dl.size = dst.udpAddr, relayproto.DeliverLen(len(d.Payload), true)
+		dl.to, dl.size = dst.udpAddr, dl.frameLen(d, true)
 	} else {
-		dl.size = 2 + relayproto.DeliverLen(len(d.Payload), false)
+		dl.size = 2 + dl.frameLen(d, false)
 	}
 	code, resume, ok := r.takeLocked(now, src, dl.size)
 	if !ok {
@@ -1286,7 +1300,7 @@ func (r *Relay) deliver(src *reg, d relayproto.DataFrame, dl delivery) {
 	if dl.to.IsValid() {
 		buf := frames.Get().(*[2048]byte)
 		dst.macMu.Lock()
-		f := relayproto.AppendDeliver(buf[:0], dst.macer, dl.ctr, src.key, d.Channel, d.Payload)
+		f := dl.appendFrame(buf[:0], dst.macer, src.key, d)
 		dst.macMu.Unlock()
 		r.writeUDP(f, dl.to)
 		frames.Put(buf)
@@ -1295,7 +1309,7 @@ func (r *Relay) deliver(src *reg, d relayproto.DataFrame, dl delivery) {
 	// On the stream the frame waits in dst's queue: its own bytes, framing
 	// included.
 	b := make([]byte, 2, dl.size)
-	b = relayproto.AppendDeliver(b, nil, 0, src.key, d.Channel, d.Payload)
+	b = dl.appendFrame(b, nil, src.key, d)
 	binary.BigEndian.PutUint16(b, uint16(len(b)-2))
 	if !dst.stream.sendFramed(b) {
 		r.mu.Lock()

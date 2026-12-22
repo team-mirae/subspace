@@ -15,7 +15,8 @@
 //
 // Every UDP datagram of this protocol starts with Magic, which can't be
 // mistaken for a WireGuard message (whose first byte is 1..4) or a PQ
-// exchange frame ("SQ"), so all three can share a socket.
+// exchange frame ("SQ"), so all three can share a socket. The one exception
+// is the compact Deliver (compact.go), whose first byte none of them has.
 //
 // Frame types added after v0.5.7 are used only with a peer that said it
 // understands them: a relay and a node agree per session (api.RelayRegister
@@ -44,7 +45,8 @@ import (
 	"github.com/team-mirae/subspace/core/crypto/chacha20poly1305"
 )
 
-// Magic starts every datagram and stream frame: "SR" + version 2.
+// Magic starts every datagram and stream frame but the compact Deliver:
+// "SR" + version 2.
 // Version 2 (counters and MACs on every UDP frame, authenticated punch
 // probes) doesn't interoperate with version 1, whose frames a version-2
 // node or relay doesn't recognise and drops.
@@ -180,8 +182,9 @@ func sealed(key []byte, b []byte) []byte { return append(b, MAC(key, b)...) }
 // a relay or node does it for every packet of a session. A MACer gives the
 // same MACs as MAC and CheckMAC. It is not safe for concurrent use.
 type MACer struct {
-	h   hash.Hash
-	sum [sha256.Size]byte
+	h    hash.Hash
+	sum  [sha256.Size]byte
+	tail [CounterLen + KeyLen]byte // what a compact Deliver's MAC covers beyond the frame
 }
 
 // NewMACer returns a MACer for key.

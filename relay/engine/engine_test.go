@@ -841,6 +841,7 @@ func TestCapZeroRefusesEverything(t *testing.T) {
 	h.bind(a)
 	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, []byte("x")))
 	expectStatus(t, readUDP(t, a.udp), a.mac, relayproto.StatusLimitReached, b.key)
+	h.clk.Add(statusEvery) // a burst is answered once, whatever it came over
 	a.conn.Write(framed(relayproto.Data([16]byte{}, nil, 0, b.key, relayproto.ChannelWG, []byte("x"))))
 	expectStatus(t, readStream(t, a.conn), nil, relayproto.StatusLimitReached, b.key)
 	if h.egress() != 0 {

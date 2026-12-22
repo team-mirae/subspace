@@ -20,13 +20,17 @@ func TestStreamStatusPaced(t *testing.T) {
 	a := h.node("node-a")
 	h.register(a)
 	h.bind(a)
-	var dst [32]byte
-	rand.Read(dst[:])
+	// Two destinations in turn: a frame refused like the one just before it
+	// draws no answer at all (TestOneAnswerPerBurst).
+	var dsts [2][32]byte
+	rand.Read(dsts[0][:])
+	rand.Read(dsts[1][:])
+	dst := dsts[0]
 	frame := framed(relayproto.Data([16]byte{}, nil, 0, dst, relayproto.ChannelWG, nil))
 	const sent = 2000
 	batch := make([]byte, 0, sent*len(frame))
-	for range sent {
-		batch = append(batch, frame...)
+	for i := range sent {
+		batch = append(batch, framed(relayproto.Data([16]byte{}, nil, 0, dsts[i%2], relayproto.ChannelWG, nil))...)
 	}
 	go a.conn.Write(batch)
 	// The test clock stands still: only the burst is answered.
@@ -37,7 +41,7 @@ func TestStreamStatusPaced(t *testing.T) {
 		if err != nil {
 			break
 		}
-		expectStatus(t, f, nil, relayproto.StatusDenied, dst)
+		expectStatus(t, f, nil, relayproto.StatusDenied, dsts[got%2])
 		got++
 	}
 	if got != statusBurst {

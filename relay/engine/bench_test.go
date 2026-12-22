@@ -3,7 +3,6 @@
 package engine
 
 import (
-	"crypto/rand"
 	"fmt"
 	"net"
 	"net/netip"
@@ -22,12 +21,17 @@ const benchBatch = 2048
 // what is measured is the relay's own work on a packet: the source's
 // budget, the session lookup, the MAC check, the replay window, ticket and
 // denylist, cap and rate, and building and MACing the Deliver.
-func forwardBench(b testing.TB, payload int, sendto bool) (h *harness, one func()) {
+// caps are the capabilities the receiving node lists.
+func forwardBench(b testing.TB, payload int, sendto bool, caps ...string) (h *harness, one func()) {
 	h = newHarness(b, hopt{cap: 1 << 60, rate: 1e15})
 	src, dst := h.node("node-a"), h.node("node-b")
 	h.register(src, dst.key)
-	h.register(dst, src.key)
-	h.bind(dst)
+	h.registerCaps(dst, caps, src.key)
+	if len(caps) > 0 {
+		h.bindConfirmed(dst)
+	} else {
+		h.bind(dst)
+	}
 	h.bind(src)
 	if !sendto {
 		h.r.udpMu.Lock()
@@ -45,8 +49,7 @@ func forwardBench(b testing.TB, payload int, sendto bool) (h *harness, one func(
 		h.r.mu.Unlock()
 	}
 	from := addrOf(src.udp)
-	p := make([]byte, payload)
-	rand.Read(p)
+	p := wgData(70000, payload)
 	frames := make([][]byte, benchBatch)
 	i := 0
 	return h, func() {

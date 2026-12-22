@@ -428,6 +428,13 @@ const (
 	// also the node's authenticated mapping, replacing the unauthenticated
 	// Echo for registered nodes (finding #36).
 	RelayCapBindCheck = "bind-check"
+	// RelayCapCompactDeliver: what the relay delivers to this node comes in
+	// the compact form (relayproto.AppendCompact), about 50 bytes less per
+	// packet, with the sender named by its place in the ticket bundle the
+	// session was registered with. The node still takes the full form: the
+	// relay uses it for a sender that bundle doesn't name. Used only
+	// together with bind-check.
+	RelayCapCompactDeliver = "compact-deliver"
 )
 
 // RelayRegistered answers it.

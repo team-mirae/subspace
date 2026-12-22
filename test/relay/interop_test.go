@@ -193,9 +193,9 @@ func (m *mesh) registration(id string) (udp string, ok bool) {
 	return "", false
 }
 
-// A v0.5.8 node and a v0.5.8 relay: the session confirms bindings, the
+// A node and a relay of this version: the session confirms bindings, the
 // node's mapping comes from the relay's BindAck, and frames go over UDP
-// both ways.
+// both ways, delivered in the compact form.
 func TestBindCheckEndToEnd(t *testing.T) {
 	m := newMesh(t)
 	a, b := m.node("node-a", "core", nil), m.node("node-b", "core", nil)
@@ -225,7 +225,8 @@ func TestBindCheckEndToEnd(t *testing.T) {
 		var s state.Status
 		m.relay.Snapshot(&s)
 		// Counted as a UDP delivery each: counter and MAC, no stream framing.
-		if want := uint64((i + 1) * relayproto.DeliverLen(len(msg), true)); s.EgressBytes != want {
+		// Both ends take the compact form.
+		if want := uint64((i + 1) * relayproto.CompactLen(0, relayproto.ChannelWG, []byte(msg), true)); s.EgressBytes != want {
 			t.Fatalf("relay egress %d after %d deliveries, want %d (over UDP)", s.EgressBytes, i+1, want)
 		}
 	}

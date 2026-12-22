@@ -342,6 +342,9 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 		if err == nil && !validFQDN(r.FQDN) {
 			err = fmt.Errorf("coordinator sent a bad host name %q", r.FQDN)
 		}
+		if err == nil {
+			err = CheckHostAnswer(pubLine, r.Certificate, r.UserCA)
+		}
 		// What is at hand still holds only for the same tranche and the
 		// same name: the user CA is the tranche's, and logins are bound to
 		// the name.

@@ -6,6 +6,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"log/slog"
 	"net/netip"
@@ -18,7 +20,40 @@ import (
 
 	"github.com/team-mirae/subspace/client/sshd"
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/sshcert"
 )
+
+// systemHostKey is a host key line for the tests below, and hostAnswer what
+// a coordinator answers for it: a host certificate and a user CA line with
+// NEWCA in its comment.
+func systemHostKey(t *testing.T) string {
+	t.Helper()
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	line, err := sshcert.MarshalAuthorizedKey(pub, "root@laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return line
+}
+
+func hostAnswer(t *testing.T, hostKey, fqdn string) *api.SSHHostResponse {
+	t.Helper()
+	pub, _, err := sshcert.ParseAuthorizedKey([]byte(hostKey))
+	if err != nil {
+		t.Error(err)
+		return nil
+	}
+	_, ca, _ := ed25519.GenerateKey(rand.Reader)
+	c := &sshcert.Certificate{Key: pub, Serial: 1, Type: sshcert.HostCert, KeyID: "test", ValidPrincipals: []string{fqdn},
+		ValidAfter: uint64(time.Now().Unix()), ValidBefore: uint64(time.Now().Add(30 * 24 * time.Hour).Unix())}
+	if err := sshcert.Sign(c, ca); err != nil {
+		t.Error(err)
+		return nil
+	}
+	line, _ := c.Marshal()
+	caLine, _ := sshcert.MarshalAuthorizedKey(ca.Public(), "NEWCA")
+	return &api.SSHHostResponse{Certificate: strings.TrimSpace(string(line)), UserCA: caLine, FQDN: fqdn}
+}
 
 // A new map with another name for this node brings the system sshd that
 // setup-host configured along (round-6 #185): the drop-in it wrote names
@@ -31,7 +66,7 @@ func TestSystemSSHFollowsMap(t *testing.T) {
 	dropIn, ca, key, cert := filepath.Join(dir, "50-subspace.conf"), filepath.Join(dir, "ca.pub"), filepath.Join(dir, "host.pub"), filepath.Join(dir, "host-cert.pub")
 	for p, c := range map[string]string{
 		dropIn: sshd.SystemDropInContent(cert, ca, "old.core."+meshDomain, ""),
-		ca:     "ssh-ed25519 OLDCA\n", key: "ssh-ed25519 KEY\n", cert: "OLDCERT\n",
+		ca:     "ssh-ed25519 OLDCA\n", key: systemHostKey(t) + "\n", cert: "OLDCERT\n",
 	} {
 		os.WriteFile(p, []byte(c), 0o644)
 		os.Chmod(p, 0o644)
@@ -39,12 +74,12 @@ func TestSystemSSHFollowsMap(t *testing.T) {
 	var calls int
 	var fail error
 	ts.sysSSH = &sshd.SystemSync{DropIn: dropIn, Owner: os.Getuid(),
-		HostCert: func(context.Context, string) (*api.SSHHostResponse, error) {
+		HostCert: func(_ context.Context, pub string) (*api.SSHHostResponse, error) {
 			calls++
 			if fail != nil {
 				return nil, fail
 			}
-			return &api.SSHHostResponse{Certificate: "NEWCERT", UserCA: "ssh-ed25519 NEWCA", FQDN: "laptop.core." + meshDomain}, nil
+			return hostAnswer(t, pub, "laptop.core."+meshDomain), nil
 		},
 		Check: func() error { return nil }, Reload: func() {}}
 	read := func(p string) string { b, _ := os.ReadFile(p); return string(b) }
@@ -94,20 +129,20 @@ func newSystemSSHWorld(t *testing.T, ts *testSession, listen bool) *systemSSHWor
 	}
 	for p, c := range map[string]string{
 		w.dropIn: sshd.SystemDropInContent(cert, w.ca, "old.core."+meshDomain, la),
-		w.ca:     "ssh-ed25519 OLDCA\n", key: "ssh-ed25519 KEY\n", cert: "OLDCERT\n",
+		w.ca:     "ssh-ed25519 OLDCA\n", key: systemHostKey(t) + "\n", cert: "OLDCERT\n",
 	} {
 		os.WriteFile(p, []byte(c), 0o644)
 		os.Chmod(p, 0o644)
 	}
 	ts.sysSSH = &sshd.SystemSync{DropIn: w.dropIn, Owner: os.Getuid(),
-		HostCert: func(context.Context, string) (*api.SSHHostResponse, error) {
+		HostCert: func(_ context.Context, pub string) (*api.SSHHostResponse, error) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
 			w.calls++
 			if w.fail != nil {
 				return nil, w.fail
 			}
-			return &api.SSHHostResponse{Certificate: "NEWCERT", UserCA: "ssh-ed25519 NEWCA", FQDN: "laptop.core." + meshDomain}, nil
+			return hostAnswer(t, pub, "laptop.core."+meshDomain), nil
 		},
 		Check: func() error { return nil }, Reload: func() {},
 		HasAddr: func(a netip.Addr) bool {

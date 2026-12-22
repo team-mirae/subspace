@@ -347,7 +347,7 @@ func TestPublicServerLimits(t *testing.T) {
 }
 
 func TestLimitFlags(t *testing.T) {
-	for _, a := range []string{"-max-header-bytes=100", "-max-header-bytes=-5"} {
+	for _, a := range []string{"-max-header-bytes=100", "-max-memory=1", "-max-memory=-5"} {
 		if err := serve([]string{a}); err == nil || !strings.Contains(err.Error(), strings.Split(a, "=")[0]) {
 			t.Errorf("%s: %v", a, err)
 		}

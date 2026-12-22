@@ -4,7 +4,6 @@ package gate
 
 import (
 	"context"
-	"crypto/tls"
 	"net"
 	"net/http"
 	"net/netip"
@@ -56,10 +55,12 @@ const (
 // refused.
 //
 // Attach the limiter to the server, so it knows which connections are idle
-// and which have a request at an upstream.
+// and which have a request at an upstream. SetMemory bounds what they hold
+// in all (memory.go).
 type ConnLimiter struct {
 	max, perSource, perSite int
 	now                     func() time.Time
+	memoryBound             // memory.go
 
 	mu     sync.Mutex
 	conns  connSet
@@ -97,7 +98,8 @@ func NewConnLimiter(max, perSource, perSite int) *ConnLimiter {
 		perSite = DefaultMaxPerSite
 	}
 	return &ConnLimiter{max: max, perSource: perSource, perSite: perSite, now: time.Now,
-		conns: connSet{}, bySrc: map[netip.Addr]connSet{}, bySite: map[netip.Addr]connSet{}}
+		memoryBound: memoryBound{memory: heldMemory, wait: memoryWait, asked: make(chan struct{}, 1)},
+		conns:       connSet{}, bySrc: map[netip.Addr]connSet{}, bySite: map[netip.Addr]connSet{}}
 }
 
 // Attach makes srv, which serves the limiter's listener, tell it what its
@@ -124,7 +126,7 @@ func connOf(r *http.Request) *limitedConn {
 
 // limited is the limiter's connection under the server's, or nil.
 func limited(c net.Conn) *limitedConn {
-	if tc, ok := c.(*tls.Conn); ok {
+	if tc, ok := c.(interface{ NetConn() net.Conn }); ok {
 		c = tc.NetConn()
 	}
 	lc, _ := c.(*limitedConn)
@@ -231,6 +233,7 @@ func embeddedIPv4(a netip.Addr) netip.Addr {
 
 // admit counts c in, or reports false.
 func (l *ConnLimiter) admit(c *limitedConn) bool {
+	c.gone, c.ended = make(chan struct{}), make(chan struct{})
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if s := l.bySrc[c.src]; len(s) >= l.perSource && !l.makeRoomLocked(s) {
@@ -357,6 +360,7 @@ func (l *ConnLimiter) dropLocked(c *limitedConn) {
 		return
 	}
 	delete(l.conns, c)
+	close(c.gone)
 	removeFrom(l.bySrc, c.src, c)
 	removeFrom(l.bySite, c.site, c)
 }
@@ -388,6 +392,8 @@ type limitedConn struct {
 	l         *ConnLimiter
 	src, site netip.Addr
 	once      sync.Once
+	gone      chan struct{} // closed when the limiter lets go of it
+	ended     chan struct{} // closed when the server does
 
 	// Guarded by the limiter's mutex. since is when the server last said
 	// whether the connection is idle. proxied is how many of its requests
@@ -403,6 +409,7 @@ func (c *limitedConn) Close() error {
 		c.l.mu.Lock()
 		c.l.dropLocked(c)
 		c.l.mu.Unlock()
+		close(c.ended)
 	})
 	return c.Conn.Close()
 }

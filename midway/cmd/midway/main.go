@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -195,6 +196,7 @@ func serve(args []string) error {
 	maxWSPerSite := fs.Int("max-websockets-per-site", gate.DefaultMaxUpgradesPerSite, "most WebSockets one IPv4 /24 or IPv6 /48 may have open; 0 for no limit")
 	headerWait := fs.Duration("upstream-header-timeout", gate.UpstreamHeaderTimeout, "longest an upstream may take to start its answer (how long a long poll may hold back its headers); at least 1s")
 	maxHeader := fs.Int("max-header-bytes", defaultMaxHeader, "most a request's headers may hold, in bytes; a larger request gets 431")
+	maxMemory := fs.Int("max-memory", 0, "MiB of memory midway may hold; over it, requests wait and connections are closed until it is under it again; 0 for a quarter of the host's")
 	maxLongWaits := fs.Int("max-long-waits-per-site", gate.DefaultMaxLongWaitsPerSite, "most requests of one IPv4 /24 or IPv6 /48 that may wait longer than a minute for their upstream to start an answer (long polls); others end with 504 then; 0 for no limit")
 	fs.Parse(args)
 	if *headerWait < time.Second {
@@ -202,6 +204,9 @@ func serve(args []string) error {
 	}
 	if *maxHeader < 4<<10 {
 		return fmt.Errorf("-max-header-bytes %d: at least 4096", *maxHeader)
+	}
+	if *maxMemory != 0 && *maxMemory < 64 {
+		return fmt.Errorf("-max-memory %d: at least 64 (MiB)", *maxMemory)
 	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -255,11 +260,22 @@ func serve(args []string) error {
 	limit := gate.NewConnLimiter(*maxConns, *maxPerIP, *maxPerSite)
 	srv := publicServer(g, cfg, *maxHeader, log)
 	limit.Attach(srv)
+	memory := uint64(*maxMemory) << 20
+	if memory == 0 {
+		memory = gate.DefaultMemory()
+	}
+	limit.SetMemory(memory)
+	if os.Getenv("GOMEMLIMIT") == "" {
+		// The collector otherwise waits until the heap is twice what was
+		// live, which at the bound is a second time as much.
+		debug.SetMemoryLimit(int64(memory + memory/2))
+	}
 	tcp, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
 	}
-	ln := tls.NewListener(limit.Listener(tcp), cfg)
+	go limit.GuardMemory(ctx, log)
+	ln := limit.TLSListener(tcp, cfg)
 	if *httpListen != "" {
 		redirLimit := gate.NewConnLimiter(max(*maxConns/4, 1), *maxPerIP, *maxPerSite)
 		redir := &http.Server{Handler: g.RedirectHandler(), ReadHeaderTimeout: 5 * time.Second,
@@ -277,7 +293,7 @@ func serve(args []string) error {
 		}()
 		defer redir.Close()
 	}
-	log.Info("midway serving", "addr", ln.Addr().String(), "version", core.Version)
+	log.Info("midway serving", "addr", ln.Addr().String(), "version", core.Version, "memory_limit_mb", memory>>20)
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 	select {

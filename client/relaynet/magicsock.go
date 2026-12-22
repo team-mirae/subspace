@@ -9,9 +9,11 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/team-mirae/subspace/core/relayproto"
+	"github.com/team-mirae/subspace/core/udpio"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -42,9 +44,13 @@ type Sock struct {
 	priv  Key // our WireGuard private key (punch authentication)
 	self  Key
 
-	in     chan inPacket
-	closed chan struct{}
-	once   sync.Once
+	in      chan inPacket
+	inBytes atomic.Int64 // what the datagrams in it take (queueBytes)
+	closed  chan struct{}
+	once    sync.Once
+
+	batchMu sync.Mutex
+	out     batch // what WriteBatch sends; batchMu
 
 	mu        sync.Mutex
 	onFatal   func(error) // told when reading the socket keeps failing (SetOnFatal)
@@ -75,6 +81,24 @@ type inPacket struct {
 	b    *[]byte
 	from netip.AddrPort
 }
+
+// inQueue is how many datagrams may wait for the device, and maxInBytes how
+// much memory they may take: all of them in the usual buffers, or fewer
+// larger ones (anyone can send this socket 64 KiB).
+//
+// One read of the socket can bring a thousand (package udpio: 16 messages
+// of 64) while the device is still busy with the first, so the queue has
+// room for more than that. The reader doesn't wait for room instead: the
+// answers that show this node which relays and direct paths work arrive
+// among the same datagrams, and would be held up, and in the end lost, with
+// them whenever the device falls behind.
+const (
+	inQueue    = 2048
+	maxInBytes = inQueue * inBufSize
+)
+
+// queueBytes is what a datagram of n bytes counts for in maxInBytes.
+func queueBytes(n int) int64 { return int64(max(n, inBufSize)) }
 
 // inBufSize fits every WireGuard datagram of a usual MTU. The queued
 // datagrams' buffers are reused: one goes back to inPool once the device
@@ -131,10 +155,11 @@ var ErrClosed = errors.New("relaynet: socket closed")
 // NewSock wraps udp; priv is the node's WireGuard private key, which
 // authenticates punch probes. Call SetRelay before relayed traffic flows.
 func NewSock(udp *net.UDPConn, priv wireguard.PrivateKey) *Sock {
-	s := &Sock{udp: udp, priv: Key(priv), self: Key(priv.Public()), in: make(chan inPacket, 256), closed: make(chan struct{}),
+	s := &Sock{udp: udp, priv: Key(priv), self: Key(priv.Public()), in: make(chan inPacket, inQueue), closed: make(chan struct{}),
 		probes: map[[relayproto.TxIDLen]byte]probe{}, punchKeys: map[Key][]byte{},
 		seen: map[Key]*relayproto.Replay{}, lastMs: map[Key]uint64{}, ackPeer: map[Key]*tokens{}, ackSrc: map[netip.Addr]*tokens{},
 		callSeen: map[Key]*relayproto.Replay{}, callPace: map[Key]*tokens{}}
+	s.out.w = udpio.NewWriter(udp)
 	go s.read()
 	return s
 }
@@ -188,11 +213,10 @@ func (s *Sock) SetOnFatal(f func(error)) {
 }
 
 func (s *Sock) read() {
-	buf := make([]byte, 65535)
+	in := udpio.NewReader(s.udp, 65535)
 	fails := 0
 	for {
-		n, from, err := s.udp.ReadFromUDPAddrPort(buf)
-		if err != nil {
+		if err := in.Read(s.received); err != nil {
 			fails++
 			if !s.readFailed(err, fails) {
 				return
@@ -200,7 +224,6 @@ func (s *Sock) read() {
 			continue
 		}
 		fails = 0
-		s.received(buf[:n], from)
 	}
 }
 
@@ -314,16 +337,23 @@ func (s *Sock) SendExchange(peer Key, frame []byte) bool {
 	return true
 }
 
-// push queues a copy of b for the device to read.
+// push queues a copy of b for the device to read. It never waits: with the
+// queue full b is dropped, like a busy socket would.
 func (s *Sock) push(b []byte, from netip.AddrPort) {
+	size := queueBytes(len(b))
+	if s.inBytes.Add(size) > maxInBytes {
+		s.inBytes.Add(-size)
+		return
+	}
 	bp := queued(b)
 	select {
 	case s.in <- inPacket{bp, from}:
+		return
 	case <-s.closed:
-		unqueued(bp)
-	default: // queue full: drop, like a busy socket would
-		unqueued(bp)
+	default:
 	}
+	s.inBytes.Add(-size)
+	unqueued(bp)
 }
 
 func (s *Sock) handleControl(b []byte, from netip.AddrPort) {
@@ -752,6 +782,7 @@ func (s *Sock) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
 	select {
 	case p := <-s.in:
 		n := copy(b, *p.b)
+		s.inBytes.Add(-queueBytes(len(*p.b)))
 		unqueued(p.b)
 		return n, p.from, nil
 	case <-s.closed:
@@ -765,24 +796,14 @@ func (s *Sock) WriteToUDPAddrPort(b []byte, to netip.AddrPort) (int, error) {
 	rel, paths := s.relays()
 	now := time.Now()
 	if IsVirtual(to) {
-		if rel == nil {
-			return 0, ErrNoRelay
-		}
-		peer, ok := paths.PeerOf(to)
-		if !ok {
-			return 0, ErrNoRelay
-		}
-		name, also, ok := paths.relayFor(peer, true, now)
-		if !ok {
-			return 0, ErrNoRelay
+		peer, name, also, err := relayPath(rel, paths, to, now)
+		if err != nil {
+			return 0, err
 		}
 		if also.IsValid() {
-			// A try at a direct path: the same datagram goes there too
-			// (see Paths.relayFor). Whether it arrives is the peer's to
-			// show.
 			s.udp.WriteToUDPAddrPort(b, also)
 		}
-		return len(b), rel.send(name, peer, relayproto.ChannelWG, b, now)
+		return len(b), rel.send(name, peer, relayproto.ChannelWG, b, now, rel.cfg.SendUDP)
 	}
 	if paths != nil {
 		// The path selector goes by what is sent to a peer's endpoint, and
@@ -790,6 +811,92 @@ func (s *Sock) WriteToUDPAddrPort(b []byte, to netip.AddrPort) (int, error) {
 		paths.noteSent(to, b, now)
 	}
 	return s.udp.WriteToUDPAddrPort(b, to)
+}
+
+// relayPath is the way of a WireGuard datagram for the virtual address to:
+// the peer it stands for and the relay to send it through. also, if valid,
+// is a try at a direct path: the same datagram goes there too (see
+// Paths.relayFor). Whether it arrives is the peer's to show.
+func relayPath(rel *Manager, paths *Paths, to netip.AddrPort, now time.Time) (peer Key, name string, also netip.AddrPort, err error) {
+	if rel == nil {
+		return peer, "", also, ErrNoRelay
+	}
+	peer, ok := paths.PeerOf(to)
+	if ok {
+		name, also, ok = paths.relayFor(peer, true, now)
+	}
+	if !ok {
+		return peer, "", netip.AddrPort{}, ErrNoRelay
+	}
+	return peer, name, also, nil
+}
+
+// batch is the datagrams one WriteBatch puts on the socket. frames holds
+// those made for it, the relay's, whose buffers are used again.
+type batch struct {
+	w      *udpio.Writer
+	ds     []udpio.Datagram
+	of     []int // which of the caller's datagrams each is; -1: a copy sent beside it
+	frames [][]byte
+}
+
+func (b *batch) add(d []byte, to netip.AddrPort, of int) {
+	b.ds, b.of = append(b.ds, udpio.Datagram{B: d, Addr: to}), append(b.of, of)
+}
+
+// addFrame is add for a datagram that is not the batch's to keep.
+func (b *batch) addFrame(d []byte, to netip.AddrPort, of int) {
+	i := len(b.ds)
+	for len(b.frames) <= i {
+		b.frames = append(b.frames, nil)
+	}
+	b.frames[i] = append(b.frames[i][:0], d...)
+	b.add(b.frames[i], to, of)
+}
+
+// Batches implements wgdev.BatchConn.
+func (s *Sock) Batches() bool { return s.out.w.Batches() }
+
+// WriteBatch implements wgdev.BatchConn: it does for each datagram what
+// WriteToUDPAddrPort does, and puts what goes out over UDP on the socket
+// together, relayed and direct.
+func (s *Sock) WriteBatch(ds []udpio.Datagram) {
+	rel, paths := s.relays()
+	now := time.Now()
+	s.batchMu.Lock()
+	defer s.batchMu.Unlock()
+	o := &s.out
+	for i := range ds {
+		d := &ds[i]
+		if !IsVirtual(d.Addr) {
+			if paths != nil {
+				paths.noteSent(d.Addr, d.B, now)
+			}
+			o.add(d.B, d.Addr, i)
+			continue
+		}
+		var peer Key
+		var name string
+		var also netip.AddrPort
+		if peer, name, also, d.Err = relayPath(rel, paths, d.Addr, now); d.Err != nil {
+			continue
+		}
+		if also.IsValid() {
+			o.add(d.B, also, -1)
+		}
+		d.Err = rel.send(name, peer, relayproto.ChannelWG, d.B, now, func(f []byte, to netip.AddrPort) error {
+			o.addFrame(f, to, i)
+			return nil
+		})
+	}
+	o.w.Send(o.ds)
+	for i, of := range o.of {
+		if of >= 0 {
+			ds[of].Err = o.ds[i].Err
+		}
+	}
+	clear(o.ds) // the caller's again
+	o.ds, o.of = o.ds[:0], o.of[:0]
 }
 
 // LocalAddr implements wgdev.PacketConn.

@@ -197,7 +197,7 @@ func (f *Forwarder) pump(peer Key, c *net.UDPConn) {
 		}
 		now := time.Now()
 		if name, _, ok := p.relayFor(peer, true, now); ok {
-			f.rel.send(name, peer, relayproto.ChannelWG, buf[:n], now)
+			f.rel.send(name, peer, relayproto.ChannelWG, buf[:n], now, f.rel.cfg.SendUDP)
 		}
 	}
 }

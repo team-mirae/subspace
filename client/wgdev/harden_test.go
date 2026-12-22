@@ -586,11 +586,11 @@ type stubTUN struct {
 
 func (t *stubTUN) Write(b []byte) (int, error) { t.writes++; return len(b), nil }
 
-// Findings P6: each packet cost eight allocations and five copies across
-// the two ends (a clone that only a queued packet needs, Seal and Open
-// into new slices, a cipher state on the heap per call). On a session that
-// is up, sending a packet and taking one in allocate nothing.
-func TestHotPathDoesNotAllocate(t *testing.T) {
+// hotPair is two devices with a session between them, whose sockets and
+// TUNs do next to nothing: a sends to pa, and what it sent last is in
+// ca.last, for b.
+func hotPair(t *testing.T) (a, b *Device, pa *peer, ca *stubConn, tb *stubTUN) {
+	t.Helper()
 	mk := func(addr string) (*Device, *stubConn, *stubTUN, wireguard.PrivateKey) {
 		k, _ := wireguard.GeneratePrivateKey(nil)
 		c := &stubConn{memConn: memConn{addr: netip.MustParseAddrPort(addr), in: make(chan memPacket), done: make(chan struct{}), poke: make(chan struct{}, 1)}}
@@ -606,7 +606,7 @@ func TestHotPathDoesNotAllocate(t *testing.T) {
 	b, cb, tb, kb := mk("192.0.2.2:41820")
 	a.SetPeers([]PeerConfig{{PublicKey: kb.Public(), Endpoint: cb.addr, AllowedIPs: []netip.Prefix{netip.PrefixFrom(ipB, 32)}}})
 	b.SetPeers([]PeerConfig{{PublicKey: ka.Public(), AllowedIPs: []netip.Prefix{netip.PrefixFrom(ipA, 32)}}})
-	pa := a.peer(kb.Public())
+	pa = a.peer(kb.Public())
 	wa, wb := &work{}, &work{}
 	pkt := udpPacket(ipA, ipB, make([]byte, wireguard.DefaultMTU-28))
 	// The handshake, by hand: each device's reader is idle.
@@ -617,6 +617,17 @@ func TestHotPathDoesNotAllocate(t *testing.T) {
 	if tb.writes != 1 {
 		t.Fatalf("the session did not come up (%d packets delivered)", tb.writes)
 	}
+	return a, b, pa, ca, tb
+}
+
+// Findings P6: each packet cost eight allocations and five copies across
+// the two ends (a clone that only a queued packet needs, Seal and Open
+// into new slices, a cipher state on the heap per call). On a session that
+// is up, sending a packet and taking one in allocate nothing.
+func TestHotPathDoesNotAllocate(t *testing.T) {
+	_, b, pa, ca, tb := hotPair(t)
+	wa, wb := &work{}, &work{}
+	pkt := udpPacket(ipA, ipB, make([]byte, wireguard.DefaultMTU-28))
 	allocs := testing.AllocsPerRun(500, func() {
 		pa.send(pkt, wa, false)
 		b.handleTransport(ca.last, ca.addr, wb)

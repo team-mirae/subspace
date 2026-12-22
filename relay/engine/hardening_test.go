@@ -64,7 +64,7 @@ func TestSpoofedSourceCantDrainNodeBudget(t *testing.T) {
 	spoofed := netip.AddrPortFrom(victim.Addr(), 40000) // same IPv4 address, any port
 	junk := append(relayproto.Magic[:], relayproto.TypeData, 0)
 	for range sourceBurst + 1 {
-		h.r.handleUDP(junk, spoofed)
+		h.r.handleUDP(junk, spoofed, nil)
 	}
 	h.sendUDP(a, a.data(b.key, relayproto.ChannelWG, []byte("hello")))
 	if !delivered(t, b.udp) {
@@ -93,7 +93,7 @@ func TestSessionMACFailuresPaced(t *testing.T) {
 	var forged [32]byte
 	bad := relayproto.Data(a.session, forged[:], 1, b.key, relayproto.ChannelWG, []byte("x"))
 	for range failBurst + sourceBurst + 10 {
-		h.r.handleUDP(bad, attacker)
+		h.r.handleUDP(bad, attacker, nil)
 	}
 	h.r.mu.Lock()
 	g := h.r.bySession[a.session]

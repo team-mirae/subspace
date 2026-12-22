@@ -36,6 +36,7 @@ import (
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/relayproto"
+	"github.com/team-mirae/subspace/core/udpio"
 	"github.com/team-mirae/subspace/relay/state"
 )
 
@@ -1042,10 +1043,19 @@ func (r *Relay) ServeUDP(conn *net.UDPConn) error {
 	r.udpMu.Lock()
 	r.udp = conn
 	r.udpMu.Unlock()
-	buf := make([]byte, 2048)
+	in, out := udpio.NewReader(conn, maxDatagram), newOutbox(conn)
+	handled := 0
+	handle := func(b []byte, from netip.AddrPort) {
+		r.handleUDP(b, netip.AddrPortFrom(from.Addr().Unmap(), from.Port()), out)
+		// One read may bring many more datagrams than leave together: what
+		// the first of them made doesn't wait for all of those, which may
+		// be junk that makes nothing.
+		if handled++; handled%outboxSize == 0 {
+			out.flush()
+		}
+	}
 	for {
-		n, from, err := conn.ReadFromUDPAddrPort(buf)
-		if err != nil {
+		if err := in.Read(handle); err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return err
 			}
@@ -1054,8 +1064,72 @@ func (r *Relay) ServeUDP(conn *net.UDPConn) error {
 			}
 			continue
 		}
-		r.handleUDP(buf[:n], netip.AddrPortFrom(from.Addr().Unmap(), from.Port()))
+		out.flush() // what this read's datagrams made; nothing waits for the next
 	}
+}
+
+// maxDatagram is the longest datagram the relay reads whole; what is longer
+// is cut, and so fails its MAC. A full WireGuard datagram in a Data frame
+// is under 1500 bytes.
+const maxDatagram = 2048
+
+// outbox is what the relay is about to send over UDP: the deliveries and
+// answers that one read's datagrams caused go out together, in the order
+// they were made. It belongs to the goroutine that reads the socket. A nil
+// outbox is one that holds nothing back: each datagram is written at once
+// (writeUDP).
+type outbox struct {
+	w  *udpio.Writer
+	n  int
+	ds [outboxSize]udpio.Datagram
+	// Deliveries are built in these.
+	frames [outboxSize][maxDatagram]byte
+}
+
+// outboxSize is how many datagrams go out together at the most, and how many
+// are worked on before the first of them leaves.
+const outboxSize = 64
+
+// newOutbox returns the outbox for conn: nil where the system sends one
+// datagram at a time anyway.
+func newOutbox(conn *net.UDPConn) *outbox {
+	w := udpio.NewWriter(conn)
+	if !w.Batches() {
+		return nil
+	}
+	return &outbox{w: w}
+}
+
+// frame returns the buffer to build the next datagram in, if it is one to
+// be built (empty; add then takes it).
+func (o *outbox) frame() []byte { return o.frames[o.n][:0] }
+
+// add takes b, which is not changed before the flush, for sending to to.
+func (o *outbox) add(b []byte, to netip.AddrPort) {
+	o.ds[o.n] = udpio.Datagram{B: b, Addr: to}
+	if o.n++; o.n == outboxSize {
+		o.flush()
+	}
+}
+
+// flush sends what is there. A datagram that can't be sent is lost, as one
+// on the way would be.
+func (o *outbox) flush() {
+	if o == nil || o.n == 0 {
+		return
+	}
+	o.w.Send(o.ds[:o.n])
+	clear(o.ds[:o.n])
+	o.n = 0
+}
+
+// answer sends b, which the caller made for this, with what else is in out.
+func (r *Relay) answer(b []byte, to netip.AddrPort, out *outbox) {
+	if out == nil {
+		r.writeUDP(b, to)
+		return
+	}
+	out.add(b, to)
 }
 
 func (r *Relay) writeUDP(b []byte, to netip.AddrPort) {
@@ -1070,8 +1144,9 @@ func (r *Relay) writeUDP(b []byte, to netip.AddrPort) {
 // handleUDP handles one datagram. Frames that fail authentication (unknown
 // session, bad MAC, replayed or stale counter) are dropped without an
 // answer, so spoofed sources draw nothing; the only frame answered without
-// authentication is Echo, whose request is padded to the reply's size.
-func (r *Relay) handleUDP(b []byte, from netip.AddrPort) {
+// authentication is Echo, whose request is padded to the reply's size. What
+// it makes the relay send goes into out.
+func (r *Relay) handleUDP(b []byte, from netip.AddrPort, out *outbox) {
 	if !relayproto.IsFrame(b) {
 		return
 	}
@@ -1097,7 +1172,7 @@ func (r *Relay) handleUDP(b []byte, from netip.AddrPort) {
 		}
 		r.mu.Unlock()
 		if ok {
-			r.writeUDP(relayproto.EchoReply(txid, from), from)
+			r.answer(relayproto.EchoReply(txid, from), from, out)
 		}
 		return
 	}
@@ -1194,7 +1269,7 @@ func (r *Relay) handleUDP(b []byte, from netip.AddrPort) {
 		}
 		r.mu.Unlock()
 		if ack != nil {
-			r.writeUDP(ack, from)
+			r.answer(ack, from, out)
 		}
 	case relayproto.TypeData:
 		d, err := relayproto.ParseData(b, true)
@@ -1214,9 +1289,9 @@ func (r *Relay) handleUDP(b []byte, from netip.AddrPort) {
 		}
 		r.mu.Unlock()
 		if code == 0 {
-			r.deliver(g, d, dl)
+			r.deliver(g, d, dl, out)
 		} else if sctr != 0 {
-			r.writeUDP(relayproto.Status(g.mac, sctr, code, d.Dst, resume), from)
+			r.answer(relayproto.Status(g.mac, sctr, code, d.Dst, resume), from, out)
 		}
 	}
 }
@@ -1241,7 +1316,7 @@ func (r *Relay) forward(src *reg, d relayproto.DataFrame) (byte, time.Time) {
 	dl, code, resume := r.planLocked(r.now(), src, d)
 	r.mu.Unlock()
 	if code == 0 {
-		r.deliver(src, d, dl)
+		r.deliver(src, d, dl, nil)
 	}
 	return code, resume
 }
@@ -1286,19 +1361,27 @@ func (r *Relay) planLocked(now time.Time, src *reg, d relayproto.DataFrame) (del
 	return dl, 0, time.Time{}
 }
 
-// frames are buffers for deliveries over UDP, which are written before
-// the call returns: the frame of one packet serves the next.
-var frames = sync.Pool{New: func() any { return new([2048]byte) }}
+// frames are buffers for deliveries over UDP that are written before the
+// call returns (no outbox): the frame of one packet serves the next.
+var frames = sync.Pool{New: func() any { return new([maxDatagram]byte) }}
 
-// deliver builds and sends what planLocked decided. The MAC, the largest
-// part of the work on a packet, is computed here, outside the relay's lock.
-func (r *Relay) deliver(src *reg, d relayproto.DataFrame, dl delivery) {
+// deliver builds and sends what planLocked decided; over UDP it goes into
+// out. The MAC, the largest part of the work on a packet, is computed here,
+// outside the relay's lock.
+func (r *Relay) deliver(src *reg, d relayproto.DataFrame, dl delivery, out *outbox) {
 	dst := dl.dst
 	if dst == nil {
 		return
 	}
+	if dl.to.IsValid() && out != nil {
+		dst.macMu.Lock()
+		f := dl.appendFrame(out.frame(), dst.macer, src.key, d)
+		dst.macMu.Unlock()
+		out.add(f, dl.to)
+		return
+	}
 	if dl.to.IsValid() {
-		buf := frames.Get().(*[2048]byte)
+		buf := frames.Get().(*[maxDatagram]byte)
 		dst.macMu.Lock()
 		f := dl.appendFrame(buf[:0], dst.macer, src.key, d)
 		dst.macMu.Unlock()

@@ -13,6 +13,7 @@ import (
 	"github.com/team-mirae/subspace/client/datapath"
 	"github.com/team-mirae/subspace/client/relaynet"
 	"github.com/team-mirae/subspace/core/relayproto"
+	"github.com/team-mirae/subspace/core/udpio"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -275,6 +276,48 @@ func (c *fakeConn) WriteToUDPAddrPort(b []byte, _ netip.AddrPort) (int, error) {
 
 func (c *fakeConn) LocalAddr() net.Addr { return &net.UDPAddr{} }
 func (c *fakeConn) Close() error        { return nil }
+
+// fakeBatchConn is a fakeConn that takes batches.
+type fakeBatchConn struct {
+	fakeConn
+	batches int
+}
+
+func (c *fakeBatchConn) Batches() bool { return true }
+
+func (c *fakeBatchConn) WriteBatch(ds []udpio.Datagram) {
+	c.batches++
+	for i := range ds {
+		_, ds[i].Err = c.WriteToUDPAddrPort(ds[i].B, ds[i].Addr)
+	}
+}
+
+// A batch passes the watched socket as it is, and data in it wakes the path
+// loop like data written alone. A socket that takes none is not offered any.
+func TestWatchedConnBatches(t *testing.T) {
+	l := newLinks()
+	inner := &fakeBatchConn{}
+	conn := watchedConn{inner, l}
+	if !conn.Batches() || (watchedConn{&fakeConn{}, l}).Batches() {
+		t.Fatal("the watched socket takes batches where the socket below doesn't, or the other way round")
+	}
+	conn.WriteBatch([]udpio.Datagram{{B: msgKeepalive}, {B: msgKeepalive}})
+	if l.traffic.Load() || l.began.Load() {
+		t.Fatal("keepalives counted as traffic")
+	}
+	conn.WriteBatch([]udpio.Datagram{{B: msgKeepalive}, {B: msgData}, {B: msgData}})
+	if !l.traffic.Load() || l.began.Load() {
+		t.Fatal("data in a batch went unnoticed")
+	}
+	select {
+	case <-l.wake:
+	default:
+		t.Fatal("no wake for data in a batch")
+	}
+	if inner.batches != 2 || len(inner.sent) != 5 || !bytes.Equal(inner.sent[4], msgData) {
+		t.Fatalf("%d batches with %d datagrams reached the socket, want 2 with 5", inner.batches, len(inner.sent))
+	}
+}
 
 // The device's socket tells the path loop of data either way and of the
 // handshakes this node begins, and of nothing else: keepalives, a peer's

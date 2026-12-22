@@ -81,6 +81,22 @@ func (t filteredTUN) Read(p []byte) (int, error) {
 	}
 }
 
+// ReadWaiting is Read for a packet that is already there (see
+// wgdev.WaitingTUN). It doesn't go on to the next one as Read does: packets
+// that are already encrypted wait for it, and any program on this machine
+// can keep the TUN full of packets the filter refuses.
+func (t filteredTUN) ReadWaiting(p []byte) (int, bool) {
+	w, ok := t.Device.(wgdev.WaitingTUN)
+	if !ok {
+		return 0, false
+	}
+	n, ok := w.ReadWaiting(p)
+	if ok && !t.filter.OutboundAllowed(p[:n]) {
+		n = 0
+	}
+	return n, ok
+}
+
 // filterHook is the device's packet hook: the filter judges what a peer
 // sends before it reaches the OS. What this node sends was judged, and
 // recorded for its replies, when it was read from the TUN (filteredTUN).

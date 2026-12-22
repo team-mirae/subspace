@@ -40,7 +40,10 @@ func TestCallAddrs(t *testing.T) {
 func TestCallFilter(t *testing.T) {
 	ap := netip.MustParseAddrPort
 	l := newLinks()
-	in := []netip.AddrPort{ap("10.255.0.1:41820"), ap("10.192.0.1:41820"), ap("127.0.0.1:41820"), ap("203.0.113.64:29277"), ap("[fd73:7562:7370::1]:1"), ap("10.255.0.1:0")}
+	in := []netip.AddrPort{ap("10.255.0.1:41820"), ap("10.192.0.1:41820"), ap("127.0.0.1:41820"), ap("203.0.113.64:29277"), ap("[fd73:7562:7370::1]:1"), ap("10.255.0.1:0"),
+		// IPv4 addresses written as IPv6 are judged as what they are.
+		ap("[::ffff:127.0.0.1]:41820"), ap("[::ffff:0.0.0.0]:41820"), ap("[::ffff:169.254.169.254]:80"), ap("[::ffff:10.192.0.1]:41820"),
+		ap("[::1]:41820"), ap("[::]:41820")}
 	if got := l.callFilter(in); len(got) != 0 {
 		t.Fatalf("before a map: %v", got)
 	}

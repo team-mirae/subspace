@@ -193,6 +193,30 @@ func TestJoinedSecretsAreWiped(t *testing.T) {
 	}
 }
 
+// Which two nodes an exchange is between is part of the PSK. A node that
+// lists another's static key as its own can pass on the Inits it gets for
+// it; the other answers, and the initiator, which meant the first, must not
+// take that for an answer.
+func TestStaticKeyOfAnotherNodeIsNoAnswer(t *testing.T) {
+	a, b, c := newNode(t, 1), newNode(t, 2), newNode(t, 3)
+	for _, initiate := range []func(wireguard.PublicKey, []byte) ([]byte, *Pending, error){a.st.Initiate, a.st.Initiate2} {
+		init, p, err := initiate(c.st.WG, b.ek) // c, listed with b's static key
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, rc, err := b.st.Respond(init, lookupOf(a, b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.st.Finish(p, resp); !errors.Is(err, ErrAuth) {
+			t.Errorf("an answer from another node than the one meant: %v", err)
+		}
+		if rc.CheckConf((&Confirmed{SessionID: rc.SessionID, suite: rc.suite, conf: rc.ack}).Conf()) {
+			t.Error("the tag of an Ack passed for that of a Conf")
+		}
+	}
+}
+
 func TestRejects(t *testing.T) {
 	a, b, c := newNode(t, 1), newNode(t, 2), newNode(t, 3)
 

@@ -271,6 +271,13 @@ func writeStatus(w io.Writer, st daemon.Status, l look, now time.Time) {
 		if st.GuardError != "" {
 			row("guard", l.paint(roleBad, l.cross()+" "+st.GuardError))
 		}
+		// Said in the words of the piped form, which docs/operations.md
+		// tells operators to look for.
+		if len(st.KeyChanges) > 0 {
+			row("warning", l.paint(roleBad, l.cross()+" LEFT OUT (keys changed): "+strings.Join(st.KeyChanges, ", ")))
+			row("", "The coordinator never changes a node's keys, so these peers are not configured;")
+			row("", "if nobody re-enrolled them under a new name, the coordinator may be compromised.")
+		}
 		if line, bad := exitLine(st); line != "" {
 			if bad {
 				row("exit", l.paint(roleWarn, line))

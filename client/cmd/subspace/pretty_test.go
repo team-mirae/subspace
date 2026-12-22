@@ -117,6 +117,15 @@ func TestWriteStatusOtherStates(t *testing.T) {
   peers    2 of 4 live
   ssh      off, turn it on with subspace ssh server on
 `)
+
+	// A peer left out because its keys changed is named, in the words the
+	// operator is told to look for (docs/operations.md).
+	s = st
+	s.KeyChanges = []string{"db", "web"}
+	got = render(func(b *bytes.Buffer) { writeStatus(b, s, look{}, prettyNow) })
+	if !strings.Contains(got, "\n  warning  x LEFT OUT (keys changed): db, web\n") {
+		t.Errorf("status doesn't name the peers whose keys changed:\n%s", got)
+	}
 }
 
 func TestWritePeers(t *testing.T) {

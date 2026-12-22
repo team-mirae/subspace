@@ -15,7 +15,7 @@ import (
 // W3C Web Authentication Level 3, §16 "Test Vectors" (testdata/w3c_vectors.json,
 // extracted from https://www.w3.org/TR/webauthn-3/). RP ID example.org,
 // origin https://example.org.
-func loadVectors(t *testing.T) map[string]map[string]string {
+func loadVectors(t testing.TB) map[string]map[string]string {
 	t.Helper()
 	b, err := os.ReadFile("testdata/w3c_vectors.json")
 	if err != nil {
@@ -28,7 +28,7 @@ func loadVectors(t *testing.T) map[string]map[string]string {
 	return v
 }
 
-func h(t *testing.T, v map[string]string, k string) []byte {
+func h(t testing.TB, v map[string]string, k string) []byte {
 	t.Helper()
 	s, ok := v[k]
 	if !ok {

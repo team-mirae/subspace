@@ -59,6 +59,7 @@ func managerFor(t *testing.T, k wireguard.PrivateKey, clock ...func() time.Time)
 	if err := m.SetIdentity(k); err != nil {
 		t.Fatal(err)
 	}
+	remember(t, m)
 	return m, st, s
 }
 
@@ -638,8 +639,8 @@ func newCrossing(t *testing.T) *crossing {
 	}
 	c.lo.SetVia(c.qLo.via)
 	c.hi.SetVia(c.qHi.via)
-	c.peerLo = Peer{WG: c.sLo.WG, SPK: c.sLo.Public(), Endpoints: []netip.AddrPort{c.aLo}, RespTag: allTagged}
-	c.peerHi = Peer{WG: c.sHi.WG, SPK: c.sHi.Public(), Endpoints: []netip.AddrPort{c.aHi}, RespTag: allTagged}
+	c.peerLo = Peer{WG: c.sLo.WG, SPK: c.sLo.Public(), Endpoints: []netip.AddrPort{c.aLo}, RespTag: allTagged, Sealed: allSealed}
+	c.peerHi = Peer{WG: c.sHi.WG, SPK: c.sHi.Public(), Endpoints: []netip.AddrPort{c.aHi}, RespTag: allTagged, Sealed: allSealed}
 	return c
 }
 

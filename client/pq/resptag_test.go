@@ -15,7 +15,9 @@ import (
 
 // allTagged: the pairs the harnesses make (newSim, newNet, newCrossing) list
 // each other with Peer.RespTag, as two current clients do under a master
-// that passes the capability on. Tests are not run in parallel.
+// that passes the capability on. A test that sets it is not parallel; its
+// subtests may be, since they are over before it is set back. So may tests
+// that only read it: those run when all the others are over.
 var allTagged bool
 
 // tagPairs sets allTagged for the rest of the test.
@@ -52,6 +54,11 @@ func forgedResp2(sid [8]byte) []byte {
 // with Peer.RespTag (every exchange an Init2 and a Resp2).
 func TestPairsWithTheResponseTag(t *testing.T) {
 	tagPairs(t)
+	runScenarios(t)
+}
+
+// runScenarios runs the tests of what a pair does, whatever its forms.
+func runScenarios(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		run  func(*testing.T)
@@ -133,7 +140,7 @@ func TestForgedResponsesTakeNothingFromATaggedExchange(t *testing.T) {
 				if from.relayed || i%2 == 0 {
 					c.lo.handle(msg, from.addr, from.relayed, false)
 				} else {
-					c.lo.dispatch(msg, from.addr, false) // as the socket's reader would
+					c.lo.dispatch(msg, from.addr, form{}) // as the socket's reader would
 				}
 			}
 		}
@@ -174,7 +181,7 @@ func TestTaggedResponseThroughTheReader(t *testing.T) {
 	for _, f := range c.toHi(c.qLo.drain()) {
 		resp = append(resp, f[frameHeader:]...)
 	}
-	c.lo.dispatch(resp, c.aHi, false)
+	c.lo.dispatch(resp, c.aHi, form{})
 	waitFor(t, func() bool { return c.qLo.n() > 0 })
 	c.toLo(c.toHi(c.qLo.drain()))
 	c.agree(t)
@@ -365,6 +372,7 @@ func TestForgedResponsesDoNotStopThePair(t *testing.T) {
 		{pairForm{loBefore: true, caps: true}, "higher", hi, Rotate + time.Second},
 	} {
 		t.Run(tc.form.String()+"; forged responses at the "+tc.at, func(t *testing.T) {
+			t.Parallel()
 			s := newSim(t)
 			tc.form.set(s)
 			s.establish()
@@ -451,6 +459,7 @@ func TestEveryMixOfClientsExchanges(t *testing.T) {
 	for _, form := range forms {
 		for _, path := range []string{"direct", "relay and direct", "relay only"} {
 			t.Run(form.String()+"; "+path, func(t *testing.T) {
+				t.Parallel()
 				var s *sim
 				var pump func()
 				switch path {
@@ -847,7 +856,7 @@ func TestTaggedPendingWipedWhileChecked(t *testing.T) {
 				return
 			default:
 				c.lo.handle(forgedResp2(sid), c.aHi, false, false)
-				c.lo.dispatch(forgedResp2(sid), c.aHi, false)
+				c.lo.dispatch(forgedResp2(sid), c.aHi, form{})
 			}
 		}
 	}()

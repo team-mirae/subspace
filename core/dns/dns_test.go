@@ -114,6 +114,49 @@ func TestDotInLabelRefused(t *testing.T) {
 	}
 }
 
+// The name asked for is written out: a pointer in the question of a query
+// has only the header to lead to.
+func TestPointerInQuestionRefused(t *testing.T) {
+	head := []byte{1, 'a', 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}
+	for _, name := range [][]byte{{0xc0, 0}, {0xc0, 2}, {4, 'm', 'e', 's', 'h', 0xc0, 0}, {4, 'm', 'e', 's', 'h', 0xc0, 2}} {
+		q := append(append(append([]byte{}, head...), name...), 0, TypeA, 0, ClassIN)
+		if parsed, err := ParseQuery(q); err == nil {
+			t.Fatalf("% x parsed as %q", name, parsed.Name)
+		}
+	}
+	for _, name := range []string{"", "a", "db.core.mesh"} {
+		if q, err := ParseQuery(BuildQuery(1, name, TypeA)); err != nil || q.Name != name {
+			t.Fatalf("%q parsed as %q (%v)", name, q.Name, err)
+		}
+	}
+}
+
+// Only A to Z have another case (RFC 4343). A byte outside ASCII stays as it
+// is: not replaced, which made a name of another length of it, and not
+// folded as part of a character, which read the three bytes of the Kelvin
+// sign as k.
+func TestOnlyASCIIChangesCase(t *testing.T) {
+	const kelvin = "\xe2\x84\xaa"
+	for wire, want := range map[string]string{
+		"DB.Core.Mesh":         "db.core.mesh",
+		kelvin + "E.core.mesh": kelvin + "e.core.mesh",
+		"\xc3\x89.\x8f\xff.M":  "\xc3\x89.\x8f\xff.m",
+		"a[]^_{|}~@Z.mesh":     "a[]^_{|}~@z.mesh",
+	} {
+		in := make([]byte, 12)
+		in[5] = 1
+		in = append(appendName(in, wire), 0, TypeA, 0, ClassIN)
+		q, err := ParseQuery(in)
+		if err != nil || q.Name != want {
+			t.Fatalf("%q parsed as %q (%v), want %q", wire, q.Name, err, want)
+		}
+		out := q.Reply(0, 60, []netip.Addr{netip.MustParseAddr("192.0.2.1")})
+		if names, err := Names(out); err != nil || !slices.Equal(names, []string{want}) {
+			t.Fatalf("the reply for %q holds %q (%v)", wire, names, err)
+		}
+	}
+}
+
 // rr appends a record with the given owner, type and rdata.
 func rr(b []byte, owner string, typ uint16, rdata []byte) []byte {
 	b = appendName(b, owner)

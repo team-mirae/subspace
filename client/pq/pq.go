@@ -141,6 +141,14 @@ type Peer struct {
 	// without it ignores an Init2; whichever form arrives from a peer is
 	// answered in kind, whatever this says.
 	RespTag bool
+	// Sealed: the peer's client lists the capability "pq-sealed-frames" in
+	// the signed map: it opens sealed frames (seal.go). Everything this node
+	// starts with such a peer goes sealed, the retries too, and as with
+	// RespTag the map alone decides: there is no falling back to frames in
+	// the clear when nothing comes back. A client without it drops a sealed
+	// frame; what arrives from a peer is answered in the form it came in,
+	// whatever this says.
+	Sealed bool
 }
 
 // Installer receives each new PSK (and random ones on expiry). rekey asks
@@ -157,9 +165,16 @@ type Manager struct {
 
 	frags  fragTable   // messages in assembly (its own lock)
 	trials trialBudget // scans for an Init's sender (its own lock)
-	// knownSrc is m.known, for readers that don't take m.mu (sourceNear);
-	// exactSrc the addresses and ports peers are known at (sourceKnown).
+	// sealedFrags are the messages in assembly that came sealed: apart, so
+	// that no frame in the clear is ever in their way. hints is the budget
+	// of the searches for who sealed a frame (openFrame).
+	sealedFrags fragTable
+	hints       hintBudget
+	// knownSrc is m.known and allPeers m.auth, for readers that don't take
+	// m.mu (sourceNear, openFrame); exactSrc the addresses and ports peers
+	// are known at (sourceKnown).
 	knownSrc atomic.Pointer[map[netip.Addr][]authKey]
+	allPeers atomic.Pointer[[]authKey]
 	exactSrc atomic.Pointer[map[netip.AddrPort]struct{}]
 	// respSources: checks of responses from addresses their peer is not
 	// known at, per source and in all (see mayCheckResp). respChecks
@@ -184,8 +199,10 @@ type Manager struct {
 	due    time.Time
 	// before (tests): this manager behaves as a client from before
 	// Peer.RespTag did, to show what a pair with one in it does: it ignores
-	// an Init2, and as the designated side never makes way (yield).
-	before bool
+	// an Init2, and as the designated side never makes way (yield). unsealed
+	// (tests): as a client from before sealed frames, which ignores them;
+	// one from before the tag is that too.
+	before, unsealed bool
 
 	mu           sync.Mutex
 	via          func(to netip.AddrPort, frame []byte) bool
@@ -242,8 +259,8 @@ type peerState struct {
 	pendingAt  time.Time
 	pendingMsg []byte
 	pendingTo  []netip.AddrPort
-	// pendingLarge: it was sent in the larger fragments.
-	pendingLarge bool
+	// pendingForm: the form it was sent in.
+	pendingForm form
 	// refused: while our exchange now in flight has been, an Init of the
 	// peer's was left unanswered for it (ownWins). yieldedAt: when an
 	// exchange of ours last made way for the peer's (yield).
@@ -253,10 +270,12 @@ type peerState struct {
 	// was in flight that it couldn't win against (crosses).
 	crossTried bool
 	// confirming: Resp2 checked (confResp), InitConf sent to every address
-	// the response came from (confTo), waiting for the Ack.
+	// the response came from (confTo) in the form it came in (confForm),
+	// waiting for the Ack.
 	confirming *keyx.Confirmed
 	confResp   []byte
 	confTo     []netip.AddrPort
+	confForm   form
 	confSent   time.Time
 	confCount  int
 
@@ -269,11 +288,12 @@ type peerState struct {
 	answered   uint64 // Inits answered so far (awaitConf.n)
 	acked      map[[8]byte]*ackedConf
 	lastInit   time.Time
-	authKey    []byte // MAC key for authenticated Inits (from the X25519 static-static secret)
-	lastTS     int64  // newest authenticated Init timestamp seen from this peer (replay guard)
-	lastMAC    []byte // that Init's MAC: other copies of it (other paths) get lastResp again
-	lastResp   []byte // our Resp2 to it
-	respLarge  bool   // sent in the larger fragments, as its Init came
+	authKey    []byte     // MAC key for authenticated Inits (from the X25519 static-static secret)
+	frames     *frameKeys // keys for sealed frames (from the same)
+	lastTS     int64      // newest authenticated Init timestamp seen from this peer (replay guard)
+	lastMAC    []byte     // that Init's MAC: other copies of it (other paths) get lastResp again
+	lastResp   []byte     // our Resp2 to it
+	respForm   form       // sent in the form its Init came in
 	lastRespAt time.Time
 	dupFrom    []netip.AddrPort // copies that arrived before lastResp existed
 	respTo     []netip.AddrPort // where lastResp went: each source is answered once
@@ -342,6 +362,9 @@ func newManager(static *keyx.Static, listen netip.AddrPort, install Installer, l
 		peers: map[wireguard.PublicKey]*peerState{}, closed: make(chan struct{})}
 	m.frags.known = m.sourceKnown
 	m.frags.near = func(from netip.AddrPort, _ bool) bool { return m.sourceNear(from) }
+	m.sealedFrags.known, m.sealedFrags.near = m.frags.known, m.frags.near
+	m.sealedFrags.perSrc = maxSealedPerSrc
+	m.sealedFrags.caps = [3]int{poolUnknown: maxSealedOther, poolNear: maxSealedOther, poolKnown: maxSealedKnown}
 	m.work.wake = make(chan struct{}, 1)
 	m.timer = time.NewTimer(time.Hour)
 	m.timer.Stop() // nothing is due until there are peers
@@ -412,7 +435,9 @@ func (m *Manager) SetPeers(peers []Peer) {
 			st.Peer = p
 			continue
 		}
-		m.peers[p.WG] = &peerState{Peer: p, authKey: m.initKey(p.WG)}
+		st := &peerState{Peer: p}
+		st.authKey, st.frames = m.pairKeys(p.WG)
+		m.peers[p.WG] = st
 	}
 	for k, st := range m.peers {
 		if !keep[k] {
@@ -992,14 +1017,15 @@ func (m *Manager) tick() {
 		spk     []byte
 		authKey []byte
 		eps     []netip.AddrPort
-		large   bool
+		form    form
 		tagged  bool
 		gen     uint64
 	}
 	var jobs []job
 	type resend struct {
-		msg []byte
-		to  []netip.AddrPort
+		msg  []byte
+		to   []netip.AddrPort
+		form form
 	}
 	var resends []resend
 	var installs []install
@@ -1052,7 +1078,7 @@ func (m *Manager) tick() {
 				st.refused, blocking = false, false
 			} else {
 				st.confSent, st.confCount = now, st.confCount+1
-				resends = append(resends, resend{c.Conf(), slices.Clone(st.confTo)})
+				resends = append(resends, resend{c.Conf(), slices.Clone(st.confTo), st.confForm})
 			}
 		}
 		if d, ok := m.attemptIn(st, now); !ok || d > 0 {
@@ -1076,13 +1102,16 @@ func (m *Manager) tick() {
 		// as taking them. If the mark is wrong (the map's version of the
 		// peer is behind a rollback), that attempt is lost and the retry,
 		// in the size every client takes, is not.
-		large := st.LargeFragments && st.sinceOK == 0
+		how := form{large: st.LargeFragments && st.sinceOK == 0}
+		if st.Sealed && !m.before && !m.unsealed {
+			how.keys = st.frames
+		}
 		st.crossTried = m.crosses(st, now)
 		st.lastAttempt, st.kicked = now, false
 		st.tries++
 		st.sinceOK++
 		if len(eps) > 0 { // else: only a relay, and too much went through it lately
-			jobs = append(jobs, job{st: st, wg: st.WG, spk: st.SPK, authKey: st.authKey, eps: eps, large: large, tagged: st.RespTag && !m.before, gen: st.gen})
+			jobs = append(jobs, job{st: st, wg: st.WG, spk: st.SPK, authKey: st.authKey, eps: eps, form: how, tagged: st.RespTag && !m.before, gen: st.gen})
 		}
 	}
 	m.sweepSIDs() // ids of what ended above
@@ -1096,7 +1125,7 @@ func (m *Manager) tick() {
 	}
 	for _, r := range resends {
 		for _, to := range r.to {
-			m.send(r.msg, to, false)
+			m.send(r.msg, to, r.form)
 		}
 	}
 	for _, j := range jobs {
@@ -1119,7 +1148,7 @@ func (m *Manager) tick() {
 		}
 		old := j.st.pending
 		j.st.pending, j.st.pendingAt, j.st.pendingMsg, j.st.pendingTo = pend, now, msg, nil
-		j.st.pendingLarge, j.st.refused = j.large, false
+		j.st.pendingForm, j.st.refused = j.form, false
 		m.noteSID(pend.SessionID, j.st)
 		m.schedule()
 		m.mu.Unlock()
@@ -1127,7 +1156,7 @@ func (m *Manager) tick() {
 			old.Wipe()
 		}
 		for _, ep := range j.eps {
-			m.send(msg, ep, j.large)
+			m.send(msg, ep, j.form)
 		}
 	}
 }
@@ -1136,30 +1165,18 @@ func (m *Manager) tick() {
 // it came from from: the sender's virtual address, which the relay code
 // derives from the peer the relay named.
 func (m *Manager) Inject(frame []byte, from netip.AddrPort) {
-	msgs, large := m.frags.addAll(frame, from, true, m.now())
+	msgs, how := m.receive(frame, from, true)
 	for _, msg := range msgs {
-		m.handle(msg, from, true, large)
+		m.handleForm(msg, from, true, how)
 	}
 }
 
-// send cuts msg into fragments and sends them to to. large: the peer takes
-// the larger fragment size (Peer.LargeFragments).
-func (m *Manager) send(msg []byte, to netip.AddrPort, large bool) {
+// send cuts msg into frames of form how and sends them to to.
+func (m *Manager) send(msg []byte, to netip.AddrPort, how form) {
 	m.mu.Lock()
 	via := m.via
 	m.mu.Unlock()
-	var id [4]byte
-	rand.Read(id[:])
-	size := fragPayload
-	if large {
-		size = largeFragPayload
-	}
-	count := fragCount(len(msg), size)
-	for i := 0; i < count; i++ {
-		part := msg[i*size : min((i+1)*size, len(msg))]
-		frame := append([]byte{'S', 'Q', 1}, id[:]...)
-		frame = append(frame, byte(i), byte(count))
-		frame = append(frame, part...)
+	for _, frame := range how.frames(msg) {
 		if via != nil && via(to, frame) {
 			continue
 		}
@@ -1216,16 +1233,21 @@ func (m *Manager) read() {
 		}
 		fails = 0
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
-		msgs, large := m.frags.addAll(buf[:n], from, false, m.now())
+		msgs, how := m.receive(buf[:n], from, false)
 		for _, msg := range msgs {
-			m.dispatch(msg, from, large)
+			m.dispatch(msg, from, how)
 		}
 	}
 }
 
-// handle processes one message. relayed: it came through a relay (Inject).
-// large: it came in the larger fragments.
+// handle processes one message that came in the clear. relayed: it came
+// through a relay (Inject). large: it came in the larger fragments.
 func (m *Manager) handle(msg []byte, from netip.AddrPort, relayed, large bool) {
+	m.handleForm(msg, from, relayed, form{large: large})
+}
+
+// handleForm is handle for a message that came in form how.
+func (m *Manager) handleForm(msg []byte, from netip.AddrPort, relayed bool, how form) {
 	if len(msg) == 0 {
 		return
 	}
@@ -1236,21 +1258,27 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort, relayed, large bool) {
 		// anyone could send one, and each cost a decapsulation and two
 		// encapsulations and used the peer's one-per-second slot; findings
 		// #47.)
-		o, ok := m.openInit(msg, from, relayed)
+		o, ok := m.openInit(msg, from, relayed, how.keys)
 		switch {
 		case !ok:
 		case o.dup:
 			m.answerCopy(o.peer, from, relayed)
 		default:
-			m.handleInit(o, from, relayed, large)
+			m.handleInit(o, from, relayed, how)
 		}
 	case keyx.TypeConf:
-		m.handleInitConf(msg, from, relayed)
+		m.handleInitConf(msg, from, relayed, how)
 	case keyx.TypeResp, keyx.TypeResp2:
-		m.handleResp(msg, from, relayed)
+		m.handleResp(msg, from, relayed, how)
 	case keyx.TypeAck:
 		m.handleAck(msg, from, relayed)
 	}
+}
+
+// outgoing is a message and the form it goes in.
+type outgoing struct {
+	msg  []byte
+	form form
 }
 
 // crossed is called, with m.mu held, when an Init of the peer's arrives
@@ -1263,15 +1291,15 @@ func (m *Manager) handle(msg []byte, from netip.AddrPort, relayed, large bool) {
 // address for each exchange of ours. The peer doesn't hold the lower key
 // and answers it, and both ends end with our exchange's PSK, as the
 // tie-break wants.
-func (m *Manager) crossed(st *peerState, from netip.AddrPort, now time.Time) (again [][]byte) {
+func (m *Manager) crossed(st *peerState, from netip.AddrPort, now time.Time) (again []outgoing) {
 	if st.pending != nil && st.pendingMsg != nil && m.admit(st, st.pendingTo, from, maxCopies) &&
 		(!m.relayed(st, from) || st.relayInit.take(now, 1/relayEvery.Seconds(), relayInitBurst)) {
 		st.pendingTo = append(st.pendingTo, from)
-		again = append(again, st.pendingMsg)
+		again = append(again, outgoing{st.pendingMsg, st.pendingForm})
 	}
 	if st.confirming != nil && m.admit(st, st.confTo, from, maxConfTargets) {
 		st.confTo = append(st.confTo, from)
-		again = append(again, st.confirming.Conf())
+		again = append(again, outgoing{st.confirming.Conf(), st.confForm})
 	}
 	return again
 }
@@ -1291,14 +1319,13 @@ func (m *Manager) answerCopy(peer wireguard.PublicKey, from netip.AddrPort, rela
 	m.heardAt(st, from, relayed, true)
 	if m.ownWins(st) {
 		again := m.crossed(st, from, now)
-		ours := st.pendingLarge
 		m.mu.Unlock()
-		for _, msg := range again {
-			m.send(msg, from, ours)
+		for _, a := range again {
+			m.send(a.msg, from, a.form)
 		}
 		return
 	}
-	resp, large := st.lastResp, st.respLarge
+	resp, how := st.lastResp, st.respForm
 	switch {
 	case resp == nil:
 		// The response is still being made: answered once it exists.
@@ -1315,18 +1342,19 @@ func (m *Manager) answerCopy(peer wireguard.PublicKey, from netip.AddrPort, rela
 	}
 	m.mu.Unlock()
 	if resp != nil {
-		m.send(resp, from, large)
+		m.send(resp, from, how)
 	}
 }
 
-// handleInit answers a fresh authenticated Init. large: it came in the
-// larger fragments, so its sender takes them, and the response is cut the
-// same way: whatever the map says of the peer's version (which lags an
-// upgrade, and a rollback), a response is in the form its Init was. So it
-// is with the tag: an Init2 is answered with a Resp2 and an Init with a Resp
-// (keyx.Respond), whatever the map says the peer takes. The Init's MAC
-// covers its type, so which of the two a peer asked for is its own word.
-func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool) {
+// handleInit answers a fresh authenticated Init, which came in form how: in
+// larger fragments, so its sender takes them, or sealed, so it opens sealed
+// frames. The response goes the same way: whatever the map says of the
+// peer's client (which lags an upgrade, and a rollback), a response is in
+// the form its Init was. So it is with the tag: an Init2 is answered with a
+// Resp2 and an Init with a Resp (keyx.Respond), whatever the map says the
+// peer takes. The Init's MAC covers its type, so which of the two a peer
+// asked for is its own word.
+func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed bool, how form) {
 	if len(o.inner) == 0 || (o.inner[0] != keyx.TypeInit && (o.inner[0] != keyx.TypeInit2 || m.before)) {
 		return
 	}
@@ -1339,7 +1367,6 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool)
 	}
 	st.tries = 0 // the peer is there
 	m.heardAt(st, from, relayed, false)
-	ours := st.pendingLarge // the form of our own Init, for crossed
 	// Both sides initiated at once: the lower key's exchange wins, for
 	// as long as it is in flight (Init sent, or InitConf sent and not
 	// yet acked). Answering the other side's Init in the second half
@@ -1349,8 +1376,8 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool)
 		again := m.crossed(st, from, now)
 		m.schedule()
 		m.mu.Unlock()
-		for _, msg := range again {
-			m.send(msg, from, ours)
+		for _, a := range again {
+			m.send(a.msg, from, a.form)
 		}
 		return
 	}
@@ -1375,12 +1402,11 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool)
 	if m.ownWins(st) { // our own exchange started meanwhile
 		st.refused = true
 		again := m.crossed(st, from, now)
-		ours = st.pendingLarge
 		m.schedule()
 		m.mu.Unlock()
 		c.Wipe()
-		for _, msg := range again {
-			m.send(msg, from, ours)
+		for _, a := range again {
+			m.send(a.msg, from, a.form)
 		}
 		return
 	}
@@ -1410,7 +1436,7 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool)
 	// the newer Init's copies this response, and kept unopen from undoing
 	// the newer one (round-7 #201).
 	if st.lastTS == o.ts && hmac.Equal(st.lastMAC, o.mac) {
-		st.lastResp, st.lastRespAt, st.respLarge = resp, now, large
+		st.lastResp, st.lastRespAt, st.respForm = resp, now, how
 		for _, a := range st.dupFrom {
 			if !slices.Contains(all, a) {
 				all = append(all, a)
@@ -1428,11 +1454,11 @@ func (m *Manager) handleInit(o opened, from netip.AddrPort, relayed, large bool)
 	m.mu.Unlock()
 	// Nothing changes until the initiator proves the key (InitConf).
 	for _, a := range to {
-		m.send(resp, a, large)
+		m.send(resp, a, how)
 	}
 }
 
-func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) {
+func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool, how form) {
 	sid, ok := keyx.ConfSession(msg)
 	if !ok {
 		return
@@ -1479,7 +1505,7 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 	if a == nil {
 		m.mu.Unlock()
 		if again != nil {
-			m.send(again, from, false)
+			m.send(again, from, how)
 		}
 		return
 	}
@@ -1545,7 +1571,7 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 	}
 	m.installIfCurrent(in)
 	if sendAck {
-		m.send(ack, from, false)
+		m.send(ack, from, how)
 	}
 	m.log.Debug("PQ PSK established (responder)", "peer", in.peer.String())
 }
@@ -1558,7 +1584,7 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool) 
 // (keyx.Finish, two decapsulations). The order matters: a budget bounds
 // work, and should count only what could be the peer's. Of an exchange
 // begun with an Init2 the budgets count only responses its peer made.
-func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool) {
+func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool, how form) {
 	sid, ok := keyx.SessionOf(msg)
 	if !ok {
 		return
@@ -1584,7 +1610,7 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool) {
 			}
 			m.mu.Unlock()
 			if conf != nil {
-				m.send(conf, from, false)
+				m.send(conf, from, how)
 			}
 			return
 		}
@@ -1632,7 +1658,7 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool) {
 		st.confirming.Wipe()
 	}
 	st.confirming, st.confResp, st.confTo = c, bytes.Clone(msg), []netip.AddrPort{from}
-	st.confSent, st.confCount = m.now(), 1
+	st.confForm, st.confSent, st.confCount = how, m.now(), 1
 	// The peer answered, so it is there: should this exchange not finish
 	// (its Ack lost), the next attempt needn't wait out a backoff that grew
 	// while the peer was away. Without this a pair whose first exchange
@@ -1646,7 +1672,7 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool) {
 	conf := c.Conf()
 	m.schedule()
 	m.mu.Unlock()
-	m.send(conf, from, false)
+	m.send(conf, from, how)
 }
 
 func (m *Manager) handleAck(msg []byte, from netip.AddrPort, relayed bool) {

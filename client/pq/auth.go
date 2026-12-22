@@ -3,16 +3,16 @@
 package pq
 
 import (
-	"bytes"
 	"crypto/ecdh"
-	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -55,10 +55,12 @@ const (
 	skewLogEvery = time.Hour
 )
 
-// authKey is one peer's Init MAC key.
+// authKey is what one peer's messages are recognized by: its Init MAC key,
+// and the keys of its sealed frames.
 type authKey struct {
-	wg  wireguard.PublicKey
-	key []byte
+	wg     wireguard.PublicKey
+	key    []byte
+	frames *frameKeys
 }
 
 // bucket is a token bucket.
@@ -138,7 +140,7 @@ func (m *Manager) SetIdentity(priv wireguard.PrivateKey) error {
 	m.mu.Lock()
 	m.wgPriv = k
 	for wg, st := range m.peers {
-		st.authKey = m.initKey(wg)
+		st.authKey, st.frames = m.pairKeys(wg)
 	}
 	m.reindex()
 	m.schedule()
@@ -146,33 +148,14 @@ func (m *Manager) SetIdentity(priv wireguard.PrivateKey) error {
 	return nil
 }
 
-// initKey derives the Init MAC key for a peer (m.mu held or during setup).
+// initKey is a peer's Init MAC key (m.mu held or during setup).
 func (m *Manager) initKey(peer wireguard.PublicKey) []byte {
-	if m.wgPriv == nil {
-		return nil
-	}
-	pub, err := ecdh.X25519().NewPublicKey(peer[:])
-	if err != nil {
-		return nil
-	}
-	ss, err := m.wgPriv.ECDH(pub)
-	if err != nil {
-		return nil
-	}
-	a, b := m.static.WG[:], peer[:]
-	if bytes.Compare(a, b) > 0 {
-		a, b = b, a
-	}
-	k, err := hkdf.Key(sha256.New, ss, append(append([]byte{}, a...), b...), "subspace-pq-init-auth", 32)
-	clear(ss)
-	if err != nil {
-		return nil
-	}
+	k, _ := m.pairKeys(peer)
 	return k
 }
 
-// reindex rebuilds what openInit reads without the lock: every peer's MAC
-// key, and the peers expected at each source address (their endpoints from
+// reindex rebuilds what openInit and openFrame read without the lock: every
+// peer's keys, and the peers expected at each source address (their endpoints from
 // the map, where each last answered directly, and its relay address); and
 // what reassembly reads: the addresses and ports peers are known at (those,
 // and where a message of each came from since its last exchange). m.mu is
@@ -185,7 +168,7 @@ func (m *Manager) reindex() {
 		if st.authKey == nil {
 			continue
 		}
-		k := authKey{wg, st.authKey}
+		k := authKey{wg, st.authKey, st.frames}
 		auth = append(auth, k)
 		note := func(a netip.AddrPort) {
 			if !a.IsValid() {
@@ -212,6 +195,7 @@ func (m *Manager) reindex() {
 	}
 	m.auth, m.known = auth, known
 	m.knownSrc.Store(&known)
+	m.allPeers.Store(&auth)
 	m.exactSrc.Store(&exact)
 }
 
@@ -309,15 +293,26 @@ func (m *Manager) unopen(o opened) {
 
 // openInit finds which peer sent an authenticated Init (a MAC per peer
 // tried, before any KEM work), checks its timestamp against our clock
-// and against replays, and returns the inner v2 Init.
-func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool) (opened, bool) {
-	if len(msg) <= initAuthExtra || msg[0] != TypeInitAuth {
+// and against replays, and returns the inner v2 Init. by is who sealed the
+// frames it came in (nil: it came in the clear): then it is that peer's or
+// nobody's, and there is nothing to search.
+func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool, by *frameKeys) (opened, bool) {
+	// (The size is part of the form: junk that is to cost a search has to be
+	// as long as an Init.)
+	if len(msg) != initAuthExtra+keyx.InitSize || msg[0] != TypeInitAuth {
 		return opened{}, false
 	}
 	ts, mac, inner := msg[1:9], msg[9:25], msg[25:]
 	src := sourceOf(from, relayed)
 	m.mu.Lock()
 	known, all := m.known[src], m.auth
+	if by != nil {
+		known = slices.DeleteFunc(slices.Clone(known), func(k authKey) bool { return k.wg != by.peer })
+		all = nil
+		if st := m.peers[by.peer]; st != nil && st.authKey != nil {
+			all = []authKey{{by.peer, st.authKey, st.frames}}
+		}
+	}
 	m.mu.Unlock()
 
 	// The MACs are computed without the manager's lock: under a flood of
@@ -332,7 +327,7 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool) (opene
 	}
 	atKnown := found // from an address the peer is known at
 	if !found {
-		if !m.trials.allow(src, m.now()) {
+		if by == nil && !m.trials.allow(src, m.now()) {
 			return opened{}, false
 		}
 		for _, k := range all {

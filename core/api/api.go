@@ -185,6 +185,9 @@ const (
 	// entry in its peers' maps, for as long as the node's reports list it;
 	// one that doesn't ignores it, and the node's peers go on as before.
 	SyncCapPQRespTag = "pq-resp-tag"
+	// SyncCapPQSealed is another such word: the client opens sealed
+	// key-exchange frames (PeerCapPQSealed), and is told of peers that do.
+	SyncCapPQSealed = "pq-sealed-frames"
 )
 
 // SyncReportNeeded is the HTTP status a coordinator answers a sync with when
@@ -582,6 +585,12 @@ const (
 	// reports), never for a deployment as a whole and never by its version:
 	// a client that doesn't have it ignores an Init2.
 	PeerCapPQRespTag = "pq-resp-tag"
+	// PeerCapPQSealed: the peer opens sealed key-exchange frames
+	// (docs/spec.md §2), which only the pair can make or read. A node sends
+	// such a peer nothing of the key exchange in the clear. Like the tag, it
+	// is in a peer's entry only on the peer's own word (SyncCapPQSealed): a
+	// client that doesn't have it drops a sealed frame.
+	PeerCapPQSealed = "pq-sealed-frames"
 )
 
 // InboundRule admits new connections from Sources to Ports.

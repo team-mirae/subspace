@@ -168,6 +168,7 @@ func TestCopiesFromElsewhereLeaveThePeersAddressesTheirPlace(t *testing.T) {
 // through the relay nine times drew an Ack and eight more there, every
 // second, each charged to this node's share of the relay.
 func TestAcksThroughARelayAreLimited(t *testing.T) {
+	t.Parallel()
 	n := newNet(t, nil)
 	n.establish()
 	const seconds = 120

@@ -337,13 +337,14 @@ func (c *Coordinator) orderSearchDomains(zones []string, self model.Tranche, sna
 // they follow what the peer reports itself: what a peer claims changes
 // only the forms of its own pairs.
 //
-// api.PeerCapPQRespTag is apart from those: only on the peer's own word in
-// a report this coordinator holds, whatever the deployment declares and
-// whatever the entry is. A node sends a peer that has it nothing but the
-// Init2 form of the key exchange, which a client without it never answers,
-// and clients that are not this one (other platforms) get it at their own
-// pace. A peer not heard from since this coordinator started is without it
-// until its first report, and its pairs use the older form meanwhile.
+// api.PeerCapPQRespTag and api.PeerCapPQSealed are apart from those: only on
+// the peer's own word in a report this coordinator holds, whatever the
+// deployment declares and whatever the entry is. A node sends a peer that
+// has them nothing but the Init2 form of the key exchange, and nothing but
+// sealed frames, which a client without them never answers, and clients
+// that are not this one (other platforms) get them at their own pace. A
+// peer not heard from since this coordinator started is without them until
+// its first report, and its pairs use the older forms meanwhile.
 func (c *Coordinator) peerCaps(bare bool, ds nodeState, live bool) []string {
 	var caps []string
 	if bare || (live && ds.Instance != "" && versionSince(ds.Version, "v0.5.8")) {
@@ -351,6 +352,9 @@ func (c *Coordinator) peerCaps(bare bool, ds nodeState, live bool) []string {
 	}
 	if live && ds.PQRespTag {
 		caps = append(caps, api.PeerCapPQRespTag)
+	}
+	if live && ds.PQSealed {
+		caps = append(caps, api.PeerCapPQSealed)
 	}
 	return caps
 }

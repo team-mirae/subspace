@@ -105,7 +105,9 @@ EOF
 full() {
 	quick
 	log "race detector"
-	CGO_ENABLED=1 go test -count=1 -race ./...
+	# Every package gets 20 minutes, not go test's 10: client/pq computes for
+	# several under the race detector, more on a slow or busy machine.
+	CGO_ENABLED=1 go test -count=1 -race -timeout 20m ./...
 	note "race detector"
 	fuzz
 	log "kernel WireGuard interop (Docker, $(docker info --format '{{.KernelVersion}}' 2>/dev/null))"

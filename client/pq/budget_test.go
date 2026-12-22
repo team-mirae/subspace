@@ -223,7 +223,7 @@ func TestInitDroppedFromFullLaneIsAnsweredLater(t *testing.T) {
 	}
 	from := netip.MustParseAddrPort("192.0.2.5:5001")
 	dropped := r.work.dropped.Load()
-	r.dispatch(sealed, from, false)
+	r.dispatch(sealed, from, form{})
 	if r.work.dropped.Load() != dropped+1 {
 		t.Fatal("the Init was not dropped")
 	}
@@ -234,7 +234,7 @@ func TestInitDroppedFromFullLaneIsAnsweredLater(t *testing.T) {
 		return len(r.work.lanes[si.WG]) == 0
 	})
 
-	r.dispatch(sealed, netip.MustParseAddrPort("198.51.100.5:5001"), false)
+	r.dispatch(sealed, netip.MustParseAddrPort("198.51.100.5:5001"), form{})
 	waitFor(t, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -257,18 +257,18 @@ func TestOlderInitAnsweredLateLeavesNewerOnesState(t *testing.T) {
 	from := netip.MustParseAddrPort("192.0.2.5:5001")
 
 	initA := sealedInit(t, i, sr)
-	oA, ok := r.openInit(initA, from, false)
+	oA, ok := r.openInit(initA, from, false, nil)
 	if !ok || oA.dup {
 		t.Fatal("Init A was not taken")
 	}
 	off.Add(int64(2 * minInitInterval))
 	initB := sealedInit(t, i, sr)
-	oB, ok := r.openInit(initB, from, false)
+	oB, ok := r.openInit(initB, from, false, nil)
 	if !ok || oB.dup {
 		t.Fatal("Init B was not taken")
 	}
 	// A's answer is made only now, while B waits to be (or was dropped).
-	r.handleInit(oA, from, false, false)
+	r.handleInit(oA, from, false, form{})
 	r.mu.Lock()
 	st := r.peers[si.WG]
 	gotResp := st.lastResp != nil
@@ -279,7 +279,7 @@ func TestOlderInitAnsweredLateLeavesNewerOnesState(t *testing.T) {
 	// B was dropped after all: it is put back, so a copy of it is taken
 	// as a fresh Init and answered, not left waiting as a copy.
 	r.unopen(oB)
-	o, ok := r.openInit(initB, from, false)
+	o, ok := r.openInit(initB, from, false, nil)
 	if !ok || o.dup {
 		t.Fatalf("a copy of the dropped Init B was not taken afresh (ok %v, dup %v)", ok, o.dup)
 	}

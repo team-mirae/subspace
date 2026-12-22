@@ -3,6 +3,8 @@
 package api
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -31,15 +33,20 @@ func CheckPeerChainLen(n int) error {
 // first, against roots, for usage and as of now. Its cost is bounded:
 // crypto/x509 tries every certificate that could have issued another, each
 // with a signature check over a key of the peer's choosing, up to 100 of
-// them, so the length of the chain is what limits the work a peer can ask
-// for before it is known to be anybody.
+// them. The length of the chain and the kind of those keys limit the work a
+// peer can ask for before it is known to be anybody. The root and every
+// intermediate of a subspace network have ECDSA P-256 keys (master/ca), so
+// certificates with any other key are left out: none can lead to the root,
+// and one RSA key of the largest size costs as much as a dozen of P-256.
 func VerifyPeerChain(chain []*x509.Certificate, roots *x509.CertPool, usage x509.ExtKeyUsage, now time.Time) error {
 	if err := CheckPeerChainLen(len(chain)); err != nil {
 		return err
 	}
 	inter := x509.NewCertPool()
 	for _, c := range chain[1:] {
-		inter.AddCert(c)
+		if k, ok := c.PublicKey.(*ecdsa.PublicKey); ok && k.Curve == elliptic.P256() {
+			inter.AddCert(c)
+		}
 	}
 	_, err := chain[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, CurrentTime: now,
 		KeyUsages: []x509.ExtKeyUsage{usage}})

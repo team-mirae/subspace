@@ -3,9 +3,11 @@
 package api
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"math/big"
@@ -13,6 +15,55 @@ import (
 	"testing"
 	"time"
 )
+
+// A certificate whose key is not of the kind the network's issuers have is
+// left out before any signature is checked with that key, even when it would
+// lead to the root.
+func TestVerifyPeerChainIssuerKeys(t *testing.T) {
+	now := time.Now()
+	rootKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	p256, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	p384, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := func(cn string, isCA bool, pub any, parent *x509.Certificate, parentKey crypto.Signer) *x509.Certificate {
+		t.Helper()
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: cn}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+			IsCA: isCA, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+		if isCA {
+			tmpl.KeyUsage, tmpl.ExtKeyUsage = x509.KeyUsageCertSign, nil
+		}
+		if parent == nil {
+			parent = tmpl
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, pub, parentKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	root := issue("root", true, rootKey.Public(), nil, rootKey)
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	for name, c := range map[string]struct {
+		key crypto.Signer
+		ok  bool
+	}{"P-256": {p256, true}, "P-384": {p384, false}, "RSA": {rsaKey, false}} {
+		inter := issue("intermediate", true, c.key.Public(), root, rootKey)
+		leaf := issue("node", false, leafKey.Public(), inter, c.key)
+		err := VerifyPeerChain([]*x509.Certificate{leaf, inter}, roots, x509.ExtKeyUsageClientAuth, now)
+		if c.ok != (err == nil) {
+			t.Errorf("an intermediate with a %s key: %v", name, err)
+		}
+	}
+}
 
 func TestVerifyPeerChain(t *testing.T) {
 	now := time.Now()

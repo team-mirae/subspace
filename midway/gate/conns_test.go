@@ -98,24 +98,24 @@ func TestConnLimiterFairShare(t *testing.T) {
 	// Small cases: two sites holding 2 of 4 each are over a third, the
 	// share once a newcomer's site is counted.
 	l = NewConnLimiter(4, 2, 2)
-	for _, a := range []string{"198.51.100.1:1", "198.51.100.1:2", "198.51.101.1:1", "198.51.101.1:2"} {
+	for _, a := range []string{"198.51.100.1:1", "198.51.100.1:2", "192.0.2.1:1", "192.0.2.1:2"} {
 		lc, _, ok := l.testAdmit(a)
 		if !ok {
 			t.Fatal("refused within the limits")
 		}
 		l.ConnState(lc, http.StateActive)
 	}
-	if _, _, ok := l.testAdmit("198.51.102.1:1"); !ok {
+	if _, _, ok := l.testAdmit("203.0.113.1:1"); !ok {
 		t.Fatal("2 of 4 from each of 2 sites is over a third, the share with the newcomer's")
 	}
 	l = NewConnLimiter(4, 1, 1)
-	for _, a := range []string{"198.51.100.1:1", "198.51.101.1:1", "198.51.102.1:1", "198.51.103.1:1"} {
+	for _, a := range []string{"198.51.100.1:1", "192.0.2.1:1", "203.0.113.1:1", "[2001:db8::1]:1"} {
 		lc, _, _ := l.testAdmit(a)
 		l.ConnState(lc, http.StateActive)
 	}
 	// Each holds 1 of 4: a fifth site's share would be 0, but the newcomer
 	// would then hold as much as the one it displaced.
-	if _, _, ok := l.testAdmit("198.51.104.1:1"); ok {
+	if _, _, ok := l.testAdmit("[2001:db8:1::1]:1"); ok {
 		t.Fatal("a site with one busy connection lost it to a newcomer that would hold as much")
 	}
 }

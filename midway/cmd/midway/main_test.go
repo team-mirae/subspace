@@ -292,9 +292,6 @@ func TestServerNameCantWriteLogLines(t *testing.T) {
 	}
 }
 
-// Finding #91: a certificate is managed for the names the route table has,
-// and no longer once a route is gone. Finding #126: every name's manager
-// uses the one account.
 // The public server refuses headers past the limit, and says on HTTP/2 what
 // that is and how many requests a connection may have open.
 func TestPublicServerLimits(t *testing.T) {
@@ -354,6 +351,9 @@ func TestLimitFlags(t *testing.T) {
 	}
 }
 
+// Finding #91: a certificate is managed for the names the route table has,
+// and no longer once a route is gone. Finding #126: every name's manager
+// uses the one account.
 func TestCertManagerFollowsRoutes(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(&syncBuf{}, nil))
 	// Nothing listens on port 1: each manager fails to reach the CA and

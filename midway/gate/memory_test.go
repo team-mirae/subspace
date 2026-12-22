@@ -49,12 +49,12 @@ func TestGuardMemory(t *testing.T) {
 		add("big", fmt.Sprintf("198.51.100.1:%d", i), http.StateActive, true)
 	}
 	for i := range 3 {
-		add("resting", fmt.Sprintf("198.51.101.1:%d", i), http.StateActive, false)
+		add("resting", fmt.Sprintf("192.0.2.1:%d", i), http.StateActive, false)
 	}
 	for i := range 2 {
-		add("small", fmt.Sprintf("198.51.102.1:%d", i), http.StateActive, true)
+		add("small", fmt.Sprintf("203.0.113.1:%d", i), http.StateActive, true)
 	}
-	add("idle", "198.51.103.1:1", http.StateIdle, false)
+	add("idle", "[2001:db8::1]:1", http.StateIdle, false)
 	closed := func(kind string) (n int) {
 		for _, tc := range conns[kind] {
 			if tc.closed {
@@ -107,7 +107,7 @@ func TestGuardMemoryLetsRequestsEnd(t *testing.T) {
 	held.Store(200)
 	resting, tc, _ := l.testAdmit("198.51.100.1:1")
 	l.ConnState(resting, http.StateActive)
-	other, otc, _ := l.testAdmit("198.51.101.1:1")
+	other, otc, _ := l.testAdmit("192.0.2.1:1")
 	l.ConnState(other, http.StateActive)
 	other.atUpstream()
 

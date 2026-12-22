@@ -10,9 +10,11 @@ name: basic
 # push ends the run before it. Like ci.yml it holds no secrets and reads the
 # repository only; keep it that way, and never give it a pull_request_target
 # trigger. Actions are pinned to a commit, with the tag they came from beside it.
+#
+# Pull requests have no paths-ignore: the ruleset of main requires this check,
+# and one that a path filter skips stays pending and blocks the merge.
 on:
   pull_request:
-    paths-ignore: ["**.md", "docs/**", "brand/**"]
   push:
     branches: [main]
     paths-ignore: ["**.md", "docs/**", "brand/**"]

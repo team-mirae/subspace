@@ -18,6 +18,7 @@ import (
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/relayproto"
+	"github.com/team-mirae/subspace/core/udpio"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
 
@@ -248,5 +249,83 @@ func TestCompactThroughSock(t *testing.T) {
 	n, from, err := s.ReadFromUDPAddrPort(buf)
 	if err != nil || !bytes.Equal(buf[:n], wgData(1)) || from != paths.Virtual(peer, VirtualWGPort) {
 		t.Fatalf("the device reads %x from %v (%v)", buf[:n], from, err)
+	}
+}
+
+// A run of compact Delivers that the relay sent together, which one read of
+// the socket brings joined where the system does that, reaches the device
+// whole and in order: putting back the bytes that the form leaves out of one
+// of them touches none of its neighbours. One in five carries the key
+// exchange, whose frames go to it as they were sent.
+func TestCompactDeliveriesArrivingTogether(t *testing.T) {
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := wireguard.GeneratePrivateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewSock(uc, priv)
+	defer s.Close()
+	relay, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+
+	peer := keyN(1)
+	m := managerWith(t, "r")
+	r := m.relays["r"]
+	key := bytes.Repeat([]byte{7}, 32)
+	r.udpAddr, r.key, r.macs, r.senders = relay.LocalAddr().(*net.UDPAddr).AddrPort(), key, newMACers(key), []Key{peer}
+	paths := NewPaths(m, func(k Key) netip.AddrPort { return netip.AddrPort{} })
+	paths.SetPeers(map[Key][]netip.AddrPort{peer: nil})
+	m.cfg.IsPeer = paths.Has
+	exchanges := make(chan []byte, 256)
+	m.cfg.Deliver = func(src Key, ch byte, p []byte) {
+		if ch == relayproto.ChannelPQ {
+			exchanges <- bytes.Clone(p)
+			return
+		}
+		s.Deliver(src, p)
+	}
+	s.SetRelay(m, paths)
+
+	to := uc.LocalAddr().(*net.UDPAddr).AddrPort()
+	mac, w := relayproto.NewMACer(key), udpio.NewWriter(relay)
+	buf := make([]byte, 2048)
+	ctr := uint64(0)
+	for round := range 20 {
+		var ds []udpio.Datagram
+		var data, pq [][]byte
+		for i := range 60 {
+			ctr++
+			ch, p := relayproto.ChannelWG, append(wgData(ctr), bytes.Repeat([]byte{byte(ctr)}, 1000)...)
+			if i%5 == 4 {
+				ch, p = relayproto.ChannelPQ, append([]byte{'S', 'Q', 2}, bytes.Repeat([]byte{byte(ctr)}, 1000)...)
+				pq = append(pq, p)
+			} else {
+				data = append(data, p)
+			}
+			ds = append(ds, udpio.Datagram{B: relayproto.AppendCompact(nil, mac, ctr, 0, peer, ch, p), Addr: to})
+		}
+		w.Send(ds)
+		for i, want := range data {
+			n, from, err := s.ReadFromUDPAddrPort(buf)
+			if err != nil || !bytes.Equal(buf[:n], want) || from != paths.Virtual(peer, VirtualWGPort) {
+				t.Fatalf("round %d, message %d: the device reads %d bytes from %v (%v), want %d", round, i, n, from, err, len(want))
+			}
+		}
+		for i, want := range pq {
+			select {
+			case p := <-exchanges:
+				if !bytes.Equal(p, want) {
+					t.Fatalf("round %d, exchange frame %d: %d bytes that differ from the %d sent", round, i, len(p), len(want))
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("round %d: exchange frame %d did not arrive", round, i)
+			}
+		}
 	}
 }

@@ -279,6 +279,8 @@ func (t *fragTable) place(fr fragment, from netip.AddrPort, relayed bool, now ti
 		// flood of first fragments can't lock everyone out, and a source
 		// that floods only loses its own; then the oldest of the source's
 		// pool, so sources no peer is known at only push out each other.
+		// (An address that sends sealed frames of several peers is as many
+		// sources, and two of those fill the pool for unknown addresses.)
 		// The evicted entry and its buffers are used again: a flood on a
 		// full table allocates nothing.
 		perSrc, caps := maxFragsPerSrc, poolCap

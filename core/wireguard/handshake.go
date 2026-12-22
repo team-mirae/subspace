@@ -140,9 +140,11 @@ type Peer struct {
 	// Initiator: the timestamp of the last initiation made.
 	sentTimestamp [tai64nSize]byte
 
-	// Responder: replay and flood protection for initiations.
-	latestTimestamp [tai64nSize]byte
-	lastInitiation  time.Time
+	// Responder: replay and flood protection for initiations. (See
+	// freshTimestamp; aheadFirst and aheadLast are zero for none.)
+	latestTimestamp       [tai64nSize]byte
+	aheadFirst, aheadLast [tai64nSize]byte
+	lastInitiation        time.Time
 
 	// Towards the remote: mac1/cookie keys derived from its public key, the
 	// latest cookie it sent us, and the mac1 of our last handshake message.
@@ -314,14 +316,14 @@ func (l *Local) ConsumeInitiation(msg []byte, lookup func(PublicKey) *Peer) (*Pe
 
 	// Only now, with the message fully authenticated, apply replay and flood
 	// checks and touch the peer's state.
-	if !tai64nAfter(ts, p.latestTimestamp) {
+	now := l.Now()
+	if !p.freshTimestamp(ts, now) {
 		return nil, ErrReplayedHS
 	}
-	now := l.Now()
 	if !p.lastInitiation.IsZero() && now.Sub(p.lastInitiation) < HandshakeInitiationRate {
 		return nil, ErrFlood
 	}
-	p.latestTimestamp = ts
+	p.noteTimestamp(ts, now)
 	p.lastInitiation = now
 
 	p.state = hsInitiationConsumed
@@ -330,6 +332,54 @@ func (l *Local) ConsumeInitiation(msg []byte, lookup func(PublicKey) *Peer) (*Pe
 	p.remoteIdx = binary.LittleEndian.Uint32(msg[4:8])
 	p.ephemeral = nil
 	return p, nil
+}
+
+// maxClockAhead is how far ahead of this node's clock the timestamp of an
+// initiation may be for both clocks to pass for right.
+const maxClockAhead = 2 * time.Minute
+
+// freshTimestamp reports whether an initiation with the timestamp ts may be
+// taken: whether it is later than every one taken before.
+//
+// Timestamps far ahead of this node's clock are the exception: one of the
+// two clocks was wrong when they were taken. If it was the peer's, all that
+// it sends once its clock is right comes before them, and it would be kept
+// out until that time comes. So they are counted apart: nothing between the
+// first and the last of them is taken again, and a timestamp that is not
+// ahead is held against the latest of the others. If it was this node's
+// clock, it gets to them when it is put right, and they count like any
+// other. No timestamp is taken twice either way. p.mu is held.
+func (p *Peer) freshTimestamp(ts [tai64nSize]byte, now time.Time) bool {
+	limit := tai64n(now.Add(maxClockAhead))
+	if tai64nAfter(p.aheadLast, p.latestTimestamp) && !tai64nAfter(p.aheadLast, limit) {
+		p.latestTimestamp = p.aheadLast
+		clear(p.aheadFirst[:])
+		clear(p.aheadLast[:])
+	}
+	switch {
+	case !tai64nAfter(ts, p.latestTimestamp):
+		return false
+	case tai64nAfter(ts, limit):
+		return tai64nAfter(ts, p.aheadLast)
+	}
+	return p.aheadLast == [tai64nSize]byte{} || tai64nAfter(p.aheadFirst, ts)
+}
+
+// noteTimestamp records that an initiation with the timestamp ts, which
+// freshTimestamp let through, was taken. p.mu is held.
+func (p *Peer) noteTimestamp(ts [tai64nSize]byte, now time.Time) {
+	if !tai64nAfter(ts, tai64n(now.Add(maxClockAhead))) {
+		p.latestTimestamp = ts
+		return
+	}
+	if p.aheadLast == [tai64nSize]byte{} {
+		p.aheadFirst = ts
+		if p.latestTimestamp == [tai64nSize]byte{} {
+			// The first from this peer: what it sent before now is old.
+			p.latestTimestamp = tai64n(now)
+		}
+	}
+	p.aheadLast = ts
 }
 
 // CreateResponse answers a consumed initiation, using localIndex as the

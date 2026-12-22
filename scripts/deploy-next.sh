@@ -25,7 +25,41 @@
 #
 # Elastic IPs: only `takeover` touches them, and only with associate-address.
 # Nothing here releases an address, and no stack references one.
+#
+# What the hosts run is decided on this machine: the build, the hashes the hosts
+# check, the commands they run as root. So this script works with the system's own
+# tools (git, shasum, python3...), not with ones put first on $PATH; the AWS CLI
+# and docker, which live elsewhere, are looked up there once and called by that
+# path. See scripts/publish.sh, which does the same.
 set -eu
+# Nor with a shell function from the environment (scripts/publish.sh says why).
+case "
+$(/usr/bin/env)" in
+*"
+BASH_FUNC_"*)
+	/bin/echo "deploy-next: the environment holds exported shell functions (BASH_FUNC_...); start scripts/deploy-next.sh from a shell without them" >&2
+	exit 1
+	;;
+"
+")
+	/bin/echo "deploy-next: can't read the environment with /usr/bin/env" >&2
+	exit 1
+	;;
+esac
+user_path=$PATH
+aws_bin=$(command -v aws 2>/dev/null) || aws_bin=""
+docker_bin=$(command -v docker 2>/dev/null) || docker_bin=""
+case $aws_bin in /*) ;; *) aws_bin="" ;; esac
+case $docker_bin in /*) ;; *) docker_bin="" ;; esac
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+# The AWS CLI keeps your $PATH: it runs the session-manager-plugin it finds there.
+aws() { PATH=$user_path "${aws_bin:?deploy-next: no aws CLI on \$PATH}" "$@"; }
+aws_exec() { exec /usr/bin/env "PATH=$user_path" "${aws_bin:?deploy-next: no aws CLI on \$PATH}" "$@"; }
+release_docker() {
+	SUBSPACE_DOCKER=${docker_bin:?deploy-next: no docker on \$PATH (SUBSPACE_RELEASE_BUILD=native builds with the Go of this machine)} \
+		scripts/release-docker.sh "$@"
+}
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 ENVFILE=${DEPLOY_ENV:-local/deploy-next.env}
@@ -100,7 +134,7 @@ ssm() {
 	case $script in */root/install-*) script=$(pin_install "$script") || exit 1 ;; esac
 	id=$(instance_of "$role")
 	[ -n "$id" ] && [ "$id" != None ] || die "no $role instance (deploy-next.sh host $role)"
-	params=$(python3 -c 'import json,sys; print(json.dumps({"commands": [sys.argv[1]], "executionTimeout": ["1800"]}))' "$script")
+	params=$(python3 -I -c 'import json,sys; print(json.dumps({"commands": [sys.argv[1]], "executionTimeout": ["1800"]}))' "$script")
 	cid=$(aws ssm send-command --instance-ids "$id" --document-name AWS-RunShellScript \
 		--comment "deploy-next" --parameters "$params" --query Command.CommandId --output text)
 	while :; do
@@ -137,7 +171,7 @@ case $cmd in
 check)
 	aws sts get-caller-identity --query Arn --output text || die "no AWS session: run aws login"
 	if [ "$BUILD" = docker ]; then
-		scripts/release-docker.sh --image || die "the build image is not ready (scripts/release-docker.sh header; SUBSPACE_RELEASE_BUILD=native builds with the Go of this machine)"
+		release_docker --image || die "the build image is not ready (scripts/release-docker.sh header; SUBSPACE_RELEASE_BUILD=native builds with the Go of this machine)"
 	else
 		scripts/release.sh --check-env || die "the release build environment is not ready (scripts/release.sh header)"
 	fi
@@ -155,10 +189,15 @@ build)
 	case $VERSION in *-dirty) [ "${ALLOW_DIRTY:-}" = 1 ] || die "uncommitted changes ($VERSION): commit them, or set ALLOW_DIRTY=1 to build what is on disk" ;; esac
 	# The image is given the commit, never what is on disk.
 	case $BUILD:$VERSION in docker:*-dirty) die "what is on disk and not committed ($VERSION) is built natively only: SUBSPACE_RELEASE_BUILD=native ALLOW_DIRTY=1" ;; esac
+	# One commit, read once: HEAD can move while the build runs.
+	commit=$(git rev-parse --verify --quiet "HEAD^{commit}") || die "this repository has no commit"
+	tagged=$(git rev-parse --verify --quiet "refs/tags/$VERSION^{commit}" || true)
+	[ -z "$tagged" ] || [ "$tagged" = "$commit" ] ||
+		echo "deploy-next: WARNING: building commit $commit as $VERSION, and the tag $VERSION is another commit ($tagged)" >&2
 	rm -rf "$DIST"
 	mkdir -p "$DIST"
 	if [ "$BUILD" = docker ]; then
-		scripts/release-docker.sh -o "dist/next/$VERSION/.build" "$VERSION" >/dev/null
+		release_docker -r "$commit" -o "dist/next/$VERSION/.build" "$VERSION" >/dev/null
 	else
 		SUBSPACE_RELEASE_DIST="dist/next/$VERSION/.build" scripts/release.sh "$VERSION" >/dev/null
 	fi
@@ -166,7 +205,15 @@ build)
 		mv "$DIST/.build/${t%/*}_${t#*/}" "$DIST/${t%/*}-${t#*/}"
 	done
 	rm -rf "$DIST/.build"
-	cp deploy/next/install-master.sh deploy/next/install-relay.sh deploy/next/install-midway.sh deploy/midway.service "$DIST/"
+	# What root runs on the hosts comes from where the binaries came from: the
+	# commit, or, built natively, what is on disk.
+	for f in deploy/next/install-master.sh deploy/next/install-relay.sh deploy/next/install-midway.sh deploy/midway.service; do
+		if [ "$BUILD" = docker ]; then
+			git --no-replace-objects cat-file blob "$commit:$f" > "$DIST/$(basename "$f")"
+		else
+			cp "$f" "$DIST/"
+		fi
+	done
 	(cd "$DIST" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs shasum -a 256 > SHA256SUMS)
 	say "built $DIST"
 	cat "$DIST/SHA256SUMS"
@@ -276,7 +323,7 @@ status)
 	;;
 sh)
 	role=${1:?sh master|relay|midway}
-	exec aws ssm start-session --target "$(instance_of "$role")"
+	aws_exec ssm start-session --target "$(instance_of "$role")"
 	;;
 link)
 	# Over an interactive session: what it prints reaches this terminal and
@@ -284,8 +331,8 @@ link)
 	# link ends the user's earlier unused ones.
 	user=${1:-$ADMIN}
 	case $user in '' | *[!A-Za-z0-9._@-]*) die "link [USER]" ;; esac
-	exec aws ssm start-session --target "$(instance_of master)" --document-name AWS-StartInteractiveCommand \
-		--parameters "$(python3 -c 'import json,sys; print(json.dumps({"command": ["sudo master user register-link " + sys.argv[1]]}))' "$user")"
+	aws_exec ssm start-session --target "$(instance_of master)" --document-name AWS-StartInteractiveCommand \
+		--parameters "$(python3 -I -c 'import json,sys; print(json.dumps({"command": ["sudo master user register-link " + sys.argv[1]]}))' "$user")"
 	;;
 run)
 	role=${1:?run master|relay|midway CMD}

@@ -74,9 +74,19 @@ func TestPublishNeedsTheBucketBeforeBuilding(t *testing.T) {
 	}
 }
 
-// publish.sh refuses exported shell functions (BASH_FUNC_..., which macOS's
-// /bin/sh imports) before any of them can run in place of a tool or builtin.
-func TestPublishRefusesExportedFunctions(t *testing.T) {
+// The scripts that build, sign and deploy refuse exported shell functions
+// (BASH_FUNC_..., which macOS's /bin/sh imports) before any of them can run
+// in place of a tool or builtin.
+func TestScriptsRefuseExportedFunctions(t *testing.T) {
+	// Each with arguments it refuses for a reason of its own, for a shell
+	// that drops the functions.
+	for _, args := range [][]string{{"publish.sh", "v1.2.3", "--signed", "--instance-connect"}, {"release-docker.sh", "--compare"},
+		{"deploy-next.sh", "status"}, {"release-mfa.sh"}} {
+		t.Run(args[0], func(t *testing.T) { refusesExportedFunctions(t, args[0], args[1:]...) })
+	}
+}
+
+func refusesExportedFunctions(t *testing.T, name string, args ...string) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script")
 	}
@@ -84,23 +94,23 @@ func TestPublishRefusesExportedFunctions(t *testing.T) {
 	if bash, err := exec.LookPath("bash"); err == nil {
 		shells = append(shells, [2]string{bash, "sh"})
 	}
-	script, _ := filepath.Abs("../publish.sh")
+	script, _ := filepath.Abs("../" + name)
 	for _, sh := range shells {
 		home := t.TempDir()
 		marks := filepath.Join(home, "ran")
 		os.Mkdir(marks, 0o755)
-		env := []string{"PATH=/usr/bin:/bin", "HOME=" + home, "RELEASE_YUBIKEY=no"}
+		env := []string{"PATH=/usr/bin:/bin", "HOME=" + home, "RELEASE_YUBIKEY=no", "DEPLOY_ENV=" + filepath.Join(home, "none")}
 		for _, name := range []string{"[", "test", "echo", "cd", "command", "eval", "printf", "dirname", "grep",
 			"cp", "tar", "git", "aws", "mktemp", "rm", "env", "sed"} {
 			env = append(env, "BASH_FUNC_"+name+"%%=() { /usr/bin/touch '"+marks+"/"+name+"'; return 0; }")
 		}
-		cmd := exec.Command(sh[0], script, "v1.2.3", "--signed", "--instance-connect")
+		cmd := exec.Command(sh[0], append([]string{script}, args...)...)
 		cmd.Args[0] = sh[1]
 		cmd.Env = env
 		out, err := cmd.CombinedOutput()
 		// A shell that drops such variables (dash) passes neither functions nor the
-		// variables on; then publish goes on to its own first refusal (here, no
-		// coordinator instance id), still without running any of them.
+		// variables on; then the script goes on to its own first refusal, still
+		// without running any of them.
 		if shellPassesOn(t, sh[0], sh[1], env[len(env)-1]) {
 			if err == nil || !strings.Contains(string(out), "exported shell functions") {
 				t.Errorf("%s as %s: %v\n%s", sh[0], sh[1], err, out)
@@ -113,7 +123,7 @@ func TestPublishRefusesExportedFunctions(t *testing.T) {
 			for _, e := range ran {
 				names = append(names, e.Name())
 			}
-			t.Errorf("%s as %s: publish.sh ran functions from the environment: %v", sh[0], sh[1], names)
+			t.Errorf("%s as %s: %s ran functions from the environment: %v", sh[0], sh[1], name, names)
 		}
 	}
 }

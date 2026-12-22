@@ -686,8 +686,10 @@ func deployNext(t *testing.T, built bool, env []string, args ...string) (string,
 	if runtime.GOOS == "windows" {
 		t.Skip("shell scripts")
 	}
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("no python3")
+	for _, tool := range []string{"python3", "git"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip("no " + tool)
+		}
 	}
 	root := t.TempDir()
 	writeExec(t, filepath.Join(root, "scripts/deploy-next.sh"), readFile(t, "../deploy-next.sh"))
@@ -700,6 +702,15 @@ func deployNext(t *testing.T, built bool, env []string, args ...string) (string,
 		"kind=image out=\nwhile [ $# -gt 1 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n[ -z \"$out\" ] && exit 0\n"+platforms)
 	for _, f := range []string{"deploy/next/install-master.sh", "deploy/next/install-relay.sh", "deploy/next/install-midway.sh", "deploy/midway.service"} {
 		writeExec(t, filepath.Join(root, f), "as committed: "+f+"\n")
+	}
+	(&dockerBox{t, root}).git("init", "-q")
+	(&dockerBox{t, root}).git("add", "scripts", "deploy")
+	(&dockerBox{t, root}).git("-c", "user.name=test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
+	writeExec(t, filepath.Join(root, "deploy/next/install-relay.sh"), "on disk, not committed\n")
+	writeExec(t, filepath.Join(root, "stubs/docker"), "#!/bin/sh\nexit 1\n")
+	// Not to be run: the tools are the system's, whatever comes first on PATH.
+	for _, tool := range []string{"git", "shasum", "python3", "sed", "cp"} {
+		writeExec(t, filepath.Join(root, "stubs", tool), "#!/bin/sh\necho '"+tool+" from PATH' >&2\nexit 1\n")
 	}
 	writeExec(t, filepath.Join(root, "env"), `REGION=REGION VPC_ID=vpc-0 SUBNET_ID=subnet-0 IMAGE_ID=ami-0
 CONTROL_HOST=master.example.com MESH_DOMAIN=subspace.example.com GATE_DOMAIN=midway.example.net
@@ -815,7 +826,7 @@ func TestDeployNextBuildAndBase(t *testing.T) {
 	// directory of its own; the binaries end up named as the hosts ask for
 	// them, beside the install scripts and the list of hashes.
 	out, calls, dist, err := deployNext(t, false, nil, "build")
-	if err != nil || !strings.Contains(calls, "release-docker.sh -o dist/next/v1/.build v1\n") || strings.Contains(calls, "release.sh ") {
+	if err != nil || !regexp.MustCompile("(?m)^release-docker\\.sh -r [0-9a-f]{40} -o dist/next/v1/\\.build v1$").MatchString(calls) || strings.Contains(calls, "release.sh ") {
 		t.Fatalf("build: %v\n%s\n%s", err, out, calls)
 	}
 	sums := readFile(t, filepath.Join(dist, "SHA256SUMS"))
@@ -826,11 +837,17 @@ func TestDeployNextBuildAndBase(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dist, ".build")); err == nil {
 		t.Error("the build's own directory was left behind")
 	}
+	// What root runs on the hosts is the commit's too, not what is on disk.
+	if got := readFile(t, filepath.Join(dist, "install-relay.sh")); got != "as committed: deploy/next/install-relay.sh\n" ||
+		!strings.Contains(sums, sha([]byte(got))+"  install-relay.sh\n") {
+		t.Errorf("the relay's install script is %q, which is not the commit's", got)
+	}
 	// SUBSPACE_RELEASE_BUILD=native: scripts/release.sh on this machine, as before.
 	native := []string{"SUBSPACE_RELEASE_BUILD=native"}
 	out, calls, dist, err = deployNext(t, false, native, "build")
 	if err != nil || !strings.Contains(calls, "release.sh v1\n") || strings.Contains(calls, "release-docker.sh") ||
-		readFile(t, filepath.Join(dist, "linux-arm64/subspace")) != "native\n" {
+		readFile(t, filepath.Join(dist, "linux-arm64/subspace")) != "native\n" ||
+		readFile(t, filepath.Join(dist, "install-relay.sh")) != "on disk, not committed\n" {
 		t.Fatalf("native build: %v\n%s\n%s", err, out, calls)
 	}
 	// The image is given the commit, so what is on disk and not committed is
@@ -859,10 +876,10 @@ func TestDeployNextBuildAndBase(t *testing.T) {
 	}
 	text := readFile(t, "../deploy-next.sh")
 	if !strings.Contains(text, `SUBSPACE_RELEASE_DIST="dist/next/$VERSION/.build" scripts/release.sh "$VERSION"`) ||
-		!strings.Contains(text, `scripts/release-docker.sh -o "dist/next/$VERSION/.build" "$VERSION"`) || strings.Contains(text, "go build") {
+		!strings.Contains(text, `release_docker -r "$commit" -o "dist/next/$VERSION/.build" "$VERSION"`) || strings.Contains(text, "go build") {
 		t.Error("deploy-next.sh build doesn't go through scripts/release.sh, in the image or on this machine")
 	}
-	if !strings.Contains(text, "deploy/midway.service \"$DIST/\"") {
+	if !strings.Contains(text, "deploy/midway.service; do\n") || !strings.Contains(sums, "  midway.service\n") {
 		t.Error("deploy-next.sh build doesn't ship deploy/midway.service")
 	}
 	_, calls, _, err = deployNext(t, false, []string{"MASTER_STACK=net2-master"}, "base")

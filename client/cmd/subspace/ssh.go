@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -98,6 +99,14 @@ func cmdSSH(args []string) error {
 		return err
 	}
 
+	// From here on a signal that would end this process goes to ssh instead
+	// (runPassing), and the key below is removed when ssh ends.
+	sig := make(chan os.Signal, 4)
+	for _, s := range []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP} {
+		if !signal.Ignored(s) { // nohup: stays ignored, for ssh too
+			signal.Notify(sig, s)
+		}
+	}
 	dir, err := os.MkdirTemp("", "subspace-ssh-")
 	if err != nil {
 		return err
@@ -126,7 +135,7 @@ func cmdSSH(args []string) error {
 	// Run ssh as a child (not exec) so the temporary key is removed after.
 	cmd := exec.Command(sshPath, argv[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	err = cmd.Run()
+	err = runPassing(cmd, sig)
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
 		os.RemoveAll(dir)
@@ -136,6 +145,28 @@ func cmdSSH(args []string) error {
 		os.Exit(1)
 	}
 	return err
+}
+
+// runPassing runs cmd and passes it the signals that arrive on sig. This
+// process catches them, so it is still there to clean up when cmd has ended
+// by one: a closed terminal, a Ctrl-C while ssh connects, a kill.
+func runPassing(cmd *exec.Cmd, sig <-chan os.Signal) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for {
+			select {
+			case s := <-sig:
+				cmd.Process.Signal(s)
+			case <-done:
+				return
+			}
+		}
+	}()
+	return cmd.Wait()
 }
 
 // checkSSHTarget checks the coordinator-supplied parts of the ssh command

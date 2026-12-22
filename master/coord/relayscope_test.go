@@ -13,6 +13,8 @@ import (
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/master/ca"
+	"github.com/team-mirae/subspace/master/coord"
 	"github.com/team-mirae/subspace/master/hostctl"
 )
 
@@ -169,5 +171,72 @@ func TestRotateTicketKey(t *testing.T) {
 	r4, _ := w.relaySync(aws, api.RelaySyncRequest{})
 	if bytes.Equal(r4.TicketKey, newKey) || len(r4.PreviousTicketKeys) != 0 {
 		t.Fatalf("relay config after a rotation without overlap: %+v", r4)
+	}
+}
+
+// The key a rotation makes signs, and one rotated away without an overlap
+// is not listed again, whatever the clock did in between: a key made while
+// the clock ran ahead doesn't stay the newest, also after a restart.
+func TestRotateTicketKeyClockSetBack(t *testing.T) {
+	w := setup(t)
+	mac := w.enroll("mac", "core")
+	w.enroll("vps", "core")
+	aws := w.enrollRelay("aws")
+	w.updateRelay(aws.result.NodeID, func(r *model.Relay) {
+		r.Status, r.Endpoints = model.RelayActive, []model.RelayEndpoint{{Transport: "udp", Host: "203.0.113.1", Port: 41900}}
+	})
+	start := time.Now()
+	at := func(d time.Duration) { w.setClock(func() time.Time { return start.Add(d) }) }
+	signer := func() ed25519.PublicKey { return w.c.CA.TicketKey().Public().(ed25519.PublicKey) }
+	rotate := func(overlap string) {
+		t.Helper()
+		if out := hostctl.Execute(w.c, hostctl.Request{Cmd: "relay rotate-ticket-key", Args: []string{"--overlap", overlap}, Caller: "test"}); out.Error != "" {
+			t.Fatal(out.Error)
+		}
+	}
+
+	// Rotated while the clock runs three hours ahead, which is then set
+	// right: the first key stays out.
+	first := signer()
+	at(3 * time.Hour)
+	rotate("0")
+	ahead := signer()
+	at(0)
+	if r, _ := w.relaySync(aws, api.RelaySyncRequest{}); bytes.Equal(ahead, first) || !bytes.Equal(r.TicketKey, ahead) || len(r.PreviousTicketKeys) != 0 {
+		t.Fatalf("relay config once the clock was set back: %+v", r)
+	}
+	// Rotated again before the clock gets to where it was: the new key signs.
+	rotate("0")
+	second := signer()
+	if bytes.Equal(second, ahead) {
+		t.Fatal("the key from before the rotation still signs")
+	}
+	if r, _ := w.relaySync(aws, api.RelaySyncRequest{}); !bytes.Equal(r.TicketKey, second) || len(r.PreviousTicketKeys) != 0 {
+		t.Fatalf("relay config after the rotation: %+v", r)
+	}
+	if m, _ := w.sync(mac, 0); m == nil {
+		t.Fatal("no map")
+	} else if _, err := m.Tickets.Verify(second); err != nil {
+		t.Fatalf("tickets after the rotation: %v", err)
+	}
+	// With an overlap the key before is listed for exactly that long.
+	rotate("1h")
+	third := signer()
+	if r, _ := w.relaySync(aws, api.RelaySyncRequest{}); bytes.Equal(third, second) || !bytes.Equal(r.TicketKey, third) ||
+		len(r.PreviousTicketKeys) != 1 || !bytes.Equal(r.PreviousTicketKeys[0], second) {
+		t.Fatalf("relay config during the overlap: %+v", r)
+	}
+	at(time.Hour)
+	if r, _ := w.relaySync(aws, api.RelaySyncRequest{}); !bytes.Equal(r.TicketKey, third) || len(r.PreviousTicketKeys) != 0 {
+		t.Fatalf("relay config after the overlap: %+v", r)
+	}
+	// A restart reads the same order from the store.
+	kek, _ := ca.NewKEK(make([]byte, 32))
+	again, err := coord.LoadAuthority(w.c.Store, kek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(again.TicketKey().Public().(ed25519.PublicKey), third) {
+		t.Fatal("another key signs after a restart")
 	}
 }

@@ -314,7 +314,8 @@ As in v0.5.8, everything here works with older relays, nodes and masters: new fi
 ### Ticket key rotation
 - `master relay rotate-ticket-key [--overlap D]` (default and maximum: the map lease, 24 h) stores a new ticket key, which signs from then on. Every node is sent a map with tickets under it at once.
 - `RelaySyncResponse.previous_ticket_keys` lists the key before it until the overlap ends (the new key's `not_before`). A relay accepts bundles signed with the current key or a listed previous one, and drops registrations whose bundle verifies under neither as soon as it applies a configuration without that key. Relays before v0.5.11 accept the current key only.
-- `--overlap 0` is for a key that must not be trusted any more: relays drop registrations made under it at their next sync, and nodes register again with their new maps.
+- `--overlap 0` is for a key that must not be trusted any more: relays drop registrations made under it at their next sync, and nodes register again with their new maps. The new key has no `not_before` then, so the old one is not listed again if the clock is set back.
+- The newest key by creation time signs. A rotation dates the new key after every ticket key before it, so it signs even if one of those was made while the master's clock ran ahead.
 
 ### Relay sync on the master
 - One waiting poll per relay: a newer one ends the older with 429 (Retry-After 1), as for node sync and gate polls.

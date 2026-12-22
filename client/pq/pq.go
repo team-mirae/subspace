@@ -180,6 +180,10 @@ type Manager struct {
 	install Installer
 	log     *slog.Logger
 	now     func() time.Time
+	// date is the clock for the times Inits carry (nil: now), and sentTime
+	// the last one sent.
+	date     atomic.Pointer[func() time.Time]
+	sentTime atomic.Uint64
 
 	frags  fragTable   // messages in assembly (its own lock)
 	trials trialBudget // scans for an Init's sender (its own lock)

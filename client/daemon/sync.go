@@ -44,12 +44,17 @@ const (
 	syncGap = time.Second
 	// renewTimeout bounds one renewal. Syncs wait for it.
 	renewTimeout = 45 * time.Second
+	// askAfter is how long after a sync starts the coordinator is asked for
+	// the time, if it is still not known, and askTimeout how long that may
+	// take (askTime).
+	askAfter   = 2 * time.Second
+	askTimeout = 10 * time.Second
 )
 
 // syncTimes are those for one session (tests shorten them; a zero value is
 // the constant).
 type syncTimes struct {
-	retryMin, retryMax, rejectMin, rejectMax, quick, gap time.Duration
+	retryMin, retryMax, rejectMin, rejectMax, quick, gap, ask time.Duration
 }
 
 func (t syncTimes) orDefault() syncTimes {
@@ -57,7 +62,7 @@ func (t syncTimes) orDefault() syncTimes {
 		v   *time.Duration
 		def time.Duration
 	}{{&t.retryMin, syncRetryMin}, {&t.retryMax, syncRetryMax}, {&t.rejectMin, rejectRetryMin}, {&t.rejectMax, rejectRetryMax},
-		{&t.quick, quickAnswer}, {&t.gap, syncGap}} {
+		{&t.quick, quickAnswer}, {&t.gap, syncGap}, {&t.ask, askAfter}} {
 		if *f.v <= 0 {
 			*f.v = f.def
 		}
@@ -101,6 +106,7 @@ func (s *session) newClientLocked() error {
 	if err != nil {
 		return err
 	}
+	c.Dated = s.d.clock.Answered
 	s.mu.Lock()
 	s.client, s.clientLeaf = c, nil
 	if len(chain) > 0 {
@@ -108,6 +114,33 @@ func (s *session) newClientLocked() error {
 	}
 	s.mu.Unlock()
 	return nil
+}
+
+// askTime asks the coordinator for the time, if the syncs' answers don't
+// tell it: the first sync of a daemon that holds the current map is a
+// long-poll, whose answer comes too late to say much, and so are all of an
+// idle node's. It waits a moment first, for the answer to a sync that is no
+// long-poll, or else for the connection the sync made. One at a time.
+func (s *session) askTime(ctx context.Context, c *control.Client, wait time.Duration) {
+	if !s.d.clock.Vague() || !s.asking.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.asking.Store(false)
+		ctx, cancel := context.WithTimeout(ctx, wait+askTimeout)
+		defer cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		if !s.d.clock.Vague() {
+			return
+		}
+		if err := c.AskTime(ctx); err != nil && ctx.Err() == nil {
+			s.d.log.Debug("asking the coordinator for the time", "err", err)
+		}
+	}()
 }
 
 // gate is a lock that is waited for with a context. The zero value is
@@ -287,6 +320,7 @@ func (s *session) syncLoop(ctx context.Context) {
 		case <-s.resync:
 		default:
 		}
+		s.askTime(ctx, c, times.ask)
 		req := s.syncRequest(needKEM)
 		rctx, rcancel := context.WithCancel(ctx)
 		go func() {

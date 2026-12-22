@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/team-mirae/subspace/client/meshtime"
 	"github.com/team-mirae/subspace/core/relayproto"
 	"github.com/team-mirae/subspace/core/udpio"
 	"github.com/team-mirae/subspace/core/wireguard"
@@ -51,6 +52,8 @@ type Sock struct {
 
 	batchMu sync.Mutex
 	out     batch // what WriteBatch sends; batchMu
+
+	date atomic.Pointer[func() time.Time] // SetDate
 
 	mu        sync.Mutex
 	onFatal   func(error) // told when reading the socket keeps failing (SetOnFatal)
@@ -162,6 +165,26 @@ func NewSock(udp *net.UDPConn, priv wireguard.PrivateKey) *Sock {
 	s.out.w = udpio.NewWriter(udp)
 	go s.read()
 	return s
+}
+
+// punchWindow is relayproto.PunchWindow in the milliseconds punches carry.
+// sentWindow is how far this node's clock must have been set back for its
+// punches to go by it at once (nextMs): a little more, or a peer whose clock
+// is ahead by a second would have taken the last one.
+const (
+	punchWindow = uint64(relayproto.PunchWindow / time.Millisecond)
+	sentWindow  = punchWindow + 10_000
+)
+
+// SetDate sets the clock punches are dated by, and the peers' held against
+// (client/meshtime). Without it that is the system's.
+func (s *Sock) SetDate(f func() time.Time) { s.date.Store(&f) }
+
+func (s *Sock) today() time.Time {
+	if f := s.date.Load(); f != nil {
+		return (*f)()
+	}
+	return time.Now()
 }
 
 // SetRelay connects the socket to the relay manager and path selector.
@@ -383,8 +406,8 @@ func (s *Sock) handleControl(b []byte, from netip.AddrPort) {
 		if err != nil {
 			return
 		}
-		now := time.Now()
-		peer, ok := s.peerOfTag(tag, now)
+		date := s.today()
+		peer, ok := s.peerOfTag(tag, date)
 		if !ok {
 			return
 		}
@@ -392,22 +415,11 @@ func (s *Sock) handleControl(b []byte, from netip.AddrPort) {
 		if k == nil || !relayproto.CheckMAC(k, b) {
 			return
 		}
-		if d := int64(ms) - now.UnixMilli(); d > int64(relayproto.PunchWindow/time.Millisecond) || -d > int64(relayproto.PunchWindow/time.Millisecond) {
-			return
-		}
 		s.mu.Lock()
-		w := s.seen[peer]
-		if w == nil {
-			if len(s.seen) >= 4096 { // peers come and go
-				clear(s.seen)
-			}
-			w = &relayproto.Replay{}
-			s.seen[peer] = w
-		}
-		fresh := w.Accept(ms)
+		fresh := takeTime(s.seen, peer, ms, meshtime.Millis(date))
 		s.mu.Unlock()
 		if fresh {
-			s.ack(k, peer, tx, from, now, true)
+			s.ack(k, peer, tx, from, time.Now(), true)
 		}
 	case relayproto.TypePunchAck:
 		tx, _, err := relayproto.ParsePunchAck(b)
@@ -509,13 +521,13 @@ const reprobeAfter = 5 * time.Second
 // table (every peer's tag for this epoch and the ones next to it, for
 // clocks that differ) is built when the peers or the epoch change, never
 // per packet.
-func (s *Sock) peerOfTag(tag [relayproto.PunchTagLen]byte, now time.Time) (Key, bool) {
+func (s *Sock) peerOfTag(tag [relayproto.PunchTagLen]byte, date time.Time) (Key, bool) {
 	_, paths := s.relays()
 	if paths == nil {
 		return Key{}, false
 	}
 	keys, gen := paths.keys()
-	epoch := relayproto.PunchEpochOf(now)
+	epoch := relayproto.PunchEpochOf(date)
 	s.mu.Lock()
 	stale := !s.tagsSet || s.tagsGen != gen || s.tagsEpoch != epoch
 	s.mu.Unlock()
@@ -526,7 +538,8 @@ func (s *Sock) peerOfTag(tag [relayproto.PunchTagLen]byte, now time.Time) (Key, 
 			if k == nil {
 				continue
 			}
-			for e := epoch - 1; e <= epoch+1; e++ {
+			// (Not e <= epoch+1: before epoch 0 comes 2^64-1.)
+			for _, e := range [3]uint64{epoch - 1, epoch, epoch + 1} {
 				tags[relayproto.PunchTag(k, e, peer)] = peer
 			}
 		}
@@ -638,8 +651,9 @@ func (s *Sock) call(peer Key, flags byte) {
 	if !ok {
 		return
 	}
+	date := s.today()
 	s.mu.Lock()
-	ms := s.nextMs(peer, time.Now(), 1)
+	ms := s.nextMs(peer, date, 1)
 	s.mu.Unlock()
 	f, err := relayproto.PunchCall(relayproto.PunchCallKey(key, s.self), ms, flags, list)
 	if err != nil {
@@ -650,14 +664,43 @@ func (s *Sock) call(peer Key, flags byte) {
 
 // nextMs takes n time values for frames to peer: each frame to a peer
 // carries a later one than the frame before, and the peer takes each value
-// once. s.mu is held.
-func (s *Sock) nextMs(peer Key, now time.Time, n int) uint64 {
-	ms := max(uint64(now.UnixMilli()), s.lastMs[peer]+1)
+// once. Values the peer refused for being too far ahead of its clock, from
+// when this node's was, are left behind. s.mu is held.
+func (s *Sock) nextMs(peer Key, date time.Time, n int) uint64 {
+	ms := meshtime.Next(meshtime.Millis(date), s.lastMs[peer], sentWindow)
 	if len(s.lastMs) >= 4096 {
 		clear(s.lastMs)
 	}
 	s.lastMs[peer] = ms + uint64(n) - 1
 	return ms
+}
+
+// takeTime reports whether a frame of peer's dated ms is to be acted on, now
+// being this node's time: whether it is within the window of that, and no
+// frame of the peer's with that time was taken before (seen has the times
+// taken).
+//
+// Times taken while this node's clock was ahead are further ahead than the
+// window once it is right, and would keep out all the peer sends until then.
+// They are dropped for the end of the window, which comes after every time
+// taken when the clock was right: none is taken twice, and the peer is heard
+// again within two minutes.
+func takeTime(seen map[Key]*relayproto.Replay, peer Key, ms, now uint64) bool {
+	if !meshtime.Near(ms, now, punchWindow) {
+		return false
+	}
+	w := seen[peer]
+	if w == nil {
+		if len(seen) >= 4096 { // peers come and go
+			clear(seen)
+		}
+		w = &relayproto.Replay{}
+		seen[peer] = w
+	}
+	if w.Last() > now+punchWindow {
+		w.Restart(now + punchWindow)
+	}
+	return w.Accept(ms)
 }
 
 // called takes a punch call a relay delivered as src's. A relay can name
@@ -680,12 +723,9 @@ func (s *Sock) called(src Key, b []byte) {
 	if paths == nil || filter == nil || key == nil {
 		return
 	}
-	now := time.Now()
+	now, date := time.Now(), meshtime.Millis(s.today())
 	ms, err := relayproto.PunchCallTime(b)
-	if err != nil {
-		return
-	}
-	if d := int64(ms) - now.UnixMilli(); d > int64(relayproto.PunchWindow/time.Millisecond) || -d > int64(relayproto.PunchWindow/time.Millisecond) {
+	if err != nil || !meshtime.Near(ms, date, punchWindow) {
 		return
 	}
 	_, flags, addrs, err := relayproto.ParsePunchCall(b, relayproto.PunchCallKey(key, src))
@@ -693,14 +733,6 @@ func (s *Sock) called(src Key, b []byte) {
 		return
 	}
 	s.mu.Lock()
-	w := s.callSeen[src]
-	if w == nil {
-		if len(s.callSeen) >= 4096 { // peers come and go
-			clear(s.callSeen)
-		}
-		w = &relayproto.Replay{}
-		s.callSeen[src] = w
-	}
 	tp := s.callPace[src]
 	if tp == nil {
 		if len(s.callPace) >= 4096 {
@@ -709,7 +741,7 @@ func (s *Sock) called(src Key, b []byte) {
 		tp = &tokens{n: callBurst, at: now}
 		s.callPace[src] = tp
 	}
-	ok := w.Accept(ms) && tp.take(now, callRate, callBurst)
+	ok := takeTime(s.callSeen, src, ms, date) && tp.take(now, callRate, callBurst)
 	s.mu.Unlock()
 	if !ok {
 		return
@@ -756,11 +788,12 @@ func (s *Sock) probe(peer Key, cands []netip.AddrPort, tagged bool) {
 	var tag [relayproto.PunchTagLen]byte
 	var ms uint64
 	if tagged {
-		tag = relayproto.PunchTag(key, relayproto.PunchEpochOf(now), s.self)
+		date := s.today()
+		tag = relayproto.PunchTag(key, relayproto.PunchEpochOf(date), s.self)
 		// Every probe to a peer carries a later time than the one before:
 		// the peer answers each value once.
 		s.mu.Lock()
-		ms = s.nextMs(peer, now, len(cands)+1)
+		ms = s.nextMs(peer, date, len(cands)+1)
 		s.mu.Unlock()
 	}
 	for i, c := range cands {

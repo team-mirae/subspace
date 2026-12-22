@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/team-mirae/subspace/client/meshtime"
 	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
@@ -237,9 +238,42 @@ func initMAC(key []byte, sender wireguard.PublicKey, ts []byte, init []byte) []b
 	return h.Sum(nil)[:16]
 }
 
+// SetDate sets the clock Inits are dated by, and the peers' held against
+// (client/meshtime). Without it that is the one ages are counted on, the
+// system's.
+func (m *Manager) SetDate(f func() time.Time) { m.date.Store(&f) }
+
+// today is that clock's time, in nanoseconds since 1970: from 0 to
+// math.MaxInt64, whatever the clock shows.
+func (m *Manager) today() int64 {
+	if f := m.date.Load(); f != nil {
+		return int64(meshtime.Nanos((*f)()))
+	}
+	return int64(meshtime.Nanos(m.now()))
+}
+
+// sentWindow: how far the clock must have been set back for the next Init to
+// carry its time rather than the one after the last Init's. A little more
+// than maxInitSkew, or a peer whose clock is ahead of this one's by a second
+// would still hold the last Init against it (openInit).
+const sentWindow = maxInitSkew + 10*time.Second
+
+// initTime is the time for an Init: later than that of every Init before,
+// for the peers take it for a replay if it isn't, though the clock was set
+// back a little.
+func (m *Manager) initTime() uint64 {
+	now := uint64(m.today())
+	for {
+		last := m.sentTime.Load()
+		if t := meshtime.Next(now, last, uint64(sentWindow)); m.sentTime.CompareAndSwap(last, t) {
+			return t
+		}
+	}
+}
+
 // sealInit wraps a v2 Init for peer.
 func (m *Manager) sealInit(key []byte, init []byte) []byte {
-	ts := binary.BigEndian.AppendUint64(nil, uint64(m.now().UnixNano()))
+	ts := binary.BigEndian.AppendUint64(nil, m.initTime())
 	out := make([]byte, 0, initAuthExtra+len(init))
 	out = append(out, TypeInitAuth)
 	out = append(out, ts...)
@@ -344,14 +378,17 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool, by *fr
 	}
 
 	t := int64(binary.BigEndian.Uint64(ts))
-	now := m.now()
+	if t < 0 {
+		return opened{}, false // no time there is: it would be before 1970
+	}
+	now, date := m.now(), m.today()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p := m.peers[who]
 	if p == nil {
 		return opened{}, false // removed meanwhile
 	}
-	d := now.Sub(time.Unix(0, t))
+	d := time.Duration(date - t) // (neither is negative: this can't overflow)
 	skewed := d > maxInitSkew || d < -maxInitSkew
 	if skewed && t > p.lastTS && atKnown && t > p.skewTS {
 		// The message is the peer's own, newer than any taken, and the
@@ -395,7 +432,7 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool, by *fr
 		if d > firstContactSkew || d < -firstContactSkew {
 			return opened{}, false
 		}
-	case floor > now.Add(maxInitSkew).UnixNano() && t <= floor && !skewed:
+	case time.Duration(floor-date) > maxInitSkew && t <= floor && !skewed:
 		// The high-water mark of a clock that was wrong. Kept as wrongTS:
 		// the Inits sent while it was are still replays.
 		p.wrongTS, floor = max(p.wrongTS, floor), 0

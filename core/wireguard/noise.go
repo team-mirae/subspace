@@ -195,23 +195,32 @@ const tai64nSize = 12
 // wireguard-go and the kernel).
 const tai64nStep = 1 << 24
 
-// tai64n encodes t as TAI64N, rounded down to tai64nStep.
+// tai64Max is the last second TAI64 has a label for: those from 2^63 on are
+// reserved.
+const tai64Max = 1<<63 - 1
+
+// tai64n encodes t as TAI64N, rounded down to tai64nStep. A time TAI64 has
+// no label for becomes its first or last one, never one from the other end.
 func tai64n(t time.Time) (out [tai64nSize]byte) {
-	const base = uint64(0x400000000000000a) // 2^62 + 10
-	binary.BigEndian.PutUint64(out[0:8], base+uint64(t.Unix()))
+	const base = 1<<62 + 10
+	binary.BigEndian.PutUint64(out[0:8], uint64(base+min(max(t.Unix(), -base), tai64Max-base)))
 	binary.BigEndian.PutUint32(out[8:12], uint32(t.Nanosecond())&^(tai64nStep-1))
 	return
 }
 
-// tai64nNext is the first timestamp tai64n can make after ts.
-func tai64nNext(ts [tai64nSize]byte) [tai64nSize]byte {
-	ns := binary.BigEndian.Uint32(ts[8:12]) + tai64nStep
+// tai64nNext is the first timestamp tai64n can make after ts; ok is false
+// after the last one there is.
+func tai64nNext(ts [tai64nSize]byte) (next [tai64nSize]byte, ok bool) {
+	sec, ns := binary.BigEndian.Uint64(ts[0:8]), uint64(binary.BigEndian.Uint32(ts[8:12]))+tai64nStep
 	if ns >= 1e9 {
-		ns = 0
-		binary.BigEndian.PutUint64(ts[0:8], binary.BigEndian.Uint64(ts[0:8])+1)
+		if sec >= tai64Max {
+			return ts, false
+		}
+		sec, ns = sec+1, 0
 	}
-	binary.BigEndian.PutUint32(ts[8:12], ns)
-	return ts
+	binary.BigEndian.PutUint64(next[0:8], sec)
+	binary.BigEndian.PutUint32(next[8:12], uint32(ns))
+	return next, true
 }
 
 // tai64nAfter reports whether a is strictly later than b. Both are big-endian

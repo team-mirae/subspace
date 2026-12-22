@@ -55,6 +55,7 @@ var (
 	ErrUnexpectedState  = errors.New("wireguard: message does not match handshake state")
 	ErrWrongReceiver    = errors.New("wireguard: receiver index mismatch")
 	ErrNoCookieExpected = errors.New("wireguard: no mac1 sent to match cookie reply")
+	ErrNoTimestamp      = errors.New("wireguard: no timestamp left that comes after the last one sent")
 )
 
 // Local is this node's static identity. It is safe for concurrent use.
@@ -73,6 +74,10 @@ type Local struct {
 	// crypto/rand.
 	Now  func() time.Time
 	Rand io.Reader
+	// Date is the clock initiations are dated by, and held against: one
+	// that the peers go by too (client/meshtime). Ages are counted on Now.
+	// nil: Now.
+	Date func() time.Time
 
 	cookieMu       sync.Mutex
 	cookieSecret   [32]byte
@@ -96,6 +101,14 @@ func NewLocal(priv PrivateKey) (*Local, error) {
 	l.mac1Key = hashOf([]byte(labelMAC1), l.public[:])
 	l.cookieKey = hashOf([]byte(labelCookie), l.public[:])
 	return l, nil
+}
+
+// date is the time for initiations' timestamps.
+func (l *Local) date() time.Time {
+	if l.Date != nil {
+		return l.Date()
+	}
+	return l.Now()
 }
 
 // Public returns the local static public key.
@@ -217,6 +230,17 @@ func (p *Peer) CreateInitiation(localIndex uint32) ([]byte, error) {
 		return nil, p.ssErr
 	}
 	l := p.local
+	// Later than the last one, whatever the clock says: a clock that was
+	// ahead and has been set back would otherwise have every peer refuse
+	// this node's initiations as replays until it gets there again.
+	ts := tai64n(l.date())
+	if !tai64nAfter(ts, p.sentTimestamp) {
+		var ok bool
+		if ts, ok = tai64nNext(p.sentTimestamp); !ok {
+			return nil, ErrNoTimestamp
+		}
+	}
+	p.sentTimestamp = ts
 	eph, err := l.ephemeral()
 	if err != nil {
 		return nil, err
@@ -245,14 +269,6 @@ func (p *Peer) CreateInitiation(localIndex uint32) ([]byte, error) {
 	mixHash(&h, msg[initStatic:initTimestamp])
 
 	kdf(c[:], p.ss[:], &c, &key)
-	// Later than the last one, whatever the clock says: a clock that was
-	// ahead and has been set back would otherwise have every peer refuse
-	// this node's initiations as replays until it gets there again.
-	ts := tai64n(l.Now())
-	if !tai64nAfter(ts, p.sentTimestamp) {
-		ts = tai64nNext(p.sentTimestamp)
-	}
-	p.sentTimestamp = ts
 	aeadSeal(msg[initTimestamp:initMAC1], &key, ts[:], h[:])
 	mixHash(&h, msg[initTimestamp:initMAC1])
 	clear(key[:])
@@ -322,14 +338,14 @@ func (l *Local) ConsumeInitiation(msg []byte, lookup func(PublicKey) *Peer) (*Pe
 
 	// Only now, with the message fully authenticated, apply replay and flood
 	// checks and touch the peer's state.
-	now := l.Now()
-	if !p.freshTimestamp(ts, now) {
+	now, date := l.Now(), l.date()
+	if !p.freshTimestamp(ts, date) {
 		return nil, ErrReplayedHS
 	}
 	if !p.lastInitiation.IsZero() && now.Sub(p.lastInitiation) < HandshakeInitiationRate {
 		return nil, ErrFlood
 	}
-	p.noteTimestamp(ts, now)
+	p.noteTimestamp(ts, date)
 	p.lastInitiation = now
 
 	p.state = hsInitiationConsumed

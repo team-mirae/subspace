@@ -416,6 +416,16 @@ func (w *Replay) Accept(ctr uint64) bool {
 // Last is the highest counter accepted so far.
 func (w *Replay) Last() uint64 { return w.last }
 
+// Restart starts the window over, lower than it was: from now on only
+// counters after last are accepted, each once. It is for counters that are
+// times, after the clock they were held against had been ahead.
+func (w *Replay) Restart(last uint64) {
+	w.last = last
+	for i := range w.bits {
+		w.bits[i] = ^uint64(0)
+	}
+}
+
 // ---- relay → node ----
 //
 // Over UDP, Deliver and Status are authenticated the same way, with the
@@ -644,8 +654,10 @@ const (
 
 const punchPad = 4
 
-// PunchEpochOf is the tag epoch t falls in.
-func PunchEpochOf(t time.Time) uint64 { return uint64(t.Unix()) / uint64(PunchEpoch/time.Second) }
+// PunchEpochOf is the tag epoch t falls in (the first for a time before 1970).
+func PunchEpochOf(t time.Time) uint64 {
+	return uint64(max(t.Unix(), 0)) / uint64(PunchEpoch/time.Second)
+}
 
 // PunchTag is the tag the node with WireGuard key from puts in its probes
 // during epoch; key is the pair's PunchKey.

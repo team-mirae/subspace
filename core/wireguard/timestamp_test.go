@@ -5,6 +5,7 @@ package wireguard
 import (
 	"encoding/binary"
 	"errors"
+	"math"
 	"math/rand/v2"
 	"testing"
 	"time"
@@ -249,5 +250,117 @@ func TestNoTimestampIsTakenTwice(t *testing.T) {
 				latest = max(latest, stamp)
 			}
 		}
+	}
+}
+
+// The clock initiations are dated by is not the one ages are counted on:
+// each end's system clock may be anywhere.
+func TestInitiationsGoByTheSharedClock(t *testing.T) {
+	c := newClocks(t)
+	mesh := c.now
+	c.a.Date = func() time.Time { return mesh }
+	c.b.Date = c.a.Date
+	c.atA, c.atB = mesh.Add(-30*24*time.Hour), mesh.Add(30*24*time.Hour)
+	_, ts := c.initiation(t)
+	if ts != tai64n(mesh) {
+		t.Fatalf("dated %x, want %x", ts, tai64n(mesh))
+	}
+	mesh = mesh.Add(time.Second)
+	c.taken(t, "with both systems' clocks a month off")
+	if c.pb.aheadLast != [tai64nSize]byte{} {
+		t.Fatal("the initiation was held against the system's clock")
+	}
+}
+
+// A timestamp never wraps around: a clock beyond what TAI64 has labels for
+// gives the first or the last, and after the last one a node sends no more
+// initiations rather than one with an old time.
+func TestTimestampsDoNotWrap(t *testing.T) {
+	first, last := [tai64nSize]byte{}, [tai64nSize]byte{}
+	binary.BigEndian.PutUint64(last[:], tai64Max)
+	for _, x := range []struct {
+		sec  int64
+		want [tai64nSize]byte
+	}{{math.MinInt64, first}, {-1 << 62, [tai64nSize]byte{7: 10}}, {-1<<62 - 10, first}, {-1<<62 - 11, first},
+		{1<<62 - 11, last}, {1<<62 - 10, last}, {math.MaxInt64, last}} {
+		if got := tai64n(time.Unix(x.sec, 0)); got != x.want {
+			t.Errorf("second %d: %x, want %x", x.sec, got, x.want)
+		}
+	}
+	prev := tai64n(time.Unix(-1<<62-20, 0))
+	for _, sec := range []int64{-1 << 62, -1, 0, 1, 1 << 31, 1 << 32, 1 << 33, 1 << 40, 1<<62 - 11} {
+		ts := tai64n(time.Unix(sec, 0))
+		if !tai64nAfter(ts, prev) {
+			t.Fatalf("second %d: %x does not come after %x", sec, ts, prev)
+		}
+		prev = ts
+	}
+
+	// The last second's timestamps, and then no more.
+	n := 0
+	for ts, ok := last, true; ok; n++ {
+		var next [tai64nSize]byte
+		if next, ok = tai64nNext(ts); ok && !tai64nAfter(next, ts) {
+			t.Fatalf("%x is followed by %x", ts, next)
+		}
+		ts = next
+	}
+	if want := 1_000_000_000/tai64nStep + 1; n != want {
+		t.Fatalf("%d timestamps in the last second, want %d", n, want)
+	}
+	if _, ok := tai64nNext([tai64nSize]byte{0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}); ok {
+		t.Fatal("nanoseconds past the second's end wrapped around")
+	}
+	c := newClocks(t)
+	c.pa.sentTimestamp = last
+	binary.BigEndian.PutUint32(c.pa.sentTimestamp[8:], 1_000_000_000/tai64nStep*tai64nStep)
+	before := c.pa.sentTimestamp
+	if _, err := c.pa.CreateInitiation(1); !errors.Is(err, ErrNoTimestamp) {
+		t.Fatalf("an initiation after the last timestamp: %v", err)
+	}
+	if c.pa.sentTimestamp != before {
+		t.Fatal("the last timestamp sent was forgotten")
+	}
+}
+
+// Whatever a peer writes into a timestamp (it is the peer's to write: only
+// it can seal one), none is taken twice, and the peer is heard again once
+// its times are right.
+func TestHostileTimestamps(t *testing.T) {
+	c := newClocks(t)
+	p, now := c.pb, c.atB
+	take := func(ts [tai64nSize]byte) bool {
+		if !p.freshTimestamp(ts, now) {
+			return false
+		}
+		p.noteTimestamp(ts, now)
+		return true
+	}
+	var all [tai64nSize]byte
+	for i := range all {
+		all[i] = 0xff
+	}
+	badNs := tai64n(now.Add(time.Hour))
+	for i := 8; i < tai64nSize; i++ {
+		badNs[i] = 0xff // 4294967295 nanoseconds
+	}
+	reserved := [tai64nSize]byte{0x80}
+	taken := [][tai64nSize]byte{}
+	for _, ts := range [][tai64nSize]byte{tai64n(now), badNs, reserved, all} {
+		if !take(ts) {
+			t.Fatalf("%x, later than every one before, was refused", ts)
+		}
+		taken = append(taken, ts)
+		now = now.Add(time.Second)
+		for _, old := range append(taken, [tai64nSize]byte{}) {
+			if take(old) {
+				t.Fatalf("%x was taken again", old)
+			}
+		}
+		if ts != tai64n(now) && !take(tai64n(now)) {
+			t.Fatalf("the right time was refused after %x", ts)
+		}
+		taken = append(taken, tai64n(now))
+		now = now.Add(time.Second)
 	}
 }

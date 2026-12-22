@@ -86,7 +86,7 @@ func (l *links) peerOfRelayed(a netip.AddrPort) (wireguard.PublicKey, bool) {
 // relay path is and whose, the PQ manager's part in handshakes, and who to
 // tell when the device can't go on.
 func (l *links) deviceOptions(d *Daemon, filter wgdev.Filter, log *slog.Logger) wgdev.Options {
-	return wgdev.Options{Filter: filter, Log: log,
+	return wgdev.Options{Filter: filter, Log: log, Date: d.clock.Now,
 		// The interface's MTU (datapath brings it up with this one):
 		// padding never grows a packet past it (findings P4).
 		MTU:           wireguard.DefaultMTU,
@@ -182,6 +182,7 @@ func (d *Daemon) newSession() (*session, error) {
 		FlowFile: d.flowFile(), ForwardFile: filepath.Join(d.cfg.StateDir, datapath.ForwardFileName),
 		WrapConn: func(u *net.UDPConn) wgdev.PacketConn {
 			sock = relaynet.NewSock(u, priv)
+			sock.SetDate(d.clock.Now)
 			// A socket that stopped delivering is the device's end too.
 			sock.SetOnFatal(func(err error) { l.failed(d, err) })
 			// The device's side of it tells the path loop what passes.
@@ -210,6 +211,7 @@ func (d *Daemon) newSession() (*session, error) {
 		return fail(fmt.Errorf("PQ exchange port: %w", err))
 	}
 	s.pq = m
+	m.SetDate(d.clock.Now)
 	if err := m.SetIdentity(priv); err != nil {
 		return fail(fmt.Errorf("PQ identity: %w", err))
 	}

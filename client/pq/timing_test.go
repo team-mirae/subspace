@@ -63,15 +63,16 @@ func newSim(t *testing.T) *sim {
 	if bytes.Compare(a.st.WG[:], b.st.WG[:]) > 0 {
 		s.lo, s.hi = b, a
 	}
-	s.lo.m.SetPeers([]Peer{{WG: s.hi.st.WG, SPK: s.hi.st.Public(), Endpoints: []netip.AddrPort{s.hi.addr}, RespTag: allTagged}})
-	s.hi.m.SetPeers([]Peer{{WG: s.lo.st.WG, SPK: s.lo.st.Public(), Endpoints: []netip.AddrPort{s.lo.addr}, RespTag: allTagged}})
+	s.lo.m.SetPeers([]Peer{{WG: s.hi.st.WG, SPK: s.hi.st.Public(), Endpoints: []netip.AddrPort{s.hi.addr}, RespTag: allTagged, Sealed: allSealed}})
+	s.hi.m.SetPeers([]Peer{{WG: s.lo.st.WG, SPK: s.lo.st.Public(), Endpoints: []netip.AddrPort{s.lo.addr}, RespTag: allTagged, Sealed: allSealed}})
 	return s
 }
 
 // arrive takes a frame as the socket would (not through a relay).
 func (n *simNode) arrive(frame []byte, from netip.AddrPort) {
-	if msg, large := n.m.frags.add(frame, from, false, n.now()); msg != nil {
-		n.m.handle(msg, from, false, large)
+	msgs, how := n.m.receive(frame, from, false)
+	for _, msg := range msgs {
+		n.m.handleForm(msg, from, false, how)
 	}
 }
 

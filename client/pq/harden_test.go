@@ -408,7 +408,7 @@ func TestAheadInitsStayReplaysAfterCorrection(t *testing.T) {
 	from := netip.MustParseAddrPort("192.0.2.9:41821")
 	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public(), Endpoints: []netip.AddrPort{from}}})
 	take := func(msg []byte) bool {
-		_, ok := r.openInit(msg, from, false)
+		_, ok := r.openInit(msg, from, false, nil)
 		return ok
 	}
 	if !take(sealedInit(t, i, sr)) {

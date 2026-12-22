@@ -208,13 +208,13 @@ func (m *Manager) worker() {
 // the worker, in the lane of the peer they are for, once the cheap checks
 // found that peer: the Init's MAC (openInit, itself budgeted) and a
 // response's session id.
-func (m *Manager) dispatch(msg []byte, from netip.AddrPort, large bool) {
+func (m *Manager) dispatch(msg []byte, from netip.AddrPort, how form) {
 	if len(msg) == 0 {
 		return
 	}
 	switch msg[0] {
 	case TypeInitAuth:
-		o, ok := m.openInit(msg, from, false)
+		o, ok := m.openInit(msg, from, false, how.keys)
 		if !ok {
 			return
 		}
@@ -222,7 +222,7 @@ func (m *Manager) dispatch(msg []byte, from netip.AddrPort, large bool) {
 			if o.dup {
 				m.answerCopy(o.peer, from, false)
 			} else {
-				m.handleInit(o, from, false, large)
+				m.handleInit(o, from, false, how)
 			}
 		})
 		if !queued {
@@ -259,9 +259,9 @@ func (m *Manager) dispatch(msg []byte, from netip.AddrPort, large bool) {
 			m.respRefused.Add(1)
 			return
 		}
-		m.work.add(k, func() { m.handleResp(msg, from, false) })
+		m.work.add(k, func() { m.handleResp(msg, from, false, how) })
 	default:
-		m.handle(msg, from, false, large)
+		m.handleForm(msg, from, false, how)
 	}
 }
 

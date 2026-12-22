@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/keyx"
+	"github.com/team-mirae/subspace/core/wireguard"
 )
 
-// Framing: "SQ" | version 1 | msg id (4) | index | count | payload.
+// Framing in the clear: "SQ" | version 1 | msg id (4) | index | count |
+// payload. (Sealed frames, version 2: seal.go.)
 const (
 	frameHeader = 9
 	// fragPayload is the fragment size every client accepts. Under sx1 an
@@ -73,6 +75,10 @@ type fragTable struct {
 	// for long.
 	known func(from netip.AddrPort, relayed bool) bool
 	near  func(from netip.AddrPort, relayed bool) bool
+	// perSrc and caps are the limits of a table for sealed frames; zero:
+	// those for frames in the clear (maxFragsPerSrc, poolCap).
+	perSrc int
+	caps   [3]int
 
 	mu    sync.Mutex
 	byKey map[fragKey]*reassembly
@@ -102,9 +108,20 @@ type fragSrc struct {
 	exact bool
 }
 
+// fragKey names a message in assembly: who sent it (peer: who sealed it,
+// zero for one in the clear), from where, and the id it gave it.
 type fragKey struct {
 	from netip.AddrPort
-	id   [4]byte
+	peer wireguard.PublicKey
+	id   [msgIDSize]byte // of a frame in the clear: its 4 bytes, then zeros
+}
+
+// fragment is what one frame carries.
+type fragment struct {
+	id         [msgIDSize]byte
+	peer       wireguard.PublicKey // who sealed it; zero: it came in the clear
+	idx, count int
+	payload    []byte
 }
 
 // reassembly is one message in assembly. It is in two lists: all of them,
@@ -192,8 +209,15 @@ func (t *fragTable) assembleAll(f []byte, from netip.AddrPort, relayed bool, now
 	if len(f) < frameHeader || f[0] != 'S' || f[1] != 'Q' || f[2] != 1 {
 		return nil
 	}
-	idx, count := int(f[7]), int(f[8])
-	payload := f[frameHeader:]
+	fr := fragment{idx: int(f[7]), count: int(f[8]), payload: f[frameHeader:]}
+	copy(fr.id[:], f[3:7])
+	return t.place(fr, from, relayed, now)
+}
+
+// place puts one fragment in its place and returns the messages that
+// completes.
+func (t *fragTable) place(fr fragment, from netip.AddrPort, relayed bool, now time.Time) [][]byte {
+	idx, count, payload := fr.idx, fr.count, fr.payload
 	if !validCount(count) || idx >= count || len(payload) == 0 {
 		return nil
 	}
@@ -208,8 +232,7 @@ func (t *fragTable) assembleAll(f []byte, from netip.AddrPort, relayed bool, now
 	if len(payload) > maxFragPayload {
 		return nil
 	}
-	key := fragKey{from: from}
-	copy(key.id[:], f[3:7])
+	key := fragKey{from: from, peer: fr.peer, id: fr.id}
 	// An address and port a peer is known at counts for itself: what comes
 	// from other ports of its address can't push its messages out, and to
 	// do that from the same port takes sending with a source that is not
@@ -255,10 +278,14 @@ func (t *fragTable) assembleAll(f []byte, from netip.AddrPort, relayed bool, now
 		// pool, so sources no peer is known at only push out each other.
 		// The evicted entry and its buffers are used again: a flood on a
 		// full table allocates nothing.
+		perSrc, caps := maxFragsPerSrc, poolCap
+		if t.perSrc != 0 {
+			perSrc, caps = t.perSrc, t.caps
+		}
 		var old *reassembly
-		if l := t.bySrc[src]; l.n >= maxFragsPerSrc {
+		if l := t.bySrc[src]; l.n >= perSrc {
 			old = l.head
-		} else if t.pools[pool].n >= poolCap[pool] {
+		} else if t.pools[pool].n >= caps[pool] {
 			old = t.pools[pool].head
 		}
 		if old != nil {

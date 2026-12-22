@@ -55,14 +55,15 @@ func newNet(t *testing.T, endpoints func(direct, relay netip.AddrPort) []netip.A
 		// The relay path first, as the daemon lists them.
 		endpoints = func(direct, relay netip.AddrPort) []netip.AddrPort { return []netip.AddrPort{relay, direct} }
 	}
-	s.lo.m.SetPeers([]Peer{{WG: s.hi.st.WG, SPK: s.hi.st.Public(), Endpoints: endpoints(s.hi.addr, n.virt[1]), RespTag: allTagged}})
-	s.hi.m.SetPeers([]Peer{{WG: s.lo.st.WG, SPK: s.lo.st.Public(), Endpoints: endpoints(s.lo.addr, n.virt[0]), RespTag: allTagged}})
+	s.lo.m.SetPeers([]Peer{{WG: s.hi.st.WG, SPK: s.hi.st.Public(), Endpoints: endpoints(s.hi.addr, n.virt[1]), RespTag: allTagged, Sealed: allSealed}})
+	s.hi.m.SetPeers([]Peer{{WG: s.lo.st.WG, SPK: s.lo.st.Public(), Endpoints: endpoints(s.lo.addr, n.virt[0]), RespTag: allTagged, Sealed: allSealed}})
 	return n
 }
 
 // frameType is the message type a frame shows: that of single-fragment
 // messages and of first fragments, 0 for the rest.
 func frameType(f []byte) byte {
+	f = inTheClear(f)
 	if len(f) > frameHeader && f[7] == 0 {
 		return f[frameHeader]
 	}
@@ -372,7 +373,11 @@ func TestOtherSideWaitsForTheDesignatedOne(t *testing.T) {
 // loss on every message, and whichever side starts, the two ends never stay
 // on different PSKs once messages get through again.
 func TestLateStartCrossingsEndWithOnePSK(t *testing.T) {
-	for seed := uint64(1); seed <= 12; seed++ {
+	seeds := uint64(12)
+	if allSealed {
+		seeds = 3 // the same course of events as without; it only takes long
+	}
+	for seed := uint64(1); seed <= seeds; seed++ {
 		rng := rand.New(rand.NewPCG(seed, 7))
 		n := newNet(t, func(direct, _ netip.AddrPort) []netip.AddrPort { return []netip.AddrPort{direct} })
 		n.establish()

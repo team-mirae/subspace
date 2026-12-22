@@ -52,6 +52,11 @@ func forgedResp2(sid [8]byte) []byte {
 // with Peer.RespTag (every exchange an Init2 and a Resp2).
 func TestPairsWithTheResponseTag(t *testing.T) {
 	tagPairs(t)
+	runScenarios(t)
+}
+
+// runScenarios runs the tests of what a pair does, whatever its forms.
+func runScenarios(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		run  func(*testing.T)
@@ -133,7 +138,7 @@ func TestForgedResponsesTakeNothingFromATaggedExchange(t *testing.T) {
 				if from.relayed || i%2 == 0 {
 					c.lo.handle(msg, from.addr, from.relayed, false)
 				} else {
-					c.lo.dispatch(msg, from.addr, false) // as the socket's reader would
+					c.lo.dispatch(msg, from.addr, form{}) // as the socket's reader would
 				}
 			}
 		}
@@ -174,7 +179,7 @@ func TestTaggedResponseThroughTheReader(t *testing.T) {
 	for _, f := range c.toHi(c.qLo.drain()) {
 		resp = append(resp, f[frameHeader:]...)
 	}
-	c.lo.dispatch(resp, c.aHi, false)
+	c.lo.dispatch(resp, c.aHi, form{})
 	waitFor(t, func() bool { return c.qLo.n() > 0 })
 	c.toLo(c.toHi(c.qLo.drain()))
 	c.agree(t)
@@ -847,7 +852,7 @@ func TestTaggedPendingWipedWhileChecked(t *testing.T) {
 				return
 			default:
 				c.lo.handle(forgedResp2(sid), c.aHi, false, false)
-				c.lo.dispatch(forgedResp2(sid), c.aHi, false)
+				c.lo.dispatch(forgedResp2(sid), c.aHi, form{})
 			}
 		}
 	}()

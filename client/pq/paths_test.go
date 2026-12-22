@@ -4,6 +4,7 @@ package pq
 
 import (
 	"bytes"
+	"fmt"
 	"math/rand/v2"
 	"net/netip"
 	"sync"
@@ -166,6 +167,7 @@ func (n *net2) rotations(d time.Duration, within time.Duration) int {
 // pair from agreeing until it failed closed, although the direct path
 // worked: none of 98 attempts went to it.
 func TestRelayCannotKeepTheExchange(t *testing.T) {
+	t.Parallel()
 	n := newNet(t, nil)
 	// At first only the relay works, and it is honest.
 	n.direct = func(int) bool { return false }
@@ -198,6 +200,7 @@ func TestRelayCannotKeepTheExchange(t *testing.T) {
 // to arrive: the exchange still learns the direct path, and rotations use
 // it alone.
 func TestRotationPrefersTheDirectPath(t *testing.T) {
+	t.Parallel()
 	n := newNet(t, nil)
 	n.establish()
 	clear(n.toRelay)
@@ -229,6 +232,7 @@ func TestRotationPrefersTheDirectPath(t *testing.T) {
 
 // A peer with no address of its own is reached through the relay alone.
 func TestRelayOnlyPeer(t *testing.T) {
+	t.Parallel()
 	n := newNet(t, func(_, relay netip.AddrPort) []netip.AddrPort { return []netip.AddrPort{relay} })
 	n.direct = func(int) bool { return false }
 	n.establish()
@@ -243,6 +247,7 @@ func TestRelayOnlyPeer(t *testing.T) {
 // Without SetIsRelay the manager learns a relay address from what arrives
 // through it, and still doesn't leave a rotation to the relay alone.
 func TestRelayAddressLearned(t *testing.T) {
+	t.Parallel()
 	n := newNet(t, nil)
 	n.lo.m.SetIsRelay(nil)
 	n.hi.m.SetIsRelay(nil)
@@ -261,6 +266,7 @@ func TestRelayAddressLearned(t *testing.T) {
 // peer, responses through a relay are a burst of three and then one in ten
 // seconds; over a direct path every Init is still answered.
 func TestRelayAnswersAreLimited(t *testing.T) {
+	t.Parallel()
 	n := newNet(t, nil)
 	n.establish()
 	// hi's peer lo misbehaves: a fresh, valid Init a second, never
@@ -333,28 +339,32 @@ func TestRelayInitsAreLimited(t *testing.T) {
 // path that Init just opened.
 func TestRotationBehindAShortLivedNATMapping(t *testing.T) {
 	for _, mapping := range []time.Duration{Rotate / 4, Rotate / 2, Rotate - time.Second} {
-		n := newNet(t, func(direct, _ netip.AddrPort) []netip.AddrPort { return []netip.AddrPort{direct} })
-		// hi is behind the NAT: what lo sends arrives only if hi sent
-		// something within the mapping's lifetime.
-		var lastOut time.Time
-		n.direct = func(from int) bool {
-			if from == 1 {
-				lastOut = n.hi.now()
-				return true
+		t.Run(mapping.String(), func(t *testing.T) {
+			t.Parallel()
+			n := newNet(t, func(direct, _ netip.AddrPort) []netip.AddrPort { return []netip.AddrPort{direct} })
+			// hi is behind the NAT: what lo sends arrives only if hi sent
+			// something within the mapping's lifetime.
+			var lastOut time.Time
+			n.direct = func(from int) bool {
+				if from == 1 {
+					lastOut = n.hi.now()
+					return true
+				}
+				return !lastOut.IsZero() && n.hi.now().Sub(lastOut) < mapping
 			}
-			return !lastOut.IsZero() && n.hi.now().Sub(lastOut) < mapping
-		}
-		n.establish()
-		within := Rotate + lateStart + 3*time.Second
-		if got := n.rotations(40*time.Minute, within); got < minRotations(40*time.Minute, within) {
-			t.Fatalf("mapping kept %v: %d rotations in 40 minutes", mapping, got)
-		}
+			n.establish()
+			within := Rotate + lateStart + 3*time.Second
+			if got := n.rotations(40*time.Minute, within); got < minRotations(40*time.Minute, within) {
+				t.Fatalf("mapping kept %v: %d rotations in 40 minutes", mapping, got)
+			}
+		})
 	}
 }
 
 // With a mapping that outlives the rotation interval the lower-key side's
 // Init arrives, and the other side never has to start.
 func TestOtherSideWaitsForTheDesignatedOne(t *testing.T) {
+	t.Parallel()
 	n := newNet(t, func(direct, _ netip.AddrPort) []netip.AddrPort { return []netip.AddrPort{direct} })
 	n.establish()
 	n.hi.m.mu.Lock()
@@ -378,38 +388,41 @@ func TestLateStartCrossingsEndWithOnePSK(t *testing.T) {
 		seeds = 3 // the same course of events as without; it only takes long
 	}
 	for seed := uint64(1); seed <= seeds; seed++ {
-		rng := rand.New(rand.NewPCG(seed, 7))
-		n := newNet(t, func(direct, _ netip.AddrPort) []netip.AddrPort { return []netip.AddrPort{direct} })
-		n.establish()
-		lossy := true
-		loss := 0.1 + 0.05*float64(seed%8)
-		n.direct = func(int) bool { return !lossy || rng.Float64() >= loss }
-		mismatches := 0
-		for el := 0; el < 45*60; el++ {
-			// The second half hour, messages get through.
-			if el == 30*60 {
-				lossy = false
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewPCG(seed, 7))
+			n := newNet(t, func(direct, _ netip.AddrPort) []netip.AddrPort { return []netip.AddrPort{direct} })
+			n.establish()
+			lossy := true
+			loss := 0.1 + 0.05*float64(seed%8)
+			n.direct = func(int) bool { return !lossy || rng.Float64() >= loss }
+			mismatches := 0
+			for el := 0; el < 45*60; el++ {
+				// The second half hour, messages get through.
+				if el == 30*60 {
+					lossy = false
+				}
+				n.tick()
+				n.pump()
+				pl, _ := n.lo.sink.last(n.hi.st.WG)
+				ph, _ := n.hi.sink.last(n.lo.st.WG)
+				estL, estH := !n.lo.m.Established(n.hi.st.WG).IsZero(), !n.hi.m.Established(n.lo.st.WG).IsZero()
+				if estL && estH && pl != ph {
+					mismatches++
+				} else {
+					mismatches = 0
+				}
+				// With no loss a difference can't outlast the retries of
+				// whoever holds the older PSK.
+				if !lossy && mismatches > int(maxRetryEvery/time.Second)+30 {
+					t.Fatalf("the two ends are established with different PSKs for %d s with no loss", mismatches)
+				}
+				n.advance(time.Second)
 			}
-			n.tick()
-			n.pump()
-			pl, _ := n.lo.sink.last(n.hi.st.WG)
-			ph, _ := n.hi.sink.last(n.lo.st.WG)
-			estL, estH := !n.lo.m.Established(n.hi.st.WG).IsZero(), !n.hi.m.Established(n.lo.st.WG).IsZero()
-			if estL && estH && pl != ph {
-				mismatches++
-			} else {
-				mismatches = 0
+			if !n.agreed() {
+				t.Fatalf("loss %.0f%%: no common PSK 15 minutes after the loss ended", loss*100)
 			}
-			// With no loss a difference can't outlast the retries of
-			// whoever holds the older PSK.
-			if !lossy && mismatches > int(maxRetryEvery/time.Second)+30 {
-				t.Fatalf("seed %d: the two ends are established with different PSKs for %d s with no loss", seed, mismatches)
-			}
-			n.advance(time.Second)
-		}
-		if !n.agreed() {
-			t.Fatalf("seed %d (loss %.0f%%): no common PSK 15 minutes after the loss ended", seed, loss*100)
-		}
+		})
 	}
 }
 

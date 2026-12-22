@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"math/rand/v2"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -192,7 +193,7 @@ func (a *attacked) restart(i int) {
 		a.t.Fatal(err)
 	}
 	m.SetPeers([]Peer{p})
-	remember(m)
+	remember(a.t, m)
 	n.m = m
 }
 
@@ -228,6 +229,19 @@ func (a *attacked) installed(i int) []wireguard.PresharedKey {
 	return append([]wireguard.PresharedKey(nil), x[i].sink.psks[x[1-i].st.WG]...)
 }
 
+var makeNet sync.Mutex
+
+// netOfForm is newNet for a pair of its own form, whatever allTagged and
+// allSealed say: for tests that run in parallel.
+func netOfForm(t *testing.T, tagged, sealed bool) *net2 {
+	makeNet.Lock()
+	defer makeNet.Unlock()
+	was, wasSealed := allTagged, allSealed
+	defer func() { allTagged, allSealed = was, wasSealed }()
+	allTagged, allSealed = tagged, sealed
+	return newNet(t, nil)
+}
+
 // attackPair runs moves against a pair of the forms the first byte says,
 // and checks what must hold whoever is on the path: once they are gone the
 // pair agrees within what its backoff allows and goes on rotating, and no
@@ -235,14 +249,11 @@ func (a *attacked) installed(i int) []wireguard.PresharedKey {
 // agree again.
 func attackPair(t *testing.T, moves []byte) time.Duration {
 	needSleepClock(t)
-	was, wasSealed := allTagged, allSealed
-	defer func() { allTagged, allSealed = was, wasSealed }()
 	kind := byte(0)
 	if len(moves) > 0 {
 		kind, moves = moves[0], moves[1:]
 	}
-	allTagged, allSealed = kind&1 != 0, kind&3 == 3
-	a := &attacked{net2: newNet(t, nil)}
+	a := &attacked{net2: netOfForm(t, kind&1 != 0, kind&3 == 3)}
 	if kind&3 == 3 && kind&12 == 4 {
 		a.lo.m.unsealed, a.hi.m.peers[a.lo.st.WG].Sealed = true, false
 	}
@@ -292,7 +303,10 @@ func FuzzPairUnderAttack(f *testing.F) {
 	for i := range 16 { // every value of the bits attackPair reads the form from
 		f.Add(randomMoves(1, uint64(i)))
 	}
-	f.Fuzz(func(t *testing.T, moves []byte) { attackPair(t, moves) })
+	f.Fuzz(func(t *testing.T, moves []byte) {
+		t.Parallel() // the seeds; it says nothing while fuzzing
+		attackPair(t, moves)
+	})
 }
 
 func randomMoves(seed, i uint64) []byte {

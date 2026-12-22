@@ -15,7 +15,9 @@ import (
 
 // allTagged: the pairs the harnesses make (newSim, newNet, newCrossing) list
 // each other with Peer.RespTag, as two current clients do under a master
-// that passes the capability on. Tests are not run in parallel.
+// that passes the capability on. A test that sets it is not parallel; its
+// subtests may be, since they are over before it is set back. So may tests
+// that only read it: those run when all the others are over.
 var allTagged bool
 
 // tagPairs sets allTagged for the rest of the test.
@@ -370,6 +372,7 @@ func TestForgedResponsesDoNotStopThePair(t *testing.T) {
 		{pairForm{loBefore: true, caps: true}, "higher", hi, Rotate + time.Second},
 	} {
 		t.Run(tc.form.String()+"; forged responses at the "+tc.at, func(t *testing.T) {
+			t.Parallel()
 			s := newSim(t)
 			tc.form.set(s)
 			s.establish()
@@ -456,6 +459,7 @@ func TestEveryMixOfClientsExchanges(t *testing.T) {
 	for _, form := range forms {
 		for _, path := range []string{"direct", "relay and direct", "relay only"} {
 			t.Run(form.String()+"; "+path, func(t *testing.T) {
+				t.Parallel()
 				var s *sim
 				var pump func()
 				switch path {

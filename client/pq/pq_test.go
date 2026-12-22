@@ -59,7 +59,7 @@ func managerFor(t *testing.T, k wireguard.PrivateKey, clock ...func() time.Time)
 	if err := m.SetIdentity(k); err != nil {
 		t.Fatal(err)
 	}
-	remember(m)
+	remember(t, m)
 	return m, st, s
 }
 

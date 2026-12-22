@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,19 +29,22 @@ func sealPairs(t *testing.T) {
 	tagPairs(t)
 }
 
-// remembered are the managers made last, whose keys inTheClear tries.
+// remembered are the managers of the tests that are running, whose keys
+// inTheClear tries.
 var remembered struct {
 	mu sync.Mutex
 	m  []*Manager
 }
 
-func remember(m *Manager) {
+func remember(t *testing.T, m *Manager) {
 	remembered.mu.Lock()
 	defer remembered.mu.Unlock()
 	remembered.m = append(remembered.m, m)
-	if len(remembered.m) > 16 {
-		remembered.m = remembered.m[1:]
-	}
+	t.Cleanup(func() {
+		remembered.mu.Lock()
+		defer remembered.mu.Unlock()
+		remembered.m = slices.DeleteFunc(remembered.m, func(x *Manager) bool { return x == m })
+	})
 }
 
 // inTheClear is a sealed frame as it would have been in the clear, for tests
@@ -372,6 +376,7 @@ func TestSealedAndUnsealedClientsExchange(t *testing.T) {
 		{"the lower is older", true, false, false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			s := newSim(t)
 			types := map[bool]int{}
 			for _, x := range []struct {

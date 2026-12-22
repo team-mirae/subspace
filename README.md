@@ -7,6 +7,7 @@
 
 <p align="center">
   <b>A mesh VPN you run yourself, with post-quantum key exchange and hardware-key sign-in.</b><br>
+  <a href="https://subspace.tokyo">Website</a> ·
   <a href="#get-started">Get started</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#security">Security</a> ·

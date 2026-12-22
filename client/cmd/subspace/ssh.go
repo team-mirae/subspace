@@ -102,7 +102,7 @@ func cmdSSH(args []string) error {
 	// From here on a signal that would end this process goes to ssh instead
 	// (runPassing), and the key below is removed when ssh ends.
 	sig := make(chan os.Signal, 4)
-	for _, s := range []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP} {
+	for _, s := range []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT} {
 		if !signal.Ignored(s) { // nohup: stays ignored, for ssh too
 			signal.Notify(sig, s)
 		}
@@ -140,11 +140,29 @@ func cmdSSH(args []string) error {
 	if errors.As(err, &ee) {
 		os.RemoveAll(dir)
 		if ws, ok := ee.Sys().(syscall.WaitStatus); ok {
+			if ws.Signaled() {
+				endBy(ws.Signal())
+			}
 			os.Exit(ws.ExitStatus())
 		}
 		os.Exit(1)
 	}
 	return err
+}
+
+// endBy ends this process the way ssh ended, by the signal s, so that the
+// caller sees it too: a shell stops a loop at Ctrl-C only if the command it
+// ran died of it. Of other signals than these three (SIGQUIT would have the
+// Go runtime print its goroutines) it gets the status that a shell gives them.
+func endBy(s syscall.Signal) {
+	switch s {
+	case syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP:
+		signal.Reset(s)
+		if syscall.Kill(os.Getpid(), s) == nil {
+			time.Sleep(time.Second) // it may reach another thread, a moment later
+		}
+	}
+	os.Exit(128 + int(s))
 }
 
 // runPassing runs cmd and passes it the signals that arrive on sig. This

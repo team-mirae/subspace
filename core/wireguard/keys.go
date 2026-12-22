@@ -36,6 +36,7 @@ func GeneratePrivateKey(r io.Reader) (PrivateKey, error) {
 		r = rand.Reader
 	}
 	var k PrivateKey
+	defer clear(k[:]) // the caller has a copy, and this one is on the heap
 	if _, err := io.ReadFull(r, k[:]); err != nil {
 		return PrivateKey{}, err
 	}
@@ -141,6 +142,7 @@ func dh(priv *ecdh.PrivateKey, pub []byte) ([KeySize]byte, error) {
 		return out, errBadPoint
 	}
 	copy(out[:], ss)
+	clear(ss) // the caller wipes out, and can't reach this one
 	return out, nil
 }
 

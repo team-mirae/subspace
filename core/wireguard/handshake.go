@@ -108,6 +108,7 @@ func (l *Local) ephemeral() (*ecdh.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer clear(k[:]) // crypto/ecdh has a copy of its own
 	return ecdh.X25519().NewPrivateKey(k[:])
 }
 

@@ -130,6 +130,9 @@ full() {
 	log "netlink + nftables (privileged Docker)"
 	filtered '^(--- FAIL|FAIL|ok|PASS)' client/netlink/testdata/docker.sh
 	note "netlink/nftables integration"
+	log "nftables tables watched (privileged Docker)"
+	filtered '^(--- FAIL|FAIL|ok|PASS)' client/datapath/testdata/docker.sh
+	note "nftables tables put back when the ruleset is flushed"
 	log "mesh: coordinator + 3 nodes (kernel and userspace) in Docker"
 	filtered '^(ok |FAIL|mesh:)' test/mesh/run.sh
 	note "mesh end to end: enrollment, PQ PSKs, tranche ceiling, quarantine"

@@ -71,11 +71,11 @@ func TestGuardFollowsHostBridges(t *testing.T) {
 		{"userspace", func(t *testing.T) (*fakeNL, func(netip.Addr) error, func()) {
 			nl := newFakeNL()
 			ln := &linuxNet{nl: nl, guard: true, log: quiet()}
-			return nl, func(a netip.Addr) error { return ln.setAddress("subspace0", a) }, ln.checkGuard
+			return nl, func(a netip.Addr) error { return ln.setAddress("subspace0", a) }, func() { ln.checkGuard() }
 		}},
 		{"kernel", func(t *testing.T) (*fakeNL, func(netip.Addr) error, func()) {
 			k, nl := testKernel(t)
-			return nl, k.SetAddress, k.checkTable
+			return nl, k.SetAddress, func() { k.checkTable() }
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

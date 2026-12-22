@@ -30,10 +30,11 @@ const ExitTableName = "subspace_exit"
 const ForwardFileName = "ip-forward"
 
 // exitCheckEvery is how often an exit node looks whether the nftables
-// ruleset changed (tableCheckEvery for every other node; 0: no more often
-// than that). The guard table's loss opens the mesh address to the host's
-// other networks; the exit table's loss sends the clients' packets out as
-// they came, without NAT, for as long as it goes unseen.
+// ruleset changed where nothing tells it when to look (tableCheckEvery for
+// every other node; 0: no more often than that; see watchTables). The guard
+// table's loss opens the mesh address to the host's other networks; the
+// exit table's loss sends the clients' packets out as they came, without
+// NAT, for as long as it goes unseen.
 var exitCheckEvery = 250 * time.Millisecond
 
 // exitWant is what an exit node's host is asked to do (exitNet.setExit).
@@ -146,6 +147,7 @@ func (l *linuxNet) settleExitLocked() {
 		x.err = l.fwd.enable(l.log)
 	}
 	x.gateLocked(x.err == nil)
+	l.wakeOwedLocked()
 }
 
 // endExitLocked ends the exit role, if this host has it: nothing more is
@@ -166,6 +168,7 @@ func (l *linuxNet) endExitLocked() error {
 		l.gen = after
 	} else {
 		l.ok = false
+		l.wakeOwedLocked()
 	}
 	if terr != nil {
 		terr = fmt.Errorf("removing the exit node's table: %w", terr)

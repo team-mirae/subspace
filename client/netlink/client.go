@@ -5,6 +5,7 @@ package netlink
 import (
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 )
 
@@ -19,6 +20,7 @@ type Client struct {
 	genl     *conn
 	nft      *conn
 	wgFamily uint16
+	events   []io.Closer // the sockets of RulesetChanges
 }
 
 // Open returns a Client. It opens the rtnetlink socket immediately so
@@ -47,6 +49,9 @@ func (c *Client) Close() error {
 		if s != nil {
 			errs = append(errs, s.close())
 		}
+	}
+	for _, e := range c.events {
+		errs = append(errs, e.Close())
 	}
 	return errors.Join(errs...)
 }

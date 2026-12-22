@@ -189,3 +189,66 @@ func TestSSHLoopWatchesTheGuard(t *testing.T) {
 	ts.dp.mu.Unlock()
 	wantOn(true, "sshd started again once forwarding was turned off")
 }
+
+// tellingDP is a datapath that says when its guard changed.
+type tellingDP struct {
+	*fakeDP
+	changes chan struct{}
+}
+
+func (d *tellingDP) GuardChanges() <-chan struct{} { return d.changes }
+
+// setGuard changes the guard and tells, as a datapath does.
+func (d *tellingDP) setGuard(err error) {
+	d.mu.Lock()
+	d.guard = err
+	d.mu.Unlock()
+	poke(d.changes)
+}
+
+// A datapath that says when its guard changed is not asked in between: sshd
+// stops when it says that the guard is lost and starts when it is back, also
+// if only the ssh loop itself had seen it lost.
+func TestSSHLoopToldOfTheGuard(t *testing.T) {
+	old := guardPoll
+	guardPoll = time.Millisecond // (what it would be asked at if it couldn't tell)
+	t.Cleanup(func() { guardPoll = old })
+	d, ts := enrolledSession(t)
+	dp := &tellingDP{fakeDP: ts.dp, changes: make(chan struct{}, 1)}
+	ts.session.dp = dp
+	ts.open(d)
+	d.mu.Lock()
+	d.startLocked()
+	d.mu.Unlock()
+	ts.apply(testMap(1))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go ts.sshLoop(ctx)
+	wantOn := func(on bool, what string) {
+		t.Helper()
+		eventually(t, 5*time.Second, what, func() bool {
+			_, w := ts.ssh.reconciles()
+			return w.On == on
+		})
+	}
+	wantOn(true, "sshd on with the address guarded")
+	runs := ts.sshRuns.Load()
+	dp.mu.Lock()
+	dp.guard = errors.New("lost, and not told yet")
+	dp.mu.Unlock()
+	never(t, 100*time.Millisecond, "the ssh loop reconciled although the datapath said nothing", func() bool { return ts.sshRuns.Load() > runs })
+	poke(dp.changes)
+	wantOn(false, "sshd stopped once the guard was lost")
+	dp.setGuard(nil)
+	wantOn(true, "sshd started again once the guard was back")
+
+	// The loop reconciles for another reason while the guard is lost, and
+	// stops sshd. By the time the datapath's word is heard, the guard is back.
+	dp.mu.Lock()
+	dp.guard = errors.New("lost")
+	dp.mu.Unlock()
+	poke(ts.sshPoke)
+	wantOn(false, "sshd stopped by a reconcile that asked for itself")
+	dp.setGuard(nil)
+	wantOn(true, "sshd started again, though the guard was back before anyone else saw it lost")
+}

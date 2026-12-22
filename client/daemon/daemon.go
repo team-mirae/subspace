@@ -963,7 +963,7 @@ func (s *session) sshLoop(ctx context.Context) {
 	defer t.Stop()
 	// Read before the first reconcile, so a guard that changes right after
 	// it is a change the watcher sees.
-	go s.watchGuard(ctx, datapath.GuardErr(s.dp) == nil)
+	go s.watchGuard(ctx, datapath.GuardChanges(s.dp), datapath.GuardErr(s.dp) == nil)
 	for {
 		s.reconcileSSH(ctx)
 		next := s.ssh.Next()
@@ -1002,31 +1002,45 @@ func (s *session) sshLoop(ctx context.Context) {
 	}
 }
 
-// guardPoll is how often watchGuard looks at the datapath's guard (a
-// variable for tests).
+// guardPoll is how often watchGuard looks at the guard of a datapath that
+// doesn't tell when it changes (a variable for tests).
 var guardPoll = 5 * time.Second
 
 // watchGuard pokes the ssh loop when the mesh address becomes shielded or
-// stops being so (datapath.GuardErr). Nothing else says when: on macOS IP
-// forwarding is turned on and off by other programs and pf reloaded, and on
-// Linux the datapath puts back a policy table another program removed.
+// stops being so (datapath.GuardErr): on macOS IP forwarding is turned on
+// and off by other programs and pf reloaded, and on Linux another program
+// removes the policy table. The datapath looks after its guard and says
+// when it found it otherwise (datapath.GuardChanges); it used to be asked
+// every 5 s as well.
 //
-// was is the guard as the caller saw it before its own first look.
-func (s *session) watchGuard(ctx context.Context, was bool) {
+// Every word from the datapath goes on to the ssh loop, which asks for
+// itself. Comparing with an answer of this function's own would lose a
+// change: the ssh loop may have stopped sshd on an answer that was never
+// seen here, because the guard was back by the time the word was heard.
+//
+// changes is nil for a datapath that can't tell. was is the guard as the
+// caller saw it before its own first look, for that one.
+func (s *session) watchGuard(ctx context.Context, changes <-chan struct{}, was bool) {
 	if !s.sshNeedsGuard {
 		return
 	}
-	t := time.NewTicker(guardPoll)
-	defer t.Stop()
+	var tick <-chan time.Time
+	if changes == nil {
+		t := time.NewTicker(guardPoll)
+		defer t.Stop()
+		tick = t.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-		}
-		if now := datapath.GuardErr(s.dp) == nil; now != was {
-			was = now
+		case <-changes:
 			poke(s.sshPoke)
+		case <-tick:
+			if now := datapath.GuardErr(s.dp) == nil; now != was {
+				was = now
+				poke(s.sshPoke)
+			}
 		}
 	}
 }

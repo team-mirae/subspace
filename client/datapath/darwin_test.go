@@ -14,8 +14,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/team-mirae/subspace/client/oshook"
 )
@@ -635,5 +637,128 @@ func TestDarwinPFExitGuard(t *testing.T) {
 	// As pfctl prints the rule back.
 	if !hasExitBlock("pass out quick on lo0 all no state\nblock drop out quick on ! utun9 all\n", "utun9") || hasExitBlock("block drop out quick on ! utun9 all", "utun8") {
 		t.Fatal("hasExitBlock")
+	}
+}
+
+// The watch tells when the guard is lost and when it is back: the anchor
+// gone and not to be put back while the Mac forwards, forwarding turned off
+// (read every switchCheckEvery while the anchor is not in place), and
+// nothing while either of the two shields the address.
+func TestDarwinGuardChangesTold(t *testing.T) {
+	sysctls := map[string]uint32{"net.inet.ip.forwarding": 1, "net.inet.ip.check_interface": 1}
+	_, pf := fakeToolsPF(t, sysctls)
+	// The fakes are the watch's and the test's: one at a time.
+	var mu sync.Mutex
+	do := func(f func()) { mu.Lock(); defer mu.Unlock(); f() }
+	var reads int
+	c, q, in, sys, oldSwitch := command, query, commandIn, sysctlUint32, switchCheckEvery
+	command = func(name string, args ...string) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return c(name, args...)
+	}
+	query = func(name string, args ...string) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return q(name, args...)
+	}
+	commandIn = func(s, name string, args ...string) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return in(s, name, args...)
+	}
+	sysctlUint32 = func(name string) (uint32, error) { mu.Lock(); defer mu.Unlock(); reads++; return sys(name) }
+	t.Cleanup(func() { switchCheckEvery = oldSwitch })
+	pfCheckEvery, switchCheckEvery = 5*time.Millisecond, 5*time.Millisecond
+
+	d := &darwinNet{}
+	u := &userspace{os: d}
+	if err := d.setAddress("utun9", netip.MustParseAddr("10.96.0.5")); err != nil {
+		t.Fatal(err)
+	}
+	defer d.close("utun9")
+	changes := GuardChanges(u)
+	silent := func(what string) {
+		t.Helper()
+		select {
+		case <-changes:
+			t.Fatal("told of a change: " + what)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	told := func(what string, want bool) {
+		t.Helper()
+		select {
+		case <-changes:
+		case <-time.After(5 * time.Second):
+			t.Fatal("not told: " + what)
+		}
+		if err := GuardErr(u); (err == nil) != want {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	silent("nothing happened")
+	do(func() {
+		if reads != 0 {
+			t.Errorf("%d switches read with the anchor in place", reads)
+		}
+		pf.anchors = map[string]string{}
+	})
+	silent("the anchor was emptied and put back")
+	do(func() { pf.anchors = map[string]string{}; pf.loadFails = true })
+	told("the anchor is gone and the Mac forwards", false)
+	do(func() { sysctls["net.inet.ip.forwarding"] = 0 })
+	told("forwarding was turned off", true)
+	do(func() { sysctls["net.inet.ip.forwarding"] = 1 })
+	told("forwarding was turned on", false)
+	do(func() { pf.loadFails = false })
+	told("the anchor is back", true)
+	silent("the anchor is back")
+}
+
+// Whoever asks reads the kernel's switches as they are, before the watch
+// has looked at them again. What was answered is noted, so that the guard's
+// return is a change that is told: the ssh loop had stopped sshd on that
+// answer, and nothing else would start it again.
+func TestDarwinGuardAnswerIsNoted(t *testing.T) {
+	sysctls := map[string]uint32{"net.inet.ip.forwarding": 0, "net.inet.ip.check_interface": 1}
+	_, pf := fakeToolsPF(t, sysctls) // (no watch: the test looks in its place)
+	pf.loadFails = true
+	d := &darwinNet{}
+	u := &userspace{os: d}
+	if err := d.setAddress("utun9", netip.MustParseAddr("10.96.0.5")); err != nil {
+		t.Fatal(err)
+	}
+	defer d.close("utun9")
+	changes := GuardChanges(u)
+	told := func() bool {
+		select {
+		case <-changes:
+			return true
+		default:
+			return false
+		}
+	}
+	if err := GuardErr(u); err != nil || told() {
+		t.Fatalf("a Mac that doesn't forward: %v, or told of a change", err)
+	}
+	sysctls["net.inet.ip.forwarding"] = 1
+	if GuardErr(u) == nil {
+		t.Fatal("guarded without the anchor on a Mac that forwards")
+	}
+	if !told() {
+		t.Error("not told: the answer was another than before")
+	}
+	if GuardErr(u) == nil || told() {
+		t.Error("told again, or guarded, with nothing changed")
+	}
+	pf.loadFails = false
+	d.checkPF()
+	d.tellGuard()
+	if err := GuardErr(u); err != nil {
+		t.Fatal(err)
+	}
+	if !told() {
+		t.Error("not told that the guard is back")
 	}
 }

@@ -1,148 +1,188 @@
-# subspace
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/logo-on-dark.svg">
+    <img src="brand/logo.svg" alt="subspace" width="360">
+  </picture>
+</p>
 
-A clean-room mesh VPN: WireGuard with a post-quantum preshared key from a node-to-node key
-exchange, a built-in internal PKI, a user directory where every node has an owner, trust
-tranches instead of separate tailnets, hardware-key sign-in, identity-based SSH, a built-in
-inbound gate for publishing mesh services, and exit nodes.
+<p align="center">
+  <b>A mesh VPN you run yourself, with post-quantum key exchange and hardware-key sign-in.</b><br>
+  <a href="#get-started">Get started</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#security">Security</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="https://github.com/team-mirae/subspace-compatible">Protocol specification</a>
+</p>
 
-> **Before you rely on it:** subspace is young, has had no independent security audit, and
-> implements WireGuard's protocol and its own post-quantum key exchange itself.
-> [`SECURITY.md`](SECURITY.md) says what that means and how to report a problem.
+subspace connects your laptops, servers and containers in one private network over WireGuard. You
+run every part of it on your own hosts; there is no hosted service. It is written from specifications in
+Go, with the standard library and nothing else.
 
-Clients run on macOS (Apple silicon) and Linux (amd64, arm64); the server side runs on Linux.
-You run the whole network yourself: there is no hosted service. The wire formats and APIs are
-specified, release by release, in
-[subspace-compatible](https://github.com/team-mirae/subspace-compatible).
+> [!WARNING]
+> subspace is young and has had no independent security audit. It implements WireGuard's protocol
+> and its own post-quantum key exchange itself. Read [`SECURITY.md`](SECURITY.md) before you rely
+> on it.
 
-| Binary | Path | Role |
+## What it does
+
+- **Direct, encrypted connections.** Nodes talk WireGuard to each other, through NATs where they
+  can. Where they can't, a relay of yours passes on packets it can't read.
+- **Post-quantum by default.** Each pair of nodes agrees on a new WireGuard preshared key every 30
+  seconds, with P-521 and ML-KEM-1024 together. Without a fresh key the pair stops talking; it never
+  goes on without one.
+- **Trust zones instead of separate networks.** Every node belongs to a person and sits in one
+  *tranche*. Connections stay in a tranche or go to a less trusted one, never to a more trusted one,
+  and policy narrows that further.
+- **Sign-in with security keys.** No passwords. Admins need hardware keys of models you approve;
+  everyone else can use passkeys.
+- **SSH by identity.** `subspace ssh web1` logs in with a certificate that lasts five minutes. No keys to
+  copy, no host keys to accept.
+- **Names and certificates.** Mesh DNS that shows a node only the names it may reach, and an
+  internal CA for HTTPS between your services.
+- **A public entrance.** Publish a mesh service at `https://<name>.<your domain>`, open to all or
+  behind sign-in.
+- **Exit nodes.** Send a device's internet traffic out through a node you choose.
+
+## How it works
+
+```mermaid
+flowchart LR
+  admin([Browser]) -- "sign in, approve devices" --> master
+  subgraph mesh [Your mesh]
+    laptop["laptop<br><i>subspace</i>"] <== "WireGuard" ==> server["server<br><i>subspace</i>"]
+    midway["<i>midway</i><br>public entrance"] == "over the mesh" ==> server
+  end
+  master["<i>master</i><br>control plane"] -. "signed network maps" .-> mesh
+  laptop <-. "only if there is no direct path" .-> relay["<i>relay</i>"] <-.-> server
+  visitor([Internet]) -- HTTPS --> midway
+```
+
+| Binary | Runs on | What it does |
 |---|---|---|
-| `subspace` | `client/cmd/subspace` | Node daemon and CLI on every device and server |
-| `master` | `master/cmd/master` | Control plane: user directory and sign-in, roles, tranches, policy, CAs, network maps, routes, releases |
-| `relay` | `relay/cmd/relay` | Forwards encrypted packets between nodes that can't reach each other directly |
-| `midway` | `midway/cmd/midway` | Inbound gate: public HTTPS routes into the mesh, next to a `subspace` node in the gate tranche |
+| [`subspace`](client/) | every device and server | The node: tunnel, key exchange, packet filter, DNS, SSH, and the command line |
+| [`master`](master/) | one host per network | The control plane: accounts, sign-in, tranches, policy, certificates, network maps. No mesh traffic passes through it |
+| [`relay`](relay/) | a host with a public address | Passes on encrypted packets between nodes with no direct path |
+| [`midway`](midway/) | a host with a public address, optional | Takes public HTTPS requests and forwards them to mesh services, through a `subspace` node beside it |
 
-## How it fits together
+A device joins with a short code that its owner approves in the browser. The master then signs a
+map of the nodes it may reach, and the node checks each map against the key it pinned when it
+joined. Nodes also remember each other's keys, so a master can't quietly swap them.
 
-- **master** runs on one host per network. People sign in on its web page with WebAuthn
-  (passkeys or hardware keys); devices enroll with a short code that the owner approves on
-  `https://CONTROL_HOST/device`. Host commands (`master user ...`, `master node ...`,
-  `master route ...`, `master help` for the list) run on the master host. Every user has
-  one of four roles: **superadmin** (manages admins and network settings), **admin** (runs
-  the network), both signing in only with attested hardware keys of models the operator
-  approves, **user** (enrolls and uses their own devices, with any key) and **service** (a
-  service account: owns servers, never signs in). A superadmin's own devices in a level-0
-  tranche reach any node with `subspace ssh` and no key touch.
-- **Nodes** talk to each other directly over WireGuard. The WireGuard preshared key comes
-  from `core/keyx`, an exchange between each pair of nodes that rotates every 30 seconds.
-  The master signs network maps with its suite key; nodes check them against the key they
-  pinned at enrollment.
-- **Crypto suite** `sx1` (`core/crypto/suite`, the only package that names a public-key
-  algorithm in new code): P-521 ECDH + ML-KEM-1024 for key exchange, ECDSA P-521 + ML-DSA-87
-  for signatures (both halves required), SLH-DSA-SHAKE-256s added for root signatures,
-  ChaCha20-Poly1305, HKDF-SHA-512. Values carry their suite id, so a later suite can be added
-  next to it.
-- **relay** forwards ciphertext for nodes behind NATs that hole punching can't cross
-  ([`docs/relay.md`](docs/relay.md)).
-- **midway** publishes routes at `https://<label>.GATE_DOMAIN` (`master route add`), gets
-  their certificates by ACME and forwards to the target node over the mesh. Access is
-  `public`, `user` or `mesh`. The gate domain is set at `master init` and can be moved later
-  (`master config set gate_domain`).
-- **Exit nodes**: `master node exit NODE USERS` makes a Linux node an exit for those users'
-  nodes; a user turns it on with `subspace exit NODE`. Both ends need the userspace datapath
-  (macOS always uses it, and Linux does behind NAT).
+**Platforms.** Nodes run on macOS (Apple silicon) and on Linux (amd64 and arm64: Arch, Debian and Amazon
+Linux 2023). The other three run on Linux.
+
+## Get started
+
+**See it run.** With Docker, this builds a master and several nodes, enrolls them, tests the
+traffic between them and removes everything again:
+
+```sh
+test/mesh/run.sh
+```
+
+**Build it.** With the Go version in [`go.mod`](go.mod):
+
+```sh
+CGO_ENABLED=0 go build -o bin/ ./client/cmd/subspace ./master/cmd/master ./relay/cmd/relay ./midway/cmd/midway
+```
+
+**Set up your own network.** [`docs/setup.md`](docs/setup.md) goes through it step by step, on AWS
+with the scripts here or on [any Linux host](docs/setup.md#without-aws). You need a domain, a host with a
+public address and two security keys. On AWS, master, relay and midway on hosts of their own cost about
+[$52–68 a month](docs/cost-aws.md) in most regions, and a master alone about a third of that.
+
+**Add a device**, once the master runs:
+
+```sh
+sudo ./subspace install                                             # the binary and its service
+sudo subspace up --server https://CONTROL_HOST --tranche core       # shows the code to approve
+```
+
+```console
+$ subspace status
+● mini.core.mesh.example  10.96.0.5
+
+  tranche  core · owner alice
+  tunnel   up · userspace on utun0 · port 41820
+  public   203.0.113.64 · seen by coordinator, relay aws
+  map      v42 · lease until 21:00 (3h left)
+  cert     until 2026-11-27 (3d left)
+  keys     until 2027-05-19 (176d left)
+  peers    2 of 4 live
+  ssh      /usr/sbin/sshd · port 41822 · host cert until 2026-12-20 (26d left)
+```
+
+> [!NOTE]
+> `subspace update` installs only releases signed with the keys in `core/release/keys.go`, and those
+> are this project's. To update your own network that way, build with
+> [release keys of your own](docs/setup.md#client-releases-and-release-keys).
+
+## Security
+
+| For | subspace uses |
+|---|---|
+| Traffic | WireGuard, with a preshared key from the exchange below |
+| Key exchange between nodes | P-521 ECDH and ML-KEM-1024, both needed to break it |
+| Network maps | ECDSA P-521 and ML-DSA-87 signatures, both required |
+| Client releases | Ed25519 and ML-DSA-65 signatures, both required; builds are reproducible |
+| Sign-in | WebAuthn, with attested hardware keys for admins |
+
+- **The master is trusted.** Whoever controls its host controls the mesh. They still can't read
+  traffic recorded earlier or sign a client release.
+- **Not everything is post-quantum yet.** Certificates, relay tickets, midway's sign-in and most
+  security keys are still classical.
+- **It fails closed.** A node that can't renew its map drops its peers within 24 hours. A
+  quarantined one is cut off within seconds.
+
+The trust model is in [`docs/spec.md`](docs/spec.md#3d-master-hosting-and-trust-model). Report
+vulnerabilities privately, as [`SECURITY.md`](SECURITY.md) says.
 
 ## Status
 
-The redesign (`master`, `keyx`, suite `sx1`, the four roles, `midway`, exit nodes) is the
-current system, deployed on AWS with [`scripts/deploy-next.sh`](docs/deploy-next.md). It
-keeps no compatibility with the earlier design (coordinator `hyperspace`, gate `zeropoint`,
-releases up to v0.5.14): every device enrolls again. Done and still to do:
-[`docs/plan.md`](docs/plan.md).
-
-## Where to start
-
-- Deploying a network on AWS: [`docs/deploy-next.md`](docs/deploy-next.md).
-- Reading the code: `core/crypto/suite` and `core/keyx` (the cryptography), `master/coord`
-  (enrollment, network maps, routes, exits), `master/identity` (who may do what),
-  `client/daemon` (the node), `midway/gate` (the gate).
-- Running a test network locally: `test/mesh/run.sh` (a master and nodes in Docker).
-- Running your own network's client updates: `subspace update` takes only releases signed with
-  the keys in `core/release/keys.go`, which are this project's. A network of your own needs its
-  own keys there and its own build
-  ([`docs/setup.md`](docs/setup.md#client-releases-and-release-keys)).
-
-## Layout
-
-| Path | What |
-|---|---|
-| `core/` | Shared by every binary: `crypto/` (suite, SLH-DSA, ChaCha20-Poly1305, BLAKE2s), `wireguard`, `keyx`, `api` (wire formats), `model`, `policy`, `relayproto`, `release`, `sshcert`, `webauthn`, `acme`, `ratelimit`, `dns`, `validate`. `core/xref` is a separate module with interop and differential tests against other implementations. |
-| `master/` | `store` (embedded store: an append-only log plus snapshots), `db` (schema), `auth` (sign-in), `ca`, `coord`, `identity`, `hostctl` (host commands), `web` (sign-in pages; browser e2e in `web/e2e`) |
-| `client/` | `daemon`, `datapath` (kernel WireGuard or userspace), `wgdev`, `pq` (runs `keyx` with each peer), `filter`, `relaynet`, `meshdns`, `sshd`, `control`, `state` |
-| `relay/` | `engine`, `coordclient`, `state` |
-| `midway/` | `gate` |
-| `deploy/next/` | Current AWS deployment: CloudFormation (`base.yaml`, `host.yaml`), host install scripts, settings example |
-| `deploy/aws/` | CloudFormation from the earlier design; `scripts/publish.sh` still uses its release-signing keys |
-| `deploy/node-container/`, `deploy/relay-container/`, `deploy/midway.service` | A node or relay in a container; a systemd unit for midway outside `deploy/next` |
-| `scripts/` | `check.sh` (repository rules), `test.sh`, `deploy-next.sh`, `release.sh`, `publish.sh` |
-| `test/` | `mesh` and `nat` (Docker end-to-end), `relay` |
+subspace runs its authors' own network. What is built and what comes next is in
+[`docs/plan.md`](docs/plan.md). Not there yet: clients for Windows, iOS and Android, a second
+master for failover, and IPv6 inside the mesh. Releases up to v0.5.14 are an earlier design and don't work
+with today's.
 
 ## Documentation
 
-| Document | For |
+| Read | For |
 |---|---|
-| [`docs/deploy-next.md`](docs/deploy-next.md) | Deploying on AWS with `scripts/deploy-next.sh`: hosts, enrollment, devices, routes, exit nodes, upgrades |
-| [`docs/plan.md`](docs/plan.md) | What is built and what is next; the original build plan as history |
-| [`docs/spec.md`](docs/spec.md) | Design specification |
-| [`docs/relay.md`](docs/relay.md) | NAT traversal and relay protocol |
-| [`docs/setup.md`](docs/setup.md) | Setting up a new network, step by step |
-| [`docs/operations.md`](docs/operations.md) | Maintaining a network: checks, admin tasks, upgrades, recovery, troubleshooting |
-| [`docs/deploy-aws.md`](docs/deploy-aws.md) | AWS details: stacks, alerts, release keys, DR |
-| [`docs/cost-aws.md`](docs/cost-aws.md) | Monthly AWS cost by region |
+| [`docs/setup.md`](docs/setup.md) | Setting up a network, start to finish |
+| [`docs/deploy-next.md`](docs/deploy-next.md) | The AWS runbook behind it |
+| [`docs/operations.md`](docs/operations.md) | Running it: users, policy, routes, upgrades, recovery, troubleshooting |
+| [`docs/spec.md`](docs/spec.md) | How everything works, and why |
+| [`docs/relay.md`](docs/relay.md) | NAT traversal and the relay protocol |
+| [`docs/deploy-aws.md`](docs/deploy-aws.md), [`docs/cost-aws.md`](docs/cost-aws.md) | AWS details, and what it costs |
+| [subspace-compatible](https://github.com/team-mirae/subspace-compatible) | The exact wire formats and APIs of each release, with test vectors |
 
-## Rules
+## Working on the code
 
-- Go standard library only: `go.mod` has no `require` lines, no `golang.org/x/*`, no cgo (`CGO_ENABLED=0`).
-- `core/` is shared; `client/`, `master/`, `relay/` and `midway/` import only `core/`, never each other.
-- `master/` and `midway/` reach public-key algorithms only through `core/crypto/suite` (a few
-  `master` packages carried over from the earlier coordinator are still being moved).
-- Every `.go` file starts with `// SPDX-License-Identifier: BSD-2-Clause`.
-
-`./scripts/check.sh` enforces these.
-
-## Tests
-
-Tests run locally (GitHub Actions is manual-only for now):
+| Path | What is there |
+|---|---|
+| [`core/`](core/) | What every binary shares: cryptography (`crypto/`), WireGuard, the key exchange (`keyx`), wire formats, policy |
+| [`client/`](client/), [`master/`](master/), [`relay/`](relay/), [`midway/`](midway/) | One directory per binary. They import `core/` and never each other |
+| [`deploy/`](deploy/), [`scripts/`](scripts/) | AWS templates and container images; build, test, release and deployment scripts |
+| [`test/`](test/) | End-to-end tests in Docker |
+| [`brand/`](brand/) | The logo and Sub, the mascot |
 
 ```sh
-scripts/test.sh quick    # policy, vet, unit tests, wireguard-go interop
-scripts/test.sh full     # + race, fuzzing, kernel WireGuard and OpenSSH interop, mesh and
-                         #   NAT/relay end to end (Docker), browser e2e
-scripts/test.sh remote   # cross-compiled tests on an arm64 Linux host ($COMPANION, with
-                         #   native kernel WireGuard) and an x86_64 one ($PUBLIC)
-scripts/test.sh all      # full + remote
+scripts/test.sh quick    # repository rules, vet, unit tests, interop with wireguard-go
+scripts/test.sh full     # adds race and fuzz tests, kernel WireGuard and OpenSSH, end-to-end tests (Docker)
 ```
 
-`scripts/test.sh quick` before every commit.
-
-## Build
-
-```sh
-./scripts/check.sh
-go test ./...
-CGO_ENABLED=0 go build -o bin/ ./client/cmd/subspace ./master/cmd/master ./relay/cmd/relay ./midway/cmd/midway
-scripts/deploy-next.sh build   # the release build for the AWS hosts, in dist/next/<version>
-scripts/release.sh vX.Y.Z      # reproducible release builds for every platform into dist/
-```
-
-## Contributing
-
-See [`CONTRIBUTING.md`](CONTRIBUTING.md). Report security problems privately, as
-[`SECURITY.md`](SECURITY.md) says.
+[`CONTRIBUTING.md`](CONTRIBUTING.md) has the rules for a change.
 
 ## License
 
-BSD 2-Clause. See [`LICENSE`](LICENSE). Some test vectors come from others under their own terms;
-the README beside them says which.
+<img src="brand/sub-tile.svg" alt="Sub, the subspace mascot" width="96" align="right">
+
+The code and documentation are under the [BSD 2-Clause license](LICENSE), copyright © 2026 Mirae
+Research. Some test vectors come from others under their own terms; the README beside them says
+which.
+
+The subspace name, the logo and Sub are not under that license. All rights in them are reserved:
+[`TRADEMARKS.md`](TRADEMARKS.md) says what you may do with them.
 
 WireGuard is a registered trademark of Jason A. Donenfeld. subspace is not affiliated with or
 endorsed by the WireGuard project.

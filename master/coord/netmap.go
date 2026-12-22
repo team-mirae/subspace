@@ -345,6 +345,9 @@ func (c *Coordinator) orderSearchDomains(zones []string, self model.Tranche, sna
 // that are not this one (other platforms) get them at their own pace. A
 // peer not heard from since this coordinator started is without them until
 // its first report, and its pairs use the older forms meanwhile.
+// api.PeerCapPQWGPort is the same: which of a peer's ports takes the key
+// exchange is for the peer to say, and a wrong word costs its own pairs one
+// more copy of a message, never the exchange (the other ways stay).
 func (c *Coordinator) peerCaps(bare bool, ds nodeState, live bool) []string {
 	var caps []string
 	if bare || (live && ds.Instance != "" && versionSince(ds.Version, "v0.5.8")) {
@@ -355,6 +358,9 @@ func (c *Coordinator) peerCaps(bare bool, ds nodeState, live bool) []string {
 	}
 	if live && ds.PQSealed {
 		caps = append(caps, api.PeerCapPQSealed)
+	}
+	if live && ds.PQWGPort {
+		caps = append(caps, api.PeerCapPQWGPort)
 	}
 	return caps
 }

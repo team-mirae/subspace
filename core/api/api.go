@@ -197,6 +197,11 @@ const (
 	// SyncCapPQSealed is another such word: the client opens sealed
 	// key-exchange frames (PeerCapPQSealed), and is told of peers that do.
 	SyncCapPQSealed = "pq-sealed-frames"
+	// SyncCapPQWGPort is likewise the client's word about its own key
+	// exchange, that it has what PeerCapPQWGPort names. A client lists it
+	// only while its WireGuard socket is its own (the userspace datapath):
+	// kernel WireGuard takes nothing but its own messages there.
+	SyncCapPQWGPort = "pq-wg-port"
 )
 
 // SyncReportNeeded is the HTTP status a coordinator answers a sync with when
@@ -609,6 +614,16 @@ const (
 	// is in a peer's entry only on the peer's own word (SyncCapPQSealed): a
 	// client that doesn't have it drops a sealed frame.
 	PeerCapPQSealed = "pq-sealed-frames"
+	// PeerCapPQWGPort: the peer takes key-exchange frames at its WireGuard
+	// port too, from the address its WireGuard session with the sender is
+	// at. While WireGuard has a direct path to such a peer, a node offers it
+	// the exchange on that path, from its own WireGuard port, beside the
+	// other ways. That path is one a NAT or a firewall lets through already;
+	// the exchange's own port may be shut there, and the exchange was then
+	// left to a relay for good (docs/spec.md §2). Like PeerCapPQRespTag it
+	// is there only on the peer's own word (SyncCapPQWGPort): a client
+	// without it, and kernel WireGuard, drop such a frame.
+	PeerCapPQWGPort = "pq-wg-port"
 )
 
 // InboundRule admits new connections from Sources to Ports.

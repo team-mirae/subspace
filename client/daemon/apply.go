@@ -436,10 +436,17 @@ func (s *session) applyLocked(m *api.NetMap) {
 			// The larger PQ fragments only to a peer known to take them, and
 			// the exchange with the response tag, and in sealed frames, only
 			// with one that lists it.
-			pqPeers = append(pqPeers, pq.Peer{WG: pk, SPK: p.MLKEMStatic, LargeFragments: peerHas(p, aware, api.PeerCapPQLargeFragments),
+			// On the userspace datapath WireGuard's own direct path to the
+			// peer is a way for the exchange too, one to start on only with
+			// a peer that lists it.
+			px := pq.Peer{WG: pk, SPK: p.MLKEMStatic, LargeFragments: peerHas(p, aware, api.PeerCapPQLargeFragments),
 				RespTag:   peerLists(p, api.PeerCapPQRespTag),
 				Sealed:    peerLists(p, api.PeerCapPQSealed),
-				Endpoints: pqEndpoints(eps, p.PQPort, s.paths.Virtual(key, relaynet.VirtualPQPort))})
+				Endpoints: pqEndpoints(eps, p.PQPort, s.paths.Virtual(key, relaynet.VirtualPQPort))}
+			if s.sock != nil {
+				px.WGPath, px.WGPort = s.paths.Virtual(key, relaynet.VirtualPQWGPort), peerLists(p, api.PeerCapPQWGPort)
+			}
+			pqPeers = append(pqPeers, px)
 		}
 	}
 	if exitAt >= 0 {

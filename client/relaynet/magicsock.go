@@ -65,6 +65,7 @@ type Sock struct {
 	// addresses are probed (SetCallFilter), the time values already taken
 	// per caller and the pace calls are acted on.
 	callAddrs  func(mappedOnly bool) []netip.AddrPort
+	onExchange func(peer Key, frame []byte) // key-exchange frames (SetOnExchange)
 	callFilter func([]netip.AddrPort) []netip.AddrPort
 	callSeen   map[Key]*relayproto.Replay
 	callPace   map[Key]*tokens
@@ -255,7 +256,62 @@ func (s *Sock) received(b []byte, from netip.AddrPort) {
 		}
 		return
 	}
+	if isExchange(b) {
+		s.exchange(b, from)
+		return
+	}
 	s.push(b, from)
+}
+
+// isExchange reports whether b is a frame of the key exchange (client/pq):
+// "SQ" and a version. WireGuard's messages begin with a type from 1 to 4,
+// the relay protocol's with "SR".
+func isExchange(b []byte) bool { return len(b) > 3 && b[0] == 'S' && b[1] == 'Q' }
+
+// SetOnExchange sets what takes the key-exchange frames that arrive on this
+// socket from the direct path WireGuard has with a peer (api.PeerCapPQWGPort).
+// It is called on the socket's reader: it must not block, and frame is only
+// good during the call. Without it, and from any other address, such a frame
+// is dropped: WireGuard has no use for it.
+func (s *Sock) SetOnExchange(f func(peer Key, frame []byte)) {
+	s.mu.Lock()
+	s.onExchange = f
+	s.mu.Unlock()
+}
+
+// exchange hands on a key-exchange frame that came from the address one
+// peer's WireGuard session is at. That address says which way the frame
+// came, not whose it is, which is for the exchange's own checks: anyone can
+// write a source address. What it does is keep everybody else out before
+// anything is done with the frame.
+func (s *Sock) exchange(b []byte, from netip.AddrPort) {
+	s.mu.Lock()
+	f, paths := s.onExchange, s.paths
+	s.mu.Unlock()
+	if f == nil || paths == nil {
+		return
+	}
+	if peer, ok := paths.directPeer(netip.AddrPortFrom(from.Addr().Unmap(), from.Port())); ok {
+		f(peer, b)
+	}
+}
+
+// SendExchange sends a key-exchange frame to peer on the direct path
+// WireGuard has with it, from WireGuard's own port. It reports false, and
+// sends nothing, when there is no such path. The frame doesn't count as a
+// send for path selection, like one through a relay (Paths.relayFor):
+// WireGuard isn't who would hear the answer.
+func (s *Sock) SendExchange(peer Key, frame []byte) bool {
+	_, paths := s.relays()
+	if paths == nil {
+		return false
+	}
+	to, ok := paths.Direct(peer)
+	if !ok {
+		return false
+	}
+	s.udp.WriteToUDPAddrPort(frame, to)
+	return true
 }
 
 // push queues a copy of b for the device to read.

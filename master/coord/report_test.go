@@ -271,6 +271,41 @@ func testPeersOwnWord(t *testing.T, syncCap, peerCap string) {
 	seen("listed by an old client", []string{peerCap})
 }
 
+// That a peer takes the key exchange at its WireGuard port
+// (api.PeerCapPQWGPort) is on that peer's own word too: there while its
+// reports list it, gone when they no longer do (it was started on the kernel
+// datapath, or rolled back), and never by its version. A change of it is a
+// new map for its peers.
+func TestPeerCapPQWGPort(t *testing.T) {
+	w := setup(t)
+	w.c.LongPoll = 100 * time.Millisecond
+	mac, vps := w.enroll("mac", "core"), w.enroll("vps", "cloud")
+	forms := []string{api.PeerCapPunch2, api.PeerCapPQLargeFragments}
+	report := func(version string, caps ...string) {
+		t.Helper()
+		if _, code := w.syncWith(vps, api.SyncRequest{WGPort: 51820, PQPort: 51821, ClientVersion: version, Instance: "v0", Caps: caps}); code != 200 {
+			t.Fatalf("sync: %d", code)
+		}
+	}
+	macReq := api.SyncRequest{WGPort: 51820, PQPort: 51821, ClientVersion: "v0.5.14", Instance: "m0"}
+	seen := func(what string, want []string) {
+		t.Helper()
+		m, code := w.syncWith(mac, macReq)
+		if p := peerByName(m, "vps"); code != 200 || p == nil || !slices.Equal(p.Caps, want) {
+			t.Fatalf("%s: vps in mac's map: %+v (%d), want caps %v", what, p, code, want)
+		}
+		macReq.KnownVersion = m.Version // the next one is answered only with another map
+	}
+	report("v9.9.9")
+	seen("a later version that doesn't list it", forms)
+	report("v9.9.9", api.SyncCapPQWGPort)
+	seen("listed", append(slices.Clone(forms), api.PeerCapPQWGPort))
+	report("v9.9.9", api.SyncCapPQRespTag, api.SyncCapPQWGPort)
+	seen("listed with the response tag", append(slices.Clone(forms), api.PeerCapPQRespTag, api.PeerCapPQWGPort))
+	report("v9.9.9", api.SyncCapPQRespTag)
+	seen("no longer listed", append(slices.Clone(forms), api.PeerCapPQRespTag))
+}
+
 // Round 11: a node's own word was enough for any public host and port to
 // be given to its peers as one of its endpoints, and they sent their
 // handshakes there. A public endpoint is passed on only where the node is

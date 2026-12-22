@@ -210,6 +210,9 @@ func (s *session) syncRequest(needKEM bool) api.SyncRequest {
 		KeyChanges: s.d.pins.changed()}
 	if s.sock != nil {
 		req.Mapped, req.NAT = s.rel.Mapped()
+		// WireGuard's socket is the daemon's: it takes key-exchange frames
+		// there too (pq.Peer.WGPath).
+		req.Caps = append(req.Caps, api.SyncCapPQWGPort)
 	}
 	return req
 }

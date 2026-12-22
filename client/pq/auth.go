@@ -187,6 +187,7 @@ func (m *Manager) reindex() {
 		for _, e := range st.Endpoints {
 			note(e)
 		}
+		note(st.WGPath)
 		note(st.lastDirect)
 		note(st.viaRelay)
 		if st.heard.IsValid() {

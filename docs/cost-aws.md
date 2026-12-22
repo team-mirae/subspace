@@ -103,8 +103,14 @@ The `us-east-1` IAM alert stack (`deploy/aws/iam-alerts.yaml`), if deployed: abo
 - What leaves the relay per packet, IPv4 and UDP headers included, for a node that takes the
   compact form (relay and node on the release after v0.5.18, [`relay.md`](relay.md) "Compact
   Deliver"; before it in brackets): a full 1280-byte packet 1352 bytes (1401), a TCP ACK 135
-  (185). A pair that stays on the relay costs about 0.7 GB a month even when it says nothing: its
-  keys are exchanged anew every 30 s.
+  (185).
+- **A relayed pair costs something while idle too**: nodes agree on a new PSK every 30 s, used or
+  not, and through a relay each exchange is 7.5 to 7.8 KB of egress, depending on the forms its two
+  nodes and the relay take. With WireGuard's own handshakes that is about 0.7 GB a month per pair.
+  A pair with a direct path costs nothing here, as long as
+  the exchange uses that path as well: `subspace status --json` shows `pq_path` `wireguard` or
+  `direct`, not `relay`. Clients that don't list `pq-wg-port` yet, and kernel WireGuard, need the
+  exchange's own port (WireGuard's + 1) open for that where WireGuard's is.
 - The relay's **daily cap** bounds what it forwards. `deploy-next.sh` sets it from `RELAY_CAP`,
   **default `10GB`** (the relay's own default, without deploy-next, is `1GB`): up to about
   300 GB/month. At that the bill grows by 200 GB × the egress price: +$25.20 in Seoul, +$22.80

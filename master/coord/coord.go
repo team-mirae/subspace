@@ -158,8 +158,9 @@ type nodeState struct {
 	// PQRespTag: the node's report lists api.SyncCapPQRespTag, which its
 	// peers' maps pass on as api.PeerCapPQRespTag.
 	PQRespTag bool
-	// PQSealed: the same for api.SyncCapPQSealed and api.PeerCapPQSealed.
-	PQSealed bool
+	// PQSealed and PQWGPort: the same for api.SyncCapPQSealed and
+	// api.PeerCapPQSealed, and api.SyncCapPQWGPort and api.PeerCapPQWGPort.
+	PQSealed, PQWGPort bool
 }
 
 // mappedCandidates returns the relay-observed mappings peers can use on
@@ -606,7 +607,7 @@ func AllocIP4(tx *store.Tx, t model.Tranche) (netip.Addr, error) {
 func (s *nodeState) sameForMaps(o *nodeState) bool {
 	// NAT reaches maps only through what it makes of Mapped; Mapped itself
 	// also as what a peer's observation may confirm.
-	return s.Version == o.Version && s.Instance == o.Instance && s.PQRespTag == o.PQRespTag && s.PQSealed == o.PQSealed && slices.Equal(s.Endpoints, o.Endpoints) && s.Public == o.Public && s.WGPort == o.WGPort && s.PQPort == o.PQPort && s.SSHPort == o.SSHPort &&
+	return s.Version == o.Version && s.Instance == o.Instance && s.PQRespTag == o.PQRespTag && s.PQSealed == o.PQSealed && s.PQWGPort == o.PQWGPort && slices.Equal(s.Endpoints, o.Endpoints) && s.Public == o.Public && s.WGPort == o.WGPort && s.PQPort == o.PQPort && s.SSHPort == o.SSHPort &&
 		slices.Equal(s.Observed, o.Observed) && slices.Equal(s.Mapped, o.Mapped) && slices.Equal(s.mappedCandidates(), o.mappedCandidates())
 }
 

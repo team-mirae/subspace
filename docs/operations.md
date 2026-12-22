@@ -237,6 +237,12 @@ master dns preview <node>                          # what a node actually sees
 master dns upstream set 1.1.1.1,9.9.9.9            # resolvers every node uses first
 ```
 
+A record's short name belongs to it: no node can newly take the name `grafana` while
+`grafana.MESH_DOMAIN` exists, unless the record points at that node alone. A node that had the
+name first keeps it, and answers for the short name on the nodes that reach it. `master dns set`
+and `master status` say so (`node ... answers for this record's short name`): rename the node, or
+use the record's full name.
+
 ### Relays
 
 ```sh

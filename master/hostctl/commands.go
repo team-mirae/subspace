@@ -1098,6 +1098,11 @@ func cmdStatus(e *env, _ *flag.FlagSet, _ []string) error {
 				e.printf("route %s is NOT SERVED: %v (correct it with: master route edit %s ...)\n", r.Host, err, r.Host)
 			}
 		}
+		for _, rec := range store.List(v, db.DNSRecords) {
+			for _, n := range db.NodesHidingRecord(v, &rec) {
+				e.printf("dns record %s: %s\n", rec.Name, hiddenText(v, &rec, n))
+			}
+		}
 		// Node keys about to expire, relays included: at the instant the
 		// node is out of the mesh (a relay out of every map) until it is
 		// re-authorized.

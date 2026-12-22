@@ -156,6 +156,13 @@ func PolicyFromNamed(r store.Reader, np NamedPolicy) (policy.Policy, error) {
 	return p, p.CheckNew()
 }
 
+// NodeWhose says whose node n is and in which tranche: "alice's, in cloud".
+func NodeWhose(r store.Reader, n model.Node) string {
+	u, _ := store.Get(r, db.Users, n.OwnerUserID)
+	t, _ := store.Get(r, db.Tranches, n.TrancheID)
+	return u.Username + "'s, in " + t.Name
+}
+
 // StoredPolicyProblem says what in the stored policy a new one may not
 // have, nil when nothing: the master still uses it, and warns at start.
 func (c *Coordinator) StoredPolicyProblem() error {

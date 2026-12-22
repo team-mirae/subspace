@@ -910,6 +910,9 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 		if err := checkNameNotHeld(r, new.ID, new.OwnerUserID, new.Name); err != nil {
 			return err
 		}
+		if err := checkRecordNotHidden(r, new.ID, t, new.Name); err != nil {
+			return err
+		}
 	}
 	if old == nil || old.Name != new.Name || old.TrancheID != new.TrancheID {
 		if err := checkNodeDNSName(r, t, new.Name); err != nil {
@@ -1034,6 +1037,93 @@ func checkNodeDNSName(r store.Reader, t model.Tranche, name string) error {
 	return nil
 }
 
+// hidesRecord reports whether a node called name in a tranche whose zone is
+// zone (a tranche's name) answers for the short name of the DNS record
+// called record. A short name is tried in every tranche zone a node sees
+// and in the mesh domain, in that order (coord's orderSearchDomains), and a
+// node answers there for its own name and, as services, for every name
+// under it: the node git in edge is git.edge.<mesh>, which "git" finds
+// before the operator's git.<mesh>, on every node that may reach it. What a
+// record is called is the operator's decision, what a node is called its
+// owner's, or that of whoever has root on it.
+//
+// A record in the node's own zone is another matter: it can't have the
+// node's exact name (checkNodeDNSName, checkDNSRecord), and one under that
+// name (nas.mac.core.<mesh>) is found as such, before the node is asked.
+func hidesRecord(d validate.Deployment, tranche map[string]bool, name, zone, record string) bool {
+	short, ok := strings.CutSuffix(record, "."+d.MeshDomain)
+	if !ok {
+		return false // an outside name: no search domain leads to it
+	}
+	if i := strings.LastIndexByte(short, '.'); i >= 0 && tranche[short[i+1:]] {
+		if short[i+1:] == zone {
+			return false
+		}
+		short = short[:i]
+	}
+	return validate.Within(short, name)
+}
+
+// onlyTarget reports whether the record answers with node id and nothing
+// else: under the node's own name it leads to the same place.
+func onlyTarget(rec *model.DNSRecord, id string) bool {
+	return len(rec.Addrs) == 0 && len(rec.Nodes) == 1 && rec.Nodes[0] == id
+}
+
+func trancheNameSet(r store.Reader) map[string]bool {
+	out := map[string]bool{}
+	for _, t := range store.List(r, Tranches) {
+		out[t.Name] = true
+	}
+	return out
+}
+
+// HiddenRecord returns the DNS record whose short name node id (empty: one
+// not yet made) in tranche t would answer for under the name name, if there
+// is one (hidesRecord). Relays have no name in the mesh's DNS and hide
+// nothing.
+func HiddenRecord(r store.Reader, id string, t model.Tranche, name string) (record string, hidden bool) {
+	d, err := deployment(r)
+	if err != nil || t.Relay {
+		return "", false
+	}
+	zones := trancheNameSet(r)
+	for _, rec := range store.List(r, DNSRecords) {
+		if hidesRecord(d, zones, name, t.Name, rec.Name) && !onlyTarget(&rec, id) {
+			return rec.Name, true
+		}
+	}
+	return "", false
+}
+
+// NodesHidingRecord returns the nodes that answer for the record's short
+// name before it does (HiddenRecord seen from the record): nodes that had
+// their name before the record was made, or before names were checked
+// against records.
+func NodesHidingRecord(r store.Reader, rec *model.DNSRecord) []model.Node {
+	d, err := deployment(r)
+	if err != nil {
+		return nil
+	}
+	zones, tranches := map[string]bool{}, map[string]model.Tranche{}
+	for _, t := range store.List(r, Tranches) {
+		zones[t.Name], tranches[t.ID] = true, t
+	}
+	return store.Filter(r, Nodes, func(n *model.Node) bool {
+		t, ok := tranches[n.TrancheID]
+		return ok && !t.Relay && hidesRecord(d, zones, n.Name, t.Name, rec.Name) && !onlyTarget(rec, n.ID)
+	})
+}
+
+// checkRecordNotHidden refuses a new node name that would answer for a DNS
+// record's short name.
+func checkRecordNotHidden(r store.Reader, id string, t model.Tranche, name string) error {
+	if rec, hidden := HiddenRecord(r, id, t, name); hidden {
+		return &nodeNameError{ErrNodeNameTaken, fmt.Sprintf("the dns record %s exists: a node named %q would answer for its short name; delete the record or pick another node name", rec, name)}
+	}
+	return nil
+}
+
 // NameHeld reports whether name was, until not long ago, the name of a node
 // of another owner than ownerID (renamed since, or deleted), and until
 // when no node of ownerID's may take it. The host that had the name may
@@ -1090,6 +1180,9 @@ func CheckNodeName(r store.Reader, n *model.Node, name string) error {
 		return err
 	}
 	if err := checkNodeDNSName(r, t, name); err != nil {
+		return err
+	}
+	if err := checkRecordNotHidden(r, n.ID, t, name); err != nil {
 		return err
 	}
 	if len(store.Filter(r, Nodes, func(o *model.Node) bool { return o.Name == name && o.ID != n.ID })) > 0 {

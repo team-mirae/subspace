@@ -215,6 +215,9 @@ func (c *Coordinator) RenameOwnNode(sess model.Session, user model.User, id, nam
 	if err != nil {
 		return "", err
 	}
+	if testHookApproved != nil {
+		testHookApproved()
+	}
 	// The node is the user's before a token of its limit is taken.
 	c.Store.View(func(v *store.View) error {
 		_, _, err = checkOwnRename(v, id, user.ID, name, c.Now())
@@ -228,6 +231,9 @@ func (c *Coordinator) RenameOwnNode(sess model.Session, user model.User, id, nam
 	}
 	var old model.Node
 	err = c.Store.Update(actor, "node.rename", func(tx *store.Tx) error {
+		if !c.Auth.Stands(tx, actor) {
+			return auth.ErrSignInFailed
+		}
 		var err error
 		old, _, err = renameOwn(tx, id, user.ID, name)
 		return err

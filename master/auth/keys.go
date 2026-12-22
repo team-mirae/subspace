@@ -184,6 +184,9 @@ func (s *Service) RemoveKey(sess model.Session, id string, ap Approval) (signedO
 		return false, err
 	}
 	err = s.Store.Update(approver, "credential.remove", func(tx *store.Tx) error {
+		if !s.Stands(tx, approver) {
+			return ErrSignInFailed
+		}
 		c, err := ownKey(tx, sess, id)
 		if err != nil {
 			return err

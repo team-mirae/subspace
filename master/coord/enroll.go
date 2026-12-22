@@ -591,6 +591,9 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 	if err != nil {
 		return model.Node{}, err
 	}
+	if testHookApproved != nil {
+		testHookApproved()
+	}
 	pub, _ := x509.ParsePKIXPublicKey(req.IdentityKey)
 
 	var node model.Node
@@ -603,6 +606,11 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 	refused := fmt.Errorf("this enrollment can't be approved: you may not enroll nodes into tranche %q, or the name %q is taken; "+
 		"pick another name (subspace up --name) or ask an admin", req.Tranche, req.Name)
 	err = c.Store.Update(actor, "node.enroll", func(tx *store.Tx) error {
+		// A node enrolled after its owner was suspended, or on a key that
+		// was removed meanwhile, would be there when they come back.
+		if !c.Auth.Stands(tx, actor) {
+			return auth.ErrSignInFailed
+		}
 		u, _ := store.Get(tx, db.Users, user.ID)
 		ts := store.Filter(tx, db.Tranches, func(t *model.Tranche) bool { return t.Name == req.Tranche })
 		if len(ts) != 1 {
@@ -707,6 +715,10 @@ func (c *Coordinator) ApproveEnrollment(sess model.Session, user model.User, cod
 	c.enroll.mu.Unlock()
 	return node, nil
 }
+
+// testHookApproved, if set, runs between an approval's verification and the
+// commit it is for.
+var testHookApproved func()
 
 // errKeysInUse refuses an enrollment whose keys another node holds.
 var errKeysInUse = errors.New("this enrollment can't be approved: the device's WireGuard or ML-KEM key is another node's; " +

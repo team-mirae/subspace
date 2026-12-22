@@ -82,9 +82,20 @@ func TestPunchHeld(t *testing.T) {
 	if _, ok := p.PunchHeld(addrA); ok {
 		t.Fatal("an address is still held after its hold ran out")
 	}
+	// The next look drops it, and a hold that isn't over stays.
+	p.mu.Lock()
+	p.held[addrB] = heldAddr{b, time.Now().Add(punchHold)}
+	p.mu.Unlock()
+	p.Evaluate(nil, time.Now())
+	if k, ok := p.PunchHeld(addrB); !ok || k != b || len(p.held) != 1 {
+		t.Fatalf("after a look, %v is held for %x (%v), %d holds; want b's alone", addrB, k[:1], ok, len(p.held))
+	}
+	p.Evaluate(nil, time.Now().Add(punchHold+time.Second))
+	if len(p.held) != 0 || p.heldUntil.Load() != 0 {
+		t.Fatalf("%d holds are left after they ran out, the latest until %d", len(p.held), p.heldUntil.Load())
+	}
 	// With no hold in place the question is answered without the lock: it
 	// is asked for every packet the device takes.
-	p.heldUntil.Store(0)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	done := make(chan bool, 1)

@@ -99,6 +99,7 @@ type Config struct {
 	Roots *x509.CertPool
 	// SendUDP sends a datagram to a relay from the socket whose NAT mapping
 	// matters (the userspace WireGuard socket). Nil: the Manager uses its own.
+	// b is only good during the call: copy what is kept.
 	SendUDP func(b []byte, to netip.AddrPort) error
 	// Deliver receives a payload a relay forwarded from src. payload is
 	// only good during the call: copy what is kept.
@@ -1019,21 +1020,26 @@ func (m *Manager) relayAt(from netip.AddrPort) *relay {
 	return nil
 }
 
-// macers lends MACers for one session key. Frames are sent from many
-// goroutines and a MACer is for one at a time; setting one up for every
-// frame would cost more than the MAC itself.
+// macers lends MACers for one session key, each with a buffer to build a
+// frame in. Frames are sent from many goroutines and a MACer is for one at a
+// time; setting one up for every frame would cost more than the MAC itself.
 type macers struct{ p sync.Pool }
+
+type macer struct {
+	*relayproto.MACer
+	frame []byte // the last frame built, whose room the next one uses
+}
 
 func newMACers(key []byte) *macers {
 	if len(key) == 0 {
 		return nil
 	}
 	key = append([]byte(nil), key...)
-	return &macers{p: sync.Pool{New: func() any { return relayproto.NewMACer(key) }}}
+	return &macers{p: sync.Pool{New: func() any { return &macer{MACer: relayproto.NewMACer(key)} }}}
 }
 
-func (m *macers) get() *relayproto.MACer  { return m.p.Get().(*relayproto.MACer) }
-func (m *macers) put(x *relayproto.MACer) { m.p.Put(x) }
+func (m *macers) get() *macer  { return m.p.Get().(*macer) }
+func (m *macers) put(x *macer) { m.p.Put(x) }
 
 // handleFrame handles a Deliver, Status or BindAck from r. Over UDP (udp)
 // the frame must carry a valid MAC with r's current session key and a fresh
@@ -1244,13 +1250,16 @@ var errQueueFull = errors.New("relay send queue full")
 // the datapath's goroutines): frames for the TLS stream are queued for the
 // connection's writer and dropped when the queue is full.
 func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, payload []byte) error {
+	return m.send(name, dst, channel, payload, time.Now())
+}
+
+func (m *Manager) send(name string, dst Key, channel byte, payload []byte, now time.Time) error {
 	m.mu.Lock()
 	r := m.relays[name]
 	m.mu.Unlock()
 	if r == nil {
 		return ErrNoRelay
 	}
-	now := time.Now()
 	r.mu.Lock()
 	q, s, key, macs, addr := r.sendq, r.session, r.key, r.macs, r.udpAddr
 	udp := now.Sub(r.udpOK) < udpFresh && addr.IsValid() && !r.registered.IsZero()
@@ -1265,9 +1274,10 @@ func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, p
 	r.mu.Unlock()
 	if udp && macs != nil {
 		mac := macs.get()
-		f := mac.Data(s, ctr, dst, channel, payload)
+		mac.frame = relayproto.AppendData(mac.frame[:0], mac.MACer, s, ctr, dst, channel, payload)
+		err := m.cfg.SendUDP(mac.frame, addr)
 		macs.put(mac)
-		return m.cfg.SendUDP(f, addr)
+		return err
 	}
 	if udp {
 		return m.cfg.SendUDP(relayproto.Data(s, key, ctr, dst, channel, payload), addr)
@@ -1275,7 +1285,7 @@ func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, p
 	if q == nil {
 		return ErrNoRelay
 	}
-	f, err := relayproto.AppendStream(nil, relayproto.Data(s, nil, 0, dst, channel, payload))
+	f, err := relayproto.StreamData(dst, channel, payload)
 	if err != nil {
 		return err
 	}
@@ -1288,64 +1298,6 @@ func (m *Manager) Send(name string, dst [relayproto.KeyLen]byte, channel byte, p
 }
 
 // ---- choice and state ----
-
-// Usable lists relays that can carry traffic to dst now, best first:
-// priority ascending, then measured RTT, then name. Left out are relays
-// that don't serve dst's tranche or whose registered tickets don't name
-// dst (the relay would refuse every frame, having learned whom this node
-// talks to), exhausted relays (cap reached) and those that reported dst
-// unreachable, until their time is up. A relay that just stopped reading
-// its stream (see writeFailed) comes after all others until its hold is
-// over.
-func (m *Manager) Usable(dst [relayproto.KeyLen]byte) []string {
-	type cand struct {
-		name    string
-		prio    uint32
-		rtt     time.Duration
-		stalled bool
-	}
-	var cs []cand
-	now := time.Now()
-	m.mu.Lock()
-	tranche := m.tranches[dst]
-	for _, r := range m.relays {
-		r.mu.Lock()
-		ok := !r.registered.IsZero() && now.After(r.exhaustedUntil) && now.After(r.unreachable[dst])
-		if ok && tranche != "" && len(r.serves) > 0 && !slices.Contains(r.serves, tranche) {
-			ok = false
-		}
-		if ok && r.reg.ok {
-			_, ok = r.reg.dsts[dst]
-		}
-		stalled := now.Before(r.stalledUntil)
-		rtt, prio := r.rtt, r.prio
-		if rtt == 0 {
-			rtt = time.Hour
-		}
-		r.mu.Unlock()
-		if ok {
-			cs = append(cs, cand{r.name, prio, rtt, stalled})
-		}
-	}
-	m.mu.Unlock()
-	sort.Slice(cs, func(i, j int) bool {
-		if cs[i].stalled != cs[j].stalled {
-			return !cs[i].stalled
-		}
-		if cs[i].prio != cs[j].prio {
-			return cs[i].prio < cs[j].prio
-		}
-		if cs[i].rtt != cs[j].rtt {
-			return cs[i].rtt < cs[j].rtt
-		}
-		return cs[i].name < cs[j].name
-	})
-	out := make([]string, len(cs))
-	for i, c := range cs {
-		out[i] = c.name
-	}
-	return out
-}
 
 // RelayState is one relay's state for status and doctor.
 type RelayState struct {

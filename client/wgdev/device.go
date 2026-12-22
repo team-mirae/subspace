@@ -133,12 +133,9 @@ type Device struct {
 	// device lock held.
 	mu    sync.RWMutex
 	peers map[wireguard.PublicKey]*peer
-	// Cryptokey routing of outbound packets. hosts holds the allowed IPs
-	// that are one address, which in a mesh is all of them: looking a
-	// destination up used to scan every peer (findings P6). nets holds the
-	// rest, longest prefix first.
-	hosts map[netip.Addr]*peer
-	nets  []route
+	// routes is the cryptokey routing table, read without a lock and
+	// replaced as a whole under mu (SetPeers).
+	routes atomic.Pointer[routeTable]
 	// configured: SetPeers was called. Before that the device knows of no
 	// peer because nobody told it yet, which is not the same as there
 	// being none (see unreachable).
@@ -193,11 +190,6 @@ type Device struct {
 	closed    chan struct{}
 	closeOnce sync.Once
 	wg        sync.WaitGroup
-}
-
-type route struct {
-	prefix netip.Prefix
-	p      *peer
 }
 
 // hsMsg is a handshake message waiting for the handshake goroutine.
@@ -450,11 +442,12 @@ func newDevice(priv wireguard.PrivateKey, conn PacketConn, tun TUN, o Options, n
 		o.jitter = jitter
 	}
 	d := &Device{local: l, conn: conn, tun: tun, log: o.Log, opt: o, mtu: o.MTU, now: now,
-		peers: map[wireguard.PublicKey]*peer{}, hosts: map[netip.Addr]*peer{}, byIndex: map[uint32]*peer{}, closed: make(chan struct{}),
+		peers: map[wireguard.PublicKey]*peer{}, byIndex: map[uint32]*peer{}, closed: make(chan struct{}),
 		hsq: make(chan hsMsg, hsQueue), hsSource: map[netip.AddrPort]*bucket{}, hsPeer: map[hsOwner]*bucket{}, hsSeen: map[seenKey]struct{}{}, hsRing: make([]seenKey, seenInitiations)}
 	if d.mtu <= 0 {
 		d.mtu = wireguard.DefaultMTU
 	}
+	d.routes.Store(newRouteTable(nil, nil))
 	d.timer = time.NewTimer(time.Hour)
 	d.timer.Stop() // nothing is due until there is a peer
 	d.wg.Add(4)
@@ -476,6 +469,12 @@ func jitter(max time.Duration) time.Duration {
 // monotonic one, so a session that was live when the system went to sleep
 // is as old as it is when it wakes (findings P1).
 func (d *Device) since(now, then time.Time) time.Duration { return wireguard.Elapsed(now, then) }
+
+// passed reports whether since(now, then) >= limit. It is what is asked per
+// packet: it takes no lock unless the clocks disagree about the answer.
+func (d *Device) passed(now, then time.Time, limit time.Duration) bool {
+	return wireguard.Passed(now, then, limit)
+}
 
 // Port returns the UDP port the device listens on.
 func (d *Device) Port() uint16 { return uint16(d.conn.LocalAddr().(*net.UDPAddr).Port) }
@@ -546,8 +545,7 @@ func (d *Device) SetPeers(cfgs []PeerConfig) {
 			}
 		}
 	}
-	slices.SortStableFunc(nets, func(a, b route) int { return b.prefix.Bits() - a.prefix.Bits() })
-	d.hosts, d.nets = hosts, nets
+	d.routes.Store(newRouteTable(hosts, nets))
 	d.configured.Store(true)
 	d.hsExpectedStale.Store(true)
 	for k, p := range d.peers {
@@ -693,7 +691,7 @@ func (d *Device) DropStaleSessions() int {
 // it, where it would otherwise wait for a packet to send. p.mu is held.
 func (p *peer) expire(now time.Time) (n int, jumped bool) {
 	for _, kp := range []**wireguard.Keypair{&p.current, &p.previous, &p.next} {
-		if *kp != nil && p.d.since(now, (*kp).Created) >= wireguard.RejectAfterTime {
+		if *kp != nil && p.d.passed(now, (*kp).Created, wireguard.RejectAfterTime) {
 			if kp == &p.current && now.Sub((*kp).Created) < wireguard.RejectAfterTime-clockSlack {
 				jumped = true
 			}
@@ -825,24 +823,15 @@ func (d *Device) readTUN() {
 
 // route finds the peer whose allowed IPs contain dst (longest prefix): the
 // peer packets to dst are sent to, and the only one packets from dst are
-// taken from.
-func (d *Device) route(dst netip.Addr) *peer {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	if p := d.hosts[dst]; p != nil {
-		return p
-	}
-	for _, r := range d.nets {
-		if r.prefix.Contains(dst) {
-			return r.p
-		}
-	}
-	return nil
-}
+// taken from. It takes no lock: a packet that is on its way while SetPeers
+// puts another table in place goes by the one it found, as it did when it
+// had come a moment sooner, and a peer that was removed (gone) sends and
+// accepts nothing whichever table named it.
+func (d *Device) route(dst netip.Addr) *peer { return d.routes.Load().find(dst) }
 
 func (p *peer) usable(now time.Time) *wireguard.Keypair {
 	kp := p.current
-	if kp == nil || p.d.since(now, kp.Created) >= wireguard.RejectAfterTime || kp.SendCounter() >= wireguard.RejectAfterMessages-1 {
+	if kp == nil || p.d.passed(now, kp.Created, wireguard.RejectAfterTime) || kp.SendCounter() >= wireguard.RejectAfterMessages-1 {
 		return nil
 	}
 	return kp
@@ -872,7 +861,7 @@ func (p *peer) send(pkt []byte, w *work, owned bool) {
 	// about to bring a handshake anyway. Here only if the timer is late (a
 	// timer set before a sleep), and for the message limit.
 	needRekey := kp.SendCounter() >= wireguard.RekeyAfterMessages ||
-		(kp.Initiator && p.d.since(now, kp.Created) >= wireguard.RekeyAfterTime+rotationLead+rotationGrace+time.Second)
+		(kp.Initiator && p.d.passed(now, kp.Created, wireguard.RekeyAfterTime+rotationLead+rotationGrace+time.Second))
 	p.mu.Unlock()
 	p.sealAndSend(kp, ep, pkt, w, now)
 	if needRekey {
@@ -1534,7 +1523,7 @@ func (d *Device) handleTransport(msg []byte, src netip.AddrPort, w *work) {
 		kp = p.previous
 	}
 	again := false
-	if kp != nil && d.since(now, kp.Created) >= wireguard.RejectAfterTime {
+	if kp != nil && d.passed(now, kp.Created, wireguard.RejectAfterTime) {
 		// Over, and so are the peer's others of that age. If it is the one
 		// in use and only the wall clock ends it, the peer doesn't know
 		// (here it is, using it): replace it now rather than drop what the

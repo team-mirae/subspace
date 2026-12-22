@@ -394,7 +394,7 @@ func TestRelayedDatagramsAlsoGoDirect(t *testing.T) {
 	}
 	// A PQ message through the relay is never copied.
 	a.paths.Kick()
-	if _, also, _ := a.paths.relayFor(peer.key, false); also.IsValid() {
+	if _, also, _ := a.paths.relayFor(peer.key, false, time.Now()); also.IsValid() {
 		t.Fatal("a PQ message got a direct copy")
 	}
 }

@@ -604,7 +604,7 @@ func (s *Sock) call(peer Key, flags byte) {
 	if len(list) == 0 {
 		return
 	}
-	name, _, ok := paths.relayFor(peer, false)
+	name, _, ok := paths.relayFor(peer, false, time.Now())
 	if !ok {
 		return
 	}
@@ -763,6 +763,7 @@ func (s *Sock) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
 // through the peer's current relay.
 func (s *Sock) WriteToUDPAddrPort(b []byte, to netip.AddrPort) (int, error) {
 	rel, paths := s.relays()
+	now := time.Now()
 	if IsVirtual(to) {
 		if rel == nil {
 			return 0, ErrNoRelay
@@ -771,7 +772,7 @@ func (s *Sock) WriteToUDPAddrPort(b []byte, to netip.AddrPort) (int, error) {
 		if !ok {
 			return 0, ErrNoRelay
 		}
-		name, also, ok := paths.relayFor(peer, true)
+		name, also, ok := paths.relayFor(peer, true, now)
 		if !ok {
 			return 0, ErrNoRelay
 		}
@@ -781,12 +782,12 @@ func (s *Sock) WriteToUDPAddrPort(b []byte, to netip.AddrPort) (int, error) {
 			// show.
 			s.udp.WriteToUDPAddrPort(b, also)
 		}
-		return len(b), rel.Send(name, peer, relayproto.ChannelWG, b)
+		return len(b), rel.send(name, peer, relayproto.ChannelWG, b, now)
 	}
 	if paths != nil {
 		// The path selector goes by what is sent to a peer's endpoint, and
 		// the datapath's counters leave handshake messages out.
-		paths.noteSent(to, b, time.Now())
+		paths.noteSent(to, b, now)
 	}
 	return s.udp.WriteToUDPAddrPort(b, to)
 }

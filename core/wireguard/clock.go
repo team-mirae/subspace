@@ -73,6 +73,35 @@ func resetSleeps() {
 	s.ok, s.at, s.total, s.read = ok, []time.Time{now}, []time.Duration{tot}, now
 }
 
+// readSleepsLocked brings the log up to date. It reads at most once a second
+// while both clocks run along; a sleep or a set wall clock always has it
+// read again. sleeps is locked, and ok.
+func readSleepsLocked() {
+	s := &sleeps
+	cur := time.Now()
+	if w := cur.Round(0).Sub(s.read.Round(0)); cur.Sub(s.read) < time.Second && w < time.Second && w >= 0 {
+		return
+	}
+	s.read = cur
+	if tot, ok := readSleeps(); ok && tot-s.total[len(s.total)-1] >= minSleep {
+		if len(s.at) == maxSleeps {
+			s.at, s.total = append(s.at[:1], s.at[2:]...), append(s.total[:1], s.total[2:]...)
+		}
+		s.at, s.total = append(s.at, cur), append(s.total, tot)
+	}
+}
+
+// noteSleeps brings the log up to date before a time is taken that ages will
+// be counted from: a sleep that is in the log by then isn't counted into
+// them (see sleptBetween).
+func noteSleeps() {
+	sleeps.Lock()
+	if sleeps.ok {
+		readSleepsLocked()
+	}
+	sleeps.Unlock()
+}
+
 // sleptBetween is how long the system slept between then and now (both
 // with monotonic readings), as far as the log can tell. It errs long, never
 // short: a sleep logged after then, which might have come before it, counts.
@@ -84,18 +113,7 @@ func sleptBetween(then, now time.Time) (time.Duration, bool) {
 	if !s.ok {
 		return 0, false
 	}
-	// Read at most once a second while both clocks run along. A sleep or a
-	// set wall clock, which is when this is asked, always reads again.
-	cur := time.Now()
-	if w := cur.Round(0).Sub(s.read.Round(0)); cur.Sub(s.read) >= time.Second || w >= time.Second || w < 0 {
-		s.read = cur
-		if tot, ok := readSleeps(); ok && tot-s.total[len(s.total)-1] >= minSleep {
-			if len(s.at) == maxSleeps {
-				s.at, s.total = append(s.at[:1], s.at[2:]...), append(s.total[:1], s.total[2:]...)
-			}
-			s.at, s.total = append(s.at, cur), append(s.total, tot)
-		}
-	}
+	readSleepsLocked()
 	// then's total: the last reading taken by then. now's: the first one
 	// taken after it, which may count a sleep that came just after now
 	// (Elapsed bounds it by the wall clock), or the latest.

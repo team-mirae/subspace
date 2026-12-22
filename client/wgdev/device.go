@@ -904,7 +904,7 @@ func (p *peer) send(pkt []byte, w *work, owned bool) {
 // buffer and sends it, with the rest of the caller's batch if it has one.
 func (p *peer) sealAndSend(kp *wireguard.Keypair, ep netip.AddrPort, pkt []byte, w *work, now time.Time) {
 	if w.batch != nil {
-		w.batch.seal(p, kp, ep, pkt, now)
+		w.batch.seal(p, kp, ep, pkt)
 		return
 	}
 	msg, err := kp.SealMTU(w.out[:0], pkt, p.d.mtu)
@@ -916,11 +916,16 @@ func (p *peer) sealAndSend(kp *wireguard.Keypair, ep netip.AddrPort, pkt []byte,
 	p.wrote(len(msg), err, now)
 }
 
-// wrote notes that a message of n bytes was sent to the peer at now, or
-// failed to be.
-func (p *peer) wrote(n int, err error, now time.Time) {
+// wrote notes that a message of n bytes was sent to the peer, or failed to
+// be. at is just before that: data that arrived later is not answered by it
+// (others of the batch were sent in the meantime) and is owed a keepalive
+// still.
+func (p *peer) wrote(n int, err error, at time.Time) {
 	p.mu.Lock()
-	p.lastSent, p.unanswered = now, time.Time{} // sent or not: see lastSent
+	p.lastSent = at // sent or not: see lastSent
+	if !p.unanswered.After(at) {
+		p.unanswered = time.Time{}
+	}
 	if err == nil {
 		p.tx += uint64(n)
 	}

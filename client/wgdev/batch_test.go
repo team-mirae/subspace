@@ -16,11 +16,13 @@ import (
 )
 
 // batchConn is a memConn that sends in batches; sizes are how many
-// datagrams each had. With lose, the second of each batch fails.
+// datagrams each had. With lose, the second of each batch fails. during, if
+// set, is called when a batch has left and WriteBatch has not returned.
 type batchConn struct {
 	*memConn
-	sizes []int
-	lose  bool
+	sizes  []int
+	lose   bool
+	during func()
 }
 
 func (c *batchConn) Batches() bool { return true }
@@ -33,6 +35,9 @@ func (c *batchConn) WriteBatch(ds []udpio.Datagram) {
 			continue
 		}
 		_, ds[i].Err = c.WriteToUDPAddrPort(ds[i].B, ds[i].Addr)
+	}
+	if c.during != nil {
+		c.during()
 	}
 }
 
@@ -181,6 +186,56 @@ func TestBatchCounts(t *testing.T) {
 		}
 		if len(conn.sizes) != 1 || conn.sizes[0] != 3 {
 			t.Fatalf("batches of %v", conn.sizes)
+		}
+	})
+}
+
+// A batch answers the data that came before it left, while it was put
+// together too, and not what comes while the socket takes it: a keepalive
+// follows for that. It counts as sent when it left.
+func TestBatchAnswersWhatCameBefore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newMemNet()
+		a, b, conn, _ := batchPair(t, n)
+		defer a.dev.Close()
+		defer b.dev.Close()
+		a.tun.in <- numbered(0)
+		synctest.Wait()
+		p := a.dev.peer(b.key.Public())
+		w := &work{batch: &sendBatch{conn: conn}}
+		data := func() {
+			time.Sleep(time.Millisecond)
+			b.tun.in <- udpPacket(ipB, ipA, []byte("data"))
+			synctest.Wait()
+			time.Sleep(time.Millisecond)
+		}
+		look := func() (lastSent, unanswered time.Time) {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			return p.lastSent, p.unanswered
+		}
+		p.send(numbered(1), w, false)
+		data()
+		if _, owed := look(); owed.IsZero() {
+			t.Fatal("nothing is owed for data that came while the batch waits")
+		}
+		left := time.Now()
+		w.batch.flush()
+		if sent, owed := look(); !sent.Equal(left) || !owed.IsZero() {
+			t.Errorf("sent at %v (left at %v), owed since %v: the batch left after the data came", sent, left, owed)
+		}
+
+		conn.during = data
+		p.send(numbered(2), w, false)
+		w.batch.flush()
+		conn.during = nil
+		if _, owed := look(); owed.IsZero() {
+			t.Error("data that came after the batch left counts as answered by it")
+		}
+		n.reset()
+		time.Sleep(wireguard.KeepaliveTimeout + time.Second)
+		if k := n.count(conn.memConn, "keepalive"); k != 1 {
+			t.Fatalf("%d keepalives for data that nothing answered, want 1", k)
 		}
 	})
 }

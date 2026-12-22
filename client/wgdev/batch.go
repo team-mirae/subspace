@@ -4,7 +4,6 @@ package wgdev
 
 import (
 	"net/netip"
-	"time"
 
 	"github.com/team-mirae/subspace/core/udpio"
 	"github.com/team-mirae/subspace/core/wireguard"
@@ -46,7 +45,6 @@ type sendBatch struct {
 	n    int
 	ds   [maxSendBatch]udpio.Datagram
 	to   [maxSendBatch]*peer
-	at   [maxSendBatch]time.Time
 	bufs [maxSendBatch][]byte // what the messages are sealed into, kept
 }
 
@@ -62,13 +60,13 @@ func (d *Device) newSendBatch() (WaitingTUN, *sendBatch) {
 }
 
 // seal encrypts pkt for p into the batch.
-func (b *sendBatch) seal(p *peer, kp *wireguard.Keypair, ep netip.AddrPort, pkt []byte, now time.Time) {
+func (b *sendBatch) seal(p *peer, kp *wireguard.Keypair, ep netip.AddrPort, pkt []byte) {
 	msg, err := kp.SealMTU(b.bufs[b.n][:0], pkt, p.d.mtu)
 	if err != nil {
 		return
 	}
 	b.bufs[b.n] = msg[:0] // keep what it grew to
-	b.ds[b.n], b.to[b.n], b.at[b.n] = udpio.Datagram{B: msg, Addr: ep}, p, now
+	b.ds[b.n], b.to[b.n] = udpio.Datagram{B: msg, Addr: ep}, p
 	if b.n++; b.n == maxSendBatch {
 		b.flush()
 	}
@@ -79,9 +77,10 @@ func (b *sendBatch) flush() {
 	if b.n == 0 {
 		return
 	}
+	at := b.to[0].d.now()
 	b.conn.WriteBatch(b.ds[:b.n])
 	for i := range b.n {
-		b.to[i].wrote(len(b.ds[i].B), b.ds[i].Err, b.at[i])
+		b.to[i].wrote(len(b.ds[i].B), b.ds[i].Err, at)
 		b.ds[i], b.to[i] = udpio.Datagram{}, nil
 	}
 	b.n = 0

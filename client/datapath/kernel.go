@@ -49,6 +49,7 @@ type nlClient interface {
 	DeleteTable(name string) error
 	Generation() (uint32, error)
 	Tables() ([]string, error)
+	Links() ([]netlink.Link, error)
 	MarkConntrack(match func(netlink.Flow) bool, bits uint32) (int, error)
 	DeleteConntrack(match func(netlink.Flow) bool) (int, error)
 	Close() error
@@ -109,6 +110,10 @@ type linuxNet struct {
 	gen      uint32
 	restored int
 	closed   bool
+	// bridges are the host's own bridges, and guarded those the guard was
+	// last installed with.
+	bridges bridgeList
+	guarded []string
 	// swept: what an earlier process may have left of the exit role (its
 	// table, forwarding it turned on) was taken away.
 	swept bool
@@ -174,7 +179,8 @@ func (l *linuxNet) applyTablesLocked(warn bool) {
 		return nil
 	}
 	if l.guard && l.addr.IsValid() {
-		spec := netlink.TableSpec{Interface: l.ifname, Local: []netip.Addr{l.addr}, GuardOnly: true}
+		l.guarded = l.bridges.look(l.nl, false)
+		spec := netlink.TableSpec{Interface: l.ifname, Local: []netip.Addr{l.addr}, HostBridges: l.guarded, GuardOnly: true}
 		err := commit(func() error { return l.nl.ApplyTable(TableName, spec) })
 		if err != nil {
 			if warn && l.log != nil {
@@ -223,11 +229,11 @@ func (l *linuxNet) watchGuard(every, fast time.Duration, stop, wake chan struct{
 }
 
 // checkGuard installs the guard table, and an exit node's table, again if
-// the nftables ruleset changed since they were installed, or installing
-// one failed, as the kernel datapath's checkTable does for its table.
-// Whatever changed the ruleset may have taken the exit table with it: from
-// the moment that is seen until the table is in place again, the filter
-// passes nothing for exit clients (settleExitLocked).
+// the nftables ruleset or the host's own bridges changed since they were
+// installed, or installing one failed, as the kernel datapath's checkTable
+// does for its table. Whatever changed the ruleset may have taken the exit
+// table with it: from the moment that is seen until the table is in place
+// again, the filter passes nothing for exit clients (settleExitLocked).
 func (l *linuxNet) checkGuard() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -248,7 +254,8 @@ func (l *linuxNet) checkGuard() {
 			l.ok = false // installed again whole, below
 		}
 	}
-	if err != nil || (l.ok && gen == l.gen && l.gerr == nil && (l.exit == nil || l.exit.err == nil) && (l.out == nil || l.out.err == nil)) {
+	bridges := l.bridges.look(l.nl, err == nil && gen != l.gen)
+	if err != nil || (l.ok && gen == l.gen && slices.Equal(bridges, l.guarded) && l.gerr == nil && (l.exit == nil || l.exit.err == nil) && (l.out == nil || l.out.err == nil)) {
 		return
 	}
 	if l.exit != nil {
@@ -383,6 +390,8 @@ type kernel struct {
 	// renews it (checkTable); a daemon that died stops renewing it.
 	lease      time.Duration
 	leaseUntil time.Time
+	// bridges are the host's own bridges (tableSpec).
+	bridges bridgeList
 	// noExtras: the kernel refused the per-source limit or the lease
 	// (an old kernel), and the table goes without them.
 	noExtras bool
@@ -493,12 +502,12 @@ func (k *kernel) watchTable(every time.Duration) {
 	}
 }
 
-// checkTable installs the policy table again if the nftables ruleset
-// changed since this process last committed it, or the last attempt
-// failed. Most changes are other programs' commits to their own tables,
-// and installing an unchanged table again is harmless; a table that is
-// gone is logged, and counted for status, and the connections opened while
-// it was gone are judged by the rules again.
+// checkTable installs the policy table again if the nftables ruleset or
+// the host's own bridges changed since this process last committed it, or
+// the last attempt failed. Most changes are other programs' commits to
+// their own tables, and installing an unchanged table again is harmless; a
+// table that is gone is logged, and counted for status, and the connections
+// opened while it was gone are judged by the rules again.
 func (k *kernel) checkTable() {
 	k.fmu.Lock()
 	defer k.fmu.Unlock()
@@ -509,7 +518,8 @@ func (k *kernel) checkTable() {
 	if err != nil {
 		return
 	}
-	if k.applied != nil && gen == k.appliedGen && k.tableErr == nil {
+	bridges := k.bridges.look(k.nl, gen != k.appliedGen)
+	if k.applied != nil && gen == k.appliedGen && k.tableErr == nil && slices.Equal(bridges, k.applied.HostBridges) {
 		if k.leaseDue() {
 			k.renewLeaseLocked(gen)
 		}
@@ -986,6 +996,7 @@ func (k *kernel) tableSpec() netlink.TableSpec {
 	spec := netlink.TableSpec{Interface: k.name, Peers: k.peerAddrs}
 	if k.local.IsValid() {
 		spec.Local = []netip.Addr{k.local}
+		spec.HostBridges = k.bridges.look(k.nl, false)
 	}
 	if !k.noExtras {
 		spec.PerSourceLimit = perSourceConns

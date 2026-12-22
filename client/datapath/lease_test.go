@@ -326,6 +326,12 @@ func (l *lockedNL) Generation() (uint32, error) {
 	defer l.unlock()
 	return l.fakeNL.Generation()
 }
+func (l *lockedNL) Links() ([]netlink.Link, error) {
+	l.lock()
+	defer l.unlock()
+	return l.fakeNL.Links()
+}
+
 func (l *lockedNL) Tables() ([]string, error) {
 	l.lock()
 	defer l.unlock()

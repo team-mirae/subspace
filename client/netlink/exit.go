@@ -3,11 +3,9 @@
 package netlink
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"net/netip"
-	"slices"
 )
 
 // nfInetPostRouting is NF_INET_POST_ROUTING.
@@ -180,12 +178,7 @@ func exitTableRequests(name string, spec *ExitSpec) []request {
 	blocked := set(setExitBlocked, spec.Blocked)
 	var others uint32
 	if len(spec.Others) > 0 {
-		others = b.newSet(setExitOthers, 0, nftTypeIfname, ifnamsiz)
-		var elems []setElem
-		for _, o := range slices.Sorted(slices.Values(spec.Others)) {
-			elems = append(elems, setElem{key: ifnameBytes(o)})
-		}
-		b.setElems(nftMsgNewSetElem, setExitOthers, others, slices.CompactFunc(elems, func(a, b setElem) bool { return bytes.Equal(a.key, b.key) }))
+		others = b.ifnameSet(setExitOthers, spec.Others)
 	}
 	b.baseChain(chainInput, nfInetLocalIn, 0)
 	b.baseChain(chainForward, nfInetForward, 0)

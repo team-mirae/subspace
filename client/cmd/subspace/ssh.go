@@ -167,9 +167,15 @@ const (
 
 // sshArgv builds the ssh command line. The destination comes after "--",
 // so nothing the coordinator returns can be read as an option.
+//
+// AddKeysToAgent=no: the key is for this login and is deleted with it. An
+// ssh_config with AddKeysToAgent yes (often under Host *) would leave a copy
+// of each one in the user's agent, which then offers them all to every
+// server the user logs in to.
 func sshArgv(keyFile, kh, login string, resp *api.SSHCertResponse, inv sshInvocation) []string {
 	argv := []string{"ssh",
 		"-i", keyFile, "-o", "CertificateFile=" + keyFile + "-cert.pub", "-o", "IdentitiesOnly=yes",
+		"-o", "AddKeysToAgent=no",
 		"-o", "UserKnownHostsFile=" + kh, "-o", "GlobalKnownHostsFile=/dev/null",
 		"-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=" + resp.FQDN,
 		"-o", "UpdateHostKeys=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",

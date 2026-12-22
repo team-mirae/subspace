@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -77,7 +78,8 @@ type Account struct {
 // Client talks to one ACME server with one account key. Set the exported
 // fields before first use; a Client is safe for concurrent use afterwards.
 type Client struct {
-	// DirectoryURL is the server's directory, e.g. LetsEncrypt.
+	// DirectoryURL is the server's directory, e.g. LetsEncrypt. It must be
+	// https, except for a server on a loopback address.
 	DirectoryURL string
 	// Key is the account key. It must be ECDSA P-256 (JWS alg ES256).
 	Key *ecdsa.PrivateKey
@@ -123,15 +125,27 @@ func (c *Client) httpClient() *http.Client {
 // its answers, have the coordinator or a gate send requests to any
 // address it can reach, internal ones included (round-8 #89). RFC 8555
 // servers in use serve every resource from the directory's origin.
+//
+// That origin is https (RFC 8555 §6.1): requests are signed, but only TLS
+// says who answers them. A server on this host (a test's) may do without.
 func (c *Client) checkURL(u *url.URL) error {
 	dir, err := url.Parse(c.DirectoryURL)
 	if err != nil || dir.Host == "" {
 		return fmt.Errorf("acme: bad directory URL %q", c.DirectoryURL)
 	}
+	if !strings.EqualFold(dir.Scheme, "https") && !loopback(dir.Hostname()) {
+		return fmt.Errorf("acme: the directory URL must be https: %q", dir.Redacted())
+	}
 	if !strings.EqualFold(u.Scheme, dir.Scheme) || !strings.EqualFold(u.Host, dir.Host) || u.User != nil {
 		return fmt.Errorf("acme: server sent a URL outside %s://%s: %q", dir.Scheme, dir.Host, u.Redacted())
 	}
 	return nil
+}
+
+// loopback reports whether host is a loopback address or localhost.
+func loopback(host string) bool {
+	a, err := netip.ParseAddr(host)
+	return err == nil && a.Unmap().IsLoopback() || strings.EqualFold(host, "localhost")
 }
 
 // Discover fetches and caches the directory.

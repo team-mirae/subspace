@@ -512,7 +512,7 @@ master route list|edit|enable|disable|renew|delete
 - **For every mode:** no IP allowlists, a replay cache for assertion ids, same-origin relative redirects only, and refuse-all when the master's key or the route config is missing or past its lease.
 
 ### Certificates
-- Public certificates for route names come from the ACME client via **TLS-ALPN-01** on midway's own 443, so no DNS API token lives on the gate. `-tls-cert/-tls-key` serves a static certificate instead.
+- Public certificates for route names come from the ACME client via **TLS-ALPN-01** on midway's own 443, so no DNS API token lives on the gate. `-tls-cert/-tls-key` serves a static certificate instead. `-acme-directory` names another ACME server, for the master too: an `https` URL (plain `http` only on a loopback address), and the client sends requests to no other origin.
 - A certificate is requested only for names in the route table (and the gate domain), never for arbitrary SNI.
 - Route names appear in Certificate Transparency logs. Mesh names never pass through midway.
 

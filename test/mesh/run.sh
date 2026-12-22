@@ -149,6 +149,30 @@ hs2=$(docker exec ss$rid-n1 wg show subspace0 latest-handshakes | grep "$pk2" | 
 ping_ok n1 $ip2 || fail "traffic after a map update"
 echo "ok  n1's session with n2 survived a map update (handshake $hs1 unchanged)"
 
+log "the key exchange travels in sealed frames (both clients list pq-sealed-frames, the master passes it on)"
+# Counted where they arrive, by the first three bytes of the datagram: "SQ"
+# and the version, 2 sealed and 1 in the clear. The next rotation is at most
+# 30 s away.
+for n in n1 n2; do docker exec -i ss$rid-$n nft -f - <<'EOF'
+table inet pqwatch {
+	counter sealed {}
+	counter clear {}
+	chain in {
+		type filter hook input priority -300;
+		meta l4proto udp @th,64,24 0x535102 counter name sealed
+		meta l4proto udp @th,64,24 0x535101 counter name clear
+	}
+}
+EOF
+done
+pqcount() { docker exec ss$rid-$1 nft list counter inet pqwatch $2 | grep -o 'packets [0-9]*' | cut -d' ' -f2; }
+for _ in $(seq 90); do [ "$(pqcount n1 sealed)" -ge 4 ] && [ "$(pqcount n2 sealed)" -ge 4 ] && break; sleep 0.5; done
+[ "$(pqcount n1 sealed)" -ge 4 ] && [ "$(pqcount n2 sealed)" -ge 4 ] || fail "no sealed key exchange in 45 s (n1 $(pqcount n1 sealed) sealed, $(pqcount n1 clear) in the clear; n2 $(pqcount n2 sealed), $(pqcount n2 clear))"
+[ "$(pqcount n1 clear)" = 0 ] && [ "$(pqcount n2 clear)" = 0 ] || fail "key exchange frames in the clear (n1 $(pqcount n1 clear), n2 $(pqcount n2 clear))"
+for n in n1 n2; do docker exec ss$rid-$n nft delete table inet pqwatch; done
+ping_ok n1 $ip2 || fail "traffic after a sealed rotation"
+echo "ok  a rotation of n1 with its peers: every frame sealed, none in the clear"
+
 log "domain names and policy test on the coordinator"
 hs policy test n2 n1 tcp/22 || true
 hs node list

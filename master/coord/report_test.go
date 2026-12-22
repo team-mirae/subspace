@@ -208,20 +208,28 @@ func TestPeerCaps(t *testing.T) {
 	}
 }
 
-// The response tag of the key exchange (api.PeerCapPQRespTag) is in a
-// peer's entry only on that peer's own word: while its reports list it, in
-// full or by their hash, and neither by its version nor because the
-// deployment declares no old client left. A client that lists nothing new
-// reads the same maps as before.
+// The response tag of the key exchange (api.PeerCapPQRespTag) and its sealed
+// frames (api.PeerCapPQSealed) are in a peer's entry only on that peer's own
+// word: while its reports list them, in full or by their hash, and neither
+// by its version nor because the deployment declares no old client left. A
+// client that lists nothing new reads the same maps as before.
 func TestPeerCapPQRespTag(t *testing.T) {
+	testPeersOwnWord(t, api.SyncCapPQRespTag, api.PeerCapPQRespTag)
+}
+
+func TestPeerCapPQSealed(t *testing.T) {
+	testPeersOwnWord(t, api.SyncCapPQSealed, api.PeerCapPQSealed)
+}
+
+func testPeersOwnWord(t *testing.T, syncCap, peerCap string) {
 	w := setup(t)
 	w.c.LongPoll = 100 * time.Millisecond
 	mac, vps := w.enroll("mac", "core"), w.enroll("vps", "cloud")
 	forms := []string{api.PeerCapPunch2, api.PeerCapPQLargeFragments}
-	withTag := append(slices.Clone(forms), api.PeerCapPQRespTag)
+	withTag := append(slices.Clone(forms), peerCap)
 	macReq := api.SyncRequest{WGPort: 51820, PQPort: 51821, ClientVersion: "v0.5.14", Instance: "m0"}
 	vpsReq := api.SyncRequest{WGPort: 51820, PQPort: 51821, ClientVersion: "v0.5.14", Instance: "v0",
-		Caps: []string{api.SyncCapKEMHash, api.SyncCapReportHash, api.SyncCapPQRespTag}}
+		Caps: []string{api.SyncCapKEMHash, api.SyncCapReportHash, syncCap}}
 	seen := func(what string, want []string) *api.NetMap {
 		t.Helper()
 		m, code := w.syncWith(mac, macReq)
@@ -260,7 +268,7 @@ func TestPeerCapPQRespTag(t *testing.T) {
 	old := vpsReq
 	old.ClientVersion, old.Instance = "v0.5.7", ""
 	w.syncWith(vps, old)
-	seen("listed by an old client", []string{api.PeerCapPQRespTag})
+	seen("listed by an old client", []string{peerCap})
 }
 
 // Round 11: a node's own word was enough for any public host and port to

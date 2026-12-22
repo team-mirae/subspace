@@ -360,6 +360,7 @@ func (x *exchange) proxy(r *http.Request) {
 	}
 	x.watchWait()
 	defer x.stopWait()
+	defer connOf(r).atUpstream()()
 	x.rt.proxy.ServeHTTP(x, r.WithContext(ctx))
 }
 

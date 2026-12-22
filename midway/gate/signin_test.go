@@ -177,11 +177,14 @@ func TestConnLimiter(t *testing.T) {
 			t.Fatal("refused within the per-client limit")
 		}
 	}
-	// (Busy ones: a client or a site at its share makes room with an idle
-	// connection of its own, TestConnLimiterMakesRoomWithinAClientsShare.)
+	// (With a request at an upstream on each: a client or a site at its
+	// share makes room with another connection of its own,
+	// TestConnLimiterMakesRoomWithinAClientsShare.)
+	var done []func()
 	busy := func() {
-		for _, c := range conns {
+		for _, c := range conns[len(done):] {
 			l.ConnState(c, http.StateActive)
+			done = append(done, c.atUpstream())
 		}
 	}
 	busy()
@@ -203,7 +206,10 @@ func TestConnLimiter(t *testing.T) {
 	if l.Conns() != 6 {
 		t.Fatalf("%d connections", l.Conns())
 	}
-	for _, c := range conns {
+	for i, c := range conns {
+		if i < len(done) {
+			done[i]()
+		}
 		l.ConnState(c, http.StateIdle)
 	}
 	// Full. Every connection is idle (no request yet): the oldest of the

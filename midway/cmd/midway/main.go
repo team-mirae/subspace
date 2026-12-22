@@ -254,7 +254,7 @@ func serve(args []string) error {
 	// limit costs no handshake.
 	limit := gate.NewConnLimiter(*maxConns, *maxPerIP, *maxPerSite)
 	srv := publicServer(g, cfg, *maxHeader, log)
-	srv.ConnState = limit.ConnState
+	limit.Attach(srv)
 	tcp, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
@@ -264,7 +264,8 @@ func serve(args []string) error {
 		redirLimit := gate.NewConnLimiter(max(*maxConns/4, 1), *maxPerIP, *maxPerSite)
 		redir := &http.Server{Handler: g.RedirectHandler(), ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
-			ErrorLog: errorLog(log), ConnState: redirLimit.ConnState}
+			ErrorLog: errorLog(log)}
+		redirLimit.Attach(redir)
 		go func() {
 			hl, err := net.Listen("tcp", *httpListen)
 			if err == nil {

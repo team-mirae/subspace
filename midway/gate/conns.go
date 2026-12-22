@@ -3,6 +3,7 @@
 package gate
 
 import (
+	"context"
 	"crypto/tls"
 	"net"
 	"net/http"
@@ -30,12 +31,14 @@ const (
 
 // ConnLimiter bounds the connections of a listener, per client, per site
 // and in all. A client or a site that holds its share makes room for its
-// next connection with its own longest-idle one; only when none of them is
-// idle is the newcomer closed on arrival. (It used to be refused whatever
-// the others were doing, and an address is often many people's: one of
-// them holding its share of idle connections kept the rest of a carrier's
-// NAT off every route; round 11.) When the listener is full, a new
-// connection is not refused:
+// next connection with its own longest-idle one, or if none is idle with
+// the one that has gone longest without a request at an upstream; only
+// when every one of them has a request there is the newcomer closed on
+// arrival. An address is often many people's, and one of them mustn't keep
+// the rest of a carrier's NAT off every route with connections that do
+// nothing (round 11), nor with ones kept busy by a request the gate has
+// refused already, waiting for its body or for its answer to be taken
+// (round 12). When the listener is full, a new connection is not refused:
 // the longest-idle connection of whoever holds the most is closed to make
 // room (or, if they have none idle, the longest-idle one of anyone), so
 // that holding connections open can't lock everyone else out; a browser
@@ -44,23 +47,42 @@ const (
 // When no connection is idle, a busy one is closed instead if the site
 // holding the most holds more than its fair share (the cap divided by the
 // number of sites, the newcomer's counted) and the newcomer's site holds
-// fewer: the one of that site that has been busy longest goes. Requests
-// may last as long as they like (a slow download, a long poll, a
-// WebSocket), so without this a few sites holding slow requests open
-// could fill the listener and keep everyone else out (round-6 #180).
+// fewer: the one of that site that has gone longest without a request at an
+// upstream, or if they all have one the longest-busy. Requests may last as
+// long as they like (a slow download, a long poll, a WebSocket), so without
+// this a few sites holding slow requests open could fill the listener and
+// keep everyone else out (round-6 #180).
 // Only a newcomer from a site that already holds as much as anyone is
 // refused.
 //
-// Set the server's ConnState to the limiter's, so it knows which
-// connections are idle.
+// Attach the limiter to the server, so it knows which connections are idle
+// and which have a request at an upstream.
 type ConnLimiter struct {
 	max, perSource, perSite int
 	now                     func() time.Time
 
 	mu     sync.Mutex
-	conns  map[*limitedConn]struct{}
-	bySrc  map[netip.Addr]int
-	bySite map[netip.Addr]int
+	conns  connSet
+	bySrc  map[netip.Addr]connSet
+	bySite map[netip.Addr]connSet
+}
+
+type connSet map[*limitedConn]struct{}
+
+func addTo(m map[netip.Addr]connSet, k netip.Addr, c *limitedConn) {
+	s := m[k]
+	if s == nil {
+		s = connSet{}
+		m[k] = s
+	}
+	s[c] = struct{}{}
+}
+
+func removeFrom(m map[netip.Addr]connSet, k netip.Addr, c *limitedConn) {
+	s := m[k]
+	if delete(s, c); len(s) == 0 {
+		delete(m, k)
+	}
 }
 
 // NewConnLimiter returns a limiter (values below 1 take the defaults).
@@ -75,7 +97,38 @@ func NewConnLimiter(max, perSource, perSite int) *ConnLimiter {
 		perSite = DefaultMaxPerSite
 	}
 	return &ConnLimiter{max: max, perSource: perSource, perSite: perSite, now: time.Now,
-		conns: map[*limitedConn]struct{}{}, bySrc: map[netip.Addr]int{}, bySite: map[netip.Addr]int{}}
+		conns: connSet{}, bySrc: map[netip.Addr]connSet{}, bySite: map[netip.Addr]connSet{}}
+}
+
+// Attach makes srv, which serves the limiter's listener, tell it what its
+// connections are doing. Call it before serving.
+func (l *ConnLimiter) Attach(srv *http.Server) {
+	srv.ConnState = l.ConnState
+	srv.ConnContext = func(ctx context.Context, nc net.Conn) context.Context {
+		if c := limited(nc); c != nil {
+			return context.WithValue(ctx, connKey{}, c)
+		}
+		return ctx
+	}
+}
+
+// connKey is the context key under which Attach puts a request's
+// connection.
+type connKey struct{}
+
+// connOf returns the limited connection r came on, or nil.
+func connOf(r *http.Request) *limitedConn {
+	c, _ := r.Context().Value(connKey{}).(*limitedConn)
+	return c
+}
+
+// limited is the limiter's connection under the server's, or nil.
+func limited(c net.Conn) *limitedConn {
+	if tc, ok := c.(*tls.Conn); ok {
+		c = tc.NetConn()
+	}
+	lc, _ := c.(*limitedConn)
+	return lc
 }
 
 // Listener wraps ln (a TCP listener, under any TLS layer).
@@ -86,16 +139,32 @@ func (l *ConnLimiter) Listener(ln net.Listener) net.Listener {
 // ConnState is for http.Server.ConnState: a connection is idle while it is
 // new (no request yet) or between requests.
 func (l *ConnLimiter) ConnState(c net.Conn, s http.ConnState) {
-	if tc, ok := c.(*tls.Conn); ok {
-		c = tc.NetConn()
-	}
-	lc, ok := c.(*limitedConn)
-	if !ok {
+	lc := limited(c)
+	if lc == nil {
 		return
 	}
 	l.mu.Lock()
 	lc.idle, lc.since = s == http.StateNew || s == http.StateIdle, l.now()
+	lc.rested = lc.since
 	l.mu.Unlock()
+}
+
+// atUpstream notes that a request on c is at its upstream, and the returned
+// function that it no longer is. c may be nil.
+func (c *limitedConn) atUpstream() (done func()) {
+	if c == nil {
+		return func() {}
+	}
+	c.l.mu.Lock()
+	c.proxied++
+	c.l.mu.Unlock()
+	return func() {
+		c.l.mu.Lock()
+		if c.proxied--; c.proxied == 0 {
+			c.rested = c.l.now()
+		}
+		c.l.mu.Unlock()
+	}
 }
 
 // Conns returns how many connections the limiter holds.
@@ -164,10 +233,10 @@ func embeddedIPv4(a netip.Addr) netip.Addr {
 func (l *ConnLimiter) admit(c *limitedConn) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.bySrc[c.src] >= l.perSource && !l.makeRoomLocked(func(o *limitedConn) bool { return o.src == c.src }) {
+	if s := l.bySrc[c.src]; len(s) >= l.perSource && !l.makeRoomLocked(s) {
 		return false
 	}
-	if l.bySite[c.site] >= l.perSite && !l.makeRoomLocked(func(o *limitedConn) bool { return o.site == c.site }) {
+	if s := l.bySite[c.site]; len(s) >= l.perSite && !l.makeRoomLocked(s) {
 		return false
 	}
 	if len(l.conns) >= l.max {
@@ -175,43 +244,66 @@ func (l *ConnLimiter) admit(c *limitedConn) bool {
 		if old == nil {
 			return false
 		}
-		l.dropLocked(old)
-		old.Conn.Close() // the server's read fails, and it lets go of it
+		l.closeLocked(old)
 	}
 	c.idle, c.since = true, l.now()
+	c.rested = c.since
 	l.conns[c] = struct{}{}
-	l.bySrc[c.src]++
-	l.bySite[c.site]++
+	addTo(l.bySrc, c.src, c)
+	addTo(l.bySite, c.site, c)
 	return true
 }
 
-// makeRoomLocked closes the longest-idle of the connections that are
-// among (one client's, one site's), and reports whether there was one.
-func (l *ConnLimiter) makeRoomLocked(among func(*limitedConn) bool) bool {
+// makeRoomLocked closes the longest-idle of set (one client's connections,
+// one site's), or if none is idle the longest-resting, and reports whether
+// there was one.
+func (l *ConnLimiter) makeRoomLocked(set connSet) bool {
 	var old *limitedConn
-	for o := range l.conns {
-		if o.idle && among(o) && (old == nil || o.since.Before(old.since)) {
+	for o := range set {
+		if o.idle && (old == nil || o.since.Before(old.since)) {
 			old = o
 		}
 	}
 	if old == nil {
+		old = longestResting(set)
+	}
+	if old == nil {
 		return false
 	}
-	l.dropLocked(old)
-	old.Conn.Close() // the server's read fails, and it lets go of it
+	l.closeLocked(old)
 	return true
+}
+
+// longestResting is the connection of set that has gone longest without a
+// request at an upstream; nil if every one has one now.
+func longestResting(set connSet) *limitedConn {
+	var old *limitedConn
+	for o := range set {
+		if o.proxied == 0 && (old == nil || o.rested.Before(old.rested)) {
+			old = o
+		}
+	}
+	return old
+}
+
+// closeLocked closes a connection to make room: the server's read fails,
+// and it lets go of it.
+func (l *ConnLimiter) closeLocked(c *limitedConn) {
+	l.dropLocked(c)
+	c.Conn.Close()
 }
 
 // victimLocked picks the connection to close for c: the longest-idle of
 // the source holding the most, else the longest-idle of all, else (none
-// being idle) the longest-busy of the site holding the most, if that site
-// is over its fair share and c's holds fewer; nil if none of these.
+// being idle) one of the site holding the most, if that site is over its
+// fair share and c's holds fewer: its longest-resting, or if none rests its
+// longest-busy; nil if none of these.
 func (l *ConnLimiter) victimLocked(c *limitedConn) *limitedConn {
 	var top netip.Addr
 	most := 0
-	for src, n := range l.bySrc {
-		if n > most {
-			top, most = src, n
+	for src, s := range l.bySrc {
+		if len(s) > most {
+			top, most = src, len(s)
 		}
 	}
 	var mine, any *limitedConn
@@ -234,23 +326,26 @@ func (l *ConnLimiter) victimLocked(c *limitedConn) *limitedConn {
 	}
 	var site netip.Addr
 	most = 0
-	for s, n := range l.bySite {
-		if n > most {
-			site, most = s, n
+	for s, set := range l.bySite {
+		if len(set) > most {
+			site, most = s, len(set)
 		}
 	}
 	sites := len(l.bySite)
-	if l.bySite[c.site] == 0 {
+	if len(l.bySite[c.site]) == 0 {
 		sites++
 	}
 	// After the swap c's site still holds fewer than the biggest held
 	// before it, so two sites can't take turns closing each other's.
-	if most <= l.max/sites || l.bySite[c.site]+1 >= most {
+	if most <= l.max/sites || len(l.bySite[c.site])+1 >= most {
 		return nil
 	}
+	if old := longestResting(l.bySite[site]); old != nil {
+		return old
+	}
 	var busy *limitedConn
-	for o := range l.conns {
-		if o.site == site && (busy == nil || o.since.Before(busy.since)) {
+	for o := range l.bySite[site] {
+		if busy == nil || o.since.Before(busy.since) {
 			busy = o
 		}
 	}
@@ -262,12 +357,8 @@ func (l *ConnLimiter) dropLocked(c *limitedConn) {
 		return
 	}
 	delete(l.conns, c)
-	if l.bySrc[c.src]--; l.bySrc[c.src] <= 0 {
-		delete(l.bySrc, c.src)
-	}
-	if l.bySite[c.site]--; l.bySite[c.site] <= 0 {
-		delete(l.bySite, c.site)
-	}
+	removeFrom(l.bySrc, c.src, c)
+	removeFrom(l.bySite, c.site, c)
 }
 
 type limitedListener struct {
@@ -298,9 +389,13 @@ type limitedConn struct {
 	src, site netip.Addr
 	once      sync.Once
 
-	// Guarded by the limiter's mutex.
-	idle  bool
-	since time.Time
+	// Guarded by the limiter's mutex. since is when the server last said
+	// whether the connection is idle. proxied is how many of its requests
+	// are at an upstream; at 0 it rests, idle or not, and has since rested.
+	idle    bool
+	since   time.Time
+	proxied int
+	rested  time.Time
 }
 
 func (c *limitedConn) Close() error {

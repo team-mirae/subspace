@@ -146,13 +146,10 @@ type sentMap struct {
 	// hashed: the map named keys by hash. Only a client that reads hashes
 	// holds such a map.
 	hashed bool
-	// What the map was last built from and found to be this one (based:
-	// the four are set): the store's sequence, the count of live-state
-	// changes, and the time span of the view. Coordinator.mapStands reads
-	// them.
-	based     bool
-	seq, mark uint64
-	at, until time.Time
+	// What the map was last found to be the current one for: the snapshot
+	// of the store (meshView.gen; 0: not known) and the count of live-state
+	// changes. Coordinator.mapStands reads them.
+	gen, mark uint64
 }
 
 func (s *sentMaps) get(nodeID string) (sentMap, bool) {
@@ -171,13 +168,14 @@ func (s *sentMaps) put(nodeID string, sm sentMap) {
 	s.m[nodeID] = sm
 }
 
-// confirm records that the map sent to a node as version was built again
-// from a later state and found the same.
-func (s *sentMaps) confirm(nodeID string, version, seq, mark uint64, at, until time.Time) {
+// confirm records that the map sent to a node as version is still the
+// node's map for a later state: built again and found the same, or known to
+// be (Coordinator.mapStands).
+func (s *sentMaps) confirm(nodeID string, version, gen, mark uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if sm, ok := s.m[nodeID]; ok && sm.version == version {
-		sm.based, sm.seq, sm.mark, sm.at, sm.until = true, seq, mark, at, until
+		sm.gen, sm.mark = gen, mark
 		s.m[nodeID] = sm
 	}
 }

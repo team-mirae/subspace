@@ -383,7 +383,7 @@ func init() {
 				if g := new.GateDomain; g != old.GateDomain {
 					// A DNS override at or above the new gate domain
 					// would answer for its routes (checkDNSRecord).
-					for _, rec := range store.List(r, DNSRecords) {
+					for _, rec := range store.Rows(r, DNSRecords) {
 						if validate.Within(g, rec.Name) {
 							return fmt.Errorf("dns name %q would override the gate domain %s; delete it first", rec.Name, g)
 						}
@@ -754,14 +754,14 @@ func checkDNSRecord(r store.Reader, _, new *model.DNSRecord) error {
 	if new.Name == "master."+d.MeshDomain {
 		return fmt.Errorf("dns name %q is the coordinator's mesh TLS name", new.Name)
 	}
-	tranches := map[string]model.Tranche{}
-	for _, t := range store.List(r, Tranches) {
+	tranches := map[string]*model.Tranche{}
+	for _, t := range store.Rows(r, Tranches) {
 		tranches[t.ID] = t
 		if new.Name == t.Name+"."+d.MeshDomain {
 			return fmt.Errorf("dns name %q is tranche %s's zone", new.Name, t.Name)
 		}
 	}
-	for _, n := range store.List(r, Nodes) {
+	for _, n := range store.Rows(r, Nodes) {
 		if t, ok := tranches[n.TrancheID]; ok && new.Name == n.Name+"."+t.Name+"."+d.MeshDomain {
 			return fmt.Errorf("dns name %q is node %s's name", new.Name, n.Name)
 		}
@@ -904,7 +904,7 @@ func checkTranche(r store.Reader, old, new *model.Tranche) error {
 	if new.Subnet6.IsValid() && !validate.InMesh(d.MeshCIDR, new.Subnet6) {
 		return fmt.Errorf("subnet6 %v is outside mesh_cidr", new.Subnet6)
 	}
-	for _, o := range store.List(r, Tranches) {
+	for _, o := range store.Rows(r, Tranches) {
 		if o.ID == new.ID {
 			continue
 		}
@@ -1003,7 +1003,7 @@ func checkNode(r store.Reader, old, new *model.Node) error {
 		}
 		// The routes that publish the node were checked against the tranche
 		// it was in; they must hold in the one it moves to.
-		for _, rt := range store.List(r, Routes) {
+		for _, rt := range store.Rows(r, Routes) {
 			if rt.TargetNodeID == new.ID && !routableTranche(t) {
 				return fmt.Errorf("route %q publishes %q, and tranche %q is not routable: delete the route first", rt.Host, new.Name, t.Name)
 			}
@@ -1158,7 +1158,7 @@ func NameHeld(r store.Reader, id, ownerID, name string) (until time.Time, held b
 			until, held = h.Until, true
 		}
 	}
-	for _, o := range store.List(r, Nodes) {
+	for _, o := range store.Rows(r, Nodes) {
 		if o.ID == id {
 			continue
 		}
@@ -1166,7 +1166,7 @@ func NameHeld(r store.Reader, id, ownerID, name string) (until time.Time, held b
 			hold(o.OwnerUserID, h)
 		}
 	}
-	for _, tb := range store.List(r, Tombstones) {
+	for _, tb := range store.Rows(r, Tombstones) {
 		if tb.NodeID == id {
 			continue
 		}
@@ -1298,7 +1298,7 @@ func FreeSubnet4(r store.Reader, bits int) (netip.Prefix, error) {
 	if bits < mesh.Bits() || bits > 30 {
 		return netip.Prefix{}, fmt.Errorf("a /%d doesn't fit in mesh range %v", bits, mesh)
 	}
-	used := store.List(r, Tranches)
+	used := store.Rows(r, Tranches)
 	step := uint32(1) << (32 - bits)
 	base := mesh.Addr().As4()
 	start := uint32(base[0])<<24 | uint32(base[1])<<16 | uint32(base[2])<<8 | uint32(base[3])

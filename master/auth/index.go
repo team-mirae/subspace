@@ -15,8 +15,9 @@ import (
 // to decode the whole table: sign-in begin, sign-in finish, the account
 // page, the sunset status. A table inflated by one member (finding #44)
 // then made each unauthenticated sign-in begin cost over 100 ms. The two
-// tables are instead decoded once per version of them (store.TableVersion)
-// and looked up in maps.
+// tables are instead read once per version of them (store.TableVersion),
+// each row decoded once for as long as it stands (store.Rows), and looked
+// up in maps.
 
 // tableCache holds what was built from one table at one version of it.
 type tableCache[V any] struct {
@@ -30,17 +31,17 @@ type tableCache[V any] struct {
 // when the table changed since the last call. A transaction that has
 // written to the table sees rows no version describes: it gets its own,
 // uncached.
-func cached[Row, V any](c *tableCache[V], r store.Reader, t *store.Table[Row], build func([]Row) V) V {
+func cached[Row, V any](c *tableCache[V], r store.Reader, t *store.Table[Row], build func([]*Row) V) V {
 	ver, ok := store.TableVersion(r, t)
 	if !ok {
-		return build(store.List(r, t))
+		return build(store.Rows(r, t))
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.ok && c.ver == ver {
 		return c.val
 	}
-	v := build(store.List(r, t))
+	v := build(store.Rows(r, t))
 	if !c.ok || ver > c.ver {
 		c.ok, c.ver, c.val = true, ver, v
 	}
@@ -48,8 +49,8 @@ func cached[Row, V any](c *tableCache[V], r store.Reader, t *store.Table[Row], b
 }
 
 // credIndex is the credential table by row id, by user and by WebAuthn
-// credential id. Its rows are shared and never modified: lookups return
-// copies.
+// credential id. Its rows are the store's shared ones and never modified:
+// lookups return copies.
 type credIndex struct {
 	byID   map[string]*model.Credential
 	byUser map[string][]*model.Credential // every status, in row id order
@@ -58,10 +59,9 @@ type credIndex struct {
 
 func rawKey(rpID string, credentialID []byte) string { return rpID + "\x00" + string(credentialID) }
 
-func buildCredIndex(rows []model.Credential) *credIndex {
+func buildCredIndex(rows []*model.Credential) *credIndex {
 	ix := &credIndex{byID: make(map[string]*model.Credential, len(rows)), byUser: map[string][]*model.Credential{}, byRaw: make(map[string]*model.Credential, len(rows))}
-	for i := range rows {
-		c := &rows[i]
+	for _, c := range rows {
 		ix.byID[c.ID] = c
 		ix.byUser[c.UserID] = append(ix.byUser[c.UserID], c)
 		ix.byRaw[rawKey(c.RPID, c.CredentialID)] = c
@@ -106,11 +106,10 @@ type userIndex struct {
 	all    []*model.User // in row id order
 }
 
-func buildUserIndex(rows []model.User) *userIndex {
-	ix := &userIndex{byName: make(map[string]*model.User, len(rows))}
-	for i := range rows {
-		ix.byName[rows[i].Username] = &rows[i]
-		ix.all = append(ix.all, &rows[i])
+func buildUserIndex(rows []*model.User) *userIndex {
+	ix := &userIndex{byName: make(map[string]*model.User, len(rows)), all: rows}
+	for _, u := range rows {
+		ix.byName[u.Username] = u
 	}
 	return ix
 }

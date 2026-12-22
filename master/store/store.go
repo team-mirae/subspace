@@ -146,8 +146,8 @@ type Store struct {
 	// again inside a View would wait for the commit that waits for its
 	// View, for good (finding #92: that froze the whole coordinator).
 	mu     sync.RWMutex
-	tables map[string]map[string][]byte // table -> id -> canonical JSON
-	vers   map[string]uint64            // table -> seq of the last commit that changed it
+	tables map[string]*table // state table -> its rows
+	vers   map[string]uint64 // table -> seq of the last commit that changed it
 
 	// Read without mu (see above) and written while mu is held for writing:
 	// inside a View they don't move, and agree with what the View shows.
@@ -303,10 +303,10 @@ func Open(dir string, schema *Schema, opts Options) (*Store, *OpenReport, error)
 // newStore returns a store with an empty table for every state table of
 // schema and nothing on disk (Open fills in the rest).
 func newStore(schema *Schema) *Store {
-	s := &Store{schema: schema, tables: map[string]map[string][]byte{}, vers: map[string]uint64{}}
+	s := &Store{schema: schema, tables: map[string]*table{}, vers: map[string]uint64{}}
 	for name, def := range schema.tables {
 		if !def.journal() {
-			s.tables[name] = map[string][]byte{}
+			s.tables[name] = newTable()
 		}
 	}
 	s.watch.Store(&watchState{changed: make(chan struct{})})
@@ -504,7 +504,7 @@ func (s *Store) replay(snapBytes, walBytes []byte) (*OpenReport, int64, error) {
 				return nil, 0, fmt.Errorf("%w: snapshot has unknown table %q", ErrCorrupt, name)
 			}
 			for id, v := range rows {
-				t[id] = []byte(v)
+				t.put(id, &row{b: v})
 			}
 		}
 		seq, rep.SnapshotSeq, rep.LastTime = snap.Seq, snap.Seq, snap.Time
@@ -559,11 +559,7 @@ func (s *Store) replay(snapBytes, walBytes []byte) (*OpenReport, int64, error) {
 			if !ok {
 				return nil, 0, fmt.Errorf("%w: log references unknown table %q", ErrCorrupt, o.Table)
 			}
-			if o.Value == nil {
-				delete(t, o.ID)
-			} else {
-				t[o.ID] = []byte(o.Value)
-			}
+			t.put(o.ID, &row{b: o.Value})
 		}
 		if len(jr.Ops) > 0 {
 			s.pendingJ = append(s.pendingJ, jr)
@@ -640,6 +636,13 @@ func (s *Store) Close() error {
 	s.mu.Lock() // Views in progress finish first
 	s.closed.Store(true)
 	s.mu.Unlock()
+	if s.nest.on {
+		for name, t := range s.tables {
+			for id, r := range t.rows {
+				s.checkShared(name, id, r)
+			}
+		}
+	}
 	if cerr := s.wal.close(); err == nil {
 		err = cerr
 	}
@@ -705,7 +708,7 @@ func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error 
 	}
 
 	now := s.opts.Now().UTC()
-	tx := &Tx{s: s, now: now, writes: map[string]map[string][]byte{}}
+	tx := &Tx{s: s, now: now, writes: map[string]map[string]*row{}}
 	// Readers may run concurrently; the writer lock keeps state stable.
 	if err := fn(tx); err != nil {
 		return err
@@ -721,8 +724,11 @@ func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error 
 	audit := AuditEntry{Seq: seq, Time: now, Actor: actor, Action: action}
 	ops := make([]op, 0, len(tx.order)+1)
 	for _, k := range tx.order {
-		after := tx.writes[k.table][k.id]
-		before, _ := s.tables[k.table][k.id]
+		was, _ := s.tables[k.table].get(k.id)
+		before, after := was.bytes(), tx.writes[k.table][k.id].b
+		if s.nest.on {
+			s.checkShared(k.table, k.id, was)
+		}
 		if bytes.Equal(before, after) {
 			continue
 		}
@@ -784,11 +790,7 @@ func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error 
 			watched = true
 		}
 		s.vers[o.Table] = seq
-		if o.Value == nil {
-			delete(s.tables[o.Table], o.ID)
-		} else {
-			s.tables[o.Table][o.ID] = []byte(o.Value)
-		}
+		s.tables[o.Table].put(o.ID, tx.writes[o.Table][o.ID])
 	}
 	s.seq.Store(seq)
 	if watched {
@@ -837,13 +839,13 @@ func (s *Store) Snapshot() error {
 // in place) for a snapshot. Caller holds wmu, so no commit is in progress.
 func (s *Store) rowsLocked(withEmpty bool) map[string]map[string]json.RawMessage {
 	out := map[string]map[string]json.RawMessage{}
-	for name, rows := range s.tables {
-		if len(rows) == 0 && !withEmpty {
+	for name, t := range s.tables {
+		if len(t.rows) == 0 && !withEmpty {
 			continue
 		}
-		m := make(map[string]json.RawMessage, len(rows))
-		for id, v := range rows {
-			m[id] = v
+		m := make(map[string]json.RawMessage, len(t.rows))
+		for id, r := range t.rows {
+			m[id] = r.b
 		}
 		out[name] = m
 	}
@@ -895,16 +897,6 @@ func (s *Store) snapshotLocked() error {
 
 // key identifies a row.
 type key struct{ table, id string }
-
-// sortedIDs returns the ids of rows in m in order.
-func sortedIDs(m map[string][]byte) []string {
-	ids := make([]string, 0, len(m))
-	for id := range m {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	return ids
-}
 
 // BackupInfo says what a backup holds: the sequence number of its snapshot
 // and when the snapshot was taken.

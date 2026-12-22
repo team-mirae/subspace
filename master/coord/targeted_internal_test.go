@@ -6,15 +6,21 @@ import (
 	"net/netip"
 	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
+	"github.com/team-mirae/subspace/core/policy"
+	"github.com/team-mirae/subspace/master/db"
+	"github.com/team-mirae/subspace/master/store"
 )
 
-// mapStands says yes only when nothing a map is built from has moved: the
-// store's sequence, the time span of the view, and the live state of the
-// node and of each of its peers.
+// mapStands says yes only when nothing a map is built from has moved: what
+// the store's snapshots since say of every map, of the node and of each of
+// its peers, and the live state of the node and of each of its peers.
 func TestMapStands(t *testing.T) {
 	now := time.Now()
 	c := bareCoordinator(now)
@@ -29,24 +35,34 @@ func TestMapStands(t *testing.T) {
 		defer c.dynMu.Unlock()
 		return 0, c.dynVersion, c.dynMark, nil, c.dynChanged
 	}()
-	last := sentMap{version: 7, based: true, seq: 40, mark: mark, at: now.Add(-time.Minute), until: now.Add(time.Hour),
-		peers: map[string]struct{}{"peer": {}, "early": {}}}
-	if !c.mapStands("self", &last, 40, now) {
-		t.Fatal("a map built from the current state doesn't stand")
+	last := sentMap{version: 7, gen: 40, mark: mark, peers: map[string]struct{}{"peer": {}, "early": {}}}
+	// The view the map was built from, and one of nine snapshots later,
+	// whose changes were all in other maps.
+	same := &meshView{gen: 40, allGen: 31}
+	later := func(touched, moved string) *meshView {
+		return &meshView{gen: 49, allGen: 31, touched: map[string]uint64{"self": 40, "stranger": 48, "peer": 48, touched: 45},
+			moved: map[string]uint64{"early": 40, "stranger": 48, moved: 45}}
 	}
-	for what, f := range map[string]func(*sentMap) (uint64, time.Time){
-		"another store sequence":        func(*sentMap) (uint64, time.Time) { return 41, now },
-		"no record of what it was from": func(m *sentMap) (uint64, time.Time) { m.based = false; return 40, now },
-		"the view's time is over":       func(*sentMap) (uint64, time.Time) { return 40, now.Add(time.Hour) },
-		"a time before the view":        func(*sentMap) (uint64, time.Time) { return 40, now.Add(-2 * time.Minute) },
+	for what, mv := range map[string]*meshView{"the view it was built from": same, "a later view that shows nothing new to it": later("", "")} {
+		if !c.mapStands("self", &last, mv) {
+			t.Errorf("%s: the map doesn't stand", what)
+		}
+	}
+	for what, f := range map[string]func(*sentMap) *meshView{
+		"a commit that may show in any map":  func(*sentMap) *meshView { return &meshView{gen: 41, allGen: 41} },
+		"a commit that shows in its own map": func(*sentMap) *meshView { return later("self", "") },
+		"a commit that shows of a peer":      func(*sentMap) *meshView { return later("", "peer") },
+		"no record of what it was from":      func(m *sentMap) *meshView { m.gen = 0; return same },
+		"no record, and the first view":      func(m *sentMap) *meshView { m.gen = 0; return &meshView{} },
+		"a view before the map's":            func(*sentMap) *meshView { return &meshView{gen: 39, allGen: 31} },
 	} {
 		m := last
-		if seq, at := f(&m); c.mapStands("self", &m, seq, at) {
+		if c.mapStands("self", &m, f(&m)) {
 			t.Errorf("%s: the map stands", what)
 		}
 	}
 	touch("stranger")
-	if !c.mapStands("self", &last, 40, now) {
+	if !c.mapStands("self", &last, same) || !c.mapStands("self", &last, later("", "")) {
 		t.Error("a change of a node that is not in the map: the map doesn't stand")
 	}
 	for _, id := range []string{"peer", "self"} {
@@ -55,20 +71,15 @@ func TestMapStands(t *testing.T) {
 		cc.dynMu.Lock()
 		cc.touchLocked(id)
 		cc.dynMu.Unlock()
-		if cc.mapStands("self", &last, 40, now) {
+		if cc.mapStands("self", &last, same) {
 			t.Errorf("a change of %s: the map stands", id)
 		}
 	}
 	c.dynMu.Lock()
 	c.touchAllLocked()
 	c.dynMu.Unlock()
-	if c.mapStands("self", &last, 40, now) {
+	if c.mapStands("self", &last, same) {
 		t.Error("a change that may show in every map: the map stands")
-	}
-	// A view without an end holds for any later time.
-	open := sentMap{based: true, seq: 1, at: now}
-	if cc := bareCoordinator(now); !cc.mapStands("self", &open, 1, now.Add(1000*time.Hour)) {
-		t.Error("a view with no end: the map doesn't stand")
 	}
 }
 
@@ -125,5 +136,114 @@ func TestUpdateStateTouchesWhatItShowsIn(t *testing.T) {
 	c.updateState("n", "owner", st, true)
 	if got := touchedSince(mark); !slices.Equal(got, []string{"n"}) || c.dynVersion != ver {
 		t.Fatalf("a quiet report touched %v, version moved by %d", got, c.dynVersion-ver)
+	}
+}
+
+// A map may be built from a view while the next one is made. The next one
+// then can't know who the node's peers were, and so can't say that the map
+// stands: here it lacks what a commit in between took away.
+func TestAMapFromTheViewBeforeIsBuiltAgain(t *testing.T) {
+	w := newBenchMesh(t, 4, 2)
+	c, self, peer := w.c, w.nodes[0].ID, w.nodes[2]
+	before := c.mesh()
+	_, _, mark, _, _ := c.versions()
+	peer.OwnerUserID = w.nodes[1].OwnerUserID
+	w.put(t, peer)
+	after := c.mesh()
+	m, _, err := c.buildNetMap(before, self, 1, c.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := sentMap{version: 1, gen: before.gen, mark: mark, peers: map[string]struct{}{}}
+	for _, p := range m.Peers {
+		last.peers[p.NodeID] = struct{}{}
+	}
+	if _, ok := last.peers[peer.ID]; !ok || after.gen == before.gen || after.allGen > before.gen {
+		t.Fatal("the test shows nothing")
+	}
+	if c.mapStands(self, &last, after) {
+		t.Error("the map with another user's node in it is said to stand")
+	}
+}
+
+// What changes of one node is built for the nodes it shows in: its peers,
+// and not the peers of its peers. (Not so a quarantine: the certificates it
+// revokes are in every map.)
+func TestACommitBuildsOnlyTheMapsItShowsIn(t *testing.T) {
+	w := newBenchMesh(t, 20, 4) // node i is user i%4's
+	c := w.c
+	// Every node may use node 1 (those of its tranche and of more trusted
+	// ones): what one user's nodes have to do with another's.
+	if err := c.Store.Update(viewActor, "test", func(tx *store.Tx) error {
+		p := policy.Default()
+		p.Rules = append(p.Rules, policy.Rule{From: "*", To: "node:" + w.nodes[1].ID, Ports: []model.PortRange{{Proto: "tcp", From: 443, To: 443}}})
+		return store.Put(tx, db.Policies, db.PolicyRow{ID: db.PolicyID, Policy: p})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w.wakeAll(t)
+	n := w.nodes[12]
+	n.ExitUsers = []string{n.OwnerUserID}
+	w.put(t, n)
+	for i, nd := range w.nodes {
+		before := c.mapBuilds.Load()
+		c.wake(t, nd.ID)
+		built := c.mapBuilds.Load() != before
+		if shows := i%4 == 0 || i == 1; built != shows {
+			t.Errorf("node %d's map was built again: %v, want %v", i, built, shows)
+		}
+	}
+}
+
+// The same with syncs that are woken while commits go on, as they are in
+// the master: whichever view a map was built from, once it is quiet a map
+// that is said to stand is the one the node would be sent.
+func TestMapsThatStandAfterSyncsRanBesideCommits(t *testing.T) {
+	const syncs = 4
+	w := newBenchMesh(t, 24, 3)
+	c := w.c
+	for round := range 40 {
+		var quiet atomic.Bool
+		var wg sync.WaitGroup
+		for g := range syncs {
+			wg.Go(func() {
+				for i := g; ; i += syncs {
+					last := quiet.Load() // one more after the last commit
+					c.wake(t, w.nodes[i%len(w.nodes)].ID)
+					if last {
+						return
+					}
+				}
+			})
+		}
+		for i := range 6 {
+			n := &w.nodes[(round*7+i*5)%len(w.nodes)]
+			switch (round + i) % 4 {
+			case 0: // no map shows it
+				n.LastCredentialID = db.NewID()
+			case 1:
+				n.OwnerUserID = w.nodes[(round+i)%3].OwnerUserID
+			case 2:
+				n.RestrictScope = [2]string{"", "node:" + w.nodes[i].ID}[round%2]
+			case 3:
+				n.ExitUsers = [2][]string{nil, {w.nodes[i%3].OwnerUserID}}[round/2%2]
+			}
+			w.put(t, *n)
+		}
+		quiet.Store(true)
+		wg.Wait()
+		for _, nd := range w.nodes {
+			last, ok := c.sent.get(nd.ID)
+			if !ok || !c.mapStands(nd.ID, &last, c.storeView()) {
+				continue
+			}
+			m, plan, err := c.buildNetMap(c.mesh(), nd.ID, 1, c.Now().UTC())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mapDigest(m, plan) != last.digest {
+				t.Fatalf("round %d: a map that is an old one is said to stand", round)
+			}
+		}
 	}
 }

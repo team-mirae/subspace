@@ -265,6 +265,72 @@ func TestUserEnumerationDecoys(t *testing.T) {
 	}
 }
 
+// An account that has no key to sign in with (new, or its keys were removed)
+// is answered like a name that nobody has, not with an empty list.
+func TestAccountsWithoutKeysGetDecoys(t *testing.T) {
+	e := setup(t)
+	want := e.a.Decoys("admin")
+	check := func(when string) {
+		t.Helper()
+		if _, o, err := e.a.BeginLogin("admin"); err != nil || len(want) == 0 || !slices.Equal(o.AllowCredentials, want) {
+			t.Fatalf("%s: %+v, %v; want the decoys for the name, %+v", when, o.AllowCredentials, err, want)
+		}
+	}
+	check("before the first key")
+	k := webauthntest.New(rpID, origin, false)
+	cred, err := e.register("admin", k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, o, _ := e.a.BeginLogin("admin"); len(o.AllowCredentials) != 1 || o.AllowCredentials[0].ID != b64(k.CredentialID) {
+		t.Fatalf("with a key: %+v", o.AllowCredentials)
+	}
+	if err := e.a.Store.Update(host, "test", func(tx *store.Tx) error {
+		c, _ := store.Get(tx, db.Credentials, cred.ID)
+		c.Status = model.CredentialRemoved
+		return store.Put(tx, db.Credentials, c)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check("after its keys were removed")
+}
+
+// A key signs in the user it was registered for. A user handle that names
+// someone else, or nobody, is refused, whoever the sign-in was started as.
+func TestUserHandleMustNameTheKeysOwner(t *testing.T) {
+	e := setup(t)
+	e.a.Store.Update(host, "user.add", func(tx *store.Tx) error {
+		return store.Insert(tx, db.Users, model.User{ID: db.NewID(), Username: "bob", Status: model.UserActive, Roles: []string{model.RoleUser}, CreatedAt: tx.Now()})
+	})
+	ka, kb := webauthntest.New(rpID, origin, false), webauthntest.New(rpID, origin, false)
+	if _, err := e.register("admin", ka); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.register("bob", kb); err != nil {
+		t.Fatal(err)
+	}
+	for _, username := range []string{"", "admin", "bob"} {
+		for name, handle := range map[string][]byte{"the admin's": ka.UserHandle, "nobody's": []byte("nobody"), "the username, not the id": []byte("bob")} {
+			id, opts, err := e.a.BeginLogin(username)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := assertion(kb, opts.Challenge, false)
+			r.Response.UserHandle = b64(handle)
+			if _, _, _, err := e.a.FinishLogin(id, r); !errors.Is(err, auth.ErrSignInFailed) {
+				t.Errorf("bob's key with a user handle that is %s, sign-in started as %q: %v", name, username, err)
+			}
+		}
+		id, opts, err := e.a.BeginLogin("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, u, err := e.a.FinishLogin(id, assertion(kb, opts.Challenge, true)); err != nil || u.Username != "bob" {
+			t.Fatalf("bob's key with bob's handle signed in %q: %v", u.Username, err)
+		}
+	}
+}
+
 // Finding #66: the decoy key was random at every start, while real
 // credential ids never change, so asking for a name before and after a
 // restart told a real user from a made-up one. With the key set (master

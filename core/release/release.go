@@ -204,6 +204,11 @@ func Verify(s Signed, keys Keys) (*Manifest, error) {
 	if !m.Expires.IsZero() && !m.Expires.After(m.Created) {
 		return nil, ErrManifest
 	}
+	// Both or neither: with one of them alone it would pass for a manifest
+	// from before v0.5.11 the first time, and be refused as one the next.
+	if m.Expires.IsZero() != (m.Sequence == 0) {
+		return nil, ErrManifest
+	}
 	if !ValidProvenance(m.Commit, m.Go) {
 		return nil, ErrManifest
 	}

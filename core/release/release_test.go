@@ -171,11 +171,19 @@ func TestManifestFreshness(t *testing.T) {
 		t.Fatalf("old format offered to a node that saw a sequence: %v", err)
 	}
 
-	// An expiry before creation is malformed.
-	b, _ := json.Marshal(Manifest{Version: "v0.5.11", Created: created, Expires: created.Add(-time.Hour), Sequence: 1,
-		Files: []File{{OS: "linux", Arch: "arm64", Name: "subspace", SHA256: hex.EncodeToString(make([]byte, 32)), Size: 1}}})
-	if _, err := Verify(s.sign(t, b), s.keys); err == nil {
-		t.Fatal("expiry before creation accepted")
+	// An expiry before creation is malformed, and so is an expiry without a
+	// sequence or a sequence without an expiry.
+	for name, m := range map[string]Manifest{
+		"expiry before creation": {Expires: created.Add(-time.Hour), Sequence: 1},
+		"no sequence":            {Expires: created.Add(time.Hour)},
+		"no expiry":              {Sequence: 1},
+	} {
+		m.Version, m.Created = "v0.5.11", created
+		m.Files = []File{{OS: "linux", Arch: "arm64", Name: "subspace", SHA256: hex.EncodeToString(make([]byte, 32)), Size: 1}}
+		b, _ := json.Marshal(m)
+		if _, err := Verify(s.sign(t, b), s.keys); !errors.Is(err, ErrManifest) {
+			t.Errorf("%s: %v, want ErrManifest", name, err)
+		}
 	}
 }
 

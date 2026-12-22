@@ -4,10 +4,12 @@ package release
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -115,6 +117,70 @@ func TestVerify(t *testing.T) {
 		}
 		if want && err == nil && got.Commit == "" {
 			t.Errorf("manifest with %s: the commit is not read", prov)
+		}
+	}
+}
+
+// Two signatures over the manifest's exact bytes, one per scheme, and of
+// exactly these two schemes: Ed25519 as KMS makes it (pure, not prehashed and
+// without a context) and ML-DSA-65 with an empty context. Signatures the same
+// keys made for something else are none, and neither is a manifest that is a
+// signed one with something added.
+func TestVerifyTakesOneFormOfSignature(t *testing.T) {
+	s := newSigner(t)
+	m := manifest(t, "v0.1.5", []byte("pretend binary"))
+	good := s.sign(t, m)
+	ed := func(msg []byte, o *ed25519.Options) []byte {
+		sig, err := s.ed.Sign(nil, msg, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sig
+	}
+	ml := func(context string) []byte {
+		sig, err := s.ml.Sign(rand.Reader, m, &mldsa.Options{Context: context})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sig
+	}
+	digest := sha512.Sum512(m)
+	for name, sg := range map[string]Signed{
+		"Ed25519ph":                     {Manifest: m, Ed25519: ed(digest[:], &ed25519.Options{Hash: crypto.SHA512}), MLDSA: good.MLDSA},
+		"Ed25519ctx":                    {Manifest: m, Ed25519: ed(m, &ed25519.Options{Context: "release"}), MLDSA: good.MLDSA},
+		"Ed25519 over the hash":         {Manifest: m, Ed25519: ed(digest[:], &ed25519.Options{}), MLDSA: good.MLDSA},
+		"ML-DSA with a context":         {Manifest: m, Ed25519: good.Ed25519, MLDSA: ml("release")},
+		"each in the other's place":     {Manifest: m, Ed25519: good.MLDSA, MLDSA: good.Ed25519},
+		"the same signature twice":      {Manifest: m, Ed25519: good.Ed25519, MLDSA: good.Ed25519},
+		"a byte after the Ed25519 one":  {Manifest: m, Ed25519: append(bytes.Clone(good.Ed25519), 0), MLDSA: good.MLDSA},
+		"a byte after the ML-DSA one":   {Manifest: m, Ed25519: good.Ed25519, MLDSA: append(bytes.Clone(good.MLDSA), 0)},
+		"a space after the manifest":    {Manifest: append(bytes.Clone(m), ' '), Ed25519: good.Ed25519, MLDSA: good.MLDSA},
+		"a manifest after the manifest": {Manifest: append(bytes.Clone(m), m...), Ed25519: good.Ed25519, MLDSA: good.MLDSA},
+	} {
+		if got, err := Verify(sg, s.keys); !errors.Is(err, ErrBadSig) || got != nil {
+			t.Errorf("%s: %v, want ErrBadSig", name, err)
+		}
+	}
+	// Signed as a whole, two manifests are still not one.
+	if _, err := Verify(s.sign(t, append(bytes.Clone(m), m...)), s.keys); !errors.Is(err, ErrManifest) {
+		t.Errorf("two manifests signed as one: %v, want ErrManifest", err)
+	}
+	// A key of another ML-DSA parameter set is no release key.
+	for _, p := range []mldsa.Parameters{mldsa.MLDSA44(), mldsa.MLDSA87()} {
+		other, err := mldsa.GenerateKey(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		der, err := x509.MarshalPKIXPublicKey(other.PublicKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig, err := other.Sign(rand.Reader, m, &mldsa.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Verify(Signed{Manifest: m, Ed25519: good.Ed25519, MLDSA: sig}, Keys{Ed25519: s.keys.Ed25519, MLDSA: der}); err == nil {
+			t.Errorf("a release signed with %v was taken", p)
 		}
 	}
 }

@@ -7,13 +7,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -286,6 +291,122 @@ func TestServerNameCantWriteLogLines(t *testing.T) {
 	errorLog(log).Printf("http: something about %s", "a\nb\x1b[31m")
 	if got := out.String()[before:]; strings.Count(got, "\n") != 1 || strings.Contains(got, "\x1b") {
 		t.Fatalf("a message with control bytes: %q", got)
+	}
+}
+
+// The public server refuses headers past the limit, and says on HTTP/2 what
+// that is and how many requests a connection may have open.
+func TestPublicServerLimits(t *testing.T) {
+	srv := httptest.NewUnstartedServer(nil)
+	srv.Config = publicServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}), nil, 16<<10, slog.New(slog.DiscardHandler))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	defer tr.CloseIdleConnections()
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	for size, want := range map[int]int{8 << 10: 200, 24 << 10: http.StatusRequestHeaderFieldsTooLarge} {
+		r, _ := http.NewRequest("GET", srv.URL, nil)
+		r.Header.Set("Cookie", "a="+strings.Repeat("b", size))
+		resp, err := (&http.Client{Transport: tr}).Do(r)
+		if err != nil {
+			t.Fatalf("%d bytes: %v", size, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("%d bytes of headers: %d, want %d", size, resp.StatusCode, want)
+		}
+	}
+
+	c, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	io.WriteString(c, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+	h := make([]byte, 9)
+	if _, err := io.ReadFull(c, h); err != nil || h[3] != 4 {
+		t.Fatalf("no SETTINGS first: %x %v", h, err)
+	}
+	p := make([]byte, int(h[1])<<8|int(h[2]))
+	if _, err := io.ReadFull(c, p); err != nil {
+		t.Fatal(err)
+	}
+	settings := map[uint16]uint32{}
+	for ; len(p) >= 6; p = p[6:] {
+		settings[binary.BigEndian.Uint16(p)] = binary.BigEndian.Uint32(p[2:])
+	}
+	// SETTINGS_MAX_CONCURRENT_STREAMS and SETTINGS_MAX_HEADER_LIST_SIZE (the
+	// server allows a little for the encoding).
+	if settings[3] != maxStreams || settings[6] < 16<<10 || settings[6] > 17<<10 {
+		t.Errorf("the server advertises %d streams and %d bytes of headers, want %d and about %d", settings[3], settings[6], maxStreams, 16<<10)
+	}
+}
+
+// What the operator chose holds, whatever the host has; the default for
+// connections goes by the memory midway may hold.
+func TestBounds(t *testing.T) {
+	host := gate.DefaultMemory()
+	for _, c := range []struct {
+		maxConns, maxMemory int
+		conns               int
+		memory              uint64
+	}{
+		{0, 0, gate.DefaultConns(host), host},
+		{0, 512, gate.DefaultMaxConns, 512 << 20},
+		{0, 64, gate.DefaultConns(64 << 20), 64 << 20},
+		{10000, 64, 10000, 64 << 20},
+		{10000, 0, 10000, host},
+		{1, 512, 1, 512 << 20},
+	} {
+		if conns, memory := bounds(c.maxConns, c.maxMemory); conns != c.conns || memory != c.memory {
+			t.Errorf("-max-conns %d -max-memory %d: %d connections and %d bytes, want %d and %d", c.maxConns, c.maxMemory, conns, memory, c.conns, c.memory)
+		}
+	}
+	if few := gate.DefaultConns(64 << 20); few >= gate.DefaultMaxConns {
+		t.Errorf("%d connections by default with 64 MiB: not fewer", few)
+	}
+}
+
+// serve goes by them: a process of its own says at start what it took.
+func TestServeTakesTheBounds(t *testing.T) {
+	if args := os.Getenv("MIDWAY_TEST_SERVE"); args != "" {
+		t.Fatal(serve(strings.Fields(args)))
+	}
+	dir := t.TempDir()
+	for args, want := range map[string]string{
+		"-max-memory 64":                  fmt.Sprintf("max_conns=%d memory_limit_mb=64", gate.DefaultConns(64<<20)),
+		"-max-memory 64 -max-conns 10000": "max_conns=10000 memory_limit_mb=64",
+	} {
+		ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestServeTakesTheBounds$")
+		cmd.Env = append(os.Environ(), "MIDWAY_TEST_SERVE=-listen 127.0.0.1:0 -http-listen= -acme-directory http://127.0.0.1:1/ -data "+dir+" -socket "+dir+"/none "+args)
+		out, err := cmd.StderrPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		line := ""
+		for sc := bufio.NewScanner(out); !strings.Contains(line, "midway serving") && sc.Scan(); {
+			line = sc.Text()
+		}
+		stop()
+		cmd.Wait()
+		if !strings.Contains(line, want) {
+			t.Errorf("midway serve %s: %q, want %s", args, line, want)
+		}
+	}
+}
+
+func TestLimitFlags(t *testing.T) {
+	for _, a := range []string{"-max-header-bytes=100", "-max-memory=1", "-max-memory=-5", "-max-conns=-1"} {
+		if err := serve([]string{a}); err == nil || !strings.Contains(err.Error(), strings.Split(a, "=")[0]) {
+			t.Errorf("%s: %v", a, err)
+		}
 	}
 }
 

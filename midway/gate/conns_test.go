@@ -6,7 +6,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -96,24 +98,24 @@ func TestConnLimiterFairShare(t *testing.T) {
 	// Small cases: two sites holding 2 of 4 each are over a third, the
 	// share once a newcomer's site is counted.
 	l = NewConnLimiter(4, 2, 2)
-	for _, a := range []string{"198.51.100.1:1", "198.51.100.1:2", "198.51.101.1:1", "198.51.101.1:2"} {
+	for _, a := range []string{"198.51.100.1:1", "198.51.100.1:2", "192.0.2.1:1", "192.0.2.1:2"} {
 		lc, _, ok := l.testAdmit(a)
 		if !ok {
 			t.Fatal("refused within the limits")
 		}
 		l.ConnState(lc, http.StateActive)
 	}
-	if _, _, ok := l.testAdmit("198.51.102.1:1"); !ok {
+	if _, _, ok := l.testAdmit("203.0.113.1:1"); !ok {
 		t.Fatal("2 of 4 from each of 2 sites is over a third, the share with the newcomer's")
 	}
 	l = NewConnLimiter(4, 1, 1)
-	for _, a := range []string{"198.51.100.1:1", "198.51.101.1:1", "198.51.102.1:1", "198.51.103.1:1"} {
+	for _, a := range []string{"198.51.100.1:1", "192.0.2.1:1", "203.0.113.1:1", "[2001:db8::1]:1"} {
 		lc, _, _ := l.testAdmit(a)
 		l.ConnState(lc, http.StateActive)
 	}
 	// Each holds 1 of 4: a fifth site's share would be 0, but the newcomer
 	// would then hold as much as the one it displaced.
-	if _, _, ok := l.testAdmit("198.51.104.1:1"); ok {
+	if _, _, ok := l.testAdmit("[2001:db8:1::1]:1"); ok {
 		t.Fatal("a site with one busy connection lost it to a newcomer that would hold as much")
 	}
 }
@@ -258,8 +260,10 @@ func TestWebSocketsPerSite(t *testing.T) {
 // Round 11: an address is often many people's (a carrier's NAT), and one of
 // them holding the address's share of connections idle kept everyone else
 // behind it off every route, at the cost of a connection every two seconds.
-// A client at its share makes room with its own longest-idle connection;
-// the newcomer is refused only when all of them are busy. A site likewise.
+// A client at its share makes room with its own longest-idle connection, or
+// if none is idle with the one longest without a request at an upstream;
+// the newcomer is refused only when all of them have one there. A site
+// likewise.
 func TestConnLimiterMakesRoomWithinAClientsShare(t *testing.T) {
 	l := NewConnLimiter(0, 4, 6)
 	clk := time.Unix(1000, 0)
@@ -286,14 +290,27 @@ func TestConnLimiterMakesRoomWithinAClientsShare(t *testing.T) {
 	if l.Conns() != 4 {
 		t.Fatalf("%d connections, want the share of 4", l.Conns())
 	}
-	// All of the share busy: nothing to close, the newcomer goes.
+	// All of the share at an upstream: nothing to close, the newcomer goes.
 	l.ConnState(v, http.StateActive)
+	v.atUpstream()
+	var done []func()
 	for _, h := range idle[1:] {
 		l.ConnState(h.c, http.StateActive)
+		done = append(done, h.c.atUpstream())
 	}
 	if _, _, ok := l.testAdmit("198.51.100.7:2001"); ok {
-		t.Fatal("a connection past a share that is all busy was admitted")
+		t.Fatal("a connection past a share that is all at an upstream was admitted")
 	}
+	// Two of them are still busy, but their requests' upstreams have
+	// answered: the one that answered first makes room.
+	done[1]()
+	done[0]()
+	n, _, ok := l.testAdmit("198.51.100.7:2002")
+	if !ok || !idle[2].tc.closed || idle[1].tc.closed || idle[3].tc.closed {
+		t.Fatalf("admitted %v, and not the longest-resting connection made room", ok)
+	}
+	l.ConnState(n, http.StateActive)
+	n.atUpstream()
 	// The site's share: three more addresses of the /24 fill it (4 + 2),
 	// and the next one makes room with the site's longest-idle connection.
 	a, atc, _ := l.testAdmit("198.51.100.8:1")
@@ -306,4 +323,76 @@ func TestConnLimiterMakesRoomWithinAClientsShare(t *testing.T) {
 	if l.Conns() != 6 {
 		t.Fatalf("%d connections, want the site's 6", l.Conns())
 	}
+}
+
+// serveLimited is serve with the listener behind l.
+func (w *world) serveLimited(t *testing.T, h2 bool, l *ConnLimiter) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(w.g)
+	srv.Listener = l.Listener(srv.Listener)
+	l.Attach(srv.Config)
+	if h2 {
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+	} else {
+		srv.Start()
+	}
+	t.Cleanup(srv.Close)
+	t.Cleanup(w.letGo)
+	return srv
+}
+
+// fresh sends one request on a connection of its own.
+func fresh(srv *httptest.Server, r *http.Request) (int, error) {
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	defer tr.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: tr, Timeout: 5 * time.Second}).Do(r)
+	if err != nil {
+		return 0, err
+	}
+	resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
+// Requests the gate has refused don't hold an address's connections, even
+// while their bodies are still to come; requests at an upstream do.
+func TestRefusedRequestsLeaveRoom(t *testing.T) {
+	const host = "app.midway.test"
+	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
+	l := NewConnLimiter(0, 4, 0)
+	srv := w.serveLimited(t, false, l)
+	open := func(req string) net.Conn {
+		c, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		io.WriteString(c, req)
+		return c
+	}
+	for range 4 { // the route takes no POST
+		open("POST /up HTTP/1.1\r\nHost: " + host + "\r\nContent-Length: 1000\r\n\r\n")
+	}
+	eventually(t, "four busy connections", func() bool { return busyConns(l) == 4 })
+	if code, err := fresh(srv, w.request(t, srv, "GET", host, "/", nil)); code != 200 {
+		t.Fatalf("the address's next connection, with four refused requests open: %d %v", code, err)
+	}
+	for i := range 4 {
+		open("GET /hold HTTP/1.1\r\nHost: " + host + "\r\n\r\n")
+		eventually(t, "a request at the upstream", func() bool { return w.held.Load() == int32(i+1) })
+	}
+	if code, err := fresh(srv, w.request(t, srv, "GET", host, "/", nil)); err == nil {
+		t.Fatalf("a connection past a share that is all at the upstream was admitted: %d", code)
+	}
+}
+
+func busyConns(l *ConnLimiter) (n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for c := range l.conns {
+		if !c.idle {
+			n++
+		}
+	}
+	return n
 }

@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"regexp"
 	"strconv"
@@ -226,15 +227,33 @@ func (m *Manifest) Find(name, goos, arch string) (File, bool) {
 
 // Check reads r and confirms it is exactly f (size and SHA-256).
 func (f File) Check(r io.Reader) error {
-	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(r, f.Size+1))
-	if err != nil {
-		return err
+	_, err := io.Copy(io.Discard, f.Checked(r))
+	return err
+}
+
+// Checked returns a reader of r that ends with io.EOF only if what was read
+// from it is exactly f, and with Check's error if not. A copy made through
+// it has been checked itself: it doesn't depend on the file it was made from
+// staying as it was when somebody looked.
+func (f File) Checked(r io.Reader) io.Reader {
+	return &checkedReader{f: f, r: io.LimitReader(r, f.Size+1), h: sha256.New()}
+}
+
+type checkedReader struct {
+	f File
+	r io.Reader
+	h hash.Hash
+	n int64
+}
+
+func (c *checkedReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.h.Write(p[:n])
+	c.n += int64(n)
+	if err == io.EOF && (c.n != c.f.Size || hex.EncodeToString(c.h.Sum(nil)) != c.f.SHA256) {
+		err = fmt.Errorf("release: %s/%s/%s does not match the signed manifest", c.f.OS, c.f.Arch, c.f.Name)
 	}
-	if n != f.Size || hex.EncodeToString(h.Sum(nil)) != f.SHA256 {
-		return fmt.Errorf("release: %s/%s/%s does not match the signed manifest", f.OS, f.Arch, f.Name)
-	}
-	return nil
+	return n, err
 }
 
 var versionRE = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)$`)

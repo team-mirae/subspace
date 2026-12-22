@@ -3,7 +3,8 @@
 package main
 
 import (
-	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/team-mirae/subspace/client/daemon"
+	"github.com/team-mirae/subspace/core/release"
 )
 
 // fakeDaemon answers the CLI socket's "cert" command with a fixed key and
@@ -272,7 +274,7 @@ func TestInstallBinaryIsSyncedBeforeTheSwap(t *testing.T) {
 		t.Fatal(err)
 	}
 	steps := recordSyncs(t, target)
-	prev, err := installBinary(bytes.NewReader([]byte("new\n")), target)
+	prev, err := installBinary(strings.NewReader("new\n"), releaseFile("new\n"), target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +295,7 @@ func TestInstallBinaryIsSyncedBeforeTheSwap(t *testing.T) {
 	}
 	// A failed sync leaves the old binary where it was.
 	syncFile = func(*os.File) error { return os.ErrInvalid }
-	if _, err := installBinary(bytes.NewReader([]byte("broken\n")), target); err == nil {
+	if _, err := installBinary(strings.NewReader("broken\n"), releaseFile("broken\n"), target); err == nil {
 		t.Fatal("a failed sync was not reported")
 	}
 	if b, _ := os.ReadFile(target); string(b) != "new\n" {
@@ -302,6 +304,46 @@ func TestInstallBinaryIsSyncedBeforeTheSwap(t *testing.T) {
 	entries, _ := os.ReadDir(dir)
 	if len(entries) != 2 {
 		t.Fatalf("leftovers after a failed install: %v", entries)
+	}
+}
+
+// releaseFile is the manifest entry of a binary with these contents.
+func releaseFile(b string) release.File {
+	h := sha256.Sum256([]byte(b))
+	return release.File{OS: "linux", Arch: "arm64", Name: "subspace", SHA256: hex.EncodeToString(h[:]), Size: int64(len(b))}
+}
+
+// What gets installed is the file the manifest lists, going by the bytes
+// that were copied and not by an earlier look at the staged file: anything
+// else leaves the binary that is there.
+func TestInstallBinaryChecksWhatItCopies(t *testing.T) {
+	const listed = "the release\n"
+	for name, staged := range map[string]string{
+		"other bytes":     "the Release\n",
+		"a byte more":     listed + "x",
+		"a byte less":     listed[:len(listed)-1],
+		"nothing at all":  "",
+		"the listed file": listed,
+	} {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "subspace")
+		if err := os.WriteFile(target, []byte("running\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		want := "running\n"
+		if staged == listed {
+			want = listed
+		}
+		_, err := installBinary(strings.NewReader(staged), releaseFile(listed), target)
+		if (err == nil) != (staged == listed) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if b, _ := os.ReadFile(target); string(b) != want {
+			t.Errorf("%s: the target holds %q, want %q", name, b, want)
+		}
+		if entries, _ := os.ReadDir(dir); len(entries) != 2 { // the target and .prev
+			t.Errorf("%s: left over: %v", name, entries)
+		}
 	}
 }
 

@@ -129,7 +129,7 @@ func cmdUpdate(args []string) error {
 	if why := writableBy(target); why != "" {
 		fmt.Fprintln(os.Stderr, clean("warning: "+why+": whoever can write there can replace "+target+", which runs as root"))
 	}
-	prev, err := installBinary(staged, target)
+	prev, err := installBinary(staged, f, target)
 	if err != nil {
 		return err
 	}
@@ -182,21 +182,23 @@ func cmdUpdate(args []string) error {
 	return nil
 }
 
-// installBinary puts the new binary at target and keeps the one that was
-// there as target.prev (its path is returned, for a rollback). The new one
+// installBinary puts the new binary, which src holds, at target and keeps
+// the one that was there as target.prev (its path is returned, for a
+// rollback). What is checked against f, the signed manifest's entry, is the
+// copy as it is written: unless that is f, target stays as it is. The new one
 // is written beside the target, synced, and renamed into place, and the
 // directory is synced: the running daemon keeps its inode, and a crash or
 // power loss right after leaves the old binary or the whole new one. It
 // used to be renamed without a sync, which on XFS (Amazon Linux's root
 // file system) can leave a zero-length binary, on a node nobody can reach
 // any more (finding #76).
-func installBinary(src io.Reader, target string) (prev string, err error) {
+func installBinary(src io.Reader, f release.File, target string) (prev string, err error) {
 	prev = target + ".prev"
 	os.Remove(prev)
 	if err := os.Link(target, prev); err != nil {
 		return "", fmt.Errorf("keep the previous binary: %w", err)
 	}
-	if err := replaceWith(target, src, 0o755); err != nil {
+	if err := replaceWith(target, f.Checked(src), 0o755); err != nil {
 		return "", err
 	}
 	return prev, nil

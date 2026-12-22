@@ -5,6 +5,7 @@
 package chacha20
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"testing"
@@ -72,4 +73,43 @@ func TestXorWideLeavesNothingBehind(t *testing.T) {
 	for _, f := range found {
 		t.Error(f)
 	}
+}
+
+// hChaCha20Residue calls HChaCha20 and looks at what it left.
+//
+//go:norace
+//go:noinline
+func hChaCha20Residue(r *registers.Residue, out, key *[KeySize]byte, nonce *[HNonceSize]byte) {
+	*out = HChaCha20(key, nonce)
+	registers.Read(r)
+}
+
+// HChaCha20 doesn't leave its state after the rounds in the memory of its
+// frame. The rounds can be undone, so that state is the key: words 4 to 11,
+// which the output doesn't have, must be gone.
+func TestHChaCha20LeavesNoState(t *testing.T) {
+	for seed := range uint64(10) { // tries, as in TestXorWideLeavesNothingBehind
+		key, _, in := testInput(200+seed, HNonceSize)
+		nonce := [HNonceSize]byte(in)
+		var r registers.Residue
+		var out [KeySize]byte
+		hChaCha20Residue(&r, &out, &key, &nonce)
+
+		x := [16]uint32{c0, c1, c2, c3}
+		for i := range 8 {
+			x[4+i] = binary.LittleEndian.Uint32(key[4*i:])
+		}
+		for i := range 4 {
+			x[12+i] = binary.LittleEndian.Uint32(nonce[4*i:])
+		}
+		rounds(&x)
+		var secret []byte
+		for _, w := range x[4:12] {
+			secret = binary.LittleEndian.AppendUint32(secret, w)
+		}
+		if !bytes.Contains(r.Stack[:], secret) {
+			return
+		}
+	}
+	t.Error("the state after the rounds is still on the stack")
 }

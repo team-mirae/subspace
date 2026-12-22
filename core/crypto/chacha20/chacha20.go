@@ -293,5 +293,6 @@ func HChaCha20(key *[KeySize]byte, nonce *[HNonceSize]byte) [KeySize]byte {
 		binary.LittleEndian.PutUint32(out[4*i:], x[i])
 		binary.LittleEndian.PutUint32(out[16+4*i:], x[12+i])
 	}
+	clear(x[:]) // the rounds can be undone: all of x gives the key
 	return out
 }

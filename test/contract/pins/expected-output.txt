@@ -31,34 +31,34 @@ the first keys again                                 configured
 "pins":{"k2v6xq4m7b3nqz5wfh2c8r1t9y":{"wg":"Yw3NKWbEM2aRElRIu7JbT/QSpJxzLbLIq8G4WBvXEN0=","kem":"lqTnWR3T1utS2GvZE9SN7xLvbaPrlObrRtqptxK0DSo=","seen":"2026-12-22T11:00:00Z"}}
 "pins":{"k2v6xq4m7b3nqz5wfh2c8r1t9y":{"wg":"Yw3NKWbEM2aRElRIu7JbT/QSpJxzLbLIq8G4WBvXEN0=","seen":"2026-12-22T11:00:00Z"}}    (no KEM key seen yet)
 === sync request with key_changes (03 §5.1)
-{"known_version":7,"wg_port":41820,"pq_port":41821,"client_version":"v0.5.20","datapath":"userspace","os":"linux","arch":"arm64","caps":["kem-hash","pq-resp-tag","pq-sealed-frames","pq-wg-port","report-hash","map-delta"],"instance":"5f0c2a9be41d7730","key_changes":["k2v6xq4m7b3nqz5wfh2c8r1t9y","p7c2m9x4q1w8e5r3t6y0u2i4oa"]}
-report_hash 8b29ad70c1cd1231fd2e6bf5d5e5b9d276761fa9c0236384a9a9be0efadf4971
-report_hash of the same report without key_changes (what a coordinator before v0.5.18 stores) f0abb00c762d3b5cf693baeee09d467b22fb053f544cea013c402a065415adbb
+{"known_version":7,"wg_port":41820,"pq_port":41821,"client_version":"v0.5.21","datapath":"userspace","os":"linux","arch":"arm64","caps":["kem-hash","pq-resp-tag","pq-sealed-frames","pq-wg-port","report-hash","map-delta"],"instance":"5f0c2a9be41d7730","key_changes":["k2v6xq4m7b3nqz5wfh2c8r1t9y","p7c2m9x4q1w8e5r3t6y0u2i4oa"]}
+report_hash 4d45acc37de3690433de28c10eb89944d8ee9758a5c1e068060dd6ed189a6e40
+report_hash of the same report without key_changes (what a coordinator before v0.5.18 stores) a2320b8c366a50b50638d427b2a1fe6456cefbbadc4fe1e60a7575f1eb21ff7a
 === peer entry with call_mapped_only (04 §8.3)
-{"node_id":"g4t1h8s2k6d9f3a7z5x0c2v4bn","name":"gw1","fqdn":"gw1.gate.mesh.example.net","tranche":"gate","wg_pubkey":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=","mlkem_static_sha256":"lqTnWR3T1utS2GvZE9SN7xLvbaPrlObrRtqptxK0DSo=","mesh_ip4":"10.99.0.2","pq_port":41821,"client_version":"v0.5.20","may_open":true,"caps":["punch2","pq-large-fragments","pq-resp-tag","pq-sealed-frames","pq-wg-port"],"call_mapped_only":true}
+{"node_id":"g4t1h8s2k6d9f3a7z5x0c2v4bn","name":"gw1","fqdn":"gw1.gate.mesh.example.net","tranche":"gate","wg_pubkey":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=","mlkem_static_sha256":"lqTnWR3T1utS2GvZE9SN7xLvbaPrlObrRtqptxK0DSo=","mesh_ip4":"10.99.0.2","pq_port":41821,"client_version":"v0.5.21","may_open":true,"caps":["punch2","pq-large-fragments","pq-resp-tag","pq-sealed-frames","pq-wg-port"],"call_mapped_only":true}
 decoded: call_mapped_only true may_open true
 without the mark the field is absent                 true
 === only for a client that can use an exit: the choice in state.json (12 §12.5.1)
 "exit_node":"exit1","exit_hold":true,"exit_node_id":"k2v6xq4m7b3nqz5wfh2c8r1t9y"
 === only for a client that updates itself from signed releases: commit and go of a manifest (10 §1.1, §3 rule 8)
 commit ""                                                                 go ""                                   valid true
-commit "6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7"                         go "go1.27.5"                           valid true
-commit "6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7"                         go ""                                   valid true
+commit "70205dea2b4907bcb69e67b51cf26d57a5cad378"                         go "go1.27.5"                           valid true
+commit "70205dea2b4907bcb69e67b51cf26d57a5cad378"                         go ""                                   valid true
 commit ""                                                                 go "go1.27.5"                           valid true
-commit "6e1fb4a3a380c468846dfee7fc9bf50c353e6ea76e1fb4a3a380c468846dfee7" go "go1.28rc1"                          valid true
-commit "6e1fb4a"                                                          go "go1.27.5"                           valid false
+commit "70205dea2b4907bcb69e67b51cf26d57a5cad37870205dea2b4907bcb69e67b5" go "go1.28rc1"                          valid true
+commit "70205de"                                                          go "go1.27.5"                           valid false
 commit "6E1FB4A3A380C468846DFEE7FC9BF50C353E6EA7"                         go "go1.27.5"                           valid false
-commit "6e1fb4a3a380c468846dfee7fc9bf50c353e6eag"                         go "go1.27.5"                           valid false
-commit "6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7"                         go "go1.27.5-X:nocoverageredesign"      valid false
-commit "6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7"                         go "devel go1.28-abcdef"                valid false
-commit "6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7"                         go "go2.0"                              valid false
-commit "6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7"                         go "go1.27.5+experiment"                valid true
-commit "6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7"                         go "go1.27.5.aaaaaaaaaaaaaaaaaaaaaaaaaa" valid false
-field order (files left empty here): {"version":"v0.5.20","created":"2026-12-22T17:58:02Z","expires":"2027-06-20T17:58:02Z","sequence":1797962282,"commit":"6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7","go":"go1.27.5","files":[]}
-=== only for such a client: freshness (10 §3.2): Manifest.Freshness(now, lastSeq) at 2026-12-22T19:00:00Z
-sequence 1797962282, lastSeq 0          refused false
-sequence 1797962282, lastSeq 1797962282 refused false
-sequence 1797962282, lastSeq 1797962283 refused true
+commit "70205dea2b4907bcb69e67b51cf26d57a5cad37g"                         go "go1.27.5"                           valid false
+commit "70205dea2b4907bcb69e67b51cf26d57a5cad378"                         go "go1.27.5-X:nocoverageredesign"      valid false
+commit "70205dea2b4907bcb69e67b51cf26d57a5cad378"                         go "devel go1.28-abcdef"                valid false
+commit "70205dea2b4907bcb69e67b51cf26d57a5cad378"                         go "go2.0"                              valid false
+commit "70205dea2b4907bcb69e67b51cf26d57a5cad378"                         go "go1.27.5+experiment"                valid true
+commit "70205dea2b4907bcb69e67b51cf26d57a5cad378"                         go "go1.27.5.aaaaaaaaaaaaaaaaaaaaaaaaaa" valid false
+field order (files left empty here): {"version":"v0.5.21","created":"2026-12-23T02:40:34Z","expires":"2027-06-21T02:40:34Z","sequence":1797993634,"commit":"70205dea2b4907bcb69e67b51cf26d57a5cad378","go":"go1.27.5","files":[]}
+=== only for such a client: freshness (10 §3.2): Manifest.Freshness(now, lastSeq) at 2026-12-23T04:00:00Z
+sequence 1797993634, lastSeq 0          refused false
+sequence 1797993634, lastSeq 1797993634 refused false
+sequence 1797993634, lastSeq 1797993635 refused true
 no expires and no sequence, lastSeq 0          refused false
-no expires and no sequence, lastSeq 1797962282 refused true
+no expires and no sequence, lastSeq 1797993634 refused true
 ALL CROSS-CHECKS PASSED

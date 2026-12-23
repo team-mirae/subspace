@@ -14,8 +14,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/team-mirae/subspace/core/acme"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/ratelimit"
+	"github.com/team-mirae/subspace/master/routes"
 )
 
 const (
@@ -143,6 +145,17 @@ type handedConn struct {
 func (c *handedConn) Close() error {
 	defer c.once.Do(func() { close(c.closed) })
 	return c.Conn.Close()
+}
+
+// plainRoutes are the routes of the port-80 server: what an ACME server asks
+// for, and the way to the same address on host over HTTPS.
+func plainRoutes(challenges http.Handler, host string) *routes.Table {
+	t := routes.New()
+	t.Handle(acme.HTTP01Path, routes.Anyone, challenges.ServeHTTP)
+	t.Handle("/", routes.Anyone, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusMovedPermanently)
+	})
+	return t
 }
 
 // redirectServer is the port-80 server. It answers an ACME challenge or a

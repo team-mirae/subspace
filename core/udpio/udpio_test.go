@@ -15,7 +15,16 @@ import (
 
 func listen(t testing.TB, network, addr string) (*net.UDPConn, netip.AddrPort) {
 	t.Helper()
-	c, err := net.ListenUDP(network, net.UDPAddrFromAddrPort(netip.MustParseAddrPort(addr)))
+	at := net.UDPAddrFromAddrPort(netip.MustParseAddrPort(addr))
+	if network == "udp" {
+		// A port that is free for IPv4 too: macOS also gives one that somebody
+		// holds on 127.0.0.1, who then gets what is sent there.
+		if c, err := net.ListenUDP("udp4", nil); err == nil {
+			at.Port = c.LocalAddr().(*net.UDPAddr).Port
+			c.Close()
+		}
+	}
+	c, err := net.ListenUDP(network, at)
 	if err != nil {
 		t.Skipf("no %s socket on %s: %v", network, addr, err)
 	}

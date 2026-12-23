@@ -29,6 +29,7 @@ import (
 	"github.com/team-mirae/subspace/master/db"
 	"github.com/team-mirae/subspace/master/hostctl"
 	"github.com/team-mirae/subspace/master/hostenv"
+	"github.com/team-mirae/subspace/master/routes"
 	"github.com/team-mirae/subspace/master/store"
 )
 
@@ -552,7 +553,7 @@ func (w *world) restoreFrom(backup []byte, seq uint64, stamp bool) *world {
 	a := auth.New(s, &webauthn.Config{RPID: rp, Origin: "https://" + rp, RequireUV: true}, he, "https://"+rp)
 	c := coord.New(s, a, authority, kek, w.c.Deploy, w.c.Origin, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	c.Now, c.StartHold, c.ResendEvery = w.c.Now, 0, 0
-	mux := http.NewServeMux()
+	mux := routes.New()
 	c.Register(mux)
 	srv := httptest.NewUnstartedServer(testRemote(mux))
 	srv.TLS = &tls.Config{}

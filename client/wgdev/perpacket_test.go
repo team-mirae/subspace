@@ -69,7 +69,9 @@ func benchDevices(b testing.TB, n int) (d *Device, p *peer, far *wireguard.Keypa
 		b.Fatal(err)
 	}
 	p.mu.Lock()
-	p.pendingIndex = idx // the initiation in flight, as initiate leaves it
+	// The initiation in flight, as initiate leaves it: one with no time is
+	// long overdue, and the device's timer forgets it.
+	p.pendingIndex, p.lastInitiation, p.retryAfter = idx, d.now(), wireguard.RekeyTimeout
 	p.mu.Unlock()
 	if _, err := lb.ConsumeInitiation(init, func(wireguard.PublicKey) *wireguard.Peer { return hb }); err != nil {
 		b.Fatal(err)

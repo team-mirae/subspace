@@ -204,8 +204,10 @@ func TestJSONOutputIsSafeAndLossless(t *testing.T) {
 	if err := json.Unmarshal(safe, &back); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(back, st) {
-		t.Fatalf("the escaped JSON decodes to something else:\n%+v\nwant\n%+v", back, st)
+	// Compared as JSON: a time decodes to the same moment, but in a
+	// *time.Location that depends on this machine's zone.
+	if again, err := json.MarshalIndent(back, "", "  "); err != nil || !bytes.Equal(again, raw) {
+		t.Fatalf("the escaped JSON decodes to something else (%v):\n%+v\nwant\n%+v", err, back, st)
 	}
 	// Characters outside the BMP become a surrogate pair.
 	if got := string(jsonSafe([]byte(`"tag ` + tag + `"`))); got != `"tag `+bs+"udb40"+bs+"udc41"+`"` {

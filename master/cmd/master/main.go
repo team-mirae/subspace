@@ -444,12 +444,7 @@ func cmdServe(args []string) error {
 				}
 			}()
 			if *httpListen != "" {
-				mux := http.NewServeMux()
-				mux.Handle(acme.HTTP01Path, http01)
-				mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-					http.Redirect(w, r, "https://"+c.Deploy.ControlHost+r.URL.RequestURI(), http.StatusMovedPermanently)
-				})
-				plain = redirectServer(mux, log)
+				plain = redirectServer(plainRoutes(http01, c.Deploy.ControlHost), log)
 				ln80, err := listenPublic(ctx, *httpListen, lim, log)
 				if err != nil {
 					return err

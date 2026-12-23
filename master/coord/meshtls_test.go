@@ -13,6 +13,7 @@ import (
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/master/ca"
+	"github.com/team-mirae/subspace/master/routes"
 )
 
 // The coordinator serves the mesh certificate for master.<mesh_domain>
@@ -29,7 +30,7 @@ func TestMeshTLS(t *testing.T) {
 	if name != "master.subspace.example.com" {
 		t.Fatalf("mesh name %q", name)
 	}
-	mux := http.NewServeMux()
+	mux := routes.New()
 	c.Register(mux)
 	for _, meshOnly := range []bool{false, true} {
 		var h http.Handler = mux

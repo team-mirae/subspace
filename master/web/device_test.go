@@ -83,7 +83,7 @@ func newCoordHarness(t *testing.T) (*harness, *coord.Coordinator) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler = ws
+	handler, h.ws = ws, ws
 	jar, _ := cookiejar.New(nil)
 	h.client = h.srv.Client()
 	h.client.Jar = jar

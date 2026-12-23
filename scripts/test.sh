@@ -4,29 +4,17 @@
 # Local test runner (replaces automatic CI for now).
 #
 #   scripts/test.sh quick    policy checks, vet, unit tests (root + core/xref)
-#   scripts/test.sh full     quick + race detector, short fuzzing of every
+#   scripts/test.sh full     quick + race detector (in Docker too, for the
+#                            code only Linux builds), short fuzzing of every
 #                            target, kernel WireGuard interop (Docker), OpenSSH
 #                            certificate interop (Docker), mesh and NAT/relay
 #                            end to end (Docker), browser e2e
-#   scripts/test.sh remote   cross-compiled test binaries on the other hosts:
-#                            mini-companion (Amazon Linux 2023 arm64: unit tests
-#                            + native kernel WireGuard interop) and public
-#                            (Rocky Linux x86_64: unit tests)
-#   scripts/test.sh all      full + remote
 #
-# Environment: FUZZTIME (default 20s per target), COMPANION (ssh host,
-# default mini-companion), PUBLIC (ssh host, default public).
-#
-# Everything is built on this machine; remote hosts only receive binaries
-# and test data in a directory made there by mktemp -d, private to the user
-# that runs them, and removed afterwards.
+# Environment: FUZZTIME (default 20s per target).
 set -eu
 cd "$(dirname "$0")/.."
-ROOT=$(pwd)
 MODE=${1:-quick}
 FUZZTIME=${FUZZTIME:-20s}
-COMPANION=${COMPANION:-mini-companion}
-PUBLIC=${PUBLIC:-public}
 export CGO_ENABLED=0
 
 log() { printf '\n=== %s\n' "$*"; }
@@ -70,9 +58,12 @@ fuzz() {
 	log "fuzzing every target for $FUZZTIME (in parallel)"
 	tmp=$(mktemp -d)
 	pids=""
+	# Without -fuzzminimizetime 0, go test spends up to a minute on making each
+	# input that reaches new code smaller, and that counts as fuzzing time: a
+	# short run would try little else.
 	run() { # dir target pkg
 		name=$(echo "$2_${3#github.com/team-mirae/subspace/}" | tr '/.' '__')
-		(cd "$1" && go test -run '^$' -fuzz "^$2\$" -fuzztime "$FUZZTIME" -parallel 2 "$3" >"$tmp/$name.log" 2>&1 \
+		(cd "$1" && go test -run '^$' -fuzz "^$2\$" -fuzztime "$FUZZTIME" -fuzzminimizetime 0 -parallel 2 "$3" >"$tmp/$name.log" 2>&1 \
 			&& echo ok >"$tmp/$name.ok") &
 		pids="$pids $!"
 	}
@@ -117,6 +108,9 @@ full() {
 	# several under the race detector, more on a slow or busy machine.
 	CGO_ENABLED=1 go test -count=1 -race -timeout 20m ./...
 	note "race detector"
+	log "race detector for the code that only Linux builds (Docker)"
+	filtered '^(race:|--- FAIL|FAIL|ok|WARNING: DATA RACE)' test/race/run.sh
+	note "race detector, Linux code (Docker)"
 	fuzz
 	log "kernel WireGuard interop (Docker, $(docker info --format '{{.KernelVersion}}' 2>/dev/null))"
 	filtered '^==|PASS|FAIL|kernel interop' core/xref/interop/docker.sh
@@ -144,97 +138,9 @@ full() {
 	note "browser e2e"
 }
 
-# build_tests GOARCH OUTDIR: test binaries for every root package with tests,
-# placed next to a copy of the sources they read (testdata), plus wgpeer.
-build_tests() {
-	arch=$1 out=$2
-	mkdir -p "$out/src"
-	git ls-files -z | grep -zv "^master/web/e2e/" | COPYFILE_DISABLE=1 xargs -0 tar --no-xattrs -cf - | tar -xf - -C "$out/src"
-	for pkg in $(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.Dir}}{{end}}' ./...); do
-		rel=${pkg#"$ROOT"/}
-		GOOS=linux GOARCH=$arch go test -c -o "$out/src/$rel/pkg.test" "./$rel"
-	done
-	(cd core/xref && GOOS=linux GOARCH=$arch go build -o "$out/wgpeer" ./cmd/wgpeer)
-	cp core/xref/interop/kernel.sh "$out/"
-}
-
-# remote_unpack is what the remote host runs to receive the tests (a tarball
-# on standard input): it makes the work directory with mktemp -d and prints
-# its name. The directory used to be /tmp/subspace-test-<pid of this script>,
-# made with mkdir -p: a name another user of that host could create first
-# and so own, along with the files that sudo then runs from it (findings
-# round 3, #77).
-remote_unpack='umask 077 && d=$(mktemp -d /tmp/subspace-test.XXXXXXXXXX) && tar -xzf - -C "$d" && echo "$d"'
-
-# remote_dir_ok NAME: NAME, which came back from the remote host and goes
-# into the commands sent there next, is what mktemp made of the template in
-# remote_unpack and nothing else.
-remote_dir_ok() {
-	case $1 in
-	/tmp/subspace-test.*[!A-Za-z0-9]*) return 1 ;;
-	/tmp/subspace-test.??????????) return 0 ;;
-	esac
-	return 1
-}
-
-# remote_run DIR EXTRA prints what the remote host runs in work directory
-# DIR: a check that the directory is this user's alone, before anything in
-# it is run (by sudo least of all); every test binary; EXTRA; and the
-# removal of the directory, whatever happened.
-remote_run() {
-	cat <<EOF
-set -e
-trap 'rm -rf $1' EXIT
-if [ ! -d $1 ] || [ -L $1 ] || [ ! -O $1 ] || [ "\$(stat -c %a $1)" != 700 ]; then
-	echo "remote: $1 is not a private directory of \$(id -un); nothing was run" >&2
-	trap - EXIT
-	exit 1
-fi
-cd $1/src; uname -srm
-fail=0
-for t in \$(find . -name pkg.test | sort); do
-	d=\$(dirname \$t)
-	if (cd \$d && ./pkg.test -test.count=1 >$1/test.out 2>&1); then
-		echo "  ok    \${d#./}"
-	else
-		echo "  FAIL  \${d#./}"; tail -30 $1/test.out; fail=1
-	fi
-done
-$2
-exit \$fail
-EOF
-}
-
-# run_remote HOST GOARCH EXTRA: copy, run every test binary, run EXTRA (where
-# @DIR@ is the remote work directory), clean up.
-run_remote() {
-	host=$1 arch=$2 extra=$3
-	log "remote: $host (linux/$arch)"
-	out=$(mktemp -d)
-	build_tests "$arch" "$out"
-	dir=$(COPYFILE_DISABLE=1 tar --no-xattrs -C "$out" -czf - . | ssh -o BatchMode=yes "$host" "$remote_unpack")
-	rm -rf "$out"
-	remote_dir_ok "$dir" || { echo "FAIL: $host returned an unexpected work directory: '$dir'"; exit 1; }
-	extra=$(printf '%s' "$extra" | sed "s|@DIR@|$dir|g")
-	ssh -o BatchMode=yes "$host" "$(remote_run "$dir" "$extra")"
-	note "remote $host (linux/$arch): unit tests${extra:+ + extra}"
-}
-
-remote() {
-	# Native kernel WireGuard on Amazon Linux 2023 needs wg(8) for the kernel
-	# side of the test; it is installed once if missing (dnf, small package).
-	run_remote "$COMPANION" arm64 "
-		command -v wg >/dev/null || sudo dnf install -y -q wireguard-tools >/dev/null
-		echo '  kernel WireGuard interop (native):'
-		sudo @DIR@/kernel.sh @DIR@/wgpeer 2>&1 | grep -E '^==|PASS: |kernel interop' | sed 's/^/    /'"
-	run_remote "$PUBLIC" amd64 ""
-}
-
 case $MODE in
 quick) quick ;;
 full) full ;;
-remote) remote ;;
-all) full; remote ;;
-*) echo "usage: $0 quick|full|remote|all" >&2; exit 2 ;;
+*) echo "usage: $0 quick|full" >&2; exit 2 ;;
 esac
 printf "\nAll passed:$pass\n"

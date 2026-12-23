@@ -33,7 +33,7 @@ func TestVectors(t *testing.T) {
 		if os.Getenv("CI") != "" {
 			t.Fatal(err)
 		}
-		t.Skip("no go command here (scripts/test.sh remote)")
+		t.Skip("no go command here (a test binary copied to another host)")
 	}
 	wants, err := filepath.Glob("*/expected-output.txt")
 	if err != nil || len(wants) == 0 {

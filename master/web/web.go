@@ -31,6 +31,7 @@ import (
 	"github.com/team-mirae/subspace/master/auth"
 	"github.com/team-mirae/subspace/master/coord"
 	"github.com/team-mirae/subspace/master/db"
+	"github.com/team-mirae/subspace/master/routes"
 	"github.com/team-mirae/subspace/master/store"
 )
 
@@ -59,7 +60,7 @@ type Server struct {
 	Log    *slog.Logger
 
 	tmpl   *template.Template
-	mux    *http.ServeMux
+	routes *routes.Table
 	static map[string]*staticFile // by plain and by content-hashed name
 	// begins limits ceremony starts by callers without a session, per
 	// client address and per network around it (findings #21, #42).
@@ -172,7 +173,7 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{Auth: a, Origin: origin, Log: log, tmpl: t, mux: http.NewServeMux(),
+	s := &Server{Auth: a, Origin: origin, Log: log, tmpl: t, routes: routes.New(),
 		begins:  ratelimit.NewTiered(beginEvery, beginBurst, beginStart, 50000),
 		changes: ratelimit.New(changeEvery, changeBurst, 100000), asks: ratelimit.New(askEvery, askBurst, 100000),
 		routeKey: make([]byte, 32)}
@@ -181,35 +182,36 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 		o(s)
 	}
 	s.static = static
-	s.mux.HandleFunc("GET /static/{file}", s.staticFile)
-	s.mux.HandleFunc("GET /{$}", s.signInPage)
-	s.mux.HandleFunc("GET /register/{token}", s.registerPage)
-	s.mux.HandleFunc("GET /home", s.homePage)
-	s.mux.HandleFunc("GET /healthz", s.healthz)
-	s.mux.HandleFunc("POST /api/register/begin", s.api(s.registerBegin))
-	s.mux.HandleFunc("POST /api/register/finish", s.api(s.registerFinish))
-	s.mux.HandleFunc("POST /api/login/begin", s.api(s.loginBegin))
-	s.mux.HandleFunc("POST /api/login/finish", s.api(s.loginFinish))
-	s.mux.HandleFunc("POST /api/keys/begin", s.api(s.addKeyBegin))
-	s.mux.HandleFunc("POST /api/keys/finish", s.api(s.addKeyFinish))
-	s.mux.HandleFunc("POST /api/keys/rename", s.api(s.renameKey))
-	s.mux.HandleFunc("POST /api/keys/reorder", s.api(s.reorderKeys))
-	s.mux.HandleFunc("POST /api/keys/remove/begin", s.api(s.removeKeyBegin))
-	s.mux.HandleFunc("POST /api/keys/remove", s.api(s.removeKey))
-	s.mux.HandleFunc("POST /api/logout", s.api(s.logout))
+	s.routes.Check(routes.User, s.signedIn)
+	s.routes.Handle("GET /static/{file}", routes.Anyone, s.staticFile)
+	s.routes.Handle("GET /{$}", routes.Anyone, s.signInPage)
+	s.routes.Handle("GET /register/{token}", routes.Anyone, s.registerPage)
+	s.routes.Handle("GET /home", routes.User, s.homePage)
+	s.routes.Handle("GET /healthz", routes.Anyone, s.healthz)
+	s.routes.Handle("POST /api/register/begin", routes.Anyone, s.api(s.registerBegin))
+	s.routes.Handle("POST /api/register/finish", routes.Anyone, s.api(s.registerFinish))
+	s.routes.Handle("POST /api/login/begin", routes.Anyone, s.api(s.loginBegin))
+	s.routes.Handle("POST /api/login/finish", routes.Anyone, s.api(s.loginFinish))
+	s.routes.Handle("POST /api/keys/begin", routes.User, s.api(s.addKeyBegin))
+	s.routes.Handle("POST /api/keys/finish", routes.User, s.api(s.addKeyFinish))
+	s.routes.Handle("POST /api/keys/rename", routes.User, s.api(s.renameKey))
+	s.routes.Handle("POST /api/keys/reorder", routes.User, s.api(s.reorderKeys))
+	s.routes.Handle("POST /api/keys/remove/begin", routes.User, s.api(s.removeKeyBegin))
+	s.routes.Handle("POST /api/keys/remove", routes.User, s.api(s.removeKey))
+	s.routes.Handle("POST /api/logout", routes.Anyone, s.api(s.logout))
 	if s.Coord != nil {
-		s.mux.HandleFunc("GET /device", s.devicePage)
-		s.mux.HandleFunc("POST /api/device/lookup", s.api(s.deviceLookup))
-		s.mux.HandleFunc("POST /api/device/approve/begin", s.api(s.deviceApproveBegin))
-		s.mux.HandleFunc("POST /api/device/approve", s.api(s.deviceApprove))
-		s.mux.HandleFunc("POST /api/device/deny", s.api(s.deviceDeny))
-		s.mux.HandleFunc("GET /ssh-approve", s.sshPage)
-		s.mux.HandleFunc("GET /midway/authorize", s.midwayAuthorize)
-		s.mux.HandleFunc("POST /api/ssh/approve/begin", s.api(s.sshApproveBegin))
-		s.mux.HandleFunc("POST /api/ssh/approve", s.api(s.sshApprove))
-		s.mux.HandleFunc("POST /api/nodes/rename/begin", s.api(s.renameNodeBegin))
-		s.mux.HandleFunc("POST /api/nodes/rename", s.api(s.renameNode))
-		s.Coord.Register(s.mux)
+		s.routes.Handle("GET /device", routes.User, s.devicePage)
+		s.routes.Handle("POST /api/device/lookup", routes.User, s.api(s.deviceLookup))
+		s.routes.Handle("POST /api/device/approve/begin", routes.User, s.api(s.deviceApproveBegin))
+		s.routes.Handle("POST /api/device/approve", routes.User, s.api(s.deviceApprove))
+		s.routes.Handle("POST /api/device/deny", routes.User, s.api(s.deviceDeny))
+		s.routes.Handle("GET /ssh-approve", routes.User, s.sshPage)
+		s.routes.Handle("GET /midway/authorize", routes.User, s.midwayAuthorize)
+		s.routes.Handle("POST /api/ssh/approve/begin", routes.User, s.api(s.sshApproveBegin))
+		s.routes.Handle("POST /api/ssh/approve", routes.User, s.api(s.sshApprove))
+		s.routes.Handle("POST /api/nodes/rename/begin", routes.User, s.api(s.renameNodeBegin))
+		s.routes.Handle("POST /api/nodes/rename", routes.User, s.api(s.renameNode))
+		s.Coord.Register(s.routes)
 	}
 	return s, nil
 }
@@ -265,7 +267,47 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(s.Origin, "https://") {
 		h.Set("Strict-Transport-Security", "max-age=63072000")
 	}
-	s.mux.ServeHTTP(w, r)
+	s.routes.ServeHTTP(w, r)
+}
+
+// Routes lists every route the server has, the node API's among them, with
+// who may call it.
+func (s *Server) Routes() []routes.Route { return s.routes.Routes() }
+
+// signedIn is the check of the routes for users: it lets a signed-in user
+// through to h. Anybody else gets the sign-in page instead of a page, and a
+// 401 from the API, after the checks that api makes of every call. (Whose
+// session it is, h looks up itself: a request's body may take a while, and
+// the session may end before it is there.)
+func (s *Server) signedIn(h http.HandlerFunc) http.HandlerFunc {
+	refuse := s.api(func(http.ResponseWriter, *http.Request, []byte) (any, error) { return nil, auth.ErrNoSession })
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, _, ok := s.session(r); ok {
+			h(w, r)
+		} else if r.Method == http.MethodPost {
+			refuse(w, r)
+		} else {
+			s.toSignIn(w, r)
+		}
+	}
+}
+
+// toSignIn sends a browser without a session to the sign-in page, which
+// brings it back to the page it asked for (safeNext). The account page is
+// where signing in leads anyway.
+func (s *Server) toSignIn(w http.ResponseWriter, r *http.Request) {
+	next := r.URL.Path
+	switch next {
+	case "/home":
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	case "/ssh-approve":
+		next += "?id=" + r.URL.Query().Get("id")
+	case "/midway/authorize":
+		s.markRouteSignIn(w, r)
+		next = r.URL.RequestURI()
+	}
+	http.Redirect(w, r, "/?next="+url.QueryEscape(next), http.StatusSeeOther)
 }
 
 // healthWithin is how long /healthz gives the store to answer (a variable
@@ -424,7 +466,7 @@ func (s *Server) registerPage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) homePage(w http.ResponseWriter, r *http.Request) {
 	sess, u, ok := s.session(r)
 	if !ok {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
+		s.toSignIn(w, r)
 		return
 	}
 	d := pageData{Title: "Account", User: &u, Sunset: s.Auth.Countdown(), Fresh: s.Auth.Fresh(sess)}
@@ -881,7 +923,7 @@ func (s *Server) renameError(u model.User, err error) error {
 func (s *Server) devicePage(w http.ResponseWriter, r *http.Request) {
 	_, u, ok := s.session(r)
 	if !ok {
-		http.Redirect(w, r, "/?next="+url.QueryEscape("/device"), http.StatusSeeOther)
+		s.toSignIn(w, r)
 		return
 	}
 	s.render(w, "device.html", pageData{Title: "Enroll a device", User: &u, Sunset: s.Auth.Countdown(), Fingerprint: s.Coord.Fingerprint()}, http.StatusOK)
@@ -992,7 +1034,7 @@ func (s *Server) sshPage(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	_, u, ok := s.session(r)
 	if !ok {
-		http.Redirect(w, r, "/?next="+url.QueryEscape("/ssh-approve?id="+id), http.StatusSeeOther)
+		s.toSignIn(w, r)
 		return
 	}
 	info, found := s.Coord.LookupSSHApproval(id, u)
@@ -1089,11 +1131,7 @@ func (s *Server) midwayAuthorize(w http.ResponseWriter, r *http.Request) {
 	host, state, ret := q.Get("host"), q.Get("state"), q.Get("return")
 	sess, u, ok := s.session(r)
 	if !ok {
-		if midwayFromRoute(r, host) {
-			http.SetCookie(w, &http.Cookie{Name: routeSignInCookie, Value: s.routeSignInMark(host, state), Path: "/",
-				MaxAge: 600, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
-		}
-		http.Redirect(w, r, "/?next="+url.QueryEscape(r.URL.RequestURI()), http.StatusSeeOther)
+		s.toSignIn(w, r)
 		return
 	}
 	auto := midwayFromRoute(r, host)
@@ -1125,6 +1163,16 @@ func (s *Server) midwayAuthorize(w http.ResponseWriter, r *http.Request) {
 		d.Title, d.PostConfirm = "Sign in to "+host, true
 	}
 	s.render(w, "midway_post.html", d, http.StatusOK)
+}
+
+// markRouteSignIn remembers, on the way to the sign-in page, that the browser
+// was sent to midwayAuthorize by the route itself.
+func (s *Server) markRouteSignIn(w http.ResponseWriter, r *http.Request) {
+	host, state := r.URL.Query().Get("host"), r.URL.Query().Get("state")
+	if midwayFromRoute(r, host) {
+		http.SetCookie(w, &http.Cookie{Name: routeSignInCookie, Value: s.routeSignInMark(host, state), Path: "/",
+			MaxAge: 600, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	}
 }
 
 // routeSignInMark is the value of routeSignInCookie for a sign-in that

@@ -27,7 +27,7 @@ scripts/test.sh full    # for changes to the client, the gate or the deployment 
 ```
 
 `scripts/check.sh` alone checks the rules above that a script can check. On a pull request, GitHub runs
-two parts of the unit tests: the contract (`test/contract`) and authentication.
+it too, with vet and the unit tests of every package.
 
 Contributions are taken under the repository's license, BSD 2-Clause. The logo and the mascot are not under
 it ([`TRADEMARKS.md`](TRADEMARKS.md)): don't change them in a pull request.

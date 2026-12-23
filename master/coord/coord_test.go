@@ -40,6 +40,7 @@ import (
 	"github.com/team-mirae/subspace/master/coord"
 	"github.com/team-mirae/subspace/master/db"
 	"github.com/team-mirae/subspace/master/hostenv"
+	"github.com/team-mirae/subspace/master/routes"
 	"github.com/team-mirae/subspace/master/store"
 )
 
@@ -145,7 +146,7 @@ func setupWith(t *testing.T, relay bool) *world {
 	// Alice registers a security key.
 	w.key = w.registerKey("alice")
 
-	mux := http.NewServeMux()
+	mux := routes.New()
 	c.Register(mux)
 	w.srv = httptest.NewUnstartedServer(testRemote(mux))
 	w.srv.TLS = &tls.Config{}
@@ -195,7 +196,7 @@ func (w *world) restart() *world {
 	c := coord.New(w.c.Store, w.c.Auth, w.c.CA, w.c.KEK, w.c.Deploy, w.c.Origin, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	c.Now, c.LongPoll, c.ReleaseDir, c.ReleaseKeys = w.c.Now, w.c.LongPoll, w.c.ReleaseDir, w.c.ReleaseKeys
 	c.StartHold, c.ResendEvery, c.ChangeDebounce = 0, 0, 0
-	mux := http.NewServeMux()
+	mux := routes.New()
 	c.Register(mux)
 	srv := httptest.NewUnstartedServer(testRemote(mux))
 	srv.TLS = &tls.Config{}

@@ -1,0 +1,563 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  subspace (next) alerts: an email when somebody reads or changes the master's
+  KEK or a backup, or changes what guards them or these alerts. A CloudTrail
+  trail feeds EventBridge rules, which publish to one SNS topic. IAM's events
+  arrive in us-east-1 only: deploy/aws/iam-alerts.yaml is the second half.
+  scripts/deploy-next.sh alerts makes both (docs/deploy-next.md, "Alerts").
+
+Parameters:
+  KekArn:
+    Type: String
+    AllowedPattern: "^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
+    Description: The KEK's ARN (the base stack's KekArn output).
+  BucketName:
+    Type: String
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    Description: The bucket that holds backups/ (the base stack's BucketName output).
+  AlertEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Who gets the alerts. SNS sends this address a mail to confirm; until then nothing arrives.
+  ManagementEvents:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      true: the trail records the account's management events, which most of
+      the rules below work on. The first trail that does is free, each further
+      one costs. false: for an account that has a trail which records all of them,
+      reads included, in every region; this one then adds only the reads and
+      writes of the backups.
+
+Conditions:
+  WithManagementEvents: !Equals [!Ref ManagementEvents, "true"]
+
+Resources:
+  # What the trail writes. Kept when the stack goes: it is the record of who did
+  # what, wanted most when somebody took the alerts away.
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration: { Status: Enabled }
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      LifecycleConfiguration:
+        Rules:
+          # A year of history and a month to notice.
+          - Id: old-logs
+            Status: Enabled
+            ExpirationInDays: 400
+            NoncurrentVersionExpiration: { NoncurrentDays: 30 }
+          - Id: unfinished-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 }
+
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref TrailBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CloudTrailAclCheck
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt TrailBucket.Arn
+            Condition:
+              StringEquals: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-trail" }
+          - Sid: CloudTrailWrite
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub "${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*"
+            Condition:
+              StringEquals:
+                "s3:x-amz-acl": bucket-owner-full-control
+                "aws:SourceArn": !Sub "arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-trail"
+          - Sid: TLSOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt TrailBucket.Arn, !Sub "${TrailBucket.Arn}/*"]
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: TrailBucketPolicy
+    Properties:
+      TrailName: !Sub "${AWS::StackName}-trail"
+      S3BucketName: !Ref TrailBucket
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      EventSelectors:
+        - ReadWriteType: All
+          IncludeManagementEvents: !If [WithManagementEvents, true, false]
+          # Reads of single objects are recorded for the backups only.
+          DataResources:
+            - Type: AWS::S3::Object
+              Values: [!Sub "arn:${AWS::Partition}:s3:::${BucketName}/backups/"]
+
+  # Not encrypted with alias/aws/sns: EventBridge and CloudWatch can't use that key,
+  # and a topic encrypted with it drops every alert. The messages leave by plain
+  # email anyway.
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: subspace alerts
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EventBridgePublish
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+          - Sid: CloudWatchAlarmsPublish
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*" }
+          - Sid: TLSOnly
+            Effect: Deny
+            Principal: "*"
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  # Where an alert goes that could not be handed to the topic, for 14 days: every rule
+  # below names this queue. AlertUndelivered says that something is in it. The rules
+  # are let in by their generated names, "<stack>-Alert...": a rule here has no Name of
+  # its own and a logical id that starts with Alert.
+  AlertDeadLetters:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  AlertDeadLettersPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref AlertDeadLetters]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AlertRulesDeadLetters
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt AlertDeadLetters.Arn
+            Condition:
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${AWS::StackName}-Alert*" }
+          - Sid: TLSOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "sqs:*"
+            Resource: !GetAtt AlertDeadLetters.Arn
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  AlertUndelivered:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        subspace - an alert could not be delivered and is waiting in the dead-letter
+        queue. Read it (aws sqs receive-message --queue-url <AlertDeadLettersUrl output>
+        --message-attribute-names All): the body is the event, ERROR_CODE says why it was
+        not delivered. Then purge the queue, or this alarm stays on and says nothing new.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt AlertDeadLetters.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  # Every read of the KEK is reported, the master's own among them: its host reads
+  # it once, when install-master finds no copy there, and a second read by that role
+  # is one to look into. The message says who.
+  # 
+  # secretId is whatever the caller passed: the name, the ARN or a part of it. The
+  # prefixes are built from the first word of the ARN's last field ("Kek" for the
+  # name CloudFormation makes). Writes carry the ARN in the answer too, which
+  # CloudTrail spells either way. BatchGetSecretValue names its secrets in a list or
+  # by a filter: every call of it is reported, whatever it asked for.
+  AlertKekRead:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: subspace - the KEK was read, changed or replicated, or its policy changed, or secrets were read in a batch
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.secretsmanager]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [secretsmanager.amazonaws.com]
+          $or:
+            - eventName: [BatchGetSecretValue]
+            - eventName: [GetSecretValue, PutSecretValue, UpdateSecret, UpdateSecretVersionStage, DeleteSecret, RestoreSecret, RotateSecret, PutResourcePolicy, DeleteResourcePolicy, ReplicateSecretToRegions, RemoveRegionsFromReplication]
+              requestParameters:
+                secretId:
+                  - !Ref KekArn
+                  - prefix: !Join ["", [!Select [0, !Split ["-", !Select [6, !Split [":", !Ref KekArn]]]], "-"]]
+                  - prefix: !Sub
+                      - "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Word}-"
+                      - Word: !Select [0, !Split ["-", !Select [6, !Split [":", !Ref KekArn]]]]
+            - eventName: [GetSecretValue, PutSecretValue, UpdateSecret, UpdateSecretVersionStage, DeleteSecret, RestoreSecret, RotateSecret, PutResourcePolicy, DeleteResourcePolicy, ReplicateSecretToRegions, RemoveRegionsFromReplication]
+              responseElements:
+                arn: [!Ref KekArn]
+            - eventName: [GetSecretValue, PutSecretValue, UpdateSecret, UpdateSecretVersionStage, DeleteSecret, RestoreSecret, RotateSecret, PutResourcePolicy, DeleteResourcePolicy, ReplicateSecretToRegions, RemoveRegionsFromReplication]
+              responseElements:
+                aRN: [!Ref KekArn]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.secretId }
+            InputTemplate: |
+              "subspace alert: the master's KEK was read or changed (the master's host reads it once, at its first install; a BatchGetSecretValue names no single secret)"
+              "What:  <name>"
+              "On:    secret <a>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  # Every read of a backup, the master's own among them (a restore). A backup can be
+  # read without GetObject: copied to another bucket (CopyObject, UploadPartCopy) or
+  # queried (SelectObjectContent). A copy is logged with its destination as the bucket
+  # and the backup as one of its resources: the second branch.
+  AlertBackupRead:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: subspace - a backup was read, copied or queried
+      State: ENABLED
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [s3.amazonaws.com]
+          eventName: [GetObject, CopyObject, UploadPartCopy, SelectObjectContent]
+          $or:
+            - requestParameters:
+                bucketName: [!Ref BucketName]
+                key: [{ prefix: backups/ }]
+            - resources:
+                ARN: [{ prefix: !Sub "arn:${AWS::Partition}:s3:::${BucketName}/backups/" }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.bucketName, b: $.detail.requestParameters.key, c: $.detail.requestParameters.x-amz-copy-source }
+            InputTemplate: |
+              "subspace alert: a backup of the master was read, copied or queried"
+              "What:  <name>"
+              "On:    s3://<a>/<b> (for a copy this is where it went, from <c>)"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  # A deleted backup stays as an old version for 30 days. What the lifecycle rules
+  # remove is no API call and isn't reported. DeleteObjects names its keys in the
+  # request's body, which CloudTrail leaves out: every call on the bucket counts.
+  AlertBackupDelete:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: subspace - a backup or one of its versions was deleted
+      State: ENABLED
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [s3.amazonaws.com]
+          $or:
+            - eventName: [DeleteObject]
+              requestParameters:
+                bucketName: [!Ref BucketName]
+                key: [{ prefix: backups/ }]
+            - eventName: [DeleteObjects]
+              requestParameters:
+                bucketName: [!Ref BucketName]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.bucketName, b: $.detail.requestParameters.key, c: $.detail.requestParameters.versionId }
+            InputTemplate: |
+              "subspace alert: a backup of the master, or a version of one, was deleted"
+              "What:  <name>"
+              "On:    s3://<a>/<b> version <c>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  # CloudTrail names a lifecycle change PutBucketLifecycle or, from newer clients,
+  # PutBucketLifecycleConfiguration.
+  AlertBucketChange:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: subspace - the policy, lifecycle, versioning, replication or access settings of the backups' or the trail's bucket changed
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [s3.amazonaws.com]
+          eventName:
+            - PutBucketPolicy
+            - DeleteBucketPolicy
+            - PutBucketLifecycle
+            - PutBucketLifecycleConfiguration
+            - DeleteBucketLifecycle
+            - PutBucketVersioning
+            - PutBucketReplication
+            - PutBucketAcl
+            - PutBucketPublicAccessBlock
+            - DeleteBucketPublicAccessBlock
+            - DeleteBucket
+          requestParameters:
+            bucketName: [!Ref BucketName, !Ref TrailBucket]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.bucketName }
+            InputTemplate: |
+              "subspace alert: settings of the bucket that holds the backups, or of the trail's, were changed (an update of the base stack may do this too)"
+              "What:  <name>"
+              "On:    bucket <a>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  AlertAuditTamper:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: subspace - a CloudTrail trail was stopped, deleted or changed (these alerts depend on it)
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.cloudtrail]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [cloudtrail.amazonaws.com]
+          eventName: [StopLogging, DeleteTrail, UpdateTrail, PutEventSelectors]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.name, b: $.detail.requestParameters.trailName }
+            InputTemplate: |
+              "subspace alert: CloudTrail logging was stopped or changed (these alerts depend on it)"
+              "What:  <name>"
+              "On:    trail <a><b>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  # Rule names are made as <stack>-<logical id>-<random>.
+  AlertRuleTamper:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: subspace - one of these alert rules was disabled, deleted or changed (stack updates trigger it too)
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.events]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [events.amazonaws.com]
+          eventName: [DisableRule, DeleteRule, PutRule, RemoveTargets, PutTargets]
+          $or:
+            - requestParameters:
+                name: [{ prefix: !Sub "${AWS::StackName}-Alert" }]
+            - requestParameters:
+                rule: [{ prefix: !Sub "${AWS::StackName}-Alert" }]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.name, b: $.detail.requestParameters.rule }
+            InputTemplate: |
+              "subspace alert: an alert rule was changed, disabled or deleted (a stack update does this too)"
+              "What:  <name>"
+              "On:    rule <a><b>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  # This reaches whoever is still subscribed. An unsubscribe through the link in a
+  # mail is no API call that anybody signed, so it never shows here: AlertAlive is
+  # what is missed then, and a subscription confirmed as `deploy-next.sh alerts` says
+  # has no such link.
+  AlertTopicTamper:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: subspace - the alert topic lost a subscription, was deleted, or its policy or attributes changed
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.sns]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [sns.amazonaws.com]
+          eventName: [Unsubscribe, DeleteTopic, SetTopicAttributes, SetSubscriptionAttributes, AddPermission, RemovePermission, PutDataProtectionPolicy]
+          $or:
+            - requestParameters:
+                topicArn: [!Ref AlertTopic]
+            - requestParameters:
+                subscriptionArn: [{ prefix: !Sub "${AlertTopic}:" }]
+            - requestParameters:
+                resourceArn: [!Ref AlertTopic]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.topicArn, b: $.detail.requestParameters.subscriptionArn, c: $.detail.requestParameters.resourceArn }
+            InputTemplate: |
+              "subspace alert: the alert topic, its policy or a subscription was changed"
+              "What:  <name>"
+              "On:    <a> <b> <c>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  AlertPathTamper:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: subspace - the alerts' alarm or dead-letter queue was changed, disabled, emptied or deleted
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.cloudwatch, aws.sqs]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName: [PutMetricAlarm, DeleteAlarms, DisableAlarmActions, SetAlarmState, SetQueueAttributes, AddPermission, RemovePermission, PurgeQueue, DeleteQueue]
+          $or:
+            - requestParameters:
+                alarmName: [{ prefix: !Sub "${AWS::StackName}-" }]
+            - requestParameters:
+                alarmNames: [{ prefix: !Sub "${AWS::StackName}-" }]
+            - requestParameters:
+                queueUrl: [!Ref AlertDeadLetters]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.alarmName, b: $.detail.requestParameters.alarmNames, c: $.detail.requestParameters.queueUrl }
+            InputTemplate: |
+              "subspace alert: the alerts' alarm or dead-letter queue was changed (a stack update does this too)"
+              "What:  <name>"
+              "On:    alarm <a><b> queue <c>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  # A quiet day and a broken alert path look the same: this message comes once a day
+  # the way the alerts do. The day it doesn't, something on that way is gone.
+  AlertAlive:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: subspace - daily message that proves alerts still arrive (00:00 UTC)
+      State: ENABLED
+      ScheduleExpression: "cron(0 0 * * ? *)"
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { time: $.time }
+            InputTemplate: |
+              "subspace alerts alive: the daily test of the alert path (rule, topic, subscription)"
+              "Nothing happened; this message is the point. If a day passes without it, alerts are not reaching you either."
+              "scripts/deploy-next.sh status says who is subscribed (docs/deploy-next.md, Alerts)."
+              "Sent:  <time>"
+              "Rule:  <aws.events.rule-name>"
+
+Outputs:
+  AlertTopicArn:
+    Description: The alert topic.
+    Value: !Ref AlertTopic
+  AlertDeadLettersUrl:
+    Description: Queue of alerts that could not be delivered (aws sqs receive-message --queue-url ...).
+    Value: !Ref AlertDeadLetters
+  TrailBucketName:
+    Description: The bucket the trail writes to.
+    Value: !Ref TrailBucket

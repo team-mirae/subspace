@@ -27,6 +27,14 @@ it is ready.
   the install scripts) uses the role as before. To check: `scripts/deploy-next.sh run ROLE
   'nft list table inet imds_guard; runuser -u nobody -- curl -sS -m 2 http://169.254.169.254/ || echo refused'`.
 
+- **The alert stacks** (optional, once; `deploy/next/alerts.yaml`, and
+  `deploy/aws/iam-alerts.yaml` in `us-east-1`): a CloudTrail trail and rules that send you a
+  mail when somebody reads or changes the KEK or a backup, or changes what guards them
+  ([below](#alerts)).
+- **The guard stacks** (optional, once; `deploy/next/guard.yaml`,
+  `deploy/aws/instance-guard.yaml`): policies for the identity you work as
+  ([below](#the-operator-guard)). They cost nothing.
+
 No stack references an Elastic IP: creating, updating or deleting one can't release or move
 an address. Only `takeover` moves one, with `associate-address`; nothing here releases one.
 
@@ -54,7 +62,11 @@ an address. Only `takeover` moves one, with `associate-address`; nothing here re
   `MASTER_STACK`, `RELAY_STACK`, `MIDWAY_STACK` (`subspace-base`, `-master`, `-relay`,
   `-midway`), `VERSION` (`git describe --tags --always --dirty`). For the hardware-key rule
   ([below](#hardware-keys)): `ATTESTATION_ROOTS`, `ALLOWED_AAGUIDS`, `HARDWARE_KEYS`
-  (`enforce`).
+  (`enforce`). For who may read and change the KEK and the backups
+  ([below](#who-reads-the-kek-and-the-backups)): `KEK_CHANGES_NEED_MFA` (`true` in the example
+  file), `KEK_READER_ROLE_ARN`. For the [alerts](#alerts): `ALERT_EMAIL`, `ALERT_TRAIL`,
+  `ALERTS_STACK` (`subspace-alerts`). For the [operator guard](#the-operator-guard):
+  `GUARD_MFA_MAX_AGE` (`3600` seconds), `GUARD_STACK` (`subspace-guard`).
 - Docker 25 or later (the build runs in an image pinned by hash, `deploy/build/Dockerfile`) and Python 3 on this machine. With `SUBSPACE_RELEASE_BUILD=native` instead of Docker: Go 1.27.5 or later (the `go` line of `go.mod`; the release build refuses an older toolchain).
 
 ## First deployment
@@ -65,9 +77,10 @@ Each step can be run again; a step that is already done changes nothing.
 scripts/deploy-next.sh check                 # settings, session, tools, the master and relay addresses
 scripts/deploy-next.sh build                 # the release build into dist/next/<version>: linux arm64/amd64, macOS arm64 client
 scripts/deploy-next.sh base                  # bucket + master KEK
-scripts/deploy-next.sh host master           # instance + data volume; waits for SSM
+scripts/deploy-next.sh host master           # instance + data volume; waits for SSM; names its role in the base stack
 scripts/deploy-next.sh host relay
 scripts/deploy-next.sh host midway
+scripts/deploy-next.sh alerts                # mails about the KEK, the backups and what guards them; confirm the two you get
 scripts/deploy-next.sh push                  # dist/next/<version> to the bucket
 scripts/deploy-next.sh install-master --new-network   # only this once: makes the network on the empty host
 ```
@@ -75,7 +88,10 @@ scripts/deploy-next.sh install-master --new-network   # only this once: makes th
 `build` is `scripts/release.sh` run in the build image by `scripts/release-docker.sh` (see
 [deploy-aws.md](deploy-aws.md#0-building-a-release); `SUBSPACE_RELEASE_BUILD=native` runs it
 on this machine, where `scripts/release.sh --check-env` says what is missing) and refuses a
-tree with uncommitted changes (`ALLOW_DIRTY=1` builds one, natively only). The install
+tree with uncommitted changes (`ALLOW_DIRTY=1` builds one, natively only). It also refuses a
+commit that is not on `origin/main`, and a release version without its signed and pushed tag
+([deploy-aws.md](deploy-aws.md#4-publishing-a-client-release-spec-8);
+`SUBSPACE_RELEASE_ANY_COMMIT=1` builds a commit of your own). The install
 scripts and `midway.service` come from the commit the binaries are built from. What a
 host runs is decided here, not in the bucket: each install command carries the hash of its
 install script and of `SHA256SUMS`, both taken from `dist/next/<version>` on this machine,
@@ -240,7 +256,7 @@ chooses an exit that is left for the direct path whenever it is unavailable.
 ## Day to day
 
 ```sh
-scripts/deploy-next.sh status                # stacks; the master and relay addresses
+scripts/deploy-next.sh status                # stacks; the master and relay addresses; who gets the alerts
 scripts/deploy-next.sh sh master             # a shell (SSM session)
 scripts/deploy-next.sh run master 'master node list'
 ```
@@ -284,34 +300,149 @@ policy allows:
 
 So an access key, a role assumed without MFA, or the relay's or midway's role can't read
 either, however broad its IAM policy. Nor can an `aws login` session, which carries no MFA;
-nothing `deploy-next.sh` does reads them from your machine. The master's role is named by the stack that makes it
-(`MASTER_STACK`, a parameter of the base stack): rename the master stack and you run `base`
-again first. The restore in [operations.md](operations.md#disaster-recovery) runs on the
-master host as that role and is unaffected.
+nothing `deploy-next.sh` does reads them from your machine. What the two policies can't
+stop is a caller who may become the master's role, or act as it: one who may change that role
+or who it is trusted to, start an instance with it, or run a command on the master host. Who
+may do those things is IAM's to say; the [operator guard](#the-operator-guard) asks for a
+fresh MFA sign-in first.
 
-Two optional settings:
+**The master's role is named exactly**, not by a pattern. Its name ends in characters
+CloudFormation makes up, so `deploy-next.sh` looks it up in `MASTER_STACK` and passes it to
+the base stack (parameter `MasterRoleName`): `host master` does it when it has made the role,
+and `base` every time. Until then only a session with MFA reads the two. A master stack that
+is deleted and made again, or given another name, has a new role: `host master` names that
+one instead. The change is made in the two policies only; the bucket, the secret and its
+value stay as they are. The restore in [operations.md](operations.md#disaster-recovery) runs
+on the master host as that role and is unaffected.
 
-- `KEK_READER_ROLE_ARN`: one more role that may read both, for an operator who works through
-  a role whose session does not carry the MFA sign-in of the session that assumed it.
-- `KEK_CHANGES_NEED_MFA=true`: the secret also refuses a new value, a new or removed policy
-  and deletion to a session without MFA. Stack updates made from such a session are refused
-  too, and the policy can then only be taken off by a session with MFA, so turn it on only
-  after checking that yours passes. Make a throwaway secret with the same `Deny` statement
-  on `secretsmanager:GetSecretValue` and read it:
+For a base stack from before this parameter, run `scripts/deploy-next.sh base` once.
 
-  ```sh
-  aws secretsmanager create-secret --name mfa-check --secret-string x --region REGION
-  aws secretsmanager put-resource-policy --secret-id mfa-check --region REGION --resource-policy \
-    '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"secretsmanager:GetSecretValue","Resource":"*","Condition":{"BoolIfExists":{"aws:MultiFactorAuthPresent":"false"}}}]}'
-  aws secretsmanager get-secret-value --secret-id mfa-check --region REGION --query SecretString   # "x": your session passes
-  aws secretsmanager delete-secret --secret-id mfa-check --force-delete-without-recovery --region REGION
-  ```
+`KEK_READER_ROLE_ARN` names one more role that may read both (its exact ARN), for an operator
+who works through a role whose session does not carry the MFA sign-in of the session that
+assumed it.
 
-Without it, the policy on the secret can still be replaced by whoever IAM allows to. If you
-keep the operator guard and the alerts of the earlier stack
-([deploy-aws.md](deploy-aws.md)), give that stack the new names (its `NextKekArn`,
-`NextKekNamePrefix` and `NextBucketName` parameters): the guard then refuses those changes
-without a fresh MFA sign-in and the alerts report reads of the KEK and of the backups.
+### Changes need MFA
+
+The two policies above are only as good as the rules that keep them.
+`KEK_CHANGES_NEED_MFA=true` refuses, to every session without MFA but the account's root:
+
+- on the KEK: a new value, a new or removed policy, rotation and deletion;
+- on the bucket: a new or removed policy, new or removed lifecycle rules (they decide how
+  long the backups live) and a change of versioning.
+
+The settings file a new network starts from has it on. `host master` turns it on when it
+names the master's role in the base stack; the `base` before that says so. A network that
+runs already gets it when you set it and run `base`; if it was on for the KEK before, that
+run adds the bucket. Unset keeps what the stack has, `false` turns it off.
+
+**With it on, stack updates need an MFA session**: an update of the base stack that changes
+one of these (another master role, a setting above, a newer template) is refused from a
+session without MFA, because CloudFormation acts with your session's rights. A session with
+MFA is a console sign-in with your key and the CloudShell opened from it, or
+`aws sts get-session-token --serial-number ... --token-code ...` with an access key; an
+`aws login` session carries none. Everything else `deploy-next.sh` does is as before,
+backups and uploads included.
+
+Nobody is locked out by it. Root is not refused by these statements, with or without MFA, and
+a session with MFA keeps every right it had. If CloudFormation should ever stand in the way
+(an update without MFA that failed halfway and can't roll back: `UPDATE_ROLLBACK_FAILED`), run
+`aws cloudformation continue-update-rollback --stack-name subspace-base` from a session with
+MFA or as root; and either may replace the two policies directly
+(`aws secretsmanager put-resource-policy`, `aws s3api put-bucket-policy`).
+
+Before you turn it on, check that your MFA session passes. Make a throwaway secret with the
+same condition on `secretsmanager:GetSecretValue` and read it. If you only ever work
+through a role whose session carries no MFA (AWS SSO, for one), leave it `false`.
+
+```sh
+aws secretsmanager create-secret --name mfa-check --secret-string x --region REGION
+aws secretsmanager put-resource-policy --secret-id mfa-check --region REGION --resource-policy \
+  '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"secretsmanager:GetSecretValue","Resource":"*","Condition":{"BoolIfExists":{"aws:MultiFactorAuthPresent":"false"}}}]}'
+aws secretsmanager get-secret-value --secret-id mfa-check --region REGION --query SecretString   # "x": your session passes
+aws secretsmanager delete-secret --secret-id mfa-check --force-delete-without-recovery --region REGION
+```
+
+Secrets Manager checks that a policy doesn't lock out the caller who sets it. Should it refuse
+the update that turns this on from a session without MFA, make that update from one with MFA:
+`host master` says when the base stack was not updated, and `base` makes up for it.
+
+Without the setting, the policy on the secret and the bucket's rules can still be replaced by
+whoever IAM allows to.
+
+## Alerts
+
+A policy says who may; an alert says who did. `scripts/deploy-next.sh alerts` makes two
+stacks, and running it again updates them:
+
+| Stack | Region | Reports |
+|---|---|---|
+| `subspace-alerts` (`deploy/next/alerts.yaml`) | `REGION` | every read and change of the KEK and its policy; every read, copy and deletion of a backup; changes of the bucket's policy, lifecycle, versioning, replication and access settings; a CloudTrail trail stopped or changed; changes of these rules, their topic, alarm and queue |
+| `subspace-alerts-iam` (`deploy/aws/iam-alerts.yaml`) | `us-east-1` | every IAM change in the account, MFA devices first (IAM's events arrive in that region only); changes of its own rules, topic, alarm and queue |
+
+Each has a topic that mails `ALERT_EMAIL` (`alerts` asks for it when it isn't set), a queue
+that keeps for 14 days what could not be delivered, with an alarm that says so, and a message
+every day at 00:00 UTC that only says the way still works: **a day without both is an alert
+too**. The first stack also makes the trail the events come from, for all regions, with its
+own bucket (logs are kept 400 days, and the bucket stays when the stack is deleted).
+
+**Confirm both subscriptions.** SNS sends the address a mail for each, and until you confirm
+it sends nothing else. Don't open the link: copy it, and give the `Token` in it to
+
+```sh
+aws sns confirm-subscription --region REGION --topic-arn TOPIC_ARN --authenticate-on-unsubscribe true --token TOKEN
+```
+
+(`alerts` prints the command with the region and the topic filled in; the second time, the
+region is `us-east-1`). A subscription confirmed by opening the link works too, but then the
+unsubscribe link in every alert ends it for whoever has the mail. `status` and `check` say who
+gets the alerts, and say it loudly when a stack is missing, nobody has confirmed or the trail
+is stopped.
+
+What to expect: the read of the KEK by the master's role when `install-master` first installs
+the host, and its read of a backup in a restore, are reported like any other. The mail names
+the caller; a read by that role at another time is one to look into. `host` makes a role and
+sends a mail for each step of it, and `base` and `alerts` report their own changes. Mails take
+a few minutes. To see one, ask for the KEK in a session without MFA, which is refused:
+`aws secretsmanager get-secret-value --secret-id KEK_ARN --region REGION`.
+
+- **An account that has a trail for all regions already**: `alerts` stops and asks. With
+  `ALERT_TRAIL=data-only` this trail adds only the reads and writes of the backups and the
+  rules work on what yours records, which then has to be all management events, reads
+  included. `ALERT_TRAIL=full` makes a complete second one, which AWS charges for
+  ([cost-aws.md](cost-aws.md)).
+- **No alerts, or alerts from elsewhere**: `ALERT_EMAIL=none` keeps `status` and `check` quiet.
+  If you keep the stack of the earlier system with its operator guard and alerts
+  ([deploy-aws.md](deploy-aws.md)), give it the new names instead (its `NextKekArn`,
+  `NextKekNamePrefix` and `NextBucketName` parameters): its guard then refuses changes of the
+  KEK's and the bucket's policies without a fresh MFA sign-in, and its alerts report the reads.
+- **Not reported**: shells and commands on the hosts through Systems Manager, because
+  `deploy-next.sh` itself works that way. Look for them in CloudTrail
+  (`StartSession`, `SendCommand`) when in doubt.
+- To remove them, delete both stacks; the trail's bucket stays.
+
+## The operator guard
+
+The rules above protect the KEK and the backups themselves. An identity that may change IAM,
+or open a shell on the master, goes around them. `scripts/deploy-next.sh guard` makes three
+policies for the user or role you work as. They only deny, and only to a session without MFA
+or whose MFA sign-in is older than an hour (`GUARD_MFA_MAX_AGE`, in seconds):
+
+| Policy | Refuses |
+|---|---|
+| `OperatorGuard` (`deploy/next/guard.yaml`, stack `subspace-guard`) | changes of MFA devices and of IAM; new policies, versioning, lifecycle and replication rules for the KEK, the bucket and the trail's bucket; shells and commands on instances; changes of alert rules, topics and trails |
+| `OperatorInstanceGuard`, `OperatorDiskCopyGuard` (`deploy/aws/instance-guard.yaml`, stack `subspace-guard-hosts`) | copies of an instance's disk, changes of its boot, role or address, indirect commands through Systems Manager, passing a role; reads and changes of the KEK; changes of the alerts' alarms and queues |
+
+The command attaches them to nothing; it prints the `aws iam attach-user-policy` line for
+each. Before you attach them, give that identity an MFA device and sign in with it: with the
+guard attached it can't enroll one without. An administrator who isn't under the guard, or
+root, can always detach it. Root itself takes no policies.
+
+**With the guard attached, `deploy-next.sh` needs a session with a fresh MFA sign-in** for
+everything that reaches a host or changes one or its role: `host`, `takeover`, `install-*`,
+`*-approved`, `run`, `sh` and `link`, and for `alerts`, `guard` and a `base` that changes a
+policy. `check`, `build`, `push` and `status` work as before. Run `guard` again after `alerts`
+made its stack, so that the trail's bucket is covered. An account that has the guards of the
+earlier stack ([deploy-aws.md](deploy-aws.md)) attached needs no second set.
 
 ## Moving an address
 

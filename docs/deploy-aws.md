@@ -16,7 +16,7 @@ Placeholders: `REGION`, `ACCOUNT`, `BUCKET`, `i-...`, `eipalloc-...`, `vpc-...`,
 | Template | Status |
 |---|---|
 | `deploy/aws/hyperspace.yaml` (stack `hyperspace`) | **Kept.** It holds the two release signing keys in KMS (Ed25519 and ML-DSA-65) and the MFA-gated release role that alone may sign with them (`scripts/publish.sh`, `scripts/release-mfa.sh`); the CloudTrail trail and its bucket; the EventBridge alerts, their topic and dead-letter queue; the MFA-gated operator and restore roles; the three guard policies for your own identity; the old backup bucket and the old KEK secret. Its coordinator instance is no longer used (section 2). |
-| `deploy/aws/iam-alerts.yaml` (`us-east-1`) | Kept where deployed: alerts for every IAM change, MFA devices first (section 1). |
+| `deploy/aws/iam-alerts.yaml` (`us-east-1`) | In use: alerts for every IAM change, MFA devices first. Kept where deployed for this stack (section 1); a network without this stack gets it from `deploy-next.sh alerts` ([`deploy-next.md`](deploy-next.md#alerts)). |
 | `deploy/aws/instance-guard.yaml` | Only for a `hyperspace` stack that couldn't take its own instance guards (section 1, "The instance guard and the image id"). |
 | `deploy/aws/relay.yaml`, `deploy/aws/midway.yaml` | **Retired.** The relay and midway are hosts from `deploy/next/host.yaml` now. Don't create stacks from these. |
 
@@ -164,7 +164,10 @@ scripts/release-docker.sh --image                                    # only the 
   any file, both lists are shown and nothing is written. So with the go.dev package
   installed, neither the image and Docker nor that toolchain is believed on its own word.
   `SUBSPACE_RELEASE_CROSSCHECK=require` refuses to go on without this second build, `no`
-  leaves it out, and `auto`, the default, says when it could not be made and why. A commit
+  leaves it out, and `auto` says when it could not be made and why. `require` is the default
+  of `scripts/publish.sh`, `auto` that of the others: publishing a release needs a toolchain
+  of the image's Go version on this machine, or `SUBSPACE_RELEASE_CROSSCHECK=auto`, which signs
+  on the word of the image and of the Docker that ran it. A commit
   whose `scripts/release.sh` is not this checkout's is not built again: another commit's
   script runs in the container only.
 - **The result** comes back as a stream, is checked file by file against its `SHA256SUMS`,
@@ -196,8 +199,8 @@ scripts/release-docker.sh --image                                    # only the 
   keys, so a file changed between the hashes on the screen and your touch isn't signed.
 - The commit is read once, when `publish.sh` or `deploy-next.sh build` starts, and every
   step is told it: what is built, what `releasetool` is built from, what the manifest names,
-  and the install scripts the hosts run. `deploy-next.sh build` warns when `VERSION` is a tag
-  of another commit.
+  and the install scripts the hosts run. It has to be a commit of the public history
+  ([section 4](#4-publishing-a-client-release-spec-8)).
 - `publish.sh` works with the system's own tools, so it looks `docker` up once on your
   `$PATH` and runs that one. Without the second build above, the Docker client and daemon
   are as much a part of what is built as the toolchain is: the image's contents are pinned
@@ -405,7 +408,7 @@ Then:
   above. It mails every IAM change, MFA-device enrolment and removal first among them, any
   change to its own rules (`AlertRuleTamper`) or topic and subscriptions (`AlertTopicTamper`),
   and an alert it couldn't deliver (`AlertUndelivered`, from its own dead-letter queue). It
-  also sends its own "hyperspace IAM alerts alive" message every day at 00:00 UTC: EventBridge
+  also sends its own "subspace IAM alerts alive" message every day at 00:00 UTC: EventBridge
   rules only see their own region, so the main stack's tamper rules and daily message can't
   vouch for this one. Treat a day without either daily message as an alert.
 
@@ -434,7 +437,7 @@ Then:
   aws events remove-targets --region us-east-1 --rule <that name> --ids no-such-target
                                                           # refused; AlertRuleTamper (us-east-1)
   aws sns set-topic-attributes --region us-east-1 --topic-arn <us-east-1 AlertTopicArn output> \
-    --attribute-name DisplayName --attribute-value "hyperspace IAM alerts"
+    --attribute-name DisplayName --attribute-value "subspace IAM alerts"
                                                           # refused; AlertTopicTamper (us-east-1)
   aws sns remove-permission --region us-east-1 --topic-arn <us-east-1 AlertTopicArn output> \
     --label no-such-label                                 # refused; AlertTopicTamper (us-east-1)
@@ -681,7 +684,7 @@ guard's new policy version (`CreatePolicyVersion`, and `DeletePolicyVersion` whe
 CloudFormation removes the old one), and possibly `AlertRuleTamper` or `AlertTopicTamper`
 during the first update itself, depending on the order in which CloudFormation creates the
 new rules and changes the topic policy. The main stack sends nothing (none of its rules
-change, and it can't see `us-east-1`). The first "hyperspace IAM alerts alive" message
+change, and it can't see `us-east-1`). The first "subspace IAM alerts alive" message
 arrives at the next 00:00 UTC. Then run the guard and `us-east-1` tests in section 1.
 
 The guard now also refuses Systems Manager and Instance Connect to your everyday identity
@@ -884,13 +887,33 @@ discarded.
 ## 4. Publishing a client release (spec §8)
 
 ```sh
-git tag vX.Y.Z && git push origin vX.Y.Z      # the version names a commit
+git tag -s vX.Y.Z && git push origin vX.Y.Z   # on main: the version names a commit everybody can read
 scripts/publish.sh vX.Y.Z      # build, show the hashes, sign with both release keys, verify, upload, publish
 ```
 
-The script builds whatever is checked out. It warns loudly when that isn't the commit tagged
-`vX.Y.Z` (or there is no such tag), because the version is all a node knows about what it
-runs. Before anything is signed it prints the SHA-256 of every platform's binary, which is
+The script builds the commit that is checked out, and only one of the public history: the
+version is all a node knows about what it runs. `scripts/release-commit.sh` refuses, before
+anything is built, a commit that is not on `origin/main`, and a version whose tag is missing,
+not signed, another commit's, or not on `origin`. `deploy-next.sh build` asks the same script:
+always about the commit, and about the tag when `VERSION` is a release (`vX.Y.Z`).
+
+- It fetches `main` first. Without a network it says so and goes by what this clone fetched
+  last: `main` only grows, so a commit that was on it still is, and a newer one is refused
+  until `origin` answers. Whether the tag was pushed is then not checked.
+- That the tag carries a signature is always checked. Whose it is, git can tell only from a
+  list of the keys you take; without one the script says that nobody checked it. To have it
+  checked, once:
+
+  ```sh
+  echo "you@example.com $(cat ~/.ssh/YOUR_SIGNING_KEY.pub)" >> ~/.ssh/allowed_signers
+  git config gpg.ssh.allowedSignersFile ~/.ssh/allowed_signers
+  ```
+
+- `SUBSPACE_RELEASE_ANY_COMMIT=1` goes on all the same, for a build of your own or a fix that
+  has to be on the nodes before it is public. Nobody else can then tell what is running, or
+  that it passed the pull request's check.
+
+Before anything is signed it prints the SHA-256 of every platform's binary, which is
 what the signatures cover: read them.
 
 What the scripts take from the `hyperspace` stack: the key aliases `alias/subspace-release-ed25519`

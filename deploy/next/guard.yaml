@@ -1,0 +1,234 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  subspace (next) operator guard: a policy for the identity you work as. It
+  refuses what would undo the account's other rules (MFA devices, IAM, the
+  policies of the KEK and the bucket, shells on the hosts, the alerts and
+  their trail) to a session without MFA or whose MFA sign-in is old. This stack
+  makes the policy and attaches it to nothing: scripts/deploy-next.sh guard
+  prints how (docs/deploy-next.md, "The operator guard").
+
+Parameters:
+  KekArn:
+    Type: String
+    AllowedPattern: "^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[^*?]+$"
+    Description: The KEK's ARN (the base stack's KekArn output).
+  BucketName:
+    Type: String
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    Description: The bucket that holds backups/ (the base stack's BucketName output).
+  TrailBucketName:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    Description: The alert stack's trail bucket (its TrailBucketName output). Empty without one.
+  AccessMfaMaxAge:
+    Type: Number
+    Default: 3600
+    MinValue: 300
+    MaxValue: 43200
+    Description: How old the MFA sign-in of a session may be, in seconds.
+
+Conditions:
+  HasTrailBucket: !Not [!Equals [!Ref TrailBucketName, ""]]
+
+Resources:
+  # Every statement comes in two: one for no MFA, one for an MFA sign-in older than
+  # AccessMfaMaxAge. Deny only, never an Allow. What it refuses is what the older
+  # stack's OperatorIamGuard does (deploy/aws/hyperspace.yaml; a test keeps them the
+  # same), with this network's KEK and buckets. A managed policy holds at most 6144
+  # characters without whitespace. The other ways to a host or its disk are in
+  # deploy/aws/instance-guard.yaml, which `guard` deploys too.
+  OperatorGuard:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      # Changing a managed policy's description replaces the policy, which fails while
+      # it is attached: leave it as it is.
+      Description: subspace - no MFA-device, IAM, shell, alert, trail or resource-policy changes without recent MFA (attach to the identity you work as)
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: NoMfaDeviceChangesWithoutMfa
+            Effect: Deny
+            Action:
+              - iam:CreateVirtualMFADevice
+              - iam:EnableMFADevice
+              - iam:ResyncMFADevice
+              - iam:DeactivateMFADevice
+              - iam:DeleteVirtualMFADevice
+            Resource: "*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoMfaDeviceChangesWithStaleMfa
+            Effect: Deny
+            Action:
+              - iam:CreateVirtualMFADevice
+              - iam:EnableMFADevice
+              - iam:ResyncMFADevice
+              - iam:DeactivateMFADevice
+              - iam:DeleteVirtualMFADevice
+            Resource: "*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+          - Sid: NoIamChangesWithoutMfa
+            Effect: Deny
+            Action:
+              - iam:Attach*Policy
+              - iam:Detach*Policy
+              - iam:Put*Policy
+              - iam:Delete*Policy
+              - iam:CreatePolicy*
+              - iam:DeletePolicyVersion
+              - iam:SetDefaultPolicyVersion
+              - iam:UpdateAssumeRolePolicy
+              - iam:Put*PermissionsBoundary
+              - iam:Delete*PermissionsBoundary
+              - iam:CreateRole
+              - iam:DeleteRole
+              - iam:UpdateRole
+              - iam:UpdateRoleDescription
+              - iam:CreateUser
+              - iam:DeleteUser
+              - iam:UpdateUser
+              - iam:CreateGroup
+              - iam:DeleteGroup
+              - iam:UpdateGroup
+              - iam:AddUserToGroup
+              - iam:RemoveUserFromGroup
+              - iam:CreateAccessKey
+              - iam:UpdateAccessKey
+              - iam:CreateLoginProfile
+              - iam:UpdateLoginProfile
+              - iam:DeleteLoginProfile
+              - iam:AddRoleToInstanceProfile
+              - iam:RemoveRoleFromInstanceProfile
+              - iam:CreateServiceLinkedRole
+              - iam:UploadSSHPublicKey
+              - iam:CreateServiceSpecificCredential
+            Resource: "*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoIamChangesWithStaleMfa
+            Effect: Deny
+            Action:
+              - iam:Attach*Policy
+              - iam:Detach*Policy
+              - iam:Put*Policy
+              - iam:Delete*Policy
+              - iam:CreatePolicy*
+              - iam:DeletePolicyVersion
+              - iam:SetDefaultPolicyVersion
+              - iam:UpdateAssumeRolePolicy
+              - iam:Put*PermissionsBoundary
+              - iam:Delete*PermissionsBoundary
+              - iam:CreateRole
+              - iam:DeleteRole
+              - iam:UpdateRole
+              - iam:UpdateRoleDescription
+              - iam:CreateUser
+              - iam:DeleteUser
+              - iam:UpdateUser
+              - iam:CreateGroup
+              - iam:DeleteGroup
+              - iam:UpdateGroup
+              - iam:AddUserToGroup
+              - iam:RemoveUserFromGroup
+              - iam:CreateAccessKey
+              - iam:UpdateAccessKey
+              - iam:CreateLoginProfile
+              - iam:UpdateLoginProfile
+              - iam:DeleteLoginProfile
+              - iam:AddRoleToInstanceProfile
+              - iam:RemoveRoleFromInstanceProfile
+              - iam:CreateServiceLinkedRole
+              - iam:UploadSSHPublicKey
+              - iam:CreateServiceSpecificCredential
+            Resource: "*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+          - Sid: NoTamperWithoutMfa
+            Effect: Deny
+            Action:
+              - secretsmanager:PutResourcePolicy
+              - secretsmanager:DeleteResourcePolicy
+              - s3:PutBucketPolicy
+              - s3:DeleteBucketPolicy
+              - s3:PutBucketVersioning
+              - s3:PutLifecycleConfiguration
+              - s3:PutReplicationConfiguration
+            Resource:
+              - !Ref KekArn
+              - !Sub "arn:${AWS::Partition}:s3:::${BucketName}"
+              - !If [HasTrailBucket, !Sub "arn:${AWS::Partition}:s3:::${TrailBucketName}", !Ref AWS::NoValue]
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoTamperWithStaleMfa
+            Effect: Deny
+            Action:
+              - secretsmanager:PutResourcePolicy
+              - secretsmanager:DeleteResourcePolicy
+              - s3:PutBucketPolicy
+              - s3:DeleteBucketPolicy
+              - s3:PutBucketVersioning
+              - s3:PutLifecycleConfiguration
+              - s3:PutReplicationConfiguration
+            Resource:
+              - !Ref KekArn
+              - !Sub "arn:${AWS::Partition}:s3:::${BucketName}"
+              - !If [HasTrailBucket, !Sub "arn:${AWS::Partition}:s3:::${TrailBucketName}", !Ref AWS::NoValue]
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+          - Sid: NoShellOrAlertChangesWithoutMfa
+            Effect: Deny
+            Action:
+              - ec2-instance-connect:*
+              - ssm:SendCommand
+              - ssm:StartSession
+              - events:DisableRule
+              - events:DeleteRule
+              - events:RemoveTargets
+              - events:PutRule
+              - events:PutTargets
+              - sns:Unsubscribe
+              - sns:SetSubscriptionAttributes
+              - sns:SetTopicAttributes
+              - sns:DeleteTopic
+              - sns:PutDataProtectionPolicy
+              - sns:AddPermission
+              - sns:RemovePermission
+              - cloudtrail:StopLogging
+              - cloudtrail:DeleteTrail
+              - cloudtrail:UpdateTrail
+              - cloudtrail:PutEventSelectors
+            Resource: "*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          - Sid: NoShellOrAlertChangesWithStaleMfa
+            Effect: Deny
+            Action:
+              - ec2-instance-connect:*
+              - ssm:SendCommand
+              - ssm:StartSession
+              - events:DisableRule
+              - events:DeleteRule
+              - events:RemoveTargets
+              - events:PutRule
+              - events:PutTargets
+              - sns:Unsubscribe
+              - sns:SetSubscriptionAttributes
+              - sns:SetTopicAttributes
+              - sns:DeleteTopic
+              - sns:PutDataProtectionPolicy
+              - sns:AddPermission
+              - sns:RemovePermission
+              - cloudtrail:StopLogging
+              - cloudtrail:DeleteTrail
+              - cloudtrail:UpdateTrail
+              - cloudtrail:PutEventSelectors
+            Resource: "*"
+            Condition:
+              NumericGreaterThanIfExists: { "aws:MultiFactorAuthAge": !Ref AccessMfaMaxAge }
+
+Outputs:
+  OperatorGuardArn:
+    Description: Attach to the identity you work as (docs/deploy-next.md, "The operator guard").
+    Value: !Ref OperatorGuard

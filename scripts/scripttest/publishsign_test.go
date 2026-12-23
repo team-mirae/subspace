@@ -47,8 +47,13 @@ func newPublishBox(t *testing.T) *publishBox {
 		t.Fatalf("releasetool: %v\n%s", err, out)
 	}
 	writeExec(t, filepath.Join(b.root, "scripts/publish.sh"), readFile(t, "../publish.sh"))
+	// This machine's own toolchain, unless the test took it away.
+	writeExec(t, filepath.Join(b.root, "scripts/release.sh"), `#!/bin/sh
+[ "$1" = --check-env ] && [ ! -f "$BOX/no-go" ] || { echo "release: no Go toolchain" >&2; exit 1; }
+`)
 	writeExec(t, filepath.Join(b.root, "scripts/release-docker.sh"), `#!/bin/sh
 echo "$*" >> "$BOX/builds"
+[ "$1" != -r ] || [ "$3" != -o ] || echo "$SUBSPACE_RELEASE_CROSSCHECK" > "$BOX/crosscheck"
 [ "$1" = -r ] && shift 2
 case $1 in
 --image) ;;
@@ -64,11 +69,12 @@ case $1 in
 	;;
 esac
 `)
+	writeExec(t, filepath.Join(b.root, "scripts/release-commit.sh"), readFile(t, "../release-commit.sh"))
 	g := &dockerBox{t, b.root}
 	g.git("init", "-q")
 	g.git("add", "scripts")
-	g.git("-c", "user.name=test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
-	b.commit = b.head()
+	g.commit("one")
+	b.release()
 	writeExec(t, filepath.Join(b.out, "bin/docker"), "#!/bin/sh\nexit 1\n")
 	writeExec(t, filepath.Join(b.out, "bin/aws"), `#!/bin/sh
 case "$1 $2" in
@@ -85,6 +91,17 @@ case "$1 $2" in
 esac
 `)
 	return b
+}
+
+// release makes HEAD what is published: on origin's main, with the signed tag
+// of the version.
+func (b *publishBox) release() {
+	b.t.Helper()
+	g := &dockerBox{b.t, b.root}
+	g.publish()
+	g.tag("v1.2.3", "v1.2.3", sshSignature)
+	g.pushTag("v1.2.3")
+	b.commit = b.head()
 }
 
 func (b *publishBox) head() string {
@@ -155,7 +172,7 @@ func TestPublishSignsTheManifestItChecked(t *testing.T) {
 		}
 	}
 	b.moveHead = false
-	b.commit = b.head()
+	b.release()
 
 	// The file is changed after its hashes were shown, while the operator
 	// reaches for the key: what was checked is signed, not that.
@@ -249,5 +266,33 @@ func TestPublishStagesAsTheMasterUser(t *testing.T) {
 			!strings.HasPrefix(l, "case ") && !strings.HasPrefix(l, "master release publish ") {
 			t.Errorf("root works in the master user's directory: %s", l)
 		}
+	}
+}
+
+// A release is built twice, in the image and by this machine's own
+// toolchain, unless the operator says otherwise.
+func TestPublishRequiresTheSecondBuild(t *testing.T) {
+	b := newPublishBox(t)
+	asked := func() string {
+		s, _ := os.ReadFile(filepath.Join(b.out, "crosscheck"))
+		os.Remove(filepath.Join(b.out, "crosscheck"))
+		return strings.TrimSpace(string(s))
+	}
+	if out, err := b.run(nil, "--no-upload"); err != nil || asked() != "require" {
+		t.Errorf("the default: %v\n%s", err, out)
+	}
+	for _, v := range []string{"auto", "no"} {
+		if out, err := b.run([]string{"SUBSPACE_RELEASE_CROSSCHECK=" + v}, "--no-upload"); err != nil || asked() != v {
+			t.Errorf("SUBSPACE_RELEASE_CROSSCHECK=%s: %v\n%s", v, err, out)
+		}
+	}
+	// Without a toolchain here that is found out before the image builds.
+	writeExec(t, filepath.Join(b.out, "no-go"), "")
+	out, err := b.run(nil, "--no-upload")
+	if err == nil || asked() != "" || b.signed() != "" || !strings.Contains(out, "SUBSPACE_RELEASE_CROSSCHECK=auto goes on without") {
+		t.Errorf("no toolchain here: %v\n%s", err, out)
+	}
+	if out, err := b.run([]string{"SUBSPACE_RELEASE_CROSSCHECK=auto"}, "--no-upload"); err != nil || asked() != "auto" {
+		t.Errorf("no toolchain here, SUBSPACE_RELEASE_CROSSCHECK=auto: %v\n%s", err, out)
 	}
 }

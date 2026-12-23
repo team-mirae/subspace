@@ -8,6 +8,8 @@
 #   scripts/deploy-next.sh build                 the release build (scripts/release.sh, in the build image) into dist/next/<version>
 #   scripts/deploy-next.sh base                  bucket + KEK stack (once)
 #   scripts/deploy-next.sh host master|relay|midway  a new instance with its data volume
+#   scripts/deploy-next.sh alerts                a mail when somebody reads or changes the KEK, the backups or what guards them
+#   scripts/deploy-next.sh guard                 policies for your own identity: nothing that undoes the rules without a fresh MFA sign-in
 #   scripts/deploy-next.sh push                  upload the build to the bucket
 #   scripts/deploy-next.sh install-master        upgrade master; --new-network: install it and make a new network
 #   scripts/deploy-next.sh link [USER]           a registration link for USER (default ADMIN), in a session whose output is not kept
@@ -72,6 +74,8 @@ BASE_STACK=${BASE_STACK:-subspace-base}
 MASTER_STACK=${MASTER_STACK:-subspace-master}
 RELAY_STACK=${RELAY_STACK:-subspace-relay}
 MIDWAY_STACK=${MIDWAY_STACK:-subspace-midway}
+ALERTS_STACK=${ALERTS_STACK:-subspace-alerts}
+GUARD_STACK=${GUARD_STACK:-subspace-guard}
 MIDWAY_NAME=${MIDWAY_NAME:-midway-1}
 MIDWAY_OWNER=${MIDWAY_OWNER:-svc-midway}
 RELAY_CAP=${RELAY_CAP:-10GB}
@@ -92,6 +96,12 @@ die() { echo "deploy-next: $*" >&2; exit 1; }
 # VERSION names directories here and in the bucket and is part of commands
 # that run as root on the hosts.
 case $VERSION in '' | .* | *[!A-Za-z0-9._+-]*) die "VERSION '$VERSION': letters, digits, '.', '_', '+' and '-' only" ;; esac
+
+case ${ALERT_TRAIL:-} in '' | full | data-only) ;; *) die "ALERT_TRAIL is full or data-only, not '$ALERT_TRAIL'" ;; esac
+# The rules of the alert stacks are told by "<stack>-Alert": a longer name is cut
+# short in theirs.
+[ ${#ALERTS_STACK} -le 28 ] || die "ALERTS_STACK '$ALERTS_STACK': at most 28 characters"
+case ${KEK_CHANGES_NEED_MFA:-} in '' | true | false) ;; *) die "KEK_CHANGES_NEED_MFA is true or false, not '$KEK_CHANGES_NEED_MFA'" ;; esac
 
 # pin_install COMMAND: prints COMMAND, which fetches an install script from
 # the bucket and runs it, with what the host needs to check it. The bucket
@@ -119,8 +129,45 @@ pin_install() {
 	die "an install script runs on a host only as deploy-next.sh install-* starts it, with its hash"
 }
 
-output() { # stack key
-	aws cloudformation describe-stacks --stack-name "$1" --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
+output() { # stack key [region]
+	aws cloudformation describe-stacks --stack-name "$1" --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text ${3:+--region "$3"}
+}
+parameter() { # stack key
+	aws cloudformation describe-stacks --stack-name "$1" --query "Stacks[0].Parameters[?ParameterKey=='$2'].ParameterValue" --output text
+}
+# there STACK [REGION]: is there such a stack? No answer is an error, not a no.
+there() {
+	why=$(aws cloudformation describe-stacks --stack-name "$1" --query "Stacks[0].StackStatus" --output text ${2:+--region "$2"} 2>&1) && return 0
+	case $why in *"does not exist"*) return 1 ;; esac
+	die "can't look up stack $1: $why"
+}
+# master_role prints the name of the master's instance role, or nothing while
+# there is no master stack. Any other failure is one: a base stack told of no
+# role would keep the master from its own KEK.
+master_role() {
+	if name=$(aws cloudformation describe-stack-resource --stack-name "$MASTER_STACK" --logical-resource-id InstanceRole \
+		--query StackResourceDetail.PhysicalResourceId --output text 2>&1); then
+		case $name in '' | None | *[!A-Za-z0-9+=,.@_-]*) die "stack $MASTER_STACK: '$name' is not a role name" ;; esac
+		printf '%s' "$name"
+		return 0
+	fi
+	case $name in *"does not exist"*) return 0 ;; esac
+	die "can't look up the master's role in stack $MASTER_STACK: $name"
+}
+# deploy_base ROLE makes or updates the base stack. ROLE, the master's instance
+# role, reads the KEK and the backups without MFA; empty: not known yet, and a
+# role the stack already names stays. The other two are optional settings.
+# KEK_CHANGES_NEED_MFA=true waits for the role: with it on, naming the role is
+# itself a change that needs MFA, and a new network would need it halfway.
+deploy_base() {
+	strict=${KEK_CHANGES_NEED_MFA:-}
+	if [ -z "$1" ] && [ "$strict" = true ]; then
+		strict=
+		say "KEK_CHANGES_NEED_MFA=true takes effect when \`host master\` names the master's role"
+	fi
+	set -- ${1:+"MasterRoleName=$1"} ${KEK_READER_ROLE_ARN:+"ReaderRoleArn=$KEK_READER_ROLE_ARN"} ${strict:+"KekChangesNeedMfa=$strict"}
+	[ $# -eq 0 ] || set -- --parameter-overrides "$@"
+	aws cloudformation deploy --stack-name "$BASE_STACK" --template-file deploy/next/base.yaml --no-fail-on-empty-changeset "$@"
 }
 stack_of() { case $1 in master) echo "$MASTER_STACK" ;; relay) echo "$RELAY_STACK" ;; midway) echo "$MIDWAY_STACK" ;; *) die "role must be master, relay or midway" ;; esac; }
 eip_of() { case $1 in master) echo "$EIP_MASTER" ;; relay) echo "$EIP_RELAY" ;; midway) echo "${EIP_MIDWAY:?EIP_MIDWAY is not set in $ENVFILE}" ;; esac; }
@@ -156,6 +203,71 @@ fingerprint() {
 	printf '%s' "$fp"
 }
 
+loud() {
+	echo "deploy-next: ########################################################################" >&2
+	for l in "$@"; do echo "deploy-next: $l" >&2; done
+	echo "deploy-next: ########################################################################" >&2
+}
+# alerts_state says whether the alerts reach anybody, and loudly when they don't.
+alerts_state() {
+	if [ "${ALERT_EMAIL:-}" = none ]; then
+		echo "alerts: none from here (ALERT_EMAIL=none)"
+		return 0
+	fi
+	if ! there "$ALERTS_STACK"; then
+		loud "NO ALERTS: nobody is told when the KEK or a backup is read, or what guards them is" \
+			"changed. Run deploy-next.sh alerts, or set ALERT_EMAIL=none in $ENVFILE" \
+			"if you want none or have them from elsewhere (docs/deploy-next.md, \"Alerts\")."
+		return 0
+	fi
+	logging=$(aws cloudtrail get-trail-status --name "$ALERTS_STACK-trail" --query IsLogging --output text 2>&1) || true
+	case $logging in True | true) ;; *)
+		loud "NO ALERTS: the trail they come from, $ALERTS_STACK-trail, records nothing ($logging)." \
+			"To start it: aws cloudtrail start-logging --region $REGION --name $ALERTS_STACK-trail"
+		;;
+	esac
+	topic_state "$ALERTS_STACK" "$REGION"
+	if there "$ALERTS_STACK-iam" us-east-1; then
+		topic_state "$ALERTS_STACK-iam" us-east-1
+	else
+		loud "NO ALERTS FROM IAM: there is no stack $ALERTS_STACK-iam in us-east-1. A new MFA device" \
+			"or a changed role goes unreported. Run deploy-next.sh alerts."
+	fi
+}
+# topic_state STACK REGION: who gets the mails of a stack's topic. SNS sends nothing to
+# an address that has not confirmed, and says so nowhere else.
+topic_state() {
+	topic=$(output "$1" AlertTopicArn "$2")
+	case $topic in arn:*) ;; *) loud "NO ALERTS from stack $1 ($2): it has no topic"; return 0 ;; esac
+	subs=$(aws sns list-subscriptions-by-topic --region "$2" --topic-arn "$topic" --query "Subscriptions[].[SubscriptionArn,Endpoint]" --output text)
+	mailed=no
+	while read -r sub who; do
+		case $sub in
+		arn:*)
+			mailed=yes
+			echo "alerts: $1 ($2) mails $who"
+			[ "$(aws sns get-subscription-attributes --region "$2" --subscription-arn "$sub" --query Attributes.ConfirmationWasAuthenticated --output text </dev/null)" = true ] ||
+				echo "alerts:   confirmed by its link: whoever sees one of the mails can end them with the link in it (docs/deploy-next.md, \"Alerts\")"
+			;;
+		'' | None) ;;
+		*)
+			mailed=no-yet
+			loud "NOT CONFIRMED: $who gets no alerts from $1 ($2) yet. SNS sent that" \
+				"address a mail with a link to confirm. Don't open the link; copy it, and give the" \
+				"Token in it to" \
+				"  aws sns confirm-subscription --region $2 --topic-arn $topic \\" \
+				"    --authenticate-on-unsubscribe true --token TOKEN"
+			;;
+		esac
+	done <<EOF
+$subs
+EOF
+	[ $mailed != no ] ||
+		loud "NOBODY GETS THE ALERTS of $1 ($2): its topic has no subscription. A mail to confirm" \
+			"that nobody answered expires after a few days. To have one sent:" \
+			"  aws sns subscribe --region $2 --topic-arn $topic --protocol email --notification-endpoint ADDRESS"
+}
+
 wait_ssm() { # role: until the instance answers SSM
 	id=$(instance_of "$1")
 	for _ in $(seq 60); do
@@ -177,6 +289,7 @@ check)
 	fi
 	command -v python3 >/dev/null || die "no python3"
 	aws ec2 describe-addresses --allocation-ids "$EIP_MASTER" "$EIP_RELAY" --query 'Addresses[].[AllocationId,PublicIp,InstanceId]' --output text
+	alerts_state
 	echo "version $VERSION; settings $ENVFILE; ok"
 	;;
 build)
@@ -186,7 +299,11 @@ build)
 	# SUBSPACE_RELEASE_BUILD=native, by scripts/release.sh with this machine's
 	# toolchain, its empty cache and none of this account's Go settings (see
 	# its header). The two give the same bytes.
-	case $VERSION in *-dirty) [ "${ALLOW_DIRTY:-}" = 1 ] || die "uncommitted changes ($VERSION): commit them, or set ALLOW_DIRTY=1 to build what is on disk" ;; esac
+	dirty=no
+	case $VERSION in *-dirty) dirty=yes ;; esac
+	# A native build takes what is on disk, whatever VERSION says it is.
+	[ "$BUILD" = docker ] || [ -z "$(git status --porcelain -- core client master midway relay deploy scripts go.mod go.sum)" ] || dirty=yes
+	[ $dirty = no ] || [ "${ALLOW_DIRTY:-}" = 1 ] || die "uncommitted changes ($VERSION): commit them, or set ALLOW_DIRTY=1 to build what is on disk"
 	# The image is given the commit, never what is on disk.
 	case $BUILD:$VERSION in docker:*-dirty) die "what is on disk and not committed ($VERSION) is built natively only: SUBSPACE_RELEASE_BUILD=native ALLOW_DIRTY=1" ;; esac
 	# One commit, read once: HEAD can move while the build runs.
@@ -194,6 +311,15 @@ build)
 	tagged=$(git rev-parse --verify --quiet "refs/tags/$VERSION^{commit}" || true)
 	[ -z "$tagged" ] || [ "$tagged" = "$commit" ] ||
 		echo "deploy-next: WARNING: building commit $commit as $VERSION, and the tag $VERSION is another commit ($tagged)" >&2
+	# What becomes root on the hosts is on origin/main, where others can read it; a
+	# release (vX.Y.Z) has its signed tag too (scripts/release-commit.sh). What is on disk
+	# is no commit at all, and ALLOW_DIRTY=1 has asked for just that.
+	release=$(printf '%s\n' "$VERSION" | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' || true)
+	if [ $dirty = yes ]; then
+		echo "deploy-next: WARNING: building what is on disk, which is in no public history (ALLOW_DIRTY=1)" >&2
+	else
+		scripts/release-commit.sh "$commit" ${release:+"$release"} || die "$VERSION is not built: its commit is not part of the public history (above)"
+	fi
 	rm -rf "$DIST"
 	mkdir -p "$DIST"
 	if [ "$BUILD" = docker ]; then
@@ -219,12 +345,67 @@ build)
 	cat "$DIST/SHA256SUMS"
 	;;
 base)
-	# MasterStack names the one instance role that reads the KEK and the
-	# backups without MFA. The other two are optional settings.
-	aws cloudformation deploy --stack-name "$BASE_STACK" --template-file deploy/next/base.yaml --no-fail-on-empty-changeset \
-		--parameter-overrides MasterStack="$MASTER_STACK" ${KEK_READER_ROLE_ARN:+ReaderRoleArn="$KEK_READER_ROLE_ARN"} \
-		${KEK_CHANGES_NEED_MFA:+KekChangesNeedMfa="$KEK_CHANGES_NEED_MFA"}
+	role_name=$(master_role) || exit 1
+	deploy_base "$role_name"
 	say "bucket $(output "$BASE_STACK" BucketName)"
+	[ -n "$role_name" ] || say "there is no stack $MASTER_STACK yet: `host master` makes it and names its role here"
+	role_name=$(parameter "$BASE_STACK" MasterRoleName)
+	case $role_name in '' | None) role_name="no role yet" ;; esac
+	say "the KEK and the backups are read by: $role_name; a session with MFA${KEK_READER_ROLE_ARN:+; $KEK_READER_ROLE_ARN}"
+	;;
+alerts)
+	# Two stacks: the trail and the rules here, and IAM's rules in us-east-1, the
+	# one region its events arrive in.
+	email=${ALERT_EMAIL:-}
+	[ "$email" != none ] || die "ALERT_EMAIL=none says that no alerts are wanted from here (stacks that are there stay until you delete them)"
+	exists=no
+	if there "$ALERTS_STACK"; then
+		exists=yes
+		[ -n "$email" ] || email=$(parameter "$ALERTS_STACK" AlertEmail)
+	fi
+	if [ -z "$email" ] || [ "$email" = None ]; then
+		[ -t 0 ] || die "who gets the alerts? Set ALERT_EMAIL in $ENVFILE (or to none, if you want none)"
+		printf 'Mail address that gets the alerts: ' >&2
+		read -r email
+	fi
+	case $email in *[!A-Za-z0-9.@_+-]* | *@*@* | @* | *@) die "ALERT_EMAIL: '$email' is not a mail address" ;; *@*.*) ;; *) die "ALERT_EMAIL: '$email' is not a mail address" ;; esac
+	# The account's first trail with management events is free and a second one
+	# isn't, so an account that has one is asked which way it wants it.
+	trail=${ALERT_TRAIL:-}
+	if [ -n "$trail" ] || [ $exists = no ]; then
+		others=$(aws cloudtrail describe-trails --query "trailList[?IsMultiRegionTrail && Name!='$ALERTS_STACK-trail'].Name" --output text)
+		[ "$others" != None ] || others=
+		case $trail:$others in
+		data-only:) die "ALERT_TRAIL=data-only, but the account has no other trail for all regions: nothing would report reads of the KEK or changes of IAM. Leave it out, or set it to full" ;;
+		:?*) die "the account has a trail for all regions already ($(echo $others)). Set ALERT_TRAIL=data-only if it records all management events, reads included: this one then adds only the reads and writes of the backups. Or ALERT_TRAIL=full for a second trail that records them again, which AWS charges for (docs/cost-aws.md)" ;;
+		esac
+	fi
+	case $trail in full) management=true ;; data-only) management=false ;; *) management= ;; esac
+	kek=$(output "$BASE_STACK" KekArn)
+	b=$(output "$BASE_STACK" BucketName)
+	aws cloudformation deploy --stack-name "$ALERTS_STACK" --template-file deploy/next/alerts.yaml --no-fail-on-empty-changeset \
+		--parameter-overrides KekArn="$kek" BucketName="$b" AlertEmail="$email" ${management:+ManagementEvents="$management"}
+	aws cloudformation deploy --region us-east-1 --stack-name "$ALERTS_STACK-iam" --template-file deploy/aws/iam-alerts.yaml --no-fail-on-empty-changeset \
+		--parameter-overrides AlertEmail="$email"
+	ALERT_EMAIL=$email
+	alerts_state
+	;;
+guard)
+	# Two stacks of policies, attached to nothing: which identity you work as is not
+	# this script's to know, and a guard on one without an MFA device keeps it from
+	# getting one.
+	kek=$(output "$BASE_STACK" KekArn)
+	b=$(output "$BASE_STACK" BucketName)
+	logs=
+	if there "$ALERTS_STACK"; then logs=$(output "$ALERTS_STACK" TrailBucketName); fi
+	aws cloudformation deploy --stack-name "$GUARD_STACK" --template-file deploy/next/guard.yaml --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset \
+		--parameter-overrides KekArn="$kek" BucketName="$b" ${logs:+TrailBucketName="$logs"} ${GUARD_MFA_MAX_AGE:+AccessMfaMaxAge="$GUARD_MFA_MAX_AGE"}
+	aws cloudformation deploy --stack-name "$GUARD_STACK-hosts" --template-file deploy/aws/instance-guard.yaml --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset \
+		--parameter-overrides KekSecret="$kek" ${GUARD_MFA_MAX_AGE:+AccessMfaMaxAge="$GUARD_MFA_MAX_AGE"}
+	say "the policies are there and attached to nothing. Attach all three to the user or role you work as, once it has an MFA device and you have signed in with it (docs/deploy-next.md, \"The operator guard\"); for a role: attach-role-policy --role-name ROLE"
+	for p in "$(output "$GUARD_STACK" OperatorGuardArn)" "$(output "$GUARD_STACK-hosts" OperatorInstanceGuardArn)" "$(output "$GUARD_STACK-hosts" OperatorDiskCopyGuardArn)"; do
+		echo "  aws iam attach-user-policy --user-name USER --policy-arn $p"
+	done
 	;;
 host)
 	role=${1:?host master|relay|midway}
@@ -236,6 +417,16 @@ host)
 	say "$role: $(instance_of "$role") at $(output "$(stack_of "$role")" PublicIp) (temporary address)"
 	wait_ssm "$role"
 	say "$role answers SSM"
+	# The base stack names the master's role, which exists only now.
+	if [ "$role" = master ]; then
+		role_name=$(master_role) || exit 1
+		[ -n "$role_name" ] || die "stack $MASTER_STACK has no InstanceRole"
+		if [ "$(parameter "$BASE_STACK" MasterRoleName)" != "$role_name" ]; then
+			deploy_base "$role_name" ||
+				die "the master is there, but the base stack doesn't name its role ($role_name) yet, and install-master can't read the KEK before it does: run deploy-next.sh base, from a session with MFA if KEK_CHANGES_NEED_MFA is true (docs/deploy-next.md, \"Changes need MFA\")"
+			say "the KEK and the backups are read by: $role_name; a session with MFA${KEK_READER_ROLE_ARN:+; $KEK_READER_ROLE_ARN}"
+		fi
+	fi
 	;;
 push)
 	[ -f "$DIST/SHA256SUMS" ] || die "nothing built for $VERSION (deploy-next.sh build)"
@@ -316,10 +507,11 @@ takeover)
 	say "done; the old instance $was keeps running without it (stop it when you're happy)"
 	;;
 status)
-	for s in "$BASE_STACK" "$MASTER_STACK" "$RELAY_STACK" "$MIDWAY_STACK"; do
+	for s in "$BASE_STACK" "$MASTER_STACK" "$RELAY_STACK" "$MIDWAY_STACK" "$ALERTS_STACK" "$GUARD_STACK"; do
 		printf '%-18s %s\n' "$s" "$(aws cloudformation describe-stacks --stack-name "$s" --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo absent)"
 	done
 	aws ec2 describe-addresses --allocation-ids "$EIP_MASTER" "$EIP_RELAY" --query 'Addresses[].[AllocationId,PublicIp,InstanceId]' --output table
+	alerts_state
 	;;
 sh)
 	role=${1:?sh master|relay|midway}
@@ -344,7 +536,7 @@ run)
 	ssm "$role" "$*"
 	;;
 *)
-	sed -n '4,24p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '4,26p' "$0" | sed 's/^# \{0,1\}//'
 	exit 2
 	;;
 esac

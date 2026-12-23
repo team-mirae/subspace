@@ -32,6 +32,8 @@ is still everything.
 - [ ] `master relay list`: every relay synced recently, usage against its daily cap.
 - [ ] `master audit -n 50`: every change since last week is yours or expected.
 - [ ] `master route list` (if you run a gate): routes nearing their review date.
+- [ ] On AWS, with the alerts on ([deploy-next.md](deploy-next.md#alerts)): both daily "alive"
+      mails arrived, and `scripts/deploy-next.sh status` says who gets the alerts.
 - [ ] A backup from today: `aws s3 ls s3://BUCKET/backups/`, or
       `journalctl -u master-backup -n 5` on the master.
 
@@ -305,7 +307,7 @@ new names with its next route fetch; browser sessions on user routes start again
 ### master, relay, midway
 
 ```sh
-scripts/deploy-next.sh build                       # the release build; commit first (or ALLOW_DIRTY=1)
+scripts/deploy-next.sh build                       # the release build of a commit on origin/main
 scripts/deploy-next.sh push
 scripts/deploy-next.sh install-master              # takes a backup first; keeps /usr/local/bin/master.prev
 scripts/deploy-next.sh install-relay               # keeps relay.prev
@@ -414,7 +416,11 @@ mesh TLS name; it is off by default.
 ### AWS stacks
 
 `scripts/deploy-next.sh host ROLE` applies `deploy/next/host.yaml` again; `base` applies
-`deploy/next/base.yaml`. Keep `IMAGE_ID` fixed in the settings: a new image id replaces the
+`deploy/next/base.yaml`. The base stack names the master's instance role, the one role that
+reads the KEK and the backups: when `host master` makes a new one (the stack was deleted or
+renamed), it updates the base stack too, and `install-master` and a restore can read the KEK
+only after that. With `KEK_CHANGES_NEED_MFA=true` an update of the base stack needs a session
+with MFA ([deploy-next.md](deploy-next.md#changes-need-mfa)). Keep `IMAGE_ID` fixed in the settings: a new image id replaces the
 instance. A replaced instance keeps the data volume (`/var/lib/ROLE`) but not its root volume,
 and loses its Elastic IP. Run `install-ROLE` and `takeover ROLE` again afterwards. On the
 midway host the `subspace` node state is on the root volume: delete the old gate node
@@ -533,7 +539,7 @@ redo the ones that still apply.
 | A relay host may be compromised | `relay disable <name>`, `relay rotate-ticket-key --overlap 0`, rebuild the host, enroll a new relay. Relays only ever see ciphertext. |
 | A midway host may be compromised | `route disable` its routes (or quarantine the gate node), rebuild the host. It saw the plaintext of the routes it served. |
 | The master host may be compromised | Stop the instance (don't terminate it), then follow [The master host is compromised](#the-master-host-is-compromised). Everything the host held is exposed, and the way back is a new network. |
-| Your AWS credentials may be exposed | Revoke them. A session with MFA could read the KEK and the backups and open shells on every host: treat the CA keys as exposed and plan a new network. Credentials without MFA (an access key, an `aws login` session) are refused the KEK and the backups by their own policies, but not a shell unless the operator guard is attached ([deploy-aws.md](deploy-aws.md)): check CloudTrail for Systems Manager commands and sessions, and for changes to the bucket's or the secret's policy, before deciding. |
+| Your AWS credentials may be exposed | Revoke them. A session with MFA could read the KEK and the backups and open shells on every host: treat the CA keys as exposed and plan a new network. Credentials without MFA (an access key, an `aws login` session) are refused the KEK and the backups by their own policies, but not a shell unless the operator guard is attached ([deploy-next.md](deploy-next.md#the-operator-guard)): check CloudTrail for Systems Manager commands and sessions, and for changes to the bucket's or the secret's policy, before deciding. If the release keys are in that account, look also for signatures with them and for changes to their policies and to the release role: who can do that can sign a client release. |
 | Someone lost both keys | On the master host: `user reset-keys <name>` (removes the lost keys too) or `recover <name>` (admins and superadmins only; just a new link), and send the link safely. |
 | No superadmin can sign in (the hardware-key rule was enforced before any had a hardware key) | On the master host: `recover <name>` and register a hardware key through the link; or `config set hardware_keys warn`, which lets their other keys sign in again at once. |
 
@@ -555,8 +561,9 @@ change policy and routes. Work from this list rather than from what seems right 
    break-in ([spec §2](spec.md)).
 3. **Find out how far it went.**
    - CloudTrail: Systems Manager sessions and commands on the host, reads of the KEK secret,
-     reads of the backups, changes to the stacks, the bucket policy or the roles. This is
-     also how to tell a host break-in from exposed AWS credentials (the row above).
+     reads of the backups (recorded only by a trail with the bucket's data events, as
+     `deploy-next.sh alerts` makes one), changes to the stacks, the bucket policy or the
+     roles. This is also how to tell a host break-in from exposed AWS credentials (the row above).
    - The audit log, read from a snapshot on another machine, not on the host: it shows
      what was done through the master's own commands, and nothing done around them.
    - On nodes: `subspace status`. A node remembers the keys each peer first had and leaves

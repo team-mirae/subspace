@@ -63,6 +63,19 @@ own instance, all traffic within AWS's free 100 GB/month of internet egress.
 | S3 requests, transfer to the instances | — | ~$0 | Transfer from S3 to an instance in the same region is free |
 | **Total** | | **~$0.50** | |
 
+### Alert stacks (`deploy-next.sh alerts`, optional)
+
+| Item | Quantity | Any region | Notes |
+|---|---|---|---|
+| CloudTrail, management events | one trail | $0 | The first copy of them is free. If the account has a trail that records them already, a second copy is $2.00 per 100,000 events: `ALERT_TRAIL=data-only` records none. |
+| CloudTrail, data events of `backups/` | an upload a day, and whatever reads there are | ~$0 | $0.10 per 100,000 events; no other object is recorded |
+| CloudWatch alarms (undelivered alerts) | 2 | $0.20 | $0.10 each; the first 10 alarms of an account are free |
+| S3 bucket for the trail's logs, kept 400 days | a small file every few minutes and region in use | ~$0.05–0.30 | Grows with what the account does, not with the network |
+| EventBridge rules, SNS mail, SQS | two daily messages and the alerts | $0 | Events of AWS's own services are free, as are the first 1,000 mails and a million queue requests a month |
+| **Total** | | **~$0.25–0.50** | |
+
+Not in the summary above. `ALERT_EMAIL=none` does without.
+
 No KMS key of its own: the bucket uses S3-managed encryption, the secret the account's default
 Secrets Manager key, the volumes the default EBS key, all without a monthly charge.
 
@@ -92,7 +105,8 @@ Only for publishing client releases (`scripts/publish.sh`; see
 | **Total, old instance stopped** | | **~$3.10** | |
 | The old instance, if left running: `t4g.small`, 20 GB gp3 root, a public IPv4 address | | +$20.65 | Stopping it ends the instance and address charges; the 20 GB volume ($1.82) stays |
 
-The `us-east-1` IAM alert stack (`deploy/aws/iam-alerts.yaml`), if deployed: about $0.10 a month.
+The `us-east-1` IAM alert stack (`deploy/aws/iam-alerts.yaml`), if deployed with it: about $0.10 a
+month. (The alert stacks above are for a network without this one.)
 
 ## Data transfer: the variable part
 
@@ -144,8 +158,8 @@ The `us-east-1` IAM alert stack (`deploy/aws/iam-alerts.yaml`), if deployed: abo
 - **Retained resources after deletion.** Deleting a host stack keeps its data volume
   ($0.73/month in Seoul); deleting the base stack keeps the bucket and the KEK secret.
   Elastic IPs keep costing until released (above).
-- **A second CloudTrail trail.** The release-signing stack creates a multi-region trail with
-  management events. If the account already has one, this one's management events are billed
+- **A second CloudTrail trail.** The release-signing stack and `deploy-next.sh alerts` each create
+  a multi-region trail with management events. If the account already has one, the second one's are billed
   at $2.00 per 100,000 events. In a quiet, dedicated account that is cents; in a busy shared
   account it can be tens of dollars.
 - **A bigger instance.** `deploy-next.sh host` builds t4g.small; a larger type set by hand

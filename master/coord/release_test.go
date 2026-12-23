@@ -195,7 +195,7 @@ func TestReleaseServedCompressed(t *testing.T) {
 		t.Fatalf("range request: %d, %q", resp.StatusCode, body)
 	}
 	// (Downloads are limited to a few per node per half hour: move on.)
-	w.c.Now = func() time.Time { return time.Now().Add(6 * time.Hour) }
+	w.setNow(func() time.Time { return time.Now().Add(6 * time.Hour) })
 	// A release published before copies were made has none: served as is.
 	if err := os.Remove(filepath.Join(w.c.ReleaseDir, "v0.5.8", "linux-arm64", "subspace.gz")); err != nil {
 		t.Fatalf("no gzip copy was made at publish: %v", err)
@@ -343,7 +343,7 @@ func TestReleaseDeltas(t *testing.T) {
 		t.Helper()
 		// (Downloads are limited to a few per node per half hour.)
 		asked++
-		w.c.Now = func() time.Time { return time.Now().Add(time.Duration(asked) * time.Hour) }
+		w.setNow(func() time.Time { return time.Now().Add(time.Duration(asked) * time.Hour) })
 		req, _ := http.NewRequest("GET", w.srv.URL+api.PathReleaseFiles+v+"/linux-arm64/subspace", nil)
 		for k, v := range hdr {
 			req.Header.Set(k, v)

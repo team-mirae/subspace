@@ -183,7 +183,7 @@ func TestApprovalSurvivesFlood(t *testing.T) {
 	w := setup(t)
 	var clock atomic.Int64
 	clock.Store(time.Now().UnixNano())
-	w.c.Now = func() time.Time { return time.Unix(0, clock.Load()) }
+	w.setNow(func() time.Time { return time.Unix(0, clock.Load()) })
 	req, k := signedStart("laptop")
 	start, err := w.c.StartEnrollment(req, "198.51.100.7")
 	if err != nil {

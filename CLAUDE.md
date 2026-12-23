@@ -51,15 +51,20 @@ Changes reach `main` only through a pull request (ruleset `protect-main`).
 
 ## CI
 
-`.github/workflows/basic.yml` runs on every pull request, and on `main` unless only documents changed;
-`ci.yml` runs only by hand.
+`.github/workflows/basic.yml` runs on every pull request, and on `main` unless only documents changed:
+the contract, `scripts/check.sh`, vet and the unit tests of every package, all in the one job that
+`main` requires (`scripts/scripttest` checks that none is dropped or may fail). The race detector,
+fuzzing, the Docker suites and the browser are left to `scripts/test.sh full` and `ci.yml`, which
+runs only by hand.
 
 - **Contract.** `test/contract` holds the vectors of the latest release's contract, copied from the
   `subspace-compatible` repository. If it fails, the change breaks clients built from that contract:
   change the code, never the vectors. They are replaced only when a new contract is written.
 - **Authentication.** A new route or daemon command must refuse a caller without a credential. The
   exceptions are listed in `publicRoutes` (`master/web/routeauth_test.go`) and `groupCommands`
-  (`client/daemon/commandauth_test.go`); add to them only what is meant to be open.
+  (`client/daemon/commandauth_test.go`); add to them only what is meant to be open. Routes go
+  into a `routes.Table` (`master/routes`) and commands into `commands` (`client/daemon/commands.go`),
+  each with who may call it, and nowhere else.
 - Workflows hold no secrets, only read the repository, never use `pull_request_target`, and pin
   actions to a commit.
 

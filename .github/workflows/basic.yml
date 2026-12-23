@@ -1,18 +1,25 @@
 # SPDX-License-Identifier: BSD-2-Clause
 name: basic
 
-# The two checks that run by themselves: does this tree still keep the
-# published contract, and does everything that needs a credential refuse a
-# caller without one. The rest is scripts/test.sh, run locally, and ci.yml,
-# started by hand.
+# What runs by itself: does this tree still keep the published contract, does
+# it keep the repository's rules (scripts/check.sh), and do the unit tests of
+# every package pass, those of sign-in, the gate and the release tools among
+# them. The rest (race detector, fuzzing, the Docker suites, the browser) is
+# scripts/test.sh, run locally, and ci.yml, started by hand.
 #
-# One job, because each job is billed as at least a whole minute, and a new
-# push ends the run before it. Like ci.yml it holds no secrets and reads the
-# repository only; keep it that way, and never give it a pull_request_target
-# trigger. Actions are pinned to a commit, with the tag they came from beside it.
+# The ruleset of main requires the check "basic", which is this job. So
+# everything is a step of it, and none may fail quietly: a job of its own
+# would have to be waited for, and GitHub counts a job it skips as passed. A
+# step runs also when one before it failed, to show all that is wrong at once.
+# The whole takes about four minutes.
 #
-# Pull requests have no paths-ignore: the ruleset of main requires this check,
-# and one that a path filter skips stays pending and blocks the merge.
+# A new push ends the run before it. Like ci.yml it holds no secrets and reads
+# the repository only; keep it that way, and never give it a
+# pull_request_target trigger. Actions are pinned to a commit, with the tag
+# they came from beside it. scripts/scripttest checks all of this.
+#
+# Pull requests have no paths-ignore: the ruleset requires this check, and one
+# that a path filter skips stays pending and blocks the merge.
 on:
   pull_request:
   push:
@@ -44,9 +51,13 @@ jobs:
           cache: false
       - name: Contract (the vectors of the latest release)
         run: go test -count=1 -v ./test/contract
-      # Whole packages, not a list of test names that a new test would be
-      # missing from: sign-in and sessions, node certificates and enrollment,
-      # the gate, the daemon's socket, relay tickets.
-      - name: Authentication and authorization
+      - name: Repository rules (dependencies, layering, TLS settings, gofmt)
         if: ${{ !cancelled() }}
-        run: go test -count=1 ./master/... ./midway/... ./relay/... ./client/daemon ./client/control ./core/webauthn/... ./core/sshcert/...
+        run: ./scripts/check.sh
+      - name: Vet
+        if: ${{ !cancelled() }}
+        run: go vet ./...
+      # Every package, not a list that a new one would be missing from.
+      - name: Unit tests (authentication, releases and everything else)
+        if: ${{ !cancelled() }}
+        run: go test -count=1 ./...

@@ -3,24 +3,22 @@
 package web_test
 
 import (
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"net/http"
-	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/webauthn/webauthntest"
+	"github.com/team-mirae/subspace/master/routes"
 	"github.com/team-mirae/subspace/master/web"
 )
 
 // publicRoutes are the only routes that answer a caller who is nobody yet,
 // each with the reason. Every other route the master registers must refuse
-// one: a route that is new and in neither state fails the test below. Add
-// one here only if anyone on the internet may call it.
+// one: a route that is new and in neither state fails the test below, and so
+// does one registered for routes.Anyone that is not here. Add one here only
+// if anyone on the internet may call it.
 var publicRoutes = map[string]string{
 	"GET /static/{file}":        "style sheets, scripts and icons",
 	"GET /{$}":                  "the sign-in page",
@@ -38,10 +36,31 @@ var publicRoutes = map[string]string{
 
 func TestEveryRouteRefusesStrangers(t *testing.T) {
 	h, _ := newCoordHarness(t)
-	routes := registeredRoutes(t)
+	nodeAPI := func(route string) bool { return strings.Contains(route, " /api/v1/") }
+	callers := map[string]routes.Caller{} // every route the server has, by its own account
+	for _, r := range h.ws.Routes() {
+		callers[r.Pattern] = r.Caller
+		if !strings.HasPrefix(r.Pattern, "GET /") && !strings.HasPrefix(r.Pattern, "POST /") {
+			t.Errorf("route %q: want GET or POST and a path, so that no other method gets in", r.Pattern)
+		}
+		ok := r.Caller == routes.User
+		if publicRoutes[r.Pattern] != "" {
+			ok = r.Caller == routes.Anyone
+		} else if nodeAPI(r.Pattern) {
+			ok = r.Caller == routes.Node || r.Caller == routes.RenewingNode
+		}
+		if !ok {
+			t.Errorf("route %q is registered for %s", r.Pattern, r.Caller)
+		}
+	}
 	for p := range publicRoutes {
-		if !routes[p] {
+		if _, ok := callers[p]; !ok {
 			t.Errorf("publicRoutes has %q, which is not registered", p)
+		}
+	}
+	for _, p := range []string{"GET /home", "POST " + api.PathSync} { // one of each half
+		if _, ok := callers[p]; !ok {
+			t.Fatalf("the server does not list %q", p)
 		}
 	}
 
@@ -91,8 +110,7 @@ func TestEveryRouteRefusesStrangers(t *testing.T) {
 	if code, _ := call("GET /home", session, h.origin); code != http.StatusOK {
 		t.Fatalf("GET /home with a session: %d", code)
 	}
-	nodeAPI := func(route string) bool { return strings.Contains(route, " /api/v1/") }
-	for route := range routes {
+	for route := range callers {
 		if publicRoutes[route] == "" {
 			refused("no session", route, "")
 			refused("a made-up session", route, strings.Repeat("A", len(session)))
@@ -113,81 +131,9 @@ func TestEveryRouteRefusesStrangers(t *testing.T) {
 	if code, _ := call("POST /api/logout", session, h.origin); code != http.StatusOK {
 		t.Fatalf("sign out: %d", code)
 	}
-	for route := range routes {
+	for route := range callers {
 		if publicRoutes[route] == "" {
 			refused("a session that was signed out", route, session)
 		}
 	}
-}
-
-// registeredRoutes reads the patterns given to Handle and HandleFunc in the
-// sources of the sign-in pages and the node API: http.ServeMux can't list
-// what it has.
-func registeredRoutes(t *testing.T) map[string]bool {
-	t.Helper()
-	parse := func(dir string, visit func(ast.Node) bool) {
-		files, _ := filepath.Glob(filepath.Join(dir, "*.go"))
-		if len(files) == 0 {
-			t.Fatalf("no sources in %s", dir)
-		}
-		for _, name := range files {
-			if strings.HasSuffix(name, "_test.go") {
-				continue
-			}
-			f, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ast.Inspect(f, visit)
-		}
-	}
-	paths := map[string]string{} // the string constants of core/api
-	parse("../../core/api", func(n ast.Node) bool {
-		if v, ok := n.(*ast.ValueSpec); ok {
-			for i, name := range v.Names {
-				if i < len(v.Values) {
-					if l, ok := v.Values[i].(*ast.BasicLit); ok && l.Kind == token.STRING {
-						paths[name.Name], _ = strconv.Unquote(l.Value)
-					}
-				}
-			}
-		}
-		return true
-	})
-	var text func(e ast.Expr) string
-	text = func(e ast.Expr) string {
-		switch e := e.(type) {
-		case *ast.BasicLit:
-			s, _ := strconv.Unquote(e.Value)
-			return s
-		case *ast.BinaryExpr:
-			return text(e.X) + text(e.Y)
-		case *ast.SelectorExpr:
-			if s := paths[e.Sel.Name]; s != "" {
-				return s
-			}
-		}
-		t.Fatalf("a route's pattern is neither a string nor a constant of core/api (%T): teach this test to read it", e)
-		return ""
-	}
-	routes := map[string]bool{}
-	for _, dir := range []string{".", "../coord"} {
-		before := len(routes)
-		parse(dir, func(n ast.Node) bool {
-			if c, ok := n.(*ast.CallExpr); ok && len(c.Args) == 2 {
-				if s, ok := c.Fun.(*ast.SelectorExpr); ok && (s.Sel.Name == "HandleFunc" || s.Sel.Name == "Handle") {
-					p := text(c.Args[0])
-					if !strings.HasPrefix(p, "GET /") && !strings.HasPrefix(p, "POST /") {
-						t.Errorf("route %q: want GET or POST and a path, so that no other method gets in", p)
-					}
-					routes[p] = true
-				}
-			}
-			return true
-		})
-		if len(routes) == before {
-			t.Fatalf("no routes found in %s", dir)
-		}
-	}
-	return routes
 }

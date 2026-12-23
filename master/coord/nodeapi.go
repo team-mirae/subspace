@@ -22,28 +22,31 @@ import (
 	"github.com/team-mirae/subspace/core/ratelimit"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/master/db"
+	"github.com/team-mirae/subspace/master/routes"
 	"github.com/team-mirae/subspace/master/store"
 )
 
-// Register adds the node API to mux. Node endpoints need a TLS client
+// Register adds the node API to t. Node endpoints need a TLS client
 // certificate (the server's tls.Config requests one; see TLSClientAuth).
-func (c *Coordinator) Register(mux *http.ServeMux) {
-	mux.HandleFunc("POST "+api.PathEnrollStart, c.handleEnrollStart)
-	mux.HandleFunc("POST "+api.PathEnrollPoll, c.handleEnrollPoll)
-	mux.HandleFunc("GET "+api.PathRoot, c.handleRoot)
+func (c *Coordinator) Register(t *routes.Table) {
+	t.Check(routes.Node, c.nodeAuth)
+	t.Check(routes.RenewingNode, c.renewAuth)
+	t.Handle("POST "+api.PathEnrollStart, routes.Anyone, c.handleEnrollStart)
+	t.Handle("POST "+api.PathEnrollPoll, routes.Anyone, c.handleEnrollPoll)
+	t.Handle("GET "+api.PathRoot, routes.Anyone, c.handleRoot)
 	// Every node call is rate limited per node (limits.go): the ones that
 	// sign or commit (#13), and the ones that read the store or the disk
 	// (#27), which a node could otherwise repeat as fast as it likes.
-	mux.HandleFunc("POST "+api.PathSync, c.nodeAuth(c.limited(limitSync, c.handleSync)))
-	mux.HandleFunc("POST "+api.PathRenew, c.renewAuth(c.limited(limitRenew, c.handleRenew)))
-	mux.HandleFunc("POST "+api.PathServiceCert, c.nodeAuth(c.limited(limitServiceCert, c.handleServiceCert)))
-	mux.HandleFunc("POST "+api.PathSSHCert, c.nodeAuth(c.limited(limitSSHCert, c.handleSSHCert)))
-	mux.HandleFunc("POST "+api.PathSSHHostCert, c.nodeAuth(c.limited(limitHostCert, c.handleSSHHostCert)))
-	mux.HandleFunc("POST "+api.PathGateConfig, c.nodeAuth(c.limited(limitGateConfig, c.handleGateConfig)))
-	mux.HandleFunc("POST "+api.PathRelease, c.nodeAuth(c.limited(limitRelease, c.handleRelease)))
-	mux.HandleFunc("POST "+api.PathRelaySync, c.nodeAuth(c.limited(limitRelaySync, c.handleRelaySync)))
-	mux.HandleFunc("POST "+api.PathRename, c.nodeAuth(c.limited(limitRename, c.handleRename)))
-	mux.HandleFunc("GET "+api.PathReleaseFiles+"{version}/{platform}/{name}", c.nodeAuth(c.limited(limitReleaseFile, c.handleReleaseFile)))
+	t.Handle("POST "+api.PathSync, routes.Node, c.limited(limitSync, c.handleSync))
+	t.Handle("POST "+api.PathRenew, routes.RenewingNode, c.limited(limitRenew, c.handleRenew))
+	t.Handle("POST "+api.PathServiceCert, routes.Node, c.limited(limitServiceCert, c.handleServiceCert))
+	t.Handle("POST "+api.PathSSHCert, routes.Node, c.limited(limitSSHCert, c.handleSSHCert))
+	t.Handle("POST "+api.PathSSHHostCert, routes.Node, c.limited(limitHostCert, c.handleSSHHostCert))
+	t.Handle("POST "+api.PathGateConfig, routes.Node, c.limited(limitGateConfig, c.handleGateConfig))
+	t.Handle("POST "+api.PathRelease, routes.Node, c.limited(limitRelease, c.handleRelease))
+	t.Handle("POST "+api.PathRelaySync, routes.Node, c.limited(limitRelaySync, c.handleRelaySync))
+	t.Handle("POST "+api.PathRename, routes.Node, c.limited(limitRename, c.handleRename))
+	t.Handle("GET "+api.PathReleaseFiles+"{version}/{platform}/{name}", routes.Node, c.limited(limitReleaseFile, c.handleReleaseFile))
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

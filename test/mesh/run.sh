@@ -30,10 +30,9 @@ relflag="-X github.com/team-mirae/subspace/core/release.testKeys=$relkeys"
 docker build -q -t subspace-mesh "$here" >/dev/null
 docker network create $net >/dev/null
 
-# The test mesh deliberately avoids 10.96.0.0/12, the live deployment's range:
-# when this machine is itself on the live mesh, Docker forwards stray test
-# packets out through the host, and live nodes would answer for test nodes
-# (a quarantined n2 at 10.97.0.1 "replied" via the real companion).
+# The test mesh has a range of its own: Docker forwards stray test packets out
+# through the host, and when that is itself on a mesh of the same range, that
+# mesh's nodes answer for the test's.
 log "coordinator"
 docker run -d --name hs$rid --network $net --network-alias hyperspace.test -v "$work:/w" subspace-mesh sleep infinity >/dev/null
 hs() { docker exec hs$rid /w/master "$@" -data /var/lib/hs -env /var/lib/hs.env; }

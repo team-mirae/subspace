@@ -232,6 +232,21 @@ func tickets(relay string, issued, expires time.Time, dsts ...Key) *api.SignedTi
 
 // newTestManager is a Manager with its own UDP socket and a node
 // certificate from ca.
+func init() { listenOwn = dualStack }
+
+// dualStack opens a UDP socket for IPv4 and IPv6 on a port that is free on
+// both. macOS, asked for any port on [::], also gives one that somebody holds
+// on 127.0.0.1, who then gets what is sent there; asked for 0.0.0.0 it doesn't.
+func dualStack() (*net.UDPConn, error) {
+	c, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		return nil, err
+	}
+	port := c.LocalAddr().(*net.UDPAddr).Port
+	c.Close()
+	return net.ListenUDP("udp", &net.UDPAddr{Port: port})
+}
+
 func newTestManager(t testing.TB, ca *testCA) *Manager {
 	node := ca.leaf(t, "n1.core.test")
 	m, err := New(Config{Cert: func() (*tls.Certificate, error) { return node, nil }, Roots: ca.pool,

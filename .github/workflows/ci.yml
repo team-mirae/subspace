@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: BSD-2-Clause
 name: ci
 
-# Tests run locally for now (scripts/test.sh); only basic.yml runs by itself.
-# This workflow runs when started by hand from the Actions tab. It holds no secrets and reads the
-# repository only; keep it that way, and never give it a pull_request_target
-# trigger. Actions are pinned to a commit, with the tag they came from beside it.
+# The long tests run locally (scripts/test.sh); basic.yml runs by itself, with
+# the rules and the unit tests. This workflow, with the race detector, all
+# targets and the suites, runs when started by hand from the Actions tab. It
+# holds no secrets and reads the repository only; keep it that way, and never
+# give it a pull_request_target trigger. Actions are pinned to a commit, with
+# the tag they came from beside it.
 on:
   workflow_dispatch:
 

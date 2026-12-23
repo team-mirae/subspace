@@ -17,7 +17,7 @@ import (
 // although the dual-stack socket reports the sender as ::ffff:a.b.c.d.
 func TestPunchConfirmsOnDualStackSocket(t *testing.T) {
 	listen := func() *net.UDPConn {
-		c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv6unspecified})
+		c, err := dualStack()
 		if err != nil {
 			t.Skip("no dual-stack UDP socket:", err)
 		}

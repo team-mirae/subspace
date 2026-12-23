@@ -30,6 +30,7 @@ import (
 type harness struct {
 	t      *testing.T
 	srv    *httptest.Server
+	ws     *web.Server
 	origin string
 	a      *auth.Service
 	client *http.Client
@@ -79,7 +80,7 @@ func newHarness(t *testing.T) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler = ws
+	handler, h.ws = ws, ws
 	jar, _ := cookiejar.New(nil)
 	h.client = h.srv.Client()
 	h.client.Jar = jar

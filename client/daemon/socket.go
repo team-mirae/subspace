@@ -60,75 +60,6 @@ type Response struct {
 	Renewed bool   `json:"renewed,omitempty"`
 }
 
-// Who may run what. The CLI socket is open to root and to the members of
-// one group (subspace on Linux, admin on macOS), and a group member must not
-// be able to turn that into root: enrolling with a coordinator of their
-// choice would make its user CA trusted by the managed sshd. So commands
-// that pick the coordinator, discard the identity, replace the daemon or
-// change what the host trusts or serves need a root caller, decided by the
-// peer's credentials (SO_PEERCRED / LOCAL_PEERCRED), not by the socket's
-// mode. Group members keep the day-to-day commands:
-//
-//	status, root, gate, sshcert  read-only, or a user certificate that the
-//	                             coordinator authorizes on its own (subspace ssh)
-//	up                           only to bring an enrolled node back up with
-//	                             its existing coordinator (no flags)
-//	down                         the tunnel's on/off switch: it changes no
-//	                             trust, the node stays enrolled, and whoever
-//	                             may re-up may also take it down
-//	release check                read the manifest (subspace update --check)
-//	sshserver status             read-only
-//
-// Root only: up that enrolls (node not enrolled, or any of server, CA file,
-// tranche or name given), logout, cert, sshhost, sshserver on/off, release
-// (staging a binary), reexec and rename (it changes the node's name and
-// certificate for everyone, as only its owner should). The code and page of an enrollment that
-// waits for approval are root's too: every status a group member is sent
-// comes without them (withoutCode).
-//
-// The gate socket answers gate and nothing else, for whoever can open it
-// (midway's user, through the socket's group).
-
-// errNeedsRoot is returned to unprivileged callers of root-only commands.
-var errNeedsRoot = errors.New("this command needs root (run it with sudo)")
-
-// authorize decides whether a caller may run req. privileged means the
-// caller is root (or the daemon's own user); enrolled is the node's
-// enrollment state; gateOnly marks the gate socket.
-func authorize(req Request, privileged, enrolled, gateOnly bool) error {
-	if gateOnly {
-		if req.Cmd != "gate" {
-			return errors.New("this socket only answers gate")
-		}
-		return nil
-	}
-	switch req.Cmd {
-	case "status", "root", "gate", "sshcert", "down":
-		return nil
-	case "up":
-		if privileged || enrolled && req.Server == "" && req.CAFile == "" && req.Tranche == "" && req.Name == "" {
-			return nil
-		}
-	case "release":
-		if privileged || req.Name == "check" {
-			return nil
-		}
-	case "sshserver":
-		if privileged || req.Name == "" || req.Name == "status" {
-			return nil
-		}
-	case "exit": // the node's users choose where their traffic goes
-		return nil
-	case "logout", "cert", "sshhost", "reexec", "rename":
-		if privileged {
-			return nil
-		}
-	default:
-		return errors.New("unknown command")
-	}
-	return errNeedsRoot
-}
-
 // privileged reports whether the peer of c is root or the daemon's own
 // user. Failing to read the credentials counts as unprivileged.
 func (d *Daemon) privileged(c net.Conn) bool {
@@ -244,13 +175,8 @@ func (d *Daemon) serveConn(c net.Conn, gateOnly bool) {
 	if err := authorize(req, privileged, d.enrolled(), gateOnly); err != nil {
 		resp.Error = err.Error()
 	} else {
-		switch {
-		case req.Cmd == "release":
-			c.SetDeadline(time.Now().Add(LongCallTimeout))
-		case req.Cmd == "rename":
-			c.SetDeadline(time.Now().Add(renameCallWait))
-		case req.Cmd == "gate" && req.KnownVersion != 0:
-			c.SetDeadline(time.Now().Add(gateCallWait)) // it may be held for a change
+		if cmd, _ := req.command(); cmd.wait != nil {
+			c.SetDeadline(time.Now().Add(cmd.wait(req)))
 		}
 		resp = d.handleFrom(req, uid)
 	}
@@ -279,61 +205,9 @@ func (d *Daemon) handle(req Request) Response { return d.handleFrom(req, -1) }
 // unknown).
 func (d *Daemon) handleFrom(req Request, uid int) Response {
 	var resp Response
-	var err error
-	switch req.Cmd {
-	case "up":
-		var fp string
-		if fp, err = Fingerprint(req.Fingerprint); err == nil {
-			resp.Status, err = d.Up(req.Server, req.CAFile, req.Tranche, req.Name, fp)
-		} else {
-			resp.Status = d.Status()
-		}
-	case "down":
-		resp.Status = d.Down()
-	case "logout":
-		resp.Status = d.Logout()
-	case "status":
-		resp.Status = d.Status()
-	case "root":
-		resp.CertPEM, resp.Name, err = d.RootPEM()
-	case "cert":
-		resp.CertPEM, resp.KeyPEM, resp.Name, err = d.ServiceCert(req.Name)
-	case "sshcert":
-		if req.SSH == nil {
-			err = errors.New("missing request")
-		} else {
-			resp.SSH, err = d.SSHCertFor(uid, *req.SSH)
-		}
-	case "gate":
-		resp.Gate, resp.Unchanged, err = d.GateConfig(req.KnownVersion)
-	case "release": // Name "check": manifest only; otherwise also stage the binary
-		resp.Release, err = d.FetchRelease(req.Name == "check")
-	case "reexec":
-		err = d.Reexec()
-	case "sshserver":
-		switch req.Name {
-		case "on", "off", "unguarded":
-			resp.Status, err = d.SetSSHServer(req.Name != "off", req.Name == "unguarded")
-		case "", "status":
-			resp.Status = d.Status()
-		default:
-			err = errors.New("ssh server: want on, off, unguarded or status")
-		}
-	case "exit":
-		if req.Name == "" || req.Name == "status" {
-			resp.Status = d.Status()
-		} else {
-			resp.Status, err = d.SetExit(req.Name, !req.Fallback)
-		}
-	case "sshhost":
-		resp.SSHHost, err = d.SSHHostCert(req.Key)
-	case "rename":
-		var res *api.RenameResponse
-		if res, resp.Renewed, err = d.Rename(req.Name); err == nil {
-			resp.OldName, resp.Name = res.OldName, res.Name
-		}
-	default:
-		err = errors.New("unknown command")
+	err := errUnknownCommand
+	if c, ok := req.command(); ok {
+		err = c.run(d, req, uid, &resp)
 	}
 	if err != nil {
 		resp.Error = err.Error()

@@ -13,12 +13,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/team-mirae/subspace/core/acme"
 	"github.com/team-mirae/subspace/core/ratelimit"
+	"github.com/team-mirae/subspace/master/routes"
 )
 
 // syncBuffer is a log sink several goroutines write to.
@@ -264,4 +267,33 @@ func TestListenPublicCapsConnections(t *testing.T) {
 func isTimeout(err error) bool {
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// The port-80 server has two routes, open to anyone: the answers to an ACME
+// server's questions, and a redirect to HTTPS. One more belongs here only if
+// anyone on the internet may call it without TLS.
+func TestPlainRoutes(t *testing.T) {
+	challenges := &acme.HTTP01Solver{}
+	challenges.Present(t.Context(), "", "tok", "tok.key")
+	tab := plainRoutes(challenges, "master.example.com")
+	want := []routes.Route{{Pattern: acme.HTTP01Path, Caller: routes.Anyone}, {Pattern: "/", Caller: routes.Anyone}}
+	if got := tab.Routes(); !slices.Equal(got, want) {
+		t.Errorf("the port-80 server has the routes %v, want %v", got, want)
+	}
+	for _, c := range []struct {
+		method, path string
+		code         int
+		body, to     string
+	}{
+		{"GET", acme.HTTP01Path + "tok", 200, "tok.key", ""},
+		{"GET", acme.HTTP01Path + "other", 404, "", ""},
+		{"GET", "/register/abc?x=1", 301, "", "https://master.example.com/register/abc?x=1"},
+		{"POST", "/api/v1/sync", 301, "", "https://master.example.com/api/v1/sync"},
+	} {
+		w := httptest.NewRecorder()
+		tab.ServeHTTP(w, httptest.NewRequest(c.method, c.path, nil))
+		if w.Code != c.code || w.Header().Get("Location") != c.to || c.body != "" && w.Body.String() != c.body {
+			t.Errorf("%s %s: %d to %q, %q", c.method, c.path, w.Code, w.Header().Get("Location"), w.Body.String())
+		}
+	}
 }

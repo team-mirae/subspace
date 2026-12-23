@@ -14,6 +14,7 @@ import (
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/ratelimit"
 	"github.com/team-mirae/subspace/master/db"
+	"github.com/team-mirae/subspace/master/routes"
 	"github.com/team-mirae/subspace/master/store"
 )
 
@@ -78,7 +79,7 @@ func TestConnNodeListener(t *testing.T) {
 		return store.Delete(tx, db.Nodes, old.result.NodeID)
 	})
 
-	mux := http.NewServeMux()
+	mux := routes.New()
 	w.c.Register(mux)
 	srv := httptest.NewUnstartedServer(mux)
 	lim := ratelimit.Limits{Pending: 16, Total: 16, PerClient: 16, NodeTotal: 16, NodePerClient: 16, NodePerNode: 4, Node: w.c.ConnNode}

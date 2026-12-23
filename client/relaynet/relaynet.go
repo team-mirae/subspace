@@ -174,6 +174,9 @@ type relay struct {
 	lastErr        string
 }
 
+// listenOwn opens a Manager's own socket (a variable for the tests).
+var listenOwn = func() (*net.UDPConn, error) { return net.ListenUDP("udp", nil) }
+
 // New returns a Manager; call Update with the relays from each map.
 func New(cfg Config) (*Manager, error) {
 	if cfg.Log == nil {
@@ -188,7 +191,7 @@ func New(cfg Config) (*Manager, error) {
 	m := &Manager{cfg: cfg, relays: map[string]*relay{}, echoes: map[[relayproto.TxIDLen]byte]echoWait{},
 		pace: pace{minReregister, minSession, firstBackoff}}
 	if cfg.SendUDP == nil {
-		c, err := net.ListenUDP("udp", nil)
+		c, err := listenOwn()
 		if err != nil {
 			return nil, err
 		}

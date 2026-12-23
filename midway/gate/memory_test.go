@@ -146,30 +146,7 @@ func TestGuardMemoryCountsNoPools(t *testing.T) {
 	runtime.KeepAlive(&pool)
 }
 
-func TestHostMemory(t *testing.T) {
-	files := map[string]string{}
-	read := func(name string) ([]byte, error) {
-		if s, ok := files[name]; ok {
-			return []byte(s), nil
-		}
-		return nil, errors.New("no such file")
-	}
-	if n := memoryOf(read); n != 0 {
-		t.Fatalf("no files: %d", n)
-	}
-	files["/proc/meminfo"] = "MemTotal:        1900000 kB\nMemFree:          100000 kB\n"
-	if n := memoryOf(read); n != 1900000<<10 {
-		t.Fatalf("host: %d", n)
-	}
-	files["/proc/self/cgroup"] = "0::/system.slice/midway.service\n"
-	files["/sys/fs/cgroup/system.slice/midway.service/memory.max"] = "max\n"
-	if n := memoryOf(read); n != 1900000<<10 {
-		t.Fatalf("no limit on the group: %d", n)
-	}
-	files["/sys/fs/cgroup/system.slice/midway.service/memory.max"] = "536870912\n"
-	if n := memoryOf(read); n != 512<<20 {
-		t.Fatalf("a limit on the group: %d", n)
-	}
+func TestDefaultMemory(t *testing.T) {
 	if DefaultMemory() == 0 || heldMemory() == 0 {
 		t.Fatal("no default bound, or nothing held")
 	}

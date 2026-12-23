@@ -303,6 +303,7 @@ func cmdServe(args []string) error {
 	}
 	defer s.Close()
 	log := c.Log
+	limitMemory(log)
 	// Finding #37 is in force for every node only with this: until then a
 	// pair with a client older than v0.5.8 in it is told what it was.
 	c.WithholdFromOldClients = *withholdOld

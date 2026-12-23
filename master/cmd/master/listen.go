@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -18,10 +19,32 @@ import (
 )
 
 const (
-	// maxStreams is how many requests one HTTP/2 connection may have in
-	// flight (net/http allows 250 by default). A node holds one long-poll
-	// and makes a few short calls; a browser loads a page and its script.
-	maxStreams = 32
+	// maxNodeStreams is how many requests one HTTP/2 connection of a node
+	// may have in flight (net/http allows 250 by default): a node holds one
+	// long-poll and makes a few short calls.
+	maxNodeStreams = 32
+
+	// maxAnonStreams is the same for a connection without a node's
+	// certificate. A browser that loads a page, its style and its script,
+	// or a client that enrolls, needs no more at once; what a browser wants
+	// beyond it, it asks for as the first answers come.
+	maxAnonStreams = 4
+
+	// maxHeader bounds the headers of a request. The longest there are
+	// belong to browsers: a session cookie of under 100 bytes, and whatever
+	// other sites of the same domain have set for all of it.
+	maxHeader = 16 << 10
+
+	// maxFrame is the largest HTTP/2 frame the server takes, the least the
+	// protocol lets it say (net/http takes 1 MiB by default): a connection
+	// keeps a buffer as large as the largest frame it was sent.
+	maxFrame = 16 << 10
+
+	// maxAnonUnread is how much of its requests' bodies an HTTP/2
+	// connection without a node's certificate may have sent ahead of the
+	// handlers that read them (net/http takes 1 MiB by default). Such a
+	// body is 64 KiB at most (web's maxBody).
+	maxAnonUnread = 64 << 10
 
 	// keepAlive is how long a public connection is silent before TCP
 	// probes it. Go's default is 15 s: four probes a minute, from each
@@ -36,10 +59,90 @@ const (
 // deadline where they are read (ratelimit.ReadBody), or once the handler
 // has answered without reading them (anonBodyWait), and what a client can
 // hold open is bounded by the stream and connection limits (finding #41).
+//
+// Requests are built, headers and all, before any handler sees them, so
+// how much of them the server can be made to hold is for these limits
+// alone: with the connection pools at their defaults, 1,024 connections
+// without a node's certificate have 4,096 requests in flight between
+// them, of maxHeader each. On its own the server gives every connection
+// the limits of an anonymous one; usePools tells nodes apart.
 func publicServer(h http.Handler, log *slog.Logger) *http.Server {
-	return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10,
-		HTTP2:    &http.HTTP2Config{MaxConcurrentStreams: maxStreams},
-		ErrorLog: serverLog(log, "https")}
+	return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: maxHeader,
+		HTTP2: anonHTTP2(), ErrorLog: serverLog(log, "https")}
+}
+
+// anonHTTP2 and nodeHTTP2 are the HTTP/2 limits of a connection without a
+// node's certificate, and of a node's.
+func anonHTTP2() *http.HTTP2Config {
+	return &http.HTTP2Config{MaxConcurrentStreams: maxAnonStreams, MaxReadFrameSize: maxFrame,
+		MaxReceiveBufferPerConnection: maxAnonUnread, MaxReceiveBufferPerStream: maxAnonUnread}
+}
+
+func nodeHTTP2() *http.HTTP2Config {
+	return &http.HTTP2Config{MaxConcurrentStreams: maxNodeStreams, MaxReadFrameSize: maxFrame}
+}
+
+// splitHTTP2 has srv serve HTTP/2 with the limits of nodeHTTP2 on the
+// connections node accepts, and with those of anonHTTP2 on every other
+// one. A server tells its clients these limits before their first
+// request, and has one set of them, so there is a server for each kind.
+// srv goes on accepting connections, shaking hands and serving HTTP/1.1; a
+// connection that chose HTTP/2 is handed to one of the two
+// (http.Server.TLSNextProto) once its handshake has shown whose it is.
+// They take their settings and hooks from srv as it is now, and shut down
+// with it.
+func splitHTTP2(srv *http.Server, node func(tls.ConnectionState) bool) {
+	with := func(conf *http.HTTP2Config) *http.Server {
+		s := &http.Server{Handler: srv.Handler, HTTP2: conf, MaxHeaderBytes: srv.MaxHeaderBytes,
+			ReadHeaderTimeout: srv.ReadHeaderTimeout, IdleTimeout: srv.IdleTimeout, ErrorLog: srv.ErrorLog,
+			ConnState: srv.ConnState, ConnContext: srv.ConnContext}
+		srv.RegisterOnShutdown(func() { s.Shutdown(context.Background()) })
+		return s
+	}
+	anons, nodes := with(anonHTTP2()), with(nodeHTTP2())
+	srv.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){
+		"h2": func(_ *http.Server, c *tls.Conn, _ http.Handler) {
+			s := anons
+			if node(c.ConnectionState()) {
+				s = nodes
+			}
+			// Serve returns once the connection is closed, or at once when
+			// the server is shutting down; srv closes it then.
+			s.Serve(&handedOver{c: &handedConn{Conn: c, closed: make(chan struct{})}})
+		},
+	}
+}
+
+// handedOver is a listener with one connection, already accepted. After it
+// there is nothing more to accept, which it says when the connection is
+// closed.
+type handedOver struct {
+	c    *handedConn
+	done bool // the connection has been accepted
+}
+
+func (l *handedOver) Accept() (net.Conn, error) {
+	if !l.done {
+		l.done = true
+		return l.c, nil
+	}
+	<-l.c.closed
+	return nil, net.ErrClosed
+}
+
+func (l *handedOver) Close() error   { return nil }
+func (l *handedOver) Addr() net.Addr { return l.c.LocalAddr() }
+
+// handedConn is the connection of a handedOver: closed is closed with it.
+type handedConn struct {
+	*tls.Conn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (c *handedConn) Close() error {
+	defer c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
 }
 
 // redirectServer is the port-80 server. It answers an ACME challenge or a
@@ -130,12 +233,15 @@ const anonBodyWait = 2 * time.Second
 // client stops taking its answer, or does not send the body it declared,
 // is closed (ratelimit.Listener.CutStalls, round-8 #209 follow-up: such
 // connections stayed active, and active anonymous connections from 32
-// /24s held the whole anonymous pool). Call it with srv.Handler as it
-// will be served.
+// /24s held the whole anonymous pool). A connection with a certificate the
+// node pool takes gets a node's HTTP/2 limits, every other one those of an
+// anonymous connection (splitHTTP2). Call it with srv as it will be
+// served.
 func usePools(srv *http.Server, pools *ratelimit.Listener) {
 	srv.ConnState = pools.ConnState
 	srv.ConnContext = pools.ConnContext
 	srv.Handler = pools.CutStalls(srv.Handler)
+	splitHTTP2(srv, pools.NodeCert)
 }
 
 // connLimits are the limits of one public listener (ratelimit.Limits).

@@ -4,6 +4,8 @@ package sshd
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"io"
 	"log/slog"
 	"net/netip"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/sshcert"
 )
 
 // Finding #12: the managed sshd accepts only certificates issued for this
@@ -71,6 +74,34 @@ func TestDropInLegacy(t *testing.T) {
 	os.WriteFile(p, []byte("HostCertificate /x\nTrustedUserCAKeys /y\n"+strings.Join(PrincipalsDirectives("a.core.mesh"), "\n")+"\n"), 0o644)
 	if dropInLegacy(p) {
 		t.Fatal("bound drop-in reported legacy")
+	}
+}
+
+// The end of a cached certificate, of one that never ends too, is a time
+// that can be compared and written as JSON, which the status is.
+func TestCachedCertEnd(t *testing.T) {
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	_, ca, _ := ed25519.GenerateKey(rand.Reader)
+	now := time.Now()
+	for _, v := range []uint64{uint64(now.Add(time.Hour).Unix()), 253402300800, 1 << 40, 1<<63 - 1, 1 << 63, sshcert.Forever} {
+		c := &sshcert.Certificate{Key: pub, Serial: 1, Type: sshcert.HostCert, KeyID: "test", ValidPrincipals: []string{"n.core.mesh.test"}, ValidBefore: v}
+		if err := sshcert.Sign(c, ca); err != nil {
+			t.Fatal(err)
+		}
+		line, err := c.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &Manager{Dir: t.TempDir(), Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Enrollment: "e1"}
+		for name, b := range map[string]string{"enrollment": "e1", "tranche": "core", "user_ca.pub": "ca", "ssh_host_ed25519_key-cert.pub": string(line)} {
+			if err := os.WriteFile(m.path(name), []byte(b), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m.loadCachedCert()
+		if _, err := m.certUntil.MarshalJSON(); err != nil || !m.certUntil.After(now) {
+			t.Errorf("a certificate valid before %d ends %v (%v)", v, m.certUntil, err)
+		}
 	}
 }
 

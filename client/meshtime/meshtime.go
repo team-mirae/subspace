@@ -34,6 +34,7 @@ package meshtime
 import (
 	"log/slog"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -89,10 +90,22 @@ type Clock struct {
 	doubt atomic.Bool
 
 	mu sync.Mutex
-	// claim is a time too far from the one kept to be taken at once
-	// (MaxStep), since when the master has been saying so; nil for none.
-	claim  *reading
+	// claims are times too far from the one kept to be taken at once
+	// (MaxStep) that the master said and hasn't gone back on: every answer
+	// since was within MaxStep of each. (More than one, for its clock may be
+	// set again; they are more than exact apart, so they stay few.)
+	claims []reading
 	logged time.Time // when a claim was last reported
+	// steps are the last stepAfter's that were taken without a word, crept
+	// when their sum was last reported.
+	steps []step
+	crept time.Time
+}
+
+// step is how far an answer that came at a moment moved the time.
+type step struct {
+	at time.Time
+	by time.Duration
 }
 
 // reading is what the time was at one moment.
@@ -104,6 +117,12 @@ type reading struct {
 
 // later is the reading's time at the moment sys, which came after it.
 func (r *reading) later(sys time.Time) time.Time { return r.mesh.Add(wireguard.Lasted(sys, r.sys)) }
+
+// from is how far the reading's time at the moment sys is outside lo to hi.
+func (r *reading) from(sys, lo, hi time.Time) time.Duration {
+	t := r.later(sys)
+	return within(t, lo, hi).Sub(t).Abs()
+}
 
 // New returns a clock that shows the system's time until the first answer.
 func New(log *slog.Logger) *Clock {
@@ -178,55 +197,92 @@ func (c *Clock) Answered(sent, got, date time.Time) {
 		kept = old.later(got)
 	}
 	mesh := within(kept, lo, hi)
-	step := mesh.Sub(kept)
+	by := mesh.Sub(kept)
+	slow := off > exact
 	if old != nil {
+		far := max(lo.Sub(kept).Abs(), hi.Sub(kept).Abs()) > MaxStep
 		switch known := old.off + wireguard.Lasted(got, old.sys)/driftPart; {
-		case step.Abs() <= known:
+		case by.Abs() <= known:
 			// The time was known no better than that: the clocks drifted.
 			// What was known of it holds, beside what the answer tells.
 			off = min(off, known)
-		case off > exact:
-			// The master's clock was set, by step or up to off more.
+		case slow:
+			// The master's clock was set, by by or up to off more.
 			c.doubt.Store(true)
 			return
-		case max(lo.Sub(kept).Abs(), hi.Sub(kept).Abs()) > MaxStep && !c.believed(got, mesh, lo, hi, step):
+		case far && !c.believed(got, mesh, lo, hi, by):
 			c.doubt.Store(false)
 			return
 		}
+		if !far || by.Abs() <= MaxStep {
+			c.stepped(got, by)
+		}
 	}
-	c.claim = nil
-	c.doubt.Store(false)
+	// A slow answer agrees with almost any time, so one that agrees with the
+	// time kept settles nothing: what is in doubt still is, and the master
+	// still says what it said, unless the answer rules that out too.
+	c.disclaim(got, lo, hi)
+	if !slow {
+		c.claims = nil
+		c.doubt.Store(false)
+	}
 	c.at.Store(&reading{sys: got, mesh: mesh, off: off})
-	if old == nil && step.Abs() > worthSaying {
-		c.log.Warn("this node's clock is wrong by the master's; key exchanges and hole punching go by the master's, but SSH and TLS go by this node's: turn on time synchronization", "clock", ahead(-step))
+	if old == nil && by.Abs() > worthSaying {
+		c.log.Warn("this node's clock is wrong by the master's; key exchanges and hole punching go by the master's, but SSH and TLS go by this node's: turn on time synchronization", "clock", ahead(-by))
 	}
 }
 
-// believed reports whether a step longer than MaxStep, to the time mesh, is
-// taken: the master's answer puts the time at the moment got between lo and
-// hi. c.mu is held.
-func (c *Clock) believed(got, mesh, lo, hi time.Time, step time.Duration) bool {
+// stepped notes that the answer that came at the moment got moved the time
+// by by, and says so if the steps of the last stepAfter come to more than one
+// may be. (They are taken: the master is believed, one step at a time.)
+// c.mu is held.
+func (c *Clock) stepped(got time.Time, by time.Duration) {
+	if by == 0 {
+		return
+	}
+	c.steps = slices.DeleteFunc(append(c.steps, step{got, by}), func(s step) bool { return wireguard.Lasted(got, s.at) >= stepAfter })
+	var all time.Duration
+	for _, s := range c.steps {
+		all += s.by.Abs()
+	}
+	if all > MaxStep && (c.crept.IsZero() || wireguard.Elapsed(got, c.crept) >= logEvery) {
+		c.crept = got
+		c.log.Warn("the master's clock moved by more than two minutes within ten, in shorter steps; this node goes by it", "steps", len(c.steps), "together", all.Round(time.Second))
+	}
+}
+
+// believed reports whether a step longer than MaxStep, by by to the time
+// mesh, is taken: the master's answer puts the time at the moment got between
+// lo and hi. c.mu is held.
+func (c *Clock) believed(got, mesh, lo, hi time.Time, by time.Duration) bool {
 	if sys := got.Round(0); within(sys, lo, hi).Sub(sys).Abs() <= MaxStep {
 		// Two clocks against the one kept here, which stood still while the
 		// machine did (a virtual machine that was paused, say).
-		c.log.Info("the time moved by more than two minutes; this node's clock and the master's agree on it", "by", step.Round(time.Second))
+		c.log.Info("the time moved by more than two minutes; this node's clock and the master's agree on it", "by", by.Round(time.Second))
 		return true
 	}
-	if c.claim != nil {
-		if was := c.claim.later(got); within(was, lo, hi).Sub(was).Abs() <= MaxStep {
-			if wireguard.Lasted(got, c.claim.sys) < stepAfter {
-				return false
-			}
-			c.log.Warn("the master's clock moved by more than two minutes and stayed there; going by it now", "by", step.Round(time.Second))
+	c.disclaim(got, lo, hi)
+	for _, r := range c.claims {
+		if wireguard.Lasted(got, r.sys) >= stepAfter {
+			c.log.Warn("the master's clock moved by more than two minutes and stayed there; going by it now", "by", by.Round(time.Second))
 			return true
 		}
 	}
-	c.claim = &reading{sys: got, mesh: mesh}
+	if slices.ContainsFunc(c.claims, func(r reading) bool { return r.from(got, lo, hi) <= exact }) {
+		return false
+	}
+	c.claims = append(c.claims, reading{sys: got, mesh: mesh})
 	if c.logged.IsZero() || wireguard.Elapsed(got, c.logged) >= logEvery {
 		c.logged = got
-		c.log.Warn("the master's clock moved by more than two minutes; not going by it unless it stays there", "by", step.Round(time.Second), "wait", stepAfter)
+		c.log.Warn("the master's clock moved by more than two minutes; not going by it unless it stays there", "by", by.Round(time.Second), "wait", stepAfter)
 	}
 	return false
+}
+
+// disclaim forgets the claims that an answer which puts the time at the
+// moment got between lo and hi goes back on. c.mu is held.
+func (c *Clock) disclaim(got, lo, hi time.Time) {
+	c.claims = slices.DeleteFunc(c.claims, func(r reading) bool { return r.from(got, lo, hi) > MaxStep })
 }
 
 // Nanos is t in nanoseconds since 1970, or the nearest there is: 0 for a time

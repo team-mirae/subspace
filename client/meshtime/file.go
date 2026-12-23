@@ -16,11 +16,16 @@ const FileName = "meshtime"
 // Load takes the time the last run saved in dir: until the master's first
 // answer, Now is no earlier than that time and what has passed since the
 // call. A file that is not there or holds no time a clock shows is ignored.
+//
+// The file counts once and is removed: a time that was wrong is gone after
+// one run, also if that run is killed.
 func (c *Clock) Load(dir string) {
-	b, err := os.ReadFile(filepath.Join(dir, FileName))
+	p := filepath.Join(dir, FileName)
+	b, err := os.ReadFile(p)
 	if err != nil {
 		return
 	}
+	os.Remove(p)
 	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(b)))
 	if err != nil || t.Before(earliest) || !t.Before(latest) {
 		return
@@ -28,14 +33,11 @@ func (c *Clock) Load(dir string) {
 	c.resumed.Store(&reading{sys: c.now(), mesh: t})
 }
 
-// Save writes the time to dir for the next run, as far as it comes from the
-// master, in this run or one before: never the system's, which may be right
-// by then and was not here.
+// Save writes the time to dir for the next run if the master told it in this
+// one. It writes neither the system's, which may be right by then and was not
+// here, nor the last run's, which nobody has confirmed since.
 func (c *Clock) Save(dir string) error {
 	r := c.at.Load()
-	if r == nil {
-		r = c.resumed.Load()
-	}
 	if r == nil {
 		return nil
 	}

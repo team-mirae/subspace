@@ -72,6 +72,43 @@ func TestReportedEndpointsFiltered(t *testing.T) {
 	}
 }
 
+// Peers are told a client version only if it is one a build has; the
+// coordinator's own list has it as it was reported.
+func TestReportedVersionsPassedOn(t *testing.T) {
+	w := setup(t)
+	now := time.Now()
+	w.setClock(func() time.Time { return now })
+	mac, web := w.enroll("mac", "core"), w.enroll("web1", "edge")
+	w.sync(mac, 0)
+	for _, c := range []struct {
+		version string
+		passed  bool
+	}{
+		{"v0.5.21", true}, {"v0.5.21-3-gabc1234", true}, {"v0.5.21-dirty", true}, {"v10.0.1-12-gabcdef0123-dirty", true},
+		{"dev", false}, {"0.5.21", false}, {"v0.5", false}, {"v0.5.21-rc1", false}, {"v0.5.21+mac.core.mesh", false},
+		{"mac.core.mesh.test", false}, {"v0.5.21-3-gabc1234-mac", false}, {"v1234567890.1.1", false}, {"", false},
+	} {
+		now = now.Add(6 * time.Minute) // (past what bounds the changes of a version)
+		if _, code := w.syncWith(web, api.SyncRequest{WGPort: 51820, PQPort: 51821, ClientVersion: c.version, Instance: "aaaa"}); code != 200 {
+			t.Fatal(code)
+		}
+		m, _ := w.sync(mac, 0)
+		p, want := peerByName(m, "web1"), ""
+		if c.passed {
+			want = c.version
+		}
+		if p == nil || p.Endpoints == nil {
+			t.Fatalf("a node that reports %q is not in its peer's map as a live one", c.version)
+		}
+		if p.ClientVersion != want {
+			t.Errorf("a node that reports %q has the version %q in its peer's map, want %q", c.version, p.ClientVersion, want)
+		}
+		if got := w.c.ClientVersions()[web.result.NodeID]; got != c.version {
+			t.Errorf("a node that reports %q is listed with %q", c.version, got)
+		}
+	}
+}
+
 // A node that keeps changing its session token or version changes its
 // peers' maps (and has them re-key with it) only so often.
 func TestIdentityChurnLimited(t *testing.T) {

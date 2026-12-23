@@ -96,6 +96,12 @@ type EnrollStartResponse struct {
 	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
+// PollEvery is Interval as a time, at least a second and at most a minute,
+// whatever number the answer carries.
+func (r *EnrollStartResponse) PollEvery() time.Duration {
+	return time.Duration(min(max(r.Interval, 1), 60)) * time.Second
+}
+
 // EnrollPoll asks whether the user has approved.
 type EnrollPoll struct {
 	DeviceCode string `json:"device_code"`
@@ -568,7 +574,8 @@ type Peer struct {
 	PQPort    uint16           `json:"pq_port"`
 	SSHPort   uint16           `json:"ssh_port,omitempty"` // managed sshd, if running
 	// ClientVersion is the peer's last reported client version ("" if it
-	// hasn't synced since the coordinator started). Nodes use the v1 PQ
+	// hasn't synced since the coordinator started, or reported one that is
+	// neither a release nor a build after one: "dev"). Nodes use the v1 PQ
 	// exchange only with peers on a release older than v0.2.0.
 	ClientVersion string `json:"client_version,omitempty"`
 	// MayOpen is true when this node may open connections to the peer;

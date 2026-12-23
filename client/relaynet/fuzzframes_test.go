@@ -56,10 +56,6 @@ const (
 	fops
 )
 
-// maxCounter bounds the counters an input can choose. No session gets near it:
-// at a million frames a second that takes 146,000 years.
-const maxCounter = 1 << 62
-
 // fplaces is how many destinations the session's bundle has: more than one
 // byte can name.
 const fplaces = 300
@@ -334,15 +330,9 @@ func playFrames(t *testing.T, session uint8, input []byte) int {
 			k[0], k[5], k[31] = rd.byte(), rd.byte(), 1
 			return k
 		}
-		// counter reads a counter near the one the session expects next, and
-		// below maxCounter.
-		counter := func() uint64 {
-			b := rd.byte()
-			if c := w.last + 1 + uint64(int64(int8(b))); c < maxCounter {
-				return c
-			}
-			return uint64(b)
-		}
+		// counter reads a counter near the one the session expects next. (A
+		// new session's can be just below 2^64.)
+		counter := func() uint64 { return w.last + 1 + uint64(int64(int8(rd.byte()))) }
 		for n := 0; len(rd.b) > 0 && n < 64; n++ {
 			switch op := rd.byte() % fops; op {
 			case fopRaw, fopRawOther:

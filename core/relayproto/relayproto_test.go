@@ -220,6 +220,38 @@ func TestPunchKey(t *testing.T) {
 
 // The last counter must not hang the window (the loop that clears skipped
 // bits used to run "while i <= ctr", which 2^64-1 never ends).
+// Pass has all counters up to one count as accepted, and no later one.
+func TestReplayPass(t *testing.T) {
+	for _, last := range []uint64{0, 1, 5, 63, 64, 1000, 1024, 5000, math.MaxUint64} {
+		for _, back := range []uint64{0, 1, 2, 63, 64, 700, 1022, 1023, 1024, 3000} {
+			if back > last {
+				continue
+			}
+			var w Replay
+			w.Accept(last)
+			w.Pass(last - back)
+			for d := range uint64(1100) {
+				c := last - d
+				if d > last || c == 0 {
+					break
+				}
+				if got, want := w.Accept(c), c != last && c > last-back && d < 1024; got != want {
+					t.Fatalf("at %d, passed %d: %d accepted %v, want %v", last, last-back, c, got, want)
+				}
+			}
+			if w.Last() != last {
+				t.Fatalf("the highest counter went from %d to %d", last, w.Last())
+			}
+		}
+	}
+	var w Replay
+	w.Accept(100)
+	w.Pass(200)
+	if w.Accept(200) || w.Accept(150) || !w.Accept(201) {
+		t.Fatal("passing a counter ahead of the window")
+	}
+}
+
 func TestReplayLastCounter(t *testing.T) {
 	var w Replay
 	if !w.Accept(math.MaxUint64 - 5) {

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/team-mirae/subspace/core/ahead"
 	"github.com/team-mirae/subspace/core/crypto/chacha20poly1305"
 )
 
@@ -154,12 +155,12 @@ type Peer struct {
 	// Initiator: the timestamp of the last initiation made.
 	sentTimestamp [tai64nSize]byte
 
-	// Responder: replay and flood protection for initiations. (See
-	// freshTimestamp; aheadFirst and aheadLast are zero for none.)
-	latestTimestamp       [tai64nSize]byte
-	aheadFirst, aheadLast [tai64nSize]byte
-	standIn               [tai64nSize]byte // latestTimestamp if no initiation carried it
-	lastInitiation        time.Time
+	// Responder: replay and flood protection for initiations (see
+	// freshTimestamp). ahead has its timestamps as strings, for their order.
+	latestTimestamp [tai64nSize]byte
+	standIn         bool // no initiation carried latestTimestamp
+	ahead           ahead.Times[string]
+	lastInitiation  time.Time
 
 	// Towards the remote: mac1/cookie keys derived from its public key, the
 	// latest cookie it sent us, and the mac1 of our last handshake message.
@@ -368,16 +369,17 @@ const (
 )
 
 // freshTimestamp reports whether an initiation with the timestamp ts may be
-// taken: whether it is later than every one taken before.
+// taken: whether it is later than the latest taken before.
 //
-// Timestamps far ahead of this node's clock are the exception: one of the
+// Timestamps well ahead of this node's clock are the exception: one of the
 // two clocks was wrong when they were taken. If it was the peer's, all that
 // it sends once its clock is right comes before them, and it would be kept
-// out until that time comes. So they are counted apart: nothing between the
-// first and the last of them is taken again, and a timestamp that is not
-// ahead is held against the latest of the others. If it was this node's
-// clock, it gets to them when it is put right, and they count like any
-// other. No timestamp is taken twice either way.
+// out until that time comes. So they are counted apart (core/ahead): each is
+// refused a second time, and one that is not ahead is held against the latest
+// of the others. One that is more than maxClockAhead ahead has to be later
+// than all of them too, as from a clock that is wrong and runs on. If it was
+// this node's clock, it gets to them when it is put right, and they count
+// like any other.
 //
 // The third case is that both were wrong and are right again, which is one
 // clock's doing where the nodes go by the same (Date). The latest timestamp
@@ -385,51 +387,52 @@ const (
 // started again since, and forgotten it, would be kept out for that long. So
 // it is moved to those ahead, and the end of the two minutes takes its
 // place, which comes after all that was taken while the clock was right: the
-// peer is heard two minutes after its first try. Only here can a timestamp be taken a second
-// time, by an initiation from while the clocks were wrong, recorded and sent
-// again when its time comes, if the peer has sent none later by then. It
-// gets a response and nothing else: the session can't be confirmed without
-// the peer's keys. p.mu is held.
+// peer is heard two minutes after its first try. Only here can a timestamp be
+// taken a second time, by an initiation from while the clocks were wrong,
+// recorded and sent again when its time comes, if the peer has sent none
+// later by then. It gets a response and nothing else, for the session can't
+// be confirmed without the peer's keys, and it doesn't keep the peer's own
+// out for more than ahead.Well. p.mu is held.
 func (p *Peer) freshTimestamp(ts [tai64nSize]byte, now time.Time) bool {
 	limit := tai64n(now.Add(maxClockAhead))
-	if tai64nAfter(p.aheadLast, p.latestTimestamp) && !tai64nAfter(p.aheadLast, limit) {
-		p.latestTimestamp = p.aheadLast
-		clear(p.aheadFirst[:])
-		clear(p.aheadLast[:])
-	}
 	if tai64nAfter(p.latestTimestamp, tai64n(now.Add(maxClockAhead+clockSetBack))) {
-		if p.aheadLast == [tai64nSize]byte{} {
-			p.aheadFirst, p.aheadLast = p.latestTimestamp, p.latestTimestamp
-		} else if p.latestTimestamp != p.standIn {
-			p.aheadFirst = p.latestTimestamp
+		if !p.standIn {
+			p.ahead.Add(string(p.latestTimestamp[:]))
 		}
-		p.latestTimestamp, p.standIn = limit, limit
+		p.latestTimestamp, p.standIn = limit, true
 	}
-	switch {
-	case !tai64nAfter(ts, p.latestTimestamp):
+	date := tai64n(now)
+	if last := p.ahead.Passed(string(date[:])); last > string(p.latestTimestamp[:]) {
+		p.latestTimestamp, p.standIn = [tai64nSize]byte([]byte(last)), false
+	}
+	if !tai64nAfter(ts, p.latestTimestamp) || p.ahead.Has(string(ts[:])) {
 		return false
-	case tai64nAfter(ts, limit):
-		return tai64nAfter(ts, p.aheadLast)
 	}
-	return p.aheadLast == [tai64nSize]byte{} || tai64nAfter(p.aheadFirst, ts)
+	return !tai64nAfter(ts, limit) || string(ts[:]) > p.ahead.Last()
 }
 
 // noteTimestamp records that an initiation with the timestamp ts, which
 // freshTimestamp let through, was taken. p.mu is held.
 func (p *Peer) noteTimestamp(ts [tai64nSize]byte, now time.Time) {
-	if !tai64nAfter(ts, tai64n(now.Add(maxClockAhead))) {
-		p.latestTimestamp = ts
+	if !tai64nAfter(ts, tai64n(now.Add(ahead.Well))) {
+		p.latestTimestamp, p.standIn = ts, false
 		return
 	}
-	if p.aheadLast == [tai64nSize]byte{} {
-		p.aheadFirst = ts
-		if p.latestTimestamp == [tai64nSize]byte{} {
-			// The first from this peer: what it sent before now is old.
-			p.latestTimestamp = tai64n(now)
-			p.standIn = p.latestTimestamp
+	p.ahead.Add(string(ts[:]))
+	// What the peer sent before is old: all of it if this is the first from
+	// it, else (for its clock may be put right the next moment, to a little
+	// behind this one) what is no longer about now. After one that is far
+	// ahead nothing is known of when the peer sends the next.
+	old := tai64n(now)
+	if p.latestTimestamp != ([tai64nSize]byte{}) {
+		if tai64nAfter(ts, tai64n(now.Add(maxClockAhead))) {
+			return
 		}
+		old = tai64n(now.Add(-ahead.Well))
 	}
-	p.aheadLast = ts
+	if tai64nAfter(old, p.latestTimestamp) {
+		p.latestTimestamp, p.standIn = old, true
+	}
 }
 
 // CreateResponse answers a consumed initiation, using localIndex as the

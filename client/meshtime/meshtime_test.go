@@ -3,9 +3,11 @@
 package meshtime
 
 import (
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -193,6 +195,144 @@ func TestASlowAnswerDoesNotHideALongStep(t *testing.T) {
 	}
 }
 
+// Nor does an answer so slow that the time kept agrees with it as well: the
+// ten minutes run on through it, and what it doesn't tell is still asked for.
+func TestASlowAnswerSettlesNothing(t *testing.T) {
+	const set = 4 * time.Minute
+	for _, by := range []time.Duration{-set, set} {
+		b := newBench(t, 0)
+		b.answer(0, 0, 0)
+		b.master = by
+		b.answer(0, 0, 0)
+		b.near("while it is new", -by, 2*time.Second)
+		b.answer(set, 0, set)
+		b.near("after a slow answer", -by, 2*time.Second)
+		b.pass(2 * time.Minute)
+		b.answer(0, 0, 0)
+		b.near("ten minutes on", 0, 2*time.Second)
+
+		// One that rules out what the master said before does end that.
+		b = newBench(t, 0)
+		b.answer(0, 0, 0)
+		b.master = by
+		b.answer(0, 0, 0)
+		b.master = 0
+		b.pass(4 * time.Minute)
+		b.answer(30*time.Second, 0, 30*time.Second)
+		b.master = by
+		b.pass(6 * time.Minute)
+		b.answer(0, 0, 0)
+		b.near("a second time", -by, 2*time.Second)
+	}
+	b := newBench(t, 0)
+	b.answer(0, 0, 0)
+	b.master = 100 * time.Second
+	b.answer(0, 55*time.Second, 0)
+	b.answer(2*time.Minute, 0, 2*time.Minute)
+	if !b.Vague() {
+		t.Fatal("the master's clock was set, by how much was never heard, and it isn't asked")
+	}
+	b.answer(0, 0, 0)
+	b.near("asked", 0, 2*time.Second)
+	if b.Vague() {
+		t.Fatal("asked, and still vague")
+	}
+}
+
+// The ten minutes count from when the master's clock was last set, also if it
+// was set twice in a row, by steps that are no more than two minutes apart.
+func TestALongStepInTwo(t *testing.T) {
+	for _, by := range []time.Duration{-121 * time.Second, 121 * time.Second} {
+		for _, down := range []time.Duration{0, time.Second, 19 * time.Second} {
+			b := newBench(t, 0)
+			b.answer(0, 0, 0)
+			b.master = by
+			b.answer(0, 0, 0)
+			b.master = 2 * by
+			b.answer(0, 0, down)
+			b.near("while it is new", -2*by, 2*time.Second)
+			b.pass(9 * time.Minute)
+			b.answer(0, 0, 0)
+			b.near("nine minutes on", -2*by, 2*time.Second)
+			b.pass(61 * time.Second)
+			b.answer(0, 0, 0)
+			b.near("ten minutes on", 0, 2*time.Second)
+		}
+	}
+	// A clock that goes to and fro never stood for ten minutes.
+	b := newBench(t, 0)
+	b.answer(0, 0, 0)
+	for i := range 60 {
+		b.master = time.Hour + time.Duration(i%2)*3*time.Minute
+		b.pass(time.Minute)
+		b.answer(0, 0, 0)
+		if d := b.Now().Sub(b.sys.Round(0)).Abs(); d > 2*time.Second {
+			t.Fatalf("moved by %v with a master whose clock never stands", d)
+		}
+	}
+	if n := len(b.claims); n > 2 {
+		t.Fatalf("%d claims of a clock that shows two times", n)
+	}
+}
+
+// Steps of two minutes and less are taken, but not in silence if ten minutes'
+// come to more than that.
+func TestShortStepsAreAddedUp(t *testing.T) {
+	const line = "within ten, in shorter steps"
+	var out strings.Builder
+	start := func() *bench {
+		out.Reset()
+		b := newBench(t, 0)
+		b.Clock.log = slog.New(slog.NewTextHandler(&out, nil))
+		b.answer(0, 0, 0)
+		return b
+	}
+	said := func(when string, want int) {
+		t.Helper()
+		if n := strings.Count(out.String(), line); n != want {
+			t.Fatalf("%s: said %d times, want %d:\n%s", when, n, want, out.String())
+		}
+	}
+	for _, by := range []time.Duration{-50 * time.Second, 50 * time.Second} {
+		b := start()
+		for i := range 13 { // an hour, a step every five minutes: two within ten
+			b.master += by
+			b.answer(0, 0, 0)
+			b.near("a short step", 0, 2*time.Second)
+			b.pass(5*time.Minute + time.Second)
+			said("two steps of 50 s "+strconv.Itoa(i), 0)
+		}
+		for i := range 60 { // an hour, a step a minute
+			b.master += by
+			b.answer(0, 0, 0)
+			b.near("a short step", 0, 2*time.Second)
+			b.pass(time.Minute)
+			if i >= 2 {
+				said("a step a minute", 1)
+			}
+		}
+		b.pass(10 * time.Minute)
+		b.master += 2 * by
+		b.answer(0, 0, 0)
+		b.pass(time.Minute)
+		b.master += by
+		b.answer(0, 0, 0)
+		said("more than an hour later", 2)
+	}
+	// One long step is reported as one, and drift not at all.
+	b := start()
+	b.master = time.Hour
+	b.answer(0, 0, 0)
+	b.pass(10 * time.Minute)
+	b.answer(0, 0, 0)
+	b.near("the long step", 0, 2*time.Second)
+	for range 3 * 24 * 60 {
+		b.master += 3 * time.Millisecond
+		b.answer(0, 0, time.Minute)
+	}
+	said("after one long step and three days", 0)
+}
+
 // An idle node with nothing but long-polls asks the master about twice a
 // day, however the two clocks drift.
 func TestAnIdleNodeAsksTwiceADay(t *testing.T) {
@@ -352,13 +492,19 @@ func TestTheTimeOfTheLastRun(t *testing.T) {
 	if !b.Vague() {
 		t.Fatal("a saved time passes for an answer")
 	}
-	// Once more without an answer: it is still that time.
-	if err := b.Save(dir); err != nil {
-		t.Fatal(err)
-	}
-	b = run(-10 * time.Minute)
-	if d := b.Now().Sub(last); d < time.Minute || d > 65*time.Second {
-		t.Fatalf("the run after: %v", d)
+	// It counts once: not in a run after one that heard nothing from the
+	// master, whether that was stopped or killed.
+	for _, stopped := range []bool{true, false} {
+		if stopped {
+			if err := b.Save(dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(dir, FileName)); err == nil {
+			t.Fatalf("the time of the run before last is still there (stopped: %v)", stopped)
+		}
+		b = run(-10 * time.Minute)
+		b.near("the run after", -10*time.Minute, time.Second)
 	}
 	b.answer(0, 0, 0)
 	b.near("after an answer", 0, 1100*time.Millisecond)
@@ -392,7 +538,7 @@ func TestImpossibleDates(t *testing.T) {
 			b.Answered(b.sys, b.sys, d)
 			b.near("after the date "+d.String(), 0, 2*time.Second)
 		}
-		if b.claim != nil {
+		if len(b.claims) != 0 {
 			t.Fatal("an impossible date counts as a claim")
 		}
 		b.answer(0, 0, 0)

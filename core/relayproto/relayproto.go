@@ -426,6 +426,19 @@ func (w *Replay) Restart(last uint64) {
 	}
 }
 
+// Pass has every counter up to ctr count as accepted, those that never came
+// too. It is for one that was accepted apart from the window.
+func (w *Replay) Pass(ctr uint64) {
+	if ctr >= w.last {
+		w.Restart(ctr)
+		return
+	}
+	for d := w.last - ctr; d < replayBits && d < w.last; d++ {
+		c := w.last - d
+		w.bits[(c%replayBits)/64] |= 1 << (c % 64)
+	}
+}
+
 // ---- relay → node ----
 //
 // Over UDP, Deliver and Status are authenticated the same way, with the

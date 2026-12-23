@@ -37,6 +37,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/team-mirae/subspace/core/ahead"
 	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
@@ -327,10 +328,10 @@ type peerState struct {
 	answered   uint64 // Inits answered so far (awaitConf.n)
 	acked      map[[8]byte]*ackedConf
 	lastInit   time.Time
-	lastSkewed bool       // that Init's time was more than maxInitSkew off ours
+	lastApart  bool       // that Init's time was well ahead of ours, or more than maxInitSkew behind
 	authKey    []byte     // MAC key for authenticated Inits (from the X25519 static-static secret)
 	frames     *frameKeys // keys for sealed frames (from the same)
-	lastTS     int64      // newest authenticated Init timestamp seen from this peer (replay guard)
+	lastTS     int64      // its time: 0 until one was taken
 	lastMAC    []byte     // that Init's MAC: other copies of it (other paths) get lastResp again
 	lastResp   []byte     // our Resp2 to it
 	respForm   form       // sent in the form its Init came in
@@ -343,11 +344,11 @@ type peerState struct {
 	// newer than the one before (two are needed to report the clocks).
 	skewTS   int64
 	skewSeen int
-	// wrongTS: the newest Init taken from the peer while one clock was
-	// ahead, dropped as the replay mark once the clocks were put right (the
-	// peer's Inits since are older). Inits up to it whose time is off ours
-	// are still refused as replays.
-	wrongTS int64
+	// Replay guard: the time of the newest Init taken from this peer, and
+	// apart from it those taken that were well ahead of our clock, or are
+	// since it was set back (openInit).
+	newest int64
+	ahead  ahead.Times[int64]
 
 	// What we may still send this peer through a relay (see relayEvery).
 	relayResp, relayAck, relayReAck, relayInit bucket

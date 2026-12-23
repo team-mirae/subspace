@@ -254,15 +254,17 @@ func compactPayload(kind byte, body, buf []byte) (channel byte, payload []byte, 
 }
 
 // nearestCounter is the counter with the low 24 bits low that is nearest to
-// the one after last (the later of two that are equally near).
+// the one after last (the later of two that are equally near). Counters end
+// at 2^64-1 and don't start over: it compares distances, which don't wrap
+// around there as sums would.
 func nearestCounter(last uint64, low uint32) uint64 {
 	const span = 1 << (8 * compactCounter)
-	next := last + 1
+	next := max(last, last+1)
 	c := next&^(span-1) | uint64(low)
 	switch {
-	case c+span/2 <= next:
+	case c < next && next-c >= span/2 && c+span > c:
 		c += span
-	case c > next+span/2 && c >= span:
+	case c > next && c-next > span/2 && c >= span:
 		c -= span
 	}
 	return c

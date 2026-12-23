@@ -209,14 +209,20 @@ func TestPunch2Answered(t *testing.T) {
 			t.Fatalf("%s probe answered: %x", name, got)
 		}
 	}
-	// The epochs next to this one are accepted: clocks differ. (Its time
-	// is later than the latest answered above; an earlier one would be
-	// taken for a copy.)
+	// The epochs next to this one are accepted: clocks differ.
 	next := relayproto.Punch2(key, relayproto.PunchTag(key, relayproto.PunchEpochOf(now)+1, peer.key), uint64(now.Add(91*time.Second).UnixMilli()), [relayproto.TxIDLen]byte{9})
 	if got := peer.answer(b, next); got == nil {
 		t.Fatal("a probe tagged for the next epoch wasn't answered")
 	}
-	if got := peer.answer(b, peer.probe(b.key, now.Add(80*time.Second), 10)); got != nil {
+	// Times well ahead are known one by one, and don't count against the
+	// others. Those are in order, but for what can overtake on the way.
+	if peer.answer(b, next) != nil || peer.answer(b, peer.probe(b.key, now.Add(90*time.Second), 10)) != nil {
+		t.Fatal("a time well ahead was answered twice")
+	}
+	if peer.answer(b, peer.probe(b.key, now.Add(5*time.Second), 11)) == nil {
+		t.Fatal("a probe dated now wasn't answered after one dated ahead")
+	}
+	if peer.answer(b, peer.probe(b.key, now.Add(3*time.Second), 12)) != nil {
 		t.Fatal("a probe with an earlier time than one already answered was answered")
 	}
 	// A peer that joins later is known by its tag too.

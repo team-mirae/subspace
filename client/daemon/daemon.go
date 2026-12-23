@@ -420,6 +420,9 @@ type session struct {
 	versions  map[wireguard.PublicKey]string
 	restarted map[wireguard.PublicKey]bool
 	nudge     func(mesh netip.Addr)
+	// remade are the peers the kernel was made to forget (remakeSilent),
+	// with their stats from before.
+	remade map[wireguard.PublicKey]datapath.Stats
 	// What is wrong, for status: err with the coordinator (the last sync),
 	// renewErr with the certificate's renewal, applyErr with applying the
 	// map to this system, mapErr with the map itself.
@@ -621,7 +624,8 @@ func (d *Daemon) bareSession(dp datapath.Datapath, static *keyx.Static) *session
 	return &session{d: d, ctx: ctx, cancel: cancel, dp: dp, static: static, key: d.st.CoordinatorKey, psks: map[wireguard.PublicKey]wireguard.PresharedKey{},
 		sshPoke: make(chan struct{}, 1), resync: make(chan struct{}, 1), maintPoke: make(chan struct{}, 1), pathPoke: make(chan struct{}, 1),
 		kem: control.NewKEMKeys(d.st.KEMKeys), instance: hex.EncodeToString(token[:]), sshNeedsGuard: true,
-		instances: map[wireguard.PublicKey]string{}, versions: map[wireguard.PublicKey]string{}, restarted: map[wireguard.PublicKey]bool{}}
+		instances: map[wireguard.PublicKey]string{}, versions: map[wireguard.PublicKey]string{}, restarted: map[wireguard.PublicKey]bool{},
+		remade: map[wireguard.PublicKey]datapath.Stats{}}
 }
 
 // pqExchange is the PQ manager as the session drives it (*pq.Manager; tests
@@ -1396,7 +1400,7 @@ done:
 // waitApproval waits for the approval of the enrollment info (started by
 // Up, which made ctx) and stores its result.
 func (d *Daemon) waitApproval(ctx context.Context, c *control.Client, resp *api.EnrollStartResponse, info *EnrollInfo) {
-	res, err := c.PollEnroll(ctx, resp.DeviceCode, time.Duration(max(resp.Interval, 1))*time.Second)
+	res, err := c.PollEnroll(ctx, resp.DeviceCode, resp.PollEvery())
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.enroll != info {
@@ -1689,6 +1693,7 @@ func (d *Daemon) statusLocked() Status {
 			}
 		}
 	}
+	s.addRemadeLocked(stats)
 	st.peersLocked(s, stats, now)
 	s.exitStatusLocked(&st, serveErr, serveWarn)
 	if s.sshRefused != "" && st.SSHServer.Port == 0 {
@@ -1885,11 +1890,13 @@ func (s *session) hostCert(ctx context.Context, pub string) (resp *api.SSHHostRe
 const observedFor = 15 * time.Minute
 
 func (s *session) observed() []api.ObservedEndpoint {
+	stats := s.dp.Stats()
 	s.mu.Lock()
 	byKey := s.byKey
+	s.addRemadeLocked(stats)
 	s.mu.Unlock()
 	var out []api.ObservedEndpoint
-	for k, st := range s.dp.Stats() {
+	for k, st := range stats {
 		ep := st.Endpoint
 		// Reported for observedFor after the handshake, not just while the
 		// session is live: an idle session's handshake is older than that

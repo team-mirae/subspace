@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/client/meshtime"
+	"github.com/team-mirae/subspace/core/ahead"
 	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
@@ -312,9 +313,9 @@ type opened struct {
 
 // initState is what taking a fresh Init changes in a peer's state.
 type initState struct {
-	ts              int64
+	ts, newest      int64
 	at              time.Time
-	skewed          bool
+	apart           bool
 	mac, resp       []byte
 	dupFrom, respTo []netip.AddrPort
 }
@@ -335,7 +336,11 @@ func (m *Manager) unopen(o opened) {
 		return
 	}
 	w := o.was
-	p.lastTS, p.lastInit, p.lastSkewed, p.lastMAC = w.ts, w.at, w.skewed, w.mac
+	p.lastTS, p.lastInit, p.lastApart, p.lastMAC = w.ts, w.at, w.apart, w.mac
+	if p.newest == o.ts {
+		p.newest = w.newest
+	}
+	p.ahead.Remove(o.ts)
 	p.lastResp, p.dupFrom, p.respTo = w.resp, w.dupFrom, w.respTo
 }
 
@@ -402,7 +407,8 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool, by *fr
 	}
 	d := time.Duration(date - t) // (neither is negative: this can't overflow)
 	skewed := d > maxInitSkew || d < -maxInitSkew
-	if skewed && t > p.lastTS && atKnown && t > p.skewTS {
+	later := t > p.newest && !p.ahead.Has(t)
+	if skewed && later && atKnown && t > p.skewTS {
 		// The message is the peer's own, newer than any taken, and the
 		// clocks are more than two minutes apart, which until findings
 		// #126 nothing said. One message doesn't blame the clocks: anyone
@@ -420,7 +426,7 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool, by *fr
 			}
 			m.log.Warn("the peer's clock and this node's are more than 2 minutes apart", "peer", who.String(), "peer_clock", off)
 		}
-	} else if !skewed && t > p.lastTS {
+	} else if !skewed && later {
 		p.skewSeen = 0
 	}
 	// Another copy of the Init we took last, while the exchange it started
@@ -433,23 +439,23 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool, by *fr
 	// Which Inits are taken: once the peer has one taken in this run, any
 	// newer one, so a skew that comes up while the pair agree doesn't stop
 	// their renewals. The first needs the clocks within firstContactSkew.
-	// The last one taken stops counting once it is more than takenWindow
+	if p.lastTS == 0 && (d > firstContactSkew || d < -firstContactSkew) {
+		return opened{}, false
+	}
+	// The newest one taken stops counting once it is more than takenWindow
 	// ahead of our clock: the peer's clock was ahead and has been put right
 	// (or ours back), and its Inits, rightly dated now, would otherwise be
 	// replays until our clock caught up (R10-PQ-b). Then an Init dated
-	// within maxInitSkew of now is taken as well.
-	floor := p.lastTS
-	switch {
-	case floor == 0:
-		if d > firstContactSkew || d < -firstContactSkew {
-			return opened{}, false
-		}
-	case time.Duration(floor-date) > takenWindow && t <= floor && !skewed:
-		// The high-water mark of a clock that was wrong. Kept as wrongTS:
-		// the Inits sent while it was are still replays.
-		p.wrongTS, floor = max(p.wrongTS, floor), 0
+	// within maxInitSkew of now is taken as well. Those dated well ahead
+	// never are the newest: they are counted apart (core/ahead) until they
+	// are that much behind, and what the peer dates now is taken beside
+	// them.
+	if time.Duration(p.newest-date) > takenWindow && t <= p.newest && !skewed {
+		p.ahead.Add(p.newest)
+		p.newest = 0
 	}
-	if t <= floor || (skewed && t <= p.wrongTS) {
+	p.newest = max(p.newest, p.ahead.Passed(date-int64(maxInitSkew)-1))
+	if t <= p.newest || p.ahead.Has(t) || (skewed && t <= p.ahead.Last()) {
 		return opened{}, false // replay
 	}
 	// One a second. But an Init dated now doesn't wait for one that was
@@ -457,11 +463,17 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool, by *fr
 	// and sent again one a second they kept the peer's own from being
 	// taken for as long as they lasted. (So two a second, at most: of
 	// those dated now each still waits for the one before it.)
-	if m.since(now, p.lastInit) < minInitInterval && (skewed || !p.lastSkewed) {
+	wellAhead := d < -ahead.Well
+	if m.since(now, p.lastInit) < minInitInterval && (skewed || wellAhead || !p.lastApart) {
 		return opened{}, false
 	}
-	was := initState{ts: p.lastTS, at: p.lastInit, skewed: p.lastSkewed, mac: p.lastMAC, resp: p.lastResp, dupFrom: p.dupFrom, respTo: p.respTo}
-	p.lastTS, p.lastInit, p.lastSkewed, p.lastMAC = t, now, skewed, append([]byte(nil), mac...)
+	was := initState{ts: p.lastTS, newest: p.newest, at: p.lastInit, apart: p.lastApart, mac: p.lastMAC, resp: p.lastResp, dupFrom: p.dupFrom, respTo: p.respTo}
+	p.lastTS, p.lastInit, p.lastApart, p.lastMAC = t, now, skewed || wellAhead, append([]byte(nil), mac...)
+	if wellAhead {
+		p.ahead.Add(t)
+	} else {
+		p.newest = t
+	}
 	p.lastResp, p.dupFrom, p.respTo = nil, nil, nil
 	return opened{peer: who, inner: inner, ts: t, mac: p.lastMAC, was: was}, true
 }

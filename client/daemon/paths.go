@@ -88,10 +88,11 @@ type pathPace struct {
 	hotUntil time.Time                              // looks are times.fast apart until then
 	seen     map[wireguard.PublicKey]datapath.Stats // the datapath's counters at the last look
 	answers  []time.Time                            // looks owed to handshakes begun, in order
+	silent   silentPeers                            // kernel datapath only
 }
 
 func newPathPace(times pathTimes, now time.Time) *pathPace {
-	return &pathPace{times: times, epoch: now}
+	return &pathPace{times: times, epoch: now, silent: silentPeers{}}
 }
 
 // began notes that a handshake was begun at now and returns when the look
@@ -267,6 +268,9 @@ func (s *session) pathLook(pace *pathPace, now time.Time) time.Duration {
 		if err := s.dp.SetEndpoint(wireguard.PublicKey(k), ep); err != nil {
 			s.d.log.Debug("set endpoint", "err", err)
 		}
+	}
+	if s.dp.Kind() == "kernel" {
+		s.remakeSilent(pace.silent, stats, now)
 	}
 	probed := false
 	if s.sock != nil {

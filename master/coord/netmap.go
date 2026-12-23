@@ -205,7 +205,7 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 			p.CallMappedOnly = ot.Gate && in.Empty()
 			if live {
 				p.Endpoints, p.PQPort, p.SSHPort = candidates(ods, mv.observed[other.ID]), ods.PQPort, ods.SSHPort
-				p.ClientVersion = ods.Version
+				p.ClientVersion = buildVersion(ods.Version)
 				// The peer can't tell this node that it started over (it
 				// may have no address for it): its token does.
 				if p.MayOpen || useExit {
@@ -390,6 +390,16 @@ func (c *Coordinator) OldClients() []string {
 	})
 	sort.Strings(out)
 	return out
+}
+
+// buildVersion is a reported client version as peers are told of it: only one
+// with the form of a build's (release.ParseBuild), or else none. Peers can do
+// nothing with another, and a node's own words don't belong in their maps.
+func buildVersion(version string) string {
+	if _, err := release.ParseBuild(version); err != nil {
+		return ""
+	}
+	return version
 }
 
 // versionSince reports whether a reported client version is release since

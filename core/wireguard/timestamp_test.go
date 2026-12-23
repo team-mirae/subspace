@@ -239,11 +239,11 @@ func TestNoTimestampIsTakenTwice(t *testing.T) {
 			clock, stamp := r.IntN(30), r.IntN(30)
 			if tai64nAfter(p.latestTimestamp, tai64n(at(clock).Add(maxClockAhead+clockSetBack))) {
 				// The clock was set back from the latest: of what lies
-				// between, only the latest is still known, if it was one
-				// that was taken.
+				// between, only the latest is still known, and what was
+				// ahead before.
 				for old := range taken {
 					ts := tai64n(at(old))
-					if old > clock+2 && (tai64nAfter(p.latestTimestamp, ts) || ts == p.latestTimestamp && ts == p.standIn) {
+					if old > clock+2 && (ts != p.latestTimestamp || p.standIn) && !p.ahead.Has(string(ts[:])) {
 						delete(taken, old)
 					}
 				}
@@ -304,9 +304,6 @@ func TestInitiationsAfterTheSharedClockIsPutRight(t *testing.T) {
 	first, second := c.taken(t, "almost two minutes ahead"), c.taken(t, "almost two minutes ahead")
 	c.b.Date = func() time.Time { return c.atB.Add(-5 * time.Second) }
 	c.refused(t, "the receiver's clock put right by seconds", first, second)
-	if c.pb.aheadLast != [tai64nSize]byte{} {
-		t.Fatal("seconds count as a clock that was wrong")
-	}
 	c.taken(t, "the receiver's clock put right by seconds")
 }
 
@@ -355,7 +352,7 @@ func TestInitiationsGoByTheSharedClock(t *testing.T) {
 		}
 		mesh = mesh.Add(time.Second)
 		c.taken(t, "with both systems' clocks a month off")
-		if c.pb.aheadLast != [tai64nSize]byte{} {
+		if c.pb.ahead.Last() != "" {
 			t.Fatal("the initiation was held against the system's clock")
 		}
 		mesh = mesh.Add(time.Second)

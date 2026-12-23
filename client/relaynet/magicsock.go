@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/client/meshtime"
+	"github.com/team-mirae/subspace/core/ahead"
 	"github.com/team-mirae/subspace/core/relayproto"
 	"github.com/team-mirae/subspace/core/udpio"
 	"github.com/team-mirae/subspace/core/wireguard"
@@ -66,7 +67,7 @@ type Sock struct {
 	tagsGen   uint64 // the peer set tags was built for (Paths.keys)
 	tagsEpoch uint64
 	tagsSet   bool
-	seen      map[Key]*relayproto.Replay
+	seen      map[Key]*takenTimes
 	lastMs    map[Key]uint64
 	ackPeer   map[Key]*tokens
 	ackSrc    map[netip.Addr]*tokens
@@ -76,7 +77,7 @@ type Sock struct {
 	callAddrs  func(mappedOnly bool) []netip.AddrPort
 	onExchange func(peer Key, frame []byte) // key-exchange frames (SetOnExchange)
 	callFilter func([]netip.AddrPort) []netip.AddrPort
-	callSeen   map[Key]*relayproto.Replay
+	callSeen   map[Key]*takenTimes
 	callPace   map[Key]*tokens
 }
 
@@ -160,8 +161,8 @@ var ErrClosed = errors.New("relaynet: socket closed")
 func NewSock(udp *net.UDPConn, priv wireguard.PrivateKey) *Sock {
 	s := &Sock{udp: udp, priv: Key(priv), self: Key(priv.Public()), in: make(chan inPacket, inQueue), closed: make(chan struct{}),
 		probes: map[[relayproto.TxIDLen]byte]probe{}, punchKeys: map[Key][]byte{},
-		seen: map[Key]*relayproto.Replay{}, lastMs: map[Key]uint64{}, ackPeer: map[Key]*tokens{}, ackSrc: map[netip.Addr]*tokens{},
-		callSeen: map[Key]*relayproto.Replay{}, callPace: map[Key]*tokens{}}
+		seen: map[Key]*takenTimes{}, lastMs: map[Key]uint64{}, ackPeer: map[Key]*tokens{}, ackSrc: map[netip.Addr]*tokens{},
+		callSeen: map[Key]*takenTimes{}, callPace: map[Key]*tokens{}}
 	s.out.w = udpio.NewWriter(udp)
 	go s.read()
 	return s
@@ -173,11 +174,12 @@ func NewSock(udp *net.UDPConn, priv wireguard.PrivateKey) *Sock {
 // is ahead by a second would have taken the last one. takenWindow is how far
 // ahead the times taken from a peer must be to be left behind (takeTime): in
 // between, so that a correction by a second forgets nothing, and a peer whose
-// times go back is heard.
+// times go back is heard. aheadWell is ahead.Well.
 const (
 	punchWindow = uint64(relayproto.PunchWindow / time.Millisecond)
 	sentWindow  = punchWindow + 10_000
 	takenWindow = punchWindow + 5_000
+	aheadWell   = uint64(ahead.Well / time.Millisecond)
 )
 
 // SetDate sets the clock punches are dated by, and the peers' held against
@@ -680,6 +682,14 @@ func (s *Sock) nextMs(peer Key, date time.Time, n int) uint64 {
 	return ms
 }
 
+// takenTimes are the times taken from one peer: a window up to the latest,
+// and apart from it those that were well ahead of this node's clock, which
+// would have the window leave out what the peer sends next (core/ahead).
+type takenTimes struct {
+	relayproto.Replay
+	ahead ahead.Times[uint64]
+}
+
 // takeTime reports whether a frame of peer's dated ms is to be acted on, now
 // being this node's time: whether it is within the window of that, and no
 // frame of the peer's with that time was taken before (seen has the times
@@ -692,8 +702,8 @@ func (s *Sock) nextMs(peer Key, date time.Time, n int) uint64 {
 // price: a frame from while the clock was ahead can be taken once more when
 // its time comes, if the peer has sent nothing later by then. (What for? One
 // more answer to a probe, or a call that has this node probe the addresses
-// the peer was at.)
-func takeTime(seen map[Key]*relayproto.Replay, peer Key, ms, now uint64) bool {
+// the peer was at. It keeps the peer's own out for no more than ahead.Well.)
+func takeTime(seen map[Key]*takenTimes, peer Key, ms, now uint64) bool {
 	if !meshtime.Near(ms, now, punchWindow) {
 		return false
 	}
@@ -702,11 +712,22 @@ func takeTime(seen map[Key]*relayproto.Replay, peer Key, ms, now uint64) bool {
 		if len(seen) >= 4096 { // peers come and go
 			clear(seen)
 		}
-		w = &relayproto.Replay{}
+		w = &takenTimes{}
 		seen[peer] = w
 	}
-	if w.Last() > now+takenWindow {
+	if last := w.Last(); last > now+takenWindow {
+		w.ahead.Add(last)
 		w.Restart(now + punchWindow)
+	}
+	if last := w.ahead.Passed(now - min(now, punchWindow)); last > 0 {
+		w.Pass(last)
+	}
+	switch {
+	case w.ahead.Has(ms):
+		return false
+	case ms > now+aheadWell && ms > w.Last():
+		w.ahead.Add(ms)
+		return true
 	}
 	return w.Accept(ms)
 }

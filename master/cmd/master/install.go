@@ -41,6 +41,10 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 LimitCORE=0
+# What the server may use of the host's memory. The Go runtime keeps itself
+# to three quarters of it (limitMemory); past all of it the kernel ends this
+# service, not another one of the host's.
+MemoryMax=75%
 # The rest of the sandbox is the relay's (relay install), but for two things
 # the server does that the relay doesn't: it asks the kernel whether the
 # clock is synchronized (adjtimex, read only), so that call is allowed and

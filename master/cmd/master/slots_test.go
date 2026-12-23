@@ -94,9 +94,17 @@ type slotsServer struct {
 	spoof  *spoofListener
 	pools  *ratelimit.Listener
 	nodeID tls.Certificate // a certificate the server accepts
+	srv    *http.Server
 }
 
 func newSlotsServer(t *testing.T, lim ratelimit.Limits) *slotsServer {
+	return newSlotsServerFor(t, lim, func(w http.ResponseWriter, r *http.Request) { // stands for GET /healthz
+		io.WriteString(w, "ok\n")
+	})
+}
+
+// newSlotsServerFor is newSlotsServer with another handler.
+func newSlotsServerFor(t *testing.T, lim ratelimit.Limits, h http.HandlerFunc) *slotsServer {
 	tcp, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -124,13 +132,11 @@ func newSlotsServer(t *testing.T, lim ratelimit.Limits) *slotsServer {
 		_, err = c.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
 		return err
 	}
-	srv := publicServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { // stands for GET /healthz
-		io.WriteString(w, "ok\n")
-	}), slog.New(slog.NewTextHandler(io.Discard, nil)))
-	srv.TLSConfig = cfg
-	usePools(srv, s.pools)
-	go srv.Serve(tls.NewListener(s.pools, cfg))
-	t.Cleanup(func() { srv.Close() })
+	s.srv = publicServer(h, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s.srv.TLSConfig = cfg
+	usePools(s.srv, s.pools)
+	go s.srv.Serve(tls.NewListener(s.pools, cfg))
+	t.Cleanup(func() { s.srv.Close() })
 	return s
 }
 

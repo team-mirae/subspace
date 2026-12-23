@@ -3,18 +3,15 @@
 package gate
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"net"
-	"os"
-	"path"
 	"runtime"
 	"runtime/metrics"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
+
+	"github.com/team-mirae/subspace/core/hostmem"
 )
 
 // What the listener's connections hold, in all.
@@ -283,7 +280,7 @@ func heldMemory() uint64 {
 // comes while connections are being closed, for what the collector hasn't
 // got to yet, and for the host's other processes.
 func DefaultMemory() uint64 {
-	if n := memoryOf(os.ReadFile); n > 0 {
+	if n := hostmem.Total(); n > 0 {
 		return n / 4
 	}
 	return defaultMemory
@@ -301,33 +298,4 @@ const connMemory = 112 << 10
 // no fewer than one site may have.
 func DefaultConns(memory uint64) int {
 	return int(min(DefaultMaxConns, max(DefaultMaxPerSite, memory/connMemory)))
-}
-
-// memoryOf is the smaller of the host's memory and the control group's
-// limit (cgroup v2), read with read; 0 where neither can be told (not
-// Linux).
-func memoryOf(read func(string) ([]byte, error)) uint64 {
-	least := uint64(0)
-	take := func(s string, unit uint64) {
-		if n, err := strconv.ParseUint(strings.TrimSpace(s), 10, 64); err == nil && n > 0 && n < 1<<50 && (least == 0 || n*unit < least) {
-			least = n * unit
-		}
-	}
-	if b, err := read("/proc/meminfo"); err == nil {
-		for line := range bytes.Lines(b) {
-			if v, ok := strings.CutPrefix(string(line), "MemTotal:"); ok {
-				take(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 1<<10)
-			}
-		}
-	}
-	if b, err := read("/proc/self/cgroup"); err == nil {
-		for line := range bytes.Lines(b) {
-			if p, ok := strings.CutPrefix(strings.TrimSpace(string(line)), "0::"); ok {
-				if b, err := read(path.Join("/sys/fs/cgroup", p, "memory.max")); err == nil {
-					take(string(b), 1) // "max" is no number, and no limit
-				}
-			}
-		}
-	}
-	return least
 }

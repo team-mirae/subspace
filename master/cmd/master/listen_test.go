@@ -116,14 +116,11 @@ func TestPublicServersUseTheEscapingLog(t *testing.T) {
 	}
 }
 
-// TLS 1.3 is the floor (finding #126), HTTP/2 is offered, and one
-// connection may carry 32 requests at once, not 250 (finding #41).
-func TestPublicListenerTLSAndStreams(t *testing.T) {
+// TLS 1.3 is the floor (finding #126) and HTTP/2 is offered. (How many
+// requests a connection may carry at once: TestHTTP2LimitsPerKind.)
+func TestPublicListenerTLS(t *testing.T) {
 	log, _ := testLog()
 	srv := publicServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, r.Proto) }), log)
-	if srv.HTTP2 == nil || srv.HTTP2.MaxConcurrentStreams != 32 {
-		t.Fatalf("HTTP/2 streams per connection: %+v, want 32", srv.HTTP2)
-	}
 	if srv.ReadTimeout != 0 || srv.WriteTimeout != 0 {
 		t.Fatal("the HTTPS server has a whole-request timeout: long-polls would be cut")
 	}

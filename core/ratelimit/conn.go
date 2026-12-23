@@ -1081,6 +1081,21 @@ func (l *Listener) ConnState(nc net.Conn, st http.ConnState) {
 	}
 }
 
+// NodeCert reports whether a connection in TLS state cs shows a client
+// certificate that the node pool takes (Limits.Node), whether or not there
+// is room there for it. A server can go by it before the connection's
+// first request, which is when ConnState places it.
+func (l *Listener) NodeCert(cs tls.ConnectionState) bool {
+	if len(cs.PeerCertificates) == 0 {
+		return false
+	}
+	if l.lim.Node == nil {
+		return true
+	}
+	_, _, ok := l.lim.Node(cs)
+	return ok
+}
+
 // unwrap finds the limitedConn under a connection the server was handed
 // (a *tls.Conn around it, typically).
 func unwrap(nc net.Conn) *limitedConn {

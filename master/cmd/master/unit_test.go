@@ -26,6 +26,7 @@ func TestServerUnitSandbox(t *testing.T) {
 		"CapabilityBoundingSet=CAP_NET_BIND_SERVICE",
 		"NoNewPrivileges=true",
 		"LimitCORE=0",
+		"MemoryMax=75%",
 		"UMask=0077",
 		"PrivateDevices=yes",
 		"ProtectKernelTunables=yes",

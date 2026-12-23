@@ -545,8 +545,17 @@ func cleanNAT(s string) string {
 	return ""
 }
 
-// maxServiceCerts bounds the unexpired service certificates per node.
+// maxServiceCerts bounds the unexpired service certificates per node, not
+// counting revoked ones (maxCertsPerNode does).
 const maxServiceCerts = 64
+
+// budgetWait is how long a node is told to wait when its owner's nodes have
+// used up their journal budget (db.JournalBudget): time enough for the
+// budget to hold a few such commits again.
+const budgetWait = 15 * time.Minute
+
+// errNodesBudget is what a node is told then.
+var errNodesBudget = errors.New("the nodes of this node's owner have made too many changes today; try again later")
 
 // handleServiceCert issues <name>.<node fqdn> for the calling node only.
 func (c *Coordinator) handleServiceCert(w http.ResponseWriter, r *http.Request) {
@@ -584,6 +593,9 @@ func (c *Coordinator) handleServiceCert(w http.ResponseWriter, r *http.Request) 
 		if len(n.ServiceCerts) >= maxServiceCerts {
 			return refusal(fmt.Sprintf("the node already holds %d unexpired service certificates", len(n.ServiceCerts)))
 		}
+		if err := roomForCert(tx, &n, tx.Now()); err != nil {
+			return err
+		}
 		chain, leaf, err := c.CA.IssueService(n.TrancheID, req.Name+"."+c.FQDN(n, t), pub, tx.Now())
 		if err != nil {
 			return err
@@ -592,7 +604,18 @@ func (c *Coordinator) handleServiceCert(w http.ResponseWriter, r *http.Request) 
 		resp = api.CertResponse{CertChain: chain, NotAfter: leaf.NotAfter}
 		return store.Put(tx, db.Nodes, n)
 	})
-	if err != nil {
+	var full *certsFull
+	switch {
+	case errors.As(err, &full):
+		if ok, _ := c.take(limitWarn, "certs "+an.id.NodeID); ok {
+			c.Log.Warn("service certificates refused", "node", an.id.NodeID, "owner", an.id.OwnerID, "err", err)
+		}
+		tooManyFor(w, full.ends.Sub(c.Now()), err)
+		return
+	case errors.Is(err, store.ErrBudget): // (the store logs it)
+		tooManyFor(w, budgetWait, errNodesBudget)
+		return
+	case err != nil:
 		apiErr(w, http.StatusForbidden, c.publicErr("service certificate", err))
 		return
 	}

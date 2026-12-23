@@ -61,12 +61,13 @@ type Options struct {
 	// nowhere).
 	Log *slog.Logger
 	// JournalBudget names the budget a commit's journal bytes count
-	// against, by who commits and what; "" (and a nil func) means none.
-	// JournalBudgetBytes is each name's journal bytes per day (default: a
-	// sixteenth of JournalMaxKeep segments spread over JournalMinAge,
-	// about 2 MiB with the defaults). A commit past it gets ErrBudget
-	// (budget.go).
-	JournalBudget      func(a Actor, action string) string
+	// against, by who commits and what, and says how many shares that
+	// budget has (always the same for one name; 0 is one); "" (and a nil
+	// func) means none. JournalBudgetBytes is a share's journal bytes per
+	// day (default: a sixteenth of JournalMaxKeep segments spread over
+	// JournalMinAge, about 2 MiB with the defaults). A commit past its
+	// budget gets ErrBudget (budget.go).
+	JournalBudget      func(a Actor, action string) (name string, shares int)
 	JournalBudgetBytes int64
 	// AcceptLoss, when set, lets Open go on where it would return
 	// ErrLostCommits: the damaged record is discarded, the sequence numbers
@@ -758,7 +759,7 @@ func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error 
 		return fmt.Errorf("%w: commit %q is %d bytes", ErrTooLarge, action, len(payload))
 	}
 	if s.opts.JournalBudget != nil {
-		if key := s.opts.JournalBudget(actor, action); key != "" {
+		if key, shares := s.opts.JournalBudget(actor, action); key != "" {
 			// What the commit adds to the journal, near enough: its
 			// rows for journal tables (the audit row among them).
 			cost := frameHeader + 16
@@ -767,7 +768,7 @@ func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error 
 					cost += len(o.Table) + len(o.ID) + len(o.Value) + 24
 				}
 			}
-			if err := s.spend(key, action, cost, now); err != nil {
+			if err := s.spend(key, shares, action, cost, now); err != nil {
 				return err
 			}
 		}

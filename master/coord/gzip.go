@@ -41,15 +41,14 @@ var gzipWriters = sync.Pool{New: func() any {
 // Accept-Encoding takes gzip: Go's HTTP client says so by itself and undoes
 // it before the caller's limit on an answer's size counts, so nodes and
 // relays of any version are sent less. (No Vary header: the calls are POST,
-// whose answers no cache keeps.)
-func writeLargeJSON(w http.ResponseWriter, r *http.Request, v any) {
-	var b []byte
-	if acceptsGzip(r) {
-		b, _ = json.Marshal(v)
-	}
-	if len(b) < gzipMin {
-		writeJSON(w, http.StatusOK, v)
-		return
+// whose answers no cache keeps.) It returns the size of the answer
+// uncompressed, which is what the caller's limit is about.
+func writeLargeJSON(w http.ResponseWriter, r *http.Request, v any) int {
+	b, _ := json.Marshal(v)
+	w.Header().Set("Content-Type", "application/json")
+	if len(b) < gzipMin || !acceptsGzip(r) {
+		w.Write(append(b, '\n')) // (as writeJSON does)
+		return len(b) + 1
 	}
 	zw := gzipWriters.Get().(*gzip.Writer)
 	defer gzipWriters.Put(zw)
@@ -59,7 +58,35 @@ func writeLargeJSON(w http.ResponseWriter, r *http.Request, v any) {
 	zw.Comment = strings.Repeat(" ", api.MapPad())
 	zw.Write(b) // (a bytes.Buffer takes everything)
 	zw.Close()
-	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Encoding", "gzip")
 	w.Write(buf.Bytes())
+	return len(b)
+}
+
+const (
+	// maxConfig is the largest answer a relay reads (relay/coordclient,
+	// maxAnswer). Past it a relay takes no new configuration at all: no
+	// denylist, no revoked certificate, no ticket key.
+	maxConfig = 4 << 20
+	// warnConfig is the size from which on the log says that a
+	// configuration is on its way there.
+	warnConfig = maxConfig / 4 * 3
+)
+
+// noteConfigSize warns, once an hour for each node, when the relay or gate
+// configuration just sent to a node was near the size a relay reads, or over
+// it. (A gate's daemon reads more. Its configuration has the same list of
+// revoked certificates.)
+func (c *Coordinator) noteConfigSize(what, nodeID string, size, revoked int) {
+	if size < warnConfig {
+		return
+	}
+	if ok, _ := c.take(limitWarn, what+" "+nodeID); !ok {
+		return
+	}
+	if what == "relay" && size > maxConfig {
+		c.Log.Error("a relay's configuration is larger than a relay reads: the relay keeps the one it has until this one is smaller", "relay", nodeID, "bytes", size, "limit", maxConfig, "revoked_certificates", revoked)
+		return
+	}
+	c.Log.Warn("a "+what+" configuration is near the size a relay reads, or over it", "node", nodeID, "bytes", size, "limit", maxConfig, "revoked_certificates", revoked)
 }

@@ -39,7 +39,10 @@ const (
 	limitRelease
 	limitReleaseFile
 	limitRename
+	limitRenamed
+	limitRenamedOwner
 	limitNameAsk
+	limitWarn
 	numLimits
 )
 
@@ -83,15 +86,27 @@ var limitSpecs = [numLimits]struct {
 	limitGateConfig:  {5 * time.Second, 20}, // midway long-polls; before v0.5.8 it asked every 30 s
 	limitRelease:     {time.Minute, 10},     // subspace update, by hand or from a timer
 	limitReleaseFile: {30 * time.Minute, 6}, // one binary per update; each range request counts
-	// Renames of one node, by the node and on its owner's account page
-	// together. Each revokes the node's certificates, so the node renews
-	// after each: kept below limitRenew, a node is never renamed out of the
-	// renewals it needs to stay connected.
+	// A node's calls to rename itself, whatever the answer: what is refused
+	// says that a name is taken.
 	limitRename: {2 * time.Hour, 2},
+	// Renames of one node that go through, by the node and on its owner's
+	// account page together (an admin's are not counted). Each revokes the
+	// node's certificates, changes the list of revoked certificates that
+	// every node holds, and has the node renew: kept well below limitRenew
+	// and below maxNodeCerts a week, a node is never renamed out of the
+	// renewals it needs to stay connected.
+	limitRenamed: {24 * time.Hour, 2},
+	// The same for all nodes of one owner together, on top of the limit per
+	// node: enough to rename every device one may have, and some of them
+	// again, on one day. One node can't use it up.
+	limitRenamedOwner: {2 * time.Hour, model.MaxNodesPerUser + 20},
 	// Names one user asks for on the account page, to rename a node to
 	// (BeginRenameNode), whatever the answer: enough to rename every device
 	// one has, too few to find out what the mesh has.
 	limitNameAsk: {5 * time.Minute, 20},
+	// Log lines about something that lasts: one an hour for each thing they
+	// are about.
+	limitWarn: {time.Hour, 1},
 }
 
 const limitMaxKeys = 20000
@@ -312,8 +327,15 @@ func (c *Coordinator) allowEnrollPoll(w http.ResponseWriter, remoteAddr string) 
 
 func tooMany(w http.ResponseWriter, wait time.Duration) {
 	secs := max(int(math.Ceil(wait.Seconds())), 1)
-	w.Header().Set("Retry-After", strconv.Itoa(secs))
-	apiErr(w, http.StatusTooManyRequests, fmt.Errorf("too many requests; try again in %ds", secs))
+	tooManyFor(w, wait, fmt.Errorf("too many requests; try again in %ds", secs))
+}
+
+// tooManyFor answers 429 with Retry-After and a reason of its own: a node
+// that is refused for one keeps what it has and asks again later (409 would
+// have it renew first).
+func tooManyFor(w http.ResponseWriter, wait time.Duration, err error) {
+	w.Header().Set("Retry-After", strconv.Itoa(max(int(math.Ceil(wait.Seconds())), 1)))
+	apiErr(w, http.StatusTooManyRequests, err)
 }
 
 // allow takes a token from class for key. When there is none it answers

@@ -20,11 +20,11 @@ func TestJournalBudget(t *testing.T) {
 	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	const perDay = 64 << 10
 	s, _, err := Open(dir, testSchema, Options{SnapshotEvery: 1 << 30, Now: func() time.Time { return now }, JournalBudgetBytes: perDay,
-		JournalBudget: func(a Actor, action string) string {
+		JournalBudget: func(a Actor, action string) (string, int) {
 			if action == "free" {
-				return ""
+				return "", 0
 			}
-			return a.UserID
+			return a.UserID, 1
 		}})
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +102,7 @@ func TestJournalBudget(t *testing.T) {
 func TestJournalBudgetOversized(t *testing.T) {
 	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	s, _, err := Open(t.TempDir(), testSchema, Options{Now: func() time.Time { return now }, JournalBudgetBytes: 512,
-		JournalBudget: func(a Actor, _ string) string { return a.UserID }})
+		JournalBudget: func(a Actor, _ string) (string, int) { return a.UserID, 1 }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,10 +124,47 @@ func TestJournalBudgetOversized(t *testing.T) {
 	}
 }
 
+// A key with several shares has that many times the budget, and fills it
+// again at that many times the rate.
+func TestJournalBudgetShares(t *testing.T) {
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	const share = 16 << 10
+	s, _, err := Open(t.TempDir(), testSchema, Options{Now: func() time.Time { return now }, JournalBudgetBytes: share,
+		JournalBudget: func(a Actor, _ string) (string, int) { return a.UserID, len(a.UserID) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	n := 0
+	spend := func(user string) (commits int) {
+		for ; commits < 1000; commits++ {
+			n++
+			err := s.Update(Actor{UserID: user}, "add", func(tx *Tx) error {
+				return Insert(tx, parents, parent{ID: fmt.Sprint("p", n), Name: fmt.Sprint(n, strings.Repeat("x", 500))})
+			})
+			if errors.Is(err, ErrBudget) {
+				return commits
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		return commits
+	}
+	one, four := spend("a"), spend("bbbb")
+	if one == 0 || four < 4*one || four > 4*one+4 {
+		t.Fatalf("%d commits on one share, %d on four", one, four)
+	}
+	now = now.Add(12 * time.Hour)
+	if one, again := spend("a"), spend("bbbb"); again < four/2-1 || again > four/2+1 || again < 3*one {
+		t.Fatalf("half a day later: %d commits on one share, %d on four, which had %d at first", one, again, four)
+	}
+}
+
 // The default budget: a sixteenth of what the journal can take per day
 // while keeping JournalMinAge.
 func TestJournalBudgetDefault(t *testing.T) {
-	s, _, err := Open(t.TempDir(), testSchema, Options{JournalBudget: func(a Actor, _ string) string { return a.UserID }})
+	s, _, err := Open(t.TempDir(), testSchema, Options{JournalBudget: func(a Actor, _ string) (string, int) { return a.UserID, 1 }})
 	if err != nil {
 		t.Fatal(err)
 	}

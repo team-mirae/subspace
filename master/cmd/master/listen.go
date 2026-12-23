@@ -246,15 +246,44 @@ const anonBodyWait = 2 * time.Second
 // client stops taking its answer, or does not send the body it declared,
 // is closed (ratelimit.Listener.CutStalls, round-8 #209 follow-up: such
 // connections stayed active, and active anonymous connections from 32
-// /24s held the whole anonymous pool). A connection with a certificate the
+// /24s held the whole anonymous pool), and one that asks for more and more
+// is made to wait (paced). A connection with a certificate the
 // node pool takes gets a node's HTTP/2 limits, every other one those of an
 // anonymous connection (splitHTTP2). Call it with srv as it will be
 // served.
 func usePools(srv *http.Server, pools *ratelimit.Listener) {
 	srv.ConnState = pools.ConnState
 	srv.ConnContext = pools.ConnContext
-	srv.Handler = pools.CutStalls(srv.Handler)
+	srv.Handler = pools.CutStalls(paced(srv.Handler, pools.Anonymous))
 	splitHTTP2(srv, pools.NodeCert)
+}
+
+// Requests on anonymous connections, per client address: paceBurst at once,
+// then one every paceEvery; an IPv4 /24 or an IPv6 /48 gets four times as
+// many. What comes faster is answered all the same, paceWait later. A page
+// is five requests with all it loads.
+const (
+	paceBurst = 100
+	paceEvery = 50 * time.Millisecond
+	paceWait  = 500 * time.Millisecond
+)
+
+// paced returns h with that pace. A client that asks again as soon as it has
+// an answer takes all the time the host has, whatever the answer, and
+// everyone else's requests wait behind it. How many it may have in flight is
+// bounded (maxAnonStreams on each connection of the pool), so making it wait
+// bounds how many it makes. The wait doesn't end when the client gives the
+// request up: it could make the next one then.
+func paced(h http.Handler, anonymous func(*http.Request) bool) http.Handler {
+	asked := ratelimit.NewTiered(paceEvery, paceBurst, paceBurst, 50000)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if anonymous(r) {
+			if ok, _ := asked.Allow(r.RemoteAddr, time.Now()); !ok {
+				time.Sleep(paceWait)
+			}
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // connLimits are the limits of one public listener (ratelimit.Limits).

@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/team-mirae/subspace/core/model"
@@ -69,8 +70,12 @@ type Server struct {
 	// the calls that commit (each is an fsync and an audit row), asks the
 	// ones that don't (a ceremony start, a code lookup).
 	changes, asks *ratelimit.Limiter
-	health        healthLog
-	routeKey      []byte // HMAC key of routeSignInCookie
+	// failures limits the log lines about refused API calls, per client
+	// address; unlogged counts those left out since the last one.
+	failures *ratelimit.Tiered
+	unlogged atomic.Int64
+	health   healthLog
+	routeKey []byte // HMAC key of routeSignInCookie
 }
 
 // Without a session, per client address: beginStart ceremony starts at
@@ -93,6 +98,14 @@ const (
 	changeEvery = 30 * time.Second
 	askBurst    = 60
 	askEvery    = time.Second
+)
+
+// Log lines about refused API calls, per client address and the network
+// around it, like ceremony starts: many calls must not bury what else the
+// log says.
+const (
+	failureBurst = 30
+	failureEvery = 10 * time.Second
 )
 
 var errTooMany = &apiError{http.StatusTooManyRequests, "too many requests; wait a moment and try again"}
@@ -176,6 +189,7 @@ func New(a *auth.Service, origin string, log *slog.Logger, opts ...Option) (*Ser
 	s := &Server{Auth: a, Origin: origin, Log: log, tmpl: t, routes: routes.New(),
 		begins:  ratelimit.NewTiered(beginEvery, beginBurst, beginStart, 50000),
 		changes: ratelimit.New(changeEvery, changeBurst, 100000), asks: ratelimit.New(askEvery, askBurst, 100000),
+		failures: ratelimit.NewTiered(failureEvery, failureBurst, failureBurst, 50000),
 		routeKey: make([]byte, 32)}
 	rand.Read(s.routeKey)
 	for _, o := range opts {
@@ -280,7 +294,7 @@ func (s *Server) Routes() []routes.Route { return s.routes.Routes() }
 // session it is, h looks up itself: a request's body may take a while, and
 // the session may end before it is there.)
 func (s *Server) signedIn(h http.HandlerFunc) http.HandlerFunc {
-	refuse := s.api(func(http.ResponseWriter, *http.Request, []byte) (any, error) { return nil, auth.ErrNoSession })
+	refuse := s.api(func(http.ResponseWriter, *http.Request, *apiBody) (any, error) { return nil, auth.ErrNoSession })
 	return func(w http.ResponseWriter, r *http.Request) {
 		if _, _, ok := s.session(r); ok {
 			h(w, r)
@@ -524,25 +538,13 @@ func isStoreError(err error) bool {
 
 // api wraps a JSON endpoint: same-origin check (CSRF), JSON body limits,
 // JSON responses, and error mapping.
-func (s *Server) api(fn func(w http.ResponseWriter, r *http.Request, body []byte) (any, error)) http.HandlerFunc {
+func (s *Server) api(fn func(w http.ResponseWriter, r *http.Request, body *apiBody) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Origin") != s.Origin || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin or non-JSON request refused"})
 			return
 		}
-		// The body is read before the handler knows who asks, so it is
-		// small and has to arrive soon (finding #41: without a deadline a
-		// client could send its headers and hold the handler for good).
-		body, err := ratelimit.ReadBody(w, r, maxBody, bodyWithin)
-		switch {
-		case errors.Is(err, ratelimit.ErrBodyTooLarge):
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request too large"})
-			return
-		case err != nil:
-			writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "the request did not arrive in time"})
-			return
-		}
-		out, err := fn(w, r, body)
+		out, err := fn(w, r, &apiBody{w, r})
 		if errors.Is(err, store.ErrBudget) {
 			// Not a fault of the store: this user's commits have filled
 			// their share of the audit log for the day.
@@ -566,12 +568,25 @@ func (s *Server) api(fn func(w http.ResponseWriter, r *http.Request, body []byte
 			case errors.Is(err, auth.ErrBusy), errors.Is(err, auth.ErrTooMany), errors.Is(err, auth.ErrKeysToday):
 				code = http.StatusTooManyRequests
 			}
-			s.Log.Info("api", "path", r.URL.Path, "status", code, "err", err)
+			s.noteFailure(r, code, err)
 			writeJSON(w, code, map[string]string{"error": userMessage(err)})
 			return
 		}
 		writeJSON(w, http.StatusOK, out)
 	}
+}
+
+// noteFailure logs a refused API call, up to the limit of its address.
+func (s *Server) noteFailure(r *http.Request, code int, err error) {
+	if ok, _ := s.failures.Allow(r.RemoteAddr, time.Now()); !ok {
+		s.unlogged.Add(1)
+		return
+	}
+	args := []any{"path", r.URL.Path, "status", code, "err", err}
+	if n := s.unlogged.Swap(0); n > 0 {
+		args = append(args, "unlogged", n) // calls refused since the last line, of any address
+	}
+	s.Log.Info("api", args...)
 }
 
 // userMessage keeps internal detail (constraint text, verification
@@ -609,14 +624,41 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
-func decode(body []byte, v any) error {
-	if err := json.Unmarshal(body, v); err != nil {
+// apiBody is the body of an API request. The handler reads it, after it has
+// seen who asks and counted the request against their limit: one that is
+// refused costs no wait for its body and no memory for it.
+type apiBody struct {
+	w http.ResponseWriter
+	r *http.Request
+}
+
+// read reads the body. Some handlers do so for callers they can't tell yet,
+// so it is small and has to arrive soon (finding #41: without a deadline a
+// client could send its headers and hold the handler for good).
+func (b *apiBody) read() ([]byte, error) {
+	data, err := ratelimit.ReadBody(b.w, b.r, maxBody, bodyWithin)
+	switch {
+	case errors.Is(err, ratelimit.ErrBodyTooLarge):
+		return nil, &apiError{http.StatusRequestEntityTooLarge, "request too large"}
+	case err != nil:
+		return nil, &apiError{http.StatusRequestTimeout, "the request did not arrive in time"}
+	}
+	return data, nil
+}
+
+// decode reads the body into v.
+func decode(b *apiBody, v any) error {
+	data, err := b.read()
+	if err != nil {
+		return err
+	}
+	if json.Unmarshal(data, v) != nil {
 		return bad("malformed JSON")
 	}
 	return nil
 }
 
-func (s *Server) registerBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) registerBegin(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	if err := s.limitBegin(r); err != nil {
 		return nil, err
 	}
@@ -633,7 +675,7 @@ func (s *Server) registerBegin(_ http.ResponseWriter, r *http.Request, body []by
 	return map[string]any{"ceremony": id, "publicKey": opts}, nil
 }
 
-func (s *Server) registerFinish(_ http.ResponseWriter, _ *http.Request, body []byte) (any, error) {
+func (s *Server) registerFinish(_ http.ResponseWriter, _ *http.Request, body *apiBody) (any, error) {
 	var in struct {
 		Token      string                    `json:"token"`
 		Ceremony   string                    `json:"ceremony"`
@@ -650,7 +692,7 @@ func (s *Server) registerFinish(_ http.ResponseWriter, _ *http.Request, body []b
 	return map[string]any{"ok": true, "credential": c.ID}, nil
 }
 
-func (s *Server) loginBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) loginBegin(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	// A signed-in user stepping up is counted as that user; everyone else
 	// by where they come from. So a flood of begins from outside (or from
 	// a neighbour behind the same address) fills its own share of the
@@ -677,7 +719,7 @@ func (s *Server) loginBegin(_ http.ResponseWriter, r *http.Request, body []byte)
 	return map[string]any{"ceremony": id, "publicKey": opts}, nil
 }
 
-func (s *Server) loginFinish(w http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) loginFinish(w http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	var in struct {
 		Ceremony   string                 `json:"ceremony"`
 		Credential auth.AssertionResponse `json:"credential"`
@@ -710,9 +752,12 @@ func (s *Server) requireSession(r *http.Request) (model.Session, model.User, err
 	return sess, u, nil
 }
 
-func (s *Server) addKeyBegin(_ http.ResponseWriter, r *http.Request, _ []byte) (any, error) {
+func (s *Server) addKeyBegin(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	sess, u, err := s.asking(r)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := body.read(); err != nil { // says nothing
 		return nil, err
 	}
 	id, opts, approval, approvalOpts, err := s.Auth.BeginAddKey(sess, u)
@@ -725,7 +770,7 @@ func (s *Server) addKeyBegin(_ http.ResponseWriter, r *http.Request, _ []byte) (
 		"approval": map[string]any{"ceremony": approval, "publicKey": approvalOpts}}, nil
 }
 
-func (s *Server) addKeyFinish(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) addKeyFinish(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	sess, _, err := s.changing(r)
 	if err != nil {
 		return nil, err
@@ -746,7 +791,7 @@ func (s *Server) addKeyFinish(_ http.ResponseWriter, r *http.Request, body []byt
 	return map[string]any{"ok": true, "credential": c.ID}, nil
 }
 
-func (s *Server) renameKey(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) renameKey(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	sess, _, err := s.changing(r)
 	if err != nil {
 		return nil, err
@@ -765,7 +810,7 @@ func (s *Server) renameKey(_ http.ResponseWriter, r *http.Request, body []byte) 
 	return map[string]any{"ok": true, "label": c.Label()}, nil
 }
 
-func (s *Server) reorderKeys(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) reorderKeys(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	sess, _, err := s.changing(r)
 	if err != nil {
 		return nil, err
@@ -784,7 +829,7 @@ func (s *Server) reorderKeys(_ http.ResponseWriter, r *http.Request, body []byte
 
 // removeKeyBegin starts the key ceremony that approves removing one key:
 // its challenge commits to that key (finding #210).
-func (s *Server) removeKeyBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) removeKeyBegin(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	sess, u, err := s.asking(r)
 	if err != nil {
 		return nil, err
@@ -806,7 +851,7 @@ func (s *Server) removeKeyBegin(_ http.ResponseWriter, r *http.Request, body []b
 // (removeKeyBegin); a session alone, however fresh, removes nothing. When
 // the key being removed is the one this session signed in with, the
 // session ends and so does the cookie.
-func (s *Server) removeKey(w http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) removeKey(w http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	sess, _, err := s.changing(r)
 	if err != nil {
 		return nil, err
@@ -834,7 +879,10 @@ func clearSessionCookie(w http.ResponseWriter) {
 
 // logout is the one session call without a limit: ending a session must
 // always work, and there is only one to end per sign-in.
-func (s *Server) logout(w http.ResponseWriter, r *http.Request, _ []byte) (any, error) {
+func (s *Server) logout(w http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
+	if _, err := body.read(); err != nil { // says nothing
+		return nil, err
+	}
 	if c, err := r.Cookie(SessionCookie); err == nil {
 		s.Auth.Logout(c.Value)
 	}
@@ -847,7 +895,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request, _ []byte) (any, 
 // renameNodeBegin starts the key ceremony that approves renaming one of
 // the user's nodes: its challenge commits to the node and the new name. A
 // rename that would be refused is refused here, before the touch.
-func (s *Server) renameNodeBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) renameNodeBegin(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	sess, u, err := s.asking(r)
 	if err != nil {
 		return nil, err
@@ -869,7 +917,7 @@ func (s *Server) renameNodeBegin(_ http.ResponseWriter, r *http.Request, body []
 // renameNode renames one of the user's nodes on the assertion made for
 // that rename (renameNodeBegin); a session alone, however fresh, renames
 // nothing. The node renews its certificate by itself.
-func (s *Server) renameNode(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) renameNode(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	sess, u, err := s.changing(r)
 	if err != nil {
 		return nil, err
@@ -933,7 +981,7 @@ func (s *Server) devicePage(w http.ResponseWriter, r *http.Request) {
 // request came from the browser's network. Lookup, approve and deny all
 // say whether a code exists, so each is limited per user: no guessing
 // codes (finding #86: approve and deny were not limited at all).
-func (s *Server) deviceLookup(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) deviceLookup(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	if _, _, err := s.asking(r); err != nil {
 		return nil, err
 	}
@@ -962,7 +1010,7 @@ func (s *Server) deviceLookup(_ http.ResponseWriter, r *http.Request, body []byt
 // deviceApproveBegin starts the key ceremony that approves one enrollment
 // request: its challenge commits to the request's code and device key
 // (finding #210).
-func (s *Server) deviceApproveBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) deviceApproveBegin(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	sess, u, err := s.asking(r)
 	if err != nil {
 		return nil, err
@@ -982,7 +1030,7 @@ func (s *Server) deviceApproveBegin(_ http.ResponseWriter, r *http.Request, body
 
 // deviceApprove approves an enrollment on the assertion made for it
 // (deviceApproveBegin); a session alone, however fresh, approves nothing.
-func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	sess, u, err := s.changing(r)
 	if err != nil {
 		return nil, err
@@ -1014,7 +1062,7 @@ func (s *Server) deviceApprove(_ http.ResponseWriter, r *http.Request, body []by
 	return map[string]any{"ok": true, "node": n.Name, "ip": ip}, nil
 }
 
-func (s *Server) deviceDeny(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) deviceDeny(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	if _, _, err := s.asking(r); err != nil {
 		return nil, err
 	}
@@ -1047,7 +1095,7 @@ func (s *Server) sshPage(w http.ResponseWriter, r *http.Request) {
 
 // sshApproveBegin starts the key ceremony for one touch request: the
 // challenge it returns commits to that request (finding #51).
-func (s *Server) sshApproveBegin(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) sshApproveBegin(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	sess, u, err := s.asking(r)
 	if err != nil {
 		return nil, err
@@ -1068,7 +1116,7 @@ func (s *Server) sshApproveBegin(_ http.ResponseWriter, r *http.Request, body []
 // sshApprove approves a touch request with the assertion made for it. A
 // session alone approves nothing, however fresh. (The commit it makes is
 // counted where the assertion verifies: auth's limit on key uses.)
-func (s *Server) sshApprove(_ http.ResponseWriter, r *http.Request, body []byte) (any, error) {
+func (s *Server) sshApprove(_ http.ResponseWriter, r *http.Request, body *apiBody) (any, error) {
 	sess, u, err := s.asking(r)
 	if err != nil {
 		return nil, err

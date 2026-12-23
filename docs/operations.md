@@ -190,7 +190,8 @@ key; `master status` names them.
 master node list
 master node rename old-name new-name
 master node transfer <node> <user>                 # change the owner (e.g. to a service account)
-master node demote <node> <tranche>                # toward less trusted, immediate
+master node demote <node> <tranche> [-force]       # toward less trusted, immediate; -force: also if the
+                                                   # node then answers for a dns record's short name
 master node quarantine <node>                      # cut off now; keeps the record for forensics
 master node release <node>
 master node disable|enable <node>
@@ -546,8 +547,10 @@ change policy and routes. Work from this list rather than from what seems right 
      what was done through the master's own commands, and nothing done around them.
    - On nodes: `subspace status`. A node remembers the keys each peer first had and leaves
      out a peer whose keys changed (`LEFT OUT (keys changed)`); that line on any node means
-     maps were signed with other keys for known peers. No such line doesn't clear the host:
-     a node that was new to its peers is taken on first sight.
+     maps were signed with other keys for known peers. The master's own log has it as `a node
+     reports peers whose keys are not the ones it first saw`, once an hour for each node. No
+     such line doesn't clear the host: a node that was new to its peers is taken on first
+     sight.
    - Hosts that take mesh SSH logins (`subspace ssh`): their login records, for sessions
      nobody remembers. The SSH CA could sign for any login it allows.
 4. **Rebuild as a new network.** There is no way to replace the root CA in place, and a
@@ -572,6 +575,7 @@ change policy and routes. Work from this list rather than from what seems right 
 | Node can't enroll | Clock (`subspace doctor`), `https://CONTROL_HOST/healthz` from the node, the user's tranche list (`user tranches`), the fingerprint matches. A 503 "too many enrollment requests" with no load of your own: a crowd of requests from the node's provider (see `docs/spec.md`, enrollment); start again and approve within two minutes. |
 | "this node's clock is wrong by the master's" in a node's log | Turn on time synchronization there (`timedatectl set-ntp true` on Linux). Its connections to other nodes go by the master's clock meanwhile; SSH, TLS and kernel WireGuard's handshakes go by its own. |
 | "the master's clock moved by more than two minutes" in the nodes' logs | The clock of the master host (`chronyc tracking`). The nodes keep the time they had for ten minutes, then go by the master's. |
+| `tickets are older than ones already registered` from the relays, after the master's clock was ahead and has been set right | Restart the relays (`systemctl restart relay` on each). A relay refuses tickets dated before the newest it has had from the same node, and those from the wrong time stand in the way for up to a day. |
 | A relay or gate enrollment can't be approved | Relays need an admin or superadmin to approve. A gate node needs an approver who may enroll into `gate` (`user tranches`). |
 | `connection pool full` in the master's log, and nodes slow to come back after a restart | Nodes whose addresses were saved in `node-addrs.json` take the reserved slots: per owner one address for each node, up to 32 (half the reserve, a sixteenth of `-max-anon-conns`). An owner with more nodes has the rest wait their turn: put a large fleet under more than one owner, or raise `-max-anon-conns` (2048 keeps 64 per owner) in a drop-in ([People](#people) says how). |
 | The master's pages answer 431 in one browser | The cookies it sends are over 16 KiB: other sites under the same domain set them for all of it. Clear them there; the master's own is under 100 bytes. |

@@ -26,6 +26,7 @@ type limitClass int
 const (
 	limitRenew limitClass = iota
 	limitHostCert
+	limitHostCertOwner
 	limitServiceCert
 	limitSSHCert
 	limitSSHCertOwner
@@ -52,10 +53,17 @@ var limitSpecs = [numLimits]struct {
 	every time.Duration
 	burst int
 }{
-	limitRenew:       {time.Hour, 3},         // renewals are also refused when not due
-	limitHostCert:    {10 * time.Minute, 10}, // on daemon start and sshd changes
-	limitServiceCert: {5 * time.Minute, 10},  // per service, weekly
-	limitSSHCert:     {2 * time.Second, 30},  // interactive logins and scripts
+	limitRenew:    {time.Hour, 3},         // renewals are also refused when not due
+	limitHostCert: {10 * time.Minute, 10}, // on daemon start and sshd changes
+	// The SSH host certificates of all of one owner's nodes together, on top
+	// of the limit per node. Each is recorded in the journal as an SSH
+	// certificate for a login is (limitSSHCertOwner), and the record is never
+	// refused. A node needs one or two in three weeks, and one more after a
+	// rename or for a new host key: with a hundred nodes an owner has room for
+	// ten each at once, and 1440 a day after that, some 1.5 MiB of journal.
+	limitHostCertOwner: {time.Minute, 1000},
+	limitServiceCert:   {5 * time.Minute, 10}, // per service, weekly
+	limitSSHCert:       {2 * time.Second, 30}, // interactive logins and scripts
 	// The certificates issued to all of one owner's nodes together, on top
 	// of the per-node limit. Each is recorded in the journal (an audit row
 	// and an SSH log row, about 1 KiB), which no journal budget counts, so

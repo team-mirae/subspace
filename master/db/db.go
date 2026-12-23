@@ -1097,26 +1097,26 @@ func trancheNameSet(r store.Reader) map[string]bool {
 	return out
 }
 
-// HiddenRecord returns the DNS record whose short name node id (empty: one
-// not yet made) in tranche t would answer for under the name name, if there
-// is one (hidesRecord). Relays have no name in the mesh's DNS and hide
+// HiddenRecords returns the names of the DNS records whose short names node
+// id (empty: one not yet made) in tranche t would answer for under the name
+// name (hidesRecord). Relays have no name in the mesh's DNS and hide
 // nothing.
-func HiddenRecord(r store.Reader, id string, t model.Tranche, name string) (record string, hidden bool) {
+func HiddenRecords(r store.Reader, id string, t model.Tranche, name string) (records []string) {
 	d, err := deployment(r)
 	if err != nil || t.Relay {
-		return "", false
+		return nil
 	}
 	zones := trancheNameSet(r)
 	for _, rec := range store.List(r, DNSRecords) {
 		if hidesRecord(d, zones, name, t.Name, rec.Name) && !onlyTarget(&rec, id) {
-			return rec.Name, true
+			records = append(records, rec.Name)
 		}
 	}
-	return "", false
+	return records
 }
 
 // NodesHidingRecord returns the nodes that answer for the record's short
-// name before it does (HiddenRecord seen from the record): nodes that had
+// name before it does (HiddenRecords seen from the record): nodes that had
 // their name before the record was made, or before names were checked
 // against records.
 func NodesHidingRecord(r store.Reader, rec *model.DNSRecord) []model.Node {
@@ -1137,8 +1137,8 @@ func NodesHidingRecord(r store.Reader, rec *model.DNSRecord) []model.Node {
 // checkRecordNotHidden refuses a new node name that would answer for a DNS
 // record's short name.
 func checkRecordNotHidden(r store.Reader, id string, t model.Tranche, name string) error {
-	if rec, hidden := HiddenRecord(r, id, t, name); hidden {
-		return &nodeNameError{ErrNodeNameTaken, fmt.Sprintf("the dns record %s exists: a node named %q would answer for its short name; delete the record or pick another node name", rec, name)}
+	if hidden := HiddenRecords(r, id, t, name); len(hidden) > 0 {
+		return &nodeNameError{ErrNodeNameTaken, fmt.Sprintf("the dns record %s exists: a node named %q would answer for its short name; delete the record or pick another node name", hidden[0], name)}
 	}
 	return nil
 }

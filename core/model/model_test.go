@@ -27,12 +27,12 @@ func TestRouteRules(t *testing.T) {
 			t.Errorf("rate %q accepted", bad)
 		}
 	}
-	for _, ok := range []string{"", "20/10m", "5/24h", "1/30s", "3/1h30m"} {
+	for _, ok := range []string{"", "20/10m", "5/24h", "1/30s", "3/1h30m", "5/8760h", "5/876000h"} {
 		if err := CheckJail(ok); err != nil {
 			t.Errorf("jail %q refused: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"5/1d", "5/0s", "5/-1m", "0/10m", "-3/10m", "2.5/10m", "+5/10m", "5", "5/", "/10m", "5/10", "five/10m"} {
+	for _, bad := range []string{"5/1d", "5/0s", "5/-1m", "0/10m", "-3/10m", "2.5/10m", "+5/10m", "5", "5/", "/10m", "5/10", "five/10m", "5/876001h", "5/2000000h", "5/9999999h"} {
 		if err := CheckJail(bad); err == nil {
 			t.Errorf("jail %q accepted", bad)
 		}

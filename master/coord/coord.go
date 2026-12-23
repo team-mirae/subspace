@@ -67,14 +67,14 @@ type Coordinator struct {
 	// wake them once (DefaultChangeDebounce; 0: at once).
 	ChangeDebounce time.Duration
 
-	enroll  enrollments
-	ssh     sshTouches
-	meshTLS meshTLS
-	limits  limits
-	syncs   syncSlots
-	sent    sentMaps
-	held    heldMaps
-	keySaid sync.Map // node id -> the key changes it last reported (noteKeyChanges)
+	enroll     enrollments
+	ssh        sshTouches
+	meshTLS    meshTLS
+	limits     limits
+	syncs      syncSlots
+	sent       sentMaps
+	held       heldMaps
+	keyChanges keyChanges // what nodes report of peers whose keys changed, for the log
 	// gatePolls is the same for gate configuration polls.
 	gatePolls syncSlots
 	started   time.Time // wall clock: the hold is real time, whatever Now says

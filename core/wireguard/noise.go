@@ -75,6 +75,22 @@ func Elapsed(now, then time.Time) time.Duration {
 	return wall
 }
 
+// Lasted is Elapsed by the clocks that can't be set alone, the monotonic one
+// and the boot clock: for whoever keeps a time that setting the system's
+// clock must not move, not even back over a sleep, which Elapsed then leaves
+// out. Without a boot clock it is Elapsed. Both times need a monotonic
+// reading.
+//
+// It errs long: a sleep that was not in the log yet when then was taken
+// counts, although it came before (Elapsed is bounded by the wall clock
+// there). Every call brings the log up to date.
+func Lasted(now, then time.Time) time.Duration {
+	if slept, ok := sleptBetween(then, now); ok {
+		return now.Sub(then) + slept
+	}
+	return Elapsed(now, then)
+}
+
 // Passed reports whether limit or more has passed since then, as of now: the
 // same as Elapsed(now, then) >= limit, for whoever asks for every packet.
 //

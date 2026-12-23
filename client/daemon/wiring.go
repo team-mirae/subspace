@@ -182,7 +182,6 @@ func (d *Daemon) newSession() (*session, error) {
 		FlowFile: d.flowFile(), ForwardFile: filepath.Join(d.cfg.StateDir, datapath.ForwardFileName),
 		WrapConn: func(u *net.UDPConn) wgdev.PacketConn {
 			sock = relaynet.NewSock(u, priv)
-			sock.SetDate(d.clock.Now)
 			// A socket that stopped delivering is the device's end too.
 			sock.SetOnFatal(func(err error) { l.failed(d, err) })
 			// The device's side of it tells the path loop what passes.
@@ -211,7 +210,6 @@ func (d *Daemon) newSession() (*session, error) {
 		return fail(fmt.Errorf("PQ exchange port: %w", err))
 	}
 	s.pq = m
-	m.SetDate(d.clock.Now)
 	if err := m.SetIdentity(priv); err != nil {
 		return fail(fmt.Errorf("PQ identity: %w", err))
 	}
@@ -297,6 +295,7 @@ func (s *session) setupRelays() error {
 	if sock != nil {
 		paths = relaynet.NewPaths(rel, func(k relaynet.Key) netip.AddrPort { return paths.Virtual(k, relaynet.VirtualWGPort) })
 		sock.SetRelay(rel, paths)
+		sock.SetDate(d.clock.Now)
 		// Punch calls (relaynet.Paths.Rounds): where this node tells a
 		// relayed peer to probe it, and which of a caller's addresses it
 		// probes. What a probe confirms moves an endpoint at once, not at
@@ -414,6 +413,7 @@ func callAddrs(subnets []netip.Prefix, def netip.Addr, mapped []netip.AddrPort, 
 // and a socket that died is the session's end.
 func (s *session) wirePQ(m *pq.Manager) {
 	d, l, rel, paths := s.d, s.links, s.rel, s.paths
+	m.SetDate(d.clock.Now)
 	m.SetVia(func(to netip.AddrPort, frame []byte) bool {
 		peer, ok := paths.PeerOf(to)
 		if !ok {

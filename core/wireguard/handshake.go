@@ -358,8 +358,13 @@ func (l *Local) ConsumeInitiation(msg []byte, lookup func(PublicKey) *Peer) (*Pe
 }
 
 // maxClockAhead is how far ahead of this node's clock the timestamp of an
-// initiation may be for both clocks to pass for right.
-const maxClockAhead = 2 * time.Minute
+// initiation may be for both clocks to pass for right. clockSetBack is how
+// much further ahead of it one that passed is found when the clock was set
+// back since, and not just put right by a second or a few.
+const (
+	maxClockAhead = 2 * time.Minute
+	clockSetBack  = 10 * time.Second
+)
 
 // freshTimestamp reports whether an initiation with the timestamp ts may be
 // taken: whether it is later than every one taken before.
@@ -371,13 +376,31 @@ const maxClockAhead = 2 * time.Minute
 // first and the last of them is taken again, and a timestamp that is not
 // ahead is held against the latest of the others. If it was this node's
 // clock, it gets to them when it is put right, and they count like any
-// other. No timestamp is taken twice either way. p.mu is held.
+// other. No timestamp is taken twice either way.
+//
+// The third case is that both were wrong and are right again, which is one
+// clock's doing where the nodes go by the same (Date). The latest timestamp
+// is then itself ahead, by as much as the clock was, and a peer that has
+// started again since, and forgotten it, would be kept out for that long. So
+// it is moved to those ahead, and the end of the two minutes takes its
+// place, which comes after all that was taken while the clock was right: the
+// peer is heard two minutes after its first try. Only here can a timestamp be taken a second
+// time, by an initiation from while the clocks were wrong, recorded and sent
+// again when its time comes, if the peer has sent none later by then. It
+// gets a response and nothing else: the session can't be confirmed without
+// the peer's keys. p.mu is held.
 func (p *Peer) freshTimestamp(ts [tai64nSize]byte, now time.Time) bool {
 	limit := tai64n(now.Add(maxClockAhead))
 	if tai64nAfter(p.aheadLast, p.latestTimestamp) && !tai64nAfter(p.aheadLast, limit) {
 		p.latestTimestamp = p.aheadLast
 		clear(p.aheadFirst[:])
 		clear(p.aheadLast[:])
+	}
+	if tai64nAfter(p.latestTimestamp, tai64n(now.Add(maxClockAhead+clockSetBack))) {
+		if p.aheadLast == [tai64nSize]byte{} {
+			p.aheadLast = p.latestTimestamp
+		}
+		p.aheadFirst, p.latestTimestamp = p.latestTimestamp, limit
 	}
 	switch {
 	case !tai64nAfter(ts, p.latestTimestamp):

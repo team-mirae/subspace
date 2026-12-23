@@ -170,7 +170,8 @@ func NewSock(udp *net.UDPConn, priv wireguard.PrivateKey) *Sock {
 // punchWindow is relayproto.PunchWindow in the milliseconds punches carry.
 // sentWindow is how far this node's clock must have been set back for its
 // punches to go by it at once (nextMs): a little more, or a peer whose clock
-// is ahead by a second would have taken the last one.
+// is ahead by a second would have taken the last one. It is as far that the
+// times taken from a peer must be ahead to be left behind (takeTime).
 const (
 	punchWindow = uint64(relayproto.PunchWindow / time.Millisecond)
 	sentWindow  = punchWindow + 10_000
@@ -180,7 +181,8 @@ const (
 // (client/meshtime). Without it that is the system's.
 func (s *Sock) SetDate(f func() time.Time) { s.date.Store(&f) }
 
-func (s *Sock) today() time.Time {
+// Date is that clock's time.
+func (s *Sock) Date() time.Time {
 	if f := s.date.Load(); f != nil {
 		return (*f)()
 	}
@@ -406,7 +408,7 @@ func (s *Sock) handleControl(b []byte, from netip.AddrPort) {
 		if err != nil {
 			return
 		}
-		date := s.today()
+		date := s.Date()
 		peer, ok := s.peerOfTag(tag, date)
 		if !ok {
 			return
@@ -651,7 +653,7 @@ func (s *Sock) call(peer Key, flags byte) {
 	if !ok {
 		return
 	}
-	date := s.today()
+	date := s.Date()
 	s.mu.Lock()
 	ms := s.nextMs(peer, date, 1)
 	s.mu.Unlock()
@@ -680,11 +682,14 @@ func (s *Sock) nextMs(peer Key, date time.Time, n int) uint64 {
 // frame of the peer's with that time was taken before (seen has the times
 // taken).
 //
-// Times taken while this node's clock was ahead are further ahead than the
-// window once it is right, and would keep out all the peer sends until then.
-// They are dropped for the end of the window, which comes after every time
-// taken when the clock was right: none is taken twice, and the peer is heard
-// again within two minutes.
+// Times taken while this node's clock was far ahead are still to come once it
+// is right, and would keep out all the peer sends until then. They are
+// dropped for the end of the window, which comes after every time taken when
+// the clock was right, and the peer is heard again within two minutes. The
+// price: a frame from while the clock was ahead can be taken once more when
+// its time comes, if the peer has sent nothing later by then. (What for? One
+// more answer to a probe, or a call that has this node probe the addresses
+// the peer was at.)
 func takeTime(seen map[Key]*relayproto.Replay, peer Key, ms, now uint64) bool {
 	if !meshtime.Near(ms, now, punchWindow) {
 		return false
@@ -697,7 +702,7 @@ func takeTime(seen map[Key]*relayproto.Replay, peer Key, ms, now uint64) bool {
 		w = &relayproto.Replay{}
 		seen[peer] = w
 	}
-	if w.Last() > now+punchWindow {
+	if w.Last() > now+sentWindow {
 		w.Restart(now + punchWindow)
 	}
 	return w.Accept(ms)
@@ -723,7 +728,7 @@ func (s *Sock) called(src Key, b []byte) {
 	if paths == nil || filter == nil || key == nil {
 		return
 	}
-	now, date := time.Now(), meshtime.Millis(s.today())
+	now, date := time.Now(), meshtime.Millis(s.Date())
 	ms, err := relayproto.PunchCallTime(b)
 	if err != nil || !meshtime.Near(ms, date, punchWindow) {
 		return
@@ -788,7 +793,7 @@ func (s *Sock) probe(peer Key, cands []netip.AddrPort, tagged bool) {
 	var tag [relayproto.PunchTagLen]byte
 	var ms uint64
 	if tagged {
-		date := s.today()
+		date := s.Date()
 		tag = relayproto.PunchTag(key, relayproto.PunchEpochOf(date), s.self)
 		// Every probe to a peer carries a later time than the one before:
 		// the peer answers each value once.

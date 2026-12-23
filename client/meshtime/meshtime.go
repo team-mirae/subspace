@@ -18,12 +18,14 @@
 // time the exchange took. The time kept is moved only when it is outside the
 // interval, and then to its nearer end: an answer that was held up, by the
 // network, by someone on the way or because it is a long-poll's, widens the
-// interval and so moves nothing.
+// interval and so moves nothing. If such an answer shows that the master's
+// clock was set, by how much is asked again and not guessed.
 //
 // Between answers the time runs on with the clocks nothing can set (the
-// monotonic clock, and the boot clock for sleep: wireguard.Elapsed), so
+// monotonic clock, and the boot clock for sleep: wireguard.Lasted), so
 // setting the system's clock doesn't move it. Until the first answer it is
-// the system's clock.
+// the system's clock, or the time the last run ended with (Load) if that is
+// later.
 //
 // Nothing else goes by it: ages are counted on the clocks they always were,
 // and certificates and leases are checked by the system's clock.
@@ -55,6 +57,9 @@ const (
 	// of them are.
 	vague     = 10 * time.Second
 	driftPart = 5000
+	// exact is the widest interval whose answer may set the time by more
+	// than drift explains.
+	exact = 2 * vague
 	// logEvery is how often a master whose time isn't taken is reported.
 	logEvery = time.Hour
 	// worthSaying is the difference between this node's clock and the
@@ -77,6 +82,11 @@ type Clock struct {
 	now func() time.Time // the system's clock (tests replace it)
 
 	at atomic.Pointer[reading] // nil: no answer yet
+	// resumed is the time an earlier run ended with (Load); nil for none.
+	resumed atomic.Pointer[reading]
+	// doubt: an answer showed that the master's clock was set, but was too
+	// slow to tell by how much.
+	doubt atomic.Bool
 
 	mu sync.Mutex
 	// claim is a time too far from the one kept to be taken at once
@@ -93,7 +103,7 @@ type reading struct {
 }
 
 // later is the reading's time at the moment sys, which came after it.
-func (r *reading) later(sys time.Time) time.Time { return r.mesh.Add(wireguard.Elapsed(sys, r.sys)) }
+func (r *reading) later(sys time.Time) time.Time { return r.mesh.Add(wireguard.Lasted(sys, r.sys)) }
 
 // New returns a clock that shows the system's time until the first answer.
 func New(log *slog.Logger) *Clock {
@@ -103,10 +113,10 @@ func New(log *slog.Logger) *Clock {
 	return &Clock{log: log, now: time.Now}
 }
 
-// Now is the master's time, or the system's if no answer has come yet. It
-// has no monotonic reading, and is no clock to count ages on: an answer may
-// set it back. (Whoever sends it to a receiver that takes only later times
-// sees to that: Next.)
+// Now is the master's time as far as it is known. It has no monotonic
+// reading, and is no clock to count ages on: an answer may set it back.
+// (Whoever sends it to a receiver that takes only later times sees to that:
+// Next.)
 func (c *Clock) Now() time.Time {
 	if c == nil {
 		return time.Now().Round(0)
@@ -115,22 +125,31 @@ func (c *Clock) Now() time.Time {
 	if r := c.at.Load(); r != nil {
 		return r.later(sys)
 	}
-	return sys.Round(0)
+	now := sys.Round(0)
+	if r := c.resumed.Load(); r != nil {
+		// No answer yet. Peers have taken times up to the one the last run
+		// ended with and refuse earlier ones, which are what a system's
+		// clock that is behind would give.
+		if t := r.later(sys); t.After(now) {
+			return t
+		}
+	}
+	return now
 }
 
 // Vague reports whether the time is known so badly that the master should
-// be asked: there was no answer yet, none but slow ones for long, or a sleep
-// since the last.
+// be asked: there was no answer yet, none but slow ones for long or since
+// the master's clock was set, or a sleep since the last.
 func (c *Clock) Vague() bool {
 	if c == nil {
 		return false
 	}
 	r := c.at.Load()
-	if r == nil {
+	if r == nil || c.doubt.Load() {
 		return true
 	}
 	sys := c.now()
-	gone := wireguard.Elapsed(sys, r.sys)
+	gone := wireguard.Lasted(sys, r.sys)
 	return gone-sys.Sub(r.sys) > time.Second || r.off+gone/driftPart > vague
 }
 
@@ -142,7 +161,7 @@ func (c *Clock) Answered(sent, got, date time.Time) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	took := wireguard.Elapsed(got, sent)
+	took := wireguard.Lasted(got, sent)
 	if took < 0 {
 		return
 	}
@@ -158,13 +177,23 @@ func (c *Clock) Answered(sent, got, date time.Time) {
 	}
 	mesh := within(kept, lo, hi)
 	step := mesh.Sub(kept)
-	if old != nil && step == 0 {
-		off = min(off, old.off+wireguard.Elapsed(got, old.sys)/driftPart)
-	}
-	if old != nil && step.Abs() > MaxStep && !c.believed(got, mesh, lo, hi, step) {
-		return
+	if old != nil {
+		switch known := old.off + wireguard.Lasted(got, old.sys)/driftPart; {
+		case step.Abs() <= known:
+			// The time was known no better than that: the clocks drifted.
+			// What was known of it holds, beside what the answer tells.
+			off = min(off, known)
+		case off > exact:
+			// The master's clock was set, by step or up to off more.
+			c.doubt.Store(true)
+			return
+		case max(lo.Sub(kept).Abs(), hi.Sub(kept).Abs()) > MaxStep && !c.believed(got, mesh, lo, hi, step):
+			c.doubt.Store(false)
+			return
+		}
 	}
 	c.claim = nil
+	c.doubt.Store(false)
 	// The moment is taken anew: the sleep log is up to date now, and a
 	// sleep before the answer isn't counted again after it.
 	sys := c.now()
@@ -186,7 +215,7 @@ func (c *Clock) believed(got, mesh, lo, hi time.Time, step time.Duration) bool {
 	}
 	if c.claim != nil {
 		if was := c.claim.later(got); within(was, lo, hi).Sub(was).Abs() <= MaxStep {
-			if wireguard.Elapsed(got, c.claim.sys) < stepAfter {
+			if wireguard.Lasted(got, c.claim.sys) < stepAfter {
 				return false
 			}
 			c.log.Warn("the master's clock moved by more than two minutes and stayed there; going by it now", "by", step.Round(time.Second))

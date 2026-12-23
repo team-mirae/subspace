@@ -243,8 +243,11 @@ func initMAC(key []byte, sender wireguard.PublicKey, ts []byte, init []byte) []b
 // system's.
 func (m *Manager) SetDate(f func() time.Time) { m.date.Store(&f) }
 
-// today is that clock's time, in nanoseconds since 1970: from 0 to
-// math.MaxInt64, whatever the clock shows.
+// Date is that clock's time as far as an Init can carry it.
+func (m *Manager) Date() time.Time { return time.Unix(0, m.today()) }
+
+// today is Date in nanoseconds since 1970: from 0 to math.MaxInt64, whatever
+// the clock shows.
 func (m *Manager) today() int64 {
 	if f := m.date.Load(); f != nil {
 		return int64(meshtime.Nanos((*f)()))
@@ -421,7 +424,7 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool, by *fr
 	// Which Inits are taken: once the peer has one taken in this run, any
 	// newer one, so a skew that comes up while the pair agree doesn't stop
 	// their renewals. The first needs the clocks within firstContactSkew.
-	// The last one taken stops counting once it is more than maxInitSkew
+	// The last one taken stops counting once it is more than sentWindow
 	// ahead of our clock: the peer's clock was ahead and has been put right
 	// (or ours back), and its Inits, rightly dated now, would otherwise be
 	// replays until our clock caught up (R10-PQ-b). Then an Init dated
@@ -432,7 +435,7 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool, by *fr
 		if d > firstContactSkew || d < -firstContactSkew {
 			return opened{}, false
 		}
-	case time.Duration(floor-date) > maxInitSkew && t <= floor && !skewed:
+	case time.Duration(floor-date) > sentWindow && t <= floor && !skewed:
 		// The high-water mark of a clock that was wrong. Kept as wrongTS:
 		// the Inits sent while it was are still replays.
 		p.wrongTS, floor = max(p.wrongTS, floor), 0

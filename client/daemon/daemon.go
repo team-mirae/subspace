@@ -201,6 +201,7 @@ func New(cfg Config) (*Daemon, error) {
 		return nil, err
 	}
 	d := &Daemon{cfg: cfg, log: cfg.Log, st: st, pins: newPinStore(st.Pins), clock: meshtime.New(cfg.Log)}
+	d.clock.Load(cfg.StateDir)
 	d.exitChoice.Store(&exitPick{name: st.ExitNode, hold: st.ExitHold})
 	d.exitID.Store(&st.ExitNodeID)
 	return d, nil
@@ -247,6 +248,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.closed = true
 	d.stopLocked()
 	d.mu.Unlock()
+	// (After the session: nothing is dated later than this any more.)
+	if err := d.clock.Save(d.cfg.StateDir); err != nil {
+		d.log.Warn("saving the coordinator's time for the next start", "err", err)
+	}
 	return nil
 }
 

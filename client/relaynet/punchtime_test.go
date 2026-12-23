@@ -40,6 +40,32 @@ func TestPunchesGoByTheSharedClock(t *testing.T) {
 	}
 }
 
+// So do the calls that a relay carries, both ways.
+func TestCallsGoByTheSharedClock(t *testing.T) {
+	a, b := newPunchNode(t), newPunchNode(t)
+	a.paths.SetPeers(map[Key][]netip.AddrPort{b.key: nil})
+	b.paths.SetPeers(map[Key][]netip.AddrPort{a.key: nil})
+	a.relayed(b.key)
+	b.relayed(a.key)
+	for _, n := range []*punchNode{a, b} {
+		n.sock.SetCallAddrs(func(bool) []netip.AddrPort { return []netip.AddrPort{n.addr} })
+		n.sock.SetCallFilter(func(in []netip.AddrPort) []netip.AddrPort { return in })
+	}
+	mesh := func() time.Time { return time.Now().Add(-49 * time.Hour) }
+	a.sock.SetDate(mesh)
+	a.sock.Call(b.key)
+	a.carry(t, b)
+	if n := b.carry(t, a); n != 0 {
+		t.Fatal("a call two days old was answered")
+	}
+	b.sock.SetDate(mesh)
+	a.sock.Call(b.key)
+	if n := a.carry(t, b); n != 1 {
+		t.Fatalf("%d frames for a call", n)
+	}
+	waitFor(t, "the callee's probe to be answered", func() bool { return b.punchedTo(a.key) == a.addr })
+}
+
 // Time values at the ends of a uint64, and where a signed difference to the
 // clock would wrap around to nothing, are not close to it.
 func TestPunchTimesDoNotWrap(t *testing.T) {
@@ -121,7 +147,7 @@ func TestPunchTimesAfterTheClockIsSetBack(t *testing.T) {
 
 // The receiver's clock was ahead, and it took times from then. Once it is
 // right the peer is heard again within two minutes, and nothing is taken a
-// second time.
+// second time before the time it carries has come.
 func TestPunchesAreTakenAfterThisNodesClockIsPutRight(t *testing.T) {
 	seen, k := map[Key]*relayproto.Replay{}, Key{1}
 	now := uint64(time.Now().UnixMilli())
@@ -153,6 +179,18 @@ func TestPunchesAreTakenAfterThisNodesClockIsPutRight(t *testing.T) {
 	}
 	if heard == 0 || heard > uint64(relayproto.PunchWindow/time.Second)+1 {
 		t.Fatalf("heard again after %d s", heard)
+	}
+	// Put right by a few seconds, it forgets nothing.
+	k = Key{2}
+	clear(taken)
+	ahead := now + punchWindow - 100 // a peer almost two minutes ahead
+	if !take(ahead, now) {
+		t.Fatal("not taken from a peer that is ahead")
+	}
+	for _, back := range []uint64{1, 1000, 5000, 9000} {
+		take(now-back, now-back)
+		take(ahead, now-back)
+		take(ahead, now)
 	}
 }
 

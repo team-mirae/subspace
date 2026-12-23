@@ -4,6 +4,9 @@ package meshtime
 
 import (
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -126,7 +129,14 @@ func TestLongStepsAreNotTakenAtOnce(t *testing.T) {
 		b.master += by
 		for range 9 {
 			b.answer(0, time.Minute, 0)
+			if !b.Vague() {
+				t.Fatal("a long-poll's answer showed the step, and the master isn't asked")
+			}
+			b.answer(0, 0, 0)
 			b.near("while it is new", -by, 2*time.Second)
+			if b.Vague() {
+				t.Fatal("asked, and still vague")
+			}
 		}
 		b.pass(2 * time.Minute)
 		b.answer(0, 0, 0)
@@ -159,6 +169,57 @@ func TestLongStepsAreNotTakenAtOnce(t *testing.T) {
 	b.master = -115 * time.Second
 	b.answer(0, 0, 0)
 	b.near("a short step", 0, 2*time.Second)
+}
+
+// A long-poll's answer shows that the master's clock was set, but not by how
+// much: that is asked, and the two minutes hold for the whole step.
+func TestASlowAnswerDoesNotHideALongStep(t *testing.T) {
+	for _, by := range []time.Duration{-150 * time.Second, -100 * time.Second, 100 * time.Second, 150 * time.Second} {
+		b := newBench(t, 0)
+		b.answer(0, 0, 0)
+		b.master = by
+		b.answer(0, 55*time.Second, 0)
+		b.near("after a long-poll", -by, 2*time.Second)
+		if !b.Vague() {
+			t.Fatal("not vague after it")
+		}
+		b.pass(2 * time.Second)
+		b.answer(0, 0, 10*time.Millisecond)
+		if by.Abs() > MaxStep {
+			b.near("asked", -by, 2*time.Second)
+		} else {
+			b.near("asked", 0, 2*time.Second)
+		}
+	}
+}
+
+// An idle node with nothing but long-polls asks the master about twice a
+// day, however the two clocks drift.
+func TestAnIdleNodeAsksTwiceADay(t *testing.T) {
+	const days, trip = 30, 10 * time.Millisecond
+	for _, ppm := range []int{-50, -20, -1, 0, 1, 20, 50} { // the master's clock against the node's
+		b := newBench(t, 0)
+		b.answer(0, 0, trip)
+		asked := 0
+		for range days * int(24*time.Hour/(55*time.Second)) {
+			sent, left := b.sys, 55*time.Second
+			if b.Vague() {
+				asked++
+				b.pass(2 * time.Second)
+				b.answer(trip, 0, trip)
+				left -= 2*time.Second + 2*trip
+			}
+			b.pass(left)
+			b.master += time.Duration(ppm) * 55 * time.Microsecond
+			date := b.sys.Round(0).Add(b.master).Truncate(time.Second)
+			b.pass(trip)
+			b.Answered(sent, b.sys, date)
+			b.near("polling", 0, 5*time.Second)
+		}
+		if asked < days/2 || asked > 3*days {
+			t.Errorf("%+d ppm: asked %d times in %d days", ppm, asked, days)
+		}
+	}
 }
 
 // A machine that stood still without its clocks noticing (a paused virtual
@@ -208,6 +269,89 @@ func TestSleepCounts(t *testing.T) {
 	}
 	if !c.Vague() {
 		t.Fatal("not vague after a sleep")
+	}
+}
+
+// Nor does setting the system's clock back over a sleep hide it.
+func TestSleepCountsWithTheClockSetBack(t *testing.T) {
+	if m := wallMoved(time.Now(), time.Hour); m.Sub(m.Round(0)) != 0 {
+		t.Skip("time.Time is not laid out as wallMoved assumes")
+	}
+	for _, back := range []time.Duration{time.Hour, 3 * time.Hour} {
+		c := New(nil)
+		start := time.Now()
+		c.Answered(start, start, start.Round(0).Truncate(time.Second))
+		before := c.Now()
+		wireguard.SimulateSleep(2 * time.Hour)
+		c.now = func() time.Time { return wallMoved(time.Now(), 2*time.Hour-back) }
+		if d := c.Now().Sub(before); (d - 2*time.Hour).Abs() > time.Minute {
+			t.Errorf("set back by %v: two hours of sleep counted as %v", back, d)
+		}
+		if !c.Vague() {
+			t.Errorf("set back by %v: not vague after a sleep", back)
+		}
+		// The next answer finds nothing to put right.
+		sent := c.now()
+		c.Answered(sent, sent, start.Round(0).Add(2*time.Hour).Truncate(time.Second))
+		if d := c.Now().Sub(before); (d - 2*time.Hour).Abs() > time.Minute {
+			t.Errorf("set back by %v: %v after an answer", back, d)
+		}
+	}
+}
+
+// A run starts where the last one ended, if the system's clock is behind
+// that: peers took times up to there. The first answer settles it.
+func TestTheTimeOfTheLastRun(t *testing.T) {
+	dir := t.TempDir()
+	run := func(systems time.Duration) *bench {
+		b := newBench(t, -systems)
+		b.sys = b.sys.Add(systems)
+		b.Load(dir)
+		return b
+	}
+	b := run(-10 * time.Minute)
+	if err := b.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, FileName)); err == nil {
+		t.Fatal("saved a time that is only the system's")
+	}
+	b.answer(0, 0, 0)
+	last := b.Now()
+	if err := b.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	b = run(-10 * time.Minute)
+	if d := b.Now().Sub(last); d < 0 || d > 5*time.Second {
+		t.Fatalf("started %v after the time the last run ended with", d)
+	}
+	b.pass(time.Minute)
+	if d := b.Now().Sub(last); d < time.Minute || d > 65*time.Second {
+		t.Fatalf("a minute on: %v", d)
+	}
+	if !b.Vague() {
+		t.Fatal("a saved time passes for an answer")
+	}
+	// Once more without an answer: it is still that time.
+	if err := b.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	b = run(-10 * time.Minute)
+	if d := b.Now().Sub(last); d < time.Minute || d > 65*time.Second {
+		t.Fatalf("the run after: %v", d)
+	}
+	b.answer(0, 0, 0)
+	b.near("after an answer", 0, 1100*time.Millisecond)
+	// A system's clock that is later counts.
+	b = run(time.Hour)
+	b.near("the system's clock ahead", time.Hour, time.Second)
+	// What is no time is nothing.
+	for _, s := range []string{"", "\n", "1970-01-01T00:00:00Z", "2200-01-01T00:00:00Z", "9999-12-31T23:59:59Z", "292277026596-12-04T15:30:07Z", "tomorrow", strings.Repeat("9", 1<<16)} {
+		if err := os.WriteFile(filepath.Join(dir, FileName), []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		b = run(-10 * time.Minute)
+		b.near("the file holds "+s[:min(len(s), 30)], -10*time.Minute, time.Second)
 	}
 }
 

@@ -205,6 +205,10 @@ func (m *Manager) Certificate() *tls.Certificate {
 	return m.cert
 }
 
+// errNotNow is the error for a certificate from the CA that has ended or not
+// begun, while the one held is valid.
+var errNotNow = errors.New("acme: the CA issued a certificate that isn't valid now; the one held stays in use; is this host's clock right?")
+
 // Obtain makes sure a valid certificate is loaded: from Storage when the
 // stored one is good, otherwise from the CA (then saved to Storage). It
 // returns the time at which the certificate should be renewed.
@@ -223,6 +227,8 @@ func (m *Manager) Obtain(ctx context.Context) (renewAt time.Time, err error) {
 		if c, err := parseBundle(b); err == nil && m.good(c.Leaf) {
 			m.set(c)
 			return m.renewAt(c.Leaf), nil
+		} else if err == nil && m.valid(c.Leaf) && !m.validHeld() {
+			m.set(c) // due for renewal, and good until there is another
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return time.Time{}, err
@@ -251,6 +257,12 @@ func (m *Manager) Obtain(ctx context.Context) (renewAt time.Time, err error) {
 	if err := m.covers(c.Leaf); err != nil {
 		return time.Time{}, fmt.Errorf("acme: the CA issued a certificate that is not for every name asked for: %w", err)
 	}
+	// Nor is one that has ended or not begun, as long as the one held is
+	// valid. Without such a one it is served: this host's clock may be wrong.
+	if !m.valid(c.Leaf) && m.validHeld() {
+		return time.Time{}, fmt.Errorf("%w: it is for %s to %s, and here it is %s", errNotNow,
+			c.Leaf.NotBefore.UTC().Format(time.RFC3339), c.Leaf.NotAfter.UTC().Format(time.RFC3339), m.time().UTC().Format(time.RFC3339))
+	}
 	if err := m.Storage.Put(ctx, m.certName(), bundle); err != nil {
 		return time.Time{}, err
 	}
@@ -271,9 +283,14 @@ func (m *Manager) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			m.logf("acme: %s: %v (retrying in %s)", strings.Join(m.Names, ", "), err, backoff)
 			wait = backoff
 			backoff = min(2*backoff, time.Hour)
+			if errors.Is(err, errNotNow) {
+				// The one held is valid, and each try is a certificate that
+				// counts against the CA's rate limit.
+				wait = min(max(m.Certificate().Leaf.NotAfter.Sub(m.time()), time.Minute), 12*time.Hour)
+			}
+			m.logf("acme: %s: %v (retrying in %s)", strings.Join(m.Names, ", "), err, wait.Round(time.Second))
 		} else if left := next.Sub(m.time()); left <= 0 {
 			// Just issued, and due for renewal already: this host's clock is
 			// ahead, or the CA dated it in the past. It is served, but
@@ -315,6 +332,18 @@ func (m *Manager) renewAt(leaf *x509.Certificate) time.Time {
 // good reports whether leaf covers every name and isn't due for renewal.
 func (m *Manager) good(leaf *x509.Certificate) bool {
 	return leaf != nil && m.time().Before(m.renewAt(leaf)) && m.covers(leaf) == nil
+}
+
+// valid reports whether leaf covers every name and is within its dates.
+func (m *Manager) valid(leaf *x509.Certificate) bool {
+	now := m.time()
+	return leaf != nil && !now.Before(leaf.NotBefore) && now.Before(leaf.NotAfter) && m.covers(leaf) == nil
+}
+
+// validHeld reports whether the certificate being served is valid.
+func (m *Manager) validHeld() bool {
+	c := m.Certificate()
+	return c != nil && m.valid(c.Leaf)
 }
 
 // covers reports the first of Names that leaf is not for.

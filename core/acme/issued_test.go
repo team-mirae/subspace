@@ -144,9 +144,67 @@ func TestCertificateForOtherNamesIsRefused(t *testing.T) {
 		t.Fatal("the stored certificate was replaced")
 	}
 	ca.names = func(n []string) []string { return n }
-	ca.from = 80 * 24 * time.Hour
+	ca.from = 80*24*time.Hour - time.Hour
 	if _, err := m.Obtain(ctx); err != nil || m.Certificate().Leaf.Equal(held) {
 		t.Fatalf("the renewal after that: %v", err)
+	}
+}
+
+// A certificate that has ended or not begun when it is issued doesn't take
+// the place of a valid one, whether that is being served or, after a restart,
+// only stored. Without a valid one it is served, as this host's clock may be
+// what is wrong.
+func TestCertificateOutOfItsDatesReplacesNoValidOne(t *testing.T) {
+	ca := newFakeCA(t)
+	ctx := context.Background()
+	day := 24 * time.Hour
+	start := time.Now()
+	now := start
+	store := DirStorage(filepath.Join(t.TempDir(), "acme"))
+	manager := func() *Manager {
+		return &Manager{DirectoryURL: ca.URL + "/dir", Names: []string{"a.example.org"}, Storage: store, now: func() time.Time { return now }}
+	}
+	m := manager()
+	ca.from = -time.Hour
+	if _, err := m.Obtain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	held := m.Certificate().Leaf
+	stored, _ := store.Get(ctx, m.certName())
+	now = start.Add(80 * day) // due, and valid for ten days more
+	for name, from := range map[string]time.Duration{"ended": -100 * day, "not begun": 81 * day} {
+		ca.from = from
+		for when, m := range map[string]*Manager{"held": m, "stored": manager()} {
+			if _, err := m.Obtain(ctx); !errors.Is(err, errNotNow) {
+				t.Fatalf("%s, with a valid one %s: %v", name, when, err)
+			}
+			if c := m.Certificate(); c == nil || !c.Leaf.Equal(held) {
+				t.Fatalf("%s: the valid one that was %s is not served", name, when)
+			}
+			if b, _ := store.Get(ctx, m.certName()); string(b) != string(stored) {
+				t.Fatalf("%s: the stored certificate was replaced", name)
+			}
+		}
+	}
+	// While the CA goes on like that it is asked twice a day, and again
+	// when the one held ends.
+	ca.from = 200 * day
+	var waits []time.Duration
+	enough := errors.New("enough")
+	m.pause = func(_ context.Context, d time.Duration) error {
+		waits = append(waits, d)
+		now = now.Add(d)
+		if !now.Before(held.NotAfter) {
+			return enough
+		}
+		return nil
+	}
+	now = held.NotAfter.Add(-29 * time.Hour)
+	if err := m.Run(ctx); err != enough || !slices.Equal(waits, []time.Duration{12 * time.Hour, 12 * time.Hour, 5 * time.Hour}) {
+		t.Fatalf("%v, waits %v", err, waits)
+	}
+	if _, err := m.Obtain(ctx); err != nil || m.Certificate().Leaf.Equal(held) {
+		t.Fatalf("with none valid, the one issued is not served: %v", err)
 	}
 }
 

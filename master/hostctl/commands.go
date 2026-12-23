@@ -454,10 +454,11 @@ var commands = map[string]command{
 			return store.Put(tx, db.Nodes, n)
 		})
 	}},
-	"node demote": {usage: "<node> <tranche>   move toward less trusted (immediate)", run: func(e *env, _ *flag.FlagSet, a []string) error {
-		if err := need(a, 2, "node demote <node> <tranche>"); err != nil {
+	"node demote": {usage: "<node> <tranche> [-force]   move toward less trusted (immediate)", flags: func(fs *flag.FlagSet) { fs.Bool("force", false, "") }, run: func(e *env, fs *flag.FlagSet, a []string) error {
+		if err := need(a, 2, "node demote <node> <tranche> [-force]"); err != nil {
 			return err
 		}
+		force := fs.Lookup("force").Value.(flag.Getter).Get().(bool)
 		return e.update("node.demote", func(tx *store.Tx) error {
 			n, err := nodeByName(tx, a[0])
 			if err != nil {
@@ -466,6 +467,14 @@ var commands = map[string]command{
 			t, err := trancheByName(tx, a[1])
 			if err != nil {
 				return err
+			}
+			// The node keeps its name, and may answer for another record's
+			// short name from its new zone than from the one it is in.
+			old, _ := store.Get(tx, db.Tranches, n.TrancheID)
+			hid := db.HiddenRecords(tx, n.ID, old, n.Name)
+			hides := slices.DeleteFunc(db.HiddenRecords(tx, n.ID, t, n.Name), func(rec string) bool { return slices.Contains(hid, rec) })
+			if len(hides) > 0 && !force {
+				return fmt.Errorf("in %s the node would answer for the short name of the dns record %s, on the nodes that reach it: rename the node first (master node rename), or move it all the same with -force", t.Name, strings.Join(hides, ", "))
 			}
 			ip, err := coord.AllocIP4(tx, t)
 			if err != nil {
@@ -480,6 +489,9 @@ var commands = map[string]command{
 			coord.HoldIP4(&n, tx.Now())
 			n.TrancheID, n.MeshIP4, n.MeshIP6 = t.ID, ip, netip.Addr{}
 			e.printf("%s moved to %s with address %v; it renews its certificate automatically\n", n.Name, t.Name, ip)
+			for _, rec := range hides {
+				e.printf("  note: it now answers for the short name of the dns record %s on the nodes that reach it: use the full name, or rename the node\n", rec)
+			}
 			return store.Put(tx, db.Nodes, n)
 		})
 	}},

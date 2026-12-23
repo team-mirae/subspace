@@ -223,8 +223,9 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	} else {
 		st = c.reportedState(&req, id)
 		c.saveReport(id, api.ReportDigest(req), st)
-		c.noteKeyChanges(id, req.KeyChanges)
+		c.keyChanges.report(id, c.peersAmong(id, req.KeyChanges))
 	}
+	c.logKeyChanges(id)
 	st.LastSeen = c.Now()
 	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
 		st.Public = ap.Addr().Unmap()
@@ -242,6 +243,7 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	// The map the node holds, for the next one to be sent as what changed
 	// in it (mapdelta.go); nil if it names none, or none that is known here.
 	base := c.held.named(id, req.MapHash)
+	deltas := api.HasCap(req.Caps, api.SyncCapMapDelta)
 	deadline := time.NewTimer(c.LongPoll)
 	defer deadline.Stop()
 	// pause waits for d and reports whether the request goes on: it ends
@@ -390,8 +392,10 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 				}
 				c.sent.put(id, sentMap{version: ver, digest: digest, lease: m.LeaseExpires, sentAt: now, resent: same && lost, peers: peers, hashed: hashed != 0,
 					gen: mv.gen, mark: mark})
-				if api.HasCap(req.Caps, api.SyncCapMapDelta) {
+				if deltas {
 					c.held.keep(id, heldMap{hash: sha256.Sum256(sm.Payload), payload: sm.Payload, peers: peers, sent: now})
+				} else {
+					base = nil // this request reads no changes, whatever the ones before it did
 				}
 				writeMap(w, r, sm, base)
 				return
@@ -412,29 +416,6 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-}
-
-// noteKeyChanges logs that a node left peers out of its map because their
-// keys are not the ones it first saw under their node ids
-// (api.SyncRequest.KeyChanges), once for each set a node reports. This
-// coordinator never changes a node's keys: its store was changed behind it,
-// or the node is being sent maps this coordinator didn't make.
-func (c *Coordinator) noteKeyChanges(nodeID string, ids []string) {
-	var clean []string
-	for _, id := range ids {
-		if len(clean) < 16 && id != "" && len(id) <= 64 && !strings.ContainsFunc(id, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') }) {
-			clean = append(clean, id)
-		}
-	}
-	said := strings.Join(clean, ",")
-	if was, _ := c.keySaid.Swap(nodeID, said); was == said || (was == nil && said == "") {
-		return
-	}
-	if said == "" {
-		c.Log.Info("a node no longer reports peers whose keys changed", "node", nodeID)
-		return
-	}
-	c.Log.Error("a node reports peers whose keys are not the ones it first saw under their node ids, and has left them out; a node's keys never change here, so check the store and this host", "node", nodeID, "peers", clean)
 }
 
 // reportedState is the live state a sync request reports for its node,

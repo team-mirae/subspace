@@ -829,9 +829,14 @@ func CheckRate(s string) error {
 	return nil
 }
 
+// maxJail is the longest jail a route may have: a hundred years, which is for
+// good. midway looks back over twice the duration, and past 146 years that is
+// more than a time.Duration holds.
+const maxJail = 100 * 365 * 24 * time.Hour
+
 // CheckJail checks a route's jail: "" (midway's default), or N/D: N
 // strikes within the duration D jail a client for D. N is a positive whole
-// number and D a positive duration in h, m and s.
+// number and D a positive duration in h, m and s, maxJail at most.
 func CheckJail(s string) error {
 	if s == "" {
 		return nil
@@ -841,6 +846,9 @@ func CheckJail(s string) error {
 	dur, err2 := time.ParseDuration(d)
 	if !ok || err1 != nil || strings.Trim(n, "0123456789") != "" || v <= 0 || err2 != nil || dur <= 0 {
 		return fmt.Errorf("jail %q: want N/D with N strikes above 0 and D a duration above 0 in h, m and s, e.g. 20/10m or 5/24h", s)
+	}
+	if dur > maxJail {
+		return fmt.Errorf("jail %q: the duration may be %dh at most", s, int(maxJail.Hours()))
 	}
 	return nil
 }

@@ -227,6 +227,20 @@ func TestMapDeltas(t *testing.T) {
 	old.next("an older client's map", "whole")
 	w.sync(w.enroll("late", "core"), 0)
 	old.next("an older client's next map", "whole")
+
+	// Each request says so for itself: a client put back to an older version
+	// gets the next map whole, although the one it names was sent to the
+	// version before it. The keys it holds still come by hash.
+	_, _, sm, _ = d.ask()
+	d.take(sm)
+	move()
+	d.next("a client that lists the capability", "changes")
+	move()
+	d.req.Caps = []string{api.SyncCapKEMHash}
+	how, _, sm, _ = d.ask()
+	if _, hashed := d.take(sm); how != "whole" || hashed == 0 {
+		t.Fatalf("the same client, no longer listing it: %q, %d keys by hash", how, hashed)
+	}
 }
 
 // A map that was sent and never arrived (the node had just gone to sleep):

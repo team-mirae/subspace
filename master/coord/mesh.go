@@ -461,6 +461,7 @@ func (c *Coordinator) viewOf(live bool) *meshView {
 	if mv != nil && (old == nil || old.seq != mv.seq) {
 		c.sent.prune(mv.snap.Nodes) // nodes go only with a commit
 		c.held.prune(mv.snap.Nodes)
+		c.keyChanges.prune(mv.snap.Nodes)
 	}
 	if mv == nil { // the store is closed (shutdown): an empty mesh
 		mv = &meshView{at: now, seq: seq, snap: new(mapRows).snapshot(now), dyn: map[string]nodeState{}, vis: &visCache{m: map[string][]visEntry{}}}

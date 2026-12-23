@@ -26,6 +26,13 @@ func (l *Listener) ConnContext(ctx context.Context, nc net.Conn) context.Context
 	return ctx
 }
 
+// Anonymous reports whether r came on a connection that is not in the node
+// pool now. The server's ConnContext must be the listener's.
+func (l *Listener) Anonymous(r *http.Request) bool {
+	c, _ := r.Context().Value(connKey{}).(*limitedConn)
+	return c == nil || l.anonymous(c)
+}
+
 // stallChunk is the most of a response one write hands on at a time, so
 // that WriteStall bounds a write that makes no progress, not a large one
 // to a slow client.

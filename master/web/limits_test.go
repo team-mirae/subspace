@@ -5,9 +5,13 @@ package web_test
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/team-mirae/subspace/core/webauthn/webauthntest"
 )
@@ -84,6 +88,117 @@ func TestBeginLimitCoversTheNetworkAroundAnAddress(t *testing.T) {
 	// Someone elsewhere is not affected.
 	if code := h.beginFrom("198.51.100.9:443"); code != http.StatusOK {
 		t.Fatalf("a client in another network: %d", code)
+	}
+}
+
+// watched is a request body that notes whether it was read.
+type watched struct {
+	io.Reader
+	read bool
+}
+
+func (b *watched) Read(p []byte) (int, error) {
+	b.read = true
+	return b.Reader.Read(p)
+}
+
+// A request is counted against its caller's limit, and one that needs a
+// session is asked for it, before its body is read.
+func TestRefusedRequestsAreNotRead(t *testing.T) {
+	h := newHarness(t)
+	h.signUp(webauthntest.New("127.0.0.1", h.origin, false), "")
+	origin, _ := url.Parse(h.origin)
+	cookies := h.client.Jar.Cookies(origin)
+	send := func(path, from, body string, session bool) (code int, answer string, read bool) {
+		t.Helper()
+		b := &watched{Reader: strings.NewReader(body)}
+		req := httptest.NewRequest("POST", path, b)
+		req.RemoteAddr = from
+		req.Header.Set("Origin", h.origin)
+		req.Header.Set("Content-Type", "application/json")
+		for _, c := range cookies {
+			if session {
+				req.AddCookie(c)
+			}
+		}
+		rec := httptest.NewRecorder()
+		h.srv.Config.Handler.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String(), b.read
+	}
+
+	// refused sends a broken request until the limit refuses it.
+	refused := func(path, from string, session bool) {
+		t.Helper()
+		for range 1000 {
+			if code, _, read := send(path, from, "{", session); code == http.StatusTooManyRequests {
+				if read {
+					t.Errorf("%s over the limit: the body was read", path)
+				}
+				return
+			}
+		}
+		t.Errorf("%s: no limit", path)
+	}
+
+	// The two that anyone may call, by address.
+	const from = "203.0.113.7:4000"
+	for _, path := range []string{"/api/login/begin", "/api/register/begin"} {
+		refused(path, from, false)
+		if code, _, read := send(path, "198.51.100.7:4000", "{", false); code != http.StatusBadRequest || !read {
+			t.Errorf("%s within the limit, with a broken body: %d, body read: %v", path, code, read)
+		}
+	}
+	// The others need a session, and count its user.
+	for _, path := range []string{"/api/keys/begin", "/api/keys/finish", "/api/keys/rename", "/api/keys/reorder", "/api/keys/remove/begin", "/api/keys/remove"} {
+		if code, _, read := send(path, from, "{}", false); code != http.StatusUnauthorized || read {
+			t.Errorf("%s without a session: %d, body read: %v", path, code, read)
+		}
+		if code, out, _ := send(path, from, strings.Repeat(" ", 64<<10+1), true); code != http.StatusRequestEntityTooLarge || !strings.Contains(out, "request too large") {
+			t.Errorf("%s with a session and too long a body: %d %s", path, code, out)
+		}
+	}
+	refused("/api/keys/rename", from, true)
+	refused("/api/keys/remove/begin", from, true)
+	// Signing out takes no limit, and what it is sent has to be a request
+	// like any other.
+	if code, _, _ := send("/api/logout", from, strings.Repeat(" ", 64<<10+1), true); code != http.StatusRequestEntityTooLarge {
+		t.Errorf("logout with too long a body: %d", code)
+	}
+	if code, _, _ := send("/api/logout", from, "", true); code != http.StatusOK {
+		t.Errorf("logout: %d", code)
+	}
+}
+
+// Refused calls are logged, up to a number for each address, and the log says
+// how many it left out.
+func TestRefusedCallsFillNoLog(t *testing.T) {
+	h := newHarness(t)
+	send := func(from string) {
+		req := httptest.NewRequest("POST", "/api/login/finish", strings.NewReader("{"))
+		req.RemoteAddr = from
+		req.Header.Set("Origin", h.origin)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.srv.Config.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("a broken request: %d", rec.Code)
+		}
+	}
+	lines := func() int { return strings.Count(h.logs.String(), "msg=api ") }
+	start := time.Now()
+	for range 1000 {
+		send("203.0.113.7:4000")
+	}
+	n := lines()
+	if most := 31 + int(time.Since(start)/(10*time.Second)); n < 30 || n > most {
+		t.Fatalf("1000 refused calls of one address: %d lines, want 30 to %d", n, most)
+	}
+	if strings.Contains(h.logs.String(), "unlogged=") && n == 30 {
+		t.Fatal("lines were left out before the limit")
+	}
+	send("198.51.100.7:4000")
+	if out := h.logs.String(); lines() != n+1 || !strings.Contains(out, "path=/api/login/finish status=400") || !strings.Contains(out, "unlogged=") {
+		t.Fatalf("another address's call, after %d lines: %d, or it doesn't say how many were left out", n, lines())
 	}
 }
 

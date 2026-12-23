@@ -202,8 +202,8 @@ func dnsEditTargets(e *env, a []string, add bool) error {
 }
 
 // dnsHiddenNote says which nodes answer for a record's short name before it
-// does. Only a node that had its name first can: a new name that would hide
-// a record is refused (db.HiddenRecord).
+// does. Only a node that had its name first can, or one demoted with -force:
+// a new name that would hide a record is refused (db.HiddenRecords).
 func (e *env) dnsHiddenNote(r store.Reader, rec *model.DNSRecord) {
 	for _, n := range db.NodesHidingRecord(r, rec) {
 		e.printf("  note: %s\n", hiddenText(r, rec, n))

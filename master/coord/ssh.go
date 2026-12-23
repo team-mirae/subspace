@@ -526,6 +526,9 @@ func (c *Coordinator) handleSSHHostCert(w http.ResponseWriter, r *http.Request) 
 		apiErr(w, http.StatusInternalServerError, errors.New("tranche SSH CAs missing"))
 		return
 	}
+	if !c.allow(w, limitHostCertOwner, n.OwnerUserID) { // as in handleSSHCert: only what is issued counts
+		return
+	}
 	now := c.Now()
 	fqdn := c.FQDN(n, t)
 	cert := &sshcert.Certificate{Key: pub, Serial: randSerial(), Type: sshcert.HostCert,

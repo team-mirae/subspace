@@ -72,7 +72,7 @@ func TestTableRefusesWithoutACheck(t *testing.T) {
 var byPath = map[string]string{
 	"cmd/master/listen.go plainRoutes": "the same address, with https",
 	"coord/meshtls.go RequireMeshSNI":  "refuses the node API under the public name, before the table",
-	"web/web.go api":                   "names the route in the log",
+	"web/web.go noteFailure":           "names the route in the log",
 	"web/web.go toSignIn":              "where to go after signing in",
 }
 

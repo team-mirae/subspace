@@ -142,3 +142,47 @@ func TestRecordBehindANodesNameIsReported(t *testing.T) {
 		t.Errorf("status reports it:\n%s", out)
 	}
 }
+
+// A record under a node's name in the node's own zone is found as such. From
+// another zone the node would answer for the record's short name: a demotion
+// there is refused, unless the operator says that it is to go ahead.
+func TestDemotionThatHidesARecord(t *testing.T) {
+	w := setup(t)
+	const md = "subspace.example.com"
+	nas, git := w.enroll("nas", "cloud"), w.enroll("git", "cloud")
+	w.putRecord("photos.nas.cloud."+md, nil, "192.168.1.9")
+	w.putRecord("git."+md, nil, "192.168.1.10") // hidden by git already, wherever it is
+	run := func(args ...string) hostctl.Response {
+		return hostctl.Execute(w.c, hostctl.Request{Cmd: "node demote", Args: args, Caller: "test"})
+	}
+	before := w.nodeRow(nas.result.NodeID)
+	out := run("nas", "edge")
+	for _, want := range []string{"photos.nas.cloud." + md, "-force", "node rename"} {
+		if !strings.Contains(out.Error, want) {
+			t.Errorf("a demotion that hides a record: %q, want it to name %s", out.Error, want)
+		}
+	}
+	if strings.Contains(out.Error, "git."+md) {
+		t.Errorf("a record that another node hides is held against this one: %q", out.Error)
+	}
+	if got := w.nodeRow(nas.result.NodeID); got.TrancheID != before.TrancheID || got.MeshIP4 != before.MeshIP4 || got.CertSerial != before.CertSerial {
+		t.Fatalf("the refused demotion changed the node: %+v", got)
+	}
+	// What it hid before is no reason.
+	if out := run("git", "edge"); out.Error != "" || strings.Contains(out.Output, "note:") {
+		t.Fatalf("a node that hides the record from where it is: %q %q", out.Error, out.Output)
+	}
+	if got := w.nodeRow(git.result.NodeID); got.TrancheID != w.edge.ID {
+		t.Fatal("git was not moved")
+	}
+	out = run("nas", "edge", "-force")
+	if out.Error != "" || !strings.Contains(out.Output, "photos.nas.cloud."+md) {
+		t.Fatalf("with -force: %q %q", out.Error, out.Output)
+	}
+	if got := w.nodeRow(nas.result.NodeID); got.TrancheID != w.edge.ID {
+		t.Fatal("nas was not moved")
+	}
+	if out := hostctl.Execute(w.c, hostctl.Request{Cmd: "status", Caller: "test"}); !strings.Contains(out.Output, "dns record photos.nas.cloud."+md+": node nas") {
+		t.Errorf("status says nothing of it:\n%s", out.Output)
+	}
+}

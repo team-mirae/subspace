@@ -107,6 +107,30 @@ func TestAgainstFakeCoordinator(t *testing.T) {
 	}
 }
 
+// A pace of nothing or less is no reason to stop, or to ask without a pause.
+func TestPollEnrollPace(t *testing.T) {
+	var polls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if polls.Add(1) < 3 {
+			w.WriteHeader(http.StatusAccepted)
+		}
+		w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+	c, err := New(srv.URL, caFile, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, every := range []time.Duration{0, -time.Second} {
+		polls.Store(0)
+		if _, err := c.PollEnroll(context.Background(), "device", every); err != nil || polls.Load() != 3 {
+			t.Fatalf("every %v: %v after %d polls", every, err, polls.Load())
+		}
+	}
+}
+
 // An answer is read whole or not at all: a relay configuration one byte
 // larger than the relay reads is an error that says so, not one cut off that
 // fails to parse for no visible reason.
@@ -136,6 +160,56 @@ func TestAnswerLargerThanTheLimit(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "larger than the 4 MiB") {
 		t.Fatalf("the error doesn't say what is wrong: %v", err)
+	}
+}
+
+// A relay asks the host it was told to ask and no other: a redirect is an
+// error, also after a renewal.
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		var there atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/elsewhere") {
+				there.Add(1)
+				w.Write([]byte("{}"))
+				return
+			}
+			http.Redirect(w, r, "/elsewhere"+r.URL.Path, code)
+		}))
+		defer srv.Close()
+		caFile := filepath.Join(t.TempDir(), "ca.pem")
+		os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+		c, err := New(srv.URL, caFile, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, when := range []string{"at first", "on new connections"} {
+			var he *HTTPError
+			if _, err := c.RelaySync(context.Background(), api.RelaySyncRequest{}); !errors.As(err, &he) || he.Status != code || there.Load() != 0 {
+				t.Errorf("%d, %s: %v; %d requests went where it points", code, when, err, there.Load())
+			}
+			c.Reconnect()
+		}
+	}
+}
+
+// An address given with a slash at its end is the one without: the
+// coordinator's mux redirects a path that starts with two.
+func TestServerWithASlashAtItsEnd(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+api.PathRelaySync, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("{}")) })
+	srv := httptest.NewTLSServer(mux)
+	defer srv.Close()
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+	for _, end := range []string{"", "/", "//"} {
+		c, err := New(srv.URL+end, caFile, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.RelaySync(context.Background(), api.RelaySyncRequest{}); err != nil {
+			t.Errorf("%s: %v", srv.URL+end, err)
+		}
 	}
 }
 

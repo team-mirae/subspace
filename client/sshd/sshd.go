@@ -559,10 +559,17 @@ func (m *Manager) loadCachedCert() {
 	if err != nil || c.Type != sshcert.HostCert {
 		return
 	}
-	m.tranche, m.certUntil = strings.TrimSpace(string(tr)), time.Unix(int64(c.ValidBefore), 0)
+	m.tranche, m.certUntil = strings.TrimSpace(string(tr)), certEnd(c.ValidBefore)
 	if f := strings.TrimSpace(string(fqdn)); validFQDN(f) {
 		m.certFQDN, m.bindFQDN = f, f
 	}
+}
+
+// certEnd is a certificate's ValidBefore as a time: the start of the year
+// 9999 for a later one, sshcert.Forever among them (a time after that year
+// can't be written as JSON, which the status is).
+func certEnd(validBefore uint64) time.Time {
+	return time.Unix(int64(min(validBefore, 253370764800)), 0)
 }
 
 // hostKey loads or creates the Ed25519 host key and returns its public

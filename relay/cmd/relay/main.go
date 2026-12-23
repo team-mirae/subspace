@@ -160,7 +160,7 @@ func enroll(args []string) error {
 	fmt.Printf("The approval page must show the same coordinator fingerprint:  %s\n", resp.Fingerprint)
 	pctx, cancel := context.WithDeadline(ctx, resp.ExpiresAt)
 	defer cancel()
-	res, err := c.PollEnroll(pctx, resp.DeviceCode, time.Duration(max(resp.Interval, 1))*time.Second)
+	res, err := c.PollEnroll(pctx, resp.DeviceCode, resp.PollEvery())
 	if err != nil {
 		return fmt.Errorf("enrollment: %w", err)
 	}

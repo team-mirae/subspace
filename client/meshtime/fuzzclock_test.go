@@ -48,9 +48,9 @@ type clockWorld struct {
 	refused []reading
 	// steady is when the master's clock was last set, or an answer from
 	// before that was last looked at; quick is the first quick answer
-	// since (zero: none), and quick2 the first one stepAfter after it.
-	steady, quick, quick2 time.Time
-	taken                 int // answers that set or kept the time
+	// since (zero: none).
+	steady, quick time.Time
+	taken         int // answers that set or kept the time
 }
 
 type exchange struct {
@@ -136,35 +136,25 @@ func (w *clockWorld) look(x exchange, what string) {
 				}
 			}
 		}
-		if hi.Sub(lo) <= exact {
+		if hi.Sub(lo) <= exact { // a slow answer agrees with almost any time
 			w.refused = nil
-		} else {
-			// A slow answer agrees with almost any time: what the master
-			// said before still counts. The quick answers below are counted
-			// from the last slow one that was taken.
-			w.quick, w.quick2 = time.Time{}, time.Time{}
 		}
 	}
 	if !honest {
-		w.steady, w.quick, w.quick2 = w.sys, time.Time{}, time.Time{}
+		w.steady, w.quick = w.sys, time.Time{}
 		return
 	}
 	// A master whose clock stands gets its way: a quick answer is taken, or
-	// one that comes stepAfter after it, or one stepAfter after that.
+	// one that comes stepAfter after it.
 	if !possible || stale || hi.Sub(lo) > exact {
 		return
 	}
 	switch {
 	case w.quick.IsZero():
 		w.quick = w.sys
-	case w.quick2.IsZero() && wireguard.Lasted(w.sys, w.quick) >= stepAfter:
-		// The second of them. It may still not be taken: it can take the
-		// place of an older claim, which the first was just within MaxStep
-		// of.
-		w.quick2 = w.sys
-	case !w.quick2.IsZero() && wireguard.Lasted(w.sys, w.quick2) >= stepAfter && !inside(after, lo, hi):
-		t.Fatalf("%s: the master's clock has stood for %v, quick answers came %v ago, %v ago and now, and the time is %v from what it tells",
-			what, wireguard.Lasted(w.sys, w.steady), wireguard.Lasted(w.sys, w.quick), wireguard.Lasted(w.sys, w.quick2), within(after, lo, hi).Sub(after))
+	case wireguard.Lasted(w.sys, w.quick) >= stepAfter && !inside(after, lo, hi):
+		t.Fatalf("%s: the master's clock has stood for %v, quick answers came %v ago and now, and the time is %v from what it tells",
+			what, wireguard.Lasted(w.sys, w.steady), wireguard.Lasted(w.sys, w.quick), within(after, lo, hi).Sub(after))
 	}
 }
 
@@ -216,7 +206,7 @@ func playClock(t *testing.T, base time.Time, dir string, input []byte) int {
 			}
 		case copMasterSet:
 			w.master += signed()
-			w.steady, w.quick, w.quick2 = w.sys, time.Time{}, time.Time{}
+			w.steady, w.quick = w.sys, time.Time{}
 		case copWallSet:
 			if d := signed().Truncate(time.Second); w.sys.Round(0).Add(d).After(earliest) && w.sys.Round(0).Add(d).Before(latest) {
 				w.sys = wallMoved(w.sys, d)
@@ -238,7 +228,7 @@ func playClock(t *testing.T, base time.Time, dir string, input []byte) int {
 			w.c = New(nil)
 			w.c.now = func() time.Time { return w.sys }
 			w.c.Load(dir)
-			w.refused, w.quick, w.quick2 = nil, time.Time{}, time.Time{}
+			w.refused, w.quick = nil, time.Time{}
 			if got := w.c.Now(); saved && got.Before(ended.Truncate(0)) || got.Before(w.sys.Round(0)) {
 				t.Fatalf("the next run starts at %v; the last ended at %v, and the system's clock shows %v", got, ended, w.sys.Round(0))
 			} else if got.After(ended) && got.After(w.sys.Round(0)) {
@@ -282,9 +272,8 @@ func playClock(t *testing.T, base time.Time, dir string, input []byte) int {
 //     or an answer that was not taken said the same at least stepAfter
 //     before; and never by more than it was known to be off on the word of
 //     an answer wider than exact;
-//   - a master whose clock stands gets its way: of three quick answers that
-//     come stepAfter apart, with no slow answer taken between them, the third
-//     leaves the time inside what it tells;
+//   - a master whose clock stands gets its way: of two quick answers that
+//     come stepAfter apart, the second leaves the time inside what it tells;
 //   - a time the master told is saved for the next run, the system's never;
 //     the time a run starts with is no earlier than the one saved, nor than
 //     the system's clock, and no later than both.

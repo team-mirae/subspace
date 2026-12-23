@@ -3,12 +3,16 @@
 package relaynet
 
 import (
+	"fmt"
+	"maps"
 	"math"
+	"math/rand/v2"
 	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/team-mirae/subspace/client/meshtime"
 	"github.com/team-mirae/subspace/core/relayproto"
 )
 
@@ -71,7 +75,7 @@ func TestCallsGoByTheSharedClock(t *testing.T) {
 func TestPunchTimesDoNotWrap(t *testing.T) {
 	now := uint64(time.Now().UnixMilli())
 	for _, at := range []uint64{0, 1, now, 1 << 62, 1<<63 - 1, 1 << 63, math.MaxUint64 - punchWindow, math.MaxUint64 - 1} {
-		seen := map[Key]*relayproto.Replay{}
+		seen := map[Key]*takenTimes{}
 		for _, off := range []uint64{1 << 63, 1<<63 - 1, 1<<63 + 1, punchWindow + 1, math.MaxUint64 - punchWindow, 1 << 62, 3 << 62} {
 			ms := at + off
 			if far := max(ms, at)-min(ms, at) > punchWindow; !far {
@@ -149,7 +153,7 @@ func TestPunchTimesAfterTheClockIsSetBack(t *testing.T) {
 // right the peer is heard again within two minutes, and nothing is taken a
 // second time before the time it carries has come.
 func TestPunchesAreTakenAfterThisNodesClockIsPutRight(t *testing.T) {
-	seen, k := map[Key]*relayproto.Replay{}, Key{1}
+	seen, k := map[Key]*takenTimes{}, Key{1}
 	now := uint64(time.Now().UnixMilli())
 	taken := map[uint64]bool{}
 	take := func(ms, now uint64) bool {
@@ -191,6 +195,138 @@ func TestPunchesAreTakenAfterThisNodesClockIsPutRight(t *testing.T) {
 		take(now-back, now-back)
 		take(ahead, now-back)
 		take(ahead, now)
+	}
+}
+
+// A frame dated ahead of the clock counts by itself: it is not taken twice,
+// before its time or after, and those dated now are taken all along.
+func TestPunchesDatedAheadCountApart(t *testing.T) {
+	seen, k, now := map[Key]*takenTimes{}, Key{1}, uint64(time.Now().UnixMilli())
+	var early []uint64
+	for el := uint64(0); el < 900_000; el += 5000 {
+		at := now + el
+		for _, by := range []uint64{aheadWell + 7, 60_003, punchWindow} {
+			if el < 300_000 {
+				if !takeTime(seen, k, at+by, at) {
+					t.Fatalf("a frame dated %d ms ahead was refused", by)
+				}
+				early = append(early, at+by)
+			}
+		}
+		if !takeTime(seen, k, at+2, at) || !takeTime(seen, k, at+1, at) {
+			t.Fatalf("%d ms later, frames dated now were refused", el)
+		}
+		for _, ms := range append(early, at+1, at+2) {
+			if takeTime(seen, k, ms, at) {
+				t.Fatalf("%d ms later, a frame was taken twice", el)
+			}
+		}
+	}
+	if w := seen[k]; w.ahead.Last() != 0 {
+		t.Fatal("times that have passed are kept")
+	}
+}
+
+// Nor is it taken again when the clock is set back a little just after its
+// time has passed, where the last frame taken since was dated close to it.
+func TestPunchDatedAheadNotTakenAfterSetBack(t *testing.T) {
+	for _, by := range []uint64{1, 500, 1023, 1024, 5000} {
+		seen, k, now := map[Key]*takenTimes{}, Key{1}, uint64(1_800_000_000_000)
+		early := now + aheadWell + 1
+		if !takeTime(seen, k, early, now) || !takeTime(seen, k, early+by, early+by) {
+			t.Fatal("a frame was refused")
+		}
+		now = early + punchWindow // the first is about to leave the window
+		if takeTime(seen, k, early, now) || takeTime(seen, k, early+by, now) {
+			t.Errorf("a frame was taken twice, with one %d ms after it", by)
+		}
+		if takeTime(seen, k, early, now-2000) {
+			t.Errorf("a frame was taken again after the clock went back, with one %d ms after it", by)
+		}
+		if !takeTime(seen, k, now, now) {
+			t.Fatal("a frame dated now was refused")
+		}
+	}
+}
+
+// Whatever the clocks do, a node takes the frames that one with the rule of
+// v0.5.21 (a window alone) takes from the same sender, but for one that is
+// no later than another it took and that is not far ahead, or comes in the
+// two minutes after its clock was set back. How a node dates its frames is as
+// it was, so this is also what a sender that is not updated meets.
+func TestPunchesTakenAsBefore(t *testing.T) {
+	r := rand.New(rand.NewPCG(7, 8))
+	start, more := uint64(1_800_000_000_000), 0
+	for run := range 3000 {
+		var old relayproto.Replay
+		before := func(ms, now uint64) bool {
+			if !meshtime.Near(ms, now, punchWindow) {
+				return false
+			}
+			if old.Last() > now+takenWindow {
+				old.Restart(now + punchWindow)
+			}
+			return old.Accept(ms)
+		}
+		seen, k, taken := map[Key]*takenTimes{}, Key{1}, map[uint64]bool{}
+		once := map[uint64]bool{}                                         // of those, what was not ahead when the clock was set back
+		var mesh, own, now, sent = uint64(0), uint64(0), start, uint64(0) // (mesh and own wrap around: they are added)
+		back := uint64(0)                                                 // this node's clock was last set back then
+		said := ""
+		for range 60 {
+			was := mesh
+			switch r.IntN(12) {
+			case 0:
+				mesh = uint64(r.IntN(121)-60) * 60_000
+				said += fmt.Sprintf(" mesh %d s", int64(mesh)/1000)
+			case 1:
+				mesh = 0
+				said += " mesh right"
+			case 2:
+				own = uint64(r.IntN(241)-120) * 1000
+				said += fmt.Sprintf(" sender %d s", int64(own)/1000)
+			case 3:
+				own = 0
+				said += " sender right"
+			case 4:
+				sent = 0
+				said += " sender starts"
+			case 5:
+				now += uint64(r.IntN(3_600_000))
+				said += " wait"
+			}
+			now += uint64(100 + r.IntN(30_000))
+			at := now + mesh
+			if int64(mesh-was) < 0 {
+				back = now
+				maps.DeleteFunc(once, func(ms uint64, _ bool) bool { return ms > at })
+			}
+			first := meshtime.Next(at+own, sent, sentWindow)
+			sent = first + 3
+			for _, i := range r.Perm(4) { // they overtake each other
+				ms := first + uint64(i)
+				was, is := before(ms, at), takeTime(seen, k, ms, at)
+				if is && once[ms] {
+					t.Fatalf("run %d: %d taken twice:%s", run, ms, said)
+				}
+				later := false
+				for x := range taken {
+					later = later || x >= ms && x <= at+takenWindow
+				}
+				if was && !is && !later && now-back > punchWindow {
+					t.Fatalf("run %d: refused a frame dated %d ms from now, which v0.5.21 takes:%s", run, int64(ms-at), said)
+				}
+				if is {
+					taken[ms], once[ms] = true, true
+				}
+				if is && !was {
+					more++
+				}
+			}
+		}
+	}
+	if more == 0 {
+		t.Error("the rules never differed: this compares nothing")
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/team-mirae/subspace/core/ahead"
 	"github.com/team-mirae/subspace/core/keyx"
 	"github.com/team-mirae/subspace/core/wireguard"
 )
@@ -66,13 +67,13 @@ func (d *initTimes) start(now time.Time) {
 
 func (d *initTimes) date() int64 { return d.now.Add(d.off).UnixNano() }
 
-// state is what r holds of i's Inits: the time of the last one taken, and
-// the high-water mark of a clock that was wrong.
-func (d *initTimes) state() (last, wrong int64) {
+// state is what r holds of i's Inits: the time of the last one taken, that of
+// the newest, and the latest of those counted apart, for they were well ahead.
+func (d *initTimes) state() (last, newest, apart int64) {
 	d.r.mu.Lock()
 	defer d.r.mu.Unlock()
 	p := d.r.peers[d.si.WG]
-	return p.lastTS, p.wrongTS
+	return p.lastTS, p.newest, p.ahead.Last()
 }
 
 // take has r look at the Init dated ts, a good two seconds after the last
@@ -93,13 +94,14 @@ func (d *initTimes) take(ts uint64) (taken bool) {
 //
 //   - a time that is none (before 1970 as a signed number) is never taken,
 //     and the first Init only within firstContactSkew of the clock;
-//   - an Init is taken only if it is later than the last one taken, so none
-//     is taken twice; but for the one case the code names: the last one taken
-//     is more than takenWindow ahead of the clock (the clock that dated it
-//     was wrong), and the Init is dated within maxInitSkew of now;
+//   - an Init is taken only if it is later than the newest one taken that was
+//     not well ahead of the clock, and none is taken twice; but for the one
+//     case the code names: the newest one taken is more than takenWindow ahead
+//     of the clock (which was set back), and the Init is dated within
+//     maxInitSkew of now;
 //   - the peer is not kept out: Inits dated by the responder's own clock, one
 //     every two seconds, are taken again within takenWindow whatever came
-//     before.
+//     before, and within ahead.Well if the clock was never set back.
 func FuzzInitTimes(f *testing.F) {
 	d := newInitTimes(f)
 	base := time.Now()
@@ -113,7 +115,7 @@ func FuzzInitTimes(f *testing.F) {
 		d.start(base)
 		var sent []uint64
 		takenAt := map[uint64]int{} // the drops there had been when a time was last taken
-		drops := 0
+		drops, back := 0, false
 		for ; len(input) >= 4; input = input[4:] {
 			op, n := input[0]&7, int64(input[1])|int64(input[2])<<8|int64(input[3])<<16
 			var ts uint64
@@ -123,6 +125,7 @@ func FuzzInitTimes(f *testing.F) {
 				continue
 			case 1: // the clock for dates is set back
 				d.off -= time.Duration(n) * time.Millisecond
+				back = true
 				continue
 			case 2: // and forward
 				d.off += time.Duration(n) * time.Millisecond
@@ -144,7 +147,7 @@ func FuzzInitTimes(f *testing.F) {
 			default: // a time that is none, or at an end
 				ts = []uint64{1 << 63, math.MaxUint64, 0, 1, math.MaxInt64, 1<<63 + uint64(d.date())}[n%6]
 			}
-			last, _ := d.state()
+			last, newest, _ := d.state()
 			taken := d.take(ts)
 			date := d.date()
 			if len(sent) < 64 {
@@ -152,8 +155,8 @@ func FuzzInitTimes(f *testing.F) {
 			}
 			skew := time.Duration(date - int64(ts))
 			skewed := skew > maxInitSkew || skew < -maxInitSkew
-			// The one case in which the last Init taken no longer counts.
-			dropped := last != 0 && time.Duration(last-date) > takenWindow && int64(ts) <= last && !skewed
+			// The one case in which the newest Init taken no longer counts.
+			dropped := newest != 0 && time.Duration(newest-date) > takenWindow && int64(ts) <= newest && !skewed
 			if dropped && int64(ts) >= 0 {
 				drops++
 			}
@@ -165,21 +168,25 @@ func FuzzInitTimes(f *testing.F) {
 				t.Fatalf("an Init dated %d, which is no time, was taken", ts)
 			case last == 0 && (skew > firstContactSkew || skew < -firstContactSkew):
 				t.Fatalf("a first Init dated %v from the clock was taken", -skew)
-			case last != 0 && int64(ts) <= last && !dropped:
-				t.Fatalf("an Init dated %d was taken after one dated %d, %v ahead of the clock", ts, last, time.Duration(last-date))
+			case newest != 0 && int64(ts) <= newest && !dropped:
+				t.Fatalf("an Init dated %d was taken after one dated %d, %v ahead of the clock", ts, newest, time.Duration(newest-date))
 			case again && at == drops:
 				t.Fatalf("the Init dated %d was taken a second time", ts)
 			}
 			takenAt[ts] = drops
 		}
 		// The peer is not kept out.
+		within := takenWindow
+		if !back {
+			within = ahead.Well
+		}
 		for i := 0; ; i++ {
 			if d.take(uint64(d.date() + int64(2*time.Second))) {
 				break
 			}
-			if i > int(takenWindow/(2*time.Second))+3 {
-				last, wrong := d.state()
-				t.Fatalf("no Init dated now was taken in %d tries, two seconds apart: the last taken is %v from the clock, the mark of a wrong clock %v", i, time.Duration(last-d.date()), time.Duration(wrong-d.date()))
+			if i > int(within/(2*time.Second))+3 {
+				_, newest, apart := d.state()
+				t.Fatalf("no Init dated now was taken in %d tries, two seconds apart: the newest taken is %v from the clock, the latest of those ahead %v", i, time.Duration(newest-d.date()), time.Duration(apart-d.date()))
 			}
 		}
 	})

@@ -119,8 +119,10 @@ func (s *session) newClientLocked() error {
 // askTime asks the coordinator for the time, if the syncs' answers don't
 // tell it: the first sync of a daemon that holds the current map is a
 // long-poll, whose answer comes too late to say much, and so are all of an
-// idle node's. It waits a moment first, for the answer to a sync that is no
-// long-poll, or else for the connection the sync made. One at a time.
+// idle node's. It waits first, a moment for the answer to a sync that is no
+// long-poll, or else for the connection the sync made; not at all when the
+// session starts, for its first messages to peers are dated within that
+// moment. One at a time.
 func (s *session) askTime(ctx context.Context, c *control.Client, wait time.Duration) {
 	if !s.d.clock.Vague() || !s.asking.CompareAndSwap(false, true) {
 		return
@@ -271,6 +273,7 @@ func (s *session) syncLoop(ctx context.Context) {
 		hold     bool
 		kickEnds bool
 		kicksAt  uint64
+		ask      time.Duration // how long after this sync the time is asked for (askTime)
 	)
 	// failed sets the wait after a failure: the backoff, a longer one each
 	// time (jittered), or what the coordinator asked for (Retry-After) if
@@ -320,7 +323,8 @@ func (s *session) syncLoop(ctx context.Context) {
 		case <-s.resync:
 		default:
 		}
-		s.askTime(ctx, c, times.ask)
+		s.askTime(ctx, c, ask)
+		ask = times.ask
 		req := s.syncRequest(needKEM)
 		rctx, rcancel := context.WithCancel(ctx)
 		go func() {

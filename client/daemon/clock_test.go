@@ -61,6 +61,52 @@ func TestTheCoordinatorsTimeIsLearned(t *testing.T) {
 	}
 }
 
+// When a session starts it asks at once: what it sends its peers in the first
+// moments is dated too. Later it waits for the sync's answer first.
+func TestTheTimeIsAskedForAtOnce(t *testing.T) {
+	tc := newTestCoord(t)
+	const off = 40 * time.Second
+	var asked atomic.Int64
+	var date atomic.Bool
+	inner := tc.srv.Config.Handler
+	tc.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Date"] = nil
+		if r.URL.Path != "/healthz" {
+			inner.ServeHTTP(w, r)
+			return
+		}
+		if date.Load() {
+			w.Header().Set("Date", time.Now().Add(off).UTC().Format(http.TimeFormat))
+		}
+		asked.Add(1)
+	})
+	tc.setMap(testMap(1))
+	d, ts, _ := coordSession(t, tc, time.Now().Add(30*24*time.Hour))
+	ts.syncTimes.ask = time.Hour
+	date.Store(true)
+	ts.startSync(t)
+	eventually(t, 5*time.Second, "the coordinator's time", func() bool { return !d.clock.Vague() })
+	if got := time.Until(d.clock.Now()); (got - off).Abs() > 2*time.Second {
+		t.Fatalf("%v off this node's clock, want %v", got, off)
+	}
+
+	// An answer without a date leaves the time to ask for; not at once again.
+	date.Store(false)
+	asked.Store(0)
+	d, ts, _ = coordSession(t, tc, time.Now().Add(30*24*time.Hour))
+	ts.syncTimes.ask = time.Hour
+	ts.startSync(t)
+	eventually(t, 5*time.Second, "the question", func() bool { return asked.Load() > 0 })
+	for v := uint64(2); v < 6; v++ {
+		n := tc.syncCount()
+		tc.setMap(testMap(v))
+		eventually(t, 5*time.Second, "another sync", func() bool { return tc.syncCount() > n })
+	}
+	if n := asked.Load(); n != 1 || !d.clock.Vague() {
+		t.Fatalf("asked for the time %d times in a few syncs", n)
+	}
+}
+
 // A daemon that starts again with a clock that is behind goes on from the
 // time the one before ended with, also before the coordinator answers.
 func TestTheCoordinatorsTimeIsKeptOverARestart(t *testing.T) {

@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -110,10 +111,16 @@ func newClient(server string, cfg *tls.Config, cert func() *tls.Certificate) *Cl
 	dial := func() *http.Client {
 		tr := &http.Transport{TLSClientConfig: cfg.Clone(), ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second,
 			ResponseHeaderTimeout: api.DefaultLongPoll + 15*time.Second, DialContext: d.DialContext}
-		return &http.Client{Transport: tr, Timeout: api.DefaultLongPoll + 20*time.Second}
+		return &http.Client{Transport: tr, Timeout: api.DefaultLongPoll + 20*time.Second, CheckRedirect: stay}
 	}
-	return &Client{Server: server, http: dial(), dial: dial}
+	// (With a slash at the end of server a path has two at its start, which
+	// the coordinator answers with a redirect to the path with one.)
+	return &Client{Server: strings.TrimRight(server, "/"), http: dial(), dial: dial}
 }
+
+// stay has a redirect taken for the answer it is, an error, and not followed:
+// the coordinator sends none, and a relay asks no other host.
+func stay(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // maxAnswer is the largest answer read from the coordinator. (The coordinator
 // warns in its log when a relay's configuration comes near it: master/coord,
@@ -205,7 +212,7 @@ func (c *Client) StartEnroll(ctx context.Context, req api.EnrollStart) (*api.Enr
 // PollEnroll polls until approval, refusal, expiry or ctx cancellation
 // (pending polls are answered 202).
 func (c *Client) PollEnroll(ctx context.Context, device string, every time.Duration) (*api.EnrollResult, error) {
-	t := time.NewTicker(every)
+	t := time.NewTicker(max(every, 10*time.Millisecond)) // (NewTicker panics at zero)
 	defer t.Stop()
 	for {
 		var out api.EnrollResult

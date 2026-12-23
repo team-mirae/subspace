@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"testing"
 )
 
@@ -221,12 +222,15 @@ func TestCompactDistinct(t *testing.T) {
 }
 
 func TestNearestCounter(t *testing.T) {
-	for _, last := range []uint64{0, 1, 1000, 1<<23 - 1, 1 << 23, 1<<24 - 1, 1 << 24, 1<<24 + 5, 3<<24 - 2, 1<<40 + 12345} {
+	// The last ones are where counters end: they don't start over.
+	const top = math.MaxUint64
+	for _, last := range []uint64{0, 1, 1000, 1<<23 - 1, 1 << 23, 1<<24 - 1, 1 << 24, 1<<24 + 5, 3<<24 - 2, 1<<40 + 12345,
+		top - 3<<23, top - 1<<24, top - 1<<23 - 1, top - 1<<23, top - 1<<23 + 1, top - 118, top - 1} {
 		next := last + 1
 		// Ahead by up to half the span, and behind by more than the replay
 		// window reaches.
 		for _, d := range []uint64{0, 1, 2, 255, 1024, 1 << 16, 1<<23 - 1, 1 << 23} {
-			if got := nearestCounter(last, uint32(next+d)&0xffffff); got != next+d {
+			if got := nearestCounter(last, uint32(next+d)&0xffffff); got != next+d && d <= top-next {
 				t.Fatalf("last %d: %d ahead came out as %d", last, d, got)
 			}
 			if d <= 1<<16 && next > d {
@@ -236,7 +240,10 @@ func TestNearestCounter(t *testing.T) {
 			}
 		}
 	}
-	nearestCounter(1<<64-1, 0xffffff) // no meaning, and no panic
+	// After the last counter there is none: what comes late is still found.
+	if got := nearestCounter(top, 0xfffff0); got != top-15 {
+		t.Fatalf("15 before the last counter came out as %d", got)
+	}
 }
 
 // Compact and full frames share one counter: a lost stretch between them, a

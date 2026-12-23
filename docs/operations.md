@@ -240,6 +240,15 @@ Prefer pinholes with `-expires` over widening the policy for temporary needs. SS
 touch is required anyway. A superadmin's own level-0 devices reach every node's SSH without a
 rule and without a touch.
 
+### How many peers a node has
+
+A node's peers are the nodes it may open connections to and those that may open them to it
+(`subspace peers`). A node is meant for up to about a hundred. A key-exchange message from an
+address none of them is known at, as after one moved to another network, is compared with every
+peer, and one budget for that serves the whole node ([`spec.md`](spec.md), sealed frames): the
+more peers, the fewer such messages a second. In a larger mesh, use tranches and rules that name
+what a node needs, rather than let all nodes reach all others.
+
 ### DNS
 
 ```sh
@@ -574,7 +583,7 @@ change policy and routes. Work from this list rather than from what seems right 
 |---|---|
 | Node can't enroll | Clock (`subspace doctor`), `https://CONTROL_HOST/healthz` from the node, the user's tranche list (`user tranches`), the fingerprint matches. A 503 "too many enrollment requests" with no load of your own: a crowd of requests from the node's provider (see `docs/spec.md`, enrollment); start again and approve within two minutes. |
 | "this node's clock is wrong by the master's" in a node's log | Turn on time synchronization there (`timedatectl set-ntp true` on Linux). Its connections to other nodes go by the master's clock meanwhile; SSH, TLS and kernel WireGuard's handshakes go by its own. |
-| "the master's clock moved by more than two minutes" in the nodes' logs | The clock of the master host (`chronyc tracking`). The nodes keep the time they had for ten minutes, then go by the master's. |
+| "the master's clock moved by more than two minutes" in the nodes' logs | The clock of the master host (`chronyc tracking`). The nodes keep the time they had for ten minutes, then go by the master's. With "within ten, in shorter steps" they went along at once: something keeps setting that clock (two time services on one host, say). |
 | `tickets are older than ones already registered` from the relays, after the master's clock was ahead and has been set right | Restart the relays (`systemctl restart relay` on each). A relay refuses tickets dated before the newest it has had from the same node, and those from the wrong time stand in the way for up to a day. |
 | A relay or gate enrollment can't be approved | Relays need an admin or superadmin to approve. A gate node needs an approver who may enroll into `gate` (`user tranches`). |
 | `connection pool full` in the master's log, and nodes slow to come back after a restart | Nodes whose addresses were saved in `node-addrs.json` take the reserved slots: per owner one address for each node, up to 32 (half the reserve, a sixteenth of `-max-anon-conns`). An owner with more nodes has the rest wait their turn: put a large fleet under more than one owner, or raise `-max-anon-conns` (2048 keeps 64 per owner) in a drop-in ([People](#people) says how). |

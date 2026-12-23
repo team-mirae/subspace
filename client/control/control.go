@@ -23,6 +23,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -145,8 +146,18 @@ func newClient(server string, cfg *tls.Config, cert *tls.Certificate) *Client {
 		DialContext: bypass.DialContext(dialer), TLSHandshakeTimeout: 15 * time.Second,
 		ResponseHeaderTimeout: api.DefaultLongPoll + 15*time.Second,
 		HTTP2:                 &http.HTTP2Config{SendPingTimeout: pingAfter, PingTimeout: pingTimeout}}
-	return &Client{Server: server, http: &http.Client{Transport: tr, Timeout: api.DefaultLongPoll + 20*time.Second}, dl: &http.Client{Transport: tr}}
+	return &Client{Server: base(server), http: &http.Client{Transport: tr, Timeout: api.DefaultLongPoll + 20*time.Second, CheckRedirect: stay},
+		dl: &http.Client{Transport: tr, CheckRedirect: stay}}
 }
+
+// base is server without slashes at its end. With one, a path has two at its
+// start, which the coordinator answers with a redirect to the path with one.
+func base(server string) string { return strings.TrimRight(server, "/") }
+
+// stay has a redirect taken for the answer it is, an error, and not
+// followed. The coordinator sends none, and what this node says is for the
+// host it was told to ask, as is the answer that counts (its date with it).
+func stay(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // HTTPError is a non-success response.
 type HTTPError struct {

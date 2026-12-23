@@ -10,14 +10,16 @@ import (
 )
 
 // takeModel is which of a peer's time values are taken (takeTime), kept as
-// the comments there and on relayproto.Replay say it, without a bitmap: the
-// values taken, the highest of them, and the value up to which all count as
-// taken since the times of a clock that was ahead were dropped.
+// the comments there, on relayproto.Replay and in core/ahead say it, without
+// a bitmap: the values taken, the highest of them, the value up to which all
+// count as taken since the times of a clock that was ahead were dropped or one
+// kept apart passed, and those kept apart, well ahead of the clock when taken.
 type takeModel struct {
 	any     bool
 	highest uint64
 	floor   uint64
 	taken   map[uint64]bool
+	ahead   map[uint64]bool
 	dropped int // how often the times taken were dropped
 }
 
@@ -26,15 +28,27 @@ func (m *takeModel) take(ms, now uint64) bool {
 		return false
 	}
 	if !m.any {
-		m.any, m.taken = true, map[uint64]bool{}
+		m.any, m.taken, m.ahead = true, map[uint64]bool{}, map[uint64]bool{}
 	}
 	if m.highest > now+takenWindow {
+		m.ahead[m.highest] = true
 		m.highest, m.floor, m.taken = now+punchWindow, now+punchWindow, map[uint64]bool{}
 		m.dropped++
 	}
+	passed := uint64(0)
+	for a := range m.ahead {
+		if a <= now-min(now, punchWindow) { // one of the values taken by now
+			delete(m.ahead, a)
+			m.taken[a], passed = true, max(passed, a)
+		}
+	}
+	m.highest, m.floor = max(m.highest, passed), max(m.floor, passed) // and all before it
 	switch {
-	case ms == 0:
+	case ms == 0 || m.ahead[ms]:
 		return false
+	case ms > now+aheadWell && ms > m.highest:
+		m.ahead[ms] = true
+		return true
 	case ms > m.highest:
 		m.highest = ms
 	case m.highest-ms >= 1024 || ms <= m.floor || m.taken[ms]:
@@ -68,7 +82,7 @@ func FuzzTakeTime(f *testing.F) {
 		// value an int64 holds).
 		const top = math.MaxInt64 / 1_000_000
 		now := uint64(1_800_000_000_000)
-		seen := map[Key]*relayproto.Replay{}
+		seen := map[Key]*takenTimes{}
 		peers := [2]Key{{1}, {2}}
 		models := [2]takeModel{}
 		var sent [2][]uint64
@@ -105,14 +119,15 @@ func FuzzTakeTime(f *testing.F) {
 			m := &models[who]
 			other := seen[peers[1-who]]
 			var otherWas relayproto.Replay
+			var otherAhead uint64
 			if other != nil {
-				otherWas = *other
+				otherWas, otherAhead = other.Replay, other.ahead.Last()
 			}
 			got, want := takeTime(seen, peers[who], ms, now), m.take(ms, now)
 			if got != want {
 				t.Fatalf("at %d a frame dated %d: taken %v, want %v (highest taken %d, all up to %d count as taken)", now, ms, got, want, m.highest, m.floor)
 			}
-			if other != nil && *other != otherWas {
+			if other != nil && (other.Replay != otherWas || other.ahead.Last() != otherAhead) {
 				t.Fatal("a peer's frame changed what is taken from the other")
 			}
 			if len(sent[who]) < 64 {

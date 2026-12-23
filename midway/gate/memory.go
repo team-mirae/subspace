@@ -54,6 +54,14 @@ const (
 	// memoryWait is the longest a request waits for memory; then it is read
 	// all the same.
 	memoryWait = 10 * time.Second
+	// memoryTurn is how much later, once GuardMemory has made room, a request
+	// is read for each request's worth its connection holds, and
+	// memoryTurns the most that are counted.
+	memoryTurn  = time.Millisecond
+	memoryTurns = 100
+	// memoryShare is the part of the bound that the requests read at one look
+	// may take while they go by turns: what they take shows only at the next.
+	memoryShare = 8
 	// memoryTry is how long GuardMemory closes connections at a time, and
 	// memoryRetry the pause if the process is still over its bound then.
 	memoryTry   = 5 * time.Second
@@ -82,6 +90,8 @@ type memoryBound struct {
 	over     bool          // the process was over the bound when last looked at
 	lookAt   time.Time     // when to look again
 	shedding bool          // GuardMemory is at work
+	shedAt   time.Time     // when it last was done
+	left     int           // how many requests may be read by turn before the next look
 	looked   chan struct{} // closed when GuardMemory has looked
 }
 
@@ -92,20 +102,24 @@ func (l *ConnLimiter) SetMemory(max uint64) {
 }
 
 // overMemory reports whether the process is over its bound, and if so
-// returns a channel that is closed when GuardMemory has looked next. One
-// caller looks and the others wait for it: were they to go on with what was
-// true before, nothing would hold them for as long as that one gets no
-// turn, which with a hundred thousand goroutines ready to run is long. While
-// GuardMemory is at work the answer is yes: what it frees is not to be taken
-// again before it has seen that it is enough.
-func (l *ConnLimiter) overMemory() (over bool, looked <-chan struct{}) {
+// returns a channel that is closed when GuardMemory has looked next. room is
+// when GuardMemory last was done making room. One caller looks and the others
+// wait for it: were they to go on with what was true before, nothing would
+// hold them for as long as that one gets no turn, which with a hundred
+// thousand goroutines ready to run is long. While GuardMemory is at work the
+// answer is yes: what it frees is not to be taken again before it has seen
+// that it is enough.
+func (l *ConnLimiter) overMemory() (over bool, room time.Time, looked <-chan struct{}) {
 	l.lookMu.Lock()
 	defer l.lookMu.Unlock()
-	if !l.shedding && time.Now().After(l.lookAt) {
+	if !l.shedding && !time.Now().Before(l.lookAt) {
 		l.over = l.memory() > l.maxMemory
 		l.lookAt = time.Now().Add(memoryFresh)
+		if time.Since(l.shedAt) >= memoryFresh { // else GuardMemory's own look counts
+			l.left = l.oneLook()
+		}
 	}
-	return l.over || l.shedding, l.looked
+	return l.over || l.shedding, l.shedAt, l.looked
 }
 
 // setShedding says that GuardMemory begins its work, or that it is done and
@@ -113,36 +127,46 @@ func (l *ConnLimiter) overMemory() (over bool, looked <-chan struct{}) {
 func (l *ConnLimiter) setShedding(on bool) {
 	l.lookMu.Lock()
 	defer l.lookMu.Unlock()
+	if l.shedding && !on {
+		l.shedAt = time.Now()
+	}
 	if l.shedding = on; !on {
-		l.lookAt = time.Time{}
+		l.lookAt, l.left = time.Time{}, l.oneLook()
 		close(l.looked)
 		l.looked = make(chan struct{})
 	}
 }
 
+// oneLook is how many requests may be read by turn at one look.
+func (l *ConnLimiter) oneLook() int { return int(max(1, l.maxMemory/memoryShare/requestWeight)) }
+
+// takeTurn counts a request that c reads by turn. It reports whether there
+// was one left at this look.
+func (l *ConnLimiter) takeTurn(c *limitedConn) bool {
+	l.lookMu.Lock()
+	defer l.lookMu.Unlock()
+	if l.left == 0 {
+		return false
+	}
+	l.left--
+	c.reads++
+	return true
+}
+
 // waitForMemory holds up a request that c is about to read while the
 // process is over its bound. It fails if the limiter has closed c.
+//
+// When there is room again, it goes to those that hold the least first. In a
+// flood it is taken again within milliseconds, and if all that wait went for
+// it at once, chance would decide: a visitor's one request would lose to a
+// thousand others, round after round. So a request on a connection that holds
+// nothing goes as soon as GuardMemory is done, and any other a little later,
+// the more its connection holds, if there still is room then. No more are read
+// at one look than the bound has some room for (memoryShare): thousands at
+// once would take the process far over it before anyone looks again.
 func (l *ConnLimiter) waitForMemory(c *limitedConn) error {
 	if l.maxMemory > 0 {
-		var late <-chan time.Time
-		for over, looked := l.overMemory(); over; over, looked = l.overMemory() {
-			if late == nil {
-				t := time.NewTimer(l.wait)
-				defer t.Stop()
-				late = t.C
-			}
-			select {
-			case l.asked <- struct{}{}:
-			default:
-			}
-			select {
-			case <-looked:
-				continue
-			case <-late:
-			case <-c.gone:
-			}
-			break
-		}
+		l.awaitMemory(c)
 	}
 	select {
 	case <-c.gone:
@@ -150,6 +174,71 @@ func (l *ConnLimiter) waitForMemory(c *limitedConn) error {
 	default:
 		return nil
 	}
+}
+
+// awaitMemory returns when it is c's turn to read a request, when that has
+// waited for as long as it may, or when c is closed.
+func (l *ConnLimiter) awaitMemory(c *limitedConn) {
+	var late <-chan time.Time
+	for {
+		over, room, looked := l.overMemory()
+		if !over && time.Since(room) > memoryTurns*memoryTurn {
+			return
+		}
+		var turn <-chan time.Time
+		if over {
+			select {
+			case l.asked <- struct{}{}:
+			default:
+			}
+		} else {
+			wait := time.Until(room.Add(l.turnOf(c, room)))
+			if wait <= 0 {
+				if l.takeTurn(c) {
+					return
+				}
+				wait = memoryFresh
+			}
+			turn, looked = time.After(wait), nil
+		}
+		if late == nil {
+			t := time.NewTimer(l.wait)
+			defer t.Stop()
+			late = t.C
+		}
+		select {
+		case <-turn:
+		case <-looked:
+			// Room was made for whoever holds nothing: by the time this
+			// runs it may be taken.
+			if _, room, _ = l.overMemory(); l.turnOf(c, room) == 0 && l.takeTurn(c) {
+				return
+			}
+		case <-late:
+			return
+		case <-c.gone:
+			return
+		}
+	}
+}
+
+// turnOf is how long after GuardMemory made room, at the given time, c may
+// read a request. What it has read since counts too: those requests may not
+// have got to an upstream yet. Where the bound hasn't room for a request on
+// every connection nobody waits longer than another: with the requests spread
+// evenly over all of them, a visitor's connection would be among those that
+// hold the most, and closed.
+func (l *ConnLimiter) turnOf(c *limitedConn, room time.Time) time.Duration {
+	if !c.room.Equal(room) {
+		c.room, c.reads = room, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if uint64(len(l.conns))*(connWeight+requestWeight) > l.maxMemory {
+		return 0
+	}
+	holds := (c.weightLocked(l.now()) - connWeight) / requestWeight
+	return time.Duration(min(holds+float64(c.reads), memoryTurns) * float64(memoryTurn))
 }
 
 // GuardMemory brings what the process holds back under SetMemory's bound
@@ -365,9 +454,10 @@ func DefaultMemory() uint64 {
 // for each: room for that, and for the host's other processes.
 const connMemory = 112 << 10
 
+// ConnRoom is how many connections the bound memory has room for, but no
+// fewer than one site may have.
+func ConnRoom(memory uint64) int { return int(max(DefaultMaxPerSite, memory/connMemory)) }
+
 // DefaultConns is how many connections a listener holds where no number was
-// chosen: DefaultMaxConns, or as many as the bound memory has room for, but
-// no fewer than one site may have.
-func DefaultConns(memory uint64) int {
-	return int(min(DefaultMaxConns, max(DefaultMaxPerSite, memory/connMemory)))
-}
+// chosen: DefaultMaxConns, or as many as the bound memory has room for.
+func DefaultConns(memory uint64) int { return min(DefaultMaxConns, ConnRoom(memory)) }

@@ -37,6 +37,42 @@ func TestImpersonatingHeadersStripped(t *testing.T) {
 	}
 }
 
+// Nor do the names by which other proxies hand on the client's address, the
+// host, the method, the path or the user.
+func TestOtherProxiesHeadersStripped(t *testing.T) {
+	sent := map[string]string{
+		"Accept": "application/json", "Authorization": "Bearer t", "Origin": "https://app.midway.test", "X-Request-Id": "1",
+		"X-Requested-With": "XMLHttpRequest", "X-Api-Key": "k", "X-Hub-Signature-256": "sha256=0", "Mcp-Session-Id": "s",
+		"X-Hostname": "h", "X-Original-Filename": "f", "Tailscale": "t",
+	}
+	kept := len(sent)
+	stripped := []string{
+		"X-Original-Forwarded-For", "X-Azure-ClientIP", "Fly-Client-IP", "CF-Connecting-IPv6", "Proxy-Client-IP", "WL-Proxy-Client-IP",
+		"X-Host", "X-Original-Host", "X-Original-Method", "X-Original-URI",
+		"Tailscale-User-Login", "Tailscale-User-Name", "Tailscale-User-Profile-Pic", "X-Vouch-User", "X-SSO-User",
+	}
+	for i, k := range stripped {
+		if i%2 == 0 {
+			k = strings.ToLower(k)
+		}
+		sent[k] = "from-the-client"
+	}
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
+	e := decodeEcho(t, w.do("GET", "app.midway.test", "/x", sent, ""))
+	seen := 0
+	for k, v := range e.Headers {
+		if strings.Contains(strings.Join(v, ","), "from-the-client") {
+			t.Errorf("%s reached the upstream", k)
+		}
+		if sent[k] != "" {
+			seen++
+		}
+	}
+	if seen != kept {
+		t.Errorf("%d of the %d other headers reached the upstream: %v", seen, kept, e.Headers)
+	}
+}
+
 // Finding #72: decoded paths that aren't valid UTF-8, or hold characters
 // some upstream turns into '.', '/' or '\', are refused; other non-ASCII
 // paths pass unchanged.

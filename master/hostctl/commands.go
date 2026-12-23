@@ -692,7 +692,7 @@ var commands = map[string]command{
 		return nil
 	}},
 	"route add": {
-		usage: "<label> -to NODE:PORT [-https] -access public|user|mesh [-users a,b] [-groups g] -paths /p,/q [-methods GET,POST] [-body-limit 1048576] [-rate 10/s] [-jail 20/10m] [-cross-origin] [-compress] [-review 180d] [-gate-node NODE]",
+		usage: "<label> -to NODE:PORT [-https] -access public|user|mesh [-users a,b] [-groups g] -paths /p,/q [-methods GET,POST] [-body-limit 1048576] [-rate 10/s] [-jail 20/10m] [-cross-origin] [-compress] [-review 180d] [-gate-node NODE]   -compress is only for a route that gives everyone the same bytes, not for pages behind a sign-in of their own",
 		flags: func(fs *flag.FlagSet) {
 			for _, f := range []string{"to", "access", "users", "groups", "paths", "methods", "rate", "jail", "gate-node"} {
 				fs.String(f, "", "")
@@ -804,7 +804,7 @@ var commands = map[string]command{
 		return nil
 	}},
 	"route edit": {
-		usage: "<label> [-paths /p,/q] [-methods GET,POST] [-body-limit N] [-rate 10/s] [-jail 20/10m] [-cross-origin=true|false] [-compress=true|false]   change the rules given; \"\" for a default",
+		usage: "<label> [-paths /p,/q] [-methods GET,POST] [-body-limit N] [-rate 10/s] [-jail 20/10m] [-cross-origin=true|false] [-compress=true|false]   change the rules given; \"\" for a default; -compress as for route add",
 		flags: func(fs *flag.FlagSet) {
 			for _, f := range []string{"paths", "methods", "rate", "jail"} {
 				fs.String(f, "", "")

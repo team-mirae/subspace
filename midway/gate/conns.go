@@ -406,6 +406,11 @@ type limitedConn struct {
 	rested  time.Time
 
 	gzip atomic.Int64 // what its answers hold of the budget for compressing
+
+	// For the goroutine that reads from it (turnOf): how many requests it has
+	// read since room was made in memory, at the time room.
+	reads int
+	room  time.Time
 }
 
 func (c *limitedConn) Close() error {

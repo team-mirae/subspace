@@ -12,16 +12,19 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
@@ -589,6 +592,177 @@ func TestRequestsWaitForMemory(t *testing.T) {
 	}
 	l.setShedding(false)
 	<-done
+}
+
+// When there is room again, the requests that waited for it are read in the
+// order of what their connections hold: a visitor's goes at once, however many
+// others wait, and those of a client that holds many only if there still is
+// room then.
+func TestWaitForMemoryLeastFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := NewConnLimiter(0, 0, 0)
+		var held atomic.Uint64
+		l.memory = func() uint64 { return held.Load() << 20 }
+		l.SetMemory(100 << 20)
+		held.Store(101)
+		var mu sync.Mutex
+		var room time.Time
+		read := map[string][]time.Duration{} // how long after there was room
+		conn := func(addr string, requests int) *limitedConn {
+			lc, _, ok := l.testAdmit(addr)
+			if !ok {
+				t.Fatal("refused")
+			}
+			t.Cleanup(func() { lc.Close() }) // ends what still waits, if the test fails
+			for range requests {
+				l.ConnState(lc, http.StateActive)
+				lc.atUpstream()
+			}
+			return lc
+		}
+		ask := func(name string, lc *limitedConn, times int) {
+			go func() {
+				for range times {
+					if l.waitForMemory(lc) == nil {
+						mu.Lock()
+						read[name] = append(read[name], time.Since(room))
+						mu.Unlock()
+					}
+				}
+			}()
+		}
+		reads := func(want map[string][]time.Duration) {
+			t.Helper()
+			synctest.Wait()
+			mu.Lock()
+			defer mu.Unlock()
+			if !maps.EqualFunc(read, want, slices.Equal) {
+				t.Fatalf("read %v, want %v", read, want)
+			}
+			clear(read)
+		}
+		makeRoom := func(then uint64) {
+			l.setShedding(true)
+			time.Sleep(300 * time.Millisecond)
+			mu.Lock()
+			room = time.Now()
+			mu.Unlock()
+			held.Store(then) // before anyone could look
+			l.setShedding(false)
+		}
+		const ms = time.Millisecond
+		l.setShedding(true)
+		for i := range 100 {
+			ask("flood", conn(fmt.Sprintf("198.18.%d.1:1", i), 30), 1)
+		}
+		ask("busy", conn("192.0.2.1:1", 3), 1)
+		ask("visitor", conn("203.0.113.7:1", 0), 1)
+		reads(nil)
+
+		// Taken again at once: what was made goes to whoever holds nothing.
+		makeRoom(101)
+		reads(map[string][]time.Duration{"visitor": {0}})
+		time.Sleep(200 * ms)
+		reads(nil)
+
+		// There for a while: the next in line has its turn too.
+		makeRoom(50)
+		time.Sleep(3 * ms)
+		reads(map[string][]time.Duration{"busy": {3 * ms}})
+		held.Store(101)
+		time.Sleep(200 * ms)
+		reads(nil)
+
+		// There for long enough: everyone.
+		makeRoom(50)
+		time.Sleep(200 * ms)
+		reads(map[string][]time.Duration{"flood": slices.Repeat([]time.Duration{30 * ms}, 100)})
+
+		// What a connection has read since counts as well, and only since.
+		c := conn("203.0.113.8:1", 0)
+		makeRoom(50)
+		ask("many", c, 4)
+		time.Sleep(3 * ms)
+		reads(map[string][]time.Duration{"many": {0, 1 * ms, 2 * ms, 3 * ms}})
+		makeRoom(50)
+		ask("again", c, 2)
+		time.Sleep(ms)
+		reads(map[string][]time.Duration{"again": {0, 1 * ms}})
+		time.Sleep(200 * ms)
+		ask("later", c, 4)
+		reads(map[string][]time.Duration{"later": slices.Repeat([]time.Duration{200*ms + ms}, 4)})
+
+		// Nor do they take turns when GuardMemory had only looked.
+		l.setShedding(false)
+		ask("any time", conn("192.0.2.2:1", 30), 4)
+		reads(map[string][]time.Duration{"any time": slices.Repeat([]time.Duration{200*ms + ms}, 4)})
+	})
+}
+
+// While requests are read by turn, no more go at one look at the memory than
+// the bound has some room for; and where it hasn't room for a request on every
+// connection, nobody's turn is later than another's.
+func TestWaitForMemoryPerLook(t *testing.T) {
+	const (
+		bound  = 100 << 20
+		look   = bound / memoryShare / requestWeight
+		fits   = bound / (connWeight + requestWeight)
+		ms     = time.Millisecond
+		fresh  = memoryFresh
+		taken  = bound + 1
+		plenty = bound / 2
+	)
+	for _, c := range []struct {
+		name         string
+		conns, holds int
+		then         uint64 // what is held once room was made
+		want         map[time.Duration]int
+	}{
+		{"room for all", fits, 0, plenty, map[time.Duration]int{0: look, fresh: fits - look}},
+		{"room taken again", fits, 0, taken, map[time.Duration]int{0: look}},
+		{"in turn", fits, 3, plenty, map[time.Duration]int{3 * ms: look, 3*ms + fresh: fits - look}},
+		{"too many for turns", fits + 1, 3, plenty, map[time.Duration]int{0: look, fresh: fits + 1 - look}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			l := NewConnLimiter(0, 0, 0)
+			held := uint64(taken)
+			l.memory = func() uint64 { return held }
+			l.SetMemory(bound)
+			l.setShedding(true)
+			var mu sync.Mutex
+			var room time.Time
+			read := map[time.Duration]int{} // how many so long after there was room
+			for i := range c.conns {
+				lc, _, ok := l.testAdmit(fmt.Sprintf("198.18.%d.%d:1", i/250, i%250))
+				if !ok {
+					t.Fatal("refused")
+				}
+				defer lc.Close()
+				for range c.holds {
+					l.ConnState(lc, http.StateActive)
+					lc.atUpstream()
+				}
+				go func() {
+					if l.waitForMemory(lc) == nil {
+						mu.Lock()
+						defer mu.Unlock()
+						read[time.Since(room)]++
+					}
+				}()
+			}
+			synctest.Wait()
+			mu.Lock()
+			room, held = time.Now(), c.then
+			mu.Unlock()
+			l.setShedding(false)
+			time.Sleep(memoryTurns * memoryTurn / 2)
+			mu.Lock()
+			defer mu.Unlock()
+			if !maps.Equal(read, c.want) {
+				t.Errorf("%s: read %v, want %v", c.name, read, c.want)
+			}
+		})
+	}
 }
 
 // A request that waits asks for a look at the memory, and waits no longer

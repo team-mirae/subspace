@@ -3,8 +3,8 @@
 // Command sealed prints sealed key-exchange frames (06 §6.4) with every
 // intermediate value, computed by an independent implementation of the text
 // (Go standard library, and ChaCha20-Poly1305 written out in aead.go), and
-// checks them against live client/pq managers at commit 70205de (tag
-// v0.5.21): as responder, as initiator, and on WireGuard's direct path with a
+// checks them against live client/pq managers at commit 3447d07 (tag
+// v0.5.22): as responder, as initiator, and on WireGuard's direct path with a
 // frame carried in a compact Deliver (06 §7.11 to §7.13).
 //
 //	go run .     print the vectors (compare with expected-output.txt)

@@ -3,7 +3,7 @@
 // Command compact prints compact Delivers (07 §3.16) in both transports, made
 // and taken apart again by an independent implementation of the text (Go
 // standard library only), and checks both directions against upstream
-// core/relayproto at commit 70205de (tag v0.5.21).
+// core/relayproto at commit 3447d07 (tag v0.5.22).
 //
 //	go run .     print the vectors (compare with expected-output.txt)
 package main

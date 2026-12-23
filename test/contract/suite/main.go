@@ -3,7 +3,7 @@
 // Command suite prints test vectors for the sx1 crypto suite (06 §2) and the
 // signed network map (04 §10), computed by an independent implementation
 // (Go standard library only) and checked against upstream core/crypto/suite
-// and core/api at commit 70205de (tag v0.5.21).
+// and core/api at commit 3447d07 (tag v0.5.22).
 //
 //	go run .            print the vectors (compare with expected-output.txt)
 //	go run . -fixtures  write new netmap.sig.hex and root.der (randomized
@@ -347,7 +347,7 @@ func main() {
 	}
 	fmt.Println("PUB_HEX", hx(pub))
 
-	// --- Root signature key (not used on the wire at v0.5.21).
+	// --- Root signature key (not used on the wire at v0.5.22).
 	fmt.Println("=== rootsig")
 	slh, err := slhdsa.NewKeyFromSeeds(bytes.Repeat([]byte{0x09}, 32), bytes.Repeat([]byte{0x09}, 32), bytes.Repeat([]byte{0x09}, 32))
 	must(err)

@@ -29,7 +29,9 @@ const serviceStoppedCmd = "service-stopped"
 // minutes later; systemd-resolved kept sending the mesh domain to the
 // interface, and /etc/resolv.conf kept pointing at the dead stub (finding
 // #112). The unreachable routes beneath the mesh ranges stay, so that
-// nothing leaks until the next start. Under Restart=always this runs
+// nothing leaks until the next start, and so does the table that holds the
+// node's traffic to an exit node, for a minute at most (a daemon that stopped
+// cleanly left it the same way). Under Restart=always this runs
 // between the old process and the new one, which builds all of it again
 // (it always replaced a leftover interface): a restart changes nothing it
 // didn't already.
@@ -46,14 +48,15 @@ func cmdServiceStopped(args []string) error {
 		fmt.Println("a daemon answers on " + daemon.DefaultSocket + "; leaving its tunnel alone")
 		return nil
 	}
-	return removeLeftovers(nil)
+	return removeLeftovers(nil, daemon.SavedExitHeld(state.DefaultDir()))
 }
 
 // removeLeftovers removes the datapath's leftovers (with the mesh ranges
-// given as backstops, the unreachable routes beneath them too:
-// datapath.RemoveLeftovers) and puts the system's DNS back.
-func removeLeftovers(backstops []netip.Prefix) error {
-	done, err := datapath.RemoveLeftovers(backstops)
+// given as backstops, the unreachable routes beneath them too; with held, not
+// at once what holds the node to its exit: datapath.RemoveLeftovers) and puts
+// the system's DNS back.
+func removeLeftovers(backstops []netip.Prefix, held bool) error {
+	done, err := datapath.RemoveLeftovers(backstops, held)
 	if len(done) > 0 {
 		fmt.Println("removed what the daemon left: " + strings.Join(done, ", "))
 	}

@@ -182,13 +182,10 @@ func TestKeyChangeLeavesThePeerOut(t *testing.T) {
 	}
 	bad, web := rekeyed(t, "db", "10.96.0.9"), testPeer(t, "web", "10.96.0.10")
 	tc.setMap(testMap(2, bad, web))
-	eventually(t, 5*time.Second, "the peer with other keys is named in status", func() bool {
-		return slices.Equal(d.Status().KeyChanges, []string{"db"})
+	eventually(t, 5*time.Second, "the peer with other keys is named in status, and web alone is configured (not db under its old or its new keys)", func() bool {
+		keys := ts.dp.peerKeys()
+		return slices.Equal(d.Status().KeyChanges, []string{"db"}) && len(keys) == 1 && keys[0] == wgKey(web)
 	})
-	keys := ts.dp.peerKeys()
-	if len(keys) != 1 || keys[0] != wgKey(web) {
-		t.Fatalf("configured peers: %d, want web alone (not db under its old or its new keys)", len(keys))
-	}
 	d.mu.Lock()
 	_, pinned := d.st.Pins["db"]
 	d.mu.Unlock()

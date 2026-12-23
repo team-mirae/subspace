@@ -3,11 +3,13 @@
 package datapath
 
 import (
+	"errors"
 	"net/netip"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/team-mirae/subspace/client/netlink"
 )
@@ -18,6 +20,18 @@ type leftoverHost struct {
 	links  map[string]string // name -> kind
 	tables []string
 	routes []netlink.Route
+	lease  time.Time // the out guard's
+	fail   error     // reading the lease
+}
+
+func (h *leftoverHost) LeaseEnd(string) (time.Time, error) { return h.lease, h.fail }
+
+func (h *leftoverHost) RenewLease(_ string, old, until time.Time) error {
+	if !old.Equal(h.lease) {
+		return syscall.ENOENT
+	}
+	h.lease = until
+	return nil
 }
 
 func (h *leftoverHost) LinkByName(name string) (netlink.Link, error) {
@@ -75,7 +89,7 @@ func TestRemoveLeftovers(t *testing.T) {
 	}
 
 	h := host()
-	done, err := removeLeftovers(h, LinuxInterface, nil)
+	done, err := removeLeftovers(h, LinuxInterface, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +107,7 @@ func TestRemoveLeftovers(t *testing.T) {
 	}
 
 	h = host()
-	done, err = removeLeftovers(h, LinuxInterface, mesh)
+	done, err = removeLeftovers(h, LinuxInterface, mesh, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +121,51 @@ func TestRemoveLeftovers(t *testing.T) {
 	// Nothing left: nothing to do, no error. A TUN of the same name (a
 	// userspace datapath that runs) is not ours to take.
 	h = &leftoverHost{links: map[string]string{LinuxInterface: "tun"}}
-	if done, err := removeLeftovers(h, LinuxInterface, mesh); err != nil || len(done) != 0 || h.links[LinuxInterface] != "tun" {
+	if done, err := removeLeftovers(h, LinuxInterface, mesh, false); err != nil || len(done) != 0 || h.links[LinuxInterface] != "tun" {
 		t.Errorf("on a clean host: %v, %v, %v", done, err, h.links)
+	}
+}
+
+// A node held to its exit stays held once its daemon is gone, for a minute at
+// most: a killed daemon's table has its long lease cut, a stopped one's keeps
+// what it has, and neither gets more by being looked at again. Not held, or
+// where the lease can't be cut, the table goes.
+func TestLeftoverExitGuard(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	for _, tc := range []struct {
+		name  string
+		held  bool
+		lease time.Duration // what is left of it
+		fail  error
+		most  time.Duration // what may be left after; 0: the table is gone
+	}{
+		{"killed", true, outGuardLease, nil, outGuardStay},
+		{"stopped a while ago", true, 20 * time.Second, nil, 20 * time.Second},
+		{"over", true, -time.Second, nil, 0},
+		{"not held", false, outGuardLease, nil, 0},
+		{"a lease that can't be read", true, outGuardLease, errors.New("netlink: invalid argument"), 0},
+	} {
+		h := &leftoverHost{tables: []string{"filter", TableName, OutGuardTableName}, lease: now.Add(tc.lease), fail: tc.fail}
+		for range 2 { // as when the next daemon fails before it gets to its own
+			if _, err := removeLeftovers(h, LinuxInterface, nil, tc.held); err != nil && !errors.Is(err, tc.fail) {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+			if slices.Contains(h.tables, TableName) {
+				t.Errorf("%s: the policy table stays", tc.name)
+			}
+			if there := slices.Contains(h.tables, OutGuardTableName); there != (tc.most > 0) {
+				t.Fatalf("%s: the guard is there: %v", tc.name, there)
+			}
+			if tc.most > 0 && h.lease.After(time.Now().Add(tc.most)) {
+				t.Errorf("%s: the guard holds the host for another %s", tc.name, time.Until(h.lease))
+			}
+			if tc.most > 0 && time.Until(h.lease) < tc.most-10*time.Second {
+				t.Errorf("%s: the guard ends in %s already", tc.name, time.Until(h.lease))
+			}
+		}
+	}
+	h := &leftoverHost{tables: []string{"filter", OutGuardTableName}}
+	if err := dropExitGuard(h); err != nil || !slices.Equal(h.tables, []string{"filter"}) {
+		t.Errorf("dropped on purpose: %v, %v", err, h.tables)
 	}
 }

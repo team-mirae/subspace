@@ -211,6 +211,18 @@ func (l *linuxNet) exitErr() error {
 	return l.exit.err
 }
 
+// exitWarning says which limit on its clients' connections this host, an exit
+// node, goes without because its kernel refused it ("": none).
+func (l *linuxNet) exitWarning() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	missing := l.exitLimitsMissing()
+	if l.exit == nil || missing == "" {
+		return ""
+	}
+	return "this node's kernel can't limit " + missing + "; one client can fill its table of connections and stop everyone else's"
+}
+
 // poke wakes a watch without waiting for it.
 func poke(c chan struct{}) {
 	if c == nil {

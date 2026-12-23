@@ -17,6 +17,7 @@ const (
 	ipctnlMsgCtDelete   = 2
 
 	ctaTupleOrig = 1
+	ctaProtoInfo = 4
 	ctaMark      = 8
 	ctaID        = 12
 	ctaZone      = 18
@@ -37,6 +38,13 @@ const (
 	ctaProtoICMPType   = 5
 	ctaProtoICMPv6ID   = 7
 	ctaProtoICMPv6Type = 8
+
+	ctaProtoInfoTCP      = 1
+	ctaProtoInfoTCPFlags = 4 // the original direction's: flags, and a mask
+
+	// ctTCPBeLiberal (IP_CT_TCP_FLAG_BE_LIBERAL) is on a TCP connection whose
+	// windows conntrack doesn't know, as it first saw it in the middle.
+	ctTCPBeLiberal = 0x08
 )
 
 // Flow is a conntrack entry's original-direction tuple: Src opened the
@@ -46,6 +54,10 @@ type Flow struct {
 	Proto    uint8
 	Src, Dst netip.AddrPort
 	ICMPType uint8
+	// MidStream: a TCP connection that conntrack first saw in the middle, not
+	// by its SYN. Src is then only who sent the first packet it saw; either
+	// end may have opened the connection.
+	MidStream bool
 }
 
 // ctEntry is one dumped entry with what a delete needs.
@@ -112,6 +124,14 @@ func parseCtEntry(data []byte) (ctEntry, bool) {
 		sport, dport = be16(ctaProtoSrcPort), be16(ctaProtoDstPort)
 	}
 	e.flow.Src, e.flow.Dst = netip.AddrPortFrom(src, sport), netip.AddrPortFrom(dst, dport)
+	if e.flow.Proto == ProtoTCP && am[ctaProtoInfo] != nil {
+		// (What can't be read here says nothing about the tuple.)
+		if pi, err := attrMap(am[ctaProtoInfo]); err == nil {
+			if ti, err := attrMap(pi[ctaProtoInfoTCP]); err == nil {
+				e.flow.MidStream = getU8(ti, ctaProtoInfoTCPFlags)&ctTCPBeLiberal != 0
+			}
+		}
+	}
 	return e, true
 }
 

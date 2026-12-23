@@ -31,6 +31,12 @@ var tableBackstop = 30 * time.Second
 // clockChanges is systemClockChanges (tests replace it).
 var clockChanges = systemClockChanges
 
+// restoresAtOnce is how many times within its interval the watch installs the
+// tables again as soon as it is told of a change (watchTables). A firewall that
+// is restarted makes two commits, one that flushes the ruleset and one that
+// loads its own.
+const restoresAtOnce = 3
+
 // tableLook is what a look at the tables found.
 type tableLook struct {
 	// changed: the ruleset was not as this process had left it, and the
@@ -45,12 +51,13 @@ type tableLook struct {
 //
 // poll is how often it would look if nothing told it when to. It does so
 // where the kernel can't be asked, which it logs (log may be nil), and while
-// something is owed. Otherwise it is the least time between a look that found
-// a change and the next one: the look after a commit comes at once, but a
-// program that commits all the time, or one that answers each of this
-// process's commits with one of its own, has the tables installed again no
-// more often than before. So every change is seen no later than a look every
-// poll would see it.
+// something is owed. Otherwise it is the time in which restoresAtOnce looks
+// may find a change: the look after a commit comes at once, also after the two
+// or three commits of a firewall's restart, but a program that commits all the
+// time, or one that answers each of this process's commits with one of its own,
+// has the tables installed again only that often. The look after that waits
+// until poll has gone by since the first of them. So every change is seen no
+// later than a look every poll would see it.
 //
 // bridges is told when an interface changed; look then reads them again. That
 // comes at once as well, but no sooner than bridgeCheckEvery after the last
@@ -105,7 +112,8 @@ func watchTables(nl nlClient, log *slog.Logger, poll func() time.Duration, look 
 		due = time.Now().Add(d)
 		t.Reset(d)
 	}
-	var looked, found time.Time // the last look, and the last that found a change
+	var looked time.Time                // the last look
+	var found [restoresAtOnce]time.Time // the last that found a change, oldest first
 	for {
 		select {
 		case <-stop:
@@ -119,7 +127,7 @@ func watchTables(nl nlClient, log *slog.Logger, poll func() time.Duration, look 
 			if !ok {
 				ended(&commits, "the socket for the ruleset's commits failed")
 			}
-			if wait := poll() - time.Since(found); wait > 0 {
+			if wait := poll() - time.Since(found[0]); wait > 0 {
 				if time.Until(due) > wait {
 					arm(wait)
 				}
@@ -145,7 +153,8 @@ func watchTables(nl nlClient, log *slog.Logger, poll func() time.Duration, look 
 		l := look()
 		looked = time.Now()
 		if l.changed {
-			found = looked
+			copy(found[:], found[1:])
+			found[restoresAtOnce-1] = looked
 		}
 		if told() && !l.owed {
 			arm(max(tableBackstop, poll()))

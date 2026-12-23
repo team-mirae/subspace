@@ -273,6 +273,8 @@ type exitNet interface {
 	setExit(ifname string, want *exitWant) error
 	// exitErr says why the host is not forwarding for its clients.
 	exitErr() error
+	// exitWarning says what is missing where it is forwarding ("": nothing).
+	exitWarning() string
 }
 
 // exitRoutes cover all of IPv4 without replacing the default route, and
@@ -342,6 +344,17 @@ func (u *userspace) ExitErr() error {
 	return nil
 }
 
+// ExitWarning says what this node, an exit node, does without because its
+// kernel lacks it: the limits on each client's connections.
+func (u *userspace) ExitWarning() string {
+	u.exitMu.Lock()
+	defer u.exitMu.Unlock()
+	if en, ok := u.os.(exitNet); ok && u.exitServe {
+		return en.exitWarning()
+	}
+	return ""
+}
+
 // SetExitRoute sends all traffic into the tunnel (on), where the exit
 // peer's share of IPv4 takes what an exit forwards and everything else is
 // dropped, or stops doing so. With no exit peer configured nothing leaves:
@@ -397,6 +410,18 @@ func (u *userspace) SetExitRoute(on bool) (warning, err error) {
 		}
 	}
 	return joinErrors(errs...), nil
+}
+
+// LeaveExitGuard leaves what holds the node's traffic to the tunnel in place
+// for the daemon that follows this one, for a minute at most (outGuardStay):
+// SetExitRoute(false) and Close, which come next, no longer take it away. It
+// reports whether it stays. Only a guard that ends by itself can (Linux):
+// macOS's rules have no lease, and go with the datapath.
+func (u *userspace) LeaveExitGuard() bool {
+	u.exitMu.Lock()
+	defer u.exitMu.Unlock()
+	g, ok := u.os.(leavableGuard)
+	return ok && g.leaveExitGuard()
 }
 
 // Exited counts the packets passed on as an exit node.

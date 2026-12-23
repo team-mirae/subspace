@@ -150,7 +150,7 @@ func (d *Daemon) sessionFailed(s *session, err error) {
 		return // taken down or replaced meanwhile
 	}
 	lasted := time.Since(d.sessSince) >= d.startTimes.orDefault().held
-	d.stopLocked()
+	d.pauseLocked()
 	d.lastErr = "the tunnel stopped working: " + err.Error()
 	if !d.st.Enrolled || !d.st.Up || d.closed {
 		return
@@ -175,6 +175,12 @@ func (d *Daemon) newSession() (*session, error) {
 	userspace, why := d.useUserspace()
 	if userspace && runtime.GOOS == "linux" {
 		d.log.Info("using the userspace datapath", "reason", why)
+	}
+	if !userspace || !exitHeld(d.st) {
+		// Nothing here takes over what an earlier process may have left to
+		// hold the node to an exit, and it drops what isn't the userspace
+		// datapath's.
+		d.releaseExit()
 	}
 	l := newLinks()
 	var sock *relaynet.Sock

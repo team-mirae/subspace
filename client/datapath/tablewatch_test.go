@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/team-mirae/subspace/client/filter"
@@ -174,33 +175,77 @@ func TestTablesLookedAtNowAndThen(t *testing.T) {
 	l.wait(t, 4, "with nothing announced")
 }
 
-// After a look that found a change the next one waits for the interval
-// there would be without announcements, whatever is announced meanwhile,
-// and then comes. A look that found nothing holds nothing back.
-func TestTablesNotInstalledAgainMoreOftenThanBefore(t *testing.T) {
-	tellClock(t)
-	const poll = 300 * time.Millisecond
-	nl := newTellingNL()
-	l, _ := startWatch(t, nl, poll)
-	l.wait(t, 1, "the first look")
-	for i := 2; i < 5; i++ {
-		poke(nl.commits)
-		l.wait(t, i, "after a commit that changed nothing here")
-	}
-	l.set(tableLook{changed: true})
-	poke(nl.commits)
-	first := l.wait(t, 5, "after a commit that did")
-	l.set(tableLook{})
-	for time.Since(first) < poll/2 {
-		poke(nl.commits)
-		time.Sleep(5 * time.Millisecond)
-	}
-	if n := l.n(); n != 5 {
-		t.Fatalf("%d looks within half the interval, want 5", n)
-	}
-	if d := l.wait(t, 6, "once the interval is over").Sub(first); d < poll || d > 5*poll {
-		t.Fatalf("looked again after %v, want %v", d, poll)
-	}
+// Looks that find a change come at once after a commit, three of them within
+// the interval there would be without announcements: a firewall's restart is
+// two commits. The next waits until the interval has gone by since the first of
+// the three, whatever is announced meanwhile, and then comes. A look that found
+// nothing holds nothing back.
+func TestTablesInstalledAgainThreeTimesAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tellClock(t)
+		const poll = 3 * time.Second
+		nl := newTellingNL()
+		l, _ := startWatch(t, nl, poll)
+		l.wait(t, 1, "the first look")
+		commit := func(want int, what string) {
+			t.Helper()
+			poke(nl.commits)
+			synctest.Wait()
+			if n := l.n(); n != want {
+				t.Fatalf("%s: %d looks, want %d", what, n, want)
+			}
+		}
+		for i := range 5 {
+			commit(i+2, "after a commit that changed nothing here")
+		}
+		l.set(tableLook{changed: true})
+		start := time.Now()
+		for i := range 3 {
+			commit(i+7, "after a commit that did")
+			time.Sleep(20 * time.Millisecond)
+		}
+		for time.Since(start) < poll-20*time.Millisecond {
+			commit(9, "after three such commits within the interval")
+			time.Sleep(20 * time.Millisecond)
+		}
+		if at := l.wait(t, 10, "once the interval is over"); at.Sub(start) != poll {
+			t.Fatalf("looked again %v after the first change, want %v", at.Sub(start), poll)
+		}
+		// A quiet interval later there is room for three again.
+		time.Sleep(poll)
+		for range 3 {
+			commit(l.n()+1, "after a quiet interval")
+		}
+	})
+}
+
+// A program that answers every commit with one of its own has the tables
+// installed again three times an interval, not without end, and never waits
+// longer than an interval for it.
+func TestTablesNotInstalledAgainWithoutEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tellClock(t)
+		const poll, intervals = 3 * time.Second, 10
+		nl := newTellingNL()
+		l, _ := startWatch(t, nl, poll)
+		l.wait(t, 1, "the first look")
+		l.set(tableLook{changed: true})
+		start := time.Now()
+		for time.Since(start) < intervals*poll {
+			poke(nl.commits)
+			time.Sleep(time.Millisecond)
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if n := len(l.at); n < 3*intervals || n > 3*intervals+4 {
+			t.Fatalf("%d looks in %d intervals", n, intervals)
+		}
+		for i := 1; i < len(l.at); i++ {
+			if d := l.at[i].Sub(l.at[i-1]); d > poll+time.Millisecond {
+				t.Fatalf("a change waited %v, want %v at most", d, poll)
+			}
+		}
+	})
 }
 
 // What is owed is tried again every interval, announced or not.

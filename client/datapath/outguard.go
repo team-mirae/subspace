@@ -25,6 +25,11 @@ const (
 	outGuardLease = 10 * time.Minute
 	// outGuardRenewEvery is how often the lease is renewed.
 	outGuardRenewEvery = time.Minute
+	// outGuardStay is how long the table goes on dropping once its daemon
+	// has stopped, for a node held to its exit: long enough for a restart,
+	// in which nothing may leave beside the exit, and short enough for a
+	// host whose subspace was stopped for good.
+	outGuardStay = time.Minute
 )
 
 // exitGuard is an osNet that can hold a node's traffic to its tunnel while
@@ -36,6 +41,15 @@ type exitGuard interface {
 	// mesh's ranges (on), or takes it away. It is called again while on,
 	// and does nothing where nothing changed.
 	setExitGuard(ifname string, mesh []netip.Prefix, on bool) error
+}
+
+// leavableGuard is an exitGuard that can outlive its process, and ends by
+// itself.
+type leavableGuard interface {
+	// leaveExitGuard leaves the guard in place for outGuardStay at most:
+	// from then on it is no longer this process's to renew or take away.
+	// It reports whether one is in place.
+	leaveExitGuard() bool
 }
 
 // outGuard is the Linux guard as last asked for (linuxNet.out).
@@ -119,4 +133,74 @@ func (l *linuxNet) setExitGuard(ifname string, mesh []netip.Prefix, on bool) err
 	}
 	o.said(l.log)
 	return o.err
+}
+
+func (l *linuxNet) leaveExitGuard() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	o := l.out
+	if o == nil {
+		return false
+	}
+	l.out = nil
+	l.ok = false // the ruleset changes
+	until := leaseEnd(outGuardStay)
+	if l.nl.RenewLease(OutGuardTableName, o.until, until) == nil {
+		return true
+	}
+	// It is not as this process left it: installed whole.
+	o.until = until
+	if err := l.nl.ApplyOutGuard(OutGuardTableName, o.spec()); err != nil {
+		// What may be there would last its whole lease.
+		l.nl.DeleteTable(OutGuardTableName)
+		if l.log != nil {
+			l.log.Warn("exit node: the table that keeps traffic in the tunnel can't stay for the restart; traffic goes out directly until then", "err", err)
+		}
+		return false
+	}
+	return true
+}
+
+// guardNL is what is needed of netlink (*netlink.Client) for a guard that
+// an earlier process left.
+type guardNL interface {
+	Tables() ([]string, error)
+	DeleteTable(name string) error
+	LeaseEnd(table string) (time.Time, error)
+	RenewLease(table string, old, until time.Time) error
+}
+
+// dropExitGuard takes away a guard that an earlier process left.
+func dropExitGuard(nl guardNL) error {
+	names, err := nl.Tables()
+	if err != nil {
+		if unsupported(err) {
+			return nil // a kernel without nftables has no guard
+		}
+		return err
+	}
+	if !slices.Contains(names, OutGuardTableName) {
+		return nil
+	}
+	return nl.DeleteTable(OutGuardTableName)
+}
+
+// endGuardSoon has a guard whose daemon is gone last outGuardStay at most
+// from now, and never longer than it would have: a daemon that fails again
+// and again before it gets to its own guard must not keep the host off the
+// internet. It reports whether the guard still holds anything.
+func endGuardSoon(nl guardNL) (bool, error) {
+	end, err := nl.LeaseEnd(OutGuardTableName)
+	if err != nil {
+		return false, err
+	}
+	if !end.After(time.Now()) {
+		return false, nil
+	}
+	if until := leaseEnd(outGuardStay); end.After(until) {
+		if err := nl.RenewLease(OutGuardTableName, end, until); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }

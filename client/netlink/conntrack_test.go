@@ -80,6 +80,19 @@ func TestConntrackParse(t *testing.T) {
 	if !ok || e.flow.Src.Port() != 77 || e.flow.Dst.Port() != 77 || e.flow.ICMPType != 8 {
 		t.Fatalf("icmp: %+v", e.flow)
 	}
+	// The flags of a TCP connection say whether it was seen from its start.
+	for flags, mid := range map[uint8]bool{0x03: false, 0x0a: true} { // window scaling and SACK; SACK and no known windows
+		enc := encoder{b: ctMessage(familyInet4, peer, self, ProtoTCP, 40000, 22, 0)}
+		pi := enc.nest(ctaProtoInfo)
+		ti := enc.nest(ctaProtoInfoTCP)
+		enc.u8(1, 3) // the state
+		enc.attr(ctaProtoInfoTCPFlags, []byte{flags, 0})
+		enc.end(ti)
+		enc.end(pi)
+		if e, ok := parseCtEntry(enc.b); !ok || e.flow.MidStream != mid {
+			t.Fatalf("flags %#x: parsed %v, seen in the middle %v, want %v", flags, ok, e.flow.MidStream, mid)
+		}
+	}
 	if _, ok := parseCtEntry([]byte{2, 0}); ok {
 		t.Fatal("short message parsed")
 	}

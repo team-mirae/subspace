@@ -154,3 +154,72 @@ func TestExitGuardNeedsMarkedSockets(t *testing.T) {
 		t.Fatalf("in place now: %v", err)
 	}
 }
+
+// Before a restart the guard of a node held to its exit is left behind: with
+// a minute's lease at most, no longer renewed, and out of the reach of what
+// ends this datapath. The next daemon's guard takes its place.
+func TestExitGuardLeftForRestart(t *testing.T) {
+	markable(t, nil)
+	h := newExitHost(t, "0")
+	if h.ln.leaveExitGuard() {
+		t.Fatal("a guard was left that never was")
+	}
+	left := func(what string) {
+		t.Helper()
+		sp, ok := h.nl.tables[OutGuardTableName]
+		if !ok {
+			t.Fatalf("%s: the guard is gone", what)
+		}
+		if d := time.Until(sp.Expires); d > outGuardStay || d < outGuardStay-10*time.Second {
+			t.Fatalf("%s: the guard ends in %s", what, d)
+		}
+	}
+	install := func() {
+		t.Helper()
+		if err := h.ln.setExitGuard("subspace0", exitMesh, true); err != nil {
+			t.Fatal(err)
+		}
+		if d := time.Until(h.nl.tables[OutGuardTableName].Expires); d < outGuardLease-time.Minute {
+			t.Fatalf("a guard in use ends in %s", d)
+		}
+	}
+	install()
+	if !h.ln.leaveExitGuard() {
+		t.Fatal("the guard can't be left")
+	}
+	left("left")
+	h.ln.checkGuard()
+	left("after another look")
+	if err := h.ln.setExitGuard("subspace0", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	left("after the routes went")
+
+	// The next daemon takes it over. Should something else have changed the
+	// table meanwhile, it is installed whole to be left.
+	install()
+	delete(h.nl.tables, OutGuardTableName)
+	if !h.ln.leaveExitGuard() {
+		t.Fatal("the guard can't be left after a flushed ruleset")
+	}
+	left("installed again")
+
+	// What can't be given its short lease doesn't stay for the long one.
+	install()
+	h.nl.fail["RenewLease"] = errors.New("netlink: no such file or directory")
+	h.nl.fail["ApplyOutGuard"] = errors.New("netlink: operation not supported")
+	if h.ln.leaveExitGuard() {
+		t.Fatal("a guard with its whole lease was left")
+	}
+	if _, ok := h.nl.tables[OutGuardTableName]; ok {
+		t.Fatal("a guard with its whole lease is still there")
+	}
+	clear(h.nl.fail)
+
+	install()
+	if !h.ln.leaveExitGuard() {
+		t.Fatal("the guard can't be left")
+	}
+	h.ln.close("subspace0")
+	left("after the datapath closed")
+}

@@ -248,16 +248,17 @@ func cmdUninstall([]string) error {
 		os.Remove(launchdPlist)
 	}
 	os.Remove("/var/run/subspace.sock")
-	// A daemon that stopped cleanly has taken its interface and table away
-	// and put the system's DNS back itself. One that was already dead (it
-	// crashed, or was killed) has not, and with the service gone no later
-	// start will: do it here (findings #110, #112). The unreachable routes
-	// beneath the mesh ranges outlive every stop, so that a restart leaks
-	// nothing; with subspace gone for good they go too (finding #111), or
-	// mesh addresses would stay unreachable until the next reboot. Only
+	// A daemon that stopped cleanly has taken its interface and tables away
+	// (but for the one that holds a node to its exit until a restart, which
+	// goes here) and put the system's DNS back itself. One that was already
+	// dead (it crashed, or was killed) has not, and with the service gone no
+	// later start will: do it here (findings #110, #112). The unreachable
+	// routes beneath the mesh ranges outlive every stop, so that a restart
+	// leaks nothing; with subspace gone for good they go too (finding #111),
+	// or mesh addresses would stay unreachable until the next reboot. Only
 	// those beneath the ranges of the map the node kept: an unreachable
 	// route elsewhere is someone else's, whatever its metric.
-	if err := removeLeftovers(daemon.SavedMeshRanges(state.DefaultDir())); err != nil {
+	if err := removeLeftovers(daemon.SavedMeshRanges(state.DefaultDir()), false); err != nil {
 		fmt.Fprintln(os.Stderr, "warning:", clean(err.Error()))
 	}
 	fmt.Println(uninstalled(runtime.GOOS))

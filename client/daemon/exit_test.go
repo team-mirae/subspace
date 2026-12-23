@@ -3,9 +3,11 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -492,6 +494,23 @@ func TestServingAsAnExitNode(t *testing.T) {
 	if st := d.Status(); st.ExitClients != 2 || st.ExitServeError != "" {
 		t.Fatalf("status: %+v", st)
 	}
+	// What the host does without is said while it forwards; if it doesn't, why
+	// not.
+	serve := func(err error, warn string) Status {
+		ts.dp.mu.Lock()
+		ts.dp.serveErr, ts.dp.serveWarn = err, warn
+		ts.dp.mu.Unlock()
+		return d.Status()
+	}
+	if st := serve(nil, "no limits"); st.ExitClients != 2 || st.ExitServeWarning != "no limits" || st.ExitServeError != "" {
+		t.Fatalf("status without the limits: %+v", st)
+	}
+	if st := serve(errors.New("no table"), "no limits"); st.ExitServeWarning != "" || st.ExitServeError != "no table" {
+		t.Fatalf("status while not forwarding: %+v", st)
+	}
+	if st := serve(nil, ""); st.ExitServeWarning != "" || st.ExitServeError != "" {
+		t.Fatalf("status with nothing missing: %+v", st)
+	}
 	// A client address outside the mesh's ranges is no client, and is named
 	// in status like every such address in a map.
 	odd := testMap(1, testPeer(t, "c1", "10.96.0.21"))
@@ -680,5 +699,128 @@ func TestExitDNSNotHeld(t *testing.T) {
 	}
 	if code, _ := resolve(t, stub.Addr(), "printer.lan"); code != dns.RcodeSuccess {
 		t.Fatalf("the local network's resolver is not asked: rcode %d", code)
+	}
+}
+
+// A node held to its exit stays held while its daemon is replaced: when the
+// daemon ends, when it starts anew, and when the session fails, what holds
+// the traffic to the tunnel is left in place. What ends the hold on purpose
+// takes it away, and a choice that isn't held never leaves it.
+func TestHeldExitStaysForRestart(t *testing.T) {
+	pause := func(d *Daemon) {
+		d.mu.Lock()
+		d.pauseLocked()
+		d.mu.Unlock()
+	}
+	for _, tc := range []struct {
+		name string
+		hold bool
+		stop func(*Daemon)
+		left bool
+	}{
+		{"the daemon ends or starts anew", true, pause, true},
+		{"the session fails", true, func(d *Daemon) {
+			d.mu.Lock()
+			s := d.sess
+			d.openSession = func() (*session, error) { return nil, errors.New("not yet") }
+			d.mu.Unlock()
+			d.sessionFailed(s, errors.New("the socket is gone"))
+		}, true},
+		{"down", true, func(d *Daemon) { d.Down() }, false},
+		{"logout", true, func(d *Daemon) { d.Logout() }, false},
+		{"exit off, then a restart", true, func(d *Daemon) { chooseExit(t, d, "off"); pause(d) }, false},
+		{"a choice that is not held", false, pause, false},
+	} {
+		d, ts := runningSession(t)
+		ts.apply(testMap(1, exitNode(t, "exit1", "10.96.0.3")))
+		if _, err := d.SetExit("exit1", tc.hold); err != nil {
+			t.Fatal(err)
+		}
+		if routed, _ := ts.dp.exit(); !routed {
+			t.Fatalf("%s: the exit is not in use", tc.name)
+		}
+		drops := exitDrops.Load()
+		tc.stop(d)
+		if left := ts.dp.guardLeft(); left != tc.left {
+			t.Errorf("%s: what holds the traffic stays: %v, want %v", tc.name, left, tc.left)
+		}
+		if routed, _ := ts.dp.exit(); routed || ts.pinned() != "" {
+			t.Errorf("%s: routed %v, pinned to %q after the stop", tc.name, routed, ts.pinned())
+		}
+		// On purpose: what an earlier process left goes too.
+		if dropped := exitDrops.Load() != drops; dropped != (tc.hold && !tc.left) {
+			t.Errorf("%s: an earlier process's guard dropped: %v", tc.name, dropped)
+		}
+	}
+}
+
+// The end of Run is a stop that may be a restart: the service manager's
+// signal doesn't say which.
+func TestHeldExitStaysWhenRunEnds(t *testing.T) {
+	d, ts := enrolledSession(t)
+	d.cfg.Socket = filepath.Join(shortDir(t), "s")
+	d.st.ExitNode, d.st.ExitHold = "exit1", true
+	d.exitChoice.Store(&exitPick{name: "exit1", hold: true})
+	ts.open(d)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	eventually(t, 5*time.Second, "the tunnel comes up", func() bool { return running(d) })
+	ts.holdExit() // as newSession does
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !ts.dp.guardLeft() {
+		t.Fatal("the daemon's end let the traffic out beside the exit")
+	}
+}
+
+// With no session, exit off, down and logout still take away what an earlier
+// process left.
+func TestExitReleasedWithoutSession(t *testing.T) {
+	for name, stop := range map[string]func(*Daemon){
+		"exit off": func(d *Daemon) { d.SetExit("off", true) },
+		"down":     func(d *Daemon) { d.Down() },
+		"logout":   func(d *Daemon) { d.Logout() },
+	} {
+		d := testDaemon(t)
+		drops := exitDrops.Load()
+		if stop(d); exitDrops.Load() == drops {
+			t.Errorf("%s with no tunnel up leaves an earlier process's guard", name)
+		}
+	}
+}
+
+// What the service manager's cleanup asks the saved state: is the node held
+// to an exit, with its tunnel meant to be up?
+func TestSavedExitHeld(t *testing.T) {
+	d, _ := enrolledSession(t)
+	dir := d.cfg.StateDir
+	for _, tc := range []struct {
+		name             string
+		enrolled, up     bool
+		exit             string
+		hold, wantIsHeld bool
+	}{
+		{"held", true, true, "exit1", true, true},
+		{"not held", true, true, "exit1", false, false},
+		{"no exit", true, true, "", false, false},
+		{"down", true, false, "exit1", true, false},
+		{"logged out", false, true, "exit1", true, false},
+	} {
+		d.mu.Lock()
+		d.st.Enrolled, d.st.Up, d.st.ExitNode, d.st.ExitHold = tc.enrolled, tc.up, tc.exit, tc.hold
+		err := d.st.Save()
+		d.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := SavedExitHeld(dir); got != tc.wantIsHeld {
+			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+	if SavedExitHeld(t.TempDir()) {
+		t.Error("a host without a state is held")
 	}
 }

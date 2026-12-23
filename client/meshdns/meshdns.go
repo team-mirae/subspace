@@ -7,13 +7,14 @@
 // look up higher-trust names. Outside names the map overrides (master
 // dns records outside the mesh domain, e.g. 0.0.0.0 to block an ad server)
 // are answered from the map too, for the name and every name under it.
-// Everything else is forwarded unchanged: first to the network-wide
+// Everything else is forwarded, unchanged but for its id: first to the network-wide
 // fallback resolvers from the map (in order), then to the system's own
 // resolvers. A mesh name is never forwarded.
 package meshdns
 
 import (
 	"context"
+	crand "crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -918,10 +919,27 @@ func (s *Server) race(pkt []byte, ups []netip.AddrPort, timeout time.Duration, t
 // counts (dns.AnswersQuery): a datagram with another id or question used
 // to end the wait and count as the resolver's failure, although the real
 // answer was a moment behind (finding #126).
+//
+// Each resolver is asked under an id made here: the asker's may be easy to
+// guess, and the resolver has no use for it. The answer has the asker's again.
 func exchange(ctx context.Context, pkt []byte, u netip.AddrPort, timeout time.Duration, tcp bool) []byte {
-	if tcp {
-		return exchangeTCP(ctx, pkt, u, timeout)
+	if len(pkt) < 2 {
+		return nil
 	}
+	own := slices.Clone(pkt)
+	crand.Read(own[:2]) // (never fails)
+	ask := exchangeUDP
+	if tcp {
+		ask = exchangeTCP
+	}
+	r := ask(ctx, own, u, timeout)
+	if r != nil {
+		copy(r[:2], pkt)
+	}
+	return r
+}
+
+func exchangeUDP(ctx context.Context, pkt []byte, u netip.AddrPort, timeout time.Duration) []byte {
 	// A connected socket: only this resolver's datagrams arrive on it, and
 	// an ICMP error from it ends the wait at once.
 	c, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(u))

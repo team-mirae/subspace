@@ -349,7 +349,7 @@ func (d *Daemon) Reexec() error {
 	go func() {
 		time.Sleep(200 * time.Millisecond) // let the reply go out
 		d.mu.Lock()
-		d.stopLocked()
+		d.pauseLocked()
 		d.st.Save()
 		d.log.Info("re-executing", "binary", exe)
 		os.Remove(d.cfg.Socket)

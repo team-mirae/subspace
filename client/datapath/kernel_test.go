@@ -40,10 +40,15 @@ type fakeNL struct {
 	// oldKernel: tables with a per-source limit or a lease are refused, and
 	// exit tables with a per-client limit.
 	oldKernel bool
+	// noRates: an exit table with a limit on its clients' new connections is
+	// refused.
+	noRates bool
 
 	tables map[string]netlink.TableSpec
-	// cut is the selector of the last MarkConntrack.
+	// cut and forgot are the selectors of the last MarkConntrack and
+	// DeleteConntrack.
 	cut        func(netlink.Flow) bool
+	forgot     func(netlink.Flow) bool
 	gen        uint32
 	applies    int
 	afterApply func() // runs right after a successful ApplyTable
@@ -140,7 +145,7 @@ func (f *fakeNL) ApplyExitTable(name string, spec netlink.ExitSpec) error {
 	if err := f.call("ApplyExitTable"); err != nil {
 		return err
 	}
-	if f.oldKernel && spec.PerClientLimit > 0 {
+	if f.oldKernel && (spec.PerClientLimit > 0 || spec.PerClientRate > 0) || f.noRates && spec.PerClientRate > 0 {
 		return syscall.EOPNOTSUPP
 	}
 	if f.exits == nil {
@@ -321,7 +326,8 @@ func (f *fakeNL) MarkConntrack(sel func(netlink.Flow) bool, _ uint32) (int, erro
 	return 0, f.call("MarkConntrack")
 }
 
-func (f *fakeNL) DeleteConntrack(func(netlink.Flow) bool) (int, error) {
+func (f *fakeNL) DeleteConntrack(sel func(netlink.Flow) bool) (int, error) {
+	f.forgot = sel
 	return 0, f.call("DeleteConntrack")
 }
 

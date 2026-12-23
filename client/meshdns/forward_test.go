@@ -513,6 +513,95 @@ func TestForwardingIsBounded(t *testing.T) {
 	}
 }
 
+// A resolver is asked under an id of the stub's own, another for each query,
+// over UDP and TCP; the answer the asker gets has the id it asked with.
+func TestForwardedUnderAnotherID(t *testing.T) {
+	const asked = 0x1234
+	var uc *net.UDPConn
+	var tl *net.TCPListener
+	for range 20 { // (a port that is free for both)
+		var err error
+		if uc, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}); err != nil {
+			t.Fatal(err)
+		}
+		if tl, err = net.ListenTCP("tcp", net.TCPAddrFromAddrPort(uc.LocalAddr().(*net.UDPAddr).AddrPort())); err == nil {
+			break
+		}
+		uc.Close()
+	}
+	if tl == nil {
+		t.Fatal("no port is free for UDP and TCP")
+	}
+	defer uc.Close()
+	defer tl.Close()
+	ids := map[string]chan uint16{"udp": make(chan uint16, 100), "tcp": make(chan uint16, 100)}
+	answer := func(network string, pkt []byte) []byte {
+		q, err := dns.ParseQuery(pkt)
+		if err != nil || q.Name == "" {
+			return nil
+		}
+		ids[network] <- binary.BigEndian.Uint16(pkt)
+		return q.Reply(dns.RcodeSuccess, 60, []netip.Addr{netip.MustParseAddr("192.0.2.8")})
+	}
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, err := uc.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			uc.WriteToUDPAddrPort(answer("udp", buf[:n]), from)
+		}
+	}()
+	go func() {
+		for {
+			c, err := tl.Accept()
+			if err != nil {
+				return
+			}
+			if m, err := readTCPMessage(c); err == nil {
+				writeTCPMessage(c, answer("tcp", m))
+			}
+			c.Close()
+		}
+	}()
+	s := stub(t, fast)
+	s.SetFallback([]netip.AddrPort{uc.LocalAddr().(*net.UDPAddr).AddrPort()})
+
+	const n = 4
+	for network, seen := range ids {
+		used := map[uint16]bool{}
+		for i := range n {
+			c, err := net.Dial(network, s.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			c.SetDeadline(time.Now().Add(10 * time.Second))
+			q := dns.BuildQuery(asked, fmt.Sprintf("www%d.example.org", i), dns.TypeA)
+			var r []byte
+			if network == "tcp" {
+				if err = writeTCPMessage(c, q); err == nil {
+					r, err = readTCPMessage(c)
+				}
+			} else if _, err = c.Write(q); err == nil {
+				b := make([]byte, 4096)
+				var k int
+				k, err = c.Read(b)
+				r = b[:k]
+			}
+			if err != nil || !dns.AnswersQuery(r, q) {
+				t.Fatalf("%s: the answer %x is not one to the query %x: %v", network, r, q, err)
+			}
+			used[<-seen] = true
+		}
+		// (Two of them can be the same by chance, or one the asker's. Not all.)
+		if len(used) < 2 {
+			t.Errorf("%s: %d queries were forwarded under the ids %v", network, n, used)
+		}
+	}
+}
+
 // Reading a resolver's answer takes a pooled buffer, not a new 64 KiB one
 // per query (P9).
 func TestExchangePoolsBuffers(t *testing.T) {

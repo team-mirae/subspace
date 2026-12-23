@@ -39,6 +39,8 @@ func TestExitLine(t *testing.T) {
 		"an exit node": {st: daemon.Status{Running: true, ExitClients: 3}, want: []string{"exit node for 3 nodes"}},
 		"an exit node that is not forwarding": {st: daemon.Status{Running: true, ExitServeError: "turning on IPv4 forwarding: read-only file system"},
 			want: []string{"NOT forwarding", "read-only file system"}, bad: true},
+		"an exit node without its limits": {st: daemon.Status{Running: true, ExitClients: 2, ExitServeWarning: "this node's kernel can't limit how fast a client opens connections"},
+			want: []string{"exit node for 2 nodes", "warning: this node's kernel can't limit"}, not: []string{"NOT forwarding"}, bad: true},
 	} {
 		line, bad := exitLine(c.st)
 		if bad != c.bad || (len(c.want) == 0) != (line == "") {

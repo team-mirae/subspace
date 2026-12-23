@@ -144,6 +144,10 @@ type Daemon struct {
 // configuration (a variable so that no test touches the system's).
 var restoreDNS = oshook.RestoreDNS
 
+// dropExitGuard takes away what an earlier daemon process left to hold the
+// node's traffic to an exit node (a variable for the same reason).
+var dropExitGuard = datapath.DropExitGuard
+
 // A tunnel that can't be brought up is tried again after startRetryMin,
 // then after twice as long each time, up to startRetryMax. A session that
 // lasted startHeld has shown that starting works: the waits begin again.
@@ -246,7 +250,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	<-ctx.Done()
 	d.mu.Lock()
 	d.closed = true
-	d.stopLocked()
+	d.pauseLocked()
 	d.mu.Unlock()
 	// (After the session: nothing is dated later than this any more.)
 	if err := d.clock.Save(d.cfg.StateDir); err != nil {
@@ -532,6 +536,19 @@ func (d *Daemon) retryStartLocked(what string, err error) {
 			d.startLocked()
 		}
 	})
+}
+
+// pauseLocked is stopLocked for a tunnel that is to come back: the daemon
+// ends or starts anew, or the session failed. A node held to an exit node
+// stays held meanwhile, for as long as the datapath leaves its guard in
+// place (closeExit): a restart must not send its traffic out directly.
+func (d *Daemon) pauseLocked() {
+	if d.sess != nil && d.st.Up && exitHeld(d.st) {
+		d.sess.mu.Lock()
+		d.sess.exit.leave = true
+		d.sess.mu.Unlock()
+	}
+	d.stopLocked()
 }
 
 // stopLocked takes the tunnel down, and ends the wait for another start
@@ -868,6 +885,18 @@ func SavedMeshRanges(dir string) []netip.Prefix {
 		return nil
 	}
 	return meshRanges(m.MeshRanges)
+}
+
+// SavedExitHeld reports whether the state in dir has the node's tunnel up
+// and its traffic held to an exit node: once the daemon has stopped,
+// however it did, what holds the traffic stays for a restart
+// (datapath.RemoveLeftovers).
+func SavedExitHeld(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, "state.json")); err != nil {
+		return false
+	}
+	st, err := state.Load(dir)
+	return err == nil && st.Enrolled && st.Up && exitHeld(st)
 }
 
 // usableEndpoints keeps the candidates of a peer this node can send
@@ -1423,6 +1452,7 @@ func (d *Daemon) Down() Status {
 	}
 	d.removeBackstopsLocked()
 	d.stopLocked()
+	d.releaseExit()
 	os.Remove(d.flowFile()) // taken down on purpose: nothing carries over
 	d.st.Up = false
 	d.st.Save()
@@ -1448,6 +1478,7 @@ func (d *Daemon) Logout() Status {
 	defer d.mu.Unlock()
 	d.removeBackstopsLocked()
 	d.stopLocked()
+	d.releaseExit()
 	os.Remove(d.flowFile())
 	// What the managed sshd trusted came from the coordinator of this
 	// enrollment and ends with it, its host key included.
@@ -1544,10 +1575,12 @@ type Status struct {
 	// ExitClients: this node is an exit node, forwarding for that many
 	// nodes. ExitServeError: why it is not forwarding for the nodes the
 	// map names (its table can't be installed, forwarding can't be turned
-	// on, the datapath can't).
-	ExitClients    int       `json:"exit_clients,omitempty"`
-	ExitServeError string    `json:"exit_serve_error,omitempty"`
-	SSHServer      sshd.Info `json:"ssh_server"`
+	// on, the datapath can't). ExitServeWarning: what it does without while it
+	// is (its kernel can't limit the clients' connections).
+	ExitClients      int       `json:"exit_clients,omitempty"`
+	ExitServeError   string    `json:"exit_serve_error,omitempty"`
+	ExitServeWarning string    `json:"exit_serve_warning,omitempty"`
+	SSHServer        sshd.Info `json:"ssh_server"`
 	// PublicAddr is the address the coordinator sees this node's syncs come
 	// from (the map's self.public_addr): the coordinator's claim, shown and
 	// nothing else. Empty until a map says one.
@@ -1631,7 +1664,7 @@ func (d *Daemon) statusLocked() Status {
 	}
 	st.KeyChanges = d.pins.names()
 	// And whether an exit node's host still forwards for its clients.
-	serveErr := datapath.ExitErr(s.dp)
+	serveErr, serveWarn := datapath.ExitErr(s.dp), datapath.ExitWarning(s.dp)
 	stats := s.dp.Stats()
 	st.Relays = s.rel.States()
 	if s.sock != nil {
@@ -1657,7 +1690,7 @@ func (d *Daemon) statusLocked() Status {
 		}
 	}
 	st.peersLocked(s, stats, now)
-	s.exitStatusLocked(&st, serveErr)
+	s.exitStatusLocked(&st, serveErr, serveWarn)
 	if s.sshRefused != "" && st.SSHServer.Port == 0 {
 		// On, and not started: say why (reconcileSSH).
 		st.SSHServer.State, st.SSHServer.Error = "error", "not started: "+s.sshRefused+" (sudo subspace ssh server unguarded runs it anyway)"

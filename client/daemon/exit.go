@@ -13,6 +13,7 @@ import (
 	"github.com/team-mirae/subspace/client/bypass"
 	"github.com/team-mirae/subspace/client/datapath"
 	"github.com/team-mirae/subspace/client/meshdns"
+	"github.com/team-mirae/subspace/client/state"
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/validate"
 )
@@ -25,6 +26,11 @@ type exitDatapath interface {
 	// The warning is what is not covered while it is on (an IPv6 route
 	// that couldn't be added); the error means IPv4 is not routed.
 	SetExitRoute(on bool) (warning, err error)
+	// LeaveExitGuard leaves what holds the traffic to the tunnel in place
+	// for the daemon that follows, for a minute at most, whatever
+	// SetExitRoute(false) and Close do after it. It reports whether it
+	// stays (it can't on macOS).
+	LeaveExitGuard() bool
 }
 
 // exitCapable is dp as a datapath that can use an exit node and be one.
@@ -42,6 +48,19 @@ type exitPick struct {
 	// hold: while the exit is not available, the node's internet traffic is
 	// held in the tunnel and dropped there, rather than sent out directly.
 	hold bool
+}
+
+// exitHeld reports whether the choice saved in st holds the node's internet
+// traffic to an exit node.
+func exitHeld(st *state.State) bool { return st.ExitNode != "" && st.ExitHold }
+
+// releaseExit takes away what a daemon process before this one, or a session
+// before this one's, left to hold the node to its exit (closeExit): nothing
+// is to be held any more.
+func (d *Daemon) releaseExit() {
+	if err := dropExitGuard(); err != nil {
+		d.log.Warn("exit node: what held the traffic to the tunnel may stay for up to a minute", "err", err)
+	}
 }
 
 // chosenExit is the choice of exit node in effect.
@@ -77,6 +96,9 @@ type exitState struct {
 	hold   bool
 	routed bool // internet traffic goes into the tunnel
 	on     bool // ... and the exit peer carries it
+	// leave: the session ends for a tunnel that is to come back, and what
+	// holds the traffic to the tunnel stays for that (closeExit).
+	leave bool
 	// The daemon's sockets are pinned to iface (pinned).
 	pinned bool
 	iface  bypass.Iface
@@ -403,7 +425,10 @@ func (s *session) repinExit() {
 	s.d.log.Info("exit node: the daemon's sockets follow the network", "interface", ifc.Name)
 }
 
-// closeExit takes the exit routes away and unpins the sockets (close).
+// closeExit takes the exit routes away and unpins the sockets (close). Before
+// a restart of a node held to its exit, the datapath's guard stays (leave):
+// until the next session has taken it over, or its short lease has ended,
+// nothing goes out beside the exit but what might with the exit on.
 func (s *session) closeExit() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -411,6 +436,9 @@ func (s *session) closeExit() {
 		return
 	}
 	if edp, ok := exitCapable(s.dp); ok {
+		if s.exit.leave && s.exit.routed && edp.LeaveExitGuard() {
+			s.d.log.Info("exit node: internet traffic stays held until the tunnel is back, for a minute at most", "chosen", s.exit.name)
+		}
 		edp.SetExitRoute(false)
 	}
 	s.pinExit(false, bypass.Iface{})
@@ -487,6 +515,9 @@ func (d *Daemon) SetExit(name string, hold bool) (Status, error) {
 		}
 		s.mu.Unlock()
 	}
+	if name == "" {
+		d.releaseExit() // with no session, an earlier one's may still be there
+	}
 	return d.Status(), err
 }
 
@@ -506,8 +537,9 @@ func validExitName(name string) error {
 }
 
 // exitStatusLocked fills the exit part of the status (s.mu held).
-// serveErr is the datapath's word on its exit role (datapath.ExitErr).
-func (s *session) exitStatusLocked(st *Status, serveErr error) {
+// serveErr and serveWarn are the datapath's word on its exit role
+// (datapath.ExitErr, ExitWarning).
+func (s *session) exitStatusLocked(st *Status, serveErr error, serveWarn string) {
 	x := &s.exit
 	// What is in effect, whatever the saved choice says.
 	st.Exit, st.ExitHold = x.name, x.hold
@@ -534,5 +566,8 @@ func (s *session) exitStatusLocked(st *Status, serveErr error) {
 	st.ExitServeError = x.serveErr
 	if serveErr != nil && st.ExitServeError == "" && len(x.serving) > 0 {
 		st.ExitServeError = serveErr.Error()
+	}
+	if st.ExitServeError == "" && len(x.serving) > 0 {
+		st.ExitServeWarning = serveWarn
 	}
 }

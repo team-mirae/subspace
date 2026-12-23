@@ -445,6 +445,7 @@ type parsed struct {
 	fin, rst      bool
 	ok            bool
 	options       bool // an IPv4 header with options
+	fragment      bool // the first fragment of an IPv4 packet: more follow
 	isEchoRequest bool
 	isEchoReply   bool
 	// icmpErr: an ICMP error; errSrc and errDst are the addresses of the
@@ -477,6 +478,7 @@ func parsePacket(p []byte, quoted bool) parsed {
 		}
 		r.proto = p[9]
 		r.options = ihl > 20
+		r.fragment = p[6]&0x20 != 0
 		l4 = p[ihl:]
 	case len(p) >= 40 && p[0]>>4 == 6:
 		r.proto = p[6] // extension headers are not followed: such packets drop
@@ -568,6 +570,13 @@ func (f *Filter) Inbound(pkt []byte) bool {
 	defer f.mu.Unlock()
 	// The clock is read once per packet, and never kept for the next one.
 	now := f.now()
+	if p.fragment {
+		// The fragments that follow say nothing of ports and are never let in
+		// (parsePacket). The first would only wait for them in the host's
+		// reassembly queue.
+		f.dropped++
+		return false
+	}
 	if p.ok && !p.options && f.exitOpen && !slices.Contains(f.local, p.dst.Addr()) && len(f.exit.Clients) > 0 &&
 		slices.Contains(f.exit.Clients, p.src.Addr()) && ExitDestination(p.dst.Addr(), f.exit.Mesh, f.exit.Host) {
 		// Through this exit node: the OS forwards and NATs it, and its own

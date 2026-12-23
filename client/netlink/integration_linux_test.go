@@ -621,7 +621,8 @@ func TestIntegrationNFTables(t *testing.T) {
 		"set lease {\n\t\ttype time\n\t\tflags interval\n\t\telements = { \"1970-01-01 ",
 		"chain output {\n\t\ttype filter hook output priority filter; policy accept;\n" +
 			"\t\toifname \"nltest0\" meta time != @lease counter packets 0 bytes 0 drop\n" +
-			"\t\toifname \"nltest0\" ct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n\t}",
+			"\t\toifname \"nltest0\" ct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n" +
+			"\t\toifname \"nltest0\" ct state new tcp flags & (fin | syn | rst | ack) != syn counter packets 0 bytes 0 drop\n\t}",
 		"chain mesh {\n\t\tmeta time != @lease counter packets 0 bytes 0 drop\n" +
 			"\t\tct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n\t\tct state established accept\n" +
 			"\t\tct state related ip daddr 10.253.0.1 ip saddr . ct original ip saddr @peers4 accept\n" +
@@ -630,14 +631,15 @@ func TestIntegrationNFTables(t *testing.T) {
 			"\t\tct state related ip6 daddr fd00:253::1 ip6 saddr . ct original ip6 daddr @peers6 accept\n" +
 			"\t\tct state related counter packets 0 bytes 0 drop\n" +
 			"\t\tct state invalid drop\n" +
-			"\t\tct state new add @newsrc4 { ip saddr ct count over 64 } counter packets 0 bytes 0 drop\n" +
-			"\t\tct state new add @newsrc6 { ip6 saddr ct count over 64 } counter packets 0 bytes 0 drop\n" +
+			"\t\tct state new ct status ! confirmed add @newsrc4 { ip saddr ct count over 64 } counter packets 0 bytes 0 drop\n" +
+			"\t\tct state new ct status ! confirmed add @newsrc6 { ip6 saddr ct count over 64 } counter packets 0 bytes 0 drop\n" +
 			"\t\tip daddr 10.253.0.1 jump allow\n\t\tip6 daddr fd00:253::1 jump allow\n\t\tcounter packets 0 bytes 0 drop\n\t}",
 		"chain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n" +
 			"\t\tiifname \"nltest0\" meta time != @lease counter packets 0 bytes 0 drop\n" +
 			"\t\toifname \"nltest0\" meta time != @lease counter packets 0 bytes 0 drop\n" +
 			"\t\tiifname \"nltest0\" ct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n" +
 			"\t\toifname \"nltest0\" ct mark & 0x40000000 != 0x00000000 counter packets 0 bytes 0 drop\n" +
+			"\t\toifname \"nltest0\" ct state new tcp flags & (fin | syn | rst | ack) != syn counter packets 0 bytes 0 drop\n" +
 			"\t\tiifname \"nltest0\" ct state established accept\n" +
 			"\t\tiifname \"nltest0\" ct state related ip saddr . ct original ip saddr @peers4 accept\n" +
 			"\t\tiifname \"nltest0\" ct state related ip saddr . ct original ip daddr @peers4 accept\n" +
@@ -667,7 +669,7 @@ func TestIntegrationNFTables(t *testing.T) {
 			kinds[k]++
 		}
 	}
-	if kinds["table"] != 1 || kinds["chain"] != 6 || kinds["set"] != 8 || kinds["rule"] != 38 {
+	if kinds["table"] != 1 || kinds["chain"] != 6 || kinds["set"] != 8 || kinds["rule"] != 40 {
 		t.Fatalf("nft -j inventory %v", kinds)
 	}
 	tables, err := c.Tables()
@@ -716,7 +718,7 @@ func TestIntegrationNFTables(t *testing.T) {
 	// A failing batch leaves the previous table untouched (atomicity).
 	bad := testSpec(testIf)
 	bad.Sets[0].Prefixes = nil
-	rs := applyTableRequests(testTable, &bad)
+	rs := applyTableRequests(testTable, &bad, nil)
 	rs = append(rs[:len(rs)-1], request{typ: nfnlSubsysNFTables<<8 | nftMsgNewRule, flags: flagCreate, data: rs[len(rs)-1].data[:20], op: "broken rule"})
 	if err := c.nftBatch(rs); err == nil {
 		t.Fatal("broken batch accepted")
@@ -1625,7 +1627,14 @@ func TestIntegrationOutGuard(t *testing.T) {
 			t.Errorf("%s: sent (%v), want it refused", tc.what, err)
 		}
 	}
-	// The lease moves on while the daemon lives...
+	// The lease moves on while the daemon lives, also for whoever has to read
+	// its end from the kernel...
+	if end, err := c.LeaseEnd(table); err != nil || !end.Equal(spec.Expires) {
+		t.Fatalf("the lease reads as ending at %v, %v; want %v", end, err, spec.Expires)
+	}
+	if end, err := c.LeaseEnd(table + "x"); err == nil {
+		t.Fatalf("the lease of no table ends at %v", end)
+	}
 	later := time.Now().Add(2 * time.Hour).Truncate(time.Second)
 	if err := c.RenewLease(table, spec.Expires, later); err != nil {
 		t.Fatalf("renewing the guard's lease: %v", err)

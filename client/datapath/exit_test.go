@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -590,11 +591,18 @@ func TestExitClientsAreLimited(t *testing.T) {
 	if err := h.ln.setExit("subspace0", h.want(exitClientA)); err != nil {
 		t.Fatal(err)
 	}
-	if n := h.nl.exits[ExitTableName].PerClientLimit; n != perSourceConns {
-		t.Fatalf("a client may have %d connections, want %d", n, perSourceConns)
+	limits := func(h *exitHost) exitLimits {
+		spec := h.nl.exits[ExitTableName]
+		return exitLimits{spec.PerClientLimit, spec.PerClientRate, spec.PerClientBurst}
 	}
-	// On a host whose conntrack table is small, a quarter of it.
-	for text, want := range map[string]int{"4096\n": 1024, "262144\n": perSourceConns, "3\n": 1, "0\n": perSourceConns, "": perSourceConns, "many": perSourceConns} {
+	full := exitLimits{perSourceConns, 100, perSourceConns}
+	if got := limits(h); got != full || h.ln.exitWarning() != "" {
+		t.Fatalf("a client's limits are %+v, want %+v; warning %q", got, full, h.ln.exitWarning())
+	}
+	// On a host whose conntrack table is small, a quarter of it open, and as
+	// many opened as don't fill half of it.
+	for text, want := range map[string]exitLimits{"4096\n": {1024, 8, 1024}, "8192\n": {2048, 17, 2048}, "32768\n": {4096, 100, 4096}, "65536\n": full, "262144\n": full,
+		"3\n": {1, 1, 1}, "0\n": full, "": full, "many": full} {
 		h := newExitHost(t, "0")
 		h.ln.conntrackMax = filepath.Join(t.TempDir(), "max")
 		if err := os.WriteFile(h.ln.conntrackMax, []byte(text), 0o644); err != nil {
@@ -603,8 +611,22 @@ func TestExitClientsAreLimited(t *testing.T) {
 		if err := h.ln.setExit("subspace0", h.want(exitClientA)); err != nil {
 			t.Fatal(err)
 		}
-		if n := h.nl.exits[ExitTableName].PerClientLimit; n != want || h.nl.called("ApplyExitTable") != 1 {
-			t.Errorf("conntrack for %q: a client may have %d connections, want %d; applied %d times", text, n, want, h.nl.called("ApplyExitTable"))
+		if got := limits(h); got != want || h.nl.called("ApplyExitTable") != 1 {
+			t.Errorf("conntrack for %q: a client's limits are %+v, want %+v; applied %d times", text, got, want, h.nl.called("ApplyExitTable"))
+		}
+	}
+	// So one client can't fill the table, whatever it opens and closes: what
+	// is in there was open two minutes ago, or was opened since.
+	h = newExitHost(t, "0")
+	h.ln.conntrackMax = filepath.Join(t.TempDir(), "max")
+	for n := 1024; n <= 1<<20; n *= 2 {
+		os.WriteFile(h.ln.conntrackMax, []byte(strconv.Itoa(n)), 0o644)
+		a := h.ln.exitLimits()
+		if most := a.open + a.burst + a.rate*120; most > n*3/4 {
+			t.Errorf("one client can have %d of the %d connections the host tracks (%+v)", most, n, a)
+		}
+		if a.open < 256 || a.burst < 256 || a.rate < 1 {
+			t.Errorf("%+v is too little to work with, with %d connections tracked", a, n)
 		}
 	}
 	// The exit's own table is what loads conntrack: applied once more, and
@@ -619,10 +641,29 @@ func TestExitClientsAreLimited(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.ln.checkGuard()
-	if n := h.nl.exits[ExitTableName].PerClientLimit; n != 2048 || h.nl.called("ApplyExitTable") != 2 {
-		t.Errorf("a client may have %d connections, want 2048; applied %d times", n, h.nl.called("ApplyExitTable"))
+	if got := limits(h); got != (exitLimits{2048, 17, 2048}) || h.nl.called("ApplyExitTable") != 2 {
+		t.Errorf("a client's limits are %+v; applied %d times", got, h.nl.called("ApplyExitTable"))
 	}
 
+	// A kernel without one of the two does the other, and one that is too old
+	// for either gets the table all the same.
+	h = newExitHost(t, "0")
+	h.nl.noRates = true
+	for i, clients := range [][]netip.Addr{{exitClientA}, {exitClientA, exitClientB}} {
+		if err := h.ln.setExit("subspace0", h.want(clients...)); err != nil {
+			t.Fatal(err)
+		}
+		if got := limits(h); got != (exitLimits{open: perSourceConns}) || h.nl.called("ApplyExitTable") != 2+i || !h.open() {
+			t.Fatalf("on a kernel without rates: %+v; applied %d times", got, h.nl.called("ApplyExitTable"))
+		}
+	}
+	// What is missing is said for as long as the host is an exit node.
+	if w := h.ln.exitWarning(); !strings.Contains(w, "nft_limit") || strings.Contains(w, "nft_connlimit") {
+		t.Errorf("on a kernel without rates the warning is %q", w)
+	}
+	if err := h.ln.setExit("subspace0", nil); err != nil || h.ln.exitWarning() != "" {
+		t.Errorf("no exit node any more: %v, warning %q", err, h.ln.exitWarning())
+	}
 	h = newExitHost(t, "0")
 	h.nl.oldKernel = true
 	for i, clients := range [][]netip.Addr{{exitClientA}, {exitClientA, exitClientB}} {
@@ -630,10 +671,10 @@ func TestExitClientsAreLimited(t *testing.T) {
 			t.Fatal(err)
 		}
 		spec := h.nl.exits[ExitTableName]
-		if spec.PerClientLimit != 0 || !slices.Equal(spec.Clients, clients) || !h.open() || h.ln.exitErr() != nil {
+		if limits(h) != (exitLimits{}) || !slices.Equal(spec.Clients, clients) || !h.open() || h.ln.exitErr() != nil {
 			t.Fatalf("on an old kernel: %+v, gate %v, error %v", spec, h.gates, h.ln.exitErr())
 		}
-		if n := h.nl.called("ApplyExitTable"); n != 2+i {
+		if n := h.nl.called("ApplyExitTable"); n != 3+i {
 			t.Fatalf("the exit table was sent %d times for %d changes", n, i+1)
 		}
 	}
@@ -641,6 +682,9 @@ func TestExitClientsAreLimited(t *testing.T) {
 	h.ln.checkGuard()
 	if h.nl.called("ApplyExitTable") != applies {
 		t.Error("the table without the limit is taken for someone else's")
+	}
+	if w := h.ln.exitWarning(); !strings.Contains(w, "nft_limit") || !strings.Contains(w, "nft_connlimit") {
+		t.Errorf("on an old kernel the warning is %q", w)
 	}
 
 	h = newExitHost(t, "0")

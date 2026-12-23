@@ -424,10 +424,28 @@ docker network connect lan$rid ss$rid-n4
 got=$(docker exec ss$rid-n3 sh -c 'nc -w 3 192.168.77.80 80 </dev/null' 2>/dev/null || true)
 [ -z "$got" ] || fail "n3 reached a private address through the exit: $got"
 echo "ok  the exit doesn't forward to private addresses (192.168.77.80, which n4 itself reaches)"
+# The daemon restarts under a stream of packets that have such a route beside
+# the tunnel: none of them leaves, neither while no daemon runs nor before the
+# next one has its exit back.
+docker exec ss$rid-n3 nft 'add table ip leak; add chain ip leak out { type filter hook postrouting priority 0; }; add rule ip leak out oifname "eth0" ip daddr 198.51.100.80 counter'
+leaked() { docker exec ss$rid-n3 nft list chain ip leak out | sed -n 's/.*counter packets \([0-9]*\) .*/\1/p'; }
+docker exec ss$rid-n3 ip route add 198.51.100.80/32 dev eth0
+was=$(docker exec ss$rid-n3 pgrep -x subspace)
+docker exec ss$rid-n3 sh -c 'ping -q -i 0.02 -w 4 198.51.100.80 >/dev/null 2>&1 & sleep 0.5; pkill -TERM -x subspace; wait'
+now=$(docker exec ss$rid-n3 pgrep -x subspace || true)
+[ -n "$now" ] && [ "$now" != "$was" ] || fail "n3's daemon didn't restart (pid '$was', then '$now')"
+[ "$(leaked)" = 0 ] || fail "$(leaked) packets left beside the exit while n3's daemon restarted"
+docker exec ss$rid-n3 ip route del 198.51.100.80/32 dev eth0
+wait_ping n3 198.51.100.80 || fail "n3 can't reach the outside through n4 after its daemon restarted"
+echo "ok  a restart of the daemon lets nothing out beside the exit"
 docker exec ss$rid-n3 /w/subspace exit -socket /tmp/ss.sock off >/dev/null
 ping_ok n3 198.51.100.80 && fail "exit off: n3 still reaches the outside"
 wait_ping n1 $ip3 || fail "n3 unreachable after the exit was turned off"
 docker exec ss$rid-n3 nft list table inet subspace_out >/dev/null 2>&1 && fail "the out guard outlives the exit"
+# (And the count above was one of packets that can leave.)
+docker exec ss$rid-n3 sh -c 'ip route add 198.51.100.80/32 dev eth0; ping -c1 -W1 198.51.100.80 >/dev/null 2>&1; ip route del 198.51.100.80/32 dev eth0'
+[ "$(leaked)" -gt 0 ] || fail "positive control: with the exit off nothing left by the route beside the tunnel"
+docker exec ss$rid-n3 nft delete table ip leak
 echo "ok  exit off: back to direct, mesh fine"
 hs node exit n4 off >/dev/null
 

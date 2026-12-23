@@ -5,6 +5,7 @@ package filter
 import (
 	"encoding/binary"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -338,6 +339,31 @@ func TestFragmentsDropped(t *testing.T) {
 	binary.BigEndian.PutUint16(p[6:], 0x0010) // fragment offset != 0
 	if f.Inbound(p) {
 		t.Fatal("non-first fragment accepted")
+	}
+	// Nor the first, which has the ports and nothing to be put together with:
+	// not to a port the rules allow, not as an answer, not through an exit.
+	first := func(p []byte) []byte {
+		p = slices.Clone(p)
+		binary.BigEndian.PutUint16(p[6:], 0x2000) // more fragments
+		return p
+	}
+	if whole := udp(core, self, 5353, 53); f.Inbound(first(whole)) || !f.Inbound(whole) {
+		t.Fatal("a first fragment to an allowed port was accepted, or the whole packet was not")
+	}
+	// What this node sends in fragments still leaves, and its answer comes in.
+	later := udp(self, core, 0, 0)
+	binary.BigEndian.PutUint16(later[6:], 0x0010)
+	if !f.OutboundAllowed(first(udp(self, core, 40000, 9999))) || !f.OutboundAllowed(later) {
+		t.Fatal("this node's own fragments are held back")
+	}
+	if answer := udp(core, self, 9999, 40000); f.Inbound(first(answer)) || !f.Inbound(answer) {
+		t.Fatal("an answer's first fragment was accepted, or the whole answer was not")
+	}
+	// "Don't fragment" is another bit.
+	df := udp(core, self, 5353, 53)
+	binary.BigEndian.PutUint16(df[6:], 0x4000)
+	if !f.Inbound(df) {
+		t.Fatal("a whole packet with DF set was dropped")
 	}
 }
 

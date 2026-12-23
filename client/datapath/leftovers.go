@@ -17,10 +17,9 @@ const LinuxInterface = "subspace0"
 
 // leftoverNL is what removeLeftovers needs from netlink (*netlink.Client).
 type leftoverNL interface {
+	guardNL
 	LinkByName(name string) (netlink.Link, error)
 	DeleteLink(name string) error
-	Tables() ([]string, error)
-	DeleteTable(name string) error
 	UnreachableRoutes() ([]netlink.Route, error)
 	DeleteUnreachableRoute(r netlink.Route) error
 }
@@ -36,13 +35,17 @@ type leftoverNL interface {
 // nothing; only for when subspace goes for good (uninstall). It returns
 // what it removed.
 //
+// held: the node's traffic is held to an exit node, and its daemon may come
+// back. The table that holds it stays then too, for outGuardStay at most, as
+// after a clean stop.
+//
 // A link of another kind under the name is not touched: the userspace
 // datapath's TUN device goes with its process, and anything else is not
 // subspace's. Nor is an unreachable route to anything but one of the
 // ranges, in the main table at the backstop metric, as the daemon adds
 // them: one that only shares the metric is someone else's (every
 // unreachable route at that metric used to go).
-func removeLeftovers(nl leftoverNL, iface string, backstops []netip.Prefix) ([]string, error) {
+func removeLeftovers(nl leftoverNL, iface string, backstops []netip.Prefix, held bool) ([]string, error) {
 	var done []string
 	var errs []error
 	switch l, err := nl.LinkByName(iface); {
@@ -62,6 +65,16 @@ func removeLeftovers(nl leftoverNL, iface string, backstops []netip.Prefix) ([]s
 		for _, t := range []string{TableName, ExitTableName, OutGuardTableName} {
 			if !slices.Contains(names, t) {
 				continue
+			}
+			if t == OutGuardTableName && held {
+				stays, err := endGuardSoon(nl)
+				if stays {
+					continue
+				}
+				if err != nil {
+					// Better gone than there for its whole lease.
+					errs = append(errs, fmt.Errorf("keeping the exit node's guard for a restart: %w", err))
+				}
 			}
 			if err := nl.DeleteTable(t); err != nil {
 				errs = append(errs, err)

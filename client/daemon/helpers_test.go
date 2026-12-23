@@ -20,6 +20,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,8 +61,13 @@ func TestMain(m *testing.M) {
 		restored.mu.Unlock()
 		return nil
 	}
+	// Nor its nftables tables.
+	dropExitGuard = func() error { exitDrops.Add(1); return nil }
 	os.Exit(m.Run())
 }
+
+// exitDrops counts the times an earlier process's exit guard was to go.
+var exitDrops atomic.Int64
 
 // ---- a mesh's certificates ----
 
@@ -186,9 +192,14 @@ type fakeDP struct {
 	// the warning SetExitRoute returns with it, and the clients this node
 	// forwards for, with the mesh ranges it was given for them.
 	exitRouted  bool
+	exitGuarded bool // what holds the traffic to the tunnel is in place
+	exitLeft    bool // ... and is no longer this datapath's to take away
 	exitWarn    error
 	exitClients []netip.Addr
 	exitMesh    []netip.Prefix
+	// serveErr and serveWarn are what it says about that role.
+	serveErr  error
+	serveWarn string
 }
 
 // SetExitRoute and SetExitClients make fakeDP a datapath that can use an
@@ -205,9 +216,26 @@ func (f *fakeDP) SetExitRoute(on bool) (error, error) {
 	}
 	f.exitRouted = on
 	if on {
+		f.exitGuarded = true
 		return f.exitWarn, nil
 	}
+	f.exitGuarded = f.exitLeft
 	return nil, nil
+}
+
+func (f *fakeDP) LeaveExitGuard() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exitLeft = f.exitGuarded
+	return f.exitLeft
+}
+
+// guardLeft reports whether what holds the traffic to the tunnel is still in
+// place, left for the next daemon.
+func (f *fakeDP) guardLeft() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.exitGuarded && f.exitLeft
 }
 
 func (f *fakeDP) SetExitClients(clients []netip.Addr, mesh []netip.Prefix) error {
@@ -218,6 +246,18 @@ func (f *fakeDP) SetExitClients(clients []netip.Addr, mesh []netip.Prefix) error
 	}
 	f.exitClients, f.exitMesh = slices.Clone(clients), slices.Clone(mesh)
 	return nil
+}
+
+func (f *fakeDP) ExitErr() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.serveErr
+}
+
+func (f *fakeDP) ExitWarning() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.serveWarn
 }
 
 func (f *fakeDP) exit() (routed bool, clients []netip.Addr) {
@@ -383,6 +423,7 @@ func (f *fakeDP) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.closed = true
+	f.exitGuarded = f.exitGuarded && f.exitLeft
 	return nil
 }
 

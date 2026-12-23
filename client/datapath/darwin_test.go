@@ -319,14 +319,14 @@ func TestDarwinPFLeftovers(t *testing.T) {
 	if len(pf.refs) != 0 {
 		t.Fatalf("stale reference kept: %v", pf.refs)
 	}
-	done, err := RemoveLeftovers(nil)
+	done, err := RemoveLeftovers(nil, false)
 	if err != nil || len(done) != 1 || !strings.Contains(done[0], PFAnchor) {
 		t.Fatalf("RemoveLeftovers: %v, %v", done, err)
 	}
 	if _, ok := pf.anchors[PFAnchor]; ok {
 		t.Fatal("anchor left")
 	}
-	if done, err := RemoveLeftovers(nil); err != nil || len(done) != 0 {
+	if done, err := RemoveLeftovers(nil, false); err != nil || len(done) != 0 {
 		t.Fatalf("second RemoveLeftovers: %v, %v", done, err)
 	}
 	// A token file that isn't a number is removed, not passed to pfctl.
@@ -532,7 +532,7 @@ func TestDarwinPFOldAnchor(t *testing.T) {
 	}
 	pf.anchors["com.apple/subspace"] = old
 	pf.anchors[PFAnchor] = old
-	done, err := RemoveLeftovers(nil)
+	done, err := RemoveLeftovers(nil, false)
 	if err != nil || !slices.Equal(done, []string{"pf anchor " + PFAnchor, "pf anchor com.apple/subspace"}) {
 		t.Fatalf("RemoveLeftovers: %v, %v", done, err)
 	}

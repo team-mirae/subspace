@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testExitSpec() ExitSpec {
@@ -282,6 +283,7 @@ func TestExitTableLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	const rule = "add rule: iifname subspace0 ct state new ip saddr @clients add saddr to newsrc4 ct count over 100 counter drop"
+	const rate = "add rule: iifname subspace0 ct state new ip saddr @clients update saddr in newrate4 limit rate over 7/second burst 300 counter drop"
 	const follow = "add rule: iifname subspace0 ct status confirmed ip saddr @clients accept"
 	var ops []string
 	for _, r := range exitTableRequests("subspace_exit", &spec, false) {
@@ -316,16 +318,44 @@ func TestExitTableLimit(t *testing.T) {
 		}
 	}
 	got := strings.Join(ops, "\n")
+	spec.PerClientRate, spec.PerClientBurst = 7, 300
+	if err := spec.validate(); err != nil {
+		t.Fatal(err)
+	}
+	ops = nil
+	for _, r := range exitTableRequests("subspace_exit", &spec, false) {
+		ops = append(ops, r.op)
+		if r.op != rate {
+			continue
+		}
+		x := exprList{&encoder{}}
+		x.lookup(setExitClients, 1)
+		x.rateOver(setRate4, 4, 7, 300, 5*time.Minute)
+		x.counter()
+		x.verdict(nfDrop, "")
+		l := encoder{}
+		l.be64(1, 7) // NFTA_LIMIT_RATE, _UNIT, _BURST, _TYPE (packets), _FLAGS (over)
+		l.be64(2, 1)
+		l.be32(3, 300)
+		l.be32(4, 0)
+		l.be32(5, 1)
+		if !bytes.Contains(r.data, x.e.b) || !bytes.Contains(r.data, l.b) || !bytes.Contains(r.data, []byte("forward\x00")) {
+			t.Errorf("the rate: %x", r.data)
+		}
+	}
+	got += "\n\n" + strings.Join(ops, "\n")
 	for _, w := range []string{
 		"add elements to set blocked\nadd set newsrc4\nadd chain input",
 		"ct state invalid counter drop\n" + follow + "\n" + rule + "\nadd rule: iifname subspace0 ip saddr @clients accept",
+		"add elements to set blocked\nadd set newsrc4\nadd set newrate4\nadd chain input",
+		"ct state invalid counter drop\n" + follow + "\n" + rule + "\n" + rate + "\nadd rule: iifname subspace0 ip saddr @clients accept",
 	} {
 		if !strings.Contains(got, w) {
 			t.Errorf("the batch lacks\n%s\nin\n%s", w, got)
 		}
 	}
 	// Applied to a table that is there, the batch touches everything but
-	// the set of counts, and says the same.
+	// the sets that say what each client has, and says the same.
 	fresh, kept := strings.Join(ops, "\n"), ""
 	for _, r := range exitTableRequests("subspace_exit", &spec, true) {
 		kept += r.op + "\n"
@@ -340,6 +370,13 @@ func TestExitTableLimit(t *testing.T) {
 		spec.PerClientLimit = n
 		if spec.validate() == nil {
 			t.Errorf("a limit of %d was accepted", n)
+		}
+	}
+	spec.PerClientLimit = 0
+	for _, n := range [][2]int{{-1, 10}, {10, -1}, {10, 0}, {0, 10}, {1<<20 + 1, 10}, {10, 1<<20 + 1}} {
+		spec.PerClientRate, spec.PerClientBurst = n[0], n[1]
+		if spec.validate() == nil {
+			t.Errorf("a rate of %d with burst %d was accepted", n[0], n[1])
 		}
 	}
 }

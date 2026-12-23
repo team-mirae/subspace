@@ -388,8 +388,17 @@ userspace datapath: macOS always has it, a Linux node behind NAT too; otherwise 
 with `-userspace`. A Linux node that chooses an exit switches to the userspace datapath the next
 time its daemon starts (a daemon running on the kernel datapath refuses the choice and says so).
 
+Each client may have 4096 connections open through the exit and open 100 more a second (after a
+burst of 4096). A household or a small office behind one client doesn't reach that; a scan or a
+peer-to-peer swarm does. On an exit host with a gigabyte of memory or less the kernel tracks fewer
+connections, and the numbers are lower: with `nf_conntrack_max` at 4096, 1024 open and 8 a second.
+For more than one or two busy clients there, raise it
+(`sysctl net.netfilter.nf_conntrack_max=65536`, about 20 MB of memory when full).
+
 While the chosen exit is unavailable the node's internet traffic is held back, not sent out
 directly, and names are looked up only by resolvers reached through the exit; `subspace status`
 says so and why, and `subspace exit off` ends it. `subspace exit --fallback web1` chooses the
-other behaviour (out directly while web1 is unavailable). Service accounts' nodes, gate and
+other behaviour (out directly while web1 is unavailable). On Linux the hold outlives the daemon,
+so that a restart sends nothing out directly: after `systemctl stop subspace` there is no internet
+for up to 60 seconds, unless you run `subspace exit off` or `subspace down` first. Service accounts' nodes, gate and
 relay nodes, and nodes with `master node restrict` can't use an exit.

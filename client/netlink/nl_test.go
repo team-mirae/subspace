@@ -534,7 +534,7 @@ func TestApplyTableBatch(t *testing.T) {
 	}
 	ops := func(spec TableSpec) []string {
 		var ops []string
-		for _, r := range applyTableRequests("subspace", &spec) {
+		for _, r := range applyTableRequests("subspace", &spec, nil) {
 			if r.typ>>8 != nfnlSubsysNFTables {
 				t.Fatalf("message type %#x outside nf_tables", r.typ)
 			}
@@ -564,8 +564,10 @@ func TestApplyTableBatch(t *testing.T) {
 		"add rule: daddr 10.97.0.2 not from subspace0, lo or the host's bridges: drop", "add rule: daddr 10.97.0.2 not from subspace0 or lo: drop",
 		"add rule: daddr fd00::2 not from subspace0, lo or the host's bridges: drop", "add rule: daddr fd00::2 not from subspace0 or lo: drop",
 		"add rule: oifname subspace0 ct mark cut counter drop",
+		"add rule: oifname subspace0 ct state new tcp not syn counter drop",
 		"add rule: iifname subspace0 ct mark cut counter drop",
 		"add rule: oifname subspace0 ct mark cut counter drop",
+		"add rule: oifname subspace0 ct state new tcp not syn counter drop",
 		"add rule: iifname subspace0 ct state established accept",
 		"add rule: iifname subspace0 ct state related ip saddr . ct original saddr in peers accept",
 		"add rule: iifname subspace0 ct state related ip saddr . ct original daddr in peers accept",
@@ -576,7 +578,7 @@ func TestApplyTableBatch(t *testing.T) {
 	if got := ops(spec); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("batch:\n%s", strings.Join(got, "\n"))
 	}
-	rs := applyTableRequests("subspace", &spec)
+	rs := applyTableRequests("subspace", &spec, nil)
 	if rs[1].flags != 0 || rs[0].flags != flagCreate {
 		t.Fatal("replace idiom flags")
 	}
@@ -632,16 +634,33 @@ func TestApplyTableBatch(t *testing.T) {
 	for _, w := range []string{
 		"add set peers4\nadd elements to set peers4\nadd set newsrc4\nadd set peers6\nadd elements to set peers6\nadd set newsrc6\nadd set lease\nadd elements to set lease\n",
 		"add chain forward\nadd rule: meta time past lease counter drop\nadd rule: ct mark cut counter drop\n",
-		"add rule: ct state invalid drop\nadd rule: ct state new add saddr to newsrc4 ct count over 100 counter drop\n" +
-			"add rule: ct state new add saddr to newsrc6 ct count over 100 counter drop\nadd rule: daddr 10.97.0.2 jump allow\n",
+		"add rule: ct state invalid drop\nadd rule: ct state new not confirmed add saddr to newsrc4 ct count over 100 counter drop\n" +
+			"add rule: ct state new not confirmed add saddr to newsrc6 ct count over 100 counter drop\nadd rule: daddr 10.97.0.2 jump allow\n",
 		"add rule: oifname subspace0 meta time past lease counter drop\nadd rule: oifname subspace0 ct mark cut counter drop\n" +
+			"add rule: oifname subspace0 ct state new tcp not syn counter drop\n" +
 			"add rule: iifname subspace0 meta time past lease counter drop\nadd rule: oifname subspace0 meta time past lease counter drop\n" +
 			"add rule: iifname subspace0 ct mark cut counter drop\nadd rule: oifname subspace0 ct mark cut counter drop\n" +
+			"add rule: oifname subspace0 ct state new tcp not syn counter drop\n" +
 			"add rule: iifname subspace0 ct state established accept\n",
 	} {
 		if !strings.Contains(got, w) {
 			t.Errorf("batch with a limit and a lease lacks\n%s\nin\n%s", w, got)
 		}
+	}
+	// Applied to a table that is there, the batch touches everything but the
+	// sets of counts, and says the same.
+	fresh, kept := "", ""
+	for _, r := range applyTableRequests("subspace", &spec, nil) {
+		fresh += r.op + "\n"
+	}
+	for _, r := range applyTableRequests("subspace", &spec, []string{"hostbridges", "core", "older", "newsrc4", "peers4", "newsrc6", "lease"}) {
+		kept += r.op + "\n"
+	}
+	const table = "add table inet subspace\n"
+	anew, okAnew := strings.CutPrefix(fresh, table+"delete table inet subspace\n"+table)
+	kept, okKept := strings.CutPrefix(kept, table+"flush table inet subspace\ndelete set hostbridges\ndelete set core\ndelete set older\ndelete set peers4\ndelete set lease\n")
+	if !okAnew || !okKept || anew != kept {
+		t.Errorf("made anew:\n%s\nand with the counts kept:\n%s", anew, kept)
 	}
 	// The lease is the interval from the epoch to its end, in nanoseconds,
 	// big endian; the end element is the first instant after it.
@@ -694,7 +713,7 @@ func TestAllowICMPTypes(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	var allows []string
-	for _, r := range applyTableRequests("subspace", &spec) {
+	for _, r := range applyTableRequests("subspace", &spec, nil) {
 		if !strings.HasPrefix(r.op, "add rule: allow ") {
 			continue
 		}
@@ -821,6 +840,23 @@ func TestOutGuardBatch(t *testing.T) {
 		if bad.validate() == nil {
 			t.Errorf("an out guard with %s was accepted", name)
 		}
+	}
+}
+
+// The end of a lease is read back as it was written, which is how a lease can
+// be moved by whoever didn't set it (RenewLease wants the old end).
+func TestParseLeaseEnd(t *testing.T) {
+	end := time.Unix(2000000000, 0)
+	b := &nftBuilder{table: "t"}
+	b.setElems(nftMsgNewSetElem, setLease, 0, leaseElems(end))
+	if len(b.rs) != 1 {
+		t.Fatalf("%d messages for one lease", len(b.rs))
+	}
+	if got, err := parseLeaseEnd([]message{{typ: b.rs[0].typ, data: b.rs[0].data}}); err != nil || !got.Equal(end) {
+		t.Fatalf("read back as %v, %v", got, err)
+	}
+	if got, err := parseLeaseEnd(nil); err == nil {
+		t.Fatalf("a table with no lease ends at %v", got)
 	}
 }
 

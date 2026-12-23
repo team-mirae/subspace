@@ -3,6 +3,7 @@
 package filter
 
 import (
+	"encoding/binary"
 	"math/rand/v2"
 	"net/netip"
 	"slices"
@@ -38,6 +39,14 @@ func TestExitForwarding(t *testing.T) {
 	}
 	if f.Exited() != 2 {
 		t.Errorf("exited %d, want 2", f.Exited())
+	}
+	// A fragment, the first or a later one, isn't forwarded.
+	for _, flags := range []uint16{0x2000, 0x2010, 0x0010} {
+		p := udp(client, pub, 40000, 53)
+		binary.BigEndian.PutUint16(p[6:], flags)
+		if f.Inbound(p) || f.Exited() != 2 {
+			t.Errorf("a fragment (%#x) was forwarded", flags)
+		}
 	}
 	// Its own address still follows the rules (none here).
 	if f.Inbound(tcp(client, self, 40000, 22, syn)) {

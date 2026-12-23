@@ -340,6 +340,10 @@ func exitLine(st daemon.Status) (string, bool) {
 		parts = append(parts, "exit node, but NOT forwarding for its clients: "+st.ExitServeError)
 		bad = true
 	}
+	if st.ExitServeWarning != "" {
+		parts = append(parts, "warning: "+st.ExitServeWarning)
+		bad = true
+	}
 	return strings.Join(parts, "; "), bad
 }
 

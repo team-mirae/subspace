@@ -89,6 +89,10 @@ func (e *encoder) be32(t uint16, v uint32) {
 	e.attr(t, binary.BigEndian.AppendUint32(nil, v))
 }
 
+func (e *encoder) be64(t uint16, v uint64) {
+	e.attr(t, binary.BigEndian.AppendUint64(nil, v))
+}
+
 // str writes a NUL-terminated string attribute.
 func (e *encoder) str(t uint16, s string) { e.attr(t, append([]byte(s), 0)) }
 

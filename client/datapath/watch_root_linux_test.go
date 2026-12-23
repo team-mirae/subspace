@@ -76,6 +76,9 @@ func TestRootTablesRestoredWhenTold(t *testing.T) {
 		t.Logf("the policy table was back %v after the flush", flush(TableName))
 		k := dp.(*kernel)
 		waitFor(t, "the restore is counted", func() bool { return k.TableRestored() == 1 })
+		// Flushed again right after, as by a firewall that is restarted.
+		t.Logf("after a second flush it was back %v later", flush(TableName))
+		waitFor(t, "the second restore is counted", func() bool { return k.TableRestored() == 2 })
 		// A lease the clock ran past: the kernel says that the clock jumped.
 		k.fmu.Lock()
 		past := time.Now().Add(-time.Hour).Truncate(time.Second)
@@ -103,6 +106,7 @@ func TestRootTablesRestoredWhenTold(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Logf("the exit table was back %v after the flush", flush(ExitTableName))
+		t.Logf("after a second flush it was back %v later", flush(ExitTableName))
 		if !present(TableName) {
 			t.Fatal("the guard is not back")
 		}
@@ -225,4 +229,71 @@ func TestRootClockChanges(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the channel is open after done")
 	}
+}
+
+// What holds a node to its exit across a stop, in the kernel: the table that a
+// clean stop leaves and the one that a killed daemon left both end within a
+// minute, by the lease read back from the kernel, and what gives up the exit
+// removes the table.
+func TestRootExitGuardAcrossStops(t *testing.T) {
+	if os.Getenv("DATAPATH_ROOT") != "1" {
+		t.Skip("set DATAPATH_ROOT=1 to run against the kernel (needs root)")
+	}
+	nl, err := netlink.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nl.Close()
+	hold := func() Datapath {
+		t.Helper()
+		priv, err := wireguard.GeneratePrivateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dp, err := Open(Options{Interface: "dpguard0", Port: 41899, Private: priv, ForceUserspace: true, Log: quiet()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if warn, err := dp.(*userspace).SetExitRoute(true); err != nil || warn != nil {
+			dp.Close()
+			t.Fatalf("the exit's routes and guard: %v, %v", warn, err)
+		}
+		return dp
+	}
+	ends := func(what string, least, most time.Duration) {
+		t.Helper()
+		end, err := nl.LeaseEnd(OutGuardTableName)
+		if left := time.Until(end); err != nil || left < least || left > most {
+			t.Fatalf("%s: the table ends in %s (%v), want %s to %s", what, left, err, least, most)
+		}
+	}
+
+	dp := hold()
+	ends("in use", outGuardLease-time.Minute, outGuardLease)
+	if !dp.(*userspace).LeaveExitGuard() {
+		t.Fatal("nothing was left")
+	}
+	dp.Close()
+	ends("stopped", outGuardStay-15*time.Second, outGuardStay)
+	if done, err := RemoveLeftovers(nil, true); err != nil || len(done) != 0 {
+		t.Fatalf("cleaning up after a clean stop: %v, %v", done, err)
+	}
+	ends("cleaned up after", outGuardStay-15*time.Second, outGuardStay)
+
+	// The next daemon takes the table over, and is killed: as good as gone is
+	// this one, which has no mesh address and so doesn't look after its
+	// tables.
+	dp = hold()
+	ends("taken over", outGuardLease-time.Minute, outGuardLease)
+	if _, err := RemoveLeftovers(nil, true); err != nil {
+		t.Fatal(err)
+	}
+	ends("killed", outGuardStay-15*time.Second, outGuardStay)
+	if err := DropExitGuard(); err != nil {
+		t.Fatal(err)
+	}
+	if end, err := nl.LeaseEnd(OutGuardTableName); err == nil {
+		t.Fatalf("the exit is off and its table is there until %v", end)
+	}
+	dp.Close()
 }

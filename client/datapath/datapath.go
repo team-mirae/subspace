@@ -168,8 +168,10 @@ func GuardChanges(dp Datapath) <-chan struct{} {
 // ExitErr says why this node, as an exit node, is not forwarding for its
 // clients right now (nil: it is, or it is no exit node). Like GuardErr it
 // looks at the host's packet filter tables first.
+// ExitWarning is what is missing although it is forwarding ("": nothing).
 type ExitServer interface {
 	ExitErr() error
+	ExitWarning() string
 }
 
 // ExitErr is dp's ExitErr; nil for a datapath that can't be an exit node.
@@ -178,6 +180,15 @@ func ExitErr(dp Datapath) error {
 		return e.ExitErr()
 	}
 	return nil
+}
+
+// ExitWarning is dp's ExitWarning; "" for a datapath that can't be an exit
+// node.
+func ExitWarning(dp Datapath) string {
+	if e, ok := dp.(ExitServer); ok {
+		return e.ExitWarning()
+	}
+	return ""
 }
 
 // RouteError is a prefix that should be routed to the tunnel and is not.

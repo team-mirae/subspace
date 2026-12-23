@@ -272,3 +272,90 @@ func TestIntegrationExitClientLimit(t *testing.T) {
 		t.Errorf("what was there stayed:\n%s", text)
 	}
 }
+
+// One client of an exit opens PerClientBurst connections at once and then
+// PerClientRate a second, whether it closes them or not; what is open goes on
+// meanwhile, and other clients have a rate of their own. The table made again
+// doesn't fill its bucket.
+func TestIntegrationExitClientRate(t *testing.T) {
+	const table, burst = "subspace_exit_rate", 30
+	c := exitNet(t, table)
+	sh(t, "ip", "-n", "nlxc", "addr", "add", "10.253.7.3/24", "dev", "nlxc1")
+	spec := ExitSpec{Interface: "nlxc0", Local: netip.MustParseAddr("10.253.7.1"), PerClientLimit: 1000, PerClientRate: 1, PerClientBurst: burst,
+		Clients: []netip.Addr{netip.MustParseAddr("10.253.7.2"), netip.MustParseAddr("10.253.7.3")},
+		Blocked: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}
+	if err := c.ApplyExitTable(table, spec); err != nil {
+		t.Fatal(err)
+	}
+	text := sh(t, "nft", "list", "table", "inet", table)
+	for _, want := range []string{
+		"iifname \"nlxc0\" ct state new ip saddr @clients update @newrate4 { ip saddr timeout 5m limit rate over 1/second burst 30 packets } counter packets 0 bytes 0 drop\n",
+		"set newrate4 {\n\t\ttype ipv4_addr\n\t\tsize 65536\n\t\tflags dynamic,timeout\n",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the table lacks\n%s\nin\n%s", want, text)
+		}
+	}
+
+	remote := udpIn(t, "nlxo", "0.0.0.0:7000")
+	passes := func(cl *net.UDPConn) bool {
+		t.Helper()
+		if _, err := cl.WriteToUDPAddrPort([]byte("x"), netip.MustParseAddrPort("198.51.100.2:7000")); err != nil {
+			t.Fatal(err)
+		}
+		b := make([]byte, 10)
+		remote.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		_, _, err := remote.ReadFromUDPAddrPort(b)
+		return err == nil
+	}
+	// opened is how many of the client's new connections have passed since
+	// start. No clock but the kernel's is trusted: the bucket gets one more a
+	// second at most.
+	start, opened := time.Now(), 0
+	try := func() bool {
+		t.Helper()
+		ok := passes(udpIn(t, "nlxc", "10.253.7.2:0"))
+		if ok {
+			opened++
+		}
+		if most := burst + int(time.Since(start)/time.Second) + 1; opened > most {
+			t.Fatalf("%d connections opened in %v, want %d at most", opened, time.Since(start), most)
+		}
+		return ok
+	}
+	first := udpIn(t, "nlxc", "10.253.7.2:0")
+	if !passes(first) {
+		t.Fatal("the first connection was refused")
+	}
+	opened++
+	for try() {
+	}
+	if opened < burst {
+		t.Fatalf("%d connections opened at once, want %d", opened, burst)
+	}
+	if !passes(first) {
+		t.Error("an open connection was cut by the rate")
+	}
+	if !passes(udpIn(t, "nlxc", "10.253.7.3:0")) {
+		t.Error("another client's first connection was refused")
+	}
+	// Those opened so far count no more, as if they had been closed.
+	if _, err := c.DeleteConntrack(func(f Flow) bool {
+		return f.Src.Addr() == spec.Clients[0] && f.Src.Port() != first.LocalAddr().(*net.UDPAddr).AddrPort().Port()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := c.ApplyExitTable(table, spec); err != nil {
+			t.Fatal(err)
+		}
+		for try() {
+		}
+	}
+	// It comes back with time.
+	for end := time.Now().Add(10 * time.Second); !try(); {
+		if time.Now().After(end) {
+			t.Fatal("no new connection passes any more")
+		}
+	}
+}

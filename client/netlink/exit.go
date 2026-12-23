@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"time"
 )
 
 // nfInetPostRouting is NF_INET_POST_ROUTING.
@@ -37,6 +38,7 @@ const nftTypeIfname = 41
 //	set clients { type ipv4_addr; flags interval; elements = { C, ... } }
 //	set blocked { type ipv4_addr; flags interval; elements = { B, ... } }
 //	set newsrc4 { type ipv4_addr; size 65536; flags dynamic }    (with PerClientLimit)
+//	set newrate4 { type ipv4_addr; size 65536; flags dynamic,timeout }    (with PerClientRate)
 //	chain input {
 //		type filter hook input priority filter; policy accept;
 //		iifname IF ip daddr != L counter drop
@@ -49,8 +51,9 @@ const nftTypeIfname = 41
 //		iifname IF ip daddr @blocked counter drop
 //		iifname IF ct status dnat counter drop
 //		iifname IF ct state invalid counter drop
-//		iifname IF ct status confirmed ip saddr @clients accept    (with PerClientLimit)
+//		iifname IF ct status confirmed ip saddr @clients accept    (with PerClientLimit or PerClientRate)
 //		iifname IF ct state new ip saddr @clients add @newsrc4 { ip saddr ct count over N } counter drop    (with PerClientLimit)
+//		iifname IF ct state new ip saddr @clients update @newrate4 { ip saddr timeout 5m limit rate over R/second burst B packets } counter drop    (with PerClientRate)
 //		iifname IF ip saddr @clients accept
 //		iifname IF counter drop
 //		oifname IF ct state established,related accept
@@ -104,19 +107,35 @@ type ExitSpec struct {
 	// PerClientLimit, if not 0, is how many connections one client may have
 	// open through the exit: a new one beyond that is dropped, so that what
 	// one client keeps open doesn't fill the kernel's conntrack table, and
-	// with it stop the other clients' connections and the host's own. (What
-	// is closed is in that table for a while longer and not counted; the
-	// kernel makes room of it when the table is full.)
+	// with it stop the other clients' connections and the host's own.
 	//
 	// It is a connection's first packet that is counted and held to the
 	// limit. Those that follow are let through before the rule: until the
 	// connection is answered they are "new" as well, and a client over its
 	// limit would lose them.
 	PerClientLimit int
+	// PerClientRate, if not 0, is how many connections a second one client
+	// may open through the exit, beyond PerClientBurst at once: a new one
+	// beyond that is dropped. A connection that is closed stays in the
+	// conntrack table for up to two minutes (ClosedFor) and doesn't count as
+	// open, so without this a client that opens and closes them could fill the
+	// table all the same. In it at any time are no more of a client's than
+	// PerClientLimit + PerClientBurst + PerClientRate * ClosedFor in seconds:
+	// each was open that long ago already, or was opened since.
+	PerClientRate, PerClientBurst int
 	// OwnPorts are the UDP ports of the node's own sockets (WireGuard, the
 	// key exchange), which no client's packet leaves from (zero: none).
 	OwnPorts PortRange
 }
+
+// ClosedFor is the longest that conntrack keeps a connection that is closed (a
+// TCP connection in TIME_WAIT, by the kernel's default).
+const ClosedFor = 2 * time.Minute
+
+// rateMemory is how long a client's bucket (PerClientRate) is kept after its
+// last new connection. It is full again long before. A bucket made for another
+// rate goes on with that one until then.
+const rateMemory = 5 * time.Minute
 
 // portMap says which ports packets from the source ports in from leave
 // from: the same one if it is in to and free, or another one in to.
@@ -164,6 +183,10 @@ func (s *ExitSpec) validate() error {
 	}
 	if s.PerClientLimit < 0 || s.PerClientLimit > 1<<30 {
 		return fmt.Errorf("netlink: invalid per-client limit %d for an exit table", s.PerClientLimit)
+	}
+	if s.PerClientRate < 0 || s.PerClientRate > 1<<20 || s.PerClientBurst < 0 || s.PerClientBurst > 1<<20 ||
+		(s.PerClientRate == 0) != (s.PerClientBurst == 0) {
+		return fmt.Errorf("netlink: invalid per-client rate %d with burst %d for an exit table", s.PerClientRate, s.PerClientBurst)
 	}
 	if len(s.Blocked) == 0 {
 		return errors.New("netlink: an exit table needs the ranges it never forwards to")
@@ -264,9 +287,10 @@ func (b *nftBuilder) delSet(name string) {
 
 // exitTableRequests builds the table of an exit node (ApplyExitTable). With
 // keep, a table of that name that is there already keeps newsrc4, where the
-// clients' open connections are counted: only a connection's first packet
-// gets it in there, so with a new set all that is open would be forgotten,
-// each time the table is made again. Everything else is made anew either way.
+// clients' open connections are counted, and newrate4 with what they may open
+// next: only a connection's first packet gets it in there, so with new sets all
+// that is open would be forgotten, each time the table is made again.
+// Everything else is made anew either way.
 func exitTableRequests(name string, spec *ExitSpec, keep bool) []request {
 	ifname := spec.Interface
 	b := &nftBuilder{table: name}
@@ -302,6 +326,10 @@ func exitTableRequests(name string, spec *ExitSpec, keep bool) []request {
 	var meter uint32
 	if spec.PerClientLimit > 0 {
 		meter = b.newSetSized(setMeter4, nftSetEval, nftTypeIPAddr, 4, meterSize)
+	}
+	var rate uint32
+	if spec.PerClientRate > 0 {
+		rate = b.newSetSized(setRate4, nftSetEval|nftSetTimeout, nftTypeIPAddr, 4, meterSize)
 	}
 	var others uint32
 	if len(spec.Others) > 0 {
@@ -365,7 +393,7 @@ func exitTableRequests(name string, spec *ExitSpec, keep bool) []request {
 		x.ctState(ctStateInvalid)
 		drop(x)
 	})
-	if spec.PerClientLimit > 0 {
+	if spec.PerClientLimit > 0 || spec.PerClientRate > 0 {
 		b.rule(chainForward, "add rule: iifname "+ifname+" ct status confirmed ip saddr @"+setExitClients+" accept", func(x *exprList) {
 			in(x)
 			x.ctStatus(ctStatusConfirmed)
@@ -374,6 +402,8 @@ func exitTableRequests(name string, spec *ExitSpec, keep bool) []request {
 			x.lookup(setExitClients, clients)
 			x.verdict(nfAccept, "")
 		})
+	}
+	if spec.PerClientLimit > 0 {
 		b.rule(chainForward, fmt.Sprintf("add rule: iifname %s ct state new ip saddr @%s add saddr to %s ct count over %d counter drop", ifname, setExitClients, setMeter4, spec.PerClientLimit), func(x *exprList) {
 			in(x)
 			x.ctState(ctStateNew)
@@ -381,6 +411,18 @@ func exitTableRequests(name string, spec *ExitSpec, keep bool) []request {
 			x.saddr(true)
 			x.lookup(setExitClients, clients)
 			x.countOver(setMeter4, meter, spec.PerClientLimit)
+			drop(x)
+		})
+	}
+	// (After the count: what that refuses takes nothing from the rate.)
+	if spec.PerClientRate > 0 {
+		b.rule(chainForward, fmt.Sprintf("add rule: iifname %s ct state new ip saddr @%s update saddr in %s limit rate over %d/second burst %d counter drop", ifname, setExitClients, setRate4, spec.PerClientRate, spec.PerClientBurst), func(x *exprList) {
+			in(x)
+			x.ctState(ctStateNew)
+			x.nfproto(true)
+			x.saddr(true)
+			x.lookup(setExitClients, clients)
+			x.rateOver(setRate4, rate, spec.PerClientRate, spec.PerClientBurst, rateMemory)
 			drop(x)
 		})
 	}
@@ -437,8 +479,9 @@ func exitTableRequests(name string, spec *ExitSpec, keep bool) []request {
 
 // ApplyExitTable atomically replaces the inet table called name with the
 // forwarding and NAT of an exit node (ExitSpec). It touches no other
-// table. The clients' open connections stay counted (PerClientLimit), unless
-// the kernel doesn't take the table that way: then it is made from nothing.
+// table. The clients' open connections stay counted (PerClientLimit), and so
+// does what they opened lately (PerClientRate), unless the kernel doesn't take
+// the table that way: then it is made from nothing.
 // A count made under another limit keeps that one until the client has no
 // connection left.
 func (c *Client) ApplyExitTable(name string, spec ExitSpec) error {

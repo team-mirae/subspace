@@ -124,9 +124,10 @@ type linuxNet struct {
 	swept bool
 	// exit is the exit role this host has (setExit); nil for none.
 	exit *exitRole
-	// noExitLimit: the kernel refused the exit table with a limit on each
-	// client's connections, and took it without.
-	noExitLimit bool
+	// noExitRate: the kernel refused the exit table with a limit on how fast
+	// each client opens connections, and took it without; noExitLimit: that
+	// on how many each has open, too.
+	noExitRate, noExitLimit bool
 	// conntrackMax is the file with the size of the host's conntrack table
 	// ("": the kernel's; tests replace it).
 	conntrackMax string
@@ -205,28 +206,40 @@ func (l *linuxNet) applyTablesLocked(warn bool) {
 	}
 	if x := l.exit; x != nil {
 		spec := netlink.ExitSpec{Interface: x.ifname, Local: l.addr, Clients: x.clients, Blocked: x.blocked, Others: x.others, OwnPorts: x.ports}
+		var limits exitLimits
 		apply := func() error {
-			err := l.nl.ApplyExitTable(ExitTableName, spec)
-			if err == nil || spec.PerClientLimit == 0 || !unsupported(err) {
-				return err
+			noRate, noLimit := l.noExitRate, l.noExitLimit
+			var refused error
+			for {
+				limits = l.exitLimits()
+				spec.PerClientLimit, spec.PerClientRate, spec.PerClientBurst = limits.open, limits.rate, limits.burst
+				err := l.nl.ApplyExitTable(ExitTableName, spec)
+				if err == nil {
+					if refused != nil && l.log != nil {
+						l.log.Warn("the kernel refused a limit on the exit clients' connections; the exit goes without it", "missing", l.exitLimitsMissing(), "err", refused)
+					}
+					return nil
+				}
+				if refused == nil {
+					refused = err
+				}
+				// As for the kernel datapath's table: a kernel that lacks what
+				// a limit needs gets the table without that limit.
+				switch {
+				case unsupported(err) && !l.noExitRate:
+					l.noExitRate = true
+				case unsupported(err) && !l.noExitLimit:
+					l.noExitLimit = true
+				default: // it is not the limits
+					l.noExitRate, l.noExitLimit = noRate, noLimit
+					return refused
+				}
 			}
-			// As for the kernel datapath's table: a kernel that can't count
-			// connections gets the table without the limit.
-			spec.PerClientLimit = 0
-			if l.nl.ApplyExitTable(ExitTableName, spec) != nil {
-				return err
-			}
-			l.noExitLimit = true
-			if l.log != nil {
-				l.log.Warn("the kernel refused the exit clients' connection limit; the exit goes without it", "err", err)
-			}
-			return nil
 		}
-		// Once more if the limit is another one afterwards: the first table
-		// to use conntrack is what loads it, and its size shows only then.
+		// Once more if the limits are others afterwards: the first table to
+		// use conntrack is what loads it, and its size shows only then.
 		for range 2 {
-			spec.PerClientLimit = l.exitClientLimit()
-			if x.tableErr = commit(apply); x.tableErr != nil || l.exitClientLimit() == spec.PerClientLimit {
+			if x.tableErr = commit(apply); x.tableErr != nil || l.exitLimits() == limits {
 				break
 			}
 		}
@@ -241,23 +254,61 @@ func (l *linuxNet) applyTablesLocked(warn bool) {
 	l.wakeOwedLocked()
 }
 
-// exitClientLimit is how many connections one client of the exit may have
-// open: as many as a peer of the kernel datapath, but not more than a quarter
-// of what the host's conntrack table holds, which on a host with half a
-// gigabyte of memory is as much as the limit itself. 0 for none.
-func (l *linuxNet) exitClientLimit() int {
-	if l.noExitLimit {
-		return 0
-	}
+// exitLimits are the limits on one client of the exit: the connections it may
+// have open, and how many it may open a second, beyond burst at once. 0 for
+// none.
+type exitLimits struct{ open, rate, burst int }
+
+// exitClientRate is how many connections a second one client of an exit may go
+// on opening. A heavy web page takes 50 to 100 connections with its lookups, a
+// browser that restores a hundred tabs some thousands at once, a package
+// manager some tens; over minutes a busy household or an office of thirty comes
+// to 10 or 20 a second. What goes on faster than this is a scan, a flood or a
+// peer-to-peer swarm.
+const exitClientRate = 100
+
+// exitLimits are the limits for the size of the host's conntrack table (n).
+//
+// Open: as many as a peer of the kernel datapath, but not more than a quarter
+// of n, which on a host with half a gigabyte of memory (4096 in all) is as much
+// as the limit itself.
+//
+// Opened: as many again at once, and then exitClientRate a second, but no more
+// than keeps the closed ones, which stay in the table for netlink.ClosedFor, to
+// a half of n. So one client never has more than three quarters of the table:
+// at 65536, what the kernel takes for a host with 1 to 4 GB, it has 31 % at
+// most, and at 4096 its rate is 8 a second after a burst of 1024.
+func (l *linuxNet) exitLimits() exitLimits {
 	path := l.conntrackMax
 	if path == "" {
 		path = "/proc/sys/net/netfilter/nf_conntrack_max"
 	}
+	// (Unread, conntrack is not loaded; 0 is no limit.)
+	a := exitLimits{perSourceConns, exitClientRate, perSourceConns}
 	b, _ := os.ReadFile(path)
 	if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && n > 0 {
-		return max(1, min(perSourceConns, n/4))
+		a.open = max(1, min(perSourceConns, n/4))
+		a.burst = a.open
+		a.rate = max(1, min(exitClientRate, (n/2-a.burst)/int(netlink.ClosedFor/time.Second)))
 	}
-	return perSourceConns // conntrack is not loaded, or has no limit (0)
+	if l.noExitRate {
+		a.rate, a.burst = 0, 0
+	}
+	if l.noExitLimit {
+		a.open = 0
+	}
+	return a
+}
+
+// exitLimitsMissing names the limits the kernel can't do ("": it does both).
+func (l *linuxNet) exitLimitsMissing() string {
+	switch {
+	case l.noExitLimit:
+		return "how many connections a client has open and how fast it opens them (nft_connlimit, nft_limit)"
+	case l.noExitRate:
+		return "how fast a client opens connections (nft_limit)"
+	}
+	return ""
 }
 
 // watchGuard runs checkGuard when the ruleset, the interfaces or the clock
@@ -626,12 +677,17 @@ func (k *kernel) checkTable() tableLook {
 }
 
 // cutAfterGapLocked does the cut SetInbound does on a change of rules
-// (recheckLocked) for checkTable, which has no caller to return an error
-// to: a cut that fails stays owed, and the next look tries again. k.fmu is
-// held.
+// (recheckLocked), and that of what the kernel took up in the gap
+// (forgetTakenUpLocked), for checkTable, which has no caller to return an
+// error to: a cut that fails stays owed, and the next look tries again.
+// k.fmu is held.
 func (k *kernel) cutAfterGapLocked() {
 	k.recheck = true
-	if err := k.recheckLocked(); err != nil {
+	err := k.recheckLocked()
+	if err == nil {
+		err = k.forgetTakenUpLocked()
+	}
+	if err != nil {
 		if !k.gapCut && k.log != nil {
 			k.log.Warn("cutting the connections opened while the policy table was gone failed; trying again", "err", err)
 		}
@@ -937,24 +993,51 @@ func (k *kernel) recheckLocked() error {
 	return nil
 }
 
+// forgetTakenUpLocked deletes the conntrack entries towards the mesh that may
+// be about a connection a peer opened while the policy table was gone. The
+// kernel tracks nothing while no table asks it to; when one does again it
+// makes an entry of the next packet it sees, and if that is the host's answer,
+// the entry says that the host opened the connection. For TCP conntrack says
+// which entries began in the middle; for anything else there is no telling.
+//
+// Deleted, not marked as cut, because the host may have opened it after all.
+// The host's next TCP packet can't bring the entry back (netlink.TableSpec), so
+// a TCP connection goes on only if the rules admit the peer's next packet; the
+// host's own UDP flows go on with its next datagram. k.fmu is held.
+func (k *kernel) forgetTakenUpLocked() error {
+	n, err := k.nl.DeleteConntrack(func(f netlink.Flow) bool {
+		return (f.MidStream || f.Proto != netlink.ProtoTCP) && !k.meshSourceLocked(f.Src.Addr()) && k.meshSourceLocked(f.Dst.Addr())
+	})
+	if n > 0 && k.log != nil {
+		k.log.Info("forgot connections to peers that the kernel took up while the policy table was gone", "count", n)
+	}
+	if err != nil {
+		return fmt.Errorf("conntrack: %w", err)
+	}
+	return nil
+}
+
+// meshSourceLocked reports whether a is a peer's: in a prefix some peer has
+// had, and not this node's own address. k.fmu is held.
+func (k *kernel) meshSourceLocked(a netip.Addr) bool {
+	if a == k.local {
+		return false
+	}
+	for p := range k.sources {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
 // flushLocked cuts the connections opened from a mesh source (a prefix some
 // peer has had) that match: their conntrack entries are marked, and the
 // table drops marked entries in both directions (netlink.TableSpec). If the
 // kernel can't mark (no conntrack marks), they are deleted instead, which
 // cuts them only until this node's next packet on them. k.fmu is held.
 func (k *kernel) flushLocked(match func(netlink.Flow) bool) error {
-	sel := func(f netlink.Flow) bool {
-		src := f.Src.Addr()
-		if src == k.local {
-			return false
-		}
-		for p := range k.sources {
-			if p.Contains(src) {
-				return match(f)
-			}
-		}
-		return false
-	}
+	sel := func(f netlink.Flow) bool { return k.meshSourceLocked(f.Src.Addr()) && match(f) }
 	n, err := k.nl.MarkConntrack(sel, netlink.CutMark)
 	if err != nil {
 		if k.log != nil {

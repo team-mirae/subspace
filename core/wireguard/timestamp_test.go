@@ -239,9 +239,11 @@ func TestNoTimestampIsTakenTwice(t *testing.T) {
 			clock, stamp := r.IntN(30), r.IntN(30)
 			if tai64nAfter(p.latestTimestamp, tai64n(at(clock).Add(maxClockAhead+clockSetBack))) {
 				// The clock was set back from the latest: of what lies
-				// between, only the latest is still known.
+				// between, only the latest is still known, if it was one
+				// that was taken.
 				for old := range taken {
-					if old > clock+2 && tai64nAfter(p.latestTimestamp, tai64n(at(old))) {
+					ts := tai64n(at(old))
+					if old > clock+2 && (tai64nAfter(p.latestTimestamp, ts) || ts == p.latestTimestamp && ts == p.standIn) {
 						delete(taken, old)
 					}
 				}
@@ -306,6 +308,35 @@ func TestInitiationsAfterTheSharedClockIsPutRight(t *testing.T) {
 		t.Fatal("seconds count as a clock that was wrong")
 	}
 	c.taken(t, "the receiver's clock put right by seconds")
+}
+
+// The same when it is put right in two moves, seconds apart, the second one
+// larger than what counts as a correction.
+func TestInitiationsAfterTheSharedClockIsPutRightInTwoMoves(t *testing.T) {
+	for _, rest := range []time.Duration{5 * time.Second, 18 * time.Second, 5 * time.Minute} {
+		c := newClocks(t)
+		off := time.Hour
+		c.a.Date = func() time.Time { return c.atB.Add(off) }
+		c.b.Date = c.a.Date
+		last := c.taken(t, "ahead")
+		off = rest
+		c.restartA()
+		msg, _ := c.initiation(t)
+		c.refused(t, "just put right", msg, last)
+		off = 0
+		c.restartA()
+		silent := 0
+		for i := range 80 * 12 { // a try every five seconds, for eighty minutes
+			c.pass(5 * time.Second)
+			msg, _ := c.initiation(t)
+			if c.arrive(msg) == nil {
+				silent = 0
+				c.refused(t, "put right", last, msg)
+			} else if silent++; silent > 27 {
+				t.Fatalf("%v and the rest: not heard for more than two minutes, %d s after both were right", rest, 5*i)
+			}
+		}
+	}
 }
 
 // The clock initiations are dated by is not the one ages are counted on:

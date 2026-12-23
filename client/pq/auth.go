@@ -259,7 +259,16 @@ func (m *Manager) today() int64 {
 // carry its time rather than the one after the last Init's. A little more
 // than maxInitSkew, or a peer whose clock is ahead of this one's by a second
 // would still hold the last Init against it (openInit).
-const sentWindow = maxInitSkew + 10*time.Second
+//
+// takenWindow: how far ahead of our clock the last Init taken from a peer
+// must be to be forgotten. More than maxInitSkew, or a correction by a
+// second would have the Inits of a peer that is almost that far ahead taken
+// again; and less than sentWindow, by what the two clocks may differ, or a
+// peer's times could go back while we still hold the last one against them.
+const (
+	sentWindow  = maxInitSkew + 10*time.Second
+	takenWindow = maxInitSkew + 5*time.Second
+)
 
 // initTime is the time for an Init: later than that of every Init before,
 // for the peers take it for a replay if it isn't, though the clock was set
@@ -424,7 +433,7 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool, by *fr
 	// Which Inits are taken: once the peer has one taken in this run, any
 	// newer one, so a skew that comes up while the pair agree doesn't stop
 	// their renewals. The first needs the clocks within firstContactSkew.
-	// The last one taken stops counting once it is more than sentWindow
+	// The last one taken stops counting once it is more than takenWindow
 	// ahead of our clock: the peer's clock was ahead and has been put right
 	// (or ours back), and its Inits, rightly dated now, would otherwise be
 	// replays until our clock caught up (R10-PQ-b). Then an Init dated
@@ -435,7 +444,7 @@ func (m *Manager) openInit(msg []byte, from netip.AddrPort, relayed bool, by *fr
 		if d > firstContactSkew || d < -firstContactSkew {
 			return opened{}, false
 		}
-	case time.Duration(floor-date) > sentWindow && t <= floor && !skewed:
+	case time.Duration(floor-date) > takenWindow && t <= floor && !skewed:
 		// The high-water mark of a clock that was wrong. Kept as wrongTS:
 		// the Inits sent while it was are still replays.
 		p.wrongTS, floor = max(p.wrongTS, floor), 0

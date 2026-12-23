@@ -28,16 +28,21 @@ func (c *Clock) Load(dir string) {
 	c.resumed.Store(&reading{sys: c.now(), mesh: t})
 }
 
-// Save writes the time to dir for the next run, if it is not just the
-// system's.
+// Save writes the time to dir for the next run, as far as it comes from the
+// master, in this run or one before: never the system's, which may be right
+// by then and was not here.
 func (c *Clock) Save(dir string) error {
-	if c.at.Load() == nil && c.resumed.Load() == nil {
+	r := c.at.Load()
+	if r == nil {
+		r = c.resumed.Load()
+	}
+	if r == nil {
 		return nil
 	}
 	p := filepath.Join(dir, FileName)
 	tmp := p + ".tmp"
 	os.Remove(tmp)
-	if err := os.WriteFile(tmp, []byte(c.Now().UTC().Format(time.RFC3339Nano)+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(tmp, []byte(r.later(c.now()).UTC().Format(time.RFC3339Nano)+"\n"), 0o600); err != nil {
 		os.Remove(tmp)
 		return err
 	}

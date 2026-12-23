@@ -313,3 +313,39 @@ func TestSleepTotalReads(t *testing.T) {
 		t.Fatalf("sleep total moved %v in 20 ms awake", d)
 	}
 }
+
+// Lasted counts sleep whatever the wall clock is set to, and only the sleep
+// since then, also after more sleeps than the log holds.
+func TestLasted(t *testing.T) {
+	defer func() {
+		simulated.Store(0)
+		resetSleeps()
+	}()
+	resetSleeps()
+	if !sleeps.ok {
+		t.Skip("no boot clock here")
+	}
+	SimulateSleep(10 * time.Hour)
+	noteSleeps()
+	then := time.Now()
+	near := func(what string, want time.Duration) {
+		t.Helper()
+		if d := Lasted(time.Now(), then); d < want || d > want+time.Minute {
+			t.Fatalf("%s: %v, want %v", what, d, want)
+		}
+	}
+	near("no sleep", 0)
+	SimulateSleep(2 * time.Hour)
+	near("a sleep the wall clock doesn't show", 2*time.Hour)
+	resetSleeps()
+	SimulateSleep(10 * time.Hour)
+	noteSleeps()
+	then = time.Now()
+	for i := range maxSleeps + 10 {
+		SimulateSleep(2 * time.Second)
+		noteSleeps()
+		if d := Lasted(time.Now(), then); d > time.Duration(i+1)*2*time.Second+time.Minute {
+			t.Fatalf("after %d sleeps of 2 s: %v", i+1, d)
+		}
+	}
+}

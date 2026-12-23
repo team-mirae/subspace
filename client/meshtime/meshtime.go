@@ -161,18 +161,20 @@ func (c *Clock) Answered(sent, got, date time.Time) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	took := wireguard.Lasted(got, sent)
-	if took < 0 {
+	old := c.at.Load()
+	if old != nil && old.sys.After(got) {
+		return // an answer that came later was here first
+	}
+	if wireguard.Lasted(got, sent) < 0 {
 		return
 	}
-	lo, hi := date, date.Add(time.Second+took)
-
-	old := c.at.Load()
+	// What the answer tells is counted up to now. The machine may have slept
+	// since it came, and the sleep log is up to date only since the line
+	// above: a sleep before got that it didn't have would count after it.
+	got = c.now()
+	lo, hi := date, date.Add(time.Second+wireguard.Lasted(got, sent))
 	kept, off := got.Round(0), hi.Sub(lo)
 	if old != nil {
-		if old.sys.After(got) {
-			return // an answer that came later was here first
-		}
 		kept = old.later(got)
 	}
 	mesh := within(kept, lo, hi)
@@ -194,10 +196,7 @@ func (c *Clock) Answered(sent, got, date time.Time) {
 	}
 	c.claim = nil
 	c.doubt.Store(false)
-	// The moment is taken anew: the sleep log is up to date now, and a
-	// sleep before the answer isn't counted again after it.
-	sys := c.now()
-	c.at.Store(&reading{sys: sys, mesh: mesh.Add(wireguard.Elapsed(sys, got)), off: off})
+	c.at.Store(&reading{sys: got, mesh: mesh, off: off})
 	if old == nil && step.Abs() > worthSaying {
 		c.log.Warn("this node's clock is wrong by the master's; key exchanges and hole punching go by the master's, but SSH and TLS go by this node's: turn on time synchronization", "clock", ahead(-step))
 	}

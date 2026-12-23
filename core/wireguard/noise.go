@@ -83,9 +83,11 @@ func Elapsed(now, then time.Time) time.Duration {
 //
 // It errs long: a sleep that was not in the log yet when then was taken
 // counts, although it came before (Elapsed is bounded by the wall clock
-// there). Every call brings the log up to date.
+// there). Every call brings the log up to date. If there were more sleeps
+// since then than the log holds, it is Elapsed too: the log would count
+// those before.
 func Lasted(now, then time.Time) time.Duration {
-	if slept, ok := sleptBetween(then, now); ok {
+	if slept, ok := sleptBetween(then, now); ok && sleepsKnownSince(then) {
 		return now.Sub(then) + slept
 	}
 	return Elapsed(now, then)

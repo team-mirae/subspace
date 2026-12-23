@@ -170,11 +170,14 @@ func NewSock(udp *net.UDPConn, priv wireguard.PrivateKey) *Sock {
 // punchWindow is relayproto.PunchWindow in the milliseconds punches carry.
 // sentWindow is how far this node's clock must have been set back for its
 // punches to go by it at once (nextMs): a little more, or a peer whose clock
-// is ahead by a second would have taken the last one. It is as far that the
-// times taken from a peer must be ahead to be left behind (takeTime).
+// is ahead by a second would have taken the last one. takenWindow is how far
+// ahead the times taken from a peer must be to be left behind (takeTime): in
+// between, so that a correction by a second forgets nothing, and a peer whose
+// times go back is heard.
 const (
 	punchWindow = uint64(relayproto.PunchWindow / time.Millisecond)
 	sentWindow  = punchWindow + 10_000
+	takenWindow = punchWindow + 5_000
 )
 
 // SetDate sets the clock punches are dated by, and the peers' held against
@@ -702,7 +705,7 @@ func takeTime(seen map[Key]*relayproto.Replay, peer Key, ms, now uint64) bool {
 		w = &relayproto.Replay{}
 		seen[peer] = w
 	}
-	if w.Last() > now+sentWindow {
+	if w.Last() > now+takenWindow {
 		w.Restart(now + punchWindow)
 	}
 	return w.Accept(ms)

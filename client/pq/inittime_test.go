@@ -135,6 +135,28 @@ func TestInitsGoByTheSharedClock(t *testing.T) {
 	}
 }
 
+// The initiator's clock was ahead by a little more than what its peer
+// forgives, and is put right. Its times go back only where the peer has
+// forgotten the last one, also if the peer's clock is some seconds off.
+func TestInitTimesGoBackWhereThePeerForgives(t *testing.T) {
+	for _, off := range []time.Duration{-3 * time.Second, 0, 2 * time.Second} {
+		for ahead := 115 * time.Second; ahead <= 145*time.Second; ahead += time.Second {
+			d := newDated(t)
+			d.r.SetDate(func() time.Time { return d.now.Add(off) })
+			d.i.SetDate(func() time.Time { return d.now.Add(ahead) })
+			if !d.take(d.i.initTime()) {
+				t.Fatal("the first Init was refused")
+			}
+			d.i.SetDate(func() time.Time { return d.now })
+			for range 3 {
+				if !d.take(d.i.initTime()) {
+					t.Fatalf("refused after the clock was put right from %v ahead, the peer's %v off", ahead, off)
+				}
+			}
+		}
+	}
+}
+
 // A clock past what int64 nanoseconds reach (2262), or before 1970, doesn't
 // give another time from somewhere in between: nodes with such clocks agree
 // on nothing with a node whose clock is right.

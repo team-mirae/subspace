@@ -299,6 +299,26 @@ func TestSleepCountsWithTheClockSetBack(t *testing.T) {
 	}
 }
 
+// The machine sleeps after an answer came and before it is looked at: the
+// sleep counts once.
+func TestSleepRightAfterAnAnswer(t *testing.T) {
+	if m := wallMoved(time.Now(), time.Hour); m.Sub(m.Round(0)) != 0 {
+		t.Skip("time.Time is not laid out as wallMoved assumes")
+	}
+	c := New(nil)
+	start := time.Now()
+	c.Answered(start, start, start.Round(0).Truncate(time.Second))
+	before := c.Now()
+	sent := time.Now()
+	got := time.Now()
+	wireguard.SimulateSleep(2 * time.Hour)
+	c.now = func() time.Time { return wallMoved(time.Now(), 2*time.Hour) }
+	c.Answered(sent, got, got.Round(0).Truncate(time.Second))
+	if d := c.Now().Sub(before); (d - 2*time.Hour).Abs() > time.Minute {
+		t.Fatalf("two hours of sleep counted as %v", d)
+	}
+}
+
 // A run starts where the last one ended, if the system's clock is behind
 // that: peers took times up to there. The first answer settles it.
 func TestTheTimeOfTheLastRun(t *testing.T) {
@@ -342,9 +362,17 @@ func TestTheTimeOfTheLastRun(t *testing.T) {
 	}
 	b.answer(0, 0, 0)
 	b.near("after an answer", 0, 1100*time.Millisecond)
-	// A system's clock that is later counts.
-	b = run(time.Hour)
-	b.near("the system's clock ahead", time.Hour, time.Second)
+	// A system's clock that is later counts, but only in that run.
+	if err := b.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	b = run(365 * 24 * time.Hour)
+	b.near("the system's clock ahead", 365*24*time.Hour, time.Second)
+	if err := b.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	b = run(0)
+	b.near("the run after, with the right clock", 0, 90*time.Second)
 	// What is no time is nothing.
 	for _, s := range []string{"", "\n", "1970-01-01T00:00:00Z", "2200-01-01T00:00:00Z", "9999-12-31T23:59:59Z", "292277026596-12-04T15:30:07Z", "tomorrow", strings.Repeat("9", 1<<16)} {
 		if err := os.WriteFile(filepath.Join(dir, FileName), []byte(s), 0o600); err != nil {

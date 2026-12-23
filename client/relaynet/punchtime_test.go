@@ -187,7 +187,7 @@ func TestPunchesAreTakenAfterThisNodesClockIsPutRight(t *testing.T) {
 	if !take(ahead, now) {
 		t.Fatal("not taken from a peer that is ahead")
 	}
-	for _, back := range []uint64{1, 1000, 5000, 9000} {
+	for _, back := range []uint64{1, 1000, 5000} {
 		take(now-back, now-back)
 		take(ahead, now-back)
 		take(ahead, now)

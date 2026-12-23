@@ -158,6 +158,7 @@ type Peer struct {
 	// freshTimestamp; aheadFirst and aheadLast are zero for none.)
 	latestTimestamp       [tai64nSize]byte
 	aheadFirst, aheadLast [tai64nSize]byte
+	standIn               [tai64nSize]byte // latestTimestamp if no initiation carried it
 	lastInitiation        time.Time
 
 	// Towards the remote: mac1/cookie keys derived from its public key, the
@@ -398,9 +399,11 @@ func (p *Peer) freshTimestamp(ts [tai64nSize]byte, now time.Time) bool {
 	}
 	if tai64nAfter(p.latestTimestamp, tai64n(now.Add(maxClockAhead+clockSetBack))) {
 		if p.aheadLast == [tai64nSize]byte{} {
-			p.aheadLast = p.latestTimestamp
+			p.aheadFirst, p.aheadLast = p.latestTimestamp, p.latestTimestamp
+		} else if p.latestTimestamp != p.standIn {
+			p.aheadFirst = p.latestTimestamp
 		}
-		p.aheadFirst, p.latestTimestamp = p.latestTimestamp, limit
+		p.latestTimestamp, p.standIn = limit, limit
 	}
 	switch {
 	case !tai64nAfter(ts, p.latestTimestamp):
@@ -423,6 +426,7 @@ func (p *Peer) noteTimestamp(ts [tai64nSize]byte, now time.Time) {
 		if p.latestTimestamp == [tai64nSize]byte{} {
 			// The first from this peer: what it sent before now is old.
 			p.latestTimestamp = tai64n(now)
+			p.standIn = p.latestTimestamp
 		}
 	}
 	p.aheadLast = ts

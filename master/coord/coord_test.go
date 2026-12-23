@@ -57,17 +57,23 @@ type world struct {
 	// storeClock is the store's clock when set (setClock); the wall clock
 	// otherwise.
 	storeClock *atomic.Pointer[func() time.Time]
+	// clock is the coordinator's when set (setNow); the wall clock otherwise.
+	clock *atomic.Pointer[func() time.Time]
 	// keyOf is the key each session (by id) signed in with.
 	keyOf *sync.Map
 }
 
-// setClock sets the clock of the coordinator and of its store. (Assigning
-// w.c.Now alone moves the coordinator's only: what it writes, and the
-// certificates it issues, are then still dated by the wall clock.)
+// setClock sets the clock of the coordinator and of its store. (setNow alone
+// moves the coordinator's only: what it writes, and the certificates it
+// issues, are then still dated by the wall clock.)
 func (w *world) setClock(now func() time.Time) {
-	w.c.Now = now
+	w.setNow(now)
 	w.storeClock.Store(&now)
 }
+
+// setNow sets the coordinator's clock. (Not by assigning w.c.Now: the
+// server's goroutines read that, also after they have answered.)
+func (w *world) setNow(now func() time.Time) { w.clock.Store(&now) }
 
 func setup(t *testing.T) *world { t.Helper(); return setupWith(t, true) }
 
@@ -106,7 +112,13 @@ func setupWith(t *testing.T, relay bool) *world {
 	// Tests ask for "the current map" (version 0) again and again, and are
 	// never just restarted: the limits on both get their own tests.
 	c.StartHold, c.ResendEvery, c.ChangeDebounce = 0, 0, 0
-	w := &world{t: t, c: c, storeClock: clock, keyOf: &sync.Map{}}
+	w := &world{t: t, c: c, storeClock: clock, clock: &atomic.Pointer[func() time.Time]{}, keyOf: &sync.Map{}}
+	c.Now = func() time.Time {
+		if f := w.clock.Load(); f != nil {
+			return (*f)()
+		}
+		return time.Now()
+	}
 	if relay {
 		if err := c.EnsureRelay(host); err != nil {
 			t.Fatal(err)
@@ -548,7 +560,7 @@ func TestNodeAuthAndRenew(t *testing.T) {
 		t.Fatalf("early renew: %d", code)
 	}
 	base := time.Now().Add(4 * 24 * time.Hour)
-	w.c.Now = func() time.Time { return base }
+	w.setNow(func() time.Time { return base })
 	// Renew: a new serial. The old certificate is all the node holds until
 	// the answer has arrived: it works until the new one is first used
 	// (TestRenewAnswerLost), and a minute longer.
@@ -564,7 +576,7 @@ func TestNodeAuthAndRenew(t *testing.T) {
 	if _, code := w.sync(mac, 0); code != 200 {
 		t.Fatalf("new cert: %d", code)
 	}
-	w.c.Now = func() time.Time { return base.Add(2 * time.Minute) }
+	w.setNow(func() time.Time { return base.Add(2 * time.Minute) })
 	if code := post(t, old, w.srv.URL+api.PathSync, api.SyncRequest{}, nil); code != http.StatusConflict {
 		t.Fatalf("old cert once the new one is in use: %d, want 409", code)
 	}
@@ -805,7 +817,7 @@ func TestPolicyDrivesVisibility(t *testing.T) {
 
 func TestRotation(t *testing.T) {
 	w := setup(t)
-	w.c.Now = func() time.Time { return time.Now().Add(ca.IntermediateLifetime - ca.RotateBefore + time.Hour) }
+	w.setNow(func() time.Time { return time.Now().Add(ca.IntermediateLifetime - ca.RotateBefore + time.Hour) })
 	r, err := w.c.RotateIntermediates(host)
 	if err != nil || len(r) != 4 { // core, cloud, edge and relay
 		t.Fatalf("rotated %v: %v", r, err)

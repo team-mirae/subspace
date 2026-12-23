@@ -111,15 +111,21 @@ func FuzzParse(f *testing.F) {
 func upstreamAnswering(t *testing.T, rcode int, addr string) (netip.AddrPort, *atomic.Int32) {
 	t.Helper()
 	var n atomic.Int32
-	u, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
+	var u *net.UDPConn
+	var l *net.TCPListener
+	for try := 0; l == nil; try++ { // another program may have the TCP port of that number
+		var err error
+		if u, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}); err != nil {
+			t.Fatal(err)
+		}
+		if l, err = net.ListenTCP("tcp", net.TCPAddrFromAddrPort(u.LocalAddr().(*net.UDPAddr).AddrPort())); err != nil {
+			u.Close()
+			if try == 9 {
+				t.Fatal(err)
+			}
+		}
 	}
 	ap := u.LocalAddr().(*net.UDPAddr).AddrPort()
-	l, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(ap))
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { u.Close(); l.Close() })
 	reply := func(pkt []byte) []byte {
 		n.Add(1)

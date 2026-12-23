@@ -438,7 +438,7 @@ func TestForeignCertificatesRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	unknown := &node{name: "unknown", key: mac.key, client: w.mtls(chain, mac.key)}
-	w.c.Now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	w.setNow(func() time.Time { return time.Now().Add(2 * time.Minute) })
 	for _, path := range []string{api.PathSync, api.PathRenew} {
 		if code := postQuiet(unknown, w.srv.URL+path, struct{}{}); code != http.StatusUnauthorized {
 			t.Fatalf("%s with a certificate that is not on record: %d, want 401", path, code)

@@ -56,7 +56,7 @@ func TestNoNestedStoreLocks(t *testing.T) {
 	// rate limits however fast the test goes.
 	var mu sync.Mutex
 	now := time.Now()
-	w.c.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	w.setNow(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
 	step := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
 
 	stop := make(chan struct{})

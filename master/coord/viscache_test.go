@@ -67,7 +67,7 @@ func TestVisibilityFollowsTheStoreAndTheClock(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	w.c.Now = func() time.Time { return now.Add(30 * time.Minute) }
+	w.setNow(func() time.Time { return now.Add(30 * time.Minute) })
 	vm, _ := w.sync(vps, 0)
 	if p := peerNamed(vm, "mac"); p == nil || !p.MayOpen || len(p.Ports) != 1 || p.Ports[0].From != 5000 {
 		t.Fatalf("vps's map with the pinhole: %+v", p)
@@ -77,11 +77,11 @@ func TestVisibilityFollowsTheStoreAndTheClock(t *testing.T) {
 		t.Fatalf("mac admits %+v with the pinhole", mm.Inbound)
 	}
 	w.syncWith(mac, api.SyncRequest{WGPort: 51820, PQPort: 51998})
-	w.c.Now = func() time.Time { return now.Add(59 * time.Minute) }
+	w.setNow(func() time.Time { return now.Add(59 * time.Minute) })
 	if vm, _ = w.sync(vps, 0); !peerNamed(vm, "mac").MayOpen {
 		t.Fatal("the pinhole ended early")
 	}
-	w.c.Now = func() time.Time { return now.Add(61 * time.Minute) }
+	w.setNow(func() time.Time { return now.Add(61 * time.Minute) })
 	vm, _ = w.sync(vps, 0)
 	if p := peerNamed(vm, "mac"); p == nil || p.MayOpen || len(p.Ports) != 0 {
 		t.Fatalf("vps's map after the pinhole ended: %+v (the grant outlived its expiry)", p)

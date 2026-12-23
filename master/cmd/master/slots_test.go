@@ -464,7 +464,9 @@ func zeroWindowGET(c net.Conn) error {
 // is not.
 func TestSlotsZeroWindowHold(t *testing.T) {
 	lim := connLimits{nodeTotal: 64, nodePerClient: 8, anonTotal: 64, anonPerClient: 2}.limits()
-	lim.WriteStall = 500 * time.Millisecond
+	// (Longer than the 64 handshakes below take on a slow machine: the first
+	// of these connections is closed that long after it asked.)
+	lim.WriteStall = 2 * time.Second
 	s := newSlotsServer(t, lim)
 	var held []*tls.Conn
 	for n := range 8 { // 8 per /24: 8 /24s fill the pool

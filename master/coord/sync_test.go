@@ -95,18 +95,18 @@ func TestSharedView(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	w.c.Now = func() time.Time { return now.Add(30 * time.Minute) }
+	w.setNow(func() time.Time { return now.Add(30 * time.Minute) })
 	a := w.c.MeshView()
-	w.c.Now = func() time.Time { return now.Add(59 * time.Minute) }
+	w.setNow(func() time.Time { return now.Add(59 * time.Minute) })
 	if w.c.MeshView() != a {
 		t.Fatal("a new view although nothing expired")
 	}
-	w.c.Now = func() time.Time { return now.Add(61 * time.Minute) }
+	w.setNow(func() time.Time { return now.Add(61 * time.Minute) })
 	b := w.c.MeshView()
 	if b == a {
 		t.Fatal("the view outlived the pinhole's expiry")
 	}
-	w.c.Now = func() time.Time { return now.Add(10 * time.Minute) }
+	w.setNow(func() time.Time { return now.Add(10 * time.Minute) })
 	if w.c.MeshView() == b {
 		t.Fatal("a view made after the pinhole expired was used for a time before it did")
 	}
@@ -123,7 +123,7 @@ func TestSyncBuildsArePaced(t *testing.T) {
 	// The coordinator's clock stands still while the burst is used up, then
 	// 2.7 s on: the next token (one per 3 s) is always 300 ms away.
 	t0 := time.Now()
-	w.c.Now = func() time.Time { return t0 }
+	w.setNow(func() time.Time { return t0 })
 	var m *api.NetMap
 	for i := range 30 { // the burst
 		var code int
@@ -131,7 +131,7 @@ func TestSyncBuildsArePaced(t *testing.T) {
 			t.Fatalf("sync %d: %d", i, code)
 		}
 	}
-	w.c.Now = func() time.Time { return t0.Add(2700 * time.Millisecond) }
+	w.setNow(func() time.Time { return t0.Add(2700 * time.Millisecond) })
 	w.c.LongPoll = 1300 * time.Millisecond
 	_, before := w.c.Counts()
 	done := make(chan int, 1)
@@ -165,7 +165,7 @@ func TestSyncResendLimit(t *testing.T) {
 	base := time.Now()
 	clock := base
 	var mu sync.Mutex
-	w.c.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	w.setNow(func() time.Time { mu.Lock(); defer mu.Unlock(); return clock })
 	step := func(d time.Duration) { mu.Lock(); clock = clock.Add(d); mu.Unlock() }
 
 	lost := func() (*api.NetMap, int) { return w.sync(mac, 0) } // "I hold no map"

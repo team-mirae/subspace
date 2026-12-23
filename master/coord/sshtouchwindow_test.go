@@ -44,7 +44,7 @@ func newTouchRig(t *testing.T) *touchRig {
 	r := &touchRig{t: t, w: w, mac: mac, base: time.Now()}
 	now := r.base
 	r.now = &now
-	w.c.Now = func() time.Time { return *r.now }
+	w.setNow(func() time.Time { return *r.now })
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
 	r.line, _ = sshcert.MarshalAuthorizedKey(pub, "test")
 	return r

@@ -182,7 +182,7 @@ func TestRelayEnrollment(t *testing.T) {
 		t.Fatal("relay got a service certificate")
 	}
 	// Relays renew like other nodes, keeping their relay identity.
-	w.c.Now = func() time.Time { return time.Now().Add(4 * 24 * time.Hour) }
+	w.setNow(func() time.Time { return time.Now().Add(4 * 24 * time.Hour) })
 	var cr api.CertResponse
 	if code := post(t, aws.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, &cr); code != 200 {
 		t.Fatalf("relay renew: %d", code)
@@ -516,7 +516,7 @@ func TestRelayConfigVersionAcrossRestart(t *testing.T) {
 	aws := w.enrollRelay("aws")
 	var mu sync.Mutex
 	now := time.Now()
-	w.c.Now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	w.setNow(func() time.Time { mu.Lock(); defer mu.Unlock(); return now })
 	step := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
 	if err := w.c.Store.Update(host, "test.expiry", func(tx *store.Tx) error {
 		for i, n := range []*node{a, b} {
@@ -830,7 +830,7 @@ func TestRelaySyncCannotFloodTheStore(t *testing.T) {
 	// The clock moves by an offset: assigning Now while a connection's
 	// handshake reads it is a race.
 	var skew atomic.Int64
-	w.c.Now = func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	w.setNow(func() time.Time { return time.Now().Add(time.Duration(skew.Load())) })
 	aws := w.enrollRelay("aws")
 	if _, code := w.relaySync(aws, api.RelaySyncRequest{Day: "2026-11-24"}); code != http.StatusOK {
 		t.Fatalf("first relay sync: %d", code)

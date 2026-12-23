@@ -238,7 +238,7 @@ func TestServiceCertsRevokedWithNode(t *testing.T) {
 func TestEnrollStartFlood(t *testing.T) {
 	w := setup(t)
 	now := time.Now()
-	w.c.Now = func() time.Time { return now }
+	w.setNow(func() time.Time { return now })
 	start := func(remote string) (api.EnrollStartResponse, error) {
 		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		pkix, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
@@ -409,7 +409,7 @@ func TestRenameRevokesOldNameCerts(t *testing.T) {
 	}
 	// A plain renewal when due leaves the superseded certificate alone.
 	mac.client = w.mtls(cr.CertChain, mac.key)
-	w.c.Now = func() time.Time { return time.Now().Add(4 * 24 * time.Hour) }
+	w.setNow(func() time.Time { return time.Now().Add(4 * 24 * time.Hour) })
 	if code := post(t, mac.client, w.srv.URL+api.PathRenew, api.RenewRequest{}, nil); code != 200 {
 		t.Fatalf("plain renew: %d", code)
 	}
@@ -516,7 +516,7 @@ func TestSyncSkipsUnchangedMaps(t *testing.T) {
 	// Half the lease on, the same map is sent again with a new lease:
 	// without any change in the mesh a node's lease would otherwise run out.
 	base := time.Now()
-	w.c.Now = func() time.Time { return base.Add(api.NetMapLeaseValid/2 + time.Minute) }
+	w.setNow(func() time.Time { return base.Add(api.NetMapLeaseValid/2 + time.Minute) })
 	m4, code := w.sync(mac, m3.Version)
 	if code != http.StatusOK || !m4.LeaseExpires.After(m3.LeaseExpires.Add(time.Hour)) {
 		t.Fatalf("lease refresh at half time: %d", code)
@@ -532,14 +532,14 @@ func TestSyncMapPacing(t *testing.T) {
 	// (ECDSA P-521 + ML-DSA-87) can take seconds under the race detector,
 	// which would refill the bucket on a real clock.
 	base := time.Now()
-	w.c.Now = func() time.Time { return base }
+	w.setNow(func() time.Time { return base })
 	for i := range 30 {
 		if _, code := w.sync(mac, 0); code != http.StatusOK {
 			t.Fatalf("sync %d: %d", i, code)
 		}
 	}
 	// 2.8 s on, the next token (one per 3 s) is 200 ms away.
-	w.c.Now = func() time.Time { return base.Add(2800 * time.Millisecond) }
+	w.setNow(func() time.Time { return base.Add(2800 * time.Millisecond) })
 	start := time.Now()
 	m, code := w.sync(mac, 0)
 	if code != http.StatusOK || m == nil {
@@ -583,7 +583,7 @@ func TestSyncStateChangesLimited(t *testing.T) {
 	}
 	// The held-back state is not lost: once allowed again it is applied.
 	now := time.Now()
-	w.c.Now = func() time.Time { return now.Add(time.Hour) }
+	w.setNow(func() time.Time { return now.Add(time.Hour) })
 	w.syncWith(vps, api.SyncRequest{WGPort: 45000, PQPort: 51821})
 	mm, _ := w.sync(mac, 0)
 	var got []netip.AddrPort

@@ -13,8 +13,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"os"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -121,6 +124,12 @@ type linuxNet struct {
 	swept bool
 	// exit is the exit role this host has (setExit); nil for none.
 	exit *exitRole
+	// noExitLimit: the kernel refused the exit table with a limit on each
+	// client's connections, and took it without.
+	noExitLimit bool
+	// conntrackMax is the file with the size of the host's conntrack table
+	// ("": the kernel's; tests replace it).
+	conntrackMax string
 	// out is the table that keeps this node's traffic in the tunnel while
 	// an exit carries it (setExitGuard, outguard.go); nil for none.
 	out *outGuard
@@ -196,7 +205,31 @@ func (l *linuxNet) applyTablesLocked(warn bool) {
 	}
 	if x := l.exit; x != nil {
 		spec := netlink.ExitSpec{Interface: x.ifname, Local: l.addr, Clients: x.clients, Blocked: x.blocked, Others: x.others, OwnPorts: x.ports}
-		x.tableErr = commit(func() error { return l.nl.ApplyExitTable(ExitTableName, spec) })
+		apply := func() error {
+			err := l.nl.ApplyExitTable(ExitTableName, spec)
+			if err == nil || spec.PerClientLimit == 0 || !unsupported(err) {
+				return err
+			}
+			// As for the kernel datapath's table: a kernel that can't count
+			// connections gets the table without the limit.
+			spec.PerClientLimit = 0
+			if l.nl.ApplyExitTable(ExitTableName, spec) != nil {
+				return err
+			}
+			l.noExitLimit = true
+			if l.log != nil {
+				l.log.Warn("the kernel refused the exit clients' connection limit; the exit goes without it", "err", err)
+			}
+			return nil
+		}
+		// Once more if the limit is another one afterwards: the first table
+		// to use conntrack is what loads it, and its size shows only then.
+		for range 2 {
+			spec.PerClientLimit = l.exitClientLimit()
+			if x.tableErr = commit(apply); x.tableErr != nil || l.exitClientLimit() == spec.PerClientLimit {
+				break
+			}
+		}
 	}
 	if o := l.out; o != nil {
 		o.until = leaseEnd(outGuardLease)
@@ -206,6 +239,25 @@ func (l *linuxNet) applyTablesLocked(warn bool) {
 	l.ok, l.gen = alone, gen
 	l.signal.set(l.gerr != nil)
 	l.wakeOwedLocked()
+}
+
+// exitClientLimit is how many connections one client of the exit may have
+// open: as many as a peer of the kernel datapath, but not more than a quarter
+// of what the host's conntrack table holds, which on a host with half a
+// gigabyte of memory is as much as the limit itself. 0 for none.
+func (l *linuxNet) exitClientLimit() int {
+	if l.noExitLimit {
+		return 0
+	}
+	path := l.conntrackMax
+	if path == "" {
+		path = "/proc/sys/net/netfilter/nf_conntrack_max"
+	}
+	b, _ := os.ReadFile(path)
+	if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && n > 0 {
+		return max(1, min(perSourceConns, n/4))
+	}
+	return perSourceConns // conntrack is not loaded, or has no limit (0)
 }
 
 // watchGuard runs checkGuard when the ruleset, the interfaces or the clock
@@ -459,7 +511,7 @@ const (
 	// lease+leaseRenewEvery (the clock was set back).
 	leaseRenewEvery = time.Minute
 	// perSourceConns is how many connections one peer address may have
-	// open through the kernel datapath: the userspace filter's per-peer
+	// open through the kernel datapath, and one client through an exit node: the userspace filter's per-peer
 	// share of its flow table, applied to the kernel's conntrack table,
 	// which one peer with one open port could otherwise fill.
 	perSourceConns = 4096

@@ -641,7 +641,7 @@ func parseRetryAfter(v string, now time.Time) time.Duration {
 	d := defaultPoll
 	if v = strings.TrimSpace(v); v != "" {
 		if s, err := strconv.Atoi(v); err == nil {
-			d = time.Duration(s) * time.Second
+			d = time.Duration(min(max(s, 0), int(maxPoll/time.Second))) * time.Second // (can't wrap around)
 		} else if t, err := http.ParseTime(v); err == nil {
 			d = t.Sub(now)
 		}

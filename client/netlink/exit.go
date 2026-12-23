@@ -12,11 +12,13 @@ import (
 // nfInetPostRouting is NF_INET_POST_ROUTING.
 const nfInetPostRouting = 4
 
-// NFT_CT_STATUS, and the conntrack status bit of a connection whose
-// destination was rewritten (IPS_DST_NAT).
+// NFT_CT_STATUS, and the conntrack status bits of a connection whose first
+// packet has passed the host (IPS_CONFIRMED) and of one whose destination
+// was rewritten (IPS_DST_NAT).
 const (
-	nftCtStatus    = 2
-	ctStatusDstNAT = 1 << 5
+	nftCtStatus       = 2
+	ctStatusConfirmed = 1 << 3
+	ctStatusDstNAT    = 1 << 5
 )
 
 // The exit table's sets.
@@ -34,6 +36,7 @@ const nftTypeIfname = 41
 //
 //	set clients { type ipv4_addr; flags interval; elements = { C, ... } }
 //	set blocked { type ipv4_addr; flags interval; elements = { B, ... } }
+//	set newsrc4 { type ipv4_addr; size 65536; flags dynamic }    (with PerClientLimit)
 //	chain input {
 //		type filter hook input priority filter; policy accept;
 //		iifname IF ip daddr != L counter drop
@@ -46,6 +49,8 @@ const nftTypeIfname = 41
 //		iifname IF ip daddr @blocked counter drop
 //		iifname IF ct status dnat counter drop
 //		iifname IF ct state invalid counter drop
+//		iifname IF ct status confirmed ip saddr @clients accept    (with PerClientLimit)
+//		iifname IF ct state new ip saddr @clients add @newsrc4 { ip saddr ct count over N } counter drop    (with PerClientLimit)
 //		iifname IF ip saddr @clients accept
 //		iifname IF counter drop
 //		oifname IF ct state established,related accept
@@ -96,6 +101,18 @@ type ExitSpec struct {
 	// Others are the host's other interfaces, between which nothing is
 	// forwarded (none: the host forwards between them as it did before).
 	Others []string
+	// PerClientLimit, if not 0, is how many connections one client may have
+	// open through the exit: a new one beyond that is dropped, so that what
+	// one client keeps open doesn't fill the kernel's conntrack table, and
+	// with it stop the other clients' connections and the host's own. (What
+	// is closed is in that table for a while longer and not counted; the
+	// kernel makes room of it when the table is full.)
+	//
+	// It is a connection's first packet that is counted and held to the
+	// limit. Those that follow are let through before the rule: until the
+	// connection is answered they are "new" as well, and a client over its
+	// limit would lose them.
+	PerClientLimit int
 	// OwnPorts are the UDP ports of the node's own sockets (WireGuard, the
 	// key exchange), which no client's packet leaves from (zero: none).
 	OwnPorts PortRange
@@ -144,6 +161,9 @@ func (s *ExitSpec) validate() error {
 		if !c.Is4() {
 			return fmt.Errorf("netlink: invalid exit client %v", c)
 		}
+	}
+	if s.PerClientLimit < 0 || s.PerClientLimit > 1<<30 {
+		return fmt.Errorf("netlink: invalid per-client limit %d for an exit table", s.PerClientLimit)
 	}
 	if len(s.Blocked) == 0 {
 		return errors.New("netlink: an exit table needs the ranges it never forwards to")
@@ -227,13 +247,43 @@ func (x *exprList) masqueradeTo(r PortRange) {
 	})
 }
 
-// exitTableRequests builds the table of an exit node (ApplyExitTable).
-func exitTableRequests(name string, spec *ExitSpec) []request {
+// delRules removes every rule of the table; its chains and sets stay.
+func (b *nftBuilder) delRules() {
+	b.msg(nftMsgDelRule, 0, "flush table inet "+b.table, func(e *encoder) {
+		e.str(nftaRuleTable, b.table)
+	})
+}
+
+// delSet removes a set, which no rule may use any more.
+func (b *nftBuilder) delSet(name string) {
+	b.msg(nftMsgDelSet, 0, "delete set "+name, func(e *encoder) {
+		e.str(nftaSetTable, b.table)
+		e.str(nftaSetName, name)
+	})
+}
+
+// exitTableRequests builds the table of an exit node (ApplyExitTable). With
+// keep, a table of that name that is there already keeps newsrc4, where the
+// clients' open connections are counted: only a connection's first packet
+// gets it in there, so with a new set all that is open would be forgotten,
+// each time the table is made again. Everything else is made anew either way.
+func exitTableRequests(name string, spec *ExitSpec, keep bool) []request {
 	ifname := spec.Interface
 	b := &nftBuilder{table: name}
 	b.addTable()
-	b.delTable()
-	b.addTable()
+	if keep {
+		b.delRules()
+		// (Added first, for the ones that are not there.)
+		for _, s := range []string{setExitClients, setExitBlocked} {
+			b.newSet(s, nftSetInterval, nftTypeIPAddr, 4)
+			b.delSet(s)
+		}
+		b.newSet(setExitOthers, 0, nftTypeIfname, ifnamsiz)
+		b.delSet(setExitOthers)
+	} else {
+		b.delTable()
+		b.addTable()
+	}
 	set := func(name string, prefixes []netip.Prefix) uint32 {
 		id := b.newSet(name, nftSetInterval, nftTypeIPAddr, 4)
 		var iv []interval
@@ -249,6 +299,10 @@ func exitTableRequests(name string, spec *ExitSpec) []request {
 	}
 	clients := set(setExitClients, hosts)
 	blocked := set(setExitBlocked, spec.Blocked)
+	var meter uint32
+	if spec.PerClientLimit > 0 {
+		meter = b.newSetSized(setMeter4, nftSetEval, nftTypeIPAddr, 4, meterSize)
+	}
 	var others uint32
 	if len(spec.Others) > 0 {
 		others = b.ifnameSet(setExitOthers, spec.Others)
@@ -311,6 +365,25 @@ func exitTableRequests(name string, spec *ExitSpec) []request {
 		x.ctState(ctStateInvalid)
 		drop(x)
 	})
+	if spec.PerClientLimit > 0 {
+		b.rule(chainForward, "add rule: iifname "+ifname+" ct status confirmed ip saddr @"+setExitClients+" accept", func(x *exprList) {
+			in(x)
+			x.ctStatus(ctStatusConfirmed)
+			x.nfproto(true)
+			x.saddr(true)
+			x.lookup(setExitClients, clients)
+			x.verdict(nfAccept, "")
+		})
+		b.rule(chainForward, fmt.Sprintf("add rule: iifname %s ct state new ip saddr @%s add saddr to %s ct count over %d counter drop", ifname, setExitClients, setMeter4, spec.PerClientLimit), func(x *exprList) {
+			in(x)
+			x.ctState(ctStateNew)
+			x.nfproto(true)
+			x.saddr(true)
+			x.lookup(setExitClients, clients)
+			x.countOver(setMeter4, meter, spec.PerClientLimit)
+			drop(x)
+		})
+	}
 	b.rule(chainForward, "add rule: iifname "+ifname+" ip saddr @"+setExitClients+" accept", func(x *exprList) {
 		in(x)
 		x.nfproto(true)
@@ -364,7 +437,10 @@ func exitTableRequests(name string, spec *ExitSpec) []request {
 
 // ApplyExitTable atomically replaces the inet table called name with the
 // forwarding and NAT of an exit node (ExitSpec). It touches no other
-// table.
+// table. The clients' open connections stay counted (PerClientLimit), unless
+// the kernel doesn't take the table that way: then it is made from nothing.
+// A count made under another limit keeps that one until the client has no
+// connection left.
 func (c *Client) ApplyExitTable(name string, spec ExitSpec) error {
 	if err := validName("table", name); err != nil {
 		return err
@@ -372,5 +448,8 @@ func (c *Client) ApplyExitTable(name string, spec ExitSpec) error {
 	if err := spec.validate(); err != nil {
 		return err
 	}
-	return c.nftBatch(exitTableRequests(name, &spec))
+	if c.nftBatch(exitTableRequests(name, &spec, true)) == nil {
+		return nil
+	}
+	return c.nftBatch(exitTableRequests(name, &spec, false))
 }

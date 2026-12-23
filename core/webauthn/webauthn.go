@@ -340,6 +340,11 @@ func (c *Config) VerifyRegistration(challenge, clientDataJSON, attestationObject
 // of the key's size.
 const maxRSABits = 8192
 
+// maxAttestationCerts is how many certificates an attestation statement may
+// carry. The client sends them, and each one more is another crypto/x509 may
+// try to build a chain through. Real keys send one or two.
+const maxAttestationCerts = 8
+
 // Attestation certificate extension carrying the AAGUID.
 var oidFIDOAAGUID = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 45724, 1, 1, 4}
 
@@ -364,6 +369,9 @@ func (c *Config) verifyPacked(reg *Registration, stmt map[any]any, cred *PublicK
 	chain, ok := x5cV.([]any)
 	if !ok || len(chain) == 0 {
 		return errors.New("webauthn: packed attestation: bad x5c")
+	}
+	if len(chain) > maxAttestationCerts {
+		return fmt.Errorf("webauthn: packed attestation: %d certificates, at most %d are accepted", len(chain), maxAttestationCerts)
 	}
 	var certs []*x509.Certificate
 	for _, e := range chain {

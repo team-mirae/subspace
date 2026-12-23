@@ -88,7 +88,7 @@ func setupWith(t *testing.T, relay bool) *world {
 			return (*f)()
 		}
 		return time.Now()
-	}})
+	}, JournalBudget: db.JournalBudget})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -376,13 +376,12 @@ func runServe(parent context.Context, args []string) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		failed := syncFailures{log: log}
 		r.RunSync(ctx, core.Version, fetch, func(c *state.Config, err error) {
 			smu.Lock()
 			defer smu.Unlock()
 			if err != nil {
-				if st.LastSyncError == "" {
-					log.Warn("coordinator sync failed; serving on cached configuration", "err", err)
-				}
+				failed.note(st.LastSyncError == "", err, time.Now())
 				st.LastSyncError = err.Error()
 				return
 			}
@@ -452,6 +451,30 @@ func runServe(parent context.Context, args []string) error {
 	wg.Wait()
 	writeStatus()
 	return nil
+}
+
+// syncFailures logs syncs that failed.
+type syncFailures struct {
+	log       *slog.Logger
+	saidLarge time.Time // when it last said that the configuration is too large
+}
+
+// note logs a failed sync: the first one after a sync that worked, and one
+// that failed because the configuration is larger than the relay reads
+// whenever an hour has passed since the log last said so. That doesn't pass
+// by itself as a coordinator out of reach does, and meanwhile the relay hears
+// of no revoked certificate, no denylisted key and no new ticket key.
+func (f *syncFailures) note(first bool, err error, now time.Time) {
+	if errors.Is(err, coordclient.ErrTooLarge) {
+		if f.saidLarge.IsZero() || now.Sub(f.saidLarge) >= time.Hour {
+			f.saidLarge = now
+			f.log.Error("the relay configuration is larger than this relay reads; serving on the one it has: revoked certificates, denylist and ticket keys stay as they are until the coordinator sends a smaller one", "err", err)
+		}
+		return
+	}
+	if first {
+		f.log.Warn("coordinator sync failed; serving on cached configuration", "err", err)
+	}
 }
 
 // ---- status ----

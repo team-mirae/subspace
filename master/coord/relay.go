@@ -414,7 +414,7 @@ func (c *Coordinator) handleRelaySync(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if resp.Version != req.KnownVersion {
-			writeLargeJSON(w, r, resp)
+			c.noteConfigSize("relay", an.id.NodeID, writeLargeJSON(w, r, resp), len(resp.RevokedSerials))
 			return
 		}
 		select {

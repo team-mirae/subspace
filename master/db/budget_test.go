@@ -139,6 +139,43 @@ func TestReorderReplayIsBudgeted(t *testing.T) {
 			t.Errorf("%s by %+v: %v", c.action, c.a, err)
 		}
 	}
+
+	// The other way round: the user's nodes use up what they have together
+	// for service certificates and renames. Those wait then, on every node of
+	// the user, and nothing else does: no change in the browser, and nothing
+	// that nodes have to report or renew.
+	now = now.Add(24 * time.Hour)
+	node := func(id string) store.Actor { return store.Actor{UserID: admin.ID, Host: "node:" + id} }
+	for i := 0; ; i++ {
+		err := reorder(node("n1"), "node.service-cert")
+		if errors.Is(err, store.ErrBudget) {
+			break
+		}
+		if err != nil || i > 2000 {
+			t.Fatalf("commit %d of a node: %v", i, err)
+		}
+	}
+	if err := reorder(node("n2"), "node.rename"); !errors.Is(err, store.ErrBudget) {
+		t.Fatalf("another node of the same user: %v, want ErrBudget", err)
+	}
+	for _, c := range []struct {
+		a      store.Actor
+		action string
+	}{
+		{session, "credential.reorder"},
+		{session, "node.rename"},
+		{session, "auth.login"},
+		{host, "node.rename"},
+		{node("n1"), "node.renew"},
+		{node("n1"), "node.renew.used"},
+		{node("n1"), "relay.usage"},
+		{node("n1"), "ssh.cert"},
+		{store.Actor{UserID: "another", Host: "node:n3"}, "node.service-cert"},
+	} {
+		if err := reorder(c.a, c.action); err != nil {
+			t.Errorf("with the nodes' budget used up, %s by %+v: %v", c.action, c.a, err)
+		}
+	}
 }
 
 func TestJournalBudgetKeys(t *testing.T) {
@@ -148,6 +185,15 @@ func TestJournalBudgetKeys(t *testing.T) {
 		action string
 		want   string
 	}{
+		{store.Actor{UserID: "u1", Host: "node:n1"}, "node.service-cert", "u1 nodes"},
+		{store.Actor{UserID: "u1", Host: "node:n2"}, "node.rename", "u1 nodes"},
+		{store.Actor{UserID: "u1", Host: "node:n1"}, "node.renew.used", ""},
+		{store.Actor{UserID: "u1", Host: "node:n1"}, "node.renew.adopt", ""},
+		{store.Actor{UserID: "u1", Host: "node:n1"}, "relay.usage", ""},
+		{store.Actor{UserID: "u1", Host: "node:n1"}, "ssh.cert", ""},
+		{store.Actor{UserID: "u1", Host: "node:n1"}, "ssh.host-cert", ""},
+		{u, "node.rename", "u1"}, // on the account page
+		{store.Actor{Host: "host:root@c"}, "node.rename", ""},
 		{u, "credential.reorder", "u1"},
 		{u, "credential.rename", "u1"},
 		{u, "credential.add", "u1"},
@@ -164,8 +210,13 @@ func TestJournalBudgetKeys(t *testing.T) {
 		{store.Actor{Host: "host:root@c"}, "user.add", ""},
 		{store.Actor{Host: "master:maintenance"}, "auth.prune", ""},
 	} {
-		if got := db.JournalBudget(c.a, c.action); got != c.want {
+		got, shares := db.JournalBudget(c.a, c.action)
+		if got != c.want {
 			t.Errorf("%s by %+v: budget %q, want %q", c.action, c.a, got, c.want)
+		}
+		// The user's own budgets have one share each, the nodes' several.
+		if got != "" && (shares > 1) != strings.HasSuffix(got, " nodes") {
+			t.Errorf("%s by %+v: %d shares", c.action, c.a, shares)
 		}
 	}
 }

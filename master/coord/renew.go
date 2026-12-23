@@ -58,7 +58,10 @@ const (
 	renewOverlap    = time.Minute
 	restoreAdoptFor = 7 * 24 * time.Hour
 	// maxNodeCerts bounds the unexpired node certificates on record for
-	// one node. A node renewing when due holds two.
+	// one node, those a rename or a transfer revoked counted until they
+	// expire. A node renewing when due holds two, and one more for each
+	// rename in the last week (limitRenamed, roomToRename: an owner's
+	// renames stay below this).
 	maxNodeCerts = 12
 )
 

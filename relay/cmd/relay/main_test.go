@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -14,7 +15,10 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +31,7 @@ import (
 
 	"github.com/team-mirae/subspace/core/api"
 	"github.com/team-mirae/subspace/core/relayproto"
+	"github.com/team-mirae/subspace/relay/coordclient"
 	"github.com/team-mirae/subspace/relay/state"
 )
 
@@ -216,6 +221,37 @@ func TestCompatSettingsDefaultOn(t *testing.T) {
 		gotBind, gotAny, err := compatSettings()
 		if (err != nil) != c.wantErr || gotBind != c.wantBind || gotAny != c.wantAny {
 			t.Errorf("%s=%q %s=%q: %v, %v, %v", bind, c.bind, any, c.any, gotBind, gotAny, err)
+		}
+	}
+}
+
+// A failed sync is logged once until one works; a configuration too large to
+// read is logged as an error of its own, also when another failure came
+// before it, and again every hour.
+func TestSyncFailuresInTheLog(t *testing.T) {
+	var out bytes.Buffer
+	f := syncFailures{log: slog.New(slog.NewTextHandler(&out, nil))}
+	now := time.Now()
+	large := fmt.Errorf("sync: %w", coordclient.ErrTooLarge)
+	for i, c := range []struct {
+		first bool
+		err   error
+		after time.Duration
+		want  string // in the line logged; "" for none
+	}{
+		{true, errors.New("connection refused"), 0, "level=WARN"},
+		{false, errors.New("connection refused"), time.Minute, ""},
+		{false, large, time.Minute, "level=ERROR"},
+		{false, large, time.Minute, ""},
+		{true, large, 30 * time.Minute, ""},
+		{false, large, time.Hour, "larger than this relay reads"},
+		{true, errors.New("connection refused"), time.Minute, "level=WARN"},
+	} {
+		out.Reset()
+		now = now.Add(c.after)
+		f.note(c.first, c.err, now)
+		if got := out.String(); (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
+			t.Errorf("failure %d (%v) logged %q, want %q", i, c.err, got, c.want)
 		}
 	}
 }

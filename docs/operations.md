@@ -206,7 +206,11 @@ so the move is approved with a key.
 
 Owners rename their own nodes without an admin: `sudo subspace rename <new-name>` on the node,
 or the Rename button on the account page (a key touch). Relay and midway hosts are renamed
-with `master node rename` only. Each node can be renamed twice in 2 hours by its owner.
+with `master node rename` only. Each node can be renamed twice at once by its owner, then
+once a day, and all nodes of one owner together 120 times at once, then once every 2 hours. A
+rename revokes the node's certificates, so it is also refused while the node's services could not
+get theirs again ([what expires](#keys-and-certificates-what-expires)). `master node rename` has
+no such limits.
 The account page takes 20 names from one user, then one more every 5 minutes.
 
 On the device itself: `subspace down` / `subspace up` (stay enrolled), `sudo subspace logout`
@@ -414,7 +418,7 @@ the new node has another owner.
 | Tranche intermediates | 90 days | automatic, 30 days ahead (`master ca status`; `ca rotate` forces what is due) |
 | Node certificates | 7 days | automatic while the node is online |
 | Node keys | 180 days (90 in exposed tranches) | a node past its key lifetime is out of the mesh until `node reauthorize` or a new enrollment; `master status` warns ahead |
-| Mesh service certificates (`subspace cert issue`) | short-lived | re-issue on the node |
+| Mesh service certificates (`subspace cert issue`) | 7 days | re-issue on the node: at most 64 valid ones a node; at most 256 unexpired certificates on record for a node and 2048 for all nodes of one owner, the revoked ones counted |
 | SSH user certificates | 5 minutes | issued per login |
 | SSH host certificates | 30 days | automatic |
 | SSH user and host CAs (per tranche) | no expiry | not rotatable yet; if one is exposed, the remedy is a new tranche and re-enrolling its nodes |
@@ -592,4 +596,6 @@ change policy and routes. Work from this list rather than from what seems right 
 | Certificate for `CONTROL_HOST` not renewing | :443 and :80 reachable from the internet, DNS still points at the master's Elastic IP, `journalctl -u master | grep -i acme`. |
 | `over the memory limit: closed connections` in midway's log | midway held more than its bound (`limit_mb`) and closed busy connections, those with nothing at an upstream first. With `client jailed` lines around it: someone is flooding the gate, and it is holding. With none, and again and again: the routes carry more than the host has room for; give it more memory, or raise `-max-memory` in a drop-in if the host has some to spare (the default of `-max-conns` goes up with it, to 4096 at most). |
 | Requests to a route get 431, or their HTTP/2 connection closes | Their headers are over 64 KiB, cookies mostly: every route's are sent to every route that shares the domain they were set for. Clear them in the browser, or raise `-max-header-bytes`. |
+| `subspace cert issue` says `... unexpired certificates on record` (HTTP 429), and the master logs `service certificates refused` | The node, or its owner's nodes together, are at the bound on certificates that have not expired, revoked ones included. Certificates in use stay good. Issue each about once a week, not daily, and rename nodes with many services rarely; the message says when the first one expires. Something on the node that asks again and again shows in `master audit` as `node.service-cert`. |
+| `larger than this relay reads` in a relay's log, `near the size a relay reads` in the master's | A relay reads at most 4 MiB of configuration. Over that it stays on the one it has and hears of no revoked certificate, denylisted key or new ticket key. Nearly all of it is the list of revoked certificates (the master's line has their number), which gets shorter as they expire, within 7 days. |
 | Relay over its cap | `relay status` per owner; raise `RELAY_DAILY_CAP` or lower `RELAY_NODE_SHARE` in `/etc/relay/relay.env`, or add a relay elsewhere. |

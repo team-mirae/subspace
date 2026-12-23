@@ -107,7 +107,7 @@ func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 		// than one given now is not one of this coordinator's.)
 		half := req.LeaseExpires.Add(-GateLease / 2)
 		if !polling || cfg.Version != req.KnownVersion || !now.Before(half) || req.LeaseExpires.After(cfg.LeaseExpires) {
-			writeLargeJSON(w, r, cfg)
+			c.noteConfigSize("gate", id, writeLargeJSON(w, r, cfg), len(cfg.RevokedSerials))
 			return
 		}
 		// (At least a moment: a clock that stands still, as in a test, must

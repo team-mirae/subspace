@@ -6,6 +6,9 @@ import "time"
 
 // Hooks for the package's external tests.
 
+// MaxCertsPerNode is the bound on the certificates on record for a node.
+const MaxCertsPerNode = maxCertsPerNode
+
 // MeshView returns the shared view's identity: equal values are the same
 // view.
 func (c *Coordinator) MeshView() any { return c.mesh() }

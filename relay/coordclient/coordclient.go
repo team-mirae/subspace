@@ -115,6 +115,28 @@ func newClient(server string, cfg *tls.Config, cert func() *tls.Certificate) *Cl
 	return &Client{Server: server, http: dial(), dial: dial}
 }
 
+// maxAnswer is the largest answer read from the coordinator. (The coordinator
+// warns in its log when a relay's configuration comes near it: master/coord,
+// maxConfig.)
+const maxAnswer = 4 << 20
+
+// ErrTooLarge means the coordinator's answer is larger than this relay
+// reads. Nothing of it was used.
+var ErrTooLarge = fmt.Errorf("coordinator: the answer is larger than the %d MiB a relay reads", maxAnswer>>20)
+
+// readAnswer reads a response body whole, up to limit bytes; one byte more
+// is ErrTooLarge, not an answer cut off there that then fails to parse.
+func readAnswer(r io.Reader, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("coordinator: reading the answer: %w", err)
+	}
+	if int64(len(body)) > limit {
+		return nil, ErrTooLarge
+	}
+	return body, nil
+}
+
 // HTTPError is a non-success response.
 type HTTPError struct {
 	Status int
@@ -138,7 +160,10 @@ func (c *Client) post(ctx context.Context, path string, in, out any) (int, error
 		return 0, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := readAnswer(resp.Body, maxAnswer)
+	if err != nil && resp.StatusCode == http.StatusOK {
+		return resp.StatusCode, err // (the status of a refusal counts whatever its text is)
+	}
 	if resp.StatusCode == http.StatusNoContent {
 		return resp.StatusCode, nil
 	}

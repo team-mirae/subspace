@@ -13,11 +13,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -101,6 +104,38 @@ func TestAgainstFakeCoordinator(t *testing.T) {
 	sr, err := c2.RelaySync(ctx, api.RelaySyncRequest{Day: "2026-11-20"})
 	if err != nil || !sr.Enabled || len(sr.TicketKey) != 32 {
 		t.Fatalf("sync: %+v %v", sr, err)
+	}
+}
+
+// An answer is read whole or not at all: a relay configuration one byte
+// larger than the relay reads is an error that says so, not one cut off that
+// fails to parse for no visible reason.
+func TestAnswerLargerThanTheLimit(t *testing.T) {
+	var answer []byte
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(answer) }))
+	defer srv.Close()
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+	c, err := New(srv.URL, caFile, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := api.RelaySyncResponse{TicketKey: make([]byte, 32), Enabled: true, Version: 7}
+	for i := range 100_000 {
+		cfg.RevokedSerials = append(cfg.RevokedSerials, fmt.Sprintf("%032x", i))
+	}
+	b, _ := json.Marshal(cfg)
+	answer = append(b, strings.Repeat(" ", maxAnswer-len(b))...)
+	if resp, err := c.RelaySync(context.Background(), api.RelaySyncRequest{}); err != nil || len(resp.RevokedSerials) != 100_000 {
+		t.Fatalf("an answer as large as the limit: %v", err)
+	}
+	answer = append(answer, ' ')
+	resp, err := c.RelaySync(context.Background(), api.RelaySyncRequest{})
+	if !errors.Is(err, ErrTooLarge) || resp != nil {
+		t.Fatalf("an answer one byte over the limit: %v, want ErrTooLarge and no configuration", err)
+	}
+	if !strings.Contains(err.Error(), "larger than the 4 MiB") {
+		t.Fatalf("the error doesn't say what is wrong: %v", err)
 	}
 }
 

@@ -45,6 +45,9 @@ var (
 type renameError struct {
 	kind error
 	msg  string
+	// wait, of ErrRenameTooOften, is how long until a rename may go
+	// through (zero: not known).
+	wait time.Duration
 }
 
 func (e *renameError) Error() string { return e.msg }
@@ -79,8 +82,9 @@ func RenameNode(tx *store.Tx, id, name string) (model.Node, error) {
 
 // checkOwnRename checks that user userID may rename node id to name
 // themselves (from the node, or on the account page): the node is theirs,
-// active, and no relay or midway host, which only admins rename; and the
-// name is one it may take. A name held by another user's node, by a
+// active, and no relay or midway host, which only admins rename; the name is
+// one it may take; and the certificates the rename revokes can be issued
+// again (roomToRename). A name held by another user's node, by a
 // tranche or by a DNS record gets one answer, as at enrollment: separate
 // ones would let any member map every node and tranche name (finding #85).
 func checkOwnRename(r store.Reader, id, userID, name string, now time.Time) (model.Node, model.Tranche, error) {
@@ -90,22 +94,48 @@ func checkOwnRename(r store.Reader, id, userID, name string, now time.Time) (mod
 	}
 	switch {
 	case t.Relay || t.Gate:
-		return n, t, &renameError{ErrRenameRefused, "relays and midway hosts are renamed by an admin (master node rename)"}
+		return n, t, &renameError{kind: ErrRenameRefused, msg: "relays and midway hosts are renamed by an admin (master node rename)"}
 	case !nodeActive(r, &n, now):
-		return n, t, &renameError{ErrRenameRefused, "this node is not active (suspended, or its keys have expired); ask an admin"}
+		return n, t, &renameError{kind: ErrRenameRefused, msg: "this node is not active (suspended, or its keys have expired); ask an admin"}
 	case n.Name == name:
 		return n, t, nil
 	}
 	if len(store.Filter(r, db.Nodes, func(o *model.Node) bool { return o.Name == name && o.OwnerUserID == userID })) > 0 {
-		return n, t, &renameError{ErrNameTaken, fmt.Sprintf("you already have a node named %q", name)}
+		return n, t, &renameError{kind: ErrNameTaken, msg: fmt.Sprintf("you already have a node named %q", name)}
 	}
 	if err := db.CheckNodeName(r, &n, name); err != nil {
 		if errors.Is(err, ErrNameTaken) {
-			return n, t, &renameError{ErrNameTaken, fmt.Sprintf("the name %q is taken; pick another", name)}
+			return n, t, &renameError{kind: ErrNameTaken, msg: fmt.Sprintf("the name %q is taken; pick another", name)}
 		}
 		return n, t, err
 	}
-	return n, t, nil
+	return n, t, roomToRename(r, &n, now)
+}
+
+// allowRename checks that user userID may rename node id to name now, and
+// takes the rename from the limits on both, unless the node has the name
+// already. What is refused for another reason costs nothing.
+func (c *Coordinator) allowRename(id, userID, name string) error {
+	var err error
+	var same bool
+	c.Store.View(func(v *store.View) error {
+		var n model.Node
+		n, _, err = checkOwnRename(v, id, userID, name, c.Now())
+		same = n.Name == name
+		return nil
+	})
+	if err != nil || same {
+		return err
+	}
+	// The node's own limit first: a node that is over it takes nothing from
+	// what its owner's other nodes have left.
+	if ok, wait := c.take(limitRenamed, id); !ok {
+		return &renameError{kind: ErrRenameTooOften, msg: ErrRenameTooOften.Error(), wait: wait}
+	}
+	if ok, wait := c.take(limitRenamedOwner, userID); !ok {
+		return &renameError{kind: ErrRenameTooOften, msg: "the nodes of this owner were renamed too often lately; try again later", wait: wait}
+	}
+	return nil
 }
 
 // renameOwn renames node id for its owner userID, in tx (checkOwnRename,
@@ -118,7 +148,7 @@ func renameOwn(tx *store.Tx, id, userID, name string) (model.Node, model.Tranche
 	old, err := RenameNode(tx, id, name)
 	if errors.Is(err, ErrNameTaken) {
 		// Checked above; this is a race with another commit.
-		err = &renameError{ErrNameTaken, fmt.Sprintf("the name %q is taken; pick another", name)}
+		err = &renameError{kind: ErrNameTaken, msg: fmt.Sprintf("the name %q is taken; pick another", name)}
 	}
 	return old, t, err
 }
@@ -138,16 +168,30 @@ func (c *Coordinator) handleRename(w http.ResponseWriter, r *http.Request) {
 	}
 	var old model.Node
 	var t model.Tranche
-	err := c.Store.Update(nodeActor(an), "node.rename", func(tx *store.Tx) error {
-		var err error
-		old, t, err = renameOwn(tx, an.id.NodeID, an.id.OwnerID, req.Name)
-		return err
-	})
+	err := c.allowRename(an.id.NodeID, an.id.OwnerID, req.Name)
+	if err == nil {
+		err = c.Store.Update(nodeActor(an), "node.rename", func(tx *store.Tx) error {
+			var err error
+			old, t, err = renameOwn(tx, an.id.NodeID, an.id.OwnerID, req.Name)
+			return err
+		})
+	}
 	if err != nil {
 		// Not 409, which tells a node to renew first, whatever the call
 		// (client/daemon's session.call).
 		code := http.StatusInternalServerError
 		switch {
+		case errors.Is(err, ErrRenameTooOften):
+			var re *renameError
+			wait := time.Hour
+			if errors.As(err, &re) && re.wait > 0 {
+				wait = re.wait
+			}
+			tooManyFor(w, wait, err)
+			return
+		case errors.Is(err, store.ErrBudget):
+			tooManyFor(w, budgetWait, errNodesBudget)
+			return
 		case errors.Is(err, ErrNameInvalid):
 			code = http.StatusBadRequest
 		case errors.Is(err, ErrNameTaken), errors.Is(err, ErrRenameRefused), errors.Is(err, ErrNoSuchNode):
@@ -205,7 +249,7 @@ func (c *Coordinator) BeginRenameNode(sess model.Session, user model.User, id, n
 // an assertion by one of the user's keys made for this rename
 // (BeginRenameNode). A session alone renames nothing, however fresh. It
 // returns the node's old name. Renames of one node share a limit with the
-// node's own (limitRename), so its owner can't rename it faster than it can
+// node's own (limitRenamed), so its owner can't rename it faster than it can
 // renew.
 func (c *Coordinator) RenameOwnNode(sess model.Session, user model.User, id, name string, ap auth.Approval) (string, error) {
 	if sess.UserID != user.ID {
@@ -218,16 +262,8 @@ func (c *Coordinator) RenameOwnNode(sess model.Session, user model.User, id, nam
 	if testHookApproved != nil {
 		testHookApproved()
 	}
-	// The node is the user's before a token of its limit is taken.
-	c.Store.View(func(v *store.View) error {
-		_, _, err = checkOwnRename(v, id, user.ID, name, c.Now())
-		return nil
-	})
-	if err != nil {
+	if err := c.allowRename(id, user.ID, name); err != nil {
 		return "", err
-	}
-	if ok, _ := c.take(limitRename, id); !ok {
-		return "", ErrRenameTooOften
 	}
 	var old model.Node
 	err = c.Store.Update(actor, "node.rename", func(tx *store.Tx) error {

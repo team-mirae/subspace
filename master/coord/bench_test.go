@@ -43,7 +43,7 @@ func newBenchMeshAt(tb testing.TB, n, users int, clock func() time.Time) *benchM
 	tb.Helper()
 	const rp = "master.example.com"
 	actor := store.Actor{Host: "host:bench"}
-	s, _, err := store.Open(tb.TempDir(), db.Schema, store.Options{SnapshotEvery: 1 << 30, Now: clock})
+	s, _, err := store.Open(tb.TempDir(), db.Schema, store.Options{SnapshotEvery: 1 << 30, Now: clock, JournalBudget: db.JournalBudget})
 	if err != nil {
 		tb.Fatal(err)
 	}

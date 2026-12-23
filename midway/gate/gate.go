@@ -110,6 +110,7 @@ type Gate struct {
 	jtis   map[string]time.Time
 	limits *limits
 	bufs   bufPool // the proxies' copy buffers
+	gzip   gzipBudget
 
 	upgrades upgrades // open upgraded connections (WebSockets)
 
@@ -150,7 +151,8 @@ func New(source ConfigSource, log *slog.Logger) *Gate {
 		routes: map[string]*route{}, jtis: map[string]time.Time{},
 		readIdle: ReadIdle, writeIdle: WriteIdle, minRate: MinRate, progressGrace: ProgressGrace,
 		upgradesPerSite: DefaultMaxUpgradesPerSite, headerWait: UpstreamHeaderTimeout,
-		waitAfter: LongWaitAfter, longWaitsPerSite: DefaultMaxLongWaitsPerSite, limits: newLimits(), unserved: map[string]bool{}}
+		waitAfter: LongWaitAfter, longWaitsPerSite: DefaultMaxLongWaitsPerSite, limits: newLimits(), unserved: map[string]bool{},
+		gzip: gzipBudget{max: int64(CompressMemory(defaultMemory))}}
 }
 
 // OnConfig registers f to be called after every configuration the gate

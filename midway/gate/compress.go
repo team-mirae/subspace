@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"io"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,13 +22,29 @@ import (
 // chooses leaks the secret through that length (BREACH). A public route has
 // no session of the gate's to protect; user and mesh routes are never
 // compressed here, whatever the route says.
+//
+// An answer being compressed takes many times the memory of one that is
+// passed on, for as long as its client takes to read it. So what they may
+// hold together is bounded (gzipBudget), and an answer there is no room for
+// goes out as the upstream sent it, which every client can read.
 
-// minCompress is the smallest body worth compressing, when its length is
-// known.
-const minCompress = 1024
+const (
+	// minCompress is the smallest body worth compressing, when its length
+	// is known.
+	minCompress = 1024
+	// gzipMemory is what an answer counts for while it is being compressed:
+	// the writer's tables (about 1 MiB), the piece last read and the
+	// compressed bytes the client hasn't taken.
+	gzipMemory = 1280 << 10
+	// gzipAhead is how many compressed bytes are made before the client is
+	// given any, so that an answer of ordinary size is done with its writer
+	// before the first of them is sent, however slowly they are taken.
+	gzipAhead = 32 << 10
+)
 
 // compress turns resp into its gzip encoding if the route asks for it, the
-// client accepts it and the response qualifies (see compressible).
+// client accepts it, the response qualifies (see compressible) and there is
+// room for one more (see gzipBudget).
 func (g *Gate) compress(rt *route, resp *http.Response) {
 	if !rt.Compress || rt.Access != "public" || !compressible(resp) {
 		return
@@ -40,6 +57,13 @@ func (g *Gate) compress(rt *route, resp *http.Response) {
 	}
 	if resp.Request == nil || !acceptsGzip(resp.Request.Header) {
 		return
+	}
+	// HEAD gets the headers of the GET, and there is no body to encode.
+	if resp.Request.Method != http.MethodHead && resp.Body != nil && resp.Body != http.NoBody {
+		x := exchangeOf(resp.Request)
+		if x == nil || !x.compressBody(resp) {
+			return // as the upstream sent it, its headers too
+		}
 	}
 	h.Set("Content-Encoding", "gzip")
 	// The headers that described the plain bytes no longer hold: the length,
@@ -56,12 +80,7 @@ func (g *Gate) compress(rt *route, resp *http.Response) {
 	if et := h.Get("Etag"); et != "" && !strings.HasPrefix(et, "W/") {
 		h.Set("Etag", "W/"+et)
 	}
-	streams := resp.ContentLength < 0
 	resp.ContentLength = -1
-	if resp.Request.Method == http.MethodHead || resp.Body == nil || resp.Body == http.NoBody {
-		return // the headers of the GET, and no body to encode
-	}
-	resp.Body = g.newGzipBody(resp.Body, streams)
 }
 
 // compressible reports whether a response may be compressed: it has a body
@@ -153,66 +172,167 @@ func acceptsGzip(h http.Header) bool {
 	return any > 0
 }
 
-// gzipper is a gzip writer with the buffer it writes to; they are reused,
-// because a writer's tables are large.
+// gzipBudget is what the answers being compressed may hold in all. One
+// client may have half of it and one site three quarters (the same units as
+// for connections, see prefixes), so that nobody's slow readers keep
+// everyone else's answers from being compressed, and a page's worth of
+// requests at once finds room all the same.
+type gzipBudget struct {
+	mu               sync.Mutex
+	max              int64
+	held             int64
+	bySource, bySite map[netip.Addr]int64
+}
+
+// CompressMemory is what the answers being compressed may hold together
+// under a bound of memory for the whole process: a quarter of it, but
+// enough for one answer.
+func CompressMemory(memory uint64) uint64 { return max(memory/4, gzipMemory) }
+
+// SetCompressMemory sets what the answers being compressed may hold in all,
+// in bytes (default CompressMemory of the memory bound of a host whose
+// memory isn't known). Call it before serving.
+func (g *Gate) SetCompressMemory(max uint64) { g.gzip.max = int64(max) }
+
+// take counts one more answer in for a client and its site, unless that is
+// more than the client, the site or all of them may hold.
+func (b *gzipBudget) take(src, site netip.Addr) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.held+gzipMemory > b.max || b.bySource[src]+gzipMemory > max(b.max/2, gzipMemory) || b.bySite[site]+gzipMemory > max(b.max/4*3, gzipMemory) {
+		return false
+	}
+	if b.bySource == nil {
+		b.bySource, b.bySite = map[netip.Addr]int64{}, map[netip.Addr]int64{}
+	}
+	b.held += gzipMemory
+	b.bySource[src] += gzipMemory
+	b.bySite[site] += gzipMemory
+	return true
+}
+
+// give returns n bytes of what an answer took.
+func (b *gzipBudget) give(src, site netip.Addr, n int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.held -= n
+	if b.bySource[src] -= n; b.bySource[src] <= 0 {
+		delete(b.bySource, src)
+	}
+	if b.bySite[site] -= n; b.bySite[site] <= 0 {
+		delete(b.bySite, site)
+	}
+}
+
+// gzipper is a gzip writer and where it writes to. They are reused, because
+// a writer's tables are large. The pool needs no bound of its own: a new one
+// is made only when none is idle, so there are no more of them than the
+// budget allows (and one or two for each CPU), and the collector takes the
+// idle ones.
 type gzipper struct {
 	zw  *gzip.Writer
-	out bytes.Buffer
+	out *bytes.Buffer
 }
+
+func (z *gzipper) Write(p []byte) (int, error) { return z.out.Write(p) }
 
 var gzippers = sync.Pool{New: func() any {
 	z := &gzipper{}
-	z.zw = gzip.NewWriter(&z.out)
+	z.zw = gzip.NewWriter(z)
 	return z
 }}
 
 // gzipBody is a response body read through gzip.
 type gzipBody struct {
-	g       *Gate
-	src     io.ReadCloser
-	z       *gzipper
-	in      []byte
-	streams bool  // the upstream sends as it goes: pass every piece on at once
-	err     error // what Read returns once out is empty
+	g   *Gate
+	src io.ReadCloser
+	// The writer and the buffer for what src sends. They are given back when
+	// src has ended (z is nil then): what is left for the client is in out.
+	z     *gzipper
+	in    []byte
+	out   bytes.Buffer
+	ahead int   // how much out must hold before the client gets any; 1 for a body the upstream sends as it goes
+	err   error // what Read returns once src has ended and out is empty
+
+	// held is what the answer has of the gate's budget, for this client and
+	// its site, and conn the connection it is for (nil if not known).
+	held         int64
+	client, site netip.Addr
+	conn         *limitedConn
 }
 
-func (g *Gate) newGzipBody(src io.ReadCloser, streams bool) *gzipBody {
-	z := gzippers.Get().(*gzipper)
-	z.out.Reset()
-	z.zw.Reset(&z.out)
-	return &gzipBody{g: g, src: src, z: z, in: g.bufs.Get(), streams: streams}
+// compressBody replaces resp's body by its gzip encoding, if the budget has
+// room for it.
+func (x *exchange) compressBody(resp *http.Response) bool {
+	ip, _ := netip.ParseAddr(x.ip)
+	client, site := prefixes(ip)
+	if !x.g.gzip.take(client, site) {
+		return false
+	}
+	b := &gzipBody{g: x.g, src: resp.Body, z: gzippers.Get().(*gzipper), in: x.g.bufs.Get(), ahead: gzipAhead,
+		held: gzipMemory, client: client, site: site, conn: connOf(resp.Request)}
+	if resp.ContentLength < 0 {
+		b.ahead = 1 // pass every piece on at once
+	}
+	if b.conn != nil {
+		b.conn.gzip.Add(gzipMemory)
+	}
+	b.z.out = &b.out
+	b.z.zw.Reset(b.z)
+	x.gzip, resp.Body = b, b
+	return true
 }
 
 func (b *gzipBody) Read(p []byte) (int, error) {
-	if b.z == nil {
-		return 0, io.ErrClosedPipe
-	}
-	for b.z.out.Len() == 0 {
-		if b.err != nil {
-			return 0, b.err
-		}
+	for b.z != nil && b.out.Len() < b.ahead {
 		n, err := b.src.Read(b.in)
 		if n > 0 {
 			b.z.zw.Write(b.in[:n])
 		}
 		switch {
-		case err == io.EOF:
-			b.z.zw.Close() // the trailer: only a body that ended well gets one
-			b.err = io.EOF
 		case err != nil:
+			if err == io.EOF {
+				b.z.zw.Close() // the trailer: only a body that ended well gets one
+			}
 			b.err = err
-		case n > 0 && b.streams:
+			b.release(int64(b.out.Cap()))
+		case n > 0 && b.ahead == 1:
 			b.z.zw.Flush()
 		}
 	}
-	return b.z.out.Read(p)
+	if b.out.Len() == 0 {
+		return 0, b.err
+	}
+	return b.out.Read(p)
 }
 
-func (b *gzipBody) Close() error {
+// release gives back the writer, and what the answer has of the budget but
+// for keep bytes.
+func (b *gzipBody) release(keep int64) {
 	if b.z != nil {
+		b.z.out = nil
 		gzippers.Put(b.z)
 		b.g.bufs.Put(b.in)
 		b.z, b.in = nil, nil
 	}
+	if n := b.held - keep; n > 0 {
+		b.g.gzip.give(b.client, b.site, n)
+		if b.conn != nil {
+			b.conn.gzip.Add(-n)
+		}
+		b.held = keep
+	}
+}
+
+// end gives back all that the answer still holds. The exchange calls it when
+// the proxy is done with the request, in whatever way: the proxy closes the
+// body of an answer it could send, but not of one it panicked on.
+func (b *gzipBody) end() {
+	b.release(0)
+	b.out, b.err = bytes.Buffer{}, io.ErrClosedPipe
+}
+
+func (b *gzipBody) Close() error {
+	b.end()
 	return b.src.Close()
 }

@@ -265,6 +265,8 @@ func serve(args []string) error {
 	srv := publicServer(g, cfg, *maxHeader, log)
 	limit.Attach(srv)
 	limit.SetMemory(memory)
+	compress := gate.CompressMemory(memory)
+	g.SetCompressMemory(compress)
 	if os.Getenv("GOMEMLIMIT") == "" {
 		// The collector otherwise waits until the heap is twice what was
 		// live, which at the bound is a second time as much.
@@ -293,7 +295,7 @@ func serve(args []string) error {
 		}()
 		defer redir.Close()
 	}
-	log.Info("midway serving", "addr", ln.Addr().String(), "version", core.Version, "max_conns", conns, "memory_limit_mb", memory>>20)
+	log.Info("midway serving", "addr", ln.Addr().String(), "version", core.Version, "max_conns", conns, "memory_limit_mb", memory>>20, "compress_limit_mb", compress>>20)
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 	select {

@@ -97,6 +97,185 @@ func TestGuardMemory(t *testing.T) {
 	<-ended
 }
 
+// Connections that hold much go before those that hold little, wherever they
+// come from and however many there are: whoever wants to stay longer than an
+// ordinary visitor has to hold less.
+func TestGuardMemoryOrder(t *testing.T) {
+	type kind struct {
+		n        int    // connections
+		addr     string // of the i-th
+		state    http.ConnState
+		requests int   // at an upstream, on each
+		gzip     int64 // of the budget for compressing, on each
+		holds    uint64
+		rested   time.Duration // for how long it has had none at an upstream
+	}
+	// What a connection holds by itself, and with each answer.
+	const page, held = 100 << 10, 80 << 10
+	// One stream, compressed.
+	visitor := kind{1, "203.0.113.7:%d", http.StateActive, 1, gzipMemory, page + held + gzipMemory, 0}
+	for name, c := range map[string]struct{ visitors, others kind }{
+		"many answers, one connection from each /24": {visitor,
+			kind{64, "198.51.%d.1:1", http.StateActive, 80, 0, page + 80*held, 0}},
+		"many answers, from the visitor's own address": {visitor,
+			kind{4, "203.0.113.7:8%d", http.StateActive, 80, 0, page + 80*held, 0}},
+		"a few answers, from very many /24s": {visitor,
+			kind{250, "198.18.%d.1:1", http.StateActive, 2, 0, page + 2*held, 0}},
+		"one answer on each of many connections": {
+			kind{1, "203.0.113.7:%d", http.StateActive, 10, gzipMemory, page + 10*held + gzipMemory, 0},
+			kind{250, "198.51.100.9:%d", http.StateActive, 1, 0, page + held, 0}},
+		"nothing but what the server keeps": {
+			kind{1, "203.0.113.7:%d", http.StateActive, 10, 0, page + 10*held, 0},
+			kind{250, "198.51.100.%d:1", http.StateIdle, 0, 0, 300 << 10, 0}},
+		"an office of visitors": {
+			kind{60, "203.0.113.%d:1", http.StateActive, 1, gzipMemory, page + held + gzipMemory, 0},
+			kind{16, "198.51.%d.1:1", http.StateActive, 80, 0, page + 80*held, 0}},
+		"compressed answers": {
+			kind{1, "203.0.113.7:%d", http.StateActive, 12, gzipMemory, page + 12*held + gzipMemory, 0},
+			kind{16, "198.51.%d.1:1", http.StateActive, 10, 10 * gzipMemory, page + 10*(held+gzipMemory), 0}},
+		"requests only the server knows of": {
+			kind{1, "203.0.113.7:%d", http.StateActive, 40, gzipMemory, page + 40*held + gzipMemory, 0},
+			kind{64, "198.51.%d.1:1", http.StateActive, 0, 0, page + 100*held, time.Second}},
+		"many answers, and the visitor's request has just come or is just over": {
+			kind{1, "203.0.113.7:%d", http.StateActive, 0, 0, page, 0},
+			kind{16, "198.51.%d.1:1", http.StateActive, 80, 0, page + 80*held, 0}},
+		"idle connections, one from each /24": {
+			kind{1, "203.0.113.7:%d", http.StateActive, 3, gzipMemory, page + 3*held + gzipMemory, 0},
+			kind{250, "198.18.%d.1:1", http.StateIdle, 0, 0, page, 0}},
+	} {
+		l := NewConnLimiter(0, 1000, 1000)
+		start := time.Now()
+		l.now = func() time.Time { return start }
+		holds := map[*limitedConn]uint64{}
+		add := func(k kind) (conns []*testConn) {
+			for i := range k.n {
+				lc, tc, ok := l.testAdmit(fmt.Sprintf(k.addr, i))
+				if !ok {
+					t.Fatal("refused")
+				}
+				l.ConnState(lc, k.state)
+				for range k.requests {
+					lc.atUpstream()
+				}
+				lc.gzip.Store(k.gzip)
+				lc.rested = lc.rested.Add(-k.rested)
+				close(lc.ended)
+				holds[lc] = k.holds
+				conns = append(conns, tc)
+			}
+			return conns
+		}
+		visitors, others := add(c.visitors), add(c.others)
+		l.memory = func() (n uint64) {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			for lc := range l.conns {
+				n += holds[lc]
+			}
+			return n
+		}
+		// Room for all the visitors, and a little.
+		l.SetMemory(uint64(c.visitors.n)*c.visitors.holds + c.others.holds/2)
+		_, now := l.shed()
+		gone := 0
+		for _, tc := range visitors {
+			if tc.closed {
+				gone++
+			}
+		}
+		left := 0
+		for _, tc := range others {
+			if !tc.closed {
+				left++
+			}
+		}
+		if gone != 0 || left != 0 || now > l.maxMemory {
+			t.Errorf("%s: %d of %d visitors closed and %d of the %d others left; %d kB held, the bound is %d", name, gone, len(visitors), left, len(others), now>>10, l.maxMemory>>10)
+		}
+	}
+}
+
+// No more are closed than it takes, even when all hold the same.
+func TestGuardMemoryClosesEnough(t *testing.T) {
+	l := NewConnLimiter(0, 0, 0)
+	for i := range 200 {
+		lc, _, _ := l.testAdmit(fmt.Sprintf("198.18.%d.1:1", i))
+		l.ConnState(lc, http.StateActive)
+		lc.atUpstream()
+		close(lc.ended)
+	}
+	l.memory = func() uint64 { return 1000 * uint64(l.Conns()) }
+	l.SetMemory(150 * 1000)
+	if n, _ := l.shed(); n < 50 || n > 55 {
+		t.Fatalf("%d of 200 equal connections closed, with room for 150", n)
+	}
+}
+
+// On one connection of an address dozens of answers are held; a stream on
+// another goes on when that one is closed for them.
+func TestHeldAnswersGoFirst(t *testing.T) {
+	w := packedWorld(t)
+	l := NewConnLimiter(0, 0, 0)
+	var each atomic.Uint64
+	l.memory = func() uint64 { // each for a request at an upstream
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		n := uint64(0)
+		for c := range l.conns {
+			n += each.Load() * uint64(c.proxied)
+		}
+		return n
+	}
+	l.SetMemory(1000)
+	addr, client := w.serveTLS(t, l)
+	r, err := http.NewRequest("GET", "https://"+addr+"/flow", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Host = packed
+	stream, err := client.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Body.Close()
+
+	c, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// No window for any answer's body, and forty requests.
+	const path, answers = "/text/3000000", 40
+	out := append([]byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), h2Frame(4, 0, 0, []byte{0, 4, 0, 0, 0, 0})...)
+	head := append([]byte{0x82, 0x87, 0x04, byte(len(path))}, path...)
+	head = append(append(head, 0x01, byte(len(packed))), packed...)
+	for i := range uint32(answers) {
+		out = append(out, h2Frame(1, 5, 2*i+1, head)...)
+	}
+	c.Write(out)
+	eventually(t, "the requests at the upstream", func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		n := 0
+		for c := range l.conns {
+			n += c.proxied
+		}
+		return n == answers+1
+	})
+	each.Store(100)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go l.GuardMemory(ctx, slog.New(slog.DiscardHandler))
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.Copy(io.Discard, c); errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal("the connection that takes none of its answers is still open")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if _, err := io.ReadFull(stream.Body, make([]byte, 1000)); err != nil {
+		t.Fatalf("the stream: %v", err)
+	}
+}
+
 // What closed connections held is free only when the server has let go of
 // them and their requests have ended. No more are closed before that.
 func TestGuardMemoryLetsRequestsEnd(t *testing.T) {
@@ -187,9 +366,13 @@ func TestWebSocketDoesNotRest(t *testing.T) {
 		defer l.mu.Unlock()
 		return len(l.conns) == 1
 	})
-	if cs := l.closeSome(true); len(cs) != 0 {
-		t.Fatalf("%d connections rest, with only a WebSocket open", len(cs))
+	l.mu.Lock()
+	for c := range l.conns {
+		if c.rests() {
+			t.Error("a connection rests, with only a WebSocket open")
+		}
 	}
+	l.mu.Unlock()
 	u.echo("b")
 }
 

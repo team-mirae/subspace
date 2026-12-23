@@ -132,7 +132,7 @@ The `us-east-1` IAM alert stack (`deploy/aws/iam-alerts.yaml`), if deployed: abo
 - midway compresses what a `public` route sends only if the route says so (`-compress`,
   [`spec.md`](spec.md)): text and JSON leave at a quarter of their size. Set it on public routes
   whose upstream doesn't compress by itself and whose pages hold no secret next to text the
-  visitor chooses.
+  visitor chooses. What midway has no memory for compressing at a busy moment leaves as it is.
 - Egress prices for the first 10 TB/month: Seoul $0.126, Tokyo/Osaka/Sydney $0.114,
   Singapore/Hong Kong $0.120, Mumbai $0.1093, US/EU regions $0.090 per GB.
 

@@ -87,6 +87,7 @@ type exchange struct {
 	// closes both of its ends. timer calls it when the session is over.
 	cancel context.CancelFunc
 	timer  *time.Timer
+	gzip   *gzipBody // the answer's body, if the gate compresses it
 	// The writer has no deadlines to set (a test recorder): don't keep asking.
 	noWriteDeadline, noReadDeadline bool
 
@@ -361,6 +362,11 @@ func (x *exchange) proxy(r *http.Request) {
 	x.watchWait()
 	defer x.stopWait()
 	defer connOf(r).atUpstream()()
+	defer func() {
+		if x.gzip != nil {
+			x.gzip.end()
+		}
+	}()
 	x.rt.proxy.ServeHTTP(x, r.WithContext(ctx))
 }
 

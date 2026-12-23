@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	stdlog "log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -226,6 +227,10 @@ func (s *syncBuf) String() string {
 	return s.b.String()
 }
 
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
 // Finding #115: the TLS server name is whatever bytes the client sends. It
 // used to reach the journal as it came, so a name with a newline in it
 // wrote log lines of the sender's choosing. Wired as serve does it.
@@ -238,7 +243,10 @@ func TestServerNameCantWriteLogLines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: http.NotFoundHandler(), TLSConfig: cfg, ErrorLog: errorLog(log)}
+	// Each to a log of its own: of one client it writes only the first line
+	// at once (TestFailedHandshakesInTheLog).
+	each := stdlog.New(writerFunc(func(p []byte) (int, error) { return errorLog(log).Writer().Write(p) }), "", 0)
+	srv := &http.Server{Handler: http.NotFoundHandler(), TLSConfig: cfg, ErrorLog: each}
 	go srv.Serve(ln)
 	defer srv.Close()
 
@@ -370,15 +378,19 @@ func TestBounds(t *testing.T) {
 	}
 }
 
-// serve goes by them: a process of its own says at start what it took.
+// serve goes by them: a process of its own says at start what it took, and
+// warns of more connections than the memory has room for.
 func TestServeTakesTheBounds(t *testing.T) {
 	if args := os.Getenv("MIDWAY_TEST_SERVE"); args != "" {
 		t.Fatal(serve(strings.Fields(args)))
 	}
 	dir := t.TempDir()
-	for args, want := range map[string]string{
-		"-max-memory 64":                  fmt.Sprintf("max_conns=%d memory_limit_mb=64 compress_limit_mb=16", gate.DefaultConns(64<<20)),
-		"-max-memory 64 -max-conns 10000": "max_conns=10000 memory_limit_mb=64 compress_limit_mb=16",
+	room := gate.ConnRoom(64 << 20)
+	for args, want := range map[string]struct{ says, warns string }{
+		"-max-memory 64": {fmt.Sprintf("max_conns=%d memory_limit_mb=64 compress_limit_mb=16", room), ""},
+		fmt.Sprintf("-max-memory 64 -max-conns %d", room):   {fmt.Sprintf("max_conns=%d memory_limit_mb=64", room), ""},
+		fmt.Sprintf("-max-memory 64 -max-conns %d", room+1): {fmt.Sprintf("max_conns=%d memory_limit_mb=64", room+1), fmt.Sprintf("max_conns=%d room_for=%d memory_limit_mb=64", room+1, room)},
+		"-max-memory 64 -max-conns 10000":                   {"max_conns=10000 memory_limit_mb=64 compress_limit_mb=16", fmt.Sprintf("max_conns=10000 room_for=%d memory_limit_mb=64", room)},
 	} {
 		ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestServeTakesTheBounds$")
@@ -390,14 +402,19 @@ func TestServeTakesTheBounds(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		line := ""
+		line, warned := "", ""
 		for sc := bufio.NewScanner(out); !strings.Contains(line, "midway serving") && sc.Scan(); {
-			line = sc.Text()
+			if line = sc.Text(); strings.Contains(line, "level=WARN") && strings.Contains(line, "-max-conns") {
+				warned = line
+			}
 		}
 		stop()
 		cmd.Wait()
-		if !strings.Contains(line, want) {
-			t.Errorf("midway serve %s: %q, want %s", args, line, want)
+		if !strings.Contains(line, want.says) {
+			t.Errorf("midway serve %s: %q, want %s", args, line, want.says)
+		}
+		if (warned != "") != (want.warns != "") || !strings.Contains(warned, want.warns) {
+			t.Errorf("midway serve %s warns %q, want %q", args, warned, want.warns)
 		}
 	}
 }

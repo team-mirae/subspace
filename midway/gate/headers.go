@@ -19,12 +19,20 @@ var impersonating = map[string]bool{
 	"forwarded": true, "forwarded-for": true, "x-forwarded": true, "x-real-ip": true,
 	"x-client-ip": true, "client-ip": true, "true-client-ip": true, "cf-connecting-ip": true,
 	"x-cluster-client-ip": true, "fastly-client-ip": true, "x-originating-ip": true,
+	"cf-connecting-ipv6": true, "fly-client-ip": true, "x-azure-clientip": true,
+	"proxy-client-ip": true, "wl-proxy-client-ip": true, "x-original-forwarded-for": true,
+	// The host, as a proxy that changed it hands it on: links and redirects
+	// are built from it.
+	"x-host": true, "x-original-host": true,
 	// The method: Laravel, Symfony, Rack and ASP.NET run a POST carrying one
 	// of these as the method it names, past the route's method allowlist.
 	"x-http-method-override": true, "x-http-method": true, "x-method-override": true,
 	// The path: IIS-fronted and some PHP and Java applications route on
 	// these instead of the request line, past the route's path allowlist.
 	"x-original-url": true, "x-rewrite-url": true,
+	// The method and the path again, as nginx tells an authorization
+	// service what it is asked about.
+	"x-original-method": true, "x-original-uri": true,
 	// Who the user is, as an authenticating proxy in front of an
 	// application says it (Apache's and nginx's auth modules, Grafana,
 	// Gitea, Jenkins, Kubernetes' front proxy, and others). midway says
@@ -35,6 +43,7 @@ var impersonating = map[string]bool{
 	"x-authenticated-userid": true, "x-authenticated-groups": true, "x-credential-identifier": true,
 	"x-userinfo": true, "x-id-token": true, "x-access-token": true, "x-preferred-username": true,
 	"x-goog-iap-jwt-assertion": true, "x-ms-token-aad-id-token": true, "x-ms-token-aad-access-token": true,
+	"x-vouch-user": true, "x-sso-user": true,
 	"x-client-cert": true, "x-client-verify": true, "x-client-dn": true, "x-arr-clientcert": true,
 }
 
@@ -46,7 +55,7 @@ var impersonating = map[string]bool{
 var impersonatingPrefixes = []string{
 	"x-forwarded-", "midway-", "zeropoint-", "remote-", "x-remote-", "x-webauth-", "x-auth-request-", "x-authentik-",
 	"x-pomerium-", "x-goog-authenticated-user-", "x-ms-client-principal", "x-amzn-oidc-", "cf-access-",
-	"x-consumer-", "x-ssl-client", "ssl-client", "x-client-cert-",
+	"x-consumer-", "tailscale-user-", "x-ssl-client", "ssl-client", "x-client-cert-",
 }
 
 // sanitize removes client-controlled forwarding, midway and proxy

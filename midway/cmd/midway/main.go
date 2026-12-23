@@ -190,7 +190,7 @@ func serve(args []string) error {
 	certFile := fs.String("tls-cert", "", "static certificate (e.g. a wildcard for the gate domain) instead of ACME")
 	keyFile := fs.String("tls-key", "", "static certificate key")
 	refresh := fs.Duration("refresh", 30*time.Second, "how often to fetch routes at most; a daemon that waits for changes is asked again as soon as it answers")
-	maxConns := fs.Int("max-conns", 0, fmt.Sprintf("most connections the HTTPS listener holds (the HTTP one a quarter of it); when full, an idle one makes room, or a busy one of a site over its fair share; 0 for %d, or fewer if the memory midway may hold has no room for them", gate.DefaultMaxConns))
+	maxConns := fs.Int("max-conns", 0, fmt.Sprintf("most connections the HTTPS listener holds (the HTTP one a quarter of it); when full, an idle one makes room, or a busy one of a site over its fair share; 0 for %d, or fewer if the memory midway may hold has no room for them; a number over what it has room for is used, with a warning at start", gate.DefaultMaxConns))
 	maxPerIP := fs.Int("max-conns-per-ip", gate.DefaultMaxPerSource, "most connections of one client (IPv4 address or IPv6 /64)")
 	maxPerSite := fs.Int("max-conns-per-site", gate.DefaultMaxPerSite, "most connections of one IPv4 /24 or IPv6 /48")
 	maxWSPerSite := fs.Int("max-websockets-per-site", gate.DefaultMaxUpgradesPerSite, "most WebSockets one IPv4 /24 or IPv6 /48 may have open; 0 for no limit")
@@ -261,6 +261,9 @@ func serve(args []string) error {
 	// gate.ConnLimiter): the TLS layer goes on top, so a connection over a
 	// limit costs no handshake.
 	conns, memory := bounds(*maxConns, *maxMemory)
+	if room := gate.ConnRoom(memory); conns > room {
+		log.Warn("-max-conns is above what the memory limit has room for: with that many busy connections the host can run out of memory", "max_conns", conns, "room_for", room, "memory_limit_mb", memory>>20)
+	}
 	limit := gate.NewConnLimiter(conns, *maxPerIP, *maxPerSite)
 	srv := publicServer(g, cfg, *maxHeader, log)
 	limit.Attach(srv)
@@ -347,9 +350,10 @@ func publicServer(h http.Handler, cfg *tls.Config, maxHeader int, log *slog.Logg
 // failed handshakes mostly, with the error text of whoever caused them. It
 // writes through the structured handler, which quotes a message with
 // control bytes in it, so a hostile name or header can't start a new line
-// in the journal (finding #115).
+// in the journal (finding #115), and says little of many failed handshakes
+// (serverErrors).
 func errorLog(log *slog.Logger) *stdlog.Logger {
-	return slog.NewLogLogger(log.Handler(), slog.LevelInfo)
+	return stdlog.New(&serverErrors{log: log}, "", 0)
 }
 
 // certManager keeps one ACME certificate per route name.

@@ -65,10 +65,14 @@ const (
 	// budget, so idle connects can't lock nodes out: maxPerSource of it per
 	// source address (IPv4 address or IPv6 /64) and maxPerSite per IPv6
 	// /48, whose /64s are one party's. When the budget is full, a
-	// connection of whoever holds most of it makes room for a new one.
+	// connection of whoever holds most of it makes room for a new one. A
+	// source or a site that holds its share makes room with its own oldest,
+	// once that has had preKeep: a node's handshake is done well before, and
+	// at the pace below nobody can keep a share full of younger ones.
 	maxPreHandshake = 256
 	maxPerSource    = 8
 	maxPerSite      = 32
+	preKeep         = time.Second
 	// New connections are also paced, per source address and per IPv6 /48:
 	// a handshake costs the relay a key exchange, a signature and about
 	// 2.6 kB of answer whether or not a node is behind it, so the number
@@ -732,10 +736,9 @@ func (r *Relay) register(id api.NodeIdentity, leaf *x509.Certificate, req api.Re
 
 // ServeTLS accepts node connections on ln (a plain TCP listener; the TLS
 // layer is added here) until it is closed. A connection first takes a slot
-// of the small pre-handshake budget (refused when that, or its source
-// address's part of it, is full) and has handshakeTimeout to complete the
-// handshake with a valid node certificate; only then does it move to the
-// main budget (findings #18).
+// of the small pre-handshake budget (preAcquire) and has handshakeTimeout to
+// complete the handshake with a valid node certificate; only then does it
+// move to the main budget (findings #18).
 //
 // Only the listener being closed ends the loop. Any other error from Accept
 // (no descriptors left, a connection reset before it was taken) passes: the
@@ -781,41 +784,45 @@ func (r *Relay) ServeTLS(ln net.Listener) error {
 type preConn struct {
 	src, site netip.Addr // sourceKey and aggregateKey of its address
 	c         net.Conn
+	since     time.Time
 	elem      *list.Element // nil once the slot is given back
 }
 
 // preAcquire takes a pre-handshake slot for a connection from addr, or
-// returns nil if addr's source or site is over its pace or already holds
-// its share. With the whole budget in use, a connection still in its
-// handshake is closed to make room: refusing instead would let anyone who
-// can keep 256 idle connects open (a few dozen addresses) lock every node
-// out of registering. The one that goes is the oldest of the source holding
+// returns nil if addr's source or site is over its pace, or holds its share
+// with connections younger than preKeep. With the share or the whole budget
+// in use, a connection still in its handshake is closed to make room:
+// refusing instead would let anyone who can keep 256 idle connects open (a
+// few dozen addresses) lock every node out of registering, and an address is
+// often many nodes'. The one that goes is the oldest of the source holding
 // the most slots, so someone filling the budget loses their own connections
 // first, not the one handshake a node has in flight (finding #59).
 func (r *Relay) preAcquire(addr netip.Addr, c net.Conn, now time.Time) *preConn {
 	src, site := sourceKey(addr), aggregateKey(addr)
 	r.connMu.Lock()
 	defer r.connMu.Unlock()
-	if r.preBySrc[src] >= maxPerSource || (site.IsValid() && r.preBySite[site] >= maxPerSite) {
+	var old *preConn
+	if r.preBySrc[src] >= maxPerSource {
+		old = r.preFirstLocked(func(pc *preConn) bool { return pc.src == src })
+	} else if site.IsValid() && r.preBySite[site] >= maxPerSite {
+		old = r.preFirstLocked(func(pc *preConn) bool { return pc.site == site })
+	}
+	if old != nil && now.Sub(old.since) < preKeep {
 		return nil
 	}
 	if !r.acceptLim.allow(src, now, 1) || (site.IsValid() && !r.acceptSite.allow(site, now, 1)) {
 		return nil
 	}
-	if r.pre >= maxPreHandshake {
-		var old *preConn
-		most := 0
-		for e := r.preList.Front(); e != nil; e = e.Next() {
-			if pc := e.Value.(*preConn); r.preBySrc[pc.src] > most {
-				old, most = pc, r.preBySrc[pc.src]
-			}
-		}
+	if old == nil && r.pre >= maxPreHandshake {
+		old = r.preFirstLocked(func(*preConn) bool { return true })
+	}
+	if old != nil {
 		r.preDropLocked(old)
 		if old.c != nil {
 			old.c.Close() // its handshake fails; its handler finds the slot gone
 		}
 	}
-	pc := &preConn{src: src, site: site, c: c}
+	pc := &preConn{src: src, site: site, c: c, since: now}
 	pc.elem = r.preList.PushBack(pc)
 	r.pre++
 	r.preBySrc[src]++
@@ -823,6 +830,18 @@ func (r *Relay) preAcquire(addr netip.Addr, c net.Conn, now time.Time) *preConn 
 		r.preBySite[site]++
 	}
 	return pc
+}
+
+// preFirstLocked is the one of the connections in question that makes room
+// first: the oldest of the source that holds the most slots.
+func (r *Relay) preFirstLocked(in func(*preConn) bool) (first *preConn) {
+	most := 0
+	for e := r.preList.Front(); e != nil; e = e.Next() {
+		if pc := e.Value.(*preConn); in(pc) && r.preBySrc[pc.src] > most {
+			first, most = pc, r.preBySrc[pc.src]
+		}
+	}
+	return first
 }
 
 func (r *Relay) preRelease(pc *preConn) {

@@ -114,9 +114,10 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
     After that, the stream carries relayproto frames (Data without session/MAC; Deliver;
     Status) both ways, each at most `relayproto.MaxStreamFrame` (4096) bytes.
     Connection budgets: until the TLS handshake completes (3 s at most) a connection holds a slot
-    of a small pre-handshake budget (256, at most 8 per source IPv4 address or IPv6 /64); with a
-    verified node certificate it moves to the main budget (4096, at most 4 per node) and has 5 s
-    to send its registration. Idle connects can't hold the slots registered nodes need.
+    of a small pre-handshake budget (256, at most 8 per source IPv4 address or IPv6 /64, whose
+    oldest makes room for the next once it is a second old); with a verified node certificate it
+    moves to the main budget (4096, at most 4 per node) and has 5 s to send its registration. Idle
+    connects can't hold the slots registered nodes need.
   - UDP listener: Echo → EchoReply (anyone; the request is padded to the size of the largest
     reply, and answers are rate limited per source address); Bind/Keepalive attach the UDP source
     to the session; Data → forward. Bind, Keepalive and Data carry `session | counter | … | MAC`
@@ -271,7 +272,7 @@ Everything here is optional and negotiated: a v0.5.8 relay still serves v0.5.7 n
 - The relay configuration's version is a digest of its content (compare for equality only). Its denylist includes the keys of deleted nodes for 24 hours.
 
 ### Limits on the relay (findings #95, #102, #59)
-- Accepted connections: 4 a second, burst 32, per source, and 16 a second, burst 128, per IPv6 /48, before any TLS work. Pre-handshake slots: 8 per source, 32 per /48, 256 in all; eviction takes from the source holding most.
+- Accepted connections: 4 a second, burst 32, per source, and 16 a second, burst 128, per IPv6 /48, before any TLS work. Pre-handshake slots: 8 per source, 32 per /48, 256 in all; eviction takes from the source holding most. A source or a /48 that holds its share makes room for its next connection with its own oldest once that is a second old, longer than a node's handshake takes; while all are younger the newcomer is refused.
 - Echo: 10 a second, burst 20, per source, and 100 a second, burst 200, for the whole relay; a registered node's bound address has its own bucket. Per-source limits are a fixed hashed table that cannot fill.
 - Status: 20 a second per node, UDP and stream together. Since v0.5.19 also one per burst: frames for the same destination refused for the same reason within 250 ms of an answer get none of their own (the fragments of a key exchange message to a peer that is away drew three or four, at every retry). A node believes one answer for 5 s, or until the cap resets. Until v0.5.7 Status answers on the stream were unlimited and uncounted.
 - A stream frame of 0 or more than 65,535 bytes is an error. A relay's `Expires` brings a node back at most once a minute.

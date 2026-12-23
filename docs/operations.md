@@ -290,6 +290,11 @@ A route that reaches its review date stops (fail closed); `master status` lists 
 soon. On the gate host, `midway routes` shows the table midway got and which routes it won't
 serve.
 
+`-compress` has midway gzip a public route's text and JSON, which costs less to send
+([`cost-aws.md`](cost-aws.md)). Set it only where everyone gets the same bytes. midway doesn't
+know an application's own sign-in: a page that holds a visitor's secret (a CSRF token, a key) next
+to text from the request gives the secret away through the length of its compressed answers.
+
 To move every route to another domain: point `NEWDOMAIN` and `*.NEWDOMAIN` at midway first,
 then `master config set gate_domain NEWDOMAIN` and `systemctl restart master`
 ([`deploy-next.md`](deploy-next.md#moving-the-gate-domain)). midway gets certificates for the

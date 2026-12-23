@@ -36,6 +36,7 @@ import (
 	"github.com/team-mirae/subspace/client/control"
 	"github.com/team-mirae/subspace/client/datapath"
 	"github.com/team-mirae/subspace/client/meshdns"
+	"github.com/team-mirae/subspace/client/meshtime"
 	"github.com/team-mirae/subspace/client/oshook"
 	"github.com/team-mirae/subspace/client/pq"
 	"github.com/team-mirae/subspace/client/relaynet"
@@ -95,6 +96,9 @@ type Daemon struct {
 	exitID atomic.Pointer[string]
 	pins   *pinStore
 	log    *slog.Logger
+	// clock is the coordinator's time, which the messages between nodes are
+	// dated by. The control client of each session keeps it right (askTime).
+	clock *meshtime.Clock
 	// peerUID reads a socket caller's uid (tests replace it).
 	peerUID func(net.Conn) (int, error)
 	// openSession brings the tunnel up (newSession; tests replace it).
@@ -196,7 +200,8 @@ func New(cfg Config) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &Daemon{cfg: cfg, log: cfg.Log, st: st, pins: newPinStore(st.Pins)}
+	d := &Daemon{cfg: cfg, log: cfg.Log, st: st, pins: newPinStore(st.Pins), clock: meshtime.New(cfg.Log)}
+	d.clock.Load(cfg.StateDir)
 	d.exitChoice.Store(&exitPick{name: st.ExitNode, hold: st.ExitHold})
 	d.exitID.Store(&st.ExitNodeID)
 	return d, nil
@@ -243,6 +248,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.closed = true
 	d.stopLocked()
 	d.mu.Unlock()
+	// (After the session: nothing is dated later than this any more.)
+	if err := d.clock.Save(d.cfg.StateDir); err != nil {
+		d.log.Warn("saving the coordinator's time for the next start", "err", err)
+	}
 	return nil
 }
 
@@ -350,6 +359,7 @@ type session struct {
 	applyTimes applyTimes
 	renewTimes renewTimes
 	syncTimes  syncTimes
+	asking     atomic.Bool // the coordinator is being asked for the time (askTime)
 	pathTimes  pathTimes
 	dnsTimes   dnsTimes
 	netTimes   netTimes

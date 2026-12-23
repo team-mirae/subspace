@@ -86,7 +86,7 @@ func (l *links) peerOfRelayed(a netip.AddrPort) (wireguard.PublicKey, bool) {
 // relay path is and whose, the PQ manager's part in handshakes, and who to
 // tell when the device can't go on.
 func (l *links) deviceOptions(d *Daemon, filter wgdev.Filter, log *slog.Logger) wgdev.Options {
-	return wgdev.Options{Filter: filter, Log: log,
+	return wgdev.Options{Filter: filter, Log: log, Date: d.clock.Now,
 		// The interface's MTU (datapath brings it up with this one):
 		// padding never grows a packet past it (findings P4).
 		MTU:           wireguard.DefaultMTU,
@@ -295,6 +295,7 @@ func (s *session) setupRelays() error {
 	if sock != nil {
 		paths = relaynet.NewPaths(rel, func(k relaynet.Key) netip.AddrPort { return paths.Virtual(k, relaynet.VirtualWGPort) })
 		sock.SetRelay(rel, paths)
+		sock.SetDate(d.clock.Now)
 		// Punch calls (relaynet.Paths.Rounds): where this node tells a
 		// relayed peer to probe it, and which of a caller's addresses it
 		// probes. What a probe confirms moves an endpoint at once, not at
@@ -412,6 +413,7 @@ func callAddrs(subnets []netip.Prefix, def netip.Addr, mapped []netip.AddrPort, 
 // and a socket that died is the session's end.
 func (s *session) wirePQ(m *pq.Manager) {
 	d, l, rel, paths := s.d, s.links, s.rel, s.paths
+	m.SetDate(d.clock.Now)
 	m.SetVia(func(to netip.AddrPort, frame []byte) bool {
 		peer, ok := paths.PeerOf(to)
 		if !ok {

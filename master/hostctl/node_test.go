@@ -88,6 +88,16 @@ func TestNodeReauthorize(t *testing.T) {
 	mustRefuse(t, c, "1 to 90", "node reauthorize", "aws", "-days", "91")
 	mustRefuse(t, c, "1 to 180", "node reauthorize", "web1", "-days", "181")
 	mustRefuse(t, c, "1 to 180", "node reauthorize", "web1", "-days", "-5")
+	// (2^64 nanoseconds and 25 minutes: not 25 minutes.)
+	mustRefuse(t, c, "1 to 180", "node reauthorize", "web1", "-days", "213504")
+	for _, s := range []string{"213504d", "106752d", "36501d", "0d", "-1d"} {
+		if d, err := parseDays(s); err == nil {
+			t.Errorf("parseDays(%q) = %v", s, d)
+		}
+	}
+	if d, err := parseDays("36500d"); err != nil || d != 36500*24*time.Hour {
+		t.Errorf("a hundred years: %v, %v", d, err)
+	}
 	mustRefuse(t, c, "no node", "node reauthorize", "nosuch")
 	mustRun(t, c, "node reauthorize", "web1", "-days", "180")
 

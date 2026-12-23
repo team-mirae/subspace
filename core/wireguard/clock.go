@@ -102,6 +102,14 @@ func noteSleeps() {
 	sleeps.Unlock()
 }
 
+// sleepsKnownSince reports whether the log still has the reading that was in
+// force at then. It drops the oldest after the first when it is full.
+func sleepsKnownSince(then time.Time) bool {
+	sleeps.Lock()
+	defer sleeps.Unlock()
+	return len(sleeps.at) < maxSleeps || !sleeps.at[1].After(then)
+}
+
 // sleptBetween is how long the system slept between then and now (both
 // with monotonic readings), as far as the log can tell. It errs long, never
 // short: a sleep logged after then, which might have come before it, counts.

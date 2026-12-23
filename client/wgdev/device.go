@@ -99,6 +99,9 @@ type Options struct {
 	// rekey timer runs out within a couple of seconds of that waits for it
 	// instead of handshaking twice (findings W3).
 	RotationDue func(peer wireguard.PublicKey) time.Time
+	// Date is the clock handshakes are dated by, and the peers' held against
+	// (client/meshtime); nil: the system's.
+	Date func() time.Time
 	// OnFatal is called, once and on its own goroutine, when reading the
 	// socket or the TUN keeps failing: the device can't carry traffic and
 	// its owner should replace it.
@@ -437,7 +440,7 @@ func newDevice(priv wireguard.PrivateKey, conn PacketConn, tun TUN, o Options, n
 	if err != nil {
 		return nil, err
 	}
-	l.Now = now
+	l.Now, l.Date = now, o.Date
 	if o.Log == nil {
 		o.Log = slog.New(slog.DiscardHandler)
 	}

@@ -55,6 +55,7 @@ var (
 	ErrUnexpectedState  = errors.New("wireguard: message does not match handshake state")
 	ErrWrongReceiver    = errors.New("wireguard: receiver index mismatch")
 	ErrNoCookieExpected = errors.New("wireguard: no mac1 sent to match cookie reply")
+	ErrNoTimestamp      = errors.New("wireguard: no timestamp left that comes after the last one sent")
 )
 
 // Local is this node's static identity. It is safe for concurrent use.
@@ -73,6 +74,10 @@ type Local struct {
 	// crypto/rand.
 	Now  func() time.Time
 	Rand io.Reader
+	// Date is the clock initiations are dated by, and held against: one
+	// that the peers go by too (client/meshtime). Ages are counted on Now.
+	// nil: Now.
+	Date func() time.Time
 
 	cookieMu       sync.Mutex
 	cookieSecret   [32]byte
@@ -96,6 +101,14 @@ func NewLocal(priv PrivateKey) (*Local, error) {
 	l.mac1Key = hashOf([]byte(labelMAC1), l.public[:])
 	l.cookieKey = hashOf([]byte(labelCookie), l.public[:])
 	return l, nil
+}
+
+// date is the time for initiations' timestamps.
+func (l *Local) date() time.Time {
+	if l.Date != nil {
+		return l.Date()
+	}
+	return l.Now()
 }
 
 // Public returns the local static public key.
@@ -145,6 +158,7 @@ type Peer struct {
 	// freshTimestamp; aheadFirst and aheadLast are zero for none.)
 	latestTimestamp       [tai64nSize]byte
 	aheadFirst, aheadLast [tai64nSize]byte
+	standIn               [tai64nSize]byte // latestTimestamp if no initiation carried it
 	lastInitiation        time.Time
 
 	// Towards the remote: mac1/cookie keys derived from its public key, the
@@ -217,6 +231,17 @@ func (p *Peer) CreateInitiation(localIndex uint32) ([]byte, error) {
 		return nil, p.ssErr
 	}
 	l := p.local
+	// Later than the last one, whatever the clock says: a clock that was
+	// ahead and has been set back would otherwise have every peer refuse
+	// this node's initiations as replays until it gets there again.
+	ts := tai64n(l.date())
+	if !tai64nAfter(ts, p.sentTimestamp) {
+		var ok bool
+		if ts, ok = tai64nNext(p.sentTimestamp); !ok {
+			return nil, ErrNoTimestamp
+		}
+	}
+	p.sentTimestamp = ts
 	eph, err := l.ephemeral()
 	if err != nil {
 		return nil, err
@@ -245,14 +270,6 @@ func (p *Peer) CreateInitiation(localIndex uint32) ([]byte, error) {
 	mixHash(&h, msg[initStatic:initTimestamp])
 
 	kdf(c[:], p.ss[:], &c, &key)
-	// Later than the last one, whatever the clock says: a clock that was
-	// ahead and has been set back would otherwise have every peer refuse
-	// this node's initiations as replays until it gets there again.
-	ts := tai64n(l.Now())
-	if !tai64nAfter(ts, p.sentTimestamp) {
-		ts = tai64nNext(p.sentTimestamp)
-	}
-	p.sentTimestamp = ts
 	aeadSeal(msg[initTimestamp:initMAC1], &key, ts[:], h[:])
 	mixHash(&h, msg[initTimestamp:initMAC1])
 	clear(key[:])
@@ -322,14 +339,14 @@ func (l *Local) ConsumeInitiation(msg []byte, lookup func(PublicKey) *Peer) (*Pe
 
 	// Only now, with the message fully authenticated, apply replay and flood
 	// checks and touch the peer's state.
-	now := l.Now()
-	if !p.freshTimestamp(ts, now) {
+	now, date := l.Now(), l.date()
+	if !p.freshTimestamp(ts, date) {
 		return nil, ErrReplayedHS
 	}
 	if !p.lastInitiation.IsZero() && now.Sub(p.lastInitiation) < HandshakeInitiationRate {
 		return nil, ErrFlood
 	}
-	p.noteTimestamp(ts, now)
+	p.noteTimestamp(ts, date)
 	p.lastInitiation = now
 
 	p.state = hsInitiationConsumed
@@ -342,8 +359,13 @@ func (l *Local) ConsumeInitiation(msg []byte, lookup func(PublicKey) *Peer) (*Pe
 }
 
 // maxClockAhead is how far ahead of this node's clock the timestamp of an
-// initiation may be for both clocks to pass for right.
-const maxClockAhead = 2 * time.Minute
+// initiation may be for both clocks to pass for right. clockSetBack is how
+// much further ahead of it one that passed is found when the clock was set
+// back since, and not just put right by a second or a few.
+const (
+	maxClockAhead = 2 * time.Minute
+	clockSetBack  = 10 * time.Second
+)
 
 // freshTimestamp reports whether an initiation with the timestamp ts may be
 // taken: whether it is later than every one taken before.
@@ -355,13 +377,33 @@ const maxClockAhead = 2 * time.Minute
 // first and the last of them is taken again, and a timestamp that is not
 // ahead is held against the latest of the others. If it was this node's
 // clock, it gets to them when it is put right, and they count like any
-// other. No timestamp is taken twice either way. p.mu is held.
+// other. No timestamp is taken twice either way.
+//
+// The third case is that both were wrong and are right again, which is one
+// clock's doing where the nodes go by the same (Date). The latest timestamp
+// is then itself ahead, by as much as the clock was, and a peer that has
+// started again since, and forgotten it, would be kept out for that long. So
+// it is moved to those ahead, and the end of the two minutes takes its
+// place, which comes after all that was taken while the clock was right: the
+// peer is heard two minutes after its first try. Only here can a timestamp be taken a second
+// time, by an initiation from while the clocks were wrong, recorded and sent
+// again when its time comes, if the peer has sent none later by then. It
+// gets a response and nothing else: the session can't be confirmed without
+// the peer's keys. p.mu is held.
 func (p *Peer) freshTimestamp(ts [tai64nSize]byte, now time.Time) bool {
 	limit := tai64n(now.Add(maxClockAhead))
 	if tai64nAfter(p.aheadLast, p.latestTimestamp) && !tai64nAfter(p.aheadLast, limit) {
 		p.latestTimestamp = p.aheadLast
 		clear(p.aheadFirst[:])
 		clear(p.aheadLast[:])
+	}
+	if tai64nAfter(p.latestTimestamp, tai64n(now.Add(maxClockAhead+clockSetBack))) {
+		if p.aheadLast == [tai64nSize]byte{} {
+			p.aheadFirst, p.aheadLast = p.latestTimestamp, p.latestTimestamp
+		} else if p.latestTimestamp != p.standIn {
+			p.aheadFirst = p.latestTimestamp
+		}
+		p.latestTimestamp, p.standIn = limit, limit
 	}
 	switch {
 	case !tai64nAfter(ts, p.latestTimestamp):
@@ -384,6 +426,7 @@ func (p *Peer) noteTimestamp(ts [tai64nSize]byte, now time.Time) {
 		if p.latestTimestamp == [tai64nSize]byte{} {
 			// The first from this peer: what it sent before now is old.
 			p.latestTimestamp = tai64n(now)
+			p.standIn = p.latestTimestamp
 		}
 	}
 	p.aheadLast = ts

@@ -69,7 +69,10 @@ const (
 // Client talks to one coordinator.
 type Client struct {
 	Server string // https://control_host
-	http   *http.Client
+	// Dated, if set, is told when each answer came, when its request was
+	// sent, and the time the coordinator put on it.
+	Dated func(sent, got, date time.Time)
+	http  *http.Client
 	// dl is for release downloads: megabytes over what may be a slow link
 	// don't fit the long-poll's timeout, which made a slow download fail
 	// at 75 seconds and start from nothing every time.
@@ -205,6 +208,35 @@ func readAnswer(r io.Reader, limit int64) ([]byte, error) {
 	return body, nil
 }
 
+// do sends a request, and tells Dated of the answer's date.
+func (c *Client) do(req *http.Request) (*http.Response, error) {
+	sent := time.Now()
+	resp, err := c.http.Do(req)
+	if err != nil || c.Dated == nil {
+		return resp, err
+	}
+	got := time.Now()
+	if date, err := http.ParseTime(resp.Header.Get("Date")); err == nil {
+		c.Dated(sent, got, date)
+	}
+	return resp, nil
+}
+
+// AskTime has the coordinator answer at once, for the date of its answer
+// (Dated): the time a long-poll's answer gives is only as good as the poll
+// was short.
+func (c *Client) AskTime(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, "HEAD", c.Server+"/healthz", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.do(req)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
 func (c *Client) post(ctx context.Context, path string, in, out any) (int, error) {
 	b, err := json.Marshal(in)
 	if err != nil {
@@ -215,7 +247,7 @@ func (c *Client) post(ctx context.Context, path string, in, out any) (int, error
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -550,7 +582,7 @@ func (c *Client) SSHCert(ctx context.Context, req api.SSHCertRequest) (*api.SSHC
 		return nil, err
 	}
 	hreq.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(hreq)
+	resp, err := c.do(hreq)
 	if err != nil {
 		return nil, err
 	}

@@ -3,11 +3,15 @@
 package gate
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
+	"math/rand/v2"
 	"net"
+	"net/netip"
 	"runtime"
 	"runtime/metrics"
+	"slices"
 	"sync"
 	"time"
 
@@ -30,11 +34,9 @@ import (
 //     That is where the memory would be taken, so it holds however many
 //     requests are on their way.
 //   - Meanwhile GuardMemory collects garbage and, if that isn't enough,
-//     closes connections until the process is under the bound again: the
-//     busy ones on which nothing is at an upstream first, since the gate is
-//     done with a request of its own in well under a millisecond and these
-//     are slow clients or ones that won't finish; then all those of the
-//     site that has the most, and so on. The others read on.
+//     closes connections until the process is under the bound again: those
+//     that hold the most, on sites that hold the most (closeSome). The
+//     others read on.
 //
 // The bound is not a ceiling. What isn't an HTTP/2 request or upload counts
 // towards it but doesn't wait, so until enough connections are closed the
@@ -195,10 +197,7 @@ func (l *ConnLimiter) shed() (closed int, held uint64) {
 		if held = l.memory(); held <= l.maxMemory || time.Since(start) > memoryTry {
 			return closed, held
 		}
-		conns := l.closeSome(true)
-		if len(conns) == 0 {
-			conns = l.closeSome(false)
-		}
+		conns := l.closeSome(float64(held-l.maxMemory) / float64(held))
 		if len(conns) == 0 {
 			return closed, held
 		}
@@ -234,29 +233,102 @@ func letEnd(conns []*limitedConn) {
 	}
 }
 
-// closeSome closes the busy connections that rest, or all those of the site
-// that has the most, and returns them.
-func (l *ConnLimiter) closeSome(resting bool) (closed []*limitedConn) {
+// What a connection is taken to hold when some must be closed. Only their
+// order and number depend on it, not whether any are.
+const (
+	// connWeight is what the server keeps for a connection beside its
+	// requests (see connMemory).
+	connWeight = 300 << 10
+	// requestWeight is a request at an upstream or whose answer is being
+	// sent: the goroutines and buffers on both sides of the gate, and the
+	// piece of the answer the client hasn't taken.
+	requestWeight = 80 << 10
+	// restWeight is a connection's hundred requests (what midway allows on
+	// one): see weightLocked.
+	restWeight = 100 * requestWeight
+	// restLong is when a connection at rest is no longer taken for one the
+	// gate is just dealing with.
+	restLong = 100 * time.Millisecond
+)
+
+// rests reports whether the connection is busy with nothing at an upstream.
+func (c *limitedConn) rests() bool { return !c.idle && c.proxied == 0 }
+
+// weightLocked estimates what the connection holds.
+//
+// What one at rest holds the gate can't tell: what is left of its requests
+// is in the server's hands. The gate is done with a request of its own in
+// well under a millisecond, so one that has rested for longer is a slow
+// client or one that won't finish, and counts for the most there can be. One
+// that rests just now may be anybody's, and counts for no more than what the
+// server keeps for it.
+//
+// The first answer being compressed is left out: what all of them hold has
+// a bound of its own (gzipBudget), and an ordinary stream may be one.
+func (c *limitedConn) weightLocked(now time.Time) float64 {
+	w := connWeight + requestWeight*int64(c.proxied) + max(c.gzip.Load()-gzipMemory, 0)
+	if c.rests() && now.Sub(c.rested) > restLong {
+		w += restWeight
+	}
+	return float64(w)
+}
+
+// closeSome closes the connections that hold the most, until they are about
+// the given part of what all of them hold by weight, and returns them.
+//
+// A connection goes before another by what it holds times what its site
+// holds. By its own weight alone, a site with many connections that each
+// hold little would outlast a visitor with one that holds a bit more; by the
+// site's alone, an office or a carrier's NAT full of ordinary visitors would
+// go before a client that holds a great deal on one connection, and a
+// visitor before others when each of those comes from a site of its own.
+// This way whoever wants to outlast a visitor has to hold no more than the
+// visitor does. A connection with nothing at an upstream counts as if it and
+// its site held twice as much: closing it ends no request that is still
+// running, so it goes before a visitor with a few of them, though it holds
+// less. Among equals chance decides, by client, so that nobody can arrange to
+// be last; the equal connections of one client go together.
+func (l *ConnLimiter) closeSome(part float64) (closed []*limitedConn) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	var set connSet
-	if resting {
-		set = connSet{}
-		for c := range l.conns {
-			if !c.idle && c.proxied == 0 {
-				set[c] = struct{}{}
-			}
-		}
-	} else {
-		for _, s := range l.bySite {
-			if len(s) > len(set) {
-				set = s
-			}
-		}
+	type held struct {
+		c            *limitedConn
+		weight, rank float64
+		chance       uint64
 	}
-	for c := range set {
-		l.closeLocked(c)
-		closed = append(closed, c)
+	var all []held
+	var total float64
+	now := l.now()
+	chance := map[netip.Addr]uint64{}
+	for _, set := range l.bySite {
+		var site float64
+		first := len(all)
+		for c := range set {
+			if _, ok := chance[c.src]; !ok {
+				chance[c.src] = rand.Uint64()
+			}
+			all = append(all, held{c: c, weight: c.weightLocked(now), chance: chance[c.src]})
+			site += all[len(all)-1].weight
+		}
+		for i := first; i < len(all); i++ {
+			all[i].rank = all[i].weight * site
+			if all[i].c.proxied == 0 {
+				all[i].rank *= 2 * 2
+			}
+		}
+		total += site
+	}
+	slices.SortFunc(all, func(a, b held) int {
+		return cmp.Or(cmp.Compare(b.rank, a.rank), cmp.Compare(a.chance, b.chance))
+	})
+	left := part * total
+	for i, h := range all {
+		if i > 0 && left < h.weight/2 && (h.rank != all[i-1].rank || h.chance != all[i-1].chance) {
+			break
+		}
+		l.closeLocked(h.c)
+		closed = append(closed, h.c)
+		left -= h.weight
 	}
 	return closed
 }

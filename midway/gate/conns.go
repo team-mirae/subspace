@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -403,6 +404,8 @@ type limitedConn struct {
 	since   time.Time
 	proxied int
 	rested  time.Time
+
+	gzip atomic.Int64 // what its answers hold of the budget for compressing
 }
 
 func (c *limitedConn) Close() error {

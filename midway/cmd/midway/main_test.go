@@ -377,8 +377,8 @@ func TestServeTakesTheBounds(t *testing.T) {
 	}
 	dir := t.TempDir()
 	for args, want := range map[string]string{
-		"-max-memory 64":                  fmt.Sprintf("max_conns=%d memory_limit_mb=64", gate.DefaultConns(64<<20)),
-		"-max-memory 64 -max-conns 10000": "max_conns=10000 memory_limit_mb=64",
+		"-max-memory 64":                  fmt.Sprintf("max_conns=%d memory_limit_mb=64 compress_limit_mb=16", gate.DefaultConns(64<<20)),
+		"-max-memory 64 -max-conns 10000": "max_conns=10000 memory_limit_mb=64 compress_limit_mb=16",
 	} {
 		ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestServeTakesTheBounds$")

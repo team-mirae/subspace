@@ -27,6 +27,10 @@ v0.5.14 are an earlier design with its own protocol and get no fixes.
 - **The master is trusted.** Whoever has root on the master's host, or controls the cloud account
   it runs in, controls the mesh: they can issue certificates, change the policy and add nodes.
   What they can't do is in [`docs/spec.md`](docs/spec.md) §3d, "What the trust model means".
+- **Client releases are signed with keys in a cloud account.** Root on the master's host can't sign
+  one: the release keys are not there. Whoever controls the AWS account that holds the two keys
+  can, and in the reference setup that is the master's own account. A signed release runs as
+  root on every node that installs it (`subspace update`).
 - **Not everything is post-quantum.** Key exchange and network maps are hybrid. The X.509 and SSH
   certificate authorities, relay tickets, midway's sign-in assertions and most security keys are
   still classical ([`docs/plan.md`](docs/plan.md)).

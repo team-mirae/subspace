@@ -21,8 +21,11 @@
 #                       earlier deployment, deploy/aws/)
 #   --instance-connect  that deployment's break-glass: upload through EC2 Instance Connect
 #
-# The version should be a tag: the script says so loudly when HEAD isn't the commit tagged
-# vX.Y.Z, because nothing else ties the version nodes will run to a commit.
+# The version is a tag, and the commit is public: the script refuses to build unless HEAD is
+# on origin/main and is the commit of the signed tag vX.Y.Z that origin has, because nothing
+# else ties what nodes will run to something others can read. scripts/release-commit.sh
+# checks it, and says how it goes without a network, whose signature it takes, and what
+# SUBSPACE_RELEASE_ANY_COMMIT=1, which goes on without this, gives up.
 #
 # Who signs. The release keys let only the stack's ReleaseRole sign, and that role can only
 # be assumed with MFA (deploy/aws/hyperspace.yaml). The script picks, in this order:
@@ -90,7 +93,12 @@
 # SUBSPACE_RELEASE_GO and SUBSPACE_RELEASE_GO_OWNER, as before. Both give the same bytes
 # (scripts/release-docker.sh --compare), and where this machine has a toolchain of its own
 # that scripts/release.sh takes, the image's build is checked against a native one before
-# anything is signed (SUBSPACE_RELEASE_CROSSCHECK, scripts/release-docker.sh).
+# anything is signed. For a release that second build is required
+# (SUBSPACE_RELEASE_CROSSCHECK=require is this script's default): without a toolchain of the
+# image's Go version on this machine nothing is signed. SUBSPACE_RELEASE_CROSSCHECK=auto
+# makes it only where it can be made, and no never; the release then rests on the word of
+# the image and of the Docker that ran it (scripts/release-docker.sh). A native build has no
+# second one.
 #
 # What is signed. One commit, HEAD when the script starts, is what is built, what
 # releasetool is built from and what the manifest names. The manifest is read once: that
@@ -185,6 +193,10 @@ case $build in
 docker | native) ;;
 *) echo "publish: SUBSPACE_RELEASE_BUILD is docker or native, not '$build'" >&2; exit 2 ;;
 esac
+# A release is built twice, or not signed: see the header.
+SUBSPACE_RELEASE_CROSSCHECK=${SUBSPACE_RELEASE_CROSSCHECK:-require}
+export SUBSPACE_RELEASE_CROSSCHECK
+on_one_word="SUBSPACE_RELEASE_CROSSCHECK=auto goes on without the second build where it can't be made; the release then rests on the word of the image, and of the Docker that ran it, alone"
 release_docker() {
 	SUBSPACE_DOCKER=${docker_bin:?publish: no docker on \$PATH: the release is built in a container (SUBSPACE_RELEASE_BUILD=native builds with the Go of this machine)} \
 		scripts/release-docker.sh "$@"
@@ -421,34 +433,6 @@ sign() { # key-alias algorithm out
 	printf %s "$sig" | base64 -d >"$f"
 }
 
-# check_tag warns when what is being built isn't the commit tagged $version. Only a
-# warning: a first release of a version is often built before its tag is pushed. But a
-# version is all a node knows about what it runs, so the operator should know too.
-check_tag() {
-	head=$commit
-	tagged=$(git rev-parse -q --verify "refs/tags/$version^{commit}" 2>/dev/null || true)
-	[ "$tagged" != "$head" ] || return 0
-	if [ -n "$tagged" ]; then
-		tagline="tag $version is at $(git rev-parse --short "$tagged"), another commit"
-		advice="To publish what the tag names, check it out first: git checkout $version"
-	else
-		tagline="there is no tag $version"
-		advice="Tag this commit first: git tag $version && git push origin $version"
-	fi
-	cat >&2 <<EOF
-
-publish: ########################################################################
-publish: WARNING: HEAD is not the tag being published.
-publish:   publishing as   $version
-publish:   building        $(git rev-parse --short "$commit")  ($(git describe --tags --always --dirty 2>/dev/null || echo "no description"))
-publish:   but             $tagline
-publish: Nodes will run this commit under the name $version, and nothing ties the
-publish: name to it. $advice
-publish: ########################################################################
-
-EOF
-}
-
 # remote_script prints what runs on the coordinator, as $ssh_user, with the release
 # tarball on its standard input. The tarball is never written to a shared directory: it is
 # unpacked, as the master user, straight into a directory that mktemp -d makes under
@@ -587,6 +571,12 @@ esac
 # yet), or the toolchain of this machine (scripts/release.sh).
 if [ "$build" = docker ]; then
 	release_docker --image >/dev/null
+	if [ "$SUBSPACE_RELEASE_CROSSCHECK" = require ] && [ "$mode" != --signed ]; then
+		scripts/release.sh --check-env >/dev/null || {
+			echo "publish: a release is built in the image and again with this machine's own Go toolchain, and scripts/release.sh takes none here (above); nothing was built or signed. $on_one_word" >&2
+			exit 1
+		}
+	fi
 else
 	scripts/release.sh --check-env >/dev/null
 fi
@@ -603,7 +593,10 @@ else
 		{ echo "publish: remove go.work: a release is built from this module alone"; exit 1; }
 	# The build itself runs with GOFLAGS, the user's go env file and any go.work switched
 	# off (scripts/release.sh), so nothing outside the tree swaps sources at build time.
-	check_tag
+	# A version is all a node knows about what it runs: it has to name a commit that others
+	# can read (see the header).
+	scripts/release-commit.sh "$commit" "$version" ||
+		{ echo "publish: $version is not a release of the public history (above); nothing was built or signed" >&2; exit 1; }
 	[ "$mode" = --manifest-only ] || pick_signer
 
 	if [ "$build" = docker ]; then
@@ -611,7 +604,11 @@ else
 		# (scripts/release.sh, building natively, empties dist).
 		built=dist/release/.build-$version
 		rm -rf "$built"
-		release_docker -r "$commit" -o "$built" "$version" >/dev/null
+		release_docker -r "$commit" -o "$built" "$version" >/dev/null || {
+			echo "publish: no build (above); nothing was signed" >&2
+			[ "$SUBSPACE_RELEASE_CROSSCHECK" != require ] || echo "publish: if all that is missing is the second build on this machine: $on_one_word" >&2
+			exit 1
+		}
 	else
 		scripts/release.sh "$version" >/dev/null
 		built=dist

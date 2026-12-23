@@ -380,7 +380,8 @@ func TestNoRealAwsIds(t *testing.T) {
 	allowed := map[string]bool{"i-00000000000000000": true, "111122223333": true, "123456789012": true, "000000000000": true}
 	for _, f := range []string{"../publish.sh", "../release-mfa.sh", "../release.sh", "../../deploy/aws/hyperspace.yaml",
 		"../../deploy/aws/relay.yaml", "../../deploy/aws/iam-alerts.yaml", "../../deploy/aws/instance-guard.yaml", "../../deploy/relay-container/Dockerfile",
-		"../../core/release/keys.go"} {
+		"../../core/release/keys.go", "../deploy-next.sh", "../release-commit.sh", "../../deploy/next/deploy-next.env.example",
+		"../../deploy/next/base.yaml", "../../deploy/next/host.yaml", "../../deploy/next/alerts.yaml", "../../deploy/next/guard.yaml"} {
 		for _, m := range ids.FindAllString(readFile(t, f), -1) {
 			if !allowed[m] {
 				t.Errorf("%s: %s looks like a real AWS id; use a placeholder", f, m)

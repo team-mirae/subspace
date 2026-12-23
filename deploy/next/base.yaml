@@ -2,23 +2,27 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   subspace (next) shared resources: one bucket for release artifacts and master
   backups, and the master's KEK. The KEK and the backups carry their own
-  rule for who reads them (the master's instance role, or a session signed
-  in with MFA); nothing else here asks for MFA.
+  rule for who reads them (the master's instance role, by its exact name, or a
+  session signed in with MFA); nothing else here asks for MFA.
 
 Parameters:
-  MasterStack:
+  MasterRoleName:
     Type: String
-    Default: subspace-master
-    AllowedPattern: "^[A-Za-z][A-Za-z0-9-]{0,31}$"
+    Default: ""
+    AllowedPattern: "^[A-Za-z0-9+=,.@_-]{0,64}$"
     Description: >-
-      Name of the master's host stack (deploy/next/host.yaml with Role=master).
-      Its instance role, which CloudFormation names
-      "<stack>-InstanceRole-<random>", is the one role that reads the KEK and
-      the backups without MFA. scripts/deploy-next.sh passes MASTER_STACK.
+      Name of the master's instance role: the one role that reads the KEK and
+      the backups without MFA. The role is made after this stack, by the
+      master's host stack (deploy/next/host.yaml with Role=master), and its
+      name ends in characters CloudFormation makes up, so nothing here can
+      refer to it: scripts/deploy-next.sh looks the name up in the host stack
+      and passes it. Empty: that role is not known yet, and only a session
+      with MFA (and ReaderRoleArn) reads them. A name, never a pattern: one
+      role, and no other.
   ReaderRoleArn:
     Type: String
     Default: ""
-    AllowedPattern: "^$|^arn:aws[a-z-]*:iam::[0-9]{12}:role/.+$"
+    AllowedPattern: "^$|^arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$"
     Description: >-
       Optional: one more role that may read the KEK and the backups, for an
       operator who works through a role whose trust policy asks for MFA (a
@@ -29,14 +33,18 @@ Parameters:
     Default: "false"
     AllowedValues: ["true", "false"]
     Description: >-
-      "true": the KEK secret also refuses changes to itself and to this policy
-      from a session without MFA, stack updates made from such a session
-      included. Leave it "false" until a session of yours that is signed in
-      with MFA has been seen to pass the same condition on a test secret
-      (docs/deploy-next.md, "Who reads the KEK and the backups").
+      true: without MFA, nobody but the account's root changes the value or the
+      policy of the KEK secret or deletes it, nor changes the policy, the
+      lifecycle rules or the versioning of the bucket that holds the backups.
+      An update of this stack that changes one of them then has to come from a
+      session with MFA, or from root; no other update is touched. false here, so
+      that a stack made earlier stays as it is; the settings file a new network
+      starts from sets true (docs/deploy-next.md, "Changes need MFA").
 
 Conditions:
+  HasMasterRole: !Not [!Equals [!Ref MasterRoleName, ""]]
   HasReaderRole: !Not [!Equals [!Ref ReaderRoleArn, ""]]
+  HasReader: !Or [!Condition HasMasterRole, !Condition HasReaderRole]
   StrictKek: !Equals [!Ref KekChangesNeedMfa, "true"]
 
 Resources:
@@ -97,15 +105,20 @@ Resources:
             Principal: "*"
             Action: "s3:GetObject*"
             Resource: !Sub "${Bucket.Arn}/backups/*"
-            Condition:
-              ArnNotLike:
-                "aws:PrincipalArn":
-                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${MasterStack}-InstanceRole-*"
-                  - !If
-                    - HasReaderRole
-                    - !Ref ReaderRoleArn
-                    - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${MasterStack}-InstanceRole-*"
-              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+            Condition: !If
+              - HasReader
+              - ArnNotEquals:
+                  "aws:PrincipalArn":
+                    - !If
+                      - HasMasterRole
+                      - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${MasterRoleName}"
+                      - !Ref AWS::NoValue
+                    - !If
+                      - HasReaderRole
+                      - !Ref ReaderRoleArn
+                      - !Ref AWS::NoValue
+                BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+              - BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
           # Versioning keeps an overwritten or deleted backup as an old
           # version for 30 days; deleting the version is what destroys it.
           - Sid: BackupVersionsStay
@@ -115,6 +128,25 @@ Resources:
             Resource: !Sub "${Bucket.Arn}/backups/*"
             Condition:
               BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+          # Only with KekChangesNeedMfa=true, like ChangesNeedMfa on the KEK
+          # below: without MFA nobody but root changes what keeps the backups:
+          # this policy, the lifecycle rules (which can delete every one of them;
+          # removing them is the same permission) and versioning.
+          - !If
+            - StrictKek
+            - Sid: BackupRulesNeedMfa
+              Effect: Deny
+              Principal: "*"
+              Action:
+                - s3:PutBucketPolicy
+                - s3:DeleteBucketPolicy
+                - s3:PutLifecycleConfiguration
+                - s3:PutBucketVersioning
+              Resource: !GetAtt Bucket.Arn
+              Condition:
+                ArnNotEquals: { "aws:PrincipalArn": !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+                BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+            - !Ref AWS::NoValue
 
   # The master's key-encryption key: 64 hex characters, as `master init` reads it.
   # Never edit GenerateSecretString: any change to it makes CloudFormation
@@ -154,15 +186,20 @@ Resources:
             Principal: "*"
             Action: secretsmanager:GetSecretValue
             Resource: "*"
-            Condition:
-              ArnNotLike:
-                "aws:PrincipalArn":
-                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${MasterStack}-InstanceRole-*"
-                  - !If
-                    - HasReaderRole
-                    - !Ref ReaderRoleArn
-                    - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${MasterStack}-InstanceRole-*"
-              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+            Condition: !If
+              - HasReader
+              - ArnNotEquals:
+                  "aws:PrincipalArn":
+                    - !If
+                      - HasMasterRole
+                      - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${MasterRoleName}"
+                      - !Ref AWS::NoValue
+                    - !If
+                      - HasReaderRole
+                      - !Ref ReaderRoleArn
+                      - !Ref AWS::NoValue
+                BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
+              - BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
           # A replica in another region would be a second secret with the
           # same value and without this policy. None is wanted.
           - Sid: NoReplicas
@@ -171,8 +208,10 @@ Resources:
             Action: secretsmanager:ReplicateSecretToRegions
             Resource: "*"
           # Only with KekChangesNeedMfa=true: without MFA, nobody replaces the
-          # value, deletes the secret or changes this policy. Off by default,
-          # because it also binds whoever updates this stack.
+          # value, deletes the secret or changes this policy. It also binds
+          # whoever updates this stack. The account's root is left out, with or
+          # without MFA: whatever becomes of the operators' MFA devices, root
+          # can put this right.
           - !If
             - StrictKek
             - Sid: ChangesNeedMfa
@@ -188,6 +227,7 @@ Resources:
                 - secretsmanager:RotateSecret
               Resource: "*"
               Condition:
+                ArnNotEquals: { "aws:PrincipalArn": !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
                 BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
             - !Ref AWS::NoValue
 

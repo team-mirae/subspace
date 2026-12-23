@@ -156,7 +156,8 @@ scripts/deploy-next.sh build         # dist/next/<version>/: linux-arm64, linux-
 ```
 
 The version is `git describe` (set `VERSION` to override); `build` is `scripts/release.sh`,
-run in the build image, and wants the tree committed. Each install step sends the host the hash of its install script
+run in the build image, and wants the tree committed and the commit on `origin/main`
+([`deploy-next.md`](deploy-next.md#first-deployment)). Each install step sends the host the hash of its install script
 and of `SHA256SUMS` from this build, and the host checks the script and every binary against
 them before using either, so build and install from the same machine.
 
@@ -168,8 +169,14 @@ Details: [`deploy-next.md`](deploy-next.md#first-deployment).
 scripts/deploy-next.sh base          # once: the bucket (artifacts, backups) and the master's KEK in Secrets Manager
 scripts/deploy-next.sh host master   # an instance with its own data volume at /var/lib/master; waits for SSM
 scripts/deploy-next.sh host relay
+scripts/deploy-next.sh alerts        # a mail when somebody reads or changes the KEK, the backups or what guards them
 scripts/deploy-next.sh push          # the build to s3://BUCKET/artifacts/<version>/
 ```
+
+`host master` also names the master's role in the base stack, and with
+`KEK_CHANGES_NEED_MFA=true` (as in the example file) later updates of that stack need a session
+with MFA ([`deploy-next.md`](deploy-next.md#changes-need-mfa)). `alerts` is optional: confirm
+the two subscriptions it makes, or nothing arrives ([`deploy-next.md`](deploy-next.md#alerts)).
 
 Each host is one `t4g.small` instance with an encrypted data volume that outlives it
 (`DeletionPolicy: Retain`), SSM for shells (no port 22), and an alarm that recovers the

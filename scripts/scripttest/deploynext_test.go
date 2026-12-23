@@ -5,6 +5,7 @@ package scripttest
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,90 +18,196 @@ import (
 
 // ---- deploy/next templates ----
 
-// The KEK and the backups are read by the master's instance role or by a
-// session signed in with MFA, whatever IAM policy the caller has; nothing
-// in either policy allows, and nothing in the way of the stack's own
-// updates is refused unless the switch for it is on.
-func TestNextKekAndBackupPolicies(t *testing.T) {
-	tmpl := readFile(t, "../../deploy/next/base.yaml")
-	role := `- !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${MasterStack}-InstanceRole-*"`
-	mfa := `BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }`
+// Who the tests ask as. A request made with credentials that know nothing of
+// MFA (an access key, an instance role) doesn't carry the key at all; one of
+// a session made without MFA may say false.
+var (
+	masterRole  = caller{whoKey: "arn:aws:iam::123456789012:role/net1-master-InstanceRole-AbC123"}
+	relayRole   = caller{whoKey: "arn:aws:iam::123456789012:role/net1-relay-InstanceRole-AbC123"}
+	accessKey   = caller{whoKey: "arn:aws:iam::123456789012:user/alice"}
+	noMfa       = caller{whoKey: "arn:aws:iam::123456789012:role/admin", mfaKey: "false"}
+	withMfa     = caller{whoKey: "arn:aws:iam::123456789012:role/admin", mfaKey: "true"}
+	readerRole  = caller{whoKey: "arn:aws:iam::123456789012:role/ops/reader"}
+	root        = caller{whoKey: "arn:aws:iam::123456789012:root"}
+	rootWithMfa = caller{whoKey: "arn:aws:iam::123456789012:root", mfaKey: "true"}
+	everybody   = map[string]caller{"master role": masterRole, "relay role": relayRole, "access key": accessKey, "session without MFA": noMfa,
+		"session with MFA": withMfa, "reader role": readerRole, "root without MFA": root, "root with MFA": rootWithMfa}
+)
 
-	kek := resource(t, tmpl, "KekPolicy")
-	st := statements(t, kek)
-	read := st["ReadByMasterHostOrMfa"]
-	for _, want := range []string{"Effect: Deny", `Principal: "*"`, "Action: secretsmanager:GetSecretValue\n", "ArnNotLike:", `"aws:PrincipalArn":`, role, mfa} {
-		if !strings.Contains(read, want) {
-			t.Errorf("KekPolicy ReadByMasterHostOrMfa: no %q", want)
-		}
-	}
-	replicas, _, _ := strings.Cut(st["NoReplicas"], "\n          #")
-	if !hasAction(replicas, "secretsmanager:ReplicateSecretToRegions") || strings.Contains(replicas, "Condition") {
-		t.Error("KekPolicy NoReplicas must refuse replicas to everyone")
-	}
-	if strings.Contains(kek, "Effect: Allow") {
-		t.Error("KekPolicy must only deny")
-	}
-	for _, want := range []string{"DeletionPolicy: RetainExceptOnCreate", "SecretId: !Ref Kek", "BlockPublicPolicy: true"} {
-		if !strings.Contains(kek, want) {
-			t.Errorf("KekPolicy: no %q", want)
-		}
-	}
-	// What would stop a stack update made without MFA is behind the switch,
-	// which is off unless asked for.
-	strict, _, ok := strings.Cut(kek, "            - Sid: ChangesNeedMfa\n")
-	if !ok || !strings.HasSuffix(strict, "          - !If\n            - StrictKek\n") {
-		t.Error("KekPolicy ChangesNeedMfa must sit inside !If StrictKek")
-	}
-	for _, a := range []string{"PutResourcePolicy", "DeleteResourcePolicy", "PutSecretValue", "DeleteSecret"} {
-		if strings.Contains(strict, "secretsmanager:"+a) {
-			t.Errorf("KekPolicy refuses %s outside the StrictKek switch", a)
-		}
-	}
-	if !strings.Contains(tmpl, "  KekChangesNeedMfa:\n    Type: String\n    Default: \"false\"\n") {
-		t.Error("KekChangesNeedMfa must default to false")
-	}
-
-	bucket := resource(t, tmpl, "BucketPolicy")
-	bs := statements(t, bucket)
-	back := bs["BackupsReadByMasterHostOrMfa"]
-	for _, want := range []string{"Effect: Deny", `Action: "s3:GetObject*"`, `Resource: !Sub "${Bucket.Arn}/backups/*"`, role, mfa} {
-		if !strings.Contains(back, want) {
-			t.Errorf("BucketPolicy BackupsReadByMasterHostOrMfa: no %q", want)
-		}
-	}
-	keep := bs["BackupVersionsStay"]
-	if !hasAction(keep, "s3:DeleteObjectVersion") || !strings.Contains(keep, `Resource: !Sub "${Bucket.Arn}/backups/*"`) || !strings.Contains(keep, mfa) {
-		t.Error("BucketPolicy BackupVersionsStay must refuse deleting backup versions without MFA")
-	}
-	if _, ok := bs["TLSOnly"]; !ok || len(bs) != 3 {
-		t.Errorf("BucketPolicy has %d statements, want TLSOnly and the two for backups", len(bs))
-	}
-	// Uploads (the backup timer, `push`), listing and artifacts/ stay as
-	// the callers' IAM policies have them.
-	for _, s := range []string{back, keep} {
-		for _, no := range []string{"PutObject", "ListBucket", "artifacts", "s3:*", "PutBucketPolicy", "DeleteBucketPolicy"} {
-			if strings.Contains(s, no) {
-				t.Errorf("a backup statement of BucketPolicy mentions %s", no)
-			}
-		}
-	}
-	if strings.Contains(bucket, "Effect: Allow") || !strings.Contains(bucket, "DeletionPolicy: Retain\n") {
-		t.Error("BucketPolicy must only deny, and stay with the bucket when the stack goes")
-	}
-	// The value of the secret is tied to these properties: they are as
-	// they were when the first stack was made.
-	for _, want := range []string{"PasswordLength: 64", "ExcludeUppercase: true", "ExcludePunctuation: true", "IncludeSpace: false",
-		"RequireEachIncludedType: false", "ExcludeCharacters: ghijklmnopqrstuvwxyz"} {
-		if !strings.Contains(resource(t, tmpl, "Kek"), "        "+want+"\n") {
-			t.Errorf("Kek GenerateSecretString: %q changed", want)
+// refusedTo checks that a policy refuses the action to all but the callers
+// named, and to none of those.
+func refusedTo(t *testing.T, policy any, action, resource string, except ...string) {
+	t.Helper()
+	for name, who := range everybody {
+		sid, refused := refuses(t, policy, action, resource, who)
+		if refused == slices.Contains(except, name) {
+			t.Errorf("%s on %s by %s: refused %v (%s)", action, resource, name, refused, sid)
 		}
 	}
 }
 
-// Only the master's role reads the KEK and the backups; every role is the
-// "InstanceRole" the base stack's policies name, and none reads Parameter
-// Store.
+var all = []string{"master role", "relay role", "access key", "session without MFA", "session with MFA", "reader role", "root without MFA", "root with MFA"}
+
+const nextBackup, nextArtifact, nextBucket = "arn:aws:s3:::bucket/backups/m.age", "arn:aws:s3:::bucket/artifacts/v1/subspace", "arn:aws:s3:::bucket"
+
+// basePolicies are the two resource policies of the base stack, as made with
+// the parameters given.
+func basePolicies(t *testing.T, params map[string]string) (kek, bucket any) {
+	t.Helper()
+	tm := loadTemplate(t, "../../deploy/next/base.yaml", params)
+	return at(t, tm.resource("KekPolicy"), "Properties", "ResourcePolicy"), at(t, tm.resource("BucketPolicy"), "Properties", "PolicyDocument")
+}
+
+// The KEK and the backups are read by the master's instance role, by its
+// exact name, or by a session signed in with MFA, whatever IAM policy the
+// caller has; nothing in either policy allows, and nothing in the way of the
+// stack's own updates is refused unless the switch for it is on.
+func TestNextKekAndBackupPolicies(t *testing.T) {
+	const secret = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:Kek-abc123-XyZ987"
+	mfa := []string{"session with MFA", "root with MFA"}
+	name := strings.TrimPrefix(masterRole[whoKey], "arn:aws:iam::123456789012:role/")
+	for _, c := range []struct {
+		params  map[string]string
+		readers []string
+	}{
+		{nil, mfa},
+		{map[string]string{"MasterRoleName": name}, append([]string{"master role"}, mfa...)},
+		{map[string]string{"ReaderRoleArn": readerRole[whoKey]}, append([]string{"reader role"}, mfa...)},
+		{map[string]string{"MasterRoleName": name, "ReaderRoleArn": readerRole[whoKey]}, append([]string{"master role", "reader role"}, mfa...)},
+	} {
+		kek, bucket := basePolicies(t, c.params)
+		refusedTo(t, kek, "secretsmanager:GetSecretValue", secret, c.readers...)
+		for _, a := range []string{"s3:GetObject", "s3:GetObjectVersion"} {
+			refusedTo(t, bucket, a, nextBackup, c.readers...)
+		}
+		refusedTo(t, kek, "secretsmanager:ReplicateSecretToRegions", secret)
+		refusedTo(t, bucket, "s3:DeleteObjectVersion", nextBackup, mfa...)
+		// Uploads (the backup timer, `push`), listing and artifacts/ stay as
+		// the callers' IAM policies have them; so do changes of the policies
+		// while the switch is off.
+		for _, a := range []string{"s3:PutObject", "s3:DeleteObject"} {
+			refusedTo(t, bucket, a, nextBackup, all...)
+			refusedTo(t, bucket, a, nextArtifact, all...)
+		}
+		refusedTo(t, bucket, "s3:GetObject", nextArtifact, all...)
+		for _, a := range []string{"s3:ListBucket", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy", "s3:PutLifecycleConfiguration", "s3:PutBucketVersioning"} {
+			refusedTo(t, bucket, a, nextBucket, all...)
+		}
+		for _, a := range []string{"PutResourcePolicy", "DeleteResourcePolicy", "PutSecretValue", "DeleteSecret", "DescribeSecret"} {
+			refusedTo(t, kek, "secretsmanager:"+a, secret, all...)
+		}
+		// A role whose name only looks like the master's is not the master.
+		for _, who := range []string{"role/" + name + "x", "role/net1-master-InstanceRole-Other", "role/x/" + name, "user/" + name} {
+			for _, p := range []struct {
+				doc         any
+				action, res string
+			}{{kek, "secretsmanager:GetSecretValue", secret}, {bucket, "s3:GetObject", nextBackup}} {
+				if _, refused := refuses(t, p.doc, p.action, p.res, caller{whoKey: "arn:aws:iam::123456789012:" + who}); !refused {
+					t.Errorf("%s may %s", who, p.action)
+				}
+			}
+		}
+		for what, doc := range map[string]any{"KekPolicy": kek, "BucketPolicy": bucket} {
+			for _, s := range at(t, doc, "Statement").([]any) {
+				st := s.(map[string]any)
+				if st["Effect"] != "Deny" {
+					t.Errorf("%s %v: must only deny", what, st["Sid"])
+				}
+				// No pattern among those a statement leaves out.
+				if cond, ok := st["Condition"].(map[string]any); ok {
+					for op, keys := range cond {
+						for key, v := range keys.(map[string]any) {
+							for _, p := range anyOf(v) {
+								if strings.ContainsAny(p, "*?") {
+									t.Errorf("%s %v: %s %s names a pattern: %s", what, st["Sid"], op, key, p)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	// Nor is a pattern taken as the name of a role.
+	defs := at(t, loadedDoc(t, "../../deploy/next/base.yaml"), "Parameters")
+	for param, values := range map[string][]string{
+		"MasterRoleName": {"*", "net1-*", "net1-InstanceRole-?", "a/b", "arn:aws:iam::123456789012:role/x", strings.Repeat("a", 65)},
+		"ReaderRoleArn":  {"*", "arn:aws:iam::123456789012:role/*", "arn:aws:iam::123456789012:role/a?", "arn:aws:iam::*:role/a", "arn:aws:iam::123456789012:user/a"},
+	} {
+		re := regexp.MustCompile("^(?:" + at(t, defs, param, "AllowedPattern").(string) + ")$")
+		for _, v := range values {
+			if re.MatchString(v) {
+				t.Errorf("%s takes %q", param, v)
+			}
+		}
+	}
+
+	tm := loadTemplate(t, "../../deploy/next/base.yaml", nil)
+	for name, want := range map[string]string{"Bucket": "Retain", "BucketPolicy": "Retain", "Kek": "Retain", "KekPolicy": "RetainExceptOnCreate"} {
+		if r := tm.resource(name); r["DeletionPolicy"] != want || r["UpdateReplacePolicy"] != "Retain" {
+			t.Errorf("%s: DeletionPolicy %v, UpdateReplacePolicy %v", name, r["DeletionPolicy"], r["UpdateReplacePolicy"])
+		}
+	}
+	if at(t, tm.resource("KekPolicy"), "Properties", "BlockPublicPolicy") != true || at(t, tm.resource("KekPolicy"), "Properties", "SecretId") != tm.ref("Kek") {
+		t.Error("KekPolicy: BlockPublicPolicy or SecretId changed")
+	}
+	// The value of the secret is tied to these properties: they are as
+	// they were when the first stack was made.
+	got, _ := json.Marshal(at(t, tm.resource("Kek"), "Properties"))
+	if string(got) != `{"Description":"subspace master KEK (64 hex characters)","GenerateSecretString":{"ExcludeCharacters":"ghijklmnopqrstuvwxyz",`+
+		`"ExcludePunctuation":true,"ExcludeUppercase":true,"IncludeSpace":false,"PasswordLength":"64","RequireEachIncludedType":false}}` {
+		t.Errorf("Kek changed: CloudFormation would make a new value:\n%s", got)
+	}
+}
+
+// With KekChangesNeedMfa the KEK, its policy and what keeps the backups are
+// changed by a session with MFA or by root, and by nobody else; everything
+// else is as without it.
+func TestNextChangesNeedMfa(t *testing.T) {
+	const secret = "arn:aws:secretsmanager:eu-west-1:123456789012:secret:Kek-abc123-XyZ987"
+	keep := []string{"session with MFA", "root without MFA", "root with MFA"}
+	params := map[string]string{"MasterRoleName": "net1-master-InstanceRole-AbC123", "ReaderRoleArn": readerRole[whoKey]}
+	oldKek, oldBucket := basePolicies(t, params)
+	params["KekChangesNeedMfa"] = "true"
+	kek, bucket := basePolicies(t, params)
+	changes := map[string]bool{}
+	for _, a := range []string{"PutResourcePolicy", "DeleteResourcePolicy", "PutSecretValue", "UpdateSecret", "UpdateSecretVersionStage", "DeleteSecret", "RotateSecret"} {
+		refusedTo(t, kek, "secretsmanager:"+a, secret, keep...)
+		changes["secretsmanager:"+a] = true
+	}
+	for _, a := range []string{"PutBucketPolicy", "DeleteBucketPolicy", "PutLifecycleConfiguration", "PutBucketVersioning"} {
+		refusedTo(t, bucket, "s3:"+a, nextBucket, keep...)
+		changes["s3:"+a] = true
+	}
+	for name, who := range everybody {
+		for _, a := range []string{"GetSecretValue", "DescribeSecret", "GetResourcePolicy", "ReplicateSecretToRegions", "TagResource"} {
+			_, was := refuses(t, oldKek, "secretsmanager:"+a, secret, who)
+			if _, is := refuses(t, kek, "secretsmanager:"+a, secret, who); is != was {
+				t.Errorf("%s by %s: refused %v, without the setting %v", a, name, is, was)
+			}
+		}
+		for _, a := range []string{"GetObject", "GetObjectVersion", "PutObject", "DeleteObject", "DeleteObjectVersion", "ListBucket", "GetBucketPolicy", "GetLifecycleConfiguration"} {
+			for _, res := range []string{nextBucket, nextBackup, nextArtifact} {
+				_, was := refuses(t, oldBucket, "s3:"+a, res, who)
+				if _, is := refuses(t, bucket, "s3:"+a, res, who); is != was {
+					t.Errorf("%s on %s by %s: refused %v, without the setting %v", a, res, name, is, was)
+				}
+			}
+		}
+	}
+	// A stack that exists stays as it is until its operator says so; the
+	// settings file for a new network says so.
+	if at(t, loadedDoc(t, "../../deploy/next/base.yaml"), "Parameters", "KekChangesNeedMfa", "Default") != "false" {
+		t.Error("KekChangesNeedMfa must default to false")
+	}
+	if !strings.Contains(readFile(t, "../../deploy/next/deploy-next.env.example"), "\nKEK_CHANGES_NEED_MFA=true\n") {
+		t.Error("deploy-next.env.example doesn't set KEK_CHANGES_NEED_MFA=true")
+	}
+}
+
+// Only the master's role reads the KEK and the backups; it is the
+// "InstanceRole" deploy-next.sh looks up for the base stack's policies, and
+// no role reads Parameter Store.
 func TestNextHostRoles(t *testing.T) {
 	tmpl := readFile(t, "../../deploy/next/host.yaml")
 	role := resource(t, tmpl, "InstanceRole")
@@ -204,8 +311,7 @@ func TestTemplateReferences(t *testing.T) {
 	entry := regexp.MustCompile(`(?m)^  ([A-Za-z0-9]+):`)
 	ref := regexp.MustCompile(`!Ref "?([A-Za-z0-9:]+)|!GetAtt "?([A-Za-z0-9]+)\.|\$\{([A-Za-z0-9:]+)[.}]`)
 	cond := regexp.MustCompile(`!If \[([A-Za-z0-9]+),|!If\n\s+- ([A-Za-z0-9]+)\n|\n    Condition: ([A-Za-z0-9]+)\n|!Condition ([A-Za-z0-9]+)`)
-	for _, f := range []string{"../../deploy/next/base.yaml", "../../deploy/next/host.yaml", "../../deploy/aws/hyperspace.yaml",
-		"../../deploy/aws/instance-guard.yaml", "../../deploy/aws/iam-alerts.yaml"} {
+	for _, f := range append([]string{"../../deploy/aws/hyperspace.yaml"}, nextTemplates...) {
 		tmpl := readFile(t, f)
 		if strings.Contains(tmpl, "\t") {
 			t.Errorf("%s: a tab", f)
@@ -703,10 +809,18 @@ func deployNext(t *testing.T, built bool, env []string, args ...string) (string,
 	for _, f := range []string{"deploy/next/install-master.sh", "deploy/next/install-relay.sh", "deploy/next/install-midway.sh", "deploy/midway.service"} {
 		writeExec(t, filepath.Join(root, f), "as committed: "+f+"\n")
 	}
-	(&dockerBox{t, root}).git("init", "-q")
-	(&dockerBox{t, root}).git("add", "scripts", "deploy")
-	(&dockerBox{t, root}).git("-c", "user.name=test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one")
-	writeExec(t, filepath.Join(root, "deploy/next/install-relay.sh"), "on disk, not committed\n")
+	writeExec(t, filepath.Join(root, "scripts/release-commit.sh"), readFile(t, "../release-commit.sh"))
+	repo := &dockerBox{t, root}
+	repo.git("init", "-q")
+	repo.git("add", "scripts", "deploy")
+	repo.commit("one")
+	repo.publish()
+	if slices.Contains(env, "NOT_PUSHED=1") {
+		repo.commit("two")
+	}
+	if !slices.Contains(env, "SUBSPACE_RELEASE_BUILD=native") || slices.Contains(env, "ON_DISK=1") {
+		writeExec(t, filepath.Join(root, "deploy/next/install-relay.sh"), "on disk, not committed\n")
+	}
 	writeExec(t, filepath.Join(root, "stubs/docker"), "#!/bin/sh\nexit 1\n")
 	// Not to be run: the tools are the system's, whatever comes first on PATH.
 	for _, tool := range []string{"git", "shasum", "python3", "sed", "cp"} {
@@ -725,9 +839,24 @@ EIP_MASTER=eipalloc-0 EIP_RELAY=eipalloc-1
 	}
 	writeExec(t, filepath.Join(root, "stubs/aws"), `#!/bin/sh
 echo "aws $*" >> "`+root+`/calls"
+# As the real one: an option that takes values doesn't go without.
+case "$*" in *--parameter-overrides) exit 252 ;; esac
 case "$1 $2" in
 "cloudformation describe-stacks")
-	case "$*" in *BucketName*) echo bucket ;; *KekArn*) echo arn:kek ;; *InstanceId*) echo i-00000000000000000 ;; esac ;;
+	[ -z "${STACKS_FAIL:-}" ] || { echo "An error occurred: $STACKS_FAIL" >&2; exit 254; }
+	case " ${NO_STACKS:-} " in *" $4 "*) echo "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id $4 does not exist" >&2; exit 254 ;; esac
+	case "$*" in *TrailBucketName*) echo logs ;; *OperatorGuardArn*) echo arn:policy:OperatorGuard ;; *OperatorInstanceGuardArn*) echo arn:policy:OperatorInstanceGuard ;;
+	*OperatorDiskCopyGuardArn*) echo arn:policy:OperatorDiskCopyGuard ;; *AlertTopicArn*) echo "arn:aws:sns:region:123456789012:$4" ;; *AlertEmail*) echo "${OLD_EMAIL-None}" ;; *BucketName*) echo bucket ;; *KekArn*) echo arn:kek ;; *InstanceId*) echo i-00000000000000000 ;;
+	*MasterRoleName*) echo "${BASE_ROLE-None}" ;; *) echo CREATE_COMPLETE ;; esac ;;
+"sns list-subscriptions-by-topic") echo "${SUBS-arn:aws:sns:region:123456789012:topic:1 alice@example.com}" ;;
+"sns get-subscription-attributes") echo "${AUTHENTICATED-true}" ;;
+"cloudtrail describe-trails") echo "${TRAILS-None}" ;;
+"cloudtrail get-trail-status") echo "${LOGGING-True}" ;;
+"cloudformation describe-stack-resource")
+	[ -z "${NO_ROLE:-}" ] || { echo "An error occurred (ValidationError) when calling the DescribeStackResource operation: $NO_ROLE" >&2; exit 254; }
+	echo "${MASTER_ROLE-net1-master-InstanceRole-AbC123}" ;;
+"cloudformation deploy") case "$*" in *base.yaml*) [ -z "${BASE_FAILS:-}" ] || exit 255 ;; esac ;;
+"ssm describe-instance-information") echo Online ;;
 "ssm send-command") case "$*" in *'"master fingerprint"'*) echo fp ;; *) echo other ;; esac > "`+root+`/asked"; echo cid ;;
 "ssm get-command-invocation") case "$*" in *Status*) echo Success ;; *StandardOutput*)
 	if [ "$(cat "`+root+`/asked")" = fp ]; then echo "$MASTER_FINGERPRINT"; else echo "approval code 1234"; fi ;; esac ;;
@@ -846,9 +975,13 @@ func TestDeployNextBuildAndBase(t *testing.T) {
 	native := []string{"SUBSPACE_RELEASE_BUILD=native"}
 	out, calls, dist, err = deployNext(t, false, native, "build")
 	if err != nil || !strings.Contains(calls, "release.sh v1\n") || strings.Contains(calls, "release-docker.sh") ||
-		readFile(t, filepath.Join(dist, "linux-arm64/subspace")) != "native\n" ||
-		readFile(t, filepath.Join(dist, "install-relay.sh")) != "on disk, not committed\n" {
+		readFile(t, filepath.Join(dist, "linux-arm64/subspace")) != "native\n" {
 		t.Fatalf("native build: %v\n%s\n%s", err, out, calls)
+	}
+	// What is on disk and not committed is built when asked for, and only then.
+	_, _, dist, err = deployNext(t, false, append([]string{"ON_DISK=1", "ALLOW_DIRTY=1"}, native...), "build")
+	if err != nil || readFile(t, filepath.Join(dist, "install-relay.sh")) != "on disk, not committed\n" {
+		t.Errorf("a native build of what is on disk: %v", err)
 	}
 	// The image is given the commit, so what is on disk and not committed is
 	// built natively or not at all.
@@ -882,9 +1015,69 @@ func TestDeployNextBuildAndBase(t *testing.T) {
 	if !strings.Contains(text, "deploy/midway.service; do\n") || !strings.Contains(sums, "  midway.service\n") {
 		t.Error("deploy-next.sh build doesn't ship deploy/midway.service")
 	}
-	_, calls, _, err = deployNext(t, false, []string{"MASTER_STACK=net2-master"}, "base")
-	if err != nil || !strings.Contains(calls, "--parameter-overrides MasterStack=net2-master\n") && !strings.Contains(calls, "--parameter-overrides MasterStack=net2-master ") {
-		t.Errorf("base: %v\n%s", err, calls)
+}
+
+// The base stack is told the master's instance role by its name, which only
+// the master's stack knows: `base` looks it up there, `host master` passes on
+// the one it made, and nothing is passed that isn't known.
+func TestDeployNextNamesTheMastersRole(t *testing.T) {
+	const deploy = "cloudformation deploy --stack-name subspace-base --template-file deploy/next/base.yaml --no-fail-on-empty-changeset"
+	const role = "net1-master-InstanceRole-AbC123"
+	const gone = "NO_ROLE=Stack 'subspace-master' does not exist"
+	line := func(calls string) string {
+		for _, l := range strings.Split(calls, "\n") {
+			if strings.HasPrefix(l, "aws cloudformation deploy --stack-name subspace-base ") {
+				return strings.TrimPrefix(l, "aws ")
+			}
+		}
+		return ""
+	}
+	run := func(want string, env []string, args ...string) string {
+		t.Helper()
+		out, calls, _, err := deployNext(t, false, env, args...)
+		if err != nil || line(calls) != want {
+			t.Errorf("%v %v: %v\n%s\nbase stack: %q\nwant:       %q", env, args, err, out, line(calls), want)
+		}
+		return out
+	}
+	out, calls, _, err := deployNext(t, false, []string{"MASTER_STACK=net2-master"}, "base")
+	if err != nil || !strings.Contains(calls, "describe-stack-resource --stack-name net2-master --logical-resource-id InstanceRole ") ||
+		line(calls) != deploy+" --parameter-overrides MasterRoleName="+role {
+		t.Errorf("base: %v\n%s\n%s", err, out, calls)
+	}
+	reader := "KEK_READER_ROLE_ARN=arn:aws:iam::123456789012:role/reader"
+	run(deploy+" --parameter-overrides MasterRoleName="+role+" ReaderRoleArn=arn:aws:iam::123456789012:role/reader", []string{reader}, "base")
+	// Before there is a master: no name, not an empty one, which would take
+	// away the one an existing stack has.
+	if out := run(deploy, []string{gone}, "base"); !strings.Contains(out, "no role yet") {
+		t.Errorf("base without a master doesn't say who reads the KEK:\n%s", out)
+	}
+	// `host master` names the role it made, once.
+	run(deploy+" --parameter-overrides MasterRoleName="+role, nil, "host", "master")
+	run(deploy+" --parameter-overrides MasterRoleName="+role, []string{"BASE_ROLE=net1-master-InstanceRole-Older"}, "host", "master")
+	run("", []string{"BASE_ROLE=" + role}, "host", "master")
+	run("", nil, "host", "relay")
+	if out, _, _, err := deployNext(t, false, []string{"BASE_FAILS=1"}, "host", "master"); err == nil || !strings.Contains(out, "run deploy-next.sh base") {
+		t.Errorf("a base stack that could not be told of the role: %v\n%s", err, out)
+	}
+	// KEK_CHANGES_NEED_MFA is passed on as it is set, and not at all when it
+	// isn't. Turned on, it waits for the role.
+	strict := "KEK_CHANGES_NEED_MFA=true"
+	named := deploy + " --parameter-overrides MasterRoleName=" + role
+	run(named+" KekChangesNeedMfa=true", []string{strict}, "base")
+	run(named+" KekChangesNeedMfa=true", []string{strict}, "host", "master")
+	run(named+" KekChangesNeedMfa=false", []string{"KEK_CHANGES_NEED_MFA=false"}, "base")
+	if out := run(deploy, []string{strict, gone}, "base"); !strings.Contains(out, "takes effect when `host master`") {
+		t.Errorf("base without a master doesn't say that KEK_CHANGES_NEED_MFA waits:\n%s", out)
+	}
+	if out, calls, _, err := deployNext(t, false, []string{"KEK_CHANGES_NEED_MFA=yes"}, "base"); err == nil || calls != "" {
+		t.Errorf("KEK_CHANGES_NEED_MFA=yes: %v\n%s", err, out)
+	}
+	// Not knowing is not the same as there being none.
+	for _, env := range [][]string{{"NO_ROLE=AccessDenied"}, {"MASTER_ROLE=None"}, {"MASTER_ROLE="}, {"MASTER_ROLE=net1-*"}} {
+		if out, calls, _, err := deployNext(t, false, env, "base"); err == nil || line(calls) != "" {
+			t.Errorf("base with %v: %v\n%s", env, err, out)
+		}
 	}
 }
 

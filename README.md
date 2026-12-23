@@ -129,7 +129,8 @@ $ subspace status
 | Sign-in | WebAuthn, with attested hardware keys for admins |
 
 - **The master is trusted.** Whoever controls its host controls the mesh. They still can't read
-  traffic recorded earlier or sign a client release.
+  traffic recorded earlier or sign a client release; whoever controls the cloud account the
+  release keys are in can sign one.
 - **Not everything is post-quantum yet.** Certificates, relay tickets, midway's sign-in and most
   security keys are still classical.
 - **It fails closed.** A node that can't renew its map drops its peers within 24 hours. A

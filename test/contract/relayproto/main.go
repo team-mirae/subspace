@@ -2,7 +2,7 @@
 
 // Deterministic relayproto (wire version 2, "SR" 0x02) vectors for
 // 07-relay-protocol.md, built independently and cross-checked against the
-// upstream core/relayproto package at subspace v0.5.20 (commit 6e1fb4a).
+// upstream core/relayproto package at subspace v0.5.21 (commit 70205de).
 // The frames of v0.5.10 are unchanged and print the same lines as before;
 // v0.5.16 adds the PunchCall vectors (type 0x33), whose AEAD is written out
 // in aead.go.

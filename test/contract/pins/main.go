@@ -8,7 +8,7 @@
 // provenance and freshness of a release manifest (10 §1.1, §3), which a client
 // without that feature leaves out. The values are computed with the Go standard
 // library alone and the JSON is written out by hand; each is then checked
-// against the upstream types at commit 6e1fb4a (tag v0.5.20).
+// against the upstream types at commit 70205de (tag v0.5.21).
 //
 //	go run .     print the vectors (compare with expected-output.txt)
 package main
@@ -134,10 +134,10 @@ func main() {
 	}
 
 	fmt.Println("=== sync request with key_changes (03 §5.1)")
-	req := api.SyncRequest{KnownVersion: 7, WGPort: 41820, PQPort: 41821, ClientVersion: "v0.5.20", Datapath: "userspace",
+	req := api.SyncRequest{KnownVersion: 7, WGPort: 41820, PQPort: 41821, ClientVersion: "v0.5.21", Datapath: "userspace",
 		OS: "linux", Arch: "arm64", Caps: []string{"kem-hash", "pq-resp-tag", "pq-sealed-frames", "pq-wg-port", "report-hash", "map-delta"}, Instance: "5f0c2a9be41d7730",
 		KeyChanges: []string{peerID, "p7c2m9x4q1w8e5r3t6y0u2i4oa"}}
-	ownReq := `{"known_version":7,"wg_port":41820,"pq_port":41821,"client_version":"v0.5.20","datapath":"userspace","os":"linux","arch":"arm64","caps":["kem-hash","pq-resp-tag","pq-sealed-frames","pq-wg-port","report-hash","map-delta"],"instance":"5f0c2a9be41d7730","key_changes":["` + peerID + `","p7c2m9x4q1w8e5r3t6y0u2i4oa"]}`
+	ownReq := `{"known_version":7,"wg_port":41820,"pq_port":41821,"client_version":"v0.5.21","datapath":"userspace","os":"linux","arch":"arm64","caps":["kem-hash","pq-resp-tag","pq-sealed-frames","pq-wg-port","report-hash","map-delta"],"instance":"5f0c2a9be41d7730","key_changes":["` + peerID + `","p7c2m9x4q1w8e5r3t6y0u2i4oa"]}`
 	same("SyncRequest", ownReq, req)
 	fmt.Println(ownReq)
 	// The report hash: the same JSON with known_version 0 (03 §5.1.2).
@@ -157,9 +157,9 @@ func main() {
 	fmt.Println("=== peer entry with call_mapped_only (04 §8.3)")
 	p := api.Peer{NodeID: "g4t1h8s2k6d9f3a7z5x0c2v4bn", Name: "gw1", FQDN: "gw1.gate.mesh.example.net", Tranche: "gate",
 		WGPublicKey: wgKey, MLKEMHash: sha(kemKey), MeshIP4: netip.MustParseAddr("10.99.0.2"), PQPort: 41821,
-		ClientVersion: "v0.5.20", MayOpen: true, Caps: []string{"punch2", "pq-large-fragments", "pq-resp-tag", "pq-sealed-frames", "pq-wg-port"}, CallMappedOnly: true}
+		ClientVersion: "v0.5.21", MayOpen: true, Caps: []string{"punch2", "pq-large-fragments", "pq-resp-tag", "pq-sealed-frames", "pq-wg-port"}, CallMappedOnly: true}
 	ownPeer := `{"node_id":"g4t1h8s2k6d9f3a7z5x0c2v4bn","name":"gw1","fqdn":"gw1.gate.mesh.example.net","tranche":"gate","wg_pubkey":"` + b64(wgKey) +
-		`","mlkem_static_sha256":"` + b64(sha(kemKey)) + `","mesh_ip4":"10.99.0.2","pq_port":41821,"client_version":"v0.5.20","may_open":true,"caps":["punch2","pq-large-fragments","pq-resp-tag","pq-sealed-frames","pq-wg-port"],"call_mapped_only":true}`
+		`","mlkem_static_sha256":"` + b64(sha(kemKey)) + `","mesh_ip4":"10.99.0.2","pq_port":41821,"client_version":"v0.5.21","may_open":true,"caps":["punch2","pq-large-fragments","pq-resp-tag","pq-sealed-frames","pq-wg-port"],"call_mapped_only":true}`
 	same("Peer", ownPeer, p)
 	fmt.Println(ownPeer)
 	var back api.Peer
@@ -175,18 +175,18 @@ func main() {
 	fmt.Println("=== only for a client that updates itself from signed releases: commit and go of a manifest (10 §1.1, §3 rule 8)")
 	for _, c := range [][2]string{
 		{"", ""},
-		{"6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7", "go1.27.5"},
-		{"6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7", ""},
+		{"70205dea2b4907bcb69e67b51cf26d57a5cad378", "go1.27.5"},
+		{"70205dea2b4907bcb69e67b51cf26d57a5cad378", ""},
 		{"", "go1.27.5"},
-		{"6e1fb4a3a380c468846dfee7fc9bf50c353e6ea76e1fb4a3a380c468846dfee7", "go1.28rc1"},
-		{"6e1fb4a", "go1.27.5"},
+		{"70205dea2b4907bcb69e67b51cf26d57a5cad37870205dea2b4907bcb69e67b5", "go1.28rc1"},
+		{"70205de", "go1.27.5"},
 		{"6E1FB4A3A380C468846DFEE7FC9BF50C353E6EA7", "go1.27.5"},
-		{"6e1fb4a3a380c468846dfee7fc9bf50c353e6eag", "go1.27.5"},
-		{"6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7", "go1.27.5-X:nocoverageredesign"},
-		{"6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7", "devel go1.28-abcdef"},
-		{"6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7", "go2.0"},
-		{"6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7", "go1.27.5+experiment"},
-		{"6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7", "go1.27.5.aaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{"70205dea2b4907bcb69e67b51cf26d57a5cad37g", "go1.27.5"},
+		{"70205dea2b4907bcb69e67b51cf26d57a5cad378", "go1.27.5-X:nocoverageredesign"},
+		{"70205dea2b4907bcb69e67b51cf26d57a5cad378", "devel go1.28-abcdef"},
+		{"70205dea2b4907bcb69e67b51cf26d57a5cad378", "go2.0"},
+		{"70205dea2b4907bcb69e67b51cf26d57a5cad378", "go1.27.5+experiment"},
+		{"70205dea2b4907bcb69e67b51cf26d57a5cad378", "go1.27.5.aaaaaaaaaaaaaaaaaaaaaaaaaa"},
 	} {
 		own := ownProvenance(c[0], c[1])
 		if up := release.ValidProvenance(c[0], c[1]); up != own {
@@ -194,20 +194,20 @@ func main() {
 		}
 		fmt.Printf("commit %-66q go %-36q valid %v\n", c[0], c[1], own)
 	}
-	m := release.Manifest{Version: "v0.5.20", Created: time.Date(2026, 12, 22, 17, 58, 2, 0, time.UTC), Expires: time.Date(2027, 6, 20, 17, 58, 2, 0, time.UTC),
-		Sequence: 1797962282, Commit: "6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7", Go: "go1.27.5", Files: []release.File{}}
-	ownManifest := `{"version":"v0.5.20","created":"2026-12-22T17:58:02Z","expires":"2027-06-20T17:58:02Z","sequence":1797962282,"commit":"6e1fb4a3a380c468846dfee7fc9bf50c353e6ea7","go":"go1.27.5","files":[]}`
+	m := release.Manifest{Version: "v0.5.21", Created: time.Date(2026, 12, 23, 2, 40, 34, 0, time.UTC), Expires: time.Date(2027, 6, 21, 2, 40, 34, 0, time.UTC),
+		Sequence: 1797993634, Commit: "70205dea2b4907bcb69e67b51cf26d57a5cad378", Go: "go1.27.5", Files: []release.File{}}
+	ownManifest := `{"version":"v0.5.21","created":"2026-12-23T02:40:34Z","expires":"2027-06-21T02:40:34Z","sequence":1797993634,"commit":"70205dea2b4907bcb69e67b51cf26d57a5cad378","go":"go1.27.5","files":[]}`
 	same("Manifest", ownManifest, m)
 	fmt.Println("field order (files left empty here):", ownManifest)
 
-	fmt.Println("=== only for such a client: freshness (10 §3.2): Manifest.Freshness(now, lastSeq) at 2026-12-22T19:00:00Z")
-	at := time.Date(2026, 12, 22, 19, 0, 0, 0, time.UTC)
-	for _, last := range []uint64{0, 1797962282, 1797962283} {
+	fmt.Println("=== only for such a client: freshness (10 §3.2): Manifest.Freshness(now, lastSeq) at 2026-12-23T04:00:00Z")
+	at := time.Date(2026, 12, 23, 4, 0, 0, 0, time.UTC)
+	for _, last := range []uint64{0, 1797993634, 1797993635} {
 		_, err := m.Freshness(at, last)
-		fmt.Printf("sequence 1797962282, lastSeq %-10d refused %v\n", last, err != nil)
+		fmt.Printf("sequence 1797993634, lastSeq %-10d refused %v\n", last, err != nil)
 	}
 	old := release.Manifest{Version: "v0.5.10", Created: at.Add(-time.Hour)}
-	for _, last := range []uint64{0, 1797962282} {
+	for _, last := range []uint64{0, 1797993634} {
 		_, err := old.Freshness(at, last)
 		fmt.Printf("no expires and no sequence, lastSeq %-10d refused %v\n", last, err != nil)
 	}

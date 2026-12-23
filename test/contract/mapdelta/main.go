@@ -4,8 +4,8 @@
 // one before it (03 §5.8): two small maps, their hashes, a body written by
 // hand with every kind of step, one made by upstream, padding, and bodies
 // that must be refused. The changes are applied by an independent
-// implementation of the text and by upstream core/api at commit 6e1fb4a (tag
-// v0.5.20). The values are those of the v0.5.19 contract.
+// implementation of the text and by upstream core/api at commit 70205de (tag
+// v0.5.21). The values are those of the v0.5.19 contract.
 //
 //	go run .              print the vectors (compare with expected-output.txt)
 //	go run . -fixtures    sign the new map again (map2.sig.hex; signatures are randomized)

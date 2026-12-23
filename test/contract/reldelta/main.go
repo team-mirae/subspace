@@ -3,7 +3,7 @@
 // Command reldelta prints a release delta (10 §4.4, "SSDELTA1") written by
 // hand with every kind of step, one made by upstream, and deltas that must be
 // refused. They are applied by an independent implementation of the text and
-// by upstream core/release at commit 70205de (tag v0.5.21).
+// by upstream core/release at commit 3447d07 (tag v0.5.22).
 //
 //	go run .     print the vectors (compare with expected-output.txt)
 package main

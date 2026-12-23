@@ -26,7 +26,7 @@ import (
 	"github.com/team-mirae/subspace/core/release"
 )
 
-const version = "v0.5.21"
+const version = "v0.5.22"
 
 func TestVectors(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {

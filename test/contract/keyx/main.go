@@ -4,8 +4,8 @@
 // independent implementation (Go standard library only), in both forms (Init
 // and Resp; Init2 and the tagged Resp2 of 06 §3.5), and checks it against
 // upstream core/keyx, its known answers (core/keyx/testdata/keyx_kat.txt) and
-// live client/pq managers, as responder and as initiator, at commit 70205de
-// (tag v0.5.21).
+// live client/pq managers, as responder and as initiator, at commit 3447d07
+// (tag v0.5.22).
 //
 //	go run .     print the vectors (compare with expected-output.txt)
 //
@@ -861,7 +861,7 @@ func main() {
 	fmt.Println("RESP2_HEX", hx(resp2))
 }
 
-// upstreamKAT is upstream core/keyx/testdata/keyx_kat.txt at v0.5.21 (unchanged since v0.5.16).
+// upstreamKAT is upstream core/keyx/testdata/keyx_kat.txt at v0.5.22 (unchanged since v0.5.16).
 const upstreamKAT = `init2_sha256 27405d5fdd9ca3f89b0edc76f09911a14acfb11417457f1f6b9ff4067ff283f8
 transcript 39eda66c0211b75701113080fbc09ad64f89413be2241a17142598e6350c4ad47dd1414d3c967c18844b37eb53c6e82d84b8fae10fe48f9caca6b903bd35f350
 psk f04512e4d650ff9f82c1c5645617526a75832a1df118e8a4b162f56f000da8df

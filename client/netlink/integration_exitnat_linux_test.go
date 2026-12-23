@@ -54,15 +54,13 @@ func udpIn(t *testing.T, ns, addr string) *net.UDPConn {
 	return r.c
 }
 
-// The exit's NAT and the exit's own UDP ports, against the running kernel.
-// A client's packets leave with the exit's address, and a source port the
-// client chose where that is free. If that could be the port the exit's own
-// WireGuard is on, the replies to it, which are whatever the remote host
-// sends to that port, would be the client's: a peer whose endpoint a client
-// sent such a packet to could not reach the exit any more.
-func TestIntegrationExitNATKeepsOwnPorts(t *testing.T) {
+// exitNet makes the two networks of an exit's tests, with forwarding on:
+// nlxc0 plays the mesh interface, with a client behind it in the namespace
+// nlxc, and nlxo0 is the way out, with a remote host in nlxo. The table is
+// taken away at the end.
+func exitNet(t *testing.T, table string) *Client {
+	t.Helper()
 	c := needRoot(t)
-	const table, port = "subspace_exit_nat", 41820
 	clean := func() {
 		shQuiet("nft", "delete", "table", "inet", table)
 		shQuiet("ip", "link", "del", "nlxc0")
@@ -93,6 +91,18 @@ func TestIntegrationExitNATKeepsOwnPorts(t *testing.T) {
 		sh(t, "ip", "-n", n.ns, "link", "set", "lo", "up")
 	}
 	sh(t, "ip", "-n", "nlxc", "route", "add", "default", "via", "10.253.7.1")
+	return c
+}
+
+// The exit's NAT and the exit's own UDP ports, against the running kernel.
+// A client's packets leave with the exit's address, and a source port the
+// client chose where that is free. If that could be the port the exit's own
+// WireGuard is on, the replies to it, which are whatever the remote host
+// sends to that port, would be the client's: a peer whose endpoint a client
+// sent such a packet to could not reach the exit any more.
+func TestIntegrationExitNATKeepsOwnPorts(t *testing.T) {
+	const table, port = "subspace_exit_nat", 41820
+	c := exitNet(t, table)
 	spec := ExitSpec{Interface: "nlxc0", Local: netip.MustParseAddr("10.253.7.1"), Clients: []netip.Addr{netip.MustParseAddr("10.253.7.2")},
 		Blocked: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, OwnPorts: PortRange{port, port + 1}}
 	if err := c.ApplyExitTable(table, spec); err != nil {
@@ -165,38 +175,10 @@ func TestIntegrationExitNATKeepsOwnPorts(t *testing.T) {
 // One client of an exit holds PerClientLimit connections and no more, and
 // what it holds is not in another client's way, or the host's own.
 func TestIntegrationExitClientLimit(t *testing.T) {
-	c := needRoot(t)
 	const table, limit = "subspace_exit_limit", 20
-	clean := func() {
-		shQuiet("nft", "delete", "table", "inet", table)
-		shQuiet("ip", "link", "del", "nlxc0")
-		shQuiet("ip", "link", "del", "nlxo0")
-		shQuiet("ip", "netns", "del", "nlxc")
-		shQuiet("ip", "netns", "del", "nlxo")
-	}
-	clean()
-	t.Cleanup(clean)
-	const fwd = "/proc/sys/net/ipv4/ip_forward"
-	was, err := os.ReadFile(fwd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(fwd, []byte("1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.WriteFile(fwd, was, 0o644) })
-	for _, n := range []struct{ ns, host, peer, net string }{{"nlxc", "nlxc0", "nlxc1", "10.253.7"}, {"nlxo", "nlxo0", "nlxo1", "198.51.100"}} {
-		sh(t, "ip", "netns", "add", n.ns)
-		sh(t, "ip", "link", "add", n.host, "type", "veth", "peer", "name", n.peer, "netns", n.ns)
-		sh(t, "ip", "addr", "add", n.net+".1/24", "dev", n.host)
-		sh(t, "ip", "link", "set", n.host, "up")
-		sh(t, "ip", "-n", n.ns, "addr", "add", n.net+".2/24", "dev", n.peer)
-		sh(t, "ip", "-n", n.ns, "link", "set", n.peer, "up")
-		sh(t, "ip", "-n", n.ns, "link", "set", "lo", "up")
-	}
+	c := exitNet(t, table)
 	sh(t, "ip", "-n", "nlxc", "addr", "add", "10.253.7.3/24", "dev", "nlxc1")
 	sh(t, "ip", "-n", "nlxc", "addr", "add", "10.253.7.4/24", "dev", "nlxc1")
-	sh(t, "ip", "-n", "nlxc", "route", "add", "default", "via", "10.253.7.1")
 	spec := ExitSpec{Interface: "nlxc0", Local: netip.MustParseAddr("10.253.7.1"), PerClientLimit: limit,
 		Clients: []netip.Addr{netip.MustParseAddr("10.253.7.2"), netip.MustParseAddr("10.253.7.3")},
 		Blocked: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, OwnPorts: PortRange{41820, 41821}}
@@ -221,7 +203,8 @@ func TestIntegrationExitClientLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		b := make([]byte, 10)
-		remote.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		// (Short: the kernel forgets an unanswered connection after 30 s.)
+		remote.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 		_, _, err := remote.ReadFromUDPAddrPort(b)
 		return err == nil
 	}
@@ -232,10 +215,20 @@ func TestIntegrationExitClientLimit(t *testing.T) {
 			t.Fatalf("connection %d of a client that may have %d: passed %v", i+1, limit, got)
 		}
 	}
-	// What it has goes on; the other client is not affected.
-	if !passes(greedy[0]) || !passes(greedy[limit-1]) {
-		t.Error("a connection within the limit was cut")
+	// What it has goes on, also while it tries more; the other client is not
+	// affected.
+	within := func(when string) {
+		t.Helper()
+		for i := range 5 {
+			if passes(udpIn(t, "nlxc", "10.253.7.2:0")) {
+				t.Fatalf("%s: a connection beyond the limit passed", when)
+			}
+			if !passes(greedy[i]) || !passes(greedy[limit-1-i]) {
+				t.Fatalf("%s: a connection within the limit was cut", when)
+			}
+		}
 	}
+	within("at the limit")
 	other := udpIn(t, "nlxc", "10.253.7.3:0")
 	if !passes(other) {
 		t.Error("another client's first connection was refused")
@@ -245,5 +238,37 @@ func TestIntegrationExitClientLimit(t *testing.T) {
 	}
 	if text := sh(t, "nft", "list", "set", "inet", table, "newsrc4"); strings.Contains(text, "10.253.7.4") {
 		t.Errorf("an address that is no client's is counted:\n%s", text)
+	}
+	// The table is applied again, as it is whenever another program changed
+	// the ruleset, and with other clients and interfaces: what is open still
+	// counts.
+	for _, change := range []func(){func() {}, func() { spec.Clients = spec.Clients[:1] }, func() { spec.Others = []string{"nlxz0"} },
+		func() { spec.Others = nil }, func() { spec.Blocked = append(spec.Blocked, netip.MustParsePrefix("192.168.0.0/16")) }} {
+		change()
+		if err := c.ApplyExitTable(table, spec); err != nil {
+			t.Fatal(err)
+		}
+		within("applied again")
+		text := sh(t, "nft", "list", "table", "inet", table)
+		if n := strings.Count(text, "masquerade"); n != 3 {
+			t.Fatalf("%d masquerade rules after the table was applied again:\n%s", n, text)
+		}
+		if strings.Contains(text, "set others") != (spec.Others != nil) || strings.Contains(text, "192.168.0.0/16") != (len(spec.Blocked) == 2) {
+			t.Fatalf("not the table that was asked for:\n%s", text)
+		}
+	}
+	if passes(other) {
+		t.Error("a client that is none any more got through")
+	}
+	// A table of that name that can't be changed into this one is replaced.
+	sh(t, "nft", "delete", "table", "inet", table)
+	sh(t, "nft", "add", "table", "inet", table)
+	sh(t, "nft", "add", "set", "inet", table, "newsrc4", "{ type ipv6_addr; }")
+	sh(t, "nft", "add", "chain", "inet", table, "forward", "{ type filter hook output priority 5; }")
+	if err := c.ApplyExitTable(table, spec); err != nil {
+		t.Fatal(err)
+	}
+	if text := sh(t, "nft", "list", "table", "inet", table); strings.Contains(text, "ipv6_addr") || strings.Contains(text, "hook output") {
+		t.Errorf("what was there stayed:\n%s", text)
 	}
 }

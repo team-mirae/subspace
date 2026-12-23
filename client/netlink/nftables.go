@@ -21,7 +21,9 @@ const (
 	nftMsgDelTable   = 2
 	nftMsgNewChain   = 3
 	nftMsgNewRule    = 6
+	nftMsgDelRule    = 8
 	nftMsgNewSet     = 9
+	nftMsgDelSet     = 11
 	nftMsgNewSetElem = 12
 	nftMsgDelSetElem = 14
 

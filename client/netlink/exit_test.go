@@ -24,7 +24,7 @@ func TestExitTableBatch(t *testing.T) {
 	if err := spec.validate(); err != nil {
 		t.Fatal(err)
 	}
-	rs := exitTableRequests("subspace_exit", &spec)
+	rs := exitTableRequests("subspace_exit", &spec, false)
 	var ops []string
 	for _, r := range rs {
 		if r.typ>>8 != nfnlSubsysNFTables {
@@ -147,7 +147,7 @@ func TestExitTableOwnPorts(t *testing.T) {
 		t.Fatal(err)
 	}
 	var nat []request
-	for _, r := range exitTableRequests("subspace_exit", &spec) {
+	for _, r := range exitTableRequests("subspace_exit", &spec, false) {
 		if strings.HasSuffix(r.op, "masquerade") || strings.Contains(r.op, "masquerade to") {
 			nat = append(nat, r)
 		}
@@ -237,7 +237,7 @@ func TestExitTableOthers(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ops []string
-	rs := exitTableRequests("subspace_exit", &spec)
+	rs := exitTableRequests("subspace_exit", &spec, false)
 	for _, r := range rs {
 		ops = append(ops, r.op)
 	}
@@ -259,7 +259,7 @@ func TestExitTableOthers(t *testing.T) {
 		}
 	}
 	plain := testExitSpec()
-	for _, r := range exitTableRequests("subspace_exit", &plain) {
+	for _, r := range exitTableRequests("subspace_exit", &plain, false) {
 		if strings.Contains(r.op, "others") {
 			t.Errorf("a host that forwarded already got %q", r.op)
 		}
@@ -282,9 +282,23 @@ func TestExitTableLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	const rule = "add rule: iifname subspace0 ct state new ip saddr @clients add saddr to newsrc4 ct count over 100 counter drop"
+	const follow = "add rule: iifname subspace0 ct status confirmed ip saddr @clients accept"
 	var ops []string
-	for _, r := range exitTableRequests("subspace_exit", &spec) {
+	for _, r := range exitTableRequests("subspace_exit", &spec, false) {
 		ops = append(ops, r.op)
+		if r.op == follow {
+			x := exprList{&encoder{}}
+			x.meta(nftMetaIifname)
+			x.cmp(nftCmpEq, ifnameBytes("subspace0"))
+			x.ctStatus(8)
+			x.nfproto(true)
+			x.saddr(true)
+			x.lookup(setExitClients, 1)
+			x.verdict(nfAccept, "")
+			if !bytes.Contains(r.data, x.e.b) || !bytes.Contains(r.data, []byte("forward\x00")) {
+				t.Errorf("the packets that follow the first: %x", r.data)
+			}
+		}
 		if r.op == rule {
 			x := exprList{&encoder{}}
 			x.meta(nftMetaIifname)
@@ -304,11 +318,23 @@ func TestExitTableLimit(t *testing.T) {
 	got := strings.Join(ops, "\n")
 	for _, w := range []string{
 		"add elements to set blocked\nadd set newsrc4\nadd chain input",
-		"ct state invalid counter drop\n" + rule + "\nadd rule: iifname subspace0 ip saddr @clients accept",
+		"ct state invalid counter drop\n" + follow + "\n" + rule + "\nadd rule: iifname subspace0 ip saddr @clients accept",
 	} {
 		if !strings.Contains(got, w) {
 			t.Errorf("the batch lacks\n%s\nin\n%s", w, got)
 		}
+	}
+	// Applied to a table that is there, the batch touches everything but
+	// the set of counts, and says the same.
+	fresh, kept := strings.Join(ops, "\n"), ""
+	for _, r := range exitTableRequests("subspace_exit", &spec, true) {
+		kept += r.op + "\n"
+	}
+	const table = "add table inet subspace_exit\n"
+	anew, okAnew := strings.CutPrefix(fresh+"\n", table+"delete table inet subspace_exit\n"+table)
+	kept, okKept := strings.CutPrefix(kept, table+"flush table inet subspace_exit\nadd set clients\ndelete set clients\nadd set blocked\ndelete set blocked\nadd set others\ndelete set others\n")
+	if !okAnew || !okKept || anew != kept {
+		t.Errorf("made anew:\n%s\nand with the counts kept:\n%s", anew, kept)
 	}
 	for _, n := range []int{-1, 1<<30 + 1} {
 		spec.PerClientLimit = n

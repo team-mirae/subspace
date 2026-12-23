@@ -593,6 +593,35 @@ func TestExitClientsAreLimited(t *testing.T) {
 	if n := h.nl.exits[ExitTableName].PerClientLimit; n != perSourceConns {
 		t.Fatalf("a client may have %d connections, want %d", n, perSourceConns)
 	}
+	// On a host whose conntrack table is small, a quarter of it.
+	for text, want := range map[string]int{"4096\n": 1024, "262144\n": perSourceConns, "3\n": 1, "0\n": perSourceConns, "": perSourceConns, "many": perSourceConns} {
+		h := newExitHost(t, "0")
+		h.ln.conntrackMax = filepath.Join(t.TempDir(), "max")
+		if err := os.WriteFile(h.ln.conntrackMax, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.ln.setExit("subspace0", h.want(exitClientA)); err != nil {
+			t.Fatal(err)
+		}
+		if n := h.nl.exits[ExitTableName].PerClientLimit; n != want || h.nl.called("ApplyExitTable") != 1 {
+			t.Errorf("conntrack for %q: a client may have %d connections, want %d; applied %d times", text, n, want, h.nl.called("ApplyExitTable"))
+		}
+	}
+	// The exit's own table is what loads conntrack: applied once more, and
+	// then it stays.
+	h = newExitHost(t, "0")
+	h.ln.conntrackMax = filepath.Join(t.TempDir(), "max")
+	h.nl.afterExitApply = func() {
+		h.nl.afterExitApply = nil
+		os.WriteFile(h.ln.conntrackMax, []byte("8192\n"), 0o644)
+	}
+	if err := h.ln.setExit("subspace0", h.want(exitClientA)); err != nil {
+		t.Fatal(err)
+	}
+	h.ln.checkGuard()
+	if n := h.nl.exits[ExitTableName].PerClientLimit; n != 2048 || h.nl.called("ApplyExitTable") != 2 {
+		t.Errorf("a client may have %d connections, want 2048; applied %d times", n, h.nl.called("ApplyExitTable"))
+	}
 
 	h = newExitHost(t, "0")
 	h.nl.oldKernel = true
@@ -615,8 +644,11 @@ func TestExitClientsAreLimited(t *testing.T) {
 	}
 
 	h = newExitHost(t, "0")
-	h.nl.fail["ApplyExitTable"] = syscall.EINVAL
-	if err := h.ln.setExit("subspace0", h.want(exitClientA)); !errors.Is(err, syscall.EINVAL) || h.open() || h.ln.noExitLimit {
+	h.nl.fail["ApplyExitTable"] = syscall.EPERM
+	if err := h.ln.setExit("subspace0", h.want(exitClientA)); !errors.Is(err, syscall.EPERM) || h.open() || h.ln.noExitLimit {
 		t.Fatalf("a refused table: error %v, gate %v, no limit %v", err, h.gates, h.ln.noExitLimit)
+	}
+	if n := h.nl.called("ApplyExitTable"); n != 1 {
+		t.Fatalf("a table refused for another reason than the limit was sent %d times", n)
 	}
 }

@@ -350,8 +350,7 @@ type session struct {
 
 	ssh sshServer
 	// sshNeedsGuard: the managed sshd is not started while the mesh address
-	// is not shielded from the machine's other networks (Linux; see
-	// reconcileSSH).
+	// is not shielded from the machine's other networks (see reconcileSSH).
 	sshNeedsGuard bool
 	sshPoke       chan struct{} // reconcile the managed sshd now
 	resync        chan struct{} // cut the current long-poll short (e.g. the SSH port changed)
@@ -1573,8 +1572,8 @@ type Status struct {
 	RouteErrors []string `json:"route_errors,omitempty"`
 	// GuardError: why the node's mesh address is reachable from the
 	// machine's other networks, where no mesh policy applies (empty: it is
-	// reachable through the tunnel only). On Linux the managed sshd is not
-	// started while this is set.
+	// reachable through the tunnel only). The managed sshd is not started
+	// while this is set, unless the operator said so (SSHServerUnguarded).
 	GuardError string `json:"guard_error,omitempty"`
 	// KeyChanges names the peers left out of the map because their keys
 	// are not the ones their node id had before (pinStore): the

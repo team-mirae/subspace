@@ -1,9 +1,11 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   subspace (next) alerts: an email when somebody reads or changes the master's
-  KEK or a backup, or changes what guards them or these alerts. A CloudTrail
-  trail feeds EventBridge rules, which publish to one SNS topic. IAM's events
-  arrive in us-east-1 only: deploy/aws/iam-alerts.yaml is the second half.
+  KEK or a backup, copies or changes a host's disk or opens a shell without
+  Systems Manager, or changes what guards them or these alerts, and when the
+  instances send more in an hour than they should. A CloudTrail trail feeds
+  EventBridge rules, which publish to one SNS topic. IAM's events arrive in
+  us-east-1 only: deploy/aws/iam-alerts.yaml is the second half.
   scripts/deploy-next.sh alerts makes both (docs/deploy-next.md, "Alerts").
 
 Parameters:
@@ -29,9 +31,19 @@ Parameters:
       one costs. false: for an account that has a trail which records all of them,
       reads included, in every region; this one then adds only the reads and
       writes of the backups.
+  EgressAlarmBytesPerHour:
+    Type: Number
+    Default: 5000000000
+    MinValue: 0
+    Description: >-
+      Report an hour in which the account's instances in this region send more
+      than this many bytes together. The default, 5 GB, costs about 0.60 USD an
+      hour in Seoul, some 450 a month if it goes on. 0: no such alarm, for an
+      account that has one of its own.
 
 Conditions:
   WithManagementEvents: !Equals [!Ref ManagementEvents, "true"]
+  WithEgressAlarm: !Not [!Equals [!Ref EgressAlarmBytesPerHour, "0"]]
 
 Resources:
   # What the trail writes. Kept when the stack goes: it is the record of who did
@@ -94,6 +106,15 @@ Resources:
             Action: "s3:*"
             Resource: [!GetAtt TrailBucket.Arn, !Sub "${TrailBucket.Arn}/*"]
             Condition: { Bool: { "aws:SecureTransport": "false" } }
+          # As for the backups (base.yaml, BackupVersionsStay): a deleted log file is
+          # an old version for 30 days, and deleting the version is what destroys it.
+          - Sid: LogVersionsStay
+            Effect: Deny
+            Principal: "*"
+            Action: s3:DeleteObjectVersion
+            Resource: !Sub "${TrailBucket.Arn}/*"
+            Condition:
+              BoolIfExists: { "aws:MultiFactorAuthPresent": "false" }
 
   Trail:
     Type: AWS::CloudTrail::Trail
@@ -203,6 +224,30 @@ Resources:
       Period: 300
       EvaluationPeriods: 1
       Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  # What the instances send is billed by the byte, and it is the one part of the
+  # bill that others have a hand in: visitors of public routes, whoever asks the
+  # master or the gate for anything, what the relay forwards. The query takes in
+  # every instance of the account in this region, also one made later.
+  AlertEgress:
+    Type: AWS::CloudWatch::Alarm
+    Condition: WithEgressAlarm
+    Properties:
+      AlarmDescription: >-
+        subspace - in the last hour this account's instances in this region sent more
+        than EgressAlarmBytesPerHour, and what they send to the internet is billed. Look
+        at NetworkOut of each to see which one, and at docs/deploy-next.md ("When the
+        egress alarm mails") for what to do.
+      Metrics:
+        - Id: sent
+          Expression: SELECT SUM(NetworkOut) FROM SCHEMA("AWS/EC2", InstanceId)
+          Period: 3600
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: !Ref EgressAlarmBytesPerHour
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref AlertTopic]
@@ -378,6 +423,140 @@ Resources:
               "subspace alert: settings of the bucket that holds the backups, or of the trail's, were changed (an update of the base stack may do this too)"
               "What:  <name>"
               "On:    bucket <a>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  # The other ways to what the KEK guards: a copy of the master's disk, which holds the
+  # KEK and all it seals, or a root shell without Systems Manager. Unfiltered: several of
+  # these calls name a volume, an address or an association and no instance, so the rules
+  # are for every instance of the account in this region. deploy-next.sh makes some of
+  # the calls itself (a host's data volume, takeover). The older stack has the same rules
+  # (deploy/aws/hyperspace.yaml, which says why each call is there; a test keeps them the
+  # same).
+  AlertInstanceTamper:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: subspace - an instance was stopped, started or terminated, a disk or image was copied, shared, created or attached, or an instance's attributes, metadata options, instance profile, serial console or Elastic IP changed (check whether it is the master)
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ec2.amazonaws.com]
+          eventName:
+            - CreateSnapshot
+            - CreateSnapshots
+            - CopySnapshot
+            - ModifySnapshotAttribute
+            - CreateImage
+            - CopyImage
+            - ModifyImageAttribute
+            - ExportImage
+            - CreateStoreImageTask
+            - CreateInstanceExportTask
+            - RegisterImage
+            - RestoreSnapshotFromRecycleBin
+            - RestoreImageFromRecycleBin
+            - RestoreVolumeFromRecycleBin
+            - CreateVolume
+            - CopyVolumes
+            - AttachVolume
+            - DetachVolume
+            - CreateReplaceRootVolumeTask
+            - ModifyInstanceAttribute
+            - ModifyInstanceMetadataOptions
+            - AssociateIamInstanceProfile
+            - ReplaceIamInstanceProfileAssociation
+            - DisassociateIamInstanceProfile
+            - EnableSerialConsoleAccess
+            - AssociateAddress
+            - DisassociateAddress
+            - TerminateInstances
+            - StopInstances
+            - StartInstances
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceId, b: $.detail.requestParameters.volumeId, c: $.detail.requestParameters.allocationId, d: $.detail.requestParameters.instancesSet.items, e: $.detail.requestParameters.sourceVolumeId, f: $.detail.requestParameters.imageId }
+            InputTemplate: |
+              "subspace alert: an instance was stopped, started or terminated, a disk was copied, created or attached, or an instance's attributes, profile, serial console or address was changed (is it the master?)"
+              "What:  <name> (<src>)"
+              "On:    instance <a> <d> volume <b> <e> image <f> address <c>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  AlertInstanceConnect:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: subspace - someone pushed an SSH key to, opened a tunnel toward, or used the serial console of an instance
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.ec2-instance-connect]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventName: [SendSSHPublicKey, OpenTunnel, SendSerialConsoleSSHPublicKey]
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.instanceId, b: $.detail.requestParameters.instanceOSUser }
+            InputTemplate: |
+              "subspace alert: SSH access to an instance was opened (Instance Connect or serial console)"
+              "What:  <name> (<src>)"
+              "On:    instance <a>, OS user <b>"
+              "Who:   <who>"
+              "MFA:   <mfa> (empty: no MFA)"
+              "Via:   <via> from <ip>"
+              "When:  <time>"
+              "Error: <err> (empty: it succeeded)"
+              "Event: <id> (CloudTrail event ID)"
+              "Rule:  <aws.events.rule-name>"
+
+  # A copy of a disk leaves the account by a share or under a key that another account may
+  # use. A copy that already left shows up only there.
+  AlertDiskShare:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: subspace - a Resource Access Manager share was created or changed, or a KMS key was created (a disk copy could leave the account this way)
+      State: ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS
+      EventPattern:
+        source: [aws.ram, aws.kms]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ram.amazonaws.com, kms.amazonaws.com]
+          eventName:
+            - CreateResourceShare
+            - AssociateResourceShare
+            - AssociateResourceSharePermission
+            - UpdateResourceShare
+            - ReplacePermissionAssociations
+            - CreateKey
+      Targets:
+        - Id: sns
+          Arn: !Ref AlertTopic
+          DeadLetterConfig: { Arn: !GetAtt AlertDeadLetters.Arn }
+          RetryPolicy: { MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 20 }
+          InputTransformer:
+            InputPathsMap: { name: $.detail.eventName, src: $.detail.eventSource, who: $.detail.userIdentity.arn, mfa: $.detail.userIdentity.sessionContext.attributes.mfaAuthenticated, via: $.detail.userIdentity.invokedBy, ip: $.detail.sourceIPAddress, time: $.detail.eventTime, err: $.detail.errorCode, id: $.detail.eventID, a: $.detail.requestParameters.resourceArns, b: $.detail.requestParameters.principals, c: $.detail.requestParameters.resourceShareArn, d: $.detail.responseElements.keyMetadata.keyId }
+            InputTemplate: |
+              "subspace alert: something was shared with another account through Resource Access Manager, or a KMS key was made (could a disk copy leave the account?)"
+              "What:  <name> (<src>)"
+              "On:    resources <a> to <b>, share <c>, key <d>"
               "Who:   <who>"
               "MFA:   <mfa> (empty: no MFA)"
               "Via:   <via> from <ip>"

@@ -40,8 +40,8 @@ func (w *world) syncRaw(n *node, req api.SyncRequest) (m *api.NetMap, code int, 
 	return m, resp.StatusCode, resp.Header, buf.Len()
 }
 
-// ML-KEM keys by hash (finding G2). A peer's ML-KEM key is 1184 bytes, most
-// of its entry and about two thirds of a map, and never changes for a node
+// ML-KEM keys by hash (finding G2). A peer's ML-KEM key, with the ECDH one
+// beside it 1701 bytes, is most of its entry and never changes for a node
 // id. A client that lists the kem-hash capability is sent each key once:
 // in a later map, a peer whose key was in the map the client says it holds
 // comes with the key's hash instead. Clients that don't list it always get

@@ -3,8 +3,8 @@
 #
 # Builds release binaries (static, CGO_ENABLED=0, reproducible -trimpath)
 # into dist/ with SHA256SUMS, twice, and refuses to leave them there unless
-# both builds gave the same bytes. macOS binaries are unsigned here; signing and
-# notarization happen on the owner's Mac (spec §1a, scripts/release-macos.sh).
+# both builds gave the same bytes. macOS binaries have no Developer ID
+# signature; signing and notarization are planned (docs/spec.md §1a).
 # Usage: scripts/release.sh [version]
 #        scripts/release.sh --check-env           check the build environment and stop
 #        scripts/release.sh --releasetool ARGS... run scripts/releasetool the same way

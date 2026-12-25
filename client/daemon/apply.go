@@ -528,7 +528,7 @@ func (s *session) applyLocked(m *api.NetMap) {
 	// A peer that started over can't always start the PQ exchange itself:
 	// toward peers it may only answer, the map gives it no address (finding
 	// #37). So this node, which has one, replaces the PSK now instead of at
-	// its next rotation, up to two minutes away. When that PSK is installed
+	// its next rotation, up to half a minute away. When that PSK is installed
 	// this side also starts the WireGuard handshake (installPSK): the peer
 	// may have no address for this node any more, and a connection on which
 	// only the peer has something to say would wait for this node to speak.

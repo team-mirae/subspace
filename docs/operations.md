@@ -351,7 +351,8 @@ which comes out as `enforce` when the server has attestation roots and at least 
 superadmin still has a hardware key on file. If that is not what you want yet, `master
 config set hardware_keys warn`.
 
-Going back means putting the `.prev` binary in place and restarting. For the master that is
+Going back means putting the `.prev` binary in place and restarting. (Running an install step
+again with the version that is installed leaves `.prev` as it is.) For the master that is
 only safe if the new version did not change the store's format; otherwise restore the backup
 taken before the upgrade with the old binary ([below](#disaster-recovery)).
 
@@ -518,12 +519,11 @@ aws s3 ls s3://BUCKET/backups/ | tail -3
 aws s3 cp s3://BUCKET/backups/master-...ssbk /tmp/restore.ssbk && chown master /tmp/restore.ssbk
 rmdir /var/lib/master/lost+found 2>/dev/null
 sudo -u master master restore /tmp/restore.ssbk -data /var/lib/master -env /etc/master/.env
-systemctl enable master master-backup.timer
 ```
 
 Then from your terminal `scripts/deploy-next.sh install-master` (it finds the store and only
-upgrades: units, upload hook, flags, start) and `takeover master`. The root CA and the master's
-identity are unchanged, so nodes reconnect without re-enrolling; one that renewed its
+upgrades: units, upload hook, flags, start, daily backup) and `takeover master`. The root CA and
+the master's identity are unchanged, so nodes reconnect without re-enrolling; one that renewed its
 certificate after the backup is let back in on first contact for 7 days. Anything changed
 after the backup is lost and has to be redone: enrollments (soon: the name of a node that is
 gone is free for anybody's node), policy and routes, and also what took access away (nodes
@@ -543,11 +543,12 @@ backup in between, and counts from there).
 the setting existed is treated as on an upgrade, and never enforced into a lockout:
 check `master status` and turn the rule on again if it reads "NOT ENFORCED".
 
-For the quarterly drill, do the same on a throwaway host (another stack name, no takeover)
-and stop at `master status`. Leave `master-backup.timer` off there: its backups would land
-beside the live master's. Delete the stack and the data volume it leaves behind afterwards (the
-host had the KEK and with it every CA key), and run `scripts/deploy-next.sh base`, so that the
-base stack names the live master's role again.
+For the quarterly drill, do the same on a throwaway host (another stack name) as far as the
+restore, then look at `master status` there: it opens the store. Stop at that, without
+`install-master` and `takeover`: `install-master` starts the server and the daily backup, and
+the copy's backups would land beside the live master's. Delete the stack and the data volume it
+leaves behind afterwards (the host had the KEK and with it every CA key), and run
+`scripts/deploy-next.sh base`, so that the base stack names the live master's role again.
 
 **The store refuses to open** (`store: corrupt data: the newest commits are damaged or
 missing`; `master serve` exits and the unit keeps restarting). The last record of the log or

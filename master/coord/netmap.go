@@ -54,10 +54,10 @@ func (c *Coordinator) BuildNetMap(r store.Reader, nodeID string, version uint64)
 
 // fillKEM puts the peers' ML-KEM keys into a built map, which names them
 // by hash: the key itself, except for the peers byHash selects, whose keys
-// the receiving node holds already. An ML-KEM-768 key is 1184 bytes, most
-// of a peer's entry and about two thirds of a map, and it never changes
-// for a node id: sent once, a hash stands for it (finding G2). hashed is
-// how many keys the map still names by hash.
+// the receiving node holds already. A peer's key (ECDH P-521 and
+// ML-KEM-1024) is 1701 bytes, most of its entry and of a map, and it never
+// changes for a node id: sent once, a hash stands for it (finding G2).
+// hashed is how many keys the map still names by hash.
 func fillKEM(m *api.NetMap, mv *meshView, byHash func(nodeID string) bool) (hashed int) {
 	for i := range m.Peers {
 		p := &m.Peers[i]

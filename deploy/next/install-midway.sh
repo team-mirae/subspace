@@ -104,8 +104,12 @@ rmdir /var/lib/midway/lost+found 2>/dev/null || true
 chown midway:midway /var/lib/midway
 chmod 0700 /var/lib/midway
 
+# What is installed is kept as *.prev, unless it is the very binary that comes
+# now: then this is a second run, and *.prev is what to go back to.
 for f in subspace midway; do
-	[ -x /usr/local/bin/$f ] && cp -p /usr/local/bin/$f /usr/local/bin/$f.prev
+	if [ -x /usr/local/bin/$f ] && [ "$(sha256sum </usr/local/bin/$f)" != "$(sha256sum <$f)" ]; then
+		cp -p /usr/local/bin/$f /usr/local/bin/$f.prev
+	fi
 done
 ./subspace install
 install -m 0755 midway /usr/local/bin/midway

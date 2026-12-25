@@ -450,7 +450,8 @@ echo "ok  exit off: back to direct, mesh fine"
 hs node exit n4 off >/dev/null
 
 log "a coordinator restart doesn't stall the maps"
-docker exec hs$rid sh -c 'pkill -f "[h]yperspace serve"; for i in $(seq 50); do pgrep -f "[h]yperspace serve" >/dev/null || exit 0; sleep 0.1; done; pkill -9 -f "[h]yperspace serve"; sleep 0.5; ! pgrep -f "[h]yperspace serve" >/dev/null' || fail "coordinator didn't stop"
+docker exec hs$rid pgrep -f "[m]aster serve" >/dev/null || fail "no coordinator to restart"
+docker exec hs$rid sh -c 'pkill -f "[m]aster serve"; for i in $(seq 50); do pgrep -f "[m]aster serve" >/dev/null || exit 0; sleep 0.1; done; pkill -9 -f "[m]aster serve"; sleep 0.5; ! pgrep -f "[m]aster serve" >/dev/null' || fail "coordinator didn't stop"
 docker exec -d hs$rid sh -c '/w/master serve -data /var/lib/hs -env /var/lib/hs.env -listen :443 -http-listen "" -tls-cert /w/ca.pem -tls-key /w/key.pem >>/tmp/hs.log 2>&1'
 for _ in $(seq 50); do docker exec hs$rid curl -fsS --max-time 1 --cacert /w/ca.pem https://hyperspace.test/healthz >/dev/null 2>&1 && break; sleep 0.2; done
 docker exec hs$rid curl -fsS --max-time 2 --cacert /w/ca.pem https://hyperspace.test/healthz >/dev/null || fail "coordinator didn't come back: $(docker exec hs$rid tail -5 /tmp/hs.log)"

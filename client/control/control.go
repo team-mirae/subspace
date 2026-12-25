@@ -497,8 +497,9 @@ func (c *Client) syncReport(ctx context.Context, req api.SyncRequest, held *api.
 
 // KEMKeys keeps peers' ML-KEM keys by node id, for a client that lists
 // api.SyncCapKEMHash: the coordinator then sends each key once and names
-// it by hash afterwards. A node's key never changes, so keys are only ever
-// added (a node that re-enrolls is another node id).
+// it by hash afterwards. A node's key never changes (a node that re-enrolls
+// is another node id). Kept are the keys of the last complete map: a peer
+// that was gone from it comes back with its key.
 //
 // Use: verify the signed map, then Resolve it. With nothing missing the
 // map is complete and can be applied. With keys missing, keep the map held

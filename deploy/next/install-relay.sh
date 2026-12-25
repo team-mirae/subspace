@@ -93,7 +93,11 @@ id relay >/dev/null 2>&1 || useradd --system --home-dir /var/lib/relay --shell /
 rmdir /var/lib/relay/lost+found 2>/dev/null || true
 chown relay:relay /var/lib/relay
 chmod 0700 /var/lib/relay
-[ -x /usr/local/bin/relay ] && cp -p /usr/local/bin/relay /usr/local/bin/relay.prev
+# What is installed is kept as relay.prev, unless it is this very binary: then
+# this is a second run, and relay.prev is what to go back to.
+if [ -x /usr/local/bin/relay ] && [ "$(sha256sum </usr/local/bin/relay)" != "$(sha256sum <relay)" ]; then
+	cp -p /usr/local/bin/relay /usr/local/bin/relay.prev
+fi
 ./relay install
 # The relay needs nothing from AWS: it is kept from the instance metadata
 # service, and with it from the instance role.

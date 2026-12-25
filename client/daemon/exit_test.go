@@ -323,7 +323,7 @@ func TestLogoutForgetsTheExitChoice(t *testing.T) {
 	if st := chooseExit(t, d, "exit1"); !st.ExitActive {
 		t.Fatalf("exit not in use: %+v", st)
 	}
-	st := d.Logout()
+	st, _ := d.Logout()
 	if st.Exit != "" || st.ExitActive || st.ExitBlocked {
 		t.Fatalf("status after logout: %+v", st)
 	}

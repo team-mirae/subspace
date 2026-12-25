@@ -129,7 +129,7 @@ func cmdUpdate(args []string) error {
 	if why := writableBy(target); why != "" {
 		fmt.Fprintln(os.Stderr, clean("warning: "+why+": whoever can write there can replace "+target+", which runs as root"))
 	}
-	prev, err := installBinary(staged, f, target)
+	prev, err := installBinary(staged, f, target, running != m.Version)
 	if err != nil {
 		return err
 	}
@@ -192,16 +192,37 @@ func cmdUpdate(args []string) error {
 // used to be renamed without a sync, which on XFS (Amazon Linux's root
 // file system) can leave a zero-length binary, on a node nobody can reach
 // any more (finding #76).
-func installBinary(src io.Reader, f release.File, target string) (prev string, err error) {
+//
+// An upgrade that was cut short before the daemon restarted, and is run again,
+// finds f at target already and at target.prev what the daemon still runs.
+// That stays: it is what a rollback needs.
+func installBinary(src io.Reader, f release.File, target string, upgrade bool) (prev string, err error) {
 	prev = target + ".prev"
-	os.Remove(prev)
-	if err := os.Link(target, prev); err != nil {
-		return "", fmt.Errorf("keep the previous binary: %w", err)
+	_, placed := holds(target, f)
+	kept, same := holds(prev, f)
+	if !upgrade || !placed || !kept || same {
+		os.Remove(prev)
+		if err := os.Link(target, prev); err != nil {
+			return "", fmt.Errorf("keep the previous binary: %w", err)
+		}
 	}
 	if err := replaceWith(target, f.Checked(src), 0o755); err != nil {
 		return "", err
 	}
 	return prev, nil
+}
+
+// holds reports whether there is a regular file at path, and whether it is f.
+func holds(path string, f release.File) (file, same bool) {
+	r, err := os.Open(path)
+	if err != nil {
+		return false, false
+	}
+	defer r.Close()
+	if fi, err := r.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return false, false
+	}
+	return true, f.Check(r) == nil
 }
 
 // rollback puts the previous binary back and restarts the daemon with it.

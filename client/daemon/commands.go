@@ -73,13 +73,13 @@ func init() {
 				return err
 			},
 		},
-		"down": {group: always, run: func(d *Daemon, _ Request, _ int, resp *Response) error {
-			resp.Status = d.Down()
-			return nil
+		"down": {group: always, run: func(d *Daemon, _ Request, _ int, resp *Response) (err error) {
+			resp.Status, err = d.Down()
+			return err
 		}},
-		"logout": {run: func(d *Daemon, _ Request, _ int, resp *Response) error {
-			resp.Status = d.Logout()
-			return nil
+		"logout": {run: func(d *Daemon, _ Request, _ int, resp *Response) (err error) {
+			resp.Status, err = d.Logout()
+			return err
 		}},
 		"status": {group: always, run: func(d *Daemon, _ Request, _ int, resp *Response) error {
 			resp.Status = d.Status()

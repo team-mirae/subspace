@@ -245,6 +245,60 @@ func TestSaveKeepsOldFileWhenCloseFails(t *testing.T) {
 	}
 }
 
+// Discard leaves nothing of the state before Reset on the disk, also when the
+// new one can't be written, and reports it when the old file can't go either.
+func TestDiscardWithoutRoom(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldOrder := orderFile
+	t.Cleanup(func() { orderFile = oldOrder })
+	for name, room := range map[string]func(*os.File) error{
+		"none": func(*os.File) error { return syscall.ENOSPC },
+		"once the old one is gone": func(f *os.File) error {
+			if _, err := os.Stat(s.path); err == nil {
+				return syscall.ENOSPC
+			}
+			return oldOrder(f)
+		},
+	} {
+		s.Server, s.Enrolled, s.NodeID, s.SSHServerOff = "https://hyperspace.example", true, "node-1", true
+		orderFile = oldOrder
+		if err := s.Save(); err != nil {
+			t.Fatal(err)
+		}
+		old := bytes.Clone(s.WGPrivate)
+		orderFile = room
+		if err := s.Reset(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Discard(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Load(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Enrolled || got.NodeID != "" || bytes.Equal(got.WGPrivate, old) {
+			t.Fatalf("room: %s: the next start finds node %q, enrolled %v", name, got.NodeID, got.Enrolled)
+		}
+		if name != "none" && !got.SSHServerOff {
+			t.Fatalf("room: %s: the next start has the ssh server on, which was switched off", name)
+		}
+	}
+
+	// A file that can't be removed: the caller has to know.
+	s.path = filepath.Join(dir, "stays")
+	if err := os.MkdirAll(filepath.Join(s.path, "inside"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Discard(); err == nil {
+		t.Fatal("an old state that stays on the disk was not reported")
+	}
+}
+
 // BenchmarkSave writes a state of the size a node with ten peers has.
 func BenchmarkSave(b *testing.B) {
 	s, err := Load(b.TempDir())

@@ -172,13 +172,29 @@ func cmdLogout(args []string) error {
 	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
 	fs.Parse(args)
 	rootPEM, rootName := daemonRoot(*socket)
+	was, _ := call(*socket, daemon.Request{Cmd: "status"})
 	st, err := call(*socket, daemon.Request{Cmd: "logout"})
-	if err != nil {
-		return err
+	if err != nil && st.Version == "" {
+		return err // refused, or no daemon: nothing has changed
 	}
+	// (With an error and a status, the daemon has logged out and couldn't
+	// save that: what the host trusts goes all the same.)
 	printStatus(st)
 	if os.Geteuid() == 0 {
 		cleanHostTrust(rootPEM, rootName)
 	}
-	return nil
+	if err == nil {
+		fmt.Print(stillListed(was.FQDN))
+	}
+	return err
+}
+
+// stillListed is what a logout can't do for the node that was fqdn: the
+// coordinator isn't told, and goes by its own list.
+func stillListed(fqdn string) string {
+	name, _, ok := strings.Cut(fqdn, ".")
+	if !ok {
+		return "" // it wasn't enrolled
+	}
+	return fmt.Sprintf("The coordinator isn't told. Until %s is deleted there (master node delete %s), a copy of this device's old keys, in a backup or a disk image, is still that node.\n", fqdn, name)
 }

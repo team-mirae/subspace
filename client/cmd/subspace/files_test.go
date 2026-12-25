@@ -274,7 +274,7 @@ func TestInstallBinaryIsSyncedBeforeTheSwap(t *testing.T) {
 		t.Fatal(err)
 	}
 	steps := recordSyncs(t, target)
-	prev, err := installBinary(strings.NewReader("new\n"), releaseFile("new\n"), target)
+	prev, err := installBinary(strings.NewReader("new\n"), releaseFile("new\n"), target, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +295,7 @@ func TestInstallBinaryIsSyncedBeforeTheSwap(t *testing.T) {
 	}
 	// A failed sync leaves the old binary where it was.
 	syncFile = func(*os.File) error { return os.ErrInvalid }
-	if _, err := installBinary(strings.NewReader("broken\n"), releaseFile("broken\n"), target); err == nil {
+	if _, err := installBinary(strings.NewReader("broken\n"), releaseFile("broken\n"), target, true); err == nil {
 		t.Fatal("a failed sync was not reported")
 	}
 	if b, _ := os.ReadFile(target); string(b) != "new\n" {
@@ -334,7 +334,7 @@ func TestInstallBinaryChecksWhatItCopies(t *testing.T) {
 		if staged == listed {
 			want = listed
 		}
-		_, err := installBinary(strings.NewReader(staged), releaseFile(listed), target)
+		_, err := installBinary(strings.NewReader(staged), releaseFile(listed), target, true)
 		if (err == nil) != (staged == listed) {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -343,6 +343,44 @@ func TestInstallBinaryChecksWhatItCopies(t *testing.T) {
 		}
 		if entries, _ := os.ReadDir(dir); len(entries) != 2 { // the target and .prev
 			t.Errorf("%s: left over: %v", name, entries)
+		}
+	}
+}
+
+// An update that was cut short once the new binary was in place, and is run
+// again, keeps the one that worked. Installing the version that already runs
+// again (--force) keeps that version, as does whatever else finds nothing
+// better beside the target.
+func TestInstallBinaryAgain(t *testing.T) {
+	for _, c := range []struct {
+		name, target, prev string // what is there before ("": nothing)
+		upgrade            bool
+		want               string // .prev afterwards
+	}{
+		{"an upgrade", "old\n", "older\n", true, "old\n"},
+		{"the same upgrade again", "new\n", "old\n", true, "old\n"},
+		{"again, with nothing kept", "new\n", "", true, "new\n"},
+		{"again, with the new one kept", "new\n", "new\n", true, "new\n"},
+		{"the version that runs, again", "new\n", "old\n", false, "new\n"},
+	} {
+		target := filepath.Join(t.TempDir(), "subspace")
+		for path, b := range map[string]string{target: c.target, target + ".prev": c.prev} {
+			if b == "" {
+				continue
+			}
+			if err := os.WriteFile(path, []byte(b), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		prev, err := installBinary(strings.NewReader("new\n"), releaseFile("new\n"), target, c.upgrade)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if b, _ := os.ReadFile(target); string(b) != "new\n" {
+			t.Errorf("%s: the target holds %q", c.name, b)
+		}
+		if b, _ := os.ReadFile(prev); string(b) != c.want {
+			t.Errorf("%s: %s holds %q, want %q", c.name, filepath.Base(prev), b, c.want)
 		}
 	}
 }

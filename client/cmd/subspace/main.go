@@ -37,7 +37,7 @@ func usage() {
   down                                           take the tunnel down (stay enrolled)
   status [--json]                                node, tranche, datapath, map, errors
   peers                                          peers with handshake and PQ PSK state
-  logout                                         (root) leave the mesh and discard keys
+  logout                                         (root) leave the mesh and discard keys (the coordinator lists the node until it is deleted there)
   rename <new-name>                              (root) rename this node; it renews its certificate into the new name
   cert issue <name> [--out DIR]                  (root) service cert for <name>.<node>.<tranche>.<mesh>
   trust install|uninstall                        (root) trust the mesh root CA system-wide
@@ -422,14 +422,14 @@ func cmdSimple(cmd string, args []string) error {
 	socket := fs.String("socket", daemon.DefaultSocket, "CLI socket")
 	fs.Parse(args)
 	st, err := call(*socket, daemon.Request{Cmd: cmd})
-	if err != nil {
-		return err
+	if err != nil && st.Version == "" {
+		return err // refused, or no daemon: nothing has changed
 	}
 	if cmd == "down" && st.Enrolled && !st.Running {
 		greet(os.Stdout, "asleep")
 	}
 	printStatus(st)
-	return nil
+	return err // done, and not saved
 }
 
 func cmdStatus(args []string, peers bool) error {

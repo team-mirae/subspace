@@ -205,6 +205,25 @@ func (s *State) Save() error {
 	return err
 }
 
+// Discard saves a state that was just Reset and makes sure that the one
+// before it, keys and enrollment, is gone from the disk: if the new one can't
+// be written (the disk is full), the old file goes first, which Load takes for
+// a node that never enrolled, and the new one is tried again in the room that
+// this makes: it holds what Reset keeps, such as an ssh server switched off.
+// An error means that the old one is still there.
+func (s *State) Discard() error {
+	if s.Save() == nil {
+		return nil
+	}
+	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if s.Save() == nil {
+		return nil
+	}
+	return syncPath(filepath.Dir(s.path))
+}
+
 // orderFile, syncFile and rename are what Save calls (tests record their
 // order). orderFile returns once f's contents are certain to be on the disk
 // before anything that is written after it: a crash can't leave the new name

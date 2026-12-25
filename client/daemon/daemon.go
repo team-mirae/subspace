@@ -1238,13 +1238,14 @@ func (d *Daemon) SetSSHServer(on, unguarded bool) (Status, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.st.SSHServerOff, d.st.SSHServerUnguarded = !on, on && unguarded
-	if err := d.st.Save(); err != nil {
-		return d.statusLocked(), err
+	err := d.st.Save()
+	if err != nil {
+		err = fmt.Errorf("in effect until the daemon's next start only: it can't be saved: %w", err)
 	}
 	if d.sess != nil {
 		poke(d.sess.sshPoke)
 	}
-	return d.statusLocked(), nil
+	return d.statusLocked(), err
 }
 
 // ---- enrollment ----
@@ -1451,8 +1452,9 @@ func (d *Daemon) waitApproval(ctx context.Context, c *control.Client, resp *api.
 	d.startLocked()
 }
 
-// Down takes the tunnel down (the node stays enrolled).
-func (d *Daemon) Down() Status {
+// Down takes the tunnel down (the node stays enrolled). An error means that
+// it is down now and not for good: the daemon's next start brings it up.
+func (d *Daemon) Down() (Status, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.sess == nil {
@@ -1469,8 +1471,11 @@ func (d *Daemon) Down() Status {
 	d.releaseExit()
 	os.Remove(d.flowFile()) // taken down on purpose: nothing carries over
 	d.st.Up = false
-	d.st.Save()
-	return d.statusLocked()
+	if err := d.st.Save(); err != nil {
+		d.log.Error("down can't be saved", "err", err)
+		return d.statusLocked(), fmt.Errorf("the tunnel is down, but that can't be saved, and the daemon's next start brings it up again: %w", err)
+	}
+	return d.statusLocked(), nil
 }
 
 // removeBackstopsLocked takes away the unreachable routes the datapath put
@@ -1486,8 +1491,10 @@ func (d *Daemon) removeBackstopsLocked() {
 	}
 }
 
-// Logout takes the tunnel down and forgets the enrollment and keys.
-func (d *Daemon) Logout() Status {
+// Logout takes the tunnel down and forgets the enrollment and keys. An error
+// means that they are still on the disk: this process has forgotten them, and
+// the next one is enrolled again.
+func (d *Daemon) Logout() (Status, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.removeBackstopsLocked()
@@ -1513,8 +1520,12 @@ func (d *Daemon) Logout() Status {
 	d.exitChoice.Store(&exitPick{})
 	d.exitID.Store(new(string))
 	d.pins.clear()
-	d.st.Save()
-	return d.statusLocked()
+	if err := d.st.Discard(); err != nil {
+		d.log.Error("logout can't be saved", "err", err)
+		return d.statusLocked(), fmt.Errorf("NOT logged out for good: this node's keys and certificate are still in %s, and the daemon's next start uses them again: %w; "+
+			"have the node deleted on the coordinator (master node delete), and remove that directory", d.cfg.StateDir, err)
+	}
+	return d.statusLocked(), nil
 }
 
 // ---- status ----

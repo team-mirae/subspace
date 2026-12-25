@@ -82,6 +82,8 @@ func TestDropInLegacy(t *testing.T) {
 func TestCachedCertEnd(t *testing.T) {
 	pub, _, _ := ed25519.GenerateKey(rand.Reader)
 	_, ca, _ := ed25519.GenerateKey(rand.Reader)
+	pubLine, _ := sshcert.MarshalAuthorizedKey(pub, "host")
+	caLine, _ := sshcert.MarshalAuthorizedKey(ca.Public(), "ca")
 	now := time.Now()
 	for _, v := range []uint64{uint64(now.Add(time.Hour).Unix()), 253402300800, 1 << 40, 1<<63 - 1, 1 << 63, sshcert.Forever} {
 		c := &sshcert.Certificate{Key: pub, Serial: 1, Type: sshcert.HostCert, KeyID: "test", ValidPrincipals: []string{"n.core.mesh.test"}, ValidBefore: v}
@@ -93,12 +95,12 @@ func TestCachedCertEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		m := &Manager{Dir: t.TempDir(), Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Enrollment: "e1"}
-		for name, b := range map[string]string{"enrollment": "e1", "tranche": "core", "user_ca.pub": "ca", "ssh_host_ed25519_key-cert.pub": string(line)} {
+		for name, b := range map[string]string{"enrollment": "e1", "tranche": "core", "user_ca.pub": caLine, "ssh_host_ed25519_key-cert.pub": string(line)} {
 			if err := os.WriteFile(m.path(name), []byte(b), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}
-		m.loadCachedCert()
+		m.loadCachedCert(pubLine)
 		if _, err := m.certUntil.MarshalJSON(); err != nil || !m.certUntil.After(now) {
 			t.Errorf("a certificate valid before %d ends %v (%v)", v, m.certUntil, err)
 		}
@@ -138,7 +140,11 @@ func TestManagerFQDN(t *testing.T) {
 	m.Stop()
 	// A restarted daemon keeps the binding of its cached certificate.
 	m2 := &Manager{Dir: m.Dir, Log: m.Log, HostCert: m.HostCert, Enrollment: m.Enrollment}
-	m2.loadCachedCert()
+	pubLine, err := m2.hostKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2.loadCachedCert(pubLine)
 	if m2.bindFQDN != "renamed.core.mesh.test" || m2.certFQDN != m2.bindFQDN {
 		t.Fatalf("cached binding %q/%q", m2.bindFQDN, m2.certFQDN)
 	}

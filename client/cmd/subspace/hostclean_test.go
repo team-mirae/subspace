@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -109,3 +110,13 @@ func TestRemoveHostSetup(t *testing.T) {
 }
 
 func readOK(p string) bool { _, err := os.Stat(p); return err == nil }
+
+// A logout says what is left to do on the coordinator, if there is anything.
+func TestStillListed(t *testing.T) {
+	if s := stillListed("laptop.core.subspace.example.com"); !strings.Contains(s, "master node delete laptop)") {
+		t.Errorf("after a logout: %q", s)
+	}
+	if s := stillListed(""); s != "" {
+		t.Errorf("a node that wasn't enrolled: %q", s)
+	}
+}

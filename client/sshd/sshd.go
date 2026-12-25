@@ -331,7 +331,7 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 		return fmt.Errorf("host key: %w", err)
 	}
 	if m.tranche == "" {
-		m.loadCachedCert() // after a daemon restart: the cert on disk may still serve
+		m.loadCachedCert(pubLine) // after a daemon restart: the cert on disk may still serve
 	}
 	// A new certificate unless the current one is for this tranche and not
 	// yet due. A failed fetch can still start with a valid cached one.
@@ -409,23 +409,20 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 		return err
 	}
 	cmd.Stderr = wr
-	if err := cmd.Start(); err != nil {
-		r.Close()
-		wr.Close()
-		return err
-	}
-	wr.Close() // the children hold their own copies
-	exited := make(chan struct{})
-	m.proc, m.exited, m.addr, m.port, m.started = cmd.Process, exited, w.Addr, port, true
+	cmd.SysProcAttr = childAttr()
+	started, exited := make(chan error, 1), make(chan struct{})
 	go func() {
-		defer r.Close()
-		sc := bufio.NewScanner(r)
-		for sc.Scan() {
-			m.Log.Info("sshd", "msg", sc.Text())
+		// The signal of childAttr comes when the thread that started sshd
+		// ends, and Go ends threads as it likes: this one is held until sshd
+		// has exited.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		err := cmd.Start()
+		started <- err
+		if err != nil {
+			return
 		}
-	}()
-	go func() {
-		err := cmd.Wait()
+		err = cmd.Wait()
 		stopping := m.stopping.Load()
 		close(exited) // first: stopLocked may be waiting for it with mu held
 		if !stopping {
@@ -434,6 +431,20 @@ func (m *Manager) startLocked(ctx context.Context, w Want) error {
 			case m.exitChan() <- struct{}{}:
 			default:
 			}
+		}
+	}()
+	err = <-started
+	wr.Close() // the children hold their own copies
+	if err != nil {
+		r.Close()
+		return err
+	}
+	m.proc, m.exited, m.addr, m.port, m.started = cmd.Process, exited, w.Addr, port, true
+	go func() {
+		defer r.Close()
+		sc := bufio.NewScanner(r)
+		for sc.Scan() {
+			m.Log.Info("sshd", "msg", sc.Text())
 		}
 	}()
 	m.failures = 0
@@ -543,8 +554,10 @@ func Forget(dir string) error {
 
 // loadCachedCert restores the certificate's tranche and expiry from disk,
 // if they were stored under this enrollment (Manager.Enrollment); what
-// was stored under another, or under none, is removed instead.
-func (m *Manager) loadCachedCert() {
+// was stored under another, or under none, is removed instead. The files
+// count only when they are whole and the certificate is for the host key
+// pubLine; else the coordinator is asked again.
+func (m *Manager) loadCachedCert(pubLine string) {
 	if tag, err := os.ReadFile(m.path("enrollment")); err != nil || m.Enrollment == "" || strings.TrimSpace(string(tag)) != m.Enrollment {
 		m.forgetTrust()
 		return
@@ -552,11 +565,16 @@ func (m *Manager) loadCachedCert() {
 	tr, err1 := os.ReadFile(m.path("tranche"))
 	fqdn, _ := os.ReadFile(m.path("fqdn")) // absent: a cert from an older coordinator
 	line, err2 := os.ReadFile(m.path("ssh_host_ed25519_key-cert.pub"))
-	if err1 != nil || err2 != nil || !fileExists(m.path("user_ca.pub")) {
+	ca, err3 := os.ReadFile(m.path("user_ca.pub"))
+	if err1 != nil || err2 != nil || err3 != nil {
+		return
+	}
+	if err := CheckHostAnswer(pubLine, strings.TrimSpace(string(line)), strings.TrimSpace(string(ca))); err != nil {
+		m.Log.Warn("managed sshd: what is stored of the last answer can't be used", "err", err)
 		return
 	}
 	c, err := sshcert.Parse(line)
-	if err != nil || c.Type != sshcert.HostCert {
+	if err != nil {
 		return
 	}
 	m.tranche, m.certUntil = strings.TrimSpace(string(tr)), certEnd(c.ValidBefore)
@@ -573,15 +591,19 @@ func certEnd(validBefore uint64) time.Time {
 }
 
 // hostKey loads or creates the Ed25519 host key and returns its public
-// key line.
+// key line. A file with no key in it counts as none: the coordinator signs a
+// certificate for the new key as it did for the old one.
 func (m *Manager) hostKey() (string, error) {
 	p := m.path("ssh_host_ed25519_key")
 	var priv ed25519.PrivateKey
-	if b, err := os.ReadFile(p); err == nil {
+	b, err := os.ReadFile(p)
+	if err == nil {
 		if priv, _, err = sshcert.ParsePrivateKey(b); err != nil {
-			return "", err
+			m.Log.Warn("managed sshd: the host key can't be read; making a new one", "err", err)
 		}
-	} else {
+	}
+	if err != nil {
+		m.forgetTrust() // a certificate that is left is for another key
 		if _, priv, err = ed25519.GenerateKey(rand.Reader); err != nil {
 			return "", err
 		}
@@ -792,11 +814,33 @@ func dropInLegacy(path string) bool {
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
 
+// writeFile gives p new contents. They are on the disk before p names them,
+// so a power cut leaves the old file or the new one and never an empty one.
 func writeFile(p, content string, mode os.FileMode) error {
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content), mode); err != nil {
+	os.Remove(tmp) // left by a crash
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
 		return err
 	}
-	os.Chmod(tmp, mode)
-	return os.Rename(tmp, p)
+	_, err = f.WriteString(content)
+	if err == nil {
+		err = f.Chmod(mode) // whatever the umask
+	}
+	if err == nil {
+		err = syncFile(f)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, p)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
+
+// syncFile is what writeFile calls (a variable for tests).
+var syncFile = (*os.File).Sync

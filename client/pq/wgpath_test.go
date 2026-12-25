@@ -82,11 +82,24 @@ func (n *wgNet) list(lo, hi bool) {
 
 // idle waits until the manager's worker has done what it was handed.
 func idle(m *Manager) {
-	var k wireguard.PublicKey
-	rand.Read(k[:])
-	done := make(chan struct{})
-	m.work.add(k, func() { close(done) })
-	<-done
+	for left := 1; left > 0; {
+		var k lane
+		rand.Read(k.peer[:])
+		done := make(chan struct{})
+		m.work.add(k, func() {
+			m.work.mu.Lock()
+			left = len(m.work.turn) // a lane with two jobs comes round again
+			m.work.mu.Unlock()
+			close(done)
+		})
+		<-done
+	}
+}
+
+// inject is Inject, and waits until what came of the frame is done.
+func inject(m *Manager, frame []byte, from netip.AddrPort) {
+	m.Inject(frame, from)
+	idle(m)
 }
 
 func (n *wgNet) pump() {
@@ -136,7 +149,7 @@ func (n *wgNet) pump() {
 					to.m.InjectWG(peer.st.WG, w.frame)
 					idle(to.m)
 				case way == byRelay:
-					to.m.Inject(w.frame, n.relay[from])
+					inject(to.m, w.frame, n.relay[from])
 				case way == byPort && n.ports != nil && n.ports(from):
 					to.arrive(w.frame, peer.addr)
 				}
@@ -217,6 +230,46 @@ func TestExchangeFollowsWireGuardsPath(t *testing.T) {
 	t.Logf("relay egress per rotation: %d bytes before, 0 now; %d bytes on WireGuard's path", was/before, n.bytes[byWG]/got)
 }
 
+// WireGuard's path is one that works: the first rotation after there is one
+// goes there, whichever of the peer's other addresses has its turn.
+func TestRelayedPairTakesWireGuardsPathAtOnce(t *testing.T) {
+	for turns := range 3 {
+		n := newWGNet(t)
+		n.path = [2]bool{false, false}
+		n.rotations(time.Duration(4+turns)*Rotate, Rotate)
+		n.wantPath(PathRelay)
+		for i, node := range n.nodes {
+			node.m.mu.Lock()
+			node.m.peers[n.nodes[1-i].st.WG].turn = turns
+			node.m.mu.Unlock()
+		}
+		n.path = [2]bool{true, true}
+		if got := n.rotations(Rotate, Rotate); got != 1 {
+			t.Fatalf("%d rotations in %v", got, Rotate)
+		}
+		n.wantPath(PathWireGuard)
+	}
+}
+
+// WireGuard's path can also carry its packets and nothing of the exchange: a
+// daemon that sees two peers at one address doesn't know whose a frame from
+// there is. The peer's other addresses have their turns beside it, so a pair
+// whose exchange has a way of its own doesn't stay on the relay.
+func TestOtherAddressesHaveTurnsBesideWireGuardsPath(t *testing.T) {
+	n := newWGNet(t)
+	n.lossy = true
+	n.rotations(4*Rotate, Rotate+RetryEvery)
+	n.wantPath(PathRelay)
+	n.ports = func(int) bool { return true }
+	n.rotations(6*Rotate, Rotate+RetryEvery)
+	n.wantPath(PathDirect)
+	n.reset()
+	n.rotations(5*time.Minute, Rotate)
+	if n.bytes[byRelay] != 0 {
+		t.Fatalf("bytes by way: %v; want none through the relay", n.bytes)
+	}
+}
+
 // A pair with an older client in it, on either side, goes on as it did: the
 // exchange is never sent to the WireGuard port of a client that doesn't
 // list it, and nothing is late.
@@ -264,12 +317,11 @@ func TestOwnPortStaysWhereItWorks(t *testing.T) {
 	}
 }
 
-// What comes directly waits for the worker, behind other peers' exchanges,
-// and what a relay delivers doesn't: the relay's copies of an exchange can
-// all be handled first. The exchange is then finished through the relay every
-// time, and the initiator used to look for the direct way in vain for as long
-// as it went on like this. The response's direct copy says that the way works
-// when it is handled after the exchange, too.
+// The relay's copies of an exchange can all be handled before the direct ones.
+// The exchange is then finished through the relay every time, and the
+// initiator used to look for the direct way in vain for as long as it went on
+// like this. The response's direct copy says that the way works when it is
+// handled after the exchange, too.
 func TestDirectWayIsFoundBehindAFasterRelay(t *testing.T) {
 	for _, way := range []string{PathWireGuard, PathDirect} {
 		n := newWGNet(t)
@@ -291,7 +343,7 @@ func TestDirectWayIsFoundBehindAFasterRelay(t *testing.T) {
 	}
 }
 
-// The two can also be handled at the same time: a direct copy of the response
+// Nor does it matter how closely the two meet: a direct copy of the response
 // gets as far as finding its exchange, and then a relay's copy finishes it, or
 // is being checked. The direct one says that the way works then, too: the next
 // rotation goes there alone. It used to be dropped, and pairs whose copies met
@@ -319,7 +371,7 @@ func TestDirectWayIsFoundBesideARelaysCopy(t *testing.T) {
 		}
 		for _, w := range n.sent[0] {
 			if w.to == n.relay[1] {
-				n.hi.m.Inject(w.frame, n.relay[0])
+				inject(n.hi.m, w.frame, n.relay[0])
 			}
 		}
 		n.sent = [2][]wire{}
@@ -418,7 +470,7 @@ func TestLateResponseTeachesLittle(t *testing.T) {
 			t.Fatal("a direct way is known already: the test shows nothing")
 		}
 		from := tc.from(n)
-		n.lo.m.dispatch(resp, from, form{})
+		n.lo.m.dispatch(resp, from, false, form{})
 		idle(n.lo.m)
 		if got := st(); got.IsValid() != tc.want || tc.want && got != from {
 			t.Errorf("%s: the next rotation's first address is %v, want it learned: %v", tc.what, got, tc.want)
@@ -592,7 +644,7 @@ func TestForgedConfirmationsTakeNoPlace(t *testing.T) {
 					// The worker is busy with something else, and the
 					// forged ones come first.
 					hold, held := make(chan struct{}), make(chan struct{})
-					to.m.work.add(wireguard.PublicKey{9}, func() { close(held); <-hold })
+					to.m.work.add(lane{peer: wireguard.PublicKey{9}}, func() { close(held); <-hold })
 					<-held
 					for i := range 8 {
 						f := bytes.Clone(w.frame)
@@ -602,7 +654,7 @@ func TestForgedConfirmationsTakeNoPlace(t *testing.T) {
 						forged++
 					}
 					to.m.work.mu.Lock()
-					waiting := len(to.m.work.lanes[k])
+					waiting := len(to.m.work.lanes[lane{peer: k}])
 					to.m.work.mu.Unlock()
 					if waiting != 0 {
 						t.Fatalf("%d forged confirmations wait in the peer's lane", waiting)

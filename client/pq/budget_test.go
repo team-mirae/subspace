@@ -185,16 +185,18 @@ func TestWorkLanes(t *testing.T) {
 	q.wake = make(chan struct{}, 1)
 	var ran []string
 	job := func(s string) func() { return func() { ran = append(ran, s) } }
-	var a, b wireguard.PublicKey
-	b[0] = 1
+	var a, b lane
+	b.peer[0] = 1
 	for i := 0; i < 10; i++ {
 		q.add(a, job("a"))
 	}
 	q.add(b, job("b"))
+	// (What a relay brings from a peer has places of its own.)
+	q.add(lane{peer: a.peer, relayed: true}, job("a by relay"))
 	for f, ok := q.next(); ok; f, ok = q.next() {
 		f()
 	}
-	if got := fmt.Sprint(ran); got != "[a b a]" {
+	if got := fmt.Sprint(ran); got != "[a b a by relay a]" {
 		t.Fatalf("ran %s", got)
 	}
 	if q.dropped.Load() != 8 {
@@ -214,16 +216,16 @@ func TestInitDroppedFromFullLaneIsAnsweredLater(t *testing.T) {
 
 	// Hold the worker in a job of the peer's, and fill the peer's lane.
 	started, release := make(chan struct{}), make(chan struct{})
-	r.work.add(si.WG, func() { close(started); <-release })
+	r.work.add(lane{peer: si.WG}, func() { close(started); <-release })
 	<-started
 	for range maxLaneJobs {
-		if !r.work.add(si.WG, func() {}) {
+		if !r.work.add(lane{peer: si.WG}, func() {}) {
 			t.Fatal("the lane filled early")
 		}
 	}
 	from := netip.MustParseAddrPort("192.0.2.5:5001")
 	dropped := r.work.dropped.Load()
-	r.dispatch(sealed, from, form{})
+	r.dispatch(sealed, from, false, form{})
 	if r.work.dropped.Load() != dropped+1 {
 		t.Fatal("the Init was not dropped")
 	}
@@ -231,10 +233,10 @@ func TestInitDroppedFromFullLaneIsAnsweredLater(t *testing.T) {
 	waitFor(t, func() bool {
 		r.work.mu.Lock()
 		defer r.work.mu.Unlock()
-		return len(r.work.lanes[si.WG]) == 0
+		return len(r.work.lanes[lane{peer: si.WG}]) == 0
 	})
 
-	r.dispatch(sealed, netip.MustParseAddrPort("198.51.100.5:5001"), form{})
+	r.dispatch(sealed, netip.MustParseAddrPort("198.51.100.5:5001"), false, form{})
 	waitFor(t, func() bool {
 		r.mu.Lock()
 		defer r.mu.Unlock()

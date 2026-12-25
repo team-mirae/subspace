@@ -132,17 +132,25 @@ const maxLaneJobs = 2
 // drop them once its buffer was full.
 type workQueue struct {
 	mu      sync.Mutex
-	lanes   map[wireguard.PublicKey][]func()
-	turn    []wireguard.PublicKey // lanes with work, next first
+	lanes   map[lane][]func()
+	turn    []lane // lanes with work, next first
 	wake    chan struct{}
 	dropped atomic.Uint64
 }
 
+// lane says whose messages wait together: a peer's, those a relay brought
+// apart from the rest. Copies of one message come both ways at once, and
+// the ones must not take the places of the others.
+type lane struct {
+	peer    wireguard.PublicKey
+	relayed bool
+}
+
 // add queues f in k's lane, unless the lane is full.
-func (q *workQueue) add(k wireguard.PublicKey, f func()) bool {
+func (q *workQueue) add(k lane, f func()) bool {
 	q.mu.Lock()
 	if q.lanes == nil {
-		q.lanes = map[wireguard.PublicKey][]func(){}
+		q.lanes = map[lane][]func(){}
 	}
 	l := q.lanes[k]
 	if len(l) >= maxLaneJobs {
@@ -207,26 +215,27 @@ func (m *Manager) worker() {
 // cheap is done at once; answering an Init and checking a response go to
 // the worker, in the lane of the peer they are for, once the cheap checks
 // found that peer: the Init's MAC (openInit, itself budgeted) and a
-// response's session id.
-func (m *Manager) dispatch(msg []byte, from netip.AddrPort, how form) {
+// response's session id. relayed: a relay brought it (Inject).
+func (m *Manager) dispatch(msg []byte, from netip.AddrPort, relayed bool, how form) {
 	if len(msg) == 0 {
 		return
 	}
 	switch msg[0] {
 	case TypeInitAuth:
-		// (WireGuard's path to a peer counts whole as a source.)
+		// (An address that stands for a peer counts whole as a source: the
+		// one behind a relay, and WireGuard's path to it.)
 		m.mu.Lock()
-		whole := m.isWGPath != nil && m.isWGPath(from)
+		whole := relayed || m.isWGPath != nil && m.isWGPath(from)
 		m.mu.Unlock()
 		o, ok := m.openInit(msg, from, whole, how.keys)
 		if !ok {
 			return
 		}
-		queued := m.work.add(o.peer, func() {
+		queued := m.work.add(lane{o.peer, relayed}, func() {
 			if o.dup {
-				m.answerCopy(o.peer, from, false)
+				m.answerCopy(o.peer, from, relayed)
 			} else {
-				m.handleInit(o, from, false, how)
+				m.handleInit(o, from, relayed, how)
 			}
 		})
 		if !queued {
@@ -257,16 +266,18 @@ func (m *Manager) dispatch(msg []byte, from netip.AddrPort, how form) {
 		}
 		m.mu.Unlock()
 		if !found {
-			m.lateResponse(sid, msg, from)
+			if !relayed {
+				m.lateResponse(sid, msg, from)
+			}
 			return // no exchange of ours is waiting for it
 		}
 		if pend != nil && !m.static.PreCheck(pend, msg) {
 			m.respRefused.Add(1)
 			return
 		}
-		m.work.add(k, func() { m.handleResp(msg, from, false, how) })
+		m.work.add(lane{k, relayed}, func() { m.handleResp(msg, from, relayed, how) })
 	default:
-		m.handleForm(msg, from, false, how)
+		m.handleForm(msg, from, relayed, how)
 	}
 }
 

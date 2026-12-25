@@ -125,6 +125,16 @@ func TestStatusFloodBounded(t *testing.T) {
 	if len(r.unreachable) > maxTracked || len(r.sentTo) > maxTracked {
 		t.Fatalf("tables grew past the cap: %d unreachable, %d sent", len(r.unreachable), len(r.sentTo))
 	}
+	// So does the one whose entries last longer than those of the others.
+	for i, at := range []time.Time{time.Now(), time.Now().Add(statusWindow + time.Second)} {
+		for j := range maxTracked {
+			r.sent(nth(i*maxTracked+j), at)
+			r.status(relayproto.StatusNotRegistered, nth(i*maxTracked+j), time.Time{}, at)
+		}
+	}
+	if n := len(r.away); n != maxTracked {
+		t.Fatalf("%d relays' answers that a peer isn't there are kept, want %d", n, maxTracked)
+	}
 }
 
 // Deliveries from keys that aren't current peers never reach the

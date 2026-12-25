@@ -86,7 +86,15 @@ type flow struct {
 	key     flowKey
 	exp     time.Time
 	inbound bool // opened by the remote side: subject to the rules
-	closing bool // FIN seen: expires soon after this node's last packet
+	// finIn and finOut: a FIN was seen from the remote side, from this node,
+	// and endIn and endOut are the numbers after them. ackedIn and ackedOut:
+	// the other side has acknowledged it. See closing and ended.
+	finIn, finOut     bool
+	ackedIn, ackedOut bool
+	endIn, endOut     uint32
+	// closed: a FIN was seen by the daemon before this one (Restore). The
+	// table it saved doesn't say more, so the flow doesn't count as ended.
+	closed bool
 	// in and out: a packet was seen from the remote side, from this node.
 	// With both, a TCP connection is established and may be idle for long.
 	in, out bool
@@ -105,26 +113,90 @@ type flow struct {
 	elem   *list.Element
 }
 
+// closing: one side is done sending, and the flow expires soon after this
+// node's last packet. The other may have much to send still.
+func (fl *flow) closing() bool { return fl.finIn || fl.finOut || fl.closed }
+
+// ended: both are done, and each has what the other sent. (A FIN alone says
+// only that no more follows: what was lost before it comes again after it.)
+func (fl *flow) ended() bool { return fl.ackedIn && fl.ackedOut }
+
+// fin takes what a TCP packet says of the end of its connection, from the
+// remote side (in) or from this node.
+func (fl *flow) fin(p *parsed, in bool) {
+	mine, end, acked := &fl.finOut, &fl.endOut, &fl.ackedIn
+	theirs, theirEnd := fl.finIn, fl.endIn
+	if in {
+		mine, end, acked = &fl.finIn, &fl.endIn, &fl.ackedOut
+		theirs, theirEnd = fl.finOut, fl.endOut
+	}
+	if p.fin {
+		*mine, *end = true, p.end
+	}
+	if theirs && p.ack && int32(p.ackNo-theirEnd) >= 0 {
+		*acked = true
+	}
+}
+
+// reopen forgets the end of the connection before, on the same tuple.
+func (fl *flow) reopen() {
+	fl.finIn, fl.finOut, fl.ackedIn, fl.ackedOut, fl.closed = false, false, false, false, false
+}
+
 // holder is the flows with one remote address (or, for far, with every
 // address beyond a peer), each list least recently used first: that is the
 // order they are pushed out in.
 type holder struct {
 	// in: flows the remote side opened. unanswered and answered: flows this
 	// node opened, before and after the remote side sent anything on them.
-	// An unanswered one gives way before an answered one: whoever fills
-	// the table with flows nobody answers pushes out their own.
 	in, unanswered, answered list.List
+	// inEnded and sentEnded: those of either kind that have ended (a FIN from
+	// both sides, and both acknowledged).
+	inEnded, sentEnded list.List
+	// cut: UDP flows the remote side opened and the rules stopped allowing.
+	// They stay until they expire: without one this node's next datagram
+	// would open the tuple again, as a flow of its own, and a peer that may
+	// still reach another port (or ping) could push it out itself.
+	cut   list.List
+	swept time.Time // when add last took the expired ones out
 }
 
-// sent is the number of flows this node opened.
-func (h *holder) sent() int { return h.unanswered.Len() + h.answered.Len() }
+// received is the number of flows the remote side opened, sent of those
+// this node opened.
+func (h *holder) received() int { return h.in.Len() + h.inEnded.Len() + h.cut.Len() }
+func (h *holder) sent() int     { return h.unanswered.Len() + h.answered.Len() + h.sentEnded.Len() }
 
-// oldestSent is the flow this node opened that gives way first.
-func (h *holder) oldestSent() *flow {
-	if e := h.unanswered.Front(); e != nil {
-		return e.Value.(*flow)
+// oldest is the flow that gives way first among those the remote side
+// opened (inbound), or this node; nil if all there are have been cut.
+//
+// One that has ended goes before all others, or an open connection would go
+// before those closed after its last packet. One that only one side has
+// closed counts as open: it may be busy still, and if the rules have cut it
+// (revoked) its entry keeps this node's packets back. So does one that both
+// have closed, while something may still have to be sent again.
+//
+// Of those this node opened an unanswered one goes before an answered one,
+// while they are more than a quarter, or once it has waited for five seconds:
+// whoever fills the table with flows nobody answers pushes out their own. Were
+// they always first, then in a share full of answered flows the ones opened at
+// the same moment would push each other out before their answers are here.
+func (h *holder) oldest(inbound bool, now time.Time) *flow {
+	l := &h.in
+	late := func(fl *flow) bool { return now.Sub(fl.exp.Add(-lifetime(fl))) > 5*time.Second }
+	switch {
+	case inbound && h.inEnded.Len() > 0:
+		l = &h.inEnded
+	case inbound && h.in.Len() == 0:
+		return nil
+	case inbound:
+	case h.sentEnded.Len() > 0:
+		l = &h.sentEnded
+	case h.unanswered.Len() > 0 && (4*h.unanswered.Len() > h.sent() || late(h.unanswered.Front().Value.(*flow))):
+		l = &h.unanswered
+	default:
+		l = &h.answered
 	}
-	return h.answered.Front().Value.(*flow)
+	return l.Front().Value.(*flow)
 }
 
 // Filter is safe for concurrent use.
@@ -168,6 +240,7 @@ func (f *Filter) SetRules(rules []api.InboundRule) {
 	for _, fl := range f.flows {
 		if fl.inbound {
 			fl.revoked = !Allows(rules, fl.key.proto, fl.key.remote.Addr(), fl.key.local.Port())
+			f.place(fl)
 		}
 	}
 }
@@ -381,7 +454,7 @@ func (f *Filter) Save() []byte {
 	out := saved{At: now, Flows: []savedFlow{}}
 	for _, fl := range f.flows {
 		if now.Before(fl.exp) {
-			s := savedFlow{Proto: fl.key.proto, Remote: fl.key.remote, Local: fl.key.local, Exp: fl.exp, Inbound: fl.inbound, Closing: fl.closing, Est: fl.in && fl.out && !fl.opening}
+			s := savedFlow{Proto: fl.key.proto, Remote: fl.key.remote, Local: fl.key.local, Exp: fl.exp, Inbound: fl.inbound, Closing: fl.closing(), Est: fl.in && fl.out && !fl.opening}
 			if old := now.Add(tcpTimeout); s.Exp.After(old) {
 				s.Exp, s.Until = old, fl.exp
 			}
@@ -411,7 +484,7 @@ func (f *Filter) Restore(b []byte, maxAge time.Duration) int {
 	n := 0
 	for _, s := range in.Flows {
 		k := flowKey{s.Proto, s.Remote, s.Local}
-		fl := &flow{key: k, inbound: s.Inbound, closing: s.Closing, in: s.Est, out: s.Est}
+		fl := &flow{key: k, inbound: s.Inbound, closed: s.Closing, in: s.Est, out: s.Est}
 		exp := s.Exp
 		if !s.Until.IsZero() {
 			exp = s.Until
@@ -422,8 +495,10 @@ func (f *Filter) Restore(b []byte, maxAge time.Duration) int {
 		}
 		// (The peers are not known yet: what this node opened to an address
 		// that is not one of theirs is held with the flows beyond them.)
-		fl = f.add(k, s.Inbound, !s.Inbound && !f.hosts[s.Remote.Addr()], now)
-		fl.exp, fl.closing, fl.revoked = exp, s.Closing, s.Inbound
+		if fl = f.add(k, s.Inbound, !s.Inbound && !f.hosts[s.Remote.Addr()], now); fl == nil {
+			continue
+		}
+		fl.exp, fl.closed, fl.revoked = exp, s.Closing, s.Inbound
 		fl.in, fl.out = s.Est, s.Est
 		f.place(fl)
 		n++
@@ -443,6 +518,7 @@ type parsed struct {
 	src, dst      netip.AddrPort
 	syn, ack      bool
 	fin, rst      bool
+	ackNo, end    uint32 // TCP: what it acknowledges, and the number after what it carries
 	ok            bool
 	options       bool // an IPv4 header with options
 	fragment      bool // the first fragment of an IPv4 packet: more follow
@@ -502,6 +578,14 @@ func parsePacket(p []byte, quoted bool) parsed {
 		r.dst = netip.AddrPortFrom(r.dst.Addr(), binary.BigEndian.Uint16(l4[2:4]))
 		fl := l4[13]
 		r.fin, r.syn, r.rst, r.ack = fl&0x01 != 0, fl&0x02 != 0, fl&0x04 != 0, fl&0x10 != 0
+		if r.ackNo = binary.BigEndian.Uint32(l4[8:12]); r.fin {
+			// (The header says how long the packet is: p may be padded.)
+			n := int(binary.BigEndian.Uint16(p[2:4])) - (len(p) - len(l4))
+			if p[0]>>4 == 6 {
+				n = int(binary.BigEndian.Uint16(p[4:6]))
+			}
+			r.end = binary.BigEndian.Uint32(l4[4:8]) + uint32(max(0, n-int(l4[12]>>4)*4)) + 1
+		}
 	case protoUDP:
 		if len(l4) < 8 {
 			return r
@@ -549,7 +633,7 @@ func lifetime(fl *flow) time.Duration {
 		return udpTimeout
 	case fl.key.proto != protoTCP:
 		return icmpTimeout
-	case fl.closing:
+	case fl.closing():
 		return closingTimeout
 	case fl.opening:
 		return openingTimeout
@@ -583,6 +667,14 @@ func (f *Filter) Inbound(pkt []byte) bool {
 		// connection tracking admits the replies. (Not a packet with IP
 		// options: one of them could name another way than its
 		// destination's.)
+		if p.icmpErr && !(p.errOK && p.errDst.Addr() == p.src.Addr()) {
+			// An ICMP error is about a packet its sender was sent.
+			// Connection tracking goes by the packet it quotes alone and
+			// would pass it on for any connection through this host: another
+			// client's, or one of the host's own.
+			f.dropped++
+			return false
+		}
 		f.exited++
 		return true
 	}
@@ -629,10 +721,11 @@ func (f *Filter) Inbound(pkt []byte) bool {
 			f.dropped++
 			return false
 		}
-		fl.closing, fl.revoked = false, false
+		fl.reopen()
+		fl.revoked = false
 		fl.in, fl.out = true, false
 		fl.opening = true
-		f.touch(fl, false, now)
+		f.touch(fl, now)
 		return true
 	case fl != nil:
 		if p.proto == protoTCP && p.rst {
@@ -644,26 +737,30 @@ func (f *Filter) Inbound(pkt []byte) bool {
 		// node sends gives it the long lifetime. Its first FIN starts the
 		// short one.
 		fl.in = true
-		f.place(fl)
 		if fl.opening && fl.out && !p.syn {
 			// The remote side answered this node's SYN-ACK: the handshake
 			// is complete, and the connection lives as long past this
 			// node's last packet as an established one does.
 			fl.opening = false
-			if !fl.closing {
+			if !fl.closing() {
 				fl.exp = fl.exp.Add(lifetime(fl) - openingTimeout)
 			}
 		}
-		if p.proto == protoTCP && p.fin && !fl.closing {
-			fl.closing = true
-			fl.exp = now.Add(closingTimeout)
+		if p.proto == protoTCP {
+			if p.fin && !fl.closing() {
+				fl.exp = now.Add(closingTimeout)
+			}
+			fl.fin(&p, true)
 		}
+		f.place(fl)
 		return true
 	case f.newAllowed(p):
-		fl = f.add(k, true, false, now)
+		if fl = f.add(k, true, false, now); fl == nil {
+			break
+		}
 		fl.in = true
 		fl.opening = p.proto == protoTCP
-		f.touch(fl, false, now)
+		f.touch(fl, now)
 		return true
 	}
 	f.dropped++
@@ -716,28 +813,22 @@ func (f *Filter) lookup(k flowKey, now time.Time) *flow {
 // node opened, to a peer or (far) to an address beyond the peers. If its
 // holder or its kind is full another flow of the same kind gives way:
 // first the holder's own, else expired entries, else one of whoever holds
-// the most. Among the flows this node opened an unanswered one goes
-// before an answered one, and the least recently used first.
+// the most. Of a holder's own the expired go first (looked for once a
+// second), then the one that oldest names. If that is none, there is no room,
+// and add returns nil.
 func (f *Filter) add(k flowKey, inbound, far bool, now time.Time) *flow {
 	peer := k.remote.Addr()
 	h := &f.far
 	if !far {
 		if h = f.peers[peer]; h == nil {
 			h = &holder{}
-			f.peers[peer] = h
 		}
 	}
 	size := func(h *holder) int {
 		if inbound {
-			return h.in.Len()
+			return h.received()
 		}
 		return h.sent()
-	}
-	oldest := func(h *holder) *flow {
-		if inbound {
-			return h.in.Front().Value.(*flow)
-		}
-		return h.oldestSent()
 	}
 	total := func() int {
 		switch {
@@ -748,8 +839,16 @@ func (f *Filter) add(k flowKey, inbound, far bool, now time.Time) *flow {
 		}
 		return f.nOut
 	}
+	if !far && size(h) >= maxFlowsPerPeer && now.Sub(h.swept) > time.Second {
+		h.swept = now
+		f.sweep(h, now)
+	}
 	if !far && size(h) >= maxFlowsPerPeer {
-		f.remove(oldest(h))
+		fl := h.oldest(inbound, now)
+		if fl == nil {
+			return nil
+		}
+		f.remove(fl)
 	}
 	if total() >= maxFlows {
 		if now.Sub(f.lastGC) > time.Second {
@@ -758,18 +857,30 @@ func (f *Filter) add(k flowKey, inbound, far bool, now time.Time) *flow {
 		}
 	}
 	if total() >= maxFlows {
+		// (What the rules have cut doesn't give way, so it doesn't count
+		// here: or a peer with nothing else would keep everybody out.)
+		gives := func(h *holder) int {
+			if inbound {
+				return size(h) - h.cut.Len()
+			}
+			return size(h)
+		}
 		big := h
 		if !far {
 			for _, ph := range f.peers {
-				if size(ph) > size(big) {
+				if gives(ph) > gives(big) {
 					big = ph
 				}
 			}
 		}
-		f.remove(oldest(big))
+		fl := big.oldest(inbound, now)
+		if fl == nil {
+			return nil
+		}
+		f.remove(fl)
 	}
 	if !far {
-		f.peers[peer] = h // (removed above, if those were its last flows)
+		f.peers[peer] = h // (not there if it had no flows, or lost its last ones above)
 	}
 	fl := &flow{key: k, inbound: inbound, holder: h}
 	switch {
@@ -787,14 +898,20 @@ func (f *Filter) add(k flowKey, inbound, far bool, now time.Time) *flow {
 	return fl
 }
 
-// place puts a flow this node opened among its holder's answered or
-// unanswered ones, as fl.in says, as the most recently used.
+// place puts a flow into the list of its holder's that it belongs to by now,
+// as the most recently used there.
 func (f *Filter) place(fl *flow) {
-	if fl.inbound {
-		return
-	}
 	want := &fl.holder.unanswered
-	if fl.in {
+	switch {
+	case fl.inbound && fl.revoked && fl.key.proto == protoUDP:
+		want = &fl.holder.cut
+	case fl.inbound && fl.ended():
+		want = &fl.holder.inEnded
+	case fl.inbound:
+		want = &fl.holder.in
+	case fl.ended():
+		want = &fl.holder.sentEnded
+	case fl.in:
 		want = &fl.holder.answered
 	}
 	if fl.list != want {
@@ -804,16 +921,14 @@ func (f *Filter) place(fl *flow) {
 	}
 }
 
-// touch extends a flow after one of this node's packets (fin: it carries a
-// FIN) and marks it most recently used. A closing flow is extended too, by
+// touch extends a flow after one of this node's packets and marks it most
+// recently used. A closing flow is extended too, by
 // the short closing time: a connection one side has finished sending on
 // lives while this node still sends or acknowledges, and ends soon after
 // its last packet.
-func (f *Filter) touch(fl *flow, fin bool, now time.Time) {
-	if fin {
-		fl.closing = true
-	}
+func (f *Filter) touch(fl *flow, now time.Time) {
 	fl.exp = now.Add(lifetime(fl))
+	f.place(fl)
 	fl.list.MoveToBack(fl.elem)
 }
 
@@ -832,7 +947,7 @@ func (f *Filter) remove(fl *flow) {
 	} else {
 		f.nOut--
 	}
-	if peer := fl.key.remote.Addr(); h.in.Len()+h.sent() == 0 && f.peers[peer] == h {
+	if peer := fl.key.remote.Addr(); h.received()+h.sent() == 0 && f.peers[peer] == h {
 		delete(f.peers, peer)
 	}
 }
@@ -841,6 +956,18 @@ func (f *Filter) gc(now time.Time) {
 	for _, fl := range f.flows {
 		if !now.Before(fl.exp) {
 			f.remove(fl)
+		}
+	}
+}
+
+// sweep takes a holder's expired flows out.
+func (f *Filter) sweep(h *holder, now time.Time) {
+	for _, l := range []*list.List{&h.inEnded, &h.in, &h.cut, &h.sentEnded, &h.unanswered, &h.answered} {
+		for e := l.Front(); e != nil; {
+			fl := e.Value.(*flow)
+			if e = e.Next(); !now.Before(fl.exp) {
+				f.remove(fl)
+			}
 		}
 	}
 }

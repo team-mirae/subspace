@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -109,6 +110,51 @@ func TestRelayCantForceReregistration(t *testing.T) {
 	// starts over each time would give more than thirty.
 	if n := len(fr2.registrations()); n < 3 || n > 8 {
 		t.Fatalf("%d registrations in 1.5 s with a relay that hangs up after each", n)
+	}
+}
+
+// Nodes that lose their relay at the same moment (it restarts) come back
+// spread out over the wait. In lockstep, those behind one address got in a
+// few at a time, the others after a wait twice as long.
+func TestNodesReturnSpreadOut(t *testing.T) {
+	const nodes, wait = 12, 400 * time.Millisecond
+	ca := newTestCA(t)
+	var mu sync.Mutex
+	var seen []time.Time // when nodes registered
+	count := func(n int) func() bool {
+		return func() bool { mu.Lock(); defer mu.Unlock(); return len(seen) == n }
+	}
+	var relays []*testRelay // one for each node: nothing holds any of them up
+	for i := range nodes {
+		fr := startTestRelay(t, ca, true)
+		fr.expires = func() time.Time {
+			mu.Lock()
+			seen = append(seen, time.Now())
+			mu.Unlock()
+			return time.Now().Add(time.Hour)
+		}
+		m := newTestManager(t, ca)
+		m.pace.firstBackoff = wait
+		m.Update([]api.Relay{fr.info("r")}, tickets("", time.Now(), time.Now().Add(time.Hour), Key{}))
+		waitFor(t, "registration", count(i+1))
+		waitFor(t, "registration", registered(m, "r"))
+		relays = append(relays, fr)
+	}
+	lost := time.Now()
+	for _, fr := range relays {
+		fr.mu.Lock()
+		fr.cur.Close()
+		fr.mu.Unlock()
+	}
+	waitFor(t, "every node to come back", count(2*nodes))
+	mu.Lock()
+	defer mu.Unlock()
+	back := seen[nodes:]
+	if d := back[0].Sub(lost); d < wait/2 {
+		t.Errorf("the first was back after %v, want %v at the earliest", d, wait/2)
+	}
+	if d := back[nodes-1].Sub(back[0]); d < wait/8 {
+		t.Errorf("all %d came back within %v of each other", nodes, d)
 	}
 }
 

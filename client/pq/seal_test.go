@@ -345,7 +345,7 @@ func TestJunkDoesNotHideASealedInit(t *testing.T) {
 		for _, f := range (form{large: true, keys: keys}).frames(sealedInit(t, i, sr)) {
 			msgs, how := r.receive(f, from, false)
 			for _, m := range msgs {
-				r.dispatch(m, from, how)
+				r.dispatch(m, from, false, how)
 			}
 		}
 		if newest() == before {

@@ -129,6 +129,7 @@ func FuzzInbound(f *testing.F) {
 			if flt.Inbound(tcp(edge, core, 1, 22, syn)) {
 				t.Fatal("a packet for another node got in")
 			}
+			consistent(t, flt)
 		}
 	})
 }

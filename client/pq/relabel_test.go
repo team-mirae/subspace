@@ -41,7 +41,7 @@ func TestRelayCannotMoveAPeersRelayAddress(t *testing.T) {
 	injected := 0
 	for _, w := range sent {
 		if w.to == n.virt[0] {
-			n.lo.m.Inject(w.frame, other)
+			inject(n.lo.m, w.frame, other)
 			injected++
 		}
 	}

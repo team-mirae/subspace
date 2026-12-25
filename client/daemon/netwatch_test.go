@@ -18,14 +18,15 @@ type fakeNet struct {
 	events chan struct{}
 	mu     sync.Mutex
 	where  string
-	slept  time.Duration // how far the wall clock is ahead of the monotonic one
+	slept  time.Duration        // how far the wall clock is ahead of the monotonic one
+	looks  map[uint64]time.Time // the last look, by the number of kicks before it
 }
 
 // watched gives ts a network watch on fake pieces with short waits, and
 // starts it. It returns once the watch has taken its first look.
 func watched(t *testing.T, ts *testSession, times netTimes) *fakeNet {
 	t.Helper()
-	n := &fakeNet{events: make(chan struct{}, 16), where: "home"}
+	n := &fakeNet{events: make(chan struct{}, 16), where: "home", looks: map[uint64]time.Time{}}
 	first := make(chan struct{})
 	var once sync.Once
 	ts.netTimes = times
@@ -39,13 +40,23 @@ func watched(t *testing.T, ts *testSession, times netTimes) *fakeNet {
 	ts.netNow = func() time.Time {
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		return wallMoved(time.Now(), n.slept)
+		now := wallMoved(time.Now(), n.slept)
+		n.looks[ts.kicks.Load()] = now
+		return now
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go ts.watchNetwork(ctx)
 	<-first
 	return n
+}
+
+// kickedAt is when kick number k was made: at the last look before it. (A test
+// sees a kick later than that, by 100 ms on a slow machine.)
+func (n *fakeNet) kickedAt(k uint64) time.Time {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.looks[k-1]
 }
 
 func (n *fakeNet) moveTo(where string) {
@@ -84,14 +95,13 @@ func TestNetworkChangeKicks(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	eventually(t, 5*time.Second, "a kick after the change", func() bool { return kicks() == 1 })
-	first := time.Now()
 	never(t, 5*settle, "a second kick for the same change", func() bool { return kicks() > 1 })
 
 	// Back again at once: kicked for it, but not before kickGap is over.
 	n.moveTo("home")
 	n.events <- struct{}{}
 	eventually(t, 5*time.Second, "a kick after the second change", func() bool { return kicks() == 2 })
-	if d := time.Since(first); d < gap-settle {
+	if d := n.kickedAt(2).Sub(n.kickedAt(1)); d < gap {
 		t.Fatalf("two kicks %v apart, want at least %v", d, gap)
 	}
 

@@ -35,7 +35,7 @@ func (f *Filter) OutboundAllowed(pkt []byte) bool {
 	k := flowKey{p.proto, p.dst, p.src}
 	fl := f.lookup(k, now)
 	if fl != nil && fl.revoked {
-		f.touch(fl, false, now) // keep the tombstone while we keep sending
+		f.touch(fl, now) // keep the tombstone while we keep sending
 		return false
 	}
 	if p.isEchoReply && fl == nil {
@@ -55,7 +55,8 @@ func (f *Filter) OutboundAllowed(pkt []byte) bool {
 		case fl != nil && p.syn && !p.ack:
 			// This node opens a new connection on a tuple it used before:
 			// it is neither closing nor answered yet.
-			fl.closing, fl.in = false, false
+			fl.reopen()
+			fl.in = false
 			f.place(fl)
 		}
 	}
@@ -71,6 +72,9 @@ func (f *Filter) OutboundAllowed(pkt []byte) bool {
 		fl = f.add(k, false, far, now)
 	}
 	fl.out = true
-	f.touch(fl, p.fin, now)
+	if p.proto == protoTCP {
+		fl.fin(&p, false)
+	}
+	f.touch(fl, now)
 	return true
 }

@@ -63,7 +63,7 @@ func (a *attacked) deliver(f inFlight, from netip.AddrPort) {
 	case from.IsValid():
 		n.arrive(f.frame, from)
 	case f.relay:
-		n.m.Inject(f.frame, a.virt[1-f.to])
+		inject(n.m, f.frame, a.virt[1-f.to])
 	default:
 		n.arrive(f.frame, a.nodes()[1-f.to].addr)
 	}

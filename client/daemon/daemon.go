@@ -692,6 +692,16 @@ func (s *session) installPSK(peer wireguard.PublicKey, psk wireguard.PresharedKe
 	}
 	nudge := s.nudge
 	s.mu.Unlock()
+	// Where a relay carried the exchange, the handshake it is for may do
+	// better to begin there too.
+	if m, paths := s.links.pq.Load(), s.links.paths.Load(); m != nil && paths != nil && m.Path(peer) == pq.PathRelay {
+		if ep, ok := paths.AnsweredByRelay(relaynet.Key(peer), time.Now()); ok {
+			if err := s.dp.SetEndpoint(peer, ep); err != nil {
+				s.d.log.Debug("set endpoint", "err", err)
+			}
+			poke(s.pathPoke)
+		}
+	}
 	// For a peer whose daemon started over (applyLocked marked it), the
 	// handshake starts from this side whichever of the two made the PSK:
 	// the peer has lost this node's address with its sessions, and toward

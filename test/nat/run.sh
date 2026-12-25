@@ -297,6 +297,31 @@ listen b1 7777
 tcp_ok a2 b1 7777 || fail "a2 -> b1 tcp/7777 over the relay"
 echo "ok  a2 -> b1 ping + tcp, PATH a2->b1 $(path a2 b1), b1->a2 $(path b1 a2)"
 
+# answered_in NODE PEER SECONDS: the peer answers a ping within that time.
+answered_in() {
+	eval "dst=\$ip_$2"
+	dx $1 sh -c "end=\$((\$(date +%s) + $3)); while [ \$(date +%s) -lt \$end ]; do ping -c 1 -W 0.3 $dst >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1"
+}
+
+log "3a. a2's daemon starts again: b1 answers through the relay at once"
+# The exchange goes out when the relay has a2's registration, and the
+# handshake begins at the relay, not at each of b1's addresses in turn.
+dx a2 pkill -TERM -x subspace
+sleep 0.5
+answered_in a2 b1 5 || fail "b1 doesn't answer 5 s after a2's daemon was told to start again: $(path a2 b1)"
+echo "ok  answered within 5 s, PATH a2->b1 $(path a2 b1)"
+
+log "3b. r0 answers nobody any more: the pair moves to r10, and back when it does"
+wait_path a2 b1 'relay:r0' || fail "a2 -> b1 path is $(path a2 b1), want relay:r0"
+wait_path b1 a2 'relay:r0' 20 || fail "b1 -> a2 path is $(path b1 a2), want relay:r0"
+docker pause $P-r0 >/dev/null
+answered_in a2 b1 20 || fail "no answer from b1 for 20 s after r0 went silent: $(path a2 b1)"
+echo "  r0 frozen: PATH a2->b1 $(path a2 b1), b1->a2 $(path b1 a2)"
+docker unpause $P-r0 >/dev/null
+wait_path a2 b1 'relay:r0' || fail "a2 -> b1 not back on r0: $(path a2 b1)"
+wait_path b1 a2 'relay:r0' || fail "b1 -> a2 not back on r0: $(path b1 a2)"
+echo "ok  a2 <-> b1 went on through r10, and is back on r0"
+
 log "4. c1 <-> c2: same public IP, different LANs (no hairpin)"
 wait_ping c1 $ip_c2 || fail "c1 -> c2"
 wait_ping c2 $ip_c1 || fail "c2 -> c1"

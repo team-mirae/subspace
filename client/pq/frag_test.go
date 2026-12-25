@@ -90,7 +90,7 @@ func TestFragmentSizes(t *testing.T) {
 		for _, f := range c.toHi(conf) {
 			if frameType(f) == keyx.TypeAck {
 				acks++
-				c.lo.Inject(f, c.aHi)
+				inject(c.lo, f, c.aHi)
 			}
 		}
 		if acks != 1 {

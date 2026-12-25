@@ -60,6 +60,10 @@ const (
 	// both, at every MaxPSKAge (findings P2). It must stay well below
 	// Rotate.
 	lateStart = 8 * time.Second
+	// leadBy is how long before a PSK's rotation time the other side starts
+	// where its exchanges are the ones that need no relay (leads): enough
+	// for its Init to be there before the designated side sends its own.
+	leadBy = 2 * time.Second
 
 	pendingTTL      = 10 * time.Second // initiator: give up waiting for a Resp
 	confirmTTL      = 10 * time.Second // responder: wait this long for InitConf
@@ -280,6 +284,13 @@ type peerState struct {
 	// relay delivered, heard the direct source of an authenticated message
 	// since the last completed exchange.
 	lastDirect, viaRelay, heard netip.AddrPort
+	// turn and likely say which of the peer's addresses the next rotation of
+	// a relayed pair tries beside the relay (targets): the one whose turn it
+	// is, and how many rotations in a row tried the likeliest one.
+	turn, likely int
+	// lead: the next rotation is this node's to start, although the peer
+	// holds the lower key (leads).
+	lead bool
 	// wgMoved: this node changed networks or slept since the last completed
 	// exchange (KickAll), so WGPath may not lead to the peer as things are.
 	wgMoved bool
@@ -645,6 +656,36 @@ func (m *Manager) KickAll() {
 	m.schedule()
 }
 
+// RelayUp tells the manager that a relay can be sent through which couldn't
+// a moment ago: it took this node's registration. What an exchange under way
+// sent for a relay before that went nowhere (at the start of a daemon, whose
+// first exchanges begin before any relay has answered, that is every Init).
+// The Init goes to the peer's relay address now, and not with the next attempt
+// RetryEvery after the first.
+func (m *Manager) RelayUp() {
+	type again struct {
+		outgoing
+		to netip.AddrPort
+	}
+	var out []again
+	now := m.now()
+	m.mu.Lock()
+	for _, st := range m.peers {
+		if st.pending == nil || st.pendingMsg == nil {
+			continue
+		}
+		for _, e := range st.Endpoints {
+			if m.relayed(st, e) && st.relayInit.take(now, 1/relayEvery.Seconds(), relayInitBurst) {
+				out = append(out, again{outgoing{st.pendingMsg, st.pendingForm}, e})
+			}
+		}
+	}
+	m.mu.Unlock()
+	for _, a := range out {
+		m.send(a.msg, a.to, a.form)
+	}
+}
+
 // Seen tells the manager the datapath saw the peer alive: a valid
 // WireGuard handshake initiation arrived from it. The retry backoff starts
 // over, as it does for the peer's own PQ messages, so a peer that was
@@ -854,18 +895,42 @@ func (m *Manager) targets(st *peerState) []netip.AddrPort {
 	if st.sinceOK == 0 && !st.pskAt.IsZero() && st.lastDirect.IsValid() && m.vouched(st, st.lastDirect) && !(st.wgMoved && st.lastDirect == st.WGPath) {
 		return direct[:1]
 	}
-	// Otherwise every path at once: a first exchange, a retry, or a
-	// rotation with a peer whose last exchange needed the relay. The relay
+	if len(relay) == 0 {
+		return direct[:min(len(direct), maxTargets)]
+	}
+	// A rotation with a peer whose last exchange needed the relay goes there
+	// and to one other address, each of the peer's in turn. They have not
+	// worked for as long as the pair is relayed, an Init is some 3.7 kB at
+	// each of them, and there is a rotation every 30 s. One that has begun to
+	// work is found when its turn comes. Where WireGuard has a direct path,
+	// the likeliest one (reachesWG) is tried first, and two times in three. Not
+	// every time: it can carry WireGuard's packets and not ours. But more often
+	// than not: two nodes behind NATs meet only if both try the right one
+	// within half a minute, one after the other. (They take turns in starting:
+	// leads.)
+	if st.sinceOK == 0 && !st.pskAt.IsZero() && !st.lastDirect.IsValid() && !st.wgMoved && len(direct) > 1 {
+		i := slices.IndexFunc(direct, st.reachesWG)
+		if st.likely++; i < 0 || st.likely > 2 {
+			i, st.likely = st.turn%len(direct), 0
+			st.turn++
+		}
+		return []netip.AddrPort{direct[i], relay[0]}
+	}
+	// Otherwise every path at once: a first exchange, or a retry. The relay
 	// path is one of them and never the only one while the peer has
 	// addresses of its own. A relay that carried one exchange used to get
 	// every later attempt to itself for as long as it let the response
 	// through, and by dropping the confirmation it kept a pair with a
 	// working direct path from ever agreeing again (findings #97).
-	if len(relay) > 0 {
-		direct = direct[:min(len(direct), maxTargets-1)]
-		return append(direct, relay[0])
-	}
-	return direct[:min(len(direct), maxTargets)]
+	direct = direct[:min(len(direct), maxTargets-1)]
+	return append(direct, relay[0])
+}
+
+// reachesWG reports whether a, one of the peer's direct addresses, is where
+// WireGuard's packets go: its path, or the exchange's port at the address the
+// peer's WireGuard packets come from (SetLive).
+func (st *peerState) reachesWG(a netip.AddrPort) bool {
+	return a == st.WGPath || st.live.IsValid() && a.Addr().Unmap() == st.live
 }
 
 // vouched reports whether something other than a message of the key
@@ -943,13 +1008,12 @@ func (m *Manager) heardAt(st *peerState, from netip.AddrPort, relayed, copy bool
 
 // lateResponse takes a response that no exchange of ours waits for. It can be
 // the one our last exchange took, come again by a direct way after a relay
-// carried that exchange to its end: what comes directly waits for the worker,
-// behind other peers' exchanges, and what a relay delivers doesn't. The
-// response went where our Init had come from, so the way works in both
-// directions, and the next rotation begins there. (Without this it went every
-// way again, was finished through the relay again, and so on for as long as
-// the relay's copies were handled first.) As in heardAt, a copy says this only
-// of an address the peer is known at.
+// carried that exchange to its end. The response went where our Init had come
+// from, so the way works in both directions, and the next rotation begins
+// there. (Without this it went every way again, was finished through the
+// relay again, and so on for as long as the relay's copies were handled
+// first.) As in heardAt, a copy says this only of an address the peer is
+// known at.
 func (m *Manager) lateResponse(sid [8]byte, msg []byte, from netip.AddrPort) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -960,6 +1024,8 @@ func (m *Manager) lateResponse(sid [8]byte, msg []byte, from netip.AddrPort) {
 	}
 	st.lastDirect = from
 	m.reindex()
+	m.leads(st, true)
+	m.schedule()
 }
 
 // isDone reports whether the last exchange with st finished under sid, not
@@ -969,8 +1035,8 @@ func (m *Manager) isDone(sid [8]byte, st *peerState, now time.Time) bool {
 }
 
 // completed records that an exchange with st just finished, with a message
-// that came from from. m.mu is held.
-func (m *Manager) completed(st *peerState, from netip.AddrPort, relayed bool, now time.Time) {
+// that came from from; own: this node started it. m.mu is held.
+func (m *Manager) completed(st *peerState, from netip.AddrPort, relayed, own bool, now time.Time) {
 	st.pskAt, st.failedAt = now, time.Time{}
 	switch {
 	case relayed || m.relayed(st, from):
@@ -989,6 +1055,19 @@ func (m *Manager) completed(st *peerState, from netip.AddrPort, relayed bool, no
 		m.reindex()
 	}
 	st.heard = netip.AddrPort{}
+	m.leads(st, own)
+}
+
+// leads decides whether this node starts the next rotation with st's peer
+// although the peer holds the lower key. own: it started the last one. Often
+// only one of two nodes can reach the other: one has a public address, and the
+// other is behind a NAT, which lets in answers and no Init. If that one holds
+// the higher key, each exchange the peer starts needs the relay, although
+// WireGuard's packets come directly. So after such a one this node starts the
+// next, and goes on for as long as its own find a direct way. Where both take
+// the exchange on WireGuard's path, that is the way. m.mu is held.
+func (m *Manager) leads(st *peerState, own bool) {
+	st.lead = own == st.lastDirect.IsValid() && st.live.IsValid() && !m.designated(st.WG) && !(st.WGPort && m.onWGPath(st))
 }
 
 // loop runs tick when something is due. It used to run it every second,
@@ -1027,6 +1106,8 @@ func (m *Manager) attemptIn(st *peerState, now time.Time) (time.Duration, bool) 
 	case st.pskAt.IsZero(), st.renew:
 	case m.designated(st.WG):
 		due = Rotate - m.since(now, st.pskAt)
+	case st.lead:
+		due = Rotate - leadBy - m.since(now, st.pskAt)
 	default:
 		due = Rotate + lateStart - m.since(now, st.pskAt)
 	}
@@ -1304,12 +1385,11 @@ func (m *Manager) tick() {
 
 // Inject handles a frame that arrived another way (through a relay), as if
 // it came from from: the sender's virtual address, which the relay code
-// derives from the peer the relay named.
+// derives from the peer the relay named. Like InjectWG it is called on the
+// reader of the socket WireGuard uses, where that is the socket the relay's
+// frames come in on.
 func (m *Manager) Inject(frame []byte, from netip.AddrPort) {
-	msgs, how := m.receive(frame, from, true)
-	for _, msg := range msgs {
-		m.handleForm(msg, from, true, how)
-	}
+	m.inject(frame, from, true)
 }
 
 // InjectWG handles a frame that arrived on the socket WireGuard uses, from
@@ -1326,21 +1406,26 @@ func (m *Manager) InjectWG(peer wireguard.PublicKey, frame []byte) {
 		from = st.WGPath
 	}
 	m.mu.Unlock()
-	if !from.IsValid() {
-		return
+	if from.IsValid() {
+		m.inject(frame, from, false)
 	}
-	// (The address stands for this one peer: it is a source of its own,
-	// with room of its own, like a relay's address for a peer.)
+}
+
+// inject takes a frame from an address that stands for one peer, on the
+// reader of a socket that carries more than the exchange: what takes time,
+// or the caller's locks, is left to the worker.
+func (m *Manager) inject(frame []byte, from netip.AddrPort, relayed bool) {
+	// (Such an address is a source of its own, with room of its own.)
 	msgs, how := m.receive(frame, from, true)
 	for _, msg := range msgs {
 		switch msg[0] {
 		case TypeInitAuth, keyx.TypeResp, keyx.TypeResp2:
-			m.dispatch(msg, from, how)
+			m.dispatch(msg, from, relayed, how)
 		case keyx.TypeConf, keyx.TypeAck:
 			// (These end an exchange: the PSK is installed, under the
 			// datapath's and the daemon's locks.)
 			if k, ok := m.finishes(msg); ok {
-				m.work.add(k, func() { m.handleForm(msg, from, false, how) })
+				m.work.add(lane{k, relayed}, func() { m.handleForm(msg, from, relayed, how) })
 			}
 		}
 	}
@@ -1438,7 +1523,7 @@ func (m *Manager) read() {
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
 		msgs, how := m.receive(buf[:n], from, false)
 		for _, msg := range msgs {
-			m.dispatch(msg, from, how)
+			m.dispatch(msg, from, false, how)
 		}
 	}
 }
@@ -1757,7 +1842,7 @@ func (m *Manager) handleInitConf(msg []byte, from netip.AddrPort, relayed bool, 
 	}
 	st.confirming, st.confResp, st.confTo = nil, nil, nil
 	m.heardAt(st, from, relayed, false)
-	m.completed(st, from, relayed, now)
+	m.completed(st, from, relayed, false, now)
 	// Older ones go now: on a pair that rotates on time nothing else
 	// would ever come due for this side, and they would pile up.
 	st.forgetAcked(m, now)
@@ -1794,10 +1879,12 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool, how 
 	if !ok {
 		return
 	}
+	now := m.now()
 	m.mu.Lock()
 	var st *peerState
 	for _, s := range m.bySID(sid) {
-		if s.pending != nil && s.pending.SessionID == sid {
+		// (Not one whose time is over: see handleInitConf.)
+		if s.pending != nil && s.pending.SessionID == sid && m.since(now, s.pendingAt) < pendingTTL {
 			st = s
 		}
 		// The response we already checked, by another path (the Init went
@@ -1851,13 +1938,12 @@ func (m *Manager) handleResp(msg []byte, from netip.AddrPort, relayed bool, how 
 // exchange went on while msg waited for its turn, and msg is to be looked at
 // anew.
 //
-// Copies of a response come by several ways at once, and are handled at once:
-// what a relay delivers on that relay's reader, what comes directly on the
-// worker. So they take turns. A direct copy that came while a relay's was
-// being checked used to find the exchange taken and was dropped, as if it
-// were nobody's; that the direct way works was then not learned, and with a
-// pair whose copies always met like this every rotation went through the
-// relay.
+// Copies of a response come by several ways at once. The worker handles them
+// one after the other, and should two be handled side by side, they take
+// turns here. A direct copy that came while a relay's was being checked used
+// to find the exchange taken and was dropped, as if it were nobody's; that
+// the direct way works was then not learned, and with a pair whose copies
+// always met like this every rotation went through the relay.
 func (m *Manager) takeResp(st *peerState, pend *keyx.Pending, gen uint64, msg []byte, from netip.AddrPort, relayed bool, how form) (conf []byte, again bool) {
 	now := m.now()
 	st.checking.Lock()
@@ -1945,7 +2031,7 @@ func (m *Manager) handleAck(msg []byte, from netip.AddrPort, relayed bool) {
 		delete(st.awaiting, sid)
 	}
 	m.heardAt(st, from, relayed, false)
-	m.completed(st, from, relayed, now)
+	m.completed(st, from, relayed, true, now)
 	in := m.decide(st, c.PSK, true, false)
 	c.Wipe()
 	m.schedule()

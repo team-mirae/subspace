@@ -67,6 +67,7 @@ type ctEntry struct {
 	orig   []byte // CTA_TUPLE_ORIG payload, echoed back on delete
 	id     []byte // CTA_ID
 	zone   []byte // CTA_ZONE, if any
+	mark   uint32 // CTA_MARK
 }
 
 // parseCtEntry decodes one IPCTNL_MSG_CT_NEW message from a dump.
@@ -81,6 +82,9 @@ func parseCtEntry(data []byte) (ctEntry, bool) {
 		return e, false
 	}
 	e.orig, e.id, e.zone = am[ctaTupleOrig], am[ctaID], am[ctaZone]
+	if v := am[ctaMark]; len(v) == 4 {
+		e.mark = binary.BigEndian.Uint32(v)
+	}
 	if e.orig == nil {
 		return e, false
 	}
@@ -181,11 +185,11 @@ func (c *Client) DeleteConntrack(match func(Flow) bool) (int, error) {
 	return n, nil
 }
 
-// ctMarkRequest sets mark bits on the dumped entry (an update of an
-// existing entry: IPCTNL_MSG_CT_NEW without NLM_F_CREATE). With the mask
-// the kernel changes only those bits; kernels that ignore the mask set the
-// mark to bits.
-func ctMarkRequest(e ctEntry, bits uint32) request {
+// ctMarkRequest sets mark bits on the dumped entry, or takes them off (an
+// update of an existing entry: IPCTNL_MSG_CT_NEW without NLM_F_CREATE). With
+// the mask the kernel changes only those bits; kernels that ignore the mask
+// set the mark to bits, or to none.
+func ctMarkRequest(e ctEntry, bits uint32, on bool) request {
 	enc := encoder{b: nfgenHeader(e.family, 0)}
 	n := enc.nest(ctaTupleOrig)
 	enc.raw(e.orig)
@@ -193,17 +197,32 @@ func ctMarkRequest(e ctEntry, bits uint32) request {
 	if e.zone != nil {
 		enc.attr(ctaZone, e.zone)
 	}
-	enc.be32(ctaMark, bits)
+	mark := bits
+	if !on {
+		mark = 0
+	}
+	enc.be32(ctaMark, mark)
 	enc.be32(ctaMarkMask, bits)
 	return request{typ: nfnlSubsysCTNetlink<<8 | ipctnlMsgCtNew, data: enc.b, op: "mark conntrack entry"}
 }
 
 // MarkConntrack sets the mark bits on the conntrack entries (all families,
-// the current network namespace) whose original tuple match selects, and
-// returns how many it marked. Entries that vanish meanwhile are skipped.
-// With a ruleset that drops the mark (TableSpec, CutMark) this cuts a
-// connection for good; see TableSpec for why not DeleteConntrack.
+// the current network namespace) whose original tuple match selects and that
+// don't have them, and returns how many those were. Entries that vanish
+// meanwhile are skipped. With a ruleset that drops the mark (TableSpec,
+// CutMark) this cuts a connection until UnmarkConntrack; see TableSpec for
+// why not DeleteConntrack.
 func (c *Client) MarkConntrack(match func(Flow) bool, bits uint32) (int, error) {
+	return c.markConntrack(func(e ctEntry) bool { return e.mark&bits != bits && match(e.flow) }, bits, true)
+}
+
+// UnmarkConntrack takes the mark bits off the conntrack entries that match
+// selects and that have them, and returns how many those were.
+func (c *Client) UnmarkConntrack(match func(Flow) bool, bits uint32) (int, error) {
+	return c.markConntrack(func(e ctEntry) bool { return e.mark&bits != 0 && match(e.flow) }, bits, false)
+}
+
+func (c *Client) markConntrack(match func(ctEntry) bool, bits uint32, on bool) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s, err := c.sock(protoNetfilter)
@@ -217,10 +236,10 @@ func (c *Client) MarkConntrack(match func(Flow) bool, bits uint32) (int, error) 
 	n := 0
 	for _, m := range ms {
 		e, ok := parseCtEntry(m.data)
-		if !ok || !match(e.flow) {
+		if !ok || !match(e) {
 			continue
 		}
-		if _, err := s.do(ctMarkRequest(e, bits)); err != nil {
+		if _, err := s.do(ctMarkRequest(e, bits, on)); err != nil {
 			if errors.Is(err, syscall.ENOENT) {
 				continue
 			}

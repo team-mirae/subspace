@@ -23,6 +23,7 @@ import (
 	"github.com/team-mirae/subspace/client/bypass"
 	"io"
 	"log/slog"
+	mrand "math/rand/v2"
 	"net"
 	"net/netip"
 	"slices"
@@ -43,6 +44,22 @@ const (
 	maxDialAddrs   = 4 // addresses of a relay tried per attempt
 	maxBackoff     = 60 * time.Second
 	unreachableFor = 5 * time.Second // after NotRegistered/Denied for a destination
+	// Nodes that a relay's restart cut off register again one after the other
+	// (spread). For half of maxBackoff after this node has, NotRegistered may
+	// mean "not yet", and the relay, which may be the only one, is out of use
+	// for that destination for absentFor only.
+	absentFor = time.Second
+	// A relay that had no registration of a peer comes after the others for
+	// awayFor: each try loses what is sent until its answer is here. When it
+	// delivers something from the peer it has its place back, but only once in
+	// backEvery, and not if the peer was heard by another way within awayFor
+	// (absence).
+	awayFor   = time.Minute
+	backEvery = 5 * time.Minute
+	// What the datapath heard from a peer came by another way than a relay
+	// that had delivered nothing from it for otherAfter (either time may be a
+	// second late).
+	otherAfter = 3 * time.Second
 	// A NotRegistered/Denied is believed only for a destination a frame went
 	// to through that relay within statusWindow, and a relay never has more
 	// than maxTracked destinations marked or remembered at once.
@@ -67,6 +84,13 @@ const (
 	// relay says the last one confirmed nothing (the first of a session,
 	// a new address, a lost BindAck).
 	maxRebinds = 3
+	// While frames go to a relay over UDP and nothing has come from it for
+	// askAfter, it is asked whether it is there, once every askEvery: with a
+	// BindCheck, which costs a datagram each way. One that left maxAsks in a
+	// row unanswered is silent (see silent).
+	askAfter = 3 * time.Second
+	askEvery = time.Second
+	maxAsks  = 3
 )
 
 // writeTimeout bounds one frame's write to a relay's TLS stream (a
@@ -84,9 +108,11 @@ const (
 	firstBackoff  = 2 * time.Second // the first wait after a registration ended or failed
 )
 
-// pace is those three for one Manager (tests shorten them).
+// pace is those three for one Manager, and how soon a relay is found silent
+// (tests shorten them).
 type pace struct {
 	minReregister, minSession, firstBackoff time.Duration
+	askAfter, askEvery                      time.Duration
 }
 
 // Config wires a Manager into the daemon.
@@ -111,6 +137,10 @@ type Config struct {
 	IsPeer func(src [relayproto.KeyLen]byte) bool
 	// Resolve looks up a relay host (tests override it).
 	Resolve func(ctx context.Context, host string) ([]netip.Addr, error)
+	// Up is told that a relay took this node's registration while it had
+	// none there: what was sent through that relay before went nowhere (nil:
+	// nobody is told). It must not block.
+	Up func()
 }
 
 // Manager runs all relay connections.
@@ -156,10 +186,17 @@ type relay struct {
 	// With a session that confirms bindings (api.RelayCapBindCheck): the
 	// nonce of the relay's last BindAck, when the last BindCheck went out,
 	// and how many this beat sent beyond its first.
-	bindCheck      bool
-	nonce          [relayproto.NonceLen]byte
-	bindSent       time.Time
-	rebinds        int
+	bindCheck bool
+	nonce     [relayproto.NonceLen]byte
+	bindSent  time.Time
+	rebinds   int
+	// asked is how many BindChecks went out since a frame last came from the
+	// relay over UDP, askedAt when the last one did, and waiting when the
+	// first other frame did (zero: none). See silent.
+	asked          int
+	askedAt        time.Time
+	waiting        time.Time
+	watched        bool  // while frames wait, a timer asks (watch)
 	senders        []Key // whom compact Delivers name (nil: the session has none)
 	udpAddr        netip.AddrPort
 	udpOK          time.Time
@@ -167,11 +204,31 @@ type relay struct {
 	mapped         netip.AddrPort
 	exhaustedUntil time.Time
 	unreachable    map[[relayproto.KeyLen]byte]time.Time
+	away           map[Key]absence                       // peers it had no registration of
 	sentTo         map[[relayproto.KeyLen]byte]time.Time // destinations of recent frames
 	heard          map[[relayproto.KeyLen]byte]time.Time // peers it delivered from or answered for
 	stalledUntil   time.Time                             // tried after the other relays until then
 	stalledFor     time.Duration                         // the current hold (see stallHold)
 	lastErr        string
+}
+
+// absence is what is known of a peer that a relay had no registration of. That
+// the peer is back is the relay's word alone, like all that it delivers; that
+// the peer was heard is the datapath's.
+type absence struct {
+	said  time.Time // when the relay last said that it has none (zero: that is over)
+	back  time.Time // when a delivery from the peer last ended that
+	other time.Time // when the peer was last heard by another way while frames went to the relay
+}
+
+// lasts reports whether the relay comes after the others for the peer. (Every
+// frame through a relay asks; for nearly every peer said is zero, and Sub
+// takes its long way then.)
+func (a absence) lasts(now time.Time) bool { return !a.said.IsZero() && now.Sub(a.said) < awayFor }
+
+// over reports whether nothing of it matters any more.
+func (a absence) over(now time.Time) bool {
+	return !a.lasts(now) && now.Sub(a.back) > backEvery && now.Sub(a.other) > awayFor
 }
 
 // listenOwn opens a Manager's own socket (a variable for the tests).
@@ -189,7 +246,7 @@ func New(cfg Config) (*Manager, error) {
 		}
 	}
 	m := &Manager{cfg: cfg, relays: map[string]*relay{}, echoes: map[[relayproto.TxIDLen]byte]echoWait{},
-		pace: pace{minReregister, minSession, firstBackoff}}
+		pace: pace{minReregister, minSession, firstBackoff, askAfter, askEvery}}
 	if cfg.SendUDP == nil {
 		c, err := listenOwn()
 		if err != nil {
@@ -472,11 +529,17 @@ func (r *relay) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-r.rereg: // new tickets, a new certificate: worth a try now
-		case <-time.After(backoff):
+		case <-time.After(spread(backoff)):
 		}
 		backoff = min(backoff*2, maxBackoff)
 	}
 }
+
+// spread is a random wait from half of d to d. Nodes that lose a relay
+// together (it restarts) and wait equally long come back together each time,
+// and those behind one address share how many the relay lets in from there at
+// once: the others would fail and wait twice as long, together again.
+func spread(d time.Duration) time.Duration { return d - mrand.N(d/2+1) }
 
 // register dials the relay and registers the newest tickets; it returns
 // the bundle it used.
@@ -623,6 +686,7 @@ func (r *relay) setUDPAddr(addr netip.AddrPort) {
 	r.mu.Lock()
 	if r.udpAddr != addr {
 		r.udpAddr, r.udpOK, r.mapped, r.rtt = addr, time.Time{}, netip.AddrPort{}, 0
+		r.asked, r.waiting = 0, time.Time{}
 	}
 	r.mu.Unlock()
 }
@@ -780,6 +844,9 @@ func (r *relay) session1(ctx context.Context) (registered bool, err error) {
 	r.m.cfg.Log.Info("relay registered", "relay", r.name, "until", rr.Expires)
 	r.udpTick() // bind + echo right away
 	readErr := r.serve(conn, br, q, used.compactSenders(rr))
+	if r.m.cfg.Up != nil {
+		r.m.cfg.Up()
+	}
 	retry := time.Duration(0) // after a failed re-registration
 	for {
 		wait := r.renewIn(rr.Expires, since)
@@ -870,21 +937,22 @@ func (r *relay) udpTick() {
 	now := time.Now()
 	r.mu.Lock()
 	addr, key, s, ok := r.udpAddr, r.key, r.session, !r.registered.IsZero()
-	check, nonce := ok && r.bindCheck, r.nonce
 	var ctr uint64
-	if ok && addr.IsValid() {
+	var check []byte
+	switch {
+	case !ok || !addr.IsValid():
+	case r.bindCheck:
+		check = r.askLocked(now)
+	default:
 		r.tx++
 		ctr = r.tx
-	}
-	if check {
-		r.bindSent, r.rebinds = now, 0
 	}
 	r.mu.Unlock()
 	if !addr.IsValid() {
 		return
 	}
-	if check {
-		r.m.cfg.SendUDP(relayproto.BindCheck(s, key, ctr, nonce), addr)
+	if check != nil {
+		r.m.cfg.SendUDP(check, addr)
 		return
 	}
 	if ok {
@@ -897,6 +965,60 @@ func (r *relay) udpTick() {
 	r.m.mu.Unlock()
 	r.m.cfg.SendUDP(relayproto.Echo(tx), addr)
 }
+
+// askLocked is the next BindCheck for the relay. r.mu must be held.
+func (r *relay) askLocked(now time.Time) []byte {
+	r.tx++
+	r.bindSent, r.rebinds = now, 0
+	r.askedAt = now
+	if !r.udpOK.IsZero() { // else it never answered on this path
+		r.asked++
+	}
+	return relayproto.BindCheck(r.session, r.key, r.tx, r.nonce)
+}
+
+// watch asks the relay as send does, but where no more frames go out too: a TCP
+// connection that waits for an answer sends again after 0.2 s, then 0.4, 0.8 and
+// so on. One timer runs for a relay. It begins with a frame, and ends when
+// something came from the relay and nothing went there since, when the relay is
+// silent, and with the registration.
+func (r *relay) watch() {
+	now := time.Now()
+	r.mu.Lock()
+	if r.waiting.IsZero() || r.registered.IsZero() || !r.bindCheck || !r.udpAddr.IsValid() || r.silent(now) {
+		r.watched = false
+		r.mu.Unlock()
+		return
+	}
+	var ask []byte
+	wait := max(r.m.pace.askAfter-now.Sub(r.waiting), r.m.pace.askEvery-now.Sub(r.askedAt))
+	if wait <= 0 {
+		ask, wait = r.askLocked(now), r.m.pace.askEvery
+	}
+	addr := r.udpAddr
+	r.mu.Unlock()
+	if ask != nil {
+		r.m.cfg.SendUDP(ask, addr)
+	}
+	time.AfterFunc(wait, r.watch)
+}
+
+// silent reports whether the relay stopped answering over UDP: maxAsks
+// BindChecks went out, the last of them askEvery ago, and nothing came from it
+// since the first. Its host is gone, or the way there. It is then the last
+// choice, and what goes to it takes its stream, until it is heard again. (The
+// stream says so too, but late: when a buffer has filled that nobody empties,
+// or when the keep-alive gives up after minutes. Until then the relay used to
+// stay the first choice.) A relay that never answered over UDP is not silent:
+// this network lets no UDP out, and the stream is all there is. r.mu must be
+// held.
+func (r *relay) silent(now time.Time) bool {
+	return r.asked > maxAsks || r.asked == maxAsks && now.Sub(r.askedAt) >= r.m.pace.askEvery
+}
+
+// overUDP reports whether frames for the relay go there over UDP and not on
+// its stream. r.mu must be held.
+func (r *relay) overUDP(now time.Time) bool { return now.Sub(r.udpOK) < udpFresh && !r.silent(now) }
 
 // bindAck takes the relay's answer to a BindCheck, authenticated with key:
 // the next nonce, proof that UDP works both ways, and this node's mapping
@@ -1110,10 +1232,11 @@ func (m *Manager) handleFrame(r *relay, f []byte, udp bool) {
 func (r *relay) accept(key []byte, ctr uint64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if string(r.key) != string(key) {
+	if string(r.key) != string(key) || !r.rx.Accept(ctr) {
 		return false
 	}
-	return r.rx.Accept(ctr)
+	r.asked, r.waiting = 0, time.Time{} // it is there
+	return true
 }
 
 // status applies a Status from the relay.
@@ -1138,7 +1261,16 @@ func (r *relay) status(code byte, dst [relayproto.KeyLen]byte, resume, now time.
 				return
 			}
 		}
-		r.unreachable[dst] = now.Add(unreachableFor)
+		hold := unreachableFor
+		if code == relayproto.StatusNotRegistered && now.Sub(r.registered) < maxBackoff/2 {
+			hold = absentFor
+		}
+		r.unreachable[dst] = now.Add(hold)
+		a := r.away[dst]
+		if a.said = (time.Time{}); code == relayproto.StatusNotRegistered {
+			a.said = now
+		}
+		r.setAway(dst, a, now)
 		r.hearsLocked(dst, now) // an answer: the relay isn't swallowing frames for dst
 	case relayproto.StatusBadSession:
 		r.udpOK = time.Time{} // fall back to TLS until re-bound
@@ -1155,6 +1287,11 @@ func (r *relay) prune(now time.Time) {
 	for k, t := range r.unreachable {
 		if !now.Before(t) {
 			delete(r.unreachable, k)
+		}
+	}
+	for k, a := range r.away {
+		if a.over(now) {
+			delete(r.away, k)
 		}
 	}
 	for k, t := range r.sentTo {
@@ -1187,8 +1324,55 @@ func (r *relay) sent(dst [relayproto.KeyLen]byte, now time.Time) {
 // it: it does carry that pair's frames.
 func (r *relay) hears(peer [relayproto.KeyLen]byte, now time.Time) {
 	r.mu.Lock()
+	if a := r.away[peer]; a.lasts(now) { // it has a registration again, and its answer is waited for
+		delete(r.unreachable, peer)
+		if now.Sub(a.back) > backEvery && now.Sub(a.other) > awayFor {
+			a.said, a.back = time.Time{}, now
+			r.setAway(peer, a, now)
+		}
+	}
 	r.hearsLocked(peer, now)
 	r.mu.Unlock()
+}
+
+// setAway keeps a for peer if it says anything and there is room. r.mu is held.
+func (r *relay) setAway(peer Key, a absence, now time.Time) {
+	if a.over(now) {
+		delete(r.away, peer)
+		return
+	}
+	if _, ok := r.away[peer]; !ok && len(r.away) >= maxTracked {
+		return
+	}
+	if r.away == nil {
+		r.away = map[Key]absence{}
+	}
+	r.away[peer] = a
+}
+
+// otherway takes note that the datapath heard peer at at. It returns the relays
+// that said a moment before that they can't reach the peer, and can't have
+// brought what it heard.
+func (m *Manager) otherway(peer Key, at, now time.Time) (wrong []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range m.relays {
+		sent, heard, said := r.via(peer)
+		if at.Sub(heard) <= otherAfter {
+			continue
+		}
+		if now.Sub(said) < awayFor {
+			wrong = append(wrong, r.name)
+		}
+		if now.Sub(sent) < statusWindow {
+			r.mu.Lock()
+			a := r.away[peer]
+			a.other = at
+			r.setAway(peer, a, now)
+			r.mu.Unlock()
+		}
+	}
+	return wrong
 }
 
 func (r *relay) hearsLocked(peer [relayproto.KeyLen]byte, now time.Time) {
@@ -1217,9 +1401,14 @@ func (m *Manager) via(name string, peer Key) (sent, heard, said time.Time) {
 	if r == nil {
 		return
 	}
+	return r.via(peer)
+}
+
+func (r *relay) via(peer Key) (sent, heard, said time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if until, ok := r.unreachable[peer]; ok {
+	said = r.away[peer].said
+	if until, ok := r.unreachable[peer]; ok && until.Add(-unreachableFor).After(said) {
 		said = until.Add(-unreachableFor)
 	}
 	return r.sentTo[peer], r.heard[peer], said
@@ -1267,16 +1456,31 @@ func (m *Manager) send(name string, dst Key, channel byte, payload []byte, now t
 	}
 	r.mu.Lock()
 	q, s, key, macs, addr := r.sendq, r.session, r.key, r.macs, r.udpAddr
-	udp := now.Sub(r.udpOK) < udpFresh && addr.IsValid() && !r.registered.IsZero()
+	up := addr.IsValid() && !r.registered.IsZero()
+	udp := up && r.overUDP(now)
 	var ctr uint64
 	if udp {
 		r.tx++
 		ctr = r.tx
+		if r.waiting.IsZero() {
+			r.waiting = now
+		}
+		if r.bindCheck && !r.watched {
+			r.watched = true
+			time.AfterFunc(m.pace.askAfter, r.watch)
+		}
+	}
+	var ask []byte
+	if up && r.bindCheck && !r.waiting.IsZero() && now.Sub(r.waiting) >= m.pace.askAfter && now.Sub(r.askedAt) >= m.pace.askEvery {
+		ask = r.askLocked(now)
 	}
 	if udp || q != nil {
 		r.sent(dst, now)
 	}
 	r.mu.Unlock()
+	if ask != nil {
+		m.cfg.SendUDP(ask, addr)
+	}
 	if udp && macs != nil {
 		mac := macs.get()
 		mac.frame = relayproto.AppendData(mac.frame[:0], mac.MACer, s, ctr, dst, channel, payload)
@@ -1323,7 +1527,7 @@ func (m *Manager) States() []RelayState {
 	for _, r := range m.relays {
 		r.mu.Lock()
 		s := RelayState{Name: r.name, Priority: r.prio, Registered: !r.registered.IsZero(),
-			UDP: time.Since(r.udpOK) < udpFresh, RTT: r.rtt, Error: r.lastErr}
+			UDP: r.overUDP(time.Now()), RTT: r.rtt, Error: r.lastErr}
 		if r.mapped.IsValid() {
 			s.Mapped = r.mapped.String()
 		}

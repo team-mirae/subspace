@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/netip"
 	"os"
 	"reflect"
@@ -56,6 +57,7 @@ type nlClient interface {
 	Tables() ([]string, error)
 	Links() ([]netlink.Link, error)
 	MarkConntrack(match func(netlink.Flow) bool, bits uint32) (int, error)
+	UnmarkConntrack(match func(netlink.Flow) bool, bits uint32) (int, error)
 	DeleteConntrack(match func(netlink.Flow) bool) (int, error)
 	Close() error
 }
@@ -503,6 +505,17 @@ type kernel struct {
 	rules   []api.InboundRule
 	local   netip.Addr
 	sources map[netip.Prefix]bool
+	// holders is the peer that has each mesh address, or had it last, and
+	// passedOn are the addresses that went from one peer to another: a deleted
+	// node's is given to a new one after a while. A connection may outlive
+	// that (conntrack keeps a silent one for five days), and must not become
+	// the new one's: passOnLocked cuts it, and restoreLocked leaves it cut.
+	holders  map[netip.Addr]netlink.Key
+	passedOn map[netip.Addr]bool
+	// cutBefore are the connections that were cut when this process first
+	// looked (nil until then). An earlier one did that, and who had the
+	// address then isn't known here: restoreLocked leaves them cut, too.
+	cutBefore map[netlink.Flow]bool
 	// peerAddrs are the current peers' addresses, sorted: ICMP errors are
 	// accepted only from the far end of the connection they are about.
 	peerAddrs []netip.Addr
@@ -589,7 +602,8 @@ func newKernel(nl nlClient, o Options) (*kernel, error) {
 		return nil, err
 	}
 	k := &kernel{nl: nl, net: &linuxNet{nl: nl, log: o.Log, fwd: forwarding{marker: o.ForwardFile}}, name: o.Interface, port: o.Port, log: o.Log,
-		configured: map[netlink.Key]bool{}, sources: map[netip.Prefix]bool{}, stop: make(chan struct{}), wake: make(chan struct{}, 1)}
+		configured: map[netlink.Key]bool{}, sources: map[netip.Prefix]bool{},
+		holders: map[netip.Addr]netlink.Key{}, passedOn: map[netip.Addr]bool{}, stop: make(chan struct{}), wake: make(chan struct{}, 1)}
 	switch {
 	case o.Lease == 0:
 		k.lease = DefaultLease
@@ -829,6 +843,9 @@ func (k *kernel) SetPeers(peers []Peer) error {
 	for key := range keep {
 		k.configured[key] = true
 	}
+	k.fmu.Lock()
+	passErr := k.passOnLocked(peers) // before the new one can send
+	k.fmu.Unlock()
 	var cfgErr error
 	if len(cfg.Peers) > 0 {
 		if err := k.nl.ConfigureDevice(k.name, cfg); err != nil {
@@ -870,7 +887,29 @@ func (k *kernel) SetPeers(peers []Peer) error {
 		}
 	}
 	k.fmu.Unlock()
-	return joinErrors(readErr, cfgErr, tableErr, k.routes.add(k.net, k.name, peerRoutes, want))
+	return joinErrors(readErr, passErr, cfgErr, tableErr, k.routes.add(k.net, k.name, peerRoutes, want))
+}
+
+// passOnLocked records who has which mesh address, and cuts the connections
+// opened from one that goes from one peer to another: they are the former
+// one's. k.fmu is held.
+func (k *kernel) passOnLocked(peers []Peer) error {
+	now, passed := map[netip.Addr]netlink.Key{}, map[netip.Addr]bool{}
+	for _, p := range peers {
+		for _, a := range peerAddrs(p.AllowedIPs) {
+			now[a] = netlink.Key(p.PublicKey)
+			if h, ok := k.holders[a]; ok && h != now[a] {
+				passed[a], k.passedOn[a] = true, true
+			}
+		}
+	}
+	if len(passed) > 0 {
+		if err := k.flushLocked(func(f netlink.Flow) bool { return passed[f.Src.Addr()] }); err != nil {
+			return err // (the holders stay as they were: the next call tries again)
+		}
+	}
+	maps.Copy(k.holders, now)
+	return nil
 }
 
 // peerAddrs are the addresses of allowed IPs that are one address, sorted
@@ -979,13 +1018,25 @@ func (k *kernel) SetInbound(rules []api.InboundRule) error {
 // to another address of the host, or through the host to somewhere else,
 // can only have been opened while no table stood in the way (a flushed
 // ruleset, a daemon not yet started), and is cut like one the rules stopped
-// allowing. k.fmu is held.
+// allowing. One that was cut and that the rules allow again goes on, as in
+// the userspace filter (filter.SetRules). k.fmu is held.
 func (k *kernel) recheckLocked() error {
 	if k.recheck && k.local.IsValid() {
+		if k.cutBefore == nil {
+			before := map[netlink.Flow]bool{}
+			if _, err := k.nl.UnmarkConntrack(func(f netlink.Flow) bool { before[f] = true; return false }, netlink.CutMark); err != nil {
+				return fmt.Errorf("conntrack: %w", err)
+			}
+			k.cutBefore = before
+		}
 		rules, local := k.rules, k.local
-		if err := k.flushLocked(func(f netlink.Flow) bool {
-			return f.Dst.Addr() != local || !filter.Allows(rules, f.Proto, f.Src.Addr(), f.Dst.Port())
-		}); err != nil {
+		admitted := func(f netlink.Flow) bool {
+			return f.Dst.Addr() == local && filter.Allows(rules, f.Proto, f.Src.Addr(), f.Dst.Port())
+		}
+		if err := k.flushLocked(func(f netlink.Flow) bool { return !admitted(f) }); err != nil {
+			return err
+		}
+		if err := k.restoreLocked(admitted); err != nil {
 			return err
 		}
 	}
@@ -1049,6 +1100,24 @@ func (k *kernel) flushLocked(match func(netlink.Flow) bool) error {
 	}
 	if n > 0 && k.log != nil {
 		k.log.Info("cut connections the inbound policy no longer allows", "count", n)
+	}
+	if err != nil {
+		return fmt.Errorf("conntrack: %w", err)
+	}
+	return nil
+}
+
+// restoreLocked takes the mark of a cut (flushLocked) off the connections
+// opened from a mesh source that match, unless the source has been another
+// peer's (passOnLocked) or may have been (cutBefore). Left on, it would hold
+// for as long as either end goes on sending: a UDP socket that is kept, a TCP
+// client that always comes from the same port. k.fmu is held.
+func (k *kernel) restoreLocked(match func(netlink.Flow) bool) error {
+	n, err := k.nl.UnmarkConntrack(func(f netlink.Flow) bool {
+		return k.meshSourceLocked(f.Src.Addr()) && !k.passedOn[f.Src.Addr()] && !k.cutBefore[f] && match(f)
+	}, netlink.CutMark)
+	if n > 0 && k.log != nil {
+		k.log.Info("connections that had been cut go on: the inbound policy allows them again", "count", n)
 	}
 	if err != nil {
 		return fmt.Errorf("conntrack: %w", err)

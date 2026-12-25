@@ -93,6 +93,18 @@ func TestConntrackParse(t *testing.T) {
 			t.Fatalf("flags %#x: parsed %v, seen in the middle %v, want %v", flags, ok, e.flow.MidStream, mid)
 		}
 	}
+	// The mark is read, and only the given bits of it are changed.
+	enc := encoder{b: ctMessage(familyInet4, peer, self, ProtoTCP, 40000, 22, 0)}
+	enc.be32(ctaMark, CutMark|7)
+	if e, ok = parseCtEntry(enc.b); !ok || e.mark != CutMark|7 {
+		t.Fatalf("mark %#x", e.mark)
+	}
+	for on, mark := range map[bool]uint32{true: CutMark, false: 0} {
+		am, err := attrMap(ctMarkRequest(e, CutMark, on).data[nfgenHdrLen:])
+		if err != nil || binary.BigEndian.Uint32(am[ctaMark]) != mark || binary.BigEndian.Uint32(am[ctaMarkMask]) != CutMark || !bytes.Equal(am[ctaTupleOrig], e.orig) {
+			t.Fatalf("set %v: mark %x, mask %x, %v", on, am[ctaMark], am[ctaMarkMask], err)
+		}
+	}
 	if _, ok := parseCtEntry([]byte{2, 0}); ok {
 		t.Fatal("short message parsed")
 	}

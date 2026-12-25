@@ -1183,17 +1183,31 @@ func TestIntegrationNFTablesCutAndGuard(t *testing.T) {
 			t.Fatalf("%s: the allowed flow never got going", tc.network)
 		}
 		src := netip.MustParseAddr("10.253.0.2")
-		n, err := c.MarkConntrack(func(f Flow) bool {
-			return f.Proto == tc.proto && f.Src.Addr() == src && f.Dst.Port() == tc.port
-		}, CutMark)
+		flow := func(f Flow) bool { return f.Proto == tc.proto && f.Src.Addr() == src && f.Dst.Port() == tc.port }
+		n, err := c.MarkConntrack(flow, CutMark)
 		if err != nil || n != 1 {
 			t.Fatalf("%s: MarkConntrack marked %d entries, %v (want 1)", tc.network, n, err)
+		}
+		if n, err := c.MarkConntrack(flow, CutMark); err != nil || n != 0 {
+			t.Fatalf("%s: MarkConntrack marked %d entries that had the mark, %v (want 0)", tc.network, n, err)
 		}
 		time.Sleep(300 * time.Millisecond) // packets already past the filter
 		before := tc.got.Load()
 		time.Sleep(1500 * time.Millisecond) // both ends keep sending meanwhile
 		if after := tc.got.Load(); after != before {
 			t.Errorf("%s: a cut connection still delivered (%d more) although only the server's own packets could have reopened it", tc.network, after-before)
+		}
+		// The mark comes off, off that entry alone: it goes on.
+		n, err = c.UnmarkConntrack(func(f Flow) bool { return f.Src.Addr() == src }, CutMark)
+		if err != nil || n != 1 {
+			t.Fatalf("%s: UnmarkConntrack changed %d entries, %v (want 1)", tc.network, n, err)
+		}
+		before = tc.got.Load()
+		for deadline := time.Now().Add(15 * time.Second); tc.got.Load() == before && time.Now().Before(deadline); { // (TCP waits before it tries again)
+			time.Sleep(50 * time.Millisecond)
+		}
+		if tc.got.Load() == before {
+			t.Errorf("%s: with the mark off nothing is delivered", tc.network)
 		}
 	}
 	// A new connection from the same peer is judged afresh.

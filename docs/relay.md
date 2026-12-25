@@ -194,6 +194,9 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
 
 ## Node (daemon)
 - Registers with every relay in its map over TLS; keeps UDP Bind + Keepalive every 20 s per relay.
+  A registration that ended or failed is made again after 2 s, then after waits that double up to
+  60 s, each shortened by a random part of up to half: nodes that lose a relay together (it
+  restarts) come back spread out, not all at once.
 - Endpoint discovery: Echo to each relay's UDP endpoint from the WireGuard socket (userspace
   datapath) or the PQ socket (kernel datapath); two relays on different hosts classify the NAT
   (same mapping = endpoint-independent, different = symmetric). Reported in `SyncRequest.Mapped`
@@ -208,9 +211,10 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
 - Path per peer: direct (LAN → mapping → punched) if a handshake completes within ~5 s; else
   relays by priority, then RTT, then name; LimitReached → mark exhausted until resume_at (at most
   25 h from now, whatever the relay says);
-  NotRegistered/unreachable → next; re-check the lowest-priority relay every 60 s; keep probing
-  direct and switch without resetting WireGuard sessions. From v0.5.16 a relayed peer is also
-  asked, through the relay, to probe this node ("v0.5.16 additions").
+  NotRegistered/unreachable → next (for how long: "Path selection on the node"); re-check the
+  lowest-priority relay every 60 s; keep probing direct and switch without resetting WireGuard
+  sessions. From v0.5.16 a relayed peer is also asked, through the relay, to probe this node
+  ("v0.5.16 additions").
   - Userspace datapath: the magic socket (`client/relaynet/magicsock.go`) owns the WireGuard socket: WireGuard, relay frames,
     echo and punch probes share it (demux on relayproto magic).
   - Punch probes are authenticated: `Punch = sender key | txid | MAC`, `PunchAck = txid | observed
@@ -232,8 +236,10 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
 - PQ exchange messages to a relayed peer go through the same relay (channel PQ). A pair whose
   WireGuard path is direct doesn't need it, on the userspace datapath at both ends: the exchange
   then uses that path, from WireGuard port to WireGuard port (`pq-wg-port`, spec §2), also where
-  the exchange's own port is not open. With kernel WireGuard at either end a relay carries the
-  exchange (about 8 KB every 30 s) unless the exchange's port gets through by itself.
+  the exchange's own port is not open. With kernel WireGuard at either end the exchange has only
+  its own port (WireGuard's + 1). It goes there directly if one of the two nodes can reach the
+  other's, whichever that is: it starts the exchanges (spec §2). If neither can, a relay carries
+  them, about 8 KB every 30 s.
   `subspace status --json` shows which way it went: `pq_path` is `wireguard`, `direct` or `relay`.
 - While the node uses an exit node, its relay connections (TLS and UDP) are pinned to the
   physical interface with the default route (`client/bypass`), so they don't go into the tunnel
@@ -284,10 +290,16 @@ Everything here is optional and negotiated: a v0.5.8 relay still serves v0.5.7 n
 With traffic counters from the datapath (the daemon supplies them; without them the v0.5.7 rules apply):
 - **Idle is not broken.** A peer nothing was sent to for 12 s is idle: its endpoint rests on the one that last answered, else the best candidate.
 - **No session:** the last-good endpoint gets 2 handshake messages, any other direct candidate 1, a relay 3; each gets 3 s to answer.
+- **No session, and a relay carried the key exchange:** the handshake begins at the relay as well. The exchange's first message went to the peer's own addresses too, or to one of them, and none answered sooner. The search for a direct path begins with it. (Only on a node with the userspace socket, which has probes to search with.)
 - **With a session:** the last-good endpoint is given up after 20 s of unanswered sends and the relay goes next; any other endpoint after 13 s.
 - **Candidates** are ordered by usefulness before the walk is cut: mapped, observed and public addresses first; private addresses only when the peer shares this node's public address or a subnet; IPv6 only when this node has a global IPv6 address. More candidates are probed than walked.
-- **A relay is passed over** for a peer only after 3 rounds of 15 s in a row with frames going out through it and nothing delivered or answered. An offline peer does not move traffic to a lower-priority relay.
-- **Leaving a relay without a punch.** On a node with the userspace socket, a relayed peer's WireGuard datagrams are also sent to one direct candidate for 1 s, at 30 s, 1, 2, then 5 minute spacing while traffic flows. If the direct copy arrives first, both ends roam to the direct path with no packet lost; the duplicate is rejected by WireGuard's replay window. On a kernel-datapath node, an idle relayed peer's endpoint is parked on a direct candidate on the same schedule.
+- **A relay is passed over** for a peer after 3 rounds of 15 s in a row, not sooner, with frames going out through it and nothing delivered or answered; and for its own word, if that is contradicted (the next point). An offline peer does not move traffic to a lower-priority relay. A relay that is passed over comes after the other relays, but before one that is gone.
+- **A relay that can't reach the peer** is not used for that peer for 5 s after it said so (NotRegistered or Denied). If no other relay reaches the peer either, it is asked again every 5 s. Nodes that a relay's restart cut off come back one after the other. So in the half minute after a node registered at a relay, its NotRegistered counts for 1 s only.
+  - After NotRegistered it comes after the other relays for a minute, for what is sent there is lost until the answer comes. When it delivers something from the peer, it can be used at once and has its place back. A delivery is only the relay's word, though: it gives the place back at most once in 5 minutes, and not if WireGuard heard the peer by another way within the last minute.
+  - If WireGuard hears the peer by another way after either answer, the relay is passed over for a minute, and each further time for twice as long, up to an hour.
+  - Relays without the peer are asked in turn, a second each, for it may be back at any of them. One that is passed over for its answer is among them, and one that has delivered something from the peer since its answer comes first.
+- **A relay that is gone** (its host, or the way there) is known by its silence, long before its TLS stream ends. While a frame that went to it over UDP waits and nothing at all has come from it for 3 s, the node asks with a BindCheck a second; when three have no answer the relay is the last choice for every peer until something comes from it again. A timer asks, for a connection that waits for an answer sends less and less itself. Each end finds out on its own, from its first frame that has no answer: a pair is on the next relay within about 10 s, or 15 s where the two send only in turn, if both ends do this. An older client goes on answering through the relay that is gone for as long as its stream lasts. With no other relay the frames take the silent one's stream, for it may be only UDP that no longer gets through. A relay that never answered over UDP is not silent: some networks let no UDP out.
+- **Leaving a relay without a punch.** On a node with the userspace socket, a relayed peer's WireGuard datagrams are also sent to its direct candidates, one after the other for 1 s each (four at most), and after that to one of them for 1 s at 30 s, 1, 2, then 5 minute spacing while traffic flows. If the direct copy arrives first, both ends roam to the direct path with no packet lost; the duplicate is rejected by WireGuard's replay window. On a kernel-datapath node, an idle relayed peer's endpoint is parked on a direct candidate on the same schedule.
 
 
 ## v0.5.11 additions

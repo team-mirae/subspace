@@ -6,6 +6,10 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"testing"
+	"time"
+
+	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
 )
 
 // consistent checks the table's books: every flow is in the list its kind
@@ -14,19 +18,25 @@ func consistent(t *testing.T, f *Filter) {
 	t.Helper()
 	in, out := 0, 0
 	for a, h := range f.peers {
-		if h.in.Len()+h.sent() == 0 {
+		if h.received()+h.sent() == 0 {
 			t.Errorf("an empty holder for %v", a)
 		}
-		in, out = in+h.in.Len(), out+h.sent()
+		in, out = in+h.received(), out+h.sent()
 	}
-	if in != f.nIn || out != f.nOut || in+out+f.far.sent() != len(f.flows) || f.far.in.Len() != 0 {
+	if in != f.nIn || out != f.nOut || in+out+f.far.sent() != len(f.flows) || f.far.received() != 0 {
 		t.Errorf("%d flows; lists: %d in, %d out, %d far; counts: %d in, %d out", len(f.flows), in, out, f.far.sent(), f.nIn, f.nOut)
 	}
 	for _, fl := range f.flows {
 		want := &fl.holder.unanswered
 		switch {
+		case fl.inbound && fl.revoked && fl.key.proto == protoUDP:
+			want = &fl.holder.cut
+		case fl.inbound && fl.ended():
+			want = &fl.holder.inEnded
 		case fl.inbound:
 			want = &fl.holder.in
+		case fl.ended():
+			want = &fl.holder.sentEnded
 		case fl.in:
 			want = &fl.holder.answered
 		}
@@ -145,6 +155,388 @@ func TestUnansweredFlowsGiveWayFirst(t *testing.T) {
 	f.OutboundAllowed(tcp(self, core, 7001, 22, syn))
 	if fl.list != &fl.holder.unanswered {
 		t.Fatal("a connection opened anew on its tuple is still among the answered")
+	}
+	consistent(t, f)
+}
+
+// A share full of connections that are closed is as good as an empty one:
+// connections opened at once are all answered, and an open one stays, however
+// long it has been silent. What has expired is out of the way as well, a
+// lookup's flow for one, which nothing ends.
+func TestClosedFlowsGiveWayFirst(t *testing.T) {
+	const ack, fin = 0x10, 0x11
+	for _, inbound := range []bool{false, true} {
+		for _, later := range []time.Duration{0, 2 * closingTimeout} {
+			f, now := newFilter(), time.Now()
+			f.SetLocal(self)
+			f.SetRules(rules)
+			f.now = func() time.Time { return now }
+			// send and answer are a packet of whoever opens the connections,
+			// from port sp, and one of the other side.
+			sendNo := func(sp uint16, flags byte, seq, ackNo uint32) bool {
+				if inbound {
+					return f.Inbound(tcpNo(core, self, sp, 22, flags, seq, ackNo, 0))
+				}
+				return f.OutboundAllowed(tcpNo(self, core, sp, 22, flags, seq, ackNo, 0))
+			}
+			answerNo := func(sp uint16, flags byte, seq, ackNo uint32) bool {
+				if inbound {
+					return f.OutboundAllowed(tcpNo(self, core, 22, sp, flags, seq, ackNo, 0))
+				}
+				return f.Inbound(tcpNo(core, self, 22, sp, flags, seq, ackNo, 0))
+			}
+			send := func(sp uint16, flags byte) bool { return sendNo(sp, flags, 1, 1) }
+			answer := func(sp uint16, flags byte) bool { return answerNo(sp, flags, 1, 1) }
+			open := func(sp uint16) bool { return send(sp, syn) && answer(sp, synack) && send(sp, ack) }
+			if !open(9000) {
+				t.Fatal("setup: the open connection")
+			}
+			for i := range 2 * maxFlowsPerPeer {
+				if sp := uint16(10000 + i); !open(sp) || !sendNo(sp, fin, 1, 1) || !answerNo(sp, fin, 1, 2) || !sendNo(sp, ack, 2, 2) {
+					t.Fatalf("inbound %v: connection %d", inbound, i)
+				}
+			}
+			consistent(t, f)
+			now = now.Add(later)
+			for i := range uint16(100) {
+				if !send(40000+i, syn) {
+					t.Fatal("setup: a new connection")
+				}
+			}
+			for i := range uint16(100) {
+				if !answer(40000+i, synack) || !send(40000+i, ack) {
+					t.Fatalf("inbound %v, %v after 4096 were closed: of 100 connections opened at once number %d is cut", inbound, later, i)
+				}
+			}
+			if !answer(9000, ack) || !send(9000, ack) {
+				t.Fatalf("inbound %v, %v later: an open connection was pushed out by closed ones", inbound, later)
+			}
+			consistent(t, f)
+		}
+	}
+
+	f, now := newFilter(), time.Now()
+	f.SetLocal(self)
+	f.now = func() time.Time { return now }
+	for i := range uint16(maxFlowsPerPeer) {
+		if !f.OutboundAllowed(udp(self, core, 10000+i, 53)) || !f.Inbound(udp(core, self, 53, 10000+i)) {
+			t.Fatal("setup: a lookup")
+		}
+	}
+	now = now.Add(udpTimeout)
+	f.OutboundAllowed(udp(self, core, 40000, 53))
+	f.OutboundAllowed(udp(self, core, 40001, 53))
+	if n := f.peers[core].sent(); n != 2 || !f.Inbound(udp(core, self, 53, 40000)) || !f.Inbound(udp(core, self, 53, 40001)) {
+		t.Fatalf("of two lookups at once, long after 4096 others, one is not answered (%d flows)", n)
+	}
+	consistent(t, f)
+}
+
+// tcpNo is tcp with numbers and n bytes of data.
+func tcpNo(src, dst netip.Addr, sport, dport uint16, flags byte, seq, ackNo uint32, n int) []byte {
+	l4 := append(tcp(src, dst, sport, dport, flags)[20:], make([]byte, n)...)
+	binary.BigEndian.PutUint32(l4[4:], seq)
+	binary.BigEndian.PutUint32(l4[8:], ackNo)
+	return ip4(src, dst, protoTCP, l4)
+}
+
+// A connection has ended once each side has acknowledged the other's FIN. Until
+// then it keeps its place in a full share: what was lost before a FIN comes
+// again after it, and has to be acknowledged; and so has the last FIN.
+func TestFlowsEndOnceAcknowledged(t *testing.T) {
+	const ack, fin = 0x10, 0x11
+	for _, byPeer := range []bool{false, true} {
+		f, c := idleFilter()
+		// A packet of whoever opens the connection, and one of the other side.
+		send := func(flags byte, seq, ackNo uint32, n int) bool {
+			if byPeer {
+				return f.Inbound(tcpNo(core, self, 9000, 22, flags, seq, ackNo, n))
+			}
+			return f.OutboundAllowed(tcpNo(self, core, 9000, 22, flags, seq, ackNo, n))
+		}
+		answer := func(flags byte, seq, ackNo uint32, n int) bool {
+			if byPeer {
+				return f.OutboundAllowed(tcpNo(self, core, 22, 9000, flags, seq, ackNo, n))
+			}
+			return f.Inbound(tcpNo(core, self, 22, 9000, flags, seq, ackNo, n))
+		}
+		next := uint16(10000)
+		lookups := func(n int) {
+			for range n {
+				if next++; byPeer {
+					f.Inbound(udp(core, self, next, 53))
+					f.OutboundAllowed(udp(self, core, 53, next))
+				} else {
+					f.OutboundAllowed(udp(self, core, next, 53))
+					f.Inbound(udp(core, self, 53, next))
+				}
+			}
+			c.advance(10 * time.Millisecond)
+		}
+		there := func() bool {
+			lp, rp := uint16(9000), uint16(22)
+			if byPeer {
+				lp, rp = rp, lp
+			}
+			return f.flows[flowKey{protoTCP, netip.AddrPortFrom(core, rp), netip.AddrPortFrom(self, lp)}] != nil
+		}
+		lookups(maxFlowsPerPeer)
+		// A request with a FIN (from 1, ends at 101); of the answer's three
+		// segments (from 1, ends at 3001 and a FIN) the second is lost.
+		if !send(syn, 0, 0, 0) || !answer(synack, 0, 1, 0) || !send(fin, 1, 1, 100) || !answer(ack, 1, 102, 1000) || !answer(fin, 2001, 102, 1000) || !send(ack, 102, 1001, 0) {
+			t.Fatal("setup")
+		}
+		lookups(100)
+		if !answer(ack, 1001, 102, 1000) || !send(ack, 102, 3002, 0) {
+			t.Fatalf("opened by peer=%v: what was lost before the second FIN doesn't get through after it", byPeer)
+		}
+		if !there() {
+			t.Fatalf("opened by peer=%v: setup: gone before it ended", byPeer)
+		}
+		if lookups(1); there() {
+			t.Fatalf("opened by peer=%v: a connection that has ended did not give way first", byPeer)
+		}
+		// Closed one after the other: the last FIN waits for its answer.
+		if !send(syn, 0, 0, 0) || !answer(synack, 0, 1, 0) || !send(ack, 1, 1, 0) || !answer(fin, 1, 1, 1000) || !send(ack, 1, 1002, 0) || !send(fin, 1, 1002, 0) {
+			t.Fatal("setup")
+		}
+		if lookups(100); !answer(ack, 1002, 2, 0) || !there() {
+			t.Fatalf("opened by peer=%v: the answer to the last FIN doesn't get through", byPeer)
+		}
+		if lookups(1); there() {
+			t.Fatalf("opened by peer=%v: a connection that has ended did not give way first", byPeer)
+		}
+		consistent(t, f)
+	}
+
+	// The next daemon knows only that one side had closed it, or both.
+	f, c := idleFilter()
+	f.OutboundAllowed(tcpNo(self, core, 9000, 22, syn, 0, 0, 0))
+	f.Inbound(tcpNo(core, self, 22, 9000, synack, 0, 1, 0))
+	f.OutboundAllowed(tcpNo(self, core, 9000, 22, fin, 1, 1, 0))
+	b := f.Save()
+	f, _ = idleFilter()
+	f.now = c.now
+	if n := f.Restore(b, time.Minute); n != 1 {
+		t.Fatalf("setup: %d flows restored", n)
+	}
+	for _, fl := range f.flows {
+		if !fl.closing() || fl.ended() {
+			t.Fatalf("a connection closed by one side, after a restart: %+v", fl)
+		}
+	}
+}
+
+// A connection that only one side has closed may be busy still: a download
+// whose request is sent, an upgraded connection at a gate. It keeps its place
+// in a full share, against datagrams nobody answers and against the peer's
+// other connections; and if the rules have cut it, its entry goes on keeping
+// this node's packets back.
+func TestHalfClosedFlowsKeepTheirPlace(t *testing.T) {
+	for _, byPeer := range []bool{false, true} {
+		for _, peersFIN := range []bool{false, true} {
+			f, c := idleFilter()
+			lp, rp := open(t, f, byPeer)
+			if peersFIN {
+				f.Inbound(tcp(core, self, rp, lp, finack))
+			} else {
+				f.OutboundAllowed(tcp(self, core, lp, rp, finack))
+			}
+			for i := range 2 * maxFlowsPerPeer {
+				if p := uint16(10000 + i); byPeer {
+					f.Inbound(tcp(core, self, p, 22, syn))
+					f.OutboundAllowed(tcp(self, core, 22, p, synack))
+					f.Inbound(tcp(core, self, p, 22, ack))
+				} else {
+					f.OutboundAllowed(udp(self, core, p, 9))
+				}
+				if i%100 == 0 {
+					c.advance(10 * time.Millisecond)
+					if !f.OutboundAllowed(tcp(self, core, lp, rp, pshack)) || !f.Inbound(tcp(core, self, rp, lp, pshack)) {
+						t.Fatalf("opened by peer=%v, closed by peer=%v: cut after %d others", byPeer, peersFIN, i+1)
+					}
+				}
+			}
+			consistent(t, f)
+		}
+	}
+
+	f, c := idleFilter()
+	lp, rp := open(t, f, true)
+	f.Inbound(tcp(core, self, rp, lp, finack))
+	f.SetRules([]api.InboundRule{{Sources: hosts(core), Ports: []model.PortRange{{Proto: "udp", From: 53, To: 53}}}})
+	for i := range 2 * maxFlowsPerPeer {
+		if !f.Inbound(udp(core, self, uint16(10000+i), 53)) {
+			t.Fatal("setup: a datagram the rules allow")
+		}
+		if i%100 == 0 {
+			c.advance(10 * time.Millisecond)
+			if f.OutboundAllowed(tcp(self, core, lp, rp, pshack)) {
+				t.Fatalf("this node's data leaves on a connection the rules cut, after %d datagrams of the peer's", i+1)
+			}
+		}
+	}
+	consistent(t, f)
+}
+
+// In a share full of flows that are answered and have not expired (4096
+// lookups within two minutes), those opened at the same moment don't push
+// each other out: the one silent for longest gives way. What nobody answers
+// takes a quarter of the share that way, and no more.
+func TestShareFullOfAnsweredFlows(t *testing.T) {
+	f, c := idleFilter()
+	lookup := func(p uint16) { f.OutboundAllowed(udp(self, core, p, 53)) }
+	answered := func(p uint16) bool { return f.Inbound(udp(core, self, 53, p)) }
+	for i := range uint16(maxFlowsPerPeer) {
+		if lookup(10000 + i); !answered(10000 + i) {
+			t.Fatal("setup: a lookup")
+		}
+	}
+	c.advance(time.Second)
+	for i := range uint16(100) {
+		lookup(40000 + i)
+	}
+	for i := range uint16(100) {
+		if !answered(40000 + i) {
+			t.Fatalf("of 100 lookups at once number %d is not answered", i)
+		}
+	}
+	for i := range 3 * maxFlowsPerPeer {
+		f.OutboundAllowed(udp(self, core, uint16(20000+i), 9))
+	}
+	if n := f.peers[core].answered.Len(); n < maxFlowsPerPeer*3/4-1 || !answered(40000) {
+		t.Fatalf("%d answered flows are left of %d after a flood of datagrams nobody answers", n, maxFlowsPerPeer)
+	}
+	consistent(t, f)
+}
+
+// Datagrams nobody answers, ten a second, push out none of 4000 open sessions:
+// what has had no answer for five seconds makes room for the next.
+func TestLateUnansweredGiveWay(t *testing.T) {
+	f, c := idleFilter()
+	const sessions = 4000
+	for i := range uint16(sessions) {
+		f.OutboundAllowed(tcp(self, core, 10000+i, 22, syn))
+		if !f.Inbound(tcp(core, self, 22, 10000+i, synack)) || !f.OutboundAllowed(tcp(self, core, 10000+i, 22, ack)) {
+			t.Fatal("setup: a session")
+		}
+	}
+	for i := range uint16(1200) {
+		c.advance(100 * time.Millisecond)
+		f.OutboundAllowed(udp(self, core, 20000+i, 9))
+	}
+	if n := f.peers[core].answered.Len(); n != sessions {
+		t.Fatalf("%d of %d sessions are left after two minutes of datagrams nobody answers", n, sessions)
+	}
+	consistent(t, f)
+}
+
+// A peer can't get back to a UDP service the rules took from it by pushing out
+// the entry that keeps it off (the service's next datagram would open the
+// tuple again): not with flows to a port it still has, and not where it holds
+// nothing but such entries. Once the service is silent for as long as a UDP
+// flow lives, there is room again.
+func TestCutUDPFlowsStayCut(t *testing.T) {
+	only22 := []api.InboundRule{{Sources: hosts(core), Ports: []model.PortRange{{Proto: "tcp", From: 22, To: 22}}}}
+	for _, held := range []int{1, maxFlowsPerPeer} { // UDP flows when the rules change
+		f, c := idleFilter()
+		for i := range held {
+			if p := uint16(10000 + i); !f.Inbound(udp(core, self, p, 53)) || !f.OutboundAllowed(udp(self, core, 53, p)) {
+				t.Fatal("setup")
+			}
+		}
+		f.SetRules(only22)
+		opened := 0
+		for i := range 2 * maxFlowsPerPeer {
+			if f.Inbound(tcp(core, self, uint16(20000+i), 22, syn)) {
+				opened++
+			}
+			f.Inbound(icmpEcho(core, self, 8, uint16(i)))
+		}
+		if held == 1 && opened != 2*maxFlowsPerPeer {
+			t.Fatalf("%d connections of %d the rules allow", opened, 2*maxFlowsPerPeer)
+		}
+		for i := range held {
+			if p := uint16(10000 + i); f.OutboundAllowed(udp(self, core, 53, p)) || f.Inbound(udp(core, self, p, 53)) {
+				t.Fatalf("%d flows were cut: number %d is open again", held, i)
+			}
+		}
+		consistent(t, f)
+		c.advance(udpTimeout)
+		if !f.Inbound(tcp(core, self, 9000, 22, syn)) {
+			t.Fatal("no room for a connection the rules allow, though the cut flows have expired")
+		}
+		consistent(t, f)
+		// Given back, the service answers as before.
+		f.SetRules(rules)
+		if !f.Inbound(udp(core, self, 10000, 53)) || !f.OutboundAllowed(udp(self, core, 53, 10000)) {
+			t.Fatal("the service is not back with the rule")
+		}
+		consistent(t, f)
+	}
+}
+
+// A table full of flows the rules have cut has no room for anyone's until they
+// expire.
+func TestTableFullOfCutFlows(t *testing.T) {
+	f, c := idleFilter()
+	var peers []netip.Addr
+	for i := range maxFlows / maxFlowsPerPeer {
+		peers = append(peers, netip.AddrFrom4([4]byte{10, 96, 1, byte(i)}))
+	}
+	f.SetRules([]api.InboundRule{{Sources: hosts(peers...), Ports: []model.PortRange{{Proto: "udp", From: 53, To: 53}}}})
+	for _, a := range peers {
+		for i := range maxFlowsPerPeer {
+			f.Inbound(udp(a, self, uint16(10000+i), 53))
+		}
+	}
+	f.SetRules(rules)
+	if f.Inbound(tcp(core, self, 9000, 22, syn)) || f.nIn != maxFlows {
+		t.Fatalf("a cut flow gave way (%d flows)", f.nIn)
+	}
+	consistent(t, f)
+	c.advance(udpTimeout)
+	if !f.Inbound(tcp(core, self, 9000, 22, syn)) || f.nIn != 1 {
+		t.Fatalf("%d flows are left once the cut ones have expired", f.nIn)
+	}
+	consistent(t, f)
+}
+
+// In a full table, a peer whose flows have all been cut makes no room; the next
+// biggest does, and a newcomer gets in as if the cut ones were not there.
+func TestTableFullAndTheBiggestCut(t *testing.T) {
+	f, _ := idleFilter()
+	var peers []netip.Addr
+	for i := range maxFlows/maxFlowsPerPeer + 1 {
+		peers = append(peers, netip.AddrFrom4([4]byte{10, 96, 1, byte(i)}))
+	}
+	cut, late, dns := peers[0], peers[len(peers)-1], model.PortRange{Proto: "udp", From: 53, To: 53}
+	ssh := api.InboundRule{Sources: hosts(peers...), Ports: []model.PortRange{{Proto: "tcp", From: 22, To: 22}}}
+	f.SetRules([]api.InboundRule{ssh, {Sources: hosts(peers...), Ports: []model.PortRange{dns}}})
+	for _, a := range peers {
+		n := maxFlowsPerPeer
+		switch a {
+		case cut:
+		case late:
+			n = len(peers) - 2
+		default:
+			n--
+		}
+		for i := range n {
+			f.Inbound(udp(a, self, uint16(10000+i), 53))
+		}
+	}
+	f.SetRules([]api.InboundRule{ssh, {Sources: hosts(peers[1:]...), Ports: []model.PortRange{dns}}})
+	if f.nIn != maxFlows || f.peers[cut].cut.Len() != maxFlowsPerPeer {
+		t.Fatalf("setup: %d flows, %d of them cut", f.nIn, f.peers[cut].cut.Len())
+	}
+	for i := range uint16(100) {
+		if !f.Inbound(tcp(late, self, 20000+i, 22, syn)) {
+			t.Fatalf("no room for connection %d, though only one peer's flows are cut", i)
+		}
+	}
+	if f.nIn != maxFlows || f.peers[cut].cut.Len() != maxFlowsPerPeer {
+		t.Fatalf("%d flows, %d of them cut", f.nIn, f.peers[cut].cut.Len())
 	}
 	consistent(t, f)
 }

@@ -145,11 +145,11 @@ func TestCopiesFromElsewhereLeaveThePeersAddressesTheirPlace(t *testing.T) {
 	elsewhere := []string{"[fd73:7562:7370::2]:2", "198.51.100.9:1", "198.51.100.9:2", "198.51.100.9:3", "198.51.100.9:4"}
 	for _, from := range elsewhere {
 		for _, f := range resp { // the relay's copy first, then the same bytes from other sources
-			c.lo.Inject(f, netip.MustParseAddrPort(from))
+			inject(c.lo, f, netip.MustParseAddrPort(from))
 		}
 	}
 	for _, f := range resp { // then the copy from the peer's own listed address
-		c.lo.Inject(f, c.aHi)
+		inject(c.lo, f, c.aHi)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -193,7 +193,7 @@ func TestAcksThroughARelayAreLimited(t *testing.T) {
 			t.Fatal(err)
 		}
 		for range 1 + maxReAcks {
-			n.hi.m.Inject(frames(c.Conf())[0], n.virt[0])
+			inject(n.hi.m, frames(c.Conf())[0], n.virt[0])
 		}
 		n.mu.Lock()
 		for _, w := range n.sent[1] {
@@ -226,7 +226,7 @@ func TestRecordedInitChangesNothing(t *testing.T) {
 	n.advance(5 * time.Second)
 	rec := sealedInit(t, n.hi.m, n.lo.st) // an Init of hi's, as someone on the relay's path sees it
 	for _, f := range frames(rec) {
-		n.lo.m.Inject(f, n.virt[1])
+		inject(n.lo.m, f, n.virt[1])
 	}
 	n.pump()
 	attacker := netip.MustParseAddrPort("203.0.113.66:4444")
@@ -419,7 +419,7 @@ func TestClockWarningIsNotDrawnByAReplay(t *testing.T) {
 	r.SetPeers([]Peer{{WG: si.WG, SPK: si.Public()}})
 	deliver := func(msg []byte, from string) {
 		for _, f := range frames(msg) {
-			r.Inject(f, netip.MustParseAddrPort(from))
+			inject(r, f, netip.MustParseAddrPort(from))
 		}
 	}
 	recorded := sealedInit(t, i, sr)

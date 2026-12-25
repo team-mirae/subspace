@@ -286,6 +286,12 @@ func (s *session) setupRelays() error {
 			return &tls.Certificate{Certificate: d.st.CertChain, PrivateKey: key}, nil
 		},
 		Deliver: s.deliver,
+		// The exchanges begun before the relay was there go through it now.
+		Up: func() {
+			if m := l.pq.Load(); m != nil {
+				m.RelayUp()
+			}
+		},
 		// Only current peers (findings #19): the relay can't make us open
 		// sockets or virtual addresses for arbitrary keys.
 		IsPeer: func(src [relayproto.KeyLen]byte) bool { return l.paths.Load().Has(src) }}

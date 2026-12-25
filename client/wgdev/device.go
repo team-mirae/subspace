@@ -297,6 +297,12 @@ type peer struct {
 	key wireguard.PublicKey
 	hs  *wireguard.Peer
 
+	// making is held while an initiation is made and noted. hs keeps the
+	// state of the last one only: of two made at once (a packet that wants
+	// a session, a new PSK) the other could be the one noted, and the
+	// response to neither would be taken. Before mu.
+	making sync.Mutex
+
 	mu  sync.Mutex
 	cfg PeerConfig
 	// gone: the peer was removed from the device. Whatever still holds it
@@ -959,31 +965,46 @@ func (p *peer) initiate(why int) {
 	p.retryAfter = retry
 	p.mu.Unlock()
 
+	msg, err := p.newInitiation(now)
+	if err != nil {
+		d.log.Debug("create initiation", "err", err)
+		d.arm(now.Add(retry)) // tried again, and given up in time
+		return
+	}
+	if msg == nil {
+		return // the peer went
+	}
+	d.conn.WriteToUDPAddrPort(msg, ep)
+	d.arm(now.Add(retry)) // the retry
+}
+
+// newInitiation makes an initiation and notes it as the one in flight, in
+// place of the one before it. It returns nil if the peer was removed.
+func (p *peer) newInitiation(now time.Time) ([]byte, error) {
+	d := p.d
+	p.making.Lock()
+	defer p.making.Unlock()
 	idx := d.newIndex(p)
 	msg, err := p.hs.CreateInitiation(idx)
 	if err != nil {
 		// The index must not stay in the table: nothing would ever retire
 		// it (findings #126).
 		d.dropIndex(idx)
-		d.log.Debug("create initiation", "err", err)
-		d.arm(now.Add(retry)) // tried again, and given up in time
-		return
+		return nil, err
 	}
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.gone {
-		p.mu.Unlock()
 		d.dropIndex(idx)
 		p.hs.Forget()
-		return
+		return nil, nil
 	}
 	if p.pendingIndex != 0 {
 		d.dropIndex(p.pendingIndex)
 	}
 	p.pendingIndex, p.pendingInit, p.cookieRetried = idx, msg, false
 	p.lastSent, p.unanswered = now, time.Time{}
-	p.mu.Unlock()
-	d.conn.WriteToUDPAddrPort(msg, ep)
-	d.arm(now.Add(retry)) // the retry
+	return msg, nil
 }
 
 func (d *Device) newIndex(p *peer) uint32 {

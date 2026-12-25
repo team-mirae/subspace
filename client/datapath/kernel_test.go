@@ -45,10 +45,12 @@ type fakeNL struct {
 	noRates bool
 
 	tables map[string]netlink.TableSpec
-	// cut and forgot are the selectors of the last MarkConntrack and
-	// DeleteConntrack.
+	// cut, restored and forgot are the selectors of the last MarkConntrack,
+	// UnmarkConntrack and DeleteConntrack.
 	cut        func(netlink.Flow) bool
+	restored   func(netlink.Flow) bool
 	forgot     func(netlink.Flow) bool
+	marked     []netlink.Flow // what conntrack holds with the mark of a cut
 	gen        uint32
 	applies    int
 	afterApply func() // runs right after a successful ApplyTable
@@ -324,6 +326,14 @@ func (f *fakeNL) Links() ([]netlink.Link, error) {
 func (f *fakeNL) MarkConntrack(sel func(netlink.Flow) bool, _ uint32) (int, error) {
 	f.cut = sel
 	return 0, f.call("MarkConntrack")
+}
+
+func (f *fakeNL) UnmarkConntrack(sel func(netlink.Flow) bool, _ uint32) (int, error) {
+	f.restored = sel
+	for _, m := range f.marked {
+		sel(m)
+	}
+	return 0, f.call("UnmarkConntrack")
 }
 
 func (f *fakeNL) DeleteConntrack(sel func(netlink.Flow) bool) (int, error) {
@@ -705,6 +715,136 @@ func TestKernelRechecksConntrack(t *testing.T) {
 		t.Fatal(err)
 	}
 	want(6, "the same rules once the table is in")
+}
+
+// A connection that a change of rules cut goes on once they allow it again, as
+// in the userspace filter: a peer's to this node's mesh address, and no other.
+// Until the mark is off it is owed, like a cut.
+func TestKernelRestoresWhatTheRulesAllowAgain(t *testing.T) {
+	k, nl := testKernel(t)
+	self, other := netip.MustParseAddr("10.96.0.5"), netip.MustParseAddr("192.0.2.5")
+	if err := k.SetAddress(self); err != nil {
+		t.Fatal(err)
+	}
+	k.SetPeers([]Peer{peer(1, "")})
+	rules := func(port uint16) []api.InboundRule {
+		return []api.InboundRule{{Peer: "core", Sources: []netip.Prefix{netip.MustParsePrefix("10.96.0.1/32")},
+			Ports: []model.PortRange{{Proto: "udp", From: port, To: port}}}}
+	}
+	flow := func(src string, dst netip.Addr, port uint16) netlink.Flow {
+		return netlink.Flow{Proto: netlink.ProtoUDP, Src: netip.MustParseAddrPort(src), Dst: netip.AddrPortFrom(dst, port)}
+	}
+	syslog := flow("10.96.0.1:5000", self, 514)
+	for _, port := range []uint16{514, 53, 514} {
+		if err := k.SetInbound(rules(port)); err != nil {
+			t.Fatal(err)
+		}
+		if nl.cut == nil || nl.restored == nil {
+			t.Fatal("conntrack was not judged both ways")
+		}
+		if allowed := port == 514; nl.cut(syslog) == allowed || nl.restored(syslog) != allowed {
+			t.Fatalf("with %d open a connection to 514: cut %v, restored %v", port, nl.cut(syslog), nl.restored(syslog))
+		}
+		for _, f := range []netlink.Flow{flow("10.96.0.1:5000", other, port), flow("198.51.100.1:5000", self, port), flow("10.96.0.5:5000", self, port)} {
+			if nl.restored(f) {
+				t.Errorf("with %d open the mark would come off %v to %v", port, f.Src, f.Dst)
+			}
+		}
+	}
+	nl.fail["UnmarkConntrack"] = errFakeClosed
+	if err := k.SetInbound(rules(53)); err == nil {
+		t.Fatal("marks that could not be taken off were not reported")
+	}
+	delete(nl.fail, "UnmarkConntrack")
+	n := nl.called("UnmarkConntrack")
+	if err := k.SetInbound(rules(53)); err != nil || nl.called("UnmarkConntrack") != n+1 {
+		t.Fatalf("not tried again: %v, %d calls", err, nl.called("UnmarkConntrack")-n)
+	}
+}
+
+// The address of a deleted node goes to another one after a while. What the
+// first one had open, conntrack may still hold: it is cut before the second one
+// is configured, and stays cut whatever the rules allow the second one.
+func TestKernelNextHolderOfAnAddress(t *testing.T) {
+	k, nl := testKernel(t)
+	self := netip.MustParseAddr("10.96.0.5")
+	if err := k.SetAddress(self); err != nil {
+		t.Fatal(err)
+	}
+	first, second, other := peer(1, ""), peer(2, ""), peer(3, "")
+	second.AllowedIPs = first.AllowedIPs
+	rules := []api.InboundRule{{Peer: "all", Sources: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/16")},
+		Ports: []model.PortRange{{Proto: "tcp", From: 5432, To: 5432}}}}
+	flow := func(p Peer) netlink.Flow {
+		return netlink.Flow{Proto: netlink.ProtoTCP, Src: netip.AddrPortFrom(p.AllowedIPs[0].Addr(), 5000), Dst: netip.AddrPortFrom(self, 5432)}
+	}
+	set := func(rules []api.InboundRule, peers ...Peer) {
+		t.Helper()
+		if err := k.SetPeers(peers); err != nil {
+			t.Fatal(err)
+		}
+		if err := k.SetInbound(rules); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(rules, first, other)
+	set(nil)                 // both are away for a while (the map's lease ran out)
+	set(rules, first, other) // and are back
+	if !nl.restored(flow(first)) || !nl.restored(flow(other)) {
+		t.Fatal("a peer's own connection stays cut")
+	}
+	set(rules, other) // the first is deleted
+	n := nl.called("MarkConntrack")
+	nl.fail["MarkConntrack"], nl.fail["DeleteConntrack"] = errFakeClosed, errFakeClosed
+	if err := k.SetPeers([]Peer{second, other}); err == nil {
+		t.Fatal("a cut that failed was not reported")
+	}
+	clear(nl.fail)
+	if err := k.SetPeers([]Peer{second, other}); err != nil {
+		t.Fatal(err)
+	}
+	if nl.called("MarkConntrack") != n+2 || !nl.cut(flow(second)) || nl.cut(flow(other)) {
+		t.Fatal("what the former holder of the address had open is not cut, or something else is")
+	}
+	set(nil, second, other)
+	set(rules, second, other)
+	if nl.restored(flow(second)) {
+		t.Fatal("a connection of the former holder of the address goes on for the next one")
+	}
+	if !nl.restored(flow(other)) {
+		t.Fatal("another peer's connection stays cut")
+	}
+}
+
+// A daemon doesn't know who had an address before it started: what is cut then
+// stays cut. What it cuts itself goes on when the rules allow it again.
+func TestKernelLeavesWhatAnEarlierOneCut(t *testing.T) {
+	k, nl := testKernel(t)
+	self := netip.MustParseAddr("10.96.0.5")
+	if err := k.SetAddress(self); err != nil {
+		t.Fatal(err)
+	}
+	next := peer(1, "")
+	flow := func(port uint16) netlink.Flow {
+		return netlink.Flow{Proto: netlink.ProtoTCP, Src: netip.AddrPortFrom(next.AllowedIPs[0].Addr(), port), Dst: netip.AddrPortFrom(self, 5432)}
+	}
+	rules := []api.InboundRule{{Peer: "all", Sources: next.AllowedIPs, Ports: []model.PortRange{{Proto: "tcp", From: 5432, To: 5432}}}}
+	nl.marked = []netlink.Flow{flow(5000)}
+	for _, r := range [][]api.InboundRule{rules, nil, rules} {
+		if err := k.SetPeers([]Peer{next}); err != nil {
+			t.Fatal(err)
+		}
+		if err := k.SetInbound(r); err != nil {
+			t.Fatal(err)
+		}
+		nl.marked = []netlink.Flow{flow(5000), flow(5001)}
+	}
+	if nl.restored(flow(5000)) {
+		t.Fatal("a connection that was cut before the daemon started goes on for whoever has the address now")
+	}
+	if !nl.restored(flow(5001)) {
+		t.Fatal("a connection this daemon cut stays cut")
+	}
 }
 
 // A mesh range the kernel datapath can't route is in the error and in

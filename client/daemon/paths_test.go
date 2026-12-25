@@ -409,6 +409,31 @@ func TestRelayDeliveryIsTraffic(t *testing.T) {
 	}
 }
 
+// The key exchange is told of the peers whose WireGuard packets come from an
+// address of theirs (pathLook). One behind a relay is none of them, also where
+// the relay's endpoint is a loopback socket of the daemon's own, as it is with
+// kernel WireGuard.
+func TestARelaysEndpointIsNoneOfThePeers(t *testing.T) {
+	for _, kind := range []string{"userspace", "kernel"} {
+		d := testDaemon(t)
+		newMeshPKI(t).enroll(d, "https://hyperspace.example", "laptop", time.Now().Add(7*24*time.Hour))
+		ts := newTestSessionOn(t, d, kind)
+		peer := testPeer(t, "desk", "10.96.0.6")
+		peer.Endpoints = nil // so it starts out at its relay
+		ts.apply(testMap(1, peer))
+		k := wgKey(peer)
+		relay, own := ts.paths.Initial(relaynet.Key(k)), netip.MustParseAddrPort("192.0.2.7:41820")
+		if !relay.IsValid() {
+			t.Fatalf("%s datapath: a peer without an address has no relay endpoint", kind)
+		}
+		for ep, want := range map[netip.AddrPort]bool{relay: false, own: true, {}: false} {
+			if a, got := ts.live(map[wireguard.PublicKey]datapath.Stats{k: {Endpoint: ep}})[k]; got != want || got && a != ep.Addr() {
+				t.Errorf("%s datapath: WireGuard at %v: the exchange is told %v (%v), want %v", kind, ep, a, got, want)
+			}
+		}
+	}
+}
+
 // shortPaths gives a session's path loop short waits.
 func shortPaths(ts *testSession, fast, slow, hot, answer time.Duration) {
 	ts.pathTimes = pathTimes{fast: fast, slow: slow, hot: hot, probed: 3 * fast, answer: answer}

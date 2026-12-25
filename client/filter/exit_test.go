@@ -140,6 +140,41 @@ func TestExitNoIPOptions(t *testing.T) {
 	}
 }
 
+// An ICMP error of a client's goes out if it is about a packet that client was
+// sent. The host's connection tracking looks at the packet it quotes and not at
+// who sends it, so one about another client's connection, or one of the host's
+// own, would end that connection at the far end.
+func TestExitErrorsAreAboutTheClientsOwnPackets(t *testing.T) {
+	a := netip.MustParseAddr
+	client, other, uplink, far := a("10.96.0.1"), a("10.96.0.2"), a("203.0.113.10"), a("198.51.100.7")
+	f := New()
+	f.SetLocal(a("10.99.0.1"))
+	f.SetExit(Exit{Clients: []netip.Addr{client, other}, Mesh: []netip.Prefix{netip.MustParsePrefix("10.96.0.0/12")}, Host: []netip.Addr{uplink}})
+	f.SetExitOpen(true)
+	for _, tc := range []struct {
+		what   string
+		quoted []byte
+		want   bool
+	}{
+		{"a datagram it was sent", udp(far, client, 443, 5000), true},
+		{"a TCP packet it was sent", tcp(far, client, 443, 5000, 0x10), true},
+		{"an echo reply it was sent", icmpEcho(far, client, 0, 7), true},
+		{"a datagram another client was sent", udp(far, other, 443, 5000), false},
+		{"a TCP packet another client was sent", tcp(far, other, 443, 5000, 0x10), false},
+		{"a datagram the host itself was sent", udp(far, uplink, 443, 5000), false},
+		{"a datagram another client sent", udp(other, far, 5000, 443), false},
+		{"nothing that can be read", []byte{0x45}, false},
+	} {
+		before := f.Exited()
+		if got := f.Inbound(icmpError(client, far, tc.quoted)); got != tc.want {
+			t.Errorf("an error about %s: passed on %v, want %v", tc.what, got, tc.want)
+		}
+		if passed := f.Exited() - before; (passed == 1) != tc.want {
+			t.Errorf("an error about %s: %d packets counted as forwarded", tc.what, passed)
+		}
+	}
+}
+
 // ExitRoutes is IPv4 without the ranges an exit never forwards to: every
 // address is in exactly one of the two, no route covers a mesh address,
 // and the routes don't overlap.

@@ -333,13 +333,14 @@ func (a *Allow) icmpTypes() []uint8 {
 // A connection the policy stopped allowing is cut by marking its conntrack
 // entry (Client.MarkConntrack with CutMark) rather than deleting it: the
 // marked entry passes nothing in either direction and lives for as long as
-// either side keeps sending. Deleted, it would come back with the node's
-// own next packet (a retransmission, a keepalive), as a connection this
-// node opened, whose "replies" are then accepted. The forward chain drops
-// marked entries too: the table lets a peer open nothing through the host,
-// but one could while the table was gone (another program flushed the
-// ruleset), and the established rule would pass that connection for as
-// long as it lived.
+// either side keeps sending. (If the policy allows the connection again, the
+// mark comes off: Client.UnmarkConntrack.) Deleted, it would come back with
+// the node's own next packet (a retransmission, a keepalive), as a connection
+// this node opened, whose "replies" are then accepted. The forward chain
+// drops marked entries too: the table lets a peer open nothing through the
+// host, but one could while the table was gone (another program flushed the
+// ruleset), and the established rule would pass that connection for as long
+// as it lived.
 //
 // A connection opened while the kernel tracked none (conntrack rests while no
 // table uses it) has no entry to mark. Conntrack makes one from the next packet

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -28,6 +29,8 @@ type net2 struct {
 	// (0 otherwise). nil: it arrives.
 	direct func(from int) bool
 	relay  func(from int, typ byte) bool
+	// late: what goes directly arrives after all the relay has to deliver.
+	late bool
 	// log of what was handed to each path, by message type (first
 	// fragments only).
 	toDirect, toRelay map[byte]int
@@ -74,13 +77,21 @@ func frameType(f []byte) byte {
 // pump delivers what was handed over until nothing is in flight.
 func (n *net2) pump() {
 	nodes := [2]*simNode{n.lo, n.hi}
+	var held []func()
 	for range 100 {
 		n.mu.Lock()
 		sent := n.sent
 		n.sent = [2][]wire{}
 		n.mu.Unlock()
 		if len(sent[0]) == 0 && len(sent[1]) == 0 {
-			return
+			if len(held) == 0 {
+				return
+			}
+			for _, arrive := range held {
+				arrive()
+			}
+			held = nil
+			continue
 		}
 		for from, ws := range sent {
 			to := nodes[1-from]
@@ -91,15 +102,21 @@ func (n *net2) pump() {
 					if typ != 0 {
 						n.toDirect[typ]++
 					}
-					if n.direct == nil || n.direct(from) {
-						to.arrive(w.frame, nodes[from].addr)
+					if n.direct != nil && !n.direct(from) {
+						break
+					}
+					arrive := func() { to.arrive(w.frame, nodes[from].addr) }
+					if n.late {
+						held = append(held, arrive)
+					} else {
+						arrive()
 					}
 				case n.virt[1-from]:
 					if typ != 0 {
 						n.toRelay[typ]++
 					}
 					if n.relay == nil || n.relay(from, typ) {
-						to.m.Inject(w.frame, n.virt[from])
+						inject(to.m, w.frame, n.virt[from])
 					}
 				}
 			}
@@ -127,6 +144,63 @@ func (n *net2) establish() {
 	n.t.Helper()
 	if _, ok := n.run(30*time.Second, n.agreed); !ok {
 		n.t.Fatal("no PSK established")
+	}
+}
+
+// What a relay delivers can come in on the socket that has the tunnel's
+// packets to read, like what comes on WireGuard's path. Whoever read it goes
+// on at once: making an answer, checking one and installing a PSK are left to
+// the worker, whichever message of the exchange it is.
+func TestRelayedExchangeIsLeftToTheWorker(t *testing.T) {
+	t.Parallel()
+	n := newNet(t, nil)
+	nodes, seen := [2]*simNode{n.lo, n.hi}, map[byte]int{}
+	for range 30 {
+		n.tick()
+		for {
+			n.mu.Lock()
+			sent := n.sent
+			n.sent = [2][]wire{}
+			n.mu.Unlock()
+			if len(sent[0]) == 0 && len(sent[1]) == 0 {
+				break
+			}
+			for from, ws := range sent {
+				to, peer := nodes[1-from], nodes[from].st.WG
+				// The worker is busy while the frames come in.
+				hold, held := make(chan struct{}), make(chan struct{})
+				to.m.work.add(lane{}, func() { close(held); <-hold })
+				<-held
+				_, before := to.sink.last(peer)
+				for _, w := range ws {
+					if w.to == n.virt[1-from] { // (no direct path)
+						seen[frameType(w.frame)]++
+						to.m.Inject(w.frame, n.virt[from])
+					}
+				}
+				n.mu.Lock()
+				answers := len(n.sent[1-from])
+				n.mu.Unlock()
+				_, after := to.sink.last(peer)
+				close(hold)
+				if answers != 0 || after != before {
+					t.Fatalf("whoever brought the relay's frames sent %d frames and installed %d PSKs", answers, after-before)
+				}
+				idle(to.m)
+			}
+		}
+		if n.agreed() {
+			break
+		}
+		n.advance(time.Second)
+	}
+	if !n.agreed() {
+		t.Fatal("no PSK established")
+	}
+	for _, typ := range []byte{TypeInitAuth, respType(), keyx.TypeConf, keyx.TypeAck} {
+		if seen[typ] == 0 {
+			t.Errorf("no message of type %d came through the relay", typ)
+		}
 	}
 }
 
@@ -230,6 +304,114 @@ func TestRotationPrefersTheDirectPath(t *testing.T) {
 	}
 }
 
+// A rotation with a peer that only the relay reaches goes to the relay and to
+// one of the peer's addresses, each of them in turn: an Init is several
+// kilobytes at every address, and there is a rotation every 30 s for as long
+// as the two are relayed. An address that begins to work is found when its
+// turn comes, wherever in the list it is.
+func TestRelayedRotationTriesOneAddressAtATime(t *testing.T) {
+	t.Parallel()
+	dead := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.71:41821"), netip.MustParseAddrPort("192.0.2.72:41821"), netip.MustParseAddrPort("192.0.2.73:41821")}
+	n := newNet(t, func(direct, relay netip.AddrPort) []netip.AddrPort {
+		return append(slices.Clone(dead), direct, relay)
+	})
+	inits := map[netip.AddrPort]int{}
+	for i, node := range []*simNode{n.lo, n.hi} {
+		node.m.SetVia(func(to netip.AddrPort, frame []byte) bool {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			if frameType(frame) == TypeInitAuth {
+				inits[to]++
+			}
+			n.sent[i] = append(n.sent[i], wire{to, bytes.Clone(frame)})
+			return true
+		})
+	}
+	n.direct = func(int) bool { return false }
+	n.establish()
+	clear(inits)
+	got := n.rotations(20*time.Minute, Rotate+RetryEvery)
+	if got < minRotations(20*time.Minute, Rotate+RetryEvery) {
+		t.Fatalf("%d rotations in 20 minutes", got)
+	}
+	each, sum := append(slices.Clone(dead), n.hi.addr), 0
+	for _, a := range each {
+		if sum += inits[a]; inits[a] < got/len(each)-1 {
+			t.Errorf("%d Inits to %v in %d rotations: it doesn't get its turn", inits[a], a, got)
+		}
+	}
+	if via := inits[n.virt[1]]; via < got || sum > via {
+		t.Fatalf("%d rotations: %d Inits through the relay, %d to the peer's %d addresses", got, via, sum, len(each))
+	}
+	// After a change of network the first attempt goes to several at once, and
+	// so does a retry.
+	clear(inits)
+	n.lo.m.KickAll()
+	n.rotations(RetryEvery, Rotate+RetryEvery)
+	if inits[n.virt[1]] != 1 || len(inits) != maxTargets {
+		t.Fatalf("Inits after a change of network: %v, want one to each of %d places", inits, maxTargets)
+	}
+	clear(inits)
+	n.relay = func(int, byte) bool { return false }
+	n.run(Rotate+RetryEvery, func() bool { return inits[n.virt[1]] == 2 })
+	n.relay = nil
+	if len(inits) < maxTargets {
+		t.Fatalf("Inits of a rotation and its first retry: %v, want them to go to %d places", inits, maxTargets)
+	}
+	n.run(RetryEvery, nil)
+	// The last one begins to work.
+	n.direct = nil
+	n.rotations(time.Duration(len(each)+1)*Rotate, Rotate+RetryEvery)
+	clear(inits)
+	got = n.rotations(10*time.Minute, Rotate+RetryEvery)
+	if inits[n.hi.addr] < got || len(inits) != 1 {
+		t.Fatalf("Inits in %d rotations after an address began to work: %v, want all of them there", got, inits)
+	}
+}
+
+// Two nodes behind NATs that WireGuard has connected: an Init gets in only
+// where the other side sent one, to the right address, less than half a minute
+// before. WireGuard's packets say which address that is. If each side only went
+// through its own list, the two could try the right ones at different times for
+// good: with four addresses each, three pairs in four did. Whatever each of
+// them did before, they meet.
+func TestRelayedPairBehindTwoNATsGoesDirect(t *testing.T) {
+	dead := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.71:41821"), netip.MustParseAddrPort("192.0.2.72:41821"), netip.MustParseAddrPort("192.0.2.73:41821")}
+	for ahead := range 3 * (len(dead) + 1) {
+		n := newNet(t, func(direct, relay netip.AddrPort) []netip.AddrPort {
+			return append(slices.Clone(dead), direct, relay)
+		})
+		n.direct = func(int) bool { return false }
+		n.establish()
+		n.rotations(3*Rotate, Rotate+RetryEvery)
+		n.hi.m.mu.Lock()
+		st := n.hi.m.peers[n.lo.st.WG]
+		st.turn, st.likely = st.turn+ahead/3, ahead%3
+		n.hi.m.mu.Unlock()
+		// WireGuard gets through first. The two take turns in starting the
+		// exchanges from then on: if one started all of them, the other would
+		// send nothing that opens its own NAT.
+		nodes := [2]*simNode{n.lo, n.hi}
+		for i, node := range nodes {
+			peer := nodes[1-i]
+			node.m.SetLive(map[wireguard.PublicKey]netip.Addr{peer.st.WG: peer.addr.Addr()})
+		}
+		n.rotations(3*Rotate, Rotate+RetryEvery)
+		lastOut := [2]time.Time{}
+		n.direct = func(from int) bool {
+			now := n.lo.now()
+			lastOut[from] = now
+			return !lastOut[1-from].IsZero() && now.Sub(lastOut[1-from]) < 30*time.Second
+		}
+		n.rotations(6*Rotate, Rotate+RetryEvery)
+		clear(n.toRelay)
+		n.rotations(10*time.Minute, Rotate+RetryEvery)
+		if len(n.toRelay) > 0 {
+			t.Errorf("one side %d turns ahead: messages through the relay in 10 minutes, by type: %v", ahead, n.toRelay)
+		}
+	}
+}
+
 // A peer with no address of its own is reached through the relay alone.
 func TestRelayOnlyPeer(t *testing.T) {
 	t.Parallel()
@@ -278,7 +460,7 @@ func TestRelayAnswersAreLimited(t *testing.T) {
 		n.advance(time.Second)
 		init := sealedInit(t, n.lo.m, n.hi.st)
 		for _, f := range frames(init) {
-			n.hi.m.Inject(f, n.virt[0])
+			inject(n.hi.m, f, n.virt[0])
 		}
 		for _, f := range frames(init) {
 			n.hi.arrive(f, n.lo.addr)
@@ -379,6 +561,84 @@ func TestOtherSideWaitsForTheDesignatedOne(t *testing.T) {
 	}
 }
 
+// Of two nodes often only one can reach the other: one has a public address,
+// and the other is behind a NAT. Where the one that can't holds the lower key,
+// every exchange needed the relay, although WireGuard's packets went directly.
+// Now the other one starts them, and the relay sees none. Where neither can,
+// it carries about as many as before; and where the lower-key side can, or
+// WireGuard needs the relay too, the other starts none.
+func TestTheSideThatReachesTheOtherStarts(t *testing.T) {
+	const span = 20 * time.Minute
+	for _, c := range []struct {
+		name                 string
+		loReaches, hiReaches bool // the other's exchange port, unasked
+		wg, late             bool // WireGuard's path is direct; the relay is faster
+		relayed, hiStarts    bool // what is to be
+	}{
+		{"hi behind a NAT", false, true, true, false, false, true},
+		{"hi behind a NAT, faster relay", false, true, true, true, false, true},
+		{"lo behind a NAT", true, false, true, false, false, false},
+		{"neither", false, false, true, false, true, true},
+		{"WireGuard relayed", false, true, false, false, true, false},
+	} {
+		// One end at the most is on the userspace datapath (two would have their
+		// exchanges on WireGuard's path). As the daemon has it, that end has such
+		// a path for every peer, also for one that takes no exchange there.
+		for user, datapath := range []string{"lo userspace", "hi userspace", "kernel"} {
+			t.Run(c.name+"/"+datapath, func(t *testing.T) {
+				t.Parallel()
+				n := newNet(t, nil)
+				n.late = c.late
+				nodes := [2]*simNode{n.lo, n.hi}
+				for i, node := range nodes {
+					peer := nodes[1-i]
+					if c.wg {
+						node.m.SetLive(map[wireguard.PublicKey]netip.Addr{peer.st.WG: peer.addr.Addr()})
+					}
+					if i == user {
+						onWG := func(a netip.AddrPort) bool { return a.Port() == 3 }
+						node.m.SetWGPath(onWG, func(wireguard.PublicKey) bool { return c.wg })
+						node.m.SetPeers([]Peer{{WG: peer.st.WG, SPK: peer.st.Public(), Endpoints: []netip.AddrPort{n.virt[1-i], peer.addr},
+							WGPath: netip.AddrPortFrom(n.virt[1-i].Addr(), 3), RespTag: allTagged, Sealed: allSealed}})
+					}
+				}
+				// What a node sends to one it can't reach arrives only as an answer:
+				// within 20 s of something the other sent there.
+				reaches, lastOut := [2]bool{c.loReaches, c.hiReaches}, [2]time.Time{}
+				n.direct = func(from int) bool {
+					now := n.lo.now()
+					lastOut[from] = now
+					return reaches[from] || reaches[1-from] && !lastOut[1-from].IsZero() && now.Sub(lastOut[1-from]) < 20*time.Second
+				}
+				n.establish()
+				n.rotations(3*Rotate, Rotate+RetryEvery) // to find out
+				clear(n.toRelay)
+				clear(n.toDirect)
+				n.hi.m.mu.Lock()
+				n.hi.m.peers[n.lo.st.WG].lastAttempt = time.Time{}
+				n.hi.m.mu.Unlock()
+				got := n.rotations(span, Rotate+RetryEvery)
+				if most := int(span/(Rotate-leadBy)) + 1; got < minRotations(span, Rotate+time.Second) || got > most {
+					t.Errorf("%d rotations in %v, want about one every %v", got, span, Rotate)
+				}
+				n.hi.m.mu.Lock()
+				started := !n.hi.m.peers[n.lo.st.WG].lastAttempt.IsZero()
+				n.hi.m.mu.Unlock()
+				if started != c.hiStarts {
+					t.Errorf("the side with the higher key started exchanges: %v, want %v", started, c.hiStarts)
+				}
+				via := 0
+				for _, k := range n.toRelay {
+					via += k
+				}
+				if c.relayed && n.toRelay[TypeInitAuth] < got || !c.relayed && via > 0 {
+					t.Errorf("%d rotations: %d messages through the relay (%v)", got, via, n.toRelay)
+				}
+			})
+		}
+	}
+}
+
 // The tie-break of crossing exchanges with the late start in play: under
 // loss on every message, and whichever side starts, the two ends never stay
 // on different PSKs once messages get through again.
@@ -442,7 +702,7 @@ func TestLateStartCrossing(t *testing.T) {
 	// hi's Init arrives from an address lo didn't know (a new NAT mapping).
 	moved := netip.MustParseAddrPort("192.0.2.2:7777")
 	for _, f := range initHi {
-		c.lo.Inject(f, moved)
+		inject(c.lo, f, moved)
 	}
 	again := c.qLo.drain()
 	if len(again) != initFrags || frameType(again[0]) != TypeInitAuth {
@@ -465,7 +725,7 @@ func TestLateStartCrossing(t *testing.T) {
 	}
 	// The same copy of the peer's Init again doesn't draw another.
 	for _, f := range initHi {
-		c.lo.Inject(f, moved)
+		inject(c.lo, f, moved)
 	}
 	if n := c.qLo.n(); n != 0 {
 		t.Fatalf("a second copy of the peer's Init drew %d more frames", n)

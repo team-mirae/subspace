@@ -647,14 +647,14 @@ func newCrossing(t *testing.T) *crossing {
 // toLo and toHi deliver frames and return what the receiver sent in answer.
 func (c *crossing) toLo(fr [][]byte) [][]byte {
 	for _, f := range fr {
-		c.lo.Inject(f, c.aHi)
+		inject(c.lo, f, c.aHi)
 	}
 	return c.qLo.drain()
 }
 
 func (c *crossing) toHi(fr [][]byte) [][]byte {
 	for _, f := range fr {
-		c.hi.Inject(f, c.aLo)
+		inject(c.hi, f, c.aLo)
 	}
 	return c.qHi.drain()
 }

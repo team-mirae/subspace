@@ -256,13 +256,7 @@ func (s *session) pathLook(pace *pathPace, now time.Time) time.Duration {
 	// The key exchange is told where each peer's WireGuard packets come
 	// from: what vouches for an address it only heard a message from.
 	if m := s.links.pq.Load(); m != nil {
-		live := make(map[wireguard.PublicKey]netip.Addr, len(stats))
-		for k, st := range stats {
-			if st.Endpoint.IsValid() && !relaynet.IsVirtual(st.Endpoint) {
-				live[k] = st.Endpoint.Addr()
-			}
-		}
-		m.SetLive(live)
+		m.SetLive(s.live(stats))
 	}
 	for k, ep := range s.paths.Evaluate(seen, now) {
 		if err := s.dp.SetEndpoint(wireguard.PublicKey(k), ep); err != nil {
@@ -289,6 +283,20 @@ func (s *session) pathLook(pace *pathPace, now time.Time) time.Duration {
 		}
 	}
 	return pace.look(now, stats, traffic, probed, s.paths.Trying())
+}
+
+// live lists the peers with a direct endpoint and its address. With kernel
+// WireGuard a loopback endpoint is a forwarder's, this process's or an earlier
+// one's, and stands for a relay.
+func (s *session) live(stats map[wireguard.PublicKey]datapath.Stats) map[wireguard.PublicKey]netip.Addr {
+	kernel := s.dp.Kind() == "kernel"
+	live := make(map[wireguard.PublicKey]netip.Addr, len(stats))
+	for k, st := range stats {
+		if a := st.Endpoint.Addr(); a.IsValid() && !relaynet.IsVirtual(st.Endpoint) && !(kernel && a.IsLoopback()) {
+			live[k] = a
+		}
+	}
+	return live
 }
 
 // trafficMessage reports whether a WireGuard message that passed says its

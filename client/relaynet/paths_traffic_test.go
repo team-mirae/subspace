@@ -6,7 +6,10 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/team-mirae/subspace/core/relayproto"
 )
 
 func ap(s string) netip.AddrPort { return netip.MustParseAddrPort(s) }
@@ -474,8 +477,8 @@ func TestRelayPassedOverAfterSilentRounds(t *testing.T) {
 	// The mark runs out: back to the best relay. Failing again doubles it.
 	p.mu.Lock()
 	mk := p.peers[silent].avoid["aws"]
-	if mk.hold != relayAvoidFor {
-		t.Fatalf("first hold %v", mk.hold)
+	if mk.hold != relayAvoidFor || mk.said {
+		t.Fatalf("first mark: held for %v, for the relay's own word: %v", mk.hold, mk.said)
 	}
 	p.peers[silent].avoid["aws"] = relayMark{until: time.Now().Add(-time.Second), hold: mk.hold}
 	p.mu.Unlock()
@@ -518,6 +521,73 @@ func TestRelayPassedOverAfterSilentRounds(t *testing.T) {
 	if fails != 0 || marks != 0 {
 		t.Fatalf("bursts with pauses counted as silent rounds: %d fails, %d marks", fails, marks)
 	}
+}
+
+// A relay that says it can't reach a peer, while the next one brings the
+// peer's packets, is asked again after a minute, two, four, up to an hour, not
+// every few seconds: the frames on their way to it are lost each time. When it
+// can reach the peer again it is the one that carries it.
+func TestRelayThatCantReachThePeerIsAskedRarely(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const step, rtt = 100 * time.Millisecond, 40 * time.Millisecond
+		m := managerWith(t, "aws", "cafe24")
+		var p *Paths
+		p = NewPaths(m, func(k Key) netip.AddrPort { return p.Virtual(k, VirtualWGPort) })
+		peer := Key{1}
+		p.SetPeers(map[Key][]netip.AddrPort{peer: nil})
+		// run sends the peer a frame every step for d. The relays in at reach
+		// it, and it answers through them; the others say that they don't.
+		run := func(d time.Duration, at ...string) (last string, moves int, lost time.Duration) {
+			st := PeerStats{Endpoint: p.Virtual(peer, VirtualWGPort)}
+			for i := range int(d / step) {
+				name, _, ok := p.relayFor(peer, true, time.Now())
+				if !ok {
+					lost += step // no relay has the peer
+				} else {
+					if last != "" && name != last {
+						moves++
+					}
+					last = name
+					r := m.relays[name]
+					r.mu.Lock()
+					r.sent(peer, time.Now())
+					r.mu.Unlock()
+					time.Sleep(rtt)
+					if slices.Contains(at, name) {
+						r.hears(peer, time.Now())
+						st.LastRx = time.Now()
+					} else {
+						r.status(relayproto.StatusNotRegistered, peer, time.Time{}, time.Now())
+						lost += step
+					}
+				}
+				if i%10 == 0 {
+					p.Evaluate(map[Key]PeerStats{peer: st}, time.Now()) // the path loop, once a second
+				}
+				time.Sleep(step)
+			}
+			return last, moves, lost
+		}
+		marks := func() int {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			return len(p.peers[peer].avoid)
+		}
+		if last, moves, lost := run(time.Hour, "cafe24"); last != "cafe24" || moves > 16 || lost > 2*time.Second {
+			t.Errorf("a peer that only the second relay reaches: on %s, %d changes of relay in an hour, %v without a frame arriving", last, moves, lost)
+		}
+		if last, _, lost := run(2*maxRelayAvoid, "aws", "cafe24"); last != "aws" || lost > time.Second {
+			t.Errorf("once both reach it: on %s, %v lost", last, lost)
+		}
+		// A peer that no relay has says nothing of any of them.
+		time.Sleep(3 * maxRelayAvoid)
+		p.mu.Lock()
+		clear(p.peers[peer].avoid)
+		p.mu.Unlock()
+		if run(10 * time.Minute); marks() != 0 {
+			t.Errorf("%d relays passed over for a peer that is away", marks())
+		}
+	})
 }
 
 // Rounds of punch probes to a relayed peer that answers none get rarer:

@@ -16,13 +16,14 @@ import (
 )
 
 // The relay chosen for a frame is the one that taking the first entry of
-// Usable that isn't passed over gives, whatever state the relays are in.
+// Usable that isn't passed over gives, whatever state the relays are in; but
+// one that is passed over comes before one that doesn't answer any more.
 func TestChooseIsTheFirstUsable(t *testing.T) {
 	r := rand.New(rand.NewPCG(4, 12))
 	var dst, other Key
 	dst[0], other[0] = 1, 2
 	some := func(d ...time.Duration) time.Duration { return d[r.IntN(len(d))] }
-	chosen, passedOver, none := 0, 0, 0
+	chosen, passedOver, beforeSilent, none := 0, 0, 0, 0
 	for round := range 20000 {
 		now := time.Now()
 		m := managerWith(t)
@@ -46,6 +47,12 @@ func TestChooseIsTheFirstUsable(t *testing.T) {
 			case 1:
 				rl.unreachable[other] = now.Add(time.Hour)
 			}
+			if r.IntN(4) == 0 {
+				rl.away = map[Key]absence{dst: {said: now.Add(some(-time.Second, -time.Hour))}}
+			}
+			if r.IntN(4) == 0 {
+				rl.asked = maxAsks + 1
+			}
 			switch r.IntN(4) { // tickets that were read name dst or don't
 			case 0:
 				rl.reg = bundle{ok: true, dsts: map[Key]struct{}{other: {}}}
@@ -64,6 +71,10 @@ func TestChooseIsTheFirstUsable(t *testing.T) {
 			if n := pp.pick(us, now); n != "" {
 				want = n
 			}
+			if m.relays[want].silent(now) && !m.relays[us[0]].silent(now) {
+				want = us[0] // Usable has the silent ones at its end
+				beforeSilent++
+			}
 		}
 		got, ok := m.choose(dst, pp.avoid, now)
 		if got != want || ok != (len(us) > 0) {
@@ -78,8 +89,89 @@ func TestChooseIsTheFirstUsable(t *testing.T) {
 			chosen++
 		}
 	}
-	if chosen < 1000 || passedOver < 500 || none < 500 {
-		t.Fatalf("%d first ones chosen, %d later ones, %d times none: the rounds don't cover them", chosen, passedOver, none)
+	if chosen < 1000 || passedOver < 500 || beforeSilent < 100 || none < 500 {
+		t.Fatalf("%d first ones chosen, %d later ones, %d before a silent one, %d times none: the rounds don't cover them", chosen, passedOver, beforeSilent, none)
+	}
+}
+
+// After the others come, whatever their priority: a relay whose stream stood
+// still, one that had no registration of the peer and has it back, one that has
+// none, and one that doesn't answer at all any more, in this order.
+func TestLastChoices(t *testing.T) {
+	now, dst := time.Now(), Key{1}
+	m := managerWith(t, "silent", "away", "back", "stalled", "slow")
+	for i, n := range []string{"silent", "away", "back", "stalled", "slow"} {
+		m.relays[n].prio = uint32(i)
+	}
+	silent, away, back, stalled := m.relays["silent"], m.relays["away"], m.relays["back"], m.relays["stalled"]
+	silent.asked = maxAsks + 1
+	away.away = map[Key]absence{dst: {said: now}}
+	back.away = map[Key]absence{dst: {said: now.Add(-2 * time.Second), back: now.Add(-time.Minute)}}
+	back.hears(dst, now)
+	stalled.stalledUntil = now.Add(time.Minute)
+	if got, want := m.Usable(dst), []string{"slow", "stalled", "back", "away", "silent"}; !slices.Equal(got, want) {
+		t.Errorf("usable: %v, want %v", got, want)
+	}
+	// The worse reason decides, not how many there are.
+	away.stalledUntil, silent.prio = now.Add(time.Minute), 100
+	if got, want := m.Usable(dst), []string{"slow", "stalled", "back", "away", "silent"}; !slices.Equal(got, want) {
+		t.Errorf("usable: %v, want %v", got, want)
+	}
+	// One that is passed over for the peer comes right before the silent one.
+	avoid := map[string]relayMark{"stalled": {until: now.Add(time.Hour)}, "slow": {until: now.Add(time.Hour)}}
+	for _, want := range []string{"back", "away", "slow", "stalled", "silent"} {
+		if got, _ := m.choose(dst, avoid, now); got != want {
+			t.Errorf("chose %q, want %q", got, want)
+		}
+		m.relays[want].registered = time.Time{}
+	}
+	for _, r := range m.relays {
+		r.registered = now
+	}
+	if got, want := m.Usable(Key{2}), []string{"back", "slow", "away", "stalled", "silent"}; !slices.Equal(got, want) {
+		t.Errorf("usable for another peer: %v, want %v", got, want)
+	}
+}
+
+// Relays without the peer are asked in turn: those that have no registration of
+// it, and one that is passed over because it said so. A turn lasts a second, for
+// the frames of one message have to go one way.
+func TestRelaysWithoutThePeerTakeTurns(t *testing.T) {
+	start, dst := time.Now(), Key{1}
+	said := map[string]relayMark{"first": {until: start.Add(time.Hour), said: true}}
+	silent := map[string]relayMark{"first": {until: start.Add(time.Hour)}}
+	const f, s = "first", "second"
+	for _, tc := range []struct {
+		name  string
+		avoid map[string]relayMark
+		away  []string // have no registration of the peer
+		back  bool     // the second has delivered from it since
+		want  []string // after 0, 0.9, 1, 1.9, 7 and 14 s
+	}{
+		{"neither has it", nil, []string{f, s}, false, []string{f, f, s, s, f, s}},
+		{"the first is passed over for its word", said, []string{s}, false, []string{f, f, s, s, f, s}},
+		{"and says it again", said, []string{f, s}, false, []string{f, f, s, s, f, s}},
+		{"the second has delivered since", said, []string{s}, true, []string{s, s, s, s, s, s}},
+		{"the second has it", said, nil, false, []string{s, s, s, s, s, s}},
+		{"the first gave nothing back", silent, []string{s}, false, []string{s, s, s, s, s, s}},
+	} {
+		m := managerWith(t, f, s)
+		m.relays[s].prio = m.relays[f].prio + 1
+		for _, n := range tc.away {
+			m.relays[n].away = map[Key]absence{dst: {said: start.Add(-6 * time.Second), back: start.Add(-time.Minute)}}
+		}
+		if tc.back {
+			m.relays[s].hears(dst, start.Add(-3*time.Second))
+		}
+		var got []string
+		for _, after := range []time.Duration{0, 900 * time.Millisecond, time.Second, 1900 * time.Millisecond, 7 * time.Second, 14 * time.Second} {
+			n, _ := m.choose(dst, tc.avoid, start.Add(after))
+			m.relays[n].sent(dst, start.Add(after))
+			got = append(got, n)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: asked %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -143,6 +235,7 @@ func TestRevokedRelayCarriesNothingMore(t *testing.T) {
 func TestRelayedSendDoesNotAllocate(t *testing.T) {
 	s, m, p, peer, _ := benchRelayed(t)
 	r := m.relays["aws"]
+	r.bindCheck, m.pace = true, pace{askAfter: time.Hour, askEvery: time.Hour} // (one timer for all the frames)
 	virt := p.Virtual(peer, VirtualWGPort)
 	ctr := uint64(0)
 	var pkt []byte

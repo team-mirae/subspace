@@ -28,6 +28,8 @@ const (
 	// A relay that several times in a row took frames for a peer and gave
 	// nothing back (see passOver) is passed over for that peer for
 	// relayAvoidFor, doubling with each time up to maxRelayAvoid.
+	// One that said it can't reach the peer, while the peer is heard by
+	// another way, is passed over for awayFor the first time.
 	relayAvoidFor = 10 * time.Minute
 	maxRelayAvoid = time.Hour
 	passOverAfter = 3 // silent rounds of tryRelayFor in a row
@@ -250,7 +252,7 @@ type pathPeer struct {
 	callOwed  bool           // a round went without its call: the peer wasn't heard through the relay yet
 	calledAt  time.Time      // when the peer's last punch call arrived (through a relay)
 	copyAt    time.Time      // the next try by copies is due (zero: now)
-	copyStep  int            // which of probeSteps follows
+	copyStep  int            // tries since the search began
 	copyTo    netip.AddrPort // the candidate of the try in progress
 	copyUntil time.Time      // datagrams are copied to it until then
 	copyN     int            // tries so far (each takes the next candidate)
@@ -262,6 +264,7 @@ type pathPeer struct {
 type relayMark struct {
 	until time.Time
 	hold  time.Duration // doubles with each failure
+	said  bool          // for its own word that it can't reach the peer
 }
 
 // pick returns the best of us (usable relays, best first) that isn't passed
@@ -650,6 +653,35 @@ func (p *Paths) Initial(peer Key) netip.AddrPort {
 	return p.relayEndpoint(peer)
 }
 
+// AnsweredByRelay is told that a key exchange with peer was finished through a
+// relay: its first message went to the peer's own addresses too, or to one of
+// them (client/pq), and none answered sooner. If WireGuard has no session with the peer
+// either, its handshake begins at the relay as well, and ep is the endpoint to
+// give the datapath before it does; ok is false if there is nothing to change.
+// The handshake used to go to every direct candidate in turn all the same, 5 s
+// each, and to the relay last. The search for a direct path begins at once
+// (Rounds), as for any peer on a relay.
+//
+// Not on a node without a Sock, which has no probes and no copies to search
+// with (see start).
+func (p *Paths) AnsweredByRelay(peer Key, now time.Time) (ep netip.AddrPort, ok bool) {
+	relayEP := p.relayEndpoint(peer)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pp := p.peers[peer]
+	if pp == nil || !p.punches || pp.endpoint == relayEP || len(p.rel.Usable(peer)) == 0 {
+		return ep, false
+	}
+	if !pp.lastRx.IsZero() && wireguard.Elapsed(now, pp.lastRx) < wireguard.RejectAfterTime {
+		return ep, false
+	}
+	pp.endpoint, pp.mode, pp.since = relayEP, ModeRelay, now
+	pp.good, pp.goodRelay = relayEP, true
+	pp.streakAt, pp.streakN, pp.plan, pp.trial = time.Time{}, 0, nil, false
+	p.noteDirectLocked()
+	return relayEP, true
+}
+
 // Evaluate looks at each peer's state in the datapath and returns the
 // endpoint changes to apply. Without traffic counters (a daemon from
 // before v0.5.8) it goes by the handshake's age: walk the direct
@@ -772,11 +804,16 @@ func (p *Paths) Evaluate(stats map[Key]PeerStats, now time.Time) map[Key]netip.A
 // What the relay delivers counts once the datapath has authenticated it:
 // a relay that dropped a peer's frames used to keep itself chosen by
 // delivering one frame of junk "from" the peer per round (R10-05).
+//
+// A relay that said it can't reach the peer, while the peer is heard by another
+// way, is passed over as well: each time it is asked again, the frames on
+// their way to it are lost.
 func (p *Paths) passOver(k Key, pp *pathPeer, st PeerStats, now time.Time) {
 	if pp.relay == "" {
 		return
 	}
-	sent, _, heard := p.rel.via(pp.relay, k)
+	sent, _, said := p.rel.via(pp.relay, k)
+	var heard time.Time
 	for _, t := range []time.Time{st.LastHandshake, st.LastRx, pp.lastRx} {
 		if t.After(heard) && !t.After(now) {
 			heard = t
@@ -784,6 +821,14 @@ func (p *Paths) passOver(k Key, pp *pathPeer, st PeerStats, now time.Time) {
 	}
 	if pp.counted && st.RxBytes > pp.rxBytes && st.LastRx.IsZero() {
 		heard = now // a counter that grew since the last look: just now
+	}
+	for _, name := range p.rel.otherway(k, heard, now) {
+		if !now.Before(pp.avoid[name].until) {
+			p.passOverFor(k, pp, name, awayFor, true, now)
+		}
+	}
+	if said.After(heard) {
+		heard = said
 	}
 	// Rounds in a row start over when the relay delivers (anything heard
 	// since the round began, or since the last one ended), and when the
@@ -819,16 +864,23 @@ func (p *Paths) passOver(k Key, pp *pathPeer, st PeerStats, now time.Time) {
 		return
 	}
 	pp.fails = 0
-	mk := pp.avoid[pp.relay]
+	p.passOverFor(k, pp, pp.relay, relayAvoidFor, false, now)
+}
+
+// passOverFor passes the named relay over for peer k: for first, or twice as
+// long as the last time, up to maxRelayAvoid. said: for its own word that it
+// can't reach the peer.
+func (p *Paths) passOverFor(k Key, pp *pathPeer, relay string, first time.Duration, said bool, now time.Time) {
+	mk := pp.avoid[relay]
 	if now.Sub(mk.until) > maxRelayAvoid {
 		mk.hold = 0
 	}
-	mk.hold = min(max(2*mk.hold, relayAvoidFor), maxRelayAvoid)
-	mk.until = now.Add(mk.hold)
+	mk.hold = min(max(2*mk.hold, first), maxRelayAvoid)
+	mk.until, mk.said = now.Add(mk.hold), said
 	if pp.avoid == nil {
 		pp.avoid = map[string]relayMark{}
 	}
-	pp.avoid[pp.relay] = mk
+	pp.avoid[relay] = mk
 	// Once every relay had its turn, the peer is probably the one not
 	// answering, which says nothing about any of them.
 	if pp.pick(p.rel.Usable(k), now) == "" {
@@ -1156,8 +1208,9 @@ const copyFor = time.Second
 //
 // For a WireGuard datagram on a node with a Sock, also may name a direct
 // candidate to send a copy to. That is how a relayed peer gets tried
-// directly without a packet lost for it: now and then (the waits of
-// probeSteps) its datagrams go both ways for copyFor. If the direct copy
+// directly without a packet lost for it: its datagrams go both ways for
+// copyFor, at first with each candidate (maxDirectTries at most) in turn,
+// then with one now and then (the waits of probeSteps). If the direct copy
 // arrives first, the peer's WireGuard takes it (the relayed one is then a
 // replay), roams to where it came from and answers there; this node's
 // WireGuard roams when that answer arrives, and from then on writes to the
@@ -1204,7 +1257,14 @@ func (p *Paths) relayFor(peer Key, wg bool, now time.Time) (name string, also ne
 			pp.copyTo = pp.cands[pp.copyN%len(pp.cands)]
 			pp.copyN++
 			pp.copyUntil = now.Add(copyFor)
-			pp.copyAt = now.Add(probeSteps[min(pp.copyStep, len(probeSteps)-1)])
+			// The first tries follow each other until every candidate had
+			// one: a peer whose exchange a relay answered begins there
+			// (AnsweredByRelay), and the address that works may be its last.
+			wait := copyFor
+			if n := pp.copyStep - (len(pp.cands) - 1); n >= 0 {
+				wait = probeSteps[min(n, len(probeSteps)-1)]
+			}
+			pp.copyAt = now.Add(wait)
 			pp.copyStep++
 			also = pp.copyTo
 		}

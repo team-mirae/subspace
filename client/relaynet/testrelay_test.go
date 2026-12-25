@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,10 +31,12 @@ type testRelay struct {
 	compact   bool                                // ... and the compact-deliver one
 	expires   func() time.Time                    // RelayRegistered.Expires (default: an hour from now)
 	hangUp    bool                                // close every connection right after registering it
+	mute      atomic.Bool                         // take no datagram, and answer none
 	onUDP     func(typ byte, from netip.AddrPort) // every authenticated or echo datagram
 
 	mu       sync.Mutex
 	regs     []api.RelayRegister // registrations, in order
+	streamed int                 // frames that came on the stream after them
 	cur      net.Conn
 	session  [relayproto.SessionLen]byte
 	key      []byte
@@ -124,6 +127,9 @@ func (f *testRelay) serve(c net.Conn) {
 			c.Close()
 			return
 		}
+		f.mu.Lock()
+		f.streamed++
+		f.mu.Unlock()
 	}
 }
 
@@ -136,7 +142,7 @@ func (f *testRelay) serveUDP() {
 		}
 		b := buf[:n]
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
-		if !relayproto.IsFrame(b) {
+		if !relayproto.IsFrame(b) || f.mute.Load() {
 			continue
 		}
 		typ := relayproto.Type(b)

@@ -82,6 +82,8 @@ func runScenarios(t *testing.T) {
 		{"RelayInitsAreLimited", TestRelayInitsAreLimited},
 		{"RelayCannotMoveAPeersRelayAddress", TestRelayCannotMoveAPeersRelayAddress},
 		{"RotationBehindAShortLivedNATMapping", TestRotationBehindAShortLivedNATMapping},
+		{"RelayedRotationTriesOneAddressAtATime", TestRelayedRotationTriesOneAddressAtATime},
+		{"TheSideThatReachesTheOtherStarts", TestTheSideThatReachesTheOtherStarts},
 		{"OtherSideWaitsForTheDesignatedOne", TestOtherSideWaitsForTheDesignatedOne},
 		{"LateStartCrossingsEndWithOnePSK", TestLateStartCrossingsEndWithOnePSK},
 		{"LateStartCrossing", TestLateStartCrossing},
@@ -140,7 +142,7 @@ func TestForgedResponsesTakeNothingFromATaggedExchange(t *testing.T) {
 				if from.relayed || i%2 == 0 {
 					c.lo.handle(msg, from.addr, from.relayed, false)
 				} else {
-					c.lo.dispatch(msg, from.addr, form{}) // as the socket's reader would
+					c.lo.dispatch(msg, from.addr, false, form{}) // as the socket's reader would
 				}
 			}
 		}
@@ -181,7 +183,7 @@ func TestTaggedResponseThroughTheReader(t *testing.T) {
 	for _, f := range c.toHi(c.qLo.drain()) {
 		resp = append(resp, f[frameHeader:]...)
 	}
-	c.lo.dispatch(resp, c.aHi, form{})
+	c.lo.dispatch(resp, c.aHi, false, form{})
 	waitFor(t, func() bool { return c.qLo.n() > 0 })
 	c.toLo(c.toHi(c.qLo.drain()))
 	c.agree(t)
@@ -424,7 +426,7 @@ func TestRelayForgingResponsesCannotStopThePair(t *testing.T) {
 			for el := time.Duration(0); el < span; el += time.Second {
 				n.tick()
 				// The relay, to the lower key's side, as from its peer.
-				forgeAt(n.lo, n.hi, respListedBurst+respListedRate+2, func(f []byte) { n.lo.m.Inject(f, n.virt[1]) })
+				forgeAt(n.lo, n.hi, respListedBurst+respListedRate+2, func(f []byte) { inject(n.lo.m, f, n.virt[1]) })
 				n.pump()
 				for _, x := range [][2]*simNode{{n.lo, n.hi}, {n.hi, n.lo}} {
 					if x[0].m.FailedClosed(x[1].st.WG) {
@@ -816,7 +818,7 @@ func TestHeardSourceIsKnown(t *testing.T) {
 		t.Fatal("a source nothing came from is known")
 	}
 	for _, f := range c.qLo.drain() {
-		c.hi.Inject(f, natted)
+		inject(c.hi, f, natted)
 	}
 	// (Inject is how the harness delivers; the address is a direct one.)
 	c.hi.mu.Lock()
@@ -856,7 +858,7 @@ func TestTaggedPendingWipedWhileChecked(t *testing.T) {
 				return
 			default:
 				c.lo.handle(forgedResp2(sid), c.aHi, false, false)
-				c.lo.dispatch(forgedResp2(sid), c.aHi, form{})
+				c.lo.dispatch(forgedResp2(sid), c.aHi, false, form{})
 			}
 		}
 	}()

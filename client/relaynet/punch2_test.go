@@ -374,10 +374,11 @@ func TestRelayedDatagramsAlsoGoDirect(t *testing.T) {
 	if n := count(peer) + count(second); n != 0 {
 		t.Fatalf("%d copies after the try", n)
 	}
-	if wait < 25*time.Second || wait > 31*time.Second {
-		t.Fatalf("next try in %v, want 30 s", wait)
+	if wait > copyFor {
+		t.Fatalf("next try in %v, want it to follow at once: the second candidate had none yet", wait)
 	}
-	// The next try takes the next candidate, and the one after waits longer.
+	// The next try takes the next candidate, and the one after waits: every
+	// candidate had its turn.
 	a.paths.mu.Lock()
 	pp.copyAt = time.Now() // as if the wait were over
 	a.paths.mu.Unlock()
@@ -389,8 +390,8 @@ func TestRelayedDatagramsAlsoGoDirect(t *testing.T) {
 	wait = time.Until(pp.copyAt)
 	pp.copyUntil = time.Now()
 	a.paths.mu.Unlock()
-	if wait < 55*time.Second || wait > 61*time.Second {
-		t.Fatalf("third try in %v, want a minute", wait)
+	if wait < 25*time.Second || wait > 31*time.Second {
+		t.Fatalf("third try in %v, want 30 s", wait)
 	}
 	// Kick starts over.
 	a.paths.Kick()

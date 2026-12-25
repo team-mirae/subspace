@@ -89,6 +89,12 @@ type Options struct {
 	// one peer's endpoint at another (findings #57).
 	PeerOfRelayed func(netip.AddrPort) (wireguard.PublicKey, bool)
 
+	// MayRoam reports whether a peer's endpoint may move to the address a
+	// packet of the peer's came from; nil: always, as WireGuard has it. A peer
+	// whose routes the user put in an order stays on the one it is on while
+	// that works (relaynet.Paths.MayRoam). It is asked per packet.
+	MayRoam func(peer wireguard.PublicKey, from netip.AddrPort) bool
+
 	// OnInitiation is called when a valid handshake initiation arrived
 	// from a peer: the peer is alive and wants a session. (The PQ manager
 	// starts its retry backoff over on it: pq.Manager.Seen.)
@@ -747,6 +753,28 @@ func (d *Device) SetEndpoint(pub wireguard.PublicKey, ep netip.AddrPort) {
 			p.initiate(initNormal) // packets were waiting for somewhere to handshake with
 		}
 		d.arm(d.now())
+	}
+}
+
+// mayRoam is Options.MayRoam. No lock is held.
+func (d *Device) mayRoam(p *peer, src netip.AddrPort) bool {
+	return d.opt.MayRoam == nil || d.opt.MayRoam(p.key, src)
+}
+
+// Nudge sends a keepalive to a peer there is a session with. The peer's
+// WireGuard follows it to the endpoint this node moved to: with nothing to say
+// here, what the peer has to say would go on taking the route this node left.
+func (d *Device) Nudge(pub wireguard.PublicKey) {
+	p := d.peer(pub)
+	if p == nil {
+		return
+	}
+	now := d.now()
+	p.mu.Lock()
+	kp, ep := p.usable(now), p.endpoint
+	p.mu.Unlock()
+	if kp != nil && ep.IsValid() {
+		p.sealAndSend(kp, ep, nil, &work{}, now)
 	}
 }
 
@@ -1498,6 +1526,7 @@ func (d *Device) handleResponse(msg []byte, src netip.AddrPort, w *work) {
 func (d *Device) sessionMade(p *peer, kp *wireguard.Keypair, drops uint64, src netip.AddrPort, w *work) {
 	now := d.now()
 	direct := !d.isRelay(src)
+	roam := d.mayRoam(p, src)
 	p.mu.Lock()
 	if p.gone || p.drops != drops || p.pendingIndex != kp.LocalIndex {
 		// (The handshake goes on being tried, under the PSK there is now;
@@ -1512,7 +1541,9 @@ func (d *Device) sessionMade(p *peer, kp *wireguard.Keypair, drops uint64, src n
 	p.pendingIndex, p.pendingInit = 0, nil
 	p.handshakeStarted, p.cookieRetried = time.Time{}, false
 	p.lastHandshake = now
-	p.endpoint = src
+	if roam || !p.endpoint.IsValid() {
+		p.endpoint = src
+	}
 	if direct {
 		p.handshakeFrom(src)
 	}
@@ -1617,6 +1648,7 @@ func (d *Device) handleTransport(msg []byte, src netip.AddrPort, w *work) {
 		return
 	}
 	data := len(pt) > 0
+	roam := d.mayRoam(p, src)
 	var wake time.Time
 	p.mu.Lock()
 	if p.gone {
@@ -1635,7 +1667,9 @@ func (d *Device) handleTransport(msg []byte, src netip.AddrPort, w *work) {
 		p.nextFrom = netip.AddrPort{}
 	}
 	first := !p.endpoint.IsValid()
-	p.endpoint = src // roaming
+	if roam || first {
+		p.endpoint = src // roaming
+	}
 	p.rx += uint64(len(msg))
 	// Data that nothing was sent since is owed a keepalive. A keepalive is
 	// not data: counting it, two nodes answered each other's keepalives

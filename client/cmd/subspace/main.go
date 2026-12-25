@@ -49,6 +49,9 @@ func usage() {
   exit [--fallback] [NODE|off]                   send internet traffic through exit node NODE (held back while NODE is unavailable;
                                                  --fallback: out directly then; off: directly); no argument: show
   ping [ping options] node                       show the path to a peer and ping its mesh address
+  path [NODE]                                    the direct routes to each peer, or to NODE: which is in use, latency, last tested speed
+  path test [--time 3s] NODE [ROUTE...]          measure latency and bandwidth of the routes to NODE now (loads them; both ends need this version)
+  path order NODE ROUTE...|auto                  the routes to NODE to prefer, first choice first (numbers from path NODE, or addresses)
   update [--check] [--force]                     (root) install the coordinator's signed release and reconnect (ends the mesh ssh session it runs in)
   daemon                                         run the daemon in the foreground
   install / uninstall                            (root) install the system service
@@ -105,6 +108,8 @@ func main() {
 		err = cmdPing(args)
 	case "exit":
 		err = cmdExit(args)
+	case "path":
+		err = cmdPath(args)
 	case "update":
 		err = cmdUpdate(args)
 	case "install":

@@ -37,6 +37,8 @@ type Request struct {
 	// gives up waiting (Daemon.GateConfig). Without it the configuration is
 	// returned at once, as to every caller before v0.5.8.
 	KnownVersion uint64 `json:"known_version,omitempty"`
+	// Path is for "path".
+	Path *PathRequest `json:"path,omitempty"`
 }
 
 // Response carries the status after the command, or an error.
@@ -58,6 +60,8 @@ type Response struct {
 	// whether its certificate was renewed into the new name already.
 	OldName string `json:"old_name,omitempty"`
 	Renewed bool   `json:"renewed,omitempty"`
+	// Paths answers "path".
+	Paths []PeerRoutes `json:"paths,omitempty"`
 }
 
 // privileged reports whether the peer of c is root or the daemon's own

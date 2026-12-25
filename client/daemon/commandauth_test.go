@@ -15,7 +15,7 @@ import (
 // run without root, as typed with no argument (TestAuthorize has the
 // arguments that need root). A new command that is not here must need root.
 var groupCommands = map[string]bool{"status": true, "root": true, "gate": true, "sshcert": true,
-	"up": true, "down": true, "sshserver": true, "exit": true}
+	"up": true, "down": true, "sshserver": true, "exit": true, "path": true}
 
 func TestEveryCommandNeedsRootOrIsListed(t *testing.T) {
 	for cmd := range groupCommands {

@@ -79,6 +79,8 @@ type Sock struct {
 	callFilter func([]netip.AddrPort) []netip.AddrPort
 	callSeen   map[Key]*takenTimes
 	callPace   map[Key]*tokens
+
+	tests pathTests // tests of routes (pathtest.go)
 }
 
 type inPacket struct {
@@ -133,6 +135,9 @@ type probe struct {
 	to   netip.AddrPort
 	sent time.Time
 	rank int // Paths.rankOf of the address, among those probed with it
+	// measure: the probe only asks whether the route answers, and how soon;
+	// its answer is no reason to move the peer (Measure).
+	measure bool
 }
 
 // tokens is a token bucket.
@@ -162,7 +167,8 @@ func NewSock(udp *net.UDPConn, priv wireguard.PrivateKey) *Sock {
 	s := &Sock{udp: udp, priv: Key(priv), self: Key(priv.Public()), in: make(chan inPacket, inQueue), closed: make(chan struct{}),
 		probes: map[[relayproto.TxIDLen]byte]probe{}, punchKeys: map[Key][]byte{},
 		seen: map[Key]*takenTimes{}, lastMs: map[Key]uint64{}, ackPeer: map[Key]*tokens{}, ackSrc: map[netip.Addr]*tokens{},
-		callSeen: map[Key]*takenTimes{}, callPace: map[Key]*tokens{}}
+		callSeen: map[Key]*takenTimes{}, callPace: map[Key]*tokens{},
+		tests: newPathTests()}
 	s.out.w = udpio.NewWriter(udp)
 	go s.read()
 	return s
@@ -448,7 +454,15 @@ func (s *Sock) handleControl(b []byte, from netip.AddrPort) {
 		s.mu.Lock()
 		delete(s.probes, tx)
 		s.mu.Unlock()
-		paths.confirmed(pr.peer, from, pr.rank)
+		now := time.Now()
+		paths.answered(pr.peer, from, now.Sub(pr.sent), now)
+		if !pr.measure {
+			paths.confirmed(pr.peer, from, pr.rank)
+		}
+	case relayproto.TypePathMsg:
+		s.handlePathMsg(b, from)
+	case relayproto.TypePathData:
+		s.handlePathData(b)
 	default:
 		if rel, _ := s.relays(); rel != nil {
 			rel.HandleUDP(b, from)
@@ -516,7 +530,7 @@ func (s *Sock) ack(key []byte, peer Key, tx [relayproto.TxIDLen]byte, from netip
 	}
 	s.mu.Unlock()
 	if ok {
-		s.probe(peer, []netip.AddrPort{from}, tagged)
+		s.probe(peer, []netip.AddrPort{from}, tagged, false)
 	}
 }
 
@@ -779,7 +793,7 @@ func (s *Sock) called(src Key, b []byte) {
 	// The caller understands calls, so it takes Punch2, whatever the map
 	// says of it (it says nothing of a peer this node may only answer).
 	if addrs = filter(addrs); len(addrs) > 0 {
-		s.probe(src, addrs, true)
+		s.probe(src, addrs, true, false)
 	}
 	if flags&relayproto.CallAnswer == 0 && mine != nil {
 		// Its own probes may only get in where ours went out a moment ago:
@@ -794,13 +808,20 @@ func (s *Sock) called(src Key, b []byte) {
 // node's key.
 func (s *Sock) Probe(peer Key, cands []netip.AddrPort) {
 	_, paths := s.relays()
-	s.probe(peer, cands, paths != nil && paths.peerInfo(peer).Punch2)
+	s.probe(peer, cands, paths != nil && paths.peerInfo(peer).Punch2, false)
 }
+
+// Measure sends punch probes on routes to a peer to see which answer, and how
+// soon (Paths.RouteRounds, Paths.Routes). Unlike Probe it moves nothing: where
+// the peer goes is for its order to say, if it has one. They are Punch2s for
+// every peer: the older form shows this node's key to whoever is on the way,
+// and a peer that takes only that goes without being measured.
+func (s *Sock) Measure(peer Key, routes []netip.AddrPort) { s.probe(peer, routes, true, true) }
 
 // probe sends the probes, in the form said (tagged: Punch2). Each is
 // remembered with its rank (Paths.rankOf), for choosing among the addresses
 // that answer.
-func (s *Sock) probe(peer Key, cands []netip.AddrPort, tagged bool) {
+func (s *Sock) probe(peer Key, cands []netip.AddrPort, tagged, measure bool) {
 	now := time.Now()
 	s.mu.Lock()
 	for tx, p := range s.probes {
@@ -829,8 +850,9 @@ func (s *Sock) probe(peer Key, cands []netip.AddrPort, tagged bool) {
 		var tx [relayproto.TxIDLen]byte
 		rand.Read(tx[:])
 		s.mu.Lock()
-		s.probes[tx] = probe{peer: peer, to: c, sent: now, rank: paths.rankOf(c, i)}
+		s.probes[tx] = probe{peer: peer, to: c, sent: time.Now(), rank: paths.rankOf(peer, c, i), measure: measure}
 		s.mu.Unlock()
+		paths.asked(peer, c, now)
 		if tagged {
 			s.udp.WriteToUDPAddrPort(relayproto.Punch2(key, tag, ms+uint64(i), tx), c)
 		} else {

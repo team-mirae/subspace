@@ -43,6 +43,8 @@ type links struct {
 	// mesh are the mesh's ranges as the last map applied gave them: no
 	// address in them is probed on a peer's punch call (callFilter).
 	mesh atomic.Pointer[[]netip.Prefix]
+	// testers are the peers that may test their routes to this node.
+	testers atomic.Pointer[map[relaynet.Key]bool]
 
 	// What the datapath's socket tells the path loop (paths.go): traffic,
 	// that data passed since the loop last looked; began, that a handshake
@@ -92,6 +94,10 @@ func (l *links) deviceOptions(d *Daemon, filter wgdev.Filter, log *slog.Logger) 
 		MTU:           wireguard.DefaultMTU,
 		IsRelay:       l.isRelay,
 		PeerOfRelayed: l.peerOfRelayed,
+		// A peer whose routes the user put in an order stays on its route.
+		MayRoam: func(peer wireguard.PublicKey, from netip.AddrPort) bool {
+			return l.paths.Load().MayRoam(relaynet.Key(peer), from)
+		},
 		// A peer's initiation shows it alive: the PQ exchange with it is
 		// tried again now, whatever its retries had backed off to (P1).
 		OnInitiation: func(peer wireguard.PublicKey) {
@@ -322,6 +328,7 @@ func (s *session) setupRelays() error {
 			return callAddrs(localPrefixes(), defaultSource(), mapped, s.dp.Port())
 		})
 		sock.SetCallFilter(l.callFilter)
+		sock.SetPathPolicy(l.mayTest)
 		paths.SetNotify(func() { poke(s.pathPoke) })
 	} else {
 		fwd := relaynet.NewForwarder(s.dp.Port(), rel, l.paths.Load)

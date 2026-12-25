@@ -3,8 +3,10 @@
 package gate
 
 import (
+	"net/http"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,6 +30,45 @@ type upgrades struct {
 	// bySite counts the upgrade requests being served (from before the
 	// upstream answers until the connection ends), by site.
 	bySite map[netip.Addr]int
+	// stopping: endless streams end, those that are open and those that
+	// still begin (Gate.EndStreams).
+	stopping bool
+}
+
+// endless reports whether an answer is a stream of events that a page listens
+// to (an EventSource, the GET stream of an MCP client), which only its reader
+// ends. The answer to a POST may have the same type and is as long as what
+// was asked for: a tool's result, a model's text.
+func endless(resp *http.Response) bool {
+	ct, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	return resp.Request.Method == http.MethodGet && strings.EqualFold(strings.TrimSpace(ct), "text/event-stream")
+}
+
+// EndStreams ends the event streams that never finish (endless), now and from
+// here on. For a server that stops: http.Server.Shutdown waits for requests in
+// progress, so one page that listens would hold it up for as long as it
+// waits. (It doesn't wait for WebSockets.) A browser opens the stream again by
+// itself.
+func (g *Gate) EndStreams() {
+	u := &g.upgrades
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.stopping = true
+	for x := range u.open {
+		if x.endless {
+			x.end()
+		}
+	}
+}
+
+// isEndless notes that x's answer never finishes.
+func (u *upgrades) isEndless(x *exchange) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	x.endless = true
+	if u.stopping {
+		x.end()
+	}
 }
 
 // reserve counts an upgrade request from site in, unless the site has max

@@ -4,12 +4,16 @@ package main
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/team-mirae/subspace/core/ratelimit"
 )
 
 // A client without a certificate that asks again as soon as it is answered
@@ -160,5 +164,46 @@ func TestPacePerKind(t *testing.T) {
 	}
 	if waited > n/50 {
 		t.Errorf("%d of %d requests of a node waited", waited, n)
+	}
+}
+
+// "OPTIONS *" asks about the server as a whole, and net/http would answer it
+// by itself. It comes to the handler like any other request, and so to its
+// pace: on every kind of connection, and on port 80.
+func TestOptionsStar(t *testing.T) {
+	var heard atomic.Int64
+	h := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if r.RequestURI == "*" {
+			heard.Add(1)
+		}
+	})
+	lim := connLimits{nodeTotal: 16, nodePerClient: 8, anonTotal: 16, anonPerClient: 8}.limits()
+	s := newSlotsServerFor(t, lim, h)
+	tcp, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, _ := testLog()
+	pools := ratelimit.NewListener(tcp, lim)
+	plain := redirectServer(h, pools, log)
+	go plain.Serve(pools)
+	defer plain.Close()
+	h1 := &http.Client{Transport: &http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+		return s.dial("192.0.2.1", false)
+	}}}
+	for i, c := range []struct {
+		name, scheme, addr string
+		client             *http.Client
+	}{{"HTTP/2", "https", s.addr, s.client(false)}, {"HTTP/2, a node", "https", s.addr, s.client(true)},
+		{"HTTP/1.1", "https", s.addr, h1}, {"port 80", "http", tcp.Addr().String(), h1}} {
+		resp, err := c.client.Do(&http.Request{Method: "OPTIONS", URL: &url.URL{Scheme: c.scheme, Host: c.addr, Opaque: "*"}})
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		resp.Body.Close()
+		c.client.CloseIdleConnections()
+		if heard.Load() != int64(i+1) {
+			t.Fatalf("%s: the handler didn't hear of it", c.name)
+		}
 	}
 }

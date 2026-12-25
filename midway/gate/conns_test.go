@@ -3,7 +3,9 @@
 package gate
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -117,6 +119,290 @@ func TestConnLimiterFairShare(t *testing.T) {
 	// would then hold as much as the one it displaced.
 	if _, _, ok := l.testAdmit("[2001:db8:1::1]:1"); ok {
 		t.Fatal("a site with one busy connection lost it to a newcomer that would hold as much")
+	}
+}
+
+// The sites of one allocation can't fill the listener between them either,
+// one busy connection each: once full, a newcomer from another allocation
+// closes one of theirs, for as long as they hold more than their part.
+func TestConnLimiterAllocationShare(t *testing.T) {
+	const slots = 64 // so an allocation may keep 4
+	var l *ConnLimiter
+	clk := time.Unix(1000, 0)
+	busy := func(addr string) (*limitedConn, *testConn, bool) {
+		lc, tc, ok := l.testAdmit(addr)
+		if ok {
+			l.ConnState(lc, http.StateActive)
+		}
+		return lc, tc, ok
+	}
+	// fill takes n places from as many /48s of one IPv6 /32.
+	fill := func(n int) (crowd []*testConn) {
+		l = NewConnLimiter(slots, 4, 16)
+		l.now = func() time.Time { clk = clk.Add(time.Millisecond); return clk }
+		for i := range n {
+			_, tc, ok := busy(fmt.Sprintf("[2001:db8:%x::1]:1", i))
+			if !ok {
+				t.Fatalf("connection %d refused, and the listener isn't full", i)
+			}
+			crowd = append(crowd, tc)
+		}
+		return crowd
+	}
+	closed := func(conns []*testConn) (n int) {
+		for _, tc := range conns {
+			if tc.closed {
+				n++
+			}
+		}
+		return n
+	}
+
+	crowd := fill(slots)
+	if _, _, ok := busy("[2001:db8:ffff::1]:1"); ok {
+		t.Fatal("the allocation that holds everything closed one of its own for one more")
+	}
+	// Visitors from as many allocations: each gets in until the crowd is down
+	// to its part, and none goes for the next.
+	var visitors []*testConn
+	for i := range slots {
+		_, tc, ok := busy(fmt.Sprintf("[3fff:%x::1]:1", i))
+		if want := i < slots-slots/allocationShare; ok != want {
+			t.Fatalf("visitor %d: admitted %v, want %v", i, ok, want)
+		}
+		if ok {
+			visitors = append(visitors, tc)
+		}
+	}
+	if closed(crowd) != len(visitors) || closed(visitors) != 0 || l.Conns() != slots {
+		t.Fatalf("%d of the crowd and %d visitors closed for %d visitors, %d connections held", closed(crowd), closed(visitors), len(visitors), l.Conns())
+	}
+
+	// The crowd goes before a site elsewhere that holds more than any of its
+	// sites, but is all there is of its allocation.
+	crowd = fill(slots - 2)
+	_, a, _ := busy("198.51.100.1:1")
+	_, b, _ := busy("198.51.100.2:1")
+	for i := range 20 {
+		if _, _, ok := busy(fmt.Sprintf("[3fff:%x::1]:1", i)); !ok {
+			t.Fatalf("visitor %d refused", i)
+		}
+	}
+	if a.closed || b.closed || closed(crowd) != 20 {
+		t.Fatalf("closed: %v and %v of the site, %d of the crowd", a.closed, b.closed, closed(crowd))
+	}
+
+	// In the allocation it is the biggest site's that goes, and of those the
+	// one with no request at an upstream.
+	crowd = fill(slots - 3)
+	var site []*testConn
+	for i := range 3 {
+		lc, tc, _ := busy(fmt.Sprintf("[2001:db8:ffff::1]:%d", i))
+		if i != 1 {
+			lc.atUpstream()
+		}
+		site = append(site, tc)
+	}
+	if _, _, ok := busy("203.0.113.1:1"); !ok || !site[1].closed || closed(site) != 1 || closed(crowd) != 0 {
+		t.Fatalf("admitted: %v; closed: %d of the biggest site, %d of the others", ok, closed(site), closed(crowd))
+	}
+	if _, _, ok := busy("203.0.113.1:2"); !ok || !site[0].closed || closed(site) != 2 || closed(crowd) != 0 {
+		t.Fatalf("admitted: %v; closed: %d of the biggest site, %d of the others", ok, closed(site), closed(crowd))
+	}
+}
+
+// Whoever holds more than a share of a full listener makes room for others and
+// for themselves: coming back at once for each connection that was closed gets
+// them none of the places of whoever came in for it, least of all of somebody
+// who is still shaking hands.
+func TestConnLimiterCrowdComesBack(t *testing.T) {
+	const slots = 64
+	var l *ConnLimiter
+	clk := time.Unix(1000, 0)
+	later := func(d time.Duration) { clk = clk.Add(d) }
+	open := func(format string, a ...any) *limitedConn { // nil if refused
+		later(time.Millisecond)
+		if lc, _, ok := l.testAdmit(fmt.Sprintf(format, a...)); ok {
+			return lc
+		}
+		return nil
+	}
+	busy := func(format string, a ...any) *limitedConn {
+		lc := open(format, a...)
+		if lc != nil {
+			l.ConnState(lc, http.StateActive)
+		}
+		return lc
+	}
+	closed := func(conns ...*limitedConn) (n int) {
+		for _, lc := range conns {
+			if lc.Conn.(*testConn).closed {
+				n++
+			}
+		}
+		return n
+	}
+	start := func(slots int) {
+		l = NewConnLimiter(slots, 4, 16)
+		l.now = func() time.Time { return clk }
+	}
+
+	for _, c := range []struct {
+		name, from string
+		sources    int
+	}{
+		{"an allocation with a site for each connection", "[2001:db8:%x::1]:1", slots},
+		{"sixteen addresses all over", "%d.51.100.1:1", 16},
+	} {
+		start(slots)
+		var crowd []*limitedConn
+		next := 0
+		more := func() {
+			next++
+			if lc := busy(c.from, 100+next%c.sources); lc != nil {
+				crowd = append(crowd, lc)
+			}
+		}
+		holds := func() int { return len(crowd) - closed(crowd...) }
+		for range slots {
+			more()
+		}
+		visitor := open("203.0.113.1:1")
+		if visitor == nil || holds() != slots-1 {
+			t.Fatalf("%s: the visitor's connection: %v, and %d of the crowd's", c.name, visitor, holds())
+		}
+		comesBack := func(while string) {
+			t.Helper()
+			for range slots {
+				if more(); closed(visitor) != 0 {
+					t.Fatalf("%s: the crowd took the visitor's place %s", c.name, while)
+				}
+			}
+		}
+		comesBack("before the first request")
+		later(settling / 2)
+		comesBack("before the first request, which takes long")
+		l.ConnState(visitor, http.StateActive)
+		later(2 * settling)
+		comesBack("during a request")
+		l.ConnState(visitor, http.StateIdle)
+		comesBack("right after a request")
+
+		// Other visitors take one of the crowd's too, until there is one that
+		// has been idle for a while.
+		if busy("192.0.2.1:1") == nil || closed(visitor) != 0 || holds() != slots-2 {
+			t.Fatalf("%s: the next visitor: closed %v, and the crowd holds %d", c.name, closed(visitor) != 0, holds())
+		}
+		later(settling)
+		if busy("192.0.2.2:1") == nil || closed(visitor) != 1 || holds() != slots-2 {
+			t.Fatalf("%s: idle for %v: closed %v, and the crowd holds %d", c.name, settling, closed(visitor) != 0, holds())
+		}
+	}
+
+	// The crowd makes room for itself with what is idle among its own.
+	start(slots)
+	var crowd []*limitedConn
+	const site = "[2001:db8:%x::1]:1"
+	for i := range slots {
+		crowd = append(crowd, busy(site, i))
+	}
+	l.ConnState(crowd[7], http.StateIdle)
+	later(settling)
+	if busy(site, 0x200) == nil || closed(crowd[7]) != 1 || closed(crowd...) != 1 {
+		t.Fatalf("no place for one more of the crowd: its idle one closed %v, %d in all", closed(crowd[7]) != 0, closed(crowd...))
+	}
+
+	// Somebody else from the crowd's allocation gets the place of a busy one
+	// of the biggest site in it, and keeps that too.
+	start(slots)
+	crowd = nil
+	for i := range slots {
+		crowd = append(crowd, busy("198.51.%d.%d:1", i/2, i%2))
+	}
+	neighbour := open("198.51.200.1:1")
+	if neighbour == nil || closed(crowd...) != 1 {
+		t.Fatalf("a neighbour of the crowd: %v, %d of the crowd closed", neighbour, closed(crowd...))
+	}
+	for i := range slots / 2 {
+		busy("198.51.%d.9:1", i)
+	}
+	if closed(neighbour) != 0 {
+		t.Fatal("the neighbour's place went to the crowd")
+	}
+
+	// Connections that never ask for anything, from everywhere, are no reason
+	// to close busy ones, nor to refuse anybody.
+	start(slots)
+	var asked []*limitedConn
+	for i := range 6 {
+		asked = append(asked, busy("198.51.100.%d:1", i))
+	}
+	for i := range 10 * slots {
+		if open("[2001:%x::1]:1", i) == nil {
+			t.Fatalf("silent connection %d refused", i)
+		}
+	}
+	if n := closed(asked...); n != 0 {
+		t.Fatalf("%d busy connections closed for silent ones", n)
+	}
+	if busy("198.51.100.7:1") == nil || closed(asked...) != 0 {
+		t.Fatal("refused, or let in for a busy one, while most are silent")
+	}
+
+	// Two behind one address, whose share one of them holds: it is their own
+	// that are closed for the connections they open next, longest at rest
+	// first.
+	start(0)
+	for range l.perSource {
+		busy("198.51.100.7:1")
+	}
+	neighbour = open("198.51.100.7:2")
+	for range l.perSource - 1 {
+		busy("198.51.100.7:1")
+	}
+	if closed(neighbour) != 0 {
+		t.Fatal("the place of somebody behind the same address went to who holds their share")
+	}
+
+	// A listener too small for shares refuses rather than fail.
+	start(1)
+	busy("198.51.100.1:1")
+	if busy("203.0.113.1:1") != nil {
+		t.Fatal("two connections in a listener for one")
+	}
+}
+
+// A crowd that opens its silent connections again before any has been idle for
+// settling closes those, not the one of somebody whose handshake takes longer
+// than each of them lasts.
+func TestConnLimiterCrowdRenews(t *testing.T) {
+	const slots = 256                             // so an allocation may keep 16
+	for _, allocations := range []int{1, 4, 16} { // with 16 nobody holds more than a share
+		clk := time.Unix(1000, 0)
+		l := NewConnLimiter(slots, 64, 256)
+		l.now = func() time.Time { return clk }
+		next := 0
+		open := func() *limitedConn { // each from a site of its own
+			clk = clk.Add(time.Millisecond)
+			lc, _, ok := l.testAdmit(fmt.Sprintf("10.%d.%d.1:1", next%allocations, next/allocations%256))
+			if next++; !ok {
+				t.Fatalf("%d allocations: connection %d of the crowd refused", allocations, next)
+			}
+			return lc
+		}
+		for i := range slots {
+			if lc := open(); i%3 != 0 { // a third stays silent
+				l.ConnState(lc, http.StateActive)
+			}
+		}
+		visitor, tc, ok := l.testAdmit("203.0.113.1:1")
+		for range 300 { // a handshake from the other side of the world
+			open()
+		}
+		if !ok || tc.closed {
+			t.Fatalf("%d allocations: admitted %v, closed %v by a crowd that opened 300 connections in 300 ms", allocations, ok, tc.closed)
+		}
+		l.ConnState(visitor, http.StateActive)
 	}
 }
 
@@ -317,6 +603,7 @@ func TestConnLimiterMakesRoomWithinAClientsShare(t *testing.T) {
 	if _, _, ok := l.testAdmit("198.51.100.9:1"); !ok || a == nil {
 		t.Fatal("refused within the site's share")
 	}
+	clk = clk.Add(settling) // it may be shaking hands until then
 	if _, _, ok := l.testAdmit("198.51.100.10:1"); !ok || !atc.closed {
 		t.Fatalf("at the site's share: admitted %v, its longest-idle connection closed %v", ok, atc.closed)
 	}
@@ -340,6 +627,34 @@ func (w *world) serveLimited(t *testing.T, h2 bool, l *ConnLimiter) *httptest.Se
 	t.Cleanup(srv.Close)
 	t.Cleanup(w.letGo)
 	return srv
+}
+
+// A gate that stops doesn't wait for somebody who connected and says
+// nothing.
+func TestStopClosesSilentConnections(t *testing.T) {
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
+	l := NewConnLimiter(0, 0, 0)
+	srv := w.serveLimited(t, false, l)
+	srv.Config.RegisterOnShutdown(l.CloseIdle)
+	c, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	eventually(t, "the server has the connection", func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		for c := range l.conns {
+			return c.idle
+		}
+		return false
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := srv.Config.Shutdown(ctx); err != nil || time.Since(start) > 3*time.Second {
+		t.Fatalf("stopped after %v: %v", time.Since(start).Round(time.Millisecond), err)
+	}
 }
 
 // fresh sends one request on a connection of its own.
@@ -395,4 +710,46 @@ func busyConns(l *ConnLimiter) (n int) {
 		}
 	}
 	return n
+}
+
+// A connection that has been idle for long enough ends, and on HTTP/2 its
+// client is told. One with a request at its upstream goes on.
+func TestEndIdle(t *testing.T) {
+	const host, after = "app.midway.test", 300 * time.Millisecond
+	for _, proto := range []string{"h2", "http/1.1"} {
+		t.Run(proto, func(t *testing.T) {
+			w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
+			l := NewConnLimiter(0, 0, 0)
+			addr, _ := w.serveTLS(t, l)
+			go l.EndIdle(t.Context(), after)
+			c, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true, ServerName: host, NextProtos: []string{proto}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if proto == "h2" {
+				h := "\x82\x87\x04\x05/hold\x01" + string(rune(len(host))) + host // GET, https, the path and the host (RFC 7541)
+				io.WriteString(c, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+				c.Write(h2Frame(h2Headers, 5, 1, []byte(h)))
+			} else {
+				io.WriteString(c, "GET /hold HTTP/1.1\r\nHost: "+host+"\r\n\r\n")
+			}
+			eventually(t, "a request at the upstream", func() bool { return w.held.Load() == 1 })
+			time.Sleep(2 * after)
+			if l.Conns() != 1 {
+				t.Fatal("a connection with a request ended")
+			}
+			w.letGo()
+			c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			b, err := io.ReadAll(c)
+			if err != nil || !bytes.Contains(b, []byte("/hold")) {
+				t.Fatalf("the answer, and then the connection's end: %q %v", b, err)
+			}
+			// The last request that was taken, and no error.
+			if bye := h2Frame(7, 0, 0, []byte{0, 0, 0, 1, 0, 0, 0, 0}); proto == "h2" && bytes.Count(b, bye) != 1 {
+				t.Errorf("the client isn't told that its connection ends: %q", b)
+			}
+			eventually(t, "the limiter to let go of the connection", func() bool { return l.Conns() == 0 })
+		})
+	}
 }

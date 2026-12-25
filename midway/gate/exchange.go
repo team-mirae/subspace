@@ -32,6 +32,16 @@ const (
 	ReadIdle = 60 * time.Second
 	// WriteIdle is how long a write of response bytes may be stuck.
 	WriteIdle = 60 * time.Second
+
+	// NoTimeout is as good as none: a hundred years. A gate's server has it
+	// for its ReadTimeout and its WriteTimeout, which gives every HTTP/2
+	// stream both deadlines from its start, and in between its reads and
+	// writes an exchange goes back to them. For a deadline first set on a
+	// stream that the client has given up already would run its time, and
+	// the server would keep the stream until then, with all that came with
+	// the request. One that ran when the stream ended has been stopped, and
+	// is not set again.
+	NoTimeout = 100 * 365 * 24 * time.Hour
 )
 
 // Nor may it crawl. A client that reads a large response, or sends a large
@@ -67,12 +77,16 @@ type exchange struct {
 	// write. On HTTP/1 it is the connection's and only fails writes that
 	// are late, so it can stay.
 	h2 bool
+	// readRest and writeRest are the server's own timeouts for a stream
+	// (NoTimeout), which hold while nothing is read or written; 0 for none.
+	readRest, writeRest time.Duration
 
 	rt    *route
 	ip    string    // the client's address
 	user  string    // the signed-in user, on user routes
 	until time.Time // when that user's session ends
 	keys  []string  // what the client is counted as on rt (limitKeys)
+	taken bool      // rt's limits admitted the request (limits.admit)
 	// noStrike: the browser says another page made it send this request, so
 	// refusing it must not count against the visitor.
 	noStrike bool
@@ -85,9 +99,10 @@ type exchange struct {
 	writeWait time.Duration
 	// cancel ends the proxied request; for an upgraded connection that
 	// closes both of its ends. timer calls it when the session is over.
-	cancel context.CancelFunc
-	timer  *time.Timer
-	gzip   *gzipBody // the answer's body, if the gate compresses it
+	cancel  context.CancelFunc
+	timer   *time.Timer
+	endless bool      // the answer never finishes (guarded by upgrades.mu)
+	gzip    *gzipBody // the answer's body, if the gate compresses it
 	// The writer has no deadlines to set (a test recorder): don't keep asking.
 	noWriteDeadline, noReadDeadline bool
 
@@ -128,9 +143,20 @@ func (g *Gate) newExchange(w http.ResponseWriter, r *http.Request) *exchange {
 	// cut there (round-7 #206). The first write arms it.
 	if !x.h2 {
 		x.armWrite()
+	} else if srv, _ := r.Context().Value(http.ServerContextKey).(*http.Server); srv != nil {
+		x.readRest, x.writeRest = srv.ReadTimeout, srv.WriteTimeout
 	}
 	w.Header().Set("Strict-Transport-Security", hsts)
 	return x
+}
+
+// rested is the deadline while nothing is waited for, with a timeout of d
+// (readRest, writeRest).
+func rested(d time.Duration) time.Time {
+	if d <= 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(d)
 }
 
 func (x *exchange) Header() http.Header { return x.w.Header() }
@@ -150,6 +176,12 @@ func (x *exchange) WriteHeader(code int) {
 		// browsers act on some of their headers.
 		h.Del("Set-Cookie")
 		h.Del("Clear-Site-Data")
+		// Over HTTP/2 the server writes it from another goroutine, which it
+		// doesn't wait for once the client has taken the request back, and the
+		// proxy clears the map as soon as this returns: a crash of the whole
+		// process. Of a map with a length in it the server takes a copy, and
+		// leaves the length out, as HTTP/1 does.
+		h.Set("Content-Length", "0")
 	}
 	start := x.armWrite()
 	x.w.WriteHeader(code)
@@ -227,7 +259,7 @@ func (x *exchange) disarmWrite(start time.Time, n int) {
 	x.wrote += int64(n)
 	x.writeWait += time.Since(start)
 	if x.h2 && x.g.writeIdle > 0 && !x.hijacked && !x.noWriteDeadline {
-		x.rc.SetWriteDeadline(time.Time{})
+		x.rc.SetWriteDeadline(rested(x.writeRest))
 	}
 }
 
@@ -308,7 +340,7 @@ func (b *guardedBody) Read(p []byte) (int, error) {
 	armed := b.x.readDeadline(start.Add(d))
 	n, err := b.src.Read(p)
 	if armed {
-		b.x.readDeadline(time.Time{})
+		b.x.readDeadline(rested(b.x.readRest))
 	}
 	b.got += int64(n)
 	b.wait += time.Since(start)
@@ -329,8 +361,8 @@ func (b *guardedBody) Read(p []byte) (int, error) {
 
 func (b *guardedBody) Close() error { return b.src.Close() }
 
-// readDeadline sets the deadline for one read of the body (or clears it,
-// with the zero time) and reports whether it did.
+// readDeadline sets the deadline for one read of the body (or the one after
+// it: rested) and reports whether it did.
 func (x *exchange) readDeadline(t time.Time) bool {
 	if x.g.readIdle <= 0 {
 		return false

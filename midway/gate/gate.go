@@ -94,8 +94,10 @@ type Gate struct {
 	// (DefaultMaxUpgradesPerSite); no limit if 0.
 	upgradesPerSite int
 	// headerWait is how long an upstream may take to start its answer
-	// (UpstreamHeaderTimeout).
+	// (UpstreamHeaderTimeout), and maxHeader the most bytes the answer's
+	// headers may hold (UpstreamMaxHeader).
 	headerWait time.Duration
+	maxHeader  int
 	// After waitAfter (LongWaitAfter) a request waits on for its
 	// upstream's headers only while its site holds fewer than
 	// longWaitsPerSite such waits (DefaultMaxLongWaitsPerSite; 0: no limit).
@@ -150,7 +152,7 @@ func New(source ConfigSource, log *slog.Logger) *Gate {
 	return &Gate{source: source, log: log, errLog: slog.NewLogLogger(log.Handler(), slog.LevelInfo), now: time.Now, secret: sec, port: "443",
 		routes: map[string]*route{}, jtis: map[string]time.Time{},
 		readIdle: ReadIdle, writeIdle: WriteIdle, minRate: MinRate, progressGrace: ProgressGrace,
-		upgradesPerSite: DefaultMaxUpgradesPerSite, headerWait: UpstreamHeaderTimeout,
+		upgradesPerSite: DefaultMaxUpgradesPerSite, headerWait: UpstreamHeaderTimeout, maxHeader: UpstreamMaxHeader,
 		waitAfter: LongWaitAfter, longWaitsPerSite: DefaultMaxLongWaitsPerSite, limits: newLimits(), unserved: map[string]bool{},
 		gzip: gzipBudget{max: int64(CompressMemory(defaultMemory))}}
 }
@@ -184,6 +186,16 @@ func (g *Gate) SetUpstreamHeaderTimeout(d time.Duration) {
 		d = UpstreamHeaderTimeout
 	}
 	g.headerWait = d
+}
+
+// SetMaxUpstreamHeader sets how many bytes the headers of an upstream's
+// answer may hold (default UpstreamMaxHeader; below 1, the default). Call
+// it before the first Refresh.
+func (g *Gate) SetMaxUpstreamHeader(n int) {
+	if n < 1 {
+		n = UpstreamMaxHeader
+	}
+	g.maxHeader = n
 }
 
 // Refresh asks the source for the configuration once. A source that waits
@@ -289,7 +301,7 @@ func (g *Gate) install(cfg *api.GateConfig) {
 		if was := old[r.Host]; was != nil && was.up.key == key && was.up.admit(revoked, revKey) {
 			rt.up = was.up
 		} else {
-			rt.up = newUpstream(key, pool, revoked, revKey, g.headerWait)
+			rt.up = newUpstream(key, pool, revoked, revKey, g.headerWait, g.maxHeader)
 		}
 		rt.proxy = g.newProxy(rt)
 		routes[r.Host] = rt
@@ -302,7 +314,7 @@ func (g *Gate) install(cfg *api.GateConfig) {
 	// now; the ones still carrying a request close when it ends.
 	for host, was := range old {
 		if now := routes[host]; now == nil || now.up != was.up {
-			was.up.tr.CloseIdleConnections()
+			was.up.closeIdle()
 		}
 	}
 	g.endRoutes(old, routes)
@@ -540,6 +552,11 @@ func pathRuneRefused(r rune) bool {
 func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	x := g.newExchange(rw, r)
 	defer x.finish()
+	defer func() {
+		if !x.taken {
+			connOf(r).noteRefused(r)
+		}
+	}()
 	var w http.ResponseWriter = x
 	host, ok := g.hostName(r.Host)
 	if !ok {
@@ -600,6 +617,8 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer g.limits.release(x.keys)
+	x.taken = true
+	connOf(r).noteInTime()
 	// Geo and anonymizer lists aren't loaded yet; spec §3e: missing data makes
 	// the rule fail closed for every route that uses it.
 	if rt.Geo != "" || rt.DenyAnonymizer {
@@ -679,6 +698,7 @@ func (g *Gate) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 // listener is not an open redirect for arbitrary Host values).
 func (g *Gate) RedirectHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer connOf(r).noteRefused(r) // no route's rate counts a request here
 		host, ok := g.hostName(r.Host)
 		if !ok || !canonicalPath(r.URL) {
 			http.Error(w, "bad request", http.StatusBadRequest)
@@ -698,6 +718,9 @@ func (g *Gate) RedirectHandler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		// The address and no page: Redirect writes one, with the address in
+		// it again, unless the type is set.
+		w.Header()["Content-Type"] = nil
 		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusMovedPermanently)
 	})
 }

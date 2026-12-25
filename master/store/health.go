@@ -38,23 +38,38 @@ type Health struct {
 	// the store was opened.
 	JournalShortened time.Time
 	JournalKept      time.Duration
+	// JournalMissingFrom and JournalMissingTo are the commits whose rows were
+	// gone from the end of the journal, and no longer in the log, when the
+	// store was opened. Zero if none were.
+	JournalMissingFrom, JournalMissingTo uint64
+	// JournalDamaged names a journal file in which a backup found records
+	// that can't be read, and JournalDamage how many bytes of it. Empty if
+	// none did since the store was opened.
+	JournalDamaged string
+	JournalDamage  int
 }
 
 // OK reports whether nothing is wrong.
 func (h Health) OK() bool {
-	return h.Broken == nil && h.SnapshotErr == nil && h.JournalShortened.IsZero()
+	return h.Broken == nil && h.SnapshotErr == nil && h.JournalDamaged == "" && h.JournalMissingTo == 0 && h.JournalShortened.IsZero()
 }
 
 // String is one line for an operator; empty when nothing is wrong.
 func (h Health) String() string {
 	switch {
 	case h.Broken != nil:
-		return fmt.Sprintf("BROKEN: commits are refused after an I/O failure (%v); restart master", h.Broken)
+		return fmt.Sprintf("BROKEN: commits are refused after an I/O failure (%v); see to the disk first, then restart master", h.Broken)
 	case h.SnapshotStopped:
 		return fmt.Sprintf("SNAPSHOTS STOPPED: %v; commits are still durable in the log (%d since the last snapshot), which now only grows, and backups fail too", h.SnapshotErr, h.Unsnapshotted)
 	case h.SnapshotErr != nil:
 		return fmt.Sprintf("snapshot failing (%d in a row): %v; commits are still durable in the log (%d since the last snapshot); next try %s",
 			h.SnapshotFailures, h.SnapshotErr, h.Unsnapshotted, h.SnapshotRetry.UTC().Format(time.RFC3339))
+	case h.JournalDamaged != "":
+		return fmt.Sprintf("audit journal damaged: %d bytes of %s can't be read, and backups are made without them; "+
+			"look at the disk, and at who was on this host", h.JournalDamage, h.JournalDamaged)
+	case h.JournalMissingTo != 0:
+		return fmt.Sprintf("audit journal incomplete: at the start its end lacked the rows of commits %d to %d, and nothing else holds them; "+
+			"look at the disk, and at who was on this host", h.JournalMissingFrom, h.JournalMissingTo)
 	case !h.JournalShortened.IsZero():
 		return fmt.Sprintf("audit journal rotating fast: at %s a segment whose newest record was %s old was deleted to stay within the size cap; "+
 			"find what is writing so much (master audit), and copy the journal.* files off the host if you need that history",
@@ -71,6 +86,22 @@ func (s *Store) journalShortened(age time.Duration) {
 	s.hmu.Unlock()
 	s.log.Warn("store: audit journal rotating fast; deleted a segment younger than the minimum age", "newest_record_age", age.Round(time.Second),
 		"min_age", s.opts.JournalMinAge, "max_segments", s.opts.JournalMaxKeep)
+}
+
+// journalMissing records that the journal ended before the snapshot.
+func (s *Store) journalMissing(from, to uint64) {
+	s.hmu.Lock()
+	s.health.JournalMissingFrom, s.health.JournalMissingTo = from, to
+	s.hmu.Unlock()
+	s.log.Error("store: the end of the audit journal is missing", "from_seq", from, "to_seq", to)
+}
+
+// journalDamaged records that a backup left out part of a journal file.
+func (s *Store) journalDamaged(file string, skipped int) {
+	s.hmu.Lock()
+	s.health.JournalDamaged, s.health.JournalDamage = file, skipped
+	s.hmu.Unlock()
+	s.log.Error("store: the audit journal is damaged; the backup is made without the records that can't be read", "file", file, "bytes", skipped)
 }
 
 // Health returns the store's condition. It takes no lock a commit holds for

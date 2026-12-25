@@ -51,6 +51,9 @@ func cmdRepair(args []string) error {
 }
 
 func repair(data string, accept bool, who store.Actor, out io.Writer) error {
+	if err := checkRestored(data); err != nil {
+		return err
+	}
 	var opts store.Options
 	if accept {
 		opts.AcceptLoss = &who

@@ -129,6 +129,11 @@ func writeFileAtomic(path string, data []byte) error {
 	return syncDir(dir)
 }
 
+// WriteFile writes data to path the way the store writes its own files: whole
+// and on the disk before it has its name, and nothing left of it otherwise.
+// (A process that is killed meanwhile leaves a file named .tmp-<name>-*.)
+func WriteFile(path string, data []byte) error { return writeFileAtomic(path, data) }
+
 func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
@@ -195,9 +200,14 @@ func (w *walFile) append(payload []byte) error {
 		w.f.Seek(off, io.SeekStart)
 		return fmt.Errorf("store: log write: %w", err)
 	}
+	return w.sync()
+}
+
+// sync has what was written to the log put on the disk. After a failure the
+// page cache state is unknown; the store must not be used further (see
+// Store.broken).
+func (w *walFile) sync() error {
 	if err := w.f.Sync(); err != nil {
-		// After a failed fsync the page cache state is unknown; the store
-		// must not be used further (see Store.broken).
 		return fmt.Errorf("store: log fsync: %w", err)
 	}
 	return nil

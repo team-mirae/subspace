@@ -540,7 +540,7 @@ func (w *world) restoreFrom(backup []byte, seq uint64, stamp bool) *world {
 	}
 	w.t.Cleanup(func() { s.Close() })
 	if stamp {
-		if err := db.MarkRestored(s, host, seq); err != nil {
+		if _, err := db.MarkRestored(s, host, seq); err != nil {
 			w.t.Fatal(err)
 		}
 	}

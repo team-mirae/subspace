@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/base32"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -214,10 +215,78 @@ const RestoreID = "restore"
 
 // MarkRestored records that the store was just restored from a backup at
 // store sequence seq. master restore calls it.
-func MarkRestored(s *store.Store, actor store.Actor, seq uint64) error {
-	return s.Update(actor, "restore", func(tx *store.Tx) error {
+//
+// It also removes every session, and every registration link that the backup
+// holds as unused: which of them were ended or used after the backup was taken
+// is not known any more. Nor are the nodes that were enrolled since then: the
+// addresses they were given are passed over (passNewer).
+//
+// A rule that is newer than the backup must not keep the store from being
+// restored, and a row is checked against all of them whenever it is written. So
+// nothing is written but the tranches, each in a commit of its own. The errors
+// of those that break a rule (a name reserved since) are in asIs. They stay as
+// they were, and give out no address, because that takes a write as well.
+func MarkRestored(s *store.Store, actor store.Actor, seq uint64) (asIs []error, err error) {
+	var tranches []model.Tranche
+	s.View(func(v *store.View) error { tranches = store.List(v, Tranches); return nil })
+	for _, t := range tranches {
+		if !t.Subnet4.IsValid() {
+			continue // the relays'
+		}
+		err := s.Update(actor, "restore", func(tx *store.Tx) error {
+			passNewer(&t, store.Rows(tx, Nodes))
+			return store.Put(tx, Tranches, t)
+		})
+		if errors.Is(err, store.ErrConstraint) {
+			asIs = append(asIs, fmt.Errorf("tranche %s: %w", t.Name, err))
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	return asIs, s.Update(actor, "restore", func(tx *store.Tx) error {
+		for _, x := range store.List(tx, Sessions) {
+			if err := store.Delete(tx, Sessions, x.ID); err != nil {
+				return err
+			}
+		}
+		for _, l := range store.Filter(tx, RegLinks, func(l *RegistrationLink) bool { return l.UsedAt.IsZero() }) {
+			if err := store.Delete(tx, RegLinks, l.ID); err != nil {
+				return err
+			}
+		}
 		return store.Put(tx, Restores, RestoreRow{ID: RestoreID, At: tx.Now(), Seq: seq})
 	})
+}
+
+// restoreSkip is how many addresses of a tranche a restore passes over at
+// least, or a quarter of them where that is less.
+const restoreSkip = 256
+
+// passNewer moves the round in which t's addresses are given out
+// (coord.AllocIP4) on by restoreSkip. The next ones in it are what nodes got
+// that were enrolled after the backup, and peers may still hold flows, rules
+// or known_hosts lines for those: like the address of a deleted node they are
+// not for the next one. It goes on by a random part of another quarter of the
+// tranche, because the same backup may be restored again: the nodes that were
+// enrolled in between are as unknown then.
+func passNewer(t *model.Tranche, nodes []*model.Node) {
+	last := t.LastIP4
+	for _, n := range nodes { // an older tranche doesn't say: the highest in use
+		if !t.LastIP4.IsValid() && t.Subnet4.Contains(n.MeshIP4) && (!last.IsValid() || last.Less(n.MeshIP4)) {
+			last = n.MeshIP4
+		}
+	}
+	if !t.Subnet4.Contains(last) {
+		last = t.Subnet4.Addr()
+	}
+	a, b, size := last.As4(), t.Subnet4.Addr().As4(), uint32(1)<<(32-t.Subnet4.Bits())
+	base := binary.BigEndian.Uint32(b[:])
+	var r [4]byte
+	rand.Read(r[:])
+	quarter := size / 4
+	at := (binary.BigEndian.Uint32(a[:]) - base + min(restoreSkip, quarter) + binary.BigEndian.Uint32(r[:])%max(quarter, 1)) % size
+	binary.BigEndian.PutUint32(a[:], base+at)
+	t.LastIP4 = netip.AddrFrom4(a)
 }
 
 // RestoredAt returns when the store was last restored from a backup.

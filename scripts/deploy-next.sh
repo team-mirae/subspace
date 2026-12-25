@@ -505,6 +505,7 @@ takeover)
 	say "$role: $ip moves from $was to $id"
 	aws ec2 associate-address --allocation-id "$alloc" --instance-id "$id" --allow-reassociation --query AssociationId --output text
 	say "done; the old instance $was keeps running without it (stop it when you're happy)"
+	[ "$role" != master ] || say "until it is stopped, it puts daily backups of its own, older store beside the new master's"
 	;;
 status)
 	for s in "$BASE_STACK" "$MASTER_STACK" "$RELAY_STACK" "$MIDWAY_STACK" "$ALERTS_STACK" "$GUARD_STACK"; do

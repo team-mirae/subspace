@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // tailStore makes a store with three commits, closes it without a
@@ -163,6 +165,169 @@ func TestCrashTailStillRecovers(t *testing.T) {
 		s.jnl.close()
 		s.wal.close()
 		s.lock.Close()
+	}
+}
+
+// A power cut can leave a hole in the end of the journal that wasn't synced
+// yet: a damaged record, or a page that never arrived, with whole records
+// behind it. While the log has all of them, the store opens and writes them
+// again. It refuses, and leaves the file alone, when the hole is in what a
+// snapshot has taken out of the log, and when there is more behind it than
+// the log accounts for.
+func TestJournalHole(t *testing.T) {
+	src := t.TempDir()
+	s, _ := open(t, src)
+	for i := range 8 {
+		addParent(t, s, fmt.Sprintf("p%d", i+1), fmt.Sprint(i+1))
+		if i == 1 {
+			if err := s.Snapshot(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	crash(s)
+	files := map[string][]byte{}
+	for _, name := range []string{snapshotName, walName, journalName} {
+		files[name], _ = os.ReadFile(filepath.Join(src, name))
+	}
+	ends := func(b []byte) (at []int) {
+		at, off := []int{0}, 0
+		scanFrames(b, func(p []byte) { off += frameHeader + len(p); at = append(at, off) })
+		return at
+	}
+	rec, log := ends(files[journalName]), ends(files[walName])
+	if len(rec) != 9 || len(log) != 7 {
+		t.Fatalf("%d journal and %d log records", len(rec)-1, len(log)-1)
+	}
+	flip := func(at ...int) func(j, l []byte) ([]byte, []byte) {
+		return func(j, l []byte) ([]byte, []byte) {
+			for _, a := range at {
+				j[a] ^= 1
+			}
+			return j, l
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		damage func(journal, log []byte) ([]byte, []byte)
+		opens  bool
+	}{
+		{"in commit 4's record", flip(rec[3] + frameHeader + 5), true},
+		{"in the header of commit 3's, the first after the snapshot", flip(rec[2]), true},
+		{"in commits 3's and 7's", flip(rec[2]+20, rec[6]+20), true},
+		{"zeros from commit 4's to 6's", func(j, l []byte) ([]byte, []byte) { clear(j[rec[3]+3 : rec[5]+40]); return j, l }, true},
+		{"in commit 2's record, which only the journal has", flip(rec[1] + 20), false},
+		{"in commit 4's, and commit 8 is gone from the log", func(j, l []byte) ([]byte, []byte) { j[rec[3]+20] ^= 1; return j, l[:log[5]] }, false},
+		{"in commits 4's and 8's, and commit 8 is gone from the log", func(j, l []byte) ([]byte, []byte) { j[rec[3]+20] ^= 1; j[rec[7]+20] ^= 1; return j, l[:log[5]] }, false},
+	} {
+		dir := t.TempDir()
+		j, l := c.damage(bytes.Clone(files[journalName]), bytes.Clone(files[walName]))
+		for name, b := range map[string][]byte{snapshotName: files[snapshotName], walName: l, journalName: j} {
+			if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s, _, err := Open(dir, testSchema, Options{SnapshotEvery: 1 << 30})
+		now, _ := os.ReadFile(filepath.Join(dir, journalName))
+		if !c.opens {
+			if !errors.Is(err, ErrCorrupt) || !bytes.Equal(now, j) {
+				t.Errorf("%s: not refused, or the refusal changed the journal: %v", c.name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		if rows := auditRows(t, s); len(rows) != 8 || rows[7].Seq != 8 || countParents(t, s) != 8 || !bytes.Equal(now, files[journalName]) {
+			t.Errorf("%s: %d audit rows; the journal is not what it was", c.name, len(rows))
+		}
+		s.Close()
+	}
+}
+
+// Once a snapshot has emptied the log, the journal is the only place its rows
+// are. A store whose journal has lost its end opens, and says which commits'
+// rows are gone; it says nothing while the log can write that end again.
+func TestJournalEndGone(t *testing.T) {
+	src := t.TempDir()
+	s, _ := open(t, src)
+	for i := range 6 {
+		addParent(t, s, fmt.Sprintf("p%d", i+1), fmt.Sprint(i+1))
+	}
+	log, _ := os.ReadFile(filepath.Join(src, walName))
+	s.Close()
+	snap, _ := os.ReadFile(filepath.Join(src, snapshotName))
+	j, _ := os.ReadFile(filepath.Join(src, journalName))
+	at := []int{0}
+	scanFrames(j, func(p []byte) { at = append(at, at[len(at)-1]+frameHeader+len(p)) })
+	for _, c := range []struct {
+		name string
+		j    []byte
+		from uint64 // the first commit whose row is gone; 0: none
+	}{
+		{"whole", j, 0},
+		{"the last record cut short", j[:len(j)-3], 6},
+		{"zeros in its place", append(bytes.Clone(j[:at[5]]), make([]byte, len(j)-at[5])...), 6},
+		{"two records gone", j[:at[4]], 5},
+		{"no journal", nil, 1},
+	} {
+		for _, inLog := range []bool{false, true} {
+			dir := t.TempDir()
+			os.WriteFile(filepath.Join(dir, journalName), c.j, 0o600)
+			if inLog { // a crash before the snapshot
+				os.WriteFile(filepath.Join(dir, walName), log, 0o600)
+			} else {
+				os.WriteFile(filepath.Join(dir, snapshotName), snap, 0o600)
+			}
+			s, _ := open(t, dir)
+			h, want := s.Health(), c.from
+			if inLog {
+				want = 0
+			}
+			if h.JournalMissingFrom != want || (want != 0) != (h.JournalMissingTo == 6) || h.OK() != (want == 0) {
+				t.Errorf("%s, in the log %v: health %q, want the rows from commit %d on reported", c.name, inLog, h, want)
+			}
+			if n := len(auditRows(t, s)); countParents(t, s) != 6 || (want == 0 && n != 6) || (want != 0 && n != int(want)-1) {
+				t.Errorf("%s, in the log %v: %d parents and %d audit rows", c.name, inLog, countParents(t, s), n)
+			}
+			if err := s.Check(time.Second); err != nil {
+				t.Errorf("%s: the store takes commits, and its check says %v", c.name, err)
+			}
+			s.Close()
+		}
+	}
+}
+
+// The rows that are gone are named too when commits came after the snapshot,
+// whose rows the start writes from the log.
+func TestJournalEndGoneBeforeTheLog(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := open(t, dir)
+	for i := range 4 {
+		addParent(t, s, fmt.Sprintf("p%d", i+1), fmt.Sprint(i+1))
+	}
+	s.Close() // with a snapshot
+	s, _ = open(t, dir)
+	addParent(t, s, "p5", "5")
+	addParent(t, s, "p6", "6")
+	crash(s)
+	j, _ := os.ReadFile(filepath.Join(dir, journalName))
+	at := []int{0}
+	scanFrames(j, func(p []byte) { at = append(at, at[len(at)-1]+frameHeader+len(p)) })
+	for _, c := range []struct {
+		left     int // records in the journal
+		from, to uint64
+	}{{6, 0, 0}, {5, 0, 0}, {4, 0, 0}, {3, 4, 4}, {1, 2, 4}, {0, 1, 4}} {
+		os.WriteFile(filepath.Join(dir, journalName), j[:at[c.left]], 0o600)
+		s, _ = open(t, dir)
+		if h := s.Health(); h.JournalMissingFrom != c.from || h.JournalMissingTo != c.to {
+			t.Errorf("%d of 6 records left, the snapshot at 4, two more commits in the log: health %q, want rows %d to %d reported", c.left, h, c.from, c.to)
+		}
+		if n := len(auditRows(t, s)); n != min(c.left, 4)+2 {
+			t.Errorf("%d records left: %d audit rows", c.left, n)
+		}
+		crash(s)
 	}
 }
 

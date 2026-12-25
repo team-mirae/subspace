@@ -402,6 +402,11 @@ connections, and the numbers are lower: with `nf_conntrack_max` at 4096, 1024 op
 For more than one or two busy clients there, raise it
 (`sysctl net.netfilter.nf_conntrack_max=65536`, about 20 MB of memory when full).
 
+The exit host's kernel does the address translation for all its clients, so keep it current. It
+needs the fix for CVE-2026-63913, without which others can end a client's connections: Linux
+5.10.259, 5.15.210, 6.1.176, 6.6.143, 6.12.93, 6.18.35, 7.0.12, or 7.1 and later. A distribution
+may bring the fix to an older version number: the CVE is in its kernel package's changelog then.
+
 While the chosen exit is unavailable the node's internet traffic is held back, not sent out
 directly, and names are looked up only by resolvers reached through the exit; `subspace status`
 says so and why, and `subspace exit off` ends it. `subspace exit --fallback web1` chooses the

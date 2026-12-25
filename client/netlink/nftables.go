@@ -282,6 +282,9 @@ func (a *Allow) icmpTypes() []uint8 {
 	return nil
 }
 
+// CutMark is the conntrack mark bit of a connection cut by a policy change.
+const CutMark uint32 = 1 << 30
+
 // TableSpec is the complete destination-side policy for traffic that
 // arrives on one interface (docs/spec.md §3c, §4). ApplyTable compiles it
 // to an inet table with:
@@ -377,9 +380,6 @@ func (a *Allow) icmpTypes() []uint8 {
 // (e.g. from containers) still pass. Traffic on other interfaces is never
 // affected (base chain policy is accept). Note that a drop in any other
 // table still wins over an accept here.
-// CutMark is the conntrack mark bit of a connection cut by a policy change.
-const CutMark uint32 = 1 << 30
-
 type TableSpec struct {
 	Interface string // the subspace interface, e.g. "subspace0"
 	Priority  int32  // base chain priority; 0 is nft's "filter"

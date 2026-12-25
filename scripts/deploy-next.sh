@@ -8,7 +8,7 @@
 #   scripts/deploy-next.sh build                 the release build (scripts/release.sh, in the build image) into dist/next/<version>
 #   scripts/deploy-next.sh base                  bucket + KEK stack (once)
 #   scripts/deploy-next.sh host master|relay|midway  a new instance with its data volume
-#   scripts/deploy-next.sh alerts                a mail when somebody reads or changes the KEK, the backups or what guards them
+#   scripts/deploy-next.sh alerts                a mail when somebody reads or changes the KEK, the backups or what guards them, and when the hosts send too much
 #   scripts/deploy-next.sh guard                 policies for your own identity: nothing that undoes the rules without a fresh MFA sign-in
 #   scripts/deploy-next.sh push                  upload the build to the bucket
 #   scripts/deploy-next.sh install-master        upgrade master; --new-network: install it and make a new network
@@ -79,6 +79,9 @@ GUARD_STACK=${GUARD_STACK:-subspace-guard}
 MIDWAY_NAME=${MIDWAY_NAME:-midway-1}
 MIDWAY_OWNER=${MIDWAY_OWNER:-svc-midway}
 RELAY_CAP=${RELAY_CAP:-10GB}
+MASTER_TYPE=${MASTER_TYPE:-t4g.small}
+RELAY_TYPE=${RELAY_TYPE:-t4g.small}
+MIDWAY_TYPE=${MIDWAY_TYPE:-t4g.small}
 # The hardware-key rule for superadmins and admins (docs/deploy-next.md).
 HARDWARE_KEYS=${HARDWARE_KEYS:-enforce}
 ATTESTATION_ROOTS=${ATTESTATION_ROOTS:-}
@@ -98,6 +101,12 @@ die() { echo "deploy-next: $*" >&2; exit 1; }
 case $VERSION in '' | .* | *[!A-Za-z0-9._+-]*) die "VERSION '$VERSION': letters, digits, '.', '_', '+' and '-' only" ;; esac
 
 case ${ALERT_TRAIL:-} in '' | full | data-only) ;; *) die "ALERT_TRAIL is full or data-only, not '$ALERT_TRAIL'" ;; esac
+# (Always passed on: a parameter that isn't named keeps what the stack has.)
+case ${ALERT_EGRESS_GB:=5} in
+none) egress=0 ;;
+0* | *[!0-9]*) die "ALERT_EGRESS_GB is a whole number of GB an hour, or none, not '$ALERT_EGRESS_GB'" ;;
+*) egress=${ALERT_EGRESS_GB}000000000 ;;
+esac
 # The rules of the alert stacks are told by "<stack>-Alert": a longer name is cut
 # short in theirs.
 [ ${#ALERTS_STACK} -le 28 ] || die "ALERTS_STACK '$ALERTS_STACK': at most 28 characters"
@@ -170,6 +179,7 @@ deploy_base() {
 	aws cloudformation deploy --stack-name "$BASE_STACK" --template-file deploy/next/base.yaml --no-fail-on-empty-changeset "$@"
 }
 stack_of() { case $1 in master) echo "$MASTER_STACK" ;; relay) echo "$RELAY_STACK" ;; midway) echo "$MIDWAY_STACK" ;; *) die "role must be master, relay or midway" ;; esac; }
+type_of() { case $1 in master) echo "$MASTER_TYPE" ;; relay) echo "$RELAY_TYPE" ;; midway) echo "$MIDWAY_TYPE" ;; *) die "role must be master, relay or midway" ;; esac; }
 eip_of() { case $1 in master) echo "$EIP_MASTER" ;; relay) echo "$EIP_RELAY" ;; midway) echo "${EIP_MIDWAY:?EIP_MIDWAY is not set in $ENVFILE}" ;; esac; }
 instance_of() { output "$(stack_of "$1")" InstanceId; }
 
@@ -348,7 +358,7 @@ base)
 	role_name=$(master_role) || exit 1
 	deploy_base "$role_name"
 	say "bucket $(output "$BASE_STACK" BucketName)"
-	[ -n "$role_name" ] || say "there is no stack $MASTER_STACK yet: `host master` makes it and names its role here"
+	[ -n "$role_name" ] || say "there is no stack $MASTER_STACK yet: \`host master\` makes it and names its role here"
 	role_name=$(parameter "$BASE_STACK" MasterRoleName)
 	case $role_name in '' | None) role_name="no role yet" ;; esac
 	say "the KEK and the backups are read by: $role_name; a session with MFA${KEK_READER_ROLE_ARN:+; $KEK_READER_ROLE_ARN}"
@@ -384,7 +394,8 @@ alerts)
 	kek=$(output "$BASE_STACK" KekArn)
 	b=$(output "$BASE_STACK" BucketName)
 	aws cloudformation deploy --stack-name "$ALERTS_STACK" --template-file deploy/next/alerts.yaml --no-fail-on-empty-changeset \
-		--parameter-overrides KekArn="$kek" BucketName="$b" AlertEmail="$email" ${management:+ManagementEvents="$management"}
+		--parameter-overrides KekArn="$kek" BucketName="$b" AlertEmail="$email" ${management:+ManagementEvents="$management"} \
+		EgressAlarmBytesPerHour="$egress"
 	aws cloudformation deploy --region us-east-1 --stack-name "$ALERTS_STACK-iam" --template-file deploy/aws/iam-alerts.yaml --no-fail-on-empty-changeset \
 		--parameter-overrides AlertEmail="$email"
 	ALERT_EMAIL=$email
@@ -409,7 +420,7 @@ guard)
 	;;
 host)
 	role=${1:?host master|relay|midway}
-	type=t4g.small
+	type=$(type_of "$role") || exit 1
 	aws cloudformation deploy --stack-name "$(stack_of "$role")" --template-file deploy/next/host.yaml \
 		--capabilities CAPABILITY_IAM --no-fail-on-empty-changeset \
 		--parameter-overrides Role="$role" BaseStack="$BASE_STACK" VpcId="$VPC_ID" SubnetId="$SUBNET_ID" \

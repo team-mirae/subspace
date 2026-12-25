@@ -3,6 +3,7 @@
 package scripttest
 
 import (
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -45,8 +46,8 @@ func event(service, name string, params map[string]any, more ...map[string]any) 
 	return map[string]any{"source": "aws." + source, "detail-type": "AWS API Call via CloudTrail", "detail": detail}
 }
 
-// Who reads the KEK or a backup, or changes what guards them or the alerts, is
-// reported by one rule; what isn't theirs by none.
+// Who reads the KEK or a backup, copies a disk, or changes what guards them or the
+// alerts, is reported by one rule; what isn't theirs by none.
 func TestNextAlertsReportWhatTheyShould(t *testing.T) {
 	type m = map[string]any
 	main, iam := alertStacks(t, "true")
@@ -92,6 +93,26 @@ func TestNextAlertsReportWhatTheyShould(t *testing.T) {
 		}
 	}
 	check(main, "", event("s3", "PutBucketPolicy", m{"bucketName": "other"}))
+
+	// A copy of the master's disk holds the KEK too, and a shell reads it: what the
+	// older stack reports of both, this one does.
+	older := at(t, loadedDoc(t, "../../deploy/aws/hyperspace.yaml"), "Resources")
+	for rule, service := range map[string]string{"AlertInstanceTamper": "ec2", "AlertInstanceConnect": "ec2-instance-connect", "AlertDiskShare": "ram"} {
+		names := anyOf(at(t, older, rule, "Properties", "EventPattern", "detail", "eventName"))
+		if len(names) == 0 {
+			t.Errorf("no calls in %s", rule)
+		}
+		for _, a := range names {
+			s := service
+			if a == "CreateKey" {
+				s = "kms"
+			}
+			check(main, rule, event(s, a, m{"volumeId": "vol-0"}))
+		}
+	}
+	check(main, "", event("ec2", "RunInstances", m{}))
+	check(main, "", event("ec2", "DescribeSnapshots", m{}))
+	check(main, "", event("kms", "Decrypt", m{}))
 
 	for _, a := range []string{"StopLogging", "DeleteTrail", "UpdateTrail", "PutEventSelectors"} {
 		check(main, "AlertAuditTamper", event("cloudtrail", a, m{"name": "test-stack-trail"}))
@@ -182,8 +203,32 @@ func TestNextAlertsArrive(t *testing.T) {
 			t.Errorf("%s: the subscription is not AlertEmail's", tm.file)
 		}
 	}
-	if len(alertRules(main)) != 8 || len(alertRules(iam)) != 5 {
+	if len(alertRules(main)) != 11 || len(alertRules(iam)) != 5 {
 		t.Errorf("rules: %v and %v", alertRules(main), alertRules(iam))
+	}
+}
+
+// An hour in which the instances send more than they should is reported: the
+// sum over all of them, those made later among them, so no instance is named.
+func TestNextEgressAlarm(t *testing.T) {
+	main, _ := alertStacks(t, "true")
+	p := at(t, main.resource("AlertEgress"), "Properties").(map[string]any)
+	queries := at(t, p, "Metrics").([]any)
+	if len(queries) != 1 || at(t, queries[0], "Expression") != `SELECT SUM(NetworkOut) FROM SCHEMA("AWS/EC2", InstanceId)` || fmt.Sprint(at(t, queries[0], "Period")) != "3600" {
+		t.Errorf("the alarm watches %v", queries)
+	}
+	if p["Threshold"] != "5000000000" || p["ComparisonOperator"] != "GreaterThanThreshold" || fmt.Sprint(p["EvaluationPeriods"]) != "1" {
+		t.Errorf("the alarm goes off at %v %v, after %v hours", p["ComparisonOperator"], p["Threshold"], p["EvaluationPeriods"])
+	}
+	if to := at(t, p, "AlarmActions").([]any); len(to) != 1 || to[0] != main.ref("AlertTopic") {
+		t.Errorf("the alarm tells %v", to)
+	}
+	if p["AlarmName"] != nil { // AlertPathTamper knows the alarms by <stack>-Alert
+		t.Errorf("the alarm has a name of its own: %v", p["AlarmName"])
+	}
+	off := loadTemplate(t, "../../deploy/next/alerts.yaml", map[string]string{"KekArn": alertKek, "BucketName": "bucket", "AlertEmail": "alice@example.com", "EgressAlarmBytesPerHour": "0"})
+	if r := off.resource("AlertEgress"); r != nil {
+		t.Errorf("an alarm that wasn't wanted: %v", r)
 	}
 }
 
@@ -209,6 +254,13 @@ func TestNextTrail(t *testing.T) {
 				t.Errorf("%v is not for the trail %s", st["Sid"], arn)
 			}
 		}
+		// A log file that somebody deleted stays as an old version, which goes
+		// with MFA only. CloudTrail writes as before.
+		policy, log := at(t, tm.resource("TrailBucketPolicy"), "Properties", "PolicyDocument"), tm.getAtt("TrailBucket.Arn")+"/AWSLogs/123456789012/log.json.gz"
+		refusedTo(t, policy, "s3:DeleteObjectVersion", log, "session with MFA", "root with MFA")
+		for _, a := range []string{"s3:DeleteObject", "s3:PutObject", "s3:GetObject", "s3:GetObjectVersion"} {
+			refusedTo(t, policy, a, log, all...)
+		}
 		if r := tm.resource("TrailBucket"); r["DeletionPolicy"] != "RetainExceptOnCreate" || r["UpdateReplacePolicy"] != "Retain" {
 			t.Error("the trail's bucket goes with the stack")
 		}
@@ -223,23 +275,28 @@ func TestDeployNextAlerts(t *testing.T) {
 	const iam = "aws cloudformation deploy --region us-east-1 --stack-name subspace-alerts-iam --template-file deploy/aws/iam-alerts.yaml --no-fail-on-empty-changeset" +
 		" --parameter-overrides AlertEmail=alice@example.com"
 	mail, none := "ALERT_EMAIL=alice@example.com", "NO_STACKS=subspace-alerts subspace-alerts-iam"
+	const gb5 = " EgressAlarmBytesPerHour=5000000000" // said also when nothing is set, for a stack that has another one
 	for _, c := range []struct {
 		env  []string
 		main string // the main stack's deployment, or none
 		says string
 	}{
-		{[]string{mail, none}, main, ""},
+		{[]string{mail, none}, main + gb5, ""},
 		{[]string{none}, "", "ALERT_EMAIL"},
 		{[]string{"ALERT_EMAIL=none", none}, "", "ALERT_EMAIL=none"},
 		{[]string{"ALERT_EMAIL=alice", none}, "", "not a mail address"},
 		{[]string{"ALERT_EMAIL=a@example.com x@example.com", none}, "", "not a mail address"},
 		// The address a stack has stays without the setting, and so does its trail.
-		{[]string{"OLD_EMAIL=alice@example.com", "TRAILS=org"}, main, ""},
+		{[]string{"OLD_EMAIL=alice@example.com", "TRAILS=org"}, main + gb5, ""},
 		{[]string{mail, none, "TRAILS=org"}, "", "ALERT_TRAIL=data-only"},
-		{[]string{mail, none, "TRAILS=org", "ALERT_TRAIL=data-only"}, main + " ManagementEvents=false", ""},
-		{[]string{mail, none, "TRAILS=org", "ALERT_TRAIL=full"}, main + " ManagementEvents=true", ""},
+		{[]string{mail, none, "TRAILS=org", "ALERT_TRAIL=data-only"}, main + " ManagementEvents=false" + gb5, ""},
+		{[]string{mail, none, "TRAILS=org", "ALERT_TRAIL=full"}, main + " ManagementEvents=true" + gb5, ""},
 		{[]string{mail, none, "ALERT_TRAIL=data-only"}, "", "no other trail"},
 		{[]string{mail, none, "ALERT_TRAIL=some"}, "", "full or data-only"},
+		{[]string{mail, none, "ALERT_EGRESS_GB=20"}, main + " EgressAlarmBytesPerHour=20000000000", ""},
+		{[]string{mail, none, "ALERT_EGRESS_GB=2.5"}, "", "a whole number of GB"},
+		{[]string{mail, none, "ALERT_EGRESS_GB=0"}, "", "a whole number of GB"},
+		{[]string{mail, none, "ALERT_EGRESS_GB=none"}, main + " EgressAlarmBytesPerHour=0", ""},
 		{[]string{mail, none, "ALERTS_STACK=a-name-that-is-too-long-for-the-rules"}, "", "at most 28"},
 		{[]string{mail, "STACKS_FAIL=AccessDenied"}, "", "AccessDenied"},
 	} {

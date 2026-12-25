@@ -74,7 +74,7 @@ func endPoll(w http.ResponseWriter) {
 var bodyReadTimeout = 15 * time.Second
 
 // Request bodies of the two calls anyone can make. An enrollment start is
-// about 2 KiB (its largest field is the ML-KEM key), a poll under 100
+// under 3 KiB (its largest field is the ML-KEM key), a poll under 100
 // bytes. They are read before anything is known of the caller, so each
 // has a bound near its size instead of api.MaxRequestBody: what a request
 // may hold in memory, on as many requests as an address has streams.

@@ -57,7 +57,9 @@ an address. Only `takeover` moves one, with `associate-address`; nothing here re
   `CONTROL_HOST`, `MESH_DOMAIN`, `GATE_DOMAIN`, `MESH_CIDR`, `ADMIN` (the first
   superadmin's username), `RELAY_DOMAIN`, `RELAY_NAME`, `EIP_MASTER`, `EIP_RELAY`;
   `EIP_MIDWAY` for `takeover midway`. Optional, with their defaults: `RELAY_CAP` (`10GB` a
-  day), `MIDWAY_NAME` (`midway-1`; a deployment whose gate node is called `midway`, a name
+  day), `MASTER_TYPE`, `RELAY_TYPE`, `MIDWAY_TYPE` (`t4g.small`; what each host needs is in
+  [`cost-aws.md`](cost-aws.md#smaller-hosts), and `host ROLE` with another type than the host has
+  stops it and starts it again as that one), `MIDWAY_NAME` (`midway-1`; a deployment whose gate node is called `midway`, a name
   no new node can take, sets `MIDWAY_NAME=midway`), `MIDWAY_OWNER` (`svc-midway`), `BASE_STACK`,
   `MASTER_STACK`, `RELAY_STACK`, `MIDWAY_STACK` (`subspace-base`, `-master`, `-relay`,
   `-midway`), `VERSION` (`git describe --tags --always --dirty`). For the hardware-key rule
@@ -65,7 +67,7 @@ an address. Only `takeover` moves one, with `associate-address`; nothing here re
   (`enforce`). For who may read and change the KEK and the backups
   ([below](#who-reads-the-kek-and-the-backups)): `KEK_CHANGES_NEED_MFA` (`true` in the example
   file), `KEK_READER_ROLE_ARN`. For the [alerts](#alerts): `ALERT_EMAIL`, `ALERT_TRAIL`,
-  `ALERTS_STACK` (`subspace-alerts`). For the [operator guard](#the-operator-guard):
+  `ALERT_EGRESS_GB` (`5`), `ALERTS_STACK` (`subspace-alerts`). For the [operator guard](#the-operator-guard):
   `GUARD_MFA_MAX_AGE` (`3600` seconds), `GUARD_STACK` (`subspace-guard`).
 - Docker 25 or later (the build runs in an image pinned by hash, `deploy/build/Dockerfile`) and Python 3 on this machine. With `SUBSPACE_RELEASE_BUILD=native` instead of Docker: Go 1.27.5 or later (the `go` line of `go.mod`; the release build refuses an older toolchain).
 
@@ -376,14 +378,15 @@ stacks, and running it again updates them:
 
 | Stack | Region | Reports |
 |---|---|---|
-| `subspace-alerts` (`deploy/next/alerts.yaml`) | `REGION` | every read and change of the KEK and its policy; every read, copy and deletion of a backup; changes of the bucket's policy, lifecycle, versioning, replication and access settings; a CloudTrail trail stopped or changed; changes of these rules, their topic, alarm and queue |
+| `subspace-alerts` (`deploy/next/alerts.yaml`) | `REGION` | every read and change of the KEK and its policy; every read, copy and deletion of a backup; changes of the bucket's policy, lifecycle, versioning, replication and access settings; on every instance of the account in the region, a disk copied, created or attached, a start, stop or termination, changed user data, metadata options, instance profile or address, and Instance Connect or the serial console; a resource shared with another account and a new KMS key; a CloudTrail trail stopped or changed; changes of these rules, their topic, alarms and queue; an hour in which the account's instances in `REGION` send more than 5 GB together (`ALERT_EGRESS_GB`) |
 | `subspace-alerts-iam` (`deploy/aws/iam-alerts.yaml`) | `us-east-1` | every IAM change in the account, MFA devices first (IAM's events arrive in that region only); changes of its own rules, topic, alarm and queue |
 
 Each has a topic that mails `ALERT_EMAIL` (`alerts` asks for it when it isn't set), a queue
 that keeps for 14 days what could not be delivered, with an alarm that says so, and a message
 every day at 00:00 UTC that only says the way still works: **a day without both is an alert
 too**. The first stack also makes the trail the events come from, for all regions, with its
-own bucket (logs are kept 400 days, and the bucket stays when the stack is deleted).
+own bucket. Logs are kept 400 days; one that somebody deletes is kept as an old version for
+30 days, and deleting that takes MFA. The bucket stays when the stack is deleted.
 
 **Confirm both subscriptions.** SNS sends the address a mail for each, and until you confirm
 it sends nothing else. Don't open the link: copy it, and give the `Token` in it to
@@ -401,9 +404,30 @@ is stopped.
 What to expect: the read of the KEK by the master's role when `install-master` first installs
 the host, and its read of a backup in a restore, are reported like any other. The mail names
 the caller; a read by that role at another time is one to look into. `host` makes a role and
-sends a mail for each step of it, and `base` and `alerts` report their own changes. Mails take
-a few minutes. To see one, ask for the KEK in a session without MFA, which is refused:
+a data volume and sends a mail for each step of it, `takeover` moves an address and sends one,
+and `base` and `alerts` report their own changes. Work on other instances of the account is
+reported too. Mails take a few minutes. To see one, ask for the KEK in a session without MFA, which is refused:
 `aws secretsmanager get-secret-value --secret-id KEK_ARN --region REGION`.
+
+**When the egress alarm mails.** What the instances send to the internet is billed, and only
+what the relay forwards has a cap: a `t4g.small` that sends as fast as it may all day
+(128 Mbit/s) costs some $170 a day in Seoul. The mail comes once, when an hour is over the limit,
+and not again while the hours after it are over it too: look every day until you have found the
+instance and it has stopped. To find it:
+
+```sh
+aws cloudwatch get-metric-statistics --region REGION --namespace AWS/EC2 --metric-name NetworkOut \
+  --dimensions Name=InstanceId,Value=i-... --statistics Sum --period 3600 \
+  --start-time 2026-01-01T00:00:00Z --end-time 2026-01-01T12:00:00Z
+```
+
+and on it (`deploy-next.sh sh ROLE`) who is being sent what: `ss -Htin state established` has
+`bytes_sent` for each connection. On midway, lower the route's `-rate` (`master route edit`),
+take the route away (`master route disable`), or stop `midway.service`; on the relay, look at `relay status` and at
+`RELAY_CAP`. An address that goes on is kept out with a deny rule in the network ACL of the
+subnet (a security group can't deny). `ALERT_EGRESS_GB` is for all instances of the account in
+the region together: raise it if others of yours send much, or set it to `none` if the account
+has an alarm like this of its own.
 
 - **An account that has a trail for all regions already**: `alerts` stops and asks. With
   `ALERT_TRAIL=data-only` this trail adds only the reads and writes of the backups and the

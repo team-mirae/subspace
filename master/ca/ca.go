@@ -15,7 +15,9 @@
 //     expiry), name-constrained to <tranche>.<mesh_domain>;
 //   - node identity and service certificates (7 days);
 //   - per-tranche SSH user and host CA keys (Ed25519);
-//   - the coordinator identity key (Ed25519) that signs network maps;
+//   - the coordinator identity key (suite sx1) that signs network maps;
+//   - the route key (Ed25519) that signs what a gate is told of a signed-in
+//     user;
 //   - the relay ticket key (Ed25519) that signs relay tickets. The relay
 //     tranche's intermediate is constrained to relay.<mesh_domain> and
 //     issues relay identities (docs/relay.md); it has no SSH CAs.

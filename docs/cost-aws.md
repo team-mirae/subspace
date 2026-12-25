@@ -1,11 +1,11 @@
 # What a subspace network costs on AWS
 
-Prices are AWS on-demand list prices in USD as assumed on 2026-12-10: the instance and EBS
-rates are the ones fetched from the AWS Price List API on 2026-12-06 for the previous version
-of this page, not fetched again. They are for what `scripts/deploy-next.sh` builds with its
-defaults ([`deploy-next.md`](deploy-next.md)): `deploy/next/base.yaml` once, and
-`deploy/next/host.yaml` once per role. A month is 730 hours. Taxes (e.g. 10% VAT in Korea and
-Japan) are not included. Re-check before budgeting: prices change, and regions differ.
+Prices are AWS on-demand list prices in USD, from AWS's public price lists on 2026-12-24.
+They are for what `scripts/deploy-next.sh` builds with its defaults
+([`deploy-next.md`](deploy-next.md)): `deploy/next/base.yaml` once, and
+`deploy/next/host.yaml` once per role. A month is 730 hours. Totals are sums of the exact
+prices, rounded once. Taxes (e.g. 10% VAT in Korea and Japan) are not included. Re-check
+before budgeting: prices change, and regions differ.
 
 ## Summary
 
@@ -14,17 +14,17 @@ own instance, all traffic within AWS's free 100 GB/month of internet egress.
 
 | Region | t4g.small / month | One host | **Master + relay + midway + base** | Egress $/GB (after 100 GB free) | With the relay at its default cap (300 GB/month) |
 |---|---|---|---|---|---|
-| **Seoul** (`ap-northeast-2`) | $15.18 | $20.39 | **$61.67** | $0.126 | $86.87 |
-| **Tokyo** (`ap-northeast-1`) | $15.77 | $21.06 | **$63.68** | $0.114 | $86.48 |
+| **Seoul** (`ap-northeast-2`) | $15.18 | $20.39 | **$61.68** | $0.126 | $86.88 |
+| **Tokyo** (`ap-northeast-1`) | $15.77 | $21.05 | **$63.66** | $0.114 | $86.46 |
 | Osaka (`ap-northeast-3`) | $15.91 | $21.20 | **$64.10** | $0.114 | $86.90 |
-| **Singapore** (`ap-southeast-1`) | $15.48 | $20.77 | **$62.81** | $0.120 | $86.81 |
-| Hong Kong (`ap-east-1`) | $16.94 | $22.38 | **$67.64** | $0.120 | $91.64 |
-| Sydney (`ap-southeast-2`) | $15.48 | $20.77 | **$62.81** | $0.114 | $85.61 |
-| Mumbai (`ap-south-1`) | $8.18 | $13.39 | **$40.67** | $0.109 | $62.53 |
-| N. Virginia (`us-east-1`) | $12.26 | $17.29 | **$52.37** | $0.090 | $70.37 |
-| Oregon (`us-west-2`) | $12.26 | $17.29 | **$52.37** | $0.090 | $70.37 |
+| **Singapore** (`ap-southeast-1`) | $15.48 | $20.76 | **$62.79** | $0.120 | $86.79 |
+| Hong Kong (`ap-east-1`) | $16.94 | $22.38 | **$67.63** | $0.120 | $91.63 |
+| Sydney (`ap-southeast-2`) | $15.48 | $20.76 | **$62.79** | $0.114 | $85.59 |
+| Mumbai (`ap-south-1`) | $8.18 | $13.39 | **$40.66** | $0.109 | $62.52 |
+| N. Virginia (`us-east-1`) | $12.26 | $17.29 | **$52.38** | $0.090 | $70.38 |
+| Oregon (`us-west-2`) | $12.26 | $17.29 | **$52.38** | $0.090 | $70.38 |
 | Frankfurt (`eu-central-1`) | $14.02 | $19.29 | **$58.37** | $0.090 | $76.37 |
-| London (`eu-west-2`) | $13.72 | $18.95 | **$57.35** | $0.090 | $75.35 |
+| London (`eu-west-2`) | $13.72 | $18.96 | **$57.38** | $0.090 | $75.38 |
 
 - **One host** is one `host.yaml` stack with its Elastic IP: the instance, two 8 GB gp3
   volumes, one public IPv4 address and one alarm (line items below). The three roles cost
@@ -45,7 +45,7 @@ own instance, all traffic within AWS's free 100 GB/month of internet egress.
 
 | Item | Quantity | Seoul | Notes |
 |---|---|---|---|
-| EC2 `t4g.small` (Linux, on-demand) | 730 h | $15.18 | $0.0208/h. `deploy-next.sh host` always builds a t4g.small. CPU credits are `standard`: a host that runs out of credits is slowed to its baseline (20% of 2 vCPUs), never billed extra. |
+| EC2 `t4g.small` (Linux, on-demand) | 730 h | $15.18 | $0.0208/h. `deploy-next.sh host` builds a t4g.small unless told otherwise ([Smaller hosts](#smaller-hosts)), and one of them costs nothing until the end of 2027 ([Saving money](#saving-money)). CPU credits are `standard`: a host that runs out of credits is slowed to its baseline (20% of 2 vCPUs), never billed extra. |
 | EBS gp3 root volume | 8 GB | $0.73 | $0.0912/GB-month; encrypted with the account's default EBS key (no charge) |
 | EBS gp3 data volume | 8 GB (`DataSizeGiB`) | $0.73 | Kept when the stack is deleted or the instance replaced (`DeletionPolicy: Retain`) |
 | Public IPv4 address | 730 h | $3.65 | $0.005/h in every region. The role's Elastic IP once `takeover` has moved it here; before that, the address the instance got at launch, billed the same. |
@@ -70,9 +70,10 @@ own instance, all traffic within AWS's free 100 GB/month of internet egress.
 | CloudTrail, management events | one trail | $0 | The first copy of them is free. If the account has a trail that records them already, a second copy is $2.00 per 100,000 events: `ALERT_TRAIL=data-only` records none. |
 | CloudTrail, data events of `backups/` | an upload a day, and whatever reads there are | ~$0 | $0.10 per 100,000 events; no other object is recorded |
 | CloudWatch alarms (undelivered alerts) | 2 | $0.20 | $0.10 each; the first 10 alarms of an account are free |
+| CloudWatch alarm on what the instances send | 3 instances | $0.30 | One alarm on a query over all instances of the account in the region: $0.10 for each instance, and not among the free 10. `ALERT_EGRESS_GB=none` does without. |
 | S3 bucket for the trail's logs, kept 400 days | a small file every few minutes and region in use | ~$0.05–0.30 | Grows with what the account does, not with the network |
 | EventBridge rules, SNS mail, SQS | two daily messages and the alerts | $0 | Events of AWS's own services are free, as are the first 1,000 mails and a million queue requests a month |
-| **Total** | | **~$0.25–0.50** | |
+| **Total** | | **~$0.55–0.80** | |
 
 Not in the summary above. `ALERT_EMAIL=none` does without.
 
@@ -103,7 +104,7 @@ Only for publishing client releases (`scripts/publish.sh`; see
 | CloudTrail | 1 trail | $0 | Free **if it is the account's only trail with management events**; see below |
 | EC2 Instance Connect Endpoint | 1 | $0 | No charge |
 | **Total, old instance stopped** | | **~$3.10** | |
-| The old instance, if left running: `t4g.small`, 20 GB gp3 root, a public IPv4 address | | +$20.65 | Stopping it ends the instance and address charges; the 20 GB volume ($1.82) stays |
+| The old instance, if left running: `t4g.small`, 20 GB gp3 root, a public IPv4 address | | +$20.66 | Stopping it ends the instance and address charges; the 20 GB volume ($1.82) stays |
 
 The `us-east-1` IAM alert stack (`deploy/aws/iam-alerts.yaml`), if deployed with it: about $0.10 a
 month. (The alert stacks above are for a network without this one.)
@@ -124,20 +125,33 @@ month. (The alert stacks above are for a network without this one.)
   A pair with a direct path costs nothing here, as long as the exchange uses that path as well:
   `subspace status --json` shows `pq_path` `wireguard` or `direct`, not `relay`. Clients that don't list `pq-wg-port` yet, and kernel WireGuard, need the
   exchange's own port (WireGuard's + 1) open for that where WireGuard's is.
+- **Which pairs need a relay for good:** a node behind a symmetric NAT with each node behind a
+  NAT, a node whose network blocks UDP with every other node, and a midway host, whose security
+  group lets in no UDP, with each node on kernel WireGuard that no route leads to. A dozen nodes,
+  one of them behind a symmetric NAT, have about 11 such pairs: 8 GB a month while idle, inside the
+  free tier. Pairs grow with the square of the nodes: a hundred, nine of them behind symmetric NATs,
+  have about 650 and send some 480 GB, more than the default cap (next) lets through. Give a network
+  like that a higher `RELAY_CAP`.
 - The relay's **daily cap** bounds what it forwards. `deploy-next.sh` sets it from `RELAY_CAP`,
   **default `10GB`** (the relay's own default, without deploy-next, is `1GB`): up to about
   300 GB/month. At that the bill grows by 200 GB × the egress price: +$25.20 in Seoul, +$22.80
   in Tokyo, +$24.00 in Singapore (the last column above). At `1GB` a day the relay stays
-  inside the free tier.
+  inside the free tier. The nodes of one owner get a quarter of the cap together
+  (`RELAY_NODE_SHARE`, [`relay.md`](relay.md)): some 100 idle relayed pairs use that up. The cap
+  counts frames; the 28 bytes of IP and UDP header each of them has come on top on the bill, 2% for
+  full packets.
 - What the relay answers by itself (handshakes, refusals, echo) isn't counted by the cap but is
-  billed. The host stack has no egress alarm; watch `relay status` and `master relay list`, or
-  the bill.
+  billed. So is what master and midway answer. `deploy-next.sh alerts` mails when the instances
+  send more than 5 GB in an hour together ([`deploy-next.md`](deploy-next.md#alerts)); below
+  that, watch `relay status` and `master relay list`, or the bill.
 - **midway**: every byte it sends, to a browser or on to a node, is egress. Public routes
   that serve large downloads or uploads count in full.
-- The master sends maps, sign-in pages and releases: a few GB a month, inside the free tier. A
-  client update is about half a megabyte when the client runs one of the three releases before
-  the new one (it downloads the difference), and about 4 MB otherwise, for a first update from a
-  build of your own for example.
+- What the hosts send each other over their public addresses, as midway does to a relay in the
+  same region, is not internet egress: $0.01 per GB at each end.
+- The master sends maps, sign-in pages and releases: well under 1 GB a month for a dozen nodes
+  and 3 to 6 GB for a hundred, inside the free tier. A client update is about half a megabyte
+  when the client runs one of the three releases before the new one (it downloads the difference),
+  and about 4 MB otherwise, for a first update from a build of your own for example.
 - Maps go to a node as what changed in the one it holds, about 6 kB each on the wire, most of it
   the signature. With two nodes in three changing networks 12 times and sleeping 8 times a day,
   that is about 0.1 GB a month for 12 nodes of one owner, 1 GB for 100 nodes of ten owners and
@@ -162,19 +176,55 @@ month. (The alert stacks above are for a network without this one.)
   a multi-region trail with management events. If the account already has one, the second one's are billed
   at $2.00 per 100,000 events. In a quiet, dedicated account that is cents; in a busy shared
   account it can be tens of dollars.
-- **A bigger instance.** `deploy-next.sh host` builds t4g.small; a larger type set by hand
-  in the stack costs accordingly (t4g.medium is twice the price).
+- **A bigger instance.** A larger `MASTER_TYPE`, `RELAY_TYPE` or `MIDWAY_TYPE` costs
+  accordingly (t4g.medium is twice the price of t4g.small). The next `host ROLE` puts a type set by
+  hand in the stack back to that setting.
 - **Free-tier credits**: new accounts may get credits that hide all of this for a while; budget
   for list prices.
 
 ## Saving money
 
-- **Compute Savings Plan or 1-year Reserved Instances** on the t4g.small instances: they are
-  about three quarters of the bill, and these discounts are substantial for steady 24/7 use.
-  Check the current rate in the console before committing.
+- **The free t4g.small.** Until 31 December 2027 AWS takes 750 hours of `t4g.small` a month off
+  the bill of every account ([T4g instances](https://aws.amazon.com/ec2/instance-types/t4/)): one
+  host of that type, −$15.18 a month in Seoul. It is one allowance for all the account runs, and
+  shows as a line of $0. The totals above don't count on it.
+- **Smaller hosts** ([below](#smaller-hosts)) for the relay and midway: a `t4g.micro` is half the
+  price of a `t4g.small`.
+- **A commitment for a year**, once the sizes are settled: the instances run all the time and are
+  about three quarters of the bill. In Seoul an EC2 Instance Savings Plan for t4g, one year and
+  nothing upfront, takes 39% off ($0.0126 an hour for a t4g.small, $0.0063 for a t4g.micro); a
+  Compute Savings Plan, which also covers other families and regions, 30%. (AWS's price list of
+  2026-12-24. Look the rate up before you commit, and leave out the t4g.small that is free.)
 - **Relay elsewhere**: a relay container on a server you already pay for removes a host
   (~$20/month); keep the AWS relay only if you want a second, always-on path.
 - **No midway** if you publish no routes: one host less.
 - **Keep the cap low** unless you need heavy relayed traffic; most node pairs connect directly.
 - **Release Elastic IPs you no longer need**, and stop or terminate old instances after a
   takeover.
+
+### Smaller hosts
+
+`MASTER_TYPE`, `RELAY_TYPE` and `MIDWAY_TYPE` in `deploy-next.env` are the type of each host,
+`t4g.small` (2 GB) unless set. What the programs need, measured in containers on arm64 with the
+memory a host of 0.5, 1 or 2 GB would give them (the operating system's own comes on top):
+
+| Program | With little to do | At work |
+|---|---|---|
+| master | 31 MB with 15 nodes, 100 MB with 100 | 130 MB while 256 addresses load its pages; 210 MB when 100 nodes come back at once to a host that has no CPU credits left |
+| relay | 9 MB | 17 MB while 256 addresses open connections |
+| midway | 8 MB | 50 MB while 256 addresses open connections; with 2,000 downloads at a time 290 MB on 1 GB and 480 MB on 2 GB, and 0.5 GB can be too little |
+
+So for a network of up to about a hundred nodes a `t4g.micro` (1 GB, $7.59 a month in Seoul) has
+room for the relay or midway, and a `t4g.nano` (0.5 GB, $3.80) for a relay. Leave the master on a
+`t4g.small`: every node depends on it, and the rest of its 2 GB is the reserve for an unusual load.
+Smaller hosts give up speed, not only memory: a micro's CPU credits last for 10% of its two vCPUs
+around the clock and a nano's for 5%, where a small's last for 20%, and the network they may use
+around the clock is 64 and 32 Mbit/s instead of 128. A flood, or a day of heavy relayed traffic,
+slows them sooner.
+
+To change a host, set its type and run `deploy-next.sh host ROLE`: within the t4g family
+CloudFormation stops the instance and starts it as the new type, with its volumes and its Elastic
+IP. (Leave `IMAGE_ID` as it is: another image replaces the instance, see
+[operations.md](operations.md#aws-stacks).) Do one host at a time: nodes keep their map while the
+master is away, and move to another path while a relay is. Only arm64 types work: the image and
+the binaries are arm64.

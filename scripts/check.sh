@@ -12,8 +12,8 @@
 #   5. every .go file starts with the SPDX header
 #   6. gofmt clean
 #   7. code that ships (not _test.go) keeps TLS verification on, sets a TLS
-#      MinVersion of 1.3 (1.2 where it must) and imports unsafe only where
-#      listed
+#      MinVersion of 1.3 (1.2 where it must), leaves TLS's key exchange to Go
+#      and imports unsafe only where listed
 #   8. there is assembly only where listed, and what only tests may import
 #      (the plain ciphers they compare with, the look at the registers) is in
 #      no binary
@@ -118,6 +118,17 @@ for f in $(git ls-files --cached --others --exclude-standard '*.go' | grep -v '_
 		}' "$f")
 	for at in $nomin; do err "$f:$at: tls.Config without MinVersion"; done
 done
+
+# Which key exchanges TLS offers is left to Go, which puts the hybrid with
+# ML-KEM-768 first: what somebody records today stays closed to a quantum
+# computer later. A list of our own would miss what Go adds, and the settings
+# below take the hybrids away (in go.mod, in a //go:debug line, or as GODEBUG
+# in a unit, a script or an image). So does an older Go's default as a whole
+# (godebug default=go1.23), so there is no such line at all.
+hit=$(git ls-files --cached --others --exclude-standard | grep -v -e '_test\.go$' -e '\.md$' -e '^scripts/check\.sh$' |
+	xargs grep -lE 'CurvePreferences|tls(secp)?mlkem|^godebug|^//go:debug' || true)
+[ -z "$hit" ] || err "TLS key exchanges named or turned off in:
+$hit"
 
 # Assembly is outside what the compiler, the race detector and most reviewers
 # can check, so each file is listed here: only functions on fixed-size arrays

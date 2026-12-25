@@ -153,10 +153,11 @@ type SyncRequest struct {
 	Caps []string `json:"caps,omitempty"`
 	// ReportHash (SyncCapReportHash) stands for the report fields above when
 	// they are what the coordinator last accepted from this node: the client
-	// then sends only KnownVersion, Caps and ReportHash, and the coordinator
-	// keeps the stored report. A coordinator that holds no report with this
-	// hash (a restart, a change) answers SyncReportNeeded and the client
-	// repeats the request in full. See ReportDigest.
+	// then sends only ReportHash, Caps, KnownVersion and the two fields
+	// below, and the coordinator keeps the stored report. A coordinator that
+	// holds no report with this hash (a restart, a change) answers
+	// SyncReportNeeded and the client repeats the request in full. See
+	// ReportDigest.
 	ReportHash []byte `json:"report_hash,omitempty"`
 	// NeedKEM asks for every peer's ML-KEM key in full (SyncCapKEMHash):
 	// set after a map named a key by hash that this node doesn't hold.
@@ -575,8 +576,9 @@ type Peer struct {
 	SSHPort   uint16           `json:"ssh_port,omitempty"` // managed sshd, if running
 	// ClientVersion is the peer's last reported client version ("" if it
 	// hasn't synced since the coordinator started, or reported one that is
-	// neither a release nor a build after one: "dev"). Nodes use the v1 PQ
-	// exchange only with peers on a release older than v0.2.0.
+	// neither a release nor a build after one: "dev"). A node goes by it for
+	// what Caps doesn't say: whether the peer answers punch calls (from
+	// v0.5.16 on), and that it was updated, so that it started over.
 	ClientVersion string `json:"client_version,omitempty"`
 	// MayOpen is true when this node may open connections to the peer;
 	// false means the peer is configured only so replies can flow.
@@ -612,7 +614,8 @@ const (
 	// PeerCapPunch2 is the authenticated, time-bound punch probe. With a
 	// peer that has it, the old Punch form is neither sent nor answered.
 	PeerCapPunch2 = "punch2"
-	// PeerCapPQLargeFragments is the two-fragment PQ message form.
+	// PeerCapPQLargeFragments: the peer takes key-exchange messages in
+	// fragments of 1200 bytes, one fewer to a message than at 1100.
 	PeerCapPQLargeFragments = "pq-large-fragments"
 	// PeerCapPQRespTag: the peer answers a key-exchange Init2 with a Resp2,
 	// whose tag an initiator checks before any KEM work (core/keyx), and as

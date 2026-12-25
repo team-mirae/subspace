@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -424,7 +425,7 @@ func newHostBox(t *testing.T, artifacts map[string]string) *hostBox {
 	stubs := map[string]string{
 		"aws": log + `case "$1 $2" in
 "s3 cp") key=${4#s3://*/}; cp "$ROOT/bucket/$key" "$5" ;;
-"secretsmanager get-secret-value") printf '%064d\n' 0 ;;
+"secretsmanager get-secret-value") if [ -f "$ROOT/secret" ]; then cat "$ROOT/secret"; exit "$(cat "$ROOT/secret-exit")"; fi; printf '%064d\n' 0 ;;
 *) exit 1 ;;
 esac
 `,
@@ -587,6 +588,50 @@ func TestInstallMasterUpgradeNeverInits(t *testing.T) {
 	if strings.Contains(l, "master init") || !strings.Contains(l, "systemctl restart master") || !strings.Contains(l, "systemctl start master-backup.service") {
 		t.Errorf("an upgrade ran:\n%s", l)
 	}
+	// The store may have come to a new instance, whose next boot has to start
+	// the server, and which has to make backups.
+	if !strings.Contains(l, "systemctl enable --now master master-backup.timer") {
+		t.Errorf("the units were not turned on:\n%s", l)
+	}
+}
+
+// The KEK is written when it came whole, and otherwise nothing is: no file
+// stands where the key should be, no network is made and no server started.
+func TestInstallMasterWritesOnlyAWholeKEK(t *testing.T) {
+	key := strings.Repeat("0123456789abcdef", 4)
+	for _, c := range []struct {
+		name, answer, exit string
+		ok                 bool
+	}{
+		{"the key", key + "\n", "0", true},
+		{"the call failed", "", "254", false},
+		{"the call failed half way", key + "\n", "255", false},
+		{"nothing", "", "0", false},
+		{"no string in the secret", "None\n", "0", false},
+		{"part of a key", key[:40] + "\n", "0", false},
+	} {
+		b := masterBox(t)
+		b.touch("mounted")
+		writeExec(t, filepath.Join(b.root, "secret"), c.answer)
+		writeExec(t, filepath.Join(b.root, "secret-exit"), c.exit)
+		out, err := b.run("install-master.sh", masterArgs, "SUMS_SHA256="+sha([]byte(b.sums)), "NEW_NETWORK=yes")
+		kek, statErr := os.ReadFile(filepath.Join(b.root, "etc/master/kek"))
+		if strings.Contains(out, key) || strings.Contains(b.log(), key) {
+			t.Errorf("%s: the key was printed or given as an argument:\n%s\n%s", c.name, out, b.log())
+		}
+		if c.ok {
+			if err != nil || string(kek) != key+"\n" {
+				t.Errorf("%s: %v, and the file holds %q\n%s", c.name, err, kek, out)
+			}
+			continue
+		}
+		if err == nil || statErr == nil {
+			t.Errorf("%s: err %v, and a file of %d bytes stands in the key's place\n%s", c.name, err, len(kek), out)
+		}
+		if strings.Contains(b.log(), "master init") || strings.Contains(b.log(), "systemctl enable --now master") {
+			t.Errorf("%s: the install went on:\n%s", c.name, b.log())
+		}
+	}
 }
 
 // The attestation roots, uploaded apart from the build, are installed only
@@ -717,6 +762,46 @@ func TestInstallRelayAndMidway(t *testing.T) {
 	}
 	if strings.Contains(readFile(t, "../../deploy/next/install-midway.sh"), "[Service]\nUser=") {
 		t.Error("install-midway.sh writes a unit of its own again")
+	}
+}
+
+// An install step that is run again keeps the binary from before the first run
+// as .prev: that is the one to go back to.
+func TestInstallAgainKeepsThePreviousBinary(t *testing.T) {
+	const old = "#!/bin/sh\n# the version before\n"
+	unit := readFile(t, "../../deploy/midway.service")
+	for script, c := range map[string]struct {
+		files map[string]string
+		args  []string
+	}{
+		"install-master.sh": {map[string]string{"linux-arm64/master": builtMaster}, masterArgs},
+		"install-relay.sh":  {map[string]string{"linux-arm64/relay": builtTool}, []string{"bucket", "v1", "master.example.com", "aws", "10GB", "56E1-2AAB-A489-8E06"}},
+		"install-midway.sh": {map[string]string{"linux-arm64/subspace": builtTool, "linux-arm64/midway": builtTool, "midway.service": unit},
+			[]string{"bucket", "v1", "master.example.com", "midway"}},
+	} {
+		b := newHostBox(t, c.files)
+		b.touch("mounted")
+		b.touch("var/lib/master/log")
+		var names []string
+		for f := range c.files {
+			if n, ok := strings.CutPrefix(f, "linux-arm64/"); ok {
+				names = append(names, n)
+				writeExec(t, filepath.Join(b.root, "usr/local/bin", n), old)
+			}
+		}
+		for run := 1; run <= 2; run++ {
+			if out, err := b.run(script, c.args, "SUMS_SHA256="+sha([]byte(b.sums))); err != nil {
+				t.Fatalf("%s, run %d: %v\n%s", script, run, err, out)
+			}
+			for _, n := range names {
+				if got := readFile(t, filepath.Join(b.root, "usr/local/bin", n+".prev")); got != old {
+					t.Errorf("%s, run %d: %s.prev is not the version before:\n%s", script, run, n, got)
+				}
+				// What the tool's own install command does.
+				writeExec(t, filepath.Join(b.root, "usr/local/bin", n), c.files["linux-arm64/"+n])
+			}
+			os.Remove(filepath.Join(b.root, "etc/relay/relay.env")) // a second run edits it with sed -i, which a Mac's sed takes otherwise
+		}
 	}
 }
 
@@ -1049,8 +1134,8 @@ func TestDeployNextNamesTheMastersRole(t *testing.T) {
 	run(deploy+" --parameter-overrides MasterRoleName="+role+" ReaderRoleArn=arn:aws:iam::123456789012:role/reader", []string{reader}, "base")
 	// Before there is a master: no name, not an empty one, which would take
 	// away the one an existing stack has.
-	if out := run(deploy, []string{gone}, "base"); !strings.Contains(out, "no role yet") {
-		t.Errorf("base without a master doesn't say who reads the KEK:\n%s", out)
+	if out := run(deploy, []string{gone}, "base"); !strings.Contains(out, "no role yet") || !strings.Contains(out, "`host master` makes it") {
+		t.Errorf("base without a master doesn't say who reads the KEK, or what makes the role:\n%s", out)
 	}
 	// `host master` names the role it made, once.
 	run(deploy+" --parameter-overrides MasterRoleName="+role, nil, "host", "master")
@@ -1078,6 +1163,27 @@ func TestDeployNextNamesTheMastersRole(t *testing.T) {
 		if out, calls, _, err := deployNext(t, false, env, "base"); err == nil || line(calls) != "" {
 			t.Errorf("base with %v: %v\n%s", env, err, out)
 		}
+	}
+}
+
+// Each host is of the type its setting names, a t4g.small without one.
+func TestDeployNextHostTypes(t *testing.T) {
+	const deploy = "aws cloudformation deploy --stack-name subspace-%s --template-file deploy/next/host.yaml --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset" +
+		" --parameter-overrides Role=%[1]s BaseStack=subspace-base VpcId=vpc-0 SubnetId=subnet-0 ImageId=ami-0 InstanceType=%s\n"
+	for _, c := range []struct{ role, env, want string }{
+		{"master", "RELAY_TYPE=t4g.micro", "t4g.small"},
+		{"relay", "RELAY_TYPE=t4g.micro", "t4g.micro"},
+		{"midway", "RELAY_TYPE=t4g.micro", "t4g.small"},
+		{"master", "MASTER_TYPE=t4g.medium", "t4g.medium"},
+		{"midway", "MIDWAY_TYPE=t4g.nano", "t4g.nano"},
+	} {
+		out, calls, _, err := deployNext(t, false, []string{c.env}, "host", c.role)
+		if want := fmt.Sprintf(deploy, c.role, c.want); err != nil || !strings.Contains(calls, want) {
+			t.Errorf("host %s with %s: %v\n%s\n%s\nwant %s", c.role, c.env, err, out, calls, want)
+		}
+	}
+	if out, calls, _, err := deployNext(t, false, nil, "host", "coordinator"); err == nil || strings.Contains(calls, "cloudformation deploy") || !strings.Contains(out, "master, relay or midway") {
+		t.Errorf("host with a role there isn't: %v\n%s\n%s", err, out, calls)
 	}
 }
 

@@ -301,7 +301,7 @@ var nat64 = netip.MustParsePrefix("64:ff9b::/96")
 // for, and any other address as it is. Each IPv4 address has a /48 of
 // 6to4 space of its own: counted as IPv6, one IPv4 address would be a
 // site with 65,536 clients, and 16 IPv4 /24s would be 4,096 sites. The
-// coordinator counts them the same way (server/ratelimit).
+// master counts them the same way (core/ratelimit).
 func embeddedIPv4(a netip.Addr) netip.Addr {
 	if !a.Is6() {
 		return a

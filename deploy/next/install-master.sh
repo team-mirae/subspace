@@ -123,7 +123,11 @@ no:*)
 esac
 if [ $upgrade = yes ]; then
 	systemctl start master-backup.service || echo "warning: backup before upgrade failed" >&2
-	cp -p /usr/local/bin/master "/usr/local/bin/master.prev" 2>/dev/null || true
+	# What is installed is kept as master.prev, unless it is this very binary:
+	# then this is a second run, and master.prev is what to go back to.
+	if [ -x /usr/local/bin/master ] && [ "$(sha256sum </usr/local/bin/master)" != "$(sha256sum <master)" ]; then
+		cp -p /usr/local/bin/master /usr/local/bin/master.prev || true
+	fi
 fi
 rmdir /var/lib/master/lost+found 2>/dev/null || true
 ./master install
@@ -137,8 +141,14 @@ printf '[Service]\nIPAddressDeny=169.254.169.254 fd00:ec2::254\n' > /etc/systemd
 imds_guard master
 
 if [ ! -s /etc/master/kek ]; then
-	aws secretsmanager get-secret-value --secret-id "$KEK" --query SecretString --output text |
-		install -m 0400 -o master -g master /dev/stdin /etc/master/kek
+	# Looked at before it is written: when the call fails, or what comes is
+	# no key, the script ends here and leaves no file in the key's place.
+	kek=$(aws secretsmanager get-secret-value --secret-id "$KEK" --query SecretString --output text)
+	case $kek in *[!0-9a-fA-F]*) kek= ;; esac
+	[ ${#kek} -eq 64 ] ||
+		{ echo "master: the secret holds no KEK (64 hexadecimal digits); /etc/master/kek was not written" >&2; exit 1; }
+	printf '%s\n' "$kek" | install -m 0400 -o master -g master /dev/stdin /etc/master/kek
+	kek=
 fi
 if [ ! -f /etc/master/.env ]; then
 	printf 'MASTER_KEK_FILE=/etc/master/kek\n' > /etc/master/.env
@@ -219,6 +229,9 @@ if [ $upgrade = no ]; then
 	for _ in $(seq 30); do [ -S /var/lib/master/control.sock ] && break; sleep 1; done
 else
 	systemctl restart master
+	# (An instance that was replaced, or a restored store: the units are new
+	# here, and nothing has turned them on.)
+	systemctl enable --now master master-backup.timer
 	for _ in $(seq 30); do master status >/dev/null 2>&1 && break; sleep 1; done
 	echo "== upgraded (previous binary kept as /usr/local/bin/master.prev)"
 fi

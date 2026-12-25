@@ -30,10 +30,12 @@ set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 cd "$(dirname "$0")/.."
-# Replacement refs show other history than the objects hold.
+# Replacement refs and a file of grafts show other history than the objects hold. (A
+# graft file that can't be there: for one that is there, if empty, git prints a hint.)
 GIT_NO_REPLACE_OBJECTS=1
+GIT_GRAFT_FILE=/dev/null/none
 GIT_TERMINAL_PROMPT=0
-export GIT_NO_REPLACE_OBJECTS GIT_TERMINAL_PROMPT
+export GIT_NO_REPLACE_OBJECTS GIT_GRAFT_FILE GIT_TERMINAL_PROMPT
 say() { echo "release-commit: $*" >&2; }
 
 [ $# -ge 1 ] && [ $# -le 2 ] || { say "usage: scripts/release-commit.sh COMMIT [vX.Y.Z]"; exit 2; }
@@ -53,7 +55,7 @@ if ! err=$(git fetch --quiet --no-tags origin "+refs/heads/main:$main" 2>&1); th
 fi
 if ! git rev-parse --verify --quiet "$main^{commit}" >/dev/null; then
 	refuse "this repository knows no origin/main to compare commit $commit with"
-elif ! git merge-base --is-ancestor "$commit" "$main"; then
+elif ! git -c core.commitGraph=false merge-base --is-ancestor "$commit" "$main"; then # by the commits, not by git's cache of their parents
 	refuse "commit $commit is not on origin/main ($(git log -1 --format=%h "$main")): merge it there first"
 fi
 

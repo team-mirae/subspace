@@ -3,6 +3,9 @@
 package scripttest
 
 import (
+	"crypto/sha1"
+	"encoding/binary"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,6 +89,40 @@ func newCommitBox(t *testing.T) *dockerBox {
 	return b
 }
 
+// forgeParent has a commit-graph file (gitformat-commit-graph(5)) say that
+// parent is a parent of commit, its second.
+func forgeParent(t *testing.T, path, commit, parent string) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := map[string]int{}
+	for i := range int(b[6]) {
+		e := b[8+12*i:]
+		chunk[string(e[:4])] = int(binary.BigEndian.Uint64(e[4:]))
+	}
+	at := func(id string) int {
+		n := int(binary.BigEndian.Uint32(b[chunk["OIDF"]+4*255:]))
+		for i := range n {
+			if hex.EncodeToString(b[chunk["OIDL"]+20*i:][:20]) == id {
+				return i
+			}
+		}
+		t.Fatalf("commit %s is not in the commit-graph file", id)
+		return 0
+	}
+	binary.BigEndian.PutUint32(b[chunk["CDAT"]+36*at(commit)+24:], uint32(at(parent)))
+	sum := sha1.Sum(b[:len(b)-20])
+	copy(b[len(b)-20:], sum[:])
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReleaseCommitIsOnMain(t *testing.T) {
 	b := newCommitBox(t)
 	takes := func(why, commit string, says ...string) {
@@ -93,6 +130,9 @@ func TestReleaseCommitIsOnMain(t *testing.T) {
 		out, err := b.releaseCommit(nil, commit)
 		if err != nil {
 			t.Errorf("%s: refused: %v\n%s", why, err, out)
+		}
+		if len(says) == 0 && out != "" {
+			t.Errorf("%s: nothing to say, but it says:\n%s", why, out)
 		}
 		for _, s := range says {
 			if !strings.Contains(out, s) {
@@ -122,6 +162,22 @@ func TestReleaseCommitIsOnMain(t *testing.T) {
 	b.git("replace", "--graft", second, third)
 	refuses("a commit that only a replacement ref puts on main", third, "is not on origin/main")
 	b.git("replace", "-d", second)
+	// So is a file of grafts.
+	grafts := filepath.Join(b.root, ".git", "info", "grafts")
+	if err := os.MkdirAll(filepath.Dir(grafts), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(grafts, []byte(second+" "+third+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	refuses("a commit that only a graft puts on main", third, "is not on origin/main")
+	os.Remove(grafts)
+	// And git's cache of what each commit's parents are, if it is wrong.
+	b.git("commit-graph", "write", "--reachable")
+	forgeParent(t, filepath.Join(b.root, ".git", "objects", "info", "commit-graph"), second, third)
+	refuses("a commit that only the commit-graph file puts on main", third, "is not on origin/main")
+	takes("a commit on main, with a commit-graph file that is wrong", second)
+	os.Remove(filepath.Join(b.root, ".git", "objects", "info", "commit-graph"))
 
 	// Without the remote: what was fetched last answers, and the script says so.
 	b.git("remote", "set-url", "origin", filepath.Join(b.root, "nothing-here"))

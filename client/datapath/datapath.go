@@ -129,9 +129,11 @@ type Datapath interface {
 //     another program removed it and it can't be put back;
 //   - Linux, kernel datapath: the policy table, which holds the same rule,
 //     isn't in place for the current address;
-//   - macOS: IP forwarding is on (Internet Sharing, a virtual machine's
-//     shared network): the kernel's check that a packet arrived on the
-//     interface that has its address only works while forwarding is off.
+//   - macOS: the pf anchor that drops the address on other interfaces isn't
+//     in place, and IP forwarding is on (Internet Sharing, a virtual
+//     machine's shared network): the kernel's own check that a packet
+//     arrived on the interface that has its address only works while
+//     forwarding is off.
 //
 // The daemon should start no service on the mesh address (the managed
 // sshd) while GuardErr is not nil.

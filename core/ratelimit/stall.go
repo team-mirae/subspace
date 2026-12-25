@@ -33,6 +33,24 @@ func (l *Listener) Anonymous(r *http.Request) bool {
 	return c == nil || l.anonymous(c)
 }
 
+// InNodePool reports whether nc, one of the listener's connections or one
+// around it, is in the node pool now.
+func (l *Listener) InNodePool(nc net.Conn) bool {
+	c := unwrap(nc)
+	return c != nil && !l.anonymous(c)
+}
+
+// Closed returns a channel that is closed when nc, one of the listener's
+// connections or one around it, is closed on this side: by the server, or by
+// the listener (to make room, say). A reader learns that from its read; this is
+// for one that waits before it reads on.
+func (l *Listener) Closed(nc net.Conn) <-chan struct{} {
+	if c := unwrap(nc); c != nil {
+		return c.closed
+	}
+	return nil
+}
+
 // stallChunk is the most of a response one write hands on at a time, so
 // that WriteStall bounds a write that makes no progress, not a large one
 // to a slow client.
@@ -232,7 +250,7 @@ func (l *Listener) cutStalled(c *limitedConn) {
 	if !gone {
 		l.expired.Add(1)
 	}
-	c.Conn.Close()
+	c.shut()
 }
 
 // stallWriter is the ResponseWriter of a request under CutStalls.

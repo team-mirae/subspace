@@ -83,6 +83,26 @@ func TestMapStands(t *testing.T) {
 	}
 }
 
+// What a sync confirms is the map it compared, not whatever is on record: of
+// two syncs of one node that overlap, the older may be done only after the
+// newer has put another map there.
+func TestConfirmIsOfTheMapCompared(t *testing.T) {
+	var s sentMaps
+	s.put("node", sentMap{version: 8, gen: 40, mark: 5})
+	s.confirm("node", 7, 49, 9)
+	if sm, _ := s.get("node"); sm.gen != 40 || sm.mark != 5 {
+		t.Errorf("version 7 was compared, and version 8 counts as compared with snapshot %d, mark %d", sm.gen, sm.mark)
+	}
+	s.confirm("node", 8, 49, 9)
+	if sm, _ := s.get("node"); sm.version != 8 || sm.gen != 49 || sm.mark != 9 {
+		t.Errorf("version 8 was compared, and the record says %d, snapshot %d, mark %d", sm.version, sm.gen, sm.mark)
+	}
+	s.confirm("gone", 8, 49, 9)
+	if _, ok := s.get("gone"); ok {
+		t.Error("a map nobody was sent is on record")
+	}
+}
+
 // A node's report shows in the maps that hold the node, and in those that
 // hold a peer it sees at another address than before.
 func TestUpdateStateTouchesWhatItShowsIn(t *testing.T) {

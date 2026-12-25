@@ -33,6 +33,7 @@ import (
 	"github.com/team-mirae/subspace/core"
 	"github.com/team-mirae/subspace/core/acme"
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/serverlog"
 	"github.com/team-mirae/subspace/core/validate"
 	"github.com/team-mirae/subspace/midway/gate"
 )
@@ -350,10 +351,15 @@ func publicServer(h http.Handler, cfg *tls.Config, maxHeader int, log *slog.Logg
 // failed handshakes mostly, with the error text of whoever caused them. It
 // writes through the structured handler, which quotes a message with
 // control bytes in it, so a hostile name or header can't start a new line
-// in the journal (finding #115), and says little of many failed handshakes
-// (serverErrors).
+// in the journal (finding #115), and says little of many (core/serverlog).
 func errorLog(log *slog.Logger) *stdlog.Logger {
-	return stdlog.New(&serverErrors{log: log}, "", 0)
+	return stdlog.New(serverlog.New(func(l serverlog.Line) {
+		if l.Client != "" {
+			log.Info("TLS handshakes failed", "client", l.Client, "count", l.Count, "err", l.Text)
+		} else {
+			log.Info(l.Text, "count", l.Count)
+		}
+	}), "", 0)
 }
 
 // certManager keeps one ACME certificate per route name.

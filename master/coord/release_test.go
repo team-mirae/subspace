@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	mrand "math/rand/v2"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/team-mirae/subspace/core/api"
+	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/release"
 	"github.com/team-mirae/subspace/master/coord"
 )
@@ -435,6 +437,60 @@ func TestReleaseDeltas(t *testing.T) {
 	wantWhole("v0.6.4", map[string]string{api.HeaderDeltaFrom: sum(v3)}, slices.Concat(v3, v4))
 	wantWhole("v0.6.4", map[string]string{api.HeaderDeltaFrom: sum(v1)}, slices.Concat(v3, v4))
 	wantDelta("v0.6.4", v2, slices.Concat(v3, v4))
+}
+
+// One owner's nodes together download only so many whole binaries: past
+// that every node of the owner is told to wait, another owner's is not, and
+// neither is one that asks for the difference to the binary it has.
+func TestReleaseFilesAreLimitedPerOwner(t *testing.T) {
+	w := setup(t)
+	s := newTestSigner(t)
+	w.c.ReleaseDir, w.c.ReleaseKeys = t.TempDir(), &s.keys
+	mac, mac2 := w.enroll("mac", "core"), w.enroll("mac2", "core") // alice's
+	bob1 := w.enrollWith("bob1", "cloud", w.asBob())
+	v1 := make([]byte, 64<<10)
+	mrand.NewChaCha8([32]byte{1}).Read(v1)
+	v2 := append(bytes.Clone(v1), "and a little more"...)
+	for i, bin := range [][]byte{v1, v2} {
+		if _, err := w.c.PublishRelease(s.writeRelease(t, fmt.Sprintf("v0.6.%d", i), bin)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.c.MakeDeltas()
+	have := sha256.Sum256(v1)
+	get := func(n *node, from string) int {
+		t.Helper()
+		req, _ := http.NewRequest("GET", w.srv.URL+api.PathReleaseFiles+"v0.6.1/linux-arm64/subspace", nil)
+		if from != "" {
+			req.Header.Set(api.HeaderDeltaFrom, from)
+		}
+		resp, err := n.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK && resp.Header.Get(api.HeaderDeltaFrom) != from {
+			t.Fatalf("a delta from %q, want one from %q", resp.Header.Get(api.HeaderDeltaFrom), from)
+		}
+		return resp.StatusCode
+	}
+	if code := get(mac, ""); code != http.StatusOK {
+		t.Fatalf("a download within the limit: %d", code)
+	}
+	if left := w.c.SpendReleaseFilesOf(w.alice.ID); left != 2*model.MaxNodesPerUser-1 {
+		t.Fatalf("%d downloads were left to the owner after one, want two for each node one may have, less one", left)
+	}
+	for _, n := range []*node{mac, mac2} {
+		if code := get(n, ""); code != http.StatusTooManyRequests {
+			t.Errorf("%s asks after the owner's downloads are used up: %d, want 429", n.name, code)
+		}
+	}
+	if code := get(mac2, hex.EncodeToString(have[:])); code != http.StatusOK {
+		t.Errorf("an update by the difference, while whole downloads wait: %d", code)
+	}
+	if code := get(bob1, ""); code != http.StatusOK {
+		t.Errorf("another owner's node, while alice's wait: %d", code)
+	}
 }
 
 // The deltas are made while the coordinator runs: at its start for the

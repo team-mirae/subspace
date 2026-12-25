@@ -3,7 +3,9 @@
 package web_test
 
 import (
+	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -54,5 +56,16 @@ func TestRenameAnswersForAFewNames(t *testing.T) {
 	}
 	if code := begin("desk-1"); code != http.StatusTooManyRequests {
 		t.Fatalf("a free name after that: %d, want 429", code)
+	}
+}
+
+// The home page says how long others have to wait for a renamed device's old
+// name.
+func TestHomeSaysHowLongANameIsKept(t *testing.T) {
+	h, _ := newCoordHarness(t)
+	h.signUp(webauthntest.New("127.0.0.1", h.origin, false), "")
+	want := fmt.Sprintf("free for your other devices at once, and for those of others after %.0f hours", coord.NameHold.Hours())
+	if resp, page := h.get("/home"); resp.StatusCode != http.StatusOK || !strings.Contains(page, want) {
+		t.Fatalf("the home page (%d) doesn't say %q", resp.StatusCode, want)
 	}
 }

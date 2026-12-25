@@ -48,10 +48,13 @@ const SessionCookie = "__Host-hs_session"
 const routeSignInCookie = "__Host-hs_route_signin"
 
 // An API request body is at most maxBody bytes and has bodyWithin to
-// arrive (a variable only so tests can shorten it).
+// arrive (a variable only so tests can shorten it): a little more than the
+// 16 s one of maxBody takes at the pace the listener reads a connection at
+// when many are open and others have used up its address's (2 KiB every
+// half second: ratelimit.Limits.ReadEvery).
 const maxBody = 64 << 10
 
-var bodyWithin = 15 * time.Second
+var bodyWithin = 20 * time.Second
 
 // Server is the HTTP handler.
 type Server struct {

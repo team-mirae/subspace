@@ -168,18 +168,27 @@ func hasKey(req *api.SyncRequest, last *sentMap, holds bool, base *heldMap, peer
 	return (req.KnownVersion != 0 || len(req.MapHash) != 0) && now.Sub(peer.CreatedAt) >= api.NetMapLeaseValid
 }
 
-// writeMap answers a sync with a signed map: as what changed in base, the
-// map the node holds (nil: none that is here), or whole if hardly any of it
-// is in that one. Only a whole one is compressed (writeLargeJSON): what is
-// left of a change is mostly signature and hashes.
-func writeMap(w http.ResponseWriter, r *http.Request, sm api.SignedNetMap, base *heldMap) {
+// changesIn returns sm as what changed in base, the map the node holds, or
+// nil if it goes whole: base is none that is here (nil), or hardly any of sm
+// is in it.
+func changesIn(base *heldMap, sm api.SignedNetMap) []byte {
 	if base != nil {
 		if d := sm.Delta(base.payload); len(d)-len(sm.Sig) < len(sm.Payload)*3/4 {
-			w.Header().Set("Content-Type", api.ContentTypeMapDelta)
-			w.WriteHeader(http.StatusOK)
-			w.Write(d)
-			return
+			return d
 		}
 	}
-	writeLargeJSON(w, r, sm)
+	return nil
+}
+
+// writeMap answers a sync with a signed map: as delta, or whole if that is
+// nil (changesIn). Only a whole one is compressed (writeLargeJSON): what is
+// left of a change is mostly signature and hashes.
+func writeMap(w http.ResponseWriter, r *http.Request, sm api.SignedNetMap, delta []byte) {
+	if delta == nil {
+		writeLargeJSON(w, r, sm)
+		return
+	}
+	w.Header().Set("Content-Type", api.ContentTypeMapDelta)
+	w.WriteHeader(http.StatusOK)
+	w.Write(delta)
 }

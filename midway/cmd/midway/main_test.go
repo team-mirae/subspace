@@ -244,7 +244,7 @@ func TestServerNameCantWriteLogLines(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Each to a log of its own: of one client it writes only the first line
-	// at once (TestFailedHandshakesInTheLog).
+	// at once (core/serverlog).
 	each := stdlog.New(writerFunc(func(p []byte) (int, error) { return errorLog(log).Writer().Write(p) }), "", 0)
 	srv := &http.Server{Handler: http.NotFoundHandler(), TLSConfig: cfg, ErrorLog: each}
 	go srv.Serve(ln)
@@ -299,6 +299,29 @@ func TestServerNameCantWriteLogLines(t *testing.T) {
 	errorLog(log).Printf("http: something about %s", "a\nb\x1b[31m")
 	if got := out.String()[before:]; strings.Count(got, "\n") != 1 || strings.Contains(got, "\x1b") {
 		t.Fatalf("a message with control bytes: %q", got)
+	}
+}
+
+// Of what net/http reports again and again there is one log line, and one
+// more a minute (core/serverlog): here the GOAWAY frames of one connection.
+func TestServerLogSaysLittleOfMany(t *testing.T) {
+	out := &syncBuf{}
+	srv := httptest.NewUnstartedServer(nil)
+	srv.Config = publicServer(http.NotFoundHandler(), nil, defaultMaxHeader, slog.New(slog.NewTextHandler(out, nil)))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	c, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	const goAway = "\x00\x00\x08\x07\x00\x00\x00\x00\x00" + "\x00\x00\x00\x00" + "\x00\x00\x00\x01" // no stream, error 1
+	io.WriteString(c, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"+strings.Repeat(goAway, 1000))
+	io.Copy(io.Discard, c) // until the server closes the connection
+	if got := out.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "received GOAWAY") || !strings.Contains(got, "count=1") {
+		t.Fatalf("1000 frames, and the log says %d lines:\n%.2000s", strings.Count(got, "\n"), got)
 	}
 }
 

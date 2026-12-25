@@ -316,7 +316,7 @@ func BenchmarkAnswer(b *testing.B) {
 				size := 0
 				for b.Loop() {
 					rec := httptest.NewRecorder()
-					writeMap(rec, req, after, base)
+					writeMap(rec, req, after, changesIn(base, after))
 					size += rec.Body.Len()
 				}
 				b.ReportMetric(float64(size)/float64(b.N), "bytes")

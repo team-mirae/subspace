@@ -121,6 +121,10 @@ func (c *Coordinator) handleGateConfig(w http.ResponseWriter, r *http.Request) {
 			refresh.Stop()
 			w.WriteHeader(http.StatusNoContent)
 			return
+		case <-c.stopping:
+			refresh.Stop()
+			endPoll(w)
+			return
 		case <-slot.replaced:
 			refresh.Stop()
 			w.Header().Set("Retry-After", "1")

@@ -205,7 +205,7 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 			p.CallMappedOnly = ot.Gate && in.Empty()
 			if live {
 				p.Endpoints, p.PQPort, p.SSHPort = candidates(ods, mv.observed[other.ID]), ods.PQPort, ods.SSHPort
-				p.ClientVersion = buildVersion(ods.Version)
+				p.ClientVersion = mv.versions[ods.Version].told
 				// The peer can't tell this node that it started over (it
 				// may have no address for it): its token does.
 				if p.MayOpen || useExit {
@@ -213,7 +213,7 @@ func (c *Coordinator) buildNetMap(mv *meshView, nodeID string, version uint64, n
 				}
 			}
 		}
-		p.Caps = c.peerCaps(bare, ods, live)
+		p.Caps = c.peerCaps(bare, ods, live, mv.versions[ods.Version].since058)
 		m.Peers = append(m.Peers, p)
 		peerTranches = append(peerTranches, other.TrancheID)
 		if !in.Empty() {
@@ -335,7 +335,8 @@ func (c *Coordinator) orderSearchDomains(zones []string, self model.Tranche, sna
 // peer the node may only answer) is made only for two clients that both
 // send session tokens, which v0.5.8 brought: it has them too. Otherwise
 // they follow what the peer reports itself: what a peer claims changes
-// only the forms of its own pairs.
+// only the forms of its own pairs. since058 is what its version says
+// (clientVersion).
 //
 // api.PeerCapPQRespTag and api.PeerCapPQSealed are apart from those: only on
 // the peer's own word in a report this coordinator holds, whatever the
@@ -348,9 +349,9 @@ func (c *Coordinator) orderSearchDomains(zones []string, self model.Tranche, sna
 // api.PeerCapPQWGPort is the same: which of a peer's ports takes the key
 // exchange is for the peer to say, and a wrong word costs its own pairs one
 // more copy of a message, never the exchange (the other ways stay).
-func (c *Coordinator) peerCaps(bare bool, ds nodeState, live bool) []string {
+func (c *Coordinator) peerCaps(bare bool, ds nodeState, live, since058 bool) []string {
 	var caps []string
-	if bare || (live && ds.Instance != "" && versionSince(ds.Version, "v0.5.8")) {
+	if bare || (live && ds.Instance != "" && since058) {
 		caps = []string{api.PeerCapPunch2, api.PeerCapPQLargeFragments}
 	}
 	if live && ds.PQRespTag {
@@ -390,6 +391,18 @@ func (c *Coordinator) OldClients() []string {
 	})
 	sort.Strings(out)
 	return out
+}
+
+// clientVersion is what maps need of a reported client version. It is worked
+// out once per view and version (meshView.versions): every map asks it of
+// every peer.
+type clientVersion struct {
+	told     string // as peers are told of it (buildVersion)
+	since058 bool   // v0.5.8 or later (versionSince)
+}
+
+func readVersion(version string) clientVersion {
+	return clientVersion{told: buildVersion(version), since058: versionSince(version, "v0.5.8")}
 }
 
 // buildVersion is a reported client version as peers are told of it: only one

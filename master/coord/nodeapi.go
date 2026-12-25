@@ -59,6 +59,14 @@ func apiErr(w http.ResponseWriter, code int, err error) {
 	writeJSON(w, code, api.Error{Error: err.Error()})
 }
 
+// endPoll answers a long poll that ends because the server stops: with an
+// error, on which every client asks again within seconds. (After a 204 that
+// came early, a relay waits out half a minute.)
+func endPoll(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	apiErr(w, http.StatusServiceUnavailable, errors.New("the master is stopping; ask again in a moment"))
+}
+
 // bodyReadTimeout bounds how long a request body may take to arrive. The
 // server's own timeouts cover the headers only, and can't cover the whole
 // request: a long-poll is held for a minute by design. (A variable for
@@ -141,6 +149,12 @@ func (c *Coordinator) handleEnrollStart(w http.ResponseWriter, r *http.Request) 
 }
 
 func (c *Coordinator) handleEnrollPoll(w http.ResponseWriter, r *http.Request) {
+	// As in handleEnrollStart: polls from a page would count against those of
+	// the devices behind its visitor's address.
+	if o := r.Header.Get("Origin"); o != "" && o != c.Origin {
+		apiErr(w, http.StatusForbidden, errors.New("an enrollment can't be followed from another site's page"))
+		return
+	}
 	// Before the body is read: the call is anyone's.
 	if !c.allowEnrollPoll(w, r.RemoteAddr) {
 		return
@@ -186,13 +200,20 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	// What this coordinator can do, for clients to rely on (a client sends
 	// its report by hash only to a coordinator that says it reads one).
 	w.Header().Set(api.HeaderSyncCaps, api.SyncCapKEMHash+", "+api.SyncCapReportHash+", "+api.SyncCapMapDelta)
-	var req api.SyncRequest
-	if err := readJSON(w, r, &req); err != nil {
+	id := an.id.NodeID
+	req, done, err := c.reading.read(w, r, id)
+	defer done()
+	if err == errReportBusy {
+		w.Header().Set("Retry-After", "1")
+		apiErr(w, http.StatusTooManyRequests, err)
+		return
+	}
+	if err != nil {
 		apiErr(w, http.StatusBadRequest, errors.New("malformed request"))
 		return
 	}
-	id := an.id.NodeID
 	kemByHash := api.HasCap(req.Caps, api.SyncCapKEMHash)
+	deltas := api.HasCap(req.Caps, api.SyncCapMapDelta)
 	// Whether the caller is a relay, and active: two rows, where this used
 	// to decode every table (finding P7).
 	var isRelay, active bool
@@ -226,6 +247,10 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 		c.keyChanges.report(id, c.peersAmong(id, req.KeyChanges))
 	}
 	c.logKeyChanges(id)
+	// That was all its lists are for. The request goes on, for a minute when
+	// nothing changes, and would keep them as long.
+	req.Endpoints, req.Observed, req.Mapped, req.Caps, req.KeyChanges = nil, nil, nil, nil, nil
+	done()
 	st.LastSeen = c.Now()
 	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
 		st.Public = ap.Addr().Unmap()
@@ -243,12 +268,12 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	// The map the node holds, for the next one to be sent as what changed
 	// in it (mapdelta.go); nil if it names none, or none that is known here.
 	base := c.held.named(id, req.MapHash)
-	deltas := api.HasCap(req.Caps, api.SyncCapMapDelta)
 	deadline := time.NewTimer(c.LongPoll)
 	defer deadline.Stop()
 	// pause waits for d and reports whether the request goes on: it ends
 	// (answered, where there is something to answer) at the poll's deadline,
-	// when a newer sync replaces it, and when the client leaves.
+	// when the server stops, when a newer sync replaces it, and when the
+	// client leaves.
 	pause := func(d time.Duration) bool {
 		t := time.NewTimer(d)
 		defer t.Stop()
@@ -257,6 +282,8 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 			return true
 		case <-deadline.C:
 			w.WriteHeader(http.StatusNoContent)
+		case <-c.stopping:
+			endPoll(w)
 		case <-slot.replaced:
 			replaced()
 		case <-r.Context().Done():
@@ -278,6 +305,9 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 	known := req.KnownVersion
 	// granted: this request waited out the map pacing and may build once.
 	granted := false
+	// whole: this request waited out the limit on whole maps and may be sent
+	// one.
+	whole := false
 	// limited: the node says it doesn't hold the map it was last sent, and
 	// has been sent that map again already; resend fires when it may be
 	// once more.
@@ -386,6 +416,25 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 					apiErr(w, http.StatusInternalServerError, c.publicErr("network map", err))
 					return
 				}
+				if !deltas {
+					base = nil // this request reads no changes, whatever the ones before it did
+				}
+				delta := changesIn(base, sm)
+				if delta == nil && !whole {
+					// One after the other with its owner's other nodes, once
+					// they have had many (wholeTurns). After a wait it gets
+					// the map that is current by then.
+					for d := c.whole.wait(id, owner, c.Now()); d > 0; d = c.whole.wait(id, owner, c.Now()) {
+						if !pause(d) {
+							return
+						}
+						whole = true
+					}
+					if whole {
+						granted = true
+						continue
+					}
+				}
 				peers := make(map[string]struct{}, len(m.Peers))
 				for _, p := range m.Peers {
 					peers[p.NodeID] = struct{}{}
@@ -394,10 +443,8 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 					gen: mv.gen, mark: mark})
 				if deltas {
 					c.held.keep(id, heldMap{hash: sha256.Sum256(sm.Payload), payload: sm.Payload, peers: peers, sent: now})
-				} else {
-					base = nil // this request reads no changes, whatever the ones before it did
 				}
-				writeMap(w, r, sm, base)
+				writeMap(w, r, sm, delta)
 				return
 			}
 		}
@@ -408,6 +455,9 @@ func (c *Coordinator) handleSync(w http.ResponseWriter, r *http.Request) {
 			limited, resend = false, nil
 		case <-deadline.C:
 			w.WriteHeader(http.StatusNoContent)
+			return
+		case <-c.stopping:
+			endPoll(w)
 			return
 		case <-slot.replaced:
 			replaced()

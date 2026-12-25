@@ -4,6 +4,7 @@ package web
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"io/fs"
@@ -12,6 +13,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/team-mirae/subspace/master/coord"
 )
 
 // The script and the style sheet were sent again with every page view
@@ -20,6 +23,10 @@ import (
 // served as cacheable for good: when a file changes its name changes, so a
 // page always gets the script it was written for and a browser fetches
 // each version once (G6). Pages and API answers stay "no-store".
+//
+// These files say the same to everyone, so they go out gzipped to a browser
+// that takes it: a third of the bytes. What a page or the API answers has
+// secrets in it, next to what the caller chose, and is never compressed.
 
 // staticFile is one embedded asset.
 type staticFile struct {
@@ -28,6 +35,9 @@ type staticFile struct {
 	ctype  string
 	etag   string
 	body   []byte
+	// The gzip encoding and its own ETag (nil if it is no smaller).
+	gz     []byte
+	gzETag string
 }
 
 // contentTypes are the types of the files we ship, so that what a browser
@@ -64,6 +74,13 @@ func loadStatic() (map[string]*staticFile, error) {
 		}
 		f := &staticFile{name: e.Name(), ctype: ctype, body: body, etag: `"` + hex.EncodeToString(sum[:16]) + `"`,
 			hashed: strings.TrimSuffix(e.Name(), ext) + "." + hex.EncodeToString(sum[:6]) + ext}
+		var z bytes.Buffer
+		zw, _ := gzip.NewWriterLevel(&z, gzip.BestCompression) // (the level is a valid one)
+		zw.Write(body)                                         // (a bytes.Buffer takes everything)
+		zw.Close()
+		if z.Len() < len(body) {
+			f.gz, f.gzETag = z.Bytes(), `"`+hex.EncodeToString(sum[:16])+`-gz"`
+		}
 		out[f.name], out[f.hashed] = f, f
 	}
 	return out, nil
@@ -82,9 +99,17 @@ func (s *Server) staticFile(w http.ResponseWriter, r *http.Request) {
 	}
 	h := w.Header()
 	h.Set("Content-Type", f.ctype)
-	h.Set("ETag", f.etag)
 	if name == f.hashed {
 		h.Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
-	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(f.body))
+	body, etag := f.body, f.etag
+	if f.gz != nil {
+		h.Add("Vary", "Accept-Encoding")
+		if coord.AcceptsGzip(r) && r.Header.Get("Range") == "" {
+			h.Set("Content-Encoding", "gzip")
+			body, etag = f.gz, f.gzETag
+		}
+	}
+	h.Set("ETag", etag)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
 }

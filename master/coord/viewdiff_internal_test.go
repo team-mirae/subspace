@@ -625,7 +625,8 @@ func (w *viewWorld) change() string {
 // fromNothing makes a view that takes nothing from the ones before it, nor
 // from what the store keeps of its rows.
 func (w *viewWorld) fromNothing() *meshView {
-	mv := &meshView{at: w.now, dyn: w.c.dynSnapshot(), vis: &visCache{m: map[string][]visEntry{}}, kemHash: map[string][]byte{}}
+	mv := &meshView{at: w.now, vis: &visCache{m: map[string][]visEntry{}}, kemHash: map[string][]byte{}}
+	mv.setLive(w.c.dynSnapshot())
 	s := &policy.Snapshot{Tranches: map[string]model.Tranche{}, Users: map[string]model.User{}, Nodes: map[string]model.Node{}, Now: w.now}
 	w.view(func(v *store.View) {
 		for _, t := range store.List(v, db.Tranches) {

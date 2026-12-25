@@ -46,7 +46,7 @@ var gzipWriters = sync.Pool{New: func() any {
 func writeLargeJSON(w http.ResponseWriter, r *http.Request, v any) int {
 	b, _ := json.Marshal(v)
 	w.Header().Set("Content-Type", "application/json")
-	if len(b) < gzipMin || !acceptsGzip(r) {
+	if len(b) < gzipMin || !AcceptsGzip(r) {
 		w.Write(append(b, '\n')) // (as writeJSON does)
 		return len(b) + 1
 	}

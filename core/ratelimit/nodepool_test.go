@@ -309,10 +309,10 @@ func TestCutStallsNodePool(t *testing.T) {
 		block = append(block, path...)
 		b = h2Frame(b, 0x1, 0x4|0x1, uint32(2*s+1), block)
 	}
+	start := time.Now() // the server may be writing before Write is back
 	if _, err := c.Write(b); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
 	for end := start.Add(nodeStall / 2); time.Now().Before(end) && writing.Load() < 32; {
 		time.Sleep(5 * time.Millisecond)
 	}

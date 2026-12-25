@@ -2,7 +2,10 @@
 
 package coord
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 // Hooks for the package's external tests.
 
@@ -19,6 +22,13 @@ func (c *Coordinator) Counts() (views, maps uint64) { return c.meshBuilds.Load()
 // FailSSHRecords makes the commits of SSH issuance records fail with err
 // (nil: commit again), as a store that can't write does.
 func (c *Coordinator) FailSSHRecords(err error) { c.sshRecordErr = err }
+
+// Syncing returns how many nodes have a sync in here, past its report.
+func (c *Coordinator) Syncing() int {
+	c.syncs.mu.Lock()
+	defer c.syncs.mu.Unlock()
+	return len(c.syncs.m)
+}
 
 // SetBodyReadTimeout changes how long a request body may take to arrive and
 // returns a function that puts the old value back.
@@ -49,6 +59,20 @@ func (c *Coordinator) SpendSSHCertsOf(owner string) int { return c.spend(limitSS
 
 // SpendHostCertsOf is the same for SSH host certificates.
 func (c *Coordinator) SpendHostCertsOf(owner string) int { return c.spend(limitHostCertOwner, owner) }
+
+// SpendReleaseFilesOf is the same for the release binaries they download.
+func (c *Coordinator) SpendReleaseFilesOf(owner string) int {
+	return c.spend(limitReleaseFileOwner, owner)
+}
+
+// SpendWholeMapsOf is the same for the maps they are sent whole. The first turn
+// to come after them goes to a node that never asks again.
+func (c *Coordinator) SpendWholeMapsOf(owner string) (n int) {
+	for c.whole.wait(fmt.Sprint("spent-", n), owner, c.Now()) == 0 {
+		n++
+	}
+	return n
+}
 
 func (c *Coordinator) spend(class limitClass, key string) int {
 	n := 0

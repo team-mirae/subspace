@@ -3,6 +3,9 @@
 package web_test
 
 import (
+	"bytes"
+	"compress/gzip"
+	"io"
 	"net/http"
 	"path"
 	"regexp"
@@ -85,5 +88,65 @@ func TestStaticAssetsAreCachedPagesAreNot(t *testing.T) {
 	}
 	if resp, _ := h.get("/healthz"); resp.Header.Get("Cache-Control") != "no-store" {
 		t.Errorf("healthz Cache-Control %q", resp.Header.Get("Cache-Control"))
+	}
+}
+
+// The files that say the same to everyone go out gzipped to a browser that
+// takes it, under an ETag of their own; the pages, which don't, never.
+func TestStaticAssetsAreCompressed(t *testing.T) {
+	h := newHarness(t)
+	get := func(link, accept, inm string) (*http.Response, []byte) {
+		t.Helper()
+		req, _ := http.NewRequest("GET", h.srv.URL+link, nil)
+		req.Header.Set("Accept-Encoding", accept) // (the client then leaves the answer as it is)
+		if inm != "" {
+			req.Header.Set("If-None-Match", inm)
+		}
+		resp, err := h.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, b
+	}
+	resp, page := get("/", "gzip, br", "")
+	if ce := resp.Header.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("the sign-in page went out in %q", ce)
+	}
+	plainSum, gzSum := 0, 0
+	for _, m := range assetLink.FindAllStringSubmatch(string(page), -1) {
+		link := m[1]
+		plain, want := get(link, "identity", "")
+		if plain.Header.Get("Content-Encoding") != "" || plain.Header.Get("Vary") != "Accept-Encoding" {
+			t.Errorf("%s for a browser without gzip: encoding %q, Vary %q", link, plain.Header.Get("Content-Encoding"), plain.Header.Get("Vary"))
+		}
+		for _, no := range []string{"gzip;q=0", "br, gzip; q=0.0", "x-gzipped"} {
+			if resp, b := get(link, no, ""); resp.Header.Get("Content-Encoding") != "" || !bytes.Equal(b, want) {
+				t.Errorf("%s with Accept-Encoding %q: encoding %q", link, no, resp.Header.Get("Content-Encoding"))
+			}
+		}
+		resp, b := get(link, "gzip;q=0.8, br", "")
+		if resp.Header.Get("Content-Encoding") != "gzip" || resp.Header.Get("Vary") != "Accept-Encoding" || resp.Header.Get("Content-Type") != plain.Header.Get("Content-Type") ||
+			resp.Header.Get("Cache-Control") != plain.Header.Get("Cache-Control") || resp.Header.Get("ETag") == plain.Header.Get("ETag") {
+			t.Errorf("%s gzipped: headers %v, plain %v", link, resp.Header, plain.Header)
+		}
+		zr, err := gzip.NewReader(bytes.NewReader(b))
+		if err != nil {
+			t.Fatalf("%s: %v", link, err)
+		}
+		if got, err := io.ReadAll(zr); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s: the gzipped form holds another file (%v)", link, err)
+		}
+		if again, _ := get(link, "gzip", resp.Header.Get("ETag")); again.StatusCode != http.StatusNotModified {
+			t.Errorf("%s asked for again: %d, want 304", link, again.StatusCode)
+		}
+		plainSum, gzSum = plainSum+len(want), gzSum+len(b)
+	}
+	if plainSum == 0 || gzSum > plainSum/2 {
+		t.Errorf("%d bytes gzipped, %d plain", gzSum, plainSum)
 	}
 }

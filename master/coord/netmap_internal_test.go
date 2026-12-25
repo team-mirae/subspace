@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 )
 
 // Finding #36: which of a node's reports become candidates on its word,
@@ -93,5 +94,39 @@ func TestCandidateRules(t *testing.T) {
 	v4.Endpoints = []netip.AddrPort{ap("203.0.113.9:7000"), ap("198.51.100.53:53"), ap("100.64.3.4:51820")}
 	if got, want := candidates(v4, nil), []netip.AddrPort{ap("203.0.113.9:7000"), ap("100.64.3.4:51820"), ap("203.0.113.9:41000"), ap("203.0.113.9:51820")}; !slices.Equal(got, want) {
 		t.Fatalf("public addresses on the node's word: %v, want %v", got, want)
+	}
+}
+
+// What a peer's version says is worked out once for all maps: a map for a
+// node whose peers report one takes no more allocations to build than one
+// whose peers report none.
+func TestMapReadsVersionsOnce(t *testing.T) {
+	w := newBenchMesh(t, 30, 1)
+	c := w.c
+	build := func(version string) (allocs float64, told string) {
+		c.dynMu.Lock()
+		for i, nd := range w.nodes {
+			st := benchState(i)
+			st.Instance, st.Version = "aaaa1111aaaa1111", version
+			c.dyn[nd.ID] = &st
+		}
+		c.dynGen++
+		c.dynMu.Unlock()
+		mv := c.mesh()
+		return testing.AllocsPerRun(20, func() {
+			m, _, err := c.buildNetMap(mv, w.nodes[0].ID, 1, time.Now())
+			if err != nil || len(m.Peers) != len(w.nodes)-1 {
+				t.Fatalf("%d peers, %v", len(m.Peers), err)
+			}
+			told = m.Peers[0].ClientVersion
+		}), told
+	}
+	none, _ := build("")
+	some, told := build("v0.5.7") // for a later one, a map also lists what the peer takes
+	if told != "v0.5.7" {
+		t.Fatalf("peers are told of version %q", told)
+	}
+	if some > none {
+		t.Fatalf("%v allocations for a map whose peers report a version, %v where they report none", some, none)
 	}
 }

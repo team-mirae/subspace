@@ -72,12 +72,16 @@ type Coordinator struct {
 	meshTLS    meshTLS
 	limits     limits
 	syncs      syncSlots
+	reading    reportRoom
 	sent       sentMaps
+	whole      wholeTurns
 	held       heldMaps
 	keyChanges keyChanges // what nodes report of peers whose keys changed, for the log
 	// gatePolls is the same for gate configuration polls.
 	gatePolls syncSlots
 	started   time.Time // wall clock: the hold is real time, whatever Now says
+	stopOnce  sync.Once
+	stopping  chan struct{} // closed when the server stops (StopPolls)
 
 	relMu    sync.Mutex
 	relCache *releaseCache
@@ -231,8 +235,14 @@ func New(s *store.Store, a *auth.Service, authority *ca.Authority, kek *ca.KEK, 
 		// memory: start it at the clock (ms) so versions keep growing across
 		// restarts (nodes ask for "newer than what I have").
 		dynVersion: uint64(time.Now().UnixMilli()),
-		relays:     map[string]*relayState{}, relDeltas: make(chan struct{}, 1)}
+		relays:     map[string]*relayState{}, relDeltas: make(chan struct{}, 1), stopping: make(chan struct{})}
 }
+
+// StopPolls answers the long polls that wait for a change, and those that
+// still arrive (endPoll). For a server that stops: http.Server.Shutdown
+// waits for the requests in progress, and every node, relay and gate has one
+// of these waiting, always.
+func (c *Coordinator) StopPolls() { c.stopOnce.Do(func() { close(c.stopping) }) }
 
 // problem is something wrong with the running coordinator that an operator
 // has to look at (Health).

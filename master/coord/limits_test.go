@@ -550,6 +550,49 @@ func TestSyncMapPacing(t *testing.T) {
 	}
 }
 
+// The whole maps of one owner's nodes have a pace together as well: past the
+// burst a node waits for its turn, which it keeps when its poll ends, and gets
+// the map that is current by then. A map that goes as what changed in the last
+// one is not among them, and another owner's node waits for nothing.
+func TestWholeMapsArePacedPerOwner(t *testing.T) {
+	w := setup(t)
+	w.c.LongPoll = 300 * time.Millisecond
+	mac, mac2, mac3 := w.enroll("mac", "core"), w.enroll("mac2", "core"), w.enroll("mac3", "core") // alice's
+	bob1 := w.enrollWith("bob1", "cloud", w.asBob())
+	base := time.Now()
+	w.setNow(func() time.Time { return base })
+	d := w.deltaClient(mac)
+	d.next("a first map", "whole")
+	if left := w.c.SpendWholeMapsOf(w.alice.ID); left != 30*model.MaxNodesPerUser-1 {
+		t.Fatalf("%d whole maps were left to the owner after one, want 30 for each node one may have, less one", left)
+	}
+	if _, code := w.sync(mac2, 0); code != http.StatusNoContent {
+		t.Errorf("a node without a map, after the owner's whole ones are used up: %d, want 204 when the poll ends", code)
+	}
+	at := w.mover(mac2)()
+	if m, _ := d.next("a change, while whole maps wait", "changes"); !slices.Contains(endpointsOf(m, mac2.result.NodeID), at) {
+		t.Errorf("the change has %v for the node that moved to %v", endpointsOf(m, mac2.result.NodeID), at)
+	}
+	if _, code := w.sync(bob1, 0); code != http.StatusOK {
+		t.Errorf("another owner's node, while alice's wait: %d", code)
+	}
+	// mac2 has the second of the turns to come (one a second), 200 ms from
+	// now. Whoever asks before it asks again still comes after it.
+	w.setNow(func() time.Time { return base.Add(1800 * time.Millisecond) })
+	if _, code := w.sync(mac3, 0); code != http.StatusNoContent {
+		t.Errorf("a node that asked after one that waits: %d, want 204 when the poll ends", code)
+	}
+	w.c.LongPoll = 30 * time.Second
+	began := time.Now()
+	w.setNow(func() time.Time { return base.Add(1800*time.Millisecond + time.Since(began)) })
+	if m, code := w.sync(mac2, 0); code != http.StatusOK || len(m.Peers) == 0 {
+		t.Errorf("a whole map whose turn comes during the poll: %d", code)
+	}
+	if took := time.Since(began); took < 100*time.Millisecond || took > 10*time.Second {
+		t.Errorf("it came after %v, want about 200ms", took)
+	}
+}
+
 // What a node reports about itself re-sends every node's map when it
 // changes. One node can't use that to keep the whole mesh re-syncing: past
 // a burst its changes wait, and a node that is in nobody's map (here:

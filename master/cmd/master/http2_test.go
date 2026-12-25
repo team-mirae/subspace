@@ -115,9 +115,9 @@ func (h *heldRequests) reached(n int) int {
 }
 
 // What the limits are for: of twelve requests sent at once on a connection,
-// the server takes four and refuses the others, or takes them all if the
-// connection is a node's. The connection is in the pool of its kind, and
-// gives back its place and its goroutines when it closes.
+// the server takes four, or all of them if the connection is a node's. The
+// connection is in the pool of its kind, and gives back its place and its
+// goroutines when it closes.
 func TestRequestsInFlightPerKind(t *testing.T) {
 	for _, k := range []struct {
 		node bool
@@ -223,6 +223,53 @@ func TestLongHeaders(t *testing.T) {
 					t.Errorf("%s, node %v, %d bytes: %d, want %d", proto, node, size, resp.StatusCode, want)
 				}
 				hc.CloseIdleConnections()
+			}
+		}
+	}
+}
+
+// A request may have maxHeaderFields header fields, and announce as many
+// trailers, over either protocol and whoever sends it. (A field is one byte
+// on the wire once it was sent, and a place in a map of the server's.)
+func TestManyHeaderFields(t *testing.T) {
+	s := newSlotsServer(t, connLimits{nodeTotal: 64, nodePerClient: 32, anonTotal: 64, anonPerClient: 32}.limits())
+	names := func(n int) http.Header {
+		h := http.Header{}
+		for i := range n {
+			h[fmt.Sprintf("X%d", i)] = []string{"1"}
+		}
+		return h
+	}
+	for _, proto := range []string{"http/1.1", "h2"} {
+		for _, node := range []bool{false, true} {
+			for _, c := range []struct{ fields, trailers, want int }{
+				{maxHeaderFields - 20, 0, 200}, // the client adds some of its own
+				{maxHeaderFields + 1, 0, 431},
+				{0, maxHeaderFields, 200},
+				{0, maxHeaderFields + 1, 431},
+			} {
+				if c.trailers > 0 && proto != "h2" {
+					continue // HTTP/1.1 has room for them only once the body was read
+				}
+				// A refusal ends the connection: each request has its own.
+				tr := &http.Transport{ForceAttemptHTTP2: proto == "h2", DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+					return s.dialProto("192.0.2.1", node, proto)
+				}}
+				req, _ := http.NewRequest("POST", "https://"+s.addr, io.NopCloser(strings.NewReader("{}")))
+				req.Header, req.Trailer = names(c.fields), names(c.trailers)
+				resp, err := tr.RoundTrip(req)
+				if err != nil && c.trailers > 0 && c.want == 431 {
+					continue // the trailers themselves came before the answer left
+				}
+				if err != nil {
+					t.Errorf("%s, node %v, %d fields and %d trailers: %v", proto, node, c.fields, c.trailers, err)
+					continue
+				}
+				resp.Body.Close()
+				tr.CloseIdleConnections()
+				if resp.StatusCode != c.want {
+					t.Errorf("%s, node %v, %d fields and %d trailers: %d, want %d", proto, node, c.fields, c.trailers, resp.StatusCode, c.want)
+				}
 			}
 		}
 	}

@@ -282,8 +282,8 @@ func gzipCopy(r *os.Root, rel string, f release.File) error {
 	return f.Check(zr)
 }
 
-// acceptsGzip reports whether a request's Accept-Encoding takes gzip.
-func acceptsGzip(r *http.Request) bool {
+// AcceptsGzip reports whether a request's Accept-Encoding takes gzip.
+func AcceptsGzip(r *http.Request) bool {
 	for _, v := range r.Header.Values("Accept-Encoding") {
 		for _, e := range strings.Split(v, ",") {
 			name, params, _ := strings.Cut(strings.TrimSpace(e), ";")
@@ -441,10 +441,13 @@ func (c *Coordinator) handleReleaseFile(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	if !c.allow(w, limitReleaseFileOwner, callerNode(r).id.OwnerID) {
+		return
+	}
 	// The gzip copy made at publish, for a client that takes it and wants
 	// the whole file (a range is of the file itself). Releases published
 	// before there was one are served as they are.
-	if acceptsGzip(r) && r.Header.Get("Range") == "" {
+	if AcceptsGzip(r) && r.Header.Get("Range") == "" {
 		if gz, err := os.Open(p + ".gz"); err == nil {
 			defer gz.Close()
 			if st, err := gz.Stat(); err == nil && st.Mode().IsRegular() {

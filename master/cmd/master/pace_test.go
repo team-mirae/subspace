@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -67,6 +68,60 @@ func TestPace(t *testing.T) {
 			t.Errorf("a minute later a request waited %v", d)
 		}
 	})
+}
+
+// A request that its client gives up while it is made to wait waits for as
+// long as any other, and is not served then.
+func TestPaceGivenUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		served := 0
+		h := paced(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { served++ }), func(*http.Request) bool { return true })
+		ask := func() time.Duration {
+			ctx, giveUp := context.WithCancel(t.Context())
+			giveUp()
+			start := time.Now()
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, "GET", "/", nil))
+			return time.Since(start)
+		}
+		for range paceBurst {
+			ask()
+		}
+		if served != paceBurst {
+			t.Fatalf("within the pace %d of %d requests were served", served, paceBurst)
+		}
+		if d := ask(); d != paceWait || served != paceBurst {
+			t.Errorf("past it, one that was given up was done after %v, want %v; served: %v, want false", d, paceWait, served != paceBurst)
+		}
+	})
+}
+
+// A page whose requests are made to wait loses none of them, nor its
+// connection, for having given up some.
+func TestPaceGivenUpOnTheServer(t *testing.T) {
+	s := newSlotsServer(t, connLimits{nodeTotal: 16, nodePerClient: 8, anonTotal: 16, anonPerClient: 8}.limits())
+	c := s.h2(false)
+	for i := range paceBurst { // on a few connections: one byte has the number of the stream
+		if i%50 == 0 {
+			c = s.h2(false)
+		}
+		if id := c.ask(); !c.saw(h2Headers, id, 5*time.Second) {
+			t.Fatal("no answer within the pace")
+		}
+	}
+	c = s.h2(false)
+	start := time.Now()
+	first := c.ask()
+	c.giveUp(c.ask())
+	c.giveUp(c.ask())
+	second := c.ask()
+	for _, id := range []byte{first, second, c.ask()} {
+		if !c.saw(h2Headers, id, 5*time.Second) {
+			t.Fatalf("no answer to request %d", id/2+1)
+		}
+	}
+	if d := time.Since(start); d < paceWait {
+		t.Errorf("five requests past the pace were done after %v", d)
+	}
 }
 
 // On the server as it runs, it goes by the connection: one without a node's

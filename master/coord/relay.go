@@ -423,6 +423,9 @@ func (c *Coordinator) handleRelaySync(w http.ResponseWriter, r *http.Request) {
 		case <-deadline.C:
 			w.WriteHeader(http.StatusNoContent) // unchanged; the relay polls again
 			return
+		case <-c.stopping:
+			endPoll(w)
+			return
 		case <-slot.replaced:
 			w.Header().Set("Retry-After", "1")
 			apiErr(w, http.StatusTooManyRequests, errors.New("replaced by a newer sync from this relay"))

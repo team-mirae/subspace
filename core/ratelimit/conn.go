@@ -86,6 +86,18 @@ type Limits struct {
 	// displaces nobody's. A zero AcceptEvery is no limit.
 	AcceptEvery time.Duration
 	AcceptBurst int
+	// ReadEvery and ReadBurst pace what the clients of anonymous connections
+	// send: of what comes from one address ReadBurst KiB are read as they come,
+	// and one more every ReadEvery (Tiered, as for AcceptEvery). Past that, 2 KiB
+	// of each of its connections are read every ReadWait. While no more than
+	// ReadCalm of these connections are open, it is four times as much each
+	// time. A request costs the server time and memory as soon as it is read,
+	// before any handler can refuse it. Pending connections and those of the node
+	// pool are read as fast as they send. A zero ReadEvery is no limit.
+	ReadCalm  int
+	ReadEvery time.Duration
+	ReadBurst int
+	ReadWait  time.Duration
 }
 
 // Stats counts what a Listener did since it started, and what it holds.
@@ -130,6 +142,9 @@ type Listener struct {
 	now func() time.Time
 
 	accept *Tiered // AcceptEvery; nil if none
+	reads  *Tiered // ReadEvery, a token for each KiB; nil if none
+
+	anons atomic.Int64 // how many conns[poolAnon] holds, for Read, which takes no lock
 
 	mu     sync.Mutex
 	conns  [numPools]map[*limitedConn]struct{}
@@ -183,6 +198,10 @@ func newListener(l net.Listener, lim Limits, now func() time.Time) *Listener {
 		// the nodes behind one address all reconnect at once.
 		ll.accept = NewTiered(lim.AcceptEvery, burst, burst, acceptKeys)
 	}
+	if lim.ReadEvery > 0 {
+		burst := max(lim.ReadBurst, 1)
+		ll.reads = NewTiered(lim.ReadEvery, burst, burst, acceptKeys)
+	}
 	for p := range numPools {
 		ll.conns[p] = map[*limitedConn]struct{}{}
 		ll.by[p] = map[string]int{}
@@ -212,6 +231,24 @@ func (l *Listener) Close() error {
 	return l.Listener.Close()
 }
 
+// ClosePending closes the connections that have made no request yet. A
+// server that stops calls it: http.Server.Shutdown gives each of them five
+// seconds to make one, and nobody is served meanwhile, so one silent
+// connection, a scanner's or a browser's that connected ahead of need, held
+// up every restart by that long.
+func (l *Listener) ClosePending() {
+	l.mu.Lock()
+	victims := make([]*limitedConn, 0, len(l.conns[poolPending]))
+	for c := range l.conns[poolPending] {
+		victims = append(victims, c)
+	}
+	for _, c := range victims {
+		l.removeLocked(c)
+	}
+	l.mu.Unlock()
+	closeAll(victims)
+}
+
 // Accept returns the next connection, as a pending one.
 func (l *Listener) Accept() (net.Conn, error) {
 	for {
@@ -228,7 +265,7 @@ func (l *Listener) Accept() (net.Conn, error) {
 			}
 		}
 		remote := c.RemoteAddr().String()
-		lc := &limitedConn{Conn: c, l: l, keys: ClientPrefixes(remote), wide: WideKey(remote), accepted: now, idleSince: now}
+		lc := &limitedConn{Conn: c, l: l, closed: make(chan struct{}), keys: ClientPrefixes(remote), wide: WideKey(remote), accepted: now, idleSince: now}
 		l.mu.Lock()
 		l.seq++
 		lc.acceptSeq, lc.idleSeq = l.seq, l.seq
@@ -664,7 +701,11 @@ func (l *Listener) refundHistoryLocked(c *limitedConn, waited time.Duration, now
 
 func (l *Listener) addLocked(c *limitedConn, p pool) {
 	c.pool = p
+	c.paced.Store(p == poolAnon && l.reads != nil)
 	l.conns[p][c] = struct{}{}
+	if p == poolAnon {
+		l.anons.Add(1)
+	}
 	if p == poolPending && c.nodeAddr {
 		l.reserved++
 	}
@@ -687,6 +728,9 @@ func (l *Listener) removeLocked(c *limitedConn) {
 	}
 	c.removed = true
 	delete(l.conns[c.pool], c)
+	if c.pool == poolAnon {
+		l.anons.Add(-1)
+	}
 	for _, k := range c.keys {
 		if l.by[c.pool][k]--; l.by[c.pool][k] <= 0 {
 			delete(l.by[c.pool], k)
@@ -1077,7 +1121,7 @@ func (l *Listener) ConnState(nc net.Conn, st http.ConnState) {
 	closeAll(victims)
 	if refuse {
 		l.refused.Add(1)
-		c.Conn.Close()
+		c.shut()
 	}
 }
 
@@ -1237,14 +1281,14 @@ func (l *Listener) RecheckNodes() {
 		closeAll(victims)
 		if closed {
 			l.refused.Add(1)
-			j.c.Conn.Close()
+			j.c.shut()
 		}
 	}
 }
 
 func closeAll(cs []*limitedConn) {
 	for _, c := range cs {
-		c.Conn.Close()
+		c.shut()
 	}
 }
 
@@ -1255,11 +1299,20 @@ type limitedConn struct {
 	keys []string // ClientPrefixes, narrowest first
 	wide string   // WideKey: the allocation
 
+	// closed is closed with the connection, by whoever closes it here.
+	closed chan struct{}
+	once   sync.Once
 	// heard: the client has sent something (its TLS ClientHello).
 	heard atomic.Bool
 	// writeDeadline: CutStalls left a write deadline on the connection
 	// for the end of an HTTP/1 response, to be cleared when it is idle.
 	writeDeadline atomic.Bool
+
+	// paced: what the client sends is read no faster than ReadEvery allows;
+	// owed: the bytes read since then that its address had no room for yet
+	// (only Read uses it).
+	paced atomic.Bool
+	owed  int
 
 	// Guarded by l.mu.
 	nodeID, nodeOwner string // in the node pool: the node and its owner, if Limits.Node named them
@@ -1286,9 +1339,28 @@ func (c *limitedConn) hasKey(k string) bool {
 }
 
 func (c *limitedConn) Read(p []byte) (int, error) {
+	paced := c.paced.Load()
+	if paced {
+		// unit is what one token of the address stands for.
+		unit := 1 << 10
+		if c.l.anons.Load() <= int64(c.l.lim.ReadCalm) {
+			unit = 4 << 10
+		}
+		for c.owed >= unit {
+			if ok, _ := c.l.reads.Allow(c.RemoteAddr().String(), c.l.now()); !ok {
+				time.Sleep(c.l.lim.ReadWait)
+				break
+			}
+			c.owed -= unit
+		}
+		p = p[:min(len(p), 2*unit)]
+	}
 	n, err := c.Conn.Read(p)
 	if n > 0 && !c.heard.Load() {
 		c.heard.Store(true)
+	}
+	if paced {
+		c.owed += n
 	}
 	return n, err
 }
@@ -1297,6 +1369,11 @@ func (c *limitedConn) Close() error {
 	c.l.mu.Lock()
 	c.l.removeLocked(c)
 	c.l.mu.Unlock()
+	return c.shut()
+}
+
+func (c *limitedConn) shut() error {
+	c.once.Do(func() { close(c.closed) })
 	return c.Conn.Close()
 }
 

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -108,14 +109,41 @@ func TestPublicServersUseTheEscapingLog(t *testing.T) {
 	io.Copy(io.Discard, c)
 	c.Close()
 	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(buf.String(), "TLS handshake error") {
+	for !strings.Contains(buf.String(), "TLS handshakes failed") {
 		if time.Now().After(deadline) {
-			t.Fatalf("no handshake error in the server's log: %q", buf.String())
+			t.Fatalf("no failed handshake in the server's log: %q", buf.String())
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if redirectServer(nil, log).ErrorLog == nil {
+	if out := buf.String(); !strings.Contains(out, "server=https client=127.0.0.1 count=1 err=") {
+		t.Fatalf("who, how often and why isn't in it: %q", out)
+	}
+	if redirectServer(nil, ratelimit.NewListener(ts.Listener, ratelimit.Limits{}), log).ErrorLog == nil {
 		t.Fatal("the port-80 server has no ErrorLog")
+	}
+}
+
+// Of what net/http reports again and again there is one log line, and one
+// more a minute (core/serverlog): here the GOAWAY frames of one connection.
+func TestServerLogSaysLittleOfMany(t *testing.T) {
+	log, buf := testLog()
+	ts := httptest.NewUnstartedServer(nil)
+	ts.Config = publicServer(http.NotFoundHandler(), log)
+	ts.TLS = publicTLS()
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+	c, err := tls.Dial("tcp", ts.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	const goAway = "\x00\x00\x08\x07\x00\x00\x00\x00\x00" + "\x00\x00\x00\x00" + "\x00\x00\x00\x01" // no stream, error 1
+	io.WriteString(c, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"+strings.Repeat(goAway, 1000))
+	io.Copy(io.Discard, c) // until the server closes the connection
+	if got := buf.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "received GOAWAY") || !strings.Contains(got, "server=https count=1") {
+		t.Fatalf("1000 frames, and the log says %d lines:\n%.2000s", strings.Count(got, "\n"), got)
 	}
 }
 
@@ -161,21 +189,22 @@ func TestPublicListenerTLS(t *testing.T) {
 // body could take for ever, and idle connections never expired.
 func TestRedirectServerHasDeadlines(t *testing.T) {
 	log, _ := testLog()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pools := ratelimit.NewListener(ln, ratelimit.Limits{})
 	srv := redirectServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
 		http.Redirect(w, r, "https://hyperspace.example/", http.StatusMovedPermanently)
-	}), log)
+	}), pools, log)
 	if srv.ReadHeaderTimeout == 0 || srv.ReadTimeout == 0 || srv.WriteTimeout == 0 || srv.IdleTimeout == 0 || srv.MaxHeaderBytes == 0 {
 		t.Fatalf("port-80 server timeouts: header %v, read %v, write %v, idle %v", srv.ReadHeaderTimeout, srv.ReadTimeout, srv.WriteTimeout, srv.IdleTimeout)
 	}
 	// Shortened so the test doesn't take half a minute; the wiring is the
 	// same.
 	srv.ReadHeaderTimeout, srv.ReadTimeout, srv.IdleTimeout = 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go srv.Serve(ln)
+	go srv.Serve(pools)
 	defer srv.Close()
 	// closedWithin sends something and reports how long the server kept
 	// the connection, and what it answered meanwhile.
@@ -295,5 +324,81 @@ func TestPlainRoutes(t *testing.T) {
 		if w.Code != c.code || w.Header().Get("Location") != c.to || c.body != "" && w.Body.String() != c.body {
 			t.Errorf("%s %s: %d to %q, %q", c.method, c.path, w.Code, w.Header().Get("Location"), w.Body.String())
 		}
+		if c.to != "" && w.Body.Len() != 0 {
+			t.Errorf("%s %s: the redirect has a page of %d bytes", c.method, c.path, w.Body.Len())
+		}
+	}
+}
+
+// The port-80 server answers at the pace of the HTTPS one (TestPace).
+func TestRedirectServerPace(t *testing.T) {
+	log, _ := testLog()
+	tcp, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pools := ratelimit.NewListener(tcp, connLimits{nodeTotal: 16, nodePerClient: 8, anonTotal: 16, anonPerClient: 8}.limits())
+	srv := redirectServer(plainRoutes(&acme.HTTP01Solver{}, "master.example.com"), pools, log)
+	go srv.Serve(pools)
+	defer srv.Close()
+	c, err := net.Dial("tcp", tcp.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(time.Minute))
+	answers := bufio.NewReader(c)
+	waited := false
+	for i := 0; i < 20*paceBurst && !waited; i++ {
+		start := time.Now()
+		io.WriteString(c, "GET /register/abc HTTP/1.1\r\nHost: master.example.com\r\n\r\n")
+		resp, err := http.ReadResponse(answers, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMovedPermanently {
+			t.Fatal(resp.Status)
+		}
+		waited = time.Since(start) >= paceWait
+		if waited && i < paceBurst {
+			t.Fatalf("request %d had to wait", i+1)
+		}
+	}
+	if !waited {
+		t.Error("no request had to wait")
+	}
+}
+
+// A stop of port 80 doesn't wait for a connection that hasn't asked for
+// anything.
+func TestRedirectServerStops(t *testing.T) {
+	log, _ := testLog()
+	tcp, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pools := ratelimit.NewListener(tcp, connLimits{nodeTotal: 16, nodePerClient: 8, anonTotal: 16, anonPerClient: 8}.limits())
+	srv := redirectServer(plainRoutes(&acme.HTTP01Solver{}, "master.example.com"), pools, log)
+	go srv.Serve(pools)
+	defer srv.Close()
+	c, err := net.Dial("tcp", tcp.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for start := time.Now(); pools.Stats().Pending == 0; time.Sleep(time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("the connection wasn't accepted")
+		}
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("the stop took %v", took.Round(time.Millisecond))
 	}
 }

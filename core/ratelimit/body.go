@@ -31,16 +31,21 @@ func ReadBody(w http.ResponseWriter, r *http.Request, max int64, within time.Dur
 	// the connection): then the server's own timeouts are all there is.
 	rc.SetReadDeadline(time.Now().Add(within))
 	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max))
+	if err == nil || r.ProtoMajor >= 2 {
+		// On HTTP/2 the deadline is the stream's, and until it has passed
+		// the server keeps even a stream that the client gave up, with all
+		// that came with the request.
+		rc.SetReadDeadline(time.Time{})
+	}
 	var tooLarge *http.MaxBytesError
 	switch {
 	case err == nil:
-		rc.SetReadDeadline(time.Time{})
 		return b, nil
-	// After a failure the deadline stays, already passed: before it sends
-	// the answer, an HTTP/1.1 server tries to read the rest of the body
-	// off the connection, and without a deadline that read would wait for
-	// the stalled client as the handler no longer does. It fails at once
-	// instead, and the server closes the connection after answering.
+	// On HTTP/1.1 the deadline stays after a failure, already passed:
+	// before it sends the answer, the server tries to read the rest of the
+	// body off the connection, and without a deadline that read would wait
+	// for the stalled client as the handler no longer does. It fails at
+	// once instead, and the server closes the connection after answering.
 	case errors.As(err, &tooLarge):
 		return nil, ErrBodyTooLarge
 	case errors.Is(err, os.ErrDeadlineExceeded):

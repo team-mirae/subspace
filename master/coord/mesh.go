@@ -48,6 +48,7 @@ type meshView struct {
 	relays   []model.Relay
 	tombs    []db.TombstoneRow // of deleted nodes, still in force at `at`
 	dyn      map[string]nodeState
+	versions map[string]clientVersion    // what the versions in dyn say, each worked out once
 	observed map[string][]netip.AddrPort // node id -> where peers confirm it
 	revoked  []string                    // revokedSerials, for every map and config
 	// vis is who each node is a peer of, and with what grants, as asked for
@@ -172,7 +173,8 @@ func (c *Coordinator) newMeshView(r store.Reader, now time.Time) *meshView {
 // again.
 func (c *Coordinator) nextMeshView(r store.Reader, now time.Time, old *meshView) *meshView {
 	c.meshBuilds.Add(1)
-	mv := &meshView{at: now, rows: readMapRows(r), dyn: c.dynSnapshot(), vis: &visCache{m: map[string][]visEntry{}}}
+	mv := &meshView{at: now, rows: readMapRows(r), vis: &visCache{m: map[string][]visEntry{}}}
+	mv.setLive(c.dynSnapshot())
 	mv.snap = mv.rows.snapshot(now)
 	mv.relays = values(mv.rows.relays)
 	mv.kemHash = make(map[string][]byte, len(mv.rows.nodes))
@@ -204,6 +206,17 @@ func (c *Coordinator) nextMeshView(r store.Reader, now time.Time, old *meshView)
 	mv.observed = mv.observedIndex()
 	mv.followObserved(old)
 	return mv
+}
+
+// setLive gives the view the nodes' live state, before anything is made
+// from it.
+func (mv *meshView) setLive(dyn map[string]nodeState) {
+	mv.dyn, mv.versions = dyn, map[string]clientVersion{}
+	for _, ds := range dyn {
+		if _, ok := mv.versions[ds.Version]; !ok {
+			mv.versions[ds.Version] = readVersion(ds.Version)
+		}
+	}
 }
 
 // kemHashOf returns the hash of n's ML-KEM key: from the view (nil: none)
@@ -445,7 +458,7 @@ func (c *Coordinator) viewOf(live bool) *meshView {
 		// out from that alone (vis), is the same as a whole, never part
 		// one snapshot and part another.
 		mv := *old
-		mv.dyn = c.dynSnapshot()
+		mv.setLive(c.dynSnapshot())
 		mv.observed = mv.observedIndex()
 		mv.dynGen = gen
 		c.meshCur = &mv
@@ -461,6 +474,7 @@ func (c *Coordinator) viewOf(live bool) *meshView {
 	if mv != nil && (old == nil || old.seq != mv.seq) {
 		c.sent.prune(mv.snap.Nodes) // nodes go only with a commit
 		c.held.prune(mv.snap.Nodes)
+		c.whole.prune(mv.snap.Nodes)
 		c.keyChanges.prune(mv.snap.Nodes)
 	}
 	if mv == nil { // the store is closed (shutdown): an empty mesh

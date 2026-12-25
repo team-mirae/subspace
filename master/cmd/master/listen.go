@@ -10,13 +10,13 @@ import (
 	"net"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/team-mirae/subspace/core/acme"
 	"github.com/team-mirae/subspace/core/model"
 	"github.com/team-mirae/subspace/core/ratelimit"
+	"github.com/team-mirae/subspace/core/serverlog"
 	"github.com/team-mirae/subspace/master/routes"
 )
 
@@ -36,6 +36,15 @@ const (
 	// belong to browsers: a session cookie of under 100 bytes, and whatever
 	// other sites of the same domain have set for all of it.
 	maxHeader = 16 << 10
+
+	// maxHeaderFields is how many header fields a request may have, and
+	// how many names its Trailer header may list, which net/http bounds
+	// apart from the rest (500 of each by default, and maxHeader bytes of
+	// each). A field may be one byte on the wire, and so may the whole
+	// list, but in the server each is a place in a map: 224 are what one
+	// of 256 places holds. Browsers send a field for each cookie, and Chrome,
+	// Edge and Firefox keep 180 of a site at most; no client sends trailers.
+	maxHeaderFields = 224
 
 	// maxFrame is the largest HTTP/2 frame the server takes, the least the
 	// protocol lets it say (net/http takes 1 MiB by default): a connection
@@ -66,11 +75,12 @@ const (
 // how much of them the server can be made to hold is for these limits
 // alone: with the connection pools at their defaults, 1,024 connections
 // without a node's certificate have 4,096 requests in flight between
-// them, of maxHeader each. On its own the server gives every connection
-// the limits of an anonymous one; usePools tells nodes apart.
+// them, of maxHeader and maxHeaderFields each. One that its client gives up
+// counts until it is done (handedConn). On its own the server gives every
+// connection the limits of an anonymous one; usePools tells nodes apart.
 func publicServer(h http.Handler, log *slog.Logger) *http.Server {
 	return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: maxHeader,
-		HTTP2: anonHTTP2(), ErrorLog: serverLog(log, "https")}
+		MaxHeaderValueCount: maxHeaderFields, HTTP2: anonHTTP2(), ErrorLog: serverLog(log, "https")}
 }
 
 // anonHTTP2 and nodeHTTP2 are the HTTP/2 limits of a connection without a
@@ -85,19 +95,30 @@ func nodeHTTP2() *http.HTTP2Config {
 }
 
 // splitHTTP2 has srv serve HTTP/2 with the limits of nodeHTTP2 on the
-// connections node accepts, and with those of anonHTTP2 on every other
-// one. A server tells its clients these limits before their first
-// request, and has one set of them, so there is a server for each kind.
-// srv goes on accepting connections, shaking hands and serving HTTP/1.1; a
-// connection that chose HTTP/2 is handed to one of the two
-// (http.Server.TLSNextProto) once its handshake has shown whose it is.
+// connections that show a certificate the node pool takes, and with those
+// of anonHTTP2 on every other one. A server tells its clients these limits
+// before their first request, and has one set of them, so there is a server
+// for each kind. srv goes on accepting connections, shaking hands and
+// serving HTTP/1.1; a connection that chose HTTP/2 is handed to one of the
+// two (http.Server.TLSNextProto) once its handshake has shown whose it is.
 // They take their settings and hooks from srv as it is now, and shut down
-// with it.
-func splitHTTP2(srv *http.Server, node func(tls.ConnectionState) bool) {
+// with it. How long a connection may be without a request is handedConn's to
+// see to, not theirs.
+//
+// As many requests of a connection are in the server as it may have open
+// (handedConn), or as an anonymous one may if it has no place in the node
+// pool, whatever certificate it showed.
+func splitHTTP2(srv *http.Server, pools *ratelimit.Listener) {
 	with := func(conf *http.HTTP2Config) *http.Server {
-		s := &http.Server{Handler: srv.Handler, HTTP2: conf, MaxHeaderBytes: srv.MaxHeaderBytes,
-			ReadHeaderTimeout: srv.ReadHeaderTimeout, IdleTimeout: srv.IdleTimeout, ErrorLog: srv.ErrorLog,
-			ConnState: srv.ConnState, ConnContext: srv.ConnContext}
+		s := &http.Server{Handler: counted(srv.Handler), HTTP2: conf, MaxHeaderBytes: srv.MaxHeaderBytes, MaxHeaderValueCount: srv.MaxHeaderValueCount,
+			ReadHeaderTimeout: srv.ReadHeaderTimeout, IdleTimeout: -1, ErrorLog: srv.ErrorLog,
+			ConnState: func(c net.Conn, state http.ConnState) {
+				c.(*handedConn).state(state)
+				srv.ConnState(c, state)
+			},
+			ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+				return c.(*handedConn).context(srv.ConnContext(ctx, c))
+			}}
 		srv.RegisterOnShutdown(func() { s.Shutdown(context.Background()) })
 		return s
 	}
@@ -105,12 +126,19 @@ func splitHTTP2(srv *http.Server, node func(tls.ConnectionState) bool) {
 	srv.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){
 		"h2": func(_ *http.Server, c *tls.Conn, _ http.Handler) {
 			s := anons
-			if node(c.ConnectionState()) {
+			if pools.NodeCert(c.ConnectionState()) {
 				s = nodes
+			}
+			told := s.HTTP2.MaxConcurrentStreams
+			most := func() int {
+				if pools.InNodePool(c) {
+					return maxNodeStreams
+				}
+				return maxAnonStreams
 			}
 			// Serve returns once the connection is closed, or at once when
 			// the server is shutting down; srv closes it then.
-			s.Serve(&handedOver{c: &handedConn{Conn: c, closed: make(chan struct{})}})
+			s.Serve(&handedOver{c: newHandedConn(c, most, told, pools.Closed(c), srv.IdleTimeout)})
 		},
 	}
 }
@@ -135,35 +163,29 @@ func (l *handedOver) Accept() (net.Conn, error) {
 func (l *handedOver) Close() error   { return nil }
 func (l *handedOver) Addr() net.Addr { return l.c.LocalAddr() }
 
-// handedConn is the connection of a handedOver: closed is closed with it.
-type handedConn struct {
-	*tls.Conn
-	once   sync.Once
-	closed chan struct{}
-}
-
-func (c *handedConn) Close() error {
-	defer c.once.Do(func() { close(c.closed) })
-	return c.Conn.Close()
-}
-
 // plainRoutes are the routes of the port-80 server: what an ACME server asks
 // for, and the way to the same address on host over HTTPS.
 func plainRoutes(challenges http.Handler, host string) *routes.Table {
 	t := routes.New()
 	t.Handle(acme.HTTP01Path, routes.Anyone, challenges.ServeHTTP)
 	t.Handle("/", routes.Anyone, func(w http.ResponseWriter, r *http.Request) {
+		// The address and no page: Redirect writes one, with the address in
+		// it again, unless the type is set.
+		w.Header()["Content-Type"] = nil
 		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusMovedPermanently)
 	})
 	return t
 }
 
-// redirectServer is the port-80 server. It answers an ACME challenge or a
-// redirect and nothing else, so every phase of a request has a deadline
-// (it had one for the headers only, and idle connections never expired).
-func redirectServer(h http.Handler, log *slog.Logger) *http.Server {
-	return &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
+// redirectServer is the port-80 server, for the connections of pools. It
+// answers an ACME challenge or a redirect and nothing else, so every phase
+// of a request has a deadline (it had one for the headers only, and idle
+// connections never expired). It answers at the pace of the HTTPS port.
+func redirectServer(h http.Handler, pools *ratelimit.Listener, log *slog.Logger) *http.Server {
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
 		WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: serverLog(log, "http")}
+	usePools(srv, pools)
+	return srv
 }
 
 // publicTLS is the HTTPS listener's TLS configuration before certificates:
@@ -193,6 +215,20 @@ const (
 const (
 	acceptBurst = 64
 	acceptEvery = 125 * time.Millisecond
+)
+
+// What anonymous connections send, per client address
+// (ratelimit.Limits.ReadEvery): anonReadBurst KiB are read as they come, then
+// one every anonReadEvery; an IPv4 /24 or an IPv6 /48 gets four times as many.
+// While no more than one in anonReadCalm of all that may be are open, it is
+// four times as much. A request takes the server the more memory and time the
+// more fields its headers have, all of it before a handler sees it (paced). A
+// device sends some 3 KiB to enroll, a browser no more for a page with all it
+// loads, and the longest body the pages' API takes is 64 KiB.
+const (
+	anonReadCalm  = 8
+	anonReadBurst = 16
+	anonReadEvery = 250 * time.Millisecond
 )
 
 // nodePerNode bounds the node pool connections of one node. A node holds
@@ -255,7 +291,8 @@ func usePools(srv *http.Server, pools *ratelimit.Listener) {
 	srv.ConnState = pools.ConnState
 	srv.ConnContext = pools.ConnContext
 	srv.Handler = pools.CutStalls(paced(srv.Handler, pools.Anonymous))
-	splitHTTP2(srv, pools.NodeCert)
+	splitHTTP2(srv, pools)
+	srv.RegisterOnShutdown(pools.ClosePending) // a stop doesn't wait for those without a request
 }
 
 // Requests on anonymous connections, per client address: paceBurst at once,
@@ -273,13 +310,17 @@ const (
 // everyone else's requests wait behind it. How many it may have in flight is
 // bounded (maxAnonStreams on each connection of the pool), so making it wait
 // bounds how many it makes. The wait doesn't end when the client gives the
-// request up: it could make the next one then.
+// request up: it could make the next one then (handedConn). New connections
+// have a pace of their own (acceptEvery).
 func paced(h http.Handler, anonymous func(*http.Request) bool) http.Handler {
 	asked := ratelimit.NewTiered(paceEvery, paceBurst, paceBurst, 50000)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if anonymous(r) {
 			if ok, _ := asked.Allow(r.RemoteAddr, time.Now()); !ok {
 				time.Sleep(paceWait)
+				if r.Context().Err() != nil {
+					return
+				}
 			}
 		}
 		h.ServeHTTP(w, r)
@@ -310,6 +351,7 @@ func (c connLimits) limits() ratelimit.Limits {
 		NodeTotal: c.nodeTotal, NodePerClient: c.nodePerClient, NodePerNode: nodePerNode, NodePerOwner: nodePerOwner(c.nodeTotal),
 		NodeRecheck: nodeRecheck, NodeWriteStall: nodeWriteStall,
 		AcceptEvery: acceptEvery, AcceptBurst: max(acceptBurst, c.nodePerClient),
+		ReadCalm: c.anonTotal / anonReadCalm, ReadEvery: anonReadEvery, ReadBurst: anonReadBurst, ReadWait: paceWait,
 	}
 }
 
@@ -353,23 +395,20 @@ func saturated(old, cur ratelimit.Stats) bool {
 	return cur.Refused != old.Refused || cur.Evicted != old.Evicted || cur.NodeOverflow != old.NodeOverflow
 }
 
-// serverLog is an http.Server.ErrorLog that writes through log with
-// control bytes escaped. net/http prints what the other side sent into its
-// error lines as it came (the server name of a failed TLS handshake, for
-// one), so without this a client writes whatever it likes, newlines
-// included, into the log operators read (finding #115).
+// serverLog is an http.Server.ErrorLog that writes through log, little of
+// many (core/serverlog) and with control bytes escaped. net/http prints
+// what the other side sent into its error lines as it came (the server name
+// of a failed TLS handshake, for one), so without this a client writes
+// whatever it likes, newlines included, into the log operators read (finding
+// #115).
 func serverLog(log *slog.Logger, server string) *stdlog.Logger {
-	return stdlog.New(logWriter{log, server}, "", 0)
-}
-
-type logWriter struct {
-	log    *slog.Logger
-	server string
-}
-
-func (w logWriter) Write(p []byte) (int, error) {
-	w.log.Warn("http server", "server", w.server, "line", escapeLog(strings.TrimRight(string(p), "\r\n")))
-	return len(p), nil
+	return stdlog.New(serverlog.New(func(l serverlog.Line) {
+		if l.Client != "" {
+			log.Warn("TLS handshakes failed", "server", server, "client", l.Client, "count", l.Count, "err", escapeLog(l.Text))
+		} else {
+			log.Warn("http server", "server", server, "count", l.Count, "line", escapeLog(l.Text))
+		}
+	}), "", 0)
 }
 
 // maxLogLine bounds one escaped line.

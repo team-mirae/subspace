@@ -450,12 +450,11 @@ func cmdServe(args []string) error {
 				}
 			}()
 			if *httpListen != "" {
-				plain = redirectServer(plainRoutes(http01, c.Deploy.ControlHost), log)
 				ln80, err := listenPublic(ctx, *httpListen, lim, log)
 				if err != nil {
 					return err
 				}
-				plain.ConnState = ln80.ConnState
+				plain = redirectServer(plainRoutes(http01, c.Deploy.ControlHost), ln80, log)
 				go func() {
 					if err := plain.Serve(ln80); err != nil && !errors.Is(err, http.ErrServerClosed) {
 						log.Error("http listener", "err", err)
@@ -467,6 +466,9 @@ func cmdServe(args []string) error {
 		ln = tls.NewListener(ln, cfg)
 	}
 	usePools(srv, pools) // the handler as it stands: every answer is timed
+	// A stop waits for the requests in progress, but not for the long polls
+	// that every node, relay and gate has waiting.
+	srv.RegisterOnShutdown(c.StopPolls)
 	log.Info("serving", "addr", ln.Addr().String(), "origin", c.Origin, "version", core.Version)
 
 	errc := make(chan error, 1)

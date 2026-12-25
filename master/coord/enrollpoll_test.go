@@ -18,13 +18,16 @@ import (
 	"github.com/team-mirae/subspace/master/coord"
 )
 
-// pollFrom posts an enrollment poll as a client at addr would; body is
-// the request as it goes on the wire. It returns the status and the
-// Retry-After header.
-func pollFrom(w *world, body []byte, addr string) (int, string) {
+// pollFrom posts an enrollment poll as a client at addr would, or a browser
+// there that shows a page of the site origin; body is the request as it goes
+// on the wire. It returns the status and the Retry-After header.
+func pollFrom(w *world, body []byte, addr string, origin ...string) (int, string) {
 	r, _ := http.NewRequest("POST", w.srv.URL+api.PathEnrollPoll, bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Test-Remote-Addr", addr)
+	for _, o := range origin {
+		r.Header.Set("Origin", o)
+	}
 	resp, err := w.srv.Client().Do(r)
 	if err != nil {
 		w.t.Fatal(err)
@@ -123,6 +126,27 @@ func TestEnrollPollLimited(t *testing.T) {
 	step(time.Second)
 	if code, _ := pollFrom(w, pollBody(office[0].code), office[0].addr); code != http.StatusGone {
 		t.Fatalf("a poll after the request expired: %d, want 410", code)
+	}
+}
+
+// A page of another site can't use up the polls of the devices behind its
+// visitor's address: what it has the browser send is refused, and not counted.
+func TestEnrollPollRefusesCrossSite(t *testing.T) {
+	w := setup(t)
+	req, _ := signedStart("box1")
+	start, err := w.c.StartEnrollment(req, "198.51.100.7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 100 {
+		if code, _ := pollFrom(w, pollBody("no-such-code"), "198.51.100.7:5000", "https://other.example"); code != http.StatusForbidden {
+			t.Fatalf("a poll from another site's page was answered %d, want 403", code)
+		}
+	}
+	for _, origin := range [][]string{nil, {w.c.Origin}} {
+		if code, _ := pollFrom(w, pollBody(start.DeviceCode), "198.51.100.7:4000", origin...); code != http.StatusAccepted {
+			t.Errorf("then the device's poll (Origin %q) was answered %d, want 202", origin, code)
+		}
 	}
 }
 

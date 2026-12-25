@@ -125,10 +125,10 @@ func TestCutStalls(t *testing.T) {
 	srv, l := stallServer(t, stall)
 
 	h2 := dialTLS(t, srv, "h2", nil)
+	start := time.Now() // the server may be writing before zeroWindowGET is back
 	if err := zeroWindowGET(h2, "/"); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
 	if !closedWithin(h2, 10*stall) {
 		t.Fatal("an anonymous HTTP/2 connection with a stream stuck on flow control was not closed")
 	}

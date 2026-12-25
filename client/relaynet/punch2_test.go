@@ -312,12 +312,12 @@ func TestPunchAcksPaced(t *testing.T) {
 	if got := peer.answer(b, peer.probe(b.key, time.Now(), 9)); got == nil {
 		t.Fatal("probe not answered after the pace allowed one")
 	}
-	b.paths.mu.Lock()
-	step, due := pp.probeStep, time.Until(pp.probeAt)
-	b.paths.mu.Unlock()
-	if step != 0 || due > time.Second {
-		t.Fatalf("after a probe from the peer: step %d, next round in %v", step, due)
-	}
+	// The answer goes out a moment before the rounds are looked at.
+	waitFor(t, "this node's own rounds to start again", func() bool {
+		b.paths.mu.Lock()
+		defer b.paths.mu.Unlock()
+		return pp.probeStep == 0 && time.Until(pp.probeAt) <= time.Second
+	})
 }
 
 // A relayed peer is tried directly while its packets flow: now and then a

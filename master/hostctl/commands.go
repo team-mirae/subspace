@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/team-mirae/subspace/core/model"
@@ -26,8 +27,15 @@ import (
 
 func (e *env) actor() store.Actor { return store.Actor{Host: "host:" + e.caller} }
 
+// update commits what fn does. What fn prints says what the commit did, so
+// it goes when there is none.
 func (e *env) update(action string, fn func(tx *store.Tx) error) error {
-	return e.c.Store.Update(e.actor(), action, fn)
+	before := e.out.Len()
+	err := e.c.Store.Update(e.actor(), action, fn)
+	if err != nil {
+		e.out.Truncate(before)
+	}
+	return err
 }
 
 func userByName(r store.Reader, name string) (model.User, error) {
@@ -879,7 +887,11 @@ var commands = map[string]command{
 			// Named after the snapshot inside (its time and sequence), which
 			// the file also carries sealed: restore -newer-than compares them.
 			name := filepath.Join(dir, fmt.Sprintf("master-%s-seq%d.ssbk", info.Time.UTC().Format("20060102T150405Z"), info.Seq))
-			if err := os.WriteFile(name, e.c.KEK.SealBackup(data, info.Seq, info.Time), 0o600); err != nil {
+			data = e.c.KEK.SealBackup(data, info.Seq, info.Time)
+			if err := roomFor(dir, len(data)); err != nil {
+				return err
+			}
+			if err := store.WriteFile(name, data); err != nil {
 				return err
 			}
 			// The output is the file's path and nothing else: the installed
@@ -911,17 +923,54 @@ var commands = map[string]command{
 // in its directory: a month of the daily ones.
 const defaultBackupsKept = 30
 
+// roomFor reports why a backup of n bytes should not be written to dir: as
+// much again has to stay free, because the store commits to the same disk,
+// and a commit that finds it full stops all of them until a restart.
+func roomFor(dir string, n int) error {
+	free, err := freeSpace(dir)
+	if err != nil || free >= 2*uint64(n) {
+		return nil // (without an answer, the write itself tells)
+	}
+	const kib = 1 << 10
+	return fmt.Errorf("no room for a backup in %s: it takes %d KiB, and as much again has to stay free for the store, but %d KiB are free: "+
+		"remove what isn't needed there, or give another -dir", dir, n/kib, free/kib)
+}
+
+// freeSpace is what a file in dir may still take (a variable for tests).
+var freeSpace = func(dir string) (uint64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	return spaceLeft(st)
+}
+
+// spaceLeft is what st says is free. Some file systems have no size to tell (a
+// tmpfs without a limit, some FUSE mounts): 0 blocks in all is no full disk.
+func spaceLeft(st syscall.Statfs_t) (uint64, error) {
+	if st.Blocks == 0 {
+		return 0, errors.New("the file system doesn't say how much room it has")
+	}
+	return uint64(st.Bavail) * uint64(st.Bsize), nil
+}
+
 // pruneBackups removes all but the newest keep backup files in dir (0
 // keeps all) and reports how many it removed. Only files named as the
 // backup command names them are touched; the names carry the snapshot's UTC
-// time, so the newest sort last.
+// time, so the newest sort last. What a backup that was killed left of its
+// file goes too, a day later.
 func pruneBackups(dir string, keep int) (int, error) {
-	if keep <= 0 {
-		return 0, nil
-	}
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return 0, err
+	}
+	for _, ent := range ents {
+		if fi, err := ent.Info(); err == nil && fi.Mode().IsRegular() && strings.HasPrefix(ent.Name(), ".tmp-master-") && time.Since(fi.ModTime()) > 24*time.Hour {
+			os.Remove(filepath.Join(dir, ent.Name()))
+		}
+	}
+	if keep <= 0 {
+		return 0, nil
 	}
 	var names []string
 	for _, ent := range ents {

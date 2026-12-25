@@ -211,6 +211,56 @@ func TestJournalRotation(t *testing.T) {
 	}
 }
 
+// A backup of a store whose journal is damaged can be restored: it has every
+// journal record that can still be read, and the store says that some can't.
+func TestBackupOfDamagedJournal(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{SnapshotEvery: 20, JournalSegment: 16 << 10, JournalCache: 10}
+	s, _, err := Open(dir, testSchema, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 200 {
+		if err := s.Update(host, "event", func(tx *Tx) error {
+			return Insert(tx, events, event{ID: fmt.Sprintf("e%03d", i), What: strings.Repeat("x", 100)})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	// One bit in a rotated file, and another one cut short.
+	flipped, cut := filepath.Join(dir, segName(1)), filepath.Join(dir, segName(2))
+	b, _ := os.ReadFile(flipped)
+	b[len(b)/2] ^= 0x10
+	os.WriteFile(flipped, b, 0o600)
+	if b, err = os.ReadFile(cut); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(cut, b[:len(b)-5], 0o600)
+
+	s, _, err = Open(dir, testSchema, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	data, info, err := s.Backup()
+	if err != nil || info.Seq != 200 {
+		t.Fatalf("backup: %+v, %v", info, err)
+	}
+	if h := s.Health(); h.OK() || !strings.Contains(h.String(), "audit journal damaged") || !strings.Contains(h.String(), journalName+".") {
+		t.Errorf("health after a backup that left something out: %q", h)
+	}
+	dst := filepath.Join(t.TempDir(), "restored")
+	if _, err := RestoreSnapshot(dst, testSchema, data); err != nil {
+		t.Fatalf("the backup can't be restored: %v", err)
+	}
+	r, _ := open(t, dst)
+	defer r.Close()
+	if got := readEvents(t, r, 0); len(got) != 198 || got[0] != "e199" || got[197] != "e000" || auditCount(t, r) != 198 {
+		t.Errorf("restored: %d events and %d audit rows, want all but the two damaged ones", len(got), auditCount(t, r))
+	}
+}
+
 // writeOldStore lays out a store as the version before the journal wrote
 // it: audit and event rows inside the snapshot, and a log record after it.
 func writeOldStore(t *testing.T, dir string) {
@@ -263,6 +313,9 @@ func TestMigrateAuditOutOfSnapshot(t *testing.T) {
 	s, rep := open(t, dir)
 	if rep.Migrated != 4 {
 		t.Fatalf("migrated %d rows, want 4 (3 audit + 1 event)", rep.Migrated)
+	}
+	if h := s.Health(); !h.OK() {
+		t.Fatalf("health after the migration: %q", h)
 	}
 	checkMigrated(t, s)
 	snap, _ := os.ReadFile(filepath.Join(dir, snapshotName))
@@ -335,4 +388,41 @@ func TestBackupIncludesJournal(t *testing.T) {
 	if _, err := RestoreSnapshot(filepath.Join(t.TempDir(), "x"), testSchema, bad); err == nil {
 		t.Fatal("damaged journal in a backup restored")
 	}
+}
+
+// A commit that the log holds has been made, whatever becomes of its journal
+// record: its caller is not told that it failed. The store takes no other,
+// and writes the record when it is opened again.
+func TestCommitWhoseJournalRecordFails(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := open(t, dir)
+	addParent(t, s, "p1", "alpha")
+	s.jnl.f.Close() // a write fails, as on a full disk
+	add := func(id, name string) error {
+		return s.Update(host, "add", func(tx *Tx) error { return Insert(tx, parents, parent{ID: id, Name: name}) })
+	}
+	if err := add("p2", "beta"); err != nil {
+		t.Errorf("a commit that was made is reported as failed: %v", err)
+	}
+	if n := countParents(t, s); n != 2 {
+		t.Fatalf("%d rows, want 2", n)
+	}
+	if err := add("p3", "gamma"); err == nil || s.Health().Broken == nil || s.Check(time.Second) == nil {
+		t.Errorf("the next commit: %v, health %q", err, s.Health())
+	}
+	crash(s)
+	s, _ = open(t, dir)
+	if n, a := countParents(t, s), auditCount(t, s); n != 2 || a != 2 {
+		t.Errorf("opened again: %d rows and %d audit rows, want 2 and 2", n, a)
+	}
+
+	// Not so if the log can't be synced any more either: then its first sync
+	// may have promised too much.
+	s.jnl.f.Close()
+	testHookJournalFailed = func() { s.wal.f.Close() }
+	defer func() { testHookJournalFailed = nil }()
+	if err := add("p3", "gamma"); err == nil {
+		t.Error("a commit is reported as made, and the file system took neither its journal record nor another sync of the log")
+	}
+	crash(s)
 }

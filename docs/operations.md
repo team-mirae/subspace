@@ -26,7 +26,11 @@ is still everything.
       expire soon. `audit journal rotating fast` means audit
       history less than 30 days old was deleted to stay within the journal's size cap: look at
       `master audit` for what is committing so much, and copy the `journal.*` files out of
-      `/var/lib/master` if you need what is left.
+      `/var/lib/master` if you need what is left. `audit journal damaged` means the last
+      backup had to leave out audit rows that can't be read any more: look at the disk and at
+      who was on the host; what is left of the file it names is on the host and in the backups.
+      `audit journal incomplete` means that at the last start rows were gone from the
+      journal's end. A crash doesn't do that: look at the same two things.
 - [ ] `master node list`: last-seen times, client versions, NAT types. Investigate nodes
       silent for days; delete the ones that are gone (`node delete`).
 - [ ] `master relay list`: every relay synced recently, usage against its daily cap.
@@ -466,6 +470,9 @@ audited); don't let it pass by accident.
 - The KEK is never in a backup. It lives in `/etc/master/kek` and in Secrets Manager. Losing
   both makes the backups useless.
 - Ad hoc: `master backup` (or `systemctl start master-backup.service`, which also uploads).
+- A backup file has its name only when it is whole and on the disk. `master backup` refuses when
+  less than twice the backup's size is free where it writes: the store commits to the same disk,
+  and after a commit that finds it full the master takes no change until it is restarted.
 
 ## Disaster recovery
 
@@ -497,21 +504,36 @@ Then from your terminal `scripts/deploy-next.sh install-master` (it finds the st
 upgrades: units, upload hook, flags, start) and `takeover master`. The root CA and the master's
 identity are unchanged, so nodes reconnect without re-enrolling; one that renewed its
 certificate after the backup is let back in on first contact for 7 days. Anything changed
-after the backup (enrollments, deletions, policy, routes) is lost and has to be redone.
-`restore -newer-than <name of the newest backup you know of>` refuses an older file.
+after the backup is lost and has to be redone: enrollments (soon: the name of a node that is
+gone is free for anybody's node), policy and routes, and also what took access away (nodes
+deleted, disabled, quarantined, demoted, restricted or transferred, users suspended or taken
+out of a tranche, keys removed, pinholes revoked, routes and relays disabled, a relay ticket
+key rotated). Sessions and registration links are ended by the restore: users sign in again,
+and one who was still to register needs a new link. A restore that was cut short leaves no
+store that opens: empty the directory (it has a `.restore` in it, which `ls` doesn't show)
+and run it again.
+`restore -newer-than <name of the newest backup you know of>` refuses an older file, and warns
+about a later one with a lower `seq<N>`. Of the last backups take the one with the highest `N`:
+one that is later and has a lower `N` was made by a copy of the store that still runs, and
+brings back what the live master has removed since (or the network was restored from an older
+backup in between, and counts from there).
 `install-master` also puts the attestation roots and the model list back from your settings
 (they are host files, not in the backup). `hardware_keys` is in the backup; one taken before
 the setting existed is treated as on an upgrade, and never enforced into a lockout:
 check `master status` and turn the rule on again if it reads "NOT ENFORCED".
 
 For the quarterly drill, do the same on a throwaway host (another stack name, no takeover)
-and stop at `master status`.
+and stop at `master status`. Leave `master-backup.timer` off there: its backups would land
+beside the live master's. Delete the stack and the data volume it leaves behind afterwards (the
+host had the KEK and with it every CA key), and run `scripts/deploy-next.sh base`, so that the
+base stack names the live master's role again.
 
 **The store refuses to open** (`store: corrupt data: the newest commits are damaged or
 missing`; `master serve` exits and the unit keeps restarting). The last record of the log or
 the journal is there in full and fails its checksum, or the journal holds commits the log has
 lost. A crash does not leave that (a crash leaves a short record, which is dropped at the
-next start without a word from you); the disk, or someone with access to `/var/lib/master`,
+next start without a word from you, and a power cut can damage the end of the journal, which
+is then written again from the log); the disk, or someone with access to `/var/lib/master`,
 changed data that was already written. Nothing has been changed by the refusal. Look at the
 disk and at who was on the host first. Then either restore the newest backup as above (you
 lose what was committed after it), or keep the store and give up only the commits it can't
@@ -527,6 +549,12 @@ systemctl start master
 `master audit` then shows a `store.accept-loss` row by you, and, when the journal still had
 them, the rows of the lost commits just before it: their changes are not in the store, so
 redo the ones that still apply.
+
+`store: corrupt data: journal: damaged at byte N` is damage further back in the audit
+journal, in rows that nothing else holds; `master repair` does not take it. After the same
+look, restore a backup, or move `/var/lib/master/journal` out of the directory: the store
+opens without it and lacks nothing but the audit and SSH rows in that file (`master status`
+names the commits until the next start).
 
 ## Incident response
 
@@ -617,6 +645,7 @@ change policy and routes. Work from this list rather than from what seems right 
 | `subspace ssh` refused | `ssh_as` in a rule for that user, the target tranche (`exposed` needs a touch), the target's built-in sshd (`subspace ssh server status`; `not started: the mesh address is reachable from other interfaces` means the guard is missing: on Linux the nftables table, on macOS the pf anchor while IP forwarding is on; the daemon log says why). A superadmin's no-touch login works only from a device in a level-0, non-exposed tranche. |
 | `subspace install` refuses the binary path | `/usr/local/bin` (or the binary) is writable by a non-root user, e.g. Homebrew's on an Intel Mac. Make it root's, or `sudo subspace install --accept-writable-bin-dir` knowing that its owner can become root. |
 | master won't start | `journalctl -u master`: KEK file mode and owner (0400, `master`), `.env` (owned by root or `master`, not writable by others), clock (`chrony-wait`), ports 443 and 80 free; a file named by `-attestation-roots` or `-allowed-aaguids-file` that is missing, holds a broken certificate or a line that is not an AAGUID. |
+| `master status` says `STORE BROKEN`, `/healthz` answers 503, every change is refused | A write to the store failed, most often on a full disk (`df /var/lib/master`). Until a restart nothing can be granted, revoked or renewed. Make room first, then `systemctl restart master`: the store may have a record to write before it opens, and without room for it the master doesn't start. |
 | A superadmin or admin is told "this account signs in with hardware security keys of an approved model only" | The rule is enforced and the key is not on file as a hardware key: a passkey, a model not in `allowed-aaguids`, or a key registered before the roots were in place (it has to be added again). `master status` names who has none; `master recover NAME` gives a link. |
 | A registration link answers "this server has no approved models yet" | `master status` shows `attestation roots: no` or `approved models: 0`: fill in `/etc/master/attestation-roots.pem` and `/etc/master/allowed-aaguids` and restart ([Hardware keys](#hardware-keys)). |
 | A hardware key of an approved model registers as a passkey (refused for a superadmin) | The browser was not allowed to share the key's make and model (no attestation was sent), the vendor's root for that model is not in the roots file, or the AAGUID in the list is not the one the key reports. |

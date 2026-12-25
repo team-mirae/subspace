@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -75,7 +76,9 @@ const backupSlack = time.Minute
 // a restore from an older backup the store's sequence starts again from an
 // earlier number, so a later backup can carry a lower one. The sequence
 // only settles what the time can't: two backups taken within the slack of
-// each other, where the lower sequence is the older one.
+// each other, where the lower sequence is the older one. (A copy of the store
+// that goes on running makes later backups with lower sequences too:
+// openBackup warns of both.)
 func (r backupRef) olderThan(info store.BackupInfo) bool {
 	switch {
 	case r.haveSeq:
@@ -125,6 +128,11 @@ func openBackup(kek *ca.KEK, blob []byte, newerThan string, allowOlder bool, out
 		fmt.Fprintf(out, "No -newer-than reference given: check that this is the newest backup you have. An older one brings back nodes, users and keys removed since.\n")
 	case !ref.olderThan(info):
 		fmt.Fprintf(out, "Not older than the reference %s.\n", ref.text)
+		if ref.isName && info.Seq < ref.nameSeq {
+			fmt.Fprintf(out, "WARNING: its store sequence is LOWER than the reference's (%d, not %d). Unless the network was restored from an older backup in between, "+
+				"it was made by a copy of the store that still runs (a master that was replaced, the host of a restore drill), and lacks what the live master changed since: nodes, users and keys removed there come back.\n",
+				info.Seq, ref.nameSeq)
+		}
 	case allowOlder:
 		fmt.Fprintf(out, "WARNING: this backup is OLDER than the reference %s; restoring it anyway (-allow-older). Nodes, users and keys removed since it was taken come back.\n", ref.text)
 	default:
@@ -132,4 +140,89 @@ func openBackup(kek *ca.KEK, blob []byte, newerThan string, allowOlder bool, out
 			info.Seq, info.Time.UTC().Format(time.RFC3339), ref.text)
 	}
 	return plain, info, nil
+}
+
+// restoringDir is where master restore puts the store together, inside the
+// directory it restores to. Only a store that has the restore recorded in it
+// (db.MarkRestored) leaves it, so a restore that is cut short leaves none that
+// a server would open.
+const restoringDir = ".restore"
+
+// checkRestored returns an error if a restore into data isn't finished: nothing
+// may be opened, or made, beside it.
+func checkRestored(data string) error {
+	work := filepath.Join(data, restoringDir)
+	ents, err := os.ReadDir(work)
+	switch {
+	case err == nil && len(ents) == 0, errors.Is(err, os.ErrNotExist):
+		return nil // (a power cut just after a restore can leave it there, empty)
+	case err != nil:
+		// It may belong to another user (root restored, the service's user
+		// looks). But if data itself can't be read, that is what is wrong.
+		if _, lerr := os.Lstat(work); lerr != nil {
+			return err
+		}
+	}
+	return errCutShort(data)
+}
+
+// errCutShort is said of a directory with a restoringDir in it.
+func errCutShort(data string) error {
+	return fmt.Errorf("a restore into %s was cut short, or is still running; if none is, empty the directory, %s included, and restore again", data, restoringDir)
+}
+
+// testHookRestored, if set, runs in master restore when the backup's data is
+// written and the restore not yet recorded.
+var testHookRestored func()
+
+// beginRestore makes that directory in data, which must be empty.
+func beginRestore(data string) (work string, err error) {
+	if err := os.MkdirAll(data, 0o700); err != nil {
+		return "", err
+	}
+	// Made before the look at what else is there: of two restores at once only
+	// one gets past this.
+	work = filepath.Join(data, restoringDir)
+	made := os.Mkdir(work, 0o700)
+	if made != nil && !errors.Is(made, os.ErrExist) {
+		return "", made
+	}
+	if err := checkRestored(data); err != nil {
+		return "", err
+	}
+	ents, err := os.ReadDir(data)
+	switch {
+	case err != nil:
+	case len(ents) > 1:
+		err = fmt.Errorf("restore target %s is not empty", data)
+	case made != nil:
+		err = errCutShort(data)
+	}
+	if err != nil {
+		if made == nil {
+			os.Remove(work)
+		}
+		return "", err
+	}
+	return work, nil
+}
+
+// endRestore moves the files of the closed store in work to data. os.ReadDir
+// sorts them, so the snapshot goes last: without it the others don't open.
+func endRestore(work, data string) error {
+	ents, err := os.ReadDir(work)
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		if err := os.Rename(filepath.Join(work, e.Name()), filepath.Join(data, e.Name())); err != nil {
+			return err
+		}
+	}
+	d, err := os.Open(data)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }

@@ -149,6 +149,9 @@ func cmdInit(args []string) error {
 	if err := d.Check(); err != nil {
 		return fmt.Errorf("init: %w", err)
 	}
+	if err := checkRestored(*data); err != nil {
+		return fmt.Errorf("init: %w", err)
+	}
 	env, err := hostenv.Load(*envPath)
 	if err != nil {
 		return err
@@ -235,6 +238,9 @@ func open(data, envPath string) (*coord.Coordinator, *store.Store, *hostenv.Env,
 	kek, err := ca.LoadKEK(env.KEKFile)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("KEK: %w", err)
+	}
+	if err := checkRestored(data); err != nil {
+		return nil, nil, nil, nil, err
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	s, rep, err := store.Open(data, db.Schema, store.Options{Log: log, JournalBudget: db.JournalBudget})
@@ -592,27 +598,45 @@ func cmdRestore(args []string) error {
 	if err != nil {
 		return err
 	}
-	seq, err := store.RestoreSnapshot(*data, db.Schema, plain)
+	work, err := beginRestore(*data)
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(work)
+	seq, err := store.RestoreSnapshot(work, db.Schema, plain)
 	if err != nil {
 		return err
 	}
 	// Prove the keys unseal with this KEK before declaring success.
-	c, s, _, _, err := open(*data, *envPath)
+	c, s, _, _, err := open(work, *envPath)
 	if err != nil {
 		return fmt.Errorf("restored data does not open: %w", err)
 	}
 	root, _ := c.CA.Root()
+	if testHookRestored != nil {
+		testHookRestored()
+	}
 	// Nodes that renewed since the backup hold certificates this store has
 	// never heard of: the stamp lets them renew with those for a week.
-	err = db.MarkRestored(s, store.Actor{Host: "host:" + caller()}, seq)
+	asIs, err := db.MarkRestored(s, store.Actor{Host: "host:" + caller()}, seq)
 	s.Close()
 	if err != nil {
 		return fmt.Errorf("recording the restore: %w", err)
 	}
+	if err := endRestore(work, *data); err != nil {
+		return err
+	}
+	for _, e := range asIs {
+		fmt.Printf("WARNING: restored as it was, but it breaks a rule that is newer than it, so it can't be changed and takes no new node: %v\n", e)
+	}
 	fmt.Printf("Restored %s at store seq %d. Root CA %q (unchanged), coordinator identity unchanged.\n"+
 		"Nodes reconnect without re-enrolling: one that renewed its certificate since this backup renews again on first contact, for the next 7 days; "+
 		"one that stays away longer must be deleted and enrolled again.\n"+
-		"What was changed after the backup (enrollments, deletions, demotions, quarantines, policy, routes) is gone: redo it.\n"+
+		"Every session is ended, and every registration link void: users sign in again, and one who was still to register needs a new link (master user register-link NAME).\n"+
+		"What was changed after the backup is gone: redo it. That is enrollments (soon: the name of a node that is gone is free for anybody's node), "+
+		"policy and routes, and also what took access away: "+
+		"nodes deleted, disabled, quarantined, demoted, restricted or transferred, users suspended or taken out of a tranche, keys removed, "+
+		"pinholes revoked, routes and relays disabled, a relay ticket key rotated.\n"+
 		"Start the server: systemctl start master\n", *data, seq, root.Subject.CommonName)
 	return nil
 }

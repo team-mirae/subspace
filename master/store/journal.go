@@ -3,10 +3,12 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -80,11 +82,17 @@ type journal struct {
 	// bad is the size of a whole last record that failed its checksum
 	// when the file was opened, and is still in it (see dropBad).
 	bad int
+	// damage is set when the file was found damaged with more behind it: bad
+	// is then the size of everything from there on, and behind the newest
+	// record that can still be read in that.
+	damage error
+	behind uint64
 }
 
 // openJournal opens the current segment, discarding a torn final frame.
-// A whole final frame that fails its checksum is left in the file and its
-// size kept in bad: the store decides (checkTail), then dropBad removes it.
+// A whole final frame that fails its checksum, or whatever follows from a
+// damaged place on, is left in the file and its size kept in bad: the store
+// decides (checkTail), then dropBad removes it.
 func openJournal(dir string, opts Options) (*journal, error) {
 	j := &journal{dir: dir, segMax: opts.JournalSegment, keep: opts.JournalKeep, maxKeep: max(opts.JournalMaxKeep, opts.JournalKeep),
 		minAge: opts.JournalMinAge, now: opts.Now, cacheN: opts.JournalCache}
@@ -98,7 +106,14 @@ func openJournal(dir string, opts Options) (*journal, error) {
 	}
 	end, bad, err := scanFrames(b, nil)
 	if err != nil {
-		return nil, fmt.Errorf("%w: journal: %v", ErrCorrupt, err)
+		j.damage = err
+		wholeFrames(b[end:], func(frame []byte) {
+			var r journalRecord
+			if json.Unmarshal(frame[frameHeader:], &r) != nil {
+				r.Seq = math.MaxUint64 // nothing the store wrote
+			}
+			j.behind = max(j.behind, r.Seq)
+		})
 	}
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
@@ -125,20 +140,22 @@ func openJournal(dir string, opts Options) (*journal, error) {
 	return j, nil
 }
 
-// dropBad removes the whole but unreadable last record openJournal found.
-// Nothing may be appended before it is called.
+// dropBad removes the unreadable end openJournal found: a last record, or
+// everything from a damaged place on. Nothing may be appended before it is
+// called.
 func (j *journal) dropBad() error {
 	if j.bad == 0 {
 		return nil
 	}
-	j.bad = 0
+	j.bad, j.damage, j.behind = 0, nil, 0
 	return j.f.Truncate(j.size)
 }
 
 // scanFrames calls fn (if set) with each whole frame in b and returns the
 // offset where well-formed data ends. A torn tail after it is tolerated;
 // a whole last record that fails its checksum (frameBadLast) is reported
-// by its size, for the caller to refuse or to pass over.
+// by its size, for the caller to refuse or to pass over. Damage with more
+// behind it is an error, with its offset and the size of the rest.
 func scanFrames(b []byte, fn func([]byte)) (end int64, bad int, err error) {
 	off := 0
 	for {
@@ -152,13 +169,35 @@ func scanFrames(b []byte, fn func([]byte)) (end int64, bad int, err error) {
 			if allZero(b[off:]) {
 				return int64(off), 0, nil
 			}
-			return 0, 0, fmt.Errorf("damaged at byte %d", off)
+			return int64(off), len(b) - off, fmt.Errorf("damaged at byte %d", off)
 		}
 		if fn != nil {
 			fn(payload)
 		}
 		off += n
 	}
+}
+
+// wholeFrames calls fn with every frame in b that checks out, its header
+// included, and returns how many bytes are in none. After damage it goes on
+// with the next whole frame. What it finds there was written as a frame: the
+// header of one under 16 MiB has a zero byte, which a payload, being JSON,
+// can't hold.
+func wholeFrames(b []byte, fn func(frame []byte)) (skipped int) {
+	for len(b) > 0 {
+		if _, n, res := readFrame(b); res == frameOK {
+			fn(b[:n])
+			b = b[n:]
+			continue
+		}
+		next := bytes.Index(b[1:], []byte(frameMagic)) + 1
+		if next == 0 {
+			next = len(b)
+		}
+		skipped += next
+		b = b[next:]
+	}
+	return skipped
 }
 
 // segments lists journal files newest first: the current file, then the

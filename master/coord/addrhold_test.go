@@ -224,3 +224,96 @@ func TestOldTombstoneHoldsNoAddress(t *testing.T) {
 		t.Fatalf("got %v", n.MeshIP4)
 	}
 }
+
+// A restored store doesn't know the nodes that were enrolled after its backup.
+// Their addresses don't go to the next nodes, whatever the size of the tranche
+// and also in one that doesn't say which address it gave out last; and no
+// address is lost to the tranche by it.
+func TestAddressesAfterRestore(t *testing.T) {
+	w := newHoldWorld(t)
+	trs := []model.Tranche{w.tranche("core", 1, "10.77.16.0/20"), w.tranche("old", 5, "10.77.3.0/24"), w.tranche("small", 6, "10.77.2.0/28"), w.tranche("empty", 7, "10.77.4.0/24")}
+	for i := range 2 {
+		for _, tr := range trs[:3] {
+			w.mustAdd(tr, fmt.Sprintf("%s-%d", tr.Name, i))
+		}
+	}
+	if err := w.s.Update(host, "old", func(tx *store.Tx) error {
+		old, _ := store.Get(tx, db.Tranches, trs[1].ID)
+		old.LastIP4 = netip.Addr{}
+		return store.Put(tx, db.Tranches, old)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	backup, info, err := w.s.Backup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	enroll := func(name string) map[netip.Addr]string {
+		got := map[netip.Addr]string{}
+		for i := range 3 {
+			for _, tr := range trs {
+				n := w.mustAdd(tr, fmt.Sprintf("%s-%s-%d", name, tr.Name, i))
+				got[n.MeshIP4] = n.Name
+			}
+		}
+		return got
+	}
+	lost := enroll("lost")
+
+	dir := t.TempDir()
+	if _, err := store.RestoreSnapshot(dir, db.Schema, backup); err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := store.Open(dir, db.Schema, store.Options{Now: func() time.Time { return w.now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if asIs, err := db.MarkRestored(s, host, info.Seq); err != nil || len(asIs) > 0 {
+		t.Fatal(err, asIs)
+	}
+	w.s = s
+	for ip, name := range enroll("new") {
+		if was, ok := lost[ip]; ok {
+			t.Errorf("%s got %v, which %s had before the restore", name, ip, was)
+		}
+	}
+	for i := range 14 - 5 {
+		w.mustAdd(trs[2], fmt.Sprintf("more-%d", i))
+	}
+	if n, err := w.add(trs[2], "full"); err == nil {
+		t.Errorf("a fifteenth node in a tranche of fourteen addresses: %v", n.MeshIP4)
+	}
+}
+
+// The same backup restored more than once: what one restored store gave its
+// new nodes isn't what the next one starts with.
+func TestAddressesAfterRestoringTwice(t *testing.T) {
+	w := newHoldWorld(t)
+	tr := w.tranche("core", 1, "10.77.128.0/17")
+	w.mustAdd(tr, "before")
+	backup, info, err := w.s.Backup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := map[netip.Addr]bool{}
+	for range 8 {
+		dir := t.TempDir()
+		if _, err := store.RestoreSnapshot(dir, db.Schema, backup); err != nil {
+			t.Fatal(err)
+		}
+		s, _, err := store.Open(dir, db.Schema, store.Options{Now: func() time.Time { return w.now }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if asIs, err := db.MarkRestored(s, host, info.Seq); err != nil || len(asIs) > 0 {
+			t.Fatal(err, asIs)
+		}
+		w.s = s
+		first[w.mustAdd(tr, "after").MeshIP4] = true
+	}
+	if len(first) == 1 {
+		t.Errorf("eight restores of one backup, and the first new node gets the same address after each: %v", first)
+	}
+}

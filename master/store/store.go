@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -329,13 +330,29 @@ func newStore(schema *Schema) *Store {
 // from a power cut with a bad end.) When the log no longer covers it, the
 // record may be the audit row of a commit, or the trace of one the log has
 // lost, and Open stops in the same way.
+//
+// A power cut can also leave a hole in that unsynced end, with records that
+// did reach the disk behind it (j.damage). It is no loss under the same
+// condition, if besides nothing behind the hole is newer than the log, and
+// the end is no longer than what the log writes again: whatever can't be read
+// in it is then a record the log has. Any other damage is ErrCorrupt.
 func (s *Store) checkTail(rep *OpenReport, j *journal) error {
 	seq := s.seq.Load()
+	covered := j.last < seq && rep.SnapshotSeq <= j.last
+	if j.damage != nil {
+		again, err := s.pendingBytes(j.last)
+		if err != nil {
+			return err
+		}
+		if !covered || j.behind > seq || j.bad > again {
+			return fmt.Errorf("%w: journal: %v", ErrCorrupt, j.damage)
+		}
+	}
 	jbad := 0
 	if j.bad > 0 {
 		switch {
-		case j.last < seq && rep.SnapshotSeq <= j.last:
-			s.log.Warn("store: the journal's last record failed its checksum; written again from the log", "bytes", j.bad, "after_seq", j.last)
+		case covered:
+			s.log.Warn("store: the journal's end failed its checksum; written again from the log", "bytes", j.bad, "after_seq", j.last)
 		case s.opts.AcceptLoss == nil:
 			return fmt.Errorf("%w: the journal's last record (after commit %d, %d bytes) is whole but fails its checksum, and the log no longer holds it",
 				ErrLostCommits, j.last, j.bad)
@@ -378,6 +395,21 @@ func (s *Store) checkTail(rep *OpenReport, j *journal) error {
 		rep.Seq = to
 	}
 	return nil
+}
+
+// pendingBytes is how much openJournal appends to a journal whose last record
+// is the one of commit after.
+func (s *Store) pendingBytes(after uint64) (n int, err error) {
+	for _, r := range s.pendingJ {
+		if r.Seq > after {
+			payload, err := json.Marshal(r)
+			if err != nil {
+				return 0, err
+			}
+			n += frameHeader + len(payload)
+		}
+	}
+	return n, nil
 }
 
 // markLoss writes the audit row for what Open gave up under AcceptLoss and
@@ -436,6 +468,12 @@ func (s *Store) openJournal(rep *OpenReport, j *journal) error {
 			rep.Migrated += len(r.Ops)
 			j.last = max(j.last, r.Seq)
 		}
+	}
+	// A snapshot is taken only once the journal is flushed, so no crash leaves
+	// a journal that ends before it: rows are gone. (Those of the commits since
+	// are in the log, and follow.)
+	if j.last < rep.SnapshotSeq {
+		s.journalMissing(j.last+1, rep.SnapshotSeq)
 	}
 	for _, r := range s.pendingJ {
 		if r.Seq > j.last {
@@ -688,9 +726,12 @@ func (a Actor) valid() bool { return a.UserID != "" || a.Host != "" }
 // constraint holds, the changes and their audit row are written to the log,
 // fsynced, and made visible atomically. Otherwise nothing changes.
 //
-// A nil result means the commit is durable. Housekeeping that follows a
-// commit (the periodic snapshot) can fail without failing it: the store
-// logs that, reports it in Health and tries again later.
+// A nil result means the commit is durable, an error that it was not made.
+// (Only after a failed flush of the log may it still turn up when the store
+// is opened again.) What follows a commit can fail without failing it: a
+// periodic snapshot is logged, reported in Health and tried again later; a
+// journal that can't be written makes the store refuse the commits after
+// this one.
 func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error {
 	if !actor.valid() {
 		return errors.New("store: every change needs an actor (user or host)")
@@ -802,10 +843,17 @@ func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error 
 	s.mu.Unlock()
 	s.since.Add(1)
 	if err := s.jnl.append(jr); err != nil {
-		// The commit is durable in the log; the journal can't be trusted
-		// until the store is reopened (which re-appends from the log).
+		// The commit is durable in the log, its journal rows with it, so it
+		// has not failed. The journal can't be trusted until the store is
+		// reopened (which re-appends from the log): no more commits.
 		s.setBroken(err)
-		return err
+		if testHookJournalFailed != nil {
+			testHookJournalFailed()
+		}
+		// Asked once more, because it may be the file system that failed, all
+		// of it: a sync that this falls into can report success for data that
+		// never reached the disk. The next one doesn't.
+		return s.wal.sync()
 	}
 
 	if int(s.since.Load()) >= s.opts.SnapshotEvery {
@@ -813,6 +861,10 @@ func (s *Store) Update(actor Actor, action string, fn func(tx *Tx) error) error 
 	}
 	return nil
 }
+
+// testHookJournalFailed, if set, runs in Update when the commit is in the log
+// and its journal record could not be written.
+var testHookJournalFailed func()
 
 // SnapshotError was what Update returned when a commit succeeded and the
 // snapshot after it failed. Update no longer returns it (finding #65: every
@@ -909,7 +961,9 @@ type BackupInfo struct {
 // Backup returns a consistent copy of the whole store without touching the
 // log: a framed snapshot (the same format as the snapshot file) followed by
 // the newest journal frames (the audit and SSH logs), up to 64 MiB of them.
-// Older rotated journal segments are only in the store directory.
+// Older rotated journal segments are only in the store directory. A journal
+// record that is damaged on the disk is left out, and Health says so: with it
+// the backup could not be restored (RestoreSnapshot takes no damaged data).
 func (s *Store) Backup() ([]byte, BackupInfo, error) {
 	// Writers are held off only while one moment is pinned (the rows as
 	// they are, and the journal files open at their present length), so the
@@ -945,7 +999,10 @@ func (s *Store) Backup() ([]byte, BackupInfo, error) {
 		if err != nil {
 			return nil, BackupInfo{}, err
 		}
-		out = append(out, b...)
+		out = slices.Grow(out, len(b))
+		if skipped := wholeFrames(b, func(frame []byte) { out = append(out, frame...) }); skipped > 0 {
+			s.journalDamaged(filepath.Base(files[k].f.Name()), skipped)
+		}
 	}
 	return out, BackupInfo{Seq: snap.Seq, Time: snap.Time}, nil
 }

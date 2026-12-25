@@ -91,6 +91,10 @@ type srcBucket struct {
 	last int64 // unix nanoseconds of the last change
 }
 
+// clockBack is how far behind a bucket's last change a time is to be for the
+// clock to have been set back; less is two readers of it passing each other.
+const clockBack = int64(time.Second)
+
 // take takes n tokens at time t (unix nanoseconds), or reports false.
 func (b *srcBucket) take(rate, burst float64, t int64, n float64) bool {
 	if !b.has(rate, burst, t, n) {
@@ -105,6 +109,8 @@ func (b *srcBucket) has(rate, burst float64, t int64, n float64) bool {
 	if d := t - b.last; d > 0 {
 		b.debt = max(0, b.debt-float64(d)/1e9*rate)
 		b.last = t
+	} else if d < -clockBack {
+		b.last = t // refills from here on, not only once the clock has caught up
 	}
 	return b.debt+n <= burst
 }
@@ -154,4 +160,16 @@ func aggregateKey(a netip.Addr) netip.Addr {
 		return p.Addr()
 	}
 	return netip.Addr{}
+}
+
+// allocationKey is the widest unit, which only a full pre-handshake budget is
+// counted by: the IPv4 /16 or the IPv6 /32, that one party can hold whole.
+func allocationKey(a netip.Addr) netip.Addr {
+	a = a.Unmap()
+	bits := 16
+	if a.Is6() {
+		bits = 32
+	}
+	p, _ := a.Prefix(bits)
+	return p.Addr()
 }

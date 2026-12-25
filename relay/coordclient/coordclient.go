@@ -220,9 +220,10 @@ func (c *Client) PollEnroll(ctx context.Context, device string, every time.Durat
 		if err == nil {
 			return &out, nil
 		}
-		// 202: still pending; no HTTP status: network hiccup, keep polling
-		// until the code expires.
-		if code != http.StatusAccepted && (code != 0 || ctx.Err() != nil) {
+		// 202: still pending. No HTTP status, 429 or 5xx: no answer about
+		// this request yet. Keep polling until the code expires.
+		again := code == http.StatusAccepted || code == 0 || code == http.StatusTooManyRequests || code >= 500
+		if !again || ctx.Err() != nil {
 			return nil, err
 		}
 		select {

@@ -173,6 +173,61 @@ func TestSilentNeighbour(t *testing.T) {
 	}
 }
 
+// However many addresses of one allocation open connections and say nothing
+// on them, a node elsewhere keeps its slot until its handshake is done. In a
+// crowd from everywhere no pair of nodes goes first for sharing an allocation.
+func TestOneAllocationsCrowd(t *testing.T) {
+	start := time.Now()
+	doc6 := func(i int) netip.Addr { // the /48s of 2001:db8::/32
+		return netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, byte(i >> 8), byte(i), 15: 1})
+	}
+	net4 := func(i int) netip.Addr { return netip.AddrFrom4([4]byte{198, 18, byte(i >> 8), byte(i)}) }
+	far6 := func(i int) netip.Addr { // a /32 of 3fff::/20 for each
+		return netip.AddrFrom16([16]byte{0x3f, 0xff, byte(i >> 8), byte(i), 15: 1})
+	}
+	for name, crowd := range map[string]func(int) netip.Addr{"IPv6 /32": doc6, "IPv4 /16": net4} {
+		r := New(Options{})
+		for i := range maxPreHandshake {
+			r.preAcquire(crowd(i), nil, start)
+		}
+		var nodes []*preConn
+		for i := range 20 {
+			nodes = append(nodes, r.preAcquire(far6(i), nil, start))
+		}
+		for i := range 5000 { // half of a handshake's three seconds
+			at := start.Add(time.Duration(i) * 300 * time.Microsecond)
+			if r.preAcquire(crowd(maxPreHandshake+i), nil, at) == nil {
+				t.Fatalf("%s: connection %d of the crowd was refused", name, i)
+			}
+		}
+		for i, pc := range nodes {
+			if pc == nil || pc.elem == nil {
+				t.Fatalf("%s: the slot of node %d went to the crowd", name, i)
+			}
+		}
+		if r.pre != maxPreHandshake || len(r.preByWide) != 21 || r.preByWide[allocationKey(crowd(0))] != maxPreHandshake-20 {
+			t.Fatalf("%s: %d slots held, %v by allocation", name, r.pre, r.preByWide)
+		}
+	}
+
+	r := New(Options{})
+	first := r.preAcquire(far6(0), nil, start)
+	pair := []*preConn{r.preAcquire(doc6(0), nil, start), r.preAcquire(doc6(1), nil, start)}
+	for i := 1; r.pre < maxPreHandshake; i++ {
+		r.preAcquire(far6(i), nil, start)
+	}
+	r.preAcquire(net4(0), nil, start)
+	if first.elem != nil || pair[0].elem == nil || pair[1].elem == nil {
+		t.Fatalf("held: the oldest %v, the pair %v and %v", first.elem != nil, pair[0].elem != nil, pair[1].elem != nil)
+	}
+	for r.preList.Len() > 0 {
+		r.preRelease(r.preList.Front().Value.(*preConn))
+	}
+	if r.pre != 0 || len(r.preBySrc) != 0 || len(r.preBySite) != 0 || len(r.preByWide) != 0 {
+		t.Fatalf("with every slot given back %d are held, by %d sources, %d sites and %d allocations", r.pre, len(r.preBySrc), len(r.preBySite), len(r.preByWide))
+	}
+}
+
 func TestConnectionBudgets(t *testing.T) {
 	r := New(Options{})
 	now := time.Now()

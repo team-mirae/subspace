@@ -452,6 +452,27 @@ the new node has another owner.
 | Release signing keys | no expiry | replacing one means shipping a client that trusts the new key first (`core/release/keys.go`) |
 | KEK | no expiry | not rotatable in place; it is in Secrets Manager (base stack) and `/etc/master/kek` |
 
+### Who may get a certificate for your names (CAA)
+
+Sign-in, enrollment and the routes rest on the public web PKI: whoever gets a certificate
+for `CONTROL_HOST` or a route from any public CA can stand in its place for a browser. CAA
+records in the public DNS (RFC 8659, RFC 8657) have the CAs refuse everybody but your own
+ACME account, and every way of proving control of a name but the one you use:
+
+```
+CONTROL_HOST. CAA 0 issue "letsencrypt.org; validationmethods=tls-alpn-01,http-01; accounturi=ACCOUNT_OF_MASTER"
+GATE_DOMAIN.  CAA 0 issue "letsencrypt.org; validationmethods=tls-alpn-01; accounturi=ACCOUNT_OF_MIDWAY"
+```
+
+- Each host logs its account when it asks for a certificate:
+  `journalctl -u master | grep 'acme: account'` (`-u midway` on the gate). The record of the
+  gate domain holds for every route below it that has none of its own.
+- The account is a key in `acme/acme-account.key` on the host's data volume, and in no backup
+  of the master. A host with a new volume has another account: change the record when it logs
+  the new one, or it gets no certificate and the names run out with the old one.
+- Look now and then at what the certificate transparency logs list for the names; a CA that
+  doesn't heed CAA shows there.
+
 ### Sign-in keys and the sunset
 
 `MASTER_CLASSICAL_AUTH_SUNSET` in `/etc/master/.env` is the last day classical (non-PQ)

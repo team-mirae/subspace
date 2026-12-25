@@ -7,11 +7,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -171,9 +173,17 @@ func TestSharedAccountRegistersOnce(t *testing.T) {
 	if _, err := bad.account(context.Background()); err == nil {
 		t.Fatal("registration against a missing directory succeeded")
 	}
-	good := &Manager{DirectoryURL: srv.URL + "/dir", Names: []string{"a.example.org"}, Storage: dir, Account: shared}
-	if _, err := good.account(context.Background()); err != nil {
-		t.Fatalf("after a failed attempt: %v", err)
+	var said []string
+	good := &Manager{DirectoryURL: srv.URL + "/dir", Names: []string{"a.example.org"}, Storage: dir, Account: shared,
+		Logf: func(f string, a ...any) { said = append(said, fmt.Sprintf(f, a...)) }}
+	for range 2 {
+		if _, err := good.account(context.Background()); err != nil {
+			t.Fatalf("after a failed attempt: %v", err)
+		}
+	}
+	// The log says once which account it is: a CAA record names it.
+	if want := []string{"acme: account " + srv.URL + "/acct/1"}; !slices.Equal(said, want) {
+		t.Fatalf("logged %q, want %q", said, want)
 	}
 	if ents, _ := os.ReadDir(string(dir)); len(ents) != 1 {
 		t.Fatalf("storage holds %d files, want the one account key", len(ents))

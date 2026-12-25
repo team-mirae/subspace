@@ -131,7 +131,8 @@ type Manager struct {
 	// HTTP01, if set, is offered as a fallback after TLS-ALPN-01; the
 	// caller serves it on port 80.
 	HTTP01 *HTTP01Solver
-	// Logf, if set, receives renewal progress and errors.
+	// Logf, if set, receives the account's URL when it is first used,
+	// renewal progress and errors; every line begins with "acme: ".
 	Logf func(format string, args ...any)
 
 	initOnce sync.Once
@@ -139,6 +140,7 @@ type Manager struct {
 
 	obtainMu sync.Mutex // serializes Obtain
 	client   *Client
+	unsaved  []byte // the bundle being served, while Storage has not taken it
 
 	mu   sync.RWMutex
 	cert *tls.Certificate
@@ -210,8 +212,9 @@ func (m *Manager) Certificate() *tls.Certificate {
 var errNotNow = errors.New("acme: the CA issued a certificate that isn't valid now; the one held stays in use; is this host's clock right?")
 
 // Obtain makes sure a valid certificate is loaded: from Storage when the
-// stored one is good, otherwise from the CA (then saved to Storage). It
-// returns the time at which the certificate should be renewed.
+// stored one is good, otherwise from the CA (then saved to Storage; one that
+// Storage doesn't take is served all the same, and saved by a later call).
+// It returns the time at which the certificate should be renewed.
 func (m *Manager) Obtain(ctx context.Context) (renewAt time.Time, err error) {
 	m.init()
 	if len(m.Names) == 0 || m.Storage == nil || m.DirectoryURL == "" {
@@ -221,14 +224,17 @@ func (m *Manager) Obtain(ctx context.Context) (renewAt time.Time, err error) {
 	defer m.obtainMu.Unlock()
 
 	if c := m.Certificate(); c != nil && m.good(c.Leaf) {
+		m.save(ctx)
 		return m.renewAt(c.Leaf), nil
 	}
 	if b, err := m.Storage.Get(ctx, m.certName()); err == nil {
 		if c, err := parseBundle(b); err == nil && m.good(c.Leaf) {
 			m.set(c)
+			m.unsaved = nil
 			return m.renewAt(c.Leaf), nil
 		} else if err == nil && m.valid(c.Leaf) && !m.validHeld() {
 			m.set(c) // due for renewal, and good until there is another
+			m.unsaved = nil
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return time.Time{}, err
@@ -263,12 +269,31 @@ func (m *Manager) Obtain(ctx context.Context) (renewAt time.Time, err error) {
 		return time.Time{}, fmt.Errorf("%w: it is for %s to %s, and here it is %s", errNotNow,
 			c.Leaf.NotBefore.UTC().Format(time.RFC3339), c.Leaf.NotAfter.UTC().Format(time.RFC3339), m.time().UTC().Format(time.RFC3339))
 	}
-	if err := m.Storage.Put(ctx, m.certName(), bundle); err != nil {
-		return time.Time{}, err
-	}
 	m.set(c)
 	m.logf("acme: certificate for %s valid until %s", strings.Join(m.Names, ", "), c.Leaf.NotAfter.UTC().Format(time.RFC3339))
+	m.unsaved = bundle
+	m.save(ctx)
 	return m.renewAt(c.Leaf), nil
+}
+
+// save stores the certificate being served, if Storage doesn't have it. That
+// it can't be stored (a full disk) is no reason to serve another, or to ask
+// the CA for one, whose rate limit each one counts against.
+func (m *Manager) save(ctx context.Context) {
+	if m.unsaved == nil {
+		return
+	}
+	if err := m.Storage.Put(ctx, m.certName(), m.unsaved); err != nil {
+		m.logf("acme: %s: the certificate is in use, but it can't be stored: after a restart there would have to be another: %v", strings.Join(m.Names, ", "), err)
+		return
+	}
+	m.unsaved = nil
+}
+
+func (m *Manager) saved() bool {
+	m.obtainMu.Lock()
+	defer m.obtainMu.Unlock()
+	return m.unsaved == nil
 }
 
 // Run calls Obtain now and again whenever renewal is due, retrying failures
@@ -297,6 +322,9 @@ func (m *Manager) Run(ctx context.Context) error {
 			// asking for another a minute later, and again, would only use
 			// up the CA's rate limit.
 			m.logf("acme: %s: the certificate just issued is already due for renewal; is this host's clock right? (trying again in %s)", strings.Join(m.Names, ", "), backoff)
+			wait = backoff
+			backoff = min(2*backoff, time.Hour)
+		} else if !m.saved() {
 			wait = backoff
 			backoff = min(2*backoff, time.Hour)
 		} else {
@@ -417,9 +445,12 @@ func (m *Manager) register(ctx context.Context) (*Client, error) {
 		return nil, err
 	}
 	cl := &Client{DirectoryURL: m.DirectoryURL, Key: key, HTTPClient: m.HTTPClient}
-	if _, err := cl.Register(ctx, m.Contact...); err != nil {
+	a, err := cl.Register(ctx, m.Contact...)
+	if err != nil {
 		return nil, err
 	}
+	// For the names' CAA records, which can bind them to it (RFC 8657).
+	m.logf("acme: account %s", a.URL)
 	return cl, nil
 }
 

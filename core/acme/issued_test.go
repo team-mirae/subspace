@@ -245,3 +245,89 @@ func TestCertificateDueAtOnceIsNotAskedForEveryMinute(t *testing.T) {
 		t.Fatalf("with a good certificate: %v", waits[9])
 	}
 }
+
+// fullDisk is a Storage that takes no certificate as long as full is set.
+type fullDisk struct {
+	Storage
+	full *bool
+}
+
+func (f fullDisk) Put(ctx context.Context, name string, b []byte) error {
+	if *f.full && name != accountKeyName {
+		return errors.New("no space left on device")
+	}
+	return f.Storage.Put(ctx, name, b)
+}
+
+// A certificate that can't be stored is served, and stored when that works
+// again. The CA is not asked for another one meanwhile.
+func TestCertificateThatCannotBeStored(t *testing.T) {
+	ca := newFakeCA(t)
+	ctx := context.Background()
+	full := true
+	store := fullDisk{DirStorage(filepath.Join(t.TempDir(), "acme")), &full}
+	manager := func() *Manager {
+		return &Manager{DirectoryURL: ca.URL + "/dir", Names: []string{"a.example.org"}, Storage: store}
+	}
+	m := manager()
+	var waits []time.Duration
+	enough := errors.New("enough")
+	m.pause = func(_ context.Context, d time.Duration) error {
+		if m.Certificate() == nil {
+			t.Error("the certificate is not served")
+		}
+		waits = append(waits, d)
+		full = len(waits) < 4
+		if len(waits) == 5 {
+			return enough
+		}
+		return nil
+	}
+	if err := m.Run(ctx); err != enough {
+		t.Fatal(err)
+	}
+	if want := []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 12 * time.Hour}; !slices.Equal(waits, want) {
+		t.Errorf("waits %v, want %v", waits, want)
+	}
+	if ca.issued != 1 {
+		t.Errorf("%d certificates were asked for, want 1", ca.issued)
+	}
+	// It is the one in Storage now: another start finds it there.
+	next := manager()
+	if _, err := next.Obtain(ctx); err != nil || ca.issued != 1 || !next.Certificate().Leaf.Equal(m.Certificate().Leaf) {
+		t.Errorf("after a restart: %v, %d certificates issued", err, ca.issued)
+	}
+
+}
+
+// A newer certificate in Storage, put there by another process, is not
+// replaced by one that could not be stored before it.
+func TestCertificateNotStoredGivesWay(t *testing.T) {
+	ca := newFakeCA(t)
+	ctx := context.Background()
+	day := 24 * time.Hour
+	start := time.Now()
+	now, full := start, true
+	store := fullDisk{DirStorage(filepath.Join(t.TempDir(), "acme")), &full}
+	obtain := func(m *Manager) *x509.Certificate {
+		t.Helper()
+		if _, err := m.Obtain(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return m.Certificate().Leaf
+	}
+	manager := func() *Manager {
+		return &Manager{DirectoryURL: ca.URL + "/dir", Names: []string{"a.example.org"}, Storage: store, now: func() time.Time { return now }}
+	}
+	m := manager()
+	first := obtain(m)
+	full = false
+	now, ca.from = start.Add(65*day), 65*day // the first is due
+	newer := obtain(manager())
+	if first.Equal(newer) || !obtain(m).Equal(newer) || !obtain(m).Equal(newer) || !obtain(manager()).Equal(newer) {
+		t.Error("the newer certificate in Storage is not the one in use and in Storage")
+	}
+	if ca.issued != 2 {
+		t.Errorf("%d certificates were asked for, want 2", ca.issued)
+	}
+}

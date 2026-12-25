@@ -427,7 +427,7 @@ func (c *certManager) ensure(names []string) {
 		ctx, stop := context.WithCancel(c.ctx)
 		m := &managed{stop: stop, done: make(chan struct{}), Manager: &acme.Manager{DirectoryURL: c.dir, Names: []string{n},
 			Storage: c.storage, TLSALPN: c.alpn, Account: c.account,
-			Logf: func(f string, a ...any) { c.log.Info("acme: " + fmt.Sprintf(f, a...)) }}}
+			Logf: func(f string, a ...any) { c.log.Info(fmt.Sprintf(f, a...)) }}}
 		c.managers[n] = m
 		go func() {
 			defer close(m.done)

@@ -432,7 +432,7 @@ func cmdServe(args []string) error {
 			alpn, http01 := &acme.TLSALPN01Solver{}, &acme.HTTP01Solver{}
 			m := &acme.Manager{DirectoryURL: *acmeDir, Names: []string{c.Deploy.ControlHost},
 				Storage: acme.DirStorage(filepath.Join(*data, "acme")), TLSALPN: alpn, HTTP01: http01,
-				Logf: func(f string, a ...any) { log.Info("acme: " + fmt.Sprintf(f, a...)) }}
+				Logf: func(f string, a ...any) { log.Info(fmt.Sprintf(f, a...)) }}
 			if *acmeEmail != "" {
 				m.Contact = []string{"mailto:" + *acmeEmail}
 			}

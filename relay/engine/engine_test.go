@@ -13,10 +13,13 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,6 +133,7 @@ type hopt struct {
 	usage state.Usage
 	share float64 // per-node share of the cap (0: no per-node limit)
 	rate  float64 // per-node egress rate (0: the default)
+	log   *slog.Logger
 }
 
 func newHarness(t testing.TB, o hopt) *harness {
@@ -140,7 +144,7 @@ func newHarness(t testing.TB, o hopt) *harness {
 	if o.share == 0 {
 		o.share = 1
 	}
-	h.r = New(Options{Cert: &relayCert, Roots: ca.pool, Cap: o.cap, NodeShare: o.share, NodeRate: o.rate, DayOffset: 9 * time.Hour, Usage: o.usage,
+	h.r = New(Options{Cert: &relayCert, Roots: ca.pool, Cap: o.cap, NodeShare: o.share, NodeRate: o.rate, DayOffset: 9 * time.Hour, Usage: o.usage, Log: o.log,
 		Config: state.Config{TicketKey: pub, Enabled: true}, Now: h.clk.Now,
 		SaveUsage: func(u state.Usage) error { h.saved <- u; return nil }})
 	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -719,6 +723,34 @@ func TestNodeShare(t *testing.T) {
 	readUDP(t, b.udp)
 }
 
+// The log says when the nodes of one owner come near their share of the cap:
+// once, although nine tenths of the cap itself are left.
+func TestNodeShareWarnsBefore(t *testing.T) {
+	payload := make([]byte, 1000)
+	frame := len(relayproto.Deliver(testKey, 1, [32]byte{}, 1, payload))
+	var warned warnings
+	h := newHarness(t, hopt{cap: uint64(100 * frame), share: 0.1, log: slog.New(slog.NewTextHandler(&warned, nil))}) // 10 frames
+	a, b := h.node("node-a"), h.node("node-b")
+	h.register(a, b.key)
+	h.register(b, a.key)
+	h.bind(a)
+	h.bind(b)
+	for i := range 12 {
+		h.r.forward(h.reg(a), relayproto.DataFrame{Dst: b.key, Channel: relayproto.ChannelWG, Payload: payload}, nil)
+		if got, want := warned.Load(), int32(min(1, (i+1)/8)); got != want {
+			t.Fatalf("%d warnings after %d of 10 frames, want %d", got, i+1, want)
+		}
+	}
+}
+
+// warnings counts the lines of a log that tell of a share nearly used up.
+type warnings struct{ atomic.Int32 }
+
+func (w *warnings) Write(b []byte) (int, error) {
+	w.Add(int32(strings.Count(string(b), "80% of their share")))
+	return len(b), nil
+}
+
 // One node's egress rate is limited; beyond it frames are dropped
 // silently (finding #17). The test clock stands still, so only the burst
 // passes.
@@ -733,7 +765,7 @@ func TestNodeRate(t *testing.T) {
 	frame := len(relayproto.Deliver(testKey, 1, [32]byte{}, 1, payload))
 	n := nodeBurst / frame
 	for range n + 5 {
-		if code, _ := h.r.forward(h.reg(a), relayproto.DataFrame{Dst: b.key, Channel: relayproto.ChannelWG, Payload: payload}); code != 0 {
+		if code, _ := h.r.forward(h.reg(a), relayproto.DataFrame{Dst: b.key, Channel: relayproto.ChannelWG, Payload: payload}, nil); code != 0 {
 			t.Fatalf("status %d", code)
 		}
 	}

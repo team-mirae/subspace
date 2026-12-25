@@ -91,7 +91,8 @@ The state directory defaults to `RELAY_STATE`, else `/var/lib/relay`.
 
 - `relay enroll`: device-code enrollment into the relay tranche. It prints the approval link,
   the code and the master's fingerprint (the approval page must show the same one;
-  `--fingerprint` refuses any other master), and waits. A relay is not a mesh peer, so the
+  `--fingerprint` refuses any other master), and waits until the code expires, also while the
+  master is away or busy. A relay is not a mesh peer, so the
   WireGuard and ML-KEM keys enrollment asks for are throwaway keys whose private halves it
   doesn't keep. On approval it writes `identity.json` (P-256 identity key, certificate chain,
   pinned root, coordinator key) to the state directory (0700, files 0600, written atomically
@@ -272,7 +273,7 @@ Everything here is optional and negotiated: a v0.5.8 relay still serves v0.5.7 n
 - The relay configuration's version is a digest of its content (compare for equality only). Its denylist includes the keys of deleted nodes for 24 hours.
 
 ### Limits on the relay (findings #95, #102, #59)
-- Accepted connections: 4 a second, burst 32, per source, and 16 a second, burst 128, per IPv6 /48, before any TLS work. Pre-handshake slots: 8 per source, 32 per /48, 256 in all; eviction takes from the source holding most. A source or a /48 that holds its share makes room for its next connection with its own oldest once that is a second old, longer than a node's handshake takes; while all are younger the newcomer is refused.
+- Accepted connections: 4 a second, burst 32, per source, and 16 a second, burst 128, per IPv6 /48, before any TLS work. Pre-handshake slots: 8 per source, 32 per /48, 256 in all; when all are taken, the allocation (IPv4 /16 or IPv6 /32) holding the most makes room, if it has more than 16, or else any; in either case it is the oldest connection of the source holding most that goes. A source or a /48 that holds its share makes room for its next connection with its own oldest once that is a second old, longer than a node's handshake takes; while all are younger the newcomer is refused.
 - Echo: 10 a second, burst 20, per source, and 100 a second, burst 200, for the whole relay; a registered node's bound address has its own bucket. Per-source limits are a fixed hashed table that cannot fill.
 - Status: 20 a second per node, UDP and stream together. Since v0.5.19 also one per burst: frames for the same destination refused for the same reason within 250 ms of an answer get none of their own (the fragments of a key exchange message to a peer that is away drew three or four, at every retry). A node believes one answer for 5 s, or until the cap resets. Until v0.5.7 Status answers on the stream were unlimited and uncounted.
 - A stream frame of 0 or more than 65,535 bytes is an error. A relay's `Expires` brings a node back at most once a minute.
@@ -304,6 +305,7 @@ As in v0.5.8, everything here works with older relays, nodes and masters: new fi
 
 ### Cap day and the clock
 - A persisted cap day at most one day after the clock's is believed (a clock stepped back across midnight) and counted against until the clock passes it, as before. A day further ahead came from a clock that was wrong: the counter goes on under the clock's day, with the bytes counted so far, and the relay logs it once.
+- A clock set back by more than a second doesn't hold up the packet, echo and connection limits: their buckets fill again from the time it is then.
 - The unit `relay install` writes starts after `time-sync.target` (and wants it).
 
 ### Ticket bundles

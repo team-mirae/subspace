@@ -5,7 +5,9 @@ package engine
 import (
 	"bytes"
 	"net"
+	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/team-mirae/subspace/core/relayproto"
 	"github.com/team-mirae/subspace/core/udpio"
@@ -130,4 +132,107 @@ func TestOutboxDeliveriesInTheirForm(t *testing.T) {
 	if n := h.egress() - was; n != uint64(sent) {
 		t.Fatalf("%d bytes counted, %d sent", n, sent)
 	}
+}
+
+// The deliveries over UDP that frames of one TLS record cause leave together,
+// in order, through one of the relay's outboxes. The outbox is given back as
+// soon as no whole frame waits, also when the stream ends in the middle of
+// a record; with none to be had, frames are delivered one by one. (With
+// outboxes made here, on a socket of their own: where a delivery comes from
+// tells how it was sent, also on the systems whose relay has none.)
+func TestStreamFramesLeaveTogether(t *testing.T) {
+	h := newHarness(t, hopt{cap: 1 << 40, rate: 1e12})
+	src, b, c := h.node("node-a"), h.node("node-b"), h.node("node-c")
+	h.register(src, b.key, c.key)
+	h.register(b, src.key)
+	h.register(c, src.key)
+	h.bind(b)
+	h.bind(c)
+	for len(h.r.outs) > 0 {
+		<-h.r.outs
+	}
+	other, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	together := other.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	payload := func(i int) []byte { return bytes.Repeat([]byte{4, byte(i)}, 20+i) }
+	// record writes n frames for b and c in turns, and tail, at once.
+	record := func(n int, tail ...byte) {
+		t.Helper()
+		var rec []byte
+		for i := range n {
+			f, err := relayproto.StreamData([]*node{b, c}[i%2].key, relayproto.ChannelWG, payload(i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec = append(rec, f...)
+		}
+		if _, err := src.conn.Write(append(rec, tail...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	arrives := func(what string, n int, from netip.AddrPort) {
+		t.Helper()
+		for i := range n {
+			to := []*node{b, c}[i%2]
+			buf := make([]byte, 2048)
+			to.udp.SetReadDeadline(time.Now().Add(3 * time.Second))
+			l, at, err := to.udp.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				t.Fatalf("%s: delivery %d: %v", what, i, err)
+			}
+			if k, ch, p, err := to.parseDeliver(buf[:l]); err != nil || k != src.key || ch != relayproto.ChannelWG || !bytes.Equal(p, payload(i)) {
+				t.Fatalf("%s: delivery %d: %d bytes on channel %d, %v", what, i, len(p), ch, err)
+			}
+			if at != from {
+				t.Fatalf("%s: delivery %d came from %v, want %v", what, i, at, from)
+			}
+		}
+	}
+	lent := func(what string, want int) {
+		t.Helper()
+		for end := time.Now().Add(3 * time.Second); len(h.r.outs) != want; time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%s: %d outboxes there, want %d", what, len(h.r.outs), want)
+			}
+		}
+	}
+
+	record(1) // from here on the relay takes what has come at once
+	arrives("the first frame", 1, h.udpAddr)
+	record(8)
+	arrives("no outbox to be had", 8, h.udpAddr)
+	h.r.outs <- &outbox{w: udpio.NewWriter(other)}
+	record(1)
+	arrives("a frame alone", 1, h.udpAddr)
+	record(8)
+	arrives("frames of one record", 8, together)
+	lent("after them", 1)
+	// The beginning of a frame is nothing to wait for with the outbox in hand.
+	f, err := relayproto.StreamData(b.key, relayproto.ChannelWG, payload(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record(6, f[:len(f)/2]...)
+	arrives("frames before a part of one", 6, together)
+	lent("while the rest of a frame is awaited", 1)
+	if _, err := src.conn.Write(f[len(f)/2:]); err != nil {
+		t.Fatal(err)
+	}
+	arrives("the frame that came in two parts", 1, h.udpAddr)
+	// More frames than an outbox holds. (TLS records are short on a new
+	// connection, and grow with each.)
+	for range 16 {
+		record(1)
+		arrives("frames alone", 1, h.udpAddr)
+	}
+	record(outboxSize + 40)
+	arrives("frames beyond a full outbox", outboxSize+40, together)
+	lent("after those", 1)
+	record(6, 0, 0) // a frame of no bytes ends the stream
+	arrives("frames before a malformed one", 6, together)
+	lent("after the stream's end", 1)
 }

@@ -131,6 +131,34 @@ func TestPollEnrollPace(t *testing.T) {
 	}
 }
 
+// An answer that says nothing about the request (the coordinator is asked too
+// often, or restarts) is no end of it. A refusal is.
+func TestPollEnrollGoesOn(t *testing.T) {
+	var answers []int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(answers[0])
+		w.Write([]byte("{}"))
+		answers = answers[1:]
+	}))
+	defer srv.Close()
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+	c, err := New(srv.URL, caFile, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answers = []int{http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusAccepted, http.StatusOK}
+	if _, err := c.PollEnroll(context.Background(), "device", 0); err != nil || len(answers) != 0 {
+		t.Errorf("%v with %d answers to come", err, len(answers))
+	}
+	for _, refusal := range []int{http.StatusForbidden, http.StatusGone} {
+		answers = []int{refusal, http.StatusOK}
+		if _, err := c.PollEnroll(context.Background(), "device", 0); err == nil || len(answers) != 1 {
+			t.Errorf("%d: %v with %d answers to come, want 1", refusal, err, len(answers))
+		}
+	}
+}
+
 // An answer is read whole or not at all: a relay configuration one byte
 // larger than the relay reads is an error that says so, not one cut off that
 // fails to parse for no visible reason.

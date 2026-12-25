@@ -11,6 +11,7 @@
 package engine
 
 import (
+	"bufio"
 	"bytes"
 	"container/list"
 	"context"
@@ -65,13 +66,16 @@ const (
 	// budget, so idle connects can't lock nodes out: maxPerSource of it per
 	// source address (IPv4 address or IPv6 /64) and maxPerSite per IPv6
 	// /48, whose /64s are one party's. When the budget is full, a
-	// connection of whoever holds most of it makes room for a new one. A
-	// source or a site that holds its share makes room with its own oldest,
-	// once that has had preKeep: a node's handshake is done well before, and
-	// at the pace below nobody can keep a share full of younger ones.
+	// connection of whoever holds most of it makes room for a new one: of an
+	// allocation (an IPv4 /16 or an IPv6 /32) that holds more than
+	// keptPerWide, or else of any source. A source or a site that holds its
+	// share makes room with its own oldest, once that has had preKeep: a
+	// node's handshake is done well before, and at the pace below nobody can
+	// keep a share full of younger ones.
 	maxPreHandshake = 256
 	maxPerSource    = 8
 	maxPerSite      = 32
+	keptPerWide     = maxPreHandshake / 16
 	preKeep         = time.Second
 	// New connections are also paced, per source address and per IPv6 /48:
 	// a handshake costs the relay a key exchange, a signature and about
@@ -163,6 +167,7 @@ type Relay struct {
 	pre        int                // connections before the handshake
 	preBySrc   map[netip.Addr]int // ... per source address
 	preBySite  map[netip.Addr]int // ... per IPv6 /48
+	preByWide  map[netip.Addr]int // ... per allocation
 	preList    list.List          // ... oldest first (*preConn)
 	byNode     map[string]int     // authenticated connections per node
 	acceptLim  *srcLimiter        // new connections per source address
@@ -193,6 +198,10 @@ type Relay struct {
 
 	udpMu sync.Mutex
 	udp   *net.UDPConn
+	// outs are the outboxes for what frames on the TLS streams make the relay
+	// send over UDP, each lent to one stream at a time. None before ServeUDP,
+	// nor where the system sends one datagram at a time anyway.
+	outs chan *outbox
 }
 
 // identity is the relay's certificate and what it says.
@@ -300,8 +309,8 @@ func New(opt Options) *Relay {
 	if !(opt.NodeRate > 0) || math.IsInf(opt.NodeRate, 0) {
 		opt.NodeRate = DefaultNodeRate
 	}
-	r := &Relay{opt: opt, now: opt.Now, log: opt.Log, conns: make(chan struct{}, maxConns),
-		preBySrc: map[netip.Addr]int{}, preBySite: map[netip.Addr]int{}, byNode: map[string]int{},
+	r := &Relay{opt: opt, now: opt.Now, log: opt.Log, conns: make(chan struct{}, maxConns), outs: make(chan *outbox, streamOutboxes),
+		preBySrc: map[netip.Addr]int{}, preBySite: map[netip.Addr]int{}, preByWide: map[netip.Addr]int{}, byNode: map[string]int{},
 		acceptLim:  newSrcLimiter(acceptRate, acceptBurst, srcBuckets),
 		acceptSite: newSrcLimiter(acceptSiteRate, acceptSiteBurst, srcBuckets),
 		byKey:      map[[relayproto.KeyLen]byte]*reg{}, bySession: map[[relayproto.SessionLen]byte]*reg{},
@@ -783,6 +792,7 @@ func (r *Relay) ServeTLS(ln net.Listener) error {
 // preConn is a connection holding a pre-handshake slot.
 type preConn struct {
 	src, site netip.Addr // sourceKey and aggregateKey of its address
+	wide      netip.Addr // and allocationKey
 	c         net.Conn
 	since     time.Time
 	elem      *list.Element // nil once the slot is given back
@@ -796,7 +806,9 @@ type preConn struct {
 // few dozen addresses) lock every node out of registering, and an address is
 // often many nodes'. The one that goes is the oldest of the source holding
 // the most slots, so someone filling the budget loses their own connections
-// first, not the one handshake a node has in flight (finding #59).
+// first, not the one handshake a node has in flight (finding #59). An
+// allocation can have a source for every slot, so where one holds more than
+// keptPerWide of them, the room is made in it.
 func (r *Relay) preAcquire(addr netip.Addr, c net.Conn, now time.Time) *preConn {
 	src, site := sourceKey(addr), aggregateKey(addr)
 	r.connMu.Lock()
@@ -814,7 +826,8 @@ func (r *Relay) preAcquire(addr netip.Addr, c net.Conn, now time.Time) *preConn 
 		return nil
 	}
 	if old == nil && r.pre >= maxPreHandshake {
-		old = r.preFirstLocked(func(*preConn) bool { return true })
+		crowd := r.preCrowdLocked()
+		old = r.preFirstLocked(func(pc *preConn) bool { return !crowd.IsValid() || pc.wide == crowd })
 	}
 	if old != nil {
 		r.preDropLocked(old)
@@ -822,14 +835,27 @@ func (r *Relay) preAcquire(addr netip.Addr, c net.Conn, now time.Time) *preConn 
 			old.c.Close() // its handshake fails; its handler finds the slot gone
 		}
 	}
-	pc := &preConn{src: src, site: site, c: c, since: now}
+	pc := &preConn{src: src, site: site, wide: allocationKey(addr), c: c, since: now}
 	pc.elem = r.preList.PushBack(pc)
 	r.pre++
 	r.preBySrc[src]++
+	r.preByWide[pc.wide]++
 	if site.IsValid() {
 		r.preBySite[site]++
 	}
 	return pc
+}
+
+// preCrowdLocked is the allocation that holds the most slots, if that is
+// more than keptPerWide, or the zero Addr.
+func (r *Relay) preCrowdLocked() (crowd netip.Addr) {
+	most := keptPerWide
+	for wide, n := range r.preByWide {
+		if n > most {
+			crowd, most = wide, n
+		}
+	}
+	return crowd
 }
 
 // preFirstLocked is the one of the connections in question that makes room
@@ -859,6 +885,9 @@ func (r *Relay) preDropLocked(pc *preConn) {
 	r.pre--
 	if r.preBySrc[pc.src]--; r.preBySrc[pc.src] <= 0 {
 		delete(r.preBySrc, pc.src)
+	}
+	if r.preByWide[pc.wide]--; r.preByWide[pc.wide] <= 0 {
+		delete(r.preByWide, pc.wide)
 	}
 	if pc.site.IsValid() {
 		if r.preBySite[pc.site]--; r.preBySite[pc.site] <= 0 {
@@ -951,9 +980,25 @@ func (r *Relay) handleConn(c *tls.Conn, pc *preConn) {
 	r.log.Info("registered", "node", id.NodeID, "remote", c.RemoteAddr(), "expires", resp.Expires, "caps", resp.Caps)
 	go st.run()
 	defer r.unregister(g)
-	var buf []byte // kept between frames; nothing until the node sends one
+	var (
+		in  io.Reader     = c
+		br  *bufio.Reader // in, once the node sends data over its stream
+		buf []byte        // kept between frames; nothing until the node sends one
+		out *outbox       // lent while whole frames wait in br
+	)
+	leave := func() {
+		if out != nil {
+			out.flush()
+			r.outs <- out
+			out = nil
+		}
+	}
+	defer leave()
 	for {
-		f, err := readFrame(c, relayproto.MaxStreamFrame, buf)
+		if !frameWaiting(br) {
+			leave() // nothing waits for a frame that isn't here yet
+		}
+		f, err := readFrame(in, relayproto.MaxStreamFrame, buf)
 		if err != nil {
 			return
 		}
@@ -967,7 +1012,17 @@ func (r *Relay) handleConn(c *tls.Conn, pc *preConn) {
 		if err != nil {
 			continue
 		}
-		if code, resume := r.forward(g, d); code != 0 {
+		if br == nil {
+			br = bufio.NewReaderSize(c, relayproto.StreamBatch)
+			in = br
+		}
+		if out == nil && frameWaiting(br) {
+			select {
+			case out = <-r.outs:
+			default: // none, or all lent: one by one
+			}
+		}
+		if code, resume := r.forward(g, d, out); code != 0 {
 			// Paced like the answers over UDP, from the same bucket: every
 			// refused frame used to get one, about three times its size on
 			// the wire, at whatever rate the node sent them and outside
@@ -1006,6 +1061,16 @@ func readFrame(rd io.Reader, max int, buf []byte) ([]byte, error) {
 	}
 	_, err := io.ReadFull(rd, buf[:n])
 	return buf[:n], err
+}
+
+// frameWaiting reports whether the next stream frame is in br already, as a
+// whole.
+func frameWaiting(br *bufio.Reader) bool {
+	if br == nil || br.Buffered() < 2 {
+		return false
+	}
+	l, _ := br.Peek(2)
+	return br.Buffered() >= 2+int(binary.BigEndian.Uint16(l))
 }
 
 // stream is the write side of a node's TLS connection: a bounded queue
@@ -1080,6 +1145,14 @@ func (r *Relay) ServeUDP(conn *net.UDPConn) error {
 	r.udp = conn
 	r.udpMu.Unlock()
 	in, out := udpio.NewReader(conn, maxDatagram), newOutbox(conn)
+	for range streamOutboxes {
+		if o := newOutbox(conn); o != nil {
+			select {
+			case r.outs <- o:
+			default:
+			}
+		}
+	}
 	handled := 0
 	handle := func(b []byte, from netip.AddrPort) {
 		r.handleUDP(b, netip.AddrPortFrom(from.Addr().Unmap(), from.Port()), out)
@@ -1111,7 +1184,9 @@ const maxDatagram = 2048
 
 // outbox is what the relay is about to send over UDP: the deliveries and
 // answers that one read's datagrams caused go out together, in the order
-// they were made. It belongs to the goroutine that reads the socket. A nil
+// they were made, and so do the deliveries that the frames of one read of a
+// TLS stream caused. It belongs to the goroutine that reads the socket or,
+// while it is lent (Relay.outs), to the one that reads the stream. A nil
 // outbox is one that holds nothing back: each datagram is written at once
 // (writeUDP).
 type outbox struct {
@@ -1125,6 +1200,11 @@ type outbox struct {
 // outboxSize is how many datagrams go out together at the most, and how many
 // are worked on before the first of them leaves.
 const outboxSize = 64
+
+// streamOutboxes is how many TLS streams at a time have an outbox for their
+// frames. A stream has one only while it works on frames that are here; any
+// others in that moment send one by one.
+const streamOutboxes = 4
 
 // newOutbox returns the outbox for conn: nil where the system sends one
 // datagram at a time anyway.
@@ -1347,12 +1427,12 @@ type delivery struct {
 }
 
 // forward delivers d from src, or returns the status code to answer with.
-func (r *Relay) forward(src *reg, d relayproto.DataFrame) (byte, time.Time) {
+func (r *Relay) forward(src *reg, d relayproto.DataFrame, out *outbox) (byte, time.Time) {
 	r.mu.Lock()
 	dl, code, resume := r.planLocked(r.now(), src, d)
 	r.mu.Unlock()
 	if code == 0 {
-		r.deliver(src, d, dl, nil)
+		r.deliver(src, d, dl, out)
 	}
 	return code, resume
 }
@@ -1457,7 +1537,13 @@ func (r *Relay) takeLocked(now time.Time, src *reg, n int) (byte, time.Time, boo
 	if !r.meter.take(now, n) {
 		return relayproto.StatusLimitReached, r.meter.nextDay(now), false
 	}
-	r.nodeBytes[who] += uint64(n)
+	was := r.nodeBytes[who]
+	r.nodeBytes[who] = was + uint64(n)
+	// Past its share an owner's nodes that need this relay lose each other
+	// until the next day, whatever is left of the cap: say so before, once.
+	if share := uint64(float64(r.meter.cap) * r.opt.NodeShare); r.opt.NodeShare < 1 && was*5 < share*4 && (was+uint64(n))*5 >= share*4 {
+		r.log.Warn("egress for one owner's nodes at 80% of their share of the daily cap", "owner", who, "day", r.meter.u.Day, "bytes", was+uint64(n), "share", share)
+	}
 	return 0, time.Time{}, true
 }
 

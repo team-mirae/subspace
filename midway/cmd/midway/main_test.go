@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -326,13 +327,17 @@ func TestServerLogSaysLittleOfMany(t *testing.T) {
 }
 
 // The public server refuses headers past the limit, and says on HTTP/2 what
-// that is and how many requests a connection may have open.
+// that is, how many requests a connection may have open and how long a frame
+// may be. The header of a longer frame ends the connection.
 func TestPublicServerLimits(t *testing.T) {
 	srv := httptest.NewUnstartedServer(nil)
 	srv.Config = publicServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}), nil, 16<<10, slog.New(slog.DiscardHandler))
 	srv.EnableHTTP2 = true
 	srv.StartTLS()
 	defer srv.Close()
+	if srv.Config.ReadTimeout != gate.NoTimeout || srv.Config.WriteTimeout != gate.NoTimeout {
+		t.Errorf("a stream begins with timeouts of %v and %v, want gate.NoTimeout", srv.Config.ReadTimeout, srv.Config.WriteTimeout)
+	}
 	tr := srv.Client().Transport.(*http.Transport).Clone()
 	defer tr.CloseIdleConnections()
 	tr.ForceAttemptHTTP2 = false
@@ -369,11 +374,66 @@ func TestPublicServerLimits(t *testing.T) {
 	for ; len(p) >= 6; p = p[6:] {
 		settings[binary.BigEndian.Uint16(p)] = binary.BigEndian.Uint32(p[2:])
 	}
-	// SETTINGS_MAX_CONCURRENT_STREAMS and SETTINGS_MAX_HEADER_LIST_SIZE (the
-	// server allows a little for the encoding).
-	if settings[3] != maxStreams || settings[6] < 16<<10 || settings[6] > 17<<10 {
-		t.Errorf("the server advertises %d streams and %d bytes of headers, want %d and about %d", settings[3], settings[6], maxStreams, 16<<10)
+	// SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_MAX_FRAME_SIZE and
+	// SETTINGS_MAX_HEADER_LIST_SIZE (the server allows a little for the
+	// encoding).
+	if settings[3] != maxStreams || settings[5] != maxFrame || settings[6] < 16<<10 || settings[6] > 17<<10 {
+		t.Errorf("the server advertises %d streams, frames of %d bytes and %d bytes of headers, want %d, %d and about %d", settings[3], settings[5], settings[6], maxStreams, maxFrame, 16<<10)
 	}
+
+	// The header of a frame of a type nobody knows, a byte longer than a
+	// frame may be, and nothing of the frame itself.
+	io.WriteString(c, "\x00\x40\x01\x42\x00\x00\x00\x00\x00")
+	for {
+		if _, err := io.ReadFull(c, h); err != nil {
+			t.Fatalf("no GOAWAY for a frame that is too long: %v", err)
+		}
+		p := make([]byte, int(h[0])<<16|int(h[1])<<8|int(h[2]))
+		if _, err := io.ReadFull(c, p); err != nil {
+			t.Fatal(err)
+		}
+		if h[3] == 7 { // GOAWAY
+			if code := binary.BigEndian.Uint32(p[4:]); code != 6 { // FRAME_SIZE_ERROR
+				t.Errorf("GOAWAY with code %d, want 6", code)
+			}
+			break
+		}
+	}
+}
+
+// A connection that has ended is out of memory once its requests are done, also
+// if it ended with a request open.
+func TestEndedConnIsLetGo(t *testing.T) {
+	asked, gone := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewUnstartedServer(nil)
+	srv.Config = publicServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(asked)
+		<-r.Context().Done()
+	}), nil, defaultMaxHeader, slog.New(slog.DiscardHandler))
+	srv.Config.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+		runtime.AddCleanup(c.(*tls.Conn), func(c chan struct{}) { close(c) }, gone)
+		return ctx
+	}
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	c, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.WriteString(c, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+	io.WriteString(c, "\x00\x00\x06\x01\x05\x00\x00\x00\x01"+"\x82\x87\x84\x41\x01x") // GET, https, "/" and the host x (RFC 7541)
+	<-asked
+	c.Close()
+	for start := time.Now(); time.Since(start) < 10*time.Second; time.Sleep(50 * time.Millisecond) {
+		runtime.GC()
+		select {
+		case <-gone:
+			return
+		default:
+		}
+	}
+	t.Error("the server still holds a connection 10 s after its end")
 }
 
 // What the operator chose holds, whatever the host has; the default for

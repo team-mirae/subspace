@@ -4,6 +4,7 @@ package gate
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -286,6 +287,90 @@ func TestStreamEndsWithSessionRouteAndLease(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// A server that stops waits for the requests in progress, but not for an
+// event stream that a page listens to: that never finishes. One that begins
+// while it stops ends too.
+func TestStopEndsEventStreams(t *testing.T) {
+	const host = "app.midway.test"
+	for _, h2 := range []bool{false, true} {
+		t.Run(protoName(h2), func(t *testing.T) {
+			w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
+			late := make(chan struct{})
+			w.answer = func(rw http.ResponseWriter, r *http.Request) bool {
+				if r.URL.RawQuery == "late" {
+					<-late
+				}
+				return tickAnswer(rw, r)
+			}
+			srv, client := w.serve(t, h2)
+			srv.Config.RegisterOnShutdown(w.g.EndStreams)
+			visit, leave := context.WithCancel(context.Background())
+			defer leave()
+			resp, err := client.Do(w.request(t, srv, "GET", host, "/stream", nil).WithContext(visit))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if l, err := bufio.NewReader(resp.Body).ReadString('\n'); err != nil || !strings.HasPrefix(l, "data:") {
+				t.Fatalf("first event: %q %v", l, err)
+			}
+			go func() { // its answer begins when the server is stopping
+				if resp, err := client.Do(w.request(t, srv, "GET", host, "/stream?late", nil).WithContext(visit)); err == nil {
+					io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			}()
+			eventually(t, "both requests are being served", func() bool {
+				w.g.upgrades.mu.Lock()
+				defer w.g.upgrades.mu.Unlock()
+				return len(w.g.upgrades.open) == 2
+			})
+			time.AfterFunc(200*time.Millisecond, func() { close(late) })
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := srv.Config.Shutdown(ctx); err != nil {
+				t.Fatalf("still not stopped after %v: %v", time.Since(start).Round(time.Millisecond), err)
+			}
+		})
+	}
+}
+
+// A stream of events that answers a POST (the result of a tool call) has an
+// end, and the server that stops waits for it.
+func TestStopLetsAnsweredCallsFinish(t *testing.T) {
+	const host, answer = "app.midway.test", "data: working\n\ndata: result\n\n"
+	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}, Methods: []string{"POST"}})
+	stopping := make(chan struct{})
+	w.answer = func(rw http.ResponseWriter, r *http.Request) bool {
+		first, rest, _ := strings.Cut(answer, "\n\n")
+		rw.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(rw, first+"\n\n")
+		rw.(http.Flusher).Flush()
+		<-stopping
+		time.Sleep(200 * time.Millisecond)
+		io.WriteString(rw, rest)
+		return true
+	}
+	srv, client := w.serve(t, true)
+	srv.Config.RegisterOnShutdown(func() { w.g.EndStreams(); close(stopping) })
+	resp, err := client.Do(w.request(t, srv, "POST", host, "/call", strings.NewReader("{}")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- srv.Config.Shutdown(ctx) }()
+	if b, err := io.ReadAll(resp.Body); err != nil || string(b) != answer {
+		t.Errorf("the answer arrived as %q, %v, want %q", b, err, answer)
+	}
+	if err := <-stopped; err != nil {
+		t.Errorf("stopping: %v", err)
 	}
 }
 

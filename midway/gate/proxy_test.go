@@ -3,12 +3,14 @@
 package gate
 
 import (
+	"bufio"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"fmt"
 	"io"
 	"maps"
 	"math/big"
@@ -16,7 +18,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/textproto"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -161,6 +167,120 @@ func TestUpstreamConnectionsSurviveRefresh(t *testing.T) {
 		if n := tg.conns.Load(); n != 1 {
 			t.Errorf("%s: a rule change cost a connection (%d)", name, n)
 		}
+	}
+}
+
+// A page asks for its parts at once, each on a connection of its own, and the
+// next page finds those connections: the gate dials for the first one only.
+func TestUpstreamConnectionsKeptForNextPage(t *testing.T) {
+	const parts = 40 // what one visitor may ask for at once under the default rate
+	tg := newTarget(t, nil)
+	var mu sync.Mutex
+	arrived, all := 0, make(chan struct{})
+	tg.srv.Config.Handler = http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		page := all
+		if arrived++; arrived%parts == 0 {
+			close(all)
+			all = make(chan struct{})
+		}
+		mu.Unlock()
+		select { // answered when all parts have been asked for
+		case <-page:
+		case <-time.After(10 * time.Second):
+		}
+		io.WriteString(rw, "ok")
+	})
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
+	w.point(0, tg)
+	w.refresh(t)
+	for i, visitor := range []string{"192.0.2.7:1234", "198.51.100.7:1234", "203.0.113.7:1234"} {
+		var wg sync.WaitGroup
+		for range parts {
+			wg.Go(func() {
+				if rec := w.doFrom(visitor, "GET", "app.midway.test", "/", nil, ""); rec.Code != http.StatusOK {
+					t.Errorf("page %d: status %d", i+1, rec.Code)
+				}
+			})
+		}
+		wg.Wait()
+		if n := tg.conns.Load(); n != parts {
+			t.Fatalf("%d connections to the target after %d pages of %d requests at once, want %d", n, i+1, parts, parts)
+		}
+	}
+}
+
+// workers is a listener for a server with a worker for each connection: it
+// accepts only while one is free, and an idle connection keeps its worker.
+type workers struct {
+	net.Listener
+	free chan struct{}
+}
+
+type workerConn struct {
+	net.Conn
+	done func()
+}
+
+func (c *workerConn) Close() error { c.done(); return c.Conn.Close() }
+
+func (l workers) Accept() (net.Conn, error) {
+	<-l.free
+	c, err := l.Listener.Accept()
+	if err != nil {
+		l.free <- struct{}{}
+		return nil, err
+	}
+	return &workerConn{c, sync.OnceFunc(func() { l.free <- struct{}{} })}, nil
+}
+
+// A target with fewer workers than a page has parts gets back the ones that
+// the gate's idle connections hold, long before it would give up on those
+// itself, and from then on the gate leaves it some for other visitors.
+func TestIdleConnectionsGivenBackWhenTargetIsFull(t *testing.T) {
+	for _, scheme := range []string{"http", "https"} { // https: it doesn't get as far as a request, the handshake waits
+		t.Run(scheme, func(t *testing.T) { t.Parallel(); idleConnectionsGivenBack(t, scheme) })
+	}
+}
+
+func idleConnectionsGivenBack(t *testing.T, scheme string) {
+	const parts = 40
+	tg := crewTarget(t, 20, 5*time.Millisecond)
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}},
+		api.GateRoute{Host: "other.midway.test", Access: "public", Paths: []string{"/"}})
+	if scheme == "https" {
+		ca := newMeshCA(t)
+		tg.srv.TLS = &tls.Config{Certificates: []tls.Certificate{ca.leaf(t, 2, time.Now().Add(time.Hour), fqdn)}}
+		tg.srv.StartTLS()
+		w.cfg.MeshRoot = ca.der
+	} else {
+		tg.srv.Start()
+	}
+	w.point(0, tg)
+	w.point(1, tg)
+	w.refresh(t)
+	visit := func(what, from, host string, requests int, limit time.Duration) {
+		t.Helper()
+		start := time.Now()
+		var wg sync.WaitGroup
+		for range requests {
+			wg.Go(func() {
+				if rec := w.doFrom(from, "GET", host, "/", nil, ""); rec.Code != http.StatusOK {
+					t.Errorf("%s: status %d", what, rec.Code)
+				}
+			})
+		}
+		wg.Wait()
+		if took := time.Since(start); took > limit {
+			t.Errorf("%s took %v", what, took.Round(time.Millisecond))
+		}
+	}
+	const once = 5 * time.Second // whoever is there before the gate knows
+	visit("the first page", "192.0.2.7:1234", "app.midway.test", parts, once)
+	visit("another route's first visitor", "203.0.113.7:1234", "other.midway.test", 1, once)
+	for i, from := range []string{"192.0.2.8:1234", "192.0.2.9:1234", "192.0.2.10:1234"} {
+		visit(fmt.Sprintf("page %d", i+2), from, "app.midway.test", parts, slowAnswer)
+		visit("another route's visitor", "203.0.113.7:1234", "other.midway.test", 1, slowAnswer)
 	}
 }
 
@@ -363,7 +483,7 @@ func TestUpstreamSessionResumption(t *testing.T) {
 
 	// The same remembered session under a transport that knows the
 	// certificate as revoked: the handshake would resume, and is refused.
-	strict := newUpstream(up.key, ca.pool(), api.NewRevokedSet([]string{"77"}), revokedKey([]string{"77"}), UpstreamHeaderTimeout)
+	strict := newUpstream(up.key, ca.pool(), api.NewRevokedSet([]string{"77"}), revokedKey([]string{"77"}), UpstreamHeaderTimeout, UpstreamMaxHeader)
 	strict.tr.TLSClientConfig.ClientSessionCache = up.tr.TLSClientConfig.ClientSessionCache
 	verify, resumed := strict.tr.TLSClientConfig.VerifyConnection, false
 	strict.tr.TLSClientConfig.VerifyConnection = func(cs tls.ConnectionState) error {
@@ -426,7 +546,7 @@ func TestProxyErrorsAreStructured(t *testing.T) {
 func TestUpstreamAdmit(t *testing.T) {
 	list := func(s ...string) (api.RevokedSet, string) { return api.NewRevokedSet(s), revokedKey(s) }
 	set, key := list("aa")
-	u := newUpstream(upstreamKey{scheme: "https"}, nil, set, key, UpstreamHeaderTimeout)
+	u := newUpstream(upstreamKey{scheme: "https"}, nil, set, key, UpstreamHeaderTimeout, UpstreamMaxHeader)
 	u.accepted["beef42"] = true
 	if set, key = list("AA"); !u.admit(set, key) {
 		t.Fatal("the same set, written otherwise")
@@ -437,10 +557,114 @@ func TestUpstreamAdmit(t *testing.T) {
 	if set, key = list("bb", "BEEF42"); u.admit(set, key) || !u.revoked["beef42"] {
 		t.Fatalf("an accepted certificate revoked: checking against %v", u.revoked)
 	}
-	u = newUpstream(upstreamKey{scheme: "https"}, nil, nil, "", UpstreamHeaderTimeout)
+	u = newUpstream(upstreamKey{scheme: "https"}, nil, nil, "", UpstreamHeaderTimeout, UpstreamMaxHeader)
 	u.overflow = true
 	if set, key = list("aa"); u.admit(set, key) {
 		t.Fatal("kept after accepting more certificates than it remembers")
+	}
+}
+
+// An upstream's answer may hold as many bytes of headers as a request may,
+// or as many as the operator chose. One with more is a 502, and the log
+// says why.
+func TestAnswerHeadersAreBounded(t *testing.T) {
+	const host = "app.midway.test"
+	for _, c := range []struct{ set, bound int }{{-1, UpstreamMaxHeader}, {0, UpstreamMaxHeader}, {8 << 10, 8 << 10}, {128 << 10, 128 << 10}} {
+		w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
+		if c.set >= 0 {
+			w.g.SetMaxUpstreamHeader(c.set)
+			// The route's transport was built with the default: build it again.
+			routes := w.cfg.Routes
+			w.cfg.Routes = nil
+			w.refresh(t)
+			w.cfg.Routes = routes
+			w.refresh(t)
+		}
+		w.answer = func(rw http.ResponseWriter, r *http.Request) bool {
+			size, _ := strconv.Atoi(r.URL.Query().Get("size"))
+			for i := 0; size > 0; i, size = i+1, size-1024 {
+				name := fmt.Sprintf("X-Filler-%04d", i)
+				rw.Header().Set(name, strings.Repeat("x", 1024-len(name+": \r\n")))
+			}
+			io.WriteString(rw, "ok")
+			return true
+		}
+		// The status line, the date and the length take a part of it too.
+		rec := w.do("GET", host, fmt.Sprintf("/?size=%d", c.bound-1024), nil, "")
+		if rec.Code != 200 || rec.Body.String() != "ok" || len(rec.Header().Get("X-Filler-0000")) < 1000 {
+			t.Errorf("set to %d: an answer with less than %d bytes of headers: %d %s", c.set, c.bound, rec.Code, rec.Body)
+		}
+		if rec = w.do("GET", host, fmt.Sprintf("/?size=%d", c.bound+1024), nil, ""); rec.Code != 502 || len(rec.Header()) > 3 {
+			t.Errorf("set to %d: an answer with more than %d bytes of headers: %d, %d headers", c.set, c.bound, rec.Code, len(rec.Header()))
+		}
+		if l := w.log.String(); !strings.Contains(l, "upstream error") || !strings.Contains(l, fmt.Sprintf("headers exceeded %d bytes", c.bound)) {
+			t.Errorf("set to %d: the log doesn't say why:\n%s", c.set, l)
+		}
+	}
+}
+
+// An application that looks for no body in a GET leaves it on the connection,
+// where its server reads the next request. No other follows there. Where a
+// body is expected, or there is none, connections are kept.
+func TestUnexpectedBodyIsTheLastOnItsConnection(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var mu sync.Mutex
+	var seen []string // "connection method path" of every request the upstream made out
+	go func() {
+		for n := 1; ; n++ {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				for br := bufio.NewReader(c); ; {
+					line, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					method, rest, _ := strings.Cut(line, " ")
+					path, _, _ := strings.Cut(rest, " ")
+					h, err := textproto.NewReader(br).ReadMIMEHeader()
+					if err != nil {
+						return
+					}
+					if size, _ := strconv.Atoi(h.Get("Content-Length")); method == "POST" {
+						br.Discard(size)
+					}
+					mu.Lock()
+					seen = append(seen, fmt.Sprint(n, " ", method, " ", path))
+					mu.Unlock()
+					fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(path), path)
+					if h.Get("Connection") == "close" {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	const host = "app.midway.test"
+	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}, Methods: []string{"GET", "POST", "DELETE"}})
+	ap := netip.MustParseAddrPort(ln.Addr().String())
+	w.cfg.Routes[0].TargetIP, w.cfg.Routes[0].TargetPort = ap.Addr(), ap.Port()
+	w.refresh(t)
+	const body = "GET /inner HTTP/1.1\r\nHost: x\r\n\r\n"
+	for _, q := range []struct{ method, path, body string }{
+		{"GET", "/1", ""}, {"POST", "/2", body}, {"DELETE", "/3", ""}, {"GET", "/4", body},
+		{"GET", "/5", ""}, {"DELETE", "/6", body}, {"GET", "/7", ""},
+	} {
+		if rec := w.do(q.method, host, q.path, nil, q.body); rec.Code != 200 || rec.Body.String() != q.path {
+			t.Fatalf("%s %s: %d %s", q.method, q.path, rec.Code, rec.Body)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"1 GET /1", "1 POST /2", "1 DELETE /3", "1 GET /4", "2 GET /5", "2 DELETE /6", "3 GET /7"}; !slices.Equal(seen, want) {
+		t.Fatalf("the upstream made out %q, want %q", seen, want)
 	}
 }
 

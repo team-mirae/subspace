@@ -73,6 +73,37 @@ func TestOtherProxiesHeadersStripped(t *testing.T) {
 	}
 }
 
+// Nor do names that only read like those, with other characters where they
+// have "-": applications that get their headers as variables take the one for
+// the other. A name that is odd and nothing more passes, but for "_".
+func TestNamesThatReadLikeTheGatesStripped(t *testing.T) {
+	sent := map[string]string{"X.Mine": "kept", "X-Mine.Part": "kept", "X!Mine": "kept", "Midway": "kept", "X-Request-Id": "kept", "X_Mine": "dropped"}
+	kept := 5
+	const others = "!#$%&'*+.^_`|~" // what a name may hold besides letters, digits and "-" (RFC 9110, 5.6.2)
+	for _, c := range others {
+		for _, k := range []string{"Midway-User", "MIDWAY-CLIENT-IP", "X-Forwarded-For", "x-real-ip", "Remote-User", "X-Original-Url", "Cf-Access-Jwt-Assertion"} {
+			sent[strings.ReplaceAll(k, "-", string(c))] = "dropped"
+			sent[strings.Replace(k, "-", string(c), 1)] = "dropped"
+		}
+	}
+	w := newWorld(t, api.GateRoute{Host: "app.midway.test", Access: "public", Paths: []string{"/"}})
+	e := decodeEcho(t, w.do("GET", "app.midway.test", "/", sent, ""))
+	for k, v := range e.Headers {
+		switch strings.Join(v, "") {
+		case "dropped":
+			t.Errorf("%s reached the upstream", k)
+		case "kept":
+			kept--
+		}
+	}
+	if kept != 0 {
+		t.Errorf("%d headers that read like nothing of the gate's were dropped: %v", kept, e.Headers)
+	}
+	if strings.Join(e.Headers["Midway-Client-Ip"], "") != "203.0.113.7" || strings.Join(e.Headers["X-Forwarded-For"], "") != "203.0.113.7" {
+		t.Errorf("the gate's own headers are missing: %v", e.Headers)
+	}
+}
+
 // Finding #72: decoded paths that aren't valid UTF-8, or hold characters
 // some upstream turns into '.', '/' or '\', are refused; other non-ASCII
 // paths pass unchanged.

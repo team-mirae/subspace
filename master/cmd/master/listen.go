@@ -112,6 +112,7 @@ func splitHTTP2(srv *http.Server, pools *ratelimit.Listener) {
 	with := func(conf *http.HTTP2Config) *http.Server {
 		s := &http.Server{Handler: counted(srv.Handler), HTTP2: conf, MaxHeaderBytes: srv.MaxHeaderBytes, MaxHeaderValueCount: srv.MaxHeaderValueCount,
 			ReadHeaderTimeout: srv.ReadHeaderTimeout, IdleTimeout: -1, ErrorLog: srv.ErrorLog,
+			DisableGeneralOptionsHandler: srv.DisableGeneralOptionsHandler,
 			ConnState: func(c net.Conn, state http.ConnState) {
 				c.(*handedConn).state(state)
 				srv.ConnState(c, state)
@@ -291,6 +292,7 @@ func usePools(srv *http.Server, pools *ratelimit.Listener) {
 	srv.ConnState = pools.ConnState
 	srv.ConnContext = pools.ConnContext
 	srv.Handler = pools.CutStalls(paced(srv.Handler, pools.Anonymous))
+	srv.DisableGeneralOptionsHandler = true // net/http would answer "OPTIONS *" itself, at any pace
 	splitHTTP2(srv, pools)
 	srv.RegisterOnShutdown(pools.ClosePending) // a stop doesn't wait for those without a request
 }

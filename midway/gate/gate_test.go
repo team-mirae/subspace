@@ -549,6 +549,8 @@ func TestRedirectHandler(t *testing.T) {
 	}
 	if rec := do("app.midway.test", "/x?y=1"); rec.Code != 301 || rec.Header().Get("Location") != "https://app.midway.test/x?y=1" {
 		t.Fatalf("route redirect: %d %q", rec.Code, rec.Header().Get("Location"))
+	} else if rec.Body.Len() != 0 {
+		t.Errorf("the redirect has a page of %d bytes", rec.Body.Len())
 	}
 	if rec := do("midway.test:443", "/"); rec.Code != 301 || rec.Header().Get("Location") != "https://midway.test/" {
 		t.Fatalf("gate domain redirect: %d %q", rec.Code, rec.Header().Get("Location"))

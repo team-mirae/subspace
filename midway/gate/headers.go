@@ -58,16 +58,31 @@ var impersonatingPrefixes = []string{
 	"x-consumer-", "tailscale-user-", "x-ssl-client", "ssl-client", "x-client-cert-",
 }
 
+// foldName reads one character of a header's name the way the names are
+// compared: letters in lower case, and whatever is no letter or digit as
+// "-". Applications that get their headers as variables know many names as
+// one: CGI and WSGI fold "-" and "_" together, PHP "." as well, and some
+// servers every character that is no letter or digit.
+func foldName(c rune) rune {
+	switch {
+	case 'A' <= c && c <= 'Z':
+		return c - 'A' + 'a'
+	case 'a' <= c && c <= 'z', '0' <= c && c <= '9':
+		return c
+	}
+	return '-'
+}
+
 // sanitize removes client-controlled forwarding, midway and proxy
 // identity headers and midway's cookies (impersonating and its
-// prefixes), and every header whose name contains "_" (CGI, WSGI and PHP
-// fold "_" and "-" together, so
-// Midway_User would read as Midway-User). A "_method" field in a form
-// body, which some frameworks honour too, can't be filtered here.
+// prefixes), also where a name only reads like one of them (foldName:
+// Midway.User), and every header whose name contains "_", whatever it
+// reads like. A "_method" field in a form body, which some frameworks
+// honour too, can't be filtered here.
 func sanitize(r *http.Request) {
 	for k := range r.Header {
-		lk := strings.ToLower(k)
-		if strings.Contains(lk, "_") || impersonating[lk] || slices.ContainsFunc(impersonatingPrefixes, func(p string) bool { return strings.HasPrefix(lk, p) }) {
+		lk := strings.Map(foldName, k)
+		if strings.Contains(k, "_") || impersonating[lk] || slices.ContainsFunc(impersonatingPrefixes, func(p string) bool { return strings.HasPrefix(lk, p) }) {
 			r.Header.Del(k)
 		}
 	}

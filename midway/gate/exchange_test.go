@@ -4,14 +4,20 @@ package gate
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/textproto"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +29,7 @@ import (
 func (w *world) serve(t *testing.T, h2 bool) (*httptest.Server, *http.Client) {
 	t.Helper()
 	srv := httptest.NewUnstartedServer(w.g)
+	srv.Config.ReadTimeout, srv.Config.WriteTimeout = NoTimeout, NoTimeout // as midway's
 	if h2 {
 		srv.EnableHTTP2 = true
 		srv.StartTLS()
@@ -137,6 +144,64 @@ func TestResponseWriteDeadline(t *testing.T) {
 	}
 }
 
+// A stream that the client gives up is let go when its handler is done with
+// it, whether the gate answered the request by itself or was asking an
+// upstream: a few bytes bring a trailer list of tens of kilobytes, and none
+// of it is kept until some deadline.
+func TestStreamsGivenUpAreLetGo(t *testing.T) {
+	const host, requests, atOnce = "app.midway.test", 4000, 20
+	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
+	srv, _ := w.serve(t, true)
+	heap := func() int {
+		runtime.GC()
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int(m.HeapAlloc)
+	}
+	for _, name := range []string{host, "none.midway.test"} {
+		c, err := tls.Dial("tcp", srv.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, ServerName: name, NextProtos: []string{"h2"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		go io.Copy(io.Discard, c)
+		var names []byte
+		for i := range 480 {
+			names = append(names, byte('a'+i%26), byte('a'+i/26), ',')
+		}
+		// The first request puts the header field into the connection's table
+		// (RFC 7541, section 6.2.1). In the others it is one byte.
+		trailer := "\x40\x07trailer" + string(binary.AppendUvarint([]byte{127}, uint64(len(names)-127))) + string(names)
+		before := heap()
+		send := []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+		for i := range requests {
+			// HEADERS, whole: GET, https, "/" and the host. Then RST_STREAM.
+			h := "\x82\x87\x84\x01" + string(rune(len(name))) + name + trailer
+			trailer = "\xbe"
+			send = append(send, 0, byte(len(h)>>8), byte(len(h)), 1, 5)
+			send = append(binary.BigEndian.AppendUint32(send, uint32(2*i+1)), h...)
+			send = append(send, 0, 0, 4, 3, 0)
+			send = append(binary.BigEndian.AppendUint32(send, uint32(2*i+1)), 0, 0, 0, 8)
+			if i%atOnce == atOnce-1 {
+				if _, err := c.Write(send); err != nil {
+					t.Fatalf("%s, after %d requests: %v", name, i, err)
+				}
+				send = send[:0]
+				time.Sleep(time.Millisecond)
+			}
+		}
+		const most = 1 << 20
+		held := heap() - before
+		for end := time.Now().Add(5 * time.Second); held > most && time.Now().Before(end); held = heap() - before {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if held > most {
+			t.Errorf("%s: of %d requests that were given up the gate holds %d kB", name, requests, held>>10)
+		}
+	}
+}
+
 // A stream that is silent for longer than the write deadline is not cut
 // off: the deadline is for writes that are stuck, not for writers that have
 // nothing to say.
@@ -199,35 +264,85 @@ func TestKeepAliveOutlivesDeadlines(t *testing.T) {
 	}
 }
 
+// A visitor who takes back a request over HTTP/2 while an interim answer is on
+// its way ends the request and not the gate: the server may still be writing the
+// headers that the proxy clears. Without the copy it makes of them the whole
+// process dies here, mostly within the first dozens of requests.
+func TestInterimAnswerTakenBack(t *testing.T) {
+	const host = "app.midway.test"
+	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}, Rate: "100000/s"})
+	hints := []byte("HTTP/1.1 103 Early Hints\r\n")
+	for i := range 9000 { // about as many as an answer may have
+		hints = fmt.Appendf(hints, "%04x:\n", i)
+	}
+	answer := append(bytes.Repeat(append(hints, "\r\n"...), 20), "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"...)
+	w.answer = func(rw http.ResponseWriter, r *http.Request) bool {
+		c, _, err := http.NewResponseController(rw).Hijack()
+		if err != nil {
+			t.Error(err)
+			return true
+		}
+		defer c.Close()
+		c.Write(answer)
+		return true
+	}
+	srv, client := w.serve(t, true)
+	client.Transport.(*http.Transport).MaxResponseHeaderBytes = 64 << 20
+	var all sync.WaitGroup
+	for c := range 4 {
+		all.Go(func() {
+			for i := range 50 {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Duration(1+(7*i+c)%50)*time.Millisecond)
+				resp, err := client.Do(w.request(t, srv, "GET", host, "/", nil).WithContext(ctx))
+				if err == nil {
+					resp.Body.Close()
+				}
+				cancel()
+			}
+		})
+	}
+	all.Wait()
+	resp, err := client.Do(w.request(t, srv, "GET", host, "/", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if b, _ := io.ReadAll(resp.Body); resp.StatusCode != 200 || string(b) != "ok" {
+		t.Fatalf("the next request: %d %q", resp.StatusCode, b)
+	}
+}
+
 // An upstream's informational response (103 Early Hints) reaches the
 // client, but not with headers that set or clear cookies: the response
 // filter never sees it. The answer after it still carries the gate's own
 // header, which the proxy's handling of the 1xx had wiped.
 func TestInformationalResponsesAreFiltered(t *testing.T) {
 	const host = "app.midway.test"
-	w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
-	srv, client := w.serve(t, false)
-	var early http.Header
-	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
-		Got1xxResponse: func(code int, h textproto.MIMEHeader) error {
-			if code == http.StatusEarlyHints {
-				early = http.Header(h).Clone()
-			}
-			return nil
-		}})
-	resp, err := client.Do(w.request(t, srv, "GET", host, "/early", nil).WithContext(ctx))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if early == nil || early.Get("Link") == "" {
-		t.Fatalf("the 103 didn't arrive: %v", early)
-	}
-	if early.Get("Set-Cookie") != "" || early.Get("Clear-Site-Data") != "" {
-		t.Fatalf("the 103 carried cookie headers: %v", early)
-	}
-	if resp.StatusCode != 200 || resp.Header.Get("Strict-Transport-Security") == "" {
-		t.Fatalf("answer after the 103: %d %v", resp.StatusCode, resp.Header)
+	for _, h2 := range []bool{false, true} {
+		w := newWorld(t, api.GateRoute{Host: host, Access: "public", Paths: []string{"/"}})
+		srv, client := w.serve(t, h2)
+		var early http.Header
+		ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+			Got1xxResponse: func(code int, h textproto.MIMEHeader) error {
+				if code == http.StatusEarlyHints {
+					early = http.Header(h).Clone()
+				}
+				return nil
+			}})
+		resp, err := client.Do(w.request(t, srv, "GET", host, "/early", nil).WithContext(ctx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if early == nil || early.Get("Link") == "" {
+			t.Fatalf("h2 %v: the 103 didn't arrive: %v", h2, early)
+		}
+		if early.Get("Set-Cookie") != "" || early.Get("Clear-Site-Data") != "" || early.Get("Content-Length") != "" {
+			t.Fatalf("h2 %v: the 103 carried cookie headers or a length: %v", h2, early)
+		}
+		if resp.StatusCode != 200 || resp.Header.Get("Strict-Transport-Security") == "" {
+			t.Fatalf("h2 %v: answer after the 103: %d %v", h2, resp.StatusCode, resp.Header)
+		}
 	}
 }
 

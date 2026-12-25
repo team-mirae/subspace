@@ -191,12 +191,12 @@ func serve(args []string) error {
 	certFile := fs.String("tls-cert", "", "static certificate (e.g. a wildcard for the gate domain) instead of ACME")
 	keyFile := fs.String("tls-key", "", "static certificate key")
 	refresh := fs.Duration("refresh", 30*time.Second, "how often to fetch routes at most; a daemon that waits for changes is asked again as soon as it answers")
-	maxConns := fs.Int("max-conns", 0, fmt.Sprintf("most connections the HTTPS listener holds (the HTTP one a quarter of it); when full, an idle one makes room, or a busy one of a site over its fair share; 0 for %d, or fewer if the memory midway may hold has no room for them; a number over what it has room for is used, with a warning at start", gate.DefaultMaxConns))
+	maxConns := fs.Int("max-conns", 0, fmt.Sprintf("most connections the HTTPS listener holds (the HTTP one a quarter of it); when full, an idle one makes room, or a busy one of an IPv4 /16, an IPv6 /32 or a site over its share; 0 for %d, or fewer if the memory midway may hold has no room for them; a number over what it has room for is used, with a warning at start", gate.DefaultMaxConns))
 	maxPerIP := fs.Int("max-conns-per-ip", gate.DefaultMaxPerSource, "most connections of one client (IPv4 address or IPv6 /64)")
 	maxPerSite := fs.Int("max-conns-per-site", gate.DefaultMaxPerSite, "most connections of one IPv4 /24 or IPv6 /48")
 	maxWSPerSite := fs.Int("max-websockets-per-site", gate.DefaultMaxUpgradesPerSite, "most WebSockets one IPv4 /24 or IPv6 /48 may have open; 0 for no limit")
 	headerWait := fs.Duration("upstream-header-timeout", gate.UpstreamHeaderTimeout, "longest an upstream may take to start its answer (how long a long poll may hold back its headers); at least 1s")
-	maxHeader := fs.Int("max-header-bytes", defaultMaxHeader, "most a request's headers may hold, in bytes; a larger request gets 431 or, over HTTP/2, mostly a closed connection")
+	maxHeader := fs.Int("max-header-bytes", defaultMaxHeader, "most the headers of a request, and of an upstream's answer, may hold, in bytes; a larger request gets 431 or, over HTTP/2, mostly a closed connection, and a larger answer is a 502")
 	maxMemory := fs.Int("max-memory", 0, "MiB of memory midway may hold; over it, requests wait and connections are closed until it is under it again; 0 for a quarter of the host's")
 	maxLongWaits := fs.Int("max-long-waits-per-site", gate.DefaultMaxLongWaitsPerSite, "most requests of one IPv4 /24 or IPv6 /48 that may wait longer than a minute for their upstream to start an answer (long polls); others end with 504 then; 0 for no limit")
 	fs.Parse(args)
@@ -220,6 +220,7 @@ func serve(args []string) error {
 	}
 	g.SetMaxUpgradesPerSite(*maxWSPerSite)
 	g.SetUpstreamHeaderTimeout(*headerWait)
+	g.SetMaxUpstreamHeader(*maxHeader)
 	g.SetMaxLongWaitsPerSite(*maxLongWaits)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -267,6 +268,8 @@ func serve(args []string) error {
 	}
 	limit := gate.NewConnLimiter(conns, *maxPerIP, *maxPerSite)
 	srv := publicServer(g, cfg, *maxHeader, log)
+	srv.RegisterOnShutdown(g.EndStreams) // the stop waits for other requests
+	srv.RegisterOnShutdown(limit.CloseIdle)
 	limit.Attach(srv)
 	limit.SetMemory(memory)
 	compress := gate.CompressMemory(memory)
@@ -281,6 +284,7 @@ func serve(args []string) error {
 		return err
 	}
 	go limit.GuardMemory(ctx, log)
+	go limit.EndIdle(ctx, idleTimeout)
 	ln := limit.TLSListener(tcp, cfg)
 	if *httpListen != "" {
 		redirLimit := gate.NewConnLimiter(max(conns/4, 1), *maxPerIP, *maxPerSite)
@@ -313,13 +317,21 @@ func serve(args []string) error {
 }
 
 const (
-	// defaultMaxHeader bounds a request's headers, as on the master.
-	// net/http allows 1 MiB. Browsers, and most servers a gate stands in
-	// front of, stop well below this.
-	defaultMaxHeader = 64 << 10
+	// defaultMaxHeader bounds the headers of a request, and those of an
+	// upstream's answer. net/http allows 1 MiB and 10 MiB. Browsers, and
+	// most servers a gate stands in front of, stop well below this.
+	defaultMaxHeader = gate.UpstreamMaxHeader
 	// maxStreams is how many requests one HTTP/2 connection may have open
 	// (net/http allows 250; RFC 9113 advises no fewer than 100).
 	maxStreams = 100
+	// maxFrame is the largest HTTP/2 frame midway takes, the least the
+	// protocol lets a server say (net/http takes 1 MiB by default), as on
+	// the master: a connection keeps a buffer as large as the largest frame
+	// it was sent.
+	maxFrame = 16 << 10
+	// idleTimeout is how long a connection may be without a request, as on
+	// the master.
+	idleTimeout = 2 * time.Minute
 )
 
 // bounds are the most connections and the most memory midway holds: what
@@ -335,16 +347,22 @@ func bounds(maxConns, maxMemory int) (conns int, memory uint64) {
 	return conns, memory
 }
 
-// publicServer is the HTTPS server for h. It has no ReadTimeout or
-// WriteTimeout: they would end every long download, upload and stream. The
-// gate sets a deadline for each read of a request body and each write of a
-// response instead (gate.ReadIdle, WriteIdle); on HTTP/2 those are per
-// stream, and WriteByteTimeout is the same rule for the connection
-// underneath, when the client stops reading at all.
+// publicServer is the HTTPS server for h. A ReadTimeout or WriteTimeout that
+// passes would end every long download, upload and stream, so they don't
+// (gate.NoTimeout, which says why there are any). The gate sets a deadline
+// for each read of a request body and each write of a response instead
+// (gate.ReadIdle, WriteIdle); on HTTP/2 those are per stream, and
+// WriteByteTimeout is the same rule for the connection underneath, when the
+// client stops reading at all.
+//
+// It has no IdleTimeout, and the limiter ends idle connections in its place
+// (gate.ConnLimiter.EndIdle). On HTTP/2 net/http starts that timer when the last
+// request ends, also when the connection has ended with it, and keeps the
+// connection and all it holds until the timer runs out.
 func publicServer(h http.Handler, cfg *tls.Config, maxHeader int, log *slog.Logger) *http.Server {
-	return &http.Server{Handler: h, TLSConfig: cfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
-		MaxHeaderBytes: maxHeader, HTTP2: &http.HTTP2Config{WriteByteTimeout: gate.WriteIdle, MaxConcurrentStreams: maxStreams},
-		ErrorLog: errorLog(log)}
+	return &http.Server{Handler: h, TLSConfig: cfg, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: -1,
+		ReadTimeout: gate.NoTimeout, WriteTimeout: gate.NoTimeout, MaxHeaderBytes: maxHeader, ErrorLog: errorLog(log),
+		HTTP2: &http.HTTP2Config{WriteByteTimeout: gate.WriteIdle, MaxConcurrentStreams: maxStreams, MaxReadFrameSize: maxFrame}}
 }
 
 // errorLog is the logger for what net/http itself reports about a server:

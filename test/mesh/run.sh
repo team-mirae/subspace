@@ -541,5 +541,12 @@ out=$(echo '{"cmd":"release"}' | docker exec -i ss$rid-n1 nc -NU /tmp/ss.sock)
 echo "$out" | grep -q 'not downgrading' || fail "daemon staged an older release: $out"
 echo "ok  daemon refuses to stage an older signed release (v9.0.0 under v9.0.2)"
 
+# A logout doesn't reach the coordinator, and says what is left to do there.
+out=$(docker exec ss$rid-n1 /usr/local/bin/subspace-n1 logout -socket /tmp/ss.sock 2>&1) || fail "logout: $out"
+echo "$out" | grep -q '^not enrolled' || fail "logout: $out"
+echo "$out" | grep -q 'master node delete n1)' || fail "logout doesn't say that the coordinator still lists n1: $out"
+hs node delete n1 >/dev/null || fail "n1 wasn't there any more to be deleted"
+echo "ok  logout: n1 has forgotten its keys, and names the command that takes it off the coordinator's list"
+
 echo
 echo "mesh: PASS"

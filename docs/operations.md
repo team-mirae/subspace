@@ -221,7 +221,7 @@ no such limits.
 The account page takes 20 names from one user, then one more every 5 minutes.
 
 On the device itself: `subspace down` / `subspace up` (stay enrolled), `sudo subspace logout`
-(leave and discard keys), `sudo subspace uninstall`, `subspace exit [--fallback] NODE|off` (internet traffic
+(discard keys and leave; the master still lists the node until `master node delete`), `sudo subspace uninstall`, `subspace exit [--fallback] NODE|off` (internet traffic
 through an exit node, see [`setup.md`](setup.md#step-9-optional-exit-nodes)).
 
 ### Access

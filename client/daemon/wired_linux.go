@@ -11,7 +11,7 @@ import (
 var sysNet = "/sys/class/net" // tests replace it
 
 // wiredInterface reports whether an interface is an Ethernet one and no radio,
-// nor a bridge with one in it.
+// nor a bridge, a bond or the like with one in it.
 func wiredInterface(name string) bool {
 	if name == "" || name != filepath.Base(name) {
 		return false
@@ -26,9 +26,10 @@ func wiredInterface(name string) bool {
 			return false
 		}
 	}
-	ports, _ := os.ReadDir(filepath.Join(dir, "brif"))
-	for _, p := range ports {
-		if !wiredInterface(p.Name()) {
+	// (The kernel links each interface to those it is made of: lower_eth0.)
+	parts, _ := os.ReadDir(dir)
+	for _, p := range parts {
+		if part, ok := strings.CutPrefix(p.Name(), "lower_"); ok && !wiredInterface(part) {
 			return false
 		}
 	}

@@ -26,6 +26,7 @@ import (
 const (
 	packEvery = 2 * time.Second  // an address that takes packs is asked again
 	packFor   = 5 * time.Second  // and is sent none this long after its last yes: what is lost till then holds up a connection
+	packTake  = 2 * packFor      // packs are taken from an address this long after it was told yes
 	packWant  = 10 * time.Second // nobody is asked this long after messages were last ready together
 	packAgain = time.Second      // one that didn't answer is asked again after this,
 	packTries = 3                // so often,
@@ -44,6 +45,22 @@ type packs struct {
 	// changed, for the sender reads it for every batch. nil: none.
 	to   atomic.Pointer[map[netip.AddrPort]time.Time]
 	many atomic.Int64 // when messages were last ready together (Unix seconds)
+	// from are the addresses this node said yes to, and until when it takes
+	// packs from them; kept like to.
+	from atomic.Pointer[map[netip.AddrPort]time.Time]
+}
+
+// with is a copy of the addresses in m that still count, and a until then.
+func with(m *map[netip.AddrPort]time.Time, a netip.AddrPort, until, now time.Time) *map[netip.AddrPort]time.Time {
+	out := map[netip.AddrPort]time.Time{a: until}
+	if m != nil {
+		for o, u := range *m {
+			if o != a && now.Before(u) {
+				out[o] = u
+			}
+		}
+	}
+	return &out
 }
 
 // packAsk is what a peer was asked last.
@@ -140,7 +157,11 @@ func (s *Sock) packsWanted(peer Key, from netip.AddrPort, m relayproto.PathMsg, 
 	if k.pace == nil {
 		k.pace = map[Key]*tokens{}
 	}
-	return k.wired != nil && paced(k.pace, peer, now, packAnswerRate, packAnswerBurst) && k.wired(from.Addr())
+	if k.wired == nil || !paced(k.pace, peer, now, packAnswerRate, packAnswerBurst) || !k.wired(from.Addr()) {
+		return false
+	}
+	k.from.Store(with(k.from.Load(), from, now.Add(packTake), now))
+	return true
 }
 
 // packsTaken notes a peer's answer to AskPacks.
@@ -153,15 +174,7 @@ func (s *Sock) packsTaken(peer Key, from netip.AddrPort, id uint64, now time.Tim
 		return
 	}
 	a.id, a.tries, a.next, a.took = 0, 0, now.Add(packEvery), true
-	to := map[netip.AddrPort]time.Time{from: now.Add(packFor)}
-	if was := k.to.Load(); was != nil {
-		for o, until := range *was {
-			if o != from && now.Before(until) {
-				to[o] = until
-			}
-		}
-	}
-	k.to.Store(&to)
+	k.to.Store(with(k.to.Load(), from, now.Add(packFor), now))
 }
 
 // Packs reports whether what is sent to an address goes in packs now.
@@ -208,15 +221,21 @@ func (k *packs) forgetLocked(to netip.AddrPort) {
 }
 
 // unpack takes a pack that arrived. Only transport messages are taken out of
-// one, or the ask that comes in one.
+// one, and only from an address this node said yes to: a stranger would fill the
+// device's queue with a datagram for every 32 it takes otherwise. The ask that
+// comes in one is taken from anybody, and says itself whose it is.
 func (s *Sock) unpack(b []byte, from netip.AddrPort) {
 	first, ask := true, false
+	yes := false
+	if m := s.packs.from.Load(); m != nil {
+		yes = time.Now().Before((*m)[unmapPort(from)])
+	}
 	relayproto.Unpack(b, func(m []byte) {
 		if first && relayproto.IsFrame(m) {
 			ask = true
 			s.takePathMsg(m, unmapPort(from), true)
 		}
-		if first = false; !ask && m[0] == wireguard.MessageTransportType {
+		if first = false; yes && !ask && m[0] == wireguard.MessageTransportType {
 			s.push(m, from)
 		}
 	})

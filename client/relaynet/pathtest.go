@@ -160,10 +160,13 @@ type pathDoubt struct {
 // socket to do (client/daemon): it has the tunnel's address.
 type Through interface {
 	// Serve makes ready for a peer's test on the route from: it waits for the
-	// peer's connection on port, which has to begin with salt. run carries the
-	// test out once the peer was told, for dur and up to limit bytes, and
-	// returns what this node sent. down: this node is the one to send.
-	Serve(ctx context.Context, peer Key, from netip.AddrPort, down bool, dur time.Duration, limit, salt uint64) (port uint16, run func() uint64, err error)
+	// peer's connection on port, which has to begin with salt. run is called
+	// once, whatever comes of it. proved: the peer was told, and is at from; it
+	// carries the test out, for dur and up to limit bytes, and returns what this
+	// node sent. Otherwise it only clears away. down: this node is the one to
+	// send. Until run nothing may be sent to from: it may not be the peer's. ctx
+	// ends when the peer has what it asked for, or calls it off.
+	Serve(ctx context.Context, peer Key, from netip.AddrPort, down bool, dur time.Duration, limit, salt uint64) (port uint16, run func(proved bool) uint64, err error)
 	// Run is the asker's part: it connects to the peer's port and returns the
 	// speed in bits a second and how much was sent, by either end.
 	Run(ctx context.Context, peer Key, to netip.AddrPort, down bool, dur time.Duration, limit uint64, port uint16, salt uint64) (bps float64, sent uint64, err error)
@@ -484,7 +487,7 @@ func (s *Sock) asked(peer Key, key []byte, from netip.AddrPort, m relayproto.Pat
 		w = &pathWait{peer: peer, addr: from, ch: make(chan pathMsg, 64), served: true}
 		if m.Code == relayproto.PathThrough && t.through != nil {
 			dur := min(time.Duration(m.Millis)*time.Millisecond, MaxPathTest)
-			ctx, cancel := context.WithTimeout(context.Background(), dur+2*time.Second+saltWait)
+			ctx, cancel := context.WithTimeout(context.Background(), dur+7*time.Second+saltWait) // (what Serve may take, and the salt)
 			w.salt, w.preparing = newPathID(), true
 			t.waiting[m.ID], t.serving, t.stop = w, true, cancel
 			go s.serveThrough(ctx, cancel, t.through, w, m, dur)
@@ -526,22 +529,19 @@ func (s *Sock) serveThrough(ctx context.Context, cancel func(), th Through, w *p
 	s.pathSend(w.peer, w.addr, a)
 	var sent uint64
 	if err == nil {
-		go func() { // the asker may call it off
-			for {
-				select {
-				case m := <-w.ch:
-					if m.Kind == relayproto.PathStop && m.Code == relayproto.PathCut {
-						cancel()
-					}
-				case <-ctx.Done():
-					return
-				case <-s.closed:
-					cancel()
-					return
-				}
-			}
-		}()
-		sent = run()
+		// The ask may be a copy that somebody on the way sent from another
+		// address, ahead of the peer's own. So the peer isn't sent to there
+		// before it has shown the salt from there, as in the other kind of test.
+		proved := make(chan struct{})
+		go s.watchThrough(ctx, cancel, w, proved)
+		shown := false
+		select {
+		case <-proved:
+			shown = true
+		case <-time.After(saltWait):
+		case <-ctx.Done():
+		}
+		sent = run(shown)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -550,6 +550,40 @@ func (s *Sock) serveThrough(ctx context.Context, cancel func(), th Through, w *p
 	}
 	delete(t.waiting, m.ID)
 	t.serving = false
+}
+
+// watchThrough hears what the asker says during a test through the tunnel, and
+// closes proved when it shows the salt. The test ends if the asker calls it off,
+// may not test any more, or the socket closes.
+func (s *Sock) watchThrough(ctx context.Context, cancel func(), w *pathWait, proved chan struct{}) {
+	t := &s.tests
+	may := time.NewTicker(250 * time.Millisecond)
+	defer may.Stop()
+	shown := false
+	for {
+		select {
+		case m := <-w.ch:
+			switch {
+			case m.Kind == relayproto.PathStop: // called off, or it has all it asked for
+				cancel()
+			case m.Kind == relayproto.PathReport && m.Token == w.salt && !shown:
+				shown = true
+				close(proved)
+			}
+		case <-may.C:
+			t.mu.Lock()
+			ok := t.allowed != nil && t.allowed(w.peer)
+			t.mu.Unlock()
+			if !ok {
+				cancel()
+			}
+		case <-ctx.Done():
+			return
+		case <-s.closed:
+			cancel()
+			return
+		}
+	}
 }
 
 // testThrough is one way of a test through the tunnel. ok is false if the peer
@@ -566,6 +600,19 @@ func (s *Sock) testThrough(ctx context.Context, th Through, peer Key, to netip.A
 		s.pathStop(w, id, errPathOther)
 		return 0, 0, false, nil
 	}
+	// Show the salt, until it must have been heard.
+	over := make(chan struct{})
+	defer close(over)
+	go func() {
+		for range askTries {
+			s.pathSend(peer, to, relayproto.PathMsg{Kind: relayproto.PathReport, ID: id, Token: a.Token})
+			select {
+			case <-time.After(askAgain):
+			case <-over:
+				return
+			}
+		}
+	}()
 	_, limit := s.account(to.Addr())
 	bps, sent, err = th.Run(ctx, peer, to, down, dur, limit, uint16(a.Packets), a.Token)
 	s.pathStop(w, id, err)

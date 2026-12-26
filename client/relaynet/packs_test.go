@@ -188,6 +188,19 @@ func TestPacksHaveToArrive(t *testing.T) {
 	hello[0] = 1
 	p := relayproto.AppendPacked(relayproto.Pack(nil), hello)
 	p = relayproto.AppendPacked(p, transport(7, 40))
+	r.udp.WriteToUDPAddrPort(p, a.addr) // before it was told yes: nothing
+	time.Sleep(100 * time.Millisecond)
+	if n := len(a.sock.in); n != 0 {
+		t.Fatalf("%d messages of a pack nobody said yes to", n)
+	}
+	r.udp.WriteToUDPAddrPort(relayproto.PackAsk(secMsg(t, r, a, time.Now().Add(5*time.Millisecond), relayproto.PathMsg{Kind: relayproto.PathPing, Code: relayproto.PathPacks, ID: 11})), a.addr)
+	r.udp.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := r.udp.ReadFromUDPAddrPort(make([]byte, 2048)); err != nil {
+		t.Fatal("no yes: ", err)
+	}
+	stranger, _ := secUDP(t)
+	stranger.WriteToUDPAddrPort(relayproto.AppendPacked(relayproto.Pack(nil), transport(8, 40)), a.addr)
+	time.Sleep(50 * time.Millisecond)
 	r.udp.WriteToUDPAddrPort(p, a.addr)
 	buf := make([]byte, 2048)
 	if n, _, _ := a.sock.ReadFromUDPAddrPort(buf); !bytes.Equal(buf[:n], transport(7, 40)) {

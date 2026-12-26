@@ -262,9 +262,9 @@ type pathPeer struct {
 	away              atomic.Pointer[away]
 	doubtAt, doubtAsk time.Time
 	// pin is the route the peer is held to until pinUntil (Pin), and unpinned
-	// where it was before.
-	pin, unpinned        netip.AddrPort
-	pinUntil, unpinnedAt time.Time
+	// where it was before; without that it has gone back there.
+	pin, unpinned netip.AddrPort
+	pinUntil      time.Time
 
 	// Looking for a direct path while relayed: punch rounds; on a node
 	// with a Sock, datagrams copied to a direct candidate (relayFor); on

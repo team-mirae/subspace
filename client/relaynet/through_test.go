@@ -141,7 +141,7 @@ func TestPin(t *testing.T) {
 	if was == cableAP {
 		other = lanAP
 	}
-	pin := func() { s.p.Pin(s.k, other, s.now.Add(5*time.Second)) }
+	pin := func() { s.p.pinAt(s.k, other, s.now.Add(5*time.Second), s.now) }
 	pin()
 	s.step(2)
 	if s.st.Endpoint != other {
@@ -150,12 +150,25 @@ func TestPin(t *testing.T) {
 	if !s.p.Follow(s.k) || s.p.mayRoam(s.k, was, s.now) || !s.p.mayRoam(s.k, other, s.now) {
 		t.Fatal("not held to the route")
 	}
-	s.p.Unpin(s.k)
-	s.step(2)
+	s.p.unpinAt(s.k, s.now)
+	s.step(1)
 	if s.st.Endpoint != was {
 		t.Fatalf("back at %v, was at %v", s.st.Endpoint, was)
 	}
-	if !s.p.mayRoam(s.k, was, s.now) {
+	// The other end lets go later, and is heard on the tested route till then.
+	if s.p.mayRoam(s.k, other, s.now) {
+		t.Fatal("follows the peer back to the tested route")
+	}
+	// Another test meanwhile goes back to the same place.
+	pin()
+	s.step(1)
+	s.p.unpinAt(s.k, s.now)
+	s.step(1)
+	if s.st.Endpoint != was {
+		t.Fatalf("after two tests at %v, was at %v", s.st.Endpoint, was)
+	}
+	s.step(4)
+	if !s.p.mayRoam(s.k, other, s.now) || s.p.Follow(s.k) {
 		t.Fatal("still held")
 	}
 	// The end of the time does the same, also to a route that carries nothing.

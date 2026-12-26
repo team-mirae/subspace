@@ -11,6 +11,7 @@
 #     cable 10.78.2.0/24: all nodes, as fast as Docker is
 #   n1, n2  core, userspace
 #   old     core, userspace, a client built from the tag v0.6.0
+#   prev    the same from v0.6.1, which tests a route alone, not the tunnel on it
 #   kern    core, kernel WireGuard
 #   e1      edge (exposed), userspace: may only answer the others
 #
@@ -22,8 +23,9 @@ work=$(mktemp -d)
 P=paths$$
 img=subspace-mesh
 OLD=${OLD:-v0.6.0}
+PREV=${PREV:-v0.6.1}
 arch=$(docker info --format '{{.Architecture}}'); case $arch in aarch64|arm64) goarch=arm64;; *) goarch=amd64;; esac
-nodes="n1 n2 old kern e1"
+nodes="n1 n2 old prev kern e1"
 log() { printf '\n== %s\n' "$*"; }
 dx() { c=$1; shift; docker exec "$P-$c" "$@"; }
 fail() {
@@ -41,13 +43,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-log "build (linux/$goarch; the old client from $OLD)"
+log "build (linux/$goarch; the old clients from $OLD and $PREV)"
 (cd "$root" && for c in master/cmd/master client/cmd/subspace relay/cmd/relay test/mesh/meshtool; do
 	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/$(basename $c)" ./$c; done)
-mkdir "$work/old"
-git -C "$root" archive "$OLD" | tar -x -C "$work/old"
-(cd "$work/old" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/subspace-old" ./client/cmd/subspace)
-rm -rf "$work/old"
+older() { # tag name
+	mkdir "$work/src"
+	git -C "$root" archive "$1" | tar -x -C "$work/src"
+	(cd "$work/src" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/subspace-$2" ./client/cmd/subspace)
+	rm -rf "$work/src"
+}
+older "$OLD" old
+older "$PREV" prev
 docker build -q -t $img "$root/test/mesh" >/dev/null
 docker network create --subnet 203.0.113.0/24 $P-pub >/dev/null
 docker network create --subnet 10.78.1.0/24 $P-lan >/dev/null
@@ -95,7 +101,7 @@ hs relay set r0 --priority 0 --endpoint udp:203.0.113.20:41900 --endpoint tls:20
 
 log "nodes"
 dev() { dx $1 ip -o -4 addr show | awk -v ip="$2." 'index($4, ip) == 1 {print $2}'; }
-start() { docker exec -d $P-$1 sh -c "echo '$2' >/tmp/run; while :; do $2 daemon -socket /tmp/ss.sock -state /var/lib/ss -v $3 >>/tmp/daemon.log 2>&1; sleep 0.5; done"; }
+start() { docker exec -d $P-$1 sh -c "echo '$2' >/tmp/run; while :; do [ -f /tmp/env ] && . /tmp/env; $2 daemon -socket /tmp/ss.sock -state /var/lib/ss -v $3 >>/tmp/daemon.log 2>&1; sleep 0.5; done"; }
 node() { # name host-number tranche binary [daemon flags]
 	docker run -d --name $P-$1 --hostname $1 --network $P-lan --ip 10.78.1.$2 --privileged $hosts -v "$work:/w" $img sleep infinity >/dev/null
 	docker network connect --ip 10.78.2.$2 $P-cable $P-$1
@@ -116,6 +122,7 @@ node() { # name host-number tranche binary [daemon flags]
 node n1 11 core /w/subspace -userspace
 node n2 12 core /w/subspace -userspace
 node old 13 core /w/subspace-old -userspace
+node prev 16 core /w/subspace-prev -userspace
 node kern 14 core /w/subspace -kernel
 node e1 15 edge /w/subspace -userspace
 st() { dx $1 /w/subspace status -socket /tmp/ss.sock --json 2>/dev/null; }
@@ -143,6 +150,7 @@ wait_at() {
 }
 wait_ping n1 $ip_n2 || fail "n1 -> n2"
 wait_ping n1 $ip_old || fail "n1 -> old"
+wait_ping n1 $ip_prev || fail "n1 -> prev"
 wait_ping n1 $ip_kern || fail "n1 -> kern"
 wait_ping n1 $ip_e1 || fail "n1 -> e1"
 wait_ping n2 $ip_n1 || fail "n2 -> n1"
@@ -163,8 +171,10 @@ lu=$(mbit 10.78.1.12 up_bps); ld=$(mbit 10.78.1.12 down_bps); cu=$(mbit 10.78.2.
 echo "  LAN $lu up, $ld down; cable $cu up, $cd down (Mbit/s; the LAN is held to 300)"
 for v in $lu $ld; do [ "$v" -ge 220 ] && [ "$v" -le 330 ] || fail "the LAN, held to 300 Mbit/s, was measured at $v"; done
 for v in $cu $cd; do [ "$v" -ge 500 ] || fail "the cable was measured at $v Mbit/s"; done
-[ "$(at n1 n2)" = 10.78.1.12 ] || fail "the test moved the peer: $(at n1 n2)"
-echo "ok  each route has its own speed, and testing moved nothing"
+[ "$(path n1 --json n2 | grep -c '"through": true')" = 2 ] || fail "the test wasn't through the tunnel: $(path n1 --json n2)"
+wait_at n1 n2 10.78.1.12 3 >/dev/null || fail "the test moved the peer: $(at n1 n2)"
+wait_at n2 n1 10.78.1.11 3 >/dev/null || fail "the test moved n1 at n2: $(at n2 n1)"
+echo "ok  each route has its own speed through the tunnel, and testing moved nothing"
 
 log "3. the cable first, given on n1 alone, while n1 and n2 exchange bulk data"
 # rate FROM TO SECONDS: Mbit/s of one TCP connection through the tunnel.
@@ -253,6 +263,11 @@ sleep 1
 path n1 test old > "$work/old.out" 2>&1 && fail "a test with $OLD succeeded: $(cat $work/old.out)"
 grep -q 'older client' "$work/old.out" || fail "a test with $OLD says: $(cat $work/old.out)"
 ping_ok n1 $ip_old || fail "n1 -> old after the test"
+path n1 test --time 1s prev > "$work/prev.out" 2>&1 || fail "a test with $PREV: $(cat $work/prev.out)"
+sed 's/^/  /' "$work/prev.out"
+grep -q 'too old to test through the tunnel' "$work/prev.out" || fail "a test with $PREV doesn't say what it is of"
+path() { n=$1; shift; b=/w/subspace; [ $n = prev ] && b=/w/subspace-prev; dx $n $b path "$@" -socket /tmp/ss.sock; }
+path prev test --time 1s n1 > "$work/prev2.out" 2>&1 || fail "$PREV can't test its routes to n1: $(cat $work/prev2.out)"
 echo "ok  its routes are measured and ordered; a test says that the client is too old"
 
 log "8. kernel WireGuard, and a node that may only answer"
@@ -263,11 +278,49 @@ ping_ok n1 $ip_kern || fail "n1 -> kern"
 path e1 "$ip_n1" | sed 's/^/  /'
 path e1 test "$ip_n1" > "$work/edge.out" 2>&1 && fail "an exposed node could load a route to a core node: $(cat $work/edge.out)"
 grep -q 'only from nodes that may open connections' "$work/edge.out" || fail "e1's test says: $(cat $work/edge.out)"
+was=$(at n1 e1)
 path n1 test --time 1s e1 > "$work/edge2.out" 2>&1 || fail "n1 can't test its routes to e1: $(cat $work/edge2.out)"
+wait_at n1 e1 "$was" 3 >/dev/null || fail "the test moved e1 from $was to $(at n1 e1)"
+sed 's/^/  /' "$work/edge2.out"
+path n1 --json e1 | grep -q '"through": true' || fail "n1's test of e1 wasn't through the tunnel"
 dx n1 su nobody -s /bin/sh -c '/w/subspace path -socket /tmp/ss.sock' >/dev/null 2>&1 && fail "a user outside the group may use path"
 echo "ok  said plainly; e1 may not test a core node, n1 may test e1"
 
-log "9. auto"
+log "9. packs: several messages in one datagram, where a system sends one per call"
+for n in n1 n2; do
+	dx $n sh -c "echo 'export SUBSPACE_UDP_BATCH=false' >/tmp/env"
+	dx $n pkill -TERM -x subspace
+done
+sleep 2
+wait_ping n1 $ip_n2 || fail "n1 -> n2 after a restart"
+packs() { path $1 --json $2 | grep -q '"packs": true'; }
+# wait_packs NODE PEER SECONDS
+wait_packs() { for _ in $(seq $(($3 * 4))); do packs $1 $2 && return 0; sleep 0.25; done; return 1; }
+rate n1 n2 6 >"$work/packed" &
+wait_packs n1 n2 5 || fail "n1 sends n2 no packs: $(path n1 --json n2)"
+wait $!
+packed=$(cat "$work/packed")
+[ "$packed" -gt 150 ] || fail "$packed Mbit/s in packs"
+rate n1 old 3 >"$work/oldrate"
+packs n1 old && fail "packs to a client that doesn't know them"
+[ "$(cat "$work/oldrate")" -gt 150 ] || fail "$(cat "$work/oldrate") Mbit/s to an older client"
+# Fragments stop getting through: packs end by themselves, and what is open goes on.
+docker exec -d $P-n2 sh -c "nc -l -p 7200 | wc -c >/tmp/frag"
+sleep 0.3
+docker exec -d $P-n1 sh -c "timeout 40 cat /dev/zero | nc -N -w 30 $ip_n2 7200"
+sleep 2
+for n in n1 n2; do dx $n nft 'add table ip nofrag; add chain ip nofrag i { type filter hook prerouting priority -450; }; add rule ip nofrag i ip frag-off & 0x3fff != 0 drop'; done
+t0=$(date +%s)
+while packs n1 n2 || packs n2 n1; do [ $(($(date +%s) - t0)) -lt 10 ] || fail "still packs 10 s after fragments stopped getting through"; sleep 0.5; done
+t=$(($(date +%s) - t0))
+dev2=$(dx n2 ip -o -4 addr show | awk -v ip="$ip_n2/" 'index($4, ip) == 1 {print $2; exit}')
+got2() { dx n2 cat "/sys/class/net/$dev2/statistics/rx_bytes"; }
+sleep 5; c1=$(got2); sleep 8; c2=$(got2)
+[ $((c2 - c1)) -gt 20000000 ] || fail "the open connection doesn't go on without packs: $((c2 - c1)) bytes in 8 s"
+for n in n1 n2; do dx $n nft delete table ip nofrag; dx $n rm /tmp/env; done
+echo "ok  $packed Mbit/s in packs; without fragments they ended after $t s and the open connection went on"
+
+log "10. auto"
 path n1 order n2 auto | sed 's/^/  /'
 path n1 n2 | grep -q automatic || fail "the order is still there"
 wait_ping n1 $ip_n2 || fail "n1 -> n2 at the end"

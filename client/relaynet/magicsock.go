@@ -81,6 +81,7 @@ type Sock struct {
 	callPace   map[Key]*tokens
 
 	tests pathTests // tests of routes (pathtest.go)
+	packs packs     // messages sent together in one datagram (packs.go)
 }
 
 type inPacket struct {
@@ -306,6 +307,10 @@ func (s *Sock) received(b []byte, from netip.AddrPort) {
 		return
 	}
 	if relayproto.IsFrame(b) {
+		if relayproto.Type(b) == relayproto.TypePack {
+			s.unpack(b, from)
+			return
+		}
 		s.handleControl(b, from)
 		return
 	}
@@ -894,6 +899,9 @@ func (s *Sock) WriteToUDPAddrPort(b []byte, to netip.AddrPort) (int, error) {
 		// the datapath's counters leave handshake messages out.
 		paths.noteSent(to, b, now)
 	}
+	if len(b) > 0 && b[0] != wireguard.MessageTransportType {
+		s.noPacks(to)
+	}
 	return s.udp.WriteToUDPAddrPort(b, to)
 }
 
@@ -922,6 +930,11 @@ type batch struct {
 	ds     []udpio.Datagram
 	of     []int // which of the caller's datagrams each is; -1: a copy sent beside it
 	frames [][]byte
+	// What becomes of ds where packs are taken (pack): the datagrams, which of
+	// them each of ds is in, and the packs' memory.
+	ps    []udpio.Datagram
+	in    []int
+	packs [][]byte
 }
 
 func (b *batch) add(d []byte, to netip.AddrPort, of int) {
@@ -938,8 +951,9 @@ func (b *batch) addFrame(d []byte, to netip.AddrPort, of int) {
 	b.add(b.frames[i], to, of)
 }
 
-// Batches implements wgdev.BatchConn.
-func (s *Sock) Batches() bool { return s.out.w.Batches() }
+// Batches implements wgdev.BatchConn. Where the system has no batches there are
+// still packs.
+func (s *Sock) Batches() bool { return true }
 
 // WriteBatch implements wgdev.BatchConn: it does for each datagram what
 // WriteToUDPAddrPort does, and puts what goes out over UDP on the socket
@@ -973,7 +987,7 @@ func (s *Sock) WriteBatch(ds []udpio.Datagram) {
 			return nil
 		})
 	}
-	o.w.Send(o.ds)
+	s.send(o, now)
 	for i, of := range o.of {
 		if of >= 0 {
 			ds[of].Err = o.ds[i].Err

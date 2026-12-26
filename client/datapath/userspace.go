@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
@@ -107,6 +108,8 @@ func filterHook(f *filter.Filter) wgdev.Filter {
 	}
 }
 
+const readBuffer = 4 << 20
+
 func newUserspace(o Options, osn osNet) (*userspace, error) {
 	t, err := tun.Open(o.Interface)
 	if err != nil {
@@ -131,6 +134,11 @@ func newUserspaceOn(o Options, osn osNet, t tun.Device) (*userspace, error) {
 	if err != nil {
 		t.Close()
 		return nil, err
+	}
+	if runtime.GOOS != "linux" { // (there package udpio sees to it)
+		// A burst from a fast link has to wait somewhere: at the usual size
+		// macOS dropped some of each.
+		udp.SetReadBuffer(readBuffer)
 	}
 	// Off the tunnel while an exit node carries the rest (package bypass).
 	if err := bypass.Track(udp); err != nil && o.Log != nil {
@@ -181,6 +189,10 @@ func (u *userspace) GuardChanges() <-chan struct{} { return u.os.guardChanges() 
 func (u *userspace) SetEndpoint(peer wireguard.PublicKey, ep netip.AddrPort) error {
 	u.dev.SetEndpoint(peer, ep)
 	return nil
+}
+
+func (u *userspace) SetPinhole(from netip.Addr, to netip.AddrPort, until time.Time) {
+	u.filter.SetPinhole(from, to, until)
 }
 
 func (u *userspace) Nudge(peer wireguard.PublicKey) { u.dev.Nudge(peer) }

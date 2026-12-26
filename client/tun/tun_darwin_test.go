@@ -20,7 +20,7 @@ func pipeTUN(t testing.TB) (in, out *darwinTUN) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { r.Close(); w.Close() })
-	return &darwinTUN{f: r, name: "utunX"}, &darwinTUN{f: w, name: "utunX"}
+	return newDarwinTUN(r, "utunX"), newDarwinTUN(w, "utunX")
 }
 
 // Findings P6: reading into the device's 65535-byte buffer allocated 64 KB
@@ -60,6 +60,36 @@ func TestReadWriteDoNotAllocate(t *testing.T) {
 	}
 	if n, err := out.Write(nil); n != 0 || err != nil {
 		t.Fatalf("empty write: %d, %v", n, err)
+	}
+}
+
+// ReadWaiting takes what is there, and doesn't wait.
+func TestReadWaiting(t *testing.T) {
+	in, out := pipeTUN(t)
+	buf := make([]byte, 1500)
+	if n, ok := in.ReadWaiting(buf); ok || n != 0 {
+		t.Fatalf("%d bytes of nothing", n)
+	}
+	pkt := bytes.Repeat([]byte{0x45}, 100)
+	round := func() {
+		if _, err := out.Write(pkt); err != nil {
+			t.Fatal(err)
+		}
+		if n, ok := in.ReadWaiting(buf); !ok || !bytes.Equal(buf[:n], pkt) {
+			t.Fatalf("%v, %x", ok, buf[:n])
+		}
+	}
+	round()
+	if n := testing.AllocsPerRun(200, round); n != 0 {
+		t.Errorf("%v allocations", n)
+	}
+	out.Write(pkt)
+	if n, err := in.Read(buf); err != nil || n != len(pkt) {
+		t.Fatalf("Read after it: %d, %v", n, err)
+	}
+	in.Close()
+	if _, ok := in.ReadWaiting(buf); ok {
+		t.Fatal("read from a closed one")
 	}
 }
 

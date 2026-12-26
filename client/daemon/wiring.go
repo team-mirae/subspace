@@ -329,6 +329,8 @@ func (s *session) setupRelays() error {
 		})
 		sock.SetCallFilter(l.callFilter)
 		sock.SetPathPolicy(l.mayTest)
+		sock.SetThrough(tunnelTests{s})
+		sock.SetWired(wired)
 		paths.SetNotify(func() { poke(s.pathPoke) })
 	} else {
 		fwd := relaynet.NewForwarder(s.dp.Port(), rel, l.paths.Load)

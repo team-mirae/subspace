@@ -201,9 +201,10 @@ func (h *holder) oldest(inbound bool, now time.Time) *flow {
 
 // Filter is safe for concurrent use.
 type Filter struct {
-	mu    sync.Mutex
-	rules []api.InboundRule
-	local []netip.Addr
+	mu      sync.Mutex
+	rules   []api.InboundRule
+	pinhole pinhole // SetPinhole
+	local   []netip.Addr
 	// exit is what this node forwards as an exit node (SetExit): from its
 	// clients to public addresses, and only while exitOpen (SetExitOpen).
 	exit     Exit
@@ -239,7 +240,7 @@ func (f *Filter) SetRules(rules []api.InboundRule) {
 	f.rules = rules
 	for _, fl := range f.flows {
 		if fl.inbound {
-			fl.revoked = !Allows(rules, fl.key.proto, fl.key.remote.Addr(), fl.key.local.Port())
+			fl.revoked = !f.allows(fl.key.proto, fl.key.remote.Addr(), fl.key.local)
 			f.place(fl)
 		}
 	}
@@ -774,7 +775,39 @@ func (f *Filter) newAllowed(p parsed) bool {
 	if (p.proto == protoICMP || p.proto == protoICMPv6) && !p.isEchoRequest {
 		return false
 	}
-	return Allows(f.rules, p.proto, p.src.Addr(), p.dst.Port())
+	return f.allows(p.proto, p.src.Addr(), p.dst)
+}
+
+// allows reports whether src may open a connection to local: the rules say so,
+// or the pinhole is for it. f.mu is held.
+func (f *Filter) allows(proto uint8, src netip.Addr, local netip.AddrPort) bool {
+	h := f.pinhole
+	return Allows(f.rules, proto, src, local.Port()) || proto == protoTCP && src.IsValid() && h.from == src && h.to == local && f.now().Before(h.until)
+}
+
+// pinhole is one TCP port of this node's that one address may open for a
+// moment, whatever the rules say.
+type pinhole struct {
+	from  netip.Addr
+	to    netip.AddrPort
+	until time.Time
+}
+
+// SetPinhole lets from open TCP connections to the address and port to until
+// then, for a test of a route through the tunnel (client/daemon). There is one
+// at a time; an invalid from closes it, and what was opened through it is
+// revoked with it.
+func (f *Filter) SetPinhole(from netip.Addr, to netip.AddrPort, until time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	was := f.pinhole
+	f.pinhole = pinhole{from, to, until}
+	for _, fl := range f.flows {
+		if fl.inbound && fl.key.proto == protoTCP && fl.key.local == was.to && fl.key.remote.Addr() == was.from {
+			fl.revoked = !f.allows(fl.key.proto, fl.key.remote.Addr(), fl.key.local)
+			f.place(fl)
+		}
+	}
 }
 
 // Allows reports whether rules admit a new inbound connection from src:

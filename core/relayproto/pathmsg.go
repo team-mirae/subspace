@@ -59,6 +59,12 @@ const (
 // the PathPong it says that they have.
 const PathArrives byte = 1
 
+// PathPacks, as the Code of a PathPing that comes in a pack (PackAsk), asks
+// whether the node takes packs from there; as that of the PathPong it says so,
+// and that one of the full length arrived. Packets is 1 in a ping whose sender
+// moves many datagrams with one system call and gains nothing by packs itself.
+const PathPacks byte = 2
+
 // PathCut, as the Code of a PathStop, says that the test ended before its time.
 const PathCut byte = 1
 
@@ -85,7 +91,7 @@ const (
 // all are of one length; those a kind doesn't use are zero.
 type PathMsg struct {
 	Kind    byte
-	Code    byte   // PathAnswer; PathPing, PathPong: PathArrives or 0; PathAsk: PathThrough or 0
+	Code    byte   // PathAnswer; PathPing, PathPong: PathArrives, PathPacks or 0; PathAsk: PathThrough or 0
 	Down    bool   // PathAsk: the asked node is to send, the asker to receive
 	Millis  uint16 // PathAsk: for how long
 	ID      uint64

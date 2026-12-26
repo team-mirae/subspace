@@ -54,6 +54,12 @@ type darwinTUN struct {
 	rbuf []byte
 	wmu  sync.Mutex
 	wbuf []byte
+
+	// ReadWaiting's: try reads the descriptor once into rbuf[:max], and leaves
+	// what came of it in n.
+	rc     syscall.RawConn
+	try    func(fd uintptr) bool
+	max, n int
 }
 
 // controlSocket returns a PF_SYSTEM control socket that is closed in any
@@ -111,7 +117,37 @@ func Open(name string) (Device, error) {
 		syscall.Close(fd)
 		return nil, err
 	}
-	return &darwinTUN{f: os.NewFile(uintptr(fd), "utun"), name: string(buf[:n])}, nil
+	return newDarwinTUN(os.NewFile(uintptr(fd), "utun"), string(buf[:n])), nil
+}
+
+func newDarwinTUN(f *os.File, name string) *darwinTUN {
+	t := &darwinTUN{f: f, name: name}
+	t.rc, _ = f.SyscallConn()
+	t.try = func(fd uintptr) bool {
+		var err error
+		if t.n, err = syscall.Read(int(fd), t.rbuf[:t.max]); err != nil {
+			t.n = 0
+		}
+		return true // whatever came of it: this is not to wait
+	}
+	return t
+}
+
+// ReadWaiting is Read if a packet is waiting (wgdev.WaitingTUN). An error is
+// left for the next Read to find.
+func (t *darwinTUN) ReadWaiting(p []byte) (int, bool) {
+	if t.rc == nil {
+		return 0, false
+	}
+	t.max = len(p) + utunHeader
+	if len(t.rbuf) < t.max {
+		t.rbuf = make([]byte, t.max)
+	}
+	t.n = 0
+	if err := t.rc.Read(t.try); err != nil || t.n < utunHeader {
+		return 0, false
+	}
+	return copy(p, t.rbuf[utunHeader:t.n]), true
 }
 
 // Read reads one packet into p. It is for one reader at a time.

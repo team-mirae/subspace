@@ -101,7 +101,7 @@ hs relay set r0 --priority 0 --endpoint udp:203.0.113.20:41900 --endpoint tls:20
 
 log "nodes"
 dev() { dx $1 ip -o -4 addr show | awk -v ip="$2." 'index($4, ip) == 1 {print $2}'; }
-start() { docker exec -d $P-$1 sh -c "echo '$2' >/tmp/run; while :; do $2 daemon -socket /tmp/ss.sock -state /var/lib/ss -v $3 >>/tmp/daemon.log 2>&1; sleep 0.5; done"; }
+start() { docker exec -d $P-$1 sh -c "echo '$2' >/tmp/run; while :; do [ -f /tmp/env ] && . /tmp/env; $2 daemon -socket /tmp/ss.sock -state /var/lib/ss -v $3 >>/tmp/daemon.log 2>&1; sleep 0.5; done"; }
 node() { # name host-number tranche binary [daemon flags]
 	docker run -d --name $P-$1 --hostname $1 --network $P-lan --ip 10.78.1.$2 --privileged $hosts -v "$work:/w" $img sleep infinity >/dev/null
 	docker network connect --ip 10.78.2.$2 $P-cable $P-$1
@@ -286,7 +286,41 @@ path n1 --json e1 | grep -q '"through": true' || fail "n1's test of e1 wasn't th
 dx n1 su nobody -s /bin/sh -c '/w/subspace path -socket /tmp/ss.sock' >/dev/null 2>&1 && fail "a user outside the group may use path"
 echo "ok  said plainly; e1 may not test a core node, n1 may test e1"
 
-log "9. auto"
+log "9. packs: several messages in one datagram, where a system sends one per call"
+for n in n1 n2; do
+	dx $n sh -c "echo 'export SUBSPACE_UDP_BATCH=false' >/tmp/env"
+	dx $n pkill -TERM -x subspace
+done
+sleep 2
+wait_ping n1 $ip_n2 || fail "n1 -> n2 after a restart"
+packs() { path $1 --json $2 | grep -q '"packs": true'; }
+# wait_packs NODE PEER SECONDS
+wait_packs() { for _ in $(seq $(($3 * 4))); do packs $1 $2 && return 0; sleep 0.25; done; return 1; }
+rate n1 n2 6 >"$work/packed" &
+wait_packs n1 n2 5 || fail "n1 sends n2 no packs: $(path n1 --json n2)"
+wait $!
+packed=$(cat "$work/packed")
+[ "$packed" -gt 150 ] || fail "$packed Mbit/s in packs"
+rate n1 old 3 >"$work/oldrate"
+packs n1 old && fail "packs to a client that doesn't know them"
+[ "$(cat "$work/oldrate")" -gt 150 ] || fail "$(cat "$work/oldrate") Mbit/s to an older client"
+# Fragments stop getting through: packs end by themselves, and what is open goes on.
+docker exec -d $P-n2 sh -c "nc -l -p 7200 | wc -c >/tmp/frag"
+sleep 0.3
+docker exec -d $P-n1 sh -c "timeout 40 cat /dev/zero | nc -N -w 30 $ip_n2 7200"
+sleep 2
+for n in n1 n2; do dx $n nft 'add table ip nofrag; add chain ip nofrag i { type filter hook prerouting priority -450; }; add rule ip nofrag i ip frag-off & 0x3fff != 0 drop'; done
+t0=$(date +%s)
+while packs n1 n2 || packs n2 n1; do [ $(($(date +%s) - t0)) -lt 10 ] || fail "still packs 10 s after fragments stopped getting through"; sleep 0.5; done
+t=$(($(date +%s) - t0))
+dev2=$(dx n2 ip -o -4 addr show | awk -v ip="$ip_n2/" 'index($4, ip) == 1 {print $2; exit}')
+got2() { dx n2 cat "/sys/class/net/$dev2/statistics/rx_bytes"; }
+sleep 5; c1=$(got2); sleep 8; c2=$(got2)
+[ $((c2 - c1)) -gt 20000000 ] || fail "the open connection doesn't go on without packs: $((c2 - c1)) bytes in 8 s"
+for n in n1 n2; do dx $n nft delete table ip nofrag; dx $n rm /tmp/env; done
+echo "ok  $packed Mbit/s in packs; without fragments they ended after $t s and the open connection went on"
+
+log "10. auto"
 path n1 order n2 auto | sed 's/^/  /'
 path n1 n2 | grep -q automatic || fail "the order is still there"
 wait_ping n1 $ip_n2 || fail "n1 -> n2 at the end"

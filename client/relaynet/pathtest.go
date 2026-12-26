@@ -306,15 +306,7 @@ func (s *Sock) SetPathPolicy(f func(peer Key) bool) {
 
 // pathSend sends m to peer at an address of its.
 func (s *Sock) pathSend(peer Key, to netip.AddrPort, m relayproto.PathMsg) error {
-	key := s.punchKey(peer)
-	if key == nil {
-		return ErrRouteSilent
-	}
-	date := s.Date()
-	s.mu.Lock()
-	ms := s.nextMs(peer, date, 1)
-	s.mu.Unlock()
-	b, err := relayproto.SealPathMsg(relayproto.PathKey(key, s.self), relayproto.PunchTag(key, relayproto.PunchEpochOf(date), s.self), ms, m)
+	b, err := s.pathFrame(peer, m)
 	if err != nil {
 		return err
 	}
@@ -322,9 +314,26 @@ func (s *Sock) pathSend(peer Key, to netip.AddrPort, m relayproto.PathMsg) error
 	return err
 }
 
+// pathFrame seals m for peer.
+func (s *Sock) pathFrame(peer Key, m relayproto.PathMsg) ([]byte, error) {
+	key := s.punchKey(peer)
+	if key == nil {
+		return nil, ErrRouteSilent
+	}
+	date := s.Date()
+	s.mu.Lock()
+	ms := s.nextMs(peer, date, 1)
+	s.mu.Unlock()
+	return relayproto.SealPathMsg(relayproto.PathKey(key, s.self), relayproto.PunchTag(key, relayproto.PunchEpochOf(date), s.self), ms, m)
+}
+
 // handlePathMsg takes a PathMsg: who sent it is found and checked like a
 // Punch2's sender.
-func (s *Sock) handlePathMsg(b []byte, from netip.AddrPort) {
+func (s *Sock) handlePathMsg(b []byte, from netip.AddrPort) { s.takePathMsg(b, from, false) }
+
+// takePathMsg is handlePathMsg; packed: it came in a pack (relayproto.PackAsk),
+// and nothing else does than the ask for those.
+func (s *Sock) takePathMsg(b []byte, from netip.AddrPort, packed bool) {
 	tag, ms, err := relayproto.PathMsgFrom(b)
 	if err != nil {
 		return
@@ -353,6 +362,17 @@ func (s *Sock) handlePathMsg(b []byte, from netip.AddrPort) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !takeTime(t.seen, peer, ms, meshtime.Millis(date)) {
+		return
+	}
+	if packed || m.Code == relayproto.PathPacks && (m.Kind == relayproto.PathPing || m.Kind == relayproto.PathPong) {
+		switch {
+		case packed && m.Kind == relayproto.PathPing && m.Code == relayproto.PathPacks:
+			if s.packsWanted(peer, from, m, now) {
+				s.pathSend(peer, from, relayproto.PathMsg{Kind: relayproto.PathPong, Code: relayproto.PathPacks, ID: m.ID})
+			}
+		case !packed && m.Kind == relayproto.PathPong:
+			s.packsTaken(peer, from, m.ID, now)
+		}
 		return
 	}
 	switch m.Kind {

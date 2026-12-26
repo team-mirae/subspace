@@ -69,6 +69,7 @@ const (
 	TypePunchCall byte = 0x33 // node → node, through a relay: "probe me at these addresses" (v0.5.16)
 	TypePathMsg   byte = 0x34 // node → node: a ping, a test of a direct route and what came of it (pathmsg.go)
 	TypePathData  byte = 0x35 // node → node: the load of such a test
+	TypePack      byte = 0x36 // node → node: several WireGuard messages in one datagram (pack.go)
 )
 
 // TCPKeepAlive is the keep-alive both ends set on a node's TLS connection

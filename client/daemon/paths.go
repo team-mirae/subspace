@@ -295,6 +295,9 @@ func (s *session) pathLook(pace *pathPace, now time.Time) time.Duration {
 			s.sock.Measure(k, routes)
 			probed = true
 		}
+		for k, to := range s.paths.PackRoutes(now) {
+			s.sock.AskPacks(k, to, now)
+		}
 	}
 	return pace.look(now, stats, traffic, probed, s.paths.Trying())
 }

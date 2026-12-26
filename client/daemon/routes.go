@@ -57,6 +57,9 @@ type Route struct {
 	Answers bool          `json:"answers,omitempty"` // and answered the last time
 	RTT     time.Duration `json:"rtt,omitempty"`
 	Last    time.Time     `json:"last,omitzero"` // the last answer
+	// Packs: messages that are ready together go in one datagram here
+	// (relaynet.Sock.AskPacks).
+	Packs bool `json:"packs,omitempty"`
 	// Test is the last test of the route since the daemon started.
 	Test *relaynet.RouteTest `json:"test,omitempty"`
 }
@@ -346,6 +349,7 @@ func (s *session) routes(only *wireguard.PublicKey) []PeerRoutes {
 		}
 		for _, r := range s.paths.Routes(k, ep, now) {
 			rt := Route{Addr: r.Addr.String(), Via: via(r.Addr.Addr()), Order: r.Order, InUse: r.InUse, Asked: r.Asked, Answers: r.Answers, RTT: r.RTT, Last: r.Last}
+			rt.Packs = s.sock != nil && s.sock.Packs(r.Addr, now)
 			if t, ok := s.d.tests[routeKey{e.p.NodeID, r.Addr}]; ok {
 				rt.Test = &t
 			}

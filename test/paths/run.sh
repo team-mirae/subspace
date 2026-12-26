@@ -11,6 +11,7 @@
 #     cable 10.78.2.0/24: all nodes, as fast as Docker is
 #   n1, n2  core, userspace
 #   old     core, userspace, a client built from the tag v0.6.0
+#   prev    the same from v0.6.1, which tests a route alone, not the tunnel on it
 #   kern    core, kernel WireGuard
 #   e1      edge (exposed), userspace: may only answer the others
 #
@@ -22,8 +23,9 @@ work=$(mktemp -d)
 P=paths$$
 img=subspace-mesh
 OLD=${OLD:-v0.6.0}
+PREV=${PREV:-v0.6.1}
 arch=$(docker info --format '{{.Architecture}}'); case $arch in aarch64|arm64) goarch=arm64;; *) goarch=amd64;; esac
-nodes="n1 n2 old kern e1"
+nodes="n1 n2 old prev kern e1"
 log() { printf '\n== %s\n' "$*"; }
 dx() { c=$1; shift; docker exec "$P-$c" "$@"; }
 fail() {
@@ -41,13 +43,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-log "build (linux/$goarch; the old client from $OLD)"
+log "build (linux/$goarch; the old clients from $OLD and $PREV)"
 (cd "$root" && for c in master/cmd/master client/cmd/subspace relay/cmd/relay test/mesh/meshtool; do
 	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/$(basename $c)" ./$c; done)
-mkdir "$work/old"
-git -C "$root" archive "$OLD" | tar -x -C "$work/old"
-(cd "$work/old" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/subspace-old" ./client/cmd/subspace)
-rm -rf "$work/old"
+older() { # tag name
+	mkdir "$work/src"
+	git -C "$root" archive "$1" | tar -x -C "$work/src"
+	(cd "$work/src" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -o "$work/subspace-$2" ./client/cmd/subspace)
+	rm -rf "$work/src"
+}
+older "$OLD" old
+older "$PREV" prev
 docker build -q -t $img "$root/test/mesh" >/dev/null
 docker network create --subnet 203.0.113.0/24 $P-pub >/dev/null
 docker network create --subnet 10.78.1.0/24 $P-lan >/dev/null
@@ -116,6 +122,7 @@ node() { # name host-number tranche binary [daemon flags]
 node n1 11 core /w/subspace -userspace
 node n2 12 core /w/subspace -userspace
 node old 13 core /w/subspace-old -userspace
+node prev 16 core /w/subspace-prev -userspace
 node kern 14 core /w/subspace -kernel
 node e1 15 edge /w/subspace -userspace
 st() { dx $1 /w/subspace status -socket /tmp/ss.sock --json 2>/dev/null; }
@@ -143,6 +150,7 @@ wait_at() {
 }
 wait_ping n1 $ip_n2 || fail "n1 -> n2"
 wait_ping n1 $ip_old || fail "n1 -> old"
+wait_ping n1 $ip_prev || fail "n1 -> prev"
 wait_ping n1 $ip_kern || fail "n1 -> kern"
 wait_ping n1 $ip_e1 || fail "n1 -> e1"
 wait_ping n2 $ip_n1 || fail "n2 -> n1"
@@ -163,8 +171,10 @@ lu=$(mbit 10.78.1.12 up_bps); ld=$(mbit 10.78.1.12 down_bps); cu=$(mbit 10.78.2.
 echo "  LAN $lu up, $ld down; cable $cu up, $cd down (Mbit/s; the LAN is held to 300)"
 for v in $lu $ld; do [ "$v" -ge 220 ] && [ "$v" -le 330 ] || fail "the LAN, held to 300 Mbit/s, was measured at $v"; done
 for v in $cu $cd; do [ "$v" -ge 500 ] || fail "the cable was measured at $v Mbit/s"; done
-[ "$(at n1 n2)" = 10.78.1.12 ] || fail "the test moved the peer: $(at n1 n2)"
-echo "ok  each route has its own speed, and testing moved nothing"
+[ "$(path n1 --json n2 | grep -c '"through": true')" = 2 ] || fail "the test wasn't through the tunnel: $(path n1 --json n2)"
+wait_at n1 n2 10.78.1.12 3 >/dev/null || fail "the test moved the peer: $(at n1 n2)"
+wait_at n2 n1 10.78.1.11 3 >/dev/null || fail "the test moved n1 at n2: $(at n2 n1)"
+echo "ok  each route has its own speed through the tunnel, and testing moved nothing"
 
 log "3. the cable first, given on n1 alone, while n1 and n2 exchange bulk data"
 # rate FROM TO SECONDS: Mbit/s of one TCP connection through the tunnel.
@@ -253,6 +263,11 @@ sleep 1
 path n1 test old > "$work/old.out" 2>&1 && fail "a test with $OLD succeeded: $(cat $work/old.out)"
 grep -q 'older client' "$work/old.out" || fail "a test with $OLD says: $(cat $work/old.out)"
 ping_ok n1 $ip_old || fail "n1 -> old after the test"
+path n1 test --time 1s prev > "$work/prev.out" 2>&1 || fail "a test with $PREV: $(cat $work/prev.out)"
+sed 's/^/  /' "$work/prev.out"
+grep -q 'too old to test through the tunnel' "$work/prev.out" || fail "a test with $PREV doesn't say what it is of"
+path() { n=$1; shift; b=/w/subspace; [ $n = prev ] && b=/w/subspace-prev; dx $n $b path "$@" -socket /tmp/ss.sock; }
+path prev test --time 1s n1 > "$work/prev2.out" 2>&1 || fail "$PREV can't test its routes to n1: $(cat $work/prev2.out)"
 echo "ok  its routes are measured and ordered; a test says that the client is too old"
 
 log "8. kernel WireGuard, and a node that may only answer"
@@ -263,7 +278,11 @@ ping_ok n1 $ip_kern || fail "n1 -> kern"
 path e1 "$ip_n1" | sed 's/^/  /'
 path e1 test "$ip_n1" > "$work/edge.out" 2>&1 && fail "an exposed node could load a route to a core node: $(cat $work/edge.out)"
 grep -q 'only from nodes that may open connections' "$work/edge.out" || fail "e1's test says: $(cat $work/edge.out)"
+was=$(at n1 e1)
 path n1 test --time 1s e1 > "$work/edge2.out" 2>&1 || fail "n1 can't test its routes to e1: $(cat $work/edge2.out)"
+wait_at n1 e1 "$was" 3 >/dev/null || fail "the test moved e1 from $was to $(at n1 e1)"
+sed 's/^/  /' "$work/edge2.out"
+path n1 --json e1 | grep -q '"through": true' || fail "n1's test of e1 wasn't through the tunnel"
 dx n1 su nobody -s /bin/sh -c '/w/subspace path -socket /tmp/ss.sock' >/dev/null 2>&1 && fail "a user outside the group may use path"
 echo "ok  said plainly; e1 may not test a core node, n1 may test e1"
 

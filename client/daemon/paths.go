@@ -261,7 +261,7 @@ func (s *session) pathLook(pace *pathPace, now time.Time) time.Duration {
 	for k, ep := range s.paths.Evaluate(seen, now) {
 		if err := s.dp.SetEndpoint(wireguard.PublicKey(k), ep); err != nil {
 			s.d.log.Debug("set endpoint", "err", err)
-		} else if s.paths.HasOrder(k) && !relaynet.IsVirtual(ep) {
+		} else if s.paths.Follow(k) && !relaynet.IsVirtual(ep) {
 			// The peer follows to the route its order chose.
 			datapath.Nudge(s.dp, wireguard.PublicKey(k))
 		}

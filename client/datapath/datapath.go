@@ -157,6 +157,19 @@ func Nudge(dp Datapath, peer wireguard.PublicKey) {
 	}
 }
 
+// SetPinhole lets a peer's address open TCP connections to one of this node's
+// ports until then, whatever the inbound rules say (filter.SetPinhole; an
+// invalid from closes it). It reports false for a datapath that can't.
+func SetPinhole(dp Datapath, from netip.Addr, to netip.AddrPort, until time.Time) bool {
+	p, ok := dp.(interface {
+		SetPinhole(netip.Addr, netip.AddrPort, time.Time)
+	})
+	if ok {
+		p.SetPinhole(from, to, until)
+	}
+	return ok
+}
+
 // GuardWatcher is implemented by the datapaths that look after the guard
 // themselves and say when they found it otherwise than before: a value on
 // the channel means that GuardErr may answer nil now and didn't before, or

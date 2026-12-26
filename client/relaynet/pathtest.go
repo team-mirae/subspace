@@ -88,27 +88,33 @@ var (
 	ErrPathSpent    = errors.New("the peer has sent as much for this node's tests as it does in a day; try again tomorrow")
 	ErrPathStopped  = errors.New("the route stopped answering during the test")
 	errPathThisBusy = errors.New("another test is running on this node")
+	errPathOther    = errors.New("the peer's client tests routes in another way")
 )
 
 // RouteTest is what a test found. Up is what this node can send, Down what it
 // can receive, in bits a second of what the route carried (UDP payload).
 type RouteTest struct {
-	Addr     netip.AddrPort `json:"addr"`
-	At       time.Time      `json:"at"`
-	RTT      time.Duration  `json:"rtt"` // the mean
-	RTTMin   time.Duration  `json:"rtt_min"`
-	RTTMax   time.Duration  `json:"rtt_max"`
-	Lost     int            `json:"lost,omitempty"` // of pathPings pings
-	Up       float64        `json:"up_bps,omitempty"`
-	Down     float64        `json:"down_bps,omitempty"`
-	SentUp   uint64         `json:"sent_up,omitempty"`   // bytes the test put on the route
-	SentDown uint64         `json:"sent_down,omitempty"` // of which this much arrived
+	Addr   netip.AddrPort `json:"addr"`
+	At     time.Time      `json:"at"`
+	RTT    time.Duration  `json:"rtt"` // the mean
+	RTTMin time.Duration  `json:"rtt_min"`
+	RTTMax time.Duration  `json:"rtt_max"`
+	Lost   int            `json:"lost,omitempty"` // of pathPings pings
+	Up     float64        `json:"up_bps,omitempty"`
+	Down   float64        `json:"down_bps,omitempty"`
+	// Through: the speeds are those of a TCP connection through the tunnel, both
+	// ends' network interfaces included. Otherwise they are the route's alone:
+	// the peer's client is from before such tests.
+	Through  bool   `json:"through,omitempty"`
+	SentUp   uint64 `json:"sent_up,omitempty"`   // bytes the test put on the route
+	SentDown uint64 `json:"sent_down,omitempty"` // of which this much arrived
 }
 
 // pathTests is a Sock's part in tests, its own and its peers'.
 type pathTests struct {
 	mu      sync.Mutex
 	allowed func(Key) bool // which peers may ask for one (SetPathPolicy)
+	through Through        // tests through the tunnel (SetThrough); nil: none
 	born    uint64         // asks from before this are copies: this node had not started yet
 	seen    map[Key]*takenTimes
 	asks    map[Key]*tokens
@@ -135,6 +141,10 @@ type pathWait struct {
 	// served: the test is the peer's. salt is this node's for its data.
 	served bool
 	salt   uint64
+	// port is where a served test through the tunnel is waited for; preparing:
+	// it is not known yet.
+	port      uint16
+	preparing bool
 	// sinkKey is the pair's punch key if the answer to this node's ask is to
 	// make ready for the data, which follows it at once.
 	sinkKey []byte
@@ -144,6 +154,27 @@ type pathWait struct {
 type pathDoubt struct {
 	id   uint64
 	addr netip.AddrPort
+}
+
+// Through carries out tests through the tunnel, which is the owner's of the
+// socket to do (client/daemon): it has the tunnel's address.
+type Through interface {
+	// Serve makes ready for a peer's test on the route from: it waits for the
+	// peer's connection on port, which has to begin with salt. run carries the
+	// test out once the peer was told, for dur and up to limit bytes, and
+	// returns what this node sent. down: this node is the one to send.
+	Serve(ctx context.Context, peer Key, from netip.AddrPort, down bool, dur time.Duration, limit, salt uint64) (port uint16, run func() uint64, err error)
+	// Run is the asker's part: it connects to the peer's port and returns the
+	// speed in bits a second and how much was sent, by either end.
+	Run(ctx context.Context, peer Key, to netip.AddrPort, down bool, dur time.Duration, limit uint64, port uint16, salt uint64) (bps float64, sent uint64, err error)
+}
+
+// SetThrough sets what tests through the tunnel are done with. Without it they
+// are of the route alone.
+func (s *Sock) SetThrough(t Through) {
+	s.tests.mu.Lock()
+	s.tests.through = t
+	s.tests.mu.Unlock()
 }
 
 type pathMsg struct {
@@ -245,6 +276,21 @@ func pathRate(marks []pathMark) float64 {
 		return float64(end.bytes-from.bytes) * 8 / d.Seconds()
 	}
 	return 0
+}
+
+// TestMark is how much of a test had arrived at a moment after its first byte.
+type TestMark struct {
+	At    time.Duration
+	Bytes uint64
+}
+
+// TestRate is the rate of a test in bits a second, without its first part.
+func TestRate(marks []TestMark) float64 {
+	m := make([]pathMark, len(marks))
+	for i, k := range marks {
+		m[i] = pathMark{k.At, k.Bytes}
+	}
+	return pathRate(m)
 }
 
 // SetPathPolicy sets which peers may test their routes to this node: with
@@ -404,7 +450,10 @@ func (s *Sock) asked(peer Key, key []byte, from netip.AddrPort, m relayproto.Pat
 	case t.allowed == nil || !t.allowed(peer):
 		a.Code = relayproto.PathRefused
 	case w != nil && w.served && w.peer == peer && w.addr == from:
-		a.Token = w.salt // the ask again: the answer to it was lost
+		if w.preparing {
+			return // it is answered in a moment
+		}
+		a.Token, a.Packets = w.salt, uint64(w.port) // the ask again: the answer to it was lost
 	case w != nil || t.serving || t.own:
 		a.Code = relayproto.PathBusy
 	case m.Down && acc.left(peer, now) < servedLeast:
@@ -413,6 +462,14 @@ func (s *Sock) asked(peer Key, key []byte, from netip.AddrPort, m relayproto.Pat
 		a.Code = relayproto.PathBusy
 	default:
 		w = &pathWait{peer: peer, addr: from, ch: make(chan pathMsg, 64), served: true}
+		if m.Code == relayproto.PathThrough && t.through != nil {
+			dur := min(time.Duration(m.Millis)*time.Millisecond, MaxPathTest)
+			ctx, cancel := context.WithTimeout(context.Background(), dur+2*time.Second+saltWait)
+			w.salt, w.preparing = newPathID(), true
+			t.waiting[m.ID], t.serving, t.stop = w, true, cancel
+			go s.serveThrough(ctx, cancel, t.through, w, m, dur)
+			return
+		}
 		if m.Down {
 			w.salt = newPathID()
 			a.Token = w.salt
@@ -428,6 +485,71 @@ func (s *Sock) asked(peer Key, key []byte, from netip.AddrPort, m relayproto.Pat
 		return
 	}
 	s.pathSend(peer, from, a)
+}
+
+// serveThrough is the asked node's part of a test through the tunnel.
+func (s *Sock) serveThrough(ctx context.Context, cancel func(), th Through, w *pathWait, m relayproto.PathMsg, dur time.Duration) {
+	defer cancel()
+	t := &s.tests
+	acc, most := s.account(w.addr.Addr())
+	t.mu.Lock()
+	most = min(most, acc.left(w.peer, time.Now()))
+	t.mu.Unlock()
+	port, run, err := th.Serve(ctx, w.peer, w.addr, m.Down, dur, most, w.salt)
+	a := relayproto.PathMsg{Kind: relayproto.PathAnswer, Code: relayproto.PathOK, ID: m.ID, Token: w.salt, Packets: uint64(port)}
+	if err != nil {
+		a.Code, a.Token, a.Packets = relayproto.PathBusy, 0, 0
+	}
+	t.mu.Lock()
+	w.port, w.preparing = port, false
+	t.mu.Unlock()
+	s.pathSend(w.peer, w.addr, a)
+	var sent uint64
+	if err == nil {
+		go func() { // the asker may call it off
+			for {
+				select {
+				case m := <-w.ch:
+					if m.Kind == relayproto.PathStop && m.Code == relayproto.PathCut {
+						cancel()
+					}
+				case <-ctx.Done():
+					return
+				case <-s.closed:
+					cancel()
+					return
+				}
+			}
+		}()
+		sent = run()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if m.Down {
+		acc.add(w.peer, sent, time.Now())
+	}
+	delete(t.waiting, m.ID)
+	t.serving = false
+}
+
+// testThrough is one way of a test through the tunnel. ok is false if the peer
+// doesn't do them.
+func (s *Sock) testThrough(ctx context.Context, th Through, peer Key, to netip.AddrPort, down bool, dur time.Duration) (bps float64, sent uint64, ok bool, err error) {
+	id := newPathID()
+	w, done := s.tests.wait(id, peer, to, nil)
+	defer done()
+	a, err := s.ask(ctx, w, relayproto.PathMsg{Kind: relayproto.PathAsk, Code: relayproto.PathThrough, Down: down, ID: id, Millis: uint16(dur / time.Millisecond), Token: newPathID()})
+	if err != nil {
+		return 0, 0, true, err
+	}
+	if a.Packets == 0 || a.Packets > 0xffff { // it took the ask for one of the other kind
+		s.pathStop(w, id, errPathOther)
+		return 0, 0, false, nil
+	}
+	_, limit := s.account(to.Addr())
+	bps, sent, err = th.Run(ctx, peer, to, down, dur, limit, uint16(a.Packets), a.Token)
+	s.pathStop(w, id, err)
+	return bps, sent, true, err
 }
 
 // onLink reports whether a is on a network this node is on itself.
@@ -802,6 +924,20 @@ func (s *Sock) TestRoute(ctx context.Context, peer Key, to netip.AddrPort, dur t
 		return res, nil
 	}
 	dur = min(dur, MaxPathTest)
+	s.tests.mu.Lock()
+	th := s.tests.through
+	s.tests.mu.Unlock()
+	if th != nil {
+		up, sent, ok, err := s.testThrough(ctx, th, peer, to, false, dur)
+		if err != nil {
+			return res, err
+		}
+		if ok {
+			res.Through, res.Up, res.SentUp = true, up, sent
+			res.Down, res.SentDown, _, err = s.testThrough(ctx, th, peer, to, true, dur)
+			return res, err
+		}
+	}
 	var err error
 	if res.Up, res.SentUp, err = s.testUp(ctx, peer, key, to, dur); err != nil {
 		return res, err
@@ -865,11 +1001,11 @@ func (s *Sock) pathPing(ctx context.Context, peer Key, to netip.AddrPort, res *R
 }
 
 // ask asks for a test and waits until the peer agrees.
-func (s *Sock) ask(ctx context.Context, w *pathWait, m relayproto.PathMsg) error {
+func (s *Sock) ask(ctx context.Context, w *pathWait, m relayproto.PathMsg) (answer relayproto.PathMsg, err error) {
 	failed := ErrPathStopped
 	for tries := askTries; tries > 0; tries-- {
 		if err := s.pathSend(w.peer, w.addr, m); err != nil {
-			return err
+			return answer, err
 		}
 		again := time.After(askAgain)
 		for waiting := true; waiting; {
@@ -880,7 +1016,7 @@ func (s *Sock) ask(ctx context.Context, w *pathWait, m relayproto.PathMsg) error
 				}
 				switch a.Code {
 				case relayproto.PathOK:
-					return nil
+					return a.PathMsg, nil
 				case relayproto.PathBusy:
 					// Often with the test before, whose end it is still
 					// waiting for. Or with an ask of its own, to this node: the
@@ -890,18 +1026,18 @@ func (s *Sock) ask(ctx context.Context, w *pathWait, m relayproto.PathMsg) error
 					}
 					failed = ErrPathBusy
 				case relayproto.PathSpent:
-					return ErrPathSpent
+					return answer, ErrPathSpent
 				default:
-					return ErrPathRefused
+					return answer, ErrPathRefused
 				}
 			case <-again:
 				waiting = false
 			case <-ctx.Done():
-				return ctx.Err()
+				return answer, ctx.Err()
 			}
 		}
 	}
-	return failed
+	return answer, failed
 }
 
 func (s *Sock) testUp(ctx context.Context, peer Key, key []byte, to netip.AddrPort, dur time.Duration) (float64, uint64, error) {
@@ -909,7 +1045,7 @@ func (s *Sock) testUp(ctx context.Context, peer Key, key []byte, to netip.AddrPo
 	w, done := s.tests.wait(id, peer, to, nil)
 	defer done()
 	w.salt = newPathID()
-	if err := s.ask(ctx, w, relayproto.PathMsg{Kind: relayproto.PathAsk, ID: id, Millis: uint16(dur / time.Millisecond), Token: w.salt}); err != nil {
+	if _, err := s.ask(ctx, w, relayproto.PathMsg{Kind: relayproto.PathAsk, ID: id, Millis: uint16(dur / time.Millisecond), Token: w.salt}); err != nil {
 		return 0, 0, err
 	}
 	_, limit := s.account(to.Addr())
@@ -925,7 +1061,7 @@ func (s *Sock) testDown(ctx context.Context, peer Key, key []byte, to netip.Addr
 	id := newPathID()
 	w, done := s.tests.wait(id, peer, to, key)
 	defer done()
-	if err := s.ask(ctx, w, relayproto.PathMsg{Kind: relayproto.PathAsk, Down: true, ID: id, Millis: uint16(dur / time.Millisecond)}); err != nil {
+	if _, err := s.ask(ctx, w, relayproto.PathMsg{Kind: relayproto.PathAsk, Down: true, ID: id, Millis: uint16(dur / time.Millisecond)}); err != nil {
 		return 0, 0, err
 	}
 	t := &s.tests

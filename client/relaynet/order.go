@@ -569,12 +569,20 @@ type hold struct {
 	// that is on one (it has the same order, and nothing against the route)
 	// would take this node there with every packet.
 	barred map[netip.AddrPort]time.Time
+	pin    netip.AddrPort // the only route, while the peer is pinned to it
 }
 
 // noteHoldsLocked makes p.holds what the peers' states say. p.mu is held.
 func (p *Paths) noteHoldsLocked(now time.Time) {
 	var h map[Key]hold
 	for k, pp := range p.peers {
+		if pp.pin.IsValid() && now.Before(pp.pinUntil) {
+			if h == nil {
+				h = map[Key]hold{}
+			}
+			h[k] = hold{until: pp.pinUntil, away: &pp.away, pin: pp.pin}
+			continue
+		}
 		cur, direct := pp.current()
 		if len(pp.order) == 0 || !direct {
 			continue
@@ -605,7 +613,7 @@ func (p *Paths) noteHoldsLocked(now time.Time) {
 		if h == nil {
 			h = map[Key]hold{}
 		}
-		h[k] = hold{pp.order, pp.orderOf(cur), works.Add(holdFor), &pp.away, barred}
+		h[k] = hold{order: pp.order, at: pp.orderOf(cur), until: works.Add(holdFor), away: &pp.away, barred: barred}
 	}
 	if h == nil {
 		p.holds.Store(nil)
@@ -638,6 +646,9 @@ func (p *Paths) mayRoam(peer Key, from netip.AddrPort, now time.Time) bool {
 		return true
 	}
 	from = unmapPort(from)
+	if h.pin.IsValid() {
+		return from == h.pin
+	}
 	if !now.Before(h.barred[from]) {
 		if h.at == len(h.order) {
 			return true // not on a route of the order: any other will do
@@ -651,6 +662,61 @@ func (p *Paths) mayRoam(peer Key, from netip.AddrPort, now time.Time) bool {
 		h.away.Store(&away{from, now})
 	}
 	return false
+}
+
+// Pin has a peer sent to at a, one of its routes, until then, and heard there
+// without being followed elsewhere, whatever its order and what answers: for a
+// test of that route through the tunnel. Unpin, or the end of the time, lets it
+// go back to where it was.
+func (p *Paths) Pin(peer Key, a netip.AddrPort, until time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if pp := p.peers[peer]; pp != nil {
+		if !pp.pin.IsValid() {
+			pp.unpinned = pp.endpoint
+		}
+		pp.pin, pp.pinUntil = unmapPort(a), until
+		p.noteHoldsLocked(time.Now())
+	}
+}
+
+// Unpin ends Pin.
+func (p *Paths) Unpin(peer Key) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if pp := p.peers[peer]; pp != nil && pp.pin.IsValid() {
+		pp.pinUntil = time.Time{}
+		p.noteHoldsLocked(time.Now())
+	}
+}
+
+// pinned moves a peer to the route it is pinned to, or back from it, and
+// reports whether it did either or is there.
+func (pp *pathPeer) pinned(now time.Time, move func(netip.AddrPort)) bool {
+	if !pp.pin.IsValid() {
+		return false
+	}
+	if now.Before(pp.pinUntil) {
+		if unmapPort(pp.endpoint) != pp.pin {
+			move(pp.pin)
+		}
+		return true
+	}
+	back := pp.unpinned
+	pp.pin, pp.unpinned, pp.unpinnedAt = netip.AddrPort{}, netip.AddrPort{}, now
+	if back.IsValid() && back != pp.endpoint {
+		move(back)
+	}
+	return true // (the next look goes on from there)
+}
+
+// Follow reports whether a peer that was moved is to be sent a keepalive, so
+// that it follows: it has an order, or is pinned to a route or was until now.
+func (p *Paths) Follow(peer Key) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pp := p.peers[peer]
+	return pp != nil && (len(pp.order) > 0 || pp.pin.IsValid() || time.Since(pp.unpinnedAt) < orderNow)
 }
 
 // HasOrder reports whether the user put the routes to peer in an order.

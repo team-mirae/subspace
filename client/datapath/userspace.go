@@ -183,6 +183,10 @@ func (u *userspace) SetEndpoint(peer wireguard.PublicKey, ep netip.AddrPort) err
 	return nil
 }
 
+func (u *userspace) SetPinhole(from netip.Addr, to netip.AddrPort, until time.Time) {
+	u.filter.SetPinhole(from, to, until)
+}
+
 func (u *userspace) Nudge(peer wireguard.PublicKey) { u.dev.Nudge(peer) }
 
 func (u *userspace) SetPeers(peers []Peer) error {

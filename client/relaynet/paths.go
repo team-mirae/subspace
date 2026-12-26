@@ -261,6 +261,10 @@ type pathPeer struct {
 	// doubtAsk when it was last asked.
 	away              atomic.Pointer[away]
 	doubtAt, doubtAsk time.Time
+	// pin is the route the peer is held to until pinUntil (Pin), and unpinned
+	// where it was before.
+	pin, unpinned        netip.AddrPort
+	pinUntil, unpinnedAt time.Time
 
 	// Looking for a direct path while relayed: punch rounds; on a node
 	// with a Sock, datagrams copied to a direct candidate (relayFor); on
@@ -949,6 +953,12 @@ func (p *Paths) byTraffic(k Key, pp *pathPeer, st PeerStats, relayEP netip.AddrP
 		pp.streakAt, pp.streakN, pp.plan, pp.trial = time.Time{}, 0, nil, false
 	}
 	sent, answered := p.evidence(k, pp, st, relayEP, now)
+	if pp.pinned(now, func(a netip.AddrPort) {
+		set(k, pp, a, modeOf(a))
+		pp.plan, pp.trial = nil, false
+	}) {
+		return
+	}
 	if answered {
 		// (Where the relay endpoint is a loopback socket of this process,
 		// the kernel datapath, another loopback endpoint is one an earlier

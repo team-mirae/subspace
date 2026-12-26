@@ -619,3 +619,51 @@ func TestClockReadOncePerPacket(t *testing.T) {
 		}
 	}
 }
+
+// The pinhole is for one address, one port and a time, and what came through it
+// ends with it.
+func TestPinhole(t *testing.T) {
+	f := newFilter()
+	now := time.Now()
+	f.now = func() time.Time { return now }
+	f.SetLocal(self)
+	f.SetRules(rules)
+	at := netip.AddrPortFrom(self, 50100)
+	open := func(from netip.Addr, sport, dport uint16) bool { return f.Inbound(tcp(from, self, sport, dport, syn)) }
+	if open(edge, 40000, 50100) {
+		t.Fatal("open before")
+	}
+	f.SetPinhole(edge, at, now.Add(time.Second))
+	if !open(edge, 40001, 50100) || !f.Inbound(tcp(edge, self, 40001, 50100, ack)) {
+		t.Fatal("not open")
+	}
+	if open(edge, 40002, 50101) || open(edge, 40002, 22) || open(core, 40002, 50100) || f.Inbound(udp(edge, self, 40002, 50100)) {
+		t.Fatal("open for more than it is for")
+	}
+	f.SetRules(rules) // (a new map during the test)
+	if !f.Inbound(tcp(edge, self, 40001, 50100, ack)) {
+		t.Fatal("new rules ended it")
+	}
+	f.SetPinhole(netip.Addr{}, netip.AddrPort{}, time.Time{})
+	if open(edge, 40003, 50100) || f.Inbound(tcp(edge, self, 40001, 50100, ack)) {
+		t.Fatal("open after it was closed")
+	}
+	if !open(core, 40004, 22) {
+		t.Fatal("the rules don't hold any more")
+	}
+	f.SetPinhole(edge, at, now.Add(time.Second))
+	now = now.Add(time.Second)
+	if open(edge, 40005, 50100) {
+		t.Fatal("open after its time")
+	}
+	// What the rules allow is not ended with it.
+	ssh := netip.AddrPortFrom(self, 22)
+	f.SetPinhole(core, ssh, now.Add(time.Second))
+	if !open(core, 40006, 22) {
+		t.Fatal("ssh")
+	}
+	f.SetPinhole(netip.Addr{}, netip.AddrPort{}, time.Time{})
+	if !f.Inbound(tcp(core, self, 40006, 22, ack)) {
+		t.Fatal("a connection of the rules' ended with the pinhole")
+	}
+}

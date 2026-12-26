@@ -264,6 +264,12 @@ func writePaths(w io.Writer, ps []daemon.PeerRoutes, l look, one bool, now time.
 			}
 			fmt.Fprintln(w, b.String())
 		}
+		for _, r := range p.Routes {
+			if t := r.Test; t != nil && t.Up+t.Down > 0 && !t.Through {
+				fmt.Fprintf(w, "%s\n", l.dim("speeds are of the route alone: "+clean(p.Name)+"'s client is too old to test through the tunnel, which is slower"))
+				break
+			}
+		}
 		for _, o := range p.Order {
 			listed := false
 			for _, r := range p.Routes {

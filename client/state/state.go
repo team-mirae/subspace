@@ -85,6 +85,9 @@ type State struct {
 	// used only once the user has chosen it again.
 	Pins       map[string]PeerPin `json:"pins,omitempty"`
 	ExitNodeID string             `json:"exit_node_id,omitempty"`
+	// PathOrders are the orders the user gave the routes to peers
+	// (subspace path order): addresses, first choice first, by node id.
+	PathOrders map[string][]string `json:"path_orders,omitempty"`
 
 	path string
 }

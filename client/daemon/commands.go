@@ -27,6 +27,8 @@ import (
 //	                             may re-up may also take it down
 //	release check                read the manifest (subspace update --check)
 //	sshserver status             read-only
+//	exit, path                   where this node's own traffic goes: through
+//	                             which exit, on which route to a peer
 //
 // Root only: up that enrolls (node not enrolled, or any of server, CA file,
 // tranche or name given), logout, cert, sshhost, sshserver on/off, release
@@ -146,6 +148,20 @@ func init() {
 			resp.Status, err = d.SetExit(req.Name, !req.Fallback)
 			return err
 		}},
+		// Where this node sends to a peer is its users' to choose, like the
+		// exit; a test loads a route no more than their own traffic could.
+		"path": {
+			group: always,
+			wait:  func(Request) time.Duration { return pathCallWait },
+			run: func(d *Daemon, req Request, _ int, resp *Response) (err error) {
+				var pr PathRequest
+				if req.Path != nil {
+					pr = *req.Path
+				}
+				resp.Paths, err = d.Paths(pr)
+				return err
+			},
+		},
 		"sshhost": {run: func(d *Daemon, req Request, _ int, resp *Response) (err error) {
 			resp.SSHHost, err = d.SSHHostCert(req.Key)
 			return err

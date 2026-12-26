@@ -170,8 +170,9 @@ type Paths struct {
 	gen     uint64 // grows when the set of peers changes
 	local   *Local // nil: not told (candidates are taken as listed)
 	info    map[Key]PeerInfo
-	traffic bool // the datapath reports traffic (see PeerStats)
-	punches bool // a Sock sends and answers punch probes for these peers
+	traffic bool                 // the datapath reports traffic (see PeerStats)
+	punches bool                 // a Sock sends and answers punch probes for these peers
+	orders  map[Key][]netip.Addr // SetOrders
 	// notify is told, on its own goroutine's time, that a punch was
 	// confirmed and Evaluate has an endpoint to move (SetNotify).
 	notify func()
@@ -188,6 +189,9 @@ type Paths struct {
 	// direct are the direct paths WireGuard has (noteDirectLocked), read
 	// without the lock.
 	direct atomic.Pointer[directPaths]
+	// holds are the peers that stay on a route of their order for now
+	// (MayRoam), read without the lock; nil: none.
+	holds atomic.Pointer[map[Key]hold]
 
 	tmu sync.Mutex // direct sends the Sock saw (separate: taken per packet)
 	dtx map[netip.AddrPort]time.Time
@@ -242,6 +246,21 @@ type pathPeer struct {
 	plan             []netip.AddrPort // endpoints of the attempt in progress, in order
 	pos              int
 	trial            bool // the endpoint is a direct path being tried from a relay
+
+	// The user's order of the peer's routes, and what is known of each
+	// (order.go).
+	order     []netip.Addr
+	orderAt   time.Time // when the order was given or changed
+	routes    map[netip.AddrPort]*route
+	routeAt   time.Time // the routes that matter for the order are asked again
+	routeLast time.Time // ... and were asked last
+	measureAt time.Time // all of them are asked again, for their latency
+	// away is the last packet of the peer's that came by a route that its
+	// order puts after the one in use (MayRoam). doubtAt is since when the
+	// peer owes its word that this node's packets arrive all the same, and
+	// doubtAsk when it was last asked.
+	away              atomic.Pointer[away]
+	doubtAt, doubtAsk time.Time
 
 	// Looking for a direct path while relayed: punch rounds; on a node
 	// with a Sock, datagrams copied to a direct candidate (relayFor); on
@@ -419,7 +438,9 @@ func (p *Paths) SetPeers(cands map[Key][]netip.AddrPort) {
 		}
 		pp.raw = dedupe(c)
 		p.arrangeLocked(pp)
+		p.orderLocked(k, pp, time.Now())
 	}
+	p.noteHoldsLocked(time.Now())
 	p.tmu.Lock()
 	for k := range p.macs {
 		if _, ok := cands[k]; !ok {
@@ -507,7 +528,8 @@ func (p *Paths) arrangeLocked(pp *pathPeer) {
 	if p.local != nil {
 		c = p.local.arrange(c)
 	}
-	walk, probe := cut(c, maxDirectTries), c[:min(len(c), maxProbeCands)]
+	c, all := pp.ordered(c)
+	walk, probe := cut(c, maxDirectTries), all[:min(len(all), maxProbeCands)]
 	if slices.Equal(pp.cands, walk) && slices.Equal(pp.probe, probe) {
 		return
 	}
@@ -700,6 +722,7 @@ func (p *Paths) Evaluate(stats map[Key]PeerStats, now time.Time) map[Key]netip.A
 		}
 	}
 	defer p.noteDirectLocked()
+	defer p.noteHoldsLocked(now)
 	p.pruneSent(now)
 	p.pruneHeldLocked(now)
 	// Addresses more than one peer is at (or is being sent to at): sends
@@ -916,7 +939,13 @@ func (p *Paths) byTraffic(k Key, pp *pathPeer, st PeerStats, relayEP netip.AddrP
 		// The datapath isn't where it was last told to be: the first look
 		// at this peer, or it roamed (it follows a handshake the peer
 		// begins). That is where sends go now.
+		pp.roamed(isRelay(st.Endpoint), now)
 		pp.endpoint, pp.mode, pp.since = st.Endpoint, modeOf(st.Endpoint), now
+		if r := pp.routeIfOrdered(st.Endpoint); r != nil {
+			// The peer was just heard there: what it missed before says
+			// nothing now, and would have this node leave it at every look.
+			r.asked, r.missed, r.heard = time.Time{}, 0, now
+		}
 		pp.streakAt, pp.streakN, pp.plan, pp.trial = time.Time{}, 0, nil, false
 	}
 	sent, answered := p.evidence(k, pp, st, relayEP, now)
@@ -952,6 +981,15 @@ func (p *Paths) byTraffic(k Key, pp *pathPeer, st PeerStats, relayEP netip.AddrP
 		return
 	}
 	pp.punched = netip.AddrPort{} // confirmed for a path that is no longer the peer's
+	if p.byOrder(pp, now, func(a netip.AddrPort) {
+		set(k, pp, a, ModeDirect)
+		pp.good, pp.goodRelay = a, false // it answered a probe just now
+		pp.away.Store(nil)
+		pp.doubtAt = time.Time{}
+		pp.why, pp.retryStep, pp.copyStep, pp.plan, pp.trial = "", 0, 0, nil, false
+	}) {
+		return
+	}
 	if pp.lastTx.IsZero() || now.Sub(pp.lastTx) > idleAfter {
 		pp.streakAt, pp.streakN, pp.plan = time.Time{}, 0, nil
 		ep, trial := p.start(k, pp, relayEP, now)
@@ -1019,6 +1057,7 @@ func (p *Paths) byTraffic(k Key, pp *pathPeer, st PeerStats, relayEP netip.AddrP
 		if isRelay(next) && pp.why == "" {
 			pp.why = "no answer on any direct address"
 		}
+		pp.leave(now)
 		set(k, pp, next, modeOf(next))
 		return
 	}
@@ -1414,6 +1453,8 @@ func (p *Paths) confirmed(peer Key, addr netip.AddrPort, rank int) {
 	ok := false
 	switch {
 	case pp == nil:
+	case pp.routes[unmapPort(addr)] != nil && time.Now().Before(pp.routes[unmapPort(addr)].barred):
+		// It answers probes and carried nothing else (route.bar).
 	case pp.punched.IsValid() && rank >= pp.punchedRank:
 	case pp.mode == ModePunched:
 		// A better address; or, after a call, the one it is on: the peer is
@@ -1558,7 +1599,7 @@ func (p *Paths) rounds(now time.Time) map[Key]Round {
 // confirmed, so two nodes can't answer each other's probes with probes for
 // long.
 func (p *Paths) reflexive(peer Key, addr netip.AddrPort) bool {
-	rank := p.rankOf(addr, 0)
+	rank := p.rankOf(peer, addr, 0)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	pp := p.peers[peer]
@@ -1582,10 +1623,16 @@ func (p *Paths) reflexive(peer Key, addr netip.AddrPort) bool {
 // probe came from), and this is what makes their places comparable: a path
 // over this node's own cable or LAN is taken before one that leaves them,
 // whoever listed it and wherever.
-func (p *Paths) rankOf(addr netip.AddrPort, i int) int {
+//
+// An address in the peer's order comes before all of these, by its place there.
+func (p *Paths) rankOf(peer Key, addr netip.AddrPort, i int) int {
 	a := addr.Addr().Unmap()
 	view := 2
 	p.mu.Lock()
+	if pp := p.peers[peer]; pp != nil && pp.orderOf(addr) < len(pp.order) {
+		defer p.mu.Unlock()
+		return pp.orderOf(addr) - MaxOrder
+	}
 	if p.local != nil {
 		for _, s := range p.local.Subnets {
 			if !s.Contains(a) {

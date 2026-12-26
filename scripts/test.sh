@@ -133,6 +133,9 @@ full() {
 	log "NAT traversal + relays: routers with real NATs, two relays, 7 nodes in Docker"
 	filtered '^(ok |FAIL|nat:)' test/nat/run.sh
 	note "NAT/relay end to end: direct, relayed (UDP and TLS), cap failover, tickets, denylist, relay -> direct upgrade"
+	log "routes and their order: five nodes on a LAN and a cable, one on v0.6.0 (Docker)"
+	filtered '^(ok |FAIL|paths:)' test/paths/run.sh
+	note "routes end to end: listed, tested, ordered; a cut cable; an older peer"
 	log "browser e2e (headless Chromium, virtual authenticator)"
 	master/web/e2e/run.sh
 	note "browser e2e"

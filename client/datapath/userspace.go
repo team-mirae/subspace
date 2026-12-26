@@ -183,6 +183,8 @@ func (u *userspace) SetEndpoint(peer wireguard.PublicKey, ep netip.AddrPort) err
 	return nil
 }
 
+func (u *userspace) Nudge(peer wireguard.PublicKey) { u.dev.Nudge(peer) }
+
 func (u *userspace) SetPeers(peers []Peer) error {
 	cfgs := make([]wgdev.PeerConfig, len(peers))
 	var want, reach []netip.Prefix

@@ -94,6 +94,12 @@ type Daemon struct {
 	// until the name has been seen in a map. pins are the peers' keys as
 	// first seen (pinStore).
 	exitID atomic.Pointer[string]
+	// orders are the orders of the routes to peers, by node id
+	// (st.PathOrders), read without mu.
+	orders atomic.Pointer[map[string][]netip.Addr]
+	// tests are the last tests of routes (subspace path test).
+	testMu sync.Mutex
+	tests  map[routeKey]relaynet.RouteTest
 	pins   *pinStore
 	log    *slog.Logger
 	// clock is the coordinator's time, which the messages between nodes are
@@ -208,6 +214,7 @@ func New(cfg Config) (*Daemon, error) {
 	d.clock.Load(cfg.StateDir)
 	d.exitChoice.Store(&exitPick{name: st.ExitNode, hold: st.ExitHold})
 	d.exitID.Store(&st.ExitNodeID)
+	d.loadOrders(st)
 	return d, nil
 }
 
@@ -419,6 +426,8 @@ type session struct {
 	versions  map[wireguard.PublicKey]string
 	restarted map[wireguard.PublicKey]bool
 	nudge     func(mesh netip.Addr)
+	// measured is when the routes to a peer were last probed for a listing.
+	measured map[wireguard.PublicKey]time.Time
 	// remade are the peers the kernel was made to forget (remakeSilent),
 	// with their stats from before.
 	remade map[wireguard.PublicKey]datapath.Stats
@@ -1518,6 +1527,7 @@ func (d *Daemon) Logout() (Status, error) {
 	// same name, and nobody chose that one.
 	d.exitChoice.Store(&exitPick{})
 	d.exitID.Store(new(string))
+	d.loadOrders(d.st)
 	d.pins.clear()
 	if err := d.st.Discard(); err != nil {
 		d.log.Error("logout can't be saved", "err", err)

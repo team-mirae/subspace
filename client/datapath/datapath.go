@@ -149,6 +149,14 @@ func GuardErr(dp Datapath) error {
 	return nil
 }
 
+// Nudge has the datapath send a peer a keepalive, if there is a session with it
+// and the datapath can: the peer follows it to this node's new endpoint.
+func Nudge(dp Datapath, peer wireguard.PublicKey) {
+	if n, ok := dp.(interface{ Nudge(wireguard.PublicKey) }); ok {
+		n.Nudge(peer)
+	}
+}
+
 // GuardWatcher is implemented by the datapaths that look after the guard
 // themselves and say when they found it otherwise than before: a value on
 // the channel means that GuardErr may answer nil now and didn't before, or

@@ -315,6 +315,7 @@ func (s *session) applyLocked(m *api.NetMap) {
 	// peer used to get a packet every 25 seconds (findings W3).
 	natted := s.natted()
 	opens := opensHere(m)
+	testers := map[relaynet.Key]bool{} // the peers that may test their routes here
 	// A mesh address belongs to one node. If the map gives one to two
 	// peers, or to a peer and this node, neither peer gets it: packets from
 	// it couldn't be told apart, and the datapaths would disagree on where
@@ -419,6 +420,9 @@ func (s *session) applyLocked(m *api.NetMap) {
 			if p.Tranche != "" {
 				tranches[key] = p.Tranche
 			}
+			if opens(p) {
+				testers[key] = true
+			}
 			var keepalive time.Duration
 			if natted && opens(p) {
 				keepalive = natKeepalive
@@ -479,6 +483,8 @@ func (s *session) applyLocked(m *api.NetMap) {
 		}
 	}
 	s.byKey = byKey
+	s.links.testers.Store(&testers)
+	s.paths.SetOrders(s.ordersLocked(), time.Now())
 	s.paths.SetLocal(here)
 	s.paths.SetPeerInfo(info)
 	s.paths.SetPeers(cands)

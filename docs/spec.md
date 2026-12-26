@@ -107,7 +107,7 @@ MESH_DOMAIN                      mesh-only zone, internal CAs only, no public re
 ./midway    midway    — inbound gate         (midway/cmd/midway)
 ./deploy    systemd units, container images, AWS templates (deploy/next: the current deployment; deploy/aws: the earlier one)
 ./scripts   check.sh, test.sh, release.sh, release-docker.sh, publish.sh, deploy-next.sh
-./test      Docker tests: mesh (test/mesh/run.sh), nat, relay
+./test      Docker tests: mesh (test/mesh/run.sh), nat, paths, relay
 ./docs      this spec and the runbooks
 ./brand     the logo and the mascot (all rights reserved: TRADEMARKS.md)
 ```
@@ -648,6 +648,9 @@ subspace ssh server on|off|unguarded|status
 subspace ssh setup-host [--mesh-only] # (root) use the system sshd instead
 subspace evict-ssh [-n]              # (root) end every SSH session that came in over the mesh
 subspace exit [--fallback] [NODE|off]
+subspace path [--json] [NODE]        # the direct routes to each peer: in use, latency, last tested speed (docs/relay.md, "Routes and their order")
+subspace path test [--time 3s] NODE [ROUTE...]
+subspace path order NODE ROUTE...|auto   # which routes to prefer; any member of the CLI group, like exit
 subspace ping [ping options] node
 subspace update [--check] [--force]  # (root) install the master's signed release and reconnect
 subspace daemon [-userspace|-kernel] [-log FILE] [-v] [-allow-dev-update]

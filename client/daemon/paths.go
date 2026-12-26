@@ -261,6 +261,9 @@ func (s *session) pathLook(pace *pathPace, now time.Time) time.Duration {
 	for k, ep := range s.paths.Evaluate(seen, now) {
 		if err := s.dp.SetEndpoint(wireguard.PublicKey(k), ep); err != nil {
 			s.d.log.Debug("set endpoint", "err", err)
+		} else if s.paths.HasOrder(k) && !relaynet.IsVirtual(ep) {
+			// The peer follows to the route its order chose.
+			datapath.Nudge(s.dp, wireguard.PublicKey(k))
 		}
 	}
 	if s.dp.Kind() == "kernel" {
@@ -279,6 +282,17 @@ func (s *session) pathLook(pace *pathPace, now time.Time) time.Duration {
 			if r.Call {
 				s.sock.Call(k)
 			}
+			probed = true
+		}
+		// Whether what goes to a peer arrives, when it is heard by another way:
+		// it has something to say yes to.
+		for k, to := range s.paths.Doubts(now) {
+			datapath.Nudge(s.dp, wireguard.PublicKey(k))
+			s.sock.AskArrival(k, to)
+		}
+		// The routes to the peers this node is talking to (order.go).
+		for k, routes := range s.paths.RouteRounds(now) {
+			s.sock.Measure(k, routes)
 			probed = true
 		}
 	}
